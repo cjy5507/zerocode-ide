@@ -11228,6 +11228,23 @@ func faceLabelAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> String? {
     return nil
 }
 
+/// What a Return or an Enter would press (§1.5), read through accessibility:
+/// the focused control's label and its window's default button's, a line
+/// each — what a verb's key is held by (`confirmTarget`).
+func defaultButtonLabels(focused: AXUIElement?, window: AXUIElement?) -> String? {
+    ConfirmationTarget.defaultButtonLabels(focused: focused, window: window,
+                                           button: { copyElement($0, kAXDefaultButtonAttribute as String) },
+                                           label: { faceLabel($0) })
+}
+
+/// The same for a key posted to `pid`'s process alone — a reflex run's key
+/// (`DesktopRunBoundary`, t-120197): that app's own focused control, and the
+/// window holding it.
+func defaultButtonLabels(in pid: pid_t) -> String? {
+    let focused = appFocusedElement(pid)
+    return defaultButtonLabels(focused: focused, window: focused.flatMap(containingWindow))
+}
+
 extension Provider {
     private func validatePressApproval(
         _ token: String, method: String, params: [String: JSONValue],
@@ -11384,8 +11401,7 @@ extension Provider {
                 focused = systemWideFocusedElement()
                 window = focused.flatMap(containingWindow)
             }
-            let button = window.flatMap { copyElement($0, kAXDefaultButtonAttribute as String) }
-            return ConfirmationTarget.labels(focused: focused.flatMap { faceLabel($0) }, defaultButton: button.flatMap { faceLabel($0) })
+            return defaultButtonLabels(focused: focused, window: window)
         default:
             return nil
         }

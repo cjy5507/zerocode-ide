@@ -727,8 +727,9 @@ public struct ReflexReceipt: Equatable, Sendable {
     /// boundary for a point or a key — when that has words.
     public let reason: String?
     /// How long reading the label under the points it presses took — a
-    /// click's one, a drag's `from` and `to` together — or nil when it read
-    /// none: the run guards no kind, or the leaf ended before its press
+    /// click's one, a drag's `from` and `to` together, what a Return or an
+    /// Enter would press — or nil when it read none: the run guards no kind,
+    /// the key presses no default button, or the leaf ended before its press
     /// (t-120197).
     public var confirmReadNs: UInt64? = nil
     /// What its press was held for (`confirm`): the kind and the label read.
@@ -1016,9 +1017,10 @@ struct ReflexLeafRunner {
     /// A key (t-10384): its chord goes to the process of the app the run was
     /// started for — never the desktop — while that app runs, once a capture
     /// newer than the one that decided it still shows its target under a
-    /// lease that permits a key. Whatever stops the chord midway, each of its
-    /// presses is let go of: its releases go, and the hand posts only those of
-    /// what this hold still holds.
+    /// lease that permits a key, and — a Return or an Enter — once what it
+    /// would press is no control a person confirms (t-120197). Whatever stops
+    /// the chord midway, each of its presses is let go of: its releases go,
+    /// and the hand posts only those of what this hold still holds.
     private func key(_ leaf: ReflexLeaf, _ seen: ReflexSightings.Seen, _ target: ReflexTarget, _ draft: inout Draft) throws {
         guard let chord = leaf.press.chord else { throw Halt.outcome(.failed) }
         let evidence = seen.evidence
@@ -1041,6 +1043,11 @@ struct ReflexLeafRunner {
             }
             return (frame, moved)
         }
+        // A Return or an Enter presses the focused control or the window's
+        // default button (§1.5, t-120197): what they show is read first, so
+        // the captures, the lease, whose window the point is on and where the
+        // key goes are all read after it.
+        if firesDefaultButton(leaf.press.key ?? "") { try heldForThePerson(key: &draft) }
         let (before, visible) = try checkedFrame()
         // A matching colour could belong to an overlapping window. A key
         // must be based on a point owned by the intended app too.
@@ -1282,12 +1289,31 @@ struct ReflexLeafRunner {
         let startedNs = hand.nowNs()
         defer { draft.confirmReadNs = (draft.confirmReadNs ?? 0) &+ (hand.nowNs() &- startedNs) }
         for point in points {
-            guard let label = boundary.label(at: point), let kind = confirmKind(of: label, words: words) else { continue }
-            let hold = ReflexConfirmHold(kind: kind, label: label)
-            draft.confirm = hold
-            draft.reason = hold.words
-            throw Halt.outcome(.confirm)
+            try hold(boundary.label(at: point), words, &draft)
         }
+    }
+
+    /// The same last step for a Return or an Enter (t-120197): what it would
+    /// press — the focused control and the window's default button, as a
+    /// verb's key reads them — against the same words.
+    private func heldForThePerson(key draft: inout Draft) throws {
+        guard let words = confirmWords else { return }
+        let startedNs = hand.nowNs()
+        defer { draft.confirmReadNs = (draft.confirmReadNs ?? 0) &+ (hand.nowNs() &- startedNs) }
+        try hold(boundary.keyLabel(), words, &draft)
+    }
+
+    /// What `shown` says — one label, or several a line each, matched whole
+    /// as a verb's press matches them — ends the leaf held for the person
+    /// when it answers to a kind; the receipt names the line that answered.
+    private func hold(_ shown: String?, _ words: [String: [String]], _ draft: inout Draft) throws {
+        guard let shown, let kind = confirmKind(of: shown, words: words) else { return }
+        let lines = shown.split(separator: "\n").map(String.init)
+        let label = lines.first(where: { confirmKind(of: $0, words: words) == kind }) ?? shown
+        let held = ReflexConfirmHold(kind: kind, label: label)
+        draft.confirm = held
+        draft.reason = held.words
+        throw Halt.outcome(.confirm)
     }
 
     /// Where a drag lets go on `seen` at `now`: where its target puts `to` on
@@ -1497,6 +1523,11 @@ public protocol ReflexInputBoundary: Sendable {
     /// asked on the hand's thread before a press, only while the run guards
     /// a kind (§1.5).
     func label(at point: SmoothPointerPath.Point) -> String?
+    /// What a Return or an Enter sent to the run's app would press — its
+    /// focused control's label and that window's default button's, a line
+    /// each — or nil when it shows none (t-120197): asked before such a key,
+    /// only while the run guards a kind (§1.5).
+    func keyLabel() -> String?
 }
 
 /// Where a reflex run's key goes (t-10384): to the process of the app the run
@@ -1515,6 +1546,9 @@ public extension ReflexInputBoundary {
 
     /// A boundary that reads no label holds no press for the person.
     func label(at point: SmoothPointerPath.Point) -> String? { nil }
+
+    /// Nor a key.
+    func keyLabel() -> String? { nil }
 }
 
 /// Why a run paused or ended on its own, in the words its status reports. A
