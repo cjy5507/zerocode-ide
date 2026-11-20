@@ -1222,7 +1222,8 @@ fn a_press_held_for_the_person_ends_it_and_nothing_replans() {
     let (mut autopilot, answer) = fake.start(asked(None)).expect("started");
     let run = answer["runId"].as_str().expect("a run").to_string();
     let plans_asked = fake.generator.asked.len();
-    fake.helper.holds_for_the_person(&run, "payment: Place order");
+    fake.helper
+        .holds_for_the_person(&run, "payment: Place order");
     fake.teacher.says(REPLAN);
     for _ in 0..3 {
         fake.now += REFLEX_COLLECT_MS;
