@@ -63,4 +63,32 @@ final class ConfirmationTargetTests: XCTestCase {
         XCTAssertEqual(ConfirmationTarget.labels(focused: nil, defaultButton: "Delete"), "Delete")
         XCTAssertEqual(ConfirmationTarget.labels(focused: "Submit", defaultButton: nil), "Submit")
     }
+
+    /// What a Return or an Enter would press is read in one order — a verb's
+    /// key and a reflex run's key alike (t-120197): the window's default
+    /// button found first, then the focused control's label, then the
+    /// button's. A payment's default button answers to its kind, and the verb
+    /// says `<kind>: <labels>` with the labels as they were read.
+    func testAReturnReadsTheDefaultButtonFirstThenBothLabelsInOrder() {
+        var asked: [String] = []
+        let shown = ConfirmationTarget.defaultButtonLabels(
+            focused: "search field", window: "order window",
+            button: { (window: String) -> String? in
+                asked.append("button of \(window)")
+                return "order button"
+            },
+            label: { (element: String) -> String? in
+                asked.append("label of \(element)")
+                return ["search field": "Search", "order button": "Place order"][element]
+            }
+        )
+        XCTAssertEqual(asked, ["button of order window", "label of search field", "label of order button"])
+        XCTAssertEqual(shown, "Search\nPlace order")
+        let kind = confirmKind(of: shown, words: ["payment": ["pay", "place order"], "delete": ["delete"]])
+        XCTAssertEqual(kind, "payment")
+        XCTAssertEqual("\(kind ?? ""): \(shown ?? "")", "payment: Search\nPlace order", "as `confirmation_required` says it")
+        XCTAssertNil(ConfirmationTarget.defaultButtonLabels(focused: nil as String?, window: nil,
+                                                            button: { _ in "never" }, label: { $0 }),
+                     "no focus and no window: nothing to read")
+    }
 }
