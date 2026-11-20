@@ -1731,6 +1731,9 @@ public final class ReflexSession: @unchecked Sendable {
         public let othersHeard: UInt64
         /// The press the run ended on, held for the person (t-120197).
         public let confirm: ReflexConfirmHold?
+        /// The kinds the run holds a press for — those the window sent words
+        /// for with its start, sorted — or nil when it sent none (t-120197).
+        public let confirmKinds: [String]?
     }
 
     private let lock = NSLock()
@@ -2298,7 +2301,8 @@ public final class ReflexSession: @unchecked Sendable {
             monitor: watch.health,
             echoes: watch.echoes,
             othersHeard: watch.others,
-            confirm: held
+            confirm: held,
+            confirmKinds: settings.confirmWords.map { $0.keys.sorted() }
         )
     }
 }

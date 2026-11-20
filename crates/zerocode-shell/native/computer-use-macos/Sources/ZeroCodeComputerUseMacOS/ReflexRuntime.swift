@@ -722,6 +722,8 @@ enum ReflexRuntimeHost {
             "othersHeard": status.othersHeard,
             // `<kind>: <label>` of the press the run ended on for the person.
             "confirm": nullable(status.confirm?.words),
+            // The kinds it holds a press for, from the words its start carried.
+            "confirmKinds": nullable(status.confirmKinds),
         ]
     }
 
