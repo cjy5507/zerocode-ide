@@ -277,6 +277,14 @@ enum ReflexFixtures {
         )
     }
 
+    /// Words a start carries for a press's last step (`confirmGuard`,
+    /// t-120197), a few of each kind of the window's table.
+    static let confirmWords: [String: [String]] = [
+        "payment": ["결제", "pay", "buy", "place order"],
+        "transfer": ["이체", "transfer"],
+        "delete": ["삭제", "delete", "remove"],
+    ]
+
     /// valid_basic with its macro one click on the ball, its rule firing on
     /// the ball being there (an edge each time it comes back) at most
     /// `maxFires` times, the ball's target picked by `pick`.
@@ -995,6 +1003,54 @@ final class AskedBoundary: ReflexInputBoundary, @unchecked Sendable {
     }
 }
 
+/// A boundary that allows everything and answers `labels` for the points a
+/// press's last step reads (t-120197) — one a read, the last again once they
+/// run out — keeping where it read and the order it was asked in. The test's
+/// step runs inside each read, before its answer, as the accessibility answer
+/// takes its time.
+final class LabelledBoundary: ReflexInputBoundary, @unchecked Sendable {
+    private let lock = NSLock()
+    private let labels: [String?]
+    private var read: [SmoothPointerPath.Point] = []
+    private var asked: [String] = []
+    var during: (() -> Void)?
+
+    init(_ labels: String?...) {
+        self.labels = labels.isEmpty ? [nil] : labels
+    }
+
+    func refusal(_ input: ReflexLeaseInput, at point: SmoothPointerPath.Point) -> String? {
+        lock.lock()
+        asked.append("refusal")
+        lock.unlock()
+        return nil
+    }
+
+    func label(at point: SmoothPointerPath.Point) -> String? {
+        lock.lock()
+        read.append(point)
+        asked.append("label")
+        let label = labels[min(read.count, labels.count) - 1]
+        let step = during
+        lock.unlock()
+        step?()
+        return label
+    }
+
+    var points: [SmoothPointerPath.Point] {
+        lock.lock()
+        defer { lock.unlock() }
+        return read
+    }
+
+    /// What it was asked, in order: `refusal` for where an event goes, `label` for a label read.
+    var calls: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return asked
+    }
+}
+
 // MARK: - A run the test steps (the edges astra's review found)
 
 /// Waits in real time until `condition` holds; false when it never did.
@@ -1248,11 +1304,13 @@ final class LiveRig: @unchecked Sendable {
 
     /// A run of `plan` under `policy` reading `frames`, or `source` when one is
     /// given, with the kernel `kernel` when one is given; its presses held to
-    /// `boundary`, its leaves admitted and its renewals read by `ledger`, its
-    /// deadline `runNs` after it began — on `alarm`, which only the test rings.
+    /// `boundary` and to `confirmWords`, its leaves admitted and its renewals
+    /// read by `ledger`, its deadline `runNs` after it began — on `alarm`,
+    /// which only the test rings.
     init(plan: ValidatedReflexPlan, policy: ReflexRunPolicy? = nil, boundary: any ReflexInputBoundary = PermitEverywhere(),
          source: (any ReflexFrameSource)? = nil, scene: SceneKernel = SceneKernel(), kernel: (any ReflexPerceptionKernel)? = nil,
-         limits: ReflexLimits? = nil, ledger: TestLedger = TestLedger(), runNs: UInt64? = nil) throws {
+         limits: ReflexLimits? = nil, ledger: TestLedger = TestLedger(), runNs: UInt64? = nil,
+         confirmWords: [String: [String]]? = nil) throws {
         self.kernel = scene
         sleeper = ScriptedSleeper(clock: clock)
         hand = OperatorHand(poster: poster, clock: clock, sleeper: sleeper, tag: 0x5e55)
@@ -1267,9 +1325,11 @@ final class LiveRig: @unchecked Sendable {
             monitor.hear(InputOrigin.of(userData: tag, sourcePid: me, handTag: hand.tag, handPid: me))
             self?.afterPost?(event)
         }
+        var settings = ReflexSession.Settings(runId: "run", plan: plan, limits: limits, perception: try ReflexFixtures.perception(),
+                                              planEpoch: 1, policy: policy, deadlineNs: deadlineNs)
+        settings.confirmWords = confirmWords
         session = ReflexSession(
-            settings: ReflexSession.Settings(runId: "run", plan: plan, limits: limits, perception: try ReflexFixtures.perception(), planEpoch: 1,
-                                             policy: policy, deadlineNs: deadlineNs),
+            settings: settings,
             hand: hand, source: source ?? frames, kernel: kernel ?? self.kernel, monitor: monitor,
             admit: { ledger.admit() }, standing: { ledger.standing() },
             fenceNs: UInt64(SyntheticMouseClickDelivery.interEventPauseMicroseconds) * 1_000,
@@ -2102,14 +2162,18 @@ struct HostStart {
     var capability: Data?
     var keys: Data?
     var ledger = TestLedger()
+    /// The words a press is held by, as the window's start carries them (t-120197).
+    var confirmGuard: [String: [String]]?
 
-    init(runId: String, plan: Data, hand: OperatorHand, policy: Data? = nil, capability: Data? = nil, keys: Data? = nil) {
+    init(runId: String, plan: Data, hand: OperatorHand, policy: Data? = nil, capability: Data? = nil, keys: Data? = nil,
+         confirmGuard: [String: [String]]? = nil) {
         self.runId = runId
         self.plan = plan
         self.hand = hand
         self.policy = policy
         self.capability = capability
         self.keys = keys
+        self.confirmGuard = confirmGuard
     }
 
     func start(benchPressAim: String? = nil) throws -> [String: Any] {
@@ -2120,6 +2184,7 @@ struct HostStart {
             keys: try keys ?? ReflexFixtures.keysWire(),
             eye: Self.eye, display: 0, hand: hand, admit: { ledger.admit() }, standing: { ledger.standing() },
             actingScope: { ReflexActingScope(surface: $0.surface, target: $0.target, pid: 4_242) },
+            confirmGuard: confirmGuard,
             benchPressAim: benchPressAim
         )
     }
@@ -3170,7 +3235,9 @@ final class ReflexRunRoadTests: XCTestCase {
     /// A receipt as the window's collector reads it keeps every key it had and adds its leaf's
     /// detector's pick and the track its target was decided on (t-10223 R8), and what the leaf
     /// pressed — its kind, key, button and modifiers — and why it pressed nothing when something
-    /// refused it (t-10384): additions only, so a reader of the old keys reads them unchanged.
+    /// refused it (t-10384), and the label a press was held for and what reading it took — null
+    /// in a run with no words (t-120197): additions only, so a reader of the old keys reads them
+    /// unchanged.
     func test_a_receipt_adds_its_pick_and_track_beside_its_keys() throws {
         let rig = HostRig()
         defer { rig.restore() }
@@ -3184,7 +3251,9 @@ final class ReflexRunRoadTests: XCTestCase {
             "decidedDeliveredHostNs", "admittedHostNs", "captureWaitNs", "firstEventHostNs", "firstEventFrameHostNs",
             "firstEventFrameDeliveredHostNs", "downHostNs", "upHostNs", "endedHostNs", "events",
         ]
-        XCTAssertEqual(Set(receipt.keys), before.union(["pick", "trackId"]).union(["kind", "key", "button", "modifiers", "reason"]))
+        XCTAssertEqual(Set(receipt.keys), before.union(["pick", "trackId"]).union(["kind", "key", "button", "modifiers", "reason"])
+            .union(["confirmReadNs", "confirm"]))
+        XCTAssertTrue(receipt["confirmReadNs"] is NSNull && receipt["confirm"] is NSNull, "a run with no words reads no label")
         XCTAssertEqual(receipt["kind"] as? String, "click")
         XCTAssertEqual(receipt["button"] as? String, "left")
         XCTAssertEqual(receipt["modifiers"] as? [String], [])
@@ -3236,5 +3305,32 @@ final class ReflexRunRoadTests: XCTestCase {
         rig.awayAndBack(waiting: false)
         XCTAssertFalse(eventually(within: 0.3) { rig.downs > 4 }, "room made later does not bring the run back")
         XCTAssertEqual(rig.session.status.state, .stopped(ReflexRunReason.overflow))
+    }
+
+    /// A press held for the person ends the run (t-120197): nothing is
+    /// pressed, the run stops on `confirmation_required` and names the press,
+    /// its receipt is kept and read after the run ended, the hand is given
+    /// back, and the ball coming back fires nothing.
+    func test_a_press_held_for_the_person_ends_the_run() throws {
+        let rig = try LiveRig(plan: try ReflexFixtures.clickPlan(maxFires: 2), boundary: LabelledBoundary("Buy now"),
+                              confirmWords: ReflexFixtures.confirmWords)
+        defer { rig.session.stop(reason: StopReason.request) }
+        rig.sleeper.onSleep = { _, _ in rig.frame(.ball(track: rig.track, box: LiveRig.box)) }
+        try rig.session.start()
+        rig.frame(.ball(track: 5, box: LiveRig.box))
+        XCTAssertTrue(eventually { rig.session.status.state == .stopped(ReflexRunReason.confirmationRequired) },
+                      "\(rig.session.status.state)")
+        let receipt = try XCTUnwrap(rig.receipts(1).first, "its receipt is kept after the run ended")
+        XCTAssertEqual(receipt.outcome, .confirm)
+        XCTAssertEqual(receipt.confirm, ReflexConfirmHold(kind: "payment", label: "Buy now"))
+        XCTAssertEqual(rig.session.status.confirm, receipt.confirm, "the run names the press it ended on")
+        XCTAssertEqual(rig.session.status.outcomes["confirm"], 1)
+        XCTAssertEqual(rig.downs, 0, "nothing pressed")
+        XCTAssertNil(rig.hand.snapshot.holder, "the run gave the hand back")
+        rig.track = 6
+        rig.awayAndBack(waiting: false)
+        XCTAssertFalse(eventually(within: 0.3) { rig.downs > 0 }, "an ended run fires nothing")
+        XCTAssertEqual(rig.session.status.leaves, 1, "no leaf after the held one")
+        XCTAssertEqual(rig.session.status.state, .stopped(ReflexRunReason.confirmationRequired))
     }
 }

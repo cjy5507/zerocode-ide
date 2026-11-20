@@ -599,6 +599,61 @@ fn one_hand_remains_owned_after_start_returns() {
             .all(|(method, _)| !matches!(method.as_str(), "reflexStop" | "stop" | "reflexAck")),
         "the start stops nothing it started"
     );
+    // The words a press is held by go with it, from the person's settings
+    // (t-120197) — a deletion is guarded by default, and no test here turns
+    // that kind off.
+    assert_eq!(
+        sent["confirmGuard"]["delete"],
+        json!(zerocode_core::computer_use::ConfirmKind::Delete.words())
+    );
+}
+
+/// A start carries the words a press is held by (t-120197): those of the
+/// kinds that ask, kind by kind, as a verb's press carries them — and none
+/// when no kind asks, so the helper reads no label.
+#[test]
+fn a_start_carries_the_words_a_press_is_held_by() {
+    use crate::computer_use::confirm::Policy;
+    use zerocode_core::computer_use::ConfirmKind;
+
+    let desktop = plan("macos_desktop");
+    let mut calls = Calls::new();
+    let (_, admitted) = start(
+        &start_words(),
+        |_| Ok(flow("dry", false, Some(&desktop))),
+        &open(),
+        &mut helper(&mut calls),
+    )
+    .expect("started");
+    let every = start_params(&admitted, "rx-1", Policy::default().guard_words());
+    for kind in ConfirmKind::ALL {
+        assert_eq!(
+            every["confirmGuard"][kind.as_str()],
+            json!(kind.words()),
+            "{}",
+            kind.as_str()
+        );
+    }
+    let money = Policy {
+        payment: true,
+        transfer: true,
+        delete: false,
+    };
+    let some = start_params(&admitted, "rx-1", money.guard_words());
+    assert!(
+        some["confirmGuard"].get("delete").is_none(),
+        "a kind the person turned off is not sent"
+    );
+    let none = Policy {
+        payment: false,
+        transfer: false,
+        delete: false,
+    };
+    let unguarded = start_params(&admitted, "rx-1", none.guard_words());
+    assert!(
+        unguarded.get("confirmGuard").is_none(),
+        "nothing guarded, nothing sent"
+    );
 }
 
 /// `reflex-stop --run` carries the run it names to the helper, which compares
