@@ -1150,6 +1150,7 @@ final class Provider {
                 admit: { OperatorGuardHost.admission() },
                 standing: { OperatorGuardHost.standing() },
                 actingScope: { try actingScope($0, window: params["reflexWindow"]) },
+                confirmGuard: confirmGuardWords(params["confirmGuard"]),
                 benchPressAim: params["benchPressAim"]?.string
             )
         case "resume":
@@ -11211,8 +11212,9 @@ private func faceLabel(_ element: AXUIElement, depth: Int = 0) -> String? {
 /// nearest labelled ancestor (a button's text is often a child static text).
 /// The label of what a press at a screen point lands on — of the app that
 /// will be pressed when one is named (a window a click raises first may be
-/// covered now), else of whatever shows there.
-private func faceLabelAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> String? {
+/// covered now), else of whatever shows there. A reflex run's press reads it
+/// too (`DesktopRunBoundary`).
+func faceLabelAtPoint(_ point: CGPoint, in pid: pid_t? = nil) -> String? {
     var hit: AXUIElement?
     let root = pid.map(AXUIElementCreateApplication) ?? AXUIElementCreateSystemWide()
     guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success,
