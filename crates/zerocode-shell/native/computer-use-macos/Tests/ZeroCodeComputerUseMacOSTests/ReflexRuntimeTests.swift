@@ -1940,6 +1940,70 @@ final class ReflexRunBoundaryTests: XCTestCase {
         XCTAssertEqual(ReflexRuntimeHost.status(run: "binding\(runs)")["state"] as? String, "stopped", "the start that failed stands ended")
         XCTAssertEqual(ReflexRuntimeHost.status(run: "never-started")["state"] as? String, ReflexRuntimeHost.missing)
     }
+
+    /// The words a start request carries reach its run (t-120197): the helper
+    /// reads `confirmGuard` off the request as a verb's press reads it, and
+    /// the run it makes holds a press for those kinds — its status names
+    /// them; a request with none makes a run that guards nothing. The run
+    /// stops at its monitor, before its hand posts anything: a request's hand
+    /// is the operator's own, so nothing here may press. That a run with
+    /// words holds a press is the host's tests' (`HostStart`).
+    func test_a_reflex_start_request_hands_its_words_to_the_run() throws {
+        let saved = ReflexRuntimeHost.parts
+        defer {
+            ReflexRuntimeHost.parts = saved
+            ReflexRuntimeHost.kernel = nil
+        }
+        let fixtures = ReflexFixtures.root
+        let limits = String(decoding: try Data(contentsOf: fixtures.appendingPathComponent("reflex-contract/limits.json")).dropLast(), as: UTF8.self)
+        let perception = String(decoding: try Data(contentsOf: fixtures.appendingPathComponent("game-state/limits.json")).dropLast(), as: UTF8.self)
+        let eye: JSONValue = .object([
+            "framesPerSecond": .number(30), "changesKept": .number(512), "idleStopMs": .number(30_000), "firstFrameMs": .number(2_000),
+            "ocrCellPoints": .number(24), "ocrMarginPoints": .number(4), "ocrMaxShare": .number(0.5), "ocrMaxPieces": .number(4),
+        ])
+        ReflexRuntimeHost.kernel = SceneKernel()
+        ReflexRuntimeHost.parts = .init(
+            reader: { _, _, _, _ in SteppedFrames() },
+            monitor: { _ in RefusingMonitor() },
+            boundary: { _ in PermitEverywhere() },
+            alarm: { ManualAlarm() }
+        )
+        let wire = try ReflexFixtures.wire { $0["scope"] = ["surface": "macos_desktop", "target": "com.apple.finder"] }
+        let request: [String: JSONValue] = [
+            "plan": .string(String(decoding: wire, as: UTF8.self)), "limits": .string(limits), "perception": .string(perception),
+            "runPolicy": .string(String(decoding: try ReflexFixtures.policyWire(), as: UTF8.self)),
+            "capability": .string(String(decoding: try ReflexFixtures.capabilityWire(liveReflex: true), as: UTF8.self)),
+            "keys": .string(String(decoding: try ReflexFixtures.keysWire(), as: UTF8.self)), "eye": eye, "display": .number(0),
+        ]
+        func start(_ run: String, words: JSONValue?) -> [String: Any] {
+            var params = request
+            params["runId"] = .string(run)
+            if let words { params["confirmGuard"] = words }
+            XCTAssertThrowsError(try Provider().handle(method: "reflexStart", params: params), "\(run): the monitor refuses")
+            return ReflexRuntimeHost.status(run: run)
+        }
+        let posted = OperatorHandHost.hand.snapshot.posted
+        let guarded = start("words-carried", words: .object([
+            "payment": .array([.string("buy"), .string("pay")]), "delete": .array([.string("delete")]),
+        ]))
+        XCTAssertEqual(guarded["state"] as? String, "stopped")
+        XCTAssertEqual(guarded["reason"] as? String, ReflexRunReason.startFailed, "stopped at its monitor")
+        XCTAssertEqual(guarded["confirmKinds"] as? [String], ["delete", "payment"], "the request's words reached the run")
+        let bare = start("no-words", words: nil)
+        XCTAssertTrue(bare["confirmKinds"] is NSNull, "no words, nothing guarded")
+        XCTAssertEqual(OperatorHandHost.hand.snapshot.posted, posted, "nothing posted on the operator's hand")
+        XCTAssertNil(OperatorHandHost.hand.snapshot.holder, "the hand given back")
+    }
+}
+
+/// A monitor that cannot hear at all: a run that asks it to start stops
+/// there, before its hand posts the echo it proves hearing with.
+final class RefusingMonitor: ReflexInputMonitor, @unchecked Sendable {
+    func start(heard: @escaping @Sendable (InputOrigin) -> Void, interrupted: @escaping @Sendable (String) -> Void) throws {
+        throw ReflexRunError.monitorDeaf("this test's monitor hears nothing")
+    }
+
+    func stop() {}
 }
 
 /// An eye as its reader sees it (`EyeFeed`), fed by the test: its capture
