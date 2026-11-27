@@ -33,7 +33,7 @@ pub use serving::{Served, Serving};
 use zerocode_core::agent_teams::{Effect, Team};
 use zerocode_core::orchestration::{
     Decided, Launcher, Ledger, LedgerProjectionV1, MAX_LIST, MAX_NAME, MAX_PROSE,
-    PROJECTION_SCHEMA, RebuildError, ReceiptKey, Sweep, Waiting, WorkerState,
+    PROJECTION_SCHEMA, PreparedWorkerStart, RebuildError, ReceiptKey, Sweep, Waiting, WorkerState,
     repair_unattempted_dispatched_tasks, tombstone_receipts_of_taken_back_batches,
     tombstone_unverifiable_legacy_receipts,
 };
@@ -104,6 +104,7 @@ pub struct PlanCommand {
     /// The project the caller's pane works in, as the window recorded the
     /// pane's checkout (t-65286): a `run-create` writes it on its run.
     project: Option<String>,
+    summon: Option<Box<zerocode_core::orchestration::SummonObservation>>,
 }
 
 impl std::fmt::Debug for PlanCommand {
@@ -144,6 +145,7 @@ impl PlanCommand {
             now_ms,
             receipts: Default::default(),
             project: None,
+            summon: None,
         };
         if held.argv.is_empty()
             || held.argv.len() > MAX_COMMAND_WORDS
@@ -198,6 +200,18 @@ impl PlanCommand {
         Ok(self)
     }
 
+    /// Bind the window's observations to this invocation.
+    pub fn with_summon(
+        mut self,
+        summon: zerocode_core::orchestration::SummonObservation,
+    ) -> Result<Self, RuntimeError> {
+        self.summon = Some(Box::new(summon));
+        if self.bytes() > MAX_COMMAND_BYTES {
+            return Err(RuntimeError::InvalidInput);
+        }
+        Ok(self)
+    }
+
     /// A command from a pane always has a scope. An unidentified pane carries
     /// an explicit empty scope, distinct from an internal/window-owned
     /// command's None. An empty scope cannot match or create a project root.
@@ -239,6 +253,7 @@ impl PlanCommand {
             + self.presented.len()
             + self.actor.as_ref().map_or(0, String::len)
             + self.project.as_ref().map_or(0, String::len)
+            + self.summon.as_ref().map_or(0, |held| held.bytes())
             + self.handover.as_ref().map_or(0, |plan| plan.bytes_held())
             + self
                 .worker_incarnation
@@ -842,6 +857,7 @@ pub enum RuntimeRequest {
     /// the effect round trip.
     SeatNeverOpened {
         worker: String,
+        prepared: Option<Box<PreparedWorkerStart>>,
         now_ms: i64,
     },
     /// A pane the plan cut and settled never got its worker ready, and was
@@ -1436,7 +1452,7 @@ impl std::fmt::Debug for RuntimeRequest {
                 .finish(),
             /* A worker id is minted from a counter, not typed by a person —
              * but the habit is lengths for anything that names. */
-            Self::SeatNeverOpened { worker, now_ms } => formatter
+            Self::SeatNeverOpened { worker, now_ms, .. } => formatter
                 .debug_struct("RuntimeRequest::SeatNeverOpened")
                 .field("worker_bytes", &worker.len())
                 .field("now_ms", now_ms)
@@ -3296,8 +3312,31 @@ impl RuntimeActor {
         worker: impl Into<String>,
         now_ms: i64,
     ) -> Result<(bool, u64), RuntimeError> {
+        self.return_unopened(worker.into(), None, now_ms)
+    }
+
+    /// Roll back the exact reservation, including any task a delegate created.
+    pub fn worker_start_never_opened(
+        &self,
+        prepared: &PreparedWorkerStart,
+        now_ms: i64,
+    ) -> Result<(bool, u64), RuntimeError> {
+        self.return_unopened(
+            prepared.worker.clone(),
+            Some(Box::new(prepared.clone())),
+            now_ms,
+        )
+    }
+
+    fn return_unopened(
+        &self,
+        worker: String,
+        prepared: Option<Box<PreparedWorkerStart>>,
+        now_ms: i64,
+    ) -> Result<(bool, u64), RuntimeError> {
         match self.request(RuntimeRequest::SeatNeverOpened {
-            worker: worker.into(),
+            worker,
+            prepared,
             now_ms,
         })? {
             RuntimeReply::Settled { moved, revision } => Ok((moved, revision)),
@@ -4303,9 +4342,11 @@ impl RuntimeState {
                 by,
                 now_ms,
             } => self.person_settled(press, &named, &by, now_ms),
-            RuntimeRequest::SeatNeverOpened { worker, now_ms } => {
-                self.seat_never_opened(&worker, now_ms)
-            }
+            RuntimeRequest::SeatNeverOpened {
+                worker,
+                prepared,
+                now_ms,
+            } => self.seat_returned(&worker, prepared.as_deref(), None, now_ms),
             RuntimeRequest::SeatNeverReady {
                 worker,
                 operation_id,
@@ -6468,21 +6509,7 @@ impl RuntimeState {
         })
     }
 
-    /// A pane the plan asked for never opened: the worker row goes back.
-    ///
-    /// The rollback half of the effect round trip, carried as a host FACT —
-    /// the host is the only thing that knows the pane never appeared, and a
-    /// worker row pointing at a pane that never opened is a roster entry
-    /// nobody can click.
-    fn seat_never_opened(
-        &mut self,
-        worker: &str,
-        now_ms: i64,
-    ) -> Result<RuntimeReply, RuntimeError> {
-        self.seat_returned(worker, None, now_ms)
-    }
-
-    /// [`Self::seat_never_opened`] for a pane that WAS cut and settled and
+    /// [`Self::seat_returned`] for a pane that WAS cut and settled and
     /// then never got its worker ready: the same row goes back, and in the
     /// same write the split's journal row stops saying "carried out".
     fn seat_never_ready(
@@ -6492,7 +6519,7 @@ impl RuntimeState {
         tombstone_digest: &str,
         now_ms: i64,
     ) -> Result<RuntimeReply, RuntimeError> {
-        self.seat_returned(worker, Some((operation_id, tombstone_digest)), now_ms)
+        self.seat_returned(worker, None, Some((operation_id, tombstone_digest)), now_ms)
     }
 
     /// The worker row goes back; with a `withdrawn` split, so does the
@@ -6500,6 +6527,7 @@ impl RuntimeState {
     fn seat_returned(
         &mut self,
         worker: &str,
+        prepared: Option<&PreparedWorkerStart>,
         withdrawn: Option<(&str, &str)>,
         now_ms: i64,
     ) -> Result<RuntimeReply, RuntimeError> {
@@ -6545,7 +6573,11 @@ impl RuntimeState {
             if seat_open {
                 return Err(RuntimeError::SeatStillOpen);
             }
-            self.ledger.forget_worker(worker);
+            // A task or letter another verb already used stays. The ordinary
+            // rollback still releases the unopened worker.
+            if prepared.is_none_or(|prepared| self.ledger.abort_worker_start(prepared).is_err()) {
+                self.ledger.forget_worker(worker);
+            }
         } else if withdrawn.is_none() {
             return Ok(RuntimeReply::Settled {
                 moved: false,
@@ -7021,7 +7053,7 @@ impl RuntimeState {
                         gate_refusal = Some(reason);
                         return;
                     }
-                    planned = Some(zerocode_core::orchestration::plan_in_project(
+                    planned = Some(zerocode_core::orchestration::plan_with_summon(
                         ledger,
                         team,
                         launcher,
@@ -7032,6 +7064,7 @@ impl RuntimeState {
                         command.receipts(),
                         command.gate_context.as_ref(),
                         command.project(),
+                        command.summon.as_deref(),
                     ));
                 }
             },
@@ -9751,6 +9784,7 @@ mod tests {
         };
         let never_opened = RuntimeRequest::SeatNeverOpened {
             worker: secret.to_string(),
+            prepared: None,
             now_ms: 20,
         };
         let never_ready = RuntimeRequest::SeatNeverReady {

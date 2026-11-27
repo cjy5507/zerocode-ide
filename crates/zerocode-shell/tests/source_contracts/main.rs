@@ -20428,8 +20428,11 @@ mod tests {
         // workspace put a teammate in whatever checkout the person happened to
         // be looking at — which the paragraph above this code has always ruled
         // out in words.
+        let destination = block_after(shipped, "fn split_checkout(");
         assert!(
-            cutting.contains("leader_worktree(&leader_env)"),
+            cutting.contains("ask.leader_checkout.clone()")
+                && cutting.contains("split_checkout(&state, &leader_env)")
+                && destination.contains("leader_worktree(leader_env)"),
             "a teammate is started in the window's workspace, not the leader's:\n{cutting}"
         );
 

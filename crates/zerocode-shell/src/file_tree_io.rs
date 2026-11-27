@@ -22,7 +22,7 @@ impl Identity {
         let metadata = std::fs::symlink_metadata(path).map_err(|_| "tree.changed")?;
         #[cfg(windows)]
         {
-            let (volume, index) = windows_file_id(path)?;
+            let (volume, index) = windows_file_id(path, false)?;
             Ok(Self {
                 volume,
                 index,
@@ -48,10 +48,10 @@ impl Identity {
     }
 }
 
-/// The volume serial and file index of the object `path` names itself — a
-/// link is read, not followed, as `symlink_metadata` reads it.
+/// The volume serial and file index of the named object. Follow a reparse
+/// point only when comparing the directory it leads to.
 #[cfg(windows)]
-fn windows_file_id(path: &Path) -> Result<(u32, u64), String> {
+pub(crate) fn windows_file_id(path: &Path, follow: bool) -> Result<(u32, u64), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{
         Win32::{
@@ -67,6 +67,12 @@ fn windows_file_id(path: &Path) -> Result<(u32, u64), String> {
     /// No access rights at all: the handle only asks the object who it is,
     /// so it opens even a file another process holds for writing.
     const ASK_ONLY: u32 = 0;
+    let flags = FILE_FLAG_BACKUP_SEMANTICS
+        | if follow {
+            Default::default()
+        } else {
+            FILE_FLAG_OPEN_REPARSE_POINT
+        };
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: `wide` is NUL-terminated and outlives the call; the handle is
     // closed below on every road that opened it.
@@ -77,7 +83,7 @@ fn windows_file_id(path: &Path) -> Result<(u32, u64), String> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            flags,
             None,
         )
     }

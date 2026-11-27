@@ -462,6 +462,13 @@ struct PaneLaunch {
     folder: PathBuf,
 }
 
+/// The registered location of a running or starting agent pane.
+pub(crate) struct AgentLaunch {
+    pub(crate) term: TermId,
+    pub(crate) agent: &'static str,
+    pub(crate) folder: PathBuf,
+}
+
 /// Where each agent pane of this window was started, from before its process
 /// exists until the pane is forgotten (t-68069). Written by each road that
 /// starts an agent, because a pane whose agent has not reported yet is a
@@ -544,7 +551,61 @@ impl PaneLaunches {
         agent: Option<&'static str>,
         folder: &Path,
     ) -> OpeningPane<'_> {
-        self.lock().insert(
+        self.record_opening(&mut self.lock(), term, agent, folder)
+    }
+
+    pub(crate) fn agent_launches(&self) -> Vec<AgentLaunch> {
+        Self::agents(&self.lock())
+            .map(|(term, agent, folder)| AgentLaunch {
+                term,
+                agent,
+                folder: folder.to_path_buf(),
+            })
+            .collect()
+    }
+
+    /// Register the opening under the same lock that confirms the observed
+    /// launches are current. Directory and terminal reads run outside it.
+    pub(crate) fn opening_checked(
+        &self,
+        term: TermId,
+        agent: Option<&'static str>,
+        folder: &Path,
+        refusal: impl Fn(&[AgentLaunch]) -> Option<String>,
+    ) -> Result<OpeningPane<'_>, String> {
+        loop {
+            let observed = self.agent_launches();
+            let reason = refusal(&observed);
+            let mut panes = self.lock();
+            let seen = observed
+                .iter()
+                .map(|launch| (launch.term, launch.agent, launch.folder.as_path()));
+            if !Self::agents(&panes).eq(seen) {
+                continue;
+            }
+            if let Some(reason) = reason {
+                return Err(reason);
+            }
+            return Ok(self.record_opening(&mut panes, term, agent, folder));
+        }
+    }
+
+    fn agents(
+        panes: &BTreeMap<TermId, PaneLaunch>,
+    ) -> impl Iterator<Item = (TermId, &'static str, &Path)> {
+        panes
+            .iter()
+            .filter_map(|(&term, held)| Some((term, held.agent?, held.folder.as_path())))
+    }
+
+    fn record_opening(
+        &self,
+        panes: &mut BTreeMap<TermId, PaneLaunch>,
+        term: TermId,
+        agent: Option<&'static str>,
+        folder: &Path,
+    ) -> OpeningPane<'_> {
+        panes.insert(
             term,
             PaneLaunch {
                 agent,

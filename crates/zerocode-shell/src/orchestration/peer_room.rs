@@ -18,12 +18,17 @@
 //! waiting reads it at its next `check` — so two panes answering each other
 //! cannot keep each other turning with nobody watching ([`held_back`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use zerocode_core::orchestration::room::{self, PeerPane, PeerState};
-use zerocode_core::orchestration::{LEDGER_ITSELF, PANE_ADDRESS_PREFIX, Run};
+use zerocode_core::orchestration::{
+    CheckoutBeside, LEDGER_ITSELF, Ledger, PANE_ADDRESS_PREFIX, PaneBeside, Run,
+};
+
+use crate::conversation_wake::{AgentLaunch, PANE_LAUNCHES};
 
 use super::{Host, PaneTurn, project_scope};
 
@@ -64,14 +69,7 @@ pub(super) fn note_panes(
     turns: &HashMap<u32, PaneTurn>,
     attention: &HashMap<u32, Option<i64>>,
 ) {
-    let seats: Vec<(String, u32)> = crate::agent_teams::teams()
-        .iter()
-        .flat_map(|(team, held)| {
-            held.panes()
-                .map(|pane| (format!("{team}/{}", pane.id), pane.term))
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let seats = seats();
     // A pane closed since the last beat takes its counts with it.
     forget_closed(&seats.iter().map(|(_, term)| *term).collect());
     // Which terminal each pane is, for the person's last input by seat.
@@ -103,6 +101,145 @@ pub(super) fn note_panes(
         })
         .collect();
     *panes().lock().unwrap_or_else(|held| held.into_inner()) = rows;
+}
+
+/// Every pane of every team, as `(team/pane, terminal)` — read off the team
+/// table and let go of before anybody asks the host about them.
+fn seats() -> Vec<(String, u32)> {
+    crate::agent_teams::teams()
+        .iter()
+        .flat_map(|(team, held)| {
+            held.panes()
+                .map(|pane| (format!("{team}/{}", pane.id), pane.term))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Observe agents at the same checkout, including those outside the team table.
+pub(super) fn checkout_beside(
+    host: &dyn Host,
+    checkout: &Path,
+    summoner: u32,
+    ledger: Option<&Ledger>,
+) -> Option<CheckoutBeside> {
+    let seats = seats();
+    let launches = PANE_LAUNCHES.agent_launches();
+    neighbours_in_checkout(host, checkout, summoner, &seats, &launches, ledger)
+}
+
+/// At the point of registration the host already holds the team table.
+pub(crate) fn checkout_beside_during_spawn(
+    host: &dyn Host,
+    checkout: &Path,
+    summoner: u32,
+    launches: &[AgentLaunch],
+) -> Option<CheckoutBeside> {
+    neighbours_in_checkout(host, checkout, summoner, &[], launches, None)
+}
+
+fn neighbours_in_checkout(
+    host: &dyn Host,
+    checkout: &Path,
+    summoner: u32,
+    seats: &[(String, u32)],
+    launches: &[AgentLaunch],
+    ledger: Option<&Ledger>,
+) -> Option<CheckoutBeside> {
+    let top = checkout_top(checkout)?;
+    let launches: BTreeMap<_, _> = launches
+        .iter()
+        .map(|launch| (launch.term, launch))
+        .collect();
+    let mut candidates: BTreeMap<u32, Option<&str>> = host
+        .agent_pane_terms()
+        .into_iter()
+        .chain(launches.keys().copied())
+        .map(|term| (term, None))
+        .collect();
+    for (seat, term) in seats {
+        candidates.insert(*term, Some(seat));
+    }
+    candidates.remove(&summoner);
+
+    let panes = candidates
+        .into_iter()
+        .filter_map(|(term, seat)| {
+            let launch = launches.get(&term);
+            let live = host.pane_exists(term);
+            if !live && launch.is_none() {
+                return None;
+            }
+            let recorded_worker = || {
+                let (team, pane) = seat?.split_once('/')?;
+                ledger?
+                    .runs()
+                    .iter()
+                    .find_map(|run| run.worker_in_pane(team, pane))
+            };
+            let agent = host
+                .agent_of(term)
+                .or_else(|| launch.map(|launch| launch.agent.to_owned()))
+                .or_else(|| recorded_worker().map(|worker| worker.agent.clone()))?;
+            let current = if live {
+                host.agent_cwd(term)
+                    .as_deref()
+                    .and_then(checkout_top)
+                    .or_else(|| host.worktree_of(term).as_deref().and_then(checkout_top))
+            } else {
+                None
+            };
+            let folder = current
+                .or_else(|| launch.and_then(|launch| checkout_top(&launch.folder)))
+                .or_else(|| {
+                    recorded_worker()?
+                        .checkout
+                        .as_deref()
+                        .and_then(|path| checkout_top(Path::new(path)))
+                })?;
+            (same_checkout(&top, &folder) && (!live || !host.shell_in_front(term))).then_some(
+                PaneBeside {
+                    seat: seat.map(str::to_owned),
+                    term,
+                    agent,
+                },
+            )
+        })
+        .collect();
+    Some(CheckoutBeside {
+        checkout: checkout.display().to_string(),
+        panes,
+    })
+}
+
+/// Resolve aliases before looking for the closest Git checkout. If the
+/// subfolder has disappeared, an existing checkout above it is still evidence.
+fn checkout_top(folder: &Path) -> Option<PathBuf> {
+    use zerocode_core::git_dir::checkout_holding;
+    match folder.canonicalize() {
+        Ok(canonical) => Some(checkout_holding(&canonical).unwrap_or(canonical)),
+        Err(_) => checkout_holding(folder)
+            .filter(|root| root.is_dir())
+            .or_else(|| folder.is_dir().then(|| folder.to_path_buf())),
+    }
+}
+
+fn same_checkout(one: &Path, other: &Path) -> bool {
+    if one == other {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use crate::file_tree_io::windows_file_id;
+        // Windows can normalize two spellings differently, or fail to
+        // normalize one. Compare the objects without folding case.
+        windows_file_id(one, true)
+            .ok()
+            .zip(windows_file_id(other, true).ok())
+            .is_some_and(|(one, other)| one == other)
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 /// The agent panes of the project rooted at `project`, for `peers`. A pane

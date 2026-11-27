@@ -15593,6 +15593,235 @@ fn inherit_checkout_seats_the_replacement_in_the_ended_attempts_checkout() {
     );
 }
 
+/// A launcher that says where a summons with no placement word opens and
+/// which agent panes the window has open there — what the window reads off
+/// its own records before the ledger is taken (t-133029).
+struct Beside(CheckoutBeside);
+
+impl Beside {
+    fn at(checkout: &str, panes: &[(&str, &str)]) -> Self {
+        Self(CheckoutBeside {
+            checkout: checkout.to_string(),
+            panes: panes
+                .iter()
+                .map(|(seat, agent)| PaneBeside {
+                    seat: Some(seat.to_string()),
+                    term: 0,
+                    agent: agent.to_string(),
+                })
+                .collect(),
+        })
+    }
+}
+
+/// One verb from `pane` of the bench's team with the window's observation.
+fn planned_from(bench: &mut Bench, beside: &Beside, pane: &str, line: &str) -> Decided {
+    bench.clock += 1;
+    let who = bench_actor(&bench.team.id, pane);
+    let planned = plan_with_summon(
+        &mut bench.ledger,
+        &mut bench.team,
+        &Catalog(&["claude", "codex"]),
+        &named_if_it_has_to_be(words(line), bench.clock),
+        pane,
+        bench.clock,
+        Some(&who),
+        &super::evidence::ReceiptFiles::default(),
+        None,
+        None,
+        Some(&SummonObservation {
+            origin: None,
+            checkout: Some(beside.0.clone()),
+        }),
+    );
+    bench.ledger.file_receipt(&planned, bench.clock);
+    planned
+}
+
+/// A summons with no placement word opens its worker in the leader's
+/// checkout, and is refused while another agent works there — a worker the
+/// ledger seated, a pane only the window knows (the person's own, another
+/// run's chair), at rest or at work — until it says `--shared` (t-133029).
+/// The summoner never counts: the leader's checkout is where it sits. The
+/// refusal names who and comes before anything is written; `delegate` is
+/// refused the same way and takes its task back; `--inherit-checkout` is a
+/// placement of its own and is never refused for company; a window that did
+/// not look refuses nothing; and the three placement words exclude each other
+/// and the federated `--on`.
+#[test]
+fn a_summons_beside_another_agent_is_refused_until_it_says_shared() {
+    let mut bench = Bench::new();
+    bench.json("run-create --name beside");
+    let task = bench.json("task-create --spec read-it")["taskId"]
+        .as_str()
+        .expect("a task")
+        .to_string();
+    // A window that did not look refuses nothing: the reader sits down
+    // with no word, as every summons did before.
+    let (reader, pane) = bench.seat(&format!("worker-start --agent codex --task {task}"));
+    assert!(bench.ledger.worker_seated(("team-1", &pane), "/wt/main"));
+    let leader = format!("team-1/{}", agent_teams::LEADER_PANE);
+    let reader_seat = format!("team-1/{pane}");
+    let written = |bench: &Bench| {
+        let run = &bench.ledger.runs()[0];
+        (run.workers.len(), run.dispatches.len(), run.tasks.len())
+    };
+    let before = written(&bench);
+
+    // The reader's pane, named once by its worker; the summoner left out.
+    let with_reader = Beside::at(
+        "/wt/main",
+        &[(leader.as_str(), "claude"), (reader_seat.as_str(), "codex")],
+    );
+    let refused = planned_from(
+        &mut bench,
+        &with_reader,
+        agent_teams::LEADER_PANE,
+        "worker-start --agent claude",
+    );
+    assert_eq!(refused.reply.exit_code, 1, "{}", refused.reply.stdout);
+    let said = &refused.reply.stderr;
+    for word in ["/wt/main", "1 other agent works", "--shared", "--worktree"] {
+        assert!(said.contains(word), "`{word}` missing: {said}");
+    }
+    assert_eq!(said.matches(&reader).count(), 1, "{said}");
+    assert!(
+        !said.contains(&leader),
+        "the summoner counted itself: {said}"
+    );
+    assert_eq!(written(&bench), before, "a refusal wrote something");
+
+    // `delegate` is the same summons, and takes its task back.
+    let delegated = planned_from(
+        &mut bench,
+        &with_reader,
+        agent_teams::LEADER_PANE,
+        "delegate --spec look --agent claude",
+    );
+    assert_eq!(delegated.reply.exit_code, 1, "{}", delegated.reply.stdout);
+    assert!(
+        delegated.reply.stderr.contains("--shared"),
+        "{}",
+        delegated.reply.stderr
+    );
+    assert_eq!(written(&bench), before, "a refused delegate left a row");
+
+    // Saying so is the whole cure.
+    let said_so = planned_from(
+        &mut bench,
+        &with_reader,
+        agent_teams::LEADER_PANE,
+        "worker-start --agent claude --shared",
+    );
+    assert_eq!(said_so.reply.exit_code, 0, "{}", said_so.reply.stderr);
+    let receipt: serde_json::Value = serde_json::from_str(&said_so.reply.stdout).expect("json");
+    assert_eq!(receipt["worktree"], false);
+    let delegated = planned_from(
+        &mut bench,
+        &with_reader,
+        agent_teams::LEADER_PANE,
+        "delegate --spec look --agent claude --shared",
+    );
+    assert_eq!(delegated.reply.exit_code, 0, "{}", delegated.reply.stderr);
+    let before = written(&bench);
+
+    // A checkout where only the summoner sits takes the summons as before.
+    let alone = Beside::at("/wt/alone", &[(leader.as_str(), "claude")]);
+    let opened = planned_from(
+        &mut bench,
+        &alone,
+        agent_teams::LEADER_PANE,
+        "worker-start --agent claude",
+    );
+    assert_eq!(opened.reply.exit_code, 0, "{}", opened.reply.stderr);
+    assert_ne!(written(&bench), before, "the summons wrote no worker");
+    let before = written(&bench);
+
+    // A pane no run holds — the person's own — and the run's own chair,
+    // when a worker summons: both are agents beside it.
+    let theirs = Beside::at(
+        "/wt/main",
+        &[
+            (leader.as_str(), "claude"),
+            (reader_seat.as_str(), "codex"),
+            ("team-9/%4", "codex"),
+        ],
+    );
+    let from_the_reader = planned_from(&mut bench, &theirs, &pane, "worker-start --agent claude");
+    assert_eq!(from_the_reader.reply.exit_code, 1);
+    let said = &from_the_reader.reply.stderr;
+    let run_id = bench.ledger.runs()[0].id.clone();
+    let chair = format!("pane:{leader} (claude · coordinator of {run_id})");
+    for word in [
+        "2 other agents work",
+        "pane:team-9/%4 (codex)",
+        chair.as_str(),
+    ] {
+        assert!(said.contains(word), "`{word}` missing: {said}");
+    }
+    assert!(
+        !said.contains(&reader),
+        "the summoner counted itself: {said}"
+    );
+    assert_eq!(written(&bench), before, "a refusal wrote something");
+
+    // The placement words exclude each other, and a federated seat takes
+    // none of them.
+    for (line, wanted) in [
+        (
+            "worker-start --agent claude --shared --worktree".to_string(),
+            ["--worktree", "--shared"],
+        ),
+        (
+            format!("worker-start --agent claude --task {task} --shared --on far"),
+            ["--shared", "server window"],
+        ),
+    ] {
+        let both = planned_from(&mut bench, &alone, agent_teams::LEADER_PANE, &line);
+        assert_eq!(both.reply.exit_code, 1, "{line}");
+        for word in wanted {
+            assert!(
+                both.reply.stderr.contains(word),
+                "{line}: {}",
+                both.reply.stderr
+            );
+        }
+    }
+
+    // An inherited tree is chosen on purpose: company there refuses nothing.
+    let dispatch = bench.ledger.runs()[0]
+        .worker(&reader)
+        .and_then(|held| held.dispatch.clone())
+        .expect("the attempt");
+    bench.json(&format!("worker-stop --worker {reader} --reason handover"));
+    let inherited_with_shared = planned_from(
+        &mut bench,
+        &with_reader,
+        agent_teams::LEADER_PANE,
+        &format!(
+            "worker-start --agent claude --task {task} --retry-of {dispatch} --inherit-checkout --shared"
+        ),
+    );
+    assert_eq!(inherited_with_shared.reply.exit_code, 1);
+    assert!(
+        inherited_with_shared
+            .reply
+            .stderr
+            .contains("two placements"),
+        "{}",
+        inherited_with_shared.reply.stderr
+    );
+    let inherited = planned_from(
+        &mut bench,
+        &with_reader,
+        agent_teams::LEADER_PANE,
+        &format!(
+            "worker-start --agent claude --task {task} --retry-of {dispatch} --inherit-checkout"
+        ),
+    );
+    assert_eq!(inherited.reply.exit_code, 0, "{}", inherited.reply.stderr);
+}
+
 /// A codex worker at the wall in a known checkout, as the beat would
 /// find it: seated, walled by two witnesses, its attempt open.
 fn a_walled_worker(
