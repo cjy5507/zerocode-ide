@@ -17649,6 +17649,74 @@ fn a_held_runs_denial_notice_names_the_run_not_permissions() {
     assert!(!notice.contains("/permissions"), "{notice}");
 }
 
+/// t-132606: the one line a person sees for a call the architect PLAN/VERIFY
+/// phase refused names the phase, never `/permissions`, which lifts nothing
+/// there — in every session mode, and in a turn an unattended run holds
+/// read-only, where the phase's words come first. A delegation the phase
+/// blocks keeps its warning line, without the hint. The refusals come from
+/// the policy itself.
+#[test]
+fn a_phase_refusal_notice_names_the_phase_not_permissions() {
+    use crate::message_stream::SystemLevel;
+    use crate::permissions::ReadOnlyHold;
+
+    let skip = format!(
+        "read-only PLAN/VERIFY phase skipped '{}' (needs workspace-write) \u{00b7} the phase only reads",
+        CoreTool::Write.wire()
+    );
+    assert!(skip.chars().count() <= 100, "the line must not wrap a 120-column pane: {skip}");
+    let mut wrong = Vec::new();
+    for (base, hold) in [
+        (PermissionMode::ReadOnly, None),
+        (PermissionMode::WorkspaceWrite, None),
+        (PermissionMode::DangerFullAccess, None),
+        (PermissionMode::Prompt, None),
+        (PermissionMode::Allow, None),
+        (PermissionMode::WorkspaceWrite, Some(ReadOnlyHold::RunWithoutAllowWrites)),
+        (PermissionMode::WorkspaceWrite, Some(ReadOnlyHold::GoalPlanTurn)),
+    ] {
+        let mut policy = PermissionPolicy::new(base)
+            .with_tool_requirement("write_file", PermissionMode::WorkspaceWrite)
+            .with_tool_requirement("Agent", PermissionMode::ReadOnly);
+        let held = hold.map(|hold| policy.begin_read_only_hold(hold));
+        let saved = policy.begin_phase_clamp(PermissionMode::ReadOnly);
+        let blocked = policy.begin_phase_tool_block(&["Agent"]);
+        let write = policy.authorize("write_file", "{}", None);
+        let delegation = policy.authorize("Agent", "{}", None);
+        policy.end_phase_tool_block(blocked);
+        policy.end_phase_clamp(saved);
+        if let Some(saved) = held {
+            policy.end_read_only_hold(saved);
+        }
+        let (PermissionOutcome::Deny { reason: write }, PermissionOutcome::Deny { reason: delegation }) =
+            (write, delegation)
+        else {
+            panic!("a {base:?} session's phase refuses a write and a delegation");
+        };
+
+        let line = super::permission_denial_notice("write_file", &write, false);
+        if line != Some((SystemLevel::Info, skip.clone())) {
+            wrong.push(format!("{base:?} session, hold {hold:?}: write: {line:?}"));
+        }
+        // Like any mode skip, the phase's next one in the turn stays out of
+        // the transcript.
+        if let Some(line) = super::permission_denial_notice("write_file", &write, true) {
+            wrong.push(format!("{base:?} session, hold {hold:?}: a later write: {line:?}"));
+        }
+        match super::permission_denial_notice("Agent", &delegation, false) {
+            Some((SystemLevel::Warn, text))
+                if text.starts_with(
+                    "denied 'Agent': tool 'Agent' is unavailable during this architect phase",
+                ) && !text.contains("/permissions") => {}
+            line => wrong.push(format!("{base:?} session, hold {hold:?}: delegation: {line:?}")),
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "these lines from a phase sent the person to /permissions or did not name the phase: {wrong:#?}"
+    );
+}
+
 /// The repeat of a held run's refusal keeps naming the hold instead of
 /// sending the model to ask the user for a mode change (t-117004).
 #[test]

@@ -187,6 +187,73 @@ impl ReadOnlyHold {
     }
 }
 
+/// A refusal of the deep gate's PLAN/VERIFY phase, told again from its words
+/// (t-132606). The phase runs read-only and delegates nothing whatever the
+/// session's mode, in a held turn too, so — as with a [`ReadOnlyHold`] — no
+/// permission change lifts it: neither a repeat of the refusal nor the
+/// person's line may send anyone to change permissions or to `/permissions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PhaseRefusal {
+    /// A call the phase's read-only mode does not run
+    /// ([`PermissionPolicy::begin_phase_clamp`]).
+    ReadOnly,
+    /// A delegating tool the phase forbids outright
+    /// ([`PermissionPolicy::begin_phase_tool_block`]).
+    Delegation,
+}
+
+impl PhaseRefusal {
+    const ALL: [Self; 2] = [Self::ReadOnly, Self::Delegation];
+
+    /// The refusal's words that name the phase, by which [`Self::named_in`]
+    /// tells it again from the refusal alone.
+    const fn cause(self) -> &'static str {
+        match self {
+            Self::ReadOnly => {
+                "This block comes from the architect PLAN/VERIFY phase, which runs read-only by \
+                 design"
+            }
+            Self::Delegation => {
+                "Permission audit: this is a phase restriction, NOT the session permission mode"
+            }
+        }
+    }
+
+    /// The phase refusal a refusal's words name, if any.
+    #[must_use]
+    pub(crate) fn named_in(reason: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|refusal| reason.contains(refusal.cause()))
+    }
+
+    /// The one line the person sees for the first call the phase's read-only
+    /// mode refuses. A delegation the phase blocks keeps its warning line,
+    /// without the `/permissions` hint.
+    #[must_use]
+    pub(crate) fn skipped_line(tool_name: &str, required: &str) -> String {
+        format!(
+            "read-only PLAN/VERIFY phase skipped '{tool_name}' (needs {required}) \u{00b7} the \
+             phase only reads"
+        )
+    }
+
+    /// The sentence a repeated refusal of the same class ends with.
+    #[must_use]
+    pub(crate) const fn on_repeat(self) -> &'static str {
+        match self {
+            Self::ReadOnly => {
+                "The architect PLAN/VERIFY phase runs read-only whatever the session permission \
+                 mode is: finish this phase's plan/analysis output and do not ask the user to \
+                 change permissions."
+            }
+            Self::Delegation => {
+                "The architect PLAN/VERIFY phase delegates nothing whatever the session \
+                 permission mode is: do the work inline and do not ask the user to change \
+                 permissions."
+            }
+        }
+    }
+}
+
 /// A [`ReadOnlyHold`] in force, with the session mode it holds below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HeldMode {
@@ -482,10 +549,10 @@ impl PermissionPolicy {
                 format!(
                     "tool '{shown}' is unavailable during this architect phase: the \
                      PLAN/VERIFY legs must reason for themselves and must not delegate. \
-                     Permission audit: this is a phase restriction, NOT the session \
-                     permission mode — do the work inline in this turn instead of spawning \
+                     {cause} — do the work inline in this turn instead of spawning \
                      anything, and it becomes available again once the phase ends.",
                     shown = wire_tool_name(tool_name),
+                    cause = PhaseRefusal::Delegation.cause(),
                 )
             })
     }
@@ -1101,10 +1168,8 @@ fn permission_audit_reason(reason: String, mode_audit: ModeAudit) -> String {
         // phase, never off to request a permission (t-132606) — no mode
         // change lifts the phase, and in a workspace-write session the advice
         // named `/permissions danger-full-access` for a read the phase refuses.
-        audit.push_str(
-            " This block comes from the architect PLAN/VERIFY phase, which runs read-only by \
-             design",
-        );
+        audit.push(' ');
+        audit.push_str(PhaseRefusal::ReadOnly.cause());
         if base.satisfies(required_mode) {
             audit.push_str(
                 " — NOT from the session permission mode, which already allows this call. \

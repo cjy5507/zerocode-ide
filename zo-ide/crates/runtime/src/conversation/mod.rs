@@ -547,7 +547,9 @@ fn agent_notification_text(notification: &AgentNotification) -> String {
 /// model verbatim in the `tool_result`; the on-screen banner keeps only the
 /// first sentence so an expected-mode denial (e.g. `bash` in read-only) reads
 /// as one calm line instead of a multi-line warning wall. `/permissions`
-/// remains the discoverable inspection path and is appended as a short hint.
+/// remains the discoverable inspection path and is appended as a short hint —
+/// but not to a refusal of the architect PLAN/VERIFY phase, which no
+/// permission change lifts (t-132606).
 fn denial_banner(tool_name: &str, reason: &str) -> String {
     let tool_name = core_types::tool_names::wire_tool_name(tool_name);
     let first = reason
@@ -557,7 +559,11 @@ fn denial_banner(tool_name: &str, reason: &str) -> String {
         .trim()
         .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
     let head = if first.is_empty() { reason } else { first };
-    format!("denied '{tool_name}': {head} \u{00b7} /permissions")
+    if crate::permissions::PhaseRefusal::named_in(reason).is_some() {
+        format!("denied '{tool_name}': {head}")
+    } else {
+        format!("denied '{tool_name}': {head} \u{00b7} /permissions")
+    }
 }
 
 /// Classify a denied call for the transcript without changing the full,
@@ -565,7 +571,9 @@ fn denial_banner(tool_name: &str, reason: &str) -> String {
 /// skip: show one quiet hint per turn, then suppress repeats. Hook blocks,
 /// explicit user denials, and other exceptional reasons remain warnings. A
 /// skip an unattended run's hold made names the hold and the way past it,
-/// not `/permissions`, which cannot lift it (t-117004).
+/// not `/permissions`, which cannot lift it (t-117004); a skip the architect
+/// PLAN/VERIFY phase made names the phase, which runs read-only whatever the
+/// session's mode, and no permission change lifts it either (t-132606).
 fn permission_denial_notice(
     tool_name: &str,
     reason: &str,
@@ -585,6 +593,9 @@ fn permission_denial_notice(
             || !prelude.contains(&format!("requires {required} permission"))
         {
             return None;
+        }
+        if crate::permissions::PhaseRefusal::named_in(reason).is_some() {
+            return Some(crate::permissions::PhaseRefusal::skipped_line(tool_name, required));
         }
         Some(crate::permissions::ReadOnlyHold::named_in(reason).map_or_else(
             || format!("{active} mode skipped '{tool_name}' (needs {required}) \u{00b7} /permissions"),

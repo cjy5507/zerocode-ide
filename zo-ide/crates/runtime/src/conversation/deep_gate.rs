@@ -8330,6 +8330,236 @@ mod tests {
         }
     }
 
+    /// A refusal of the PLAN/VERIFY phase still names the phase when the model
+    /// repeats its class in the same leg (t-132606). The turn loop folds a
+    /// repeated refusal to one line, and that line ended "…or ask the user to
+    /// change it" whatever had refused the call: from the second read the
+    /// phase refuses (`git diff`, then `cargo test`), the second write and
+    /// the second delegation (`Agent`), in every session mode — and, since
+    /// fc85d6c06, in a turn an unattended `/goal` or `/loop` holds read-only,
+    /// whose repeat used to keep the hold's words. The person's lines from the
+    /// PLAN leg name the phase and never `/permissions`, which lifts nothing
+    /// there. (A VERIFY leg streams into a drain, so the person sees none of
+    /// its lines.)
+    #[allow(clippy::too_many_lines)] // one leg per session setup and phase, read for the model and the person
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeated_phase_refusal_keeps_naming_the_phase_in_every_session_and_held_turn() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::conversation::{
+            ApiRequest, AssistantEvent, AsyncApiClient, RuntimeError, StaticToolExecutor,
+        };
+        use crate::permission::{
+            PermissionDecision as AsyncPermissionDecision, PermissionError,
+            PermissionRequest as AsyncPermissionRequest,
+        };
+        use crate::permissions::ReadOnlyHold;
+        use crate::session::Session;
+
+        // Each class twice, with a different input each time: the second of
+        // each is the repeat the loop folds. The last field is the words the
+        // first refusal names the phase with — a blocked delegation's own.
+        const CALLS: [(&str, &str, &str, &str); 6] = [
+            ("git-diff", "bash", r#"{"command":"git diff"}"#, "architect PLAN/VERIFY phase"),
+            ("write-a", "write_file", r#"{"path":"a.rs","content":"a"}"#, "architect PLAN/VERIFY phase"),
+            (
+                "agent-a",
+                "Agent",
+                r#"{"description":"look","prompt":"look around"}"#,
+                "this is a phase restriction, NOT the session permission mode",
+            ),
+            ("cargo-test", "bash", r#"{"command":"cargo test"}"#, ""),
+            ("write-b", "write_file", r#"{"path":"b.rs","content":"b"}"#, ""),
+            ("agent-b", "Agent", r#"{"description":"look","prompt":"look elsewhere"}"#, ""),
+        ];
+        const REPEATS: [&str; 3] = ["cargo-test", "write-b", "agent-b"];
+
+        struct NoopApiClient;
+        impl ApiClient for NoopApiClient {
+            fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                unreachable!("a phase leg streams on the async client")
+            }
+        }
+        // The leg's model: every call at once, then a plain answer.
+        struct CallsTwice {
+            requests: AtomicUsize,
+        }
+        impl AsyncApiClient for CallsTwice {
+            fn stream_async<'a>(
+                &'a self,
+                _request: ApiRequest,
+                _render_tx: mpsc::Sender<RenderBlock>,
+                _text_block_id: crate::message_stream::types::BlockId,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
+            {
+                let request = self.requests.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(if request == 0 {
+                        CALLS
+                            .iter()
+                            .map(|(id, name, input, _)| AssistantEvent::ToolUse {
+                                id: (*id).to_string(),
+                                name: (*name).to_string(),
+                                input: (*input).to_string(),
+                            })
+                            .chain([AssistantEvent::MessageStop])
+                            .collect::<Vec<_>>()
+                    } else {
+                        vec![
+                            AssistantEvent::TextDelta("read what I could".to_string()),
+                            AssistantEvent::MessageStop,
+                        ]
+                    })
+                })
+            }
+        }
+        struct DenyAsyncPrompter;
+        impl AsyncPermissionPrompter for DenyAsyncPrompter {
+            fn decide<'a>(
+                &'a self,
+                _request: AsyncPermissionRequest,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<AsyncPermissionDecision, PermissionError>> + Send + 'a>,
+            > {
+                Box::pin(async { Ok(AsyncPermissionDecision::Deny) })
+            }
+        }
+
+        let setups = [
+            (PermissionMode::ReadOnly, None),
+            (PermissionMode::WorkspaceWrite, None),
+            (PermissionMode::DangerFullAccess, None),
+            (PermissionMode::Prompt, None),
+            (PermissionMode::Allow, None),
+            (PermissionMode::WorkspaceWrite, Some(ReadOnlyHold::RunWithoutAllowWrites)),
+            (PermissionMode::WorkspaceWrite, Some(ReadOnlyHold::GoalPlanTurn)),
+        ];
+        let mut unfolded = Vec::new();
+        let mut misworded = Vec::new();
+        let mut person_lines = Vec::new();
+        let mut misled_person = Vec::new();
+        for (base, hold) in setups {
+            for phase in [DeepSubturnPhase::Plan, DeepSubturnPhase::Verify] {
+                let place = format!("{base:?} session, hold {hold:?}, {phase:?} leg");
+                let mut runtime = ConversationRuntime::new(
+                    Session::new(),
+                    NoopApiClient,
+                    StaticToolExecutor::new(),
+                    crate::PermissionPolicy::new(base)
+                        .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
+                        .with_tool_requirement("write_file", PermissionMode::WorkspaceWrite)
+                        .with_tool_requirement("Agent", PermissionMode::ReadOnly),
+                    vec!["system".to_string()],
+                )
+                .with_async_api_client(Arc::new(CallsTwice {
+                    requests: AtomicUsize::new(0),
+                }));
+                let held = hold.map(|hold| runtime.begin_read_only_hold(hold));
+                let (render_tx, mut render_rx) = mpsc::channel(1024);
+                let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(DenyAsyncPrompter);
+                runtime
+                    .deep_subturn(
+                        "inspect the change".to_string(),
+                        Vec::new(),
+                        PermissionMode::ReadOnly,
+                        SubturnClient::Native,
+                        phase,
+                        &render_tx,
+                        &prompter,
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{place}: the leg ends: {error:?}"));
+                if let Some(saved) = held {
+                    runtime.end_read_only_hold(saved);
+                }
+                assert_eq!(runtime.permission_policy.active_mode(), base, "{place}: mode restored");
+                drop(render_tx);
+
+                // What the model read for each refused call.
+                for (id, _, _, first_names) in CALLS {
+                    let output = runtime
+                        .session
+                        .messages
+                        .iter()
+                        .flat_map(|message| message.blocks.iter())
+                        .find_map(|block| match block {
+                            ContentBlock::ToolResult {
+                                tool_use_id,
+                                output,
+                                is_error: true,
+                                ..
+                            } if tool_use_id == id => Some(output.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("{place}: `{id}` was refused"));
+                    let repeat = REPEATS.contains(&id);
+                    if repeat != output.contains("occurrence #2") {
+                        unfolded.push(format!("{place}: {id}: {output}"));
+                    }
+                    // A repeat names the phase and what not to do, as the
+                    // first refusal of a read or a write does.
+                    let names_the_phase = if repeat {
+                        output.contains("architect PLAN/VERIFY phase")
+                            && output.contains("do not ask the user to change permissions")
+                    } else {
+                        output.contains(first_names)
+                    };
+                    if !names_the_phase
+                        || output.contains("ask the user to change it")
+                        || output.contains("ask the user to escalate")
+                        || output.contains("/permissions")
+                        || output.contains("--permission-mode")
+                    {
+                        misworded.push(format!("{place}: {id}: {output}"));
+                    }
+                }
+
+                // What the person saw from the leg.
+                while let Ok(block) = render_rx.try_recv() {
+                    if let RenderBlock::System { level, text, .. } = block {
+                        if text.contains("/permissions")
+                            || (text.contains("skipped") && !text.contains("PLAN/VERIFY phase"))
+                        {
+                            misled_person.push(format!("{place}: {level:?} {text}"));
+                        }
+                        person_lines.push((phase, level, text));
+                    }
+                }
+            }
+        }
+        // One assertion, so a failure prints every list at once.
+        assert!(
+            unfolded.is_empty() && misworded.is_empty() && misled_person.is_empty(),
+            "the loop did not fold exactly the repeats: {unfolded:#?}\n\
+             these phase refusals lost the phase, or sent the model to change permissions: {misworded:#?}\n\
+             these lines from a phase sent the person to /permissions or did not name the phase: {misled_person:#?}"
+        );
+        // The PLAN leg showed its first skip and each blocked delegation; a
+        // VERIFY leg showed nothing.
+        for (phase, level, text) in &person_lines {
+            assert_eq!(*phase, DeepSubturnPhase::Plan, "a VERIFY leg showed {level:?} {text}");
+        }
+        let skip = format!(
+            "read-only PLAN/VERIFY phase skipped '{}' (needs danger-full-access) \u{00b7} the phase only reads",
+            core_types::tool_names::wire_tool_name("bash")
+        );
+        let skips = person_lines
+            .iter()
+            .filter(|(_, level, text)| *level == SystemLevel::Info && *text == skip)
+            .count();
+        assert_eq!(skips, setups.len(), "one quiet skip line per PLAN leg: {person_lines:#?}");
+        let delegations = person_lines
+            .iter()
+            .filter(|(_, level, text)| {
+                *level == SystemLevel::Warn
+                    && text.starts_with("denied 'Agent': tool 'Agent' is unavailable during this architect phase")
+            })
+            .count();
+        assert_eq!(delegations, 2 * setups.len(), "each blocked delegation is shown: {person_lines:#?}");
+    }
+
     /// The objective check must run off the async task (via `spawn_blocking`) so
     /// it never freezes the host's `select!` event loop. We can't easily assert
     /// loop-liveness in this shared unit binary (other tests mutate the global
