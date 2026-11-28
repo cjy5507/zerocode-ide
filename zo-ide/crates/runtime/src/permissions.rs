@@ -198,9 +198,9 @@ struct HeldMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionPolicy {
     active_mode: PermissionMode,
-    /// The stronger session mode saved while a deep-gate PLAN/VERIFY sub-turn
-    /// temporarily downgrades `active_mode` (see [`Self::begin_phase_clamp`]).
-    /// Lets mode-based denial text name the phase clamp instead of
+    /// The session mode saved while a deep-gate PLAN/VERIFY sub-turn holds
+    /// `active_mode` at read-only (see [`Self::begin_phase_clamp`]), whatever
+    /// that mode is. Lets denial text name the phase instead of
     /// misattributing the restriction to the user's permission mode.
     phase_clamp_base: Option<PermissionMode>,
     /// The hold an unattended turn runs under and the session mode it holds
@@ -209,9 +209,6 @@ pub struct PermissionPolicy {
     /// Tools the active sub-turn phase forbids outright, regardless of mode or
     /// rules (see [`Self::begin_phase_tool_block`]).
     phase_blocked_tools: Vec<String>,
-    /// `cargo` verbs the active sub-turn phase runs as one simple shell
-    /// command (see [`Self::begin_phase_cargo_grant`]); empty outside one.
-    phase_cargo_verbs: Vec<String>,
     tool_requirements: BTreeMap<String, PermissionMode>,
     allow_rules: Vec<PermissionRule>,
     deny_rules: Vec<PermissionRule>,
@@ -235,7 +232,6 @@ impl PermissionPolicy {
             phase_clamp_base: None,
             read_only_hold: None,
             phase_blocked_tools: Vec::new(),
-            phase_cargo_verbs: Vec::new(),
             tool_requirements: BTreeMap::new(),
             allow_rules: Vec::new(),
             deny_rules: Vec::new(),
@@ -402,16 +398,14 @@ impl PermissionPolicy {
         std::mem::replace(&mut self.active_mode, mode)
     }
 
-    /// Swap in a temporarily downgraded sub-turn mode (deep-gate PLAN/VERIFY),
-    /// remembering a stronger base mode so mode-based denials can name the
-    /// phase clamp instead of telling the model to ask the user for a
-    /// permission the session already has. Returns the prior mode for
-    /// [`Self::end_phase_clamp`].
+    /// Swap in the read-only mode of a deep-gate PLAN/VERIFY sub-turn — the
+    /// only caller — remembering the session's mode, whatever it is, so every
+    /// denial in the phase names the phase instead of telling the model to
+    /// ask the user for a permission change no mode would grant there
+    /// (t-132606). Returns the prior mode for [`Self::end_phase_clamp`].
     pub fn begin_phase_clamp(&mut self, mode: PermissionMode) -> PermissionMode {
         let saved = std::mem::replace(&mut self.active_mode, mode);
-        if saved != mode && saved.satisfies(mode) {
-            self.phase_clamp_base = Some(saved);
-        }
+        self.phase_clamp_base = Some(saved);
         saved
     }
 
@@ -475,35 +469,6 @@ impl PermissionPolicy {
     /// Restore the list saved by [`Self::begin_phase_tool_block`].
     pub fn end_phase_tool_block(&mut self, saved: Vec<String>) {
         self.phase_blocked_tools = saved;
-    }
-
-    /// Let the active sub-turn phase run `cargo <verb>` for each of `verbs`
-    /// as ONE simple shell command (`simple_cargo_verb`) — no chaining,
-    /// pipe, substitution, redirection or pattern, so `cargo test && git
-    /// status` is not it (t-132606) — returning the prior list for
-    /// [`Self::end_phase_cargo_grant`] (so nested phases restore rather than
-    /// clear). It weighs as an allow rule does: a deny or ask rule decides
-    /// first, and ordered rules, when configured, decide alone.
-    pub fn begin_phase_cargo_grant(&mut self, verbs: &[&str]) -> Vec<String> {
-        std::mem::replace(
-            &mut self.phase_cargo_verbs,
-            verbs.iter().map(|verb| (*verb).to_string()).collect(),
-        )
-    }
-
-    /// Restore the list saved by [`Self::begin_phase_cargo_grant`].
-    pub fn end_phase_cargo_grant(&mut self, saved: Vec<String>) {
-        self.phase_cargo_verbs = saved;
-    }
-
-    /// Whether the active phase's cargo grant lets this shell call run.
-    fn phase_cargo_grant_allows(&self, tool_name: &str, input: &str) -> bool {
-        !self.phase_cargo_verbs.is_empty()
-            && is_shell_tool(tool_name)
-            && extract_bash_command(input)
-                .as_deref()
-                .and_then(simple_cargo_verb)
-                .is_some_and(|verb| self.phase_cargo_verbs.contains(&verb))
     }
 
     /// The phase-block denial for `tool_name`, if the active phase forbids it.
@@ -1065,8 +1030,7 @@ impl PermissionPolicy {
                 .map(|rule| deny_rule_reason(tool_name, &rule.raw)),
             ask: Self::find_matching_rule(&self.ask_rules, &tool, input)
                 .map(|rule| ask_rule_reason(tool_name, &rule.raw)),
-            allow: Self::find_matching_rule(&self.allow_rules, &tool, input).is_some()
-                || self.phase_cargo_grant_allows(tool_name, input),
+            allow: Self::find_matching_rule(&self.allow_rules, &tool, input).is_some(),
         }
     }
 }
@@ -1131,16 +1095,30 @@ fn permission_audit_reason(reason: String, mode_audit: ModeAudit) -> String {
         audit.push_str(" To allow explicitly, remove or change the matching permission deny rule.");
     } else if reason.contains("ask rule") {
         audit.push_str(" To allow explicitly, approve the prompt in the TUI or change the matching permission ask rule.");
-    } else if phase_clamp_base.is_some_and(|base| base.satisfies(required_mode)) {
-        // The restriction is a temporary sub-turn clamp, not the user's mode:
-        // steer the model back to finishing the phase instead of sending it
-        // off to request a permission the session already has.
+    } else if let Some(base) = phase_clamp_base {
+        // The restriction is the PLAN/VERIFY phase, which runs read-only
+        // whatever the session's mode: steer the model back to finishing the
+        // phase, never off to request a permission (t-132606) — no mode
+        // change lifts the phase, and in a workspace-write session the advice
+        // named `/permissions danger-full-access` for a read the phase refuses.
         audit.push_str(
             " This block comes from the architect PLAN/VERIFY phase, which runs read-only by \
-             design — NOT from the session permission mode, which already allows this call. \
-             Mutating tools come back automatically in the implementation phase. Finish this \
-             phase's plan/analysis output; do not retry this call in this phase and do not \
-             ask the user to change permissions.",
+             design",
+        );
+        if base.satisfies(required_mode) {
+            audit.push_str(
+                " — NOT from the session permission mode, which already allows this call. \
+                 Mutating tools come back automatically in the implementation phase.",
+            );
+        } else {
+            audit.push_str(
+                " whatever the session permission mode is: no permission change lifts it \
+                 while the phase runs.",
+            );
+        }
+        audit.push_str(
+            " Finish this phase's plan/analysis output; do not retry this call in this phase \
+             and do not ask the user to change permissions.",
         );
     } else if let Some(held) =
         read_only_hold.filter(|_| !current_mode.satisfies(required_mode))
@@ -1710,22 +1688,6 @@ fn extract_bash_command(input: &str) -> Option<String> {
     }
 }
 
-/// The verb of a shell command that is ONE simple `cargo` command — `cargo`
-/// itself, then the verb, as the shell will split them — and nothing more:
-/// no chaining, pipe, substitution, redirection, assignment, escape or line
-/// break ([`crate::bash_validation::literal_argv`]), and no pattern the
-/// shell could turn into other words, an option among them (t-132606).
-fn simple_cargo_verb(command: &str) -> Option<String> {
-    if command.contains(['*', '?', '[', ']']) {
-        return None;
-    }
-    let mut words = crate::bash_validation::literal_argv(command)?.into_iter();
-    if words.next()? != "cargo" {
-        return None;
-    }
-    words.next()
-}
-
 fn extract_permission_subject(input: &str) -> Option<String> {
     let parsed = serde_json::from_str::<Value>(input).ok();
     if let Some(Value::Object(object)) = parsed {
@@ -1972,10 +1934,11 @@ mod tests {
 
     #[test]
     fn temporary_allow_rule_permits_matching_read_only_bash_under_read_only() {
-        // Reproduces the /goal·/loop PLAN/VERIFY denial: bash requires
-        // DangerFullAccess, so under ReadOnly it is denied — until a scoped
-        // read-only allow rule is injected, which permits the matching command
-        // while leaving non-matching (write) bash denied.
+        // bash requires DangerFullAccess, so under ReadOnly it is denied —
+        // until a scoped allow rule is injected, which permits the matching
+        // command while leaving non-matching (write) bash denied. (A deep
+        // PLAN/VERIFY phase injects none since t-132606: it runs only what
+        // the read-only proof proves.)
         let mut policy = PermissionPolicy::new(PermissionMode::ReadOnly)
             .with_tool_requirement("bash", PermissionMode::DangerFullAccess);
 
@@ -2011,11 +1974,12 @@ mod tests {
 
     #[test]
     fn temporary_allow_rule_permits_typed_cargo_action_under_read_only() {
-        // The deep VERIFY/PLAN denial of the shell-free `Cargo` typed tool: it
-        // requires WorkspaceWrite (writes `target/`), so under a downgraded
-        // ReadOnly phase it is denied — until a scoped `Cargo(<verb>)` allow
-        // rule is injected. Its subject is the discrete `action` verb, so a
-        // per-verb rule targets one subcommand and leaves write verbs gated.
+        // The shell-free `Cargo` typed tool requires WorkspaceWrite (writes
+        // `target/`), so under ReadOnly it is denied — until a scoped
+        // `Cargo(<verb>)` allow rule is injected. Its subject is the discrete
+        // `action` verb, so a per-verb rule targets one subcommand and leaves
+        // write verbs gated. (A deep PLAN/VERIFY phase injects none since
+        // t-132606: cargo can run a build script, a proc-macro or a test.)
         let mut policy = PermissionPolicy::new(PermissionMode::ReadOnly)
             .with_tool_requirement("Cargo", PermissionMode::WorkspaceWrite);
 
@@ -2137,83 +2101,80 @@ mod tests {
         }
     }
 
-    /// A phase's cargo grant (t-132606) runs ONE simple `cargo` command of a
-    /// verb it lists — nothing chained or piped behind it, no other verb —
-    /// and weighs as an allow rule does: a deny rule still refuses, an ask
-    /// rule still asks, ordered rules decide alone, and the end of a nested
-    /// grant restores the one around it.
+    /// A PLAN/VERIFY phase refuses what it does not run without asking, and
+    /// its refusal names the phase whatever the session's mode (t-132606):
+    /// a workspace-write session's phase sent the model off to ask for
+    /// `/permissions danger-full-access` to run a read the phase refuses, and
+    /// a read-only, prompt or allow session's phase did the same. No cargo
+    /// command runs there, whatever its verb — the phase has no cargo
+    /// exception — and every mode's own rules decide again once it ends.
     #[test]
-    fn a_phase_cargo_grant_runs_one_simple_command_and_weighs_as_an_allow_rule() {
-        let mut policy = PermissionPolicy::new(PermissionMode::ReadOnly)
-            .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
-            .with_permission_rules(&RuntimePermissionRuleConfig::new(
-                Vec::new(),
-                vec!["bash(cargo build*)".to_string()],
-                vec!["bash(cargo fmt*)".to_string()],
-            ));
-        let outer = policy.begin_phase_cargo_grant(&["test", "build", "fmt"]);
-        assert!(outer.is_empty());
-        assert_eq!(
-            policy.authorize("bash", "cargo test -p x", None),
-            PermissionOutcome::Allow
-        );
-        for not_granted in [
-            "cargo check",
-            "cargo test; ls",
-            "cargo test | tail",
-            "cargo test-x",
+    fn a_read_only_phase_refuses_unasked_and_names_itself_in_every_session_mode() {
+        let calls = [
+            ("bash", r#"{"command":"git status"}"#),
+            ("bash", r#"{"command":"cargo test -p x"}"#),
+            ("bash", r#"{"command":"cargo check"}"#),
+            ("bash", r#"{"command":"cargo fmt --all -- --check"}"#),
+            ("Cargo", r#"{"action":"test"}"#),
+            ("write_file", r#"{"path":"a.rs","content":"x"}"#),
+        ];
+        let mut ran = Vec::new();
+        let mut asked = Vec::new();
+        let mut wrong = Vec::new();
+        for base in [
+            PermissionMode::ReadOnly,
+            PermissionMode::WorkspaceWrite,
+            PermissionMode::DangerFullAccess,
+            PermissionMode::Prompt,
+            PermissionMode::Allow,
         ] {
-            assert!(
-                matches!(
-                    policy.authorize("bash", not_granted, None),
-                    PermissionOutcome::Deny { .. }
-                ),
-                "{not_granted} ran under a grant of one simple test, build or fmt"
-            );
+            let mut policy = PermissionPolicy::new(base)
+                .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
+                .with_tool_requirement("Cargo", PermissionMode::WorkspaceWrite)
+                .with_tool_requirement("write_file", PermissionMode::WorkspaceWrite);
+            let saved = policy.begin_phase_clamp(PermissionMode::ReadOnly);
+            for (tool, input) in calls {
+                let mut prompter = RecordingPrompter {
+                    seen: Vec::new(),
+                    allow: true,
+                };
+                match policy.authorize(tool, input, Some(&mut prompter)) {
+                    PermissionOutcome::Allow => ran.push((base, input)),
+                    PermissionOutcome::Deny { reason } => {
+                        if !reason.contains("architect PLAN/VERIFY phase")
+                            || !reason.contains("do not ask the user to change permissions")
+                            || reason.contains("/permissions")
+                            || reason.contains("--permission-mode")
+                        {
+                            wrong.push((base, input, reason));
+                        }
+                    }
+                }
+                if !prompter.seen.is_empty() {
+                    asked.push((base, input));
+                }
+            }
+            policy.end_phase_clamp(saved);
+            assert_eq!(policy.active_mode(), base, "the phase's end restores the mode");
         }
+        assert!(ran.is_empty(), "a read-only phase ran these: {ran:?}");
+        assert!(asked.is_empty(), "a read-only phase asked about these: {asked:?}");
         assert!(
-            matches!(
-                policy.authorize("bash", "cargo build", None),
-                PermissionOutcome::Deny { reason } if reason.contains("denied by rule")
-            ),
-            "a deny rule refuses what the grant lists"
+            wrong.is_empty(),
+            "these phase refusals did not name the phase, or sent the model to change permissions: {wrong:#?}"
         );
+
+        // Outside a phase, a workspace-write session asks about git again.
+        let mut policy = PermissionPolicy::new(PermissionMode::WorkspaceWrite)
+            .with_tool_requirement("bash", PermissionMode::DangerFullAccess);
+        let saved = policy.begin_phase_clamp(PermissionMode::ReadOnly);
+        policy.end_phase_clamp(saved);
         let mut prompter = RecordingPrompter {
             seen: Vec::new(),
             allow: false,
         };
-        let _ = policy.authorize("bash", "cargo fmt", Some(&mut prompter));
-        assert_eq!(prompter.seen.len(), 1, "an ask rule asks about what the grant lists");
-
-        let inner = policy.begin_phase_cargo_grant(&["check"]);
-        assert_eq!(policy.authorize("bash", "cargo check", None), PermissionOutcome::Allow);
-        policy.end_phase_cargo_grant(inner);
-        assert_eq!(
-            policy.authorize("bash", "cargo test", None),
-            PermissionOutcome::Allow,
-            "the grant around a nested one stands again at its end"
-        );
-        policy.end_phase_cargo_grant(outer);
-        assert!(matches!(
-            policy.authorize("bash", "cargo test", None),
-            PermissionOutcome::Deny { .. }
-        ));
-
-        let mut ordered = PermissionPolicy::new(PermissionMode::ReadOnly)
-            .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
-            .with_permission_rules(
-                &RuntimePermissionRuleConfig::new(Vec::new(), Vec::new(), Vec::new())
-                    .with_rules(vec!["bash(ls *)=allow".to_string()]),
-            );
-        let saved = ordered.begin_phase_cargo_grant(&["test"]);
-        assert!(
-            matches!(
-                ordered.authorize("bash", "cargo test", None),
-                PermissionOutcome::Deny { .. }
-            ),
-            "ordered rules decide alone"
-        );
-        ordered.end_phase_cargo_grant(saved);
+        let _ = policy.authorize("bash", r#"{"command":"git status"}"#, Some(&mut prompter));
+        assert_eq!(prompter.seen.len(), 1, "after the phase the session's mode decides again");
     }
 
     /// t-117004: a `/goal` or `/loop` run started without `--allow-writes`

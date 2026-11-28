@@ -171,7 +171,8 @@ fn find_uses_mutating_primary(command: &str) -> bool {
 /// (`read_list`), with no `NAME=value` before it, no word, redirection target
 /// or here-document the shell fills in at run time (`$X`, `$(…)`, a backtick,
 /// `$((…))`, a `$'\x…'` escape), no here-document the shell may end or
-/// expand otherwise than it is read here, and no write redirection. Anything
+/// expand otherwise than it is read here, no line continuation outside
+/// quotes anywhere in it, and no write redirection. Anything
 /// else is refused, however harmless it looks: a list of what writes is never
 /// complete, so the list is of what only reads (t-132606). No git verb is on
 /// it.
@@ -222,6 +223,12 @@ fn read_only_refusal(command: &str, reports: bool) -> Option<String> {
                 .to_string(),
         );
     }
+    if read.continued {
+        return Some(
+            "The shell takes a line continuation outside quotes (a backslash at a line's end) out before it reads the command, which can join operators and words otherwise than they read here, so the command cannot be verified and is not allowed in read-only mode"
+                .to_string(),
+        );
+    }
     for simple in read.pipelines.iter().flatten() {
         if !simple.nested.is_empty() {
             return Some(
@@ -264,7 +271,7 @@ fn read_only_refusal(command: &str, reports: bool) -> Option<String> {
         }
         if simple.here_unread {
             return Some(
-                "The shell may end or expand a here-document otherwise than it reads here (a $, a backtick or a line continuation in its end word, a body line ending in a backslash, a carriage return), so the command cannot be verified and is not allowed in read-only mode"
+                "The shell may end or expand a here-document otherwise than it reads here (a $ or a backtick in its end word, a body line ending in a backslash, a carriage return), so the command cannot be verified and is not allowed in read-only mode"
                     .to_string(),
             );
         }

@@ -29,6 +29,12 @@ pub(crate) struct Script {
     pub(crate) pipelines: Vec<Pipeline>,
     /// Substitutions nested past [`MAX_DEPTH`] were left unread.
     pub(crate) overflowed: bool,
+    /// A line continuation stood outside quotes somewhere in it — a
+    /// backslash and the newline after it, which the shell takes out before
+    /// it splits the text into words and operators (t-132606): `<\⏎<EOF` is
+    /// the here-document `<<EOF` there, and `<<\⏎-EOF` is `<<-EOF`, where
+    /// this reader meets the operator's letters one at a time.
+    pub(crate) continued: bool,
 }
 
 /// Commands joined by `|`: each one's output is the next one's input.
@@ -56,14 +62,14 @@ pub(crate) struct Command {
     /// A here-document of it may end where the shell, not this reader, finds
     /// its end, or expand where this reader reads letters (t-132606): its end
     /// word holds a `$` or a backtick, which the shell keeps as letters or
-    /// decodes (`<<"$X"` ends at a line `$X`, `<<$'E\x4fF'` at `EOF`), or a
-    /// line continuation, which the shell takes out before it reads the word
-    /// (`E\⏎OF` is the unquoted `EOF`, so its body expands); an unquoted body
-    /// has a line ending in a backslash, which the shell joins to the next
-    /// before it compares (`E\` and `OF` end at `EOF`); or a carriage return
-    /// stands on its line or in its body, which the shell keeps as a letter
-    /// (`<<EOF␍` ends at the line `EOF␍`). What stands after that end may be
-    /// read here as the body, and run there as commands.
+    /// decodes (`<<"$X"` ends at a line `$X`, `<<$'E\x4fF'` at `EOF`); an
+    /// unquoted body has a line ending in a backslash, which the shell joins
+    /// to the next before it compares (`E\` and `OF` end at `EOF`); or a
+    /// carriage return stands on its line or in its body, which the shell
+    /// keeps as a letter (`<<EOF␍` ends at the line `EOF␍`). What stands
+    /// after that end may be read here as the body, and run there as
+    /// commands. A line continuation in its end word (`E\⏎OF`) marks the
+    /// whole script ([`Script::continued`]).
     pub(crate) here_unread: bool,
 }
 
@@ -90,10 +96,6 @@ pub(crate) struct Word {
     /// here: a `$'…'` escape past `\n`, `\t` and the quotes (`$'\x2d'` runs
     /// as `-`), or a `$"…"` the locale may translate.
     pub(crate) unread: bool,
-    /// It holds a line continuation outside quotes — a backslash and the
-    /// newline after it, which the shell takes out before it reads the word
-    /// (t-132606): `E\⏎OF` is the unquoted word `EOF`.
-    pub(crate) continued: bool,
     /// Where it stands, in characters of the text its reader read — the
     /// command itself for a word of the command's own.
     pub(crate) at: std::ops::Range<usize>,
@@ -129,9 +131,11 @@ pub(crate) fn read(command: &str) -> Script {
         at: 0,
         depth: 0,
         overflowed: false,
+        continued: false,
     };
     let mut script = reader.script(Until::End);
     script.overflowed |= reader.overflowed;
+    script.continued |= reader.continued;
     script
 }
 
@@ -161,6 +165,8 @@ struct Reader<'a> {
     at: usize,
     depth: usize,
     overflowed: bool,
+    /// A line continuation outside quotes was passed ([`Script::continued`]).
+    continued: bool,
 }
 
 impl Reader<'_> {
@@ -185,9 +191,11 @@ impl Reader<'_> {
             at: 0,
             depth: self.depth + 1,
             overflowed: false,
+            continued: false,
         };
         let script = inner.script(Until::End);
         self.overflowed |= inner.overflowed;
+        self.continued |= inner.continued;
         script
     }
 
@@ -280,6 +288,7 @@ impl Reader<'_> {
                 self.at += 1;
             } else if c == '\\' && self.peek_at(1) == Some('\n') {
                 self.at += 2;
+                self.continued = true;
             } else {
                 break;
             }
@@ -339,13 +348,12 @@ impl Reader<'_> {
             // The end word is only unquoted by the shell, never expanded: its
             // letters as written, quotes taken off. A `$` or a backtick in it
             // the shell keeps as letters or decodes, so where it ends is not
-            // read here (t-132606). A line continuation in it the shell takes
-            // out before it reads the word, so no backslash is left to quote
-            // it: `E\⏎OF` is the unquoted `EOF`, whose body expands, where the
-            // backslash here would read as quoting.
+            // read here (t-132606). A line continuation in it (`E\⏎OF`, the
+            // unquoted `EOF` there) marks the whole script, as one anywhere
+            // outside quotes does ([`Script::continued`]).
             let word = self.word();
             let written: String = self.chars[word.at.clone()].iter().collect();
-            command.here_unread |= written.contains(['$', '`']) || word.continued;
+            command.here_unread |= written.contains(['$', '`']);
             pending.push(Pending {
                 delimiter: word.text,
                 quoted: written.contains(['\'', '"', '\\']),
@@ -438,12 +446,14 @@ impl Reader<'_> {
             at: 0,
             depth: self.depth,
             overflowed: false,
+            continued: false,
         };
         let mut word = Word::default();
         while inner.peek().is_some() {
             inner.double_quoted_char(&mut word);
         }
         self.overflowed |= inner.overflowed;
+        self.continued |= inner.continued;
         word
     }
 
@@ -461,7 +471,7 @@ impl Reader<'_> {
                     match self.peek() {
                         Some('\n') => {
                             self.at += 1;
-                            word.continued = true;
+                            self.continued = true;
                         }
                         Some(escaped) => {
                             word.text.push(escaped);

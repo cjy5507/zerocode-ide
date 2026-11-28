@@ -42,7 +42,6 @@ use crate::permission::PermissionPrompter as AsyncPermissionPrompter;
 use crate::session::{ContentBlock, ConversationMessage, MessageRole};
 use crate::usage::TokenUsage;
 use crate::{BashCommandInput, PermissionMode, execute_bash};
-use crate::permissions::{PermissionPolicy, TemporaryAllowGrant};
 
 use super::{build_turn_end_hook_context, changed_files_snapshot_async};
 
@@ -1665,52 +1664,6 @@ fn reactive_retry_prompt(task: &str, repair: &str) -> String {
     )
 }
 
-/// The `cargo` verbs a write-capable session's PLAN/VERIFY phases run though
-/// the read-only proof never proves cargo (it writes `target/`), because a
-/// phase that checks a change needs them (see `deep_subturn`). Single owner
-/// of the list. A shell command runs in such a phase when the read-only proof
-/// proves it — the rule a read-only session runs by, so git, a command
-/// chained, piped or redirected behind a read, and `find -delete` are refused
-/// there as they are in that session (t-132606) — or when it is ONE simple
-/// `cargo` command of a verb listed here
-/// ([`PermissionPolicy::begin_phase_cargo_grant`]).
-const READ_ONLY_PHASE_CARGO_VERBS: &[&str] =
-    &["check", "test", "clippy", "fmt", "build", "metadata"];
-
-/// The allow rules a write-capable session's PLAN/VERIFY phases add for the
-/// shell-free `Cargo` tool, matched against its typed `action`. `Cargo`
-/// requires `WorkspaceWrite` (it writes `target/`), so under a downgraded
-/// `ReadOnly` phase it is denied unless explicitly allowed here — the
-/// relaxation `READ_ONLY_PHASE_CARGO_VERBS` grants the shell form.
-/// Subjects are the discrete `action` verb (see `extract_permission_subject`),
-/// so each rule names one verb. Inspection verbs only: `run`/`build` (which
-/// execute arbitrary or heavier writes) stay gated.
-#[must_use]
-pub fn read_only_phase_allow_rules() -> &'static [&'static str] {
-    &["Cargo(check)", "Cargo(test)", "Cargo(clippy)", "Cargo(fmt)"]
-}
-
-/// What a write-capable session's PLAN/VERIFY phase adds to its read-only
-/// clamp, held so the phase's end takes back exactly that.
-struct ReadOnlyPhaseGrant {
-    cargo_tool: TemporaryAllowGrant,
-    prior_cargo_verbs: Vec<String>,
-}
-
-impl ReadOnlyPhaseGrant {
-    fn install(policy: &mut PermissionPolicy) -> Self {
-        Self {
-            cargo_tool: policy.add_temporary_allow_rules(read_only_phase_allow_rules()),
-            prior_cargo_verbs: policy.begin_phase_cargo_grant(READ_ONLY_PHASE_CARGO_VERBS),
-        }
-    }
-
-    fn remove(self, policy: &mut PermissionPolicy) {
-        policy.end_phase_cargo_grant(self.prior_cargo_verbs);
-        policy.remove_temporary_allow_rules(self.cargo_tool);
-    }
-}
-
 /// Harvest the newest distinct, valid tool-produced images from one EXEC leg.
 ///
 /// The caller supplies only the message suffix created by that leg, excluding
@@ -1786,7 +1739,6 @@ fn guard_verify_image(media_type: &str, data: &str) -> Option<(String, String)> 
 struct DeepSubturnPermissionGuard<'a, C, T> {
     runtime: &'a mut ConversationRuntime<C, T>,
     saved_mode: PermissionMode,
-    phase_grant: Option<ReadOnlyPhaseGrant>,
     /// Prior conversation messages while a cross-model VERIFY or swapped EXEC
     /// runs on an isolated packet. Drop appends the leg's messages back so the
     /// existing parsing and rendering seams remain unchanged.
@@ -1832,22 +1784,19 @@ impl<'a, C, T> DeepSubturnPermissionGuard<'a, C, T> {
         phase: DeepSubturnPhase,
     ) -> Self {
         runtime.deep_subturn_depth += 1;
-        // `begin_phase_clamp` (vs plain `set_active_mode`) records the
-        // stronger base mode so a mutating-tool denial during PLAN/VERIFY
-        // names the phase clamp instead of telling the model to ask the user
-        // for a permission the session already has.
-        let saved_mode = runtime.permission_policy.begin_phase_clamp(mode);
-        // When this phase downgrades a write-capable base mode to ReadOnly (the
-        // PLAN/VERIFY phases of a full-access `/goal`/`/loop` turn), let it run
-        // one simple `cargo` check besides what the read-only proof proves
-        // (`rg …`, `ls …`), so checking a change is not denied with the
-        // confusing "requires danger-full-access; current mode is read-only".
-        // Git and chained commands stay refused, as in a read-only session
-        // (t-132606). Removed by Drop, so a cancelled sub-turn cannot leak the
-        // transient grant.
-        let phase_grant = (mode == PermissionMode::ReadOnly
-            && saved_mode.satisfies(PermissionMode::WorkspaceWrite))
-        .then(|| ReadOnlyPhaseGrant::install(&mut runtime.permission_policy));
+        // PLAN/VERIFY take `begin_phase_clamp` (vs plain `set_active_mode`),
+        // which records the session's mode so every denial during the phase
+        // names the phase instead of telling the model to ask the user for a
+        // permission change, whatever that mode is. The phase runs what the
+        // read-only proof proves (`rg …`, `ls …`) and nothing else: no git,
+        // nothing chained behind a read, and no cargo — cargo runs build
+        // scripts, proc-macros and tests, and takes `--config` (t-132606).
+        // EXEC keeps the caller's mode, so its denials stay the session's.
+        let saved_mode = if matches!(phase, DeepSubturnPhase::Plan | DeepSubturnPhase::Verify) {
+            runtime.permission_policy.begin_phase_clamp(mode)
+        } else {
+            runtime.permission_policy.set_active_mode(mode)
+        };
         // Leg-scoped client swap. Marking the leg flag makes the
         // quota-fallback override defer to the swapped client for the
         // duration of this sub-turn (restored in Drop alongside the client
@@ -1934,7 +1883,6 @@ impl<'a, C, T> DeepSubturnPermissionGuard<'a, C, T> {
         Self {
             runtime,
             saved_mode,
-            phase_grant,
             saved_isolated_messages,
             saved_async_client,
             swapped,
@@ -2002,9 +1950,6 @@ impl<C, T> Drop for DeepSubturnPermissionGuard<'_, C, T> {
             Arc::make_mut(&mut prior).extend(leg_messages.iter().cloned());
             self.runtime.session.messages = prior;
         }
-        if let Some(grant) = self.phase_grant.take() {
-            grant.remove(&mut self.runtime.permission_policy);
-        }
         if let Some(prior) = self.saved_async_client.take() {
             self.runtime.async_api_client = prior;
             match self.swapped {
@@ -2038,7 +1983,8 @@ fn plan_prompt(task: &str, baseline: Option<&str>, missing: &[String]) -> String
     let mut s = format!(
         "{DEEP_PLAN_MARKER} You are in the PLANNING phase of a deliberate change. Do NOT edit any files \
          yet — use read-only tools (read, grep, list) to inspect the repository, then write a \
-         concrete plan. You MUST do this planning YOURSELF, inline. Do NOT spawn sub-agents, \
+         concrete plan. This phase is read-only: git and build or test commands are refused here. \
+         You MUST do this planning YOURSELF, inline. Do NOT spawn sub-agents, \
          delegate, or call Agent, SpawnMultiAgent, Workflow, or SendMessage.\n\n",
     );
     let _ = write!(s, "Task:\n{task}\n\n");
@@ -2102,9 +2048,11 @@ fn exec_prompt(task: &str, plan: &str, retry: Option<&str>) -> String {
     s
 }
 
-/// The VERIFY-phase prompt examples consumed by [`parse_lens_verifier`].
-const VERIFY_JSON_ACCEPT_EXAMPLE: &str = r#"{"spec": true, "regression": true, "security": true, "issues": [], "evidence": "read diff + both call sites; ran `cargo test -p core` (ok, 42 passed)"}"#;
-const VERIFY_JSON_REJECT_EXAMPLE: &str = r#"{"spec": false, "regression": true, "security": true, "issues": ["specific problem"], "evidence": "read diff; ran `cargo test -p core` (2 failed: parse_roundtrip)"}"#;
+/// The VERIFY-phase prompt examples consumed by [`parse_lens_verifier`]. They
+/// cite what the leg can do — read the attached change and the files — and
+/// never a build/test run or git, which the read-only phase refuses (t-132606).
+const VERIFY_JSON_ACCEPT_EXAMPLE: &str = r#"{"spec": true, "regression": true, "security": true, "issues": [], "evidence": "read the attached diff and both call sites; the objective check passed after the last edit"}"#;
+const VERIFY_JSON_REJECT_EXAMPLE: &str = r#"{"spec": false, "regression": true, "security": true, "issues": ["specific problem"], "evidence": "read the attached diff and parse_roundtrip's caller; the empty-input branch is gone"}"#;
 const VERIFY_SCALAR_ACCEPT_EXAMPLE: &str = r#"{"accepted": true, "issues": [], "evidence": "read the scoped diff and checked every task requirement"}"#;
 const VERIFY_SCALAR_REJECT_EXAMPLE: &str = r#"{"accepted": false, "issues": ["specific unmet task requirement"], "evidence": "read the scoped diff and found the missing requirement"}"#;
 
@@ -2199,13 +2147,12 @@ struct VerifyPromptContext<'a> {
     objective: String,
     paths: String,
     /// Ready-to-embed paragraph naming working-tree changes that predate the
-    /// attempt (empty when the tree was clean). The verifier may run
-    /// `git status`/`git diff` itself, and on a pre-dirty tree those commands
-    /// cannot distinguish the attempt's edits from another task's leftovers —
-    /// only the harness holds the baseline snapshot, so it must say which is
-    /// which or the verifier judges someone else's work (observed: a
-    /// plan-writing turn rejected over four files another worktree's task had
-    /// left modified).
+    /// attempt (empty when the tree was clean). The files the verifier reads
+    /// on a pre-dirty tree cannot tell the attempt's edits from another
+    /// task's leftovers — only the harness holds the baseline snapshot, so it
+    /// must say which is which or the verifier judges someone else's work
+    /// (observed: a plan-writing turn rejected over four files another
+    /// worktree's task had left modified).
     preexisting: String,
     assistant_claim: String,
     /// Ready-to-embed post-edit file contents ([`verify_file_attachments`]);
@@ -2309,9 +2256,8 @@ impl<'a> VerifyPromptContext<'a> {
                 .join("\n");
             truncate_on_boundary(&mut listing, VERIFY_EDITED_PATHS_BYTES);
             format!(
-                "Pre-existing working-tree changes NOT made by this attempt — `git status`/`git \
-                 diff` will show them, but they belong to other work; do NOT judge them or \
-                 attribute them to this attempt:\n{listing}\n\n"
+                "Pre-existing working-tree changes NOT made by this attempt — they belong to \
+                 other work; do NOT judge them or attribute them to this attempt:\n{listing}\n\n"
             )
         };
         let mut assistant_claim = if assistant_claim.trim().is_empty() {
@@ -2387,13 +2333,20 @@ fn verify_prompt(
 }
 
 /// What a verifier sub-turn may run, said once for every form: the read-only
-/// tools under the names the model is shown (t-96186).
+/// tools under the names the model is shown (t-96186), and where it reads
+/// the change — the diff and files attached here, and the files themselves
+/// where those are cut short or left out. Never git or a build/test command:
+/// the read-only phase refuses both (t-132606).
 fn read_only_tools_line() -> String {
     use core_types::tool_names::CoreTool;
     format!(
-        "You may use read-only tools to inspect further — prefer {read}/{grep}; if you run \
-         {bash}, use ONE simple command from the current directory (no `cd`, no `&&`/`;` \
-         chaining — compound commands are denied in this read-only phase).",
+        "Judge the change from what is attached below — the diff, and any file attached in \
+         full. Where the diff is cut short (it is bounded) or a changed file is not attached, \
+         open the changed files with {read}/{grep} instead. You may use read-only tools to \
+         inspect further — prefer {read}/{grep}; if you run {bash}, use ONE simple read-only \
+         command from the current directory (no `cd`, no `&&`/`;` chaining — compound \
+         commands are denied in this read-only phase, and so are git and build or test \
+         commands).",
         read = CoreTool::Read.wire(),
         grep = CoreTool::Grep.wire(),
         bash = CoreTool::Bash.wire(),
@@ -3232,8 +3185,8 @@ where
             deep_note(&render_tx, &ids, verify_note).await;
             // VERIFY runs read-only just like plan-first: an adversarial verifier
             // inspects the diff but must never edit or delete files. `deep_subturn`
-            // downgrades a write-capable session to ReadOnly (with the scoped
-            // read-only `bash` grant) and always restores the prior mode. When a
+            // holds the session at ReadOnly (`bash` runs only what the read-only
+            // proof proves) and always restores the prior mode. When a
             // cross-model verifier is installed the leg runs on it (native
             // fallback inside `verify_subturn`).
             // The leg deliberately inherits the session's thinking/effort
@@ -4933,62 +4886,73 @@ mod tests {
         assert_eq!(policy.authorize("Agent", "{}", None), PermissionOutcome::Allow);
     }
 
+    /// A PLAN/VERIFY phase runs no verb of the shell-free `Cargo` tool and no
+    /// shell `cargo` (t-132606), where a write-capable session's phase used to
+    /// allow `Cargo(check|test|clippy|fmt)` and the shell form: cargo runs
+    /// build scripts, proc-macros and tests, and takes `--config` and the
+    /// repository's `.cargo/config.toml`, so no check of its verb or its
+    /// arguments keeps it read-only. Writes stay denied, and once the phase
+    /// ends the workspace-write session runs `Cargo` again.
     #[test]
-    fn read_only_allow_rules_unblock_typed_cargo_inspection_not_writes() {
-        // End-to-end: exactly what `deep_subturn` grants must let the
-        // shell-free `Cargo` typed tool run inspection verbs under a downgraded
-        // ReadOnly phase (the deep VERIFY denial), while `run`/`build` and other
-        // write tools stay gated — matching the shell form's `cargo` grant.
+    fn a_read_only_phase_runs_no_cargo_tool_verb_and_no_shell_cargo() {
+        use crate::conversation::StaticToolExecutor;
         use crate::permissions::PermissionOutcome;
+        use crate::session::Session;
 
-        let mut policy = crate::PermissionPolicy::new(crate::PermissionMode::ReadOnly)
-            .with_tool_requirement("Cargo", crate::PermissionMode::WorkspaceWrite)
-            .with_tool_requirement("bash", crate::PermissionMode::DangerFullAccess)
-            .with_tool_requirement("write_file", crate::PermissionMode::WorkspaceWrite);
-
-        let grant = ReadOnlyPhaseGrant::install(&mut policy);
-
-        // Typed inspection verbs are now allowed…
-        for verb in ["check", "test", "clippy", "fmt"] {
-            let input = format!(r#"{{"action":"{verb}"}}"#);
-            assert_eq!(
-                policy.authorize("Cargo", &input, None),
-                PermissionOutcome::Allow,
-                "Cargo({verb}) should be permitted by the scoped read-only grant"
-            );
+        struct NoopApiClient;
+        impl crate::conversation::ApiClient for NoopApiClient {
+            fn stream(
+                &mut self,
+                _request: crate::conversation::ApiRequest,
+            ) -> Result<Vec<crate::conversation::AssistantEvent>, crate::conversation::RuntimeError>
+            {
+                unreachable!("guard construction must not call the client")
+            }
         }
-        // …and so is the equivalent shell form.
-        assert_eq!(
-            policy.authorize("bash", r#"{"command":"cargo test --all"}"#, None),
-            PermissionOutcome::Allow
+
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            NoopApiClient,
+            StaticToolExecutor::new(),
+            crate::PermissionPolicy::new(PermissionMode::WorkspaceWrite)
+                .with_tool_requirement("Cargo", PermissionMode::WorkspaceWrite)
+                .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
+                .with_tool_requirement("write_file", PermissionMode::WorkspaceWrite),
+            vec!["system".to_string()],
         );
-
-        // But heavier/arbitrary `Cargo` verbs and unrelated writes stay denied.
-        for verb in ["run", "build"] {
-            let input = format!(r#"{{"action":"{verb}"}}"#);
-            assert!(
-                matches!(
-                    policy.authorize("Cargo", &input, None),
-                    PermissionOutcome::Deny { .. }
-                ),
-                "Cargo({verb}) must remain gated"
+        let mut ran = Vec::new();
+        for phase in [DeepSubturnPhase::Plan, DeepSubturnPhase::Verify] {
+            let guard = DeepSubturnPermissionGuard::new(
+                &mut runtime,
+                PermissionMode::ReadOnly,
+                SubturnClient::Native,
+                phase,
             );
+            let policy = &guard.runtime.permission_policy;
+            for verb in ["check", "test", "clippy", "fmt", "build", "run"] {
+                let input = format!(r#"{{"action":"{verb}"}}"#);
+                if policy.authorize("Cargo", &input, None) == PermissionOutcome::Allow {
+                    ran.push(format!("{phase:?}: Cargo({verb})"));
+                }
+            }
+            if policy.authorize("bash", r#"{"command":"cargo test --all"}"#, None)
+                == PermissionOutcome::Allow
+            {
+                ran.push(format!("{phase:?}: cargo test --all"));
+            }
+            assert!(matches!(
+                policy.authorize("write_file", r#"{"path":"a.rs","content":"x"}"#, None),
+                PermissionOutcome::Deny { .. }
+            ));
         }
-        assert!(matches!(
-            policy.authorize("write_file", r#"{"path":"a.rs","content":"x"}"#, None),
-            PermissionOutcome::Deny { .. }
-        ));
-
-        // No leak once the phase restores.
-        grant.remove(&mut policy);
-        assert!(matches!(
-            policy.authorize("Cargo", r#"{"action":"test"}"#, None),
-            PermissionOutcome::Deny { .. }
-        ));
-        assert!(matches!(
-            policy.authorize("bash", r#"{"command":"cargo test --all"}"#, None),
-            PermissionOutcome::Deny { .. }
-        ));
+        assert!(ran.is_empty(), "a read-only phase ran {ran:?}");
+        assert_eq!(
+            runtime
+                .permission_policy
+                .authorize("Cargo", r#"{"action":"test"}"#, None),
+            PermissionOutcome::Allow,
+            "after the phase a workspace-write session runs Cargo"
+        );
     }
 
     #[test]
@@ -5322,6 +5286,65 @@ mod tests {
             }
             assert!(!prompt.contains("read_file"), "{lens_mode:?}/{intent:?} names read_file");
         }
+    }
+
+    /// Every verifier form tells the leg to judge the change attached to it
+    /// and to open the changed files with the read tools where the diff is
+    /// cut short or a file is not attached, and none tells it to run git or
+    /// cargo, which the read-only phase refuses (t-132606): the pre-dirty
+    /// tree's note said `git status`/`git diff` would show the other work,
+    /// and the three-lens examples cited a `cargo test` run. The plan prompt
+    /// says the phase refuses git and build or test commands.
+    #[test]
+    fn every_verify_form_points_at_the_attached_change_and_the_read_tools_never_git_or_cargo() {
+        use core_types::tool_names::CoreTool;
+
+        let read_tools = format!(
+            "open the changed files with {}/{} instead",
+            CoreTool::Read.wire(),
+            CoreTool::Grep.wire()
+        );
+        for (lens_mode, intent) in [
+            (VerifyLensMode::Full, RouteTaskIntent::Other),
+            (VerifyLensMode::Full, RouteTaskIntent::Design),
+            (VerifyLensMode::SpecOnly, RouteTaskIntent::Other),
+            (VerifyLensMode::SpecOnly, RouteTaskIntent::Design),
+        ] {
+            let prompt = verify_prompt(
+                "task",
+                "diff",
+                None,
+                GreenCheckEvidence::default(),
+                &["src/a.rs".to_string()],
+                &["src/other.rs".to_string()],
+                "CLAIM",
+                "",
+                lens_mode,
+                intent,
+                false,
+            );
+            assert!(
+                prompt.contains("NOT made by this attempt"),
+                "{lens_mode:?}/{intent:?} lost the pre-dirty note"
+            );
+            let told: Vec<&str> = ["git status", "`git diff`", "cargo"]
+                .into_iter()
+                .filter(|words| prompt.contains(words))
+                .collect();
+            assert!(
+                told.is_empty(),
+                "{lens_mode:?}/{intent:?} tells the verifier to use {told:?}"
+            );
+            assert!(
+                prompt.contains(&read_tools),
+                "{lens_mode:?}/{intent:?} does not send the verifier to the read tools where the change is not all attached"
+            );
+        }
+        let plan = plan_prompt("task", None, &[]);
+        assert!(
+            plan.contains("git and build or test commands are refused"),
+            "the plan prompt does not say what the read-only phase refuses"
+        );
     }
 
     /// Markers that must appear ONLY on a design turn's VERIFY instruction.
@@ -8102,19 +8125,22 @@ mod tests {
         );
     }
 
-    /// A write-capable session's PLAN/VERIFY phase — the read-only clamp the
-    /// reactive VERIFY shares with plan-first — runs what the read-only proof
-    /// proves and one simple `cargo` command of a listed verb, and nothing
-    /// else (t-132606). Git, a command chained, piped or redirected behind a
-    /// read or a `cargo` verb, and `find -delete` are refused there unasked,
-    /// as a read-only session refuses them, where the phase's glob rules
-    /// (`bash(git diff*)`, `bash(ls *)`, `bash(cargo test*)`, …) used to run
-    /// them. The verifier still never edits, and once the phase ends the
-    /// session's own mode decides again: a workspace-write session asks
-    /// about git.
-    #[allow(clippy::too_many_lines)] // one table of the phase's commands, under both write-capable modes
+    /// A PLAN/VERIFY phase — the read-only clamp the reactive VERIFY shares
+    /// with plan-first — runs what the read-only proof proves and nothing
+    /// else, whatever the session's mode (t-132606). Git, a command chained,
+    /// piped or redirected behind a read, `find -delete`, and every `cargo`
+    /// command are refused there unasked, as a read-only session refuses
+    /// them, where the phase's glob rules (`bash(git diff*)`, `bash(ls *)`,
+    /// `bash(cargo test*)`, …) and then its one simple `cargo` command used
+    /// to run them: cargo runs build scripts, proc-macros and tests, and
+    /// takes `--config`. Each refusal names the phase and never sends the
+    /// model off to change permissions — a workspace-write session's phase
+    /// named `/permissions danger-full-access`. The verifier still never
+    /// edits, and once the phase ends the session's own mode decides again:
+    /// a workspace-write session asks about git, as its EXEC leg does.
+    #[allow(clippy::too_many_lines)] // one table of the phase's commands, under three session modes
     #[test]
-    fn a_read_only_phase_runs_only_proven_reads_and_one_simple_cargo_command() {
+    fn a_read_only_phase_runs_only_what_the_read_only_proof_proves() {
         use crate::conversation::StaticToolExecutor;
         use crate::permissions::{
             PermissionOutcome, PermissionPromptDecision, PermissionPrompter, PermissionRequest,
@@ -8152,6 +8178,26 @@ mod tests {
         fn bash(command: &str) -> String {
             json!({ "command": command }).to_string()
         }
+        // Outside a read-only phase the session's own mode decides git, in
+        // its own words.
+        fn own_mode_decides(base: PermissionMode, policy: &crate::PermissionPolicy, place: &str) {
+            let mut asked = Asked::default();
+            let outcome = policy.authorize("bash", &bash("git status"), Some(&mut asked));
+            match base {
+                PermissionMode::ReadOnly => assert!(
+                    matches!(&outcome, PermissionOutcome::Deny { reason }
+                        if reason.contains("/permissions danger-full-access")
+                            && !reason.contains("architect PLAN/VERIFY phase")),
+                    "{place}, a read-only session refuses git in its own words: {outcome:?}"
+                ),
+                PermissionMode::WorkspaceWrite => assert_eq!(
+                    asked.0,
+                    ["git status"],
+                    "{place}, a workspace-write session asks about git"
+                ),
+                _ => assert_eq!(outcome, PermissionOutcome::Allow, "{place}, full access runs git"),
+            }
+        }
         let refused = [
             "git diff",
             "git status",
@@ -8173,6 +8219,17 @@ mod tests {
             "cargo test-x",
             "cargo run",
             "RUSTC_WRAPPER=./x cargo test",
+            "cargo test",
+            "cargo test -p runtime --lib -- --exact a::b",
+            "cargo check --all-targets",
+            "cargo clippy --all-targets -- -D warnings",
+            "cargo fmt --all -- --check",
+            "cargo build -p runtime",
+            "cargo metadata --format-version 1 --no-deps",
+            "cargo test --config build.rustc-wrapper=./x",
+            "cargo check --config 'build.rustc=\"/usr/bin/git\"'",
+            "cargo fmt",
+            "cargo clippy --fix --allow-dirty --allow-staged",
         ];
         let allowed = [
             "ls -la",
@@ -8181,16 +8238,13 @@ mod tests {
             "grep -n foo src/lib.rs",
             "head -n 5 src/lib.rs",
             "ls && cat src/lib.rs",
-            "cargo test",
-            "cargo test -p runtime --lib -- --exact a::b",
-            "cargo check --all-targets",
-            "cargo clippy --all-targets -- -D warnings",
-            "cargo fmt --all -- --check",
-            "cargo build -p runtime",
-            "cargo metadata --format-version 1 --no-deps",
         ];
 
-        for base in [PermissionMode::WorkspaceWrite, PermissionMode::DangerFullAccess] {
+        for base in [
+            PermissionMode::WorkspaceWrite,
+            PermissionMode::DangerFullAccess,
+            PermissionMode::ReadOnly,
+        ] {
             let mut runtime = ConversationRuntime::new(
                 Session::new(),
                 NoopApiClient,
@@ -8201,30 +8255,43 @@ mod tests {
                     .with_tool_requirement("edit_file", PermissionMode::WorkspaceWrite),
                 vec!["system".to_string()],
             );
-            {
+            for phase in [DeepSubturnPhase::Plan, DeepSubturnPhase::Verify] {
                 let guard = DeepSubturnPermissionGuard::new(
                     &mut runtime,
                     PermissionMode::ReadOnly,
                     SubturnClient::Native,
-                    DeepSubturnPhase::Verify,
+                    phase,
                 );
                 let policy = &guard.runtime.permission_policy;
                 let mut asked = Asked::default();
-                let ran: Vec<&str> = refused
-                    .into_iter()
-                    .filter(|command| {
-                        policy.authorize("bash", &bash(command), Some(&mut asked))
-                            == PermissionOutcome::Allow
-                    })
-                    .collect();
+                let mut ran = Vec::new();
+                let mut misworded = Vec::new();
+                for command in refused {
+                    match policy.authorize("bash", &bash(command), Some(&mut asked)) {
+                        PermissionOutcome::Allow => ran.push(command),
+                        PermissionOutcome::Deny { reason } => {
+                            if !reason.contains("architect PLAN/VERIFY phase")
+                                || !reason.contains("do not ask the user to change permissions")
+                                || reason.contains("/permissions")
+                                || reason.contains("--permission-mode")
+                            {
+                                misworded.push((command, reason));
+                            }
+                        }
+                    }
+                }
                 assert!(
                     ran.is_empty(),
-                    "a {base:?} session's read-only phase ran these unasked: {ran:?}"
+                    "a {base:?} session's read-only {phase:?} phase ran these unasked: {ran:?}"
                 );
                 assert!(
                     asked.0.is_empty(),
-                    "a {base:?} session's read-only phase asked about {:?}",
+                    "a {base:?} session's read-only {phase:?} phase asked about {:?}",
                     asked.0
+                );
+                assert!(
+                    misworded.is_empty(),
+                    "a {base:?} session's read-only {phase:?} phase refused without naming the phase, or sent the model to change permissions: {misworded:#?}"
                 );
                 let stopped: Vec<&str> = allowed
                     .into_iter()
@@ -8235,7 +8302,7 @@ mod tests {
                     .collect();
                 assert!(
                     stopped.is_empty() && asked.0.is_empty(),
-                    "a {base:?} session's read-only phase stopped {stopped:?} and asked about {:?}",
+                    "a {base:?} session's read-only {phase:?} phase stopped {stopped:?} and asked about {:?}",
                     asked.0
                 );
                 for tool in ["write_file", "edit_file"] {
@@ -8244,24 +8311,21 @@ mod tests {
                             policy.authorize(tool, r#"{"path":"a.rs","content":"x"}"#, None),
                             PermissionOutcome::Deny { .. }
                         ),
-                        "{tool} must stay denied during the read-only VERIFY phase"
+                        "{tool} must stay denied during the read-only {phase:?} phase"
                     );
                 }
             }
-            let mut asked = Asked::default();
-            let after = runtime.permission_policy.authorize(
-                "bash",
-                &bash("git status"),
-                Some(&mut asked),
-            );
-            if base == PermissionMode::WorkspaceWrite {
-                assert_eq!(
-                    asked.0,
-                    ["git status"],
-                    "after the phase a workspace-write session asks about git"
+            // After the phases, and in the EXEC leg, the session's own mode
+            // decides, in its own words.
+            own_mode_decides(base, &runtime.permission_policy, "after the phases");
+            {
+                let guard = DeepSubturnPermissionGuard::new(
+                    &mut runtime,
+                    base,
+                    SubturnClient::Native,
+                    DeepSubturnPhase::Exec,
                 );
-            } else {
-                assert_eq!(after, PermissionOutcome::Allow, "full access runs git");
+                own_mode_decides(base, &guard.runtime.permission_policy, "in the EXEC leg");
             }
         }
     }

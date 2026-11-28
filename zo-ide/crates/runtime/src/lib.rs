@@ -194,7 +194,7 @@ pub use conversation::{
     detect_check_command, format_kilo_tokens, COMPACTION_SUMMARY_DEADLINE,
     declare_attendance, declare_classifier_fallback, declared_attendance,
     declared_classifier_fallback, env_deadline_extension, env_turn_budgets,
-    final_assistant_text, read_only_phase_allow_rules, ClassifierFallback,
+    final_assistant_text, ClassifierFallback,
     take_verifier_calibration_events, VerifierCalibrationEvent,
     flush_pending_tool_events, prompt_cache_record_to_event, record_non_anthropic_prompt_cache_usage, push_output_block, push_refusal_category, redacted_thinking_data_to_string, refusal_category_of, response_to_events, ApiClient, ApiRequest,
     AssistantEvent, AsyncApiClient, Attendance, AutoCompactionEvent, BudgetExhausted,

@@ -240,23 +240,68 @@ fn an_unquoted_here_document_line_ending_in_a_backslash_is_not_proven() {
 /// quotes — out of a here-document's end word before it reads the word
 /// (t-132606): `E\⏎OF` and `EOF\⏎` are the unquoted word `EOF`, so the body
 /// expands and what it substitutes runs, where this reader took the
-/// backslash for quoting. Such an end word is not proven; a continuation
-/// inside quotes, or before the end word, leaves the word as it reads.
+/// backslash for quoting. Such an end word is not proven, nor is one with
+/// the continuation before it (`<<\⏎EOF`): a line continuation outside
+/// quotes is not proven wherever it stands. One inside quotes leaves the
+/// word as it reads.
 #[test]
 fn a_here_document_whose_end_word_continues_a_line_is_not_proven() {
     for unproven in [
         "cat <<E\\\nOF\n$(touch x)\nEOF\n",
         "cat <<EOF\\\n\n$(touch x)\nEOF\n",
         "cat <<-E\\\nOF\n$(touch x)\nEOF\n",
+        "cat <<\\\nEOF\nplain\nEOF\n",
     ] {
         assert!(
             !proven_read_only(unproven),
             "{unproven:?} was proven read-only"
         );
     }
+    assert!(
+        proven_read_only("cat <<\"E\\\nOF\"\n$(touch x)\nEOF\n"),
+        "a continuation inside the end word's quotes was not proven read-only"
+    );
+}
+
+/// The shell takes a line continuation — a backslash and the newline after
+/// it, outside quotes — out of the text before it splits the text into
+/// words and operators (t-132606), so an operator this reader meets one
+/// letter at a time is whole there: `<<\⏎-EOF` is `<<-EOF`, which ends at
+/// a tab-led `EOF`; `<<\⏎<hi` is the here-string `<<<hi`; and `<\⏎<EOF` is
+/// the here-document `<<EOF`. This reader read an end word `-EOF`, an empty
+/// end word, and two `<`, and took the `touch x` that runs after them for a
+/// body or a quoted word. A command with a line continuation outside quotes
+/// is not proven, wherever it stands. One inside quotes leaves the command
+/// as it reads: the shell takes it out of double quotes too, and keeps it
+/// as letters inside single quotes and in a quoted here-document's body.
+#[test]
+fn a_line_continuation_outside_quotes_is_not_proven_wherever_it_stands() {
+    let proven: Vec<&str> = [
+        "cat <<\\\n-EOF\n\tEOF\ntouch x\n-EOF\n",
+        "cat <<\\\n<hi\ntouch x\n\n",
+        "cat <\\\n<EOF\necho '\nEOF\ntouch x\n",
+        "ls \\\n-la",
+        "ls -la \\\n src",
+        "ls |\\\n head -n 1",
+    ]
+    .into_iter()
+    .filter(|command| proven_read_only(command))
+    .collect();
+    assert!(
+        proven.is_empty(),
+        "a line continuation outside quotes was proven read-only in {proven:?}"
+    );
+    assert!(
+        matches!(
+            read_only("ls \\\n-la"),
+            ValidationResult::Block { reason } if reason.contains("line continuation")
+        ),
+        "the refusal names the line continuation"
+    );
     for proven in [
-        "cat <<\"E\\\nOF\"\n$(touch x)\nEOF\n",
-        "cat <<\\\nEOF\nplain\nEOF\n",
+        "rg -n \"a\\\nb\" src",
+        "rg -n 'a\\\nb' src",
+        "cat <<'EOF'\na\\\nEOF\n",
     ] {
         assert!(
             proven_read_only(proven),
