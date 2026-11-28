@@ -81,7 +81,9 @@ pub use artifacts::{
     prune_artifact_files_older_than, prune_artifact_stores_under, read_artifact, store_artifact,
     ArtifactKind, ArtifactRef,
 };
-pub use context::{ForkSource, SubagentIdentity, ToolContext, TurnAgentPolicy, UserQuestionChannel};
+pub use context::{
+    ForkSource, HelperModel, SubagentIdentity, ToolContext, TurnAgentPolicy, UserQuestionChannel,
+};
 pub use dispatch::{
     bound_tool_error, bound_tool_error_text, bound_tool_output_text, enforce_permission_check,
     execute_tool,
