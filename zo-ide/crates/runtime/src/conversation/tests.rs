@@ -20500,7 +20500,7 @@ fn guarded_calls() -> Vec<AssistantEvent> {
         AssistantEvent::ToolUse {
             id: "shell-2".to_string(),
             name: "bash".to_string(),
-            input: r#"{"command":"git status"}"#.to_string(),
+            input: r#"{"command":"ls -la"}"#.to_string(),
         },
         AssistantEvent::ToolUse {
             id: "read-1".to_string(),

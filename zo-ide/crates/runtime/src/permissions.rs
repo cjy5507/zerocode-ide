@@ -1800,15 +1800,16 @@ mod tests {
     }
 
     /// The screenshot regression: a read-only session must run provably
-    /// read-only bash (`git log`, `echo`, …) instead of hitting the static
+    /// read-only bash (`ls`, `echo`, …) instead of hitting the static
     /// tool-level `DangerFullAccess` wall before the classifier is consulted.
+    /// No git verb is provably read-only (t-132606).
     #[test]
     fn read_only_mode_allows_provably_read_only_bash() {
         let policy = PermissionPolicy::new(PermissionMode::ReadOnly)
             .with_tool_requirement("bash", PermissionMode::DangerFullAccess);
 
         for input in [
-            r#"{"command":"git log --oneline -50 && echo '=== status ===' && git status --short"}"#,
+            r#"{"command":"ls -la && echo '=== status ===' && wc -l notes.md"}"#,
             r#"{"command":"grep -r 'route hint' crates"}"#,
         ] {
             assert_eq!(
@@ -1829,7 +1830,7 @@ mod tests {
 
         for tool in ["Bash", "BASH"] {
             assert_eq!(
-                policy.authorize(tool, r#"{"command":"git status --short"}"#, None),
+                policy.authorize(tool, r#"{"command":"ls -la"}"#, None),
                 PermissionOutcome::Allow,
                 "{tool}: a read-only-safe command must pass"
             );

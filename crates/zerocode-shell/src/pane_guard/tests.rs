@@ -405,7 +405,7 @@ fn off_asks_nothing_and_a_read_only_command_is_never_asked() {
         &wire,
         &claude,
         Asking::ALL,
-        vec![about("call-2", "git status --short", project.path())],
+        vec![about("call-2", "ls -la", project.path())],
         2,
     ));
     assert!(rows(&home, &COMMAND_GUARD, 0).is_empty());
