@@ -2700,13 +2700,15 @@ fn skip_parked_verifier(
 /// never silent.
 async fn run_spec_literal_gate(
     original: &str,
-    edited: Vec<String>,
+    written: Vec<super::turn_end::WrittenFile>,
+    root: std::path::PathBuf,
+    live: Option<std::sync::Arc<std::sync::Mutex<Option<crate::PermissionMode>>>>,
     render_tx: &mpsc::Sender<RenderBlock>,
 ) {
     let spec_original = original.to_string();
     let patched = tokio::task::spawn_blocking(move || {
-        let root = std::env::current_dir().unwrap_or_default();
-        super::turn_end::spec_literal_autopatch(&spec_original, &edited, &root)
+        let writable = || super::turn_end::still_writes(live.as_deref());
+        super::turn_end::spec_literal_autopatch(&spec_original, &written, &root, &writable)
     })
     .await
     .unwrap_or_default();
@@ -2875,9 +2877,9 @@ where
         // followup) turn must charge the goal budget the sum. Cumulative is
         // monotonic within this runtime instance, so re-derive it at return.
         let turn_base_output = self.usage_tracker.cumulative_usage().output_tokens;
-        // The files this turn's own tools edited, over every Stop-loop leg —
+        // The files this turn's own tools write, over every Stop-loop leg —
         // the only files the spec-literal gate may rewrite.
-        let mut edited = Vec::new();
+        self.turn_writes = super::turn_end::TurnWrites::default();
         let result = loop {
             let round_images = std::mem::take(&mut images);
             // A leg that repeats the words a decline just stood on (t-57512)
@@ -2955,7 +2957,6 @@ where
                     }
                 }
             };
-            super::turn_end::add_edited_files(&mut edited, &summary);
             // TurnEnd (Stop) hook — same contract and bound as the sync loop
             // (`run_turn`). Hook commands run synchronously with the shared 5s
             // timeout, so the render loop only ever pauses when the user opted
@@ -2988,7 +2989,9 @@ where
                 }
                 _ => {
                     if self.spec_literal_gate_runs() {
-                        run_spec_literal_gate(&original, std::mem::take(&mut edited), &render_tx)
+                        let root = self.file_tool_root();
+                        let live = self.tool_executor.live_permission_mode();
+                        run_spec_literal_gate(&original, self.turn_writes.take(), root, live, &render_tx)
                             .await;
                     }
                     summary.turn_output_tokens = self

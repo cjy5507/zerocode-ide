@@ -1112,6 +1112,10 @@ pub struct ConversationRuntime<C, T> {
     /// read at the start of the next); consumed by
     /// [`Self::install_turn_budget_continuation_reminder`].
     budget_closer_pending: bool,
+    /// The files this turn's own file tools wrote, as each tool left it — the
+    /// only files the spec-literal gate may rewrite (t-132606). Started over
+    /// with each turn; kept only while the gate is on.
+    turn_writes: turn_end::TurnWrites,
     /// When set, the tool the agent must call before the turn can end (workflow
     /// 8c). After the natural loop, if the agent has not called it, `run_turn`
     /// forces one final turn with `tool_choice = Tool { name }` so a schema
@@ -1979,6 +1983,7 @@ where
             heuristic_stop_nudges: 0,
             progress_marker_at_last_signal: 0,
             budget_closer_pending: false,
+            turn_writes: turn_end::TurnWrites::default(),
             structured_output_tool: None,
             deep_gate: None,
             workspace_cwd: None,
@@ -2365,15 +2370,14 @@ where
         // several legs; the returned summary is the last leg's, so re-derive the
         // turn total here (cumulative is monotonic within this runtime instance).
         let turn_base_output = self.usage_tracker.cumulative_usage().output_tokens;
-        // The files this turn's own tools edited, over every Stop-loop leg —
+        // The files this turn's own tools write, over every Stop-loop leg —
         // the only files the spec-literal gate may rewrite.
-        let mut edited = Vec::new();
+        self.turn_writes = turn_end::TurnWrites::default();
         let result = loop {
             let (mut summary, followup) = match self.run_turn_once(input, &mut prompter, loop_count) {
                 Ok(value) => value,
                 Err(error) => break Err(error),
             };
-            turn_end::add_edited_files(&mut edited, &summary);
             match followup {
                 Some(followup) if loop_count < self.max_stop_loops => {
                     loop_count += 1;
@@ -2387,8 +2391,11 @@ where
                     // (deterministic — a model repair only fixes the casing ~50%
                     // of the time, measured).
                     if self.spec_literal_gate_runs() {
-                        let root = std::env::current_dir().unwrap_or_default();
-                        let patched = turn_end::spec_literal_autopatch(&original, &edited, &root);
+                        let root = self.file_tool_root();
+                        let live = self.tool_executor.live_permission_mode();
+                        let writable = || turn_end::still_writes(live.as_deref());
+                        let written = self.turn_writes.take();
+                        let patched = turn_end::spec_literal_autopatch(&original, &written, &root, &writable);
                         if !patched.is_empty() {
                             eprintln!("[zo] {}", turn_end::spec_literal_patched_note(&patched));
                         }
@@ -3394,6 +3401,8 @@ where
                         // The seats beside a result know a call by the tool
                         // that ran: the one a wrapper carried.
                         let told_name = ToldCall::of(&p.tool_name, p.effective_input.as_ref()).name.into_owned();
+                        // The files its own tool wrote, before any hook speaks.
+                        self.note_file_writes(&told_name, &output, is_error);
                         // Kept before any hook merges text into it: the patch
                         // review seat reads the tool's own envelope (t-6203).
                         let reviewed = (!is_error && self.reviews_edits_of(&told_name))

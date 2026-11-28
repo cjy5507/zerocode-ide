@@ -196,6 +196,14 @@ impl ToolExecutor for SubagentToolExecutor {
         self.context.cwd.as_deref()
     }
 
+    fn workspace_root(&self) -> Option<&std::path::Path> {
+        self.context.workspace_root.as_deref().or(self.context.cwd.as_deref())
+    }
+
+    fn live_permission_mode(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<runtime::PermissionMode>>>> {
+        Some(std::sync::Arc::clone(&self.context.session_permission_mode))
+    }
+
     fn begin_user_turn(&mut self) {
         self.context.begin_skill_turn();
     }

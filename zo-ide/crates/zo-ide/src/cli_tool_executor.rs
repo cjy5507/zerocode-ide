@@ -270,6 +270,15 @@ impl ToolExecutor for CliToolExecutor {
         self.tool_registry.context().cwd.as_deref()
     }
 
+    fn workspace_root(&self) -> Option<&std::path::Path> {
+        let context = self.tool_registry.context();
+        context.workspace_root.as_deref().or(context.cwd.as_deref())
+    }
+
+    fn live_permission_mode(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<runtime::PermissionMode>>>> {
+        Some(std::sync::Arc::clone(&self.tool_registry.context().session_permission_mode))
+    }
+
     fn begin_user_turn(&mut self) {
         self.tool_registry.context().begin_skill_turn();
     }

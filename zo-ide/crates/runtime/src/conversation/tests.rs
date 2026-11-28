@@ -8872,6 +8872,342 @@ fn the_spec_literal_gate_does_not_run_in_a_read_only_turn() {
     });
 }
 
+/// One finished turn with the spec-literal gate turned on, in the working
+/// directory: the request names `(DEPRECATED)`, and the model's one response
+/// calls each of `calls` (tool name, input) on `executor` before it stops.
+/// What the files hold afterwards is the test's to read.
+fn spec_literal_gate_turn(executor: impl ToolExecutor + 'static, calls: &[(&str, serde_json::Value)]) {
+    spec_literal_gate_turn_with_hooks(executor, calls, None);
+}
+
+/// [`spec_literal_gate_turn`] with `hooks` in place of the settings' own.
+fn spec_literal_gate_turn_with_hooks(
+    executor: impl ToolExecutor + 'static,
+    calls: &[(&str, serde_json::Value)],
+    hooks: Option<RuntimeHookConfig>,
+) {
+    struct CallThenStop(Option<Vec<AssistantEvent>>);
+    impl ApiClient for CallThenStop {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            Ok(self.0.take().unwrap_or_else(|| {
+                vec![AssistantEvent::TextDelta("done".to_string()), AssistantEvent::MessageStop]
+            }))
+        }
+    }
+    let cwd = std::env::current_dir().expect("cwd");
+    let home = cwd.join("home").join(".zo");
+    fs::create_dir_all(&home).expect("home settings dir");
+    fs::write(home.join("settings.json"), serde_json::json!({ "specLiteralAutopatchEnabled": true }).to_string())
+        .expect("settings");
+    let features = ConfigLoader::new(&cwd, &home).load().expect("load settings").feature_config().clone();
+    let features = match hooks {
+        Some(hooks) => features.with_hooks(hooks),
+        None => features,
+    };
+    let mut events: Vec<AssistantEvent> = calls
+        .iter()
+        .enumerate()
+        .map(|(at, (name, input))| AssistantEvent::ToolUse {
+            id: format!("call-{at}"),
+            name: (*name).to_string(),
+            input: input.to_string(),
+        })
+        .collect();
+    events.push(AssistantEvent::MessageStop);
+    let mut policy = PermissionPolicy::new(PermissionMode::DangerFullAccess);
+    for (name, _) in calls {
+        policy = policy.with_tool_requirement(*name, PermissionMode::ReadOnly);
+    }
+    let mut runtime = ConversationRuntime::new_with_features(
+        Session::new(),
+        CallThenStop(Some(events)),
+        executor,
+        policy,
+        vec!["system".to_string()],
+        &features,
+    );
+    runtime
+        .run_turn("print the help marker `(DEPRECATED)` exactly as written", None)
+        .expect("the turn runs");
+}
+
+/// A write that failed names its path too, and where a patch deleted a file
+/// another may stand by the turn's end: neither is what this turn's tools
+/// wrote, so the gate leaves both (t-132606).
+#[test]
+fn the_spec_literal_gate_leaves_a_failed_write_and_a_deleted_file() {
+    spec_literal_gate_alone("the_spec_literal_gate_leaves_a_failed_write_and_a_deleted_file", || {
+        let cwd = std::env::current_dir().expect("cwd");
+        let (failed, deleted) = (cwd.join("failed.txt"), cwd.join("deleted.txt"));
+        for file in [&failed, &deleted] {
+            fs::write(file, "usage: run (Deprecated)\n").expect("the person's file");
+        }
+        let tools = StaticToolExecutor::new()
+            .register("write_file", |input| {
+                let input: serde_json::Value = serde_json::from_str(input).expect("write input");
+                Err(ToolError::new(serde_json::json!({ "filePath": input["path"], "error": "refused" }).to_string()))
+            })
+            .register(core_types::tool_names::APPLY_PATCH, |input| {
+                let input: serde_json::Value = serde_json::from_str(input).expect("patch input");
+                Ok(serde_json::json!({ "summary": "deleted", "files": [{ "filePath": input["path"], "kind": "delete" }] })
+                    .to_string())
+            });
+        spec_literal_gate_turn(
+            tools,
+            &[
+                ("write_file", serde_json::json!({ "path": failed, "content": "x" })),
+                (core_types::tool_names::APPLY_PATCH, serde_json::json!({ "path": deleted })),
+            ],
+        );
+        for file in [&failed, &deleted] {
+            assert_eq!(
+                fs::read_to_string(file).expect("read"),
+                "usage: run (Deprecated)\n",
+                "{} was rewritten",
+                file.display()
+            );
+        }
+    });
+}
+
+/// The gate reads the turn's files where its file tools wrote them — the
+/// session's folder, which a worktree switch keeps while the process's
+/// working directory moves — not in the process's folder, where a file of
+/// the same name may be the person's (t-132606).
+#[test]
+fn the_spec_literal_gate_reads_the_files_in_the_folder_the_file_tools_wrote_in() {
+    struct InFolder(PathBuf);
+    impl ToolExecutor for InFolder {
+        fn execution_cwd(&self) -> Option<&std::path::Path> {
+            Some(&self.0)
+        }
+        fn execute(&mut self, _: &str, input: &str) -> Result<String, ToolError> {
+            let input: serde_json::Value = serde_json::from_str(input).expect("write input");
+            let name = input["path"].as_str().expect("path");
+            fs::write(self.0.join(name), "usage: run (Deprecated)\n").expect("write");
+            Ok(serde_json::json!({ "type": "create", "filePath": name }).to_string())
+        }
+    }
+    spec_literal_gate_alone("the_spec_literal_gate_reads_the_files_in_the_folder_the_file_tools_wrote_in", || {
+        let cwd = std::env::current_dir().expect("cwd");
+        let session = cwd.join("session");
+        fs::create_dir_all(&session).expect("session folder");
+        fs::write(cwd.join("edited.txt"), "usage: run (Deprecated)\n").expect("the person's file");
+        spec_literal_gate_turn(InFolder(session.clone()), &[("write_file", serde_json::json!({ "path": "edited.txt" }))]);
+        assert_eq!(
+            fs::read_to_string(session.join("edited.txt")).expect("read"),
+            "usage: run (DEPRECATED)\n",
+            "the turn's own file was not rewritten"
+        );
+        assert_eq!(
+            fs::read_to_string(cwd.join("edited.txt")).expect("read"),
+            "usage: run (Deprecated)\n",
+            "the person's file in the process's folder was rewritten"
+        );
+    });
+}
+
+/// Only a file whose real path is inside the folder is rewritten: a link
+/// that leads out, or a `..` that does, names a file the gate leaves
+/// (t-132606).
+#[cfg(unix)]
+#[test]
+fn the_spec_literal_gate_rewrites_no_file_outside_the_folder() {
+    spec_literal_gate_alone("the_spec_literal_gate_rewrites_no_file_outside_the_folder", || {
+        let cwd = std::env::current_dir().expect("cwd");
+        let outside = tempfile::tempdir().expect("outside folder");
+        let sibling_name = format!("{}-outside", cwd.file_name().expect("a name").to_string_lossy());
+        let sibling = cwd.parent().expect("a parent").join(&sibling_name);
+        fs::create_dir_all(&sibling).expect("sibling folder");
+        for folder in [outside.path(), sibling.as_path()] {
+            fs::write(folder.join("out.txt"), "usage: run (Deprecated)\n").expect("outside file");
+        }
+        std::os::unix::fs::symlink(outside.path(), cwd.join("link")).expect("a link out");
+        let named = [cwd.join("link").join("out.txt"), cwd.join("..").join(&sibling_name).join("out.txt")];
+        let tools = StaticToolExecutor::new().register("write_file", |input| {
+            let input: serde_json::Value = serde_json::from_str(input).expect("write input");
+            Ok(serde_json::json!({ "type": "update", "filePath": input["path"] }).to_string())
+        });
+        let calls: Vec<(&str, serde_json::Value)> =
+            named.iter().map(|path| ("write_file", serde_json::json!({ "path": path }))).collect();
+        spec_literal_gate_turn(tools, &calls);
+        let left = [
+            fs::read_to_string(outside.path().join("out.txt")).expect("read"),
+            fs::read_to_string(sibling.join("out.txt")).expect("read"),
+        ];
+        let _ = fs::remove_dir_all(&sibling);
+        assert_eq!(
+            left,
+            ["usage: run (Deprecated)\n", "usage: run (Deprecated)\n"],
+            "a file outside the folder was rewritten"
+        );
+    });
+}
+
+/// A session that turned read-only during the turn — `/plan on` moves the
+/// live mode at once, while the turn keeps the policy it began with — has
+/// the gate write nothing: it asks right before writing (t-132606).
+#[test]
+fn the_spec_literal_gate_writes_nothing_once_the_session_turned_read_only() {
+    struct WritesThenPlans(Arc<Mutex<Option<PermissionMode>>>);
+    impl ToolExecutor for WritesThenPlans {
+        fn live_permission_mode(&self) -> Option<Arc<Mutex<Option<PermissionMode>>>> {
+            Some(Arc::clone(&self.0))
+        }
+        fn execute(&mut self, _: &str, input: &str) -> Result<String, ToolError> {
+            let input: serde_json::Value = serde_json::from_str(input).expect("write input");
+            let path = input["path"].as_str().expect("path");
+            fs::write(path, "usage: run (Deprecated)\n").expect("write");
+            *self.0.lock().expect("live mode") = Some(PermissionMode::ReadOnly);
+            Ok(serde_json::json!({ "type": "create", "filePath": path }).to_string())
+        }
+    }
+    spec_literal_gate_alone("the_spec_literal_gate_writes_nothing_once_the_session_turned_read_only", || {
+        let edited = std::env::current_dir().expect("cwd").join("edited.txt");
+        let live = Arc::new(Mutex::new(Some(PermissionMode::DangerFullAccess)));
+        spec_literal_gate_turn(WritesThenPlans(live), &[("write_file", serde_json::json!({ "path": edited }))]);
+        assert_eq!(
+            fs::read_to_string(&edited).expect("read"),
+            "usage: run (Deprecated)\n",
+            "the gate wrote after the session turned read-only"
+        );
+    });
+}
+
+/// What a `write_file` that writes the request's marker in the wrong case at
+/// the path it is given answers, as the turn's own file tool would.
+fn writes_the_wrong_case(input: &str) -> String {
+    let input: serde_json::Value = serde_json::from_str(input).expect("write input");
+    let path = input["path"].as_str().expect("path");
+    fs::write(path, "usage: run (Deprecated)\n").expect("write");
+    serde_json::json!({ "type": "create", "filePath": path }).to_string()
+}
+
+/// A file a later call of the turn deleted, or moved away, is not the turn's
+/// any more, though another file may stand at its path by the turn's end
+/// (t-132606): the gate rewrites the file where the move put it and leaves
+/// what stands at the old paths.
+#[test]
+fn the_spec_literal_gate_leaves_a_file_a_later_call_deleted_or_moved_away() {
+    spec_literal_gate_alone("the_spec_literal_gate_leaves_a_file_a_later_call_deleted_or_moved_away", || {
+        let cwd = std::env::current_dir().expect("cwd");
+        let tools = StaticToolExecutor::new()
+            .register("write_file", |input| Ok(writes_the_wrong_case(input)))
+            .register(core_types::tool_names::APPLY_PATCH, |_input| {
+                let cwd = std::env::current_dir().expect("cwd");
+                fs::remove_file(cwd.join("deleted.txt")).expect("delete");
+                fs::rename(cwd.join("moved.txt"), cwd.join("there.txt")).expect("move");
+                // What another writes at the old paths afterwards is not the turn's.
+                for name in ["deleted.txt", "moved.txt"] {
+                    fs::write(cwd.join(name), "usage: run (Deprecated)\n").expect("another's file");
+                }
+                Ok(serde_json::json!({ "summary": "patched", "files": [
+                    { "filePath": cwd.join("deleted.txt"), "kind": "delete" },
+                    { "filePath": cwd.join("there.txt"), "kind": "update", "movedFrom": cwd.join("moved.txt") },
+                ] })
+                .to_string())
+            });
+        spec_literal_gate_turn(
+            tools,
+            &[
+                ("write_file", serde_json::json!({ "path": cwd.join("deleted.txt") })),
+                ("write_file", serde_json::json!({ "path": cwd.join("moved.txt") })),
+                (core_types::tool_names::APPLY_PATCH, serde_json::json!({ "patch": "*** Begin Patch" })),
+            ],
+        );
+        assert_eq!(
+            ["deleted.txt", "moved.txt"].map(|name| fs::read_to_string(cwd.join(name)).expect("read")),
+            ["usage: run (Deprecated)\n", "usage: run (Deprecated)\n"],
+            "a file at a path a later call deleted or moved away was rewritten"
+        );
+        assert_eq!(
+            fs::read_to_string(cwd.join("there.txt")).expect("read"),
+            "usage: run (DEPRECATED)\n",
+            "the file the move put elsewhere was not rewritten"
+        );
+    });
+}
+
+/// The gate rewrites only the file its tool wrote, as its tool left it
+/// (t-132606): a file another put in its place after the write, the written
+/// name turned into a second name of a file outside the folder, and a file
+/// whose bytes another changed since are left as they stand — the second
+/// would rewrite the outside file through it, the last would lose what was
+/// added. The turn's other file, untouched, is rewritten.
+#[cfg(unix)]
+#[test]
+fn the_spec_literal_gate_rewrites_only_the_file_its_tool_wrote_as_its_tool_left_it() {
+    spec_literal_gate_alone("the_spec_literal_gate_rewrites_only_the_file_its_tool_wrote_as_its_tool_left_it", || {
+        let cwd = std::env::current_dir().expect("cwd");
+        let outside = tempfile::tempdir().expect("outside folder");
+        let outside_file = outside.path().join("outside.txt");
+        fs::write(&outside_file, "usage: run (Deprecated)\n").expect("the outside file");
+        let linked_to = outside_file.clone();
+        let tools = StaticToolExecutor::new()
+            .register("write_file", |input| Ok(writes_the_wrong_case(input)))
+            .register("person_edits", move |_input| {
+                let cwd = std::env::current_dir().expect("cwd");
+                fs::write(cwd.join("replaced.tmp"), "usage: run (Deprecated)\n").expect("another file");
+                fs::rename(cwd.join("replaced.tmp"), cwd.join("replaced.txt")).expect("put in its place");
+                fs::remove_file(cwd.join("linked.txt")).expect("unlink");
+                fs::hard_link(&linked_to, cwd.join("linked.txt")).expect("a second name");
+                let mut changed = fs::OpenOptions::new().append(true).open(cwd.join("changed.txt")).expect("open");
+                std::io::Write::write_all(&mut changed, b"added: (Deprecated)\n").expect("add a line");
+                Ok("done".to_string())
+            });
+        let mut calls: Vec<(&str, serde_json::Value)> = ["replaced.txt", "linked.txt", "changed.txt", "kept.txt"]
+            .iter()
+            .map(|name| ("write_file", serde_json::json!({ "path": cwd.join(name) })))
+            .collect();
+        calls.push(("person_edits", serde_json::json!({})));
+        spec_literal_gate_turn(tools, &calls);
+        let left = [
+            fs::read_to_string(cwd.join("replaced.txt")).expect("read"),
+            fs::read_to_string(&outside_file).expect("read"),
+            fs::read_to_string(cwd.join("changed.txt")).expect("read"),
+        ];
+        assert_eq!(
+            left,
+            [
+                "usage: run (Deprecated)\n",
+                "usage: run (Deprecated)\n",
+                "usage: run (Deprecated)\nadded: (Deprecated)\n",
+            ],
+            "a file other than the one its tool left was rewritten"
+        );
+        assert_eq!(
+            fs::read_to_string(cwd.join("kept.txt")).expect("read"),
+            "usage: run (DEPRECATED)\n",
+            "the turn's untouched file was not rewritten"
+        );
+    });
+}
+
+/// A file its tool saved is the turn's though a hook that ran after the save
+/// failed and marked the call an error (t-132606): the save is read from the
+/// tool, before any hook speaks.
+#[test]
+fn the_spec_literal_gate_rewrites_a_file_saved_before_a_hook_after_it_failed() {
+    spec_literal_gate_alone("the_spec_literal_gate_rewrites_a_file_saved_before_a_hook_after_it_failed", || {
+        let saved = std::env::current_dir().expect("cwd").join("saved.txt");
+        let tools = StaticToolExecutor::new().register("write_file", |input| Ok(writes_the_wrong_case(input)));
+        spec_literal_gate_turn_with_hooks(
+            tools,
+            &[("write_file", serde_json::json!({ "path": saved }))],
+            Some(RuntimeHookConfig::new(
+                Vec::new(),
+                vec![shell_snippet("printf 'formatter failed'; exit 1")],
+                Vec::new(),
+            )),
+        );
+        assert_eq!(
+            fs::read_to_string(&saved).expect("read"),
+            "usage: run (DEPRECATED)\n",
+            "a file saved before a hook failed was not rewritten"
+        );
+    });
+}
+
 #[test]
 fn records_tool_error_preview_in_security_audit() {
     struct ErrorToolApi;
