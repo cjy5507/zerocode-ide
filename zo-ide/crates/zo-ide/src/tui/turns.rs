@@ -85,7 +85,11 @@ pub struct Step {
     pub change: Option<(usize, usize)>,
     pub ok: bool,
     pub declined: bool,
-    /// `exit 101`, `failed`, `declined` — a failed step's own word.
+    /// Explicit factual outcome class when derived from a tool `Outcome`.
+    pub outcome: Option<super::tools::ToolOutcomeKind>,
+    /// Retry-matching key derived from the full tool call when available.
+    pub retry_key: Option<super::tools::RetryKey>,
+    /// `exit 101`, `failed`, `declined`, `not run`, `interrupted` — a non-ok step's word.
     pub failure: Option<String>,
     /// What a failed step said first: the row under it.
     pub error: Option<String>,
@@ -94,6 +98,116 @@ pub struct Step {
     pub result: Option<String>,
     pub started: Instant,
     pub took: Option<Duration>,
+}
+
+impl Step {
+    #[must_use]
+    pub fn outcome_kind(&self) -> super::tools::ToolOutcomeKind {
+        use super::tools::ToolOutcomeKind;
+        if let Some(kind) = self.outcome {
+            return kind;
+        }
+        if self.ok {
+            ToolOutcomeKind::Succeeded
+        } else if self.declined {
+            ToolOutcomeKind::NotRun
+        } else {
+            ToolOutcomeKind::Failed
+        }
+    }
+
+    #[must_use]
+    pub fn effective_retry_key(&self) -> super::tools::RetryKey {
+        self.retry_key
+            .unwrap_or_else(|| super::tools::RetryKey::from_step_fields(self.kind, &self.verb, &self.target))
+    }
+}
+
+/// Bounded factual outcome counts across a sequence of steps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StepSummary {
+    pub failed: usize,
+    pub not_run: usize,
+    pub interrupted: usize,
+    pub retried: usize,
+}
+
+impl StepSummary {
+    #[must_use]
+    pub const fn has_unresolved(self) -> bool {
+        self.failed > 0 || self.not_run > 0 || self.interrupted > 0
+    }
+}
+
+/// Summarize `steps` with matching-key retry resolution, returning both the
+/// factual counts and a per-step flag indicating whether an earlier non-ok
+/// step was later recovered by a matching retry success.
+#[must_use]
+pub fn summarize_steps(steps: &[Step]) -> (StepSummary, Vec<bool>) {
+    use super::tools::{RetryKey, ToolOutcomeKind};
+    const MAX_OPEN: usize = 16;
+
+    let mut summary = StepSummary::default();
+    let mut recovered = vec![false; steps.len()];
+    let mut open: Vec<(RetryKey, ToolOutcomeKind, Vec<usize>)> = Vec::new();
+    let mut overflow_failed = 0usize;
+    let mut overflow_not_run = 0usize;
+    let mut overflow_interrupted = 0usize;
+
+    for (idx, step) in steps.iter().enumerate() {
+        let kind = step.outcome_kind();
+        let key = step.effective_retry_key();
+        match kind {
+            ToolOutcomeKind::Succeeded => {
+                if !open.is_empty() {
+                    let mut matched = false;
+                    let mut pos = 0;
+                    while pos < open.len() {
+                        if open[pos].0 == key {
+                            for &step_idx in &open[pos].2 {
+                                recovered[step_idx] = true;
+                            }
+                            open.swap_remove(pos);
+                            matched = true;
+                        } else {
+                            pos += 1;
+                        }
+                    }
+                    if matched {
+                        summary.retried += 1;
+                    }
+                }
+            }
+            ToolOutcomeKind::Failed | ToolOutcomeKind::NotRun | ToolOutcomeKind::Interrupted => {
+                if let Some(entry) = open.iter_mut().find(|(k, knd, _)| *k == key && *knd == kind) {
+                    entry.2.push(idx);
+                } else if open.len() < MAX_OPEN {
+                    open.push((key, kind, vec![idx]));
+                } else {
+                    match kind {
+                        ToolOutcomeKind::Failed => overflow_failed += 1,
+                        ToolOutcomeKind::NotRun => overflow_not_run += 1,
+                        ToolOutcomeKind::Interrupted => overflow_interrupted += 1,
+                        ToolOutcomeKind::Succeeded => {}
+                    }
+                }
+            }
+        }
+    }
+
+    summary.failed = overflow_failed;
+    summary.not_run = overflow_not_run;
+    summary.interrupted = overflow_interrupted;
+    for (_, kind, indices) in open {
+        match kind {
+            ToolOutcomeKind::Failed => summary.failed += indices.len(),
+            ToolOutcomeKind::NotRun => summary.not_run += indices.len(),
+            ToolOutcomeKind::Interrupted => summary.interrupted += indices.len(),
+            ToolOutcomeKind::Succeeded => {}
+        }
+    }
+
+    (summary, recovered)
 }
 
 /// The work held since the last fold was committed.
@@ -265,6 +379,12 @@ impl TurnFold {
         *self = Self::default();
     }
 
+    /// The finished steps currently held by this fold.
+    #[must_use]
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
     /// How many steps the fold holds: the working row counts them
     /// ([`steps_word`]) with the calls still live.
     #[must_use]
@@ -272,10 +392,16 @@ impl TurnFold {
         self.steps.len()
     }
 
-    /// How many of the fold's steps failed — what its head row says.
+    /// Factual outcome summary for the steps held in this fold.
+    #[must_use]
+    pub fn summary(&self) -> StepSummary {
+        summarize_steps(&self.steps).0
+    }
+
+    /// How many of the fold's steps remain unresolved failures.
     #[must_use]
     pub fn failures(&self) -> usize {
-        failures(&self.steps)
+        self.summary().failed
     }
 
     /// Whether a blank row stands above the row at `at`: it opens a text that
@@ -652,8 +778,8 @@ fn call_row(lead: Vec<Span>, verb: &str, target: &str, address: bool, style: Sty
 /// ran — `Run(cat a.txt)`, the verb alone for a call with no target — cutting
 /// `target` before `)` and `tail` so the closing paren and `exit N`/`failed`
 /// always stay on the row (`avail` is the pane width minus the hung lead).
-fn failed_cell_spans(step: &Step, avail: usize) -> Vec<Span> {
-    let tail = step_tail(step, false, false);
+fn failed_cell_spans(step: &Step, avail: usize, recovered: bool) -> Vec<Span> {
+    let tail = step_tail_in(step, false, false, recovered);
     if step.target.is_empty() {
         let mut row = vec![Span::dim(step.verb.clone())];
         row.extend(tail);
@@ -685,12 +811,25 @@ fn failed_cell_spans(step: &Step, avail: usize) -> Vec<Span> {
 /// under the call's words, not beside them, in the viewport as in the fold.
 const WHY_INDENT: &str = "  ";
 
+fn why_style(step: &Step, recovered: bool) -> Style {
+    use super::tools::ToolOutcomeKind;
+    if recovered || step.declined {
+        return Style::new().dim();
+    }
+    if super::style::current().style == super::style::TuiStyle::Marks
+        && matches!(step.outcome_kind(), ToolOutcomeKind::NotRun | ToolOutcomeKind::Interrupted)
+    {
+        return Style::new().fg(palette::NOTICE_WARN).dim();
+    }
+    Style::new().fg(palette::TOOL_FAIL).dim()
+}
+
 /// The row under a failed step: what it said first.
 pub(super) fn why_row(step: &Step, width: usize) -> Option<Line> {
     let why = step.error.as_ref()?;
     let glyphs = super::style::glyphs();
     let lead = format!("{}{WHY_INDENT}", glyphs.result_rest);
-    Some(Line::new(vec![Span::raw(lead), Span::new(why.clone(), Style::new().fg(palette::TOOL_FAIL).dim())]).truncated(width))
+    Some(Line::new(vec![Span::raw(lead), Span::new(why.clone(), why_style(step, false))]).truncated(width))
 }
 
 /// `1 step`, `7 steps` — a fold's count, in its cell and on the working row,
@@ -706,11 +845,30 @@ pub fn steps_word(count: usize) -> String {
 /// `per_call` is the viewport's row of one call, which says what the call
 /// brought back; the fold's cell sums its steps up and does not.
 fn step_tail(step: &Step, quiet: bool, per_call: bool) -> Vec<Span> {
+    step_tail_in(step, quiet, per_call, false)
+}
+
+fn step_tail_in(step: &Step, quiet: bool, per_call: bool, recovered: bool) -> Vec<Span> {
     let tint = |color: Color| if quiet { Style::new().fg(color).dim() } else { Style::new().fg(color) };
     if !step.ok {
-        let word = step.failure.clone().unwrap_or_else(|| strings::TOOL_FAILED_RESULT.to_string());
-        let style = if step.declined { Style::new().dim() } else { tint(palette::TOOL_FAIL) };
-        return vec![Span::raw(RESULT_GAP), Span::new(word, style)];
+        let base = step.failure.clone().unwrap_or_else(|| strings::TOOL_FAILED_RESULT.to_string());
+        if recovered {
+            let word = format!("{base} · {}", strings::TOOL_RETRIED_RESULT);
+            return vec![Span::raw(RESULT_GAP), Span::dim(word)];
+        }
+        let style = if step.declined {
+            Style::new().dim()
+        } else if super::style::current().style == super::style::TuiStyle::Marks
+            && matches!(
+                step.outcome_kind(),
+                super::tools::ToolOutcomeKind::NotRun | super::tools::ToolOutcomeKind::Interrupted
+            )
+        {
+            tint(palette::NOTICE_WARN)
+        } else {
+            tint(palette::TOOL_FAIL)
+        };
+        return vec![Span::raw(RESULT_GAP), Span::new(base, style)];
     }
     if let Some((added, removed)) = step.change {
         let count = |color: Color| {
@@ -769,23 +927,25 @@ pub fn cell(steps: &[Step], width: usize, now: Instant) -> Vec<Line> {
     body.extend(edit_rows(steps));
     body.extend(run_rows(steps, avail));
     body.extend(other_row(steps));
-    // Keep failures visible in the fold, capping long failure runs like edits
+    let (summary, recovered) = summarize_steps(steps);
+    // Keep non-ok steps visible in the fold, capping long runs like edits
     // and passed commands while the full list stays behind `ctrl+o`.
-    let failed: Vec<&Step> = steps.iter().filter(|step| !step.ok).collect();
+    let failed: Vec<(usize, &Step)> = steps.iter().enumerate().filter(|(_, step)| !step.ok).collect();
     if failed.len() > NAMED_FAILURES {
         body.push(vec![Span::new(
             format!("… +{}", counted(failed.len() - NAMED_FAILURES, "earlier failure", "earlier failures")),
             Style::new().fg(palette::TOOL_FAIL).dim(),
         )]);
     }
-    for step in failed.iter().skip(failed.len().saturating_sub(NAMED_FAILURES)) {
-        body.push(failed_cell_spans(step, avail));
+    for (idx, step) in failed.iter().skip(failed.len().saturating_sub(NAMED_FAILURES)) {
+        let was_recovered = recovered[*idx];
+        body.push(failed_cell_spans(step, avail, was_recovered));
         if let Some(why) = step.error.as_ref() {
-            body.push(vec![Span::raw(WHY_INDENT), Span::new(why.clone(), Style::new().fg(palette::TOOL_FAIL).dim())]);
+            body.push(vec![Span::raw(WHY_INDENT), Span::new(why.clone(), why_style(step, was_recovered))]);
         }
     }
 
-    let mut out = vec![Line::empty(), Line::new(head_row(steps, column, now)).truncated(column)];
+    let mut out = vec![Line::empty(), Line::new(head_row(steps, summary, column, now)).truncated(column)];
     for (index, mut row) in body.into_iter().enumerate() {
         let lead = if index == 0 { glyphs.result_first } else { glyphs.result_rest };
         row.insert(0, Span::dim(lead));
@@ -795,45 +955,59 @@ pub fn cell(steps: &[Step], width: usize, now: Instant) -> Vec<Line> {
 }
 
 /// The row the work stands under while the turn runs — `⏺ Working · 3 steps`,
-/// with ` · 1 failed` once one has: the words and the order of the row the
-/// fold's cell opens with when the turn is said ([`cell`]), on the screen
-/// row it will be said on, so nothing moves then but the words. `steps` are
-/// the calls made so far, the running ones too. No clock and no spinner of
-/// its own: the working row counts the time, and the running call's row
-/// turns. Its mark is the look's cell mark (`⏺`, `•`): the done mark (`✓`)
-/// is the fold's to put there.
+/// with ` · 1 failed` / ` · 1 not run` / ` · 1 retried` once observed: the
+/// words and the order of the row the fold's cell opens with when the turn is
+/// said ([`cell`]), on the screen row it will be said on, so nothing moves
+/// then but the words.
 #[must_use]
-pub fn working_head(steps: usize, failed: usize, width: usize) -> Line {
+pub fn working_head_summary(steps: usize, summary: StepSummary, width: usize) -> Line {
     let column = super::style::current().reading_width(width);
     let mark = super::style::glyphs().answer.trim_end();
-    Line::new(head_spans(mark, Style::new().dim(), strings::WORKING.to_string(), steps, failed)).truncated(column)
+    Line::new(head_spans(mark, Style::new().dim(), strings::WORKING.to_string(), steps, summary)).truncated(column)
 }
 
-/// A head row's words: its mark, what was done, how many steps, how many of
-/// them failed.
-fn head_spans(mark: &str, style: Style, done: String, steps: usize, failed: usize) -> Vec<Span> {
+/// A head row's words: its mark, what was done, how many steps, and any
+/// factual outcome counts (unresolved failures, non-executions, interruptions,
+/// and recovered retries).
+fn head_spans(mark: &str, style: Style, done: String, steps: usize, summary: StepSummary) -> Vec<Span> {
     let mut head = vec![
         Span::new(mark.to_string(), style),
         Span::raw(" "),
         Span::bold(done),
         Span::dim(format!(" · {}", steps_word(steps))),
     ];
-    if failed > 0 {
-        head.push(Span::new(format!(" · {failed} failed"), Style::new().fg(palette::TOOL_FAIL)));
+    if summary.failed > 0 {
+        head.push(Span::new(format!(" · {} failed", summary.failed), Style::new().fg(palette::TOOL_FAIL)));
+    }
+    if summary.not_run > 0 {
+        head.push(Span::new(
+            format!(" · {} {}", summary.not_run, strings::TOOL_NOT_RUN_RESULT),
+            Style::new().fg(palette::NOTICE_WARN),
+        ));
+    }
+    if summary.interrupted > 0 {
+        head.push(Span::new(
+            format!(" · {} {}", summary.interrupted, strings::TOOL_INTERRUPTED_RESULT),
+            Style::new().fg(palette::NOTICE_WARN),
+        ));
+    }
+    if summary.retried > 0 {
+        head.push(Span::dim(format!(" · {} {}", summary.retried, strings::TOOL_RETRIED_RESULT)));
     }
     head
 }
 
-/// How many steps failed: a declined one did not fail, it was not run.
-fn failures(steps: &[Step]) -> usize {
-    steps.iter().filter(|step| !step.ok && !step.declined).count()
-}
-
 /// The cell's first row: how long the steps took and how many there were,
 /// and, where it fits, the key that shows them all.
-fn head_row(steps: &[Step], width: usize, now: Instant) -> Vec<Span> {
-    let failed = failures(steps);
-    let glyph_style = Style::new().fg(if failed > 0 { palette::TOOL_FAIL } else { palette::TOOL_OK }).bold();
+fn head_row(steps: &[Step], summary: StepSummary, width: usize, now: Instant) -> Vec<Span> {
+    let glyph_color = if summary.failed > 0 {
+        palette::TOOL_FAIL
+    } else if summary.not_run > 0 || summary.interrupted > 0 {
+        palette::NOTICE_WARN
+    } else {
+        palette::TOOL_OK
+    };
+    let glyph_style = Style::new().fg(glyph_color).bold();
     let seconds = steps
         .iter()
         .map(|step| step.started)
@@ -844,7 +1018,7 @@ fn head_row(steps: &[Step], width: usize, now: Instant) -> Vec<Span> {
     } else {
         strings::WORKED.to_string()
     };
-    let mut head = head_spans(super::style::glyphs().tool_done, glyph_style, worked, steps.len(), failed);
+    let mut head = head_spans(super::style::glyphs().tool_done, glyph_style, worked, steps.len(), summary);
     let hint = [Span::bold(strings::KEY_VIEW), Span::dim(strings::TO_EXPAND)];
     let used: usize = head.iter().map(Span::width).sum();
     let hint_width: usize = hint.iter().map(Span::width).sum();
@@ -991,6 +1165,8 @@ mod tests {
             change: None,
             ok: true,
             declined: false,
+            outcome: None,
+            retry_key: None,
             failure: None,
             error: None,
             result: None,

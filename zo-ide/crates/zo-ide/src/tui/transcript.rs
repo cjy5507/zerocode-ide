@@ -508,9 +508,30 @@ fn render_item(item: &Entry, width: usize, out: &mut Vec<Line>) {
             out.extend(wrap_line(&head, width, &Span::raw("  ")));
             // The reason this overlay exists: the committed cell folds this
             // body away, so print it whole.
-            if let Some(body) = output {
-                let marker = if *is_error { "  └ error " } else { "  └ " };
-                push_body(out, Span::dim(marker), body, width, Style::new().dim());
+            match output {
+                Some(body) => {
+                    let (marker, marker_style) = if *is_error {
+                        if super::tools::is_not_run_result(body, None) {
+                            ("  └ not run ", Style::new().fg(palette::NOTICE_WARN))
+                        } else if body == super::strings::TOOL_CALL_INTERRUPTED {
+                            ("  └ interrupted ", Style::new().fg(palette::NOTICE_WARN))
+                        } else {
+                            ("  └ error ", Style::new().fg(palette::TOOL_FAIL))
+                        }
+                    } else {
+                        ("  └ ", Style::new().dim())
+                    };
+                    push_body(out, Span::new(marker, marker_style), body, width, Style::new().dim());
+                }
+                None => {
+                    push_body(
+                        out,
+                        Span::new("  └ interrupted ", Style::new().fg(palette::NOTICE_WARN)),
+                        super::strings::TOOL_CALL_INTERRUPTED,
+                        width,
+                        Style::new().dim(),
+                    );
+                }
             }
         }
     }
@@ -833,5 +854,35 @@ mod tests {
         assert_eq!(transcript.key(ctrl('t')), Outcome::Close);
         assert_eq!(transcript.key(key(KeyCode::Esc)), Outcome::Close);
         assert_eq!(transcript.key(key(KeyCode::Down)), Outcome::Handled);
+    }
+
+    #[test]
+    fn tool_transcript_distinguishes_error_not_run_and_interrupted_while_keeping_raw_body() {
+        let items = vec![
+            ReplayItem::ToolCall {
+                name: "bash".into(),
+                input: "{\"command\":\"cargo test\"}".into(),
+                output: Some("test failed\n".into()),
+                is_error: true,
+            },
+            ReplayItem::ToolCall {
+                name: "write_file".into(),
+                input: "{\"path\":\"a.rs\"}".into(),
+                output: Some("Permission audit: active mode is read-only; required mode is workspace-write.".into()),
+                is_error: true,
+            },
+            ReplayItem::ToolCall {
+                name: "edit_file".into(),
+                input: "{\"path\":\"b.rs\"}".into(),
+                output: None,
+                is_error: true,
+            },
+        ];
+        let mut transcript = Transcript::new(&items, 100);
+        transcript.key(key(KeyCode::Home));
+        let shown = plain_text(&transcript.lines(100, 30)).join("\n");
+        assert!(shown.contains("└ error test failed"), "{shown}");
+        assert!(shown.contains("└ not run Permission audit:"), "{shown}");
+        assert!(shown.contains("└ interrupted interrupted before its result"), "{shown}");
     }
 }
