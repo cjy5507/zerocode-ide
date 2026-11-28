@@ -7499,6 +7499,9 @@ const ARTIFACT_TOKENS = Object.freeze({
   tierRail: "--artifact-tier-rail",
   listMin: "--artifact-list-min",
   gripStep: "--artifact-grip-step",
+  readerFirstBlocks: "--artifact-reader-first-blocks",
+  readerBatchBlocks: "--artifact-reader-batch-blocks",
+  readerTextSlice: "--artifact-reader-text-slice",
 });
 const ARTIFACT_KIND_GLYPH = Object.freeze({
   report: "ft-file-text",
@@ -7824,6 +7827,9 @@ function artifactTuning(view) {
     tierRail: read(ARTIFACT_TOKENS.tierRail, 1100),
     listMin: read(ARTIFACT_TOKENS.listMin, 240),
     gripStep: read(ARTIFACT_TOKENS.gripStep, 24),
+    readerFirstBlocks: read(ARTIFACT_TOKENS.readerFirstBlocks, 80),
+    readerBatchBlocks: read(ARTIFACT_TOKENS.readerBatchBlocks, 80),
+    readerTextSlice: read(ARTIFACT_TOKENS.readerTextSlice, 65536),
   };
   artifactTunings.set(view, tuning);
   return tuning;

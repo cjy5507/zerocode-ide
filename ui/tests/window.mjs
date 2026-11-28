@@ -56,6 +56,7 @@ import { testArtifactStage2 } from "./artifact-stage2.mjs";
 import { testArtifactFlow } from "./artifact-flow.mjs";
 import { testArtifactGeist } from "./artifact-geist.mjs";
 import { testArtifactSeams } from "./artifact-seams.mjs";
+import { testArtifactPress } from "./artifact-press.mjs";
 import { testAgentSupport } from "./agent-support.mjs";
 import { testCoordinatorDesk } from "./coordinator-desk.mjs";
 import { testQuotaWallChip } from "./quota-wall-chip.mjs";
@@ -769,6 +770,9 @@ suite("artifact-flow", ({ browser, origin, ok }) => testArtifactFlow(browser, or
 suite("artifact-geist", ({ browser, origin, ok }) => testArtifactGeist(browser, origin, ok));
 // 아티팩트의 이음매(2026-11-10): 접힌 사이드바의 「새 N」, 프로젝트의 띠, 카드의 「새」 · 프로젝트 · 지식, 읽는 칸의 지식 페이지.
 suite("artifact-seams", ({ browser, origin, ok }) => testArtifactSeams(browser, origin, ok));
+// 카드 하나를 누를 때 하는 일(t-134792): 서랍을 연 채 누름은 카드를 다시 입히지 않고 레이아웃을 읽지 않는다, 큰 본문은 앞부분 먼저,
+// 바뀌지 않은 다시 읽기는 아무것도 쓰지 않는다.
+suite("artifact-press", ({ browser, origin, ok }) => testArtifactPress(browser, origin, ok));
 suite("agent-support", ({ browser, origin, ok }) => testAgentSupport(browser, origin, ok));
 // The coordinator's desk above the task list (t-6588, docs/design/agent-board-round4.md).
 suite("coordinator-desk", ({ browser, origin, ok }) => testCoordinatorDesk(browser, origin, ok));
