@@ -24,7 +24,9 @@ import { REAL_WINDOW } from "./artifact-cards.mjs";
  * reader's text slices long. The backend answers every listing with fresh objects, as the IPC does. */
 function standPress(page) {
   return page.evaluate(async () => {
-    const now = Date.now();
+    // Two days back: a card of today says how long ago in words that move with the clock (「3분 전」), and a re-read that
+    // changed nothing must not be charged with a minute that passed. Older rows say a day and a time, which hold still.
+    const now = Date.now() - 2 * 24 * 60 * 60 * 1000;
     const minute = 60 * 1000;
     const words = "닫을 때 큐에 남은 일을 비우고 비운 수를 돌려준다 호출한 쪽은 그 수를 기록에 남긴다 ";
     const short = (title) => `# ${title}\n\n${words.repeat(4)}\n\n- 항목 하나 \`ui/shell-doc.js:12\`\n- 항목 둘\n`;
