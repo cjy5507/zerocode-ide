@@ -209,6 +209,9 @@ pub struct PermissionPolicy {
     /// Tools the active sub-turn phase forbids outright, regardless of mode or
     /// rules (see [`Self::begin_phase_tool_block`]).
     phase_blocked_tools: Vec<String>,
+    /// `cargo` verbs the active sub-turn phase runs as one simple shell
+    /// command (see [`Self::begin_phase_cargo_grant`]); empty outside one.
+    phase_cargo_verbs: Vec<String>,
     tool_requirements: BTreeMap<String, PermissionMode>,
     allow_rules: Vec<PermissionRule>,
     deny_rules: Vec<PermissionRule>,
@@ -232,6 +235,7 @@ impl PermissionPolicy {
             phase_clamp_base: None,
             read_only_hold: None,
             phase_blocked_tools: Vec::new(),
+            phase_cargo_verbs: Vec::new(),
             tool_requirements: BTreeMap::new(),
             allow_rules: Vec::new(),
             deny_rules: Vec::new(),
@@ -471,6 +475,35 @@ impl PermissionPolicy {
     /// Restore the list saved by [`Self::begin_phase_tool_block`].
     pub fn end_phase_tool_block(&mut self, saved: Vec<String>) {
         self.phase_blocked_tools = saved;
+    }
+
+    /// Let the active sub-turn phase run `cargo <verb>` for each of `verbs`
+    /// as ONE simple shell command (`simple_cargo_verb`) — no chaining,
+    /// pipe, substitution, redirection or pattern, so `cargo test && git
+    /// status` is not it (t-132606) — returning the prior list for
+    /// [`Self::end_phase_cargo_grant`] (so nested phases restore rather than
+    /// clear). It weighs as an allow rule does: a deny or ask rule decides
+    /// first, and ordered rules, when configured, decide alone.
+    pub fn begin_phase_cargo_grant(&mut self, verbs: &[&str]) -> Vec<String> {
+        std::mem::replace(
+            &mut self.phase_cargo_verbs,
+            verbs.iter().map(|verb| (*verb).to_string()).collect(),
+        )
+    }
+
+    /// Restore the list saved by [`Self::begin_phase_cargo_grant`].
+    pub fn end_phase_cargo_grant(&mut self, saved: Vec<String>) {
+        self.phase_cargo_verbs = saved;
+    }
+
+    /// Whether the active phase's cargo grant lets this shell call run.
+    fn phase_cargo_grant_allows(&self, tool_name: &str, input: &str) -> bool {
+        !self.phase_cargo_verbs.is_empty()
+            && is_shell_tool(tool_name)
+            && extract_bash_command(input)
+                .as_deref()
+                .and_then(simple_cargo_verb)
+                .is_some_and(|verb| self.phase_cargo_verbs.contains(&verb))
     }
 
     /// The phase-block denial for `tool_name`, if the active phase forbids it.
@@ -1032,7 +1065,8 @@ impl PermissionPolicy {
                 .map(|rule| deny_rule_reason(tool_name, &rule.raw)),
             ask: Self::find_matching_rule(&self.ask_rules, &tool, input)
                 .map(|rule| ask_rule_reason(tool_name, &rule.raw)),
-            allow: Self::find_matching_rule(&self.allow_rules, &tool, input).is_some(),
+            allow: Self::find_matching_rule(&self.allow_rules, &tool, input).is_some()
+                || self.phase_cargo_grant_allows(tool_name, input),
         }
     }
 }
@@ -1676,6 +1710,22 @@ fn extract_bash_command(input: &str) -> Option<String> {
     }
 }
 
+/// The verb of a shell command that is ONE simple `cargo` command — `cargo`
+/// itself, then the verb, as the shell will split them — and nothing more:
+/// no chaining, pipe, substitution, redirection, assignment, escape or line
+/// break ([`crate::bash_validation::literal_argv`]), and no pattern the
+/// shell could turn into other words, an option among them (t-132606).
+fn simple_cargo_verb(command: &str) -> Option<String> {
+    if command.contains(['*', '?', '[', ']']) {
+        return None;
+    }
+    let mut words = crate::bash_validation::literal_argv(command)?.into_iter();
+    if words.next()? != "cargo" {
+        return None;
+    }
+    words.next()
+}
+
 fn extract_permission_subject(input: &str) -> Option<String> {
     let parsed = serde_json::from_str::<Value>(input).ok();
     if let Some(Value::Object(object)) = parsed {
@@ -2085,6 +2135,85 @@ mod tests {
             }
             PermissionOutcome::Allow => panic!("bash should be denied under read-only"),
         }
+    }
+
+    /// A phase's cargo grant (t-132606) runs ONE simple `cargo` command of a
+    /// verb it lists — nothing chained or piped behind it, no other verb —
+    /// and weighs as an allow rule does: a deny rule still refuses, an ask
+    /// rule still asks, ordered rules decide alone, and the end of a nested
+    /// grant restores the one around it.
+    #[test]
+    fn a_phase_cargo_grant_runs_one_simple_command_and_weighs_as_an_allow_rule() {
+        let mut policy = PermissionPolicy::new(PermissionMode::ReadOnly)
+            .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
+            .with_permission_rules(&RuntimePermissionRuleConfig::new(
+                Vec::new(),
+                vec!["bash(cargo build*)".to_string()],
+                vec!["bash(cargo fmt*)".to_string()],
+            ));
+        let outer = policy.begin_phase_cargo_grant(&["test", "build", "fmt"]);
+        assert!(outer.is_empty());
+        assert_eq!(
+            policy.authorize("bash", "cargo test -p x", None),
+            PermissionOutcome::Allow
+        );
+        for not_granted in [
+            "cargo check",
+            "cargo test; ls",
+            "cargo test | tail",
+            "cargo test-x",
+        ] {
+            assert!(
+                matches!(
+                    policy.authorize("bash", not_granted, None),
+                    PermissionOutcome::Deny { .. }
+                ),
+                "{not_granted} ran under a grant of one simple test, build or fmt"
+            );
+        }
+        assert!(
+            matches!(
+                policy.authorize("bash", "cargo build", None),
+                PermissionOutcome::Deny { reason } if reason.contains("denied by rule")
+            ),
+            "a deny rule refuses what the grant lists"
+        );
+        let mut prompter = RecordingPrompter {
+            seen: Vec::new(),
+            allow: false,
+        };
+        let _ = policy.authorize("bash", "cargo fmt", Some(&mut prompter));
+        assert_eq!(prompter.seen.len(), 1, "an ask rule asks about what the grant lists");
+
+        let inner = policy.begin_phase_cargo_grant(&["check"]);
+        assert_eq!(policy.authorize("bash", "cargo check", None), PermissionOutcome::Allow);
+        policy.end_phase_cargo_grant(inner);
+        assert_eq!(
+            policy.authorize("bash", "cargo test", None),
+            PermissionOutcome::Allow,
+            "the grant around a nested one stands again at its end"
+        );
+        policy.end_phase_cargo_grant(outer);
+        assert!(matches!(
+            policy.authorize("bash", "cargo test", None),
+            PermissionOutcome::Deny { .. }
+        ));
+
+        let mut ordered = PermissionPolicy::new(PermissionMode::ReadOnly)
+            .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
+            .with_permission_rules(
+                &RuntimePermissionRuleConfig::new(Vec::new(), Vec::new(), Vec::new())
+                    .with_rules(vec!["bash(ls *)=allow".to_string()]),
+            );
+        let saved = ordered.begin_phase_cargo_grant(&["test"]);
+        assert!(
+            matches!(
+                ordered.authorize("bash", "cargo test", None),
+                PermissionOutcome::Deny { .. }
+            ),
+            "ordered rules decide alone"
+        );
+        ordered.end_phase_cargo_grant(saved);
     }
 
     /// t-117004: a `/goal` or `/loop` run started without `--allow-writes`

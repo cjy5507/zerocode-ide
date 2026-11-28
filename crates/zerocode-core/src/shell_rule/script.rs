@@ -54,12 +54,16 @@ pub(crate) struct Command {
     /// a `$X` in the body) — the words above never show it.
     pub(crate) filled: bool,
     /// A here-document of it may end where the shell, not this reader, finds
-    /// its end (t-132606): its end word holds a `$` or a backtick, which the
-    /// shell keeps as letters or decodes (`<<"$X"` ends at a line `$X`,
-    /// `<<$'E\x4fF'` at `EOF`), or an unquoted body has a line ending in a
-    /// backslash, which the shell joins to the next before it compares (`E\`
-    /// and `OF` end at `EOF`). What stands after that end may be read here as
-    /// the body, and run there as commands.
+    /// its end, or expand where this reader reads letters (t-132606): its end
+    /// word holds a `$` or a backtick, which the shell keeps as letters or
+    /// decodes (`<<"$X"` ends at a line `$X`, `<<$'E\x4fF'` at `EOF`), or a
+    /// line continuation, which the shell takes out before it reads the word
+    /// (`E\⏎OF` is the unquoted `EOF`, so its body expands); an unquoted body
+    /// has a line ending in a backslash, which the shell joins to the next
+    /// before it compares (`E\` and `OF` end at `EOF`); or a carriage return
+    /// stands on its line or in its body, which the shell keeps as a letter
+    /// (`<<EOF␍` ends at the line `EOF␍`). What stands after that end may be
+    /// read here as the body, and run there as commands.
     pub(crate) here_unread: bool,
 }
 
@@ -86,6 +90,10 @@ pub(crate) struct Word {
     /// here: a `$'…'` escape past `\n`, `\t` and the quotes (`$'\x2d'` runs
     /// as `-`), or a `$"…"` the locale may translate.
     pub(crate) unread: bool,
+    /// It holds a line continuation outside quotes — a backslash and the
+    /// newline after it, which the shell takes out before it reads the word
+    /// (t-132606): `E\⏎OF` is the unquoted word `EOF`.
+    pub(crate) continued: bool,
     /// Where it stands, in characters of the text its reader read — the
     /// command itself for a word of the command's own.
     pub(crate) at: std::ops::Range<usize>,
@@ -142,6 +150,8 @@ struct Pending {
     quoted: bool,
     /// `<<-`: leading tabs are taken off each line.
     strip_tabs: bool,
+    /// Where its `<<` stands.
+    opened: usize,
     /// Which command of the pipeline being read it belongs to.
     command: usize,
 }
@@ -301,6 +311,7 @@ impl Reader<'_> {
     /// `<`, `>`, `>>`, `>&`, `<&`, `<>`, `>|`, `<<<`, `<<`, `<<-`, and the
     /// process substitutions `<(` / `>(`.
     fn redirection(&mut self, command: &mut Command, pending: &mut Vec<Pending>, at: usize) {
+        let opened = self.at;
         let first = self.peek().unwrap_or('>');
         self.at += 1;
         if self.peek() == Some('(') {
@@ -328,14 +339,18 @@ impl Reader<'_> {
             // The end word is only unquoted by the shell, never expanded: its
             // letters as written, quotes taken off. A `$` or a backtick in it
             // the shell keeps as letters or decodes, so where it ends is not
-            // read here (t-132606).
+            // read here (t-132606). A line continuation in it the shell takes
+            // out before it reads the word, so no backslash is left to quote
+            // it: `E\⏎OF` is the unquoted `EOF`, whose body expands, where the
+            // backslash here would read as quoting.
             let word = self.word();
             let written: String = self.chars[word.at.clone()].iter().collect();
-            command.here_unread |= written.contains(['$', '`']);
+            command.here_unread |= written.contains(['$', '`']) || word.continued;
             pending.push(Pending {
                 delimiter: word.text,
                 quoted: written.contains(['\'', '"', '\\']),
                 strip_tabs,
+                opened,
                 command: at,
             });
             return;
@@ -361,11 +376,17 @@ impl Reader<'_> {
 
     /// Read the bodies of the here-documents opened on the line just ended.
     fn read_heredocs(&mut self, pending: &mut Vec<Pending>, pipeline: &mut Pipeline) {
+        // Just past the newline that ended the line they were opened on.
+        let line_end = self.at;
         for doc in pending.drain(..) {
             let mut body = String::new();
             // An unquoted body's line that ends in a backslash is joined to
             // the next before the shell compares it with the end word.
             let mut joined = false;
+            // The shell keeps a carriage return as a letter, where this
+            // reader takes it for a blank (t-132606): written with CR LF line
+            // ends, `<<EOF` ends at the line `EOF␍` there and runs on here.
+            let mut carriage = self.chars[doc.opened..line_end].contains(&'\r');
             while self.peek().is_some() {
                 let start = self.at;
                 while self.peek().is_some_and(|c| c != '\n') {
@@ -375,6 +396,7 @@ impl Reader<'_> {
                 if self.peek().is_some() {
                     self.at += 1;
                 }
+                carriage |= line.contains('\r');
                 let compared = if doc.strip_tabs {
                     line.trim_start_matches('\t')
                 } else {
@@ -400,7 +422,7 @@ impl Reader<'_> {
                 pipeline.push(Command::default());
                 pipeline.len() - 1
             };
-            pipeline[at].here_unread |= joined;
+            pipeline[at].here_unread |= joined || carriage;
             pipeline[at].filled |= expanded.expands();
             pipeline[at].nested.extend(expanded.subs);
             pipeline[at].here.push(body);
@@ -437,7 +459,10 @@ impl Reader<'_> {
                 '\\' => {
                     self.at += 1;
                     match self.peek() {
-                        Some('\n') => self.at += 1,
+                        Some('\n') => {
+                            self.at += 1;
+                            word.continued = true;
+                        }
                         Some(escaped) => {
                             word.text.push(escaped);
                             self.at += 1;

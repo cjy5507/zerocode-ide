@@ -236,6 +236,61 @@ fn an_unquoted_here_document_line_ending_in_a_backslash_is_not_proven() {
     assert!(proven_read_only("cat <<'EOF'\nE\\\nOF\nEOF"));
 }
 
+/// The shell takes a line continuation — a backslash and a newline outside
+/// quotes — out of a here-document's end word before it reads the word
+/// (t-132606): `E\⏎OF` and `EOF\⏎` are the unquoted word `EOF`, so the body
+/// expands and what it substitutes runs, where this reader took the
+/// backslash for quoting. Such an end word is not proven; a continuation
+/// inside quotes, or before the end word, leaves the word as it reads.
+#[test]
+fn a_here_document_whose_end_word_continues_a_line_is_not_proven() {
+    for unproven in [
+        "cat <<E\\\nOF\n$(touch x)\nEOF\n",
+        "cat <<EOF\\\n\n$(touch x)\nEOF\n",
+        "cat <<-E\\\nOF\n$(touch x)\nEOF\n",
+    ] {
+        assert!(
+            !proven_read_only(unproven),
+            "{unproven:?} was proven read-only"
+        );
+    }
+    for proven in [
+        "cat <<\"E\\\nOF\"\n$(touch x)\nEOF\n",
+        "cat <<\\\nEOF\nplain\nEOF\n",
+    ] {
+        assert!(
+            proven_read_only(proven),
+            "{proven:?} was not proven read-only"
+        );
+    }
+}
+
+/// The shell keeps a carriage return as a letter (t-132606): a
+/// here-document written with CR LF line ends has `EOF␍` for its end word
+/// and ends at the line `EOF␍`, where this reader took the CR for a blank,
+/// read `EOF`, and read the commands after that line as the body. A
+/// here-document with a carriage return on its line or in its body is not
+/// proven; the same here-document with LF line ends is.
+#[test]
+fn a_here_document_with_a_carriage_return_is_not_proven() {
+    for unproven in [
+        "cat <<EOF\r\nhi\r\nEOF\r\ntouch x\r\n",
+        "cat <<'EOF'\r\nhi\r\nEOF\r\ntouch x\r\n",
+        "cat <<EOF\nhi\r\nEOF\n",
+    ] {
+        assert!(
+            !proven_read_only(unproven),
+            "{unproven:?} was proven read-only"
+        );
+    }
+    for proven in ["cat <<EOF\nhi\nEOF\n", "cat <<'EOF'\nhi\nEOF\n"] {
+        assert!(
+            proven_read_only(proven),
+            "{proven:?} was not proven read-only"
+        );
+    }
+}
+
 /// A redirection the shell fills in stays with its command when the command
 /// names no program (t-132606): `< $FILE` alone is not proven.
 #[test]

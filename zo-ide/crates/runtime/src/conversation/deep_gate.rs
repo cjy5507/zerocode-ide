@@ -42,7 +42,7 @@ use crate::permission::PermissionPrompter as AsyncPermissionPrompter;
 use crate::session::{ContentBlock, ConversationMessage, MessageRole};
 use crate::usage::TokenUsage;
 use crate::{BashCommandInput, PermissionMode, execute_bash};
-use crate::permissions::TemporaryAllowGrant;
+use crate::permissions::{PermissionPolicy, TemporaryAllowGrant};
 
 use super::{build_turn_end_hook_context, changed_files_snapshot_async};
 
@@ -1665,55 +1665,50 @@ fn reactive_retry_prompt(task: &str, repair: &str) -> String {
     )
 }
 
-/// The read-only `bash` inspection commands permitted during a write-capable
-/// session's PLAN/VERIFY phases (see `deep_subturn`). Single owner of the
-/// allowlist. Each entry is an OpenCode-style `tool(<glob>)` allow rule matched
-/// against the tool's permission subject — `bash(<glob>)` against the command,
-/// and `Cargo(<verb>)` against the typed `action` so the shell-free `Cargo`
-/// tool gets the same read-only inspection relaxation as `bash "cargo …"`.
-/// Restricted to inspection verbs (build, status, search, read); destructive
-/// `bash` outside these stays gated by `bash`'s `DangerFullAccess` requirement.
-/// A glob `*` can still span shell chaining, so this is a pragmatic relaxation
-/// for a user-initiated full-access session's read-only phases, not a sandbox.
+/// The `cargo` verbs a write-capable session's PLAN/VERIFY phases run though
+/// the read-only proof never proves cargo (it writes `target/`), because a
+/// phase that checks a change needs them (see `deep_subturn`). Single owner
+/// of the list. A shell command runs in such a phase when the read-only proof
+/// proves it — the rule a read-only session runs by, so git, a command
+/// chained, piped or redirected behind a read, and `find -delete` are refused
+/// there as they are in that session (t-132606) — or when it is ONE simple
+/// `cargo` command of a verb listed here
+/// ([`PermissionPolicy::begin_phase_cargo_grant`]).
+const READ_ONLY_PHASE_CARGO_VERBS: &[&str] =
+    &["check", "test", "clippy", "fmt", "build", "metadata"];
+
+/// The allow rules a write-capable session's PLAN/VERIFY phases add for the
+/// shell-free `Cargo` tool, matched against its typed `action`. `Cargo`
+/// requires `WorkspaceWrite` (it writes `target/`), so under a downgraded
+/// `ReadOnly` phase it is denied unless explicitly allowed here — the
+/// relaxation `READ_ONLY_PHASE_CARGO_VERBS` grants the shell form.
+/// Subjects are the discrete `action` verb (see `extract_permission_subject`),
+/// so each rule names one verb. Inspection verbs only: `run`/`build` (which
+/// execute arbitrary or heavier writes) stay gated.
 #[must_use]
-pub fn read_only_bash_allow_rules() -> &'static [&'static str] {
-    &[
-        "bash(cargo check*)",
-        "bash(cargo test*)",
-        "bash(cargo clippy*)",
-        "bash(cargo fmt*)",
-        "bash(cargo build*)",
-        "bash(cargo metadata*)",
-        "bash(git status*)",
-        "bash(git diff*)",
-        "bash(git log*)",
-        "bash(git show*)",
-        "bash(git branch*)",
-        "bash(pwd)",
-        "bash(diff *)",
-        "bash(ls *)",
-        "bash(ls)",
-        "bash(cat *)",
-        "bash(rg *)",
-        "bash(grep *)",
-        "bash(find *)",
-        "bash(head *)",
-        "bash(tail *)",
-        "bash(wc *)",
-        "bash(echo *)",
-        // Typed-action equivalents of the read-only `cargo` verbs above. `Cargo`
-        // requires WorkspaceWrite (it writes `target/`), so under a downgraded
-        // ReadOnly phase it is denied unless explicitly allowed here — the same
-        // relaxation the `bash(cargo …)` rules grant the shell form. Subjects
-        // are the discrete `action` verb (see `extract_permission_subject`), so
-        // each rule names one verb. Inspection verbs only: `run`/`build` (which
-        // execute arbitrary or heavier writes) stay gated. `Git` is already
-        // ReadOnly, so it needs no scoped grant.
-        "Cargo(check)",
-        "Cargo(test)",
-        "Cargo(clippy)",
-        "Cargo(fmt)",
-    ]
+pub fn read_only_phase_allow_rules() -> &'static [&'static str] {
+    &["Cargo(check)", "Cargo(test)", "Cargo(clippy)", "Cargo(fmt)"]
+}
+
+/// What a write-capable session's PLAN/VERIFY phase adds to its read-only
+/// clamp, held so the phase's end takes back exactly that.
+struct ReadOnlyPhaseGrant {
+    cargo_tool: TemporaryAllowGrant,
+    prior_cargo_verbs: Vec<String>,
+}
+
+impl ReadOnlyPhaseGrant {
+    fn install(policy: &mut PermissionPolicy) -> Self {
+        Self {
+            cargo_tool: policy.add_temporary_allow_rules(read_only_phase_allow_rules()),
+            prior_cargo_verbs: policy.begin_phase_cargo_grant(READ_ONLY_PHASE_CARGO_VERBS),
+        }
+    }
+
+    fn remove(self, policy: &mut PermissionPolicy) {
+        policy.end_phase_cargo_grant(self.prior_cargo_verbs);
+        policy.remove_temporary_allow_rules(self.cargo_tool);
+    }
 }
 
 /// Harvest the newest distinct, valid tool-produced images from one EXEC leg.
@@ -1791,7 +1786,7 @@ fn guard_verify_image(media_type: &str, data: &str) -> Option<(String, String)> 
 struct DeepSubturnPermissionGuard<'a, C, T> {
     runtime: &'a mut ConversationRuntime<C, T>,
     saved_mode: PermissionMode,
-    bash_grant: Option<TemporaryAllowGrant>,
+    phase_grant: Option<ReadOnlyPhaseGrant>,
     /// Prior conversation messages while a cross-model VERIFY or swapped EXEC
     /// runs on an isolated packet. Drop appends the leg's messages back so the
     /// existing parsing and rendering seams remain unchanged.
@@ -1843,18 +1838,16 @@ impl<'a, C, T> DeepSubturnPermissionGuard<'a, C, T> {
         // for a permission the session already has.
         let saved_mode = runtime.permission_policy.begin_phase_clamp(mode);
         // When this phase downgrades a write-capable base mode to ReadOnly (the
-        // PLAN/VERIFY phases of a full-access `/goal`/`/loop` turn), grant a
-        // small read-only `bash` allowlist so inspection commands (cargo / git
-        // status / rg ...) are not denied with the confusing "requires
-        // danger-full-access; current mode is read-only". Removed by Drop, so a
-        // cancelled sub-turn cannot leak the transient allowlist.
-        let bash_grant = (mode == PermissionMode::ReadOnly
+        // PLAN/VERIFY phases of a full-access `/goal`/`/loop` turn), let it run
+        // one simple `cargo` check besides what the read-only proof proves
+        // (`rg …`, `ls …`), so checking a change is not denied with the
+        // confusing "requires danger-full-access; current mode is read-only".
+        // Git and chained commands stay refused, as in a read-only session
+        // (t-132606). Removed by Drop, so a cancelled sub-turn cannot leak the
+        // transient grant.
+        let phase_grant = (mode == PermissionMode::ReadOnly
             && saved_mode.satisfies(PermissionMode::WorkspaceWrite))
-        .then(|| {
-            runtime
-                .permission_policy
-                .add_temporary_allow_rules(read_only_bash_allow_rules())
-        });
+        .then(|| ReadOnlyPhaseGrant::install(&mut runtime.permission_policy));
         // Leg-scoped client swap. Marking the leg flag makes the
         // quota-fallback override defer to the swapped client for the
         // duration of this sub-turn (restored in Drop alongside the client
@@ -1941,7 +1934,7 @@ impl<'a, C, T> DeepSubturnPermissionGuard<'a, C, T> {
         Self {
             runtime,
             saved_mode,
-            bash_grant,
+            phase_grant,
             saved_isolated_messages,
             saved_async_client,
             swapped,
@@ -2009,10 +2002,8 @@ impl<C, T> Drop for DeepSubturnPermissionGuard<'_, C, T> {
             Arc::make_mut(&mut prior).extend(leg_messages.iter().cloned());
             self.runtime.session.messages = prior;
         }
-        if let Some(grant) = self.bash_grant.take() {
-            self.runtime
-                .permission_policy
-                .remove_temporary_allow_rules(grant);
+        if let Some(grant) = self.phase_grant.take() {
+            grant.remove(&mut self.runtime.permission_policy);
         }
         if let Some(prior) = self.saved_async_client.take() {
             self.runtime.async_api_client = prior;
@@ -4944,10 +4935,10 @@ mod tests {
 
     #[test]
     fn read_only_allow_rules_unblock_typed_cargo_inspection_not_writes() {
-        // End-to-end: the exact rule set `deep_subturn` injects must let the
+        // End-to-end: exactly what `deep_subturn` grants must let the
         // shell-free `Cargo` typed tool run inspection verbs under a downgraded
         // ReadOnly phase (the deep VERIFY denial), while `run`/`build` and other
-        // write tools stay gated — matching the `bash(cargo …)` relaxation.
+        // write tools stay gated — matching the shell form's `cargo` grant.
         use crate::permissions::PermissionOutcome;
 
         let mut policy = crate::PermissionPolicy::new(crate::PermissionMode::ReadOnly)
@@ -4955,7 +4946,7 @@ mod tests {
             .with_tool_requirement("bash", crate::PermissionMode::DangerFullAccess)
             .with_tool_requirement("write_file", crate::PermissionMode::WorkspaceWrite);
 
-        let grant = policy.add_temporary_allow_rules(read_only_bash_allow_rules());
+        let grant = ReadOnlyPhaseGrant::install(&mut policy);
 
         // Typed inspection verbs are now allowed…
         for verb in ["check", "test", "clippy", "fmt"] {
@@ -4989,9 +4980,13 @@ mod tests {
         ));
 
         // No leak once the phase restores.
-        policy.remove_temporary_allow_rules(grant);
+        grant.remove(&mut policy);
         assert!(matches!(
             policy.authorize("Cargo", r#"{"action":"test"}"#, None),
+            PermissionOutcome::Deny { .. }
+        ));
+        assert!(matches!(
+            policy.authorize("bash", r#"{"command":"cargo test --all"}"#, None),
             PermissionOutcome::Deny { .. }
         ));
     }
@@ -8107,39 +8102,168 @@ mod tests {
         );
     }
 
+    /// A write-capable session's PLAN/VERIFY phase — the read-only clamp the
+    /// reactive VERIFY shares with plan-first — runs what the read-only proof
+    /// proves and one simple `cargo` command of a listed verb, and nothing
+    /// else (t-132606). Git, a command chained, piped or redirected behind a
+    /// read or a `cargo` verb, and `find -delete` are refused there unasked,
+    /// as a read-only session refuses them, where the phase's glob rules
+    /// (`bash(git diff*)`, `bash(ls *)`, `bash(cargo test*)`, …) used to run
+    /// them. The verifier still never edits, and once the phase ends the
+    /// session's own mode decides again: a workspace-write session asks
+    /// about git.
+    #[allow(clippy::too_many_lines)] // one table of the phase's commands, under both write-capable modes
     #[test]
-    fn reactive_verify_uses_same_read_only_allowlist_as_plan_first() {
-        // Fix A routes the reactive VERIFY through `deep_subturn(.., ReadOnly, ..)`
-        // exactly like plan-first, so the verifier inspects but never mutates.
-        // The end-to-end ReadOnly downgrade is exercised by the live integration
-        // test; here we pin the invariant that downgrade relies on — the scoped
-        // grant `deep_subturn` injects unblocks read-only inspection while every
-        // write-class tool stays denied under ReadOnly.
-        use crate::permissions::PermissionOutcome;
+    fn a_read_only_phase_runs_only_proven_reads_and_one_simple_cargo_command() {
+        use crate::conversation::StaticToolExecutor;
+        use crate::permissions::{
+            PermissionOutcome, PermissionPromptDecision, PermissionPrompter, PermissionRequest,
+        };
+        use crate::session::Session;
 
-        let mut policy = crate::PermissionPolicy::new(crate::PermissionMode::ReadOnly)
-            .with_tool_requirement("bash", crate::PermissionMode::DangerFullAccess)
-            .with_tool_requirement("write_file", crate::PermissionMode::WorkspaceWrite)
-            .with_tool_requirement("edit_file", crate::PermissionMode::WorkspaceWrite);
-        let grant = policy.add_temporary_allow_rules(read_only_bash_allow_rules());
-
-        // Read-only inspection (git diff) the verifier needs is permitted by the
-        // scoped grant `deep_subturn` injects…
-        assert_eq!(
-            policy.authorize("bash", r#"{"command":"git diff"}"#, None),
-            PermissionOutcome::Allow
-        );
-        // …but the verifier can never edit or delete files.
-        for tool in ["write_file", "edit_file"] {
-            assert!(
-                matches!(
-                    policy.authorize(tool, r#"{"path":"a.rs","content":"x"}"#, None),
-                    PermissionOutcome::Deny { .. }
-                ),
-                "{tool} must stay denied during the read-only VERIFY phase"
-            );
+        struct NoopApiClient;
+        impl crate::conversation::ApiClient for NoopApiClient {
+            fn stream(
+                &mut self,
+                _request: crate::conversation::ApiRequest,
+            ) -> Result<Vec<crate::conversation::AssistantEvent>, crate::conversation::RuntimeError>
+            {
+                unreachable!("guard construction must not call the client")
+            }
         }
-        policy.remove_temporary_allow_rules(grant);
+        // Says no to every question, and keeps the command it was asked about.
+        #[derive(Default)]
+        struct Asked(Vec<String>);
+        impl PermissionPrompter for Asked {
+            fn decide(&mut self, request: &PermissionRequest) -> PermissionPromptDecision {
+                let input: serde_json::Value =
+                    serde_json::from_str(&request.input).unwrap_or_default();
+                self.0.push(
+                    input["command"]
+                        .as_str()
+                        .unwrap_or(request.input.as_str())
+                        .to_string(),
+                );
+                PermissionPromptDecision::Deny {
+                    reason: "no".to_string(),
+                }
+            }
+        }
+        fn bash(command: &str) -> String {
+            json!({ "command": command }).to_string()
+        }
+        let refused = [
+            "git diff",
+            "git status",
+            "git log -1",
+            "git show HEAD",
+            "git branch",
+            "ls && git status",
+            "ls -la; rm -rf x",
+            "ls; rm -rf x",
+            "cat src/lib.rs; git status",
+            "find . -delete",
+            "find . -name a.rs -exec git status \\;",
+            "echo x > src/lib.rs",
+            "cargo test && git status",
+            "cargo test 2>&1 | tail",
+            "cargo test > out.txt",
+            "cargo test $(git status)",
+            "cargo test *",
+            "cargo test-x",
+            "cargo run",
+            "RUSTC_WRAPPER=./x cargo test",
+        ];
+        let allowed = [
+            "ls -la",
+            "cat src/lib.rs",
+            "rg -n 'fn main' src",
+            "grep -n foo src/lib.rs",
+            "head -n 5 src/lib.rs",
+            "ls && cat src/lib.rs",
+            "cargo test",
+            "cargo test -p runtime --lib -- --exact a::b",
+            "cargo check --all-targets",
+            "cargo clippy --all-targets -- -D warnings",
+            "cargo fmt --all -- --check",
+            "cargo build -p runtime",
+            "cargo metadata --format-version 1 --no-deps",
+        ];
+
+        for base in [PermissionMode::WorkspaceWrite, PermissionMode::DangerFullAccess] {
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                NoopApiClient,
+                StaticToolExecutor::new(),
+                crate::PermissionPolicy::new(base)
+                    .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
+                    .with_tool_requirement("write_file", PermissionMode::WorkspaceWrite)
+                    .with_tool_requirement("edit_file", PermissionMode::WorkspaceWrite),
+                vec!["system".to_string()],
+            );
+            {
+                let guard = DeepSubturnPermissionGuard::new(
+                    &mut runtime,
+                    PermissionMode::ReadOnly,
+                    SubturnClient::Native,
+                    DeepSubturnPhase::Verify,
+                );
+                let policy = &guard.runtime.permission_policy;
+                let mut asked = Asked::default();
+                let ran: Vec<&str> = refused
+                    .into_iter()
+                    .filter(|command| {
+                        policy.authorize("bash", &bash(command), Some(&mut asked))
+                            == PermissionOutcome::Allow
+                    })
+                    .collect();
+                assert!(
+                    ran.is_empty(),
+                    "a {base:?} session's read-only phase ran these unasked: {ran:?}"
+                );
+                assert!(
+                    asked.0.is_empty(),
+                    "a {base:?} session's read-only phase asked about {:?}",
+                    asked.0
+                );
+                let stopped: Vec<&str> = allowed
+                    .into_iter()
+                    .filter(|command| {
+                        policy.authorize("bash", &bash(command), Some(&mut asked))
+                            != PermissionOutcome::Allow
+                    })
+                    .collect();
+                assert!(
+                    stopped.is_empty() && asked.0.is_empty(),
+                    "a {base:?} session's read-only phase stopped {stopped:?} and asked about {:?}",
+                    asked.0
+                );
+                for tool in ["write_file", "edit_file"] {
+                    assert!(
+                        matches!(
+                            policy.authorize(tool, r#"{"path":"a.rs","content":"x"}"#, None),
+                            PermissionOutcome::Deny { .. }
+                        ),
+                        "{tool} must stay denied during the read-only VERIFY phase"
+                    );
+                }
+            }
+            let mut asked = Asked::default();
+            let after = runtime.permission_policy.authorize(
+                "bash",
+                &bash("git status"),
+                Some(&mut asked),
+            );
+            if base == PermissionMode::WorkspaceWrite {
+                assert_eq!(
+                    asked.0,
+                    ["git status"],
+                    "after the phase a workspace-write session asks about git"
+                );
+            } else {
+                assert_eq!(after, PermissionOutcome::Allow, "full access runs git");
+            }
+        }
     }
 
     /// The objective check must run off the async task (via `spawn_blocking`) so

@@ -170,10 +170,11 @@ fn find_uses_mutating_primary(command: &str) -> bool {
 /// shell will run it — is a program, verb and options on the read-only list
 /// (`read_list`), with no `NAME=value` before it, no word, redirection target
 /// or here-document the shell fills in at run time (`$X`, `$(…)`, a backtick,
-/// `$((…))`, a `$'\x…'` escape), no here-document whose end the shell may
-/// find elsewhere, and no write redirection. Anything else is refused,
-/// however harmless it looks: a list of what writes is never complete, so
-/// the list is of what only reads (t-132606). No git verb is on it.
+/// `$((…))`, a `$'\x…'` escape), no here-document the shell may end or
+/// expand otherwise than it is read here, and no write redirection. Anything
+/// else is refused, however harmless it looks: a list of what writes is never
+/// complete, so the list is of what only reads (t-132606). No git verb is on
+/// it.
 ///
 /// Corresponds to upstream `tools/BashTool/readOnlyValidation.ts`.
 #[must_use]
@@ -263,7 +264,7 @@ fn read_only_refusal(command: &str, reports: bool) -> Option<String> {
         }
         if simple.here_unread {
             return Some(
-                "The shell may end a here-document elsewhere than it reads here (a $ or a backtick in its end word, a body line ending in a backslash), so the command cannot be verified and is not allowed in read-only mode"
+                "The shell may end or expand a here-document otherwise than it reads here (a $, a backtick or a line continuation in its end word, a body line ending in a backslash, a carriage return), so the command cannot be verified and is not allowed in read-only mode"
                     .to_string(),
             );
         }
