@@ -63,6 +63,12 @@ pub struct PluginMetadata {
     pub source: String,
     pub default_enabled: bool,
     pub root: Option<PathBuf>,
+    /// The copy discovery chose came with an install record (t-132606): the
+    /// person's `zo plugin install`, or zo placing it as a bundled plugin, in
+    /// the install folder it was found in — the main one or another. A copy a
+    /// folder holds with no record has none, whatever another copy of the
+    /// same id has.
+    pub install_record: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

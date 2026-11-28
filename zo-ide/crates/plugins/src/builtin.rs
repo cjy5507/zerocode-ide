@@ -32,6 +32,7 @@ pub fn builtin_plugins() -> Vec<PluginDefinition> {
             source: BUILTIN_MARKETPLACE.to_string(),
             default_enabled: false,
             root: None,
+            install_record: false,
         },
         hooks: PluginHooks::default(),
         lifecycle: PluginLifecycle::default(),
@@ -56,6 +57,7 @@ pub(crate) fn load_plugin_definition(
         source,
         default_enabled: manifest.default_enabled,
         root: Some(root.to_path_buf()),
+        install_record: false,
     };
     let hooks = resolve_hooks(root, &manifest.hooks);
     let lifecycle = resolve_lifecycle(root, &manifest.lifecycle);

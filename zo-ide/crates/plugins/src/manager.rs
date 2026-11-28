@@ -395,7 +395,7 @@ impl PluginManager {
                 Ok(plugin) => {
                     if seen_ids.insert(plugin.metadata().id.clone()) {
                         seen_paths.insert(install_path);
-                        discovery.push_plugin(plugin);
+                        discovery.push_plugin(if matched_record.is_some() { plugin.with_install_record() } else { plugin });
                     }
                 }
                 Err(error) => {
@@ -439,7 +439,7 @@ impl PluginManager {
                 Ok(plugin) => {
                     if seen_ids.insert(plugin.metadata().id.clone()) {
                         seen_paths.insert(record.install_path.clone());
-                        discovery.push_plugin(plugin);
+                        discovery.push_plugin(plugin.with_install_record());
                     }
                 }
                 Err(error) => {
@@ -510,7 +510,7 @@ impl PluginManager {
                     Ok(plugin) => {
                         if seen_ids.insert(plugin.metadata().id.clone()) {
                             seen_paths.insert(install_path);
-                            discovery.push_plugin(plugin);
+                            discovery.push_plugin(if matched_record.is_some() { plugin.with_install_record() } else { plugin });
                         }
                     }
                     Err(error) => {
@@ -554,7 +554,7 @@ impl PluginManager {
                     Ok(plugin) => {
                         if seen_ids.insert(plugin.metadata().id.clone()) {
                             seen_paths.insert(record.install_path.clone());
-                            discovery.push_plugin(plugin);
+                            discovery.push_plugin(plugin.with_install_record());
                         }
                     }
                     Err(error) => {
