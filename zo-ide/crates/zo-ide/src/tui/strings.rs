@@ -58,7 +58,6 @@ pub const REWIND_NOT_SAVED: &str = "Nothing was rewound — the saved transcript
 pub const REWIND_FILES_ONLY: &str = "Files only — the conversation was not rewound; /rewind turn drops the last turn";
 pub const REWIND_LIST_NOTE: &str = "Checkpoints are saved with the session. They cover recorded file-tool edits, not untracked shell or helper changes.";
 pub const REWIND_BUSY: &str = "'/rewind' is disabled while a task is in progress.";
-pub const REWIND_NO_RUNTIME: &str = "rewind: the session is not available";
 
 /// The reminder the model reads after `/rewind N` changed files: the
 /// conversation still holds the edits the rewind undid.

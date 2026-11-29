@@ -84,11 +84,6 @@ pub const DELIVERY_MAX: usize = 50;
 /// second number here would be a second answer to one question.
 pub const READ_LINES: usize = agent_teams::CAPTURE_LINES;
 
-/// The addresses that name a set rather than one holder.
-pub const GROUP_ALL: &str = "@all";
-/// Every worker with no dispatched task in flight.
-pub const GROUP_IDLE: &str = "@idle";
-
 /* ---- the nouns ------------------------------------------------------- */
 
 /// Where a task stands.
