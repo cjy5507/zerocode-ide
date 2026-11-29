@@ -10930,42 +10930,24 @@ mod tests {
         }
     }
 
-    /// The person's turn from the recording (t-135806, F6) on a pane `cols`
-    /// × `rows` in the marks look: a preamble, two reads, a preamble, an edit
-    /// and a run, then `answer`, every text eight characters a piece as the
-    /// recording's server sent it, and the turn's end — what the screen
-    /// showed after every event. `banded`: the person's band closes on a
-    /// blank row of its own, as where the terminal answers the colour query.
-    fn leap_year_turn_frames(cols: u16, rows: u16, banded: bool, answer: &str) -> Vec<Vec<String>> {
+    /// What a turn's stream brings, an event at a time, for [`turn_frames`].
+    enum Event {
+        /// Words, eight characters a piece as the recording's server sent
+        /// them, then the block's end.
+        Says(String),
+        /// A thinking block, whole.
+        Thinks(String),
+        /// A call, then its result.
+        Step(&'static str, &'static str, Value, runtime::message_stream::types::ToolResultBody),
+    }
+
+    /// A turn on a pane `cols` × `rows` in the marks look: the person's
+    /// `words`, the `events`, and the turn's end — what the screen showed
+    /// after every event, and after every piece of words. `banded`: the
+    /// person's band closes on a blank row of its own, as where the terminal
+    /// answers the colour query.
+    fn turn_frames(cols: u16, rows: u16, banded: bool, words: &str, events: Vec<Event>) -> Vec<Vec<String>> {
         use crate::tui::test_screen::TestScreen;
-        use runtime::message_stream::types::ToolResultBody;
-        fn words(ui: &mut super::Ui, screen: &mut TestScreen, ids: &BlockIdGen, text: &str) -> Vec<Vec<String>> {
-            let id = ids.next();
-            let chars: Vec<char> = text.chars().collect();
-            let mut frames: Vec<Vec<String>> = chars
-                .chunks(8)
-                .map(|piece| {
-                    ui.block(RenderBlock::TextDelta { id, text: piece.iter().collect(), done: false });
-                    painted(ui, screen)
-                })
-                .collect();
-            ui.block(RenderBlock::TextDelta { id, text: String::new(), done: true });
-            frames.push(painted(ui, screen));
-            frames
-        }
-        fn step(ui: &mut super::Ui, screen: &mut TestScreen, ids: &BlockIdGen, call: (&str, &str, Value), body: ToolResultBody) -> Vec<Vec<String>> {
-            let (id, name, input) = call;
-            ui.block(tool_call(ids, id, name, &input));
-            let running = painted(ui, screen);
-            ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.to_string()), is_error: false, body });
-            vec![running, painted(ui, screen)]
-        }
-        let text = |content: &str| ToolResultBody::Text { content: content.to_string(), truncated: false };
-        let edited = json!({
-            "filePath": "dates.py", "oldString": "28", "newString": "29 if leap else 28",
-            "structuredPatch": [{"oldStart": 3, "oldLines": 1, "newStart": 3, "newLines": 1, "lines": ["-28", "+29 if leap else 28"]}]
-        })
-        .to_string();
         let mut ui = marks_turn();
         ui.view = super::super::style::ConversationView::Turns;
         ui.painter = super::super::painter::Painter::new(std::io::stdout(), cols, rows, 1, false);
@@ -10973,20 +10955,31 @@ mod tests {
         ui.painter.take_frame();
         let mut screen = TestScreen::new(cols, rows);
         let ids = BlockIdGen::default();
-        ui.user_cell("Make the month counts right for leap years and run the tests.");
+        ui.user_cell(words);
         if banded {
             ui.history_tail = super::HistoryTail::UserBand;
         }
         let mut frames = vec![painted(&mut ui, &mut screen)];
-        frames.extend(words(&mut ui, &mut screen, &ids, "I will read the code and its tests first."));
-        frames.extend(step(&mut ui, &mut screen, &ids, ("toolu_read_1", "read_file", json!({ "path": "dates.py" })), text("def days(month, year):\n")));
-        frames.extend(step(&mut ui, &mut screen, &ids, ("toolu_read_2", "read_file", json!({ "path": "test_dates.py" })), text("import unittest\n")));
-        frames.extend(words(&mut ui, &mut screen, &ids, "February always has 28 days here. I will add the leap-year rule."));
-        let edit = json!({ "path": "dates.py", "old_string": "28", "new_string": "29 if leap else 28" });
-        frames.extend(step(&mut ui, &mut screen, &ids, ("toolu_edit", "edit_file", edit), format_tool_result_from_raw("edit_file", &edited, false)));
-        let run = format_tool_result_from_raw("bash", r#"{"stdout": "OK", "stderr": "", "exit_code": 0}"#, false);
-        frames.extend(step(&mut ui, &mut screen, &ids, ("toolu_run", "bash", json!({ "command": "python3 test_dates.py" })), run));
-        frames.extend(words(&mut ui, &mut screen, &ids, answer));
+        for event in events {
+            match event {
+                Event::Says(text) => {
+                    let id = ids.next();
+                    let chars: Vec<char> = text.chars().collect();
+                    for piece in chars.chunks(8) {
+                        ui.block(RenderBlock::TextDelta { id, text: piece.iter().collect(), done: false });
+                        frames.push(painted(&mut ui, &mut screen));
+                    }
+                    ui.block(RenderBlock::TextDelta { id, text: String::new(), done: true });
+                }
+                Event::Thinks(text) => ui.block(RenderBlock::Reasoning { id: ids.next(), text, signature: None, done: true }),
+                Event::Step(id, name, input, body) => {
+                    ui.block(tool_call(&ids, id, name, &input));
+                    frames.push(painted(&mut ui, &mut screen));
+                    ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.to_string()), is_error: false, body });
+                }
+            }
+            frames.push(painted(&mut ui, &mut screen));
+        }
         // The turn's end, as `run_turn` says it.
         ui.close_segment();
         ui.retire_tool_cell();
@@ -10994,9 +10987,43 @@ mod tests {
             ui.flush_fold();
         }
         ui.status = None;
-        ui.history(&[Line::empty(), Line::from_text("✓ Done in 3s · 4 steps")]);
+        ui.history(&[Line::empty(), Line::from_text("✓ Done in 3s")]);
         frames.push(painted(&mut ui, &mut screen));
         frames
+    }
+
+    /// (frame, 1-based screen row) of every frame a row holding `words`
+    /// stands in, the topmost such row.
+    fn rows_of(frames: &[Vec<String>], words: &str) -> Vec<(usize, usize)> {
+        frames
+            .iter()
+            .enumerate()
+            .filter_map(|(index, shown)| shown.iter().position(|row| row.contains(words)).map(|row| (index, row + 1)))
+            .collect()
+    }
+
+    /// The person's turn from the recording (t-135806, F6): a preamble, two
+    /// reads, a preamble, an edit and a run, then `answer`.
+    fn leap_year_turn_frames(cols: u16, rows: u16, banded: bool, answer: &str) -> Vec<Vec<String>> {
+        use runtime::message_stream::types::ToolResultBody;
+        let text = |content: &str| ToolResultBody::Text { content: content.to_string(), truncated: false };
+        let edited = json!({
+            "filePath": "dates.py", "oldString": "28", "newString": "29 if leap else 28",
+            "structuredPatch": [{"oldStart": 3, "oldLines": 1, "newStart": 3, "newLines": 1, "lines": ["-28", "+29 if leap else 28"]}]
+        })
+        .to_string();
+        let edit = json!({ "path": "dates.py", "old_string": "28", "new_string": "29 if leap else 28" });
+        let run = format_tool_result_from_raw("bash", r#"{"stdout": "OK", "stderr": "", "exit_code": 0}"#, false);
+        let events = vec![
+            Event::Says("I will read the code and its tests first.".to_string()),
+            Event::Step("toolu_read_1", "read_file", json!({ "path": "dates.py" }), text("def days(month, year):\n")),
+            Event::Step("toolu_read_2", "read_file", json!({ "path": "test_dates.py" }), text("import unittest\n")),
+            Event::Says("February always has 28 days here. I will add the leap-year rule.".to_string()),
+            Event::Step("toolu_edit", "edit_file", edit, format_tool_result_from_raw("edit_file", &edited, false)),
+            Event::Step("toolu_run", "bash", json!({ "command": "python3 test_dates.py" }), run),
+            Event::Says(answer.to_string()),
+        ];
+        turn_frames(cols, rows, banded, "Make the month counts right for leap years and run the tests.", events)
     }
 
     /// The answer's first sentence stands on the row it is first drawn on
@@ -11022,21 +11049,13 @@ mod tests {
             let frames = leap_year_turn_frames(cols, rows, banded, &answer);
             let last = frames.len() - 1;
             let pane = format!("{cols}×{rows}{}", if banded { " under the band" } else { "" });
-            // (frame, 1-based screen row) of every frame a text stands in.
-            let stands = |words: &str| -> Vec<(usize, usize)> {
-                frames
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, shown)| shown.iter().position(|row| row.contains(words)).map(|row| (index, row + 1)))
-                    .collect()
-            };
-            let said = stands("Make the month counts");
+            let said = rows_of(&frames, "Make the month counts");
             assert!(
                 said.len() == frames.len() && said.iter().all(|(_, row)| *row == said[0].1),
                 "{pane}: the screen scrolled, the person's words stood on {said:?}: {:#?}",
                 frames[last]
             );
-            let sentence = stands("1. Case");
+            let sentence = rows_of(&frames, "1. Case");
             let (first, row) = *sentence.first().unwrap_or_else(|| panic!("{pane}: the answer is drawn: {:#?}", frames[last]));
             let moved: Vec<(usize, usize)> = sentence.iter().copied().filter(|(_, at)| *at != row).collect();
             assert!(
@@ -11046,7 +11065,7 @@ mod tests {
                 frames[first],
                 frames[last]
             );
-            let preamble = stands("February always");
+            let preamble = rows_of(&frames, "February always");
             let (first, row) = *preamble.first().unwrap_or_else(|| panic!("{pane}: the preamble is drawn: {:#?}", frames[last]));
             let moved: Vec<(usize, usize)> = preamble.iter().copied().filter(|(_, at)| *at != row).collect();
             assert!(
@@ -11055,6 +11074,83 @@ mod tests {
                 frames[first]
             );
         }
+    }
+
+    /// What folding as the answer starts keeps of the rest (t-136394), in
+    /// the marks look:
+    /// - a turn that answers, works again and answers again (100×30): the
+    ///   second run of work stands right under the first answer (the
+    ///   person's 11-11 decision), folds as the second answer starts, and
+    ///   the scrollback keeps a fold on each side of the first answer;
+    /// - a turn that only thinks before it answers (100×30) folds nothing,
+    ///   and its answer stands where it is first drawn;
+    /// - an answer longer than the pane (80×24) moves only as the pane
+    ///   scrolls, a row up a line.
+    #[test]
+    fn folding_as_the_answer_starts_keeps_the_rest_of_the_turn() {
+        use runtime::message_stream::types::ToolResultBody;
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
+        if !super::super::style::in_fresh_run(&format!("{module}::folding_as_the_answer_starts_keeps_the_rest_of_the_turn")) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let text = |content: &str| ToolResultBody::Text { content: content.to_string(), truncated: false };
+        let lines = |word: &str, count: usize| -> String { (1..=count).map(|n| format!("{n}. {word} {n} holds at the month's end.\n")).collect() };
+        // Steps it runs fold apart, one on each side of the first answer.
+        let frames = turn_frames(100, 30, false, "Check the dates twice.", vec![
+            Event::Step("toolu_read", "read_file", json!({ "path": "dates.py" }), text("def days(month, year):\n")),
+            Event::Says(lines("First", 6)),
+            Event::Step("toolu_run", "bash", json!({ "command": "python3 test_dates.py" }), text("OK\n")),
+            Event::Says(lines("Second", 3)),
+        ]);
+        let last = frames.len() - 1;
+        let working = rows_of(&frames, crate::tui::strings::WORKING);
+        let answered = rows_of(&frames, "6. First 6 holds");
+        let again = working.iter().find(|(index, _)| answered.first().is_some_and(|(said, _)| index > said));
+        let (index, row) = *again.unwrap_or_else(|| panic!("the second run of work has its head row: {:#?}", frames[last]));
+        let under = answered.iter().find(|(at, _)| *at == index).map(|(_, row)| *row);
+        assert_eq!(under.map(|row| row + 2), Some(row), "the work stands right under the first answer: {:#?}", frames[index]);
+        let second = rows_of(&frames, "1. Second");
+        let (first, row) = second[0];
+        assert!(
+            second.iter().all(|(_, at)| *at == row) && second.len() == last - first + 1,
+            "the second answer's first sentence was drawn on row {row} and stood on {second:?}: {:#?}",
+            frames[last]
+        );
+        let folds: Vec<usize> = frames[last].iter().enumerate().filter(|(_, shown)| shown.contains("Worked")).map(|(at, _)| at).collect();
+        let first_answer = frames[last].iter().position(|shown| shown.contains("1. First 1 holds"));
+        assert!(
+            folds.len() == 2 && first_answer.is_some_and(|at| folds[0] < at && at < folds[1]),
+            "a fold on each side of the first answer: {:#?}",
+            frames[last]
+        );
+
+        // A turn that only thinks first folds nothing.
+        let frames = turn_frames(100, 30, false, "Say when February has 29 days.", vec![
+            Event::Thinks("**Weighing the leap years**\n\nEvery fourth year, less the centuries.".to_string()),
+            Event::Says(lines("Case", 6)),
+        ]);
+        let last = frames.len() - 1;
+        let sentence = rows_of(&frames, "1. Case");
+        let (first, row) = sentence[0];
+        assert!(
+            sentence.iter().all(|(_, at)| *at == row) && sentence.len() == last - first + 1,
+            "the answer after the thinking was drawn on row {row} and stood on {sentence:?}: {:#?}",
+            frames[last]
+        );
+        assert!(!frames.iter().flatten().any(|shown| shown.contains("Worked")), "{:#?}", frames[last]);
+
+        // An answer longer than the pane, after the person's turn's steps.
+        let frames = leap_year_turn_frames(80, 24, false, &lines("Case", 30));
+        let last = frames.len() - 1;
+        // Its own words: "11. Case …" holds "1. Case" too.
+        let sentence = rows_of(&frames[..last], "1. Case 1 holds");
+        let moves: Vec<(usize, usize, usize)> =
+            sentence.windows(2).filter(|pair| pair[0].1 != pair[1].1).map(|pair| (pair[1].0, pair[0].1, pair[1].1)).collect();
+        assert!(
+            !moves.is_empty() && moves.iter().all(|(_, from, to)| *to + 1 == *from),
+            "the first sentence moves a row up as each line scrolls the pane, and only so: (frame, from, to) {moves:?}"
+        );
     }
 
     /// An answer's line shows in the live rows from its first word, and its
