@@ -7355,7 +7355,12 @@ const linuxSelection = await linuxSelectionPage.evaluate(async () => {
   source.focus();
   source.setSelectionRange(0, source.value.length);
   source.dispatchEvent(new Event("select", { bubbles: true }));
-  await wait(130);
+  // Remembered 100 ms after the LAST selection event, and that event is a task of its own: the
+  // 130 ms sleep that stood here judged the runner's clock, as the macOS road above says. A main
+  // thread busy for 40 ms over the source's select puts the capture after the sleep, the target's
+  // own focus takes its place and PRIMARY is never written — PR #28's first attempt, `writes: []`
+  // and no private fallback. Wait for what the window remembers; the bound only gives up.
+  for (let beat = 0; beat < 300 && privatePrimarySelectionText !== "private fallback"; beat += 1) await wait(10);
 
   window.__PRIMARY_READ_HOLD__ = true;
   target.focus();
