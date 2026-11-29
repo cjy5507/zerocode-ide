@@ -101,8 +101,12 @@ fn an_unchanged_caret_is_not_sent_again() {
         "the first frame puts the caret on: {first:?}"
     );
     let second = rig.frame(&plain_rows(&["a", "c"]), Some((2, 22)));
-    assert!(
-        !second.contains("\u{1b}[0 q") && !second.contains("\u{1b}[?25h"),
+    // Its shape is not sent again. A frame that takes it to another row hides
+    // it on the way and shows it once it is back (t-135806), and sends
+    // nothing else of it.
+    assert_eq!(
+        second,
+        "\u{1b}[?2026h\u{1b}[?25l\u{1b}[0m\u{1b}[24;1Hc\u{1b}[23;3H\u{1b}[?25h\u{1b}[?2026l",
         "the terminal already shows the caret in its default shape: {second:?}"
     );
     assert_eq!(rig.screen.cursor(), (2, 22));
@@ -159,13 +163,15 @@ fn a_bullet_that_changes_colour_costs_the_bullet_and_not_its_command() {
         step,
         concat!(
             "\u{1b}[?2026h",
+            "\u{1b}[?25l",
             "\u{1b}[0m",
             "\u{1b}[22;1H\u{1b}[1m\u{1b}[38;2;200;200;200;49m•",
             "\u{1b}[0m",
             "\u{1b}[24;2H",
+            "\u{1b}[?25h",
             "\u{1b}[?2026l",
         ),
-        "a byte golden: one cell of one row"
+        "a byte golden: one cell of one row, the caret hidden while it is away"
     );
     rig.assert_shows(&rows);
     assert_eq!(rig.screen.cursor(), (1, 23));

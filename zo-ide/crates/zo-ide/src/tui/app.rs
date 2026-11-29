@@ -766,9 +766,12 @@ struct Ui {
     /// ([`thinking::HeldRow`]).
     thinking_row: thinking::HeldRow,
     /// An answer's line shows as far as it has come while it is written
-    /// ([`MarkdownStream::showing_unfinished`]), with the working row kept
-    /// under it — the marks look's.
+    /// ([`MarkdownStream::showing_unfinished`]) — the marks look's.
     unfinished_lines: bool,
+    /// The turn's newest content is an answer's words: from a word until a
+    /// call, a thinking block or the stream's next phase. The working row
+    /// stands aside that long where lines show unfinished ([`Self::paint_rows`]).
+    words_newest: bool,
     /// When the thinking block that is open began.
     reasoning_started: Option<Instant>,
     /// What the working row said the open thinking block was about — its
@@ -2526,9 +2529,18 @@ impl Ui {
             status: self.status.as_ref(),
             pending_input: (!pending_input.is_empty()).then_some(pending_input.as_slice()),
             active: (!active.is_empty()).then_some(active.as_slice()),
-            // Where an answer shows as it is written the working row stays
-            // under it: what the turn is doing is on screen at all times.
-            tail_owns_slot: tail_owns_slot && !self.unfinished_lines,
+            // Where an answer shows as it is written, the working row stands
+            // aside while the answer's words are the turn's newest — codex's
+            // rule, `hide_status_indicator` while a stream tail stands. Under
+            // the growing answer it moved down a row for every row said and
+            // back up as they went into the transcript (t-135806: 11 moves in
+            // 15.7 s on 100×30). It comes back for a call, a thinking block,
+            // the stream's next phase, or a wait it can name.
+            tail_owns_slot: if self.unfinished_lines {
+                self.words_newest && self.status.as_ref().is_none_or(|status| status.activity().is_none())
+            } else {
+                tail_owns_slot
+            },
             // So do the rows of a turn's work: the call that runs now is
             // the last of them, and a short pane must not cut it off.
             active_keeps_newest: (tail_owns_slot && self.unfinished_lines) || self.fold.is_pending(),
@@ -5352,11 +5364,13 @@ impl Ui {
         let width = self.width();
         match block {
             RenderBlock::StreamPhase(phase) => {
+                self.words_newest = false;
                 if let Some(status) = self.status.as_mut() {
                     status.note_stream_phase(phase);
                 }
             }
             RenderBlock::TextDelta { id, text, done } => {
+                self.words_newest = true;
                 self.note_stream_content();
                 self.end_thinking_tail();
                 self.open_text(id.0);
@@ -5378,6 +5392,7 @@ impl Ui {
                 }
             }
             RenderBlock::Reasoning { id, text, done, .. } => {
+                self.words_newest = false;
                 self.note_stream_content();
                 // The shimmer word is updated first and unconditionally: the
                 // heading is the answer to "what is it doing", and hiding the
@@ -5405,6 +5420,7 @@ impl Ui {
                 status,
                 ..
             } => {
+                self.words_newest = false;
                 self.note_stream_content();
                 self.end_thinking_tail();
                 if status == ToolCallStatus::Pending || self.tools.contains_key(&tool_call_id.0) {
@@ -6241,6 +6257,7 @@ impl App {
                 thinking_said: String::new(),
                 thinking_row: thinking::HeldRow::default(),
                 unfinished_lines: super::style::current().style == super::style::TuiStyle::Marks,
+                words_newest: false,
                 reasoning_started: None,
                 reasoning_about: None,
                 start_notes: Vec::new(),
@@ -7905,6 +7922,7 @@ impl App {
         ui.paint_probe = super::paint_probe::begin();
         let started = Instant::now();
         ui.had_work_activity = false;
+        ui.words_newest = false;
         ui.turn_agent_count = 0;
         ui.turn_tally = TurnTally::default();
         ui.committed_tool_calls.clear();
@@ -8719,6 +8737,7 @@ fn test_ui() -> Ui {
         thinking_said: String::new(),
         thinking_row: thinking::HeldRow::default(),
         unfinished_lines: false,
+        words_newest: false,
         reasoning_started: None,
         reasoning_about: None,
         start_notes: Vec::new(),

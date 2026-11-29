@@ -36,6 +36,9 @@ const SYNC_END: &str = "\u{1b}[?2026l";
 /// 커서 숨김/보임과 DECSCUSR 기본 모양 — 캡처의 프레임 꼬리 그대로.
 const CURSOR_HIDE: &str = "\u{1b}[?25l";
 const CURSOR_SHOW: &str = "\u{1b}[0 q\u{1b}[?25h";
+/// The caret shown again after a frame hid it on its way — its shape is the
+/// one the terminal already has.
+const CURSOR_SHOW_AGAIN: &str = "\u{1b}[?25h";
 /// 역인덱스 — 스크롤 영역 맨 위에서 내용을 한 줄 아래로 민다.
 const REVERSE_INDEX: &str = "\u{1b}M";
 /// 스크롤 영역 해제.
@@ -360,11 +363,29 @@ impl<W: Write> Painter<W> {
         // 끄고, 커서의 모양·보임은 지난 프레임이 놓은 그대로면 두며, 커서 자리는
         // 마지막에 쓴 글자가 이미 거기서 끝났으면 다시 찾아가지 않는다.
         let placed = painted_len.filter(|len| *len == self.frame.len()).and(self.at);
+        // A caret the terminal is showing is hidden for a frame that takes the
+        // cursor to other rows, and shown again once it is back. A terminal that
+        // holds no frame (no DEC 2026: Terminal.app) paints whenever it likes,
+        // and showed the caret on every row a frame wrote — while an answer
+        // streamed, in every frame (t-135806). A keystroke written at the caret
+        // takes it nowhere and hides nothing.
+        let hidden_on_the_way = self.caret == Caret::Shown
+            && cursor.is_some()
+            && self.frame.strip_prefix(SYNC_BEGIN).is_some_and(moves_cursor);
+        if hidden_on_the_way {
+            self.frame.insert_str(SYNC_BEGIN.len(), CURSOR_HIDE);
+        }
         if !self.sgr.is_plain() {
             self.frame.push_str(RESET);
             self.sgr.reset();
         }
         match cursor {
+            Some((col, row)) if hidden_on_the_way => {
+                if placed != Some((col, row)) {
+                    cup(&mut self.frame, col, row);
+                }
+                self.frame.push_str(CURSOR_SHOW_AGAIN);
+            }
             Some((col, row)) => {
                 if self.caret != Caret::Shown {
                     self.frame.push_str(CURSOR_SHOW);
@@ -1543,6 +1564,19 @@ fn probe_paint(index: usize, skipped: bool, payload: &str) {
 pub(super) fn cup(out: &mut String, col: u16, row: u16) {
     use std::fmt::Write as _;
     let _ = write!(out, "\u{1b}[{};{}H", row + 1, col + 1);
+}
+
+/// Whether `bytes` take the terminal's cursor anywhere other than along the
+/// text they write: a cursor position, a scroll region, a line feed, a
+/// carriage return, a reverse index — the ways a frame reaches other rows.
+fn moves_cursor(bytes: &str) -> bool {
+    bytes.contains(['\n', '\r'])
+        || bytes.contains(REVERSE_INDEX)
+        || bytes.split("\u{1b}[").skip(1).any(|sequence| {
+            sequence
+                .trim_start_matches(|ch: char| ch.is_ascii_digit() || ch == ';')
+                .starts_with(['H', 'r', 'A', 'B', 'C', 'D', 'G', 'd'])
+        })
 }
 
 /// [`cup`] 이 내는 바이트 수.

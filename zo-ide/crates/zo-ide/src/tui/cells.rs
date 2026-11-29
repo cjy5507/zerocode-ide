@@ -1874,18 +1874,23 @@ fn close_unfinished_inline_spans(pending: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Whether `text` (after trimming outer whitespace) consists solely of raw
-/// markdown opener/rule marks (`` ` ``, `~`, or `-*_=` with whitespace) so an
-/// unfinished line should wait for real content before drawing.
+/// markdown opener/rule marks (`` ` ``, `~`, `-*_=` with whitespace, or an
+/// ordered list's number with no words after it yet — `3`, `34`, `34.`) so an
+/// unfinished line should wait for real content before drawing. A number
+/// drawn before its marker was whole stood as the item above's lazy
+/// continuation, columns in from where the item lands a frame later.
 fn is_bare_markup(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return false;
     }
+    let number = trimmed.strip_suffix(['.', ')']).unwrap_or(trimmed);
     trimmed.chars().all(|ch| ch == '`')
         || trimmed.chars().all(|ch| ch == '~')
         || trimmed
             .chars()
             .all(|ch| matches!(ch, '-' | '*' | '_' | '=') || ch.is_whitespace())
+        || (!number.is_empty() && number.len() <= 9 && number.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 #[cfg(test)]
