@@ -7616,6 +7616,10 @@ const ARTIFACT_CLEAR_WORDS = Object.freeze({
 });
 /* 목차가 서는 보고서의 머리말 수 — 하나뿐이면 목차가 말할 것이 없다. */
 const ARTIFACT_OUTLINE_MIN_HEADS = 2;
+/* 누름 안에서 목차 줄을 세우지 않는 짧은 글의 글자 수(마크다운, t-134792) — 본문의 높이는 레이아웃 전에는 모르므로 누름은 글의
+ * 길이로만 가른다. 이만큼은 다 문단이어도 기본 서랍(1440 × 900, 높이 702 px)의 한 화면이 안 된다(한 화면에 합성 문단 1,577자).
+ * 짧게 본 글이 두 화면을 넘거나 길게 본 글이 짧으면, 그 프레임의 레이아웃 뒤에 목차의 길이 규칙이 고친다. */
+const ARTIFACT_OUTLINE_SHORT_CHARS = 1400;
 /* 렌더 썸네일을 청하는 종류 — 백엔드 `ArtifactKind::renders_thumbnail`과 같은 둘. */
 const ARTIFACT_THUMB_KINDS = new Set(["page", "web"]);
 /* 카드에만 작은 그림을 청하는 종류(2026-11-06) — 백엔드 `ArtifactKind::renders_thumbnail`이 함께 그리는
@@ -9782,6 +9786,11 @@ function wireArtifactDrawer(view) {
     if (!view.classList.contains("is-reading-wide")) setArtifactOutlineOpen(outline, false);
     noteArtifactOutlinePlace(view);
   });
+  // 늦게 온 그림이 본문의 높이를 바꾸면 그 아래 머리말의 자리도 움직인다. 서랍의 크기는 그대로라 크기 관찰자는 모르므로, 그림의
+  // 높이 통지(`mmd-landed`)에서 재어 둔 자리를 버린다 — 다음 점프 · 스크롤이 한 번 다시 잰다(t-134792).
+  drawer.addEventListener("mmd-landed", () => {
+    outline._tops = null;
+  });
   // 읽는 자리의 머리말 — 스크롤마다가 아니라 프레임에 한 번, 재어 둔 자리에서.
   drawer.addEventListener("scroll", () => {
     // 서랍이 움직였다 — 다른 카드로 옮길 때 맨 위로 돌릴 일이 있는지를 레이아웃을 읽지 않고 깃발 하나로 안다(t-134792).
@@ -11264,7 +11273,7 @@ async function paintArtifactPreview(view, row) {
   const body = payload.kind === "markdown" ? md : null;
   paintArtifactTitle(drawer, row, body);
   // 목차는 본문의 높이를 이 누름 안에서 읽지 않는다 — 읽으면 새 본문 전체의 레이아웃을 강제했다(200 KB 보고서에 62~84 ms,
-  // t-134792). 한 번에 선 본문은 목차 줄을 지금 세우고 길이는 그 프레임의 레이아웃 뒤에 확인한다(`outlineArtifactBody`).
+  // t-134792). 한 번에 선 본문은 글이 짧지 않으면 목차 줄을 지금 세우고, 길이는 그 프레임의 레이아웃 뒤에 확인한다(`outlineArtifactBody`).
   // 나눠 서는 본문은 마지막 조각 뒤에 잰다. 본문이 아닌 미리보기는 목차를 지금 걷는다.
   if (body === null) paintArtifactOutline(view, null);
   else if (!md._landing) outlineArtifactBody(view, md);
@@ -11338,25 +11347,25 @@ function layArtifactText(view, pre, value) {
   requestAnimationFrame(step);
 }
 
-/* 한 번에 선 본문의 목차(t-134792) — 머리말은 레이아웃 없이 안다. 그래서 목차 줄은 본문과 함께 지금 세워 그 프레임의 한
- * 배치에 들고, 본문이 두 화면을 넘는지만 그 레이아웃 뒤에 읽어 짧은 본문에서만 줄을 거둔다. 레이아웃 뒤에 줄을 세우면 같은
- * 프레임에 배치가 한 번 더 들어, Chromium 하네스(120 Hz)에서 그 프레임이 제 간격을 넘기고 다음 프레임 하나를 잃었다(서랍
- * 열기 최대 24 → 32 ms). 새로 고른 것은 제 처음부터 읽는다 — 서랍이 움직였으면 누름이 다음 프레임 처음에 맨 위로 돌린다. */
+/* 한 번에 선 본문의 목차(t-134792) — 머리말은 레이아웃 없이 안다. 그래서 긴 본문의 목차 줄은 본문과 함께 지금 세워 그 프레임의
+ * 한 배치에 든다: 레이아웃 뒤에 줄을 세우면 같은 프레임에 배치가 한 번 더 들어, Chromium 하네스(120 Hz)에서 그 프레임이 제 간격을
+ * 넘기고 다음 프레임 하나를 잃었다(서랍 열기 최대 24 → 32 ms). 높이는 레이아웃 전에는 모르므로 지금은 글의 길이로만 가른다 —
+ * `ARTIFACT_OUTLINE_SHORT_CHARS`보다 짧은 글에는 줄을 세우지 않는다(세웠다가 그 프레임에 거두면 짧은 글에 배치가 한 번 더 들고,
+ * 곧 지울 단추가 DOM에 섰다). 어느 쪽이든 그 프레임의 레이아웃 뒤에 목차의 길이 규칙(`paintArtifactOutline`)이 확인하고, 다를
+ * 때만 고쳐 세운다. 새로 고른 것은 제 처음부터 읽는다 — 서랍이 움직였으면 누름이 다음 프레임 처음에 맨 위로 돌린다. */
 function outlineArtifactBody(view, md) {
   const heads = [...md.querySelectorAll(".md-head")];
-  if (heads.length < ARTIFACT_OUTLINE_MIN_HEADS) {
-    standArtifactOutline(view, md, [], false);
-    return;
-  }
-  standArtifactOutline(view, md, heads, true);
-  outlineArtifactBodyLater(view, md, true);
+  const headed = heads.length >= ARTIFACT_OUTLINE_MIN_HEADS;
+  const long = headed && (md._painted?.length ?? 0) >= ARTIFACT_OUTLINE_SHORT_CHARS;
+  standArtifactOutline(view, md, long ? heads : [], long);
+  if (headed) outlineArtifactBodyLater(view, md, long);
 }
 
 /* 목차를 잰다 — 본문의 마지막 블록이 선 뒤, 그것을 배치한 화면 프레임의 레이아웃이 끝난 자리(크기 관찰자가 불리는 때)에서 한
- * 번. 그때는 레이아웃이 이미 끝나 있어 높이를 읽어도 새로 배치시키지 않고, 목차 줄은 본문과 같은 프레임에 선다. 줄을 이미 세운
- * 본문(`stood`)은 길이만 확인한다: 두 화면을 넘으면 더 쓸 것이 없고, 짧으면 줄을 거둔다(그 프레임이 칠하기 전에). 숨은 본문은
+ * 번. 그때는 레이아웃이 이미 끝나 있어 높이를 읽어도 새로 배치시키지 않고, 목차 줄은 본문과 같은 프레임에 선다. 누름이 이미
+ * 정해 둔 본문(`stood`: 줄을 세웠으면 참, 세우지 않았으면 거짓)은 잰 답이 다를 때만 고친다(그 프레임이 칠하기 전에). 숨은 본문은
  * 보일 때까지 기다린다. 그 사이 그 본문이 다른 본문으로 바뀌었거나 아직 서는 중이면 재지 않는다. */
-function outlineArtifactBodyLater(view, md, stood = false) {
+function outlineArtifactBodyLater(view, md, stood = null) {
   md._outlineFor = md._painted;
   md._outlineStood = stood;
   md._outlineWatch ??= new ResizeObserver(() => {
@@ -11365,12 +11374,7 @@ function outlineArtifactBodyLater(view, md, stood = false) {
     md._outlineFor = null;
     md._outlineWatch.unobserve(md);
     if (md._painted !== text || md._landing || md.hidden) return;
-    if (!md._outlineStood) {
-      paintArtifactOutline(view, md);
-      return;
-    }
-    const drawer = view.querySelector(".artifacts-drawer");
-    if (md.scrollHeight <= drawer.clientHeight * artifactTuning(view).outlineScreens) standArtifactOutline(view, md, [], false);
+    paintArtifactOutline(view, md, md._outlineStood);
   });
   // 다시 관찰하면 다음 레이아웃 뒤에 한 번 불린다(관찰자는 처음 본 크기를 늘 알린다).
   md._outlineWatch.unobserve(md);
@@ -11409,12 +11413,14 @@ function setArtifactOutlineOpen(strip, open) {
 }
 
 /* 본문을 그린 뒤 한 번: 머리말을 모으고, 두 화면보다 긴 보고서에만 목차를 세운다. 짧은
- * 보고서에는 서지 않는다 — 한눈에 보이는 글에 목차는 줄 하나의 낭비다. 본문의 높이를 읽는다. */
-function paintArtifactOutline(view, body) {
+ * 보고서에는 서지 않는다 — 한눈에 보이는 글에 목차는 줄 하나의 낭비다. 목차의 길이 규칙은 여기 하나이고, 본문의 높이를 읽는다.
+ * 누름이 이미 그 답대로 정해 둔 줄(`stood`)은 다시 쓰지 않는다 — 같은 줄을 다시 세우면 그 프레임에 배치가 한 번 더 든다. */
+function paintArtifactOutline(view, body, stood = null) {
   const drawer = view.querySelector(".artifacts-drawer");
   const heads = body ? [...body.querySelectorAll(".md-head")] : [];
   const long = heads.length >= ARTIFACT_OUTLINE_MIN_HEADS
     && body.scrollHeight > drawer.clientHeight * artifactTuning(view).outlineScreens;
+  if (long === stood) return;
   // 읽는 자리는 본문을 잰 김에 함께 읽는다 — 아래의 쓰기 뒤에 읽으면 배치를 한 번 더 시킨다.
   const fromTheTop = long && drawer.scrollTop === 0;
   standArtifactOutline(view, body, long ? heads : [], fromTheTop);

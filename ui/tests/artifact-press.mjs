@@ -22,6 +22,12 @@
  *      the strip — and the frame's layout only says whether the body is long enough to keep it: an outline stood after the
  *      layout put a second layout into that frame, which then overran its interval in the Chromium harness (120 Hz) and
  *      lost the next frame. A short report with two headings ends without one.
+ *   9. a jump in the outline after a diagram landed late — its answer held back, far taller than its fence, above the
+ *      heading jumped to — lands that heading where the jump before it did: the heading places measured at the first jump
+ *      go when a diagram changes the body's height, which the drawer's own size does not;
+ *  10. a short report with two headings never builds an outline: no outline button is added while it stands, in the press
+ *      or after it — building one and taking it down in the same frame gave the frame a second layout. A report of little
+ *      text that the layout finds longer than two screens still ends with an outline of every heading.
  *
  * Everything in the fixture is synthetic. Every read of the page is defensive (`?.`, `?? null`): on a tree without the
  * change the checks fail at their assertions, one line each, and the suite runs to its end.
@@ -58,6 +64,12 @@ function standPress(page) {
     const charted = (title) => long(title)
       .replace("## 4. 합성 절", `${fence("앞-그림")}\n## 4. 합성 절`)
       .replace("## 61. 합성 절", `${fence("뒤-그림")}\n## 61. 합성 절`);
+    // The fifteen-section report with a diagram before section 2, whose answer check 9 holds back and draws far taller
+    // than the fence it replaces, so every heading under it moves down when it lands.
+    const late = (title) => middle(title).replace("## 2. 합성 절", `${fence("늦은-그림")}\n## 2. 합성 절`);
+    // A title and two sections around a hundred one-word lines: little text, and more than two screens of the reader.
+    const listy = (title) => [`# ${title}`, "", "## 첫 절", "", ...Array.from({ length: 100 }, (unused, at) => `- 줄 ${at}`), "",
+      "## 둘째 절", "", words, ""].join("\n");
     const line = (n) => JSON.stringify({ n, verb: "click", target: "button '저장'", ok: n % 13 !== 0, ms: (n * 37) % 1800 });
     let raw = "";
     for (let n = 0; raw.length < 200 * 1024; n += 1) raw += `${line(n)}\n`;
@@ -78,8 +90,12 @@ function standPress(page) {
     row("r-chart", "report", 13, { bytes: 120_000 });
     row("r-middle", "report", 14, { bytes: 20_000 });
     row("r-pair", "report", 15, { bytes: 1_000 });
+    row("r-late", "report", 16, { bytes: 20_000 });
+    row("r-listy", "report", 17, { bytes: 1_000 });
     const held = (window.__PRESS__ = { rows, missing: new Set(), lists: 0, long, raw, texts: new Map() });
-    const bodies = { "r-chart": charted, "r-long-1": long, "r-long-2": long, "r-middle": middle, "r-pair": pair };
+    const bodies = {
+      "r-chart": charted, "r-long-1": long, "r-long-2": long, "r-middle": middle, "r-pair": pair, "r-late": late, "r-listy": listy,
+    };
     for (const one of rows) {
       if (one.kind === "evidence") held.texts.set(one.id, { kind: "text", text: raw, bytes: raw.length, truncated: false });
       else held.texts.set(one.id, { kind: "markdown", text: (bodies[one.id] ?? short)(one.title), bytes: one.bytes, truncated: false });
@@ -483,6 +499,126 @@ export async function testArtifactPress(browser, origin, ok) {
       "a short report with two headings ends without an outline, and its press reads no layout",
       stood.pair.end === false && stood.pair.endItems === 0 && stood.pair.reads.length === 0,
       JSON.stringify(stood.pair),
+    );
+
+    /* ---- 9. an outline jump after a diagram landed late ------------------------------------------------------------ */
+    const late = await page.evaluate(async () => {
+      const held = window.__PRESS__;
+      const view = artifactsView();
+      const drawer = view?.querySelector(".artifacts-drawer") ?? null;
+      const md = view?.querySelector(".artifact-preview-md") ?? null;
+      const frame = () => new Promise((next) => requestAnimationFrame(next));
+      // A jump puts its heading this far under the drawer's top edge: the outline's offset, less the jump's one pixel.
+      const want = Number.parseFloat(getComputedStyle(view).getPropertyValue("--artifact-outline-offset")) - 1;
+      // The late diagram's answer waits for this check and draws far taller than its fence; every other answer is as it was.
+      const answer = window.__ANSWER__.render_mermaid;
+      let release = () => {};
+      const released = new Promise((done) => {
+        release = done;
+      });
+      window.__ANSWER__.render_mermaid = (args) => {
+        const drawn = answer(args);
+        if (!args.source.includes("늦은-그림")) return drawn;
+        return released.then(() => ({ ...drawn, drawing: { ...drawn.drawing, height: 1600 } }));
+      };
+      // Section 8: under the diagram, and far enough from the end for a jump to bring it to the top.
+      const at = 8;
+      const jump = () => view?.querySelectorAll(".artifact-outline-list button")[at]?.click();
+      const offset = () => {
+        const head = md?.querySelectorAll(".md-head")[at] ?? null;
+        return head && drawer ? Math.round((head.getBoundingClientRect().top - drawer.getBoundingClientRect().top) * 10) / 10 : null;
+      };
+      const block = () => md?.querySelector(".mmd-block") ?? null;
+      const drawn = () => [...(block()?.querySelectorAll("svg.mmd text.mmd-label") ?? [])].some((label) => label.textContent === "늦은-그림");
+      try {
+        selectArtifact(view, "r-late");
+        await held.settle();
+        for (let beat = 0; beat < 240 && !held.diagramsAsked.includes("늦은-그림"); beat += 1) await frame();
+        const asked = held.diagramsAsked.includes("늦은-그림") && !drawn();
+        jump();
+        const first = offset();
+        const before = block()?.getBoundingClientRect().height ?? null;
+        release();
+        // 240 frames is how long the answer may take to stand, not what passes: the place the jump lands is.
+        for (let beat = 0; beat < 240 && !drawn(); beat += 1) await frame();
+        // The frame the drawing stands in measures its block; one more, and the reader has heard of the new height.
+        await frame();
+        await frame();
+        await window.__PAINTED__();
+        const grew = Math.round((block()?.getBoundingClientRect().height ?? 0) - (before ?? 0));
+        jump();
+        const second = offset();
+        const reader = view?.querySelector(".artifacts-detail")?.dataset.artifactId ?? null;
+        return { reader, asked, drawn: drawn(), grew, want, first, second };
+      } finally {
+        window.__ANSWER__.render_mermaid = answer;
+        release();
+      }
+    });
+    ok(
+      "a jump in the outline after a diagram landed late above the heading lands that heading at the drawer's top, as the jump before it did",
+      late.reader === "r-late" && late.asked === true && late.drawn === true && late.grew > 1000
+        && typeof late.first === "number" && Math.abs(late.first - late.want) <= 1
+        && typeof late.second === "number" && Math.abs(late.second - late.want) <= 1,
+      JSON.stringify(late),
+    );
+
+    /* ---- 10. a short report never builds the outline it would take down ------------------------------------------- */
+    const brief = await page.evaluate(async () => {
+      const held = window.__PRESS__;
+      const view = artifactsView();
+      const drawer = view?.querySelector(".artifacts-drawer") ?? null;
+      const md = view?.querySelector(".artifact-preview-md") ?? null;
+      const strip = view?.querySelector(".artifact-outline") ?? null;
+      const list = strip?.querySelector(".artifact-outline-list") ?? null;
+      const screens = Number.parseFloat(getComputedStyle(view).getPropertyValue("--artifact-outline-screens"));
+      // Every outline button added while it watches — in the press, in the frame's layout, or after — not only what is left.
+      const watch = () => {
+        let added = 0;
+        const count = (records) => {
+          for (const record of records) {
+            for (const node of record.addedNodes) {
+              if (node.nodeType === Node.ELEMENT_NODE) added += (node.matches("button") ? 1 : 0) + node.querySelectorAll("button").length;
+            }
+          }
+        };
+        const observer = new MutationObserver(count);
+        if (list) observer.observe(list, { childList: true, subtree: true });
+        return () => {
+          count(observer.takeRecords());
+          observer.disconnect();
+          return added;
+        };
+      };
+      // From a report with no outline, press `id`, and read what its outline came to and how many buttons it took.
+      const open = async (id) => {
+        selectArtifact(view, "r-1");
+        await held.settle();
+        const stop = watch();
+        const read = await held.press(() => selectArtifact(view, id));
+        await held.settle();
+        return {
+          reader: view?.querySelector(".artifacts-detail")?.dataset.artifactId ?? null,
+          added: stop(), reads: read.reads, atFirstFrame: read.outline,
+          end: Boolean(strip) && !strip.hidden, endItems: list?.querySelectorAll("button").length ?? null,
+          heads: md?.querySelectorAll(".md-head").length ?? null, chars: held.texts.get(id).text.length,
+          height: md?.scrollHeight ?? null, twoScreens: drawer && Number.isFinite(screens) ? drawer.clientHeight * screens : null,
+        };
+      };
+      return { pair: await open("r-pair"), listy: await open("r-listy") };
+    });
+    ok(
+      "a short report with two headings never builds an outline: no outline button is added while it stands, and its press reads no layout",
+      brief.pair.reader === "r-pair" && brief.pair.heads >= 2
+        && typeof brief.pair.height === "number" && brief.pair.height <= brief.pair.twoScreens
+        && brief.pair.added === 0 && brief.pair.end === false && brief.pair.endItems === 0 && brief.pair.reads.length === 0,
+      JSON.stringify(brief.pair),
+    );
+    ok(
+      "a report of little text that the layout finds longer than two screens still ends with an outline of every heading, and its press reads no layout",
+      brief.listy.reader === "r-listy" && typeof brief.listy.height === "number" && brief.listy.height > brief.listy.twoScreens
+        && brief.listy.end === true && brief.listy.endItems === brief.listy.heads && brief.listy.reads.length === 0,
+      JSON.stringify(brief.listy),
     );
     ok("the press suite raised no page error", faults.length === 0, faults.slice(0, 3).join(" | "));
   } finally {
