@@ -7829,7 +7829,7 @@ function artifactTuning(view) {
     cardPlainHeight: read(ARTIFACT_TOKENS.cardPlainHeight, 140),
     outlineScreens: read(ARTIFACT_TOKENS.outlineScreens, 2),
     outlineOffset: read(ARTIFACT_TOKENS.outlineOffset, 84),
-    outlineLongChars: read(ARTIFACT_TOKENS.outlineLongChars, 3900),
+    outlineLongChars: read(ARTIFACT_TOKENS.outlineLongChars, 2500),
     taskRow: read(ARTIFACT_TOKENS.taskRow, 96),
     tierRail: read(ARTIFACT_TOKENS.tierRail, 1100),
     listMin: read(ARTIFACT_TOKENS.listMin, 240),
@@ -11271,8 +11271,7 @@ async function paintArtifactPreview(view, row) {
   const body = payload.kind === "markdown" ? md : null;
   paintArtifactTitle(drawer, row, body);
   // 목차는 본문의 높이를 이 누름 안에서 읽지 않는다 — 읽으면 새 본문 전체의 레이아웃을 강제했다(200 KB 보고서에 62~84 ms,
-  // t-134792). 한 번에 선 본문은 글이 두 화면을 넘을 만큼 길면 목차 줄을 지금 세우고, 길이는 그 프레임의 레이아웃 뒤에 확인한다
-  // (`outlineArtifactBody`).
+  // t-134792). 한 번에 선 본문은 글이 짧지 않으면 목차 줄을 지금 세우고, 길이는 그 프레임의 레이아웃 뒤에 확인한다(`outlineArtifactBody`).
   // 나눠 서는 본문은 마지막 조각 뒤에 잰다. 본문이 아닌 미리보기는 목차를 지금 걷는다.
   if (body === null) paintArtifactOutline(view, null);
   else if (!md._landing) outlineArtifactBody(view, md);
@@ -11349,8 +11348,8 @@ function layArtifactText(view, pre, value) {
 /* 한 번에 선 본문의 목차(t-134792) — 머리말은 레이아웃 없이 안다. 그래서 긴 본문의 목차 줄은 본문과 함께 지금 세워 그 프레임의
  * 한 배치에 든다: 레이아웃 뒤에 줄을 세우면 같은 프레임에 배치가 한 번 더 들어, Chromium 하네스(120 Hz)에서 그 프레임이 제 간격을
  * 넘기고 다음 프레임 하나를 잃었다(서랍 열기 최대 24 → 32 ms). 높이는 레이아웃 전에는 모르므로 지금은 글의 길이로만 가른다 —
- * 보통 글자로 두 화면을 넘는 길이(토큰 `--artifact-outline-long-chars`)에 못 미치는 글에는 줄을 세우지 않는다(세웠다가 그 프레임에
- * 거두면 그 글에 배치가 한 번 더 들고, 곧 지울 단추가 DOM에 섰다). 어느 쪽이든 그 프레임의 레이아웃 뒤에 목차의 길이 규칙
+ * 토큰 `--artifact-outline-long-chars`의 길이에 못 미치는 글에는 줄을 세우지 않는다(세웠다가 그 프레임에 거두면 그 글에 배치가
+ * 한 번 더 들고, 곧 지울 단추가 DOM에 섰다). 어느 쪽이든 그 프레임의 레이아웃 뒤에 목차의 길이 규칙
  * (`paintArtifactOutline`)이 확인하고, 다를 때만 고쳐 세운다. 새로 고른 것은 제 처음부터 읽는다 — 서랍이 움직였으면 누름이 다음
  * 프레임 처음에 맨 위로 돌린다. */
 function outlineArtifactBody(view, md) {

@@ -27,9 +27,10 @@
  *      go when a diagram changes the body's height, which the drawer's own size does not;
  *  10. a short report with two headings never builds an outline: no outline button is added while it stands, in the press
  *      or after it — building one and taking it down in the same frame gave the frame a second layout. A report of little
- *      text that the layout finds longer than two screens still ends with an outline of every heading. Nor does a report of
- *      about one screen or one just under two screens build one: the press stands an outline in place only for a text that
- *      ordinary characters make longer than two screens of the default reader (a token's count of characters).
+ *      text that the layout finds longer than two screens still ends with an outline of every heading.
+ *  11. the press's threshold is the token's count of characters: a report one character under it builds no outline in
+ *      the press — the layout stands it after the first frame, the body being longer than two screens — and a report at
+ *      it stands its outline from the pressed frame and keeps it. The two are of one make-up; only their length differs.
  *
  * Everything in the fixture is synthetic. Every read of the page is defensive (`?.`, `?? null`): on a tree without the
  * change the checks fail at their assertions, one line each, and the suite runs to its end.
@@ -72,15 +73,17 @@ function standPress(page) {
     // A title and two sections around a hundred one-word lines: little text, and more than two screens of the reader.
     const listy = (title) => [`# ${title}`, "", "## 첫 절", "", ...Array.from({ length: 100 }, (unused, at) => `- 줄 ${at}`), "",
       "## 둘째 절", "", words, ""].join("\n");
-    // About one screen of the reader in two dense paragraphs under two headings: more text than the pair, under two screens.
-    const screenful = (title) => `# ${title}\n\n${words.repeat(15)}\n\n## 둘째 절\n\n${words.repeat(15)}\n`;
-    // Just under two screens — about 1.9 — in two sections of one-line paragraphs, more text than the screenful. The lines are
-    // Latin: the window ships its Latin face (Geist) and Hangul falls back to the platform's, so only a Latin line is the same
-    // width on every platform the suite runs on, and a paragraph of one line keeps the body's height its count of lines.
-    const sentence = "Closing the queue drains what is left and returns the count.";
-    const near = (title) => [`# ${title}`, ""].concat([1, 2].flatMap((part) => [
-      `## Part ${part}`, "", ...Array.from({ length: 17 }, () => [sentence, ""]).flat(),
-    ])).join("\n");
+    // The press's threshold, read from the token, and a report exactly `chars` characters long: a title and two sections of
+    // short list lines, far taller than two screens of the reader at any length near the threshold.
+    const threshold = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--artifact-outline-long-chars"));
+    const sized = (title, chars) => {
+      const top = `# ${title}\n\n## 첫 절\n\n`;
+      const end = "\n## 둘째 절\n\n";
+      let lines = "";
+      for (let at = 0; `${top}${lines}- 줄 ${at}\n${end}`.length <= chars; at += 1) lines += `- 줄 ${at}\n`;
+      const text = `${top}${lines}${end}`;
+      return text + words.slice(0, chars - text.length);
+    };
     const line = (n) => JSON.stringify({ n, verb: "click", target: "button '저장'", ok: n % 13 !== 0, ms: (n * 37) % 1800 });
     let raw = "";
     for (let n = 0; raw.length < 200 * 1024; n += 1) raw += `${line(n)}\n`;
@@ -103,12 +106,12 @@ function standPress(page) {
     row("r-pair", "report", 15, { bytes: 1_000 });
     row("r-late", "report", 16, { bytes: 20_000 });
     row("r-listy", "report", 17, { bytes: 1_000 });
-    row("r-screen", "report", 18, { bytes: 1_500 });
-    row("r-near", "report", 19, { bytes: 2_200, title: "r-near — just under two screens" });
+    row("r-under", "report", 18, { bytes: 3_000 });
+    row("r-at", "report", 19, { bytes: 3_000 });
     const held = (window.__PRESS__ = { rows, missing: new Set(), lists: 0, long, raw, texts: new Map() });
     const bodies = {
       "r-chart": charted, "r-long-1": long, "r-long-2": long, "r-middle": middle, "r-pair": pair, "r-late": late, "r-listy": listy,
-      "r-screen": screenful, "r-near": near,
+      "r-under": (title) => sized(title, threshold - 1), "r-at": (title) => sized(title, threshold),
     };
     for (const one of rows) {
       if (one.kind === "evidence") held.texts.set(one.id, { kind: "text", text: raw, bytes: raw.length, truncated: false });
@@ -619,7 +622,7 @@ export async function testArtifactPress(browser, origin, ok) {
           height: md?.scrollHeight ?? null, twoScreens: drawer && Number.isFinite(screens) ? drawer.clientHeight * screens : null,
         };
       };
-      return { pair: await open("r-pair"), listy: await open("r-listy"), screen: await open("r-screen"), near: await open("r-near") };
+      return { pair: await open("r-pair"), listy: await open("r-listy") };
     });
     ok(
       "a short report with two headings never builds an outline: no outline button is added while it stands, and its press reads no layout",
@@ -634,18 +637,60 @@ export async function testArtifactPress(browser, origin, ok) {
         && brief.listy.end === true && brief.listy.endItems === brief.listy.heads && brief.listy.reads.length === 0,
       JSON.stringify(brief.listy),
     );
-    // The short report's check, for the two longer reports that are still under two screens.
-    const builtNone = (one, id) => one.reader === id && one.heads >= 2 && typeof one.height === "number" && one.height <= one.twoScreens
-      && one.added === 0 && one.end === false && one.endItems === 0 && one.reads.length === 0;
+
+    /* ---- 11. the press's threshold, from the token ----------------------------------------------------------------- */
+    const edge = await page.evaluate(async () => {
+      const held = window.__PRESS__;
+      const view = artifactsView();
+      const drawer = view?.querySelector(".artifacts-drawer") ?? null;
+      const md = view?.querySelector(".artifact-preview-md") ?? null;
+      const strip = view?.querySelector(".artifact-outline") ?? null;
+      const list = strip?.querySelector(".artifact-outline-list") ?? null;
+      const screens = Number.parseFloat(getComputedStyle(view).getPropertyValue("--artifact-outline-screens"));
+      const threshold = Number.parseFloat(getComputedStyle(view).getPropertyValue("--artifact-outline-long-chars"));
+      const buttons = (records) => records.flatMap((record) => [...record.addedNodes])
+        .filter((node) => node.nodeType === Node.ELEMENT_NODE)
+        .reduce((sum, node) => sum + (node.matches("button") ? 1 : 0) + node.querySelectorAll("button").length, 0);
+      // From a report with no outline, press `id`: the outline buttons added by the first frame after the press — what the
+      // press itself stood, before that frame's layout — and by the end.
+      const open = async (id) => {
+        selectArtifact(view, "r-1");
+        await held.settle();
+        const seen = [];
+        const observer = new MutationObserver((records) => seen.push(...records));
+        if (list) observer.observe(list, { childList: true, subtree: true });
+        const read = await held.press(() => selectArtifact(view, id));
+        seen.push(...observer.takeRecords());
+        const inPress = buttons(seen);
+        await held.settle();
+        seen.push(...observer.takeRecords());
+        observer.disconnect();
+        return {
+          reader: view?.querySelector(".artifacts-detail")?.dataset.artifactId ?? null,
+          chars: held.texts.get(id).text.length, threshold, inPress, added: buttons(seen),
+          reads: read.reads, atFirstFrame: read.outline, firstItems: read.outlineItems,
+          end: Boolean(strip) && !strip.hidden, endItems: list?.querySelectorAll("button").length ?? null,
+          heads: md?.querySelectorAll(".md-head").length ?? null,
+          height: md?.scrollHeight ?? null, twoScreens: drawer && Number.isFinite(screens) ? drawer.clientHeight * screens : null,
+        };
+      };
+      return { under: await open("r-under"), at: await open("r-at") };
+    });
     ok(
-      "a report of about one screen with two headings never builds an outline: no outline button is added while it stands, and its press reads no layout",
-      builtNone(brief.screen, "r-screen"),
-      JSON.stringify(brief.screen),
+      "a report one character under the press's threshold builds no outline in the press, and the layout stands it once the body is longer than two screens; its press reads no layout",
+      edge.under.reader === "r-under" && edge.under.chars === edge.under.threshold - 1 && edge.under.heads >= 2
+        && edge.under.inPress === 0 && edge.under.atFirstFrame === false && edge.under.reads.length === 0
+        && typeof edge.under.height === "number" && edge.under.height > edge.under.twoScreens
+        && edge.under.end === true && edge.under.endItems === edge.under.heads && edge.under.added === edge.under.heads,
+      JSON.stringify(edge.under),
     );
     ok(
-      "a report just under two screens in sections of plain paragraphs never builds an outline: no outline button is added while it stands, and its press reads no layout",
-      builtNone(brief.near, "r-near"),
-      JSON.stringify(brief.near),
+      "a report at the press's threshold stands its outline from the pressed frame and keeps it: every heading's button is added in the press and none after; its press reads no layout",
+      edge.at.reader === "r-at" && edge.at.chars === edge.at.threshold && edge.at.heads >= 2
+        && edge.at.inPress === edge.at.heads && edge.at.atFirstFrame === true && edge.at.firstItems === edge.at.heads
+        && edge.at.reads.length === 0 && typeof edge.at.height === "number" && edge.at.height > edge.at.twoScreens
+        && edge.at.end === true && edge.at.endItems === edge.at.heads && edge.at.added === edge.at.heads,
+      JSON.stringify(edge.at),
     );
     ok("the press suite raised no page error", faults.length === 0, faults.slice(0, 3).join(" | "));
   } finally {
