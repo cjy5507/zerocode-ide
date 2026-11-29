@@ -772,9 +772,10 @@ struct Ui {
     /// piece that draws a cell of them until a call, a thinking block, the
     /// stream's next phase, or anything said after them — a note, a result,
     /// a notice, a prompt, the working row's own housekeeping word. The
-    /// working row stands aside that long where lines show unfinished
+    /// turn's clock when the last of them was drawn: the working row stands
+    /// aside while they come, where lines show unfinished
     /// ([`Self::paint_rows`]).
-    words_newest: bool,
+    words_newest: Option<Duration>,
     /// When the thinking block that is open began.
     reasoning_started: Option<Instant>,
     /// What the working row said the open thinking block was about — its
@@ -2533,18 +2534,8 @@ impl Ui {
             pending_input: (!pending_input.is_empty()).then_some(pending_input.as_slice()),
             active: (!active.is_empty()).then_some(active.as_slice()),
             // Where an answer shows as it is written, the working row stands
-            // aside while the answer's words are the turn's newest — codex's
-            // rule, `hide_status_indicator` while a stream tail stands. Under
-            // the growing answer it moved down a row for every row said and
-            // back up as they went into the transcript (t-135806: 11 moves in
-            // 15.7 s on 100×30). It comes back for a call, a thinking block,
-            // the stream's next phase, anything said after the words, or a
-            // wait it can name.
-            tail_owns_slot: if self.unfinished_lines {
-                self.words_newest && self.status.as_ref().is_none_or(|status| status.activity().is_none())
-            } else {
-                tail_owns_slot
-            },
+            // aside while the answer's words come ([`Self::words_come`]).
+            tail_owns_slot: if self.unfinished_lines { self.words_come() } else { tail_owns_slot },
             // So do the rows of a turn's work: the call that runs now is
             // the last of them, and a short pane must not cut it off.
             active_keeps_newest: (tail_owns_slot && self.unfinished_lines) || self.fold.is_pending(),
@@ -2577,6 +2568,25 @@ impl Ui {
         let built = view::build_parts(&frame);
         let dense = self.work_opens_dense(tail_owns_slot) || self.tail_continues_its_answer(tail_owns_slot);
         self.place(built, whole, dense)
+    }
+
+    /// Whether the answer's words come: they are the turn's newest
+    /// ([`Self::words_newest`]), the last of them drawn less than the look's
+    /// wait bar ago ([`super::view::WAIT_NAMED_AFTER`]), and no wait has a
+    /// name. The working row stands aside that long — codex's rule,
+    /// `hide_status_indicator` while a stream tail stands. Under the growing
+    /// answer it moved down a row for every row said and back up as they went
+    /// into the transcript (t-135806: 11 moves in 15.7 s on 100×30). It comes
+    /// back for a call, a thinking block, the stream's next phase, anything
+    /// said after the words, a wait it can name, and words that stop for the
+    /// bar: no phase need say the stream went quiet.
+    fn words_come(&self) -> bool {
+        self.words_newest.is_some_and(|drawn_at| {
+            self.status.as_ref().is_none_or(|status| {
+                status.elapsed.saturating_sub(drawn_at) < super::view::WAIT_NAMED_AFTER
+                    && status.activity().is_none()
+            })
+        })
     }
 
     /// Whether the work in the viewport stands on the row right under the
@@ -2828,7 +2838,7 @@ impl Ui {
     }
 
     fn note(&mut self, level: SystemLevel, text: &str) {
-        self.words_newest = false;
+        self.words_newest = None;
         self.warnings.record(level, text);
         let width = self.width();
         let cell = cells::system_cell(level, text, width);
@@ -5369,7 +5379,7 @@ impl Ui {
         let width = self.width();
         match block {
             RenderBlock::StreamPhase(phase) => {
-                self.words_newest = false;
+                self.words_newest = None;
                 if let Some(status) = self.status.as_mut() {
                     status.note_stream_phase(phase);
                 }
@@ -5395,7 +5405,8 @@ impl Ui {
                         stream.drawn() > before
                     };
                     if drew {
-                        self.words_newest = true;
+                        let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
+                        self.words_newest = Some(elapsed);
                     }
                 }
                 if done {
@@ -5411,7 +5422,7 @@ impl Ui {
                 }
             }
             RenderBlock::Reasoning { id, text, done, .. } => {
-                self.words_newest = false;
+                self.words_newest = None;
                 self.note_stream_content();
                 // The shimmer word is updated first and unconditionally: the
                 // heading is the answer to "what is it doing", and hiding the
@@ -5439,7 +5450,7 @@ impl Ui {
                 status,
                 ..
             } => {
-                self.words_newest = false;
+                self.words_newest = None;
                 self.note_stream_content();
                 self.end_thinking_tail();
                 if status == ToolCallStatus::Pending || self.tools.contains_key(&tool_call_id.0) {
@@ -5523,7 +5534,7 @@ impl Ui {
                 if already_committed {
                     return;
                 }
-                self.words_newest = false;
+                self.words_newest = None;
                 if !is_error
                     && announced
                         .as_ref()
@@ -5635,7 +5646,7 @@ impl Ui {
                 // 묶음에 끼지 않는 제 셀이다(`history_cell/mcp.rs`). 배경
                 // bash 의 완료만은 같은 명령을 전경에서 돌린 `Ran` 셀이다
                 // (t-3177) — 전사에 남는 본문은 위에서 이미 원문 그대로 적었다.
-                self.words_newest = false;
+                self.words_newest = None;
                 self.close_segment();
                 self.flush_tool_cell();
                 let (kind, outcome) =
@@ -5670,7 +5681,7 @@ impl Ui {
                     // that the pending steer crossed a model boundary. Commit
                     // the completed tool first, retire the preview, then add
                     // exactly one normal user cell at that boundary.
-                    self.words_newest = false;
+                    self.words_newest = None;
                     self.close_segment();
                     self.flush_tool_cell();
                     self.pending_input.acknowledge_steer(steer);
@@ -5700,7 +5711,7 @@ impl Ui {
                     // Outside a turn there is no status row and nothing to
                     // say — the wire and the plain frontends still carry it.
                     // The word is the working row's own, so the row is back.
-                    self.words_newest = false;
+                    self.words_newest = None;
                     if let Some(status) = self.status.as_mut() {
                         status.note_housekeeping(&text);
                     }
@@ -5710,7 +5721,7 @@ impl Ui {
                 }
             }
             RenderBlock::UserNotice { message, .. } => {
-                self.words_newest = false;
+                self.words_newest = None;
                 self.close_segment();
                 let cell = cells::verbatim_cell(&message, width);
                 self.history(&cell);
@@ -5722,7 +5733,7 @@ impl Ui {
                 road,
                 ..
             } => {
-                self.words_newest = false;
+                self.words_newest = None;
                 self.close_segment();
                 let cell = cells::system_cell(
                     level,
@@ -5737,18 +5748,18 @@ impl Ui {
                 }
             }
             RenderBlock::Card { card, .. } => {
-                self.words_newest = false;
+                self.words_newest = None;
                 self.close_segment();
                 let cell = cells::verbatim_cell(&card.plain_text(), width);
                 self.history(&cell);
             }
             RenderBlock::PermissionPrompt(prompt) => {
-                self.words_newest = false;
+                self.words_newest = None;
                 self.close_segment();
                 self.park(PendingPrompt::Permission(prompt));
             }
             RenderBlock::UserQuestionPrompt(prompt) => {
-                self.words_newest = false;
+                self.words_newest = None;
                 self.close_segment();
                 self.park(PendingPrompt::Question(prompt));
             }
@@ -6286,7 +6297,7 @@ impl App {
                 thinking_said: String::new(),
                 thinking_row: thinking::HeldRow::default(),
                 unfinished_lines: super::style::current().style == super::style::TuiStyle::Marks,
-                words_newest: false,
+                words_newest: None,
                 reasoning_started: None,
                 reasoning_about: None,
                 start_notes: Vec::new(),
@@ -7951,7 +7962,7 @@ impl App {
         ui.paint_probe = super::paint_probe::begin();
         let started = Instant::now();
         ui.had_work_activity = false;
-        ui.words_newest = false;
+        ui.words_newest = None;
         ui.turn_agent_count = 0;
         ui.turn_tally = TurnTally::default();
         ui.committed_tool_calls.clear();
@@ -8766,7 +8777,7 @@ fn test_ui() -> Ui {
         thinking_said: String::new(),
         thinking_row: thinking::HeldRow::default(),
         unfinished_lines: false,
-        words_newest: false,
+        words_newest: None,
         reasoning_started: None,
         reasoning_about: None,
         start_notes: Vec::new(),
