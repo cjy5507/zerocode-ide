@@ -184,6 +184,8 @@ pub struct Style {
     pub italic: bool,
     pub underline: bool,
     pub strike: bool,
+    /// SGR reverse video uses the terminal background as the selection ink.
+    pub reverse: bool,
 }
 
 impl Style {
@@ -198,6 +200,7 @@ impl Style {
             italic: false,
             underline: false,
             strike: false,
+            reverse: false,
         }
     }
 
@@ -249,6 +252,12 @@ impl Style {
     #[must_use]
     pub const fn strike(mut self) -> Self {
         self.strike = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn reversed(mut self) -> Self {
+        self.reverse = true;
         self
     }
 
@@ -408,6 +417,7 @@ impl Style {
         self.italic |= other.italic;
         self.underline |= other.underline;
         self.strike |= other.strike;
+        self.reverse |= other.reverse;
         self
     }
 
@@ -650,6 +660,18 @@ impl Line {
         self.spans.iter().map(|span| span.text.as_str()).collect()
     }
 
+    /// Cover every terminal cell, including the padding after a short label.
+    pub(super) fn fill_style(&mut self, style: Style, width: usize) {
+        let padding = width.saturating_sub(self.width());
+        if padding > 0 {
+            self.spans.push(Span::new(" ".repeat(padding), style));
+        }
+        self.style = self.style.patch(style);
+        for span in &mut self.spans {
+            span.style = span.style.patch(style);
+        }
+    }
+
     /// 모든 스팬에 `style` 을 덧입힌다(reasoning 셀의 dim+italic 처리).
     #[must_use]
     pub fn patched(mut self, style: Style) -> Self {
@@ -794,7 +816,7 @@ impl StyleWriter {
     /// 켜 둔 배경으로 칠한다.
     #[must_use]
     pub const fn leaves_blank(&self) -> bool {
-        self.current.bg.is_none() && !self.current.underline && !self.current.strike
+        self.current.bg.is_none() && !self.current.reverse && !self.current.underline && !self.current.strike
     }
 
     /// 지금 켜 둔 스타일로 쓴 공백이 `style` 로 쓴 공백과 같아 보이는가. 같으면
@@ -802,7 +824,8 @@ impl StyleWriter {
     #[must_use]
     pub fn blank_looks_alike(&self, style: Style) -> bool {
         let wanted = style.resolved_for_level(self.ground, self.color_level);
-        self.current.bg == wanted.bg
+        let same_ground = if wanted.reverse { self.current.fg == wanted.fg } else { self.current.bg == wanted.bg };
+        self.current.reverse == wanted.reverse && same_ground
             && self.current.underline == wanted.underline
             && self.current.strike == wanted.strike
     }
@@ -824,6 +847,9 @@ impl StyleWriter {
     /// "dim 을 켠다" 가 `ESC[2m` 을 한 번 더 낸다. 원본의 중복이지만 캡처에
     /// 그대로 찍혀 있으므로 지우지 않는다.
     fn modifier_diff(from: Style, to: Style, out: &mut String) {
+        if from.reverse && !to.reverse {
+            out.push_str("\u{1b}[27m");
+        }
         if from.bold && !to.bold {
             out.push_str("\u{1b}[22m");
             if to.dim {
@@ -841,6 +867,9 @@ impl StyleWriter {
         }
         if from.strike && !to.strike {
             out.push_str("\u{1b}[29m");
+        }
+        if to.reverse && !from.reverse {
+            out.push_str("\u{1b}[7m");
         }
         if to.bold && !from.bold {
             out.push_str("\u{1b}[1m");
@@ -1046,6 +1075,21 @@ pub(crate) fn write_spans_for_ground_and_level(
 #[cfg(test)]
 mod tests {
     use super::{write_spans, Color, Line, Span, Style};
+
+    #[test]
+    fn reversed_padding_is_visible_and_the_next_row_resets_it() {
+        let mut writer = super::StyleWriter::new();
+        let ink = Style::new().fg(Color::YELLOW).reversed();
+        let mut bytes = String::new();
+        writer.transition(ink, &mut bytes);
+        assert!(bytes.contains("\x1b[7m"));
+        assert!(!writer.leaves_blank());
+        assert!(!writer.blank_looks_alike(Style::new()));
+        assert!(!writer.blank_looks_alike(Style::new().fg(Color::CYAN).reversed()));
+        bytes.clear();
+        writer.transition(Style::new(), &mut bytes);
+        assert!(bytes.contains("\x1b[27m") && writer.leaves_blank());
+    }
 
     /// The codex look writes codex's bytes: inline code in cyan, as codex
     /// writes it, under every theme. The blue slot is the marks look's

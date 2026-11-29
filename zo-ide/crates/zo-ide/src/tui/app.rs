@@ -2746,7 +2746,11 @@ impl Ui {
             max_rows: max_rows as usize,
             max_height: usize::from(self.painter.max_height()),
         };
-        let built = view::build_parts(&frame);
+        let model_band = match &self.picker {
+            Some(ModelPicker::Marks(menu)) => Some(menu.focus_style),
+            _ => None,
+        };
+        let built = view::build_with_model_band(&frame, model_band);
         let dense = self.work_opens_dense(tail_owns_slot) || self.tail_continues_its_answer(tail_owns_slot);
         self.place(built, whole, dense)
     }

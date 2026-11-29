@@ -36,6 +36,7 @@ pub(super) enum Action {
 
 pub(super) struct ModelMenu {
     pub(super) view: Picker,
+    pub(super) focus_style: Style,
     models: Vec<IndexedChoice>,
     visible: Vec<Row>,
     query: String,
@@ -65,6 +66,7 @@ impl ModelMenu {
                     .is_some_and(|lang| lang.eq_ignore_ascii_case("ko"))
             });
         let mut menu = Self {
+            focus_style: super::palette::model_selection_style(),
             view: Picker {
                 title: String::new(),
                 title_style: Style::new().bold(),

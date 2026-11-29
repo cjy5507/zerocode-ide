@@ -120,47 +120,11 @@ pub(crate) fn heading_style_with_level(
     }
 }
 
-const CODE_STYLE: Style = Style {
-    fg: Some(Color::Role(Role::Code)),
-    bg: None,
-    bold: false,
-    dim: false,
-    sgr_dim: false,
-    italic: false,
-    underline: false,
-    strike: false,
-};
-const LINK_STYLE: Style = Style {
-    fg: Some(Color::Role(Role::Link)),
-    bg: None,
-    bold: false,
-    dim: false,
-    sgr_dim: false,
-    italic: false,
-    underline: true,
-    strike: false,
-};
-const BLOCKQUOTE_STYLE: Style = Style {
-    fg: Some(Color::GREEN),
-    bg: None,
-    bold: false,
-    dim: false,
-    sgr_dim: false,
-    italic: false,
-    underline: false,
-    strike: false,
-};
+const CODE_STYLE: Style = Style::new().fg(Color::Role(Role::Code));
+const LINK_STYLE: Style = Style::new().fg(Color::Role(Role::Link)).underline();
+const BLOCKQUOTE_STYLE: Style = Style::new().fg(Color::GREEN);
 /// 번호 마커 색 — codex의 `.light_blue()`와 같은 SGR 94.
-const ORDERED_MARKER_STYLE: Style = Style {
-    fg: Some(Color::LIGHT_BLUE),
-    bg: None,
-    bold: false,
-    dim: false,
-    sgr_dim: false,
-    italic: false,
-    underline: false,
-    strike: false,
-};
+const ORDERED_MARKER_STYLE: Style = Style::new().fg(Color::LIGHT_BLUE);
 
 /// 담장의 언어 이름표 — codex `start_codeblock` 의 정규화 그대로.
 ///
