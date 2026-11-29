@@ -10791,6 +10791,51 @@ mod tests {
         }
     }
 
+    /// Words that stop for as long as the marks look waits before it names a
+    /// request's wait ([`crate::tui::view::WAIT_NAMED_AFTER`]) bring the
+    /// working row back on the clock alone: no phase need say the stream went
+    /// quiet, and without one the row stayed away until the quiet bar, a
+    /// minute by default (t-135806, the second review). Within that the row
+    /// stays aside; the next words send it aside again, and a piece that
+    /// draws nothing does not.
+    #[test]
+    fn the_working_row_comes_back_when_the_words_stop() {
+        use crate::tui::test_screen::TestScreen;
+        use crate::tui::view::WAIT_NAMED_AFTER;
+        let working = |rows: &[String]| rows.iter().any(|row| row.contains("to interrupt"));
+        let words = |ui: &mut super::Ui, id, text: &str| {
+            ui.block(RenderBlock::TextDelta { id, text: text.to_string(), done: false });
+        };
+        let mut ui = marks_turn();
+        let mut screen = TestScreen::new(80, 24);
+        let id = BlockIdGen::default().next();
+        let first = ui.status.as_ref().map(|status| status.elapsed).unwrap_or_default();
+        let just_under = WAIT_NAMED_AFTER.saturating_sub(Duration::from_millis(1));
+        words(&mut ui, id, "The words come.");
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "the words stand: {shown:#?}");
+        ui.tick_status(first + just_under);
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "within the bar the row stays aside: {shown:#?}");
+        ui.tick_status(first + WAIT_NAMED_AFTER);
+        let shown = painted(&mut ui, &mut screen);
+        assert!(working(&shown), "the words stopped for the bar and no phase came: {shown:#?}");
+
+        words(&mut ui, id, "");
+        let shown = painted(&mut ui, &mut screen);
+        assert!(working(&shown), "a piece that draws nothing leaves the row: {shown:#?}");
+        let again = first + WAIT_NAMED_AFTER;
+        words(&mut ui, id, " More words.");
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "the next words send it aside: {shown:#?}");
+        ui.tick_status(again + just_under);
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "the bar counts from the newest words: {shown:#?}");
+        ui.tick_status(again + WAIT_NAMED_AFTER);
+        let shown = painted(&mut ui, &mut screen);
+        assert!(working(&shown), "and past it the row is back: {shown:#?}");
+    }
+
     /// An answer's line shows in the live rows from its first word, and its
     /// newline moves it into the transcript without a frame in which a row
     /// of it is missing or stands twice — a short line and one that wraps
