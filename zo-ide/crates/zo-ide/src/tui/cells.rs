@@ -1391,6 +1391,28 @@ impl MarkdownStream {
         }
     }
 
+    /// Whether the line being written is a number with no words after it yet
+    /// — `3`, `34`, `34.` — at most three columns in, right under a list item:
+    /// the next item's marker on its way. Drawn as it came it stood as the
+    /// item above's lazy continuation, columns in from where the item lands a
+    /// frame later (t-135806). Anywhere else — a year, an answer that is a
+    /// number, an indented line of code, a quote's line — it is drawn as it
+    /// comes.
+    fn waits_for_its_marker(&self) -> bool {
+        let line = self.pending.trim_end();
+        let number = line.trim_start_matches(' ');
+        let indent = line.len() - number.len();
+        let number = number.strip_suffix(['.', ')']).unwrap_or(number);
+        indent <= 3
+            && (1..=9).contains(&number.len())
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+            && self
+                .committed
+                .strip_suffix('\n')
+                .and_then(|committed| committed.rsplit('\n').next())
+                .is_some_and(is_list_item)
+    }
+
     /// Render the line still being written as it will stand when its newline
     /// lands: the block it belongs to rendered with it, less the rows that
     /// stand already. So a list item, a heading or a quote reads as one from
@@ -1432,6 +1454,7 @@ impl MarkdownStream {
             || opens.starts_with("~~~")
             || opens.starts_with('|')
             || is_bare_markup(&self.pending)
+            || self.waits_for_its_marker()
         {
             return Vec::new();
         }
@@ -1902,23 +1925,29 @@ fn close_unfinished_inline_spans(pending: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Whether `text` (after trimming outer whitespace) consists solely of raw
-/// markdown opener/rule marks (`` ` ``, `~`, `-*_=` with whitespace, or an
-/// ordered list's number with no words after it yet — `3`, `34`, `34.`) so an
-/// unfinished line should wait for real content before drawing. A number
-/// drawn before its marker was whole stood as the item above's lazy
-/// continuation, columns in from where the item lands a frame later.
+/// markdown opener/rule marks (`` ` ``, `~`, or `-*_=` with whitespace) so an
+/// unfinished line should wait for real content before drawing.
 fn is_bare_markup(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let number = trimmed.strip_suffix(['.', ')']).unwrap_or(trimmed);
     trimmed.chars().all(|ch| ch == '`')
         || trimmed.chars().all(|ch| ch == '~')
         || trimmed
             .chars()
             .all(|ch| matches!(ch, '-' | '*' | '_' | '=') || ch.is_whitespace())
-        || (!number.is_empty() && number.len() <= 9 && number.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Whether a source line opens a list item: a bullet (`-`, `*`, `+`) or an
+/// ordered number (`1.`, `2)`), then a space.
+fn is_list_item(line: &str) -> bool {
+    let line = line.trim_start();
+    let after = line.strip_prefix(['-', '*', '+']).or_else(|| {
+        let digits = line.len() - line.trim_start_matches(|ch: char| ch.is_ascii_digit()).len();
+        (1..=9).contains(&digits).then(|| &line[digits..]).and_then(|rest| rest.strip_prefix(['.', ')']))
+    });
+    after.is_some_and(|rest| rest.starts_with([' ', '\t']))
 }
 
 #[cfg(test)]
