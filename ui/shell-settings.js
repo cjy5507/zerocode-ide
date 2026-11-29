@@ -9305,6 +9305,10 @@ function paintLocaleChoice(code, { refresh = true, persist = true } = {}) {
     paintCliLogins();
   }
   paintStackedWorkCount();
+  // The status bar's 「답할 일」 and the sidebar badge: the inbox paints them only
+  // when its answer changes, and the first answer can land before the boot's
+  // language does (I-audit1129-8).
+  paintInboxBadge();
   paintUsageSegments();
   paintUsagePanel();
   paintStatsUsage();
