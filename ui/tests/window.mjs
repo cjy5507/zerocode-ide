@@ -1100,13 +1100,92 @@ suite("terminal-pacing", async ({ browser, origin, ok }) => {
   }
 }, { onlyByName: true });
 
-suite("window", async ({ browser, origin, ok }) => {
+suite("window", async ({ browser, origin, ok, lastWords }) => {
 /* The shared flow: one page, the scenarios in file order, each standing on
  * what the one before left. The body is deliberately not re-indented, so its
  * lines keep their history; a scenario that owns its state moves out to a
  * suite of its own (`workers.mjs` was the first), and this body shrinks as
  * they go. */
 const { page } = await openWindowTestPage(browser, origin, { faults });
+/* What the shared page goes through, said on this suite's FAIL line (t-136654). Twice on Windows (runs 44233293330
+ * and 46238752366) the suite ended at one check with "Execution context was destroyed, most likely because of a
+ * navigation." — which Playwright 1.58 also answers when the promise a page.evaluate awaits is lost and nothing
+ * navigated, so those words cannot say which it was. This page never moves on purpose: its main frame moving and its
+ * renderer dying are said on stderr as they happen too, and a run that passes says nothing. */
+const pageBegan = performance.now();
+const pageLife = { url: page.url(), events: [], said: [], heard: () => {} };
+const pageAt = () => `${Math.round(performance.now() - pageBegan)} ms into the suite`;
+const pageEvent = (event, aloud) => {
+  pageLife.events.push(event);
+  if (aloud) process.stderr.write(`window suite: ${event}\n`);
+  pageLife.heard();
+};
+page.on("framenavigated", (frame) => {
+  if (frame !== page.mainFrame()) return;
+  const from = pageLife.url;
+  pageLife.url = frame.url();
+  pageEvent(`the main frame went from ${from} to ${frame.url()} ${pageAt()}`, true);
+});
+page.on("crash", () => pageEvent(`its renderer died ${pageAt()}`, true));
+page.on("close", () => pageEvent(`the page closed ${pageAt()}`, false));
+page.on("console", (message) => {
+  pageLife.said.push(`${message.type()}: ${message.text().replace(/\s+/g, " ").slice(0, 160)}`);
+  if (pageLife.said.length > 20) pageLife.said.shift();
+});
+/* What only the protocol sees: the same words also come from a navigation that stopped before it committed, which
+ * raises no framenavigated, and from the main frame's context going away for any other reason. A CDP session of its
+ * own writes down the main frame's navigations asked for and begun, and its default context destroyed or every
+ * context cleared, with when — kept for the last words, never said aloud. Chromium only: elsewhere the words say so. */
+pageLife.protocol = { heard: [], state: "not listening" };
+try {
+  const watch = await page.context().newCDPSession(page);
+  const main = (await watch.send("Page.getFrameTree")).frameTree.frame.id;
+  const mainContexts = new Set();
+  const note = (said) => {
+    pageLife.protocol.heard.push(`${said} ${pageAt()}`);
+    if (pageLife.protocol.heard.length > 20) pageLife.protocol.heard.shift();
+  };
+  watch.on("Page.frameRequestedNavigation", ({ frameId, reason, url }) => {
+    if (frameId === main) note(`a navigation was asked for (${reason}) to ${url}`);
+  });
+  watch.on("Page.frameStartedNavigating", ({ frameId, url, navigationType }) => {
+    if (frameId === main) note(`a navigation began (${navigationType}) to ${url}`);
+  });
+  watch.on("Runtime.executionContextCreated", ({ context }) => {
+    if (context.auxData?.frameId === main && context.auxData?.isDefault) mainContexts.add(context.id);
+  });
+  watch.on("Runtime.executionContextDestroyed", ({ executionContextId }) => {
+    if (mainContexts.delete(executionContextId)) note(`the main frame's context ${executionContextId} went away`);
+  });
+  watch.on("Runtime.executionContextsCleared", () => note("every context was cleared"));
+  await watch.send("Page.enable");
+  await watch.send("Runtime.enable");
+  pageLife.protocol.state = "listening";
+} catch (error) {
+  pageLife.protocol.state = `not listening: ${String(error).split("\n")[0].slice(0, 120)}`;
+}
+/* The words wait for what explains the failure, up to 1.5 s: the evaluate a navigation ends fails before the
+ * navigation's own event reaches this side (measured on the forced order: the stderr line named the move, words said
+ * at once missed it). A failure with no such event waits the 1.5 s out; a passing run never waits. The words say only
+ * what was heard: no event in that wait is not proof that nothing moved. */
+lastWords(async () => {
+  if (pageLife.events.length === 0) {
+    await new Promise((done) => {
+      pageLife.heard = done;
+      setTimeout(done, 1_500);
+    });
+  }
+  const heard = pageLife.protocol.heard;
+  return [
+    pageLife.events.length > 0 ? pageLife.events.join("; ")
+      : "no main-frame framenavigated, crash or close event within 1500 ms of the failure",
+    `the protocol ${pageLife.protocol.state === "listening"
+      ? (heard.length > 0 ? `heard: ${heard.join("; ")}` : "heard nothing of the main frame") : pageLife.protocol.state}`,
+    `Playwright holds the page ${page.isClosed() ? "closed" : `open at ${page.url()}`} ${pageAt()}`,
+    `page errors ${faults.length}${faults.length > 0 ? `, the last: ${String(faults.at(-1)).split("\n")[0].slice(0, 200)}` : ""}`,
+    `its last ${pageLife.said.length} console lines: ${pageLife.said.join(" / ") || "none"}`,
+  ].join("; ");
+});
 
 /* ---- 창이 스스로 두드리는 것들 (t-2412) ---------------------------------
  *
