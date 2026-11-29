@@ -11044,7 +11044,7 @@ mod tests {
             return;
         }
         super::super::style::init(&crate::preferences::Preferences::default());
-        let answer: String = (1..=6).map(|n| format!("{n}. Case {n} holds at the month's end.\n")).collect();
+        let answer = (1..=6).map(|n| format!("{n}. Case {n} holds at the month's end.\n")).collect::<Vec<_>>().concat();
         for (cols, rows, banded) in [(100u16, 30u16, false), (100, 30, true), (80, 24, false), (80, 24, true), (120, 40, false), (120, 40, true)] {
             let frames = leap_year_turn_frames(cols, rows, banded, &answer);
             let last = frames.len() - 1;
@@ -11095,7 +11095,7 @@ mod tests {
         }
         super::super::style::init(&crate::preferences::Preferences::default());
         let text = |content: &str| ToolResultBody::Text { content: content.to_string(), truncated: false };
-        let lines = |word: &str, count: usize| -> String { (1..=count).map(|n| format!("{n}. {word} {n} holds at the month's end.\n")).collect() };
+        let lines = |word: &str, count: usize| -> String { (1..=count).map(|n| format!("{n}. {word} {n} holds at the month's end.\n")).collect::<Vec<_>>().concat() };
         // Steps it runs fold apart, one on each side of the first answer.
         let frames = turn_frames(100, 30, false, "Check the dates twice.", vec![
             Event::Step("toolu_read", "read_file", json!({ "path": "dates.py" }), text("def days(month, year):\n")),
