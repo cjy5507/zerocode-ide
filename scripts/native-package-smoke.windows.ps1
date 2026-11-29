@@ -208,6 +208,17 @@ function Target-MatchesExpected {
   return [Convert]::ToBase64String([IO.File]::ReadAllBytes($Target)) -eq $ExpectedBase64
 }
 
+# What a failed state check prints: when it looked, and the bytes it expected
+# and found, each as one JSON string.
+function Target-Difference([System.Diagnostics.Stopwatch]$Clock, [bool]$WaitForMigration) {
+  $Found = "no file"
+  if (Test-Path -LiteralPath $Target) {
+    $Found = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($Target)) | ConvertTo-Json
+  }
+  $Wanted = [Text.Encoding]::UTF8.GetString($Expected) | ConvertTo-Json
+  return "$($Clock.ElapsedMilliseconds) ms after launch (waiting for migration: $WaitForMigration): expected $Wanted, found $Found"
+}
+
 function Invoke-Process([string]$File, [string[]]$Arguments) {
   $Info = [System.Diagnostics.ProcessStartInfo]::new()
   $Info.FileName = $File
@@ -237,11 +248,35 @@ function Assert-EmbeddedRoutes([string]$Binary) {
   if ($LASTEXITCODE -ne 0) { throw "installed executable has the wrong embedded UI route set" }
 }
 
-function Assert-FileDigestMatches([string]$Actual, [string]$Expected, [string]$Label) {
-  $ActualDigest = (Get-FileHash -LiteralPath $Actual -Algorithm SHA256).Hash
-  $ExpectedDigest = (Get-FileHash -LiteralPath $Expected -Algorithm SHA256).Hash
-  if ($ActualDigest -ne $ExpectedDigest) {
-    throw "$Label bytes differ from the inspected release binary"
+# Tauri's bundler writes the installer kind into the executable before it packs
+# each installer: the first `__TAURI_BUNDLE_TYPE_VAR_UNK` becomes `..._MSI` in
+# the MSI and `..._NSS` in the NSIS installer (tauri-utils platform.rs), and it
+# puts the original bytes back once each installer is packed, so the release
+# binary keeps `UNK`. The installed executable must equal the release binary
+# with that one marker set to its installer's kind, byte for byte: a wrong
+# kind, a marker left at `UNK` or any other byte fails. So does a release
+# binary without the marker, which the bundler only warns about.
+$BundleTypeMarker = "__TAURI_BUNDLE_TYPE_VAR_UNK"
+
+function Get-BytesDigest([byte[]]$Bytes) {
+  $Sha = [System.Security.Cryptography.SHA256]::Create()
+  try { return [System.Convert]::ToHexString($Sha.ComputeHash($Bytes)) } finally { $Sha.Dispose() }
+}
+
+function Get-BundledBinaryDigest([string]$ReleaseBinary, [string]$Kind) {
+  if ($Kind -cnotin @("MSI", "NSS")) { throw "unknown installer kind: $Kind" }
+  $Bytes = [System.IO.File]::ReadAllBytes($ReleaseBinary)
+  $At = [System.Text.Encoding]::Latin1.GetString($Bytes).IndexOf($BundleTypeMarker, [System.StringComparison]::Ordinal)
+  if ($At -lt 0) { throw "the release binary carries no $BundleTypeMarker for the bundler to set" }
+  $KindBytes = [System.Text.Encoding]::ASCII.GetBytes($Kind)
+  [Array]::Copy($KindBytes, 0, $Bytes, $At + $BundleTypeMarker.Length - $KindBytes.Length, $KindBytes.Length)
+  return Get-BytesDigest $Bytes
+}
+
+function Assert-FileDigestMatches([string]$Actual, [string]$Expected, [string]$Kind, [string]$Label) {
+  $ActualDigest = Get-BytesDigest ([System.IO.File]::ReadAllBytes($Actual))
+  if ($ActualDigest -ne (Get-BundledBinaryDigest $Expected $Kind)) {
+    throw "$Label bytes differ from the inspected release binary as the bundler sets it for $Kind"
   }
 }
 
@@ -259,6 +294,7 @@ function Stop-SmokeProcess([System.Diagnostics.Process]$Process) {
 
 function Start-And-Assert([string]$Binary, [bool]$WaitForMigration) {
   $Process = Start-Process -FilePath $Binary -WorkingDirectory (Split-Path -Parent $Binary) -PassThru
+  $Clock = [System.Diagnostics.Stopwatch]::StartNew()
   try {
     for ($Attempt = 0; $Attempt -lt 80; $Attempt++) {
       Start-Sleep -Milliseconds 250
@@ -270,11 +306,13 @@ function Start-And-Assert([string]$Binary, [bool]$WaitForMigration) {
         Start-Sleep -Seconds 1
         $Process.Refresh()
         if ($Process.HasExited) { throw "installed app did not remain alive" }
-        if (-not (Target-MatchesExpected)) { throw "installed app changed activated platform state" }
+        if (-not (Target-MatchesExpected)) {
+          throw "installed app changed activated platform state $(Target-Difference $Clock $WaitForMigration)"
+        }
         return
       }
     }
-    throw "installed app did not expose the expected migrated state"
+    throw "installed app did not expose the expected migrated state $(Target-Difference $Clock $WaitForMigration)"
   } finally {
     Stop-SmokeProcess $Process
   }
@@ -286,7 +324,8 @@ function Assert-Installed(
   [bool]$WaitForMigration,
   [int]$Launches,
   [string]$ExpectedThumbprint,
-  [string]$ExpectedBinary
+  [string]$ExpectedBinary,
+  [string]$ExpectedKind
 ) {
   $Binary = Find-InstalledBinary $InstallRoot
   Assert-PeIdentity $Binary $ExpectedVersion "installed executable"
@@ -295,7 +334,7 @@ function Assert-Installed(
     [void](Assert-AuthenticodeTrust $Binary $ExpectedThumbprint "installed executable")
   }
   if ($ExpectedBinary) {
-    Assert-FileDigestMatches $Binary $ExpectedBinary "installed executable"
+    Assert-FileDigestMatches $Binary $ExpectedBinary $ExpectedKind "installed executable"
     & node (Join-Path $Root "scripts/check-package-artifacts.mjs") --helpers $Binary
     if ($LASTEXITCODE -ne 0) { throw "installed package is missing a helper executable" }
   }
@@ -330,11 +369,11 @@ if ($PreviousMsi) {
   Install-Msi $Msi $MsiRoot "MSI upgrade"
   Assert-MsiProductState $CurrentProductCode $InstallStateDefault "current MSI after upgrade"
   Assert-MsiProductState $PreviousProductCode $InstallStateUnknown "previous MSI after upgrade"
-  Assert-Installed $MsiRoot $Version $false 2 $ExpectedSigner $ReleaseBinary
+  Assert-Installed $MsiRoot $Version $false 2 $ExpectedSigner $ReleaseBinary "MSI"
 } else {
   Install-Msi $Msi $MsiRoot "MSI install"
   Assert-MsiProductState $CurrentProductCode $InstallStateDefault "current MSI after install"
-  Assert-Installed $MsiRoot $Version $true 2 $ExpectedSigner $ReleaseBinary
+  Assert-Installed $MsiRoot $Version $true 2 $ExpectedSigner $ReleaseBinary "MSI"
   [IO.File]::WriteAllBytes($Legacy, [Convert]::FromBase64String($AfterBase64))
 }
 $MsiExit = Invoke-Process "msiexec.exe" @("/x", $Msi, "/qn", "/norestart")
@@ -348,7 +387,7 @@ if ($PreviousNsis) {
 } else {
   Install-Nsis $Nsis $NsisRoot "NSIS install"
 }
-Assert-Installed $NsisRoot $Version $false 2 $ExpectedSigner $ReleaseBinary
+Assert-Installed $NsisRoot $Version $false 2 $ExpectedSigner $ReleaseBinary "NSS"
 
 # Tauri's stock NSIS uninstaller removes LocalAppData/<bundle-id>. Do not run it
 # here: the ephemeral runner is discarded, while deleting the state would make

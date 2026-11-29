@@ -2049,6 +2049,7 @@ class StatefulBackend {
     switch (command) {
       case "vault_sessions": return { groups: [], agents: [], issues: [], shown: 0, total: 0, truncated: false };
       case "settings_snapshot": {
+        if (this.rejectNext.delete(command)) throw new Error(`refused: ${command}`);
         // Capture before waiting: this is a real in-flight stale read, not a
         // delayed read that happens to observe whatever committed last.
         const answer = this.snapshot();
@@ -13314,6 +13315,171 @@ await test("reopening settings refetches an externally changed revision", async 
     { timeout: UI_TIMEOUT },
   );
   assert(backend.count("B", "settings_snapshot") > before, "reopen reused a stale snapshot");
+});
+
+/* An open's own read (t-136469): opening Settings paints what the window
+ * holds and re-reads storage, and an answer that is the document already on
+ * screen is not painted a second time. These open Settings with the window's
+ * snapshot door counted and keep the read that open sent; `openReadJudged`
+ * resolves once the window has judged that read's answer — its own
+ * continuation awaited the read first — with every snapshot it applied in
+ * between. The box is the titlebar name, which the open does not paint. */
+const TITLEBAR_NAME = "#show-titlebar-app-name";
+
+async function openSettingsCounted(page) {
+  await page.evaluate(() => {
+    const apply = applySettingsSnapshot;
+    const fetch = fetchSettingsSnapshot;
+    const seen = { applied: 0, read: null };
+    seen.restore = () => {
+      window.applySettingsSnapshot = apply;
+      window.fetchSettingsSnapshot = fetch;
+    };
+    window.applySettingsSnapshot = (snapshot) => {
+      seen.applied += 1;
+      return apply(snapshot);
+    };
+    window.fetchSettingsSnapshot = (options) => {
+      const read = fetch(options);
+      seen.read ??= read;
+      return read;
+    };
+    window.__OPEN_READ__ = seen;
+    setSettingsOpen(true);
+  });
+}
+
+async function openReadJudged(page) {
+  return page.evaluate(async (box) => {
+    const seen = window.__OPEN_READ__;
+    try {
+      await seen.read;
+      return { applied: seen.applied, shown: document.querySelector(box).checked };
+    } finally {
+      seen.restore();
+      delete window.__OPEN_READ__;
+    }
+  }, TITLEBAR_NAME);
+}
+
+/* Puts the titlebar name back and waits until both windows paint it. */
+async function restoreTitlebarName(shown) {
+  await backend.externalPatch({ show_titlebar_app_name: shown });
+  for (const page of [pageA, pageB]) {
+    await page.waitForFunction(
+      ({ box, want }) => document.querySelector(box).checked === want,
+      { box: TITLEBAR_NAME, want: shown },
+      { timeout: UI_TIMEOUT },
+    );
+  }
+}
+
+await test("an open whose read brings one changed value paints it, though the window missed that change", async () => {
+  await openSettings(pageB, "appearance");
+  await pageB.evaluate(() => setSettingsOpen(false));
+  const shown = backend.settings.show_titlebar_app_name;
+  backend.dropNextDeliveryFor("B");
+  await backend.externalPatch({ show_titlebar_app_name: !shown });
+  const missed = await pageB.$eval(TITLEBAR_NAME, (box) => box.checked);
+  await openSettingsCounted(pageB);
+  const judged = await openReadJudged(pageB);
+  await restoreTitlebarName(shown);
+  assertEqual(
+    { missed, ...judged },
+    { missed: shown, applied: 1, shown: !shown },
+    "an open whose read differs by one value did not paint it",
+  );
+});
+
+await test("an open's read that answers after a newer read cannot paint its older document", async () => {
+  await openSettings(pageB, "appearance");
+  await pageB.evaluate(() => setSettingsOpen(false));
+  const shown = backend.settings.show_titlebar_app_name;
+  const release = backend.holdNextSnapshot("B");
+  const from = backend.calls.length;
+  await openSettingsCounted(pageB);
+  await backend.waitForCall("B", "settings_snapshot", from);
+  // The held read already holds the older document. The change reaches B as
+  // an event, and that newer read paints it before the older one answers.
+  await backend.externalPatch({ show_titlebar_app_name: !shown });
+  await pageB.waitForFunction(
+    ({ box, want }) => document.querySelector(box).checked === want,
+    { box: TITLEBAR_NAME, want: !shown },
+    { timeout: UI_TIMEOUT },
+  );
+  release();
+  const judged = await openReadJudged(pageB);
+  await restoreTitlebarName(shown);
+  assertEqual(
+    judged,
+    { applied: 1, shown: !shown },
+    "the open's older answer painted over the newer document",
+  );
+});
+
+await test("a setting another window changes while Settings is open is painted, and the next open keeps it unpainted", async () => {
+  await openSettings(pageB, "appearance");
+  const shown = backend.settings.show_titlebar_app_name;
+  await backend.externalPatch({ show_titlebar_app_name: !shown });
+  await pageB.waitForFunction(
+    ({ box, want }) => document.querySelector(box).checked === want,
+    { box: TITLEBAR_NAME, want: !shown },
+    { timeout: UI_TIMEOUT },
+  );
+  await pageB.evaluate(() => setSettingsOpen(false));
+  await openSettingsCounted(pageB);
+  const judged = await openReadJudged(pageB);
+  await restoreTitlebarName(shown);
+  assertEqual(
+    judged,
+    { applied: 0, shown: !shown },
+    "an open whose read answers the document on screen painted Settings again, or lost the change",
+  );
+});
+
+await test("an open that overtakes the read a refused field sent paints the stored value back", async () => {
+  await openSettings(pageB, "general");
+  const field = "#crash-first-ms";
+  const stored = await pageB.$eval(field, (input) => input.value);
+  // The field refuses an empty value and re-reads storage to show the stored
+  // one. The open's newer read leaves that held answer unused.
+  const release = backend.holdNextSnapshot("B");
+  const from = backend.calls.length;
+  await pageB.$eval(field, (input) => {
+    input.value = "";
+    input.dispatchEvent(new Event("change"));
+  });
+  await backend.waitForCall("B", "settings_snapshot", from);
+  await pageB.evaluate(() => setSettingsOpen(false));
+  await openSettingsCounted(pageB);
+  const { applied } = await openReadJudged(pageB);
+  const value = await pageB.$eval(field, (input) => input.value);
+  release();
+  assertEqual(
+    { applied, value },
+    { applied: 1, value: stored },
+    "an open that overtook a refused field's read left the refused value on screen",
+  );
+});
+
+await test("a refused write whose recovery read fails too is painted back by the next open", async () => {
+  await openSettings(pageB, "appearance");
+  const shown = backend.settings.show_titlebar_app_name;
+  backend.rejectOnce("set_show_titlebar_app_name");
+  backend.rejectOnce("settings_snapshot");
+  const from = backend.calls.length;
+  await pageB.locator(TITLEBAR_NAME).setChecked(!shown);
+  await backend.waitForCall("B", "settings_snapshot", from);
+  await pageB.waitForFunction(() => settingsMutationsInFlight === 0);
+  const refused = await pageB.$eval(TITLEBAR_NAME, (box) => box.checked);
+  await pageB.evaluate(() => setSettingsOpen(false));
+  await openSettingsCounted(pageB);
+  const judged = await openReadJudged(pageB);
+  assertEqual(
+    { refused, ...judged },
+    { refused: !shown, applied: 1, shown },
+    "an open after a refused write and a failed recovery read left the refused value on screen",
+  );
 });
 
 const ROLLBACKS = [

@@ -1037,16 +1037,29 @@ class Calm(LaneCase):
     judgment can tell a loud run from a quiet one."""
 
     def test_a_loud_machine_is_said_before_each_gate_and_the_gates_still_run(self):
+        # The lane's clock is the test's: bash takes `date` as this exported function, whose
+        # `+%s` answers one second all run long (any other format is the real date). The loud
+        # line's seconds are two readings of it (wait_for_calm), and a runner slow enough to
+        # cross a second between them said "after 1s" (CI 11-20 and 11-29); held, the line
+        # says what the lane waited — with no budget, nothing.
+        self.lane.extra_env["BASH_FUNC_date%%"] = '() {  if [ "$*" = "+%s" ]; then echo 1700000000; else command date "$@"; fi; }'
         self.lane.enqueue(SHA_A)
-        r = self.lane.run(LOAD1=99, LOAD15=40)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # A held clock never moves, so a wait that misses its bound never ends: the lane
+        # leads a group of its own, and one the timeout cuts off ends with every step under it.
+        p = self.lane.spawn(LOAD1=99, LOAD15=40)
+        try:
+            out, _ = p.communicate(timeout=30)
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+        self.assertEqual(p.returncode, 0, out)
         events = [line.split(" ", 1)[1] for line in self.lane.stub_lines()]
         def at(prefix):
             return next(i for i, event in enumerate(events) if event.startswith(prefix))
         self.assertLess(at("loud gate-root load=99"), at("gate root target="))
         self.assertLess(at("gate root done rc=0"), at("loud gate-zo load=99"))
         self.assertLess(at("loud gate-zo load=99"), at("gate zo target="))
-        self.assertIn("gate-root: loud — load 99 > 12 after 0s, running anyway", r.stdout)
+        self.assertIn("gate-root: loud — load 99 > 12 after 0s, running anyway", out)
         self.assertEqual(self.lane.status()["outcome"], "green")
 
     def test_a_calm_machine_waits_for_nothing_and_every_phase_line_carries_the_load(self):

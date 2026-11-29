@@ -4668,37 +4668,41 @@ async function stepsStreamingLifetime(browser, origin, ok) {
  * one; when it comes back, the earlier one; when that one comes back, nothing. A call that came back is
  * never named again. */
 async function stepsNewestStepNamed(browser, origin, ok) {
-  const { page, faults } = await openWindowTestPage(browser, origin);
+  const { page, faults } = await openWindowTestPage(browser, origin, { before: recordBootPhases });
   try {
+    // Boot restores the active terminal. Open the helper after it can keep focus.
+    await waitBootSettled(page);
     const turns = [
       { role: "user", text: "두 파일을 읽어 줘.", at_ms: CLOCK },
       { role: "assistant", text: "먼저 두 파일을 읽겠습니다.", at_ms: CLOCK + 500 },
     ];
     await openHelperConversation(page, turns, "running");
     await installStepsProbe(page);
-    const seen = await page.evaluate(async ({ dir }) => {
-      const { list, settle } = window.__STEPS__;
-      const now = () => list().querySelector(":scope > .helper-status .helper-status-now")?.textContent ?? "";
-      const feed = async (...more) => {
-        window.__HELPER_TURNS__.push(...more);
+    const feed = async (...turns) => {
+      const next = await page.evaluate(async (more) => {
+        const next = window.__HELPER_TURNS__.push(...more);
         await pollHelperPages();
+        return next;
+      }, turns);
+      // The subagent_log stub replies in the same browser task. Only the probe delayed a reply.
+      // Check that the helper consumed this batch before reading its foot line.
+      await page.waitForFunction((next) => activeHelperPage()?.worker.helper.next === next, next);
+      return page.evaluate(async () => {
+        const { list, settle } = window.__STEPS__;
         await settle();
-      };
-      const call = (id, file, at) => ({
-        role: "tool", text: `Read · ${dir}/${file}`, at_ms: at, tool: { call_id: id, name: "Read", kind: "read", input: `${dir}/${file}`, is_error: false },
+        return list().querySelector(":scope > .helper-status .helper-status-now")?.textContent ?? "";
       });
-      const back = (id, at) => ({ role: "tool_result", text: "ok", at_ms: at, tool: { call_id: id, is_error: false } });
-      const T = 1_790_000_500_000;
-      const seen = {};
-      await feed(call("n1", "First.tsx", T + 1000), call("n2", "Second.tsx", T + 1100));
-      seen.both = now();
-      await feed(back("n2", T + 2000));
-      seen.afterSecond = now();
-      await feed(back("n1", T + 3000));
-      seen.afterBoth = now();
-      seen.busy = t("worker.busy", "작업 중…");
-      return seen;
-    }, { dir: PROFILE });
+    };
+    const call = (id, file, at) => ({
+      role: "tool", text: `Read · ${PROFILE}/${file}`, at_ms: at, tool: { call_id: id, name: "Read", kind: "read", input: `${PROFILE}/${file}`, is_error: false },
+    });
+    const back = (id, at) => ({ role: "tool_result", text: "ok", at_ms: at, tool: { call_id: id, is_error: false } });
+    const T = 1_790_000_500_000;
+    const seen = {};
+    seen.both = await feed(call("n1", "First.tsx", T + 1000), call("n2", "Second.tsx", T + 1100));
+    seen.afterSecond = await feed(back("n2", T + 2000));
+    seen.afterBoth = await feed(back("n1", T + 3000));
+    seen.busy = await page.evaluate(() => t("worker.busy", "작업 중…"));
     ok(
       "D9: two calls out — the foot line names the later one; when it comes back, the earlier one; when both are back it names no call (the window's 「작업 중…」, t-22100)",
       seen.both.includes("Second.tsx") && !seen.both.includes("First.tsx") &&

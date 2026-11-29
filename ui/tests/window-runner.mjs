@@ -152,6 +152,10 @@ const CUT_GRACE_MS = 2_000;
 /* The exit code a run cut by a signal ends with: 128 and the signal's number, as a shell reads it. */
 const CUT_CODES = { SIGINT: 130, SIGTERM: 143, SIGALRM: 142 };
 
+/* How long a suite's last words (`lastWords`) may take before the FAIL line says they were not said and the run goes
+ * on: they are waited for only when the suite did not reach its end. `WINDOW_LAST_WORDS_MS` moves it. */
+const LAST_WORDS_MS = 5_000;
+
 export function createRunner({ log = console.log, env = process.env, argv = process.argv.slice(2) } = {}) {
   const suites = [];
   const results = [];
@@ -232,6 +236,31 @@ export function createRunner({ log = console.log, env = process.env, argv = proc
     for (const one of taken) {
       running = one.name;
       const hands = (name, pass, detail) => record(one.name, name, pass, detail);
+      /* What a suite asks to have said on its FAIL line when it does not reach its end (t-136654): `lastWords(say)`
+       * takes a function that answers text or a promise of it, called once, then and only then, and waited for up to
+       * LAST_WORDS_MS. The shared window flow says what its page went through, because the error that ended it twice
+       * on Windows cannot tell a navigation from a lost promise; the line also names the last check the suite landed. */
+      let lastWords = null;
+      const sayLastWords = async () => {
+        if (lastWords === null) return "";
+        const last = results.findLast((result) => result.suite === one.name)?.name ?? "none";
+        const bound = Number(env.WINDOW_LAST_WORDS_MS ?? LAST_WORDS_MS);
+        let said;
+        let late = null;
+        try {
+          said = String(await Promise.race([
+            Promise.resolve().then(() => lastWords()),
+            new Promise((done) => {
+              late = setTimeout(() => done(`not said within ${bound} ms`), bound);
+            }),
+          ]));
+        } catch (failure) {
+          said = `could not be said: ${String(failure).slice(0, 160)}`;
+        } finally {
+          clearTimeout(late);
+        }
+        return ` | last words: ${said.replace(/\s*\n\s*/g, " ")} | the last check it landed: ${last.slice(0, 110)}`;
+      };
       const limit = one.onlyByName ? 0 : Number(env.WINDOW_SUITE_STALL_MS ?? SUITE_STALL_MS);
       let clock = null;
       const overdue = new Promise((_, refuse) => {
@@ -249,10 +278,10 @@ export function createRunner({ log = console.log, env = process.env, argv = proc
       });
       const began = performance.now();
       try {
-        await Promise.race([one.body({ ...context, ok: hands, suite: one.name }), overdue]);
+        await Promise.race([one.body({ ...context, ok: hands, suite: one.name, lastWords: (say) => { lastWords = say; } }), overdue]);
       } catch (error) {
         heard = () => {};
-        hands(`the ${one.name} suite ran to its end`, false, oneLine(error));
+        hands(`the ${one.name} suite ran to its end`, false, oneLine(error) + await sayLastWords());
       } finally {
         heard = () => {};
         clearTimeout(clock);
