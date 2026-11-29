@@ -10487,6 +10487,127 @@ mod tests {
         assert!(shown(&ui).contains("Then the che"), "the clock moved on and no delta came: {}", shown(&ui));
     }
 
+    /// One frame — the stream's due rows handed over, the head painted —
+    /// fed to a terminal, and what that terminal's rows then read.
+    fn painted(ui: &mut super::Ui, screen: &mut crate::tui::test_screen::TestScreen) -> Vec<String> {
+        use crate::tui::test_screen::Glyph;
+        ui.commit_stream(std::time::Instant::now());
+        let _ = ui.paint_rows();
+        screen.feed(&ui.painter.take_frame());
+        (0..screen.rows())
+            .map(|row| {
+                screen
+                    .looks(row)
+                    .iter()
+                    .filter_map(|(glyph, _)| match glyph {
+                        Glyph::Blank => Some(' '),
+                        Glyph::Narrow(ch) | Glyph::WideHead(ch) => Some(*ch),
+                        Glyph::WideTail => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Where an answer's lines show unfinished (the marks look), the working
+    /// row stands aside while the answer's words are the turn's newest —
+    /// codex's rule, `hide_status_indicator` while a stream tail stands. Under
+    /// the growing answer it moved down a row for every row said and back up
+    /// as they went into the transcript: 11 moves in 15.7 s on 100×30
+    /// (t-135806). (가) None while the words come. (나) None once the last
+    /// piece has closed the text and the turn has not ended — the turn's end
+    /// came 24 ms after it in the recording, and a row that stood for those
+    /// 24 ms was a flash of its own. (다) Back for a call, for a thinking
+    /// block, and for a wait it can name.
+    #[test]
+    fn the_working_row_stands_aside_while_an_answers_words_are_the_turns_newest() {
+        use crate::tui::test_screen::TestScreen;
+        use runtime::message_stream::types::{StreamPhase, ToolResultBody};
+        let working = |rows: &[String]| rows.iter().any(|row| row.contains("to interrupt"));
+        let words = |ui: &mut super::Ui, id, text: &str| {
+            ui.block(RenderBlock::TextDelta { id, text: text.to_string(), done: false });
+        };
+        let mut ui = test_ui();
+        ui.unfinished_lines = true;
+        ui.work_under_transcript = true;
+        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
+        let mut screen = TestScreen::new(80, 24);
+        let ids = BlockIdGen::default();
+        let shown = painted(&mut ui, &mut screen);
+        assert!(working(&shown), "before anything is said the row says the turn runs: {shown:#?}");
+
+        // (가) Twelve lines, each in two pieces.
+        let id = ids.next();
+        for n in 1..=12 {
+            for piece in [format!("{n}. the case "), format!("number {n} holds.\n")] {
+                words(&mut ui, id, &piece);
+                let shown = painted(&mut ui, &mut screen);
+                assert!(!working(&shown), "line {n}: the working row stands under the words: {shown:#?}");
+            }
+        }
+
+        // (나) The last piece closes the text; the turn has not ended.
+        ui.block(RenderBlock::TextDelta { id, text: String::new(), done: true });
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "the text closed and the turn has not ended: {shown:#?}");
+        ui.tick_status(Duration::from_secs(2));
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "a tick before the turn's end: {shown:#?}");
+
+        // (다) A call, and its result …
+        ui.block(tool_call(&ids, "toolu_read", "read_file", &json!({ "path": "src/parser.rs" })));
+        let shown = painted(&mut ui, &mut screen);
+        assert!(working(&shown), "a call brings the working row back: {shown:#?}");
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("toolu_read".to_string()),
+            is_error: false,
+            body: ToolResultBody::Text { content: "fn parse() {}\n".to_string(), truncated: false },
+        });
+        // … a thinking block …
+        let id = ids.next();
+        words(&mut ui, id, "More words come.");
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "words again: the row stands aside: {shown:#?}");
+        ui.block(RenderBlock::Reasoning {
+            id: ids.next(),
+            text: "Weighing the cases".to_string(),
+            signature: None,
+            done: false,
+        });
+        let shown = painted(&mut ui, &mut screen);
+        assert!(working(&shown), "a thinking block brings it back: {shown:#?}");
+        // … and a wait it can name.
+        let id = ids.next();
+        words(&mut ui, id, "And more words.");
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "words again: the row stands aside: {shown:#?}");
+        ui.block(RenderBlock::StreamPhase(StreamPhase::QuietWaiting { since_secs: 15 }));
+        let shown = painted(&mut ui, &mut screen);
+        assert!(working(&shown), "a named wait brings it back: {shown:#?}");
+    }
+
+    /// The codex look keeps its own rule: the working row stands aside only
+    /// while a stream tail owns the live slot — a table held until it ends —
+    /// and stands under a line that has gone into the transcript.
+    #[test]
+    fn the_codex_look_hides_the_working_row_only_while_a_tail_owns_the_slot() {
+        let working = |rows: &[String]| rows.iter().any(|row| row.contains("to interrupt"));
+        let mut ui = test_ui();
+        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
+        let mut screen = crate::tui::test_screen::TestScreen::new(80, 24);
+        let ids = BlockIdGen::default();
+        let id = ids.next();
+        ui.block(RenderBlock::TextDelta { id, text: "A line that lands whole.\n".to_string(), done: false });
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!ui.active_cell(80).1, "a landed line leaves no tail");
+        assert!(working(&shown), "a landed line: the working row stands under it: {shown:#?}");
+        ui.block(RenderBlock::TextDelta { id, text: "\n| a | b |\n| --- | --- |\n| 1 | 2 |\n".to_string(), done: false });
+        let shown = painted(&mut ui, &mut screen);
+        assert!(ui.active_cell(80).1, "a table is held as the stream's tail");
+        assert!(!working(&shown), "no working row while the tail owns the slot: {shown:#?}");
+    }
+
     /// An answer's line shows in the live rows from its first word, and its
     /// newline moves it into the transcript without a frame in which a row
     /// of it is missing or stands twice — a short line and one that wraps

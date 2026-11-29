@@ -2419,6 +2419,42 @@ mod tests {
         assert!(rows(long.trim_end()) > 10, "the long case wraps over ten rows");
     }
 
+    /// A list item's number can arrive before its marker is whole — `3`,
+    /// then `4`, then `.` — and every row drawn for the line on its way is
+    /// the row it lands as, cut short: the text only grows in place. Drawn
+    /// as soon as it came, the bare number stood as the item above's lazy
+    /// continuation, columns in, and jumped left a frame later (t-135806: 14
+    /// of the 60 items of a streamed list, at 8 characters a piece).
+    #[test]
+    fn a_list_items_number_is_drawn_where_the_item_lands() {
+        for (before, pieces) in [
+            ("33. thirty-three\n", ["3", "4", ".", " thirty-four"]),
+            ("1. first\n", ["2", ")", " ", "second"]),
+            ("", ["1", "0", ".", " ten"]),
+        ] {
+            let mut stream = MarkdownStream::answer(40).showing_unfinished(true);
+            let mut said = Vec::new();
+            stream.push(before);
+            frame(&mut stream, &mut said);
+            let mut drawn = Vec::new();
+            for piece in pieces {
+                stream.push(piece);
+                frame(&mut stream, &mut said);
+                drawn.push(plain_tail(&stream));
+            }
+            let landed = drawn.last().cloned().unwrap_or_default();
+            assert!(!landed.is_empty(), "{before:?} + {pieces:?}: the item stands once its words came");
+            for rows in &drawn {
+                for (row, lands) in rows.iter().zip(&landed) {
+                    assert!(
+                        lands.starts_with(row.trim_end()),
+                        "{before:?} + {pieces:?}: {row:?} stood where {lands:?} lands: {drawn:#?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A line whose shape is not settled until it ends is not drawn early: a
     /// table's row, a line that opens a code fence, a line inside one. What
     /// stood before it stays.

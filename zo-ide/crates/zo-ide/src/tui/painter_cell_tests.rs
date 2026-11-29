@@ -442,3 +442,50 @@ fn frames_of_random_rows_look_like_the_rows_written_whole() {
         assert!(rig.screen.scrollback.is_empty(), "seed {seed}: nothing may leave through the top");
     }
 }
+
+// ----------------------------------------------------------------------
+// 프레임을 붙잡지 않는 터미널에서도 캐럿은 제자리에만 보인다.
+// ----------------------------------------------------------------------
+
+/// A terminal that holds no frame (no DEC 2026 — Terminal.app) paints
+/// whenever it likes, so every moment of a frame may reach the glass. The
+/// caret is shown nowhere but where it rests: a frame that writes other rows
+/// hides it before it leaves and shows it once it is back. Before, it went to
+/// each row a frame wrote and back — in 550 of the 550 frames of a streamed
+/// answer (t-135806). A keystroke written at the caret takes it nowhere and
+/// hides nothing.
+#[test]
+fn a_terminal_that_paints_mid_frame_never_shows_the_caret_off_its_place() {
+    fn watched(rig: &mut Rig, rows: &[Line], caret: (u16, u16), case: &str) -> String {
+        rig.painter.paint(rows);
+        rig.painter.end(Some(caret));
+        let out = String::from_utf8(std::mem::take(&mut rig.painter.out)).expect("utf-8");
+        // Where it rested before the frame, and where it rests after it.
+        let (before, resting) = (rig.screen.cursor(), (usize::from(caret.0), usize::from(caret.1)));
+        let mut seen = Vec::new();
+        rig.screen.feed_watching(&out, |screen| {
+            if screen.cursor_shown() && screen.cursor() != before && screen.cursor() != resting {
+                seen.push(screen.cursor());
+            }
+        });
+        assert!(seen.is_empty(), "{case}: the caret was shown at {seen:?} on its way: {out:?}");
+        assert!(rig.screen.cursor_shown(), "{case}: the caret is shown once the frame is over: {out:?}");
+        assert_eq!(rig.screen.cursor(), resting, "{case}: {out:?}");
+        out
+    }
+    let mut rig = Rig::new(4);
+    let status = |second: u32| Line::from_text(format!("* Working ({second}s · esc to interrupt)"));
+    let composer = |typed: &str| Line::from_text(format!("│› {typed}"));
+    let mut rows = vec![Line::empty(), status(1), Line::empty(), composer("")];
+    rig.frame(&rows, Some((3, 23)));
+    for second in 2..5 {
+        rows[1] = status(second);
+        watched(&mut rig, &rows, (3, 23), "the working row's clock");
+        rig.assert_shows(&rows);
+    }
+    rig.painter.insert_history(&[Line::from_text("a line said above the head")]);
+    watched(&mut rig, &rows, (3, 23), "a line said above the head");
+    rows[3] = composer("a");
+    let typed = watched(&mut rig, &rows, (4, 23), "a keystroke at the caret");
+    assert!(!typed.contains("\u{1b}[?25l"), "a keystroke hides nothing: {typed:?}");
+}
