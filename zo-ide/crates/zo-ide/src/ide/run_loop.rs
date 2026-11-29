@@ -645,6 +645,10 @@ fn handle_slash<W: Write>(
             notice(renderer, &crate::status_format::card_text(&rows));
             SlashOutcome::Continue
         }
+        Some(Slash::Harness) => {
+            notice(renderer, &session.harness_summary());
+            SlashOutcome::Continue
+        }
         Some(Slash::Context) => {
             notice(renderer, &session.runtime.context_breakdown_report());
             SlashOutcome::Continue
@@ -745,6 +749,7 @@ fn handle_slash<W: Write>(
             | Slash::New
             | Slash::Resume
             | Slash::Find
+            | Slash::Result
             | Slash::Diff
             | Slash::Warnings
             | Slash::Rewind

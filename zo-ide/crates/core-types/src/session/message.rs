@@ -70,7 +70,7 @@ pub enum MessageRole {
 }
 
 /// Which decline a recorded refusal notice is ([`ConversationMessage::decline`]),
-/// named on its record as `surfaced` or `standing` (t-57445).
+/// including a dispatch verdict on a tool-role record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeclineKind {
     /// A decline surfaced once the refusal ladder found nothing more to try.
@@ -78,6 +78,8 @@ pub enum DeclineKind {
     /// A decline this conversation had surfaced already that stood again: the
     /// ladder found nothing new to try (t-15890).
     Standing,
+    /// The dispatch policy returned a verdict without executing a tool.
+    ToolPolicy,
 }
 
 impl DeclineKind {
@@ -87,6 +89,7 @@ impl DeclineKind {
         match self {
             Self::Surfaced => "surfaced",
             Self::Standing => "standing",
+            Self::ToolPolicy => "tool_policy",
         }
     }
 
@@ -97,6 +100,7 @@ impl DeclineKind {
         match word {
             "surfaced" => Some(Self::Surfaced),
             "standing" => Some(Self::Standing),
+            "tool_policy" => Some(Self::ToolPolicy),
             _ => None,
         }
     }
@@ -234,7 +238,8 @@ pub struct ConversationMessage {
     /// exchange it drops, so neither knows a decline by the words it was told
     /// in.
     ///
-    /// `None` for every other message, and for a notice that a zo from before
+    /// A tool message can record the dispatch policy’s own verdict.
+    /// `None` for every other message and for a notice that a zo from before
     /// the key wrote; for those, both readers fall back to the notice's own
     /// words.
     ///

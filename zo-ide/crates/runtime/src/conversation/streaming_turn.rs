@@ -3582,13 +3582,7 @@ where
         // the serial tool executed directly or through the spawn_blocking
         // dispatch seam.
         let images = self.tool_executor.take_pending_images();
-        Ok(tool_result_message(
-            &p.tool_use_id,
-            &p.tool_name,
-            output,
-            is_error,
-            images,
-        ))
+        Ok(tool_result_message(&p.tool_use_id, &p.tool_name, output, is_error, images, kind))
     }
 }
 

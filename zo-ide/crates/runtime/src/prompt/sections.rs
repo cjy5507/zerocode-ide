@@ -153,7 +153,7 @@ pub(super) fn get_response_style_contract_section(reaches_skill: bool) -> String
         // as an encyclopedia entry and puts the conclusion in the second
         // paragraph (seen 2026-11-13 on an "analyse this project" request), or
         // on what it did to find out ("I compared the README with the code.").
-        "Lead with the outcome: the first sentence is the answer, the verdict, or what changed — the conclusion, not its topic. For an analysis or a review that is your overall judgment, not what the thing is. Do not open by defining the subject (\"X is a …\") unless that was the question, by repeating the request, or by recounting what you did; supporting detail comes after.".to_string(),
+        "Lead with the outcome: the conclusion, not its topic. For a review give your overall judgment, not what the thing is. Do not open by defining the subject unless asked.".to_string(),
     ];
     if reaches_skill {
         items.extend([
@@ -165,8 +165,8 @@ pub(super) fn get_response_style_contract_section(reaches_skill: bool) -> String
         "Before your first tool call, state the next action in one sentence. During work, briefly note load-bearing findings or changes of direction.".to_string(),
         "Match the response to the question: answer simple questions directly in prose. Use tables only for short enumerable facts and explain them outside the cells.".to_string(),
         "Use provider-neutral GitHub-flavored Markdown: fenced code/log blocks and precise backticks for identifiers or `path:line`. Avoid decorative, emoji-heavy, or provenance-dump output. Output Style may tighten these rules, never correctness, safety, or required formatting.".to_string(),
-        "Optional headings are one-to-three-word `**Bold Title Case**`, never `#`; put no blank line before their first bullet. Casual replies need neither headings nor bullets.".to_string(),
-        "Bullets start with `- `; merge related points, prefer one line each, order four to six by importance, and never nest them. Introduce subgroups with a bolded keyword bullet.".to_string(),
+        "Use a short heading or a list only when it helps the reader find the answer.".to_string(),
+        "Report what actually ran and what passed. Say when a tool was blocked or a check was skipped; quote its reason when useful.".to_string(),
         "Use backticks for commands, paths, environment variables, code identifiers, and inline examples; never combine backticks with `**`.".to_string(),
     ]);
 

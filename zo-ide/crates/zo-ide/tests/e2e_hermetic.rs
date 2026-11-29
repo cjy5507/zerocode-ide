@@ -11908,3 +11908,117 @@ async fn e2e_theme_dracula_keeps_its_contrast_on_a_terminal_background_said_to_b
     );
     assert!(service.request_bodies().await.is_empty(), "/theme asked the model");
 }
+
+/// A local choice is a real provider configuration, but only this
+/// conversation and its resume inherit it; no model call is needed to inspect it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn marks_helper_choice_is_resumable_without_overwriting_defaults() {
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("unused").await.expect("provider");
+    let env = [("ZO_TUI_STYLE", "marks"), ("LC_ALL", "en_US.UTF-8")];
+    let mut live = pty_with_env(&layout, service.base_url(), &interactive_args(), &env);
+    live.wait_for("Ask zo to do anything", TEST_TIMEOUT);
+    let settings = layout.home.join("settings.json");
+    let defaults = fs::read(&settings).expect("initial defaults");
+    live.send(b"/model\r").expect("picker");
+    live.wait_for_screen("Lead  ·  Save:", 40, TEST_TIMEOUT);
+    live.send(b"\t").expect("helper role");
+    live.wait_for_screen("Automatic delegation", 40, TEST_TIMEOUT);
+    live.send(b"\x1b[B\x1b[C\x13").expect("helper, effort, current chat");
+    live.wait_for_screen("this chat only", 40, TEST_TIMEOUT);
+    live.send(b"\r").expect("apply");
+    live.send(b"/harness\r").expect("inspect actual setup");
+    live.wait_for_screen("wire tools", 40, TEST_TIMEOUT);
+    let _ = live.finish();
+    assert_eq!(fs::read(&settings).unwrap(), defaults);
+
+    let preferences = layout.sessions.join(runtime::session_control::SESSION_PREFERENCES_DIR);
+    let record = fs::read_dir(preferences).unwrap().find_map(|entry| {
+        let path = entry.ok()?.path();
+        let contents: serde_json::Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+        (contents["session_only"] == true).then_some((path, contents))
+    }).expect("session-scoped selection on disk");
+    assert_eq!(record.1["helper"]["effort"], "low");
+    let helper = record.1["helper"]["model"].as_str().expect("selected helper");
+    let id = record.0.file_stem().unwrap().to_str().unwrap();
+    let mut args = interactive_args().to_vec();
+    args.extend(["--resume", id]);
+    let mut resumed = pty_with_env(&layout, service.base_url(), &args, &env);
+    resumed.wait_for("Ask zo to do anything", TEST_TIMEOUT);
+    resumed.send(b"/harness\r").expect("resumed setup");
+    resumed.wait_for_screen(&format!("{helper} low (when delegated)"), 40, TEST_TIMEOUT);
+    let _ = resumed.finish();
+
+    let mut fresh = pty_with_env(&layout, service.base_url(), &interactive_args(), &env);
+    fresh.wait_for("Ask zo to do anything", TEST_TIMEOUT);
+    fresh.send(b"/harness\r").unwrap();
+    fresh.wait_for_screen("automatic when delegated", 40, TEST_TIMEOUT);
+    let _ = fresh.finish();
+    assert!(service.request_bodies().await.is_empty());
+}
+
+/// A configured helper consumes no request until a tool delegates. Observe
+/// the requested model on the local provider, including the child's own user
+/// block, rather than counting a label the picker painted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn configured_helper_is_the_model_on_the_child_request() {
+    let layout = Layout::new();
+    layout.model_led();
+    let path = layout.home.join("settings.json");
+    let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let helper = api::resolve_catalog_alias("haiku");
+    settings["helperModel"] = serde_json::json!({"model":helper,"effort":"low"});
+    fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let service = ScriptedAnthropicService::spawn_agent("delegation completed").await.unwrap();
+    let mut live = pty_with_env(&layout, service.base_url(), &interactive_args(), &[("ZO_SUBAGENT_MODE","inline")]);
+    live.wait_for("directory:", TEST_TIMEOUT);
+    assert!(service.request_bodies().await.is_empty());
+    live.send(b"Delegate the survey\r").unwrap();
+    live.wait_for("delegation completed", TEST_TIMEOUT);
+    let requests = service.request_bodies().await;
+    let models: Vec<_> = requests.iter().map(|s|parse_body(s))
+        .filter(|request| user_text_contains(request, "look around and report"))
+        .map(|request| request["model"].as_str().unwrap_or_default().to_owned()).collect();
+    assert!(!models.is_empty(), "the fixture must receive a child's provider request");
+    assert!(models.iter().all(|model| model == &helper), "child models: {models:?}");
+    let _ = live.finish();
+}
+
+/// A local lead can coexist with a helper saved for new chats. The command
+/// inside the same process must resolve defaults just as a fresh process does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn marks_new_chat_reads_saved_roles_independently() {
+    let layout = Layout::new();
+    let path = layout.home.join("settings.json");
+    fs::write(&path, br#"{"model":"opus","reasoningEffort":"high","smart":{"autoClassifier":"off"}}"#).unwrap();
+    let service = ScriptedAnthropicService::text("unused").await.unwrap();
+    let env = [("ZO_TUI_STYLE", "marks"), ("LC_ALL", "en_US.UTF-8")];
+    let mut run = pty_with_env(&layout, service.base_url(), &interactive_args(), &env);
+    run.wait_for("Ask zo to do anything", TEST_TIMEOUT);
+    run.send(b"/model\r").unwrap();
+    run.wait_for_screen("type to search", 40, TEST_TIMEOUT);
+    run.send(b"\x1b[200~sonnet\x1b[201~\x13").unwrap();
+    run.wait_for_screen("this chat only", 40, TEST_TIMEOUT);
+    run.send(b"\r/harness\r").unwrap();
+    let sonnet = api::resolve_catalog_alias("sonnet");
+    run.wait_for_screen(&format!("Lead        {sonnet} high"), 40, TEST_TIMEOUT);
+
+    let picker_at = run.output_len();
+    run.send(b"/model\r").unwrap();
+    run.wait_for_after("type to search", picker_at, TEST_TIMEOUT);
+    run.send(b"\thaiku\x13").unwrap();
+    run.wait_for_screen("Sidekick  ·  Save: this chat + new chats", 40, TEST_TIMEOUT);
+    run.send(b"\r/harness\r").unwrap();
+    let haiku = api::resolve_catalog_alias("haiku");
+    run.wait_for_screen(&format!("{haiku} auto (when delegated)"), 40, TEST_TIMEOUT);
+    let persisted: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(persisted["model"], "opus");
+    assert_eq!(persisted["helperModel"]["model"], haiku);
+    let at = run.output_len();
+    run.send(b"/new\r/harness\r").unwrap();
+    let opus = api::resolve_catalog_alias("opus");
+    run.wait_for_after(&format!("Lead        {opus} high"), at, TEST_TIMEOUT);
+    run.wait_for_screen(&format!("{haiku} auto (when delegated)"), 40, TEST_TIMEOUT);
+    let _ = run.finish();
+    assert!(service.request_bodies().await.is_empty());
+}

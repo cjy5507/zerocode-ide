@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn resume_carries_the_captured_description() {
         let hits = matches("/res");
-        assert_eq!(hits.len(), 1);
+        assert_eq!(hits, [Slash::Resume, Slash::Result]);
         assert_eq!(hits[0].name(), "/resume");
         assert_eq!(hits[0].description(), "resume a saved chat");
     }

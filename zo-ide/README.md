@@ -44,9 +44,12 @@ zo --permission-mode read-only --status
 zo models --refresh
 zo decision-shadow eval --labels labels.jsonl   # probe·typed 판단을 사람의 라벨로 채점
 ```
+
+기본 TUI에서 `/model`을 열고 모델명·별칭·공급자를 입력하면 연결된 후보만 좁혀진다. ↑↓로 모델, ←→로 추론 강도를 고르고 Enter로 적용한다. Ctrl+S는 이번 대화와 새 대화 기본값 사이의 저장 범위를 바꾼다. Tab으로 보조 모델을 지정하면 실제 위임 때만 사용한다. 자동 위임을 고르면 기존 라우터가 선택한다. Esc는 적용 전 변경을 취소한다. `/harness`는 주·보조 모델, 권한, 실제 도구 수, 고정 입력의 로컬 추정치와 모델 프로파일의 출처를 보여준다. `/result`는 최근 도구 실행의 원문을 열고, 같은 턴에 실패가 있으면 그 근거를 먼저 보여준다. `tuiStyle: "codex"`에서는 기존 두 단계 선택을 사용한다.
+
 `zo commands --json`은 현재 폴더에서 호출할 수 있는 내장·사용자·활성 플러그인 명령과 출처를 보여 준다. 발견 중에는 명령이나 훅을 실행하지 않는다. 내장 명령이 같은 이름의 사용자·플러그인 명령보다 우선한다.
 
-내장 슬래시: `/model /fast /thinking /theme /permissions /new /resume /fork /rename /export /compact /rewind /goal /loop /status /context /warnings /help /exit /clear`.
+내장 슬래시: `/model /harness /result /fast /thinking /theme /permissions /new /resume /fork /rename /export /compact /rewind /goal /loop /status /context /warnings /help /exit /clear`.
 추론 강도는 `/model`에서 고른다.
 색 테마는 `/theme`이나 설정 `theme`으로 고른다. 기본 `terminal`은 터미널(창)의 테마를 따르고, 이름 있는 테마는 고정이라 터미널의 테마를 바꿔도 그대로다(`/theme`이 `pinned`로 알려 준다). 창 밖 터미널에서는 바탕과 대비가 모자란 색만 zo를 시작할 때의 팔레트로 올려 그리므로, 그 색은 zo를 다시 시작해야 새 테마를 따른다. 문장 속 코드는 그 테마가 정한 색, 정한 것이 없으면 그 테마의 파랑으로 그린다. 창 안의 `terminal`은 제목 · ✻ · 푸터의 모델 이름 · 폴더를 창의 글자색으로, 경고 수를 `⚠`와 같은 노랑으로 그린다 — 푸터 첫 줄에서 색이 있는 것은 모드 표시(`Full Access` · `Plan mode` · goal · loop)뿐이다. zo가 바탕색을 알 수 없는 터미널(Windows Terminal 등)에서는 설정 `terminalBackground`(`auto` · `light` · `dark`, 한 번만 덮는 `ZO_TERMINAL_BACKGROUND`)로 바탕이 밝은지 어두운지 알려 준다. 16색 터미널(옛 Windows 콘솔 창 등)에서는 바뀌는 것이 없다. 터미널이 답하지 않고 이 설정도 없으면 zo는 `COLORFGBG`로 어림하는데, 그 값이 실제 바탕과 다르게 남아 있으면(tmux · ssh 너머 등) 이 설정으로 정한다.
 

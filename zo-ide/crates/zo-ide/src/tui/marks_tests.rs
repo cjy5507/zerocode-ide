@@ -385,6 +385,8 @@ fn the_screens_two_turns_are_drawn_again_in_one_vocabulary() {
         change: None,
         ok: true,
         declined: false,
+        outcome: None,
+        retry_key: None,
         failure: None,
         error: None,
         result: None,
@@ -2468,4 +2470,69 @@ fn in_the_window_the_terminal_footer_takes_its_roles() {
     assert_eq!(footer(&cwd, palette::FOOTER_CWD, true), Some(Color::Role(Role::Cwd)));
     assert!(matches!(footer(&model, palette::FOOTER_MODEL, false), Some(Color::Rgb(..))), "another terminal");
     assert!(matches!(footer(&cwd, palette::FOOTER_CWD, false), Some(Color::Rgb(..))), "another terminal");
+}
+
+#[test]
+fn marks_fold_and_tool_rows_separate_failed_not_run_interrupted_and_retried() {
+    use super::palette;
+
+    if !style::in_fresh_run(&path("marks_fold_and_tool_rows_separate_failed_not_run_interrupted_and_retried")) {
+        return;
+    }
+    style::init(&Preferences::default());
+
+    let not_run = Outcome {
+        ok: false,
+        declined: false,
+        output: "Skipping `bash` because this turn already hit a repeated-tool no-progress stop. The tool was not executed.".into(),
+        stderr: String::new(),
+        change: None,
+        exit_code: None,
+    };
+    let mut denied_group = ToolGroup::new(ToolCall::new(
+        "nr-1".into(),
+        ToolKind::Command { command: "cargo test".into(), background: false },
+    ));
+    assert!(denied_group.complete("nr-1", not_run));
+    let denied_rows = denied_group.lines(WIDTH, Duration::ZERO);
+    assert_eq!(denied_rows[0].spans[0].style.fg, Some(palette::NOTICE_WARN));
+    assert!(denied_rows[0].plain().ends_with("not run"), "{:?}", denied_rows[0].plain());
+
+    // A matching retry clears the failure count and reports `1 retried`.
+    let retried_steps = steps_of(vec![
+        (ToolKind::Command { command: "cargo test".into(), background: false }, failed("exit 101")),
+        (ToolKind::Command { command: "cargo test".into(), background: false }, finished("ok\n")),
+    ]);
+    let retried_cell = super::turns::cell(&retried_steps, 100, std::time::Instant::now());
+    assert_eq!(retried_cell[1].spans[0].style.fg, Some(palette::TOOL_OK));
+    let retried_plain = plain(&retried_cell);
+    assert!(
+        retried_plain[1].starts_with("⏺ Worked · 2 steps · 1 retried") && !retried_plain[1].contains("failed"),
+        "{retried_plain:#?}"
+    );
+    assert!(retried_plain.iter().any(|r| r.contains("Run(cargo test)") && r.contains("failed · retried")), "{retried_plain:#?}");
+
+    // Mixed: one target retried + another target still not run -> amber head, both facts shown.
+    let mixed_steps = steps_of(vec![
+        (ToolKind::Command { command: "cargo test".into(), background: false }, failed("boom")),
+        (ToolKind::Command { command: "cargo test".into(), background: false }, finished("ok\n")),
+        (
+            ToolKind::Edit { path: "src/lib.rs".into() },
+            Outcome {
+                ok: false,
+                declined: false,
+                output: "tool 'edit_file' requires workspace-write permission; current mode is read-only. Permission audit: active mode is read-only; required mode is workspace-write.".into(),
+                stderr: String::new(),
+                change: None,
+                exit_code: None,
+            },
+        ),
+    ]);
+    let mixed_cell = super::turns::cell(&mixed_steps, 100, std::time::Instant::now());
+    assert_eq!(mixed_cell[1].spans[0].style.fg, Some(palette::NOTICE_WARN));
+    let mixed_plain = plain(&mixed_cell);
+    assert!(
+        mixed_plain[1].starts_with("⏺ Worked · 3 steps · 1 not run · 1 retried"),
+        "{mixed_plain:#?}"
+    );
 }

@@ -279,6 +279,203 @@ fn annotate_spawn_auto_type_reasons(
     }
 }
 
+fn prepare_agent_input_routing(
+    ctx: &ToolContext,
+    inp: &mut AgentInput,
+    explicit_subagent_type: Option<&str>,
+    auto_type: Option<&str>,
+    parent: Option<&str>,
+) {
+    // Route unless THIS agent's own model was chosen explicitly for it (a
+    // sub-agent spawned with a concrete `model` keeps its nested spawns in
+    // that context). A foreground `/model` pin no longer lands here — it binds
+    // the main turn only — so picking Opus as the session model no longer
+    // drags every Explore/verify spawn onto Opus. Member-level `model` fields
+    // still win inside.
+    // A fork (t-2875) runs on the parent's model by contract: neither routed
+    // nor folded — a fork is a deliberate context-inheriting split, like a
+    // custom agent is a deliberate specialization.
+    let forking = super::agent_tools::is_fork_type(inp.subagent_type.as_deref());
+    let turn_named_model = ctx
+        .turn_agent_policy()
+        .and_then(|policy| policy.user_named_model);
+    let helper_choice = ctx.helper_model();
+    let custom_declares_model = helper_choice.is_some()
+        && super::agent_tools::custom_agent_declares_model(
+            explicit_subagent_type,
+            &inp.description,
+            &inp.prompt,
+        );
+    let helper_applied = !ctx.active_model_pinned()
+        && !forking
+        && !custom_declares_model
+        && turn_named_model.is_none()
+        && helper_choice.as_ref().is_some_and(|helper| {
+            super::agent_tools::apply_helper_model_to_agent_input(inp, helper)
+        });
+    let route = !ctx.active_model_pinned()
+        && !forking
+        && inp.launch.agent.is_none()
+        && !helper_applied
+        && !custom_declares_model;
+    if let Some(choice) = route
+        .then(|| smart_parent_model_for_agent_with_auto_type(parent, inp, auto_type))
+        .flatten()
+    {
+        inp.route_model = choice.model;
+        inp.route_reason = choice.reason;
+        inp.route_fallback_models = choice.fallback_models;
+        inp.route_effort = choice.effort;
+        inp.route_role = Some(choice.decision_meta.role);
+        inp.route_complexity = Some(choice.decision_meta.complexity);
+        inp.route_risk = Some(choice.decision_meta.risk);
+        inp.route_source = Some(choice.decision_meta.route_source);
+        inp.route_probe_confidence = choice.decision_meta.probe_confidence;
+    }
+    // The person's own words are the strongest pin. A model they named in this
+    // turn ("fable 검토 받아") is the model that runs — over the router's
+    // choice, over the session helper model, and over the call's `model` alike
+    // (2026-09-09: a Gemini parent read Fable as a persona and asked for the
+    // default Opus; zo obeyed the call). It rides the trusted-route road, so
+    // the family gate does not re-judge what the person chose; the call's own
+    // ask stays on the manifest as `requestedModel`. A fork keeps its
+    // contract: it runs on the parent, unrouted.
+    if !forking && inp.launch.agent.is_none() {
+        if let Some(pin) =
+            super::agent_tools::person_named_model(turn_named_model, inp.model.as_deref())
+        {
+            inp.route_model = Some(pin.model.to_string());
+            inp.route_effort = None;
+            inp.route_fallback_models.clear();
+            inp.route_source = Some(
+                super::smart_router::route_source_label(runtime::RouteDecisionSource::Pinned)
+                    .to_string(),
+            );
+            inp.route_reason = Some(match pin.corrected_from {
+                Some(asked) => {
+                    format!("named by the person in this turn (the call asked for {asked})")
+                }
+                None => "named by the person in this turn".to_string(),
+            });
+        }
+    }
+}
+
+fn apply_helper_model_to_spawn_input(
+    input: &mut SpawnMultiAgentInput,
+    helper: &crate::HelperModel,
+    auto_types: &[Option<String>],
+) {
+    for member in &mut input.agents {
+        if let Some(object) = member.as_object_mut() {
+            object.retain(|key, _| !key.starts_with("__zo_route_"));
+        }
+    }
+    let model = helper.model.trim();
+    if model.is_empty() {
+        return;
+    }
+    for (index, member) in input.agents.iter_mut().enumerate() {
+        let Some(object) = member.as_object_mut() else {
+            continue;
+        };
+        let subagent_type = object
+            .get("subagent_type")
+            .or_else(|| object.get("subagentType"))
+            .and_then(Value::as_str);
+        if super::agent_tools::is_fork_type(subagent_type) {
+            continue;
+        }
+        if object.get("agent").and_then(Value::as_str).is_some() {
+            continue;
+        }
+        if object
+            .get("model")
+            .and_then(Value::as_str)
+            .is_some_and(|model| !model.trim().is_empty())
+        {
+            continue;
+        }
+        let explicit_subagent_type = auto_types
+            .get(index)
+            .and_then(Option::as_deref)
+            .is_none()
+            .then_some(subagent_type)
+            .flatten();
+        let description = object
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let prompt = object
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if super::agent_tools::custom_agent_declares_model(
+            explicit_subagent_type,
+            description,
+            prompt,
+        ) {
+            continue;
+        }
+        let has_explicit_effort = object
+            .get("effort")
+            .and_then(Value::as_str)
+            .is_some_and(|effort| !effort.trim().is_empty());
+        let effort = if has_explicit_effort {
+            None
+        } else {
+            super::agent_tools::resolved_helper_effort(helper, model)
+        };
+        object.insert(
+            ROUTE_MODEL_SMUGGLE_KEY.to_string(),
+            Value::String(model.to_string()),
+        );
+        object.insert(
+            ROUTE_REASON_SMUGGLE_KEY.to_string(),
+            Value::String(super::agent_tools::helper_model_route_reason(effort)),
+        );
+        if let Some(effort) = effort {
+            if let Ok(value) = serde_json::to_value(effort) {
+                object.insert(
+                    super::smart_router::ROUTE_EFFORT_SMUGGLE_KEY.to_string(),
+                    value,
+                );
+            }
+        }
+        object.insert(
+            super::smart_router::ROUTE_DECISION_META_SMUGGLE_KEY.to_string(),
+            json!({
+                "routeSource": super::smart_router::route_source_label(
+                    runtime::RouteDecisionSource::Pinned,
+                ),
+            }),
+        );
+    }
+}
+
+fn prepare_spawn_multi_agent_routing(
+    ctx: &ToolContext,
+    inp: &mut SpawnMultiAgentInput,
+    auto_types: &[Option<String>],
+    parent: Option<&str>,
+) {
+    if ctx.active_model_pinned() {
+        return;
+    }
+    let turn_named_model = ctx
+        .turn_agent_policy()
+        .and_then(|policy| policy.user_named_model);
+    if let Some(helper) = turn_named_model
+        .is_none()
+        .then(|| ctx.helper_model())
+        .flatten()
+    {
+        apply_helper_model_to_spawn_input(inp, &helper, auto_types);
+        return;
+    }
+    apply_smart_models_to_spawn_input_with_auto_types(parent, inp, auto_types);
+}
+
 #[allow(clippy::too_many_lines)] // a flat name → runner table, clearer unsplit
 pub(crate) fn dispatch(
     ctx: &ToolContext,
@@ -326,68 +523,15 @@ pub(crate) fn dispatch(
                     let explicit_subagent_type = inp.subagent_type.clone();
                     let auto_type = stamp_inferred_agent_type(&mut inp);
                     let parent = ctx.spawn_parent_model();
-                    // Route unless THIS agent's own model was chosen
-                    // explicitly for it (a sub-agent spawned with a concrete
-                    // `model` keeps its nested spawns in that context). A
-                    // foreground `/model` pin no longer lands here — it binds
-                    // the main turn only — so picking Opus as the session
-                    // model no longer drags every Explore/verify spawn onto
-                    // Opus. Member-level `model` fields still win inside.
-                    // A fork (t-2875) runs on the parent's model by contract:
-                    // neither routed nor folded — a fork is a deliberate
-                    // context-inheriting split, like a custom agent is a
-                    // deliberate specialization.
                     let forking =
                         super::agent_tools::is_fork_type(inp.subagent_type.as_deref());
-                    let route = !ctx.active_model_pinned() && !forking && inp.launch.agent.is_none();
-                    if let Some(choice) =
-                        route
-                            .then(|| {
-                                smart_parent_model_for_agent_with_auto_type(
-                                    parent.as_deref(),
-                                    &inp,
-                                    auto_type.as_deref(),
-                                )
-                            })
-                            .flatten()
-                    {
-                        inp.route_model = choice.model;
-                        inp.route_reason = choice.reason;
-                        inp.route_fallback_models = choice.fallback_models;
-                        inp.route_effort = choice.effort;
-                        inp.route_role = Some(choice.decision_meta.role);
-                        inp.route_complexity = Some(choice.decision_meta.complexity);
-                        inp.route_risk = Some(choice.decision_meta.risk);
-                        inp.route_source = Some(choice.decision_meta.route_source);
-                        inp.route_probe_confidence = choice.decision_meta.probe_confidence;
-                    }
-                    // The person's own words are the strongest pin. A model
-                    // they named in this turn ("fable 검토 받아") is the model
-                    // that runs — over the router's choice and over the call's
-                    // `model` alike (2026-09-09: a Gemini parent read Fable as a
-                    // persona and asked for the default Opus; zo obeyed the
-                    // call). It rides the trusted-route road, so the family
-                    // gate does not re-judge what the person chose; the call's
-                    // own ask stays on the manifest as `requestedModel`. A fork
-                    // keeps its contract: it runs on the parent, unrouted.
-                    if !forking && inp.launch.agent.is_none() {
-                        if let Some(pin) = super::agent_tools::person_named_model(
-                            ctx.turn_agent_policy().and_then(|policy| policy.user_named_model),
-                            inp.model.as_deref(),
-                        ) {
-                            inp.route_model = Some(pin.model.to_string());
-                            inp.route_source = Some(
-                                super::smart_router::route_source_label(runtime::RouteDecisionSource::Pinned)
-                                    .to_string(),
-                            );
-                            inp.route_reason = Some(match pin.corrected_from {
-                                Some(asked) => {
-                                    format!("named by the person in this turn (the call asked for {asked})")
-                                }
-                                None => "named by the person in this turn".to_string(),
-                            });
-                        }
-                    }
+                    prepare_agent_input_routing(
+                        ctx,
+                        &mut inp,
+                        explicit_subagent_type.as_deref(),
+                        auto_type.as_deref(),
+                        parent.as_deref(),
+                    );
                     // CC-style guard: fold a wasteful same-model, simple
                     // implementation spawn back to the main loop. The resolved
                     // model is what the spawn will ACTUALLY run — the global
@@ -541,13 +685,12 @@ pub(crate) fn dispatch(
                     let auto_types = stamp_inferred_spawn_types(&mut inp);
                     let parent = ctx.spawn_parent_model();
                     // Same explicit-model rule as the `Agent` arm above.
-                    if !ctx.active_model_pinned() {
-                        apply_smart_models_to_spawn_input_with_auto_types(
-                            parent.as_deref(),
-                            &mut inp,
-                            &auto_types,
-                        );
-                    }
+                    prepare_spawn_multi_agent_routing(
+                        ctx,
+                        &mut inp,
+                        &auto_types,
+                        parent.as_deref(),
+                    );
                     if let Some(pin) = ctx.person_model_pin() {
                         for member in &mut inp.agents {
                             let selected = member.get(ROUTE_MODEL_SMUGGLE_KEY).or_else(|| member.get("model")).and_then(Value::as_str).or(parent.as_deref());
@@ -1479,5 +1622,444 @@ mod tests {
         assert_eq!(resolved, "reviewer");
         assert_eq!(custom.expect("custom definition wins").name, "reviewer");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn agent_helper_model_wires_exact_model_clamped_effort_and_manifest_provenance() {
+        let _lock = crate::tests::env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _agent_model = EnvGuard::set(super::super::agent_tools::AGENT_MODEL_ENV, "");
+        let store = tempfile::tempdir().expect("agent store tempdir");
+        let _store = EnvGuard::set("ZO_AGENT_STORE", store.path());
+
+        let ctx = ToolContext::new();
+        ctx.set_active_model("claude-opus-4-8");
+        ctx.set_helper_model(Some(crate::HelperModel {
+            model: "gemini-3-flash".to_string(),
+            effort: Some("xhigh".to_string()),
+        }));
+
+        let mut inp: AgentInput = serde_json::from_value(json!({
+            "description": "Review the helper wiring",
+            "prompt": "review this diff for edge cases",
+            "subagent_type": "code-reviewer"
+        }))
+        .expect("agent input");
+        let explicit_type = inp.subagent_type.clone();
+        let auto_type = stamp_inferred_agent_type(&mut inp);
+        let parent = ctx.spawn_parent_model();
+        prepare_agent_input_routing(
+            &ctx,
+            &mut inp,
+            explicit_type.as_deref(),
+            auto_type.as_deref(),
+            parent.as_deref(),
+        );
+        inp.registry = Some(super::super::AgentRegistry::unowned_from_cwd());
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let sink = std::sync::Arc::clone(&captured);
+        let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(
+            inp,
+            move |job| {
+                *sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(job);
+                Ok(())
+            },
+            parent.as_deref(),
+            None,
+            None,
+        )
+        .expect("helper-routed spawn succeeds");
+
+        let job = captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("spawn closure received job");
+        assert_eq!(manifest.model.as_deref(), Some("gemini-3-flash"));
+        assert_eq!(manifest.resolved_model.as_deref(), Some("gemini-3-flash"));
+        assert_eq!(manifest.route_source.as_deref(), Some("pin"));
+        assert_eq!(
+            manifest.route_reason.as_deref(),
+            Some("session helper model (effort=high)")
+        );
+        assert_eq!(job.route_effort, Some(api::EffortLevel::High));
+        assert_eq!(manifest.activity.effective_effort.as_deref(), Some("high"));
+        assert_eq!(manifest.activity.thinking_budget_tokens, Some(10_000));
+        assert!(
+            job.route_fallback_models.is_empty(),
+            "pinned helper model must not silently substitute fallback models"
+        );
+    }
+
+    #[test]
+    fn agent_helper_model_unset_and_low_effort_preserve_contracts() {
+        let _lock = crate::tests::env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _agent_model = EnvGuard::set(super::super::agent_tools::AGENT_MODEL_ENV, "");
+        let store = tempfile::tempdir().expect("agent store tempdir");
+        let _store = EnvGuard::set("ZO_AGENT_STORE", store.path());
+        let config_dir = tempfile::tempdir().expect("empty config tempdir");
+        let _cfg = EnvGuard::set("ZO_CONFIG_HOME", config_dir.path());
+        let _home = EnvGuard::set("ZO_HOME", config_dir.path());
+
+        // An unset helper follows the existing Smart router, including its
+        // parent fallback. Disable optional network probes for a deterministic catalog.
+        std::fs::write(config_dir.path().join("settings.json"), r#"{"smart":{"autoClassifier":"off"}}"#).unwrap();
+        let ctx_unset = ToolContext::new();
+        ctx_unset.set_active_model("claude-opus-4-8");
+        let mut unset_inp: AgentInput = serde_json::from_value(json!({
+            "description": "Explore helper",
+            "prompt": "locate routing files",
+            "subagent_type": "Explore"
+        }))
+        .expect("agent input");
+        let parent = ctx_unset.spawn_parent_model();
+        let original_route = smart_parent_model_for_agent_with_auto_type(parent.as_deref(), &unset_inp, None);
+        let expected_model = original_route.as_ref().and_then(|route| route.model.as_deref()).or(parent.as_deref());
+        let expected_source = original_route.as_ref().map(|route| route.decision_meta.route_source.as_str());
+        let unset_explicit = unset_inp.subagent_type.clone();
+        prepare_agent_input_routing(
+            &ctx_unset,
+            &mut unset_inp,
+            unset_explicit.as_deref(),
+            None,
+            ctx_unset.spawn_parent_model().as_deref(),
+        );
+        unset_inp.registry = Some(super::super::AgentRegistry::unowned_from_cwd());
+        let manifest_unset = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(
+            unset_inp,
+            |_job| Ok(()),
+            ctx_unset.spawn_parent_model().as_deref(),
+            None,
+            None,
+        )
+        .expect("unset spawn succeeds");
+        assert_eq!(manifest_unset.model.as_deref(), expected_model);
+        assert_eq!(manifest_unset.route_source.as_deref(), expected_source);
+
+        // Explicit `low` effort pin on a `code-reviewer` is not inflated by task difficulty.
+        let ctx_low = ToolContext::new();
+        ctx_low.set_active_model("claude-opus-4-8");
+        ctx_low.set_helper_model(Some(crate::HelperModel {
+            model: "claude-sonnet-4-6".to_string(),
+            effort: Some("low".to_string()),
+        }));
+        let mut low_inp: AgentInput = serde_json::from_value(json!({
+            "description": "Quick review",
+            "prompt": "review this patch carefully",
+            "subagent_type": "code-reviewer"
+        }))
+        .expect("agent input");
+        let explicit_type = low_inp.subagent_type.clone();
+        prepare_agent_input_routing(
+            &ctx_low,
+            &mut low_inp,
+            explicit_type.as_deref(),
+            None,
+            ctx_low.spawn_parent_model().as_deref(),
+        );
+        low_inp.registry = Some(super::super::AgentRegistry::unowned_from_cwd());
+        let manifest_low = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(
+            low_inp,
+            |_job| Ok(()),
+            ctx_low.spawn_parent_model().as_deref(),
+            None,
+            None,
+        )
+        .expect("low-effort spawn succeeds");
+        assert_eq!(manifest_low.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(manifest_low.activity.effective_effort.as_deref(), Some("low"));
+        assert_eq!(manifest_low.activity.thinking_budget_tokens, Some(1_024));
+    }
+
+    #[test]
+    fn agent_helper_model_respects_explicit_calls_and_turn_pin() {
+        let _lock = crate::tests::env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _agent_model = EnvGuard::set(super::super::agent_tools::AGENT_MODEL_ENV, "");
+        let config_dir = tempfile::tempdir().expect("empty config tempdir");
+        let _cfg = EnvGuard::set("ZO_CONFIG_HOME", config_dir.path());
+        let _home = EnvGuard::set("ZO_HOME", config_dir.path());
+
+        let ctx = ToolContext::new();
+        ctx.set_active_model("claude-opus-4-8");
+        ctx.set_helper_model(Some(crate::HelperModel {
+            model: "gpt-5.5".to_string(),
+            effort: Some("medium".to_string()),
+        }));
+
+        // Explicit call `model` wins over session helper model.
+        let mut explicit_model: AgentInput = serde_json::from_value(json!({
+            "description": "explicit model",
+            "prompt": "inspect code",
+            "model": "claude-sonnet-4-6"
+        }))
+        .expect("agent input");
+        prepare_agent_input_routing(&ctx, &mut explicit_model, None, None, Some("claude-opus-4-8"));
+        assert_eq!(explicit_model.route_model, None);
+        assert_eq!(explicit_model.route_effort, None);
+
+        // Explicit external `agent` wins over session helper model.
+        let mut explicit_agent: AgentInput = serde_json::from_value(json!({
+            "description": "explicit agent",
+            "prompt": "inspect code",
+            "agent": "codex"
+        }))
+        .expect("agent input");
+        prepare_agent_input_routing(&ctx, &mut explicit_agent, None, None, Some("claude-opus-4-8"));
+        assert_eq!(explicit_agent.route_model, None);
+        assert_eq!(explicit_agent.route_effort, None);
+
+        // Explicit `effort` keeps its own effort while still accepting `helper.model`.
+        let mut explicit_effort: AgentInput = serde_json::from_value(json!({
+            "description": "explicit effort",
+            "prompt": "inspect code",
+            "effort": "high"
+        }))
+        .expect("agent input");
+        prepare_agent_input_routing(&ctx, &mut explicit_effort, None, None, Some("claude-opus-4-8"));
+        assert_eq!(explicit_effort.route_model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(explicit_effort.route_effort, None);
+        assert_eq!(explicit_effort.launch.effort.as_deref(), Some("high"));
+
+        // Per-turn `user_named_model` outranks session helper model and clears helper effort.
+        ctx.set_turn_agent_policy(Some(crate::TurnAgentPolicy {
+            user_named_model: Some("claude-fable-5"),
+            ..solo_simple_policy()
+        }));
+        let mut turn_pin_inp: AgentInput = serde_json::from_value(json!({
+            "description": "review",
+            "prompt": "review this diff"
+        }))
+        .expect("agent input");
+        prepare_agent_input_routing(&ctx, &mut turn_pin_inp, None, None, Some("claude-opus-4-8"));
+        assert_eq!(turn_pin_inp.route_model.as_deref(), Some("claude-fable-5"));
+        assert_eq!(turn_pin_inp.route_effort, None);
+        assert_eq!(turn_pin_inp.route_source.as_deref(), Some("pin"));
+    }
+
+    #[test]
+    fn agent_helper_model_respects_fork_and_custom_profiles() {
+        let _lock = crate::tests::env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _agent_model = EnvGuard::set(super::super::agent_tools::AGENT_MODEL_ENV, "");
+        let store = tempfile::tempdir().expect("agent store tempdir");
+        let _store = EnvGuard::set("ZO_AGENT_STORE", store.path());
+        let custom_dir = tempfile::tempdir().expect("custom agent dir");
+        std::fs::write(
+            custom_dir.path().join("pinned-custom.md"),
+            "---\nname: pinned-custom\ndescription: Custom with model\ntools: read_file\nmodel: claude-sonnet-4-6\n---\nUse custom model.",
+        )
+        .expect("write pinned-custom");
+        std::fs::write(
+            custom_dir.path().join("profile-only.md"),
+            "---\nname: profile-only\ndescription: Custom without model\ntools: read_file\npermissionMode: read-only\n---\nRead only specialist.",
+        )
+        .expect("write profile-only");
+        let _defs = EnvGuard::set("ZO_AGENT_DEFS_DIR", custom_dir.path());
+
+        let ctx = ToolContext::new();
+        ctx.set_active_model("claude-opus-4-8");
+        ctx.set_helper_model(Some(crate::HelperModel {
+            model: "gpt-5.5".to_string(),
+            effort: Some("medium".to_string()),
+        }));
+
+        // `fork` inherits the parent model and never applies helper model/effort.
+        let mut fork_inp: AgentInput = serde_json::from_value(json!({
+            "description": "fork child",
+            "prompt": "answer from context",
+            "subagent_type": "fork"
+        }))
+        .expect("agent input");
+        prepare_agent_input_routing(&ctx, &mut fork_inp, Some("fork"), None, Some("claude-opus-4-8"));
+        assert_eq!(fork_inp.route_model, None);
+        assert_eq!(fork_inp.route_effort, None);
+
+        // Custom agent with its own `model:` keeps its profile model.
+        let mut custom_with_model: AgentInput = serde_json::from_value(json!({
+            "description": "custom with model",
+            "prompt": "inspect files",
+            "subagent_type": "pinned-custom"
+        }))
+        .expect("agent input");
+        prepare_agent_input_routing(
+            &ctx,
+            &mut custom_with_model,
+            Some("pinned-custom"),
+            None,
+            Some("claude-opus-4-8"),
+        );
+        assert_eq!(custom_with_model.route_model, None);
+        assert_eq!(custom_with_model.route_effort, None);
+
+        // Custom agent without `model:` receives helper model while preserving its profile.
+        let mut custom_without_model: AgentInput = serde_json::from_value(json!({
+            "description": "custom without model",
+            "prompt": "inspect files",
+            "subagent_type": "profile-only"
+        }))
+        .expect("agent input");
+        prepare_agent_input_routing(
+            &ctx,
+            &mut custom_without_model,
+            Some("profile-only"),
+            None,
+            Some("claude-opus-4-8"),
+        );
+        custom_without_model.registry = Some(super::super::AgentRegistry::unowned_from_cwd());
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let sink = std::sync::Arc::clone(&captured);
+        let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(
+            custom_without_model,
+            move |job| {
+                *sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(job);
+                Ok(())
+            },
+            Some("claude-opus-4-8"),
+            None,
+            None,
+        )
+        .expect("custom profile-only spawn succeeds");
+        let job = captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("job captured");
+        assert_eq!(manifest.model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(job.route_effort, Some(api::EffortLevel::Medium));
+        assert!(job.allowed_tools.contains("read_file"));
+        assert!(!job.allowed_tools.contains("edit_file"));
+        assert_eq!(job.permission_mode, Some(runtime::PermissionMode::ReadOnly));
+    }
+
+    #[test]
+    fn spawn_multi_agent_helper_model_routes_unpinned_members_only() {
+        let _lock = crate::tests::env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let custom_dir = tempfile::tempdir().expect("custom agent dir");
+        std::fs::write(
+            custom_dir.path().join("custom-modeled.md"),
+            "---\nname: custom-modeled\ndescription: Custom with model\ntools: read_file\nmodel: claude-sonnet-4-6\n---\nUse custom model.",
+        )
+        .expect("write custom-modeled");
+        std::fs::write(
+            custom_dir.path().join("custom-plain.md"),
+            "---\nname: custom-plain\ndescription: Custom without model\ntools: read_file\n---\nInspect files.",
+        )
+        .expect("write custom-plain");
+        let _defs = EnvGuard::set("ZO_AGENT_DEFS_DIR", custom_dir.path());
+
+        let ctx = ToolContext::new();
+        ctx.set_active_model("claude-opus-4-8");
+        ctx.set_helper_model(Some(crate::HelperModel {
+            model: "gemini-3-flash".to_string(),
+            effort: Some("xhigh".to_string()),
+        }));
+
+        let mut batch: SpawnMultiAgentInput = serde_json::from_value(json!({
+            "agents": [
+                {
+                    "description": "explore module",
+                    "prompt": "explore the codebase and locate files"
+                },
+                {
+                    "description": "explicit model member",
+                    "prompt": "inspect code",
+                    "model": "claude-sonnet-4-6"
+                },
+                {
+                    "description": "explicit agent member",
+                    "prompt": "inspect code",
+                    "agent": "codex"
+                },
+                {
+                    "description": "explicit effort member",
+                    "prompt": "inspect code",
+                    "effort": "low"
+                },
+                {
+                    "description": "custom modeled member",
+                    "prompt": "inspect code",
+                    "subagent_type": "custom-modeled"
+                },
+                {
+                    "description": "custom plain member",
+                    "prompt": "inspect code",
+                    "subagent_type": "custom-plain"
+                }
+            ]
+        }))
+        .expect("spawn batch");
+
+        let auto_types = stamp_inferred_spawn_types(&mut batch);
+        prepare_spawn_multi_agent_routing(
+            &ctx,
+            &mut batch,
+            &auto_types,
+            ctx.spawn_parent_model().as_deref(),
+        );
+        annotate_spawn_auto_type_reasons(&mut batch, &auto_types);
+
+        assert_eq!(batch.agents[0][ROUTE_MODEL_SMUGGLE_KEY], "gemini-3-flash");
+        assert_eq!(
+            batch.agents[0][super::super::smart_router::ROUTE_EFFORT_SMUGGLE_KEY],
+            "high"
+        );
+        assert_eq!(
+            batch.agents[0][super::super::smart_router::ROUTE_DECISION_META_SMUGGLE_KEY]
+                ["routeSource"],
+            "pin"
+        );
+        assert!(batch.agents[0][ROUTE_REASON_SMUGGLE_KEY]
+            .as_str()
+            .is_some_and(|r| r.contains("session helper model") && r.contains("type=Explore (auto)")));
+        assert!(batch.agents[1].get(ROUTE_MODEL_SMUGGLE_KEY).is_none());
+        assert_eq!(batch.agents[1]["model"], "claude-sonnet-4-6");
+        assert!(batch.agents[2].get(ROUTE_MODEL_SMUGGLE_KEY).is_none());
+        assert_eq!(batch.agents[2]["agent"], "codex");
+        assert_eq!(batch.agents[3][ROUTE_MODEL_SMUGGLE_KEY], "gemini-3-flash");
+        assert!(batch.agents[3]
+            .get(super::super::smart_router::ROUTE_EFFORT_SMUGGLE_KEY)
+            .is_none());
+        assert_eq!(batch.agents[3]["effort"], "low");
+        assert!(batch.agents[4].get(ROUTE_MODEL_SMUGGLE_KEY).is_none());
+        assert_eq!(batch.agents[5][ROUTE_MODEL_SMUGGLE_KEY], "gemini-3-flash");
+        assert_eq!(
+            batch.agents[5][super::super::smart_router::ROUTE_EFFORT_SMUGGLE_KEY],
+            "high"
+        );
+    }
+
+    #[test]
+    fn agent_permission_gate_still_blocks_when_helper_model_is_set() {
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+        ctx.set_active_model("claude-opus-4-8");
+        ctx.set_helper_model(Some(crate::HelperModel {
+            model: "gemini-3-flash".to_string(),
+            effort: Some("low".to_string()),
+        }));
+        let denied_policy = runtime::PermissionPolicy::new(runtime::PermissionMode::ReadOnly)
+            .with_tool_requirement("Agent", runtime::PermissionMode::DangerFullAccess);
+        let enforcer = PermissionEnforcer::new(denied_policy);
+        let denied = dispatch(
+            &ctx,
+            Some(&enforcer),
+            "Agent",
+            &json!({"description": "blocked", "prompt": "inspect code"}),
+        )
+        .expect("Agent dispatch arm")
+        .expect_err("permission gate must still block Agent when helper_model is set");
+        assert!(matches!(denied, ToolError::PermissionDenied { .. }), "{denied:?}");
     }
 }
