@@ -1824,9 +1824,6 @@ const AFTER_A_BUSY_CHECK = LATE_PAGE(`
       form.setAttribute("aria-busy", "false");
     }, 150);
   });`);
-const NEVER_STILL = LATE_PAGE(`
-  let ticks = 0;
-  setInterval(() => { document.getElementById("tick").textContent = String(++ticks); }, 20);`);
 
 await test("a_fill_reads_the_buttons_a_page_turns_on_after_its_handler_has_returned", async () => {
   const late = await browser.newPage({ viewport: { width: 900, height: 600 } });
@@ -1858,11 +1855,16 @@ await test("a_fill_reads_the_error_a_check_shows_after_the_write_while_the_page_
 await test("a_fill_on_a_page_that_never_stands_still_ends_and_says_it_is_still_changing", async () => {
   const late = await browser.newPage({ viewport: { width: 900, height: 600 } });
   try {
-    await late.setContent(NEVER_STILL);
+    await late.setContent(LATE_PAGE(""));
     const before = await readFields(late);
+    // Change the document in the same browser task as each fill script. A
+    // delayed interval could leave a genuinely quiet window before a poll.
+    const runOnChangingPage = (source) =>
+      evalJson(late, `document.getElementById("tick").textContent += ".";\n${source}`);
     const began = Date.now();
-    const filled = await fillBundle(late, { "#mail": "kim@example.com" }, before.fingerprint);
+    const filled = await fillPasses(runOnChangingPage, { "#mail": "kim@example.com" }, before.fingerprint);
     const took = Date.now() - began;
+    assert(filled.results[0]?.status === "set", "the fill wrote the field", filled.results[0]);
     assert(filled.moving === true, "the fill says the page was still changing", filled.moving);
     assert(took < 4000, "and it ended inside the settle's time, not waited for", took);
     return `${took} ms`;
