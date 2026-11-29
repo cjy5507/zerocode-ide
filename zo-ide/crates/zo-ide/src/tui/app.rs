@@ -769,9 +769,11 @@ struct Ui {
     /// ([`MarkdownStream::showing_unfinished`]) — the marks look's.
     unfinished_lines: bool,
     /// The turn's newest content is an answer's words, on screen: from the
-    /// piece that draws a cell of them until a call, a thinking block or the
-    /// stream's next phase. The working row stands aside that long where
-    /// lines show unfinished ([`Self::paint_rows`]).
+    /// piece that draws a cell of them until a call, a thinking block, the
+    /// stream's next phase, or anything said after them — a note, a result,
+    /// a notice, a prompt, the working row's own housekeeping word. The
+    /// working row stands aside that long where lines show unfinished
+    /// ([`Self::paint_rows`]).
     words_newest: bool,
     /// When the thinking block that is open began.
     reasoning_started: Option<Instant>,
@@ -2536,7 +2538,8 @@ impl Ui {
             // the growing answer it moved down a row for every row said and
             // back up as they went into the transcript (t-135806: 11 moves in
             // 15.7 s on 100×30). It comes back for a call, a thinking block,
-            // the stream's next phase, or a wait it can name.
+            // the stream's next phase, anything said after the words, or a
+            // wait it can name.
             tail_owns_slot: if self.unfinished_lines {
                 self.words_newest && self.status.as_ref().is_none_or(|status| status.activity().is_none())
             } else {
@@ -2825,6 +2828,7 @@ impl Ui {
     }
 
     fn note(&mut self, level: SystemLevel, text: &str) {
+        self.words_newest = false;
         self.warnings.record(level, text);
         let width = self.width();
         let cell = cells::system_cell(level, text, width);
@@ -5519,6 +5523,7 @@ impl Ui {
                 if already_committed {
                     return;
                 }
+                self.words_newest = false;
                 if !is_error
                     && announced
                         .as_ref()
@@ -5630,6 +5635,7 @@ impl Ui {
                 // 묶음에 끼지 않는 제 셀이다(`history_cell/mcp.rs`). 배경
                 // bash 의 완료만은 같은 명령을 전경에서 돌린 `Ran` 셀이다
                 // (t-3177) — 전사에 남는 본문은 위에서 이미 원문 그대로 적었다.
+                self.words_newest = false;
                 self.close_segment();
                 self.flush_tool_cell();
                 let (kind, outcome) =
@@ -5664,6 +5670,7 @@ impl Ui {
                     // that the pending steer crossed a model boundary. Commit
                     // the completed tool first, retire the preview, then add
                     // exactly one normal user cell at that boundary.
+                    self.words_newest = false;
                     self.close_segment();
                     self.flush_tool_cell();
                     self.pending_input.acknowledge_steer(steer);
@@ -5692,6 +5699,8 @@ impl Ui {
                     // the streaming text is not closed around it (t-3177).
                     // Outside a turn there is no status row and nothing to
                     // say — the wire and the plain frontends still carry it.
+                    // The word is the working row's own, so the row is back.
+                    self.words_newest = false;
                     if let Some(status) = self.status.as_mut() {
                         status.note_housekeeping(&text);
                     }
@@ -5701,6 +5710,7 @@ impl Ui {
                 }
             }
             RenderBlock::UserNotice { message, .. } => {
+                self.words_newest = false;
                 self.close_segment();
                 let cell = cells::verbatim_cell(&message, width);
                 self.history(&cell);
@@ -5712,6 +5722,7 @@ impl Ui {
                 road,
                 ..
             } => {
+                self.words_newest = false;
                 self.close_segment();
                 let cell = cells::system_cell(
                     level,
@@ -5726,15 +5737,18 @@ impl Ui {
                 }
             }
             RenderBlock::Card { card, .. } => {
+                self.words_newest = false;
                 self.close_segment();
                 let cell = cells::verbatim_cell(&card.plain_text(), width);
                 self.history(&cell);
             }
             RenderBlock::PermissionPrompt(prompt) => {
+                self.words_newest = false;
                 self.close_segment();
                 self.park(PendingPrompt::Permission(prompt));
             }
             RenderBlock::UserQuestionPrompt(prompt) => {
+                self.words_newest = false;
                 self.close_segment();
                 self.park(PendingPrompt::Question(prompt));
             }
