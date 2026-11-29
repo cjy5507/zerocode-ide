@@ -6204,6 +6204,33 @@ function oweSidebarDrift(drift) {
   setSidebarDebt(sidebarDebt + drift);
 }
 
+/* What stands over the scroller in the column — the conversation list (`paintChatList`) — moves every row in view by
+ * as much as it grows or shrinks, and it does while agents come and go: a coordinator's worker stands in 「작업 중」
+ * until the ledger names it a moment later, so each worker that started moved the branch list a row down and back —
+ * 43 px in sidebar-scroll ⑮ (2026-11-29, the person: 「네비바 판이 리랜더링되면서 휠이 팅기는 현상이 다시 나타남」).
+ * `change` makes such a move; the rows in view are held where they stood, as a row growing above the anchor holds them
+ * (`sidebarRowResize`): at rest by the scroll, while the person scrolls by the debt. At its top the list stays at its
+ * top. */
+function holdSidebarRowsOver(change) {
+  const scroll = sidebarScroller.scrollTop;
+  if (scroll <= 0) {
+    change();
+    return;
+  }
+  // Where the rows stand on screen: the scroller's top less its scroll, so a scroll the engine cut as the scroller grew
+  // is counted too.
+  const was = sidebarScroller.getBoundingClientRect().top - scroll;
+  change();
+  const drift = sidebarScroller.getBoundingClientRect().top - sidebarScroller.scrollTop - was;
+  if (!drift) return;
+  if (sidebarScrolling()) {
+    oweSidebarDrift(drift);
+    armSidebarSettle();
+  } else {
+    sidebarScroller.scrollTop += drift;
+  }
+}
+
 function scheduleSidebarWindows() {
   if (sidebarWindowFrame) return;
   sidebarWindowFrame = requestAnimationFrame(() => {
@@ -17692,17 +17719,20 @@ function paintChatList() {
   ]);
   if (drawing === chatListDrawn) return;
   chatListDrawn = drawing;
-  const parts = [];
-  for (const group of CHAT_LIST_GROUPS) {
-    const rows = groups.get(group.name);
-    if (rows.length === 0) {
-      chatListNodes.delete(group.name);
-      continue;
+  // The list heads the column over the branch list's scroller: the branch rows in view stay where they stand.
+  holdSidebarRowsOver(() => {
+    const parts = [];
+    for (const group of CHAT_LIST_GROUPS) {
+      const rows = groups.get(group.name);
+      if (rows.length === 0) {
+        chatListNodes.delete(group.name);
+        continue;
+      }
+      parts.push(standChatGroup(group, rows));
     }
-    parts.push(standChatGroup(group, rows));
-  }
-  reconcileElementOrder(el("chat-list-groups"), parts);
-  holdChatListHeight(host, [...groups.values()].reduce((sum, rows) => sum + rows.length, 0));
+    reconcileElementOrder(el("chat-list-groups"), parts);
+    holdChatListHeight(host, [...groups.values()].reduce((sum, rows) => sum + rows.length, 0));
+  });
 }
 
 /* The conversation list keeps the height it reached while agents come and go (v1.1.149, 「왼쪽 네비 판이 계속
@@ -17742,7 +17772,7 @@ function holdChatListHeight(host, count) {
 function releaseChatListHeld() {
   chatListHeld = 0;
   const host = document.getElementById("chat-list");
-  if (host && host.style.minHeight !== "") host.style.minHeight = "";
+  if (host && host.style.minHeight !== "") holdSidebarRowsOver(() => { host.style.minHeight = ""; });
 }
 
 /* The still list's release waits for the pointer to leave the sidebar: a column the person is reading does not move
