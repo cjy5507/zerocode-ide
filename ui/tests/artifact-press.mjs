@@ -11,7 +11,17 @@
  *   3. a long evidence text without a digest stands one slice in the press and the rest frame by frame, and ends as the
  *      whole text;
  *   4. a re-read of the catalog (`artifacts:changed`) whose rows did not change keeps every row object, writes nothing into
- *      the cards or the reader; a row that changed is dressed again, and so is a row whose file vanished.
+ *      the cards or the reader; a row that changed is dressed again, and so is a row whose file vanished;
+ *   5. a long report draws its ```mermaid fences as diagrams, the one past its first blocks too: the window's one watcher of
+ *      fences answers a block that is outside the document at once, as not shown, and lets it go for good — in WebKit and
+ *      in Chromium alike (reports/artifact-lag-1128/round2/io-detached-*.log) — so a fence is watched once it stands;
+ *   6. a press while a long body is still standing ends with the new card's body only — nothing of the body it left;
+ *   7. a press right after the person scrolled the reader, or jumped in its outline, stands the new card from its top: the
+ *      scroll event comes in the next frame, so the press itself cannot know it yet;
+ *   8. a report that stands whole stands its outline in the press, from its headings alone — the first frame already holds
+ *      the strip — and the frame's layout only says whether the body is long enough to keep it: an outline stood after the
+ *      layout put a second layout into that frame, which then overran its interval in the Chromium harness (120 Hz) and
+ *      lost the next frame. A short report with two headings ends without one.
  *
  * Everything in the fixture is synthetic. Every read of the page is defensive (`?.`, `?? null`): on a tree without the
  * change the checks fail at their assertions, one line each, and the suite runs to its end.
@@ -30,11 +40,24 @@ function standPress(page) {
     const minute = 60 * 1000;
     const words = "닫을 때 큐에 남은 일을 비우고 비운 수를 돌려준다 호출한 쪽은 그 수를 기록에 남긴다 ";
     const short = (title) => `# ${title}\n\n${words.repeat(4)}\n\n- 항목 하나 \`ui/shell-doc.js:12\`\n- 항목 둘\n`;
-    // A long report: a title and a hundred sections — about four hundred top-level blocks.
-    const long = (title) => [`# ${title}`, "", words.repeat(3), ""].concat(Array.from({ length: 100 }, (unused, at) => [
+    // A report of a title and `count` sections, four top-level blocks each.
+    const sections = (title, count) => [`# ${title}`, "", words.repeat(3), ""].concat(Array.from({ length: count }, (unused, at) => [
       `## ${at + 1}. 합성 절`, "", `${words.repeat(4)} \`crates/zerocode-shell/src/artifact_runtime.rs:${100 + at}\``, "",
       `- 항목 하나 \`ui/shell-doc.js:${1000 + at}\``, `- 항목 둘 ${at}`, "", words.repeat(6), "",
     ].join("\n"))).join("\n");
+    // A long report: a hundred sections — about four hundred top-level blocks.
+    const long = (title) => sections(title, 100);
+    // A report of fifteen sections — about sixty blocks, fewer than the reader's first blocks, so it stands whole in the
+    // press, and longer than two screens of the reader, so it has an outline.
+    const middle = (title) => sections(title, 15);
+    // Two headings in a body shorter than two screens: no outline.
+    const pair = (title) => `# ${title}\n\n${words.repeat(2)}\n\n## 둘째 절\n\n${words.repeat(2)}\n`;
+    // The same long report with a diagram among its first blocks (before section 4, block 14) and one far past them (before
+    // section 61, block 243). Each fence names its box, so a check can tell which one was drawn.
+    const fence = (label) => ["```mermaid", "flowchart LR", `  A[${label}] --> B[다음 단계]`, "```", ""].join("\n");
+    const charted = (title) => long(title)
+      .replace("## 4. 합성 절", `${fence("앞-그림")}\n## 4. 합성 절`)
+      .replace("## 61. 합성 절", `${fence("뒤-그림")}\n## 61. 합성 절`);
     const line = (n) => JSON.stringify({ n, verb: "click", target: "button '저장'", ok: n % 13 !== 0, ms: (n * 37) % 1800 });
     let raw = "";
     for (let n = 0; raw.length < 200 * 1024; n += 1) raw += `${line(n)}\n`;
@@ -52,10 +75,14 @@ function standPress(page) {
     row("r-long-2", "report", 1, { bytes: 120_000 });
     for (let at = 0; at < 10; at += 1) row(`r-${at}`, "report", at + 2);
     row("e-raw", "evidence", 12, { bytes: raw.length });
+    row("r-chart", "report", 13, { bytes: 120_000 });
+    row("r-middle", "report", 14, { bytes: 20_000 });
+    row("r-pair", "report", 15, { bytes: 1_000 });
     const held = (window.__PRESS__ = { rows, missing: new Set(), lists: 0, long, raw, texts: new Map() });
+    const bodies = { "r-chart": charted, "r-long-1": long, "r-long-2": long, "r-middle": middle, "r-pair": pair };
     for (const one of rows) {
       if (one.kind === "evidence") held.texts.set(one.id, { kind: "text", text: raw, bytes: raw.length, truncated: false });
-      else held.texts.set(one.id, { kind: "markdown", text: one.id.startsWith("r-long") ? long(one.title) : short(one.title), bytes: one.bytes, truncated: false });
+      else held.texts.set(one.id, { kind: "markdown", text: (bodies[one.id] ?? short)(one.title), bytes: one.bytes, truncated: false });
     }
     window.__ANSWER__.artifacts_list = () => {
       held.lists += 1;
@@ -68,6 +95,23 @@ function standPress(page) {
       };
     };
     window.__ANSWER__.artifact_preview = (args) => held.texts.get(args.id) ?? { kind: "none", bytes: 0, truncated: false };
+    // A diagram's layout, answered here as artifact-diagrams.mjs does (the layout itself is tested in Rust): one box that
+    // carries the fence's label.
+    held.diagramsAsked = [];
+    window.__ANSWER__.render_mermaid = ({ source }) => {
+      const label = /\[([^\]]+)\]/.exec(source)?.[1] ?? "";
+      held.diagramsAsked.push(label);
+      return {
+        drawing: {
+          width: 300, height: 120,
+          marks: [
+            { mark: "rect", x: 10, y: 30, width: 200, height: 60, radius: 4, class: "mmd-node" },
+            { mark: "text", x: 110, y: 65, text: label, class: "mmd-label", anchor: "middle" },
+          ],
+        },
+        undrawn: null,
+      };
+    };
     window.__ANSWER__.artifact_tasks = () => ({ tasks: [], total: 0, truncated: false, unlinked: null });
     window.__ANSWER__.artifact_counts = () => ({ total: rows.length, by_worker: {}, by_task: {}, by_run: {}, by_worktree: {}, by_automation: {}, report_by_worker: {} });
     dropTab("artifacts");
@@ -122,11 +166,14 @@ function standPress(page) {
         const view = artifactsView();
         const md = view?.querySelector(".artifact-preview-md") ?? null;
         const text = view?.querySelector(".artifact-preview-text") ?? null;
+        const strip = view?.querySelector(".artifact-outline") ?? null;
         done({
           reads: held.reads.slice(), dressed: held.dressed,
           blocks: md && !md.hidden ? md.childElementCount : null,
           firstText: text && !text.hidden ? text.firstChild?.nodeValue?.length ?? 0 : null,
           wholeText: text && !text.hidden ? text.textContent.length : null,
+          outline: strip ? !strip.hidden : null,
+          outlineItems: strip?.querySelectorAll(".artifact-outline-list button").length ?? null,
         });
       });
       act();
@@ -292,6 +339,150 @@ export async function testArtifactPress(browser, origin, ok) {
       "a re-read still dresses what changed: a renamed row takes its new title and a row whose file vanished is marked, while unchanged rows keep their objects",
       reread.renamedTitle === "r-0 — 새 제목" && reread.vanished === true && reread.renamedKept === false && reread.keptAfter === 3,
       JSON.stringify({ title: reread.renamedTitle, vanished: reread.vanished, renamedKept: reread.renamedKept, keptAfter: reread.keptAfter, writes: reread.otherCardWrites }),
+    );
+
+    /* ---- 5. a long report's diagrams, the one past its first blocks too --------------------------------------------- */
+    const chart = await page.evaluate(async () => {
+      const held = window.__PRESS__;
+      const view = artifactsView();
+      const first = Number.parseFloat(getComputedStyle(view).getPropertyValue("--artifact-reader-first-blocks"));
+      const md = view?.querySelector(".artifact-preview-md") ?? null;
+      selectArtifact(view, "r-chart");
+      await held.settle();
+      const read = () => {
+        const blocks = [...(md?.querySelectorAll(".mmd-block") ?? [])];
+        return {
+          drawn: blocks.flatMap((block) => [...block.querySelectorAll("svg.mmd text.mmd-label")].map((label) => label.textContent)),
+          code: md?.querySelectorAll('pre.md-block[data-language="mermaid"]').length ?? null,
+          // Where each diagram's block stands among the body's blocks.
+          at: blocks.map((block) => [...(md?.children ?? [])].indexOf(block)),
+        };
+      };
+      for (let beat = 0; beat < 240 && read().drawn.length < 2; beat += 1) await new Promise((next) => requestAnimationFrame(next));
+      return { first, ...read(), asked: held.diagramsAsked.slice(), reader: view?.querySelector(".artifacts-detail")?.dataset.artifactId ?? null };
+    });
+    ok(
+      "a long report draws its mermaid fences as diagrams — the one among its first blocks and the one past them — and leaves no fence as code",
+      chart.reader === "r-chart" && chart.drawn.includes("앞-그림") && chart.drawn.includes("뒤-그림") && chart.code === 0
+        && chart.at.length === 2 && chart.at[0] >= 0 && chart.at[0] < chart.first && chart.at[1] >= chart.first,
+      JSON.stringify({ drawn: chart.drawn, code: chart.code, at: chart.at, first: chart.first, asked: chart.asked }),
+    );
+
+    /* ---- 6. a press while a long body is still standing ----------------------------------------------------------- */
+    const midway = await page.evaluate(async () => {
+      const held = window.__PRESS__;
+      const view = artifactsView();
+      const md = view?.querySelector(".artifact-preview-md") ?? null;
+      // What a whole render of one report holds — the reader's body must end exactly so.
+      const whole = (id) => {
+        const body = document.createElement("div");
+        paintMarkdown(body, held.texts.get(id).text);
+        splitArtifactCodePaths(body);
+        return body;
+      };
+      // Press `from`, and one frame later — while its body still stands — press `to`; read what the reader ends with.
+      const leave = async (from, to) => {
+        selectArtifact(view, "r-0");
+        await held.settle();
+        selectArtifact(view, from);
+        await new Promise((next) => requestAnimationFrame(next));
+        const standing = md?._landing ? md.childElementCount : null;
+        selectArtifact(view, to);
+        await held.settle();
+        const end = whole(to);
+        return {
+          standing, total: whole(from).childElementCount, blocks: md?.childElementCount ?? null, want: end.childElementCount,
+          same: md?.textContent === end.textContent, leftover: md?.textContent.includes(from) ?? null,
+          reader: view?.querySelector(".artifacts-detail")?.dataset.artifactId ?? null,
+        };
+      };
+      // r-long-1's text is held from check 2, so its body starts in the press; r-long-2's is not yet, so its answer comes
+      // after the press and the body it leaves goes on standing until then. The second leaves a held text for a held one.
+      return [await leave("r-long-1", "r-long-2"), await leave("r-long-2", "r-long-1")];
+    });
+    ok(
+      "a press while a long body is still standing ends with the new report's whole render and nothing of the body it left",
+      midway.every((one) => typeof one.standing === "number" && one.standing > 0 && one.standing < one.total
+        && one.blocks === one.want && one.same === true && one.leftover === false),
+      JSON.stringify(midway),
+    );
+
+    /* ---- 7. a press right after a scroll or an outline jump ------------------------------------------------------ */
+    const rewound = await page.evaluate(async () => {
+      const held = window.__PRESS__;
+      const view = artifactsView();
+      const drawer = view?.querySelector(".artifacts-drawer") ?? null;
+      const reader = () => view?.querySelector(".artifacts-detail")?.dataset.artifactId ?? null;
+      const seen = {};
+      // Both long reports' texts are held by now, so a press stands the new body in its own microtasks: no frame stands
+      // the reader empty in between, which would pull the scroll back to the top on its own.
+      selectArtifact(view, "r-long-1");
+      await held.settle();
+      // The person scrolls the reader down and presses another card before the next frame.
+      if (drawer) drawer.scrollTop = 1500;
+      seen.scrolledTo = drawer?.scrollTop ?? null;
+      held.card("r-long-2")?.click();
+      await held.settle();
+      seen.afterScroll = drawer?.scrollTop ?? null;
+      seen.readerAfterScroll = reader();
+      selectArtifact(view, "r-long-1");
+      await held.settle();
+      seen.topBeforeJump = drawer?.scrollTop ?? null;
+      // The person jumps to a section in the outline and presses another card before the next frame.
+      view?.querySelectorAll(".artifact-outline-list button")[12]?.click();
+      seen.jumpedTo = drawer?.scrollTop ?? null;
+      held.card("r-long-2")?.click();
+      await held.settle();
+      seen.afterJump = drawer?.scrollTop ?? null;
+      seen.readerAfterJump = reader();
+      return seen;
+    });
+    ok(
+      "a press right after the person scrolled the reader stands the new card from its top",
+      rewound.scrolledTo > 0 && rewound.readerAfterScroll === "r-long-2" && rewound.afterScroll === 0,
+      JSON.stringify({ scrolledTo: rewound.scrolledTo, after: rewound.afterScroll, reader: rewound.readerAfterScroll }),
+    );
+    ok(
+      "a press right after a jump in the outline stands the new card from its top",
+      rewound.topBeforeJump === 0 && rewound.jumpedTo > 0 && rewound.readerAfterJump === "r-long-2" && rewound.afterJump === 0,
+      JSON.stringify({ before: rewound.topBeforeJump, jumpedTo: rewound.jumpedTo, after: rewound.afterJump, reader: rewound.readerAfterJump }),
+    );
+
+    /* ---- 8. a report that stands whole stands its outline with it ------------------------------------------------- */
+    const stood = await page.evaluate(async () => {
+      const held = window.__PRESS__;
+      const view = artifactsView();
+      const first = Number.parseFloat(getComputedStyle(view).getPropertyValue("--artifact-reader-first-blocks"));
+      const strip = view?.querySelector(".artifact-outline") ?? null;
+      const shown = () => Boolean(strip) && !strip.hidden;
+      const items = () => strip?.querySelectorAll(".artifact-outline-list button").length ?? null;
+      const whole = document.createElement("div");
+      paintMarkdown(whole, held.texts.get("r-middle").text);
+      selectArtifact(view, "r-1");
+      await held.settle();
+      const read = await held.press(() => selectArtifact(view, "r-middle"));
+      await held.settle();
+      const middle = {
+        first, read, total: whole.childElementCount, heads: whole.querySelectorAll(".md-head").length, end: shown(), endItems: items(),
+      };
+      const pairRead = await held.press(() => selectArtifact(view, "r-pair"));
+      await held.settle();
+      return { middle, pair: { reads: pairRead.reads, end: shown(), endItems: items() } };
+    });
+    ok(
+      "a report that stands whole stands its outline in the press — the first frame already holds the strip with every heading — and reads no layout",
+      stood.middle.total <= stood.middle.first && stood.middle.read.blocks === stood.middle.total
+        && stood.middle.read.outline === true && stood.middle.read.outlineItems === stood.middle.heads && stood.middle.read.reads.length === 0
+        && stood.middle.end === true && stood.middle.endItems === stood.middle.heads,
+      JSON.stringify({
+        first: stood.middle.first, blocks: stood.middle.read.blocks, total: stood.middle.total, atFirstFrame: stood.middle.read.outline,
+        items: stood.middle.read.outlineItems, heads: stood.middle.heads, reads: stood.middle.read.reads, end: stood.middle.end, endItems: stood.middle.endItems,
+      }),
+    );
+    ok(
+      "a short report with two headings ends without an outline, and its press reads no layout",
+      stood.pair.end === false && stood.pair.endItems === 0 && stood.pair.reads.length === 0,
+      JSON.stringify(stood.pair),
     );
     ok("the press suite raised no page error", faults.length === 0, faults.slice(0, 3).join(" | "));
   } finally {

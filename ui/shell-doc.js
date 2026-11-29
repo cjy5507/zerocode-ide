@@ -4229,10 +4229,15 @@ function paintMermaid(body, source) {
  * frame is painted. A page that keeps its reader's place by hand — the
  * conversation, which turns the browser's own anchoring off — moves by it. The
  * height it stood at is the one this observer read last, so telling measures
- * nothing more. */
+ * nothing more.
+ *
+ * A fence swept already waits inside its block (`.mmd-block > pre`) and is not
+ * swept again, so a body that stands in parts is swept after each part and only
+ * its new fences turn — the Artifacts reader stands a long report a few blocks a
+ * frame, and a fence is watched once it is in the document (t-134792). */
 function paintMarkdownDiagrams(body) {
   const sources = new Map();
-  for (const fence of body.querySelectorAll('pre.md-block[data-language="mermaid"]')) {
+  for (const fence of body.querySelectorAll('pre.md-block[data-language="mermaid"]:not(.mmd-block > pre)')) {
     const block = document.createElement("div");
     block.className = "mmd-block mmd-block--inline";
     markMarkdownReviewTarget(block, Number(fence.dataset.markdownStartLine), Number(fence.dataset.markdownLine));
@@ -9771,17 +9776,19 @@ function wireArtifactDrawer(view) {
     // (움직임 줄이기 설정과도 같은 답이다).
     const top = artifactOutlineTops(drawer, outline)[Number(jump.dataset.at)] ?? 0;
     drawer.scrollTop = Math.max(0, top - artifactTuning(view).outlineOffset + 1);
+    // 뛴 것도 내려 읽은 것이다 — 스크롤 사건은 다음 프레임에야 오므로 깃발은 지금 올린다(t-134792).
+    drawer._scrolled = true;
     // 넓게 읽기의 목차 열은 늘 펼쳐져 있다 — 뛴 뒤에도 접지 않는다.
     if (!view.classList.contains("is-reading-wide")) setArtifactOutlineOpen(outline, false);
     noteArtifactOutlinePlace(view);
   });
   // 읽는 자리의 머리말 — 스크롤마다가 아니라 프레임에 한 번, 재어 둔 자리에서.
   drawer.addEventListener("scroll", () => {
+    // 서랍이 움직였다 — 다른 카드로 옮길 때 맨 위로 돌릴 일이 있는지를 레이아웃을 읽지 않고 깃발 하나로 안다(t-134792).
+    drawer._scrolled = true;
     if (drawer._outlineFrame) return;
     drawer._outlineFrame = requestAnimationFrame(() => {
       drawer._outlineFrame = 0;
-      // 서랍을 내려 읽고 있는가 — 다른 카드를 누를 때 맨 위로 돌릴 일이 있는지를 누름이 레이아웃을 읽지 않고 안다(t-134792).
-      drawer._readTop = drawer.scrollTop;
       noteArtifactOutlinePlace(view);
     });
   }, { passive: true });
@@ -11121,21 +11128,24 @@ function paintArtifactDrawer(view) {
     drawer.querySelector(".artifact-preview-writing").hidden = true;
     drawer.querySelector(".artifact-outline").hidden = true;
     drawer.querySelector(".artifact-detail-title").hidden = false;
-    // 다른 아티팩트는 제 처음부터 읽는다 — 사람이 서랍을 내려 읽고 있었을 때만, 이 누름이 아니라 다음 화면 프레임에서
-    // 맨 위로 돌린다. 여기서 scrollTop을 쓰면 방금 감춘 본문과 새 머리의 레이아웃을 이 누름 안에서 강제했다(t-134792).
-    if (drawer._readTop > 0) rewindArtifactDrawer(drawer);
+    // 다른 아티팩트는 제 처음부터 읽는다 — 이 누름이 아니라 다음 화면 프레임에서, 서랍이 움직였을 때만 맨 위로 돌린다.
+    // 여기서 scrollTop을 쓰면 방금 감춘 본문과 새 머리의 레이아웃을 이 누름 안에서 강제했다(t-134792).
+    rewindArtifactDrawer(drawer);
     void paintArtifactPreview(view, row);
   }
   paintArtifactBundle(view);
 }
 
-/* 서랍을 맨 위로 — 다음 화면 프레임의 처음에 한 번. 그 프레임이 어차피 할 배치를 앞당길 뿐 한 번 더 시키지 않는다. */
+/* 서랍을 맨 위로 — 다음 화면 프레임의 처음에 한 번, 서랍이 움직였으면(`_scrolled`). 깃발은 그때 읽는다: 그 프레임의
+ * 스크롤 사건이 이 프레임 콜백보다 먼저 오므로, 누르기 직전의 스크롤도 여기서 보인다. 그 프레임이 어차피 할 배치를
+ * 앞당길 뿐 한 번 더 시키지 않는다. */
 function rewindArtifactDrawer(drawer) {
   if (drawer._rewind) return;
   drawer._rewind = requestAnimationFrame(() => {
     drawer._rewind = 0;
+    if (!drawer._scrolled) return;
+    drawer._scrolled = false;
     drawer.scrollTop = 0;
-    drawer._readTop = 0;
   });
 }
 
@@ -11253,28 +11263,33 @@ async function paintArtifactPreview(view, row) {
   img.classList.toggle("is-openable", artifactOpensInWindow(row));
   const body = payload.kind === "markdown" ? md : null;
   paintArtifactTitle(drawer, row, body);
-  // 목차는 머리말이 다 서고 그 본문을 그린 화면 프레임이 지난 뒤에 잰다 — 본문의 높이를 이 누름 안에서 읽으면 새 본문
-  // 전체의 레이아웃을 강제했다(200 KB 보고서에 62~84 ms, t-134792). 본문이 아닌 미리보기는 목차를 지금 걷는다.
+  // 목차는 본문의 높이를 이 누름 안에서 읽지 않는다 — 읽으면 새 본문 전체의 레이아웃을 강제했다(200 KB 보고서에 62~84 ms,
+  // t-134792). 한 번에 선 본문은 목차 줄을 지금 세우고 길이는 그 프레임의 레이아웃 뒤에 확인한다(`outlineArtifactBody`).
+  // 나눠 서는 본문은 마지막 조각 뒤에 잰다. 본문이 아닌 미리보기는 목차를 지금 걷는다.
   if (body === null) paintArtifactOutline(view, null);
-  else if (!md._landing) outlineArtifactBodyLater(view, md);
+  else if (!md._landing) outlineArtifactBody(view, md);
 }
 
 /* 읽는 칸의 마크다운 본문(t-134792) — 판 밖의 그릇에 한 번에 짓고(DOM을 짓는 일은 싸다), 처음 블록 몇 개만 판에 세운 뒤
  * 나머지는 화면 프레임마다 정해진 수씩 옮긴다(수는 토큰). 큰 보고서를 한 번에 세우면 창의 엔진이 그 레이아웃에 62~84 ms를
  * 쓰는 동안 화면이 멈췄다. 다 옮긴 뒤의 본문은 한 번에 그린 것과 노드까지 같다. 그 사이 같은 그릇에 새 본문이 서면 남은
- * 옮기기는 멈추고(그릇은 버려진다), 다른 종류의 미리보기로 옮겨 숨은 본문은 끝까지 채워 둔다 — 다시 고르면 그대로 선다. */
+ * 옮기기는 멈추고(그릇은 버려진다), 다른 종류의 미리보기로 옮겨 숨은 본문은 끝까지 채워 둔다 — 다시 고르면 그대로 선다.
+ * 그릇에서는 글만 짓고, ```mermaid 그림은 블록이 판에 선 뒤 그 자리에서 고른다: 창의 그림 관찰자는 문서 밖의 블록을 첫
+ * 프레임에 놓아 버려서, 그릇에서 고르면 첫 블록들 뒤의 그림이 영영 코드로 남았다. */
 function layArtifactBody(view, md, text) {
   const holder = document.createElement("div");
-  paintMarkdownView(holder, text);
+  paintMarkdown(holder, text);
   splitArtifactCodePaths(holder);
   const tuning = artifactTuning(view);
   const landing = {};
   md._landing = landing;
   md.replaceChildren(...takeArtifactBlocks(holder, tuning.readerFirstBlocks));
+  paintMarkdownDiagrams(md);
   const step = () => {
     if (md._landing !== landing) return;
     if (holder.firstChild !== null) {
       md.append(...takeArtifactBlocks(holder, tuning.readerBatchBlocks));
+      paintMarkdownDiagrams(md);
       requestAnimationFrame(step);
       return;
     }
@@ -11323,18 +11338,39 @@ function layArtifactText(view, pre, value) {
   requestAnimationFrame(step);
 }
 
+/* 한 번에 선 본문의 목차(t-134792) — 머리말은 레이아웃 없이 안다. 그래서 목차 줄은 본문과 함께 지금 세워 그 프레임의 한
+ * 배치에 들고, 본문이 두 화면을 넘는지만 그 레이아웃 뒤에 읽어 짧은 본문에서만 줄을 거둔다. 레이아웃 뒤에 줄을 세우면 같은
+ * 프레임에 배치가 한 번 더 들어, Chromium 하네스(120 Hz)에서 그 프레임이 제 간격을 넘기고 다음 프레임 하나를 잃었다(서랍
+ * 열기 최대 24 → 32 ms). 새로 고른 것은 제 처음부터 읽는다 — 서랍이 움직였으면 누름이 다음 프레임 처음에 맨 위로 돌린다. */
+function outlineArtifactBody(view, md) {
+  const heads = [...md.querySelectorAll(".md-head")];
+  if (heads.length < ARTIFACT_OUTLINE_MIN_HEADS) {
+    standArtifactOutline(view, md, [], false);
+    return;
+  }
+  standArtifactOutline(view, md, heads, true);
+  outlineArtifactBodyLater(view, md, true);
+}
+
 /* 목차를 잰다 — 본문의 마지막 블록이 선 뒤, 그것을 배치한 화면 프레임의 레이아웃이 끝난 자리(크기 관찰자가 불리는 때)에서 한
- * 번. 그때는 레이아웃이 이미 끝나 있어 높이를 읽어도 새로 배치시키지 않고, 목차 줄은 본문과 같은 프레임에 선다. 숨은 본문은 보일
- * 때까지 기다린다. 그 사이 그 본문이 다른 본문으로 바뀌었거나 아직 서는 중이면 재지 않는다. */
-function outlineArtifactBodyLater(view, md) {
+ * 번. 그때는 레이아웃이 이미 끝나 있어 높이를 읽어도 새로 배치시키지 않고, 목차 줄은 본문과 같은 프레임에 선다. 줄을 이미 세운
+ * 본문(`stood`)은 길이만 확인한다: 두 화면을 넘으면 더 쓸 것이 없고, 짧으면 줄을 거둔다(그 프레임이 칠하기 전에). 숨은 본문은
+ * 보일 때까지 기다린다. 그 사이 그 본문이 다른 본문으로 바뀌었거나 아직 서는 중이면 재지 않는다. */
+function outlineArtifactBodyLater(view, md, stood = false) {
   md._outlineFor = md._painted;
+  md._outlineStood = stood;
   md._outlineWatch ??= new ResizeObserver(() => {
     const text = md._outlineFor;
     if (text === null || text === undefined) return;
     md._outlineFor = null;
     md._outlineWatch.unobserve(md);
     if (md._painted !== text || md._landing || md.hidden) return;
-    paintArtifactOutline(view, md);
+    if (!md._outlineStood) {
+      paintArtifactOutline(view, md);
+      return;
+    }
+    const drawer = view.querySelector(".artifacts-drawer");
+    if (md.scrollHeight <= drawer.clientHeight * artifactTuning(view).outlineScreens) standArtifactOutline(view, md, [], false);
   });
   // 다시 관찰하면 다음 레이아웃 뒤에 한 번 불린다(관찰자는 처음 본 크기를 늘 알린다).
   md._outlineWatch.unobserve(md);
@@ -11373,16 +11409,23 @@ function setArtifactOutlineOpen(strip, open) {
 }
 
 /* 본문을 그린 뒤 한 번: 머리말을 모으고, 두 화면보다 긴 보고서에만 목차를 세운다. 짧은
- * 보고서에는 서지 않는다 — 한눈에 보이는 글에 목차는 줄 하나의 낭비다. */
+ * 보고서에는 서지 않는다 — 한눈에 보이는 글에 목차는 줄 하나의 낭비다. 본문의 높이를 읽는다. */
 function paintArtifactOutline(view, body) {
   const drawer = view.querySelector(".artifacts-drawer");
-  const strip = drawer.querySelector(".artifact-outline");
-  const list = strip.querySelector(".artifact-outline-list");
   const heads = body ? [...body.querySelectorAll(".md-head")] : [];
   const long = heads.length >= ARTIFACT_OUTLINE_MIN_HEADS
     && body.scrollHeight > drawer.clientHeight * artifactTuning(view).outlineScreens;
   // 읽는 자리는 본문을 잰 김에 함께 읽는다 — 아래의 쓰기 뒤에 읽으면 배치를 한 번 더 시킨다.
   const fromTheTop = long && drawer.scrollTop === 0;
+  standArtifactOutline(view, body, long ? heads : [], fromTheTop);
+}
+
+/* 목차 줄을 세운다 — 레이아웃을 읽지 않는다(읽는 자리를 재야 할 때만 `noteArtifactOutlinePlace`가 읽는다). 머리말이
+ * 없으면(`heads`가 비면) 줄을 걷는다. */
+function standArtifactOutline(view, body, heads, fromTheTop) {
+  const strip = view.querySelector(".artifacts-drawer .artifact-outline");
+  const list = strip.querySelector(".artifact-outline-list");
+  const long = heads.length > 0;
   strip.hidden = !long;
   strip._heads = long ? heads : null;
   // 첫 머리말이 본문의 맨 앞이면 그것은 제목이다 — 처음부터 읽는 동안 목차 줄은 그 제목을 되풀이하지 않는다.
