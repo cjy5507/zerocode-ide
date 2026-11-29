@@ -208,6 +208,17 @@ function Target-MatchesExpected {
   return [Convert]::ToBase64String([IO.File]::ReadAllBytes($Target)) -eq $ExpectedBase64
 }
 
+# What a failed state check prints: when it looked, and the bytes it expected
+# and found, each as one JSON string.
+function Target-Difference([System.Diagnostics.Stopwatch]$Clock, [bool]$WaitForMigration) {
+  $Found = "no file"
+  if (Test-Path -LiteralPath $Target) {
+    $Found = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($Target)) | ConvertTo-Json
+  }
+  $Wanted = [Text.Encoding]::UTF8.GetString($Expected) | ConvertTo-Json
+  return "$($Clock.ElapsedMilliseconds) ms after launch (waiting for migration: $WaitForMigration): expected $Wanted, found $Found"
+}
+
 function Invoke-Process([string]$File, [string[]]$Arguments) {
   $Info = [System.Diagnostics.ProcessStartInfo]::new()
   $Info.FileName = $File
@@ -283,6 +294,7 @@ function Stop-SmokeProcess([System.Diagnostics.Process]$Process) {
 
 function Start-And-Assert([string]$Binary, [bool]$WaitForMigration) {
   $Process = Start-Process -FilePath $Binary -WorkingDirectory (Split-Path -Parent $Binary) -PassThru
+  $Clock = [System.Diagnostics.Stopwatch]::StartNew()
   try {
     for ($Attempt = 0; $Attempt -lt 80; $Attempt++) {
       Start-Sleep -Milliseconds 250
@@ -294,11 +306,13 @@ function Start-And-Assert([string]$Binary, [bool]$WaitForMigration) {
         Start-Sleep -Seconds 1
         $Process.Refresh()
         if ($Process.HasExited) { throw "installed app did not remain alive" }
-        if (-not (Target-MatchesExpected)) { throw "installed app changed activated platform state" }
+        if (-not (Target-MatchesExpected)) {
+          throw "installed app changed activated platform state $(Target-Difference $Clock $WaitForMigration)"
+        }
         return
       }
     }
-    throw "installed app did not expose the expected migrated state"
+    throw "installed app did not expose the expected migrated state $(Target-Difference $Clock $WaitForMigration)"
   } finally {
     Stop-SmokeProcess $Process
   }
