@@ -2210,33 +2210,13 @@ fn stall_env(ms: u64) -> String {
 /// side by side, not one after another. Returns `true` in the parent once the child passed its
 /// one test, and `false` in the child, which runs the test's body.
 fn delegated_to_own_process(name: &str) -> bool {
-    const CHILD: &str = "ZO_STALL_TEST_CHILD";
-    if std::env::var_os(CHILD).is_some() {
+    if test_own_process::is_child() {
         return false;
     }
-    let module = module_path!().split_once("::").map_or(module_path!(), |(_, path)| path);
-    let test = format!("{module}::{name}");
-    let child = {
-        // The child starts with the environment as it stands under the lock: no other test's
-        // windows or credential roots are set in it.
-        let _env = env_lock();
-        std::process::Command::new(std::env::current_exe().expect("the test binary"))
-            .args(["--exact", test.as_str(), "--nocapture"])
-            .env(CHILD, "1")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("start the stall test in its own process")
-    };
-    let output = child.wait_with_output().expect("wait for the stall test's process");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // The child's scene measurements and any panic go where this test's own output goes.
-    eprint!("{}", String::from_utf8_lossy(&output.stderr));
-    assert!(
-        output.status.success() && stdout.contains(" 1 passed;"),
-        "{test} in its own process: {}\n{stdout}",
-        output.status
-    );
+    // The child starts with the environment as it stands under the lock: no other test's windows
+    // or credential roots are set in it. Its scene measurements and any panic go where this
+    // test's own output goes.
+    test_own_process::run(module_path!(), name, |_| env_lock());
     true
 }
 

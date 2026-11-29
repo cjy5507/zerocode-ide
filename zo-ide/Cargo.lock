@@ -109,6 +109,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "test-own-process",
  "tokio",
  "tokio-tungstenite",
  "zerocode-core",
@@ -3822,6 +3823,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-own-process"
+version = "1.1.181"
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4102,6 +4107,7 @@ dependencies = [
  "session-corpus",
  "sha2",
  "tempfile",
+ "test-own-process",
  "thiserror 2.0.18",
  "tokio",
  "zerocode-core",

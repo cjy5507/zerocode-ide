@@ -58,6 +58,10 @@ http = "1"
 # so the shared `CredentialEnvIsolation` helper no longer hand-rolls a timestamp
 # path plus manual `remove_dir_all`. Uses the workspace-pinned version.
 tempfile.workspace = true
+# One test in a child process of its own: the stall tests set the process
+# environment, so each runs in its own process and they run side by side
+# (t-136206). The same helper serves the tools crate's tests.
+test-own-process = { path = "../test-own-process" }
 
 [lints]
 workspace = true

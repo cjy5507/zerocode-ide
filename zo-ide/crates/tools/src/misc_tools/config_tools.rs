@@ -1039,25 +1039,18 @@ mod tests {
         )
         .expect("write primary settings");
 
-        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .args([
-                "--exact",
-                "misc_tools::config_tools::tests::global_config_deep_merges_inherited_roots_and_writes_only_primary",
-            ])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .env(CHILD_ROOT, &root)
-            .env("ZO_CONFIG_HOME", &primary)
-            .env("ZO_HOME", &secondary)
-            .env("HOME", &user_home)
-            .env_remove("USERPROFILE")
-            .output()
-            .expect("run isolated global config test");
-        let stdout = String::from_utf8_lossy(&child.stdout);
-        assert!(
-            child.status.success() && stdout.contains(" 1 passed;"),
-            "isolated global config test: {}\n{stdout}\n{}",
-            child.status,
-            String::from_utf8_lossy(&child.stderr)
+        test_own_process::run(
+            module_path!(),
+            "global_config_deep_merges_inherited_roots_and_writes_only_primary",
+            |child| {
+                child
+                    .current_dir(env!("CARGO_MANIFEST_DIR"))
+                    .env(CHILD_ROOT, &root)
+                    .env("ZO_CONFIG_HOME", &primary)
+                    .env("ZO_HOME", &secondary)
+                    .env("HOME", &user_home)
+                    .env_remove("USERPROFILE");
+            },
         );
 
         let cleanup = std::fs::remove_dir_all(&root);
