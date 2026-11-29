@@ -1363,6 +1363,34 @@ impl MarkdownStream {
         }
     }
 
+    /// How far into its source the answer stands on screen, to its last
+    /// visible character: said, or drawn in the live rows as
+    /// [`Self::refresh_unfinished`] last rendered them. A piece that draws
+    /// nothing — an empty one, blank space, a line held until its shape is
+    /// known — leaves it where it was.
+    #[must_use]
+    pub fn drawn(&self) -> usize {
+        let unfinished_shows = self.unfinished.as_ref().is_some_and(|drawn| {
+            drawn.committed == self.committed.len() && drawn.pending == self.pending.len() && !drawn.rows.is_empty()
+        });
+        if unfinished_shows {
+            self.written()
+        } else {
+            self.committed.trim_end().len()
+        }
+    }
+
+    /// [`Self::drawn`] once the block ends: [`Self::finish`] says the line
+    /// still being written, held or not.
+    #[must_use]
+    pub fn written(&self) -> usize {
+        if self.pending.trim().is_empty() {
+            self.committed.trim_end().len()
+        } else {
+            self.committed.len() + self.pending.trim_end().len()
+        }
+    }
+
     /// Render the line still being written as it will stand when its newline
     /// lands: the block it belongs to rendered with it, less the rows that
     /// stand already. So a list item, a heading or a quote reads as one from

@@ -768,9 +768,10 @@ struct Ui {
     /// An answer's line shows as far as it has come while it is written
     /// ([`MarkdownStream::showing_unfinished`]) — the marks look's.
     unfinished_lines: bool,
-    /// The turn's newest content is an answer's words: from a word until a
-    /// call, a thinking block or the stream's next phase. The working row
-    /// stands aside that long where lines show unfinished ([`Self::paint_rows`]).
+    /// The turn's newest content is an answer's words, on screen: from the
+    /// piece that draws a cell of them until a call, a thinking block or the
+    /// stream's next phase. The working row stands aside that long where
+    /// lines show unfinished ([`Self::paint_rows`]).
     words_newest: bool,
     /// When the thinking block that is open began.
     reasoning_started: Option<Instant>,
@@ -5370,14 +5371,28 @@ impl Ui {
                 }
             }
             RenderBlock::TextDelta { id, text, done } => {
-                self.words_newest = true;
                 self.note_stream_content();
                 self.end_thinking_tail();
                 self.open_text(id.0);
                 let text = self.absorb_passport_label(&text, done);
                 self.transcript_answer.push_str(&text);
                 if let Segment::Text(_, stream) = &mut self.segment {
+                    // The words are the turn's newest once a cell of them is
+                    // drawn: this piece's, painted next, or the block's end,
+                    // which says a line held back. The line being written is
+                    // rendered here for the frame this piece brings, which
+                    // finds it rendered.
+                    let before = stream.drawn();
                     stream.push(&text);
+                    let drew = if done {
+                        stream.written() > before
+                    } else {
+                        stream.refresh_unfinished();
+                        stream.drawn() > before
+                    };
+                    if drew {
+                        self.words_newest = true;
+                    }
                 }
                 if done {
                     let answer = std::mem::take(&mut self.transcript_answer);
