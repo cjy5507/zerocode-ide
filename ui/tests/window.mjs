@@ -20974,6 +20974,7 @@ const graphTracing = await page.evaluate(async () => {
   const heldFollowing = agentGraphFollowing;
   const heldHot = agentGraphHotKey;
   const heldZoom = agentGraphZoom;
+  const heldPollers = window.__HOLD_POLLERS__;
   const now = Date.now();
   const root = "/repos/p3";
   const cards = [
@@ -20993,6 +20994,13 @@ const graphTracing = await page.evaluate(async () => {
     merge: [{ workspace: root, base: "main", ahead: 2, behind: 1, landed: false }],
   };
   try {
+    // This fixture is painted by hand into the live board, and the window repaints that board by
+    // itself — a clock, a hook, a review answer — each repaint asking `pane_agents` first. One that
+    // lands while the fixture waits its frames paints the live cards over it: the mail line still
+    // stands for a frame, the nodes are the live ones (PR #28's first attempt: `unread` "", no merge
+    // port) and the overlays after it rebuild from the live answer. So the clocks' answers are parked
+    // while the fixture is read (t-2412), and given back before the live board is painted again.
+    window.__HOLD_POLLERS__ = true;
     projects = [{
       name: "P3", path: root,
       worktrees: [{ path: root, branch: "feature/p3", base: "main", is_main: false }],
@@ -21077,6 +21085,8 @@ const graphTracing = await page.evaluate(async () => {
     agentGraphHotKey = heldHot;
     agentGraphZoom = heldZoom;
     agentGraphZoomTaken = heldZoomTaken;
+    window.__HOLD_POLLERS__ = heldPollers;
+    if (!heldPollers) window.__RELEASE_POLLERS__();
     await paintBoardView(boardTab(), { force: true });
   }
 });
