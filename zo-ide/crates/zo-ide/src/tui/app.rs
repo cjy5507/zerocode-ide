@@ -10847,6 +10847,60 @@ mod tests {
         assert!(working(&shown), "and past it the row is back: {shown:#?}");
     }
 
+    /// The answer's first line stands where its newline leaves it from its
+    /// first word. The `turns` view holds a text's first rows under the gap
+    /// row their first emission opens with, and the line drawn while it was
+    /// written stood without it: as the line ended it went a row down on a
+    /// screen with room, and on a full one the rows above it went a row up
+    /// (t-135806, the second review: 14 → 15). The frame its newline brings
+    /// changes nothing on screen — after a step and before any, on an empty
+    /// screen and a full one.
+    #[test]
+    fn the_answers_first_line_stands_where_its_newline_leaves_it() {
+        use crate::tui::test_screen::TestScreen;
+        use runtime::message_stream::types::ToolResultBody;
+        for (what, full, step) in [
+            ("an empty screen, after a step", false, true),
+            ("an empty screen, before any step", false, false),
+            ("a full screen, after a step", true, true),
+            ("a full screen, before any step", true, false),
+        ] {
+            let mut ui = marks_turn();
+            ui.view = super::super::style::ConversationView::Turns;
+            let mut screen = TestScreen::new(80, 24);
+            if full {
+                let earlier: Vec<Line> = (0..40).map(|n| Line::from_text(format!("earlier row {n}"))).collect();
+                ui.history(&earlier);
+            }
+            ui.user_cell("Fix the dates.");
+            painted(&mut ui, &mut screen);
+            let ids = BlockIdGen::default();
+            if step {
+                ui.block(tool_call(&ids, "toolu_read", "read_file", &json!({ "path": "src/dates.rs" })));
+                ui.block(RenderBlock::ToolResult {
+                    id: ids.next(),
+                    tool_call_id: ToolCallId("toolu_read".to_string()),
+                    is_error: false,
+                    body: ToolResultBody::Text { content: "fn main() {}\n".to_string(), truncated: false },
+                });
+                painted(&mut ui, &mut screen);
+            }
+            let id = ids.next();
+            for piece in ["1. The first ", "case holds."] {
+                ui.block(RenderBlock::TextDelta { id, text: piece.to_string(), done: false });
+                painted(&mut ui, &mut screen);
+            }
+            let written = painted(&mut ui, &mut screen);
+            assert!(
+                written.iter().any(|row| row.contains("The first case holds.")),
+                "{what}: the line stands as it is written: {written:#?}"
+            );
+            ui.block(RenderBlock::TextDelta { id, text: "\n".to_string(), done: false });
+            let landed = painted(&mut ui, &mut screen);
+            assert_eq!(landed, written, "{what}: the newline moved rows on screen");
+        }
+    }
+
     /// An answer's line shows in the live rows from its first word, and its
     /// newline moves it into the transcript without a frame in which a row
     /// of it is missing or stands twice — a short line and one that wraps
