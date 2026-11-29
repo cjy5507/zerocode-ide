@@ -2482,11 +2482,16 @@ mod tests {
     }
 
     /// A list item's number can arrive before its marker is whole — `3`,
-    /// then `4`, then `.` — and every row drawn for the line on its way is
-    /// the row it lands as, cut short: the text only grows in place. Drawn
-    /// as soon as it came, the bare number stood as the item above's lazy
+    /// then `4`, then `.` — and every screen drawn for the line on its way is
+    /// the screen its newline leaves, cut short: the rows said above it stand
+    /// as they were, where they were; no row stands that does not land; each
+    /// row is the row it lands as, its text only growing in place. Drawn as
+    /// soon as it came, the bare number stood as the item above's lazy
     /// continuation, columns in, and jumped left a frame later (t-135806: 14
-    /// of the 60 items of a streamed list, at 8 characters a piece).
+    /// of the 60 items of a streamed list, at 8 characters a piece). Each
+    /// frame is held against the rows said, not against the last frame
+    /// before them: a row too many in the middle passed that (the second
+    /// review).
     #[test]
     fn a_list_items_number_is_drawn_where_the_item_lands() {
         for (before, pieces) in [
@@ -2497,20 +2502,34 @@ mod tests {
             let mut stream = MarkdownStream::answer(40).showing_unfinished(true);
             let mut said = Vec::new();
             stream.push(before);
-            frame(&mut stream, &mut said);
-            let mut drawn = Vec::new();
+            let above = frame(&mut stream, &mut said);
+            let mut screens = Vec::new();
             for piece in pieces {
                 stream.push(piece);
-                frame(&mut stream, &mut said);
-                drawn.push(plain_tail(&stream));
+                screens.push(frame(&mut stream, &mut said));
             }
-            let landed = drawn.last().cloned().unwrap_or_default();
-            assert!(!landed.is_empty(), "{before:?} + {pieces:?}: the item stands once its words came");
-            for rows in &drawn {
-                for (row, lands) in rows.iter().zip(&landed) {
+            stream.push("\n");
+            let mut landed = frame(&mut stream, &mut said);
+            // A stream's first rows are said under a gap row of their own,
+            // where the viewport's gap stood while they were written.
+            if above.is_empty() && landed.first().is_some_and(String::is_empty) {
+                landed.remove(0);
+            }
+            assert!(landed.len() > above.len(), "{before:?} + {pieces:?}: the item is said: {landed:#?}");
+            for screen in &screens {
+                assert_eq!(
+                    screen[..above.len()],
+                    above[..],
+                    "{before:?} + {pieces:?}: the rows above moved: {screens:#?}"
+                );
+                assert!(
+                    screen.len() <= landed.len(),
+                    "{before:?} + {pieces:?}: a row stood that does not land: {screens:#?} → {landed:#?}"
+                );
+                for (row, lands) in screen.iter().zip(&landed).skip(above.len()) {
                     assert!(
-                        lands.starts_with(row.trim_end()),
-                        "{before:?} + {pieces:?}: {row:?} stood where {lands:?} lands: {drawn:#?}"
+                        lands.starts_with(row.trim_end()) && row.trim().is_empty() == lands.trim().is_empty(),
+                        "{before:?} + {pieces:?}: {row:?} stood where {lands:?} lands: {screens:#?}"
                     );
                 }
             }
