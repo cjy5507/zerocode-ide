@@ -69,6 +69,9 @@ const RING = `
 /* The mockup's page: a wire session at work on the mockup's conversation, its model named, the person's
  * request said `ago` ms before now. */
 async function openMockup(page, { ago = 41_000, status = "working" } = {}) {
+  // The wire launchers choose an installed agent. Its catalog row must be there
+  // when the composer builds its chips, before this scene starts its turn clock.
+  await page.waitForFunction(() => installedAgents().some((row) => row.id === "claude"));
   const turns = mockupTurns(Date.now() - ago - 1800);
   await openConversation(page, turns, { status });
   await page.evaluate(async (model) => {
@@ -113,7 +116,7 @@ async function redesignHead(browser, origin, ok) {
   const { page, faults } = await openWindowTestPage(browser, origin);
   try {
     await openMockup(page);
-    // The composer's chip learns the model a poll after the head: wait for its words, then hold them to the head's.
+    // Read the two chips once the wire has supplied the model.
     await page.waitForFunction(() => document.querySelector("#worker-view .worker-composer-model-words")?.textContent.trim());
     const seen = await page.evaluate(() => {
       const head = document.querySelector("#worker-view .worker-head");
