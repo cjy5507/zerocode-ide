@@ -664,9 +664,9 @@ export async function testInbox(browser, origin, standBackend, ok) {
     document.querySelector('.inbox-view:not([hidden]) .inbox-tab[data-inbox-tab="all"]').click();
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "A", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
     const pressed = document.querySelector('.inbox-view:not([hidden]) .inbox-tab[aria-pressed="true"]');
-    return { tab: pressed?.dataset.inboxTab ?? null, modal: !document.getElementById("action-hub-scrim")?.hidden };
+    return { tab: pressed?.dataset.inboxTab ?? null };
   });
-  ok("the 주의 필요 chord opens the inbox on 막힘, not the old modal", chord.tab === "blocked" && chord.modal === false, JSON.stringify(chord));
+  ok("the 주의 필요 chord opens the inbox on 막힘", chord.tab === "blocked", JSON.stringify(chord));
 
   // 100 letters, median of nine. Gated: the worst case, where every letter's words changed
   // (a minute turned, or the ledger moved them all). Reported: the steady repaint, where the

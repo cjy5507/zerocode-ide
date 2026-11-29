@@ -10376,30 +10376,6 @@
       </section>
     </div>
 
-    <div class="scrim scrim--top" id="action-hub-scrim" hidden>
-      <section class="permission action-hub-modal" role="dialog" aria-modal="true" aria-labelledby="action-hub-title">
-        <header class="action-hub-header">
-          <div class="action-hub-title-wrap">
-            <svg class="icon action-hub-icon" aria-hidden="true"><use href="#i-alert"></use></svg>
-            <h2 id="action-hub-title" data-i18n="actionHub.title">주의 필요 에이전트 대기열</h2>
-            <span class="action-hub-count-badge" id="action-hub-badge">0</span>
-          </div>
-          <button class="auto-icon-button" id="action-hub-close" type="button" data-i18n-aria="app.close" aria-label="닫기">
-            <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
-          </button>
-        </header>
-        <div class="action-hub-body">
-          <p class="action-hub-desc" id="action-hub-desc" data-i18n="actionHub.desc">현재 사람의 입력이나 권한 승인을 기다리는 에이전트 목록입니다.</p>
-          <div class="action-hub-list" id="action-hub-list"></div>
-          <p class="action-hub-empty" id="action-hub-empty" data-i18n="actionHub.empty" hidden>대기 중인 에이전트가 없습니다. 모든 레인이 정상 동작 중입니다.</p>
-        </div>
-        <footer class="action-hub-foot">
-          <span class="action-hub-hint" data-i18n="actionHub.shortcutHint">단축키: ⌘⇧A 로 언제든 호출</span>
-          <button class="btn btn--secondary" id="action-hub-dismiss" type="button" data-i18n="app.close">닫기</button>
-        </footer>
-      </section>
-    </div>
-
     <!-- One question with three answers, on the permission dialog's own
          anatomy — yes, no, and backing out entirely. Built once here rather
          than per caller: the first use is "run this project's setup script?",
