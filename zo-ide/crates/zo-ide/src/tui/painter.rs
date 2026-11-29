@@ -39,6 +39,9 @@ const CURSOR_SHOW: &str = "\u{1b}[0 q\u{1b}[?25h";
 /// The caret shown again after a frame hid it on its way — its shape is the
 /// one the terminal already has.
 const CURSOR_SHOW_AGAIN: &str = "\u{1b}[?25h";
+/// An open frame's first bytes while the terminal shows the caret: the sync
+/// opening, then the room kept for hiding it ([`Painter::end`]).
+const FRAME_OPEN: usize = SYNC_BEGIN.len() + CURSOR_HIDE.len();
 /// 역인덱스 — 스크롤 영역 맨 위에서 내용을 한 줄 아래로 민다.
 const REVERSE_INDEX: &str = "\u{1b}M";
 /// 스크롤 영역 해제.
@@ -106,6 +109,7 @@ struct Shift {
 
 /// 인라인 뷰포트 painter.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // What the painter knows of the terminal and its frame, a flag a fact.
 pub struct Painter<W: Write> {
     out: W,
     cols: u16,
@@ -151,6 +155,14 @@ pub struct Painter<W: Write> {
     painted_len: Option<usize>,
     caret: Caret,
     frame: String,
+    /// Whether this frame's bytes take the cursor anywhere but along the text
+    /// they write — a cursor position, a scroll region — known as they are
+    /// written ([`Self::move_to`]): [`Self::end`] hides a shown caret for such
+    /// a frame without reading its bytes again.
+    moved: bool,
+    /// Whether the frame keeps room after its opening for hiding the caret:
+    /// it opened while the terminal showed the caret.
+    room: bool,
     /// 마지막으로 놓은 커서. 프레임이 아무것도 바꾸지 않았고 커서도 그대로면
     /// 한 바이트도 내보내지 않는다 — 32ms 틱이 유휴에서도 도는데, 매번 동기화
     /// 짝과 CUP 을 흘리면 원격 패인에서 그것만으로 초당 1KB 를 먹는다.
@@ -300,6 +312,8 @@ impl<W: Write> Painter<W> {
             painted_len: None,
             caret: Caret::Unknown,
             frame: String::new(),
+            moved: false,
+            room: false,
             last_cursor: None,
             failed: false,
             popup: None,
@@ -341,19 +355,38 @@ impl<W: Write> Painter<W> {
     /// 여는 일은 방출하는 쪽이 스스로 한다. 호출자가 `begin` 을 잊고 히스토리를
     /// 넣으면 그 바이트가 다음 `begin` 의 `clear` 에 통째로 사라지기 때문이다 —
     /// 실제로 그렇게 유저 셀 하나가 조용히 증발했었다.
+    ///
+    /// While the terminal shows the caret the frame keeps room after its
+    /// opening for hiding it, so [`Self::end`] neither reads the bytes again
+    /// nor pushes them along to put the hiding in front of them.
     fn open(&mut self) {
         if self.frame.is_empty() {
             self.frame.push_str(SYNC_BEGIN);
+            self.room = self.caret == Caret::Shown;
+            if self.room {
+                self.frame.push_str(CURSOR_HIDE);
+            }
+            self.moved = false;
         }
+    }
+
+    /// [`cup`] into the frame: it is one that moves the cursor ([`Self::moved`]).
+    fn move_to(&mut self, col: u16, row: u16) {
+        self.moved = true;
+        cup(&mut self.frame, col, row);
+    }
+
+    /// [`set_scroll_region`] into the frame, which then moves the cursor.
+    fn scroll_region(&mut self, top: u16, bottom: u16) {
+        self.moved = true;
+        set_scroll_region(&mut self.frame, top, bottom);
     }
 
     /// 프레임을 닫고 흘려보낸다. `cursor` 가 `None` 이면 커서를 숨긴다
     /// (다이얼로그가 떠 있을 때 — 캡처의 신뢰 다이얼로그 프레임이 그렇다).
     pub fn end(&mut self, cursor: Option<(u16, u16)>) {
         let painted_len = self.painted_len.take();
-        if (self.frame.is_empty() || self.frame.as_str() == SYNC_BEGIN)
-            && cursor == self.last_cursor
-        {
+        if self.frame.len() <= self.opening() && cursor == self.last_cursor {
             self.frame.clear();
             return;
         }
@@ -368,13 +401,9 @@ impl<W: Write> Painter<W> {
         // holds no frame (no DEC 2026: Terminal.app) paints whenever it likes,
         // and showed the caret on every row a frame wrote — while an answer
         // streamed, in every frame (t-135806). A keystroke written at the caret
-        // takes it nowhere and hides nothing.
-        let hidden_on_the_way = self.caret == Caret::Shown
-            && cursor.is_some()
-            && self.frame.strip_prefix(SYNC_BEGIN).is_some_and(moves_cursor);
-        if hidden_on_the_way {
-            self.frame.insert_str(SYNC_BEGIN.len(), CURSOR_HIDE);
-        }
+        // takes it nowhere and hides nothing. The frame knows which it is as it
+        // is built, and the hiding has its room at the frame's front.
+        let hidden_on_the_way = self.caret == Caret::Shown && cursor.is_some() && self.moved;
         if !self.sgr.is_plain() {
             self.frame.push_str(RESET);
             self.sgr.reset();
@@ -404,8 +433,25 @@ impl<W: Write> Painter<W> {
         }
         self.at = cursor;
         self.frame.push_str(SYNC_END);
-        let payload = std::mem::take(&mut self.frame);
-        self.write(&payload);
+        let mut payload = std::mem::take(&mut self.frame);
+        // A frame that hides nothing gives the room back: the opening moves
+        // into it, in place.
+        let from = if self.room && !hidden_on_the_way {
+            payload.replace_range(CURSOR_HIDE.len()..FRAME_OPEN, SYNC_BEGIN);
+            CURSOR_HIDE.len()
+        } else {
+            0
+        };
+        self.write(&payload[from..]);
+    }
+
+    /// How many bytes an open frame holds before anything is written in it.
+    const fn opening(&self) -> usize {
+        if self.room {
+            FRAME_OPEN
+        } else {
+            SYNC_BEGIN.len()
+        }
     }
 
     /// 아직 흘려보내지 않은 프레임 바이트를 꺼낸다.
@@ -417,7 +463,20 @@ impl<W: Write> Painter<W> {
         // is what they were before them, and this painter no longer knows it.
         self.sgr.reset();
         self.painted_len = None;
-        std::mem::take(&mut self.frame)
+        let mut frame = std::mem::take(&mut self.frame);
+        if !frame.is_empty() {
+            #[cfg(test)]
+            assert_eq!(
+                self.moved,
+                moves_cursor(&frame[self.opening()..]),
+                "the frame's word on moving the cursor is not its bytes': {frame:?}"
+            );
+            // The room kept for hiding the caret is no byte of the frame.
+            if self.room {
+                frame.drain(SYNC_BEGIN.len()..FRAME_OPEN);
+            }
+        }
+        frame
     }
 
     /// Bytes that are not a cell — a terminal notification (`super::bell`) —
@@ -489,7 +548,7 @@ impl<W: Write> Painter<W> {
         if self.rows == old_rows && self.cols == old_cols && self.top == old_top {
             // The size did not change after all: the head repaints, in case
             // the signal meant the terminal redrew.
-            cup(&mut self.frame, 0, self.top);
+            self.move_to(0, self.top);
             self.frame.push_str("\u{1b}[J");
             self.invalidate();
             return;
@@ -499,7 +558,7 @@ impl<W: Write> Painter<W> {
         // cleared whole first — a terminal that grew either kept its rows at
         // the top (this window's grid) or pulled scrollback down to the bottom
         // (Zed's), and the rebuild owes nothing to either.
-        cup(&mut self.frame, 0, 0);
+        self.move_to(0, 0);
         self.frame.push_str("\u{1b}[J");
         self.invalidate();
         let tail = self.tail_rows(usize::from(self.top));
@@ -510,7 +569,7 @@ impl<W: Write> Painter<W> {
             self.top - count
         };
         for (offset, payload) in (0..count).zip(&tail) {
-            cup(&mut self.frame, 0, from + offset);
+            self.move_to(0, from + offset);
             self.frame.push_str(payload);
         }
         self.known_above = count;
@@ -633,7 +692,7 @@ impl<W: Write> Painter<W> {
                     {
                         continue;
                     }
-                    cup(&mut self.frame, 0, row);
+                    self.move_to(0, row);
                     self.frame.push_str("\u{1b}[K");
                 }
                 for row in self
@@ -647,7 +706,7 @@ impl<W: Write> Painter<W> {
                 self.gap += given_up;
                 self.top = new_top;
             } else {
-                cup(&mut self.frame, 0, self.top + height);
+                self.move_to(0, self.top + height);
                 self.frame.push_str("\u{1b}[J");
                 self.forget_from(self.top + height);
                 self.slack = self
@@ -692,7 +751,7 @@ impl<W: Write> Painter<W> {
         } else {
             // Short of the floor with room under it: the rows the head takes
             // are cleared and forgotten, and it grows down in place.
-            cup(&mut self.frame, 0, self.top + old_height);
+            self.move_to(0, self.top + old_height);
             self.frame.push_str("\u{1b}[J");
             self.forget_from(self.top + old_height);
             self.slack = self.slack.saturating_sub(height - old_height);
@@ -779,7 +838,7 @@ impl<W: Write> Painter<W> {
         // … and rows of the base viewport it no longer draws over are cleared,
         // so nothing of the old composer shows between the two.
         for row in base.base_top.max(self.top)..new_top {
-            cup(&mut self.frame, 0, row);
+            self.move_to(0, row);
             self.frame.push_str("\u{1b}[K");
         }
         // Rows newly covered are only forgotten by the cache: the popup
@@ -828,7 +887,7 @@ impl<W: Write> Painter<W> {
         }
         let below = self.top + self.height;
         if below < self.rows {
-            cup(&mut self.frame, 0, below);
+            self.move_to(0, below);
             self.frame.push_str("\u{1b}[J");
         }
     }
@@ -848,7 +907,7 @@ impl<W: Write> Painter<W> {
                         .flatten()
                 })
                 .flatten();
-            cup(&mut self.frame, 0, row);
+            self.move_to(0, row);
             match payload {
                 Some(payload) => self.frame.push_str(payload),
                 None => self.frame.push_str("\u{1b}[0m\u{1b}[K"),
@@ -903,8 +962,8 @@ impl<W: Write> Painter<W> {
         if rows == 0 {
             return;
         }
-        set_scroll_region(&mut self.frame, self.top + 1, self.rows);
-        cup(&mut self.frame, 0, self.top);
+        self.scroll_region(self.top + 1, self.rows);
+        self.move_to(0, self.top);
         for _ in 0..rows {
             self.frame.push_str(REVERSE_INDEX);
         }
@@ -952,8 +1011,8 @@ impl<W: Write> Painter<W> {
     /// absolute rows, and the cache keeps them. The head is at least two
     /// rows down when it can still grow, so the region is never one row.
     fn scroll_band(&mut self, rows: u16) {
-        set_scroll_region(&mut self.frame, 1, self.top);
-        cup(&mut self.frame, 0, self.top - 1);
+        self.scroll_region(1, self.top);
+        self.move_to(0, self.top - 1);
         for _ in 0..rows {
             self.frame.push('\n');
         }
@@ -973,7 +1032,7 @@ impl<W: Write> Painter<W> {
     /// ring cannot put back. Everything on screen moves up together: the
     /// cache follows, and the band above the head keeps its size.
     fn scroll_screen(&mut self, rows: u16) {
-        cup(&mut self.frame, 0, self.rows.saturating_sub(1));
+        self.move_to(0, self.rows.saturating_sub(1));
         for _ in 0..rows {
             self.frame.push('\n');
         }
@@ -1058,8 +1117,8 @@ impl<W: Write> Painter<W> {
         let walk = count.min(self.gap);
         if walk > 0 {
             let band_top = self.top - self.gap;
-            set_scroll_region(&mut self.frame, 1, self.top);
-            cup(&mut self.frame, 0, band_top - 1);
+            self.scroll_region(1, self.top);
+            self.move_to(0, band_top - 1);
             for line in rest.by_ref().take(usize::from(walk)) {
                 self.frame.push_str("\r\n");
                 self.history_line(line);
@@ -1073,8 +1132,8 @@ impl<W: Write> Painter<W> {
         //    저장한다 — 히스토리가 남는 이유고, 밀려나는 것은 언제나
         //    트랜스크립트의 첫 행이지 빈 띠가 아니다.
         if !rest.as_slice().is_empty() {
-            set_scroll_region(&mut self.frame, 1, self.top);
-            cup(&mut self.frame, 0, self.top - 1);
+            self.scroll_region(1, self.top);
+            self.move_to(0, self.top - 1);
             for line in rest {
                 self.frame.push_str("\r\n");
                 self.history_line(line);
@@ -1286,7 +1345,7 @@ impl<W: Write> Painter<W> {
         reset_sent: &mut bool,
     ) {
         let cols = usize::from(self.cols);
-        let Self { frame, sgr, at, rendered, cells_scratch, runs_scratch, trial, color, .. } = self;
+        let Self { frame, moved, sgr, at, rendered, cells_scratch, runs_scratch, trial, color, .. } = self;
         let mut cells = std::mem::take(cells_scratch);
         let modeled = cells.fill(line, cols, *color);
         let old = rendered
@@ -1301,9 +1360,10 @@ impl<W: Write> Painter<W> {
                 trial.push_str(RESET);
                 pen.reset();
             }
-            rowdiff::write_diff(trial, &mut pen, &mut place, screen_row, old, &cells, runs_scratch);
+            let moves = rowdiff::write_diff(trial, &mut pen, &mut place, screen_row, old, &cells, runs_scratch);
             if trial.len() < payload.len() + cup_len(0, screen_row) {
                 frame.push_str(trial);
+                *moved |= moves;
                 *sgr = pen;
                 *at = place;
                 *reset_sent = true;
@@ -1318,6 +1378,7 @@ impl<W: Write> Painter<W> {
                 return;
             }
         }
+        *moved = true;
         cup(frame, 0, screen_row);
         frame.push_str(payload);
         // 페이로드는 리셋으로 시작해 리셋으로 끝난다.
@@ -1413,7 +1474,7 @@ impl<W: Write> Painter<W> {
         }
         #[allow(clippy::cast_possible_truncation)] // 뷰포트 행 수는 u16 이다.
         let (lo, hi) = (self.top + shift.lo as u16, self.top + shift.hi as u16);
-        set_scroll_region(&mut self.frame, lo + 1, hi + 1);
+        self.scroll_region(lo + 1, hi + 1);
         if shift.up {
             // Lines are deleted on the region's first row and the rows under
             // them move up. A line feed on the region's last row shows the
@@ -1422,10 +1483,10 @@ impl<W: Write> Painter<W> {
             // head's rows stood above the session's first row for whoever
             // scrolled back (zo 1.1.142 in tmux, 2026-11-11). A deleted line
             // is kept by no terminal.
-            cup(&mut self.frame, 0, lo);
+            self.move_to(0, lo);
             delete_lines(&mut self.frame, shift.by);
         } else {
-            cup(&mut self.frame, 0, lo);
+            self.move_to(0, lo);
             for _ in 0..shift.by {
                 self.frame.push_str(REVERSE_INDEX);
             }
@@ -1470,6 +1531,7 @@ impl<W: Write> Painter<W> {
     pub fn clear_terminal(&mut self) {
         self.frame.clear();
         self.open();
+        self.moved = true;
         self.frame
             .push_str("\u{1b}[r\u{1b}[0m\u{1b}[H\u{1b}[2J\u{1b}[3J\u{1b}[H");
         // The head stays on the floor; the whole screen above it is the band
@@ -1569,6 +1631,9 @@ pub(super) fn cup(out: &mut String, col: u16, row: u16) {
 /// Whether `bytes` take the terminal's cursor anywhere other than along the
 /// text they write: a cursor position, a scroll region, a line feed, a
 /// carriage return, a reverse index — the ways a frame reaches other rows.
+/// The tests' reading of a frame, held against what the painter knew as it
+/// wrote it ([`Painter::take_frame`]).
+#[cfg(test)]
 fn moves_cursor(bytes: &str) -> bool {
     bytes.contains(['\n', '\r'])
         || bytes.contains(REVERSE_INDEX)

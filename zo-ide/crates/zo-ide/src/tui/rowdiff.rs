@@ -169,13 +169,15 @@ fn changed_runs(old: &[Cell], new: &[Cell], runs: &mut Vec<Run>) {
     }
 }
 
-/// 터미널의 커서를 `(col, row)` 로 — 이미 거기 있다고 알면 아무것도 안 낸다.
-fn move_to(out: &mut String, at: &mut Option<(u16, u16)>, col: usize, row: u16) {
+/// 터미널의 커서를 `(col, row)` 로 — 이미 거기 있다고 알면 아무것도 안 낸다. 옮겼으면 참.
+fn move_to(out: &mut String, at: &mut Option<(u16, u16)>, col: usize, row: u16) -> bool {
     let col = u16::try_from(col).unwrap_or(u16::MAX);
-    if *at != Some((col, row)) {
+    let moves = *at != Some((col, row));
+    if moves {
         cup(out, col, row);
     }
     *at = Some((col, row));
+    moves
 }
 
 /// 한 칸의 글자를, 필요한 만큼만 스타일을 바꾸고 쓴다. 공백은 지금 켜 둔 스타일로
@@ -189,7 +191,7 @@ fn write_cell(out: &mut String, writer: &mut StyleWriter, cell: Cell) {
 
 /// `runs` 를 새 행 `cells` 대로 쓴다. 터미널의 커서가 어디 있다고 아는지는 `at`
 /// 에 두고 오가며, 쓴 뒤의 자리를 알면 채워 둔다(오른쪽 끝 칸을 쓴 뒤는 다음 글자가
-/// 줄을 넘기는 자리라 모른다고 친다).
+/// 줄을 넘기는 자리라 모른다고 친다). 커서를 다른 자리로 옮겼으면(CUP) 참.
 fn emit(
     out: &mut String,
     writer: &mut StyleWriter,
@@ -197,12 +199,13 @@ fn emit(
     row: u16,
     cells: &[Cell],
     runs: &[Run],
-) {
+) -> bool {
     let cols = cells.len();
     // 여기부터 오른쪽은 새 행이 전부 빈칸이다.
     let content_end = cells.iter().rposition(|cell| *cell != BLANK).map_or(0, |last| last + 1);
+    let mut moved = false;
     for run in runs {
-        move_to(out, at, run.start, row);
+        moved |= move_to(out, at, run.start, row);
         let glyph_end = run.end.min(content_end).max(run.start);
         for cell in &cells[run.start..glyph_end] {
             if cell.part != Part::Tail {
@@ -227,6 +230,7 @@ fn emit(
         }
         *at = u16::try_from(end).ok().filter(|_| end < cols).map(|col| (col, row));
     }
+    moved
 }
 
 /// 사이가 가까운 두 구간은, 사이의 안 바뀐 칸을 다시 쓰는 편이 새로 찾아가는 것(CUP)
@@ -262,7 +266,8 @@ fn merge_by_cost(
 
 /// `old` 이 화면에 있을 때 `new` 로 바꾸는 바이트를 `out` 에 붙인다. `writer` 는 터미널이
 /// 켜 둔 스타일을, `at` 는 커서가 있다고 아는 자리를 따라간다. 바뀐 칸이 없으면 아무것도
-/// 안 낸다. `runs` 는 쓸 자리를 비워 두는 작업 공간이다.
+/// 안 낸다. `runs` 는 쓸 자리를 비워 두는 작업 공간이다. 커서를 다른 자리로 옮겼으면(CUP)
+/// 참 — painter 가 그 프레임 동안 커서를 숨길지를 바이트를 다시 읽지 않고 안다.
 pub(super) fn write_diff(
     out: &mut String,
     writer: &mut StyleWriter,
@@ -271,13 +276,13 @@ pub(super) fn write_diff(
     old: &RowCells,
     new: &RowCells,
     runs: &mut Vec<Run>,
-) {
+) -> bool {
     changed_runs(&old.cells, &new.cells, runs);
     if runs.is_empty() {
-        return;
+        return false;
     }
     merge_by_cost(runs, writer, *at, row, &new.cells);
-    emit(out, writer, at, row, &new.cells, runs);
+    emit(out, writer, at, row, &new.cells, runs)
 }
 
 #[cfg(test)]
