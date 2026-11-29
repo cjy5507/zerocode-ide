@@ -2203,20 +2203,21 @@ fn stall_env(ms: u64) -> String {
     stall_ms(ms).as_millis().to_string()
 }
 
-/// Run the stall test `name` of this module in a child process of this test binary, unless
-/// this process is that child (t-136206). A stall test sets its windows in the process
-/// environment, so it holds [`env_lock`] for its whole run; in a child of its own nobody else
-/// wants that lock, and the parent takes it only to start the child. So the stall tests run
-/// side by side, not one after another. Returns `true` in the parent once the child passed its
-/// one test, and `false` in the child, which runs the test's body.
-fn delegated_to_own_process(name: &str) -> bool {
+/// Run the calling stall test in a child process of this test binary, unless this process is
+/// that child (t-136206). A stall test sets its windows in the process environment, so it holds
+/// [`env_lock`] for its whole run; in a child of its own nobody else wants that lock, and the
+/// parent takes it only to start the child. So the stall tests run side by side, not one after
+/// another. Returns `true` in the parent once the child passed its one test, and `false` in the
+/// child, which runs the test's body. Call it first thing on the test's own thread: the test is
+/// named by that thread.
+fn delegated_to_own_process() -> bool {
     if test_own_process::is_child() {
         return false;
     }
     // The child starts with the environment as it stands under the lock: no other test's windows
     // or credential roots are set in it. Its scene measurements and any panic go where this
     // test's own output goes.
-    test_own_process::run(module_path!(), name, |_| env_lock());
+    test_own_process::run(|_| env_lock());
     true
 }
 
@@ -2228,7 +2229,7 @@ fn delegated_to_own_process(name: &str) -> bool {
 async fn response_header_stall_is_bounded_before_stream_construction() {
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
-    if delegated_to_own_process("response_header_stall_is_bounded_before_stream_construction") {
+    if delegated_to_own_process() {
         return;
     }
 
@@ -2283,7 +2284,7 @@ async fn response_header_stall_is_bounded_before_stream_construction() {
 async fn keepalive_only_stream_restarts_at_startup_progress_deadline() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    if delegated_to_own_process("keepalive_only_stream_restarts_at_startup_progress_deadline") {
+    if delegated_to_own_process() {
         return;
     }
 
@@ -2381,7 +2382,7 @@ async fn keepalive_only_stream_restarts_at_startup_progress_deadline() {
 async fn continuous_reasoning_is_progress_and_keeps_its_connection() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    if delegated_to_own_process("continuous_reasoning_is_progress_and_keeps_its_connection") {
+    if delegated_to_own_process() {
         return;
     }
 
@@ -2490,7 +2491,7 @@ async fn continuous_reasoning_is_progress_and_keeps_its_connection() {
 async fn stalled_precommit_stream_restarts_and_recovers() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    if delegated_to_own_process("stalled_precommit_stream_restarts_and_recovers") {
+    if delegated_to_own_process() {
         return;
     }
 
@@ -2671,7 +2672,7 @@ async fn truncated_precommit_response_body_restarts_and_recovers() {
 async fn restart_budget_exhaustion_is_structural() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    if delegated_to_own_process("restart_budget_exhaustion_is_structural") {
+    if delegated_to_own_process() {
         return;
     }
 
@@ -3199,7 +3200,7 @@ async fn terminal_failure_before_commit_falls_back_to_non_stream_response() {
 async fn stalled_stream_after_reasoning_prefix_restarts_and_recovers() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    if delegated_to_own_process("stalled_stream_after_reasoning_prefix_restarts_and_recovers") {
+    if delegated_to_own_process() {
         return;
     }
 
@@ -3301,7 +3302,7 @@ async fn stalled_stream_after_reasoning_prefix_restarts_and_recovers() {
 async fn mid_stream_restart_invokes_retry_notice_callback() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    if delegated_to_own_process("mid_stream_restart_invokes_retry_notice_callback") {
+    if delegated_to_own_process() {
         return;
     }
 
@@ -5360,7 +5361,7 @@ async fn check_silent_backend_gives_up(wire: SceneWire, name: &str) {
 
 #[tokio::test]
 async fn silent_backend_gives_up_at_the_bundle_ceiling_sse() {
-    if delegated_to_own_process("silent_backend_gives_up_at_the_bundle_ceiling_sse") {
+    if delegated_to_own_process() {
         return;
     }
     check_silent_backend_gives_up(SceneWire::Sse, "A-silent-sse").await;
@@ -5368,7 +5369,7 @@ async fn silent_backend_gives_up_at_the_bundle_ceiling_sse() {
 
 #[tokio::test]
 async fn silent_backend_gives_up_at_the_bundle_ceiling_websocket() {
-    if delegated_to_own_process("silent_backend_gives_up_at_the_bundle_ceiling_websocket") {
+    if delegated_to_own_process() {
         return;
     }
     check_silent_backend_gives_up(SceneWire::WebSocket, "A-silent-ws").await;
@@ -5403,7 +5404,7 @@ async fn check_quick_failures_then_silence(wire: SceneWire, name: &str) {
 
 #[tokio::test]
 async fn quick_failures_then_silence_end_at_the_ceiling_sse() {
-    if delegated_to_own_process("quick_failures_then_silence_end_at_the_ceiling_sse") {
+    if delegated_to_own_process() {
         return;
     }
     check_quick_failures_then_silence(SceneWire::Sse, "B-quick-then-silent-sse").await;
@@ -5411,7 +5412,7 @@ async fn quick_failures_then_silence_end_at_the_ceiling_sse() {
 
 #[tokio::test]
 async fn quick_failures_then_silence_end_at_the_ceiling_websocket() {
-    if delegated_to_own_process("quick_failures_then_silence_end_at_the_ceiling_websocket") {
+    if delegated_to_own_process() {
         return;
     }
     check_quick_failures_then_silence(SceneWire::WebSocket, "B-quick-then-silent-ws").await;
@@ -5432,7 +5433,7 @@ async fn quick_failures_then_silence_end_at_the_ceiling_websocket() {
 /// window.
 #[tokio::test]
 async fn seven_server_errors_then_silence_names_the_bundle_and_ends_at_the_ceiling() {
-    if delegated_to_own_process("seven_server_errors_then_silence_names_the_bundle_and_ends_at_the_ceiling") {
+    if delegated_to_own_process() {
         return;
     }
     let slow = SCENE_CEILING / 5;
@@ -5516,7 +5517,7 @@ async fn check_a_backoff_past_the_ceiling_is_cut(wire: SceneWire, name: &str) {
 
 #[tokio::test]
 async fn a_backoff_past_the_ceiling_is_cut_to_the_bundles_rest_sse() {
-    if delegated_to_own_process("a_backoff_past_the_ceiling_is_cut_to_the_bundles_rest_sse") {
+    if delegated_to_own_process() {
         return;
     }
     check_a_backoff_past_the_ceiling_is_cut(SceneWire::Sse, "S-backoff-past-ceiling-sse").await;
@@ -5524,7 +5525,7 @@ async fn a_backoff_past_the_ceiling_is_cut_to_the_bundles_rest_sse() {
 
 #[tokio::test]
 async fn a_backoff_past_the_ceiling_is_cut_to_the_bundles_rest_websocket() {
-    if delegated_to_own_process("a_backoff_past_the_ceiling_is_cut_to_the_bundles_rest_websocket") {
+    if delegated_to_own_process() {
         return;
     }
     check_a_backoff_past_the_ceiling_is_cut(SceneWire::WebSocket, "S-backoff-past-ceiling-ws")
@@ -5618,7 +5619,7 @@ async fn check_a_model_that_makes_no_progress_is_stopped_after_two_cuts(
 
 #[tokio::test]
 async fn a_model_that_makes_no_progress_is_stopped_after_two_cuts_sse() {
-    if delegated_to_own_process("a_model_that_makes_no_progress_is_stopped_after_two_cuts_sse") {
+    if delegated_to_own_process() {
         return;
     }
     check_a_model_that_makes_no_progress_is_stopped_after_two_cuts(SceneWire::Sse, "U-no-progress-sse")
@@ -5627,7 +5628,7 @@ async fn a_model_that_makes_no_progress_is_stopped_after_two_cuts_sse() {
 
 #[tokio::test]
 async fn a_model_that_makes_no_progress_is_stopped_after_two_cuts_websocket() {
-    if delegated_to_own_process("a_model_that_makes_no_progress_is_stopped_after_two_cuts_websocket") {
+    if delegated_to_own_process() {
         return;
     }
     check_a_model_that_makes_no_progress_is_stopped_after_two_cuts(
@@ -5641,7 +5642,7 @@ async fn a_model_that_makes_no_progress_is_stopped_after_two_cuts_websocket() {
 /// server error keeps the ladder's own rule, and the request goes out again and answers.
 #[tokio::test]
 async fn cuts_with_another_failure_between_them_are_not_in_a_row_sse() {
-    if delegated_to_own_process("cuts_with_another_failure_between_them_are_not_in_a_row_sse") {
+    if delegated_to_own_process() {
         return;
     }
     let mut failing: SceneScript = vec![(
@@ -5688,7 +5689,7 @@ async fn check_response_events_keep_the_window_open(wire: SceneWire, name: &str)
 
 #[tokio::test]
 async fn response_events_keep_the_window_open_sse() {
-    if delegated_to_own_process("response_events_keep_the_window_open_sse") {
+    if delegated_to_own_process() {
         return;
     }
     check_response_events_keep_the_window_open(SceneWire::Sse, "C-response-events-sse").await;
@@ -5696,7 +5697,7 @@ async fn response_events_keep_the_window_open_sse() {
 
 #[tokio::test]
 async fn response_events_keep_the_window_open_websocket() {
-    if delegated_to_own_process("response_events_keep_the_window_open_websocket") {
+    if delegated_to_own_process() {
         return;
     }
     check_response_events_keep_the_window_open(SceneWire::WebSocket, "C-response-events-ws").await;
@@ -5707,7 +5708,7 @@ async fn response_events_keep_the_window_open_websocket() {
 /// reasoning finishes on its first connection.
 #[tokio::test]
 async fn reasoning_summary_deltas_keep_one_connection_alive_sse() {
-    if delegated_to_own_process("reasoning_summary_deltas_keep_one_connection_alive_sse") {
+    if delegated_to_own_process() {
         return;
     }
     let frames = text_response_frames("resp_scene", "finished reasoning");
@@ -5798,7 +5799,7 @@ fn the_quiet_notice(notices: &[core_types::StreamRetryNotice]) -> &core_types::S
 /// the notice still comes, and it does not say the model is reasoning.
 #[tokio::test]
 async fn a_quiet_stretch_without_a_reasoning_signal_is_not_called_reasoning() {
-    if delegated_to_own_process("a_quiet_stretch_without_a_reasoning_signal_is_not_called_reasoning") {
+    if delegated_to_own_process() {
         return;
     }
     let notices = quiet_stretch_notices("Q-no-signal-sse", Vec::new()).await;
@@ -5814,7 +5815,7 @@ async fn a_quiet_stretch_without_a_reasoning_signal_is_not_called_reasoning() {
 /// A reasoning item that has closed is no signal for the quiet after it.
 #[tokio::test]
 async fn a_quiet_stretch_after_the_reasoning_item_closed_is_not_called_reasoning() {
-    if delegated_to_own_process("a_quiet_stretch_after_the_reasoning_item_closed_is_not_called_reasoning") {
+    if delegated_to_own_process() {
         return;
     }
     let notices = quiet_stretch_notices(
@@ -5837,7 +5838,7 @@ async fn a_quiet_stretch_after_the_reasoning_item_closed_is_not_called_reasoning
 /// it began to think and has not written since.
 #[tokio::test]
 async fn a_quiet_stretch_inside_an_open_reasoning_item_is_called_reasoning() {
-    if delegated_to_own_process("a_quiet_stretch_inside_an_open_reasoning_item_is_called_reasoning") {
+    if delegated_to_own_process() {
         return;
     }
     let notices = quiet_stretch_notices(
@@ -5890,7 +5891,7 @@ fn the_quiet_stretch_record_names_kinds_and_counts_and_carries_no_content() {
 /// response-level event never switches the window off for good.
 #[tokio::test]
 async fn silence_after_a_response_event_still_ends_the_connection_sse() {
-    if delegated_to_own_process("silence_after_a_response_event_still_ends_the_connection_sse") {
+    if delegated_to_own_process() {
         return;
     }
     let frames = text_response_frames("resp_scene", "unused");
@@ -5913,7 +5914,7 @@ async fn silence_after_a_response_event_still_ends_the_connection_sse() {
 /// is not part of the old bundle, so one more reconnect answers.
 #[tokio::test]
 async fn progress_closes_the_bundle_so_a_later_failure_gets_a_fresh_one_sse() {
-    if delegated_to_own_process("progress_closes_the_bundle_so_a_later_failure_gets_a_fresh_one_sse") {
+    if delegated_to_own_process() {
         return;
     }
     let frames = text_response_frames("resp_scene", "unused");
@@ -5935,7 +5936,7 @@ async fn progress_closes_the_bundle_so_a_later_failure_gets_a_fresh_one_sse() {
 /// is one more failed attempt, and the turn goes on to the next one.
 #[tokio::test]
 async fn a_refused_reconnect_is_one_more_attempt_sse() {
-    if delegated_to_own_process("a_refused_reconnect_is_one_more_attempt_sse") {
+    if delegated_to_own_process() {
         return;
     }
     let scripts = vec![
@@ -5955,7 +5956,7 @@ async fn a_refused_reconnect_is_one_more_attempt_sse() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn reconnect_inside_the_bundle_answers_and_the_next_turn_starts_clean_sse() {
-    if delegated_to_own_process("reconnect_inside_the_bundle_answers_and_the_next_turn_starts_clean_sse") {
+    if delegated_to_own_process() {
         return;
     }
     let _guard = env_lock();

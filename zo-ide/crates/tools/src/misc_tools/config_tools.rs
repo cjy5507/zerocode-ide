@@ -1039,19 +1039,15 @@ mod tests {
         )
         .expect("write primary settings");
 
-        test_own_process::run(
-            module_path!(),
-            "global_config_deep_merges_inherited_roots_and_writes_only_primary",
-            |child| {
-                child
-                    .current_dir(env!("CARGO_MANIFEST_DIR"))
-                    .env(CHILD_ROOT, &root)
-                    .env("ZO_CONFIG_HOME", &primary)
-                    .env("ZO_HOME", &secondary)
-                    .env("HOME", &user_home)
-                    .env_remove("USERPROFILE");
-            },
-        );
+        test_own_process::run(|child| {
+            child
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .env(CHILD_ROOT, &root)
+                .env("ZO_CONFIG_HOME", &primary)
+                .env("ZO_HOME", &secondary)
+                .env("HOME", &user_home)
+                .env_remove("USERPROFILE");
+        });
 
         let cleanup = std::fs::remove_dir_all(&root);
         #[cfg(windows)]
