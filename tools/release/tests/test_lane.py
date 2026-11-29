@@ -564,8 +564,9 @@ class Syntax(LaneCase):
         self.assertNotIn("- run: just verify", runs)
         self.assertEqual(
             [r for r in runs if "verify-every-recipe.sh" in r],
-            ["- run: bash tools/release/verify-every-recipe.sh --as-written --shard ${{ matrix.shard }}",
-             "- run: bash ../tools/release/verify-every-recipe.sh --as-written"],
+            # …each one's output also kept for the solo judgment of its red recipes (t-137236).
+            ['- run: bash tools/release/verify-every-recipe.sh --as-written --shard ${{ matrix.shard }} 2>&1 | tee "$RUNNER_TEMP/verify.log"',
+             '- run: bash ../tools/release/verify-every-recipe.sh --as-written 2>&1 | tee "$RUNNER_TEMP/verify.log"'],
             "the root matrix leg (macOS and Windows) and the zo leg",
         )
         verify = re.search(r"^  verify:\n(.*?)(?=^  [a-z][a-z0-9-]*:|\Z)", workflow, re.M | re.S)

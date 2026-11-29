@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -15,6 +16,33 @@ export function requirePackageVerification({ root, changes, zo, quality, require
   throw new Error(`zo verification is ${zo ?? "unknown"}`);
 }
 
+// The release lane judges at most MAX_SOLO_JUDGED unlisted red names solo, its two gates counted together
+// (tools/release/lane.sh); each CI test leg judges its own (tools/release/ci-solo-judge.sh) and says how many it
+// cleared as an output `unlisted-<leg>`. Held here to the lane's bound over the whole run (t-137236): OUTPUTS are
+// the jobs' `toJSON(needs.<job>.outputs)`; a leg that judged nothing set no output, and anything but a count is red.
+export function requireSoloJudgedWithinBound({ outputs, max }) {
+  if (!Number.isInteger(max) || max < 0) throw new Error(`the lane's bound is unknown (${max})`);
+  let judged = 0;
+  for (const json of outputs) {
+    if (typeof json !== "string") throw new Error("a test job's outputs are missing");
+    for (const [name, value] of Object.entries(JSON.parse(json))) {
+      if (!name.startsWith("unlisted-") || value === "") continue;
+      if (!/^\d+$/.test(value)) throw new Error(`${name} is not a count: ${JSON.stringify(value)}`);
+      judged += Number(value);
+    }
+  }
+  if (judged > max) {
+    throw new Error(`${judged} unlisted red names were judged solo across the run; the release lane judges at most ${max}`);
+  }
+}
+
+// MAX_SOLO_JUDGED as lane.sh's table spells it, read rather than written here a second time.
+export function laneMaxSoloJudged(text) {
+  const found = /^MAX_SOLO_JUDGED=(\d+)\b/m.exec(text);
+  if (!found) throw new Error("lane.sh names no MAX_SOLO_JUDGED");
+  return Number(found[1]);
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     requirePackageVerification({
@@ -24,6 +52,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       quality: process.env.QUALITY_RESULT,
       required: process.env.ZO_REQUIRED,
       event: process.env.EVENT_NAME,
+    });
+    requireSoloJudgedWithinBound({
+      outputs: [process.env.VERIFY_OUTPUTS, process.env.ZO_OUTPUTS],
+      max: laneMaxSoloJudged(readFileSync(new URL("../tools/release/lane.sh", import.meta.url), "utf8")),
     });
     console.log("package verification passed for every required workspace");
   } catch (error) {
