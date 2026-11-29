@@ -249,9 +249,11 @@ row's `reason` says which of four. Take them in this order:
   (`list-windows`, `zerocode-browser tabs`), then walk again.
 - `empty_tree`: a canvas grid or remote screen may have no numbered controls.
   Use `observe --app <app> --ocr`, then `click --mark N --look <id>` on an
-  OCR mark or `click --app <app> --x X --y Y` at the point. In a desktop
-  grid, focus the name box for the address and the cell editor for the whole
-  value or formula. Use `set-value` for a writable field. Press Enter to confirm.
+  OCR mark or `click --app <app> --x X --y Y` at the point. For a desktop
+  grid that `sheet-write` cannot reach, the example below requires fields
+  that accept an accessibility write and read back the requested value.
+  Focus the name box for the address, then the cell editor for the formula.
+  Check each write before pressing Enter.
 
   ```text
   zerocode-computer type-text --app <app> --text 'A6'
@@ -260,10 +262,19 @@ row's `reason` says which of four. Take them in this order:
   zerocode-computer press-key --app <app> --key Enter
   ```
 
-  On a work browser tab, select the cell with `zerocode-browser type <pane>
-  <name-box css> A6` then `zerocode-browser press <pane> enter`, or with
-  `screenshot <pane>` then `click <pane> --at X,Y`. Use `type` for the
-  whole value in the formula bar and `press <pane> enter` to confirm.
+  Calc can accept an accessibility write and leave the cell empty. On
+  `value_mismatch` or a refusal, treat the cell as unwritten. Do not retry
+  its letters with `press-key` (see key positions under Commands).
+  Try `sheet-write` on the file or open app document. If it cannot reach
+  the cell and the person handed you the desktop, focus the cell editor
+  and send the whole value with `type --foreground --text '=SUM(A1:A5)'`.
+  Otherwise use `handoff`.
+
+  On a work browser tab the same two roads are
+  `zerocode-browser type <pane> <name-box css> B3`, `zerocode-browser
+  press <pane> enter`, `type` into the formula bar, `press <pane> enter`;
+  or `screenshot <pane>`, `click <pane> --at X,Y` on the cell's pixels,
+  then `press` its keys and `enter`.
 - `look_timeout`: the look ran out of time. Look once more, once.
 - `look_refused`: a door refused the look; the row's `refusal` is the
   door's own code (`workspace_actor_required`, `permission_denied`, …).
