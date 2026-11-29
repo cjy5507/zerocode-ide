@@ -10627,6 +10627,78 @@ mod tests {
         assert!(!working(&shown), "no working row while the tail owns the slot: {shown:#?}");
     }
 
+    /// A turn at work in the marks look, its clock at one second: lines show
+    /// as they are written and the work stands under the transcript.
+    fn marks_turn() -> super::Ui {
+        let mut ui = test_ui();
+        ui.unfinished_lines = true;
+        ui.work_under_transcript = true;
+        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
+        ui
+    }
+
+    /// The working row stands aside from the frame the answer's first cell is
+    /// drawn, not from its first piece. A piece that draws nothing — an empty
+    /// one, blank space, the label held back at a block's start, a number
+    /// waiting for its marker — leaves the row with its clock and its
+    /// interrupt key, where before the row went at once and the screen showed
+    /// neither the words nor the turn at work (t-135806, the second review).
+    /// In every frame the row stands exactly while nothing of the answer does.
+    #[test]
+    fn the_working_row_stands_aside_once_a_word_of_the_answer_is_drawn() {
+        use crate::tui::test_screen::TestScreen;
+        use runtime::message_stream::types::StreamPhase;
+        let working = |rows: &[String]| rows.iter().any(|row| row.contains("1s") && row.contains("to interrupt"));
+        let drawn = |rows: &[String], words: &str| rows.iter().any(|row| row.contains(words));
+        let label = runtime::REASONING_PASSPORT_LABEL;
+        let rest_of_the_label = format!("{}\nWords.", &label[8..]);
+        for (first, then) in [
+            ("", "Words."),
+            ("   ", "Words."),
+            ("\n", "Words."),
+            (&label[..8], rest_of_the_label.as_str()),
+            ("42", " is the answer. Words."),
+        ] {
+            let mut ui = marks_turn();
+            let mut screen = TestScreen::new(80, 24);
+            let id = BlockIdGen::default().next();
+            ui.block(RenderBlock::TextDelta { id, text: first.to_string(), done: false });
+            let shown = painted(&mut ui, &mut screen);
+            let of_it = first.trim();
+            if of_it.is_empty() || !drawn(&shown, of_it) {
+                assert!(working(&shown), "{first:?} draws nothing and the working row went with it: {shown:#?}");
+            } else {
+                assert!(!working(&shown), "{first:?} is drawn and the working row stands under it: {shown:#?}");
+            }
+            ui.block(RenderBlock::TextDelta { id, text: then.to_string(), done: false });
+            let shown = painted(&mut ui, &mut screen);
+            assert!(drawn(&shown, "Words."), "{first:?} + {then:?}: the words stand: {shown:#?}");
+            assert!(!working(&shown), "{first:?} + {then:?}: the words are drawn, the row stands aside: {shown:#?}");
+        }
+
+        // A number under a list item waits for its marker and draws nothing:
+        // the row the quiet stream brought back stays until the item's words.
+        let mut ui = marks_turn();
+        let mut screen = TestScreen::new(80, 24);
+        let id = BlockIdGen::default().next();
+        ui.block(RenderBlock::TextDelta { id, text: "1. one\n".to_string(), done: false });
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "the first item is drawn: {shown:#?}");
+        ui.block(RenderBlock::StreamPhase(StreamPhase::QuietWaiting { since_secs: 15 }));
+        let shown = painted(&mut ui, &mut screen);
+        assert!(working(&shown), "the quiet stream brings the row back: {shown:#?}");
+        for piece in ["4", "2", "."] {
+            ui.block(RenderBlock::TextDelta { id, text: piece.to_string(), done: false });
+            let shown = painted(&mut ui, &mut screen);
+            assert!(!drawn(&shown, "42"), "{piece:?}: the number waits for its marker: {shown:#?}");
+            assert!(working(&shown), "{piece:?}: nothing new is drawn and the working row went: {shown:#?}");
+        }
+        ui.block(RenderBlock::TextDelta { id, text: " forty-two".to_string(), done: false });
+        let shown = painted(&mut ui, &mut screen);
+        assert!(drawn(&shown, "forty-two"), "the item stands: {shown:#?}");
+        assert!(!working(&shown), "the item's words are drawn, the row stands aside: {shown:#?}");
+    }
+
     /// An answer's line shows in the live rows from its first word, and its
     /// newline moves it into the transcript without a frame in which a row
     /// of it is missing or stands twice — a short line and one that wraps
