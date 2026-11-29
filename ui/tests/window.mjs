@@ -38955,6 +38955,21 @@ ok(
  * 지날 때마다 각자 물으면 여덟을 닫는 클릭 하나가 왕복 열여섯 번이 되고, 그중
  * 열다섯은 이미 바뀐 기계에 대한 답이다. */
 const boardAskedOnce = await page.evaluate(async () => {
+  // 창의 30초 심장(`agentClock`)은 박동마다 `pane_agents`를 한 번 묻는다. 앞선 장면들이 남긴
+  // 판으로 심장이 옛 위상에서 뛰고 있으면, 그 박동이 아래 계수 창에 떨어질 때 닫힘과 무관한
+  // 물음 하나가 더 세어진다 — PR #28 첫 시도의 `asked` 2 · `grouped` 1. 폭풍 계수가 하는
+  // 대로 심장이 뛸 이유를 먼저 비워 멈춘다: 여덟을 열면 위상 0에서 다시 뛰므로 첫 박동은
+  // 30초 뒤, 이 계수 창 바깥이다. 멈췄는지는 심장 자신에게 묻는다(`agentClockWanted`).
+  hookStates.clear();
+  paneModels.clear();
+  paneSessions.clear();
+  for (const tab of [...tabs]) dropTab(tab.id);
+  for (const term of new Set([...termViews.keys(), ...paneAgents.keys()])) dropTermView(term);
+  for (const session of [...laneSubagents.keys()]) clearLaneSubagents(session);
+  agentClock.sync();
+  const clockQuiet = !agentClockWanted();
+  // 비우면서 보드에게 물은 것은 이 계수의 것이 아니다.
+  await window.__SETTLED__();
   const terms = [];
   for (let i = 0; i < 8; i += 1) terms.push(await openTermTab({ placement: "tab" }));
   window.__COUNTS__ = {};
@@ -38967,6 +38982,7 @@ const boardAskedOnce = await page.evaluate(async () => {
   const after = { ...window.__COUNTS__ };
   for (const tab of [...tabs]) dropTab(tab.id);
   return {
+    clockQuiet,
     closed: terms.length,
     duringBurst: during.pane_agents ?? 0,
     asked: after.pane_agents ?? 0,
@@ -38975,7 +38991,8 @@ const boardAskedOnce = await page.evaluate(async () => {
 });
 ok(
   "eight shells closing ask the board what is left once, not eight times",
-  boardAskedOnce.closed === 8 &&
+  boardAskedOnce.clockQuiet &&
+    boardAskedOnce.closed === 8 &&
     boardAskedOnce.duringBurst === 0 &&
     boardAskedOnce.asked === 1 &&
     boardAskedOnce.grouped === 1,
