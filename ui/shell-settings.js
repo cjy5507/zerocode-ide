@@ -2520,6 +2520,8 @@ async function refreshAgents(rereadPath = false) {
   // was painted before it answered wears a letter until the next render, and
   // nothing else promises one.
   renderTabs();
+  // And so do the composers' chips: one built before it answered has none.
+  wearCatalogChips();
 }
 
 function installedAgents() {

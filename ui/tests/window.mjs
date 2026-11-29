@@ -159,6 +159,7 @@ import { testEditorRecovery } from "./editor-recovery.mjs";
 import { testComposerAttach } from "./attach.mjs";
 import { testComposerMenuHandling, testComposerMenuPosition } from "./composer-menu-position.mjs";
 import { testComposerEffort } from "./composer-effort.mjs";
+import { testComposerBeforeCatalog } from "./composer-before-catalog.mjs";
 import { testImeBrokenCommit } from "./ime-broken-commit.mjs";
 import { testImeKoreanRegression } from "./ime-korean-regression.mjs";
 import { testWorkers } from "./workers.mjs";
@@ -58153,6 +58154,11 @@ suite("composer-chips", async ({ browser, origin, ok }) => {
     await page.close();
   }
 });
+
+/* A conversation that stood before the agent catalog answered — the boot's own order, the conversation in front woken
+ * before the boot asks for the catalog — wears its chips once the catalog is in, and its Shift+Tab and stop are the
+ * CLI's (t-136395). */
+suite("composer-chips-before-catalog", ({ browser, origin, ok }) => testComposerBeforeCatalog(browser, origin, ok));
 
 /* The effort chip beside the model (t-81532): the pane's own word, a turn's
  * edges asking again, every rung shut mid-turn and on a CLI no key moves, and

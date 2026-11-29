@@ -18645,14 +18645,7 @@ function workerComposerNode(run, owner = null) {
   // send.
   const spec = installedAgents().find((row) => row.id === run.agent) ?? null;
   const cwd = owner?.worktree ?? helperBase(run);
-  if (spec) {
-    tools.appendChild(composerAgentChip(run, spec));
-    // The effort the pane runs at, beside the model it runs (t-81532) — a
-    // pane's own, so a wire's composer, which has no pane, wears none.
-    if (!run.wire && run.term !== undefined && run.term !== null) tools.appendChild(composerEffortChip(run));
-    tools.appendChild(composerModeChip(run, spec));
-    tools.appendChild(composerContextChip(run, spec));
-  }
+  if (spec) tools.append(...composerAgentChips(run, spec));
   // Beside the context chip: a message waiting in the queue goes with the next turn (t-95969 G3).
   const next = document.createElement("span");
   next.className = "worker-composer-next";
@@ -18952,6 +18945,34 @@ function paintWorkerComposerState(form, run, delivered = null) {
 function syncWorkerComposers(run, delivered = null) {
   for (const form of document.querySelectorAll(".worker-composer")) {
     if (form.__workerRun === run) paintWorkerComposerState(form, run, delivered);
+  }
+}
+
+/* The chips a composer wears for its agent's catalog row, in the row's order:
+ * the agent chip (mark · name · model), the effort, the permission mode, the
+ * context. */
+function composerAgentChips(run, spec) {
+  const chips = [composerAgentChip(run, spec)];
+  // The effort the pane runs at, beside the model it runs (t-81532) — a
+  // pane's own, so a wire's composer, which has no pane, wears none.
+  if (!run.wire && run.term !== undefined && run.term !== null) chips.push(composerEffortChip(run));
+  chips.push(composerModeChip(run, spec), composerContextChip(run, spec));
+  return chips;
+}
+
+/* A composer built before the agent catalog answered has no row to build its
+ * chips from — and the boot asks for the catalog only after the tabs are back,
+ * while the conversation woken in front stands its page at its agent's first
+ * report (t-136395). Once the rows are in, each such composer gets the chips
+ * its creation would have given it, where its creation puts them. */
+function wearCatalogChips() {
+  for (const form of document.querySelectorAll(".worker-composer")) {
+    const run = form.__workerRun;
+    if (!run || form.querySelector(".worker-composer-agent")) continue;
+    const spec = installedAgents().find((row) => row.id === run.agent) ?? null;
+    if (!spec) continue;
+    form.querySelector(".worker-composer-next").before(...composerAgentChips(run, spec));
+    paintWorkerComposerState(form, run);
   }
 }
 

@@ -185,16 +185,19 @@ function composerRoad(run, spec = null) {
       usage: () => run.wireLog?.usage ?? null,
     };
   }
+  // A composer built before the catalog answered holds no row (t-136395): its
+  // keys read the row the catalog has when they are pressed, as a wire's do.
+  const voiced = () => spec ?? installedAgents().find((row) => row.id === run.agent) ?? null;
   return {
     model: () => paneModels.get(run.term) ?? "",
     models: () => agentModelsFor(spec.id),
     setModel: (id) => switchPaneModel(run, spec, id),
     mode: () => panePermissionModes.get(run.term) ?? "",
-    canChangeMode: () => Boolean(spec?.permission_road),
-    cycleMode: () => cyclePanePermission(run, spec),
+    canChangeMode: () => Boolean(voiced()?.permission_road),
+    cycleMode: () => cyclePanePermission(run, voiced()),
     catalog: (cwd, refresh) => slashCatalogFor(spec.id, cwd, refresh),
     send: (text) => deliverToPane(run.term, text),
-    interrupt: () => invoke("term_key", { term: run.term, press: interruptPress(spec) }),
+    interrupt: () => invoke("term_key", { term: run.term, press: interruptPress(voiced()) }),
     // The queue's row buttons (t-86909): a pane takes neither from this page's
     // hand. Each is one backend door that looks at the pane again — the
     // ledger's seats, a menu on the screen, words on its input line, the
