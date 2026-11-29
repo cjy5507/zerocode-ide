@@ -2364,6 +2364,12 @@ impl Ui {
         let used_by_fold = fold_rows.len() + held.len();
         rows.extend(fold_rows);
         if !held.is_empty() {
+            // Where lines show as they are written, a held text with nothing
+            // of the work above it stands on the viewport's own gap row, where
+            // it is said: the gap row its first emission opens with put it a
+            // row under the line it was written as, until the turn said it.
+            let opens_the_work = rows.is_empty() && self.unfinished_lines;
+            let held = if opens_the_work { held.strip_prefix(&[Line::empty()]).unwrap_or(held) } else { held };
             rows.extend(held.iter().cloned());
         }
         if needed_cell_rows > 0 {
@@ -2418,6 +2424,17 @@ impl Ui {
             Segment::Text(_, stream) | Segment::Reasoning(_, stream) => stream.tail(),
         };
         if !tail.is_empty() {
+            // Under the work the `turns` view holds, a text's first rows are
+            // held under the gap row their first emission opens with: the
+            // line being written stands under it from its first word, where
+            // its newline leaves it, not a row higher until then.
+            let held_under_a_gap = self.unfinished_lines
+                && self.folding()
+                && self.fold.is_pending()
+                && matches!(&self.segment, Segment::Text(_, stream) if stream.is_empty());
+            if held_under_a_gap {
+                return (std::iter::once(Line::empty()).chain(tail).collect(), true);
+            }
             return (tail, true);
         }
         match self.tool_cell.as_ref() {
