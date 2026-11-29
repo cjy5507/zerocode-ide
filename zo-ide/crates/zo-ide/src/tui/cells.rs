@@ -2488,6 +2488,40 @@ mod tests {
         }
     }
 
+    /// A number is drawn as it comes anywhere but right under a list item.
+    /// Held everywhere, a year or an answer that is a number stood blank until
+    /// its line ended, or until the turn did (t-135806, the second review): `2`,
+    /// `20`, `202`, `2026` each stand as they arrive, after a paragraph, in a
+    /// quote, as an indented line of code. A block that ends on a number keeps
+    /// it, in a list and out.
+    #[test]
+    fn a_number_outside_a_list_is_drawn_as_it_comes() {
+        let mut stream = MarkdownStream::answer(40).showing_unfinished(true);
+        let mut said = Vec::new();
+        let mut so_far = String::new();
+        for piece in ["2", "0", "2", "6"] {
+            stream.push(piece);
+            so_far.push_str(piece);
+            let rows = frame(&mut stream, &mut said);
+            assert!(rows.iter().any(|row| row.trim() == so_far), "{so_far:?} stands as it came: {rows:#?}");
+        }
+        for (before, line) in [("intro\n\n", "42"), ("> quoted\n", "42"), ("intro\n\n", "    42")] {
+            let mut stream = MarkdownStream::answer(40).showing_unfinished(true);
+            stream.push(before);
+            stream.push(line);
+            stream.refresh_unfinished();
+            let rows = plain_tail(&stream);
+            assert!(rows.iter().any(|row| row.contains("42")), "{before:?} + {line:?} stands as it came: {rows:#?}");
+        }
+        for before in ["", "1. one\n"] {
+            let mut stream = MarkdownStream::answer(40).showing_unfinished(true);
+            stream.push(before);
+            stream.push("42");
+            let said: Vec<String> = stream.finish().iter().map(Line::plain).collect();
+            assert!(said.iter().any(|row| row.contains("42")), "{before:?} + \"42\" ended and left it out: {said:#?}");
+        }
+    }
+
     /// A line whose shape is not settled until it ends is not drawn early: a
     /// table's row, a line that opens a code fence, a line inside one. What
     /// stood before it stays.
