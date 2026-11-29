@@ -2390,9 +2390,10 @@ impl Ui {
     /// running or done — to the moment the fold is said, when the fold's own
     /// head row takes its screen row. A call that goes without a step
     /// ([`PendingTool::stays_a_step`]) brings none: it would leave the row
-    /// with it.
+    /// with it. Nor does work the viewport shows folded: the cell's own head
+    /// row stands there ([`turns::TurnFold::fold_above_a_text`]).
     fn work_head(&self, width: usize) -> Option<Line> {
-        if !self.folding() {
+        if !self.folding() || self.fold.is_folded() {
             return None;
         }
         let running = self.tool_cell.as_ref().is_some_and(|cell| {
@@ -5424,6 +5425,9 @@ impl Ui {
                     if drew {
                         let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
                         self.words_newest = Some(elapsed);
+                        // And the work above them folds in the same frame:
+                        // they stand where the turn says them from the first.
+                        self.fold.fold_above_a_text(Instant::now());
                     }
                 }
                 if done {
@@ -9950,7 +9954,8 @@ mod tests {
     ///    frame before it did;
     /// 3. no frame in between is without it;
     /// 4. a row that stood before the head came moves down once, by one
-    ///    row, when it comes, and no row moves after that.
+    ///    row, when it comes, and no row moves after that until the work
+    ///    folds — in the frame the answer's first words are drawn in.
     fn assert_the_head_stands_still(frames: &[Vec<String>], preamble: bool) {
         let glyphs = crate::tui::style::glyphs();
         let head_at = |rows: &[String]| {
@@ -9973,10 +9978,13 @@ mod tests {
         let before = answer(&frames[last - 1]) - at;
         let after = answer(&frames[last]) - at;
         assert!(after <= before, "the turn's end grew the work from {before} rows to {after}: {:#?}", frames[last]);
-        // 4: each row's screen row, from the frame it first stands in.
+        // 4: each row's screen row, from the frame it first stands in to the
+        // one the steps fold in, which is the answer's first (t-136394).
+        let folded = (first..frames.len()).find(|index| frames[*index][at].contains(crate::tui::strings::WORKED));
+        assert_eq!(folded, Some(last - 1), "the work folds as the answer's words are drawn: {:#?}", frames[last - 1]);
         let tracked = ["I will read the parser first.", "src/parser.rs", "cargo test parser", "fn parse"];
         for words in tracked {
-            let shown: Vec<(usize, usize)> = frames[..last]
+            let shown: Vec<(usize, usize)> = frames[..last - 1]
                 .iter()
                 .enumerate()
                 .filter_map(|(index, rows)| rows.iter().position(|row| row.contains(words)).map(|row| (index, row)))
@@ -10108,9 +10116,10 @@ mod tests {
             is_error: false,
             body: ToolResultBody::Text { content: "ok\n".to_string(), truncated: false },
         });
-        // The next words send the finished call to the fold; the viewport
-        // shows it above them.
-        says(&mut ui, &ids, "Next.");
+        // The next call — an edit, which no command's cell takes in — sends
+        // the finished call to the fold; the viewport shows it above that
+        // call. (Words would fold it: t-136394.)
+        ui.block(tool_call(&ids, "toolu_edit", "edit_file", &json!({ "path": "hook.rs", "old_string": "a", "new_string": "b" })));
         assert!(ui.fold.has_steps(), "the finished call went to the fold");
         let live: Vec<String> = ui.active_cell(200).0.iter().map(Line::plain).collect();
         assert!(live.iter().any(|row| row.contains(&command)), "the command was cut on a pane with room for it: {live:#?}");
@@ -10317,14 +10326,16 @@ mod tests {
         says(&mut ui, &ids, "Fixed.");
         assert!(ui.fold.has_steps(), "the finished cell went to the fold when the answer opened");
         assert!(history(&ui).is_empty(), "a short text waits to learn what it is: {:#?}", history(&ui));
-        // The viewport shows the work while it is held.
+        // From its first word the viewport shows the work above it folded,
+        // the cell it will be said as: the steps and the words that led into
+        // them stand no longer a row a step (t-136394).
         let live: Vec<String> = ui.active_cell(80).0.iter().map(Line::plain).collect();
-        assert!(live.iter().any(|row| row.contains("Read src/parser.rs")), "{live:#?}");
-        assert!(live.iter().any(|row| row.contains("Fixed.")), "{live:#?}");
-        // And the words that led into it stay above it until the fold is said.
-        let preamble = live.iter().position(|row| row.contains("I will read the parser first."));
-        let read = live.iter().position(|row| row.contains("Read src/parser.rs"));
-        assert!(preamble.is_some() && preamble < read, "{live:#?}");
+        let folded = live.iter().position(|row| row.contains("Worked")).expect("the work, folded");
+        assert!(live.iter().position(|row| row.contains("Fixed.")) > Some(folded + 2), "{live:#?}");
+        assert!(
+            !live.iter().any(|row| row.contains("Read src/parser.rs") || row.contains("I will read the parser first.")),
+            "{live:#?}"
+        );
 
         // The turn's end.
         ui.close_segment();
@@ -10332,6 +10343,7 @@ mod tests {
         ui.flush_fold();
         let said = history(&ui);
         let worked = said.iter().position(|row| row.contains("Worked")).expect("the fold's row");
+        assert_eq!(said[worked..=worked + 2], live[folded..=folded + 2], "the cell is said as it stood");
         assert!(said[worked].contains("2 steps"), "{said:#?}");
         assert!(said[worked + 1].contains("Read 1 file"), "{said:#?}");
         assert!(said[worked + 2].contains("Ran cargo test parser"), "{said:#?}");

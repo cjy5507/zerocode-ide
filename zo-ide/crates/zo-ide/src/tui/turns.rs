@@ -107,6 +107,17 @@ pub struct TurnFold {
     /// it happened: every finished step, and the short texts that led into
     /// them.
     live: Vec<Shown>,
+    /// The steps the viewport shows folded already ([`Self::fold_above_a_text`]).
+    folded: Option<Folded>,
+}
+
+/// Work the viewport shows as the cell it will be said as.
+#[derive(Debug, Clone, Copy)]
+struct Folded {
+    /// How many of the fold's steps the cell says.
+    steps: usize,
+    /// When they folded: the cell's clock stops there.
+    at: Instant,
 }
 
 /// A row of the work so far, as the viewport shows it while the turn runs.
@@ -167,11 +178,40 @@ impl TurnFold {
         self.passing = false;
     }
 
+    /// A text's first words are drawn: the work shown above them folds now,
+    /// into the cell it will be said as, so the text stands from its first
+    /// word on the row the turn says it on. Folded when the text outgrew the
+    /// hold, the steps gave their rows back under the answer being read, and
+    /// it went up by as many: 15 → 11 on 100×30 (t-136394; the person's
+    /// decision of 2026-11-29: the steps fold as the answer starts). What
+    /// folds stays folded for the rest of the turn — a text that turns out
+    /// to lead into a call keeps its row, and the steps after it stand under
+    /// it until the next text folds them in too. With no steps the texts the
+    /// viewport shows go, as the fold would not say them.
+    pub fn fold_above_a_text(&mut self, now: Instant) {
+        if self.live.is_empty() {
+            return;
+        }
+        self.live.clear();
+        if !self.steps.is_empty() {
+            self.folded = Some(Folded { steps: self.steps.len(), at: now });
+        }
+    }
+
+    /// Whether the viewport shows the work as its cell: its head row is the
+    /// cell's, not the working one ([`working_head`]).
+    #[must_use]
+    pub fn is_folded(&self) -> bool {
+        self.folded.is_some()
+    }
+
     /// A tool call follows the held text: it was the call's preamble. The
     /// fold's cell will not say it, but it stays where it stood, quiet, among
     /// the steps the viewport shows — a row a person was reading does not go
     /// away while the turn runs ("보였다 사라졌다", 2026-11-12). Its blank
-    /// rows are left out.
+    /// rows are left out. Work folded above it stays folded (the coordinator's
+    /// choice, m-136446); to unfold it for the call instead, keep `live` in
+    /// [`Self::fold_above_a_text`] and clear `folded` here.
     pub fn preamble_joins_the_work(&mut self) {
         let said = std::mem::take(&mut self.held);
         self.live.extend(
@@ -188,8 +228,14 @@ impl TurnFold {
     }
 
     /// The fold's cell and the held text, in the order they are said; the
-    /// fold is empty afterwards. `now` closes the fold's clock.
+    /// fold is empty afterwards. `now` closes the fold's clock — unless the
+    /// viewport shows every step folded already: the cell is said as it
+    /// stands there, its clock where it stopped.
     pub fn flush(&mut self, width: usize, now: Instant) -> (Vec<Line>, Vec<Line>) {
+        let now = match self.folded.take() {
+            Some(folded) if folded.steps == self.steps.len() => folded.at,
+            _ => now,
+        };
         let cell = cell(&self.steps, width, now);
         self.steps.clear();
         self.live.clear();
@@ -215,20 +261,22 @@ impl TurnFold {
     }
 
     /// Whether a blank row stands above the row at `at`: it opens a text that
-    /// follows a step. The text and the steps under it stay together, and
-    /// one such group stands apart from the next ("너무 붙어있어",
-    /// 2026-11-12).
+    /// follows a step, or the folded cell. The text and the steps under it
+    /// stay together, and one such group stands apart from the next ("너무
+    /// 붙어있어", 2026-11-12).
     fn opens_a_group(&self, at: usize) -> bool {
-        at > 0 && matches!(self.live[at], Shown::Said(_)) && matches!(self.live[at - 1], Shown::Step(_))
+        matches!(self.live[at], Shown::Said(_))
+            && if at == 0 { self.folded.is_some() } else { matches!(self.live[at - 1], Shown::Step(_)) }
     }
 
     /// The viewport's rows for the work so far, in at most `room` rows: each
     /// finished step under the one before it, dim, hung under the look's mark
     /// — a step that follows a text hangs under that text — and the texts
     /// that led into them, a blank row above each text that follows a step.
-    /// Every row stays until the fold is said; when there are more than
-    /// `room`, the newest stay and the first row counts the rest. How many
-    /// steps there are in all is the working row's to say.
+    /// Every row stays until the work folds, and the cell it will be said as
+    /// stands in their place, what follows under it; when there are more
+    /// than `room`, the newest stay and the first row counts the rest. How
+    /// many steps there are in all is the working row's to say.
     ///
     /// `width` is the pane's, not the reading width: a step's row is cut, not
     /// wrapped, and a row cut at the prose column on a pane twice as wide
@@ -237,7 +285,12 @@ impl TurnFold {
     #[must_use]
     pub fn live_rows(&self, width: usize, room: usize) -> Vec<Line> {
         let glyphs = super::style::glyphs();
-        let room = room.max(1);
+        // The folded cell, less the gap row every cell opens with: the
+        // viewport has one of its own.
+        let mut rows: Vec<Line> = self.folded.map_or_else(Vec::new, |folded| {
+            cell(&self.steps[..folded.steps], width, folded.at).into_iter().skip(1).collect()
+        });
+        let room = room.saturating_sub(rows.len()).max(1);
         // What an entry takes: its row, the blank row above one that opens a
         // group, and the row under a failed step that says why.
         let cost = |at: usize| 1 + usize::from(self.opens_a_group(at)) + usize::from(self.says_why(at));
@@ -268,7 +321,6 @@ impl TurnFold {
             kept = pinned.into_iter().filter(|at| *at < earlier).collect();
             kept.sort_unstable();
         }
-        let mut rows = Vec::with_capacity(all.min(room));
         // Whether the row above is one a step hangs under with no mark of
         // its own: another step, or the count of the rows not shown.
         let mut hangs = false;
@@ -1099,6 +1151,38 @@ mod tests {
         let (cell, held) = fold.flush(80, Instant::now());
         assert!(held.is_empty());
         assert!(!plain(&cell).iter().any(|row| row.contains("the fix") || row.contains("parser first")), "{cell:#?}");
+    }
+
+    /// A text's first words fold the work above them: the viewport shows the
+    /// cell the work will be said as. A text that then leads into a call
+    /// stays under it, a gap row above it, and the steps after it hang under
+    /// it until the next text folds them in too — one cell, said as it
+    /// stood, its clock stopped where it folded (t-136394).
+    #[test]
+    fn a_text_folds_the_work_above_it_and_what_folds_stays_folded() {
+        let began = Instant::now();
+        let at = |seconds: u64| began + Duration::from_secs(seconds);
+        let started = |kind: StepKind, verb: &str, target: &str| Step { started: began, ..step(kind, verb, target) };
+        let mut fold = TurnFold::default();
+        fold.take_steps(vec![started(StepKind::Read, "Read", "dates.py"), started(StepKind::Read, "Read", "test_dates.py")]);
+        fold.fold_above_a_text(at(2));
+        let first = plain(&cell(&fold.steps, 80, at(2)));
+        assert!(first[1].contains("Worked for 2s · 2 steps") && first[2].contains("Read 2 files"), "{first:?}");
+        assert_eq!(plain(&fold.live_rows(80, LIVE_ROWS_MAX)), first[1..], "the cell, less its gap row");
+        assert!(fold.take_text(vec![Line::empty(), Line::from_text("• I will add the rule.")]).is_none());
+        fold.text_closed();
+        fold.preamble_joins_the_work();
+        fold.take_steps(vec![started(StepKind::Edit, "Edit", "dates.py")]);
+        let rows = plain(&fold.live_rows(80, LIVE_ROWS_MAX));
+        assert_eq!(rows[..first.len() - 1], first[1..], "{rows:?}");
+        assert_eq!(rows[first.len() - 1..], ["", "• I will add the rule.", "  └ Edit dates.py"], "{rows:?}");
+        fold.fold_above_a_text(at(5));
+        let rows = plain(&fold.live_rows(80, LIVE_ROWS_MAX));
+        assert!(rows[0].contains("Worked for 5s · 3 steps"), "{rows:?}");
+        assert!(!rows.iter().any(|row| row.contains("add the rule")), "the text folded in with the work: {rows:?}");
+        let (said, held) = fold.flush(80, at(9));
+        assert_eq!(plain(&said)[1..], rows[..], "said as it stood, its clock where it stopped");
+        assert!(held.is_empty() && !fold.is_pending() && !fold.is_folded());
     }
 
     /// A step's row is cut at the pane's edge, not at the prose column: on a
