@@ -27,7 +27,9 @@
  *      go when a diagram changes the body's height, which the drawer's own size does not;
  *  10. a short report with two headings never builds an outline: no outline button is added while it stands, in the press
  *      or after it — building one and taking it down in the same frame gave the frame a second layout. A report of little
- *      text that the layout finds longer than two screens still ends with an outline of every heading.
+ *      text that the layout finds longer than two screens still ends with an outline of every heading. Nor does a report of
+ *      about one screen or one just under two screens build one: the press stands an outline in place only for a text that
+ *      ordinary characters make longer than two screens of the default reader (a token's count of characters).
  *
  * Everything in the fixture is synthetic. Every read of the page is defensive (`?.`, `?? null`): on a tree without the
  * change the checks fail at their assertions, one line each, and the suite runs to its end.
@@ -70,6 +72,15 @@ function standPress(page) {
     // A title and two sections around a hundred one-word lines: little text, and more than two screens of the reader.
     const listy = (title) => [`# ${title}`, "", "## 첫 절", "", ...Array.from({ length: 100 }, (unused, at) => `- 줄 ${at}`), "",
       "## 둘째 절", "", words, ""].join("\n");
+    // About one screen of the reader in two dense paragraphs under two headings: more text than the pair, under two screens.
+    const screenful = (title) => `# ${title}\n\n${words.repeat(15)}\n\n## 둘째 절\n\n${words.repeat(15)}\n`;
+    // Just under two screens — about 1.9 — in two sections of one-line paragraphs, more text than the screenful. The lines are
+    // Latin: the window ships its Latin face (Geist) and Hangul falls back to the platform's, so only a Latin line is the same
+    // width on every platform the suite runs on, and a paragraph of one line keeps the body's height its count of lines.
+    const sentence = "Closing the queue drains what is left and returns the count.";
+    const near = (title) => [`# ${title}`, ""].concat([1, 2].flatMap((part) => [
+      `## Part ${part}`, "", ...Array.from({ length: 17 }, () => [sentence, ""]).flat(),
+    ])).join("\n");
     const line = (n) => JSON.stringify({ n, verb: "click", target: "button '저장'", ok: n % 13 !== 0, ms: (n * 37) % 1800 });
     let raw = "";
     for (let n = 0; raw.length < 200 * 1024; n += 1) raw += `${line(n)}\n`;
@@ -92,9 +103,12 @@ function standPress(page) {
     row("r-pair", "report", 15, { bytes: 1_000 });
     row("r-late", "report", 16, { bytes: 20_000 });
     row("r-listy", "report", 17, { bytes: 1_000 });
+    row("r-screen", "report", 18, { bytes: 1_500 });
+    row("r-near", "report", 19, { bytes: 2_200, title: "r-near — just under two screens" });
     const held = (window.__PRESS__ = { rows, missing: new Set(), lists: 0, long, raw, texts: new Map() });
     const bodies = {
       "r-chart": charted, "r-long-1": long, "r-long-2": long, "r-middle": middle, "r-pair": pair, "r-late": late, "r-listy": listy,
+      "r-screen": screenful, "r-near": near,
     };
     for (const one of rows) {
       if (one.kind === "evidence") held.texts.set(one.id, { kind: "text", text: raw, bytes: raw.length, truncated: false });
@@ -605,7 +619,7 @@ export async function testArtifactPress(browser, origin, ok) {
           height: md?.scrollHeight ?? null, twoScreens: drawer && Number.isFinite(screens) ? drawer.clientHeight * screens : null,
         };
       };
-      return { pair: await open("r-pair"), listy: await open("r-listy") };
+      return { pair: await open("r-pair"), listy: await open("r-listy"), screen: await open("r-screen"), near: await open("r-near") };
     });
     ok(
       "a short report with two headings never builds an outline: no outline button is added while it stands, and its press reads no layout",
@@ -619,6 +633,19 @@ export async function testArtifactPress(browser, origin, ok) {
       brief.listy.reader === "r-listy" && typeof brief.listy.height === "number" && brief.listy.height > brief.listy.twoScreens
         && brief.listy.end === true && brief.listy.endItems === brief.listy.heads && brief.listy.reads.length === 0,
       JSON.stringify(brief.listy),
+    );
+    // The short report's check, for the two longer reports that are still under two screens.
+    const builtNone = (one, id) => one.reader === id && one.heads >= 2 && typeof one.height === "number" && one.height <= one.twoScreens
+      && one.added === 0 && one.end === false && one.endItems === 0 && one.reads.length === 0;
+    ok(
+      "a report of about one screen with two headings never builds an outline: no outline button is added while it stands, and its press reads no layout",
+      builtNone(brief.screen, "r-screen"),
+      JSON.stringify(brief.screen),
+    );
+    ok(
+      "a report just under two screens in sections of plain paragraphs never builds an outline: no outline button is added while it stands, and its press reads no layout",
+      builtNone(brief.near, "r-near"),
+      JSON.stringify(brief.near),
     );
     ok("the press suite raised no page error", faults.length === 0, faults.slice(0, 3).join(" | "));
   } finally {
