@@ -68,14 +68,29 @@ test("the run judges no more unlisted red names solo than the release lane does"
   const max = laneMaxSoloJudged(await readFile(new URL("../tools/release/lane.sh", import.meta.url), "utf8"));
   assert(Number.isInteger(max) && max > 0, "lane.sh's own MAX_SOLO_JUDGED");
   const legs = (...counts) => JSON.stringify(Object.fromEntries(counts.map((count, at) => [`unlisted-leg-${at}`, count])));
-  assert.doesNotThrow(() => requireSoloJudgedWithinBound({ outputs: [legs("1", "", "2"), legs("1")], max: 4 }));
-  assert.doesNotThrow(() => requireSoloJudgedWithinBound({ outputs: ["{}", "{}"], max: 4 }));
-  assert.throws(() => requireSoloJudgedWithinBound({ outputs: [legs("1", "2"), legs("2")], max: 4 }), /5 unlisted red names/);
-  for (const count of ["two", "-1", "1.5", " 1"]) {
-    assert.throws(() => requireSoloJudgedWithinBound({ outputs: [legs(count), "{}"], max: 4 }), /is not a count/);
+  const ran = json => ({ json, result: "success" });
+  assert.doesNotThrow(() => requireSoloJudgedWithinBound({ outputs: [ran(legs("1", "", "2")), ran(legs("1"))], max: 4 }));
+  assert.doesNotThrow(() => requireSoloJudgedWithinBound({ outputs: [ran("{}"), ran("{}")], max: 4 }));
+  assert.throws(() => requireSoloJudgedWithinBound({ outputs: [ran(legs("1", "2")), ran(legs("2"))], max: 4 }), /5 unlisted red names/);
+  for (const count of ["two", "-1", "1.5", " 1", 1]) {
+    assert.throws(() => requireSoloJudgedWithinBound({ outputs: [ran(legs(count)), ran("{}")], max: 4 }), /is not a count/);
   }
-  assert.throws(() => requireSoloJudgedWithinBound({ outputs: [legs("1"), undefined], max: 4 }), /outputs are missing/);
+  assert.throws(() => requireSoloJudgedWithinBound({ outputs: [ran(legs("1")), ran(undefined)], max: 4 }), /outputs are missing/);
   assert.throws(() => laneMaxSoloJudged("SOLO_RUNS=3\n"), /names no MAX_SOLO_JUDGED/);
+});
+
+// zo-ide-verify is skipped on a PR that leaves zo alone, and what GitHub hands on as a skipped job's outputs — `{}`
+// or `null` — no document says (t-137362): `null` passes for a skipped job only, and nothing else that is not an object.
+test("only a skipped test job may hand on no outputs", () => {
+  const zo = (json, result) => () =>
+    requireSoloJudgedWithinBound({ outputs: [{ json: "{}", result: "success" }, { json, result }], max: 4 });
+  assert.doesNotThrow(zo("null", "skipped"));
+  assert.doesNotThrow(zo("{}", "skipped"));
+  assert.throws(zo("null", "success"), /a success test job's outputs are not an object: null/);
+  for (const result of ["skipped", "success"]) {
+    assert.throws(zo("", result), SyntaxError);
+    for (const json of ["[]", "[\"1\"]", "3", "\"3\""]) assert.throws(zo(json, result), /outputs are not an object/);
+  }
 });
 
 /* A red verify step passes only through a solo judgment that ran and passed (t-137236). A job whose verify step
@@ -109,6 +124,21 @@ const soloJudgeProblems = workflow => {
       if (!steps.some(step => String(step.run ?? "").includes(`ci-solo-judge.sh ${verb} `) && step.shell === "bash")) {
         problems.push(`${name}: its ${verb} step does not run in bash`);
       }
+    }
+    // What the judgment reads, written before it reads it: when the job began (in pwsh `date +%s` fails, and
+    // solo-time could tell no time left), solo-time's minutes, on a red verify step only and into its outputs, and
+    // the record told the judge step's outcome, so a cancelled judgment is recorded as cancelled (t-137362).
+    if (!steps.some(step => step.run === 'echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"' && step.shell === "bash")) {
+      problems.push(`${name}: no bash step writes when the job began`);
+    }
+    const soloTime = steps.find(step => step.id === "solo-time");
+    if (soloTime?.if !== "steps.verify.outcome == 'failure'" || !/ci-solo-judge\.sh --time .* >> "\$GITHUB_OUTPUT"$/.test(soloTime.run ?? "")) {
+      problems.push(`${name}: solo-time does not write its minutes on a red verify step`);
+    }
+    const record = steps.find(step => String(step.run ?? "").includes("ci-solo-judge.sh --record "));
+    if (record?.if !== "always() && steps.verify.outcome == 'failure'" || !String(record.run).endsWith(' "$JUDGE"') ||
+        record.env?.JUDGE !== "${{ steps.judge.outcome }}") {
+      problems.push(`${name}: the record does not follow every red verify step with the judge step's outcome`);
     }
     const judge = steps.find(step => step.id === "judge");
     if (judge?.if !== "steps.verify.outcome == 'failure'" || !String(judge.run ?? "").includes("ci-solo-judge.sh --judge ")) {
@@ -156,7 +186,17 @@ test("a red verify step passes only through a solo judgment that ran and passed"
   };
   for (const name of judged) {
     const at = (steps, id) => steps.findIndex(step => step.id === id);
+    const started = steps => steps.findIndex(step => String(step.run ?? "").includes("JOB_STARTED="));
+    const record = steps => steps.find(step => String(step.run ?? "").includes("ci-solo-judge.sh --record "));
     const cases = {
+      "the job's start left out": steps => steps.splice(started(steps), 1),
+      "the job's start out of bash": steps => { delete steps[started(steps)].shell; },
+      "solo-time on a green verify step too": steps => { delete steps[at(steps, "solo-time")].if; },
+      "solo-time's minutes not written": steps => {
+        steps[at(steps, "solo-time")].run = steps[at(steps, "solo-time")].run.replace(' >> "$GITHUB_OUTPUT"', "");
+      },
+      "the record on success only": steps => { delete record(steps).if; },
+      "the record not told the judge step's outcome": steps => { delete record(steps).env.JUDGE; },
       "the guard left out": steps => steps.pop(),
       "the guard not last": steps => steps.push({ run: "true" }),
       "the guard on success only": steps => { delete steps.at(-1).if; },

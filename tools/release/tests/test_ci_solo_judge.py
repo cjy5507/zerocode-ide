@@ -1,10 +1,11 @@
 """t-137236: tools/release/ci-solo-judge.sh — a CI test job's red verify step judged as the release lane judges a
 red gate, by `lane.sh --judge-flakes` itself (test_lane.py's JudgeFlakes pins that judgment). These pin what the
 script adds around it: the verify log cut into the lane's entries — a red step with no red recipe, or a recipe with
-no closing line, judges nothing and stays red — the two guards stricter than the lane (an unnamed cargo failure
-beside a named one is red unjudged; a solo run green by running no test of its name is red), each leg's count of
-unlisted names, the time the judge step is given, the record of what the lane said, and the guard that keeps a red
-verify step red unless its judgment ran and passed."""
+no closing line, judges nothing and stays red — the guards stricter than the lane (a red recipe that is neither a
+window harness nor a cargo test run is red unjudged; an unnamed cargo failure beside a named one is red unjudged,
+counted from each test target's own summary; a solo run green without running the test of exactly its name is red),
+each leg's count of unlisted names, the time the judge step is given, the record of what the lane said, and the
+guard that keeps a red verify step red unless its judgment ran and passed."""
 
 import os
 import re
@@ -23,36 +24,63 @@ SCRIPT = REPO / "tools" / "release" / "ci-solo-judge.sh"
 NAME = "mcp_stdio::tests::given_child_exits_then_second_call_succeeds"
 OTHER = "providers::tests::continuous_reasoning_keeps_its_connection"
 GHOST = "ghost::tests::a_name_no_test_has"
+# A test that is there (crates/zerocode-shell/src/codex_queue.rs), named in test_lane.py's own fixtures (FLAKE_ROOT).
+REAL = "codex_queue::tests::installed_codex_starts_and_cleans_an_explicit_worker_sidecar"
+# Part of other tests' names and no test's own, as test_lane.py's fixtures name it: `cargo test a_test` runs those.
+PART = "a_test"
 COLOUR_ERROR = "\x1b[1m\x1b[91merror\x1b[0m"   # cargo's `error` under CI's CARGO_TERM_COLOR=always
 
 
+def running(target):
+    """cargo's line before a test target's own output, in colour as on a CI runner."""
+    return f"\x1b[1m\x1b[92m     Running\x1b[0m {target}\n"
+
+
 def cargo_run(*parts):
-    """One `cargo test --no-fail-fast` recipe's output: PARTS, each a failed target's text, then cargo's own
-    summary of them (in colour, as on a CI runner) and just's last word."""
+    """One `cargo test --no-fail-fast` recipe's output: PARTS, each a failed target's text from cargo's line
+    before it, then cargo's own summary of them (in colour, as on a CI runner) and just's last word."""
     plural = "" if len(parts) == 1 else "s"
     return "".join(parts) + f"{COLOUR_ERROR}: {len(parts)} target{plural} failed:\n" + \
         "".join(f"    `-p x --target-{i}`\n" for i in range(len(parts))) + "error: recipe `test` failed on line 38 with exit code 101\n"
 
 
-def unit_failure(name):
-    """A test binary whose test NAME failed, as cargo_failures prints it, without just's word."""
-    return "".join(line + "\n" for line in receipt_fixture.cargo_failures([name]).splitlines()
-                   if not line.startswith("error: recipe"))
+def unit_failure(name, stdout=""):
+    """A test binary whose test NAME failed, as cargo_failures prints it, without just's word; STDOUT, what
+    the test printed before it panicked (libtest's `---- <name> stdout ----` section)."""
+    lines = receipt_fixture.cargo_failures([name]).splitlines()
+    at = lines.index(f"---- {name} stdout ----") + 1
+    lines[at:at] = stdout.splitlines()
+    return running("unittests src/lib.rs (target/debug/deps/x-0123)") + \
+        "".join(line + "\n" for line in lines if not line.startswith("error: recipe"))
 
 
-DOCTEST_FAILURE = ("running 1 test\ntest src/lib.rs - parse (line 12) ... FAILED\n\nfailures:\n\n"
+DOCTEST_FAILURE = ("\x1b[1m\x1b[92m   Doc-tests\x1b[0m x\n\n"
+                   "running 1 test\ntest src/lib.rs - parse (line 12) ... FAILED\n\nfailures:\n\n"
                    "---- src/lib.rs - parse (line 12) stdout ----\nTest executable failed (exit status: 101).\n\n"
                    "failures:\n    src/lib.rs - parse (line 12)\n\n"
                    "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s\n\n"
                    "error: doctest failed, to rerun pass `-p x --doc`\n")
-DEAD_BINARY = ("running 12 tests\n\nerror: test failed, to rerun pass `-p y --lib`\n\nCaused by:\n"
+DEAD_BINARY = (running("unittests src/lib.rs (target/debug/deps/y-0123)") +
+               "running 12 tests\n\nerror: test failed, to rerun pass `-p y --lib`\n\nCaused by:\n"
                "  process didn't exit successfully: `target/debug/deps/y-0123` (signal: 11, SIGSEGV: invalid memory reference)\n")
-# A Python tool test whose output carries a cargo-shaped `failures:` list (a fixture of the lane's own tests): the
-# lane reads the name in it and judges it solo, where `cargo test <name>` runs no test and ends 0.
-TOOLS_TEST_FAILURE = (f"python3 tools/release/tests/test_x.py\nF.\nFAIL: test_y (__main__.T.test_y)\n"
-                      f"AssertionError: the gate log said:\nfailures:\n    {GHOST}\n\nFAILED (failures=1)\n"
-                      "tools-test: red scripts: tools/release/tests/test_x.py\n"
-                      "error: recipe `tools-test` failed on line 68 with exit code 1\n")
+# What a failed test may print of a libtest run it reads, shaped as crates/zerocode-core/src/evidence_digest/run_log/
+# tests.rs:30 and zo-ide/crates/tools/src/tool_digest.rs:404 hold theirs: a failures list and a FAILED result (then
+# another target's start), or a FAILED result alone. Neither is the summary of the target that printed it.
+STDOUT_LIST = ("assertion `left == right` failed\nfailures:\n    store::tests::a_kind_is_stated\n\n"
+               "test result: FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s\n\n"
+               "running 4 tests\ntest tests::it_reads ... ok\n"
+               "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n")
+STDOUT_RESULT = ("running 3 tests\ntest a ... ok\ntest b ... FAILED\n\nfailures:\n\n---- b stdout ----\n"
+                 "assertion failed: left == right\n\ntest result: FAILED. 2 passed; 1 failed\n")
+
+
+def tools_test_failure(name):
+    """A Python tool test red with a cargo-shaped `failures:` list naming NAME in its output (a fixture of the
+    lane's own tests): the lane reads the name in it and judges it solo."""
+    return (f"python3 tools/release/tests/test_x.py\nF.\nFAIL: test_y (__main__.T.test_y)\n"
+            f"AssertionError: the gate log said:\nfailures:\n    {name}\n\nFAILED (failures=1)\n"
+            "tools-test: red scripts: tools/release/tests/test_x.py\n"
+            "error: recipe `tools-test` failed on line 68 with exit code 1\n")
 
 
 class CiSoloJudge(unittest.TestCase):
@@ -65,8 +93,11 @@ class CiSoloJudge(unittest.TestCase):
         cargo.write_text('#!/bin/sh\necho "$(pwd -P) keychain=${ZO_DISABLE_KEYCHAIN-unset} $*" >> "$(dirname "$0")/calls"\n'
                          'n=$(wc -l < "$(dirname "$0")/calls" | tr -d " ")\n'
                          'if grep -qx "$n" "$(dirname "$0")/red" 2>/dev/null; then echo "test $3 ... FAILED"; exit 101; fi\n'
-                         'if [ "$3" = "%s" ]; then echo "running 0 tests"; echo "test result: ok. 0 passed; 0 failed; 9 filtered out"; exit 0; fi\n'
-                         'echo "test $3 ... ok"\n' % GHOST)
+                         'case $3 in\n'
+                         f'  {GHOST}) echo "running 0 tests"; echo "test result: ok. 0 passed; 0 failed; 9 filtered out"; exit 0 ;;\n'
+                         f'  {PART}) echo "test lane::tests::{PART}_of_another_name ... ok"; echo "test x::is_{PART} ... ok"; exit 0 ;;\n'
+                         'esac\n'
+                         'echo "test $3 ... ok"\n')
         cargo.chmod(0o755)
         self.logs = self.tmp / "solo-judge"
         self.summary = self.tmp / "summary.md"
@@ -176,8 +207,13 @@ class CiSoloJudge(unittest.TestCase):
                 self.assertEqual(self.record()[-1], f"ci-solo-judge end red — {why}")
 
     def test_an_unnamed_cargo_failure_beside_a_named_one_is_red_unjudged(self):
-        for case, run, nameless in (("a doctest", cargo_run(unit_failure(NAME), DOCTEST_FAILURE), 1),
-                                    ("a test binary that died", cargo_run(unit_failure(NAME), DEAD_BINARY), 0)):
+        listed = "store::tests::a_kind_is_stated"   # STDOUT_LIST's name, which the lane reads too
+        for case, run, nameless, names in (
+                ("a doctest", cargo_run(unit_failure(NAME), DOCTEST_FAILURE), 1, [NAME]),
+                ("a test binary that died", cargo_run(unit_failure(NAME), DEAD_BINARY), 0, [NAME]),
+                # The failed test printed a failures list and a FAILED result: one target named all the same.
+                ("a test binary that died, beside a failed test that printed a libtest run",
+                 cargo_run(unit_failure(NAME, STDOUT_LIST), DEAD_BINARY), 0, sorted([NAME, listed]))):
             with self.subTest(case=case):
                 shutil.rmtree(self.logs, ignore_errors=True)
                 out = self.script("--judge", "root", self.verify_log(("test", 101, run)), self.logs)
@@ -185,27 +221,56 @@ class CiSoloJudge(unittest.TestCase):
                 self.assertEqual(self.calls(), [])
                 self.assertEqual(self.record()[-1], "ci-solo-judge end red — refused — an unnamed failure beside a named one, red unjudged:"
                                                     f" test: 2 test targets failed, 1 named a test that runs alone, {nameless} named none;")
-                # The lane alone would judge the named test solo and call the recipe cleared by it.
+                # The lane alone would judge the named tests solo and call the recipe cleared by them.
                 plan = self.lane("--flake-plan", {"test"})
                 self.assertEqual([line for line in plan.stdout.splitlines() if line.startswith(("plan", "real"))],
-                                 [f"plan root\tunlisted\t{NAME}\t{NAME}"], plan.stdout + plan.stderr)
-        with self.subTest(case="a named failure alone"):
+                                 [f"plan root\tunlisted\t{name}\t{name}" for name in names], plan.stdout + plan.stderr)
+        for case, run in (("a named failure alone", cargo_run(unit_failure(NAME))),
+                          # A FAILED result in the failed test's own output is no target of its own.
+                          ("a named failure whose test printed a FAILED result", cargo_run(unit_failure(NAME, STDOUT_RESULT)))):
+            with self.subTest(case=case):
+                shutil.rmtree(self.logs, ignore_errors=True)
+                (self.bin / "calls").unlink(missing_ok=True)
+                out = self.script("--judge", "root", self.verify_log(("test", 101, run)), self.logs)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertEqual(self.calls(), [f"{REPO.resolve()} keychain=unset test --workspace {NAME}"] * 3)
+
+    def test_a_red_recipe_that_is_neither_a_window_harness_nor_a_cargo_test_run_is_red_unjudged(self):
+        # The Python tool tests print cargo-shaped failures lists in their fixtures: part of many tests' names, or
+        # a real test's. Either way the tool test is red unjudged.
+        for name in (PART, REAL):
+            with self.subTest(name=name):
+                shutil.rmtree(self.logs, ignore_errors=True)
+                log = self.verify_log(("test", 0, "ok\n"), ("tools-test", 1, tools_test_failure(name)))
+                out = self.script("--judge", "root", log, self.logs)
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertEqual(self.calls(), [])
+                self.assertEqual(self.record(), ["ci-solo-judge end red — refused — a red recipe that is neither a window"
+                                                 " harness nor a cargo test run, red unjudged: tools-test"])
+        # The lane alone judges the real test solo, its three runs pass, and the broken tool test is cleared.
+        self.assertEqual(self.lane("--judge-flakes", {"tools-test"}).returncode, 0)
+        with self.subTest(case="zo's own cargo test recipes, read from zo's justfile"):
             shutil.rmtree(self.logs, ignore_errors=True)
             (self.bin / "calls").unlink(missing_ok=True)
-            out = self.script("--judge", "root", self.verify_log(("test", 101, cargo_run(unit_failure(NAME)))), self.logs)
+            out = self.script("--judge", "zo", self.verify_log(("stray-zo", 101, cargo_run(unit_failure(NAME)))), self.logs)
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             self.assertEqual(len(self.calls()), 3)
 
-    def test_a_solo_run_green_by_running_no_test_of_its_name_is_red(self):
-        out = self.script("--judge", "root", self.verify_log(("tools-test", 1, TOOLS_TEST_FAILURE)), self.logs)
-        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
-        self.assertEqual(self.calls(), [f"{REPO.resolve()} keychain=unset test --workspace {GHOST}"] * 3)
-        lines = self.record()
-        self.assertRegex(lines[0], rf"^ci-solo-judge no-test 0/3 \d+s root unlisted {re.escape(GHOST)}$")
-        self.assertEqual(lines[1:], ["ci-solo-judge end red — refused — a solo run green by running no test of its name"])
-        self.assertFalse(self.output.exists(), "a red leg names no count")
-        # The lane alone calls the same three runs green.
-        self.assertEqual(self.lane("--judge-flakes", {"tools-test"}).returncode, 0)
+    def test_a_solo_run_green_without_the_test_of_exactly_its_name_is_red(self):
+        # A name no test has runs nothing; a name that is part of others runs those and none of its own.
+        for name in (GHOST, PART):
+            with self.subTest(name=name):
+                shutil.rmtree(self.logs, ignore_errors=True)
+                (self.bin / "calls").unlink(missing_ok=True)
+                out = self.script("--judge", "root", self.verify_log(("test", 101, cargo_run(unit_failure(name)))), self.logs)
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertEqual(self.calls(), [f"{REPO.resolve()} keychain=unset test --workspace {name}"] * 3)
+                lines = self.record()
+                self.assertRegex(lines[0], rf"^ci-solo-judge no-test 0/3 \d+s root unlisted {re.escape(name)}$")
+                self.assertEqual(lines[1:], ["ci-solo-judge end red — refused — a solo run green by running no test of its name"])
+                self.assertFalse(self.output.exists(), "a red leg names no count")
+                # The lane alone calls the same three runs green.
+                self.assertEqual(self.lane("--judge-flakes", {"test"}).returncode, 0)
 
     def test_the_judge_step_gets_what_the_job_leaves_after_the_steps_behind_it(self):
         now = int(time.time())

@@ -18,17 +18,22 @@
 #                        LOGS/entry.<n>.<r>.log, then `lane.sh --judge-flakes` over them in this
 #                        checkout, cargo building where the recipes built, no wait for a calm machine
 #                        (the runner is the job's alone), the window harness in one browser as the
-#                        recipe ran it. Its rc is the lane's: 0 when every red name passed — with two
+#                        recipe ran it. Its rc is the lane's: 0 when every red name passed — with
 #                        guards beside the lane, stricter than it (the lane is left as it is; its own
-#                        fix is a task after the 1.1.181 release). Before it: a red recipe whose cargo
-#                        says more test targets failed than its `failures:` lists named tests the lane
-#                        can run alone — a doctest, a test binary that died — is red unjudged, as is
-#                        a `failures:` list that named none; an unnamed failure never hides behind a
-#                        named one. After it: a cargo name passes only when each of its solo runs ran
-#                        a test of that name (`test <path> ... ok`), since a name that matches nothing
-#                        runs nothing and is green to cargo. A green judgment with $GITHUB_OUTPUT set
-#                        writes `unlisted-$SOLO_LEG=<n>`, its unlisted names (none without SOLO_LEG:
-#                        red), so package-verification holds the run's sum to the lane's bound.
+#                        fix is a task after the 1.1.181 release). Before it: only a red window harness
+#                        (`<harness>-browser-test`) or a red recipe whose body in the lane's justfile
+#                        runs `cargo test` goes to the lane — any other red recipe (the Python tool
+#                        tests, a lint) is red unjudged, whatever names its output carries; and a red
+#                        recipe whose cargo says more test targets failed than there are targets whose
+#                        own `failures:` list named tests the lane can run alone — a doctest, a test
+#                        binary that died — is red unjudged, as is a target whose list named none; an
+#                        unnamed failure never hides behind a named one. After it: a cargo name passes
+#                        only when each of its solo runs ran the test of exactly that name (`test
+#                        <path> ... ok`), since a name that matches nothing runs nothing and is green
+#                        to cargo, and one that is part of other names runs those. A green judgment
+#                        with $GITHUB_OUTPUT set writes `unlisted-$SOLO_LEG=<n>`, its unlisted names
+#                        (none without SOLO_LEG: red), so package-verification holds the run's sum to
+#                        the lane's bound.
 #   --plan LANE LOG LOGS the same entries, and the lane's plan of them (lane.sh --flake-plan): what
 #                        --judge would run, run nothing.
 #   --record LOGS [JUDGE]  one line per failure name in the job's log, and a table of them in
@@ -98,23 +103,43 @@ case ${1-} in
     # The lane calls a judgment with nothing red green: a red step with no red recipe stays red here.
     printf '%s\n' "$entries" | awk 'NF && $3 != 0 { red = 1 } END { exit !red }' \
       || { say "refused — the verify step failed, but no recipe of its log did"; end 1; }
+    # Only a red recipe the lane judges by its tests' names goes to it: a window harness (`<harness>-browser-test`,
+    # as failed_tests reads one) or one whose body in this lane's justfile runs `cargo test`. The lane reads a
+    # cargo-shaped `failures:` list in any recipe's output, and the Python tool tests print such lists naming
+    # tests that are real: judged solo, those pass and would clear the broken tool test (t-137362).
+    justfile=$TOP/justfile; [ "$lane" = root ] || justfile=$TOP/zo-ide/justfile
+    cargo=$(awk '
+      { sub(/\r$/, "") }
+      /^[A-Za-z0-9_-]/ && !/:=/ && /:/ { recipe = $1; sub(/:.*/, "", recipe); next }
+      /^[^ \t]/ { recipe = ""; next }
+      recipe != "" && !/^[ \t]*#/ && /(^|[^A-Za-z0-9_-])cargo[ \t]+test([ \t]|$)/ { printf " %s", recipe }
+    ' "$justfile") || { say "refused — cannot read the recipes of $justfile"; end 1; }
+    untested=$(printf '%s\n' "$entries" | awk -v cargo="$cargo " '
+      NF && $3 != 0 && $2 !~ /^[a-z]+-browser-test$/ && !index(cargo, " " $2 " ") { printf " %s", $2 }')
+    [ -z "$untested" ] || { say "refused — a red recipe that is neither a window harness nor a cargo test run, red unjudged:$untested"; end 1; }
     set --
     while read -r e_lane e_recipe e_rc e_file; do set -- "$@" "$e_lane" "$e_recipe" "$e_rc" "$e_file"; done <<< "$entries"
-    # Before the lane: a red recipe's cargo failures, each test target that failed against the `failures:`
-    # lists that named a test in the lane's own form (failed_tests: `^    <path>$`). cargo ends a run
+    # Before the lane: a red recipe's cargo failures, each test target that failed, against the targets whose
+    # `failures:` list named a test in the lane's own form (failed_tests: `^    <path>$`). cargo ends a run
     # --no-fail-fast with `error: <n> target(s) failed:` (CI's in colour: CARGO_TERM_COLOR=always), else
-    # says `error: test failed, to rerun pass …` of each.
+    # says `error: test failed, to rerun pass …` of each. A target's output follows cargo's own `Running …` or
+    # `Doc-tests …` line, and of it only the last `failures:` list and the last `test result:` are libtest's
+    # summary: libtest prints them after each failed test's captured output, which may hold text of that
+    # very shape — a failures list, a FAILED result, `running <n> tests` (t-137362).
     hidden=
     while [ $# -gt 0 ]; do
       [ "$3" = 0 ] || hidden=$hidden$(awk -v recipe="$2" '
         BEGIN { colour = sprintf("%c", 27) "\\[[0-9;]*m" }
+        function settle() { if (red) { if (names) named++; else nameless++ } red = 0; names = 0; open = 0 }
         { gsub(colour, "") }
+        /^ +(Running|Doc-tests) / { settle(); next }
         /^failures:$/ { open = 1; names = 0; next }
         open && /^    [A-Za-z0-9_:]+$/ { names++; next }
-        open && /^test result: FAILED/ { if (names) named++; else nameless++; open = 0; next }
+        open && NF { open = 0 }
+        /^test result: / { red = /^test result: FAILED/ }
         /^error: [0-9]+ targets? failed:$/ { many = $2 }
         /^error: (test|doctest) failed, to rerun pass / { one++ }
-        END { failed = many != "" ? many : one + 0
+        END { settle(); failed = many != "" ? many : one + 0
               if (nameless || failed > named + 0)
                 printf " %s: %d test targets failed, %d named a test that runs alone, %d named none;", recipe, failed, named, nameless }
       ' "$4")
@@ -127,13 +152,14 @@ case ${1-} in
     rc=${PIPESTATUS[0]}
     [ "$rc" = 0 ] || end "$rc"
     # After the lane: each cargo unit (`unit <lane> <unit>`, AT its place among its gate's units, as the
-    # lane names its runs' logs) green only where every solo run ran a test of its name.
+    # lane names its runs' logs) green only where every solo run ran the test of exactly its name: cargo's
+    # filter is a substring, so a name inside other names runs those and none of its own (t-137362).
     empty=$(awk '/^runs [0-9]+$/ { runs = $2 }
                  /^unit (root|zo) / { l = $2; u = substr($0, length(l) + 7); at[l]++; if (u !~ /^(ui|harness):/) print l, at[l], runs, u }' "$OUT" |
       while read -r u_lane u_at u_runs u_name; do
         run=1
         while [ "$run" -le "$u_runs" ]; do
-          awk -v name="$u_name" '{ sub(/\r$/, "") } /^test .* \.\.\. ok$/ && index($0, name) { ran = 1 } END { exit !ran }' \
+          awk -v name="$u_name" '{ sub(/\r$/, "") } $0 == "test " name " ... ok" { ran = 1 } END { exit !ran }' \
             "$LOGS/solo.$u_lane.$u_at.$run.log" 2>/dev/null || { echo "$u_lane $u_name in solo run $run"; break; }
           run=$(( run + 1 ))
         done
