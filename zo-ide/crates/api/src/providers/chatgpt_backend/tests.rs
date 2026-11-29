@@ -2184,6 +2184,25 @@ fn backoff_grows_then_caps() {
     assert!(client.backoff_for_attempt(40).is_err());
 }
 
+/// The time scale of this file's stall tests (t-136206). Each one's windows, gaps, backoffs and
+/// bounds are written at scale 1 and multiplied by this, so every test keeps its own ratios and
+/// claims what it claimed. The fake backend of each test runs on the client's own runtime thread:
+/// a runner that does not schedule that thread for longer than a test's margin (its window less
+/// its gap) cuts a stream whose server never stopped. At scale 1 the tightest margins were about
+/// 80 ms (continuous reasoning) and 90 ms (scene F), and failed CI runs recorded overruns of about
+/// 110 ms (scene F) and 220 ms (scene E, 2026-11-19).
+const STALL_SCALE: u64 = 5;
+
+/// `ms` milliseconds at scale 1, on the stall tests' scale.
+const fn stall_ms(ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(ms * STALL_SCALE)
+}
+
+/// [`stall_ms`] as a window setting takes it: whole milliseconds.
+fn stall_env(ms: u64) -> String {
+    stall_ms(ms).as_millis().to_string()
+}
+
 /// A transport that sends only SSE comments is alive at the socket layer but
 /// has made no model progress. Those keep-alives must not postpone the startup
 /// deadline; the uncommitted request is safe to restart exactly once here.
@@ -2201,15 +2220,15 @@ async fn response_header_stall_is_bounded_before_stream_construction() {
         let mut scratch = [0u8; 1024];
         let _ = socket.read(&mut scratch).await;
         // Accept the request but never send an HTTP status line or headers.
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        tokio::time::sleep(stall_ms(5_000)).await;
     });
 
     let idle_key = super::CHATGPT_STREAM_IDLE_TIMEOUT_ENV;
     let startup_key = super::CHATGPT_STARTUP_NO_PROGRESS_TIMEOUT_ENV;
     let restore_idle = std::env::var(idle_key).ok();
     let restore_startup = std::env::var(startup_key).ok();
-    std::env::set_var(idle_key, "100");
-    std::env::set_var(startup_key, "1000");
+    std::env::set_var(idle_key, stall_env(100));
+    std::env::set_var(startup_key, stall_env(1000));
 
     let client = super::ChatGptBackendClient::new("token", None)
         .with_base_url(format!("http://{addr}"));
@@ -2234,7 +2253,7 @@ async fn response_header_stall_is_bounded_before_stream_construction() {
         "the shorter byte-idle budget should classify the header stall: {error}"
     );
     assert!(
-        started.elapsed() < std::time::Duration::from_millis(800),
+        started.elapsed() < stall_ms(800),
         "header timeout must fire without waiting for the server task"
     );
 }
@@ -2269,7 +2288,7 @@ async fn keepalive_only_stream_restarts_at_startup_progress_deadline() {
                 if first.flush().await.is_err() {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio::time::sleep(stall_ms(20)).await;
             }
         });
 
@@ -2298,13 +2317,13 @@ async fn keepalive_only_stream_restarts_at_startup_progress_deadline() {
 
     let startup_key = super::CHATGPT_STARTUP_NO_PROGRESS_TIMEOUT_ENV;
     let restore = std::env::var(startup_key).ok();
-    std::env::set_var(startup_key, "150");
+    std::env::set_var(startup_key, stall_env(150));
     let client = super::ChatGptBackendClient::new("token", None)
         .with_base_url(format!("http://{addr}"))
         .with_retry_policy(
             1,
-            std::time::Duration::from_millis(10),
-            std::time::Duration::from_millis(20),
+            stall_ms(10),
+            stall_ms(20),
         );
     let mut stream = client
         .stream_message(&request(vec![InputMessage::user_text("hi")], None, None))
@@ -2363,8 +2382,8 @@ async fn continuous_reasoning_is_progress_and_keeps_its_connection() {
             ).as_bytes())
             .await
             .unwrap();
-        // Forty reasoning summary deltas, 20 ms apart: eight windows of
-        // reasoning with no gap longer than one window.
+        // Forty reasoning summary deltas a fifth of the window apart (20 ms at
+        // scale 1): eight windows of reasoning with no gap longer than one window.
         for _ in 0..40 {
             first
                 .write_all(concat!(
@@ -2374,7 +2393,7 @@ async fn continuous_reasoning_is_progress_and_keeps_its_connection() {
                 .await
                 .unwrap();
             first.flush().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::sleep(stall_ms(20)).await;
         }
         first
             .write_all(concat!(
@@ -2393,20 +2412,20 @@ async fn continuous_reasoning_is_progress_and_keeps_its_connection() {
 
     let startup_key = super::CHATGPT_STARTUP_NO_PROGRESS_TIMEOUT_ENV;
     let restore_startup = std::env::var(startup_key).ok();
-    std::env::set_var(startup_key, "100");
+    std::env::set_var(startup_key, stall_env(100));
     let client = super::ChatGptBackendClient::new("token", None)
         .with_base_url(format!("http://{addr}"))
         .with_retry_policy(
             1,
-            std::time::Duration::from_millis(10),
-            std::time::Duration::from_millis(20),
+            stall_ms(10),
+            stall_ms(20),
         );
     let mut stream = client
         .stream_message(&request(vec![InputMessage::user_text("hi")], None, None))
         .await
         .expect("open stream");
 
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let outcome = tokio::time::timeout(stall_ms(5_000), async {
         let mut text = String::new();
         while let Some(event) = stream.next_event().await? {
             if let StreamEvent::ContentBlockDelta(delta) = event {
@@ -2468,7 +2487,7 @@ async fn stalled_precommit_stream_restarts_and_recovers() {
         // accepting the client's restart (real HTTP servers accept both
         // concurrently).
         let first_holder = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            tokio::time::sleep(stall_ms(5_000)).await;
             drop(first);
         });
 
@@ -2493,18 +2512,18 @@ async fn stalled_precommit_stream_restarts_and_recovers() {
         second.write_all(head.as_bytes()).await.unwrap();
         second.write_all(body.as_bytes()).await.unwrap();
         second.flush().await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(stall_ms(50)).await;
         first_holder.abort();
     });
 
     // Sub-second idle budget so the stalled connection trips quickly.
-    std::env::set_var(super::CHATGPT_STREAM_IDLE_TIMEOUT_ENV, "300");
+    std::env::set_var(super::CHATGPT_STREAM_IDLE_TIMEOUT_ENV, stall_env(300));
     let client = super::ChatGptBackendClient::new("token", None)
         .with_base_url(format!("http://{addr}"))
         .with_retry_policy(
             3,
-            std::time::Duration::from_millis(10),
-            std::time::Duration::from_millis(50),
+            stall_ms(10),
+            stall_ms(50),
         );
 
     let request = MessageRequest {
@@ -2642,7 +2661,7 @@ async fn restart_budget_exhaustion_is_structural() {
                 .unwrap();
             conn.flush().await.unwrap();
             holders.push(tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                tokio::time::sleep(stall_ms(600)).await;
                 drop(conn);
             }));
         }
@@ -2651,13 +2670,13 @@ async fn restart_budget_exhaustion_is_structural() {
         }
     });
 
-    std::env::set_var(super::CHATGPT_STREAM_IDLE_TIMEOUT_ENV, "300");
+    std::env::set_var(super::CHATGPT_STREAM_IDLE_TIMEOUT_ENV, stall_env(300));
     let client = super::ChatGptBackendClient::new("token", None)
         .with_base_url(format!("http://{addr}"))
         .with_retry_policy(
             1,
-            std::time::Duration::from_millis(10),
-            std::time::Duration::from_millis(50),
+            stall_ms(10),
+            stall_ms(50),
         );
     let request = MessageRequest {
         messages: vec![InputMessage::user_text("hi")],
@@ -3174,7 +3193,7 @@ async fn stalled_stream_after_reasoning_prefix_restarts_and_recovers() {
         first.write_all(first_body.as_bytes()).await.unwrap();
         first.flush().await.unwrap();
         let first_holder = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            tokio::time::sleep(stall_ms(5_000)).await;
             drop(first);
         });
 
@@ -3198,17 +3217,17 @@ async fn stalled_stream_after_reasoning_prefix_restarts_and_recovers() {
         second.write_all(head.as_bytes()).await.unwrap();
         second.write_all(second_body.as_bytes()).await.unwrap();
         second.flush().await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(stall_ms(50)).await;
         first_holder.abort();
     });
 
-    std::env::set_var(super::CHATGPT_STREAM_IDLE_TIMEOUT_ENV, "300");
+    std::env::set_var(super::CHATGPT_STREAM_IDLE_TIMEOUT_ENV, stall_env(300));
     let client = super::ChatGptBackendClient::new("token", None)
         .with_base_url(format!("http://{addr}"))
         .with_retry_policy(
             3,
-            std::time::Duration::from_millis(10),
-            std::time::Duration::from_millis(50),
+            stall_ms(10),
+            stall_ms(50),
         );
 
     let request = MessageRequest {
@@ -3272,7 +3291,7 @@ async fn mid_stream_restart_invokes_retry_notice_callback() {
         first.write_all(first_body.as_bytes()).await.unwrap();
         first.flush().await.unwrap();
         let first_holder = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            tokio::time::sleep(stall_ms(5_000)).await;
             drop(first);
         });
 
@@ -3296,17 +3315,17 @@ async fn mid_stream_restart_invokes_retry_notice_callback() {
         second.write_all(head.as_bytes()).await.unwrap();
         second.write_all(second_body.as_bytes()).await.unwrap();
         second.flush().await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(stall_ms(50)).await;
         first_holder.abort();
     });
 
-    std::env::set_var(super::CHATGPT_STREAM_IDLE_TIMEOUT_ENV, "300");
+    std::env::set_var(super::CHATGPT_STREAM_IDLE_TIMEOUT_ENV, stall_env(300));
     let client = super::ChatGptBackendClient::new("token", None)
         .with_base_url(format!("http://{addr}"))
         .with_retry_policy(
             3,
-            std::time::Duration::from_millis(10),
-            std::time::Duration::from_millis(50),
+            stall_ms(10),
+            stall_ms(50),
         );
 
     let request = MessageRequest {
@@ -4924,11 +4943,13 @@ fn only_response_level_events_are_progress() {
 // production's ratio (120 s of 240 s) as SCENE_CEILING. A bundle is a run of
 // failed attempts with no response-level event between them. The `eprintln!`
 // lines are the measurements the report quotes; run with `--nocapture`.
+// Every time below is at scale 1 times [`STALL_SCALE`]; the numbers in these
+// comments are at scale 1.
 
 /// The production stall window (240 s), scaled down for these scenes.
-const SCENE_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
+const SCENE_WINDOW: std::time::Duration = stall_ms(300);
 /// The production bundle ceiling (120 s), at the same ratio to the window.
-const SCENE_CEILING: std::time::Duration = std::time::Duration::from_millis(150);
+const SCENE_CEILING: std::time::Duration = stall_ms(150);
 /// Slack on a scene's expected duration: scheduler and socket overhead.
 ///
 /// What it must stay under is the gap between the end a scene asserts and the
@@ -4939,16 +4960,16 @@ const SCENE_CEILING: std::time::Duration = std::time::Duration::from_millis(150)
 /// run ended 201.4 ms in, under a load of 34 to 66, and the same scene reached
 /// 191 ms at a load of 28 (2026-11-16; alone it takes 152 to 155 ms). The
 /// backoff scene is judged by the pause it chose instead (2026-11-28).
-const SCENE_SLACK: std::time::Duration = std::time::Duration::from_millis(100);
+const SCENE_SLACK: std::time::Duration = stall_ms(100);
 const _: () = assert!(
     SCENE_SLACK.as_millis() < SCENE_CEILING.as_millis(),
     "a slack of a whole ceiling could not tell a scene's end from the end it rules out"
 );
 /// A reconnect backoff four ceilings long: even its lowest jitter outlasts the bundle, so a
 /// scene can show what a pause the bundle cannot afford does to the turn's end.
-const SCENE_LONG_BACKOFF: std::time::Duration = std::time::Duration::from_millis(600);
+const SCENE_LONG_BACKOFF: std::time::Duration = stall_ms(600);
 /// Upper bound on one scene. A scene that reaches it has hung.
-const SCENE_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+const SCENE_LIMIT: std::time::Duration = stall_ms(20_000);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SceneWire {
@@ -4976,7 +4997,7 @@ fn keep_alives(count: usize, every: std::time::Duration) -> SceneScript {
 
 /// Keep-alives and no events for about two windows, so the stall fires first.
 fn silent_connection() -> SceneScript {
-    keep_alives(100, std::time::Duration::from_millis(20))
+    keep_alives(100, stall_ms(20))
 }
 
 fn in_progress_beats(count: usize, every: std::time::Duration) -> SceneScript {
@@ -5114,10 +5135,7 @@ fn scene_client(addr: std::net::SocketAddr, wire: SceneWire) -> super::ChatGptBa
     scene_client_backing_off(
         addr,
         wire,
-        (
-            std::time::Duration::from_millis(1),
-            std::time::Duration::from_millis(2),
-        ),
+        (stall_ms(1), stall_ms(2)),
     )
 }
 
@@ -5503,9 +5521,11 @@ async fn check_a_model_that_makes_no_progress_is_stopped_after_two_cuts(
         "the request ends after two windows, before a third could pass: {elapsed:?}"
     );
     let said = error.to_string();
+    // The words give a wait of a second or more in whole seconds: the window
+    // (300 ms at scale 1, 1.5 s on this scale) reads "1s".
     assert!(
         said.contains(
-            "gpt-5.6-sol made no progress for 0.3s, so zo cut the request (2/2) \
+            "gpt-5.6-sol made no progress for 1s, so zo cut the request (2/2) \
              and stopped sending it;"
         ),
         "the stop names the model, the wait and the cut: {said}"
@@ -5644,7 +5664,7 @@ async fn reasoning_summary_deltas_keep_one_connection_alive_sse() {
 /// How long a quiet-stretch scene stays quiet before its notice: under the
 /// window its in-progress beats keep open, so the notice comes on the first
 /// connection, long before the answer.
-const SCENE_QUIET: std::time::Duration = std::time::Duration::from_millis(150);
+const SCENE_QUIET: std::time::Duration = stall_ms(150);
 
 /// The notices one quiet stretch raises (t-71285): `response.created`, the
 /// `opening` frames, `response.in_progress` beats a third of a window apart
@@ -5809,7 +5829,7 @@ async fn progress_closes_the_bundle_so_a_later_failure_gets_a_fresh_one_sse() {
         std::time::Duration::ZERO,
         SceneBeat::Event(frames[0].clone()),
     )];
-    second.extend(keep_alives(9, std::time::Duration::from_millis(20)));
+    second.extend(keep_alives(9, stall_ms(20)));
     second.extend(server_error_connection());
     let scripts = vec![silent_connection(), second, answer("fresh bundle after progress")];
     let (text, error, connections, elapsed) = run_scene(SceneWire::Sse, scripts).await;
