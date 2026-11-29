@@ -445,6 +445,7 @@ export async function testArtifactPress(browser, origin, ok) {
       const held = window.__PRESS__;
       const view = artifactsView();
       const drawer = view?.querySelector(".artifacts-drawer") ?? null;
+      const strip = view?.querySelector(".artifact-outline") ?? null;
       const reader = () => view?.querySelector(".artifacts-detail")?.dataset.artifactId ?? null;
       const seen = {};
       // Both long reports' texts are held by now, so a press stands the new body in its own microtasks: no frame stands
@@ -460,6 +461,10 @@ export async function testArtifactPress(browser, origin, ok) {
       seen.readerAfterScroll = reader();
       selectArtifact(view, "r-long-1");
       await held.settle();
+      // A person can only jump in the outline they see: r-long-1's, which stands once its last blocks have. Until then the
+      // press keeps the strip hidden with r-long-2's buttons, whose headings left the document — a jump there lands at 0.
+      // `settle` reads the reader before the press has stood the new body, so it can come back before that outline does.
+      for (let beat = 0; beat < 240 && strip?.hidden !== false; beat += 1) await new Promise((next) => requestAnimationFrame(next));
       seen.topBeforeJump = drawer?.scrollTop ?? null;
       // The person jumps to a section in the outline and presses another card before the next frame.
       view?.querySelectorAll(".artifact-outline-list button")[12]?.click();
