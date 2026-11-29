@@ -1266,6 +1266,30 @@ async function testOrbitCamera(browser, origin, ok) {
         && settled.rafs === 0 && settled.frames === 0,
       JSON.stringify({ dragged, glided, stood, settled, standsWithinMs: still.waitedMs, standsSettled: still.settled }));
 
+    /* 선 판에 손이 오르면 줄일 움직임이 없다 — 멈춤은 그림 없이 선다(t-136469). 전에는 멈춤이 곧게
+     * 줄어드는 몇 장(첫 장은 흐른 시간 0)이 바뀌지 않는 그림을 청했다: 한 장이 0.2초인 러너에서 카메라가
+     * 선 뒤에 손이 라벨에 닿으면 그 장들이 위 시험의 500 ms 셈에 들어가 시험이 졌다(11-20 macOS 작업
+     * 136159994330: rafs 1, frames 2, paused). */
+    const tag = await page.evaluate(() => document.querySelector('#board-view [data-orbit-key^="agent:"]')?.dataset.orbitKey);
+    await page.mouse.move(1, 1);
+    await page.evaluate((timeout) => {
+      window.__ORBIT_HOLD_CAMERA__(ORBIT.camera.yaw, ORBIT.camera.pitch);
+      const state = window.__ORBIT_STATE__();
+      return window.__UNTIL__(() => !window.__ORBIT__().running && state.hold === 1,
+        "the 3D view standing with no hand on it", timeout);
+    }, ORBIT_ACTION_MS);
+    const unheld = await page.evaluate(() => ({ rafs: window.__ORBIT_RAFS__, frames: window.__ORBIT__().frames }));
+    await page.hover(`[data-orbit-key="${tag}"]`, { force: true, timeout: ORBIT_ACTION_MS });
+    const handed = await page.evaluate(async ({ timeout, from }) => {
+      const state = window.__ORBIT_STATE__();
+      await window.__UNTIL__(() => state.hold === 0 && !window.__ORBIT__().running, "the hand's stop", timeout);
+      const now = window.__ORBIT__();
+      return { rafs: window.__ORBIT_RAFS__ - from.rafs, frames: now.frames - from.frames, paused: now.paused };
+    }, { timeout: ORBIT_ACTION_MS, from: unheld });
+    ok("a hand on a label of a 3D view that stands still asks no frames",
+      handed.paused === true && handed.rafs === 0 && handed.frames === 0, JSON.stringify(handed));
+    await page.mouse.move(1, 1);
+
     /* 미끄러지는 판에 초점이 들면 판은 멈추고, 멈춘 판은 rAF 0이다 — 손이 라벨에 오른 판과 같다. main d24f65d6c의
      * macOS CI(작업 127718187994)에서는 놓은 손 밑으로 이름표가 미끄러져 와 판이 멈춘 채(paused), 줄어드는
      * 미끄러짐의 빠르기만을 위해 그림을 청했다(rafs 1, frames 2). 초점은 손의 자리와 달리 라벨이 움직여도 남는다.
