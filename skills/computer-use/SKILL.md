@@ -247,16 +247,23 @@ row's `reason` says which of four. Take them in this order:
 
 - `no_window`: the app, window or pane was not found. Find it again first
   (`list-windows`, `zerocode-browser tabs`), then walk again.
-- `empty_tree`: it stood with nothing a look numbers (a canvas grid, a
-  remote screen). Look by its picture (`observe --app <app> --ocr`) and
-  press by point (`click --mark N --look <id>` on an OCR mark, `click --app
-  <app> --x X --y Y`), or go as a person does through the app's own name
-  box and keys: the box, the address, `press-key Enter`, the value,
-  `press-key Enter`. On a work browser tab the same two roads are
-  `zerocode-browser type <pane> <name-box css> B3`, `zerocode-browser
-  press <pane> enter`, `type` into the formula bar, `press <pane> enter`;
-  or `screenshot <pane>`, `click <pane> --at X,Y` on the cell's pixels,
-  then `press` its keys and `enter`.
+- `empty_tree`: a canvas grid or remote screen may have no numbered controls.
+  Use `observe --app <app> --ocr`, then `click --mark N --look <id>` on an
+  OCR mark or `click --app <app> --x X --y Y` at the point. In a desktop
+  grid, focus the name box for the address and the cell editor for the whole
+  value or formula. Use `set-value` for a writable field. Press Enter to confirm.
+
+  ```text
+  zerocode-computer type-text --app <app> --text 'A6'
+  zerocode-computer press-key --app <app> --key Enter
+  zerocode-computer type-text --app <app> --text '=SUM(A1:A5)'
+  zerocode-computer press-key --app <app> --key Enter
+  ```
+
+  On a work browser tab, select the cell with `zerocode-browser type <pane>
+  <name-box css> A6` then `zerocode-browser press <pane> enter`, or with
+  `screenshot <pane>` then `click <pane> --at X,Y`. Use `type` for the
+  whole value in the formula bar and `press <pane> enter` to confirm.
 - `look_timeout`: the look ran out of time. Look once more, once.
 - `look_refused`: a door refused the look; the row's `refusal` is the
   door's own code (`workspace_actor_required`, `permission_denied`, …).
@@ -354,6 +361,9 @@ A missing permission, a reset and the Windows differences are in `permissions-wi
 One line per verb; `a | b` names alternative verbs, each its own command. The flags, answers and traps of each group are in the file named at its head.
 
 ### One app's window — `app-and-desktop.md`
+
+`press-key`, `key` and `hold-key` send key positions through the active
+input source. With Korean input, Latin letter keys produce Hangul.
 
 ```text
 zerocode-computer list-apps --json                                    # bundle ids to use

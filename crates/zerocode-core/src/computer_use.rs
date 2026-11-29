@@ -5912,6 +5912,7 @@ fn validate_hotkey(key: &str) -> Result<(), String> {
 /// safety workflow; `--help` carries the vocabulary.
 #[must_use]
 pub fn usage() -> String {
+    const KEY_POSITION_HELP: &str = "    sends a key position through the active input source. With Korean input, Latin letter keys produce Hangul.";
     let text = [
         "zerocode-computer — inspect and operate local desktop apps",
         "  --background: macOS app/window-scoped input; no activation, shared pointer, clipboard or desktop fallback",
@@ -5940,7 +5941,9 @@ pub fn usage() -> String {
         "  zerocode-computer scroll --app <app> (--element-index N|--x X --y Y [--window-frame x,y,w,h]) --direction <up|down|left|right> [--json]",
         "  zerocode-computer drag --app <app> (--from-element-index N --to-element-index N|--from-x X --from-y Y --to-x X --to-y Y [--window-frame x,y,w,h]) [--json]",
         "  zerocode-computer type-text --app <app> (--text text|--text-stdin) [--json]",
+        "    send the whole cell value or formula, e.g. --text '=SUM(A1:A5)'. Use set-value for a writable field. Confirm the edit with press-key --app <app> --key Enter.",
         "  zerocode-computer press-key --app <app> --key <key|modifier+key> [--json] (combinations run as hotkey)",
+        KEY_POSITION_HELP,
         "  zerocode-computer hotkey --app <app> --key <modifier+key> [--json]",
         "  zerocode-computer paste-text --app <app> (--text text|--text-stdin) [--json]",
         "  zerocode-computer set-value --app <app> --element-index N (--value text|--value-stdin) [--json]",
@@ -5955,7 +5958,9 @@ pub fn usage() -> String {
         "  zerocode-computer mouse-scroll --x X --y Y [--dx N] [--dy N] [--json]",
         "  zerocode-computer cursor-position [--json]",
         "  zerocode-computer key --key <key|modifier+key> [--json]",
+        KEY_POSITION_HELP,
         "  zerocode-computer hold-key --key <key> --ms N [--json]",
+        KEY_POSITION_HELP,
         "  zerocode-computer type (--text text|--text-stdin) [--json]",
         "  zerocode-computer wait --ms N [--settle] [--json]",
         "    --settle ends it once what the act before it painted has held still (a batch adds it to a wait after an act)",
@@ -11776,6 +11781,38 @@ mod tests {
         assert!(
             said.contains("the whole manual: zerocode-computer --help"),
             "{said}"
+        );
+    }
+
+    #[test]
+    fn the_grid_example_writes_the_formula_as_text_and_only_presses_enter() {
+        let (_, fallback) = include_str!("../../../skills/computer-use/SKILL.md")
+            .split_once("- `empty_tree`:")
+            .expect("the grid fallback");
+        let grid = fallback.split("\n- ").next().unwrap();
+        let formula = "=SUM(A1:A5)";
+        let mut typed_formula = false;
+        let mut confirmed_formula = false;
+        for line in grid
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("zerocode-computer "))
+        {
+            let argv = crate::launch::split_command_line(line).expect("the example's arguments");
+            let cmd = parse_command(&argv).expect("a valid grid command");
+            assert!(cmd.params["app"].is_string(), "name the grid's app: {line}");
+            match cmd.method {
+                ComputerMethod::TypeText => typed_formula = cmd.params["text"] == formula,
+                ComputerMethod::SetValue => typed_formula = cmd.params["value"] == formula,
+                ComputerMethod::PressKey => {
+                    assert_eq!(cmd.params["key"], "Enter", "only press Enter: {line}");
+                    confirmed_formula |= typed_formula;
+                }
+                _ => panic!("write the value as text and use Enter to confirm: {line}"),
+            }
+        }
+        assert!(
+            confirmed_formula,
+            "write the whole formula, then confirm it"
         );
     }
 
