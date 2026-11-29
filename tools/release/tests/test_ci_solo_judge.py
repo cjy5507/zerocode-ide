@@ -28,6 +28,15 @@ GHOST = "ghost::tests::a_name_no_test_has"
 REAL = "codex_queue::tests::installed_codex_starts_and_cleans_an_explicit_worker_sidecar"
 # Part of other tests' names and no test's own, as test_lane.py's fixtures name it: `cargo test a_test` runs those.
 PART = "a_test"
+# A `#[should_panic]` test (crates/zerocode-pty/src/screen_row.rs): libtest passes it as `test <name> - should panic ... ok`.
+PANICS = "screen_row::tests::ink_past_a_claimed_reach_is_caught_in_debug_builds"
+# A justfile whose recipe `words` names `cargo test` only in quoted words and comments — as the root justfile's
+# pre-handin hints do — and runs it nowhere; `runs` runs it past a NAME=value.
+WORDS_JUSTFILE = ('words:\n'
+                  '    hint="fix the FAILED names above, then rerun one: cargo test -p x <name>"; echo "$hint"\n'
+                  "    python3 tools/x.py 'cargo test' # then: cargo test\n"
+                  'runs:\n'
+                  '    RUST_LOG=debug cargo test --workspace --no-fail-fast\n')
 COLOUR_ERROR = "\x1b[1m\x1b[91merror\x1b[0m"   # cargo's `error` under CI's CARGO_TERM_COLOR=always
 
 
@@ -72,6 +81,9 @@ STDOUT_LIST = ("assertion `left == right` failed\nfailures:\n    store::tests::a
                "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n")
 STDOUT_RESULT = ("running 3 tests\ntest a ... ok\ntest b ... FAILED\n\nfailures:\n\n---- b stdout ----\n"
                  "assertion failed: left == right\n\ntest result: FAILED. 2 passed; 1 failed\n")
+# …then an indented `Running {` of its own, as `{:#?}` prints crates/zerocode-shell/src/orchestration.rs's
+# PaneTurn::Running: no target starts there.
+RUNNING = "    Running {\n        heard: Instant { t: 7 },\n    }\n"
 
 
 def tools_test_failure(name):
@@ -96,6 +108,7 @@ class CiSoloJudge(unittest.TestCase):
                          'case $3 in\n'
                          f'  {GHOST}) echo "running 0 tests"; echo "test result: ok. 0 passed; 0 failed; 9 filtered out"; exit 0 ;;\n'
                          f'  {PART}) echo "test lane::tests::{PART}_of_another_name ... ok"; echo "test x::is_{PART} ... ok"; exit 0 ;;\n'
+                         f'  {PANICS}) echo "test $3 - should panic ... ok"; exit 0 ;;\n'
                          'esac\n'
                          'echo "test $3 ... ok"\n')
         cargo.chmod(0o755)
@@ -103,8 +116,8 @@ class CiSoloJudge(unittest.TestCase):
         self.summary = self.tmp / "summary.md"
         self.output = self.tmp / "github-output"
 
-    def script(self, *args, **env):
-        return subprocess.run([BASH, posix(SCRIPT), *map(str, args)], capture_output=True, text=True, timeout=60,
+    def script(self, *args, at=SCRIPT, **env):
+        return subprocess.run([BASH, posix(at), *map(str, args)], capture_output=True, text=True, timeout=60,
                               env={**os.environ, "HOME": str(self.tmp), "PATH": f"{self.bin}:{os.environ['PATH']}",
                                    "GITHUB_STEP_SUMMARY": str(self.summary), "GITHUB_OUTPUT": str(self.output),
                                    "SOLO_LEG": "macos-latest-cargo", **env})
@@ -213,7 +226,10 @@ class CiSoloJudge(unittest.TestCase):
                 ("a test binary that died", cargo_run(unit_failure(NAME), DEAD_BINARY), 0, [NAME]),
                 # The failed test printed a failures list and a FAILED result: one target named all the same.
                 ("a test binary that died, beside a failed test that printed a libtest run",
-                 cargo_run(unit_failure(NAME, STDOUT_LIST), DEAD_BINARY), 0, sorted([NAME, listed]))):
+                 cargo_run(unit_failure(NAME, STDOUT_LIST), DEAD_BINARY), 0, sorted([NAME, listed])),
+                ("a test binary that died, beside a failed test that printed a FAILED list and an indented Running",
+                 cargo_run(unit_failure(NAME, f"failures:\n    {listed}\n\ntest result: FAILED. 10 passed; 1 failed\n" + RUNNING),
+                           DEAD_BINARY), 0, sorted([NAME, listed]))):
             with self.subTest(case=case):
                 shutil.rmtree(self.logs, ignore_errors=True)
                 out = self.script("--judge", "root", self.verify_log(("test", 101, run)), self.logs)
@@ -227,7 +243,9 @@ class CiSoloJudge(unittest.TestCase):
                                  [f"plan root\tunlisted\t{name}\t{name}" for name in names], plan.stdout + plan.stderr)
         for case, run in (("a named failure alone", cargo_run(unit_failure(NAME))),
                           # A FAILED result in the failed test's own output is no target of its own.
-                          ("a named failure whose test printed a FAILED result", cargo_run(unit_failure(NAME, STDOUT_RESULT)))):
+                          ("a named failure whose test printed a FAILED result", cargo_run(unit_failure(NAME, STDOUT_RESULT))),
+                          ("a named failure whose test printed a FAILED result and an indented Running",
+                           cargo_run(unit_failure(NAME, "test result: FAILED. 2 passed; 1 failed\n" + RUNNING)))):
             with self.subTest(case=case):
                 shutil.rmtree(self.logs, ignore_errors=True)
                 (self.bin / "calls").unlink(missing_ok=True)
@@ -255,6 +273,30 @@ class CiSoloJudge(unittest.TestCase):
             out = self.script("--judge", "zo", self.verify_log(("stray-zo", 101, cargo_run(unit_failure(NAME)))), self.logs)
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             self.assertEqual(len(self.calls()), 3)
+
+    def test_a_recipe_that_names_cargo_test_only_in_words_is_no_cargo_test_run(self):
+        # A checkout of its own, this script and the lane as they are, its justfile WORDS_JUSTFILE.
+        top = self.tmp / "checkout"
+        top.mkdir()
+        (top / "tools").symlink_to(REPO / "tools")
+        (top / "justfile").write_text(WORDS_JUSTFILE)
+        script = top / "tools" / "release" / "ci-solo-judge.sh"
+        out = self.script("--judge", "root", self.verify_log(("words", 1, tools_test_failure(REAL))), self.logs, at=script)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.record()[-1], "ci-solo-judge end red — refused — a red recipe that is neither a window"
+                                            " harness nor a cargo test run, red unjudged: words")
+        with self.subTest(case="a recipe that runs cargo test past a NAME=value"):
+            shutil.rmtree(self.logs)
+            out = self.script("--judge", "root", self.verify_log(("runs", 101, cargo_run(unit_failure(NAME)))), self.logs, at=script)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertEqual(self.calls(), [f"{top.resolve()} keychain=unset test --workspace {NAME}"] * 3)
+
+    def test_a_should_panic_test_passes_by_its_own_line(self):
+        out = self.script("--judge", "root", self.verify_log(("test", 101, cargo_run(unit_failure(PANICS)))), self.logs)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(len(self.calls()), 3)
+        self.assertRegex(self.record()[0], rf"^ci-solo-judge passed 3/3 \d+s root unlisted {re.escape(PANICS)}$")
 
     def test_a_solo_run_green_without_the_test_of_exactly_its_name_is_red(self):
         # A name no test has runs nothing; a name that is part of others runs those and none of its own.

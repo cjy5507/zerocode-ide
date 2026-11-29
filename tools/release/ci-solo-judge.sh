@@ -106,13 +106,18 @@ case ${1-} in
     # Only a red recipe the lane judges by its tests' names goes to it: a window harness (`<harness>-browser-test`,
     # as failed_tests reads one) or one whose body in this lane's justfile runs `cargo test`. The lane reads a
     # cargo-shaped `failures:` list in any recipe's output, and the Python tool tests print such lists naming
-    # tests that are real: judged solo, those pass and would clear the broken tool test (t-137362).
+    # tests that are real: judged solo, those pass and would clear the broken tool test (t-137362). Only a
+    # `cargo test` where a command stands counts — a line's start, or after `&&`, `||` or `;`, past just's `@`
+    # and any `NAME=value` — once quoted words and a comment are gone: a hint's words name it too.
     justfile=$TOP/justfile; [ "$lane" = root ] || justfile=$TOP/zo-ide/justfile
-    cargo=$(awk '
+    cargo=$(awk -v q="'" '
       { sub(/\r$/, "") }
       /^[A-Za-z0-9_-]/ && !/:=/ && /:/ { recipe = $1; sub(/:.*/, "", recipe); next }
       /^[^ \t]/ { recipe = ""; next }
-      recipe != "" && !/^[ \t]*#/ && /(^|[^A-Za-z0-9_-])cargo[ \t]+test([ \t]|$)/ { printf " %s", recipe }
+      recipe != "" {
+        line = $0; gsub(/"[^"]*"/, "", line); gsub(q "[^" q "]*" q, "", line); sub(/(^|[ \t])#.*/, "", line)
+        if (line ~ /(^|&&|\|\||;)[ \t]*@?([A-Za-z_][A-Za-z0-9_]*=[^ \t]*[ \t]+)*cargo[ \t]+test([ \t]|$)/) printf " %s", recipe
+      }
     ' "$justfile") || { say "refused — cannot read the recipes of $justfile"; end 1; }
     untested=$(printf '%s\n' "$entries" | awk -v cargo="$cargo " '
       NF && $3 != 0 && $2 !~ /^[a-z]+-browser-test$/ && !index(cargo, " " $2 " ") { printf " %s", $2 }')
@@ -122,17 +127,18 @@ case ${1-} in
     # Before the lane: a red recipe's cargo failures, each test target that failed, against the targets whose
     # `failures:` list named a test in the lane's own form (failed_tests: `^    <path>$`). cargo ends a run
     # --no-fail-fast with `error: <n> target(s) failed:` (CI's in colour: CARGO_TERM_COLOR=always), else
-    # says `error: test failed, to rerun pass …` of each. A target's output follows cargo's own `Running …` or
-    # `Doc-tests …` line, and of it only the last `failures:` list and the last `test result:` are libtest's
-    # summary: libtest prints them after each failed test's captured output, which may hold text of that
-    # very shape — a failures list, a FAILED result, `running <n> tests` (t-137362).
+    # says `error: test failed, to rerun pass …` of each. A target's output follows cargo's own line for it, its
+    # word right-aligned to twelve columns — `     Running <target> (<binary>)`, `   Doc-tests <crate>` — and
+    # of it only the last `failures:` list and the last `test result:` are libtest's summary: libtest prints
+    # them after each failed test's captured output, which may hold text of that very shape — a failures
+    # list, a FAILED result, `running <n> tests`, an indented `Running {` (t-137362).
     hidden=
     while [ $# -gt 0 ]; do
       [ "$3" = 0 ] || hidden=$hidden$(awk -v recipe="$2" '
         BEGIN { colour = sprintf("%c", 27) "\\[[0-9;]*m" }
         function settle() { if (red) { if (names) named++; else nameless++ } red = 0; names = 0; open = 0 }
         { gsub(colour, "") }
-        /^ +(Running|Doc-tests) / { settle(); next }
+        /^     Running [^ ].* \([^()]+\)$/ || /^   Doc-tests [A-Za-z0-9_-]+$/ { settle(); next }
         /^failures:$/ { open = 1; names = 0; next }
         open && /^    [A-Za-z0-9_:]+$/ { names++; next }
         open && NF { open = 0 }
@@ -153,13 +159,14 @@ case ${1-} in
     [ "$rc" = 0 ] || end "$rc"
     # After the lane: each cargo unit (`unit <lane> <unit>`, AT its place among its gate's units, as the
     # lane names its runs' logs) green only where every solo run ran the test of exactly its name: cargo's
-    # filter is a substring, so a name inside other names runs those and none of its own (t-137362).
+    # filter is a substring, so a name inside other names runs those and none of its own (t-137362). A
+    # `#[should_panic]` test passes as `test <name> - should panic ... ok`.
     empty=$(awk '/^runs [0-9]+$/ { runs = $2 }
                  /^unit (root|zo) / { l = $2; u = substr($0, length(l) + 7); at[l]++; if (u !~ /^(ui|harness):/) print l, at[l], runs, u }' "$OUT" |
       while read -r u_lane u_at u_runs u_name; do
         run=1
         while [ "$run" -le "$u_runs" ]; do
-          awk -v name="$u_name" '{ sub(/\r$/, "") } $0 == "test " name " ... ok" { ran = 1 } END { exit !ran }' \
+          awk -v name="$u_name" '{ sub(/\r$/, "") } $0 == "test " name " ... ok" || $0 == "test " name " - should panic ... ok" { ran = 1 } END { exit !ran }' \
             "$LOGS/solo.$u_lane.$u_at.$run.log" 2>/dev/null || { echo "$u_lane $u_name in solo run $run"; break; }
           run=$(( run + 1 ))
         done
