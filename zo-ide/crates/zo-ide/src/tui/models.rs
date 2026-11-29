@@ -413,7 +413,9 @@ mod tests {
     /// 별칭이 여럿인 정규 id 도 한 줄이어야 한다.
     #[test]
     fn every_row_is_a_distinct_credentialled_model() {
-        let rows = choices("");
+        // Registry refusals have their own labels and coverage. A local
+        // Antigravity login must not change this catalog/deduplication check.
+        let rows = super::choices_with("", None, super::AntigravityList::NoLogin, &|_| api::AuthRoute::Auto);
         assert!(!rows.is_empty(), "anthropic rows are always available");
         let mut seen: Vec<&str> = Vec::new();
         for row in &rows {
