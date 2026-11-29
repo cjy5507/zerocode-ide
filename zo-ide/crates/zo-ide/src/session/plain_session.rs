@@ -44,9 +44,7 @@ use crate::session_registry::{
 /// 시작 effort — zo-cli 와 동일(`High`).
 pub const DEFAULT_EFFORT: Effort = Effort::High;
 
-/// 내부 병렬 에이전트 툴. zerocode-IDE 의 오케스트레이션(원장·워커 패인)이 그
-/// 역할을 맡으므로 이 프런트엔드에서는 기본으로 끈다.
-pub const SPAWN_FAMILY_TOOLS: &[&str] = &["Agent", "SpawnMultiAgent", "Workflow", "Task"];
+pub use core_types::tool_names::SPAWN_FAMILY_TOOLS;
 
 #[must_use]
 pub fn is_spawn_family_tool(name: &str) -> bool {
@@ -2072,10 +2070,9 @@ impl PlainSession {
     }
 
     pub(crate) fn helpers_available(&self) -> bool {
-        !self.disable_spawn_family && ["Agent", "SpawnMultiAgent", "Workflow"].iter().any(|name| {
-            !self.runtime.tool_executor().tool_registry().is_tool_disabled(name)
-                && self.allowed_tools.as_ref().is_none_or(|allowed| allowed.iter().any(|item| item.eq_ignore_ascii_case(name)))
-        })
+        if self.disable_spawn_family { return false; }
+        let denied = self.runtime.tool_executor().tool_registry().disabled_tool_names();
+        tools::ToolOffer::new(self.allowed_tools.as_ref(), Some(&denied)).reaches_delegation()
     }
 
     pub(crate) fn apply_model_setup(&mut self, choice: &ModelSetup) -> Result<(), Box<dyn std::error::Error>> {

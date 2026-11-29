@@ -470,11 +470,6 @@ fn log_prompt_boot_component(label: &str, started: std::time::Instant) {
     }
 }
 
-/// The tools each tool-teaching static section is about. A section is sent only
-/// to a session that reaches one of its tools ([`PromptToolReach`]). The skill
-/// tools also decide the Response Style Contract's bullet that sends the model
-/// to `Skill` before it writes a page.
-const DELEGATION_TOOLS: &[&str] = &["Agent", "SpawnMultiAgent", "Workflow"];
 const CLARIFICATION_TOOLS: &[&str] = &["AskUserQuestion"];
 const SKILL_TOOLS: &[&str] = &["Skill", "skill_load", "skill_search"];
 const MEMORY_TOOLS: &[&str] = &["MemoryWrite"];
@@ -514,10 +509,10 @@ impl PromptToolReach {
     /// Ask `reaches` about each tool the prompt teaches or speaks of.
     #[must_use]
     pub fn from_fn(reaches: impl Fn(&str) -> bool) -> Self {
-        let unreached = [DELEGATION_TOOLS, CLARIFICATION_TOOLS, SKILL_TOOLS, MEMORY_TOOLS, POWERSHELL_TOOLS]
-            .into_iter()
-            .flatten()
-            .copied()
+        let unreached = core_types::tool_names::delegation_tools().chain(
+            [CLARIFICATION_TOOLS, SKILL_TOOLS, MEMORY_TOOLS, POWERSHELL_TOOLS]
+                .into_iter().flatten().copied(),
+        )
             .filter(|&tool| !reaches(tool))
             .collect();
         Self { unreached, ledger_unreached: false }
@@ -530,8 +525,8 @@ impl PromptToolReach {
         self
     }
 
-    fn reaches_any(&self, tools: &[&str]) -> bool {
-        tools.iter().any(|tool| !self.unreached.contains(*tool))
+    fn reaches_any(&self, tools: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
+        tools.into_iter().any(|tool| !self.unreached.contains(tool.as_ref()))
     }
 }
 
@@ -682,7 +677,7 @@ impl SystemPromptBuilder {
         sections.push(get_default_coding_harness_section());
         sections.push(get_grounding_in_code_section());
         sections.push(get_simple_doing_tasks_section(profile.finish_rule));
-        if self.tool_reach.reaches_any(DELEGATION_TOOLS) {
+        if self.tool_reach.reaches_any(core_types::tool_names::delegation_tools()) {
             sections.push(
                 if self.mode == PromptMode::Autonomous && self.tool_reach.ledger_unreached {
                     get_solo_delegation_section()
