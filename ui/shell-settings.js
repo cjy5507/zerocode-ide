@@ -764,6 +764,11 @@ function applyWorkflowSettingsSnapshot(snapshot, first) {
  * the settings' own variables hold the script's defaults, not the person's
  * choices (`standPaneConversation` waits for it, t-82038 r1 P3-1). */
 let settingsSnapshotApplied = false;
+/* The settings document this window last put on screen, as its JSON: opening
+ * Settings paints what the window holds and then re-reads storage, and an
+ * answer that is this very document again has nothing new to paint
+ * (t-136469 — every open painted the whole of Settings twice). */
+let settingsAppliedJson = null;
 
 function applySettingsSnapshot(snapshot) {
   if (snapshot === null || typeof snapshot !== "object") return false;
@@ -815,10 +820,14 @@ function applySettingsSnapshot(snapshot) {
   if (revision !== null) settingsRevision = Math.max(settingsRevision, revision);
   settingsHydrated = true;
   invalidateSettingsSearchIndex();
+  settingsAppliedJson = JSON.stringify(snapshot);
   return true;
 }
 
-async function fetchSettingsSnapshot({ reportError = false } = {}) {
+async function fetchSettingsSnapshot({ reportError = false, opening = false } = {}) {
+  // Any read but an open's own asks for storage on screen again, so until an
+  // answer is painted an open cannot take the screen for that document.
+  if (!opening) settingsAppliedJson = null;
   try {
     return await invoke("settings_snapshot");
   } catch (error) {
@@ -866,7 +875,12 @@ async function refreshSettingsSnapshot(options = {}) {
       settingsMutationsInFlight === 0 &&
       settingsMutationEpoch === mutationEpoch
     ) {
-      applySettingsSnapshot(snapshot);
+      // The open has just painted the document this window holds. Every other
+      // read repaints even an unchanged answer: that is how a refused field
+      // shows its stored value again.
+      if (!options.opening || JSON.stringify(snapshot) !== settingsAppliedJson) {
+        applySettingsSnapshot(snapshot);
+      }
     } else {
       // A full document read across optimistic work cannot own the screen.
       // Remember one canonical read instead; the last mutation to settle (or
@@ -11266,7 +11280,7 @@ function setSettingsOpen(on, focus = null) {
     // Reopening settings is a storage read, not a repaint of whatever this
     // webview last remembers. One full snapshot refreshes every preference,
     // including values committed by another window while this page was shut.
-    void refreshSettingsSnapshot({ reportError: true });
+    void refreshSettingsSnapshot({ reportError: true, opening: true });
     settingsKeysForcePaint = true;
     try {
       paintSettingsKeys();
