@@ -10714,6 +10714,69 @@ mod tests {
         assert!(!working(&shown), "the item's words are drawn, the row stands aside: {shown:#?}");
     }
 
+    /// What is said after the answer's words is newer than they are, and the
+    /// working row is back in the frame that shows it: an error, a notice, a
+    /// result no call announced, and the housekeeping word only the working
+    /// row carries — a context trim said while the row stood aside was not
+    /// read until the next words (t-135806, the second review).
+    #[test]
+    fn the_working_row_comes_back_for_what_is_said_after_the_words() {
+        use crate::tui::test_screen::TestScreen;
+        use runtime::message_stream::types::ToolResultBody;
+        use runtime::message_stream::{NotificationRoad, SystemLevel};
+        let working = |rows: &[String]| rows.iter().any(|row| row.contains("to interrupt"));
+        let ids = BlockIdGen::default();
+        let trim = "Context trim · cleared 3 old results";
+        let cases = [
+            (
+                "an error",
+                RenderBlock::System {
+                    id: ids.next(),
+                    level: SystemLevel::Error,
+                    text: "the provider refused the request".to_string(),
+                },
+                "the provider refused the request",
+            ),
+            (
+                "a notice",
+                RenderBlock::Notification {
+                    id: ids.next(),
+                    title: "zo".to_string(),
+                    body: "the build is green".to_string(),
+                    level: SystemLevel::Info,
+                    road: NotificationRoad::Window,
+                },
+                "the build is green",
+            ),
+            (
+                "a result no call announced",
+                RenderBlock::ToolResult {
+                    id: ids.next(),
+                    tool_call_id: ToolCallId("toolu_unannounced".to_string()),
+                    is_error: false,
+                    body: ToolResultBody::Text { content: "unannounced output\n".to_string(), truncated: false },
+                },
+                "unannounced output",
+            ),
+            (
+                "housekeeping",
+                RenderBlock::System { id: ids.next(), level: SystemLevel::Housekeeping, text: trim.to_string() },
+                trim,
+            ),
+        ];
+        for (what, block, says) in cases {
+            let mut ui = marks_turn();
+            let mut screen = TestScreen::new(80, 24);
+            ui.block(RenderBlock::TextDelta { id: ids.next(), text: "The words come first.".to_string(), done: false });
+            let shown = painted(&mut ui, &mut screen);
+            assert!(!working(&shown), "{what}: the words stand and the row stands aside: {shown:#?}");
+            ui.block(block);
+            let shown = painted(&mut ui, &mut screen);
+            assert!(shown.iter().any(|row| row.contains(says)), "{what} is on screen: {shown:#?}");
+            assert!(working(&shown), "{what} is newer than the words and the working row is not back: {shown:#?}");
+        }
+    }
+
     /// An answer's line shows in the live rows from its first word, and its
     /// newline moves it into the transcript without a frame in which a row
     /// of it is missing or stands twice — a short line and one that wraps
