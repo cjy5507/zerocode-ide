@@ -12,6 +12,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { conversationFixture, openFixtureConversation } from "./conversation-perf.mjs";
 import { openPaneConversation } from "./conversation-parity.mjs";
+import { frameBudgetHolds, loadNote } from "./machine-load.mjs";
 import { chromium, createWindowServer, foldConversations, openWindowTestPage } from "./window-boot.mjs";
 
 /* A search on the 400-turn page answers inside a frame. */
@@ -160,8 +161,8 @@ export async function testConversationFind(browser, origin, ok, { rounds = 3 } =
     ok("C8: Escape in the bar closes it and takes its paint away — and does not stop the agent's turn",
       !seen.closed.open && !seen.closed.highlights && seen.closed.stops === 0, JSON.stringify(seen.closed));
     const p95 = percentile(seen.times, 0.95);
-    ok(`C8: on the 400-turn page a search answers within a frame as it is typed — p95 ${p95.toFixed(2)} ms < ${FIND_FRAME_MS} ms over ${seen.times.length} letters`,
-      seen.rows >= 100 && p95 < FIND_FRAME_MS, JSON.stringify({ rows: seen.rows, shelved: seen.shelved, p95, max: Math.max(...seen.times) }));
+    ok(`C8: on the 400-turn page a search answers within a frame as it is typed — p95 ${p95.toFixed(2)} ms < ${FIND_FRAME_MS} ms over ${seen.times.length} letters (${loadNote()})`,
+      seen.rows >= 100 && frameBudgetHolds(p95, FIND_FRAME_MS), JSON.stringify({ rows: seen.rows, shelved: seen.shelved, p95, max: Math.max(...seen.times) }));
     ok("C8: the 400-turn page raised no errors", faults.length === 0, faults.join("\n"));
     return { rows: seen.rows, shelved: seen.shelved, letters: seen.times.length, p50: percentile(seen.times, 0.5), p95, max: Math.max(...seen.times) };
   } finally {

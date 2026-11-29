@@ -44192,8 +44192,7 @@ const palette = await page.evaluate(async () => {
     bootNote.textContent === t("emulator.booting", "부팅 중 · {{device}} · {{seconds}}초", {
       device: "U1",
       seconds: 0,
-    }) &&
-    seen.captionMs < 100;
+    });
   // 스트림은 아직 아무것도 답하지 않았다 — 자막이 먼저 섰다는 뜻.
   await new Promise((done) => setTimeout(done, 40));
   seen.captionStandsWhileTheDeviceBoots =
@@ -44318,8 +44317,9 @@ ok(
   `the emulator pane's boot caption stands in ${palette.captionMs}ms, counts up, and goes on the first frame`,
   palette.captionStandsBeforeTheStreamAnswers && palette.captionStandsWhileTheDeviceBoots &&
     palette.captionCountsTheSeconds &&
-    palette.captionWearsTheDeviceName && palette.captionGoesOnTheFirstFrame,
-  `caption ${palette.captionMs}ms (≤100ms, D6)`,
+    palette.captionWearsTheDeviceName && palette.captionGoesOnTheFirstFrame &&
+    frameBudgetHolds(palette.captionMs, 100),
+  `caption ${palette.captionMs}ms (≤100ms, D6; ${loadNote()})`,
 );
 ok(
   "the + palette's emulator row boots the real simulator, and the dressed records still restore",

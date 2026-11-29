@@ -9,6 +9,7 @@
  */
 
 import { endRun } from "./end-run.mjs";
+import { loadNote } from "./machine-load.mjs";
 import { PLATFORM_OVERRIDE, reportedPlatformScript, TEST_PLATFORM } from "./test-platform.mjs";
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
@@ -16678,18 +16679,22 @@ await test("maximal Settings fixture stays within p95 budgets and creates no lon
     const fixture = await maximalSettingsFixture(qualityPage, backend.snapshot());
     const performance = await measureSettingsPerformance(qualityPage, fixture, panes);
     const failures = performanceFailures(performance);
+    // The load the budgets were judged under, or the note that they were not (machine-load.mjs): the numbers stay in
+    // the report and on the passing line on every runner.
+    const load = loadNote();
     await writeQualityReport({
       version: 1,
       platform: process.platform,
       viewport: SETTINGS_QUALITY_SPEC.viewport,
       generated_at: new Date().toISOString(),
+      load,
       performance,
     });
     assertEqual(failures.overBudget, [], "Settings p95 performance budget exceeded");
     assertEqual(failures.longTasks, [], "Settings produced browser long tasks");
-    return Object.entries(performance.operations)
+    return `${Object.entries(performance.operations)
       .map(([name, result]) => `${name} p95=${result.p95_ms}ms/${result.budget_ms}ms`)
-      .join(", ");
+      .join(", ")}, long_tasks=${performance.long_tasks.length} (${load})`;
   } finally {
     await qualityPage.close();
   }
