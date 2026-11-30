@@ -1137,6 +1137,14 @@ async fn a_post_the_bridge_held_too_long_is_made_again_under_the_same_id() {
 /// A bridge that holds every post is tried exactly as `hook_tries` lays out,
 /// and the hook ends inside its budget whatever the bridge does — and inside
 /// the timeout the agent kills its hooks at.
+///
+/// The hook is timed in two parts, split where the bridge has read its first
+/// post (t-136471). What the script does before it — reading stdin, sourcing
+/// the endpoint file — is no try and no pause of the plan, so it is held to
+/// the margin the agent's timeout keeps for it (`HOOK_TIMEOUT_MARGIN`), and
+/// the posts from there to the plan. On CI's macOS runner each of the plan's
+/// five waits ends about 0.1 s late, so a stall of half a second before the
+/// first post failed a hook whose posts kept their plan.
 #[cfg_attr(
     not(unix),
     ignore = "the hook script is /bin/sh dialect; Windows installs the .cmd script instead"
@@ -1144,7 +1152,8 @@ async fn a_post_the_bridge_held_too_long_is_made_again_under_the_same_id() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bridge_that_holds_every_post_costs_the_hook_its_budget_and_no_more() {
     for agent in [AgentKind::Claude, AgentKind::Codex] {
-        let (posts, took) = post_to_a_bridge_that_holds_all(agent, "UserPromptSubmit").await;
+        let (posts, took, before_posting) =
+            post_to_a_bridge_that_holds_all(agent, "UserPromptSubmit").await;
         let tries = zerocode_hookd::hook_tries(agent);
         assert!(tries.len() > 1, "{agent:?} is never tried again");
         assert_eq!(posts, tries.len(), "{agent:?}");
@@ -1162,8 +1171,17 @@ async fn a_bridge_that_holds_every_post_costs_the_hook_its_budget_and_no_more() 
             "{agent:?}: {tries:?}"
         );
         assert!(
-            took < laid_out + std::time::Duration::from_secs(1),
-            "{agent:?} held its agent {took:?}"
+            before_posting < zerocode_hookd::HOOK_TIMEOUT_MARGIN,
+            "{agent:?} held its agent {before_posting:?} before its first post"
+        );
+        let posting = took - before_posting;
+        assert!(
+            posting < laid_out + std::time::Duration::from_secs(1),
+            "{agent:?} held its agent {posting:?} from its first post"
+        );
+        assert!(
+            took < zerocode_hookd::install::hook_timeout(agent),
+            "{agent:?} held its agent {took:?}, past the timeout it kills its hooks at"
         );
     }
     // Whatever an agent is posted again on, its posts leave its own hook
@@ -1200,7 +1218,7 @@ async fn only_the_prompt_event_of_a_receipt_carrying_agent_is_posted_again() {
         (AgentKind::Codex, "PostToolUse"),
         (AgentKind::Copilot, "UserPromptSubmit"),
     ] {
-        let (posts, took) = post_to_a_bridge_that_holds_all(agent, event).await;
+        let (posts, took, _) = post_to_a_bridge_that_holds_all(agent, event).await;
         assert_eq!(posts, 1, "{agent:?} {event} was posted again");
         assert!(took < once, "{agent:?} {event} held its agent {took:?}");
     }
@@ -1208,11 +1226,12 @@ async fn only_the_prompt_event_of_a_receipt_carrying_agent_is_posted_again() {
 }
 
 /// Posts a hook of `agent`'s on `event` to a bridge that holds every post:
-/// how many reached it, and how long the hook held its agent.
+/// how many reached it, how long the hook held its agent, and how much of
+/// that went before the bridge had read its first post.
 async fn post_to_a_bridge_that_holds_all(
     agent: AgentKind,
     event: &'static str,
-) -> (usize, std::time::Duration) {
+) -> (usize, std::time::Duration, std::time::Duration) {
     let dir = tempfile::tempdir().expect("tempdir");
     install_hook_scripts(dir.path()).expect("install");
     let script = dir.path().join(format!("{}-hook.sh", agent.slug()));
@@ -1225,17 +1244,26 @@ async fn post_to_a_bridge_that_holds_all(
         (env_var::COPILOT_EVENT, event.to_string()),
     ];
     let started = std::time::Instant::now();
-    let output = tokio::task::spawn_blocking(move || run_script(&script, &env, PROMPT_SUBMIT))
-        .await
-        .expect("join");
-    let took = started.elapsed();
+    let running = tokio::task::spawn_blocking(move || run_script(&script, &env, PROMPT_SUBMIT));
+    // A hook that never posts waits out its agent's timeout here, and its
+    // count says so.
+    let first = tokio::time::timeout(
+        zerocode_hookd::install::hook_timeout(agent),
+        requests.recv(),
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|_| std::time::Instant::now());
+    let output = running.await.expect("join");
+    let ended = std::time::Instant::now();
     assert!(output.status.success(), "hook must never fail its agent");
-    let mut posts = 0;
+    let mut posts = usize::from(first.is_some());
     while requests.try_recv().is_ok() {
         posts += 1;
     }
     serving.abort();
-    (posts, took)
+    (posts, ended - started, first.unwrap_or(ended) - started)
 }
 
 /// A post again that the bridge itself refuses (its 503: the window is gone

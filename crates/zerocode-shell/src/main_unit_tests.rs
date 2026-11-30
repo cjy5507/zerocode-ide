@@ -3342,9 +3342,20 @@ fn the_review_door_asks_a_ladder_before_it_opens() {
         ),
         "a ladder this window could not reach started closing the door:\n{face}"
     );
+    // The door is dressed beside the primary action, which an upstream-only
+    // repaint also reaches, and every panel repaint still reaches it.
     assert!(
-        block_after(window, "function paintScm() {").contains("const face = scmPrDoorFace();"),
+        block_after(window, "function paintScmPrimary() {").contains(
+            "  // PR 문의 낯은 자격 사다리가 정한다 — 문을 누르기 전에."
+        ) && block_after(window, "function paintScmPrimary() {")
+            .contains("const face = scmPrDoorFace();"),
         "the panel stopped dressing its review door from the ladder"
+    );
+    assert!(
+        block_after(window, "function paintScm() {").contains("paintCommitHands(staged, conflicted);")
+            && block_after(window, "function paintCommitHands(staged, conflicted) {")
+                .contains("function paintCommitHands(staged, conflicted) {\n  paintScmPrimary();"),
+        "a panel repaint no longer reaches the review door's face"
     );
 
     // One reading of behind-only, shared by the face and the flow.

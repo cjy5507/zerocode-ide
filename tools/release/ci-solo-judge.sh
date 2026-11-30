@@ -18,19 +18,13 @@
 #                        LOGS/entry.<n>.<r>.log, then `lane.sh --judge-flakes` over them in this
 #                        checkout, cargo building where the recipes built, no wait for a calm machine
 #                        (the runner is the job's alone), the window harness in one browser as the
-#                        recipe ran it. Its rc is the lane's: 0 when every red name passed — with
-#                        guards beside the lane, stricter than it (the lane is left as it is; its own
-#                        fix is a task after the 1.1.181 release). Before it: only a red window harness
+#                        recipe ran it. Its rc is the lane's: 0 when every red name passed. The lane
+#                        itself calls an unnamed cargo failure beside a named one red for real, and a
+#                        solo run green only where it ran the test of exactly its name (t-137287).
+#                        Before it, one guard the lane has not: only a red window harness
 #                        (`<harness>-browser-test`) or a red recipe whose body in the lane's justfile
 #                        runs `cargo test` goes to the lane — any other red recipe (the Python tool
-#                        tests, a lint) is red unjudged, whatever names its output carries; and a red
-#                        recipe whose cargo says more test targets failed than there are targets whose
-#                        own `failures:` list named tests the lane can run alone — a doctest, a test
-#                        binary that died — is red unjudged, as is a target whose list named none; an
-#                        unnamed failure never hides behind a named one. After it: a cargo name passes
-#                        only when each of its solo runs ran the test of exactly that name (`test
-#                        <path> ... ok`), since a name that matches nothing runs nothing and is green
-#                        to cargo, and one that is part of other names runs those. A green judgment
+#                        tests, a lint) is red unjudged, whatever names its output carries. A green judgment
 #                        with $GITHUB_OUTPUT set writes `unlisted-$SOLO_LEG=<n>`, its unlisted names
 #                        (none without SOLO_LEG: red), so package-verification holds the run's sum to
 #                        the lane's bound.
@@ -41,8 +35,8 @@
 #                        step was ended at its limit, cancelled (JUDGE, its outcome) or never ran:
 #                          ci-solo-judge <verdict> <passed>/<runs> <secs>s <root|zo> <listed|unlisted|recipe> <name>
 #                          ci-solo-judge end <green|red> — <why>
-#                        verdict: passed (every solo run green), failed (a solo run red), no-test (a
-#                        solo run green that ran no test of that name), real (judged red without a
+#                        verdict: passed (every solo run green), failed (a solo run red — one that
+#                        ran no test of exactly that name too), real (judged red without a
 #                        solo run), unrun (not reached: an earlier red ended the judgment, or a real
 #                        red stopped it), timeout (the step's limit came first), cancelled (the run
 #                        was cancelled first).
@@ -124,58 +118,10 @@ case ${1-} in
     [ -z "$untested" ] || { say "refused — a red recipe that is neither a window harness nor a cargo test run, red unjudged:$untested"; end 1; }
     set --
     while read -r e_lane e_recipe e_rc e_file; do set -- "$@" "$e_lane" "$e_recipe" "$e_rc" "$e_file"; done <<< "$entries"
-    # Before the lane: a red recipe's cargo failures, each test target that failed, against the targets whose
-    # `failures:` list named a test in the lane's own form (failed_tests: `^    <path>$`). cargo ends a run
-    # --no-fail-fast with `error: <n> target(s) failed:` (CI's in colour: CARGO_TERM_COLOR=always), else
-    # says `error: test failed, to rerun pass …` of each. A target's output follows cargo's own line for it, its
-    # word right-aligned to twelve columns — `     Running <target> (<binary>)`, `   Doc-tests <crate>` — and
-    # of it only the last `failures:` list and the last `test result:` are libtest's summary: libtest prints
-    # them after each failed test's captured output, which may hold text of that very shape — a failures
-    # list, a FAILED result, `running <n> tests`, an indented `Running {` (t-137362).
-    hidden=
-    while [ $# -gt 0 ]; do
-      [ "$3" = 0 ] || hidden=$hidden$(awk -v recipe="$2" '
-        BEGIN { colour = sprintf("%c", 27) "\\[[0-9;]*m" }
-        function settle() { if (red) { if (names) named++; else nameless++ } red = 0; names = 0; open = 0 }
-        { gsub(colour, "") }
-        /^     Running [^ ].* \([^()]+\)$/ || /^   Doc-tests [A-Za-z0-9_-]+$/ { settle(); next }
-        /^failures:$/ { open = 1; names = 0; next }
-        open && /^    [A-Za-z0-9_:]+$/ { names++; next }
-        open && NF { open = 0 }
-        /^test result: / { red = /^test result: FAILED/ }
-        /^error: [0-9]+ targets? failed:$/ { many = $2 }
-        /^error: (test|doctest) failed, to rerun pass / { one++ }
-        END { settle(); failed = many != "" ? many : one + 0
-              if (nameless || failed > named + 0)
-                printf " %s: %d test targets failed, %d named a test that runs alone, %d named none;", recipe, failed, named, nameless }
-      ' "$4")
-      shift 4
-    done
-    while read -r e_lane e_recipe e_rc e_file; do set -- "$@" "$e_lane" "$e_recipe" "$e_rc" "$e_file"; done <<< "$entries"
-    [ -z "$hidden" ] || { say "refused — an unnamed failure beside a named one, red unjudged:$hidden"; end 1; }
     [ "$mode" = --judge ] || exec "$BASH" "$SELF_DIR/lane.sh" --flake-plan "$@"
     RELEASE_WINDOW_SHARDS=1 "$BASH" "$SELF_DIR/lane.sh" --judge-flakes "$TOP" "" "$LOGS" 0 "$@" 2>&1 | tee -a "$OUT"
     rc=${PIPESTATUS[0]}
     [ "$rc" = 0 ] || end "$rc"
-    # After the lane: each cargo unit (`unit <lane> <unit>`, AT its place among its gate's units, as the
-    # lane names its runs' logs) green only where every solo run ran the test of exactly its name: cargo's
-    # filter is a substring, so a name inside other names runs those and none of its own (t-137362). A
-    # `#[should_panic]` test passes as `test <name> - should panic ... ok`.
-    empty=$(awk '/^runs [0-9]+$/ { runs = $2 }
-                 /^unit (root|zo) / { l = $2; u = substr($0, length(l) + 7); at[l]++; if (u !~ /^(ui|harness):/) print l, at[l], runs, u }' "$OUT" |
-      while read -r u_lane u_at u_runs u_name; do
-        run=1
-        while [ "$run" -le "$u_runs" ]; do
-          awk -v name="$u_name" '{ sub(/\r$/, "") } $0 == "test " name " ... ok" || $0 == "test " name " - should panic ... ok" { ran = 1 } END { exit !ran }' \
-            "$LOGS/solo.$u_lane.$u_at.$run.log" 2>/dev/null || { echo "$u_lane $u_name in solo run $run"; break; }
-          run=$(( run + 1 ))
-        done
-      done)
-    if [ -n "$empty" ]; then
-      while read -r line; do say "no test ran — $line"; done <<< "$empty"
-      say "refused — a solo run green by running no test of its name"
-      end 1
-    fi
     if [ -n "${GITHUB_OUTPUT-}" ]; then
       [ -n "${SOLO_LEG-}" ] || { say "refused — no SOLO_LEG to name this leg's count of unlisted names by"; end 1; }
       printf 'unlisted-%s=%s\n' "$SOLO_LEG" "$(grep -c "^plan $lane$(printf '\t')unlisted$(printf '\t')" "$OUT")" >> "$GITHUB_OUTPUT"
@@ -197,9 +143,6 @@ case ${1-} in
       /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] ci-solo-judge: no time to judge/ { why = after("^[^ ]+ ci-solo-judge: "); next }
       /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] ci-solo-judge: the judgment may take / { limit = $7; next }
       /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] ci-solo-judge: refused — / { why = after("^[^ ]+ ci-solo-judge: "); next }
-      /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] ci-solo-judge: no test ran — (root|zo) / {
-        nt = after("^[^ ]+ ci-solo-judge: no test ran — "); sub(/ in solo run [0-9]+$/, "", nt); l = nt; sub(/ .*/, "", l)
-        notest[l SUBSEP substr(nt, length(l) + 2)] = 1; next }
       /^runs [0-9]+$/ { runs = $2; next }
       /^real / { real = after("^real"); why = "real:" real; next }
       /^plan / { split(after("^plan "), p, "\t"); n++; lane[n] = p[1]; kind[n] = p[2]; unit[n] = p[3]; name[n] = p[4]; next }
@@ -227,7 +170,6 @@ case ${1-} in
           if (kind[i] == "recipe" || (real != "" && index(real, " " lane[i] ":" name[i]))) verdict = "real"
           else if (real != "" || (!ran[u] && rc != "none")) verdict = "unrun"
           else if (failed[u]) verdict = "failed"
-          else if (notest[u]) { verdict = "no-test"; passed[u] = 0 }
           else if (passed[u] == runs) verdict = "passed"
           else if (rc == "none" && outcome == "cancelled") verdict = "cancelled"
           else verdict = "timeout"

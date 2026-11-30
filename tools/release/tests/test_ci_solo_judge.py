@@ -221,26 +221,27 @@ class CiSoloJudge(unittest.TestCase):
 
     def test_an_unnamed_cargo_failure_beside_a_named_one_is_red_unjudged(self):
         listed = "store::tests::a_kind_is_stated"   # STDOUT_LIST's name, which the lane reads too
-        for case, run, nameless, names in (
-                ("a doctest", cargo_run(unit_failure(NAME), DOCTEST_FAILURE), 1, [NAME]),
-                ("a test binary that died", cargo_run(unit_failure(NAME), DEAD_BINARY), 0, [NAME]),
+        for case, run, names in (
+                ("a doctest", cargo_run(unit_failure(NAME), DOCTEST_FAILURE), [NAME]),
+                ("a test binary that died", cargo_run(unit_failure(NAME), DEAD_BINARY), [NAME]),
                 # The failed test printed a failures list and a FAILED result: one target named all the same.
                 ("a test binary that died, beside a failed test that printed a libtest run",
-                 cargo_run(unit_failure(NAME, STDOUT_LIST), DEAD_BINARY), 0, sorted([NAME, listed])),
+                 cargo_run(unit_failure(NAME, STDOUT_LIST), DEAD_BINARY), sorted([NAME, listed])),
                 ("a test binary that died, beside a failed test that printed a FAILED list and an indented Running",
                  cargo_run(unit_failure(NAME, f"failures:\n    {listed}\n\ntest result: FAILED. 10 passed; 1 failed\n" + RUNNING),
-                           DEAD_BINARY), 0, sorted([NAME, listed]))):
+                           DEAD_BINARY), sorted([NAME, listed]))):
             with self.subTest(case=case):
                 shutil.rmtree(self.logs, ignore_errors=True)
                 out = self.script("--judge", "root", self.verify_log(("test", 101, run)), self.logs)
                 self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
                 self.assertEqual(self.calls(), [])
-                self.assertEqual(self.record()[-1], "ci-solo-judge end red — refused — an unnamed failure beside a named one, red unjudged:"
-                                                    f" test: 2 test targets failed, 1 named a test that runs alone, {nameless} named none;")
-                # The lane alone would judge the named tests solo and call the recipe cleared by them.
+                self.assertEqual(self.record()[-1], "ci-solo-judge end red — real: root:recipe:test")
+                # The lane's own plan: the names it read, and the recipe red for real beside them (t-137287).
                 plan = self.lane("--flake-plan", {"test"})
                 self.assertEqual([line for line in plan.stdout.splitlines() if line.startswith(("plan", "real"))],
-                                 [f"plan root\tunlisted\t{name}\t{name}" for name in names], plan.stdout + plan.stderr)
+                                 ["real root:recipe:test"] + [f"plan root\t{'recipe' if name == 'recipe:test' else 'unlisted'}\t{name}\t{name}"
+                                                               for name in sorted(names + ["recipe:test"])],
+                                 plan.stdout + plan.stderr)
         for case, run in (("a named failure alone", cargo_run(unit_failure(NAME))),
                           # A FAILED result in the failed test's own output is no target of its own.
                           ("a named failure whose test printed a FAILED result", cargo_run(unit_failure(NAME, STDOUT_RESULT))),
@@ -306,13 +307,12 @@ class CiSoloJudge(unittest.TestCase):
                 (self.bin / "calls").unlink(missing_ok=True)
                 out = self.script("--judge", "root", self.verify_log(("test", 101, cargo_run(unit_failure(name)))), self.logs)
                 self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
-                self.assertEqual(self.calls(), [f"{REPO.resolve()} keychain=unset test --workspace {name}"] * 3)
+                # The lane's own solo run is red there (t-137287), and the first red run ends the judgment.
+                self.assertEqual(self.calls(), [f"{REPO.resolve()} keychain=unset test --workspace {name}"])
                 lines = self.record()
-                self.assertRegex(lines[0], rf"^ci-solo-judge no-test 0/3 \d+s root unlisted {re.escape(name)}$")
-                self.assertEqual(lines[1:], ["ci-solo-judge end red — refused — a solo run green by running no test of its name"])
+                self.assertRegex(lines[0], rf"^ci-solo-judge failed 0/3 \d+s root unlisted {re.escape(name)}$")
+                self.assertEqual(lines[1:], [f"ci-solo-judge end red — solo root {name} run 1 rc=1"])
                 self.assertFalse(self.output.exists(), "a red leg names no count")
-                # The lane alone calls the same three runs green.
-                self.assertEqual(self.lane("--judge-flakes", {"test"}).returncode, 0)
 
     def test_the_judge_step_gets_what_the_job_leaves_after_the_steps_behind_it(self):
         now = int(time.time())

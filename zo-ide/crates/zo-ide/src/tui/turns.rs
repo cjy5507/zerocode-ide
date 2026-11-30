@@ -29,6 +29,7 @@
 //! What a fold leaves out is not lost: the session's transcript keeps every
 //! call (`Ctrl+T`), and `ctrl+o` redraws the conversation a row a step.
 
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use super::ansi::{Color, Line, Span, Style};
@@ -226,12 +227,29 @@ pub struct TurnFold {
 }
 
 /// Work the viewport shows as the cell it will be said as.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Folded {
     /// How many of the fold's steps the cell says.
     steps: usize,
     /// When they folded: the cell's clock stops there.
     at: Instant,
+    /// The cell's rows as last drawn, and the width they were drawn at: they
+    /// change only with the width until the work folds again, and the viewport
+    /// draws them every frame and every key (t-137927).
+    drawn: RefCell<Option<(usize, Vec<Line>)>>,
+}
+
+impl Folded {
+    /// The cell's rows at `width`, less the gap row every cell opens with.
+    fn rows(&self, steps: &[Step], width: usize) -> Vec<Line> {
+        let mut drawn = self.drawn.borrow_mut();
+        if let Some((_, rows)) = drawn.as_ref().filter(|(at, _)| *at == width) {
+            return rows.clone();
+        }
+        let rows: Vec<Line> = cell(&steps[..self.steps], width, self.at).into_iter().skip(1).collect();
+        *drawn = Some((width, rows.clone()));
+        rows
+    }
 }
 
 /// A row of the work so far, as the viewport shows it while the turn runs.
@@ -308,7 +326,7 @@ impl TurnFold {
         }
         self.live.clear();
         if !self.steps.is_empty() {
-            self.folded = Some(Folded { steps: self.steps.len(), at: now });
+            self.folded = Some(Folded { steps: self.steps.len(), at: now, drawn: RefCell::default() });
         }
     }
 
@@ -413,9 +431,7 @@ impl TurnFold {
         let glyphs = super::style::glyphs();
         // The folded cell, less the gap row every cell opens with: the
         // viewport has one of its own.
-        let mut rows: Vec<Line> = self.folded.map_or_else(Vec::new, |folded| {
-            cell(&self.steps[..folded.steps], width, folded.at).into_iter().skip(1).collect()
-        });
+        let mut rows: Vec<Line> = self.folded.as_ref().map_or_else(Vec::new, |folded| folded.rows(&self.steps, width));
         let room = room.saturating_sub(rows.len()).max(1);
         // What an entry takes: its row, the blank row above one that opens a
         // group, and the row under a failed step that says why.
@@ -884,10 +900,19 @@ fn counted(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many cells this test's thread has drawn: the folded cell's rows are
+    /// drawn once per width, not once per frame.
+    static CELLS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The committed cell: the gap every cell opens with, the head row, and what
 /// the steps came to. Empty when there were no steps.
 #[must_use]
 pub fn cell(steps: &[Step], width: usize, now: Instant) -> Vec<Line> {
+    #[cfg(test)]
+    CELLS_DRAWN.with(|drawn| drawn.set(drawn.get() + 1));
     if steps.is_empty() {
         return Vec::new();
     }
@@ -1129,7 +1154,7 @@ fn past_tense(verb: &str) -> &'static str {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{cell, live_room, steps_word, Step, StepKind, TurnFold, HELD_ROWS, LIVE_ROWS_MAX, LIVE_ROWS_MIN};
+    use super::{cell, live_room, steps_word, Step, StepKind, TurnFold, CELLS_DRAWN, HELD_ROWS, LIVE_ROWS_MAX, LIVE_ROWS_MIN};
     use crate::tui::ansi::Line;
 
     fn step(kind: StepKind, verb: &str, target: &str) -> Step {
@@ -1359,6 +1384,39 @@ mod tests {
         let (said, held) = fold.flush(80, at(9));
         assert_eq!(plain(&said)[1..], rows[..], "said as it stood, its clock where it stopped");
         assert!(held.is_empty() && !fold.is_pending() && !fold.is_folded());
+    }
+
+    /// The folded cell is drawn once per width, not once per frame: the
+    /// viewport asks for it on every tick and every key (t-137927). A new
+    /// width or a new fold draws it again, and `flush` · `clear` leave none.
+    #[test]
+    fn the_folded_cell_is_drawn_once_per_width_and_fold() {
+        let drawn = || CELLS_DRAWN.with(std::cell::Cell::get);
+        let began = Instant::now();
+        let mut fold = TurnFold::default();
+        fold.take_steps((0..12).map(|n| step(StepKind::Read, "Read", &format!("f{n}.rs"))).collect());
+        fold.fold_above_a_text(began);
+        let before = drawn();
+        let first = plain(&fold.live_rows(80, LIVE_ROWS_MAX));
+        for _ in 0..5 {
+            assert_eq!(plain(&fold.live_rows(80, LIVE_ROWS_MAX)), first);
+        }
+        assert_eq!(drawn() - before, 1, "one cell for six frames at one width");
+        let wide = plain(&fold.live_rows(120, LIVE_ROWS_MAX));
+        assert_eq!(drawn() - before, 2, "a new width draws it again");
+        assert_eq!(wide, plain(&cell(&fold.steps, 120, began))[1..]);
+        assert_eq!(drawn() - before, 3);
+        fold.take_steps(vec![step(StepKind::Edit, "Edit", "f0.rs")]);
+        fold.fold_above_a_text(began);
+        let refolded = plain(&fold.live_rows(120, LIVE_ROWS_MAX));
+        assert_eq!(drawn() - before, 4, "a new fold draws it again");
+        assert!(refolded.iter().any(|row| row.contains("f0.rs")) && refolded != wide, "{refolded:?}");
+        let _ = fold.flush(120, began);
+        assert!(!fold.is_folded() && fold.live_rows(120, LIVE_ROWS_MAX).is_empty(), "flush leaves no cell");
+        fold.take_steps(vec![step(StepKind::Read, "Read", "g.rs")]);
+        fold.fold_above_a_text(began);
+        fold.clear();
+        assert!(!fold.is_folded() && fold.live_rows(80, LIVE_ROWS_MAX).is_empty(), "clear leaves no cell");
     }
 
     /// A step's row is cut at the pane's edge, not at the prose column: on a

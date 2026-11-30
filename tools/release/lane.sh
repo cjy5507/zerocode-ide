@@ -714,14 +714,37 @@ failed_tests() { # LOG -> sorted unique failure names, one a line, each read aga
                  # So is one whose closing line says a signal ended it (rc 128 or more), names or not, as
                  # for `was terminated` above: just died before it could say so (t-123004, the review's R2).
                  # A failures block never runs on into the next recipe's output.
+                 # A red recipe whose cargo failed more test targets than there are targets whose own last
+                 # `failures:` list named a test — a doctest, a binary that died, a list of no names — is
+                 # `recipe:<name>` beside the names it gave: an unnamed failure never hides behind a named one
+                 # (t-137287, the review's F2). cargo counts them (`error: <n> targets failed:` under
+                 # --no-fail-fast, else `error: test failed, to rerun pass …` each); a target's output follows
+                 # cargo's own line for it (`     Running <target> (<binary>)`, `   Doc-tests <crate>`), and
+                 # of it only the last list and the last `test result:` are libtest's summary.
   awk '
+    BEGIN { colour = sprintf("%c", 27) "\\[[0-9;]*m" }
+    function settle() { if (red) { if (tnames) tnamed++; else tnameless++ } red = 0; tnames = 0; open = 0 }
+    function hidden() { settle(); return tnameless || (many != "" ? many : one) > tnamed }
+    {   # every line of a green gate passes here too: its first character picks the tests it gets
+      line = $0; if (index(line, "\033")) gsub(colour, "", line); if (index(line, "\r")) sub(/\r$/, "", line)
+      c = substr(line, 1, 1)
+      if (c == " " && (line ~ /^     Running [^ ].* \([^()]+\)$/ || line ~ /^   Doc-tests [A-Za-z0-9_-]+$/)) settle()
+      else if (line == "failures:") { open = 1; tnames = 0 }
+      else if (open) { if (line ~ /^    [A-Za-z0-9_:]+$/) tnames++; else if (line ~ /[^ \t]/) open = 0 }
+      if (c == "t") { if (line ~ /^test result: /) red = line ~ /^test result: FAILED/ }
+      else if (c == "e") {
+        if (line ~ /^error: [0-9]+ targets? failed:$/) { split(line, w, " "); many = w[2] + 0 }
+        else if (line ~ /^error: (test|doctest) failed, to rerun pass /) one++
+      }
+    }
     /^==> verify recipe / {
       named = 0; said = 0; inblock = 0; harness = ""; suite = ""; checks = ""
+      red = 0; tnames = 0; open = 0; tnamed = 0; tnameless = 0; many = ""; one = 0
       if ($4 ~ /^[a-z]+-browser-test$/) { harness = $4; sub(/-browser-test$/, "", harness) }
       next
     }
     /^<== verify recipe / {
-      if ($5 ~ /^rc=/ && $5 != "rc=0" && (!said || substr($5, 4) + 0 >= 128)) { print "recipe:" $4; said = 1 }
+      if ($5 ~ /^rc=/ && $5 != "rc=0" && (!said || substr($5, 4) + 0 >= 128 || hidden())) { print "recipe:" $4; said = 1 }
       next
     }
     /^failures:$/ { inblock = 1; next }
@@ -743,7 +766,7 @@ failed_tests() { # LOG -> sorted unique failure names, one a line, each read aga
         else { sub(/-browser-test$/, "", r); print "harness:" r }
         checks = ""
       }
-      else if (!named) print "recipe:" r
+      else if (!named || hidden()) print "recipe:" r
     }
   ' "$1" 2>/dev/null | sort -u
 }
@@ -822,10 +845,23 @@ solo_road() {
     # named none), and one suite alone when the check that failed named its suite.
     root:harness:*) ( cd "$top" && just "${name#harness:}-browser-test" ) ;;
     root:ui:*) ( cd "$top" && ui_solo "${name#ui:}" ) ;;
-    root:*) ( cd "$top" && { [ -z "$target" ] || export CARGO_TARGET_DIR="$target"; } && cargo test --workspace "$name" ) ;;
+    root:*) ( cd "$top" && { [ -z "$target" ] || export CARGO_TARGET_DIR="$target"; } && solo_cargo "$name" ) ;;
     zo:*)   ( cd "$top/zo-ide" && { [ -z "$target" ] || export CARGO_TARGET_DIR="$target"; } \
-                && ZO_DISABLE_KEYCHAIN=1 cargo test --workspace "$name" ) ;;
+                && export ZO_DISABLE_KEYCHAIN=1 && solo_cargo "$name" ) ;;
   esac
+}
+# solo_cargo NAME — `cargo test --workspace NAME` here, its words passed on, and its rc; 1 when it ended 0 without
+# running the test of exactly NAME (`test NAME ... ok`, `test NAME - should panic ... ok`): cargo's filter is a
+# substring, so a name no test has runs none and is green to cargo (t-137287, the review's F1).
+solo_cargo() {
+  local rcs
+  cargo test --workspace "$1" 2>&1 | awk -v name="$1" '
+    { print; line = $0; sub(/\r$/, "", line) }
+    line == "test " name " ... ok" || line == "test " name " - should panic ... ok" { ran = 1 }
+    END { if (!ran) print "solo: no `test " name " ... ok` line"; exit !ran }'
+  rcs=("${PIPESTATUS[@]}")
+  [ "${rcs[0]}" = 0 ] || return "${rcs[0]}"
+  return "${rcs[1]}"
 }
 run_solo() { # LANE NAME RUN AT -> prints rc (AT, the unit's place among its gate's units, names a coordinator's log alone)
   local lane=$1 name=$2 n=$3 rc log="$OUT/solo-$1-$SHA8-$3.log" target
