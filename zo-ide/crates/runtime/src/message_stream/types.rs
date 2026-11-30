@@ -583,8 +583,8 @@ pub enum ToolResultBody {
         /// `true` if the adapter truncated the output.
         truncated: bool,
     },
-    /// The dispatch policy declined the call — a small delegated task kept
-    /// inline, an implementation model reserved for orchestration. `reason`
+    /// The dispatch policy declined the call — an implementation model
+    /// reserved for orchestration, for one. `reason`
     /// is the instruction the model reads; the screen heads it as a verdict,
     /// not a failure.
     Declined {

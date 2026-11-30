@@ -4466,8 +4466,7 @@ async fn e2e_the_person_stops_one_helper_by_id_and_the_parent_and_the_other_help
         .await
         .expect("start the two-helper provider");
     let mut stopping = stop_session(&layout, service.base_url()).await;
-    // The person asks for the delegation in words: a small task handed to a
-    // helper without that is refused and done inline (`small_spawn_is_wasteful`).
+    // The person asks for the delegation in words.
     stopping
         .run
         .send(
