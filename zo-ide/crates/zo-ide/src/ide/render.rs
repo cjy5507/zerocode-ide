@@ -52,14 +52,13 @@ use runtime::message_stream::{
 };
 
 use crate::render::no_color_env;
+use crate::tui::ansi::RESET;
 use crate::util::ansi::{sanitize_inline, strip_ansi};
 
 // ============================================================================
 // 측정된 SGR 어휘 (docs/codex-capture-v0.149.1.txt)
 // ============================================================================
 
-/// SGR 0. 캡처는 `codex`/`exec` 라벨 뒤에만 이걸 **두 번** 붙인다.
-const RESET: &str = "\u{1b}[0m";
 /// SGR 1 — 배너 라벨과 명령줄의 볼드.
 const BOLD: &str = "\u{1b}[1m";
 /// SGR 2 — `tokens used` 푸터와 `System` 줄의 dim.
