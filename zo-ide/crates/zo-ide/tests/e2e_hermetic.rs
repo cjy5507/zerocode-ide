@@ -11981,9 +11981,19 @@ async fn configured_helper_is_the_model_on_the_child_request() {
     assert!(service.request_bodies().await.is_empty());
     live.send(b"Delegate the survey\r").unwrap();
     live.wait_for("delegation completed", TEST_TIMEOUT);
-    let requests = service.request_bodies().await;
-    let children: Vec<_> = requests.iter().map(|s|parse_body(s))
-        .filter(|request| user_text_contains(request, "look around and report")).collect();
+    // The spawn names no `background`, so the interactive session runs the
+    // child in the background: the parent can say "delegation completed"
+    // before the child asks the provider. Its request is a deadline, not a
+    // snapshot (as `wait_for_request_count` says).
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let children: Vec<_> = loop {
+        let children: Vec<_> = service.request_bodies().await.iter().map(|s|parse_body(s))
+            .filter(|request| user_text_contains(request, "look around and report")).collect();
+        if !children.is_empty() || Instant::now() >= deadline {
+            break children;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
     let models: Vec<_> = children.iter().map(|request| request["model"].as_str().unwrap_or_default().to_owned()).collect();
     assert!(!models.is_empty(), "the fixture must receive a child's provider request");
     assert!(models.iter().all(|model| model == &helper), "child models: {models:?}");
