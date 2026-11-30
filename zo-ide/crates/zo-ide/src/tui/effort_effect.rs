@@ -4,7 +4,7 @@
 //! (`docs/captures/codex-tui-v0.150.1-effort-max-ultra.bin`)와 Codex의
 //! `bottom_pane/effort_status_line.rs`다. 이전 푸터가 620ms 동안 오른쪽으로
 //! 밀려난 뒤, tier 글자가 700ms 동안 모이고 360ms 머물고 340ms 사라지며,
-//! 새 푸터가 480ms 동안 돌아온다. 프레임 틱은 원본과 같은 33ms다.
+//! 새 푸터가 480ms 동안 돌아온다.
 //!
 //! Codex에는 Smart tier가 없다. Smart 라벨과 청록 accent는 `ZeroCode`의
 //! 동적 effort를 같은 피드백 계약에 넣기 위한 의도된 확장이다.
@@ -24,9 +24,6 @@ const LABEL_HOLD: Duration = Duration::from_millis(360);
 const LABEL_FADE_OUT: Duration = Duration::from_millis(340);
 const STATUS_FADE_IN: Duration = Duration::from_millis(480);
 const TOTAL: Duration = Duration::from_millis(2_500);
-
-/// Codex가 실제 전환에서 예약하는 케이던스.
-pub const FRAME_TICK: Duration = Duration::from_millis(33);
 
 const DEFAULT_FG: (u8, u8, u8) = (224, 224, 224);
 const DEFAULT_BG: (u8, u8, u8) = (30, 32, 36);
