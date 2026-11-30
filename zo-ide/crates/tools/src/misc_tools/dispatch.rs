@@ -226,6 +226,17 @@ fn prepare_agent_input_routing(
     }
 }
 
+/// A model cannot route its own spawn: any `__zo_route_*` key it wrote into a
+/// `SpawnMultiAgent` member is taken out here, at the entry, before zo's
+/// routing — or the session helper — writes its own.
+fn strip_model_route_keys(input: &mut SpawnMultiAgentInput) {
+    for member in &mut input.agents {
+        if let Some(object) = member.as_object_mut() {
+            object.retain(|key, _| !key.starts_with("__zo_route_"));
+        }
+    }
+}
+
 fn member_text<'a>(member: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
     member.get(key).and_then(Value::as_str)
 }
@@ -488,9 +499,7 @@ pub(crate) fn dispatch(
         "SpawnMultiAgent" => Some(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
                 from_value::<SpawnMultiAgentInput>(input).and_then(|mut inp| {
-                    for member in &mut inp.agents {
-                        if let Some(object) = member.as_object_mut() { object.retain(|key, _| !key.starts_with("__zo_route_")); }
-                    }
+                    strip_model_route_keys(&mut inp);
                     let auto_types = stamp_inferred_spawn_types(&mut inp);
                     let parent = ctx.spawn_parent_model();
                     // Same explicit-model rule as the `Agent` arm above.
@@ -1477,6 +1486,40 @@ mod tests {
         assert!(job.allowed_tools.contains("read_file"));
         assert!(!job.allowed_tools.contains("edit_file"));
         assert_eq!(job.permission_mode, Some(runtime::PermissionMode::ReadOnly));
+    }
+
+    /// The entry takes out every route key a model wrote, so the session
+    /// helper's keys are the only ones on a member — and a member that owns
+    /// its model carries none at all.
+    #[test]
+    fn route_keys_a_model_wrote_are_gone_before_the_helper_routes() {
+        let _lock = crate::tests::env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let no_custom_agents = tempfile::tempdir().expect("agent definitions dir");
+        let _defs = EnvGuard::set("ZO_AGENT_DEFS_DIR", no_custom_agents.path());
+        let ctx = ToolContext::new();
+        ctx.set_active_model("claude-opus-4-8");
+        ctx.set_helper_model(Some(crate::HelperModel {
+            model: "gemini-3-flash".to_string(),
+            effort: Some("low".to_string()),
+        }));
+        let mut batch: SpawnMultiAgentInput = serde_json::from_value(json!({
+            "agents": [
+                {"description": "survey", "prompt": "look around", "subagent_type": "Explore",
+                 "__zo_route_model": "model-the-call-chose", "__zo_route_effort": "max"},
+                {"description": "own model", "prompt": "look around", "model": "claude-sonnet-4-6",
+                 "__zo_route_model": "model-the-call-chose", "__zo_route_reason": "trust me"}
+            ]
+        }))
+        .expect("spawn batch");
+        strip_model_route_keys(&mut batch);
+        let auto_types = stamp_inferred_spawn_types(&mut batch);
+        prepare_spawn_multi_agent_routing(&ctx, &mut batch, &auto_types, ctx.spawn_parent_model().as_deref());
+        assert_eq!(batch.agents[0][ROUTE_MODEL_SMUGGLE_KEY], "gemini-3-flash");
+        assert_eq!(batch.agents[0][super::super::smart_router::ROUTE_EFFORT_SMUGGLE_KEY], "low");
+        let own = batch.agents[1].as_object().expect("member object");
+        assert!(own.keys().all(|key| !key.starts_with("__zo_route_")), "{own:?}");
     }
 
     #[test]

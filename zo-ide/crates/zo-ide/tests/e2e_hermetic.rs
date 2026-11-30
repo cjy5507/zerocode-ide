@@ -11982,10 +11982,16 @@ async fn configured_helper_is_the_model_on_the_child_request() {
     live.send(b"Delegate the survey\r").unwrap();
     live.wait_for("delegation completed", TEST_TIMEOUT);
     let requests = service.request_bodies().await;
-    let models: Vec<_> = requests.iter().map(|s|parse_body(s))
-        .filter(|request| user_text_contains(request, "look around and report"))
-        .map(|request| request["model"].as_str().unwrap_or_default().to_owned()).collect();
+    let children: Vec<_> = requests.iter().map(|s|parse_body(s))
+        .filter(|request| user_text_contains(request, "look around and report")).collect();
+    let models: Vec<_> = children.iter().map(|request| request["model"].as_str().unwrap_or_default().to_owned()).collect();
     assert!(!models.is_empty(), "the fixture must receive a child's provider request");
     assert!(models.iter().all(|model| model == &helper), "child models: {models:?}");
+    // The helper's `low` is the tier the child asks with: the router's floor
+    // (28,000 thinking tokens, read back as `max`) does not lift a pinned tier.
+    for request in &children {
+        assert_ne!(request["thinking"]["budget_tokens"].as_u64(), Some(28_000), "{request}");
+        assert_ne!(request["output_config"]["effort"].as_str(), Some("max"), "{request}");
+    }
     let _ = live.finish();
 }

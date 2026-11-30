@@ -142,7 +142,15 @@ pub fn load_from_path(path: &Path) -> Preferences {
     Preferences {
         helper_model: object.get(HELPER_MODEL_KEY)
             .and_then(|value| serde_json::from_value::<tools::HelperModel>(value.clone()).ok())
-            .filter(|choice| !choice.model.trim().is_empty()),
+            .filter(|choice| !choice.model.trim().is_empty())
+            .map(|mut choice| {
+                // zo's own effort words (`none`, `med`, any case) read as they
+                // do in `reasoningEffort`; a word zo does not know passes on.
+                choice.effort = choice.effort.map(|word| {
+                    Effort::from_token(word.trim()).map_or(word, |level| level.canonical().to_owned())
+                });
+                choice
+            }),
         model: object
             .get(MODEL_KEY)
             .and_then(Value::as_str)
@@ -576,6 +584,11 @@ mod tests {
         assert_eq!(load_from_path(&path).helper_model, Some(helper));
         fs::write(&path, r#"{"helperModel":{"model":"  ","effort":null}}"#).unwrap();
         assert_eq!(load_from_path(&path).helper_model, None);
+        for (written, read) in [("none", "off"), ("HIGH", "high"), ("med", "medium"), ("minimal", "minimal")] {
+            fs::write(&path, format!(r#"{{"helperModel":{{"model":"sample/model","effort":"{written}"}}}}"#)).unwrap();
+            let effort = load_from_path(&path).helper_model.and_then(|choice| choice.effort);
+            assert_eq!(effort.as_deref(), Some(read), "{written}");
+        }
     }
 
     #[test]
