@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -829,7 +829,7 @@ struct Ui {
     /// ([`App::session`] 이 "only away while a turn runs" 라고 적는 그것),
     /// 그런데 트랜스크립트가 가장 필요한 때가 바로 그때다. `/resume` 은
     /// 재생하면서 같은 자리들을 지나가므로 이어붙기도 저절로 맞는다.
-    transcript_items: Vec<transcript::Entry>,
+    transcript_items: Arc<Vec<transcript::Entry>>,
     /// 스트리밍 중인 답변의 원문 — `done` 에서 한 항목으로 앉는다.
     transcript_answer: String,
     /// 마지막으로 **완성된** 어시스턴트 답변 — `--last-message` 의 값.
@@ -2397,7 +2397,7 @@ impl Ui {
     /// let go, so nothing is recorded twice.
     fn forget_drawn(&mut self) {
         self.transcript = None;
-        self.transcript_items.clear();
+        self.transcript_items = Arc::default();
         self.transcript_bytes = 0;
         self.transcript_answer.clear();
         self.segment = Segment::None;
@@ -2421,7 +2421,7 @@ impl Ui {
     fn reset_conversation(&mut self) {
         self.transcript = None;
         self.recovery = None;
-        self.transcript_items.clear();
+        self.transcript_items = Arc::default();
         self.transcript_bytes = 0;
         self.transcript_answer.clear();
         self.last_answer.clear();
@@ -3710,7 +3710,7 @@ impl Ui {
 
     fn record_transcript(&mut self, item: ReplayItem) {
         record_transcript_item(
-            &mut self.transcript_items,
+            Arc::make_mut(&mut self.transcript_items),
             &mut self.transcript_bytes,
             item,
             Self::TRANSCRIPT_BYTE_BUDGET,
@@ -3719,7 +3719,7 @@ impl Ui {
 
     fn record_reasoning_transcript(&mut self, reasoning: String) {
         record_transcript_entry(
-            &mut self.transcript_items,
+            Arc::make_mut(&mut self.transcript_items),
             &mut self.transcript_bytes,
             transcript::Entry::Reasoning(reasoning),
             Self::TRANSCRIPT_BYTE_BUDGET,
@@ -3732,8 +3732,8 @@ impl Ui {
     /// a session that ran for hours is still only its own turns, and a stale
     /// overlay that missed the last twenty minutes is worse than a slow one.
     fn open_transcript(&mut self) {
-        let items = self.transcript_items.clone();
-        self.transcript = Some(transcript::Transcript::from_entries(&items, self.width()).with_source(self.transcript_source.clone()));
+        let view = transcript::Transcript::from_shared_entries(Arc::clone(&self.transcript_items), self.width());
+        self.transcript = Some(view.with_source(self.transcript_source.clone()));
     }
 
     fn open_result(&mut self) {
@@ -6647,7 +6647,7 @@ impl App {
                 warnings: warnings::Retained::default(),
                 transcript: None,
                 recovery: None,
-                transcript_items: Vec::new(),
+                transcript_items: Arc::default(),
                 transcript_answer: String::new(),
                 transcript_bytes: 0,
                 last_answer: String::new(),
@@ -7413,7 +7413,7 @@ impl App {
             }
         }
         if entries.is_empty() { entries.push(transcript::Entry::Replay(ReplayItem::Assistant("No linked text-file edits recorded for this turn.".into()))); }
-        self.ui.transcript = Some(transcript::Transcript::from_entries(&entries, self.ui.width()).with_title("Recorded changes"));
+        self.ui.transcript = Some(transcript::Transcript::from_shared_entries(Arc::new(entries), self.ui.width()).with_title("Recorded changes"));
     }
 
     /// 화면을 놓고 세션을 닫는다. 종료 요약을 돌려주면 [`run`] 이 찍는다.
@@ -9145,7 +9145,7 @@ fn test_ui() -> Ui {
         warnings: warnings::Retained::default(),
         transcript: None,
         recovery: None,
-        transcript_items: Vec::new(),
+        transcript_items: Arc::default(),
         transcript_answer: String::new(),
         last_answer: String::new(),
         transcript_bytes: 0,

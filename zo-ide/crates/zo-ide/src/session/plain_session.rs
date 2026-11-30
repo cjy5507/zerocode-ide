@@ -2936,8 +2936,7 @@ impl PlainSession {
     }
 
     /// zo-cli `LiveCli::replace_runtime` 의 핵심: 이전 세션의 writer 리스 반납,
-    /// 체크포인트 상태 이관, 서브시스템 종료, 내부 런타임은 leak(비동기 문맥에서
-    /// tokio 리소스 drop 금지), 셸은 blocking 허용 문맥에서 drop.
+    /// Transfer checkpoints and shut down the retired provider and its subsystems.
     fn replace_runtime(
         &mut self,
         mut new_runtime: BuiltRuntime,
@@ -2976,14 +2975,14 @@ impl PlainSession {
         self.runtime.shutdown_lsp()?;
         self.runtime.shutdown_mcp()?;
         self.runtime.shutdown_plugins()?;
-        if let Some(old_inner) = self.runtime.runtime.take() {
-            std::mem::forget(old_inner);
-        }
-        let old_shell = std::mem::replace(&mut self.runtime, new_runtime);
+        let previous = std::mem::replace(&mut self.runtime, new_runtime);
+        // Provider clients may own blocking transports. Retire the complete
+        // runtime outside Tokio, including its transcript and tool registry.
         if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::task::block_in_place(|| drop(old_shell));
+            std::thread::scope(|scope| scope.spawn(move || drop(previous)).join())
+                .map_err(|_| std::io::Error::other("previous model runtime failed to shut down"))?;
         } else {
-            drop(old_shell);
+            drop(previous);
         }
         Ok(())
     }

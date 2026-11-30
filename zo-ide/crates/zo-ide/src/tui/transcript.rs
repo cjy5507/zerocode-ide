@@ -117,9 +117,15 @@ impl Transcript {
 
     /// Build from the TUI's live transcript store, including reasoning-only
     /// entries that are not replayable assistant turns.
+    #[cfg(test)]
     pub(crate) fn from_entries(items: &[Entry], width: usize) -> Self {
+        Self::from_shared_entries(Arc::new(items.to_vec()), width)
+    }
+
+    /// Keep the live store's snapshot. The first later write detaches the
+    /// writer, so incoming work cannot move the reader's search or scroll.
+    pub(crate) fn from_shared_entries(items: Arc<Vec<Entry>>, width: usize) -> Self {
         let width = width.max(8);
-        let items = Arc::new(items.to_vec());
         let (lines, entry_lines, turn_lines) = render_items(&items, width);
         let mut transcript = Self {
             title: "Transcript",
@@ -712,6 +718,20 @@ mod tests {
         view.focus_result();
         assert_eq!(view.offset, view.entry_lines[1]);
         assert_eq!(view.title, "Execution result");
+    }
+
+    /// The pager reads the live store's snapshot without copying it; the
+    /// store's next write takes its own copy, and the pager keeps what it
+    /// opened on.
+    #[test]
+    fn a_reader_shares_the_live_snapshot_until_the_next_write() {
+        use std::sync::Arc;
+        let mut live = Arc::new(vec![Entry::Replay(ReplayItem::User("check".into())), Entry::Replay(tool("ok"))]);
+        let view = Transcript::from_shared_entries(Arc::clone(&live), 80);
+        assert!(Arc::ptr_eq(&live, &view.items));
+        Arc::make_mut(&mut live).push(Entry::Replay(ReplayItem::Assistant("another answer".into())));
+        assert_eq!(view.items.len(), 2);
+        assert_eq!(live.len(), 3);
     }
 
     fn tool(output: &str) -> ReplayItem {
