@@ -951,7 +951,8 @@ async function conversationListHolds(browser, origin, faults) {
         return node?.dataset.rowKey ?? null;
       };
       // One change, the held row's top and the conversation list's height read after every painted frame until the
-      // window has rested (400 ms): the furthest the row stood from where it was, where it ended, how far the list moved.
+      // window has rested — its rest (SIDEBAR_REST_MS) past the change, no scroll counted, no debt, three painted frames
+      // in a row: the furthest the row stood from where it was, where it ended, how far the list moved.
       window.__HOLDS__ = (key, change) => new Promise((done) => {
         const top = () => document.querySelector(`#worktrees [data-row-key="${CSS.escape(key)}"]`)?.getBoundingClientRect().top ?? null;
         const tall = () => document.getElementById("chat-list").getBoundingClientRect().height;
@@ -972,12 +973,23 @@ async function conversationListHolds(browser, origin, faults) {
           requestAnimationFrame(frame);
         };
         requestAnimationFrame(frame);
-        Promise.resolve(change()).then(() => setTimeout(() => {
-          on = false;
-          const end = top();
-          done({ worst: Math.round(worst * 10) / 10, end: end === null ? null : Math.round((end - was.top) * 10) / 10,
-            grew: Math.round(grew), scroll: Math.round(was.scroll) });
-        }, 600));
+        Promise.resolve(change()).then(() => {
+          const from = performance.now();
+          let quiet = 0;
+          const watch = () => {
+            const rested = performance.now() - from >= SIDEBAR_REST_MS && !sidebarScrolling() && sidebarDebt === 0;
+            quiet = rested ? quiet + 1 : 0;
+            if (quiet < 3) {
+              requestAnimationFrame(watch);
+              return;
+            }
+            on = false;
+            const end = top();
+            done({ worst: Math.round(worst * 10) / 10, end: end === null ? null : Math.round((end - was.top) * 10) / 10,
+              grew: Math.round(grew), scroll: Math.round(was.scroll) });
+          };
+          requestAnimationFrame(watch);
+        });
       });
     });
     const view = await page.evaluate(() => {
