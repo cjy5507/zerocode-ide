@@ -222,10 +222,8 @@ impl ModelMenu {
         } else if let Some(helper) = self.draft.helper.as_mut() {
             // A helper with no requested effort inherits the existing routing rule.
             let levels = api::EffortLevel::LADDER;
-            let current = helper
-                .effort
-                .as_deref()
-                .and_then(|e| levels.iter().position(|l| l.label() == e))
+            let current = helper_level(helper.effort.as_deref())
+                .and_then(|level| levels.iter().position(|l| *l == level))
                 .map_or(0, |i| i + 1);
             let i = adjacent(current, levels.len() + 1, forward);
             helper.effort = i.checked_sub(1).map(|n| levels[n].label().to_owned());
@@ -251,8 +249,8 @@ impl ModelMenu {
             self.draft
                 .helper
                 .as_ref()
-                .and_then(|h| h.effort.as_deref())
-                .unwrap_or("auto")
+                .and_then(|h| helper_level(h.effort.as_deref()))
+                .map_or("auto", api::EffortLevel::label)
         };
         let filter = if self.query.is_empty() && self.input_mode == InputMode::Search {
             self.tr("search…", "검색…")
@@ -311,11 +309,11 @@ impl ModelMenu {
         ]));
         let requested = match self.role {
             Role::Lead => self.draft.effort.level(),
-            Role::Helper => self.draft.helper.as_ref().and_then(|helper| {
-                api::EffortLevel::LADDER.into_iter().find(|level| {
-                    helper.effort.as_deref() == Some(level.label())
-                })
-            }),
+            Role::Helper => self
+                .draft
+                .helper
+                .as_ref()
+                .and_then(|helper| helper_level(helper.effort.as_deref())),
         };
         if self.role == Role::Lead && self.draft.effort == Effort::Smart {
             self.view.preview.push(Line::from_text(Effort::Smart.description()));
@@ -354,7 +352,7 @@ impl ModelMenu {
                 self.draft.model,
                 self.draft.effort.canonical(),
                 helper.model,
-                helper.effort.as_deref().unwrap_or("auto")
+                helper_level(helper.effort.as_deref()).map_or("auto", api::EffortLevel::label)
             )));
         }
     }
@@ -472,6 +470,14 @@ impl ModelMenu {
     }
 }
 
+/// The tier a helper's saved effort word asks for, read as the delegated call
+/// reads it ([`api::parse_effort_level`], `resolved_helper_effort`): `HIGH`
+/// from a reopened record and `minimal` are tiers, and `off` or a word zo does
+/// not know pins none, which the menu shows as `auto`.
+fn helper_level(effort: Option<&str>) -> Option<api::EffortLevel> {
+    effort.and_then(api::parse_effort_level)
+}
+
 fn adjacent(i: usize, len: usize, forward: bool) -> usize {
     if forward {
         (i + 1).min(len.saturating_sub(1))
@@ -569,6 +575,28 @@ mod tests {
         assert!(m.view.preview.iter().any(|line| line.plain().contains("Ctrl+S")));
         m.resize(100);
         assert!(m.view.footer.contains("Ctrl+S"));
+    }
+
+    #[test]
+    fn a_saved_helper_effort_word_is_read_as_the_delegated_call_reads_it() {
+        // (saved word, the tier shown, one step right from it)
+        for (saved, shown, right) in [
+            ("HIGH", "high", "xhigh"),
+            ("minimal", "low", "medium"),
+            ("off", "auto", "low"),
+            ("someday", "auto", "low"),
+        ] {
+            let mut m = menu(true);
+            m.draft.helper = Some(tools::HelperModel {
+                model: "sample-42".into(),
+                effort: Some(saved.into()),
+            });
+            let _ = press(&mut m, KeyCode::Tab);
+            assert!(m.view.note.ends_with(&format!("‹ {shown} ›")), "{saved}: {}", m.view.note);
+            let _ = press(&mut m, KeyCode::Right);
+            let helper = m.draft.helper.as_ref().expect("helper");
+            assert_eq!(helper.effort.as_deref(), Some(right), "{saved}");
+        }
     }
 
     #[test]
