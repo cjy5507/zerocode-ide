@@ -1278,6 +1278,12 @@ struct TurnTally {
 }
 
 impl TurnTally {
+    /// The lines the turn changed, as its end line says them (`+9 -1`), when
+    /// it changed any.
+    fn changed_lines(&self) -> Option<String> {
+        (self.added + self.removed > 0).then(|| format!("+{} -{}", self.added, self.removed))
+    }
+
     fn record_open(&mut self, key: Option<RetryKey>, kind: OpenOutcomeKind) {
         if let Some(key) = key {
             for slot in self.open[..self.open_len].iter_mut().flatten() {
@@ -1384,16 +1390,13 @@ fn turn_separator(
     if tally.calls > 0 {
         parts.push(super::turns::steps_word(tally.calls));
     }
-    let counts_at = (tally.added + tally.removed > 0).then_some(parts.len());
-    if counts_at.is_some() {
-        parts.push(format!("+{} -{}", tally.added, tally.removed));
-    }
+    parts.extend(tally.changed_lines());
     if agent_count > 0 {
         parts.push(format!("agents {agent_count}"));
     }
     let look = super::style::current();
     if look.style == super::style::TuiStyle::Marks {
-        return marks_turn_separator(look, width, end_kind, tally, parts, counts_at, actions, checks);
+        return marks_turn_separator(look, width, end_kind, tally, parts, actions, checks);
     }
     parts.extend(actions.iter().map(|action| (*action).to_string()));
     let label = format!("── {} ", parts.join(" · "));
@@ -1417,7 +1420,6 @@ fn marks_turn_separator(
     end_kind: TurnEndKind,
     tally: &TurnTally,
     mut parts: Vec<String>,
-    counts_at: Option<usize>,
     actions: &[&str],
     checks: &[String],
 ) -> Line {
@@ -1463,8 +1465,10 @@ fn marks_turn_separator(
     };
     let width = look.reading_width(width);
     let mut spans = vec![super::ansi::Span::new(format!("{mark} "), mark_style)];
-    // The lines changed (`parts[counts_at]`) in the green and red they take
-    // on the rows above (안 2 「길잡이」); the rest of the words stay quiet.
+    // The lines changed in the green and red they take on the rows above
+    // (안 2 「길잡이」); the rest of the words stay quiet.
+    let changed = tally.changed_lines();
+    let counts_at = parts.iter().position(|part| Some(part) == changed.as_ref());
     let mut said = format!("{lead} ");
     for (index, part) in parts.iter().enumerate() {
         if index > 0 {

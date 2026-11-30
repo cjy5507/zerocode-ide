@@ -292,7 +292,7 @@ impl Folded {
 #[derive(Debug, Clone)]
 enum Shown {
     /// A finished step, and its row as last drawn ([`kept_step_row`]).
-    Step(Step, KeptRow),
+    Step(Step, Box<KeptRow>),
     /// A row of a short text a call followed — what the model said it was
     /// about to do — as it stood, quiet.
     Said(Line),
@@ -322,7 +322,7 @@ impl TurnFold {
     pub fn take_steps(&mut self, steps: Vec<Step>) {
         for step in steps {
             self.tally.add(&step);
-            self.live.push(Shown::Step(step.clone(), RefCell::default()));
+            self.live.push(Shown::Step(step.clone(), Box::default()));
             self.steps.push(step);
         }
     }
