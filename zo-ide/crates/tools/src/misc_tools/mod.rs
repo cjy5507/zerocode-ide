@@ -25,11 +25,11 @@ pub(crate) use smart_router::{
     canonicalize_route_model_id, smart_parent_model_for_agent,
 };
 pub use smart_router::{
-    assess_agent_task, assess_turn_complexity, assess_turn_complexity_probed,
+    assess_turn_complexity_probed,
     assess_turn_deterministic, assess_turn_orchestration, assess_turn_probed,
     decide_host_prelude, smart_deep_tier_models, smart_deep_tier_models_for, smart_exec_swap,
     smart_setting_defaults, smart_turn_routing_and_inventory_for, smart_turn_routing_for,
-    turn_has_write_intent, AgentTaskAssessment,
+    turn_has_write_intent,
     DeepTierModelsSetting, HostOrchestration, HostPrelude, PlanShadowSettings, SmartExecSwap,
     SmartSettingDefaults, AssessmentReaders, SmartTurnRouting, TurnOrchestrationHint,
     TurnProbeAssessment,

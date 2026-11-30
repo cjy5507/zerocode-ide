@@ -199,9 +199,9 @@ pub use misc_tools::{
     fold_background_completions_into_input, AGENT_NOTIFICATION_EMPTY_RESULT,
 };
 pub use misc_tools::{
-    assess_agent_task, assess_turn_complexity, assess_turn_complexity_probed,
+    assess_turn_complexity_probed,
     assess_turn_deterministic, assess_turn_orchestration, assess_turn_probed,
-    decide_host_prelude, turn_has_write_intent, AgentTaskAssessment, HostPrelude,
+    decide_host_prelude, turn_has_write_intent, HostPrelude,
     AssessmentReaders, TurnOrchestrationHint, TurnProbeAssessment,
 };
 pub use misc_tools::{

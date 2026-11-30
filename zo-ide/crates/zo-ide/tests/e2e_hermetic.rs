@@ -10229,31 +10229,6 @@ async fn e2e_push_notification_rings_the_bare_terminal_when_nobody_is_at_the_key
     );
 }
 
-/// t-2998: the model tries the incident's one-command delegation, receives a
-/// refusal, and completes the housekeeping inline without creating a child.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_housekeeping_refuses_small_spawn_and_continues_inline() {
-    let layout = Layout::new();
-    let service = ScriptedAnthropicService::tool_calls(&[
-        ("Agent", serde_json::json!({"description":"remote lookup", "subagent_type":"Explore", "prompt":"Check the git remote.", "background":false})),
-        ("write_file", serde_json::json!({"path":"inline-result.txt", "content":"housekeeping finished inline"})),
-        ("bash", serde_json::json!({"command":"python3 - <<'PY'\nfrom pathlib import Path\nassert Path('inline-result.txt').read_text().strip()\nPY"})),
-    ], "housekeeping-finished-marker").await.unwrap();
-    let mut run = pty(&layout, service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
-    run.send("커밋 푸시 후 정리해\r".as_bytes()).unwrap();
-    run.wait_for_history_row("housekeeping-finished-marker", TEST_TIMEOUT);
-    let capture = run.finish();
-
-    assert_eq!(fs::read_to_string(layout.cwd.join("inline-result.txt")).unwrap(), "housekeeping finished inline");
-    let requests = service.request_bodies().await;
-    assert_eq!(requests.len(), 4, "a refused child must make no provider request");
-    assert!(requests[1].contains("Small delegated task: do it inline"));
-    let screen = strip_ansi(&String::from_utf8_lossy(&capture));
-    assert!(screen.contains("declined — kept inline") && screen.contains("Small delegated task"), "{screen}");
-    assert!(!screen.lines().any(|line| line.contains("Spawn ") && line.contains("failed")), "a policy verdict is not drawn as a failure:\n{screen}");
-}
-
 /// t-2999: a model-authored reserved implementation model is refused; the
 /// next scripted step writes inline and there is no child provider request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -10279,6 +10254,7 @@ async fn e2e_reserved_implementation_refusal_is_followed_by_inline_work() {
     assert!(requests[1].contains("reserved for orchestration") && requests[1].contains("Do this work inline"));
     let screen = strip_ansi(&String::from_utf8_lossy(&capture));
     assert!(screen.contains("declined — kept inline") && screen.contains("reserved for orchestration"), "{screen}");
+    assert!(!screen.lines().any(|line| line.contains("Spawn ") && line.contains("failed")), "a policy verdict is not drawn as a failure:\n{screen}");
 }
 
 /// t-3000: a server dies while another tool is running. Its next request,

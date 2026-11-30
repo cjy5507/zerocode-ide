@@ -173,46 +173,16 @@ pub struct DebugHypothesis {
 }
 
 /// Per-turn agent-delegation policy signals, computed from the USER's turn by
-/// the host's SSOT classifiers and threaded to tool dispatch so the CC-style
-/// same-model spawn guard can fold a wasteful simple-implementation `Agent`
-/// spawn to inline. Set fresh at the start of every model-led turn (interactive
-/// and headless); `None` on the shared cell means "unknown", and the guard
-/// fails open (allows the spawn) — e.g. background / non-turn dispatch.
+/// the host's classifiers and threaded to tool dispatch so the `Agent` spawn
+/// can honor the model the person named. Set fresh at the start of every
+/// model-led turn (interactive and headless); `None` on the shared cell means
+/// "unknown" — e.g. background / non-turn dispatch — and pins nothing.
 #[derive(Clone, Copy, Debug)]
 pub struct TurnAgentPolicy {
-    /// Whole-turn task complexity (`tools::assess_turn_complexity`).
-    pub user_complexity: runtime::RouteTaskComplexity,
-    /// Whole-turn orchestration shape (`tools::assess_turn_orchestration`).
-    pub user_shape: runtime::RouteShapeKind,
-    /// Distinct planned agent needs the router found for the turn (`0` → none).
-    pub user_need_count: usize,
-    /// The user EXPLICITLY requested a delegation shape in the turn text
-    /// (`TurnOrchestrationHint::user_requested_delegation`). Honored as "the
-    /// user asked to delegate", so the guard never folds it.
-    pub user_requested_delegation: bool,
     /// The one model the user named in the turn text, canonical
     /// (`TurnOrchestrationHint::user_named_model`). A person pin: the spawn
     /// runs on it whatever `model` the assistant's call asked for.
     pub user_named_model: Option<&'static str>,
-}
-
-impl TurnAgentPolicy {
-    /// `true` when the user's turn is a simple Solo ask with no delegation
-    /// value and no explicit delegation request — the only case where folding a
-    /// same-model simple-implementation spawn to inline is correct. A non-Solo
-    /// natural shape, any planned agent need, or an explicit user delegation
-    /// request means the turn genuinely warrants delegation, so the guard steps
-    /// aside.
-    #[must_use]
-    pub fn user_turn_is_solo_simple(self) -> bool {
-        !self.user_requested_delegation
-            && matches!(
-                self.user_complexity,
-                runtime::RouteTaskComplexity::Trivial | runtime::RouteTaskComplexity::Small
-            )
-            && matches!(self.user_shape, runtime::RouteShapeKind::Solo)
-            && self.user_need_count == 0
-    }
 }
 
 /// Who a sub-agent tool call is coming from. Recorded on the sub-agent's
@@ -513,9 +483,9 @@ pub struct ToolContext {
     turn_evidence: Arc<Mutex<ToolTurnEvidence>>,
     /// Per-turn agent-delegation policy ([`TurnAgentPolicy`]), set fresh at the
     /// start of every model-led turn (like [`Self::active_turn_id`]) and read by
-    /// the `Agent` dispatch guard. `Arc<Mutex<…>>` so the value reaches every
+    /// the `Agent` dispatch. `Arc<Mutex<…>>` so the value reaches every
     /// registry clone, including the concurrent-dispatch closure. `None` =
-    /// unknown → the guard fails open. Overwritten each turn (never accumulates).
+    /// unknown. Overwritten each turn (never accumulates).
     turn_agent_policy: Arc<Mutex<Option<TurnAgentPolicy>>>,
     /// Structured route-decision ledger (WI-C), shared across clones like
     /// `tool_invocations`. The turn controller records one per routing decision,
@@ -1530,7 +1500,7 @@ impl ToolContext {
     }
 
     /// Install this turn's [`TurnAgentPolicy`] (or clear it with `None`). Set by
-    /// the host at every model-led turn start; the `Agent` dispatch guard reads
+    /// the host at every model-led turn start; the `Agent` dispatch reads
     /// it via [`Self::turn_agent_policy`]. Overwritten per turn, like
     /// [`Self::set_active_turn_id`].
     pub fn set_turn_agent_policy(&self, policy: Option<TurnAgentPolicy>) {
@@ -1540,8 +1510,8 @@ impl ToolContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
     }
 
-    /// This turn's agent-delegation policy, or `None` when unknown (the guard
-    /// then fails open). See [`TurnAgentPolicy`].
+    /// This turn's agent-delegation policy, or `None` when unknown. See
+    /// [`TurnAgentPolicy`].
     #[must_use]
     pub fn turn_agent_policy(&self) -> Option<TurnAgentPolicy> {
         *self

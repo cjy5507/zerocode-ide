@@ -78,149 +78,6 @@ fn stamp_inferred_agent_type(input: &mut AgentInput) -> Option<String> {
     Some(inferred)
 }
 
-/// Whether an explicit `subagent_type` resolves to a user-defined CUSTOM agent
-/// (`.zo/agents/*.md`) — a deliberate, user-authored specialization worth
-/// isolating even on the same model. Built-in read-only types (Explore,
-/// code-reviewer, …) need no special case: their read-only prompts already fail
-/// the guard's write-intent clause. Generic aliases and invented/bogus names
-/// carry no custom definition, so a model cannot dodge the guard by naming a
-/// made-up `subagent_type`. Derived from the custom-agent SSOT — no hardcoded
-/// type table.
-fn spawn_uses_custom_agent(explicit: Option<&str>, description: &str, prompt: &str) -> bool {
-    let Some(raw) = explicit.map(str::trim).filter(|kind| !kind.is_empty()) else {
-        return false;
-    };
-    let (_resolved, custom) =
-        super::agent_tools::resolve_subagent_type_and_custom_agent(Some(raw), description, prompt);
-    custom.is_some()
-}
-
-/// Even a read-only Small slice stays inline unless the turn carries the
-/// person's explicit delegation request. Unknown host policy stays open.
-fn small_spawn_is_wasteful(prompt: &str, policy: Option<crate::TurnAgentPolicy>) -> bool {
-    policy.is_some_and(|policy| !policy.user_requested_delegation)
-        && super::assess_agent_task(prompt).complexity == runtime::RouteTaskComplexity::Small
-}
-
-const SMALL_SPAWN_REFUSAL: &str = "Small delegated task: do it inline. Do not retry this spawn; the person did not request delegation.";
-
-fn refuse_small_spawn(prompt: &str, policy: Option<crate::TurnAgentPolicy>) -> Result<(), ToolError> {
-    if small_spawn_is_wasteful(prompt, policy) {
-        Err(ToolError::Declined(SMALL_SPAWN_REFUSAL.to_string()))
-    } else { Ok(()) }
-}
-
-/// CC-style implementation-delegation guard. A MODEL-DRIVEN single `Agent`
-/// spawn is WASTEFUL — the main loop should implement it inline instead — when
-/// every clause below holds. Each early `return false` is an escape that KEEPS
-/// the spawn: unknown per-turn policy (fail open), a user turn that itself
-/// warrants delegation, a user-defined custom agent, no parent to compare, a
-/// genuinely different model, read-only delegated work, or a hard delegated
-/// slice. Only a same-model, simple, generic, non-delegation-worthy
-/// implementation folds inline. All signals come from the corpus-pinned SSOT
-/// classifiers — no hardcoded tables.
-fn same_model_impl_spawn_is_wasteful(
-    resolved_model: &str,
-    parent_model: Option<&str>,
-    delegated: crate::AgentTaskAssessment,
-    spawn_is_custom_agent: bool,
-    policy: Option<crate::TurnAgentPolicy>,
-) -> bool {
-    // Unknown per-turn policy (background / non-turn dispatch) → fail open.
-    let Some(policy) = policy else {
-        return false;
-    };
-    // The user's turn must itself be a simple Solo ask with no delegation
-    // value/request; otherwise the turn genuinely warrants sub-agents.
-    if !policy.user_turn_is_solo_simple() {
-        return false;
-    }
-    // A user-defined custom agent is a deliberate specialization — keep it.
-    if spawn_is_custom_agent {
-        return false;
-    }
-    // No parent model to compare against (non-live/test harness) → fail open.
-    let Some(parent) = parent_model.map(str::trim).filter(|p| !p.is_empty()) else {
-        return false;
-    };
-    // A genuinely different effective model is real diversity — keep it.
-    if crate::misc_tools::canonicalize_route_model_id(resolved_model)
-        != crate::misc_tools::canonicalize_route_model_id(parent)
-    {
-        return false;
-    }
-    // Read-only / research delegated work is a valid same-model sub-agent use.
-    if !delegated.has_write_intent {
-        return false;
-    }
-    // Only a SIMPLE delegated slice is wasteful to hand to a same-model clone.
-    matches!(
-        delegated.complexity,
-        runtime::RouteTaskComplexity::Trivial | runtime::RouteTaskComplexity::Small
-    )
-}
-
-/// The successful tool result returned when the guard folds a spawn: a clear
-/// `folded_inline` status so the model implements in the main loop and does not
-/// masquerade the (non-)spawn as completed work or retry it.
-fn inline_fold_result(model: &str) -> String {
-    format!(
-        "status: folded_inline — no sub-agent was spawned. This is a simple, single \
-         implementation task and you are already running `{model}`, so implement it inline in \
-         the main loop now (Claude-Code style: the main agent implements; reserve sub-agents for \
-         parallel fan-out, read-only search across many files, a genuinely complex/large task, or \
-         a different model). Do NOT retry this spawn."
-    )
-}
-
-fn single_spawn_member_inline_fold_model(
-    input: &SpawnMultiAgentInput,
-    parent_model: Option<&str>,
-    policy: Option<crate::TurnAgentPolicy>,
-) -> Option<String> {
-    let [member] = input.agents.as_slice() else {
-        return None;
-    };
-    if member.get("agent").is_some() { return None; }
-    let prompt = member
-        .get("prompt")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let subagent_type = member.get("subagent_type").and_then(Value::as_str);
-    let member_model = |key| {
-        member
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
-            .map(str::to_string)
-    };
-    let resolved_model = std::env::var(super::agent_tools::AGENT_MODEL_ENV)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(|| member_model(ROUTE_MODEL_SMUGGLE_KEY))
-        .or_else(|| member_model("model"))
-        .or_else(|| {
-            parent_model
-                .map(str::trim)
-                .filter(|model| !model.is_empty())
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
-    let delegated = super::assess_agent_task(prompt);
-    let spawn_is_custom = spawn_uses_custom_agent(subagent_type, "", prompt);
-
-    same_model_impl_spawn_is_wasteful(
-        &resolved_model,
-        parent_model,
-        delegated,
-        spawn_is_custom,
-        policy,
-    )
-    .then_some(resolved_model)
-}
-
 fn stamp_inferred_spawn_types(input: &mut SpawnMultiAgentInput) -> Vec<Option<String>> {
     input
         .agents
@@ -316,7 +173,6 @@ pub(crate) fn dispatch(
         "Agent" => Some(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
                 from_value::<AgentInput>(input).and_then(|mut inp| {
-                    refuse_small_spawn(&inp.prompt, ctx.turn_agent_policy())?;
                     // Named agents: the model-facing boundary is the ONLY place
                     // the CC identifier grammar is enforced, because internal
                     // spawners (workflow phases, fan-out plumbing) legitimately
@@ -330,8 +186,7 @@ pub(crate) fn dispatch(
                     }
                     // Capture the model's EXPLICIT agent-type choice before
                     // `stamp_inferred_agent_type` fills an inferred one, so the
-                    // guard can tell a user-defined custom agent from a bare
-                    // "go implement this" spawn.
+                    // launch below receives the original choice.
                     let explicit_subagent_type = inp.subagent_type.clone();
                     let auto_type = stamp_inferred_agent_type(&mut inp);
                     let parent = ctx.spawn_parent_model();
@@ -343,7 +198,7 @@ pub(crate) fn dispatch(
                     // model no longer drags every Explore/verify spawn onto
                     // Opus. Member-level `model` fields still win inside.
                     // A fork (t-2875) runs on the parent's model by contract:
-                    // neither routed nor folded — a fork is a deliberate
+                    // not routed — a fork is a deliberate
                     // context-inheriting split, like a custom agent is a
                     // deliberate specialization.
                     let forking =
@@ -397,14 +252,11 @@ pub(crate) fn dispatch(
                             });
                         }
                     }
-                    // CC-style guard: fold a wasteful same-model, simple
-                    // implementation spawn back to the main loop. The resolved
-                    // model is what the spawn will ACTUALLY run — the global
-                    // env override wins over everything (mirrors
+                    // The resolved model is what the spawn will ACTUALLY run —
+                    // the global env override wins over everything (mirrors
                     // `try_resolve_agent_model_selection` /
                     // `smart_routed_model_selection`), then route → explicit →
-                    // inherited parent. Custom-agent spawns are exempt inside
-                    // the guard, so this non-custom precedence is exact.
+                    // inherited parent.
                     let resolved_model: String =
                         std::env::var(super::agent_tools::AGENT_MODEL_ENV)
                             .ok()
@@ -437,24 +289,6 @@ pub(crate) fn dispatch(
                         inp.route_source = Some(
                             super::smart_router::route_source_label(runtime::RouteDecisionSource::Pinned).to_string(),
                         );
-                    }
-                    let delegated = super::assess_agent_task(&inp.prompt);
-                    let spawn_is_custom = spawn_uses_custom_agent(
-                        explicit_subagent_type.as_deref(),
-                        &inp.description,
-                        &inp.prompt,
-                    );
-                    if !forking
-                        && inp.launch.agent.is_none()
-                        && same_model_impl_spawn_is_wasteful(
-                            &resolved_model,
-                            parent.as_deref(),
-                            delegated,
-                            spawn_is_custom,
-                            ctx.turn_agent_policy(),
-                        )
-                    {
-                        return Ok(inline_fold_result(&resolved_model));
                     }
                     inp.route_reason = annotate_auto_type_reason(
                         inp.route_reason.take(),
@@ -544,9 +378,6 @@ pub(crate) fn dispatch(
         "SpawnMultiAgent" => Some(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
                 from_value::<SpawnMultiAgentInput>(input).and_then(|mut inp| {
-                    for member in &inp.agents {
-                        refuse_small_spawn(member.get("prompt").and_then(Value::as_str).unwrap_or_default(), ctx.turn_agent_policy())?;
-                    }
                     for member in &mut inp.agents {
                         if let Some(object) = member.as_object_mut() { object.retain(|key, _| !key.starts_with("__zo_route_")); }
                     }
@@ -571,13 +402,6 @@ pub(crate) fn dispatch(
                         }
                     }
                     annotate_spawn_auto_type_reasons(&mut inp, &auto_types);
-                    if let Some(resolved_model) = single_spawn_member_inline_fold_model(
-                        &inp,
-                        parent.as_deref(),
-                        ctx.turn_agent_policy(),
-                    ) {
-                        return Ok(inline_fold_result(&resolved_model));
-                    }
                     inp.parent_session_id = ctx.session_id();
                     inp.registry = ctx.registry_handle();
                     inp.parent_permission_mode = active_parent_mode(ctx, enforcer);
@@ -1123,275 +947,6 @@ mod tests {
                 None => std::env::remove_var(self.key),
             }
         }
-    }
-
-    #[test]
-    fn execution_quality_small_read_only_delegation_requires_the_persons_request() {
-        let prompt = "Check the git remote.";
-        assert_eq!(super::super::assess_agent_task(prompt).complexity, runtime::RouteTaskComplexity::Small);
-        assert!(small_spawn_is_wasteful(prompt, Some(solo_simple_policy())));
-        assert!(!small_spawn_is_wasteful(prompt, Some(crate::TurnAgentPolicy { user_requested_delegation: true, ..solo_simple_policy() })));
-        assert!(!small_spawn_is_wasteful(prompt, None));
-    }
-
-    fn solo_simple_policy() -> crate::TurnAgentPolicy {
-        crate::TurnAgentPolicy {
-            user_complexity: runtime::RouteTaskComplexity::Small,
-            user_shape: runtime::RouteShapeKind::Solo,
-            user_need_count: 0,
-            user_requested_delegation: false,
-            user_named_model: None,
-        }
-    }
-
-    fn write_simple_task() -> crate::AgentTaskAssessment {
-        crate::AgentTaskAssessment {
-            complexity: runtime::RouteTaskComplexity::Small,
-            has_write_intent: true,
-        }
-    }
-
-    /// The guard folds ONLY a same-model, simple, generic, non-delegation-worthy
-    /// implementation spawn on a simple Solo turn; every genuine reason to spawn
-    /// keeps it, and unknown per-turn policy fails open.
-    #[test]
-    fn same_model_impl_spawn_guard_folds_only_the_wasteful_case() {
-        let sol = Some("gpt-5.6-sol");
-        let policy = Some(solo_simple_policy());
-        let task = write_simple_task();
-
-        // Baseline: same model, simple write slice, no custom, simple Solo turn.
-        assert!(same_model_impl_spawn_is_wasteful(
-            "gpt-5.6-sol",
-            sol,
-            task,
-            false,
-            policy,
-        ));
-        // Fail open — unknown per-turn policy (background / non-turn dispatch).
-        assert!(!same_model_impl_spawn_is_wasteful(
-            "gpt-5.6-sol",
-            sol,
-            task,
-            false,
-            None,
-        ));
-        // Escape — the user turn itself warrants delegation (non-Solo shape).
-        assert!(!same_model_impl_spawn_is_wasteful(
-            "gpt-5.6-sol",
-            sol,
-            task,
-            false,
-            Some(crate::TurnAgentPolicy {
-                user_shape: runtime::RouteShapeKind::ParallelLanes,
-                ..solo_simple_policy()
-            }),
-        ));
-        // Escape — the user turn is hard (complex whole-turn).
-        assert!(!same_model_impl_spawn_is_wasteful(
-            "gpt-5.6-sol",
-            sol,
-            task,
-            false,
-            Some(crate::TurnAgentPolicy {
-                user_complexity: runtime::RouteTaskComplexity::Large,
-                ..solo_simple_policy()
-            }),
-        ));
-        // Escape — the turn has planned agent needs.
-        assert!(!same_model_impl_spawn_is_wasteful(
-            "gpt-5.6-sol",
-            sol,
-            task,
-            false,
-            Some(crate::TurnAgentPolicy {
-                user_need_count: 2,
-                ..solo_simple_policy()
-            }),
-        ));
-        // Escape — the user EXPLICITLY requested delegation (non-Solo requested
-        // shape), even though the natural shape is Solo with no needs.
-        assert!(!same_model_impl_spawn_is_wasteful(
-            "gpt-5.6-sol",
-            sol,
-            task,
-            false,
-            Some(crate::TurnAgentPolicy {
-                user_requested_delegation: true,
-                ..solo_simple_policy()
-            }),
-        ));
-        // Escape — a user-defined custom agent.
-        assert!(!same_model_impl_spawn_is_wasteful(
-            "gpt-5.6-sol", sol, task, true, policy,
-        ));
-        // Escape — a genuinely different effective model.
-        assert!(!same_model_impl_spawn_is_wasteful(
-            "claude-opus-4-8",
-            sol,
-            task,
-            false,
-            policy,
-        ));
-        // Escape — read-only / research delegated work.
-        assert!(!same_model_impl_spawn_is_wasteful(
-            "gpt-5.6-sol",
-            sol,
-            crate::AgentTaskAssessment {
-                complexity: runtime::RouteTaskComplexity::Small,
-                has_write_intent: false,
-            },
-            false,
-            policy,
-        ));
-        // Escape — a genuinely hard delegated slice.
-        assert!(!same_model_impl_spawn_is_wasteful(
-            "gpt-5.6-sol",
-            sol,
-            crate::AgentTaskAssessment {
-                complexity: runtime::RouteTaskComplexity::Large,
-                has_write_intent: true,
-            },
-            false,
-            policy,
-        ));
-        // Escape — no parent model (non-live/test harness).
-        assert!(!same_model_impl_spawn_is_wasteful(
-            "gpt-5.6-sol", None, task, false, policy,
-        ));
-    }
-
-    #[test]
-    fn single_spawn_member_guard_folds_only_a_wasteful_solo_member() {
-        let _lock = crate::tests::env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _model = EnvGuard::set(super::super::agent_tools::AGENT_MODEL_ENV, "");
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "zo-dispatch-single-spawn-custom-{}-{unique}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("custom agent dir");
-        std::fs::write(
-            dir.join("myrefactorer.md"),
-            "---\nname: myrefactorer\ndescription: Custom\ntools: edit_file\n---\nRefactor locally.",
-        )
-        .expect("custom agent definition");
-        let _defs = EnvGuard::set("ZO_AGENT_DEFS_DIR", &dir);
-        let spawn = |agents: Vec<Value>| -> SpawnMultiAgentInput {
-            serde_json::from_value(json!({ "agents": agents })).expect("spawn input")
-        };
-        let write_prompt = "Write a Rust function for the endpoint";
-        assert_eq!(
-            super::super::assess_agent_task(write_prompt),
-            write_simple_task()
-        );
-
-        let same_model = json!({
-            "prompt": write_prompt,
-            "subagent_type": "general-purpose",
-            "model": "claude-opus-4-8",
-            "__zo_route_model": "gpt-5.6-sol"
-        });
-        assert_eq!(
-            single_spawn_member_inline_fold_model(
-                &spawn(vec![same_model.clone()]),
-                Some("gpt-5.6-sol"),
-                Some(solo_simple_policy()),
-            )
-            .as_deref(),
-            Some("gpt-5.6-sol"),
-            "the routed model wins over the member model and folds"
-        );
-        assert_eq!(
-            single_spawn_member_inline_fold_model(
-                &spawn(vec![same_model.clone(), same_model]),
-                Some("gpt-5.6-sol"),
-                Some(solo_simple_policy()),
-            ),
-            None,
-            "two members are a real swarm"
-        );
-        assert_eq!(
-            single_spawn_member_inline_fold_model(
-                &spawn(vec![json!({
-                    "prompt": write_prompt,
-                    "subagent_type": "general-purpose",
-                    "__zo_route_model": "claude-opus-4-8"
-                })]),
-                Some("gpt-5.6-sol"),
-                Some(solo_simple_policy()),
-            ),
-            None,
-            "a different routed model is genuine diversity"
-        );
-        assert_eq!(
-            single_spawn_member_inline_fold_model(
-                &spawn(vec![json!({
-                    "prompt": write_prompt,
-                    "subagent_type": "myrefactorer",
-                    "__zo_route_model": "gpt-5.6-sol"
-                })]),
-                Some("gpt-5.6-sol"),
-                Some(solo_simple_policy()),
-            ),
-            None,
-            "a custom agent remains isolated"
-        );
-        assert_eq!(
-            single_spawn_member_inline_fold_model(
-                &spawn(vec![json!({
-                    "prompt": "Inspect dispatch.rs and report the relevant code",
-                    "subagent_type": "Explore",
-                    "__zo_route_model": "gpt-5.6-sol"
-                })]),
-                Some("gpt-5.6-sol"),
-                Some(solo_simple_policy()),
-            ),
-            None,
-            "read-only work remains delegated"
-        );
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Only a user-defined CUSTOM agent (.md) counts as a specialization. No
-    /// explicit type, generic aliases, built-in labels, and invented names all
-    /// lack a custom definition, so the guard cannot be dodged with a made-up
-    /// `subagent_type`.
-    #[test]
-    fn spawn_uses_custom_agent_only_for_real_custom_definitions() {
-        let _lock = crate::tests::env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "zo-dispatch-custom-{}-{unique}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("custom agent dir");
-        std::fs::write(
-            dir.join("myrefactorer.md"),
-            "---\nname: myrefactorer\ndescription: Custom\ntools: edit_file\n---\nRefactor locally.",
-        )
-        .expect("custom agent definition");
-        let _defs = EnvGuard::set("ZO_AGENT_DEFS_DIR", &dir);
-
-        assert!(!spawn_uses_custom_agent(None, "", ""));
-        assert!(!spawn_uses_custom_agent(Some("general-purpose"), "", ""));
-        assert!(!spawn_uses_custom_agent(Some("general"), "", ""));
-        assert!(!spawn_uses_custom_agent(Some("implementer"), "", ""));
-        assert!(!spawn_uses_custom_agent(Some("code-reviewer"), "", ""));
-        assert!(spawn_uses_custom_agent(Some("myrefactorer"), "", ""));
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

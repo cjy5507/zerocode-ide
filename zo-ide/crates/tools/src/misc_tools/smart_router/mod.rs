@@ -168,9 +168,9 @@ pub use settings::{
     merged_settings_root,
 };
 pub use turn::{
-    assess_agent_task, assess_turn_complexity, assess_turn_complexity_probed,
+    assess_turn_complexity_probed,
     assess_turn_deterministic, assess_turn_orchestration, assess_turn_probed, decide_host_prelude,
-    turn_has_write_intent, AgentTaskAssessment, HostPrelude, TurnOrchestrationHint,
+    turn_has_write_intent, HostPrelude, TurnOrchestrationHint,
     AssessmentReaders, TurnProbeAssessment,
 };
 

@@ -169,7 +169,7 @@ fn a_large_brief_is_judged_when_the_seat_only_records() {
     let chat = probe();
     let machine = Machine::new(json!({ "decisionShadow": "shadow" }), &judgment, &chat);
     let brief = unique("design and build a landing page across the whole repo");
-    assert_eq!(super::assess_turn_complexity(&brief), C::Large, "premise: the tables read it Large");
+    assert_eq!(super::assess_turn_deterministic(&brief).complexity, C::Large, "premise: the tables read it Large");
 
     let assessment = turn(&brief, false);
 
@@ -204,7 +204,7 @@ fn every_turn_asks_once_when_the_setting_is_on() {
         (unique("design and build a landing page across the whole repo"), C::Large),
     ];
     for (asked, (text, band)) in turns.iter().enumerate() {
-        assert_eq!(super::assess_turn_complexity(text), *band, "premise: {text}");
+        assert_eq!(super::assess_turn_deterministic(text).complexity, *band, "premise: {text}");
         let assessment = turn(text, true);
         assert!(assessment.judged, "{text}: the judgment routed it");
         assert_eq!(judgment.requests().len(), asked + 1, "{text}: asked exactly once");
@@ -266,7 +266,7 @@ fn a_session_with_no_fast_model_of_its_own_is_not_probed() {
 
         assert_eq!(chat.requests().len(), 1, "nothing more was asked");
         assert!(!assessment.judged);
-        assert_eq!(assessment.complexity, super::assess_turn_complexity(&words), "the tables' verdict stands");
+        assert_eq!(assessment.complexity, super::assess_turn_deterministic(&words).complexity, "the tables' verdict stands");
     }
     {
         let judgment = answering(answer(1, 0.4));
@@ -352,7 +352,7 @@ fn a_classifier_word_that_does_not_probe_asks_the_chat_probe_nothing_of_a_turn()
 
         assert_eq!(chat.requests().len(), 1, "`{word}`: nothing more was asked of the chat probe");
         assert!(judgment.requests().is_empty(), "`{word}`: nor of the seat, which is not switched on");
-        assert_eq!(assessment.complexity, super::assess_turn_complexity(&words), "`{word}`: the tables' verdict stands");
+        assert_eq!(assessment.complexity, super::assess_turn_deterministic(&words).complexity, "`{word}`: the tables' verdict stands");
         let written = gates();
         super::probe_gate::forget(&cwd);
         let last = written.last().expect("a gate row");
@@ -413,8 +413,8 @@ fn a_person_pinned_model_is_never_routed_below() {
     let named = unique("opus로 이 설정값이 뭔지 알려줘");
     let unnamed = unique("이 설정값이 뭔지 알려줘");
     assert_eq!(super::turn::user_named_model(&named), Some("claude-opus-5"), "premise: the turn names a model");
-    assert_eq!(super::assess_turn_complexity(&named), C::Small, "premise: the tables read it Small");
-    assert_eq!(super::assess_turn_complexity(&unnamed), C::Small);
+    assert_eq!(super::assess_turn_deterministic(&named).complexity, C::Small, "premise: the tables read it Small");
+    assert_eq!(super::assess_turn_deterministic(&unnamed).complexity, C::Small);
 
     let pinned = turn(&named, true);
     let free = turn(&unnamed, true);
