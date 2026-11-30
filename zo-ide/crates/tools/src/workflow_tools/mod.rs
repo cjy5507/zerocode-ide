@@ -371,6 +371,7 @@ pub(crate) fn run_workflow(
     input: &Value,
     parent_model: Option<&str>,
     parent_model_pinned: bool,
+    helper_model: Option<crate::HelperModel>,
     hook_config: &runtime::RuntimeHookConfig,
     parent_session_id: Option<&str>,
     registry: Option<std::sync::Arc<crate::misc_tools::AgentRegistry>>,
@@ -466,6 +467,7 @@ pub(crate) fn run_workflow(
     let mut backend = LiveBackend {
         parent_model: parent_model.map(str::to_string),
         parent_model_pinned,
+        helper_model,
         parent_session_id: parent_session_id.map(str::to_string),
         registry,
         // Smuggled by the runtime dispatcher into this call's execution input
@@ -828,6 +830,9 @@ struct LiveBackend {
     /// `true` when `parent_model` is an explicit user pin — members without
     /// their own `model` then inherit it instead of smart-routing.
     parent_model_pinned: bool,
+    /// Explicitly chosen session-default helper model from the foreground
+    /// [`crate::ToolContext`], applied to unpinned workflow agents when set.
+    helper_model: Option<crate::HelperModel>,
     /// Foreground session id stamped onto workflow-spawned agent manifests so
     /// HUD/detail views do not show agents from another chat in the same cwd.
     parent_session_id: Option<String>,
@@ -1144,6 +1149,7 @@ impl LiveBackend {
 fn apply_smart_model_to_workflow_agent(
     parent_model: Option<&str>,
     parent_model_pinned: bool,
+    helper_model: Option<&crate::HelperModel>,
     input: &mut AgentInput,
 ) {
     // A bounded startup-recovery reroute is already a trusted Smart decision:
@@ -1167,6 +1173,23 @@ fn apply_smart_model_to_workflow_agent(
     if parent_model_pinned {
         return;
     }
+    if let Some(helper) = helper_model {
+        let explicit_type = input.subagent_type.clone();
+        if crate::misc_tools::apply_helper_model_to_agent_input(
+            input,
+            explicit_type.as_deref(),
+            helper,
+        ) {
+            return;
+        }
+        if crate::misc_tools::custom_agent_declares_model(
+            explicit_type.as_deref(),
+            &input.description,
+            &input.prompt,
+        ) {
+            return;
+        }
+    }
     if let Some(choice) = crate::misc_tools::smart_parent_model_for_agent(parent_model, input) {
         input.route_model = choice.model;
         input.route_reason = choice.reason;
@@ -1189,6 +1212,7 @@ impl AgentBackend for LiveBackend {
         apply_smart_model_to_workflow_agent(
             self.parent_model.as_deref(),
             self.parent_model_pinned,
+            self.helper_model.as_ref(),
             &mut input,
         );
         // Workflow agents don't inherit the parent LSP (out of scope for the
@@ -1707,13 +1731,13 @@ mod tests {
         verify_loop: None,
         sees: Vec::new(),
         };
-        apply_smart_model_to_workflow_agent(Some("claude-sonnet-main"), false, &mut input);
+        apply_smart_model_to_workflow_agent(Some("claude-sonnet-main"), false, None, &mut input);
         assert_eq!(input.model.as_deref(), Some("User/Explicit"));
 
         input.model = None;
         input.route_model = Some("claude-sonnet-4-6".to_string());
         input.route_source = Some("fallback".to_string());
-        apply_smart_model_to_workflow_agent(Some("gpt-5.6-sol"), false, &mut input);
+        apply_smart_model_to_workflow_agent(Some("gpt-5.6-sol"), false, None, &mut input);
         assert_eq!(
             input.route_model.as_deref(),
             Some("claude-sonnet-4-6"),
@@ -1810,7 +1834,7 @@ mod tests {
         verify_loop: None,
         sees: Vec::new(),
         };
-        apply_smart_model_to_workflow_agent(Some("claude-sonnet-main"), false, &mut input);
+        apply_smart_model_to_workflow_agent(Some("claude-sonnet-main"), false, None, &mut input);
 
         // The bug: only `route_reason` was set, so the routed model was silently
         // dropped and the workflow agent ran on the parent model. Both must be set.
@@ -1831,7 +1855,7 @@ mod tests {
         input.route_model = None;
         input.route_reason = None;
         input.route_source = None;
-        apply_smart_model_to_workflow_agent(Some("claude-sonnet-main"), true, &mut input);
+        apply_smart_model_to_workflow_agent(Some("claude-sonnet-main"), true, None, &mut input);
         assert_eq!(
             input.route_model, None,
             "a pinned parent model must suppress smart routing for workflow members",
@@ -1855,9 +1879,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&config_home);
     }
 
+    #[test]
+    fn workflow_helper_model_applies_to_unpinned_members_and_respects_overrides() {
+        let helper = crate::HelperModel {
+            model: "gemini-3-flash".to_string(),
+            effort: Some("xhigh".to_string()),
+        };
+        let mut input: AgentInput = serde_json::from_value(json!({
+            "description": "verify workflow slice",
+            "prompt": "run checks",
+            "subagent_type": "Verification"
+        }))
+        .expect("agent input");
+
+        apply_smart_model_to_workflow_agent(
+            Some("claude-opus-4-8"),
+            false,
+            Some(&helper),
+            &mut input,
+        );
+        assert_eq!(input.route_model.as_deref(), Some("gemini-3-flash"));
+        assert_eq!(input.route_effort, Some(api::EffortLevel::High));
+        assert_eq!(input.route_source.as_deref(), Some("pin"));
+        assert!(input.route_fallback_models.is_empty());
+
+        // Explicit phase model wins over the session helper model.
+        let mut explicit_model: AgentInput = serde_json::from_value(json!({
+            "description": "phase with model",
+            "prompt": "run checks",
+            "model": "claude-sonnet-4-6"
+        }))
+        .expect("agent input");
+        apply_smart_model_to_workflow_agent(
+            Some("claude-opus-4-8"),
+            false,
+            Some(&helper),
+            &mut explicit_model,
+        );
+        assert_eq!(explicit_model.route_model, None);
+        assert_eq!(explicit_model.model.as_deref(), Some("claude-sonnet-4-6"));
+
+        // Explicit external agent wins over the session helper model.
+        let mut explicit_agent: AgentInput = serde_json::from_value(json!({
+            "description": "external agent phase",
+            "prompt": "run checks",
+            "agent": "codex"
+        }))
+        .expect("agent input");
+        apply_smart_model_to_workflow_agent(
+            Some("claude-opus-4-8"),
+            false,
+            Some(&helper),
+            &mut explicit_agent,
+        );
+        assert_eq!(explicit_agent.route_model, None);
+        assert_eq!(explicit_agent.route_effort, None);
+
+        // Pinned parent model suppresses the session helper model.
+        let mut pinned_parent: AgentInput = serde_json::from_value(json!({
+            "description": "nested workflow phase",
+            "prompt": "run checks"
+        }))
+        .expect("agent input");
+        apply_smart_model_to_workflow_agent(
+            Some("claude-opus-4-8"),
+            true,
+            Some(&helper),
+            &mut pinned_parent,
+        );
+        assert_eq!(pinned_parent.route_model, None);
+    }
+
     fn readonly_backend(registry: std::sync::Arc<crate::misc_tools::AgentRegistry>) -> LiveBackend {
         LiveBackend {
             attempts: HashMap::new(), parent_model: None, parent_model_pinned: false,
+            helper_model: None,
             parent_session_id: None, registry: Some(registry), tool_call_id: None,
             mcp_passthrough: None, hook_config: runtime::RuntimeHookConfig::default(),
             parent_permission_mode: Some(PermissionMode::ReadOnly),
@@ -1916,6 +2012,7 @@ mod tests {
     fn live_backend_cancel_returns_stopped_completion() {
         let backend = LiveBackend {
             parent_model_pinned: false,
+            helper_model: None,
             parent_model: None,
             parent_session_id: None,
             registry: None,

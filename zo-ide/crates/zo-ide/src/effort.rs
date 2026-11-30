@@ -54,16 +54,16 @@ impl Effort {
     pub const fn budget(self) -> u32 {
         match self {
             Effort::Off => 0,
-            Effort::Low => 1_024,
-            Effort::Medium => 4_096,
-            Effort::High => 10_000,
-            Effort::Xhigh => 16_000,
-            Effort::Max => 24_000,
+            Effort::Low => api::EffortLevel::Low.preset_budget_tokens(),
+            Effort::Medium => api::EffortLevel::Medium.preset_budget_tokens(),
+            Effort::High => api::EffortLevel::High.preset_budget_tokens(),
+            Effort::Xhigh => api::EffortLevel::Xhigh.preset_budget_tokens(),
+            Effort::Max => api::EffortLevel::Max.preset_budget_tokens(),
             // Between Max (24_000) and Smart (28_000) — a distinct value so
             // `from_budget`/`step_for_budget` reverse lookups can tell the two
             // apart. Matches the CLI ladder order (Max < Ultra < Smart), which
             // also mirrors `effort_rank`'s Max < Ultra ordering (`runtime_bridge.rs`).
-            Effort::Ultra => 26_000,
+            Effort::Ultra => api::EffortLevel::Ultra.preset_budget_tokens(),
             // Above Ultra's 26_000 so budget-derived paths (`effort_level_for_budget`,
             // which has no Ultra bucket and tops out at Max) tier Smart at least
             // as high as Max/Ultra. Smart's *named* wire tier is the band floor

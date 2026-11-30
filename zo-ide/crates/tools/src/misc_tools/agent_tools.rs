@@ -742,6 +742,115 @@ pub(crate) fn person_named_model(
     Some(PersonNamedModel { model, corrected_from })
 }
 
+/// Parse a session helper's optional effort label into a provider-neutral
+/// [`api::EffortLevel`]. Blank values, `"off"`, `"none"`, `"disable"`,
+/// `"default"`, `"auto"`, and unrecognized strings yield `None` so no
+/// unsupported tier is invented.
+pub(crate) fn parse_helper_effort(raw: Option<&str>) -> Option<api::EffortLevel> {
+    let token = raw?.trim().to_ascii_lowercase();
+    match token.as_str() {
+        "low" | "minimal" => Some(api::EffortLevel::Low),
+        "medium" | "med" => Some(api::EffortLevel::Medium),
+        "high" => Some(api::EffortLevel::High),
+        "xhigh" => Some(api::EffortLevel::Xhigh),
+        "max" => Some(api::EffortLevel::Max),
+        "ultra" => Some(api::EffortLevel::Ultra),
+        _ => None,
+    }
+}
+
+/// Resolve a session helper's optional effort label against `resolved_model`,
+/// clamping to the highest tier that model declares/accepts.
+pub(crate) fn resolved_helper_effort(
+    helper: &crate::HelperModel,
+    resolved_model: &str,
+) -> Option<api::EffortLevel> {
+    parse_helper_effort(helper.effort.as_deref())
+        .map(|level| api::effective_effort_for_model(level, resolved_model))
+}
+
+/// Human-readable manifest `routeReason` for a session-default helper model.
+pub(crate) fn helper_model_route_reason(effort: Option<api::EffortLevel>) -> String {
+    match effort {
+        Some(level) => format!("session helper model (effort={})", level.label()),
+        None => "session helper model".to_string(),
+    }
+}
+
+/// Whether `explicit_subagent_type` resolves to a file-based custom agent
+/// definition that declares its own `model:` frontmatter. A session-default
+/// helper model must respect a custom agent's own declared model, while custom
+/// agents without `model:` still keep their tools/permissions/prompt and
+/// inherit the session helper model.
+pub(crate) fn custom_agent_declares_model(
+    explicit_subagent_type: Option<&str>,
+    description: &str,
+    prompt: &str,
+) -> bool {
+    let Some(raw) = explicit_subagent_type
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+    else {
+        return false;
+    };
+    let (_resolved, custom) =
+        resolve_subagent_type_and_custom_agent(Some(raw), description, prompt);
+    custom
+        .and_then(|agent| agent.model)
+        .is_some_and(|model| !model.trim().is_empty())
+}
+
+/// Apply the session's explicitly selected [`crate::HelperModel`] to an
+/// [`AgentInput`] when no stronger call-level or profile-level choice owns it.
+///
+/// Returns `true` when the helper model was applied (so callers skip Smart
+/// auto-routing and probes). Never overrides `fork`, an explicit `launch.agent`,
+/// an explicit call `model`, an already-populated `route_model`, or a custom
+/// agent's own declared `model:`. Preserves any explicit `launch.effort`.
+pub(crate) fn apply_helper_model_to_agent_input(
+    input: &mut AgentInput,
+    explicit_subagent_type: Option<&str>,
+    helper: &crate::HelperModel,
+) -> bool {
+    let model = helper.model.trim();
+    if model.is_empty() {
+        return false;
+    }
+    if is_fork_type(input.subagent_type.as_deref()) {
+        return false;
+    }
+    if input.launch.agent.is_some() {
+        return false;
+    }
+    if input.model.as_deref().is_some_and(|model| !model.trim().is_empty()) {
+        return false;
+    }
+    if input.route_model.as_deref().is_some_and(|model| !model.trim().is_empty()) {
+        return false;
+    }
+    if custom_agent_declares_model(explicit_subagent_type, &input.description, &input.prompt) {
+        return false;
+    }
+    let has_explicit_effort = input
+        .launch
+        .effort
+        .as_deref()
+        .is_some_and(|effort| !effort.trim().is_empty());
+    let effort = if has_explicit_effort {
+        None
+    } else {
+        resolved_helper_effort(helper, model)
+    };
+    input.route_model = Some(model.to_string());
+    input.route_effort = effort;
+    input.route_fallback_models.clear();
+    input.route_source = Some(
+        super::smart_router::route_source_label(runtime::RouteDecisionSource::Pinned).to_string(),
+    );
+    input.route_reason = Some(helper_model_route_reason(effort));
+    true
+}
+
 fn requested_agent_model(
     input_model: Option<&str>,
     custom_model: Option<&str>,
@@ -1217,6 +1326,7 @@ where
         input.model = None;
         input.allow_cross_provider = false;
         input.route_model = None;
+        input.route_effort = None;
         (fork::FORK_SUBAGENT_TYPE.to_string(), None)
     } else {
         resolve_subagent_type_and_custom_agent(
@@ -1274,8 +1384,18 @@ where
     // they have already crossed the connected-inventory policy boundary.
     let AgentModelSelection {
         model,
-        thinking_budget_tokens,
+        mut thinking_budget_tokens,
     } = selection;
+    // Clamp any routed/pinned effort to the final resolved model (e.g. if
+    // `ZO_AGENT_MODEL` replaced the model). For a person-pinned effort, use
+    // that tier's preset thinking budget rather than task-difficulty heuristics
+    // so an explicit `low`/`medium` helper pin is never inflated to `high`.
+    let route_effort = input
+        .route_effort
+        .map(|effort| api::effective_effort_for_model(effort, &model));
+    if let Some(effort) = route_effort.filter(|_| route_is_person_pin) {
+        thinking_budget_tokens = Some(effort.preset_budget_tokens());
+    }
     let requested_model = if input.launch.selected { input.launch.model(&input) } else { requested_agent_model(
         input.model.as_deref(),
         custom_agent
@@ -1463,6 +1583,7 @@ where
         output_tail: String::new(),
         last_activity_at: None,
         activity: AgentActivityTelemetry {
+            effective_effort: route_effort.map(|effort| effort.label().to_string()),
             thinking_budget_tokens,
             fallback_models: route_fallback_models.clone(),
             ..AgentActivityTelemetry::default()
@@ -1556,7 +1677,7 @@ where
         parent_attempt: served_turn_attempt(input.parent_session_id.as_deref()),
         time_budget: input.time_budget,
         thinking_budget_tokens,
-        route_effort: input.route_effort,
+        route_effort,
         api_concurrency: input.api_concurrency,
         route_fallback_models,
         mcp_passthrough: input.mcp_passthrough,
