@@ -489,6 +489,11 @@ pub enum ToolPreview {
         path: String,
         /// Number of hunks in the edit.
         hunk_count: usize,
+        /// A stable print of the text the edit writes — its `new_string`, or
+        /// every `edits[].new_string` in order — so the screen can tell a
+        /// retry of the same change (the old text corrected) from another
+        /// change to the same file. `None` when the input names none.
+        writes: Option<String>,
     },
     /// `glob`.
     Glob {
@@ -583,12 +588,19 @@ pub enum ToolResultBody {
         /// `true` if the adapter truncated the output.
         truncated: bool,
     },
-    /// The dispatch policy declined the call — a small delegated task kept
-    /// inline, an implementation model reserved for orchestration. `reason`
+    /// The dispatch policy declined the call — an implementation model
+    /// reserved for orchestration, for one. `reason`
     /// is the instruction the model reads; the screen heads it as a verdict,
     /// not a failure.
     Declined {
         /// What to do instead, in the policy's words.
+        reason: String,
+    },
+    /// The runtime refused the call before it ran: a permission rule or
+    /// mode, a hook, a refused or expired approval, a repetition stop, or
+    /// input that was not a JSON object. `reason` is the text the model reads.
+    NotRun {
+        /// Why the call was not run, as the model is told.
         reason: String,
     },
 }

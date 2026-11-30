@@ -18,6 +18,7 @@ use crate::effort::Effort;
 pub const PREFERENCES_FILE_NAME: &str = "settings.json";
 const MODEL_KEY: &str = "model";
 const EFFORT_KEY: &str = "reasoningEffort";
+const HELPER_MODEL_KEY: &str = "helperModel";
 const WORKSPACE_TRUST_KEY: &str = "workspaceTrust";
 const TOOL_DIGEST_KEY: &str = "toolDigest";
 /// Whether the interactive front shows thinking cells (t-5872). Absent means
@@ -61,6 +62,9 @@ pub const ALWAYS_FULL_WORKSPACE_TRUST: &str = "always-full";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Preferences {
     pub model: Option<String>,
+    /// `helperModel`: the model (and effort) delegated work runs on. Absent
+    /// leaves delegation to the existing router.
+    pub helper_model: Option<tools::HelperModel>,
     pub effort: Option<Effort>,
     /// Raw `workspaceTrust` value; only [`ALWAYS_FULL_WORKSPACE_TRUST`] has
     /// meaning today. Kept as the raw string so an unrecognized value keeps
@@ -136,6 +140,17 @@ pub fn load_from_path(path: &Path) -> Preferences {
     };
 
     Preferences {
+        helper_model: object.get(HELPER_MODEL_KEY)
+            .and_then(|value| serde_json::from_value::<tools::HelperModel>(value.clone()).ok())
+            .filter(|choice| !choice.model.trim().is_empty())
+            .map(|mut choice| {
+                // zo's own effort words (`none`, `med`, any case) read as they
+                // do in `reasoningEffort`; a word zo does not know passes on.
+                choice.effort = choice.effort.map(|word| {
+                    Effort::from_token(word.trim()).map_or(word, |level| level.canonical().to_owned())
+                });
+                choice
+            }),
         model: object
             .get(MODEL_KEY)
             .and_then(Value::as_str)
@@ -426,20 +441,58 @@ fn remove_member(text: &str, key: &str) -> Option<String> {
 /// alias follows the family when the provider ships the next release, while
 /// a release id would freeze the choice on the day it was made.
 pub fn save_to_path(path: &Path, model: &str, effort: Effort) -> io::Result<()> {
+    save_model_settings(path, Some((model, effort)), HelperPreference::LegacyLeadOnly)
+}
+
+/// Save both roles in one locked settings update. An ordinary model-only
+/// writer leaves the saved delegation preference alone.
+pub(crate) fn save_model_setup(lead: Option<(&str, Effort)>, helper: HelperPreference<'_>) -> io::Result<()> {
+    save_model_settings(&preferences_path(), lead, helper)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum HelperPreference<'a> {
+    /// The original model-only settings API recovers a malformed document.
+    LegacyLeadOnly,
+    Preserve,
+    Set(Option<&'a tools::HelperModel>),
+}
+
+fn save_model_settings(
+    path: &Path, lead: Option<(&str, Effort)>, helper_update: HelperPreference<'_>,
+) -> io::Result<()> {
     let _guard = runtime::file_ops::SettingsFileLock::acquire(path)?;
-    let mut object = read_object(path);
-    let model = pinned_model_id(&persistable_model_id(model));
-    if object.get(MODEL_KEY).and_then(Value::as_str) != Some(&model) {
-        if let Some(smart) = object.get_mut("smart").and_then(Value::as_object_mut) {
-            smart.remove(judgment_provider::connections::CODING_CONNECTION_KEY);
-            smart.remove(judgment_provider::connections::PREVIOUS_CODING_KEY);
-        }
+    let mut object: Map<String, Value> = match helper_update {
+        HelperPreference::LegacyLeadOnly => read_object(path),
+        _ => match fs::read_to_string(path) {
+            Ok(contents) => serde_json::from_str(&contents).map_err(io::Error::other)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Map::new(),
+            Err(error) => return Err(error),
+        },
+    };
+    let mut helper_changed = false;
+    if let HelperPreference::Set(helper) = helper_update {
+        let next = serde_json::to_value(helper).map_err(io::Error::other)?;
+        helper_changed = object.get(HELPER_MODEL_KEY).unwrap_or(&Value::Null) != &next;
+        if helper_changed { object.insert(HELPER_MODEL_KEY.to_owned(), next); }
     }
-    object.insert(MODEL_KEY.to_string(), Value::String(model));
-    object.insert(
-        EFFORT_KEY.to_string(),
-        Value::String(effort.canonical().to_string()),
-    );
+    if let Some((model, effort)) = lead {
+        let model = pinned_model_id(&persistable_model_id(model));
+        let same_model = object.get(MODEL_KEY).and_then(Value::as_str) == Some(model.as_str());
+        if !helper_changed && same_model && object.get(EFFORT_KEY).and_then(Value::as_str) == Some(effort.canonical()) {
+            return Ok(());
+        }
+        if !same_model {
+            if let Some(smart) = object.get_mut("smart").and_then(Value::as_object_mut) {
+                smart.remove(judgment_provider::connections::CODING_CONNECTION_KEY);
+                smart.remove(judgment_provider::connections::PREVIOUS_CODING_KEY);
+            }
+        }
+        object.insert(MODEL_KEY.to_owned(), Value::String(model));
+        object.insert(EFFORT_KEY.to_owned(), Value::String(effort.canonical().to_owned()));
+    } else if !helper_changed {
+        return Ok(());
+    }
     let payload = serde_json::to_vec_pretty(&Value::Object(object)).map_err(io::Error::other)?;
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
@@ -559,6 +612,37 @@ mod tests {
         ));
         fs::create_dir_all(&path).expect("create test directory");
         path.join("settings.json")
+    }
+
+    #[test]
+    fn saving_a_helper_alone_preserves_the_lead_and_refuses_to_replace_invalid_settings() {
+        let path = path("helper-only");
+        fs::write(&path, r#"{"model":"kept","reasoningEffort":"low","unrelated":17}"#).unwrap();
+        let helper = tools::HelperModel { model: "sample/model".into(), effort: Some("high".into()) };
+        super::save_model_settings(&path, None, super::HelperPreference::Set(Some(&helper))).unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["model"], "kept");
+        assert_eq!(stored["reasoningEffort"], "low");
+        assert_eq!(stored["unrelated"], 17);
+        assert_eq!(load_from_path(&path).helper_model, Some(helper));
+        fs::write(&path, "{unfinished").unwrap();
+        assert!(super::save_model_settings(&path, None, super::HelperPreference::Set(None)).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "{unfinished");
+    }
+
+    #[test]
+    fn a_saved_helper_model_is_read_and_a_blank_one_is_none() {
+        let path = path("helper-load");
+        fs::write(&path, r#"{"model":"kept","helperModel":{"model":"sample/model","effort":"low"}}"#).unwrap();
+        let helper = tools::HelperModel { model: "sample/model".into(), effort: Some("low".into()) };
+        assert_eq!(load_from_path(&path).helper_model, Some(helper));
+        fs::write(&path, r#"{"helperModel":{"model":"  ","effort":null}}"#).unwrap();
+        assert_eq!(load_from_path(&path).helper_model, None);
+        for (written, read) in [("none", "off"), ("HIGH", "high"), ("med", "medium"), ("minimal", "minimal")] {
+            fs::write(&path, format!(r#"{{"helperModel":{{"model":"sample/model","effort":"{written}"}}}}"#)).unwrap();
+            let effort = load_from_path(&path).helper_model.and_then(|choice| choice.effort);
+            assert_eq!(effort.as_deref(), Some(read), "{written}");
+        }
     }
 
     #[test]

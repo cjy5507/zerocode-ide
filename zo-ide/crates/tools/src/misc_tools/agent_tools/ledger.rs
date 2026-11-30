@@ -33,6 +33,24 @@ impl Launch {
         })
     }
 
+    pub(crate) fn effective_effort(&self, input: &AgentInput, model: Option<&str>) -> Option<String> {
+        self.effort.clone().or_else(|| {
+            let zo_agent = self.agent.as_deref().unwrap_or("zo") == "zo";
+            let person_pin = input
+                .route_source
+                .as_deref()
+                .is_some_and(super::super::smart_router::route_source_is_a_persons);
+            if zo_agent && person_pin {
+                input.route_effort.map(|effort| {
+                    let clamped = model.map_or(effort, |m| api::effective_effort_for_model(effort, m));
+                    clamped.label().to_string()
+                })
+            } else {
+                None
+            }
+        })
+    }
+
     pub(crate) fn inherit(&self, parent: &Self) -> Self {
         Self { agent: self.agent.clone().or_else(|| parent.agent.clone()),
             effort: self.effort.clone().or_else(|| parent.effort.clone()),
@@ -299,6 +317,7 @@ fn execute_with_client(
     input.launch.selected = true;
     let mut launch = input.launch.clone();
     let model = launch.model(&input);
+    launch.effort = launch.effective_effort(&input, model.as_deref());
     validate_catalog(&client, &launch, model.as_deref())?;
     let explicitly_typed = input
         .subagent_type

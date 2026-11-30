@@ -25,11 +25,11 @@ pub(crate) use smart_router::{
     canonicalize_route_model_id, smart_parent_model_for_agent,
 };
 pub use smart_router::{
-    assess_agent_task, assess_turn_complexity, assess_turn_complexity_probed,
+    assess_turn_complexity_probed,
     assess_turn_deterministic, assess_turn_orchestration, assess_turn_probed,
     decide_host_prelude, smart_deep_tier_models, smart_deep_tier_models_for, smart_exec_swap,
     smart_setting_defaults, smart_turn_routing_and_inventory_for, smart_turn_routing_for,
-    turn_has_write_intent, AgentTaskAssessment,
+    turn_has_write_intent,
     DeepTierModelsSetting, HostOrchestration, HostPrelude, PlanShadowSettings, SmartExecSwap,
     SmartSettingDefaults, AssessmentReaders, SmartTurnRouting, TurnOrchestrationHint,
     TurnProbeAssessment,
@@ -111,7 +111,8 @@ pub(crate) use agent_tools::{
     agent_usage_cost_for_attempt, AgentUsageCost, wait_for_next_agent_completions,
     agent_worker_generation_is_live, cancel_and_salvage_agent_attempt,
     build_provider_client_for_agent, build_provider_client_for_the_sessions_fast_model,
-    agent_permission_policy, allowed_tools_for_subagent, inspection_shell_for_subagent, cancel_and_salvage_agent,
+    agent_permission_policy, allowed_tools_for_subagent, apply_helper_model_to_agent_input,
+    custom_agent_declares_model, inspection_shell_for_subagent, cancel_and_salvage_agent,
     classify_lane_failure, execute_agent_with_parent_model_and_hooks, execute_agent_with_spawn,
     execute_agent_with_spawn_and_parent_model_and_hooks, final_assistant_text,
     normalize_subagent_type, persist_agent_terminal_state, push_output_block,

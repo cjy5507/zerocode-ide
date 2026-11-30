@@ -1545,11 +1545,17 @@ fn tool_result_message(
     output: String,
     is_error: bool,
     images: Vec<(String, String)>,
+    kind: ToolTextKind,
 ) -> ConversationMessage {
-    if images.is_empty() {
+    let message = if images.is_empty() {
         ConversationMessage::tool_result(tool_use_id, tool_name, output, is_error)
     } else {
         ConversationMessage::tool_result_with_images(tool_use_id, tool_name, output, is_error, images)
+    };
+    match kind {
+        ToolTextKind::Declined => message.with_decline(core_types::session::DeclineKind::ToolPolicy),
+        ToolTextKind::NotRun => message.with_decline(core_types::session::DeclineKind::NotRun),
+        ToolTextKind::Answer | ToolTextKind::Failure => message,
     }
 }
 
@@ -3305,7 +3311,7 @@ where
                 });
             }
 
-            let mut precomputed: HashMap<usize, (ToolExecutionResult, bool)> = HashMap::new();
+            let mut precomputed: HashMap<usize, (ToolExecutionResult, ToolTextKind)> = HashMap::new();
             // The waves: consecutive reads and spawns run side by side when the
             // serial pass below reaches them (`parallel_waves`). This sync path
             // uses a bounded scoped worker pool. A free worker takes the next
@@ -3348,12 +3354,12 @@ where
                                     let result = if signal.epoch() == epoch {
                                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                             match dispatch(&prepared.tool_name, prepared.effective_input.as_ref()) {
-                                                Ok(output) => (output, false),
-                                                Err(error) => (error.to_string().into(), true),
+                                                Ok(output) => (output, ToolTextKind::Answer),
+                                                Err(error) => (error.to_string().into(), error.kind()),
                                             }
-                                        })).unwrap_or_else(|_| ("parallel tool execution panicked".to_string().into(), true))
+                                        })).unwrap_or_else(|_| ("parallel tool execution panicked".to_string().into(), ToolTextKind::Failure))
                                     } else {
-                                        (crate::tool_cancel::CANCELLED_TOOL_RESULT.to_string().into(), true)
+                                        (crate::tool_cancel::CANCELLED_TOOL_RESULT.to_string().into(), ToolTextKind::Failure)
                                     };
                                     if sender.send((idx, result)).is_err() { break; }
                                 });
@@ -3383,6 +3389,7 @@ where
                                 ),
                                 true,
                                 Vec::new(),
+                                ToolTextKind::NotRun,
                             )
                         } else {
                             // The command guard hears a shell command right
@@ -3390,7 +3397,7 @@ where
                             self.guard_command(&p.tool_use_id, &p.tool_name, p.effective_input.as_ref());
                             self.record_tool_started(iterations, &p.tool_name);
                         let tool_start = std::time::Instant::now();
-                        let (execution, mut is_error) =
+                        let (execution, kind) =
                             if let Some(result) = precomputed.remove(&idx) {
                                 result
                             } else {
@@ -3398,10 +3405,11 @@ where
                                     .tool_executor
                                     .execute_result(&p.tool_name, p.effective_input.as_ref())
                                 {
-                                    Ok(output) => (output, false),
-                                    Err(error) => (error.to_string().into(), true),
+                                    Ok(output) => (output, ToolTextKind::Answer),
+                                    Err(error) => (error.to_string().into(), error.kind()),
                                 }
                             };
+                        let mut is_error = kind.is_error();
                         let ToolExecutionResult { text: mut output, surface } = execution;
                         crate::notifications::notify_if_slow(
                             &p.tool_name,
@@ -3505,6 +3513,7 @@ where
                             output,
                             is_error,
                             images,
+                            kind,
                         )
                         }
                     }
@@ -3524,6 +3533,7 @@ where
                             ),
                             true,
                         )
+                        .with_decline(core_types::session::DeclineKind::NotRun)
                     }
                 };
                 self.session

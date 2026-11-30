@@ -43,6 +43,11 @@ pub const VIEW_FULL: &str = "full view · every step has its row · ctrl+o folds
 
 /// Before the checks named on the row a turn ends on.
 pub const VERIFIED_BY: &str = "verified by";
+/// Factual lead phrases for the marks look's turn-end row.
+pub const TURN_DONE_IN: &str = "Done in";
+pub const TURN_ENDED_IN: &str = "Ended in";
+pub const TURN_STOPPED_IN: &str = "Stopped in";
+pub const TURN_ERROR_IN: &str = "Ended with error in";
 
 pub const WORKING: &str = "Working";
 /// The status row's word while `/compact` summarizes the conversation
@@ -543,7 +548,11 @@ pub const TOOL_DONE: &str = "✓";
 pub const TOOL_FAILED: &str = "✗";
 /// A tool row's result when the call did not run or did not succeed.
 pub const TOOL_DECLINED_RESULT: &str = "declined";
+pub const TOOL_NOT_RUN_RESULT: &str = "not run";
+pub const TOOL_INTERRUPTED_RESULT: &str = "interrupted";
 pub const TOOL_FAILED_RESULT: &str = "failed";
+/// Tag appended in a folded cell when an earlier failed attempt succeeded on retry.
+pub const TOOL_RETRIED_RESULT: &str = "retried";
 
 /// A tool row's result: how many lines the call read or printed.
 #[must_use]

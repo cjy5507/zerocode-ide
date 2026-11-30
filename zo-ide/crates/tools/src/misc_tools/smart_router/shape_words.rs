@@ -243,7 +243,7 @@ fn matches_needle(haystack: &str, needle: &str) -> bool {
 mod execution_quality_tests {
     use super::*;
     #[test]
-    fn explicit_delegate_request_survives_the_small_task_guard() {
+    fn explicit_delegate_request_reads_as_delegation() {
         assert!(super::super::turn::assess_turn_orchestration("Delegate the survey").user_requested_delegation());
         assert!(!super::super::turn::assess_turn_orchestration("Do not delegate; commit and cleanup").user_requested_delegation());
     }

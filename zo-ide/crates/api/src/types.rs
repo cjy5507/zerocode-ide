@@ -285,6 +285,22 @@ impl EffortLevel {
         Self::Ultra,
     ];
 
+    /// The thinking-token budget this level's preset asks for where a request
+    /// names a budget rather than a tier — the one table of these numbers:
+    /// zo's `Effort::budget` and a delegated call pinned to a level read it,
+    /// and [`crate::effort_level_for_budget`] reads a budget back to its level.
+    #[must_use]
+    pub const fn preset_budget_tokens(self) -> u32 {
+        match self {
+            Self::Low => 1_024,
+            Self::Medium => 4_096,
+            Self::High => 10_000,
+            Self::Xhigh => 16_000,
+            Self::Max => 24_000,
+            Self::Ultra => 26_000,
+        }
+    }
+
     /// The provider-neutral lowercase label — the serde spelling, the effort
     /// column of every ledger and the `/effort` vocabulary.
     #[must_use]

@@ -154,7 +154,7 @@ pub(crate) fn tool_result_preview(body: &ToolResultBody) -> String {
         ToolResultBody::Listing { entries, truncated } => {
             format!("{} entries{}", entries.len(), trunc_suffix(*truncated))
         }
-        ToolResultBody::Declined { reason } => reason.clone(),
+        ToolResultBody::Declined { reason } | ToolResultBody::NotRun { reason } => reason.clone(),
         ToolResultBody::Generic {
             name,
             content,

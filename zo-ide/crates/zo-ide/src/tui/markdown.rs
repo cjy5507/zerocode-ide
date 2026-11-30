@@ -129,6 +129,7 @@ const CODE_STYLE: Style = Style {
     italic: false,
     underline: false,
     strike: false,
+    reverse: false,
 };
 const LINK_STYLE: Style = Style {
     fg: Some(Color::Role(Role::Link)),
@@ -139,6 +140,7 @@ const LINK_STYLE: Style = Style {
     italic: false,
     underline: true,
     strike: false,
+    reverse: false,
 };
 const BLOCKQUOTE_STYLE: Style = Style {
     fg: Some(Color::GREEN),
@@ -149,6 +151,7 @@ const BLOCKQUOTE_STYLE: Style = Style {
     italic: false,
     underline: false,
     strike: false,
+    reverse: false,
 };
 /// 번호 마커 색 — codex의 `.light_blue()`와 같은 SGR 94.
 const ORDERED_MARKER_STYLE: Style = Style {
@@ -160,6 +163,7 @@ const ORDERED_MARKER_STYLE: Style = Style {
     italic: false,
     underline: false,
     strike: false,
+    reverse: false,
 };
 
 /// 담장의 언어 이름표 — codex `start_codeblock` 의 정규화 그대로.

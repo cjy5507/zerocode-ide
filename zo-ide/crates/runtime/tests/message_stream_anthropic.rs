@@ -374,7 +374,7 @@ async fn tools_edit_preview_never_displays_raw_partial_payload() {
     );
 
     match preview_tool_input("edit_file", &raw) {
-        ToolPreview::Edit { path, hunk_count } => {
+        ToolPreview::Edit { path, hunk_count, .. } => {
             assert_eq!(path, "?");
             assert_eq!(hunk_count, 1);
         }

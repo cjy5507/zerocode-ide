@@ -88,7 +88,10 @@ pub enum ToolKind {
     /// Read·Grep·Glob 류. 한 호출이 여러 항목을 낼 수 있다(codex `parsed`).
     Explore(Vec<Explored>),
     /// Edit·Write: an `Edit`, `Create` or `Delete` row and its diff.
-    Edit { path: String },
+    /// `writes` is the print of the text an edit writes
+    /// (`ToolPreview::Edit::writes`): what tells a retry of one change from
+    /// another change to the same file.
+    Edit { path: String, writes: Option<String> },
     /// `TodoWrite` result. `Updated Plan` with an uncapped checklist.
     Plan(Vec<TodoResultItem>),
     /// Web search/fetch activity: a `Search` row whose target is the query
@@ -173,9 +176,8 @@ impl ToolKind {
                 query: sanitize(pattern, summary),
                 path: path.as_deref().map(|path| sanitize(path, "")),
             }]),
-            ToolPreview::Write { path, .. } | ToolPreview::Edit { path, .. } => Self::Edit {
-                path: sanitize(path, summary),
-            },
+            ToolPreview::Write { path, .. } => Self::Edit { path: sanitize(path, summary), writes: None },
+            ToolPreview::Edit { path, writes, .. } => Self::Edit { path: sanitize(path, summary), writes: writes.clone() },
             ToolPreview::Search { query, fetch: true } => Self::WebFetch { url: sanitize(query, summary) },
             ToolPreview::Search { query, fetch: false } => Self::WebSearch {
                 detail: sanitize(query, summary),
@@ -384,7 +386,7 @@ impl Change {
 /// error line while leaving real command stderr (`ERROR: ...`, `HTTP 404 ...`)
 /// intact.
 fn clean_step_error(first_line: &str, kind: &ToolKind) -> String {
-    if let ToolKind::Edit { path } = kind {
+    if let ToolKind::Edit { path, .. } = kind {
         return failure_reason(first_line, path);
     }
     let mut rest = first_line.trim();
@@ -524,6 +526,169 @@ fn change_count_spans(added: usize, removed: usize) -> Vec<Span> {
     ]
 }
 
+/// Factual outcome class of a single tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolOutcomeKind {
+    /// The call ran and succeeded.
+    Succeeded,
+    /// The call was not executed (policy declined, permission denied,
+    /// repetition guard skipped, malformed arguments, or prompt expired).
+    NotRun,
+    /// The turn ended before this call returned a result.
+    Interrupted,
+    /// The call ran and failed (non-zero exit code or execution error).
+    Failed,
+}
+
+/// Compact deterministic identity of a tool call for retry matching.
+///
+/// Two calls produce the same key only when they invoke the same tool action
+/// on the same normalized target, so a retry success clears an earlier failure
+/// of that target while an unrelated tool's success leaves it unresolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryKey(u128);
+
+impl RetryKey {
+    const FNV_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const FNV_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+
+    fn hash_parts(tag: u8, parts: &[&str]) -> Self {
+        let mut h = Self::FNV_OFFSET;
+        h ^= u128::from(tag);
+        h = h.wrapping_mul(Self::FNV_PRIME);
+        for part in parts {
+            h ^= 0xff;
+            h = h.wrapping_mul(Self::FNV_PRIME);
+            for &byte in part.as_bytes() {
+                h ^= u128::from(byte);
+                h = h.wrapping_mul(Self::FNV_PRIME);
+            }
+        }
+        Self(h)
+    }
+
+    fn normalize_path(path: &str) -> String {
+        let shown = shown_path(path);
+        shown.trim().strip_prefix("./").unwrap_or(shown.trim()).to_string()
+    }
+
+    fn normalize_read_path(name: &str) -> String {
+        let trimmed = name.trim();
+        let without_range = match trimmed.rsplit_once(':') {
+            Some((file, range))
+                if !file.is_empty()
+                    && !range.is_empty()
+                    && range.chars().all(|ch| ch.is_ascii_digit() || ch == '-') =>
+            {
+                file
+            }
+            _ => trimmed,
+        };
+        Self::normalize_path(without_range)
+    }
+
+    fn normalize_command(command: &str) -> String {
+        command
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[must_use]
+    pub(super) fn from_explored(item: &Explored) -> Self {
+        match item {
+            Explored::Read { name } => {
+                let path = Self::normalize_read_path(name);
+                Self::hash_parts(1, &[&path])
+            }
+            Explored::List { path } => {
+                let norm = Self::normalize_path(path);
+                Self::hash_parts(2, &[&norm])
+            }
+            Explored::Search { query, path } => {
+                let norm_path = path.as_deref().map(Self::normalize_path).unwrap_or_default();
+                Self::hash_parts(3, &[query.trim(), &norm_path])
+            }
+        }
+    }
+
+    #[must_use]
+    pub(super) fn from_tool_kind(kind: &ToolKind) -> Option<Self> {
+        match kind {
+            ToolKind::Command { command, .. } => {
+                let norm = Self::normalize_command(command);
+                (!norm.is_empty()).then(|| Self::hash_parts(4, &[&norm]))
+            }
+            ToolKind::Explore(items) => match items.as_slice() {
+                [] => None,
+                [one] => Some(Self::from_explored(one)),
+                many => {
+                    let mut h = Self::FNV_OFFSET ^ 0x0a;
+                    h = h.wrapping_mul(Self::FNV_PRIME);
+                    for item in many {
+                        h ^= Self::from_explored(item).0;
+                        h = h.wrapping_mul(Self::FNV_PRIME);
+                    }
+                    Some(Self(h))
+                }
+            },
+            // One change to one file: a retry that corrected the old text
+            // writes the same new text (Aider's failed SEARCH/REPLACE block is
+            // named by its REPLACE lines); a change elsewhere in the file does not.
+            ToolKind::Edit { path, writes } => {
+                let norm = Self::normalize_path(path);
+                (!norm.is_empty()).then(|| Self::hash_parts(5, &[&norm, writes.as_deref().unwrap_or_default()]))
+            }
+            ToolKind::Plan(_) => Some(Self::hash_parts(6, &[])),
+            ToolKind::WebSearch { detail } => Some(Self::hash_parts(7, &[detail.trim()])),
+            ToolKind::WebFetch { url } => {
+                let shown = super::strings::address_shown(url).trim();
+                Some(Self::hash_parts(8, &[shown]))
+            }
+            ToolKind::Spawn { label, .. } => Some(Self::hash_parts(9, &[label.trim()])),
+            ToolKind::AgentResult { label, .. } => Some(Self::hash_parts(11, &[label.trim()])),
+            ToolKind::Call { name, detail } => {
+                let shown = super::strings::mcp_name_shown(name);
+                if shown.eq_ignore_ascii_case("tool") && detail.trim().is_empty() {
+                    return None;
+                }
+                Some(Self::hash_parts(12, &[shown.trim(), detail.trim()]))
+            }
+        }
+    }
+
+    /// Fallback retry identity built from a [`super::turns::Step`]'s visible
+    /// fields when the step was constructed directly (e.g. in unit tests).
+    #[must_use]
+    pub(super) fn from_step_fields(kind: super::turns::StepKind, verb: &str, target: &str) -> Self {
+        use super::turns::StepKind;
+        match kind {
+            StepKind::Read => {
+                let path = Self::normalize_read_path(target);
+                Self::hash_parts(1, &[&path])
+            }
+            StepKind::List => {
+                let norm = Self::normalize_path(target);
+                Self::hash_parts(2, &[&norm])
+            }
+            StepKind::Search => Self::hash_parts(3, &[target.trim()]),
+            StepKind::Run => {
+                let norm = Self::normalize_command(target);
+                Self::hash_parts(4, &[&norm])
+            }
+            // The same parts as `from_tool_kind` gives an edit with no print.
+            StepKind::Edit => {
+                let norm = Self::normalize_path(target);
+                Self::hash_parts(5, &[&norm, ""])
+            }
+            StepKind::Fetch => Self::hash_parts(8, &[super::strings::address_shown(target).trim()]),
+            StepKind::Other => Self::hash_parts(12, &[verb.trim(), target.trim()]),
+        }
+    }
+}
+
 /// 끝난 도구 호출의 결과.
 #[derive(Debug, Clone)]
 pub struct Outcome {
@@ -531,6 +696,10 @@ pub struct Outcome {
     /// The dispatch policy declined the call: `ok` is false, but nothing
     /// failed — the cell heads it as a verdict (`ToolResultBody::Declined`).
     pub declined: bool,
+    /// The runtime refused the call before it ran (`ToolResultBody::NotRun`):
+    /// a permission rule or mode, a hook, a refused or expired approval, a
+    /// repetition stop, or input that was not a JSON object.
+    pub not_run: bool,
     /// 미리보기로 보일 출력 원문.
     pub output: String,
     /// `BashResult::stderr` when separate from `stdout`, so failed steps pick
@@ -542,13 +711,51 @@ pub struct Outcome {
     pub exit_code: Option<i32>,
 }
 
+impl ToolOutcomeKind {
+    /// Read the runtime's own marks — a call it refused before running
+    /// (`not_run`: a policy verdict or a refusal), an exit code — never the
+    /// words a result holds, which a command can print too.
+    pub(crate) fn from_evidence(is_error: bool, not_run: bool, output: &str, exit: Option<i32>) -> Self {
+        if not_run { return Self::NotRun; }
+        if !is_error && exit.unwrap_or(0) == 0 { return Self::Succeeded; }
+        if exit.is_some() { return Self::Failed; }
+        if output == super::strings::TOOL_CALL_INTERRUPTED { Self::Interrupted } else { Self::Failed }
+    }
+
+    pub(crate) fn from_body(is_error: bool, body: &ToolResultBody, output: &str) -> Self {
+        let exit = match body { ToolResultBody::Bash(shell) => Some(shell.exit_code), _ => None };
+        let not_run = matches!(body, ToolResultBody::Declined { .. } | ToolResultBody::NotRun { .. });
+        Self::from_evidence(is_error, not_run, output, exit)
+    }
+
+    /// A saved result's class. `not_run` is the record's own mark
+    /// ([`core_types::session::DeclineKind::is_tool_verdict`]).
+    pub(crate) fn from_stored(name: &str, raw: &str, is_error: bool, not_run: bool) -> Self {
+        if !not_run && name.eq_ignore_ascii_case("bash") && raw.trim_start().starts_with('{') {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+                if let Some(code) = runtime::message_stream::anthropic::tools::stored_bash_exit_code(&value) {
+                    return Self::from_evidence(is_error, false, raw, Some(code));
+                }
+            }
+        }
+        Self::from_evidence(is_error, not_run, raw, None)
+    }
+}
+
 impl Outcome {
+    /// Factual outcome class shared by the live cell, pager and turn tally.
+    #[must_use]
+    pub fn kind(&self) -> ToolOutcomeKind {
+        ToolOutcomeKind::from_evidence(!self.ok, self.declined || self.not_run, &self.output, self.exit_code)
+    }
+
     /// `RenderBlock::ToolResult` 를 결과로 옮긴다.
     #[must_use]
     pub fn from_result(is_error: bool, body: &ToolResultBody, path: &str) -> Self {
         let ok = !is_error
             && match body {
                 ToolResultBody::Bash(result) => result.exit_code == 0,
+                ToolResultBody::Declined { .. } | ToolResultBody::NotRun { .. } => false,
                 _ => true,
             };
         let change = match body {
@@ -562,6 +769,7 @@ impl Outcome {
         Self {
             ok,
             declined: matches!(body, ToolResultBody::Declined { .. }),
+            not_run: matches!(body, ToolResultBody::NotRun { .. }),
             output: body_text(body),
             stderr,
             change,
@@ -632,16 +840,6 @@ impl ToolGroup {
     #[must_use]
     pub fn call_count(&self) -> usize {
         self.calls.len()
-    }
-
-    /// How many calls in this cell already failed (declined calls do not
-    /// count as failures).
-    #[must_use]
-    pub(super) fn failures(&self) -> usize {
-        self.calls
-            .iter()
-            .filter(|call| call.done.as_ref().is_some_and(|done| !done.ok && !done.declined))
-            .count()
     }
 
     /// How many steps this cell contributes to `Working · N steps`, skipping
@@ -778,7 +976,7 @@ impl ToolGroup {
                         });
                     }
                 }
-                ToolKind::Edit { path } => {
+                ToolKind::Edit { path, .. } => {
                     entries.push(LiveEntry::Running {
                         spinner: glyph,
                         verb: super::strings::TOOL_EDIT.to_string(),
@@ -830,77 +1028,77 @@ impl ToolGroup {
         let Some(done) = call.done.as_ref() else {
             return Vec::new();
         };
-        let mut out = Vec::new();
+        let outcome_kind = done.kind();
         let failure = (!done.ok)
             .then(|| failure_result(done).iter().map(|span| span.text.as_str()).collect::<String>());
-        // What a failed call said first, for the row under its step.
         let error = first_failure_reason(done, &call.kind);
-        let step = |kind: StepKind, verb: &str, target: String| Step {
+        let default_key = RetryKey::from_tool_kind(&call.kind);
+        let step = |kind: StepKind, verb: &str, target: String, retry_key: Option<RetryKey>| Step {
             kind,
             verb: verb.to_string(),
             target,
             change: None,
             ok: done.ok,
             declined: done.declined,
+            outcome: Some(outcome_kind),
+            retry_key,
             failure: failure.clone(),
             error: error.clone(),
             result: None,
             started: call.started,
             took: call.took,
         };
-        let with_result = |mut step: Step, result: Vec<Span>| {
-            step.result = (done.ok && !result.is_empty()).then(|| plain_text(&result));
-            step
+        let with_result = |mut s: Step, result: Vec<Span>| {
+            s.result = (done.ok && !result.is_empty()).then(|| plain_text(&result));
+            s
         };
         match &call.kind {
             ToolKind::Command { command, .. } => {
                 let (target, _) = turns_command_target(command);
-                let run = step(StepKind::Run, TOOL_RUN, target);
-                out.push(with_result(run, command_result(done)));
+                vec![with_result(step(StepKind::Run, TOOL_RUN, target, default_key), command_result(done))]
             }
-            ToolKind::Explore(items) => {
-                for item in items {
-                    // The words the running row says, so the call reads the
-                    // same while it runs and after it ends.
+            ToolKind::Explore(items) => items
+                .iter()
+                .map(|item| {
                     let (verb, target) = explored_target(item);
                     let kind = match item {
                         Explored::Read { .. } => StepKind::Read,
                         Explored::List { .. } => StepKind::List,
                         Explored::Search { .. } => StepKind::Search,
                     };
-                    let row = step(kind, verb, plain_text(&target));
-                    out.push(with_result(row, explored_result(item, done)));
-                }
-            }
-            ToolKind::Edit { path } => {
+                    let row = step(kind, verb, plain_text(&target), Some(RetryKey::from_explored(item)));
+                    with_result(row, explored_result(item, done))
+                })
+                .collect(),
+            ToolKind::Edit { path, .. } => {
                 let change = done.change.as_ref().filter(|_| done.ok);
-                let verb = change.map_or(TOOL_EDIT, |change| match change.verb {
+                let verb = change.map_or(TOOL_EDIT, |c| match c.verb {
                     "Added" => TOOL_CREATE,
                     "Deleted" => TOOL_DELETE,
                     _ => TOOL_EDIT,
                 });
-                let mut edit = step(StepKind::Edit, verb, change.map_or_else(|| shown_path(path), Change::display_path));
-                edit.change = change.map(|change| (change.added, change.removed));
-                out.push(edit);
+                let target = change.map_or_else(|| shown_path(path), Change::display_path);
+                let mut edit = step(StepKind::Edit, verb, target, default_key);
+                edit.change = change.map(|c| (c.added, c.removed));
+                vec![edit]
             }
-            ToolKind::Plan(_) => out.push(step(StepKind::Other, super::strings::STEP_PLAN, String::new())),
+            ToolKind::Plan(_) => vec![step(StepKind::Other, super::strings::STEP_PLAN, String::new(), default_key)],
             ToolKind::WebSearch { detail } => {
-                let search = step(StepKind::Search, TOOL_SEARCH, plain_text(&web_search_target(detail)));
-                out.push(with_result(search, web_result(done)));
+                let target = plain_text(&web_search_target(detail));
+                vec![with_result(step(StepKind::Search, TOOL_SEARCH, target, default_key), web_result(done))]
             }
             ToolKind::WebFetch { url } => {
-                let fetch = step(StepKind::Fetch, TOOL_FETCH, super::strings::address_shown(url).to_string());
-                out.push(with_result(fetch, web_result(done)));
+                let target = super::strings::address_shown(url).to_string();
+                vec![with_result(step(StepKind::Fetch, TOOL_FETCH, target, default_key), web_result(done))]
             }
-            ToolKind::Spawn { label, .. } => out.push(step(StepKind::Other, TOOL_SPAWN, label.clone())),
+            ToolKind::Spawn { label, .. } => vec![step(StepKind::Other, TOOL_SPAWN, label.clone(), default_key)],
             ToolKind::AgentResult { label, .. } => {
-                out.push(step(StepKind::Other, super::strings::STEP_AGENT, label.clone()));
+                vec![step(StepKind::Other, super::strings::STEP_AGENT, label.clone(), default_key)]
             }
             ToolKind::Call { name, detail } => {
-                out.push(step(StepKind::Other, &super::strings::mcp_name_shown(name), detail.clone()));
+                vec![step(StepKind::Other, &super::strings::mcp_name_shown(name), detail.clone(), default_key)]
             }
         }
-        out
     }
 
     /// 가장 오래 도는 호출의 시작 시각 — 활동 표시가 이걸 훑는다.
@@ -1069,10 +1267,19 @@ impl ToolGroup {
     /// retired by another announce (the app's live-slot rule), so a
     /// result with `is_error: false` is never drawn as a failure (t-3063).
     pub fn mark_failed(&mut self) {
+        let _ = self.mark_failed_calls();
+    }
+
+    /// Close unfinished calls as interrupted before their result and return
+    /// each closed call's `(id, kind)` so callers can tally them honestly.
+    pub(super) fn mark_failed_calls(&mut self) -> Vec<(String, ToolKind)> {
+        let mut interrupted = Vec::new();
         for call in &mut self.calls {
             if call.done.is_none() {
+                interrupted.push((call.id.clone(), call.kind.clone()));
                 call.done = Some(Outcome {
                     declined: false,
+                    not_run: false,
                     ok: false,
                     output: super::strings::TOOL_CALL_INTERRUPTED.to_string(),
                     stderr: String::new(),
@@ -1081,7 +1288,10 @@ impl ToolGroup {
                 });
             }
         }
-        self.diff_cache.get_mut().clear();
+        if !interrupted.is_empty() {
+            self.diff_cache.get_mut().clear();
+        }
+        interrupted
     }
 
     /// 이 셀을 지금 히스토리로 넘겨야 하는가 — codex `ExecCell::should_flush`.
@@ -1149,7 +1359,7 @@ impl ToolGroup {
                     tool_row(self.row_glyph(call, elapsed), verb, target, result, width)
                 })
                 .collect(),
-            ToolKind::Edit { path } => self.edit_row(call, path, width, elapsed),
+            ToolKind::Edit { path, .. } => self.edit_row(call, path, width, elapsed),
             ToolKind::Plan(items) => super::cells::plan_update_cell(items, width),
             ToolKind::WebSearch { detail } => {
                 self.web_search_lines(call, detail, width, elapsed)
@@ -1322,9 +1532,20 @@ impl ToolGroup {
                 };
                 Span::new(SPINNER_FRAMES[frame], Style::new().fg(palette::TOOL_LABEL))
             }
-            Some(done) if done.ok => Span::new(glyphs.tool_done, Style::new().fg(palette::TOOL_OK).bold()),
-            Some(done) if done.declined => Span::dim(glyphs.tool_failed),
-            Some(_) => Span::new(glyphs.tool_failed, Style::new().fg(palette::TOOL_FAIL).bold()),
+            Some(done) => match done.kind() {
+                ToolOutcomeKind::Succeeded => {
+                    Span::new(glyphs.tool_done, Style::new().fg(palette::TOOL_OK).bold())
+                }
+                ToolOutcomeKind::NotRun if done.declined => Span::dim(glyphs.tool_failed),
+                ToolOutcomeKind::NotRun | ToolOutcomeKind::Interrupted
+                    if look.style == super::style::TuiStyle::Marks =>
+                {
+                    Span::new(glyphs.tool_failed, Style::new().fg(palette::NOTICE_WARN).bold())
+                }
+                ToolOutcomeKind::NotRun | ToolOutcomeKind::Interrupted | ToolOutcomeKind::Failed => {
+                    Span::new(glyphs.tool_failed, Style::new().fg(palette::TOOL_FAIL).bold())
+                }
+            },
         }
     }
 
@@ -1868,10 +2089,28 @@ fn kept_lines(output: &str) -> String {
     }
 }
 
-/// `declined`, `exit 101`, or `failed` when there is no exit code to name.
+/// `declined`, `not run`, `interrupted`, `exit 101`, or `failed` when there
+/// is no exit code to name. The codex look keeps its pinned words unchanged.
 fn failure_result(done: &Outcome) -> Vec<Span> {
     if done.declined {
         return vec![Span::dim(super::strings::TOOL_DECLINED_RESULT)];
+    }
+    if super::style::current().style == super::style::TuiStyle::Marks {
+        match done.kind() {
+            ToolOutcomeKind::NotRun => {
+                return vec![Span::new(
+                    super::strings::TOOL_NOT_RUN_RESULT,
+                    Style::new().fg(palette::NOTICE_WARN),
+                )];
+            }
+            ToolOutcomeKind::Interrupted => {
+                return vec![Span::new(
+                    super::strings::TOOL_INTERRUPTED_RESULT,
+                    Style::new().fg(palette::NOTICE_WARN),
+                )];
+            }
+            ToolOutcomeKind::Succeeded | ToolOutcomeKind::Failed => {}
+        }
     }
     let text = done
         .exit_code
@@ -2356,7 +2595,7 @@ pub fn body_text(body: &ToolResultBody) -> String {
         }
         ToolResultBody::Diff(diff) => diff_body_text(diff),
         ToolResultBody::Todos(items) => todos_body_text(items),
-        ToolResultBody::Declined { reason } => reason.trim_end_matches('\n').to_string(),
+        ToolResultBody::Declined { reason } | ToolResultBody::NotRun { reason } => reason.trim_end_matches('\n').to_string(),
     }
 }
 
@@ -2453,6 +2692,7 @@ mod tests {
     fn ok(output: &str) -> Outcome {
         Outcome {
             declined: false,
+            not_run: false,
             ok: true,
             output: output.to_string(),
             stderr: String::new(),
@@ -2610,6 +2850,7 @@ mod tests {
             "a",
             Outcome {
                 declined: false,
+                not_run: false,
                 ok: false,
                 output: "boom".to_string(),
                 stderr: String::new(),
@@ -2632,11 +2873,24 @@ mod tests {
         assert!(!group.should_flush());
     }
 
+    /// A step built from its row's fields and one built from its call name
+    /// the same edit with the same key, so a retry matches across the two.
+    #[test]
+    fn an_edit_step_and_its_call_share_one_retry_key() {
+        use super::RetryKey;
+        use super::super::turns::StepKind;
+        assert_eq!(
+            RetryKey::from_step_fields(StepKind::Edit, "Edit", "src/a.rs"),
+            RetryKey::from_tool_kind(&ToolKind::Edit { path: "src/a.rs".into(), writes: None }).expect("an edit has a key"),
+        );
+    }
+
     #[test]
     fn edits_and_other_tools_never_join_a_group() {
         let group = ToolGroup::new(bash("a", "ls"));
         assert!(!group.accepts(&ToolKind::Edit {
-            path: "a.rs".to_string()
+            path: "a.rs".to_string(),
+            writes: None,
         }));
         assert!(!group.accepts(&ToolKind::Call {
             name: "Fetch".to_string(),
@@ -2676,6 +2930,7 @@ mod tests {
             "a".to_string(),
             ToolKind::Edit {
                 path: "a.rs".to_string(),
+                writes: None,
             },
         ));
         assert_eq!(
@@ -3202,6 +3457,7 @@ mod tests {
             "agent-result-failed",
             Outcome {
                 declined: false,
+                not_run: false,
                 ok: false,
                 output: "[exit 1]\ntraceback line".to_string(),
                 stderr: String::new(),
@@ -3232,6 +3488,7 @@ mod tests {
             "agent-result",
             Outcome {
                 declined: false,
+                not_run: false,
                 ok: false,
                 output: String::new(),
                 stderr: String::new(),
@@ -4137,6 +4394,7 @@ mod row_tests {
             "e".to_string(),
             ToolKind::Edit {
                 path: "src/app.py".to_string(),
+                writes: None,
             },
         ));
         assert!(group.complete(
@@ -4189,7 +4447,7 @@ mod row_tests {
             })
         }
         let edit = |id: &str, path: &str| {
-            ToolCall::new(id.to_string(), ToolKind::Edit { path: path.to_string() })
+            ToolCall::new(id.to_string(), ToolKind::Edit { path: path.to_string(), writes: None })
         };
         let mut group = ToolGroup::new(edit("a", "alpha.txt"));
         group.push(edit("b", "beta.txt"));
@@ -4254,7 +4512,7 @@ mod row_tests {
         assert_eq!(group.step_count_with(|id| id != "ts"), 0);
         assert!(group.complete(
             "ts",
-            Outcome { ok: false, declined: false, output: "no match".to_string(), stderr: String::new(), change: None, exit_code: None }
+            Outcome { ok: false, declined: false, not_run: false, output: "no match".to_string(), stderr: String::new(), change: None, exit_code: None }
         ));
         assert_eq!(group.step_count_with(|id| id != "ts"), 1);
     }

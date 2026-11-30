@@ -46,8 +46,7 @@ pub struct TurnOrchestrationHint {
 
 impl TurnOrchestrationHint {
     /// The person asked to delegate in any shape ("use one specialist", "in
-    /// parallel"). The same-model spawn guard honors it as "the user asked to
-    /// delegate".
+    /// parallel").
     #[must_use]
     pub fn user_requested_delegation(&self) -> bool {
         self.requested_shape
@@ -106,19 +105,6 @@ pub fn user_named_model(user_text: &str) -> Option<&'static str> {
         }
     }
     named
-}
-
-/// Classify a whole turn's task complexity with the same deterministic
-/// classifier the per-agent router uses (role inference + metadata tables,
-/// Korean parity, typo/coexisting-work guards — all pinned by the complexity
-/// evaluation corpus). The host consults this for RESOURCE allocation only;
-/// provenance-aware consumers may raise from this table verdict but never
-/// lower effort from it. It never steers the model's own orchestration
-/// judgment, which lives in the base prompt's delegation rubric.
-#[must_use]
-pub fn assess_turn_complexity(user_text: &str) -> runtime::RouteTaskComplexity {
-    let role = infer_route_role(None, "", user_text);
-    classify_task_metadata(&TaskMetadataInput::new(None, "", user_text), role).complexity
 }
 
 /// Provider-free assessment shared by headless and probe-fallback paths.
@@ -188,9 +174,9 @@ fn note_gate(gate: ProbeGate) {
     }
 }
 
-/// [`assess_turn_complexity`], but a turn the keyword tables read as *easy*
-/// gets a second opinion from the model before that reading is allowed to
-/// spend less effort on it.
+/// [`assess_turn_deterministic`]'s complexity, but a turn the keyword tables
+/// read as *easy* gets a second opinion from the model before that reading is
+/// allowed to spend less effort on it.
 ///
 /// The keyword classifier is systematically wrong in one direction that
 /// matters: it scores by verb and length, so a short ask with a large,
@@ -624,35 +610,6 @@ pub fn turn_has_write_intent(user_text: &str) -> bool {
     super::infer::task_has_write_intent("", user_text)
 }
 
-/// Complexity + write-intent of a DELEGATED agent task (its `description` +
-/// `prompt` slice), distinct from the whole-turn assessment. The guard needs
-/// the slice's own difficulty/effect, not the user turn's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AgentTaskAssessment {
-    pub complexity: runtime::RouteTaskComplexity,
-    pub has_write_intent: bool,
-}
-
-/// Classify a delegated agent task from the EXECUTABLE task text — the spawn's
-/// `prompt`, which is what the child actually runs (`AgentJob::prompt`) — using
-/// the SAME corpus-pinned role/metadata and write-intent classifiers as the
-/// whole-turn helpers. Deliberately ignores `description`, `name`,
-/// `subagent_type`, and model/route fields: those are model-authored labels the
-/// child never executes, so classifying them would let a spawn dodge the guard
-/// (e.g. an inflated `description`) without changing the real task. Pure and
-/// deterministic.
-#[must_use]
-pub fn assess_agent_task(prompt: &str) -> AgentTaskAssessment {
-    let role = infer_route_role(None, "", prompt);
-    let complexity =
-        classify_task_metadata(&TaskMetadataInput::new(None, "", prompt), role).complexity;
-    let has_write_intent = super::infer::task_has_write_intent("", prompt);
-    AgentTaskAssessment {
-        complexity,
-        has_write_intent,
-    }
-}
-
 /// Assess a turn's orchestration shape from smart-routing evidence (metadata
 /// classifier + need planner + shape selector), reusing the exact pipeline the
 /// per-agent router uses so the host and model layers agree on the taxonomy.
@@ -889,7 +846,7 @@ mod host_prelude_tests {
     fn a_requested_non_lane_shape_is_model_led_at_any_difficulty() {
         let specialist = assess_turn_orchestration("one specialist is enough");
         assert_eq!(specialist.requested_shape, Some(RouteShapeKind::OneSpecialist));
-        assert!(specialist.user_requested_delegation(), "the spawn guard still reads it as delegation");
+        assert!(specialist.user_requested_delegation(), "the person's words still read as delegation");
         for complexity in [C::Small, C::Medium, C::Large] {
             assert_eq!(
                 decide_host_prelude(HostOrchestration::Auto, assessment(complexity), specialist, false),

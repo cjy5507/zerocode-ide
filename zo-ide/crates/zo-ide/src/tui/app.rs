@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -54,6 +54,8 @@ use super::folds::{FoldIds, FoldMode};
 use super::input::TerminalEvents;
 use super::footer_hints::{EnterKey, FooterHints, HintMode, SHORTCUTS_CHAR, WARNINGS_FUNCTION_KEY};
 use super::models::{self, ModelChoice};
+use super::model_menu::{self, ModelMenu};
+use crate::session::model_setup::{ModelSetup, SelectionScope};
 use super::painter::{Painter, MIN_ROWS};
 use super::palette::LateOscGuard;
 use super::pending_input::PendingInputs;
@@ -67,7 +69,7 @@ use super::slash;
 use super::start;
 use super::summary::{self, SessionSummary};
 use super::thinking;
-use super::tools::{Explored, Outcome, ToolCall, ToolGroup, ToolKind};
+use super::tools::{Explored, Outcome, RetryKey, ToolCall, ToolGroup, ToolKind, ToolOutcomeKind};
 use super::view::{
     self, Dialog, Frame, Picker, PickerRow, Popup, PopupRow, Status, StatusDetailsCapitalization,
     STATUS_DETAILS_DEFAULT_MAX_LINES,
@@ -432,7 +434,18 @@ enum Stage {
 }
 
 /// 떠 있는 `/model` 피커 — 목록·화면·단계.
-struct ModelPicker {
+enum ModelPicker {
+    Codex(Box<ClassicModelPicker>),
+    Marks(Box<ModelMenu>),
+}
+
+impl ModelPicker {
+    fn view(&self) -> &Picker {
+        match self { Self::Codex(picker) => &picker.view, Self::Marks(menu) => &menu.view }
+    }
+}
+
+struct ClassicModelPicker {
     models: Vec<ModelChoice>,
     view: Picker,
     stage: Stage,
@@ -538,7 +551,7 @@ struct ThemeEntry {
 /// 턴부터 적용된다.
 enum Deferred {
     /// `/model` 피커가 턴 중에 확정한 모델 + effort.
-    Choice(String, Effort),
+    Choice(ModelSetup),
     /// `/fast` 피커가 즉시 표시한 serving-tier 전환.
     Fast(bool),
     /// `/permissions` 피커가 즉시 표시한 permission-mode 전환.
@@ -555,7 +568,7 @@ enum KeyOutcome {
     Submitted(Submission),
     /// `/model` 피커가 확정한 모델과 effort. 세션을 만지는 일이라 화면이 아니라
     /// [`App`] 이 처리한다.
-    Chosen(String, Effort),
+    Chosen(ModelSetup),
     /// `/permissions` 피커가 고른 zo 권한 모드.
     Permission(PermissionMode),
     /// `/resume` 피커가 고른 세션 id. 세션을 갈아 끼우는 일이라 [`App`] 이 한다.
@@ -735,6 +748,9 @@ struct Ui {
     route_fact: Option<RouteFact>,
     parked: Option<Parked>,
     picker: Option<ModelPicker>,
+    helper_model: Option<tools::HelperModel>,
+    selection_scope: SelectionScope,
+    helpers_available: bool,
     /// 떠 있는 `/resume` 화면 — codex `resume_picker.rs` 를 옮긴 것
     /// ([`super::sessions::SessionPicker`]). 번호 피커와 달리 자기 크롬
     /// (검색·툴바·구분선)을 들고 있어서 [`Picker`] 가 아니다. `picker` 와 같은
@@ -813,7 +829,7 @@ struct Ui {
     /// ([`App::session`] 이 "only away while a turn runs" 라고 적는 그것),
     /// 그런데 트랜스크립트가 가장 필요한 때가 바로 그때다. `/resume` 은
     /// 재생하면서 같은 자리들을 지나가므로 이어붙기도 저절로 맞는다.
-    transcript_items: Vec<transcript::Entry>,
+    transcript_items: Arc<Vec<transcript::Entry>>,
     /// 스트리밍 중인 답변의 원문 — `done` 에서 한 항목으로 앉는다.
     transcript_answer: String,
     /// 마지막으로 **완성된** 어시스턴트 답변 — `--last-message` 의 값.
@@ -1181,6 +1197,18 @@ fn submission_image_media_type(path: &Path, bytes: &[u8]) -> &'static str {
         .unwrap_or_else(|| image::ImageFormat::Png.to_mime_type())
 }
 
+/// How a turn itself ended, separate from individual tool call outcomes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum TurnEndKind {
+    /// The turn ran to completion without cancellation or a turn-level error.
+    #[default]
+    Completed,
+    /// The person (or IDE Stop / autonomous guard) cancelled the turn.
+    Cancelled,
+    /// The turn ended with a runtime, API, or task error.
+    Error,
+}
+
 /// The row a finished turn ended on, kept so a redraw of the conversation
 /// (`ctrl+o`) says it again where it stood. The replay rebuilds a turn's cells
 /// from the saved messages, and those do not say how long the turn took or
@@ -1190,6 +1218,7 @@ struct EndRow {
     cut: ReplayCut,
     elapsed_seconds: u64,
     agent_count: usize,
+    end_kind: TurnEndKind,
     tally: TurnTally,
     checks: Vec<String>,
     /// Whether the conversation actions rode in the row.
@@ -1209,21 +1238,126 @@ fn riding_actions(ride: bool) -> Vec<&'static str> {
     }
 }
 
-/// What a turn did, for the line it ends on (t-48216).
-#[derive(Default)]
+/// Maximum distinct unresolved tool failure/non-execution keys tracked per turn.
+///
+/// Keeping only unresolved non-success keys in a fixed inline table avoids
+/// accumulating a history of successful calls while still letting a matching
+/// retry resolve its own earlier failure without allowing an unrelated tool's
+/// later success to erase it.
+const MAX_OPEN_OUTCOMES: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenOutcomeKind {
+    Failed,
+    NotRun,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpenOutcome {
+    key: RetryKey,
+    kind: OpenOutcomeKind,
+    count: usize,
+}
+
+/// What a turn did, for the line it ends on (t-48216, t-135096).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TurnTally {
     calls: usize,
     added: usize,
     removed: usize,
+    succeeded: usize,
+    /// Number of earlier failed/not-run targets recovered by a matching retry.
+    retried: usize,
+    /// Unresolved counts that did not fit in `open` (or had no retry key).
+    overflow_failed: usize,
+    overflow_not_run: usize,
+    overflow_interrupted: usize,
+    open_len: usize,
+    open: [Option<OpenOutcome>; MAX_OPEN_OUTCOMES],
 }
 
 impl TurnTally {
-    fn note(&mut self, outcome: &Outcome) {
-        self.calls += 1;
-        if let Some(change) = outcome.change.as_ref().filter(|_| outcome.ok) {
-            self.added += change.added;
-            self.removed += change.removed;
+    fn record_open(&mut self, key: Option<RetryKey>, kind: OpenOutcomeKind) {
+        if let Some(key) = key {
+            for slot in self.open[..self.open_len].iter_mut().flatten() {
+                if slot.key == key && slot.kind == kind {
+                    slot.count += 1;
+                    return;
+                }
+            }
+            if self.open_len < MAX_OPEN_OUTCOMES {
+                self.open[self.open_len] = Some(OpenOutcome { key, kind, count: 1 });
+                self.open_len += 1;
+                return;
+            }
         }
+        match kind {
+            OpenOutcomeKind::Failed => self.overflow_failed += 1,
+            OpenOutcomeKind::NotRun => self.overflow_not_run += 1,
+            OpenOutcomeKind::Interrupted => self.overflow_interrupted += 1,
+        }
+    }
+
+    fn note_outcome(&mut self, key: Option<RetryKey>, outcome: &Outcome) {
+        self.calls += 1;
+        match outcome.kind() {
+            ToolOutcomeKind::Succeeded => {
+                self.succeeded += 1;
+                if let Some(change) = outcome.change.as_ref() {
+                    self.added += change.added;
+                    self.removed += change.removed;
+                }
+                if self.open_len > 0 {
+                    if let Some(key) = key {
+                        let mut matched = false;
+                        let mut idx = 0;
+                        while idx < self.open_len {
+                            if self.open[idx].is_some_and(|entry| entry.key == key) {
+                                self.open_len -= 1;
+                                self.open[idx] = self.open[self.open_len];
+                                self.open[self.open_len] = None;
+                                matched = true;
+                            } else {
+                                idx += 1;
+                            }
+                        }
+                        if matched {
+                            self.retried += 1;
+                        }
+                    }
+                }
+            }
+            ToolOutcomeKind::Failed => self.record_open(key, OpenOutcomeKind::Failed),
+            ToolOutcomeKind::NotRun => self.record_open(key, OpenOutcomeKind::NotRun),
+            ToolOutcomeKind::Interrupted => self.record_open(key, OpenOutcomeKind::Interrupted),
+        }
+    }
+
+    fn note_interrupted(&mut self, key: Option<RetryKey>) {
+        self.calls += 1;
+        self.record_open(key, OpenOutcomeKind::Interrupted);
+    }
+
+    fn unresolved_count(&self, kind: OpenOutcomeKind) -> usize {
+        self.open[..self.open_len]
+            .iter()
+            .flatten()
+            .filter(|entry| entry.kind == kind)
+            .map(|entry| entry.count)
+            .sum()
+    }
+
+    fn unresolved_failed(&self) -> usize {
+        self.overflow_failed + self.unresolved_count(OpenOutcomeKind::Failed)
+    }
+
+    fn unresolved_not_run(&self) -> usize {
+        self.overflow_not_run + self.unresolved_count(OpenOutcomeKind::NotRun)
+    }
+
+    fn unresolved_interrupted(&self) -> usize {
+        self.overflow_interrupted + self.unresolved_count(OpenOutcomeKind::Interrupted)
     }
 }
 
@@ -1232,14 +1366,16 @@ impl TurnTally {
 /// them) and how many lines they changed,
 /// each part only when there is one, then the turn's agents, then `actions`
 /// (the conversation actions, when they ride in the divider). The marks look
-/// says it as a line, not a rule: `✓ Done in 57s · 4 steps · +9 -1`. The fold's
-/// head (`Worked for 39s · 5 steps`) times from its first step to the moment
-/// it is said, the turn's line from the request to the end: two spans, one
-/// word for the calls both count.
+/// says it as a line, not a rule: `✓ Done in 57s · 4 steps · +9 -1` when
+/// clean, or factual outcome phrasing (`Ended in`, `Stopped in`,
+/// `Ended with error in`, with `failed` / `not run` / `interrupted` / `retried`
+/// counts) whenever tools failed, did not run, or the turn did not complete
+/// cleanly.
 fn turn_separator(
     width: usize,
     elapsed_seconds: u64,
     agent_count: usize,
+    end_kind: TurnEndKind,
     tally: &TurnTally,
     actions: &[&str],
     checks: &[String],
@@ -1256,35 +1392,7 @@ fn turn_separator(
     }
     let look = super::style::current();
     if look.style == super::style::TuiStyle::Marks {
-        // One row says the turn is over: how it went on the left — the checks
-        // that passed after its last edit among it — and the conversation
-        // actions on the right, at the reading width. The actions give way
-        // first when the row is short.
-        if !checks.is_empty() {
-            parts.push(format!("{} {}", super::strings::VERIFIED_BY, checks.join(", ")));
-        }
-        let width = look.reading_width(width);
-        let mut spans = vec![
-            super::ansi::Span::new(
-                format!("{} ", super::strings::TOOL_DONE),
-                Style::new().fg(super::palette::TOOL_OK).bold(),
-            ),
-            super::ansi::Span::dim(format!("Done in {}", parts.join(" · "))),
-        ];
-        let mut right = Vec::new();
-        for (index, action) in actions.iter().enumerate() {
-            if index > 0 {
-                right.push(super::ansi::Span::dim(" · "));
-            }
-            right.push(super::ansi::Span::bold(*action));
-        }
-        let left_width: usize = spans.iter().map(super::ansi::Span::width).sum();
-        let right_width: usize = right.iter().map(super::ansi::Span::width).sum();
-        if right_width > 0 && left_width + 2 + right_width <= width {
-            spans.push(super::ansi::Span::raw(" ".repeat(width - left_width - right_width)));
-            spans.extend(right);
-        }
-        return Line::new(spans).truncated(width);
+        return marks_turn_separator(look, width, end_kind, tally, parts, actions, checks);
     }
     parts.extend(actions.iter().map(|action| (*action).to_string()));
     let label = format!("── {} ", parts.join(" · "));
@@ -1300,6 +1408,100 @@ fn turn_separator(
     }
     clipped.push_str(&"─".repeat(width.saturating_sub(label_width)));
     Line::from_text(clipped).styled(Style::new().dim())
+}
+
+fn marks_turn_separator(
+    look: super::style::Look,
+    width: usize,
+    end_kind: TurnEndKind,
+    tally: &TurnTally,
+    mut parts: Vec<String>,
+    actions: &[&str],
+    checks: &[String],
+) -> Line {
+    if !checks.is_empty() {
+        parts.push(format!("{} {}", super::strings::VERIFIED_BY, checks.join(", ")));
+    }
+    let failed = tally.unresolved_failed();
+    let not_run = tally.unresolved_not_run();
+    let interrupted = tally.unresolved_interrupted();
+    let retried = tally.retried;
+    let glyphs = look.style.glyphs();
+    let (mark, mark_style, lead) = match end_kind {
+        TurnEndKind::Error => (
+            super::strings::TOOL_FAILED,
+            Style::new().fg(super::palette::TOOL_FAIL).bold(),
+            super::strings::TURN_ERROR_IN,
+        ),
+        TurnEndKind::Cancelled => {
+            let style = if failed > 0 {
+                Style::new().fg(super::palette::TOOL_FAIL).bold()
+            } else if not_run > 0 || interrupted > 0 {
+                Style::new().fg(super::palette::NOTICE_WARN).bold()
+            } else {
+                Style::new().dim()
+            };
+            (glyphs.tool_failed, style, super::strings::TURN_STOPPED_IN)
+        }
+        TurnEndKind::Completed if failed > 0 => (
+            super::strings::TOOL_FAILED,
+            Style::new().fg(super::palette::TOOL_FAIL).bold(),
+            super::strings::TURN_ENDED_IN,
+        ),
+        TurnEndKind::Completed if not_run > 0 || interrupted > 0 => (
+            glyphs.tool_failed,
+            Style::new().fg(super::palette::NOTICE_WARN).bold(),
+            super::strings::TURN_ENDED_IN,
+        ),
+        TurnEndKind::Completed => (
+            super::strings::TOOL_DONE,
+            Style::new().fg(super::palette::TOOL_OK).bold(),
+            super::strings::TURN_DONE_IN,
+        ),
+    };
+    let width = look.reading_width(width);
+    let mut spans = vec![
+        super::ansi::Span::new(format!("{mark} "), mark_style),
+        super::ansi::Span::dim(format!("{lead} {}", parts.join(" · "))),
+    ];
+    if failed > 0 {
+        spans.push(super::ansi::Span::new(
+            format!(" · {failed} {}", super::strings::TOOL_FAILED_RESULT),
+            Style::new().fg(super::palette::TOOL_FAIL),
+        ));
+    }
+    if not_run > 0 {
+        spans.push(super::ansi::Span::new(
+            format!(" · {not_run} {}", super::strings::TOOL_NOT_RUN_RESULT),
+            Style::new().fg(super::palette::NOTICE_WARN),
+        ));
+    }
+    if interrupted > 0 {
+        spans.push(super::ansi::Span::new(
+            format!(" · {interrupted} {}", super::strings::TOOL_INTERRUPTED_RESULT),
+            Style::new().fg(super::palette::NOTICE_WARN),
+        ));
+    }
+    if retried > 0 {
+        spans.push(super::ansi::Span::dim(format!(
+            " · {retried} {}",
+            super::strings::TOOL_RETRIED_RESULT
+        )));
+    }
+    let mut right = Vec::new();
+    for (index, action) in actions.iter().enumerate() {
+        if index > 0 {
+            right.push(super::ansi::Span::dim(" · "));
+        }
+        right.push(super::ansi::Span::bold(*action));
+    }
+    let left_width: usize = spans.iter().map(super::ansi::Span::width).sum();
+    let right_width: usize = right.iter().map(super::ansi::Span::width).sum();
+    if right_width > 0 && left_width + 2 + right_width <= width {
+        spans.push(super::ansi::Span::raw(" ".repeat(width - left_width - right_width)));
+        spans.extend(right);
+    }
+    Line::new(spans).truncated(width)
 }
 
 // ============================================================================
@@ -1326,7 +1528,7 @@ fn status_detail_for(kind: &ToolKind) -> String {
         // Its first line: the status is one row, and a heredoc's script is
         // the transcript's to show.
         ToolKind::Command { command, .. } => command.lines().next().unwrap_or_default().to_string(),
-        ToolKind::Edit { path } => format!("editing {path}"),
+        ToolKind::Edit { path, .. } => format!("editing {path}"),
         ToolKind::Explore(items) => items
             .first()
             .map_or_else(|| "exploring".to_string(), explored_detail),
@@ -1470,6 +1672,7 @@ fn orphan_kind(outcome: &Outcome, announced: Option<&PendingTool>) -> ToolKind {
     if let Some(change) = outcome.change.as_ref() {
         return ToolKind::Edit {
             path: change.path.clone(),
+            writes: None,
         };
     }
     announced.map_or_else(
@@ -1631,7 +1834,7 @@ fn record_transcript_entry(
     item: transcript::Entry,
     budget: usize,
 ) {
-    *bytes = bytes.saturating_add(entry_bytes(&item));
+    *bytes = bytes.saturating_add(item.retained_bytes());
     items.push(item);
     // 사용자 프롬프트와 답변은 작고 목록의 뼈대라 남긴다. 부피는 도구
     // 본문이고, 사람이 이 화면을 여는 건 거의 언제나 방금 일어난 일을
@@ -1652,27 +1855,6 @@ fn record_transcript_entry(
     }
 }
 
-fn entry_bytes(item: &transcript::Entry) -> usize {
-    match item {
-        transcript::Entry::Replay(item) => item_bytes(item),
-        transcript::Entry::Reasoning(text) => text.len(),
-        transcript::Entry::Diff(view) => view.hunks.iter().flat_map(|hunk| &hunk.lines).map(|line| line.text.len()).sum(),
-    }
-}
-
-/// 한 항목이 쥔 본문 바이트 — 트랜스크립트 예산이 세는 값.
-fn item_bytes(item: &ReplayItem) -> usize {
-    match item {
-        ReplayItem::User(text) | ReplayItem::Assistant(text) => text.len(),
-        ReplayItem::AgentResult { label, body, .. } => label.len() + body.len(),
-        ReplayItem::ToolCall {
-            name,
-            input,
-            output,
-            ..
-        } => name.len() + input.len() + output.as_ref().map_or(0, String::len),
-    }
-}
 
 impl Ui {
     fn width(&self) -> usize {
@@ -2215,7 +2397,7 @@ impl Ui {
     /// let go, so nothing is recorded twice.
     fn forget_drawn(&mut self) {
         self.transcript = None;
-        self.transcript_items.clear();
+        self.transcript_items = Arc::default();
         self.transcript_bytes = 0;
         self.transcript_answer.clear();
         self.segment = Segment::None;
@@ -2239,7 +2421,7 @@ impl Ui {
     fn reset_conversation(&mut self) {
         self.transcript = None;
         self.recovery = None;
-        self.transcript_items.clear();
+        self.transcript_items = Arc::default();
         self.transcript_bytes = 0;
         self.transcript_answer.clear();
         self.last_answer.clear();
@@ -2386,7 +2568,7 @@ impl Ui {
     }
 
     /// The `turns` view's head row over the work in the viewport
-    /// ([`turns::working_head`]): from the first call that stays a step —
+    /// ([`turns::working_head_summary`]): from the first call that stays a step —
     /// running or done — to the moment the fold is said, when the fold's own
     /// head row takes its screen row. A call that goes without a step
     /// ([`PendingTool::stays_a_step`]) brings none: it would leave the row
@@ -2399,9 +2581,18 @@ impl Ui {
         let running = self.tool_cell.as_ref().is_some_and(|cell| {
             cell.call_ids().any(|id| self.tools.get(id).is_none_or(PendingTool::stays_a_step))
         });
-        let failed = self.fold.failures() + self.tool_cell.as_ref().map_or(0, ToolGroup::failures);
-        (self.fold.has_steps() || running || failed > 0)
-            .then(|| turns::working_head(self.work_steps(), failed, width))
+        let summary = match self.tool_cell.as_ref().map(ToolGroup::steps) {
+            Some(live_steps) if !live_steps.is_empty() => {
+                let mut tally = self.fold.tally().clone();
+                for step in &live_steps {
+                    tally.add(step);
+                }
+                tally.summary()
+            }
+            _ => self.fold.summary(),
+        };
+        (self.fold.has_steps() || running || summary.has_unresolved() || summary.retried > 0)
+            .then(|| turns::working_head_summary(self.work_steps(), summary, width))
     }
 
     /// The steps the open fold has taken: the ones it holds and the calls of
@@ -2583,7 +2774,11 @@ impl Ui {
             max_rows: max_rows as usize,
             max_height: usize::from(self.painter.max_height()),
         };
-        let built = view::build_parts(&frame);
+        let model_band = match &self.picker {
+            Some(ModelPicker::Marks(menu)) => Some(menu.focus_style),
+            _ => None,
+        };
+        let built = view::build_with_model_band(&frame, model_band);
         let dense = self.work_opens_dense(tail_owns_slot) || self.tail_continues_its_answer(tail_owns_slot);
         self.place(built, whole, dense)
     }
@@ -2850,6 +3045,7 @@ impl Ui {
     fn resize(&mut self, cols: u16, rows: u16) {
         self.painter.resize(cols, rows);
         let width = self.width();
+        if let Some(ModelPicker::Marks(menu)) = &mut self.picker { menu.resize(width); }
         if let Segment::Text(_, stream) | Segment::Reasoning(_, stream) = &mut self.segment {
             stream.set_width(width);
         }
@@ -2932,7 +3128,7 @@ impl Ui {
                     name,
                     input,
                     output,
-                    is_error,
+                    is_error, outcome,
                 } => {
                     // 라이브 파서와 같은 폴백이다 — 입력이 JSON 이 아니면 그
                     // 문자열 자체를 값으로 삼는다(`parser.rs` 의
@@ -2955,7 +3151,9 @@ impl Ui {
                         status: ToolCallStatus::Running,
                     });
                     if let Some(output) = output {
-                        let body = format_tool_result_from_raw(&name, &output, is_error);
+                        let body = if outcome == Some(ToolOutcomeKind::NotRun) {
+                            ToolResultBody::NotRun { reason: output }
+                        } else { format_tool_result_from_raw(&name, &output, is_error) };
                         self.block(RenderBlock::ToolResult {
                             id: ids.next(),
                             tool_call_id,
@@ -3008,7 +3206,7 @@ impl Ui {
     fn overlay(&self) -> Option<&Picker> {
         self.picker
             .as_ref()
-            .map(|picker| &picker.view)
+            .map(ModelPicker::view)
             .or_else(|| self.permissions.as_ref().map(|picker| &picker.view))
             .or_else(|| self.theme_picker.as_ref().map(|picker| &picker.view))
             .or_else(|| self.agents.as_ref().and_then(agents::Overview::picker))
@@ -3092,6 +3290,7 @@ impl Ui {
             Event::Paste(text) => {
                 if let Some(view) = self.transcript.as_mut() { view.paste(text); return KeyOutcome::Nothing; }
                 if self.recovery.is_some() { return KeyOutcome::Nothing; }
+                if self.paste_model_query(text) { return KeyOutcome::Nothing; }
                 if self
                     .agents
                     .as_mut()
@@ -3511,7 +3710,7 @@ impl Ui {
 
     fn record_transcript(&mut self, item: ReplayItem) {
         record_transcript_item(
-            &mut self.transcript_items,
+            Arc::make_mut(&mut self.transcript_items),
             &mut self.transcript_bytes,
             item,
             Self::TRANSCRIPT_BYTE_BUDGET,
@@ -3520,7 +3719,7 @@ impl Ui {
 
     fn record_reasoning_transcript(&mut self, reasoning: String) {
         record_transcript_entry(
-            &mut self.transcript_items,
+            Arc::make_mut(&mut self.transcript_items),
             &mut self.transcript_bytes,
             transcript::Entry::Reasoning(reasoning),
             Self::TRANSCRIPT_BYTE_BUDGET,
@@ -3533,8 +3732,13 @@ impl Ui {
     /// a session that ran for hours is still only its own turns, and a stale
     /// overlay that missed the last twenty minutes is worse than a slow one.
     fn open_transcript(&mut self) {
-        let items = self.transcript_items.clone();
-        self.transcript = Some(transcript::Transcript::from_entries(&items, self.width()).with_source(self.transcript_source.clone()));
+        let view = transcript::Transcript::from_shared_entries(Arc::clone(&self.transcript_items), self.width());
+        self.transcript = Some(view.with_source(self.transcript_source.clone()));
+    }
+
+    fn open_result(&mut self) {
+        self.open_transcript();
+        if let Some(view) = &mut self.transcript { view.focus_result(); }
     }
 
     fn transcript_key(&mut self, key: KeyEvent) {
@@ -3716,6 +3920,10 @@ impl Ui {
 
     /// `/help`: the `?` card, printed into the transcript whole.
     fn help_card(&mut self) {
+        if super::style::current().style == super::style::TuiStyle::Marks {
+            self.footer_view = Some(FooterView::Shortcuts);
+            return;
+        }
         let mut card = vec![Line::empty()];
         card.extend(shortcuts::card(self.width(), self.turn_running()));
         self.history(&card);
@@ -3745,7 +3953,7 @@ impl Ui {
         // live for this list, and the sources that have gone quiet for the
         // TTL are asked again for the next one (t-3054).
         crate::runtime_support::model_picker_opening();
-        let models = models::choices(&self.model);
+        let models = models::indexed_choices(&self.model);
         if models.is_empty() {
             self.note(
                 SystemLevel::Info,
@@ -3753,13 +3961,21 @@ impl Ui {
             );
             return;
         }
-        let view = Self::model_view(&models, &self.model);
-        self.picker = Some(ModelPicker {
-            models,
-            view,
-            stage: Stage::Model,
-            chosen: None,
-        });
+        if super::style::current().style == super::style::TuiStyle::Marks {
+            let setup = ModelSetup {
+                chose_lead: false, chose_helper: false, model: self.model.clone(),
+                effort: Effort::from_token(&self.effort).unwrap_or(crate::session::plain_session::DEFAULT_EFFORT),
+                helper: self.helper_model.clone(),
+                scope: self.selection_scope,
+            };
+            self.picker = Some(ModelPicker::Marks(Box::new(ModelMenu::new(models, setup, self.helpers_available, self.width()))));
+        } else {
+            let models = models.into_iter().map(|item| item.choice).collect::<Vec<_>>();
+            let view = Self::model_view(&models, &self.model);
+            self.picker = Some(ModelPicker::Codex(Box::new(ClassicModelPicker {
+                models, view, stage: Stage::Model, chosen: None,
+            })));
+        }
     }
 
     /// 고른 모델·effort 를 **화면에** 즉시 세운다 — codex
@@ -3979,11 +4195,31 @@ impl Ui {
         }
     }
 
+    fn paste_model_query(&mut self, text: &str) -> bool {
+        if let Some(ModelPicker::Marks(menu)) = &mut self.picker {
+            menu.paste(text);
+            return true;
+        }
+        false
+    }
+
     /// 피커가 떠 있는 동안의 키 — ↑↓ 와 숫자 둘 다, enter 확정 / esc 뒤로.
     fn picker_key(&mut self, key: KeyEvent) -> KeyOutcome {
+        if let Some(ModelPicker::Marks(menu)) = &mut self.picker {
+            match menu.key(key) {
+                model_menu::Action::Stay => {}
+                model_menu::Action::Close => self.picker = None,
+                model_menu::Action::Note(reason) => self.note(SystemLevel::Info, &reason),
+                model_menu::Action::Apply(setup) => {
+                    self.picker = None;
+                    return KeyOutcome::Chosen(setup);
+                }
+            }
+            return KeyOutcome::Nothing;
+        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let mut confirm = false;
-        if let Some(picker) = self.picker.as_mut() {
+        if let Some(ModelPicker::Codex(picker)) = self.picker.as_mut() {
             match key.code {
                 KeyCode::Up => picker.view.up(),
                 KeyCode::Down => picker.view.down(),
@@ -4293,7 +4529,7 @@ impl Ui {
     /// enter — 1단계면 effort 단계로 잇고, 2단계면 둘을 함께 확정한다.
     fn confirm_picker(&mut self) -> KeyOutcome {
         let current_effort = Effort::from_token(&self.effort);
-        let Some(picker) = self.picker.as_mut() else {
+        let Some(ModelPicker::Codex(picker)) = self.picker.as_mut() else {
             return KeyOutcome::Nothing;
         };
         match picker.stage {
@@ -4326,7 +4562,9 @@ impl Ui {
                 let model = picker.chosen.clone();
                 self.picker = None;
                 model.map_or(KeyOutcome::Nothing, |model| {
-                    KeyOutcome::Chosen(model, effort)
+                    KeyOutcome::Chosen(ModelSetup {
+                        chose_lead: true, chose_helper: false, model, effort, helper: self.helper_model.clone(), scope: self.selection_scope,
+                    })
                 })
             }
         }
@@ -4563,7 +4801,7 @@ impl Ui {
     /// esc — 2단계면 모델 목록으로 돌아가고, 1단계면 닫는다("esc to go back").
     fn retreat_picker(&mut self) {
         let model = self.model.clone();
-        let Some(picker) = self.picker.as_mut() else {
+        let Some(ModelPicker::Codex(picker)) = self.picker.as_mut() else {
             return;
         };
         if picker.stage == Stage::Effort {
@@ -4925,6 +5163,7 @@ impl Ui {
             self.width(),
             row.elapsed_seconds,
             row.agent_count,
+            row.end_kind,
             &row.tally,
             &riding_actions(row.actions),
             &row.checks,
@@ -4934,11 +5173,12 @@ impl Ui {
 
     /// The line this turn ends on, after `elapsed_seconds`, carrying
     /// `actions` when the conversation actions ride in it.
-    fn turn_summary(&self, elapsed_seconds: u64, actions: &[&str]) -> Line {
+    fn turn_summary(&self, elapsed_seconds: u64, end_kind: TurnEndKind, actions: &[&str]) -> Line {
         turn_separator(
             self.width(),
             elapsed_seconds,
             self.turn_agent_count,
+            end_kind,
             &self.turn_tally,
             actions,
             &self.turn_checks,
@@ -4982,6 +5222,8 @@ impl Ui {
                 true
             }
             Event::Paste(text) => {
+                if let Some(view) = self.transcript.as_mut() { view.paste(text); return true; }
+                if self.recovery.is_some() || self.paste_model_query(text) { return true; }
                 if self
                     .agents
                     .as_mut()
@@ -5002,6 +5244,15 @@ impl Ui {
                 handled
             }
             _ => false,
+        }
+    }
+
+    fn choose_during_turn(&mut self, key: KeyEvent) {
+        if let KeyOutcome::Chosen(setup) = self.picker_key(key) {
+            self.show_choice(&setup.model, setup.effort);
+            self.helper_model.clone_from(&setup.helper);
+            self.selection_scope = setup.scope;
+            self.deferred.push(Deferred::Choice(setup));
         }
     }
 
@@ -5031,10 +5282,7 @@ impl Ui {
             // 턴 중에도 피커는 돌고, 확정은 codex 처럼 **그 자리에서**
             // 화면에 반영된다([`Ui::show_choice`]). 세션(엔진)만 턴
             // 경계로 미룬다 — 그 요청은 이미 옛 파라미터로 떠났다.
-            if let KeyOutcome::Chosen(model, effort) = self.picker_key(*key) {
-                self.show_choice(&model, effort);
-                self.deferred.push(Deferred::Choice(model, effort));
-            }
+            self.choose_during_turn(*key);
             return true;
         }
         if self.permissions.is_some() {
@@ -5204,6 +5452,7 @@ impl Ui {
     /// **화면만 만지는 것**(피커 열기·단축키 카드)은 그 자리에서 하고, 세션을
     /// 만져야 하는 것은 [`Deferred`] 로 담아 턴 직후에 돌린다 — 사용자에게는
     /// codex 와 같은 순간에 반응하고, 결과는 다음 턴부터 적용된다.
+    #[allow(clippy::too_many_lines)] // 턴 중 슬래시마다 한 arm.
     fn turn_slash(&mut self, command: &str) {
         let (name, arg) = match command.split_once(char::is_whitespace) {
             Some((name, arg)) => (name, arg.trim()),
@@ -5213,6 +5462,7 @@ impl Ui {
             Some(Slash::Fork | Slash::Rename | Slash::Export) => {
                 self.deferred.push(Deferred::Slash(command.to_string()));
             }
+            Some(Slash::Result) => self.open_result(),
             Some(Slash::Find) => {
                 self.open_transcript();
                 if let Some(view) = self.transcript.as_mut() { view.find(arg); }
@@ -5239,13 +5489,7 @@ impl Ui {
             // 읽는다. 문구는 없다: codex 가 안 찍는다. 구글 로그인의 말은
             // 피커와 같다(t-71998): 다른 이름이면 그 판을, 아무것도 내주지
             // 않으면 고르지 않고 까닭을 남긴다.
-            Some(Slash::Model) => match models::typed_pick(arg) {
-                Ok(model) => {
-                    self.sync_model_display(&model);
-                    self.deferred.push(Deferred::Slash(format!("/model {model}")));
-                }
-                Err(text) => self.note(SystemLevel::Info, &text),
-            },
+            Some(Slash::Model) => self.turn_model(arg),
             Some(Slash::Fast) => {
                 if let Some(enabled) = self.toggle_fast_display() {
                     self.deferred.push(Deferred::Fast(enabled));
@@ -5268,9 +5512,9 @@ impl Ui {
             Some(Slash::Status) => self.status_card(),
             // The breakdown is the session's to count, and the turn holds the
             // session — so it is answered the moment the turn ends.
-            Some(Slash::Context) => {
+            Some(Slash::Context | Slash::Harness) => {
                 self.deferred.push(Deferred::Slash(command.to_string()));
-                self.note(SystemLevel::Info, "↳ /context runs when this turn ends");
+                self.note(SystemLevel::Info, &format!("↳ {command} runs when this turn ends"));
             }
             Some(Slash::Goal) if arg.is_empty() || matches!(arg, "status" | "show") => {
                 self.note(
@@ -5330,6 +5574,16 @@ impl Ui {
 
     /// `/plan` during a turn. The plan card's approval: the boundary moves now,
     /// the approval policy at the turn's end — Shift+Tab's mid-turn path.
+    fn turn_model(&mut self, arg: &str) {
+        match models::typed_pick(arg) {
+                Ok(model) => {
+                    self.sync_model_display(&model);
+                    self.deferred.push(Deferred::Slash(format!("/model {model}")));
+                }
+                Err(text) => self.note(SystemLevel::Info, &text),
+            }
+    }
+
     fn turn_plan(&mut self, arg: &str) {
         match plan_command(arg, self.permission_mode) {
             PlanCommand::Switch(mode) => self.take_permission_mode_mid_turn(mode),
@@ -5575,6 +5829,8 @@ impl Ui {
                 // 결과가 붙는 자리에서 한 번만 적는다. 아직 도는 도구는 화면에
                 // 살아 있으므로 여기 없어도 사람이 못 보는 것이 아니다 —
                 // 반대로 접혀서 못 보게 되는 것이 바로 이 `body` 다.
+                let raw = super::tools::body_text(&body);
+                let verdict = ToolOutcomeKind::from_body(is_error, &body, &raw);
                 self.record_transcript(ReplayItem::ToolCall {
                     name: announced
                         .as_ref()
@@ -5583,8 +5839,8 @@ impl Ui {
                         .as_ref()
                         .map_or_else(String::new, |pending| pending.detail.clone()),
                     // 셀이 접기 전의 원문 — 색도 잘라내기도 얹기 전.
-                    output: Some(super::tools::body_text(&body)),
-                    is_error,
+                    output: Some(raw),
+                    is_error: verdict != ToolOutcomeKind::Succeeded, outcome: Some(verdict),
                 });
                 self.set_status_detail(None);
                 if !is_error
@@ -5642,7 +5898,11 @@ impl Ui {
                     outcome.ok,
                     outcome.change.is_some(),
                 ));
-                self.turn_tally.note(&outcome);
+                let effective_kind = result_kind
+                    .as_ref()
+                    .or_else(|| announced.as_ref().map(|pending| &pending.kind));
+                self.turn_tally
+                    .note_outcome(effective_kind.and_then(RetryKey::from_tool_kind), &outcome);
                 self.complete_tool(
                     &tool_call_id.0,
                     outcome,
@@ -5657,6 +5917,7 @@ impl Ui {
                 body,
                 ..
             } => {
+                self.had_work_activity = true;
                 self.record_transcript(ReplayItem::AgentResult {
                     label: label.clone(),
                     status,
@@ -5682,6 +5943,7 @@ impl Ui {
                                 },
                                 Outcome {
                                     declined: false,
+                                    not_run: false,
                                     ok: status == AgentResultStatus::Completed,
                                     output: body.clone(),
                                     stderr: String::new(),
@@ -5691,6 +5953,8 @@ impl Ui {
                             )
                         },
                     );
+                self.turn_tally
+                    .note_outcome(RetryKey::from_tool_kind(&kind), &outcome);
                 let mut group = ToolGroup::new(ToolCall::new(AGENT_RESULT_ID.to_string(), kind));
                 group.complete(AGENT_RESULT_ID, outcome);
                 let cell = group.committed(width, &mut self.folds, self.fold_mode);
@@ -6046,12 +6310,58 @@ impl Ui {
         if cell.is_empty() {
             return;
         }
-        cell.mark_failed();
+        let interrupted = cell.mark_failed_calls();
+        for (id, kind) in interrupted {
+            self.turn_tally.note_interrupted(RetryKey::from_tool_kind(&kind));
+            if let Some(pending) = self.tools.remove(&id) {
+                self.record_transcript(ReplayItem::ToolCall {
+                    name: pending.name,
+                    input: pending.detail,
+                    output: Some(super::strings::TOOL_CALL_INTERRUPTED.to_string()),
+                    is_error: true, outcome: Some(ToolOutcomeKind::Interrupted),
+                });
+            }
+        }
         self.committed_tool_calls
             .extend(cell.call_ids().map(str::to_string));
         let width = self.width();
         let lines = cell.committed(width, &mut self.folds, self.fold_mode);
         self.commit_tool_rows(lines, cell.steps());
+    }
+
+    /// Account for announced calls that were never seated and never received a
+    /// result before the turn ended or was cancelled.
+    fn retire_unseated_tools(&mut self) {
+        let queued = std::mem::take(&mut self.unseated);
+        for id in queued {
+            if self.committed_tool_calls.contains(&id) {
+                continue;
+            }
+            if let Some(pending) = self.tools.remove(&id) {
+                self.turn_tally
+                    .note_interrupted(RetryKey::from_tool_kind(&pending.kind));
+                self.record_transcript(ReplayItem::ToolCall {
+                    name: pending.name,
+                    input: pending.detail,
+                    output: Some(super::strings::TOOL_CALL_INTERRUPTED.to_string()),
+                    is_error: true, outcome: Some(ToolOutcomeKind::Interrupted),
+                });
+            }
+        }
+        let leftover: Vec<(String, PendingTool)> = self.tools.drain().collect();
+        for (id, pending) in leftover {
+            if self.committed_tool_calls.contains(&id) {
+                continue;
+            }
+            self.turn_tally
+                .note_interrupted(RetryKey::from_tool_kind(&pending.kind));
+            self.record_transcript(ReplayItem::ToolCall {
+                name: pending.name,
+                input: pending.detail,
+                output: Some(super::strings::TOOL_CALL_INTERRUPTED.to_string()),
+                is_error: true, outcome: Some(ToolOutcomeKind::Interrupted),
+            });
+        }
     }
 
     /// 훅 보고용 관찰 — 블록을 소비하지 않는다.
@@ -6226,6 +6536,7 @@ fn tool_result_profile(body: &ToolResultBody) -> String {
         ),
         ToolResultBody::Todos(items) => format!("Todos(items={})", items.len()),
         ToolResultBody::Declined { reason } => format!("Declined(len={})", reason.len()),
+        ToolResultBody::NotRun { reason } => format!("NotRun(len={})", reason.len()),
         ToolResultBody::Generic {
             name,
             content,
@@ -6308,6 +6619,9 @@ impl App {
                 route_fact: None,
                 parked: None,
                 picker: None,
+                helper_model: session.helper_model(),
+                selection_scope: session.selection_scope,
+                helpers_available: session.helpers_available(),
                 sessions: None,
                 start: None,
                 view: super::style::current().view,
@@ -6333,7 +6647,7 @@ impl App {
                 warnings: warnings::Retained::default(),
                 transcript: None,
                 recovery: None,
-                transcript_items: Vec::new(),
+                transcript_items: Arc::default(),
                 transcript_answer: String::new(),
                 transcript_bytes: 0,
                 last_answer: String::new(),
@@ -6468,7 +6782,7 @@ impl App {
                                     Box::pin(self.run_turn_chain(work, &mut events, None)).await;
                                 }
                             }
-                            KeyOutcome::Chosen(model, effort) => self.apply_choice(&model, effort),
+                            KeyOutcome::Chosen(setup) => self.apply_setup(&setup),
                             KeyOutcome::Permission(mode) => self.apply_permission_mode(mode),
                             KeyOutcome::Resumed(id) => self.resume_session(&id),
                             KeyOutcome::OpenAgents => self.open_agents(),
@@ -7099,7 +7413,7 @@ impl App {
             }
         }
         if entries.is_empty() { entries.push(transcript::Entry::Replay(ReplayItem::Assistant("No linked text-file edits recorded for this turn.".into()))); }
-        self.ui.transcript = Some(transcript::Transcript::from_entries(&entries, self.ui.width()).with_title("Recorded changes"));
+        self.ui.transcript = Some(transcript::Transcript::from_shared_entries(Arc::new(entries), self.ui.width()).with_title("Recorded changes"));
     }
 
     /// 화면을 놓고 세션을 닫는다. 종료 요약을 돌려주면 [`run`] 이 찍는다.
@@ -7190,6 +7504,7 @@ impl App {
                 Ok(()) => self.ui.note(SystemLevel::Info, &format!("Exported to {arg}")),
                 Err(error) => self.ui.note(SystemLevel::Error, &error),
             },
+            Some(Slash::Result) => self.ui.open_result(),
             Some(Slash::Find) => {
                 self.ui.open_transcript();
                 if let Some(view) = self.ui.transcript.as_mut() { view.find(arg); }
@@ -7207,6 +7522,10 @@ impl App {
                 // 카드 앞에 빈 줄을 넣지 않는다 — 캡처의 `/status` 는 유저 셀의
                 // 꼬리 빈 줄 **하나** 뒤에 곧장 상자를 세운다(부팅 카드와 같다).
                 self.ui.history(&rows);
+            }
+            Some(Slash::Harness) => {
+                let report = self.session().harness_summary();
+                self.ui.history(&report.lines().map(Line::from_text).collect::<Vec<_>>());
             }
             Some(Slash::Context) => {
                 let report = self.session().runtime.context_breakdown_report();
@@ -7373,7 +7692,7 @@ impl App {
     fn drain_deferred(&mut self) {
         for work in std::mem::take(&mut self.ui.deferred) {
             match work {
-                Deferred::Choice(model, effort) => self.apply_choice(&model, effort),
+                Deferred::Choice(setup) => self.apply_setup(&setup),
                 Deferred::Fast(enabled) => self.set_fast_mode(enabled),
                 Deferred::Permission(mode) => self.apply_permission_mode(mode),
                 Deferred::Slash(command) => self.slash(&command),
@@ -7488,31 +7807,30 @@ impl App {
         self.ui.loops = status.loops;
     }
 
-    fn switch_effort(&mut self, effort: Effort) {
-        // 선택은 즉시 선다. 저장이 실패하면 그 사실만 알린다 — 다음 세션
-        // 기본값이 조용히 옛 값으로 돌아가는 편이 더 나쁘다.
-        if let Err(error) = self.session_mut().set_effort(effort) {
-            let text = format!("effort not saved for the next session: {error}");
-            self.ui.note(SystemLevel::Warn, &text);
+    fn sync_effort_display(&mut self, effort: Effort) {
+        let canonical = effort.canonical();
+        if self.ui.effort != canonical {
+            self.ui.effort_effect = None;
         }
-        self.ui.effort = effort.canonical().to_string();
+        canonical.clone_into(&mut self.ui.effort);
+        self.ui.effort_tier = EffortTier::from_effort(effort);
     }
 
-    /// 피커가 확정한 모델 + effort 를 **엔진에** 세운다. effort 를 먼저 세운다 —
-    /// `set_model` 이 런타임을 다시 세우면서 그때의 effort 로 thinking 설정을
-    /// 굽기 때문이다.
-    ///
-    /// 성공하면 아무것도 찍지 않는다: codex `model_popups.rs` 의 확정 액션은
-    /// `UpdateModel`/`UpdateReasoningEffort` 만 보내고 히스토리에는 아무 셀도
-    /// 넣지 않는다. 화면 값은 이미 [`Ui::show_choice`] 가 세웠으므로, 실패한
-    /// 때만 `switch_model` 의 빨간 줄 뒤로 세션의 진짜 값을 되읽어 되돌린다.
-    fn apply_choice(&mut self, model: &str, effort: Effort) {
-        // 유휴 피커도 턴 중 피커와 같은 즉시 화면 경로를 탄다. 턴 중에는 이미
-        // `show_choice`가 불렸으므로 같은 선택은 이펙트를 다시 시작하지 않는다.
-        self.ui.show_choice(model, effort);
-        self.switch_effort(effort);
-        if !self.switch_model(model) {
-            self.resync_model_display();
+    /// Apply the draft once at a turn boundary and always read the runtime's
+    /// final selection back, including after a settings-write failure.
+    fn apply_setup(&mut self, setup: &ModelSetup) {
+        let result = tokio::task::block_in_place(|| self.session_mut().apply_model_setup(setup));
+        if let Err(error) = result {
+            self.ui.note(SystemLevel::Error, &format!("model selection: {error}"));
+        } else {
+            self.ui.show_choice(&setup.model, setup.effort);
+            if super::style::current().style == super::style::TuiStyle::Marks {
+                self.ui.note(SystemLevel::Info, &setup.summary());
+            }
+        }
+        self.resync_model_display();
+        if let Some(reporter) = self.ui.reporter.as_ref() {
+            reporter.set_model(&self.session().model);
         }
     }
 
@@ -7522,14 +7840,18 @@ impl App {
         let invocation = self.session().invocation.clone();
         let launch: LaunchFlags = self.session().launch_flags();
         let current = self.session();
+        // A new marks conversation reads the same saved defaults as a fresh
+        // process. A session-only lead and a globally saved helper can coexist.
+        let inherit = super::style::current().style == super::style::TuiStyle::Codex
+            && current.selection_scope != SelectionScope::Session;
         let options = OpenOptions {
             person_model_pin: None,
             headless: false,
             cwd: current.cwd.clone(),
-            model: current.model.clone(),
+            model: if inherit { current.model.clone() } else { crate::DEFAULT_MODEL.to_owned() },
             permission_mode: current.permission_mode,
             named_permission_mode: launch.named_permission_mode,
-            effort: current.effort(),
+            effort: if inherit { current.effort() } else { None },
             resume: None,
             allowed_tools: launch.allowed_tools,
             disable_spawn_family: launch.disable_spawn_family,
@@ -7800,14 +8122,12 @@ impl App {
         let session_model = self.session().model.clone();
         self.ui.sync_model_display(&session_model);
         if let Some(effort) = self.session().effort() {
-            let canonical = effort.canonical();
-            if self.ui.effort != canonical {
-                self.ui.effort_effect = None;
-            }
-            self.ui.effort = canonical.to_string();
-            self.ui.effort_tier = EffortTier::from_effort(effort);
+            self.sync_effort_display(effort);
         }
         self.ui.permission_mode = self.session().permission_mode;
+        self.ui.helper_model = self.session().helper_model();
+        self.ui.selection_scope = self.session().selection_scope;
+        self.ui.helpers_available = self.session().helpers_available();
     }
 
     /// Run one submitted turn and any follow-ups which become runnable at its
@@ -8214,6 +8534,7 @@ impl App {
         // 아직 열린 도구 셀은 여기서 접힌다 — 도는 것이 남아 있으면 codex 의
         // `mark_failed` 로 닫고 커밋한다.
         ui.retire_tool_cell();
+        ui.retire_unseated_tools();
         // The turn is over: the `turns` view says the work it held, and the
         // text it held under it is the answer.
         if ui.fold.is_pending() {
@@ -8245,6 +8566,13 @@ impl App {
                 ui.note(SystemLevel::Error, &text);
             }
         }
+        let end_kind = if cancelled {
+            TurnEndKind::Cancelled
+        } else if outcome.is_err() {
+            TurnEndKind::Error
+        } else {
+            TurnEndKind::Completed
+        };
         // Quiet autonomous cycles keep their compact counter, without a new
         // command row for each cycle. Ordinary terminals have no HookReporter.
         let answered = !cancelled && outcome.is_ok() && ui.quiet_loop_cell.is_none();
@@ -8264,7 +8592,7 @@ impl App {
         }
         if ends_on_a_row {
             let elapsed_seconds = started.elapsed().as_secs();
-            let separator = ui.turn_summary(elapsed_seconds, &riding_actions(actions_ride));
+            let separator = ui.turn_summary(elapsed_seconds, end_kind, &riding_actions(actions_ride));
             ui.refresh_status_line();
             // A cell of its own, so it carries the gap every cell carries:
             // drawn flush under the answer's last line it read as part of
@@ -8276,6 +8604,7 @@ impl App {
                     cut,
                     elapsed_seconds,
                     agent_count: ui.turn_agent_count,
+                    end_kind,
                     tally: std::mem::take(&mut ui.turn_tally),
                     checks: std::mem::take(&mut ui.turn_checks),
                     actions: actions_ride,
@@ -8788,6 +9117,9 @@ fn test_ui() -> Ui {
         route_fact: None,
         parked: None,
         picker: None,
+        helper_model: None,
+        selection_scope: SelectionScope::NewSessions,
+        helpers_available: true,
         sessions: None,
         start: None,
         view: super::style::ConversationView::Full,
@@ -8813,7 +9145,7 @@ fn test_ui() -> Ui {
         warnings: warnings::Retained::default(),
         transcript: None,
         recovery: None,
-        transcript_items: Vec::new(),
+        transcript_items: Arc::default(),
         transcript_answer: String::new(),
         last_answer: String::new(),
         transcript_bytes: 0,
@@ -8869,7 +9201,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        entry_bytes, events, format_tool_result_from_raw, item_bytes, preview_summary,
+        events, format_tool_result_from_raw, preview_summary,
         preview_tool_input, record_transcript_item, test_ui, transcript, BlockIdGen, RenderBlock,
         PublishedActivity, ReplayItem, ToolCallId, ToolCallStatus, AgentResultStatus, Line,
         DROPPED_BODY,
@@ -10397,6 +10729,8 @@ mod tests {
             change: None,
             ok: true,
             declined: false,
+            outcome: None,
+            retry_key: None,
             failure: None,
             error: None,
             result: None,
@@ -11341,7 +11675,7 @@ mod tests {
     /// ended on; a turn that was rewound takes its row with it.
     #[test]
     fn a_redraw_says_again_the_row_a_turn_ended_on() {
-        use super::{EndRow, ReplayCut, TurnTally};
+        use super::{EndRow, ReplayCut, TurnEndKind, TurnTally};
         use core_types::session::{ContentBlock, ConversationMessage};
 
         let mut ui = test_ui();
@@ -11354,7 +11688,8 @@ mod tests {
             cut,
             elapsed_seconds,
             agent_count: 0,
-            tally: TurnTally { calls: 7, added: 1, removed: 1 },
+            end_kind: TurnEndKind::Completed,
+            tally: TurnTally { calls: 7, added: 1, removed: 1, ..TurnTally::default() },
             checks: vec!["cargo test parser".to_string()],
             actions: true,
         };
@@ -11908,7 +12243,7 @@ mod tests {
             name: "bash".to_string(),
             input: format!("call {n}"),
             output: Some(format!("BODY_{n}_").repeat(body_bytes / 8)),
-            is_error: false,
+            is_error: false, outcome: None,
         }
     }
 
@@ -12017,12 +12352,12 @@ mod tests {
         const BUDGET: usize = 64 * 1024;
         let mut items = Vec::new();
         let mut bytes = 0;
-        let unbounded: usize = (0..400).map(|n| item_bytes(&tool(n, 4096))).sum();
+        let unbounded: usize = (0..400).map(|n| transcript::item_bytes(&tool(n, 4096))).sum();
 
         for n in 0..400 {
             record_transcript_item(&mut items, &mut bytes, tool(n, 4096), BUDGET);
             assert!(
-                bytes <= BUDGET.max(item_bytes(&tool(n, 4096))),
+                bytes <= BUDGET.max(transcript::item_bytes(&tool(n, 4096))),
                 "the store must never sit above its budget (at {n}: {bytes})"
             );
         }
@@ -12077,7 +12412,7 @@ mod tests {
         for n in 0..60 {
             record_transcript_item(&mut items, &mut bytes, tool(n, 4096), BUDGET);
         }
-        let live: usize = items.iter().map(entry_bytes).sum();
+        let live: usize = items.iter().map(transcript::Entry::retained_bytes).sum();
         assert_eq!(
             bytes, live,
             "the running counter must equal what the list actually holds"
@@ -12319,6 +12654,7 @@ mod tests {
         };
         let outcome = Outcome {
             declined: false,
+            not_run: false,
             ok: true,
             output: String::new(),
             stderr: String::new(),
@@ -12332,12 +12668,13 @@ mod tests {
             path: "src/probe.rs".to_string(),
             kind: ToolKind::Edit {
                 path: "src/probe.rs".to_string(),
+                writes: None,
             },
             presentation: runtime::message_stream::ToolPresentation::Persistent,
         };
 
         assert!(
-            matches!(orphan_kind(&outcome, Some(&announced)), ToolKind::Edit { path } if path == "src/probe.rs"),
+            matches!(orphan_kind(&outcome, Some(&announced)), ToolKind::Edit { path, .. } if path == "src/probe.rs"),
             "an edit result must not degrade to a generic call cell"
         );
     }
@@ -12350,6 +12687,7 @@ mod tests {
 
         let outcome = Outcome {
             declined: false,
+            not_run: false,
             ok: true,
             output: "done".to_string(),
             stderr: String::new(),
@@ -12479,7 +12817,7 @@ mod tests {
             "python3 - <<'EOF'"
         );
         assert_eq!(
-            status_detail_for(&ToolKind::Edit { path: "src/lib.rs".into() }),
+            status_detail_for(&ToolKind::Edit { path: "src/lib.rs".into(), writes: None }),
             "editing src/lib.rs"
         );
         assert_eq!(
@@ -12765,7 +13103,7 @@ mod tests {
         assert!(!active.contains_call("search-ok"));
         assert!(matches!(
             ui.transcript_items.last(),
-            Some(transcript::Entry::Replay(ReplayItem::ToolCall { name, input, output, is_error }))
+            Some(transcript::Entry::Replay(ReplayItem::ToolCall { name, input, output, is_error, .. }))
                 if name == "ToolSearch"
                     && input == "ToolSearch select:ToolSearch"
                     && output.as_deref() == Some("matched ToolSearch")
@@ -12848,35 +13186,35 @@ mod tests {
 
     #[test]
     fn work_turn_separator_is_always_labelled_and_keeps_codex_width_grammar() {
-        use super::{turn_separator, TurnTally};
+        use super::{turn_separator, TurnEndKind, TurnTally};
 
         // Every turn is labelled — a bare rule reads as nothing. The row is
         // drawn once, when the turn ends, so its count does not tick.
         let quiet = TurnTally::default();
         for (seconds, label) in [(0, "── 0s ─"), (23, "── 23s ─"), (59, "── 59s ─"), (60, "── 1m 00s ─")] {
-            let short = turn_separator(40, seconds, 0, &quiet, &[], &[]);
+            let short = turn_separator(40, seconds, 0, TurnEndKind::Completed, &quiet, &[], &[]);
             assert!(short.plain().starts_with(label), "{:?}", short.plain());
             assert_eq!(short.width(), 40);
             assert!(short.style.dim);
         }
 
-        let labelled = turn_separator(30, 125, 0, &quiet, &[], &[]);
+        let labelled = turn_separator(30, 125, 0, TurnEndKind::Completed, &quiet, &[], &[]);
         assert!(labelled.plain().starts_with("── 2m 05s ─"));
         assert_eq!(labelled.width(), 30);
         assert!(labelled.style.dim);
 
-        let clipped = turn_separator(8, 61, 0, &quiet, &[], &[]);
+        let clipped = turn_separator(8, 61, 0, TurnEndKind::Completed, &quiet, &[], &[]);
         assert_eq!(clipped.plain(), "── 1m 01");
         assert_eq!(clipped.width(), 8);
     }
 
     #[test]
     fn only_agent_turns_extend_the_separator_with_codex_dot_grammar() {
-        use super::{turn_separator, TurnTally};
+        use super::{turn_separator, TurnEndKind, TurnTally};
 
         let quiet = TurnTally::default();
-        assert!(!turn_separator(50, 30, 0, &quiet, &[], &[]).plain().contains("agents"));
-        let agent_turn = turn_separator(50, 30, 2, &quiet, &[], &[]);
+        assert!(!turn_separator(50, 30, 0, TurnEndKind::Completed, &quiet, &[], &[]).plain().contains("agents"));
+        let agent_turn = turn_separator(50, 30, 2, TurnEndKind::Completed, &quiet, &[], &[]);
         assert!(
             agent_turn.plain().starts_with("── 30s · agents 2 ─"),
             "separator was {:?}",
@@ -12889,28 +13227,31 @@ mod tests {
     /// rule, before its fill.
     #[test]
     fn the_actions_ride_in_the_divider_before_its_fill() {
-        use super::{turn_separator, TurnTally};
-        let tally = TurnTally { calls: 3, added: 1, removed: 1 };
-        let line = turn_separator(80, 5, 0, &tally, &["/find", "/diff", "/rewind"], &[]).plain();
+        use super::{turn_separator, TurnEndKind, TurnTally};
+        let tally = TurnTally { calls: 3, added: 1, removed: 1, ..TurnTally::default() };
+        let line = turn_separator(80, 5, 0, TurnEndKind::Completed, &tally, &["/find", "/diff", "/rewind"], &[]).plain();
         assert!(line.starts_with("── 5s · 3 steps · +1 -1 · /find · /diff · /rewind ─"), "{line}");
     }
 
     /// The marks look ends a work turn on a line, not a rule.
     #[test]
     fn the_marks_look_ends_a_work_turn_with_done_in() {
-        use super::{turn_separator, TurnTally};
+        use super::{turn_separator, TurnEndKind, TurnTally};
         let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
         if !super::super::style::in_fresh_run(&format!("{module}::the_marks_look_ends_a_work_turn_with_done_in")) {
             return;
         }
         super::super::style::init(&crate::preferences::Preferences::default());
-        let tally = TurnTally { calls: 3, added: 1, removed: 1 };
-        assert_eq!(turn_separator(80, 5, 0, &tally, &[], &[]).plain(), "✓ Done in 5s · 3 steps · +1 -1");
+        let tally = TurnTally { calls: 3, added: 1, removed: 1, ..TurnTally::default() };
+        assert_eq!(
+            turn_separator(80, 5, 0, TurnEndKind::Completed, &tally, &[], &[]).plain(),
+            "✓ Done in 5s · 3 steps · +1 -1"
+        );
         // The checks that passed ride on the left, the conversation actions on
         // the right, and the row is no wider than the reading width.
         let actions = ["/find", "/diff", "/rewind"];
         let checks = ["cargo test parser".to_string()];
-        let row = turn_separator(201, 5, 0, &tally, &actions, &checks);
+        let row = turn_separator(201, 5, 0, TurnEndKind::Completed, &tally, &actions, &checks);
         assert_eq!(row.width(), super::super::style::DEFAULT_PROSE_WIDTH);
         let plain = row.plain();
         assert!(
@@ -12920,7 +13261,7 @@ mod tests {
         assert!(plain.ends_with("  /find · /diff · /rewind"), "{plain}");
         // A row too short for both keeps how the turn went.
         assert_eq!(
-            turn_separator(44, 5, 0, &tally, &actions, &[]).plain(),
+            turn_separator(44, 5, 0, TurnEndKind::Completed, &tally, &actions, &[]).plain(),
             "✓ Done in 5s · 3 steps · +1 -1"
         );
     }
@@ -12932,16 +13273,369 @@ mod tests {
     /// the calls both count are steps in both.
     #[test]
     fn the_turns_line_counts_steps_as_the_fold_does() {
-        use super::{turn_separator, TurnTally};
+        use super::{turn_separator, TurnEndKind, TurnTally};
         let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
         if !super::super::style::in_fresh_run(&format!("{module}::the_turns_line_counts_steps_as_the_fold_does")) {
             return;
         }
         super::super::style::init(&crate::preferences::Preferences::default());
-        let tally = TurnTally { calls: 5, added: 0, removed: 0 };
-        assert_eq!(turn_separator(80, 74, 0, &tally, &[], &[]).plain(), "✓ Done in 1m 14s · 5 steps");
-        let one = TurnTally { calls: 1, added: 0, removed: 0 };
-        assert_eq!(turn_separator(80, 3, 0, &one, &[], &[]).plain(), "✓ Done in 3s · 1 step");
+        let tally = TurnTally { calls: 5, added: 0, removed: 0, ..TurnTally::default() };
+        assert_eq!(
+            turn_separator(80, 74, 0, TurnEndKind::Completed, &tally, &[], &[]).plain(),
+            "✓ Done in 1m 14s · 5 steps"
+        );
+        let one = TurnTally { calls: 1, added: 0, removed: 0, ..TurnTally::default() };
+        assert_eq!(
+            turn_separator(80, 3, 0, TurnEndKind::Completed, &one, &[], &[]).plain(),
+            "✓ Done in 3s · 1 step"
+        );
+    }
+
+    /// Bounded `TurnTally`: 1,000 succeeding calls accumulate no history, a
+    /// matching retry resolves its own failure, an unrelated tool's later
+    /// success never clears an earlier failure, and failures past the fixed
+    /// slot cap remain conservatively unresolved.
+    #[test]
+    fn turn_tally_is_bounded_and_matches_retries_by_tool_and_target() {
+        use super::{TurnTally, MAX_OPEN_OUTCOMES};
+        use crate::tui::tools::{Explored, Outcome, RetryKey, ToolKind};
+
+        let ok = Outcome { ok: true, declined: false, not_run: false, output: "ok".into(), stderr: String::new(), change: None, exit_code: Some(0) };
+        let fail = Outcome { ok: false, declined: false, not_run: false, output: "boom".into(), stderr: String::new(), change: None, exit_code: Some(1) };
+        let not_run = Outcome {
+            ok: false,
+            declined: false,
+            not_run: true,
+            output: "tool 'write_file' requires workspace-write permission; current mode is read-only. Permission audit: active mode is read-only; required mode is workspace-write.".into(),
+            stderr: String::new(),
+            change: None,
+            exit_code: None,
+        };
+
+        let mut tally = TurnTally::default();
+        // 1,000 distinct successes never populate `open`.
+        for i in 0..1_000 {
+            let key = RetryKey::from_tool_kind(&ToolKind::Explore(vec![Explored::Read {
+                name: format!("src/file_{i}.rs"),
+            }]));
+            tally.note_outcome(key, &ok);
+        }
+        assert_eq!(tally.calls, 1_000);
+        assert_eq!(tally.succeeded, 1_000);
+        assert_eq!(tally.open_len, 0);
+        assert_eq!(tally.unresolved_failed(), 0);
+        assert_eq!(tally.unresolved_not_run(), 0);
+
+        // Unrelated success does NOT clear an earlier failure or non-execution.
+        let edit_a = RetryKey::from_tool_kind(&ToolKind::Edit { path: "src/a.rs".into(), writes: None });
+        let edit_b = RetryKey::from_tool_kind(&ToolKind::Edit { path: "src/b.rs".into(), writes: None });
+        let read_a = RetryKey::from_tool_kind(&ToolKind::Explore(vec![Explored::Read { name: "src/a.rs:1-40".into() }]));
+        let run_test = RetryKey::from_tool_kind(&ToolKind::Command { command: "cargo test".into(), background: false });
+        let run_status = RetryKey::from_tool_kind(&ToolKind::Command { command: "git status".into(), background: false });
+
+        tally.note_outcome(edit_a, &fail);
+        tally.note_outcome(edit_b, &not_run);
+        tally.note_outcome(run_test, &fail);
+        tally.note_outcome(read_a, &ok);
+        tally.note_outcome(run_status, &ok);
+        assert_eq!(tally.unresolved_failed(), 2, "unrelated Read/git status must not clear Edit/cargo test failures");
+        assert_eq!(tally.unresolved_not_run(), 1, "unrelated success must not clear not-run Edit");
+        assert_eq!(tally.retried, 0);
+
+        // Matching retry resolves ONLY its own target.
+        let edit_a_dot = RetryKey::from_tool_kind(&ToolKind::Edit { path: "./src/a.rs".into(), writes: None });
+        tally.note_outcome(edit_a_dot, &ok);
+        assert_eq!(tally.unresolved_failed(), 1, "retrying src/a.rs clears only src/a.rs");
+        assert_eq!(tally.unresolved_not_run(), 1);
+        assert_eq!(tally.retried, 1);
+
+        // Overflow past MAX_OPEN_OUTCOMES stays bounded and never drops failures.
+        let mut capped = TurnTally::default();
+        let keys: Vec<_> = (0..(MAX_OPEN_OUTCOMES + 4))
+            .map(|i| RetryKey::from_tool_kind(&ToolKind::Command { command: format!("cmd-{i}"), background: false }))
+            .collect();
+        for &key in &keys {
+            capped.note_outcome(key, &fail);
+        }
+        assert_eq!(capped.open_len, MAX_OPEN_OUTCOMES);
+        assert_eq!(capped.unresolved_failed(), MAX_OPEN_OUTCOMES + 4);
+        for &key in &keys {
+            capped.note_outcome(key, &ok);
+        }
+        assert_eq!(capped.open_len, 0);
+        assert_eq!(capped.retried, MAX_OPEN_OUTCOMES);
+        assert_eq!(capped.unresolved_failed(), 4, "overflow failures stay conservatively unresolved");
+    }
+
+    /// Codex look keeps its pinned `── ... ──` divider bytes untouched even
+    /// when tools failed or were skipped.
+    #[test]
+    fn codex_turn_separator_preserves_pinned_bytes_on_tool_failures() {
+        use super::{turn_separator, TurnEndKind, TurnTally};
+        use crate::tui::tools::{Outcome, RetryKey, ToolKind};
+
+        let mut tally = TurnTally::default();
+        let fail = Outcome { ok: false, declined: false, not_run: false, output: "err".into(), stderr: String::new(), change: None, exit_code: Some(1) };
+        let key = RetryKey::from_tool_kind(&ToolKind::Command { command: "cargo test".into(), background: false });
+        tally.note_outcome(key, &fail);
+        tally.added = 1;
+        tally.removed = 1;
+        let line = turn_separator(60, 5, 0, TurnEndKind::Completed, &tally, &[], &[]).plain();
+        assert!(line.starts_with("── 5s · 1 step · +1 -1 ──"), "{line}");
+        assert_eq!(line.chars().count(), 60);
+    }
+
+    /// Honest marks terminal outcomes end-to-end through `Ui::block`, `turns`
+    /// folding, `EndRow` redraw (`ctrl+o`), and `Ctrl+T` raw transcript.
+    #[test]
+    fn honest_marks_terminal_outcomes_cover_failure_not_run_retry_cancel_and_error() {
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
+        if !super::super::style::in_fresh_run(&format!(
+            "{module}::honest_marks_terminal_outcomes_cover_failure_not_run_retry_cancel_and_error"
+        )) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        assert_marks_failure_and_retry_outcomes();
+        assert_marks_not_run_cancel_and_bg_outcomes();
+    }
+
+    #[test]
+    fn the_live_result_and_pager_use_the_same_policy_and_shell_evidence() {
+        use super::super::tools::ToolOutcomeKind;
+        use runtime::message_stream::{BashResult, ToolResultBody};
+        let ids = BlockIdGen::default();
+        let mut ui = test_ui();
+        let statuses = [
+            ("refused", "Agent", ToolResultBody::Declined { reason: "Keep this task inline".into() }, ToolOutcomeKind::NotRun, "└ not run Keep this task inline"),
+            ("failed", "Bash", ToolResultBody::Bash(BashResult {
+                exit_code: 7, stdout: "Permission audit: this is subprocess output".into(), stderr: String::new(), truncated: false,
+            }), ToolOutcomeKind::Failed, "└ error Permission audit:"),
+        ];
+        for (id, name, body, expected, label) in statuses {
+            ui.block(tool_call(&ids, id, name, &json!({})));
+            ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.into()), is_error: true, body });
+            assert!(matches!(ui.transcript_items.last(), Some(transcript::Entry::Replay(ReplayItem::ToolCall { outcome: Some(kind), .. })) if *kind == expected));
+            let mut pager = transcript::Transcript::from_entries(&ui.transcript_items, 100);
+            let text = pager.lines(100, 40).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
+            assert!(text.contains(label), "{text}");
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // 장면 셋(실패 · 재시도 · 같은 파일의 다른 고침)이 한 묶음.
+    fn assert_marks_failure_and_retry_outcomes() {
+        use super::{EndRow, ReplayCut, TurnEndKind};
+        use crate::tui::palette;
+        use core_types::session::{ContentBlock, ConversationMessage};
+        use runtime::message_stream::{BashResult, ToolResultBody};
+
+        let edited = |path: &str| {
+            json!({
+                "filePath": path, "oldString": "a", "newString": "b",
+                "structuredPatch": [{"oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1, "lines": ["-a", "+b"]}]
+            })
+            .to_string()
+        };
+
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        ui.block(tool_call(&ids, "bash-fail", "bash", &json!({"command": "cargo test"})));
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("bash-fail".into()),
+            is_error: false,
+            body: ToolResultBody::Bash(BashResult {
+                exit_code: 101,
+                stdout: String::new(),
+                stderr: "test parser ... FAILED\n".into(),
+                truncated: false,
+            }),
+        });
+        ui.block(RenderBlock::TextDelta {
+            id: ids.next(),
+            text: "Done! All checks succeeded.".into(),
+            done: true,
+        });
+        let row = ui.turn_summary(5, TurnEndKind::Completed, &["/find", "/diff", "/rewind"]);
+        let plain = row.plain();
+        assert!(!plain.contains('✓') && !plain.contains("Done in"), "tool failure must not draw green check: {plain}");
+        assert!(plain.starts_with("✗ Ended in 5s · 1 step · 1 failed"), "{plain}");
+        assert_eq!(row.spans[0].style.fg, Some(palette::TOOL_FAIL));
+        let messages = vec![
+            ConversationMessage::user_text("run tests"),
+            ConversationMessage::assistant(vec![ContentBlock::Text { text: "Done!".into() }]),
+        ];
+        let cut = ReplayCut::at_end(&messages).expect("cut");
+        let saved_tally = std::mem::take(&mut ui.turn_tally);
+        ui.keep_end_row(EndRow {
+            cut,
+            elapsed_seconds: 5,
+            agent_count: 0,
+            end_kind: TurnEndKind::Completed,
+            tally: saved_tally,
+            checks: Vec::new(),
+            actions: true,
+        });
+        ui.pending_history.clear();
+        ui.redraw_end_row(0);
+        let redrawn = ui.pending_history.last().expect("redrawn row").plain();
+        assert!(redrawn.starts_with("✗ Ended in 5s · 1 step · 1 failed"), "{redrawn}");
+        let mut tx = super::super::transcript::Transcript::from_entries(&ui.transcript_items, 100);
+        let tx_text = tx.lines(100, 30).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
+        assert!(tx_text.contains("└ error ") && tx_text.contains("test parser ... FAILED"), "{tx_text}");
+
+        // Same tool/target retry succeeds -> `1 retried`, not `1 failed`.
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        ui.block(tool_call(&ids, "e1", "edit_file", &json!({"path": "src/a.rs", "old_string": "x", "new_string": "b"})));
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("e1".into()),
+            is_error: true,
+            body: format_tool_result_from_raw("edit_file", "old_string not found", true),
+        });
+        ui.block(tool_call(&ids, "e2", "edit_file", &json!({"path": "src/a.rs", "old_string": "a", "new_string": "b"})));
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("e2".into()),
+            is_error: false,
+            body: format_tool_result_from_raw("edit_file", &edited("src/a.rs"), false),
+        });
+        ui.retire_tool_cell();
+        ui.flush_fold();
+        let fold_lines: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
+        assert!(
+            fold_lines.iter().any(|l| l.contains("Worked") && l.contains("2 steps · 1 retried") && !l.contains("1 failed")),
+            "fold head should report recovered retry: {fold_lines:#?}"
+        );
+        assert!(
+            fold_lines.iter().any(|l| l.contains("Edit(src/a.rs)") && l.contains("failed · retried")),
+            "earlier failed attempt stays visible and tagged retried: {fold_lines:#?}"
+        );
+        let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
+        assert_eq!(end.plain(), "✓ Done in 4s · 2 steps · +1 -1 · 1 retried");
+        assert_eq!(end.spans[0].style.fg, Some(palette::TOOL_OK));
+
+        // Another change to the same file is not a retry of the failed one:
+        // the failure stays on the head row (PR #29 review, 🟡6).
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        ui.block(tool_call(&ids, "e3", "edit_file", &json!({"path": "src/a.rs", "old_string": "x", "new_string": "c"})));
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("e3".into()),
+            is_error: true,
+            body: format_tool_result_from_raw("edit_file", "old_string not found", true),
+        });
+        ui.block(tool_call(&ids, "e4", "edit_file", &json!({"path": "src/a.rs", "old_string": "a", "new_string": "d"})));
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("e4".into()),
+            is_error: false,
+            body: format_tool_result_from_raw("edit_file", &edited("src/a.rs"), false),
+        });
+        ui.retire_tool_cell();
+        ui.flush_fold();
+        let fold_lines: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
+        assert!(
+            fold_lines.iter().any(|l| l.contains("Worked") && l.contains("2 steps · 1 failed") && !l.contains("retried")),
+            "a different change to the same file must not clear the failure: {fold_lines:#?}"
+        );
+        let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
+        assert!(end.plain().starts_with("✗ Ended in 4s · 2 steps") && end.plain().contains("1 failed"), "{}", end.plain());
+    }
+
+    fn assert_marks_not_run_cancel_and_bg_outcomes() {
+        use super::TurnEndKind;
+        use crate::tui::palette;
+        use runtime::message_stream::types::ToolResultBody;
+
+        let ids = BlockIdGen::default();
+
+        // Different tool succeeding later must NOT erase an earlier failure.
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        ui.block(tool_call(&ids, "e-bad", "edit_file", &json!({"path": "src/a.rs", "old_string": "x", "new_string": "b"})));
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("e-bad".into()),
+            is_error: true,
+            body: format_tool_result_from_raw("edit_file", "old_string not found", true),
+        });
+        ui.block(tool_call(&ids, "r-ok", "read_file", &json!({"path": "src/b.rs"})));
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("r-ok".into()),
+            is_error: false,
+            body: format_tool_result_from_raw("read_file", "fn main() {}\n", false),
+        });
+        ui.retire_tool_cell();
+        ui.flush_fold();
+        let fold_lines: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
+        assert!(
+            fold_lines.iter().any(|l| l.contains("Worked") && l.contains("2 steps · 1 failed")),
+            "unrelated Read must not clear Edit failure in fold: {fold_lines:#?}"
+        );
+        let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
+        assert_eq!(end.plain(), "✗ Ended in 4s · 2 steps · 1 failed");
+
+        // Not executed (permission denied) -> `not run` (amber, NOT green check, NOT red fail).
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Full;
+        let deny_reason = "tool 'write_file' requires workspace-write permission; current mode is read-only. Permission audit: active mode is read-only; required mode is workspace-write.";
+        ui.block(tool_call(&ids, "w-deny", "write_file", &json!({"path": "src/c.rs", "content": "x"})));
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("w-deny".into()),
+            is_error: true,
+            body: ToolResultBody::NotRun { reason: deny_reason.into() },
+        });
+        ui.retire_tool_cell();
+        let full_lines: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
+        assert!(
+            full_lines.iter().any(|l| l.contains("Edit(src/c.rs)") && l.contains("not run")),
+            "denied write row should say not run: {full_lines:#?}"
+        );
+        let end = ui.turn_summary(2, TurnEndKind::Completed, &[]);
+        assert_eq!(end.plain(), "⏺ Ended in 2s · 1 step · 1 not run");
+        assert_eq!(end.spans[0].style.fg, Some(palette::NOTICE_WARN));
+        let mut tx = super::super::transcript::Transcript::from_entries(&ui.transcript_items, 120);
+        let tx_text = tx.lines(120, 30).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
+        assert!(tx_text.contains("└ not run ") && tx_text.contains("Permission audit:"), "{tx_text}");
+
+        // Cancelled turn with running + unseated tools -> `Stopped in ... · 2 interrupted`.
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Full;
+        ui.block(tool_call(&ids, "run-1", "bash", &json!({"command": "sleep 60"})));
+        ui.block(tool_call(&ids, "edit-queued", "edit_file", &json!({"path": "src/d.rs", "old_string": "a", "new_string": "b"})));
+        ui.retire_tool_cell();
+        ui.retire_unseated_tools();
+        let full_lines: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
+        assert!(
+            full_lines.iter().any(|l| l.contains("Run(sleep 60)") && l.contains("interrupted")),
+            "interrupted command row should say interrupted: {full_lines:#?}"
+        );
+        let stopped = ui.turn_summary(3, TurnEndKind::Cancelled, &[]);
+        assert_eq!(stopped.plain(), "⏺ Stopped in 3s · 2 steps · 2 interrupted");
+        let errored = ui.turn_summary(3, TurnEndKind::Error, &[]);
+        assert_eq!(errored.plain(), "✗ Ended with error in 3s · 2 steps · 2 interrupted");
+        assert_eq!(errored.spans[0].style.fg, Some(palette::TOOL_FAIL));
+        let mut tx = super::super::transcript::Transcript::from_entries(&ui.transcript_items, 120);
+        let tx_text = tx.lines(120, 30).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
+        assert!(tx_text.contains("└ interrupted ") && tx_text.contains("interrupted before its result"), "{tx_text}");
+
+        // Failed background bash `AgentResult` mid-turn updates `TurnTally`.
+        let mut ui = test_ui();
+        ui.block(RenderBlock::AgentResult {
+            id: ids.next(),
+            label: "background bash".into(),
+            status: AgentResultStatus::Failed,
+            summary: None,
+            body: "$ cargo test\n[pid 99]\n[stderr] failed\n[exit 1]".into(),
+        });
+        let bg_end = ui.turn_summary(6, TurnEndKind::Completed, &[]);
+        assert_eq!(bg_end.plain(), "✗ Ended in 6s · 1 step · 1 failed");
     }
 
     /// What the working row says a search is doing quotes the search's
@@ -13595,13 +14289,13 @@ mod tests {
         });
         let label = "── 57s · 3 steps · +2 -2 ";
         let rule = "─".repeat(ui.width() - label.chars().count());
-        assert_eq!(ui.turn_summary(57, &[]).plain(), format!("{label}{rule}"));
+        assert_eq!(ui.turn_summary(57, super::TurnEndKind::Completed, &[]).plain(), format!("{label}{rule}"));
     }
 
     #[test]
     fn a_turn_without_calls_ends_on_its_time_alone() {
         let ui = test_ui();
-        let line = ui.turn_summary(65, &[]).plain();
+        let line = ui.turn_summary(65, super::TurnEndKind::Completed, &[]).plain();
         assert!(line.starts_with("── 1m 05s ──"), "{line}");
         assert_eq!(line.chars().count(), ui.width(), "{line}");
     }

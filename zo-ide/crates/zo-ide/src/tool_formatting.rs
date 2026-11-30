@@ -99,7 +99,7 @@ pub(crate) fn format_tool_call_start_from_preview(
         ToolPreview::Write { path, byte_count } => format!(
             "\x1b[1;32m✏️ Writing {path}\x1b[0m \x1b[2m({byte_count} bytes)\x1b[0m"
         ),
-        ToolPreview::Edit { path, hunk_count } => format!(
+        ToolPreview::Edit { path, hunk_count, .. } => format!(
             "\x1b[1;33m📝 Editing {path}\x1b[0m \x1b[2m({hunk_count} hunk{})\x1b[0m",
             if *hunk_count == 1 { "" } else { "s" }
         ),
@@ -197,7 +197,8 @@ pub(crate) fn format_tool_result_from_body(
         let content = match body {
             ToolResultBody::Text { content, .. }
         | ToolResultBody::Generic { content, .. }
-        | ToolResultBody::Declined { reason: content } => {
+        | ToolResultBody::Declined { reason: content }
+        | ToolResultBody::NotRun { reason: content } => {
                 content.as_str()
             }
             ToolResultBody::Bash(result) => result.stderr.as_str(),
@@ -262,7 +263,8 @@ pub(crate) fn format_tool_result_from_body(
         ToolResultBody::Todos(items) => format_todos_body(&icon, name, items),
         ToolResultBody::Text { content, .. }
         | ToolResultBody::Generic { content, .. }
-        | ToolResultBody::Declined { reason: content } => {
+        | ToolResultBody::Declined { reason: content }
+        | ToolResultBody::NotRun { reason: content } => {
             let preview = truncate_output_for_display(
                 content,
                 TOOL_OUTPUT_DISPLAY_MAX_LINES,

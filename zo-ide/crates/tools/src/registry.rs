@@ -600,6 +600,12 @@ impl<'a> ToolOffer<'a> {
         }
     }
 
+    /// Whether an advertised or reachable deferred tool can start a helper.
+    #[must_use]
+    pub fn reaches_delegation(&self) -> bool {
+        core_types::tool_names::delegation_tools().any(|name| self.reaches(name))
+    }
+
     /// How the session's model reaches a background task: through
     /// `TaskOutput` and `TaskStop` while it can call both, else by the
     /// completion that brings the output back.

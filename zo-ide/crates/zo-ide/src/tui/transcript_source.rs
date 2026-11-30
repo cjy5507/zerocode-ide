@@ -26,6 +26,9 @@ struct Record {
     hash: u64,
     user: bool,
     matched: bool,
+    /// The record's own mark that the call never ran (a policy verdict or
+    /// a refusal), never a guess from the result's words.
+    not_run: bool,
 }
 
 #[derive(Debug)]
@@ -147,6 +150,9 @@ fn scan(path: &Path, query: &str, stop: &AtomicBool) -> Result<Index, String> {
                 records.insert((sequence, part), Record {
                     path: source.clone(), offset: start, bytes: consumed, part,
                     hash: fingerprint(&bytes), user: turn.role == "user", matched,
+                    not_run: turn.role == "tool_result" && value.get("decline").and_then(serde_json::Value::as_str)
+                        .and_then(core_types::session::DeclineKind::parse)
+                        .is_some_and(core_types::session::DeclineKind::is_tool_verdict),
                 });
                 if records.len() > INDEX_RECORDS { records.pop_first(); limited = true; }
             }
@@ -168,7 +174,7 @@ fn excerpt(text: &str, query: &str, budget: usize) -> String {
     format!("[stored record excerpt; original text remains in the saved record]\n{body}\n[…]")
 }
 
-fn entry(turn: TranscriptTurn, query: &str) -> Option<Entry> {
+fn entry(turn: TranscriptTurn, query: &str, not_run: bool) -> Option<Entry> {
     let text = excerpt(&turn.text, query, PAGE_CHARS / 2);
     match turn.role.as_str() {
         "user" => Some(Entry::Replay(ReplayItem::User(text))),
@@ -176,11 +182,14 @@ fn entry(turn: TranscriptTurn, query: &str) -> Option<Entry> {
         "thinking" => Some(Entry::Reasoning(text)),
         "tool" | "tool_result" => {
             let tool = turn.tool?;
+            let outcome = (turn.role == "tool_result").then(|| super::tools::ToolOutcomeKind::from_stored(
+                &tool.name, &turn.text, tool.is_error, not_run,
+            ));
             Some(Entry::Replay(ReplayItem::ToolCall {
                 name: tool.name,
                 input: if turn.role == "tool" { excerpt(&tool.input, query, PAGE_CHARS / 2) } else { String::new() },
                 output: (turn.role == "tool_result").then_some(text),
-                is_error: tool.is_error,
+                is_error: outcome.is_some_and(|kind| kind != super::tools::ToolOutcomeKind::Succeeded), outcome,
             }))
         }
         _ => None,
@@ -200,8 +209,8 @@ fn read_page(index: &Index, start: usize, query: &str, stop: &AtomicBool) -> Res
         if fingerprint(&bytes) != record.hash { return Err("saved history changed; search again".into()); }
         let text = String::from_utf8_lossy(&bytes);
         if let Some(turn) = zerocode_core::transcript::turns_in_with(&text, Detail::Whole).into_iter().nth(record.part) {
-            if let Some(item) = entry(turn, query) {
-                chars += format!("{item:?}").len();
+            if let Some(item) = entry(turn, query, record.not_run) {
+                chars += item.retained_bytes();
                 entries.push(item);
             }
         }
@@ -233,6 +242,36 @@ mod tests {
         assert!(format!("{entries:?}").contains("오래된 needle"));
         std::fs::write(&path, "changed").unwrap();
         assert!(read_page(&index, 1, "", &AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
+    fn stored_tool_verdict_survives_search_and_a_command_cannot_print_its_way_to_not_run() {
+        use crate::tui::tools::ToolOutcomeKind;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let line = |index, name, output, mark: Option<&str>| {
+            let mut record = serde_json::json!({"type":"message","turn_index":index,"message":{"role":"tool","blocks":[
+                {"type":"tool_result","tool_use_id":"call","tool_name":name,"output":output,"is_error":true}]}});
+            if let Some(word) = mark { record["decline"] = serde_json::json!(word); }
+            record.to_string()
+        };
+        let raw = serde_json::json!({"stdout":"Permission audit: from command","exitCode":7}).to_string();
+        // A refusal is the record's mark, not its words: a failed read that
+        // quotes a refusal's sentence is still a failure.
+        let refused = "Permission audit: active mode is read-only; required mode is workspace-write.";
+        std::fs::write(&path, [
+            line(0, "Agent", "Keep this work inline", Some("tool_policy")),
+            line(1, "Bash", &raw, None),
+            line(2, "write_file", refused, Some("not_run")),
+            line(3, "read_file", "notes.md says: Permission audit: requires approval to run", None),
+        ].map(|record| record + "\n").concat()).unwrap();
+        let stop = AtomicBool::new(false);
+        let index = scan(&path, "inline", &stop).unwrap();
+        let Reply::Page { entries, .. } = read_page(&index, 0, "", &stop).unwrap() else { panic!("page") };
+        let kinds: Vec<_> = entries.into_iter().filter_map(|item| match item {
+            Entry::Replay(ReplayItem::ToolCall { outcome, .. }) => outcome, _ => None,
+        }).collect();
+        assert_eq!(kinds, [ToolOutcomeKind::NotRun, ToolOutcomeKind::Failed, ToolOutcomeKind::NotRun, ToolOutcomeKind::Failed]);
     }
 
     #[test]

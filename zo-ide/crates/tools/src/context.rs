@@ -10,7 +10,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use zerocode_core::computer_use_protocol::frame::ShotFrame;
 
 use crate::aliases::canonical_tool_name;
@@ -173,46 +173,16 @@ pub struct DebugHypothesis {
 }
 
 /// Per-turn agent-delegation policy signals, computed from the USER's turn by
-/// the host's SSOT classifiers and threaded to tool dispatch so the CC-style
-/// same-model spawn guard can fold a wasteful simple-implementation `Agent`
-/// spawn to inline. Set fresh at the start of every model-led turn (interactive
-/// and headless); `None` on the shared cell means "unknown", and the guard
-/// fails open (allows the spawn) — e.g. background / non-turn dispatch.
+/// the host's classifiers and threaded to tool dispatch so the `Agent` spawn
+/// can honor the model the person named. Set fresh at the start of every
+/// model-led turn (interactive and headless); `None` on the shared cell means
+/// "unknown" — e.g. background / non-turn dispatch — and pins nothing.
 #[derive(Clone, Copy, Debug)]
 pub struct TurnAgentPolicy {
-    /// Whole-turn task complexity (`tools::assess_turn_complexity`).
-    pub user_complexity: runtime::RouteTaskComplexity,
-    /// Whole-turn orchestration shape (`tools::assess_turn_orchestration`).
-    pub user_shape: runtime::RouteShapeKind,
-    /// Distinct planned agent needs the router found for the turn (`0` → none).
-    pub user_need_count: usize,
-    /// The user EXPLICITLY requested a delegation shape in the turn text
-    /// (`TurnOrchestrationHint::user_requested_delegation`). Honored as "the
-    /// user asked to delegate", so the guard never folds it.
-    pub user_requested_delegation: bool,
     /// The one model the user named in the turn text, canonical
     /// (`TurnOrchestrationHint::user_named_model`). A person pin: the spawn
     /// runs on it whatever `model` the assistant's call asked for.
     pub user_named_model: Option<&'static str>,
-}
-
-impl TurnAgentPolicy {
-    /// `true` when the user's turn is a simple Solo ask with no delegation
-    /// value and no explicit delegation request — the only case where folding a
-    /// same-model simple-implementation spawn to inline is correct. A non-Solo
-    /// natural shape, any planned agent need, or an explicit user delegation
-    /// request means the turn genuinely warrants delegation, so the guard steps
-    /// aside.
-    #[must_use]
-    pub fn user_turn_is_solo_simple(self) -> bool {
-        !self.user_requested_delegation
-            && matches!(
-                self.user_complexity,
-                runtime::RouteTaskComplexity::Trivial | runtime::RouteTaskComplexity::Small
-            )
-            && matches!(self.user_shape, runtime::RouteShapeKind::Solo)
-            && self.user_need_count == 0
-    }
 }
 
 /// Who a sub-agent tool call is coming from. Recorded on the sub-agent's
@@ -238,6 +208,19 @@ impl SubagentIdentity {
             self.name.trim()
         }
     }
+}
+
+/// Session-default helper model (and optional reasoning effort) explicitly
+/// chosen on the foreground [`ToolContext`] for delegated sub-agent calls.
+///
+/// Applied only when a delegated tool (`Agent`, `SpawnMultiAgent`, or
+/// `Workflow`) is actually invoked, and yields to explicit call/member/turn
+/// model or agent choices, custom agents that declare their own `model:`, and
+/// `fork` inheritance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperModel {
+    pub model: String,
+    pub effort: Option<String>,
 }
 
 /// The conversation a `fork` sub-agent inherits (t-2875): where the owning
@@ -376,6 +359,14 @@ pub struct ToolContext {
     /// at the build-time model, so post-switch sub-agents would keep spawning on
     /// the startup model instead of the one the user just selected.
     pub active_model: Arc<Mutex<Option<String>>>,
+    /// Explicitly chosen session-default helper model (and optional effort)
+    /// for delegated `Agent`, `SpawnMultiAgent`, and `Workflow` calls.
+    ///
+    /// `Arc<Mutex<…>>` (like [`Self::active_model`]) so live TUI selector
+    /// changes propagate to every registry clone — including the
+    /// concurrent-dispatch closure — without requiring a runtime rebuild.
+    /// `None` (the default) leaves every delegated path unchanged.
+    helper_model: Arc<Mutex<Option<HelperModel>>>,
     /// Where this context's own client for a model was built to send, when
     /// the one who built it said so: a helper's executor does, of the model
     /// the helper runs on ([`Self::hold_active_model_home`]). The foreground
@@ -513,9 +504,9 @@ pub struct ToolContext {
     turn_evidence: Arc<Mutex<ToolTurnEvidence>>,
     /// Per-turn agent-delegation policy ([`TurnAgentPolicy`]), set fresh at the
     /// start of every model-led turn (like [`Self::active_turn_id`]) and read by
-    /// the `Agent` dispatch guard. `Arc<Mutex<…>>` so the value reaches every
+    /// the `Agent` dispatch. `Arc<Mutex<…>>` so the value reaches every
     /// registry clone, including the concurrent-dispatch closure. `None` =
-    /// unknown → the guard fails open. Overwritten each turn (never accumulates).
+    /// unknown. Overwritten each turn (never accumulates).
     turn_agent_policy: Arc<Mutex<Option<TurnAgentPolicy>>>,
     /// Structured route-decision ledger (WI-C), shared across clones like
     /// `tool_invocations`. The turn controller records one per routing decision,
@@ -612,6 +603,7 @@ impl fmt::Debug for ToolContext {
                 &self.user_question_channel().map(|_| ".."),
             )
             .field("active_model", &self.active_model())
+            .field("helper_model", &self.helper_model())
             .field("session_id", &self.session_id())
             .field(
                 "agent_registry",
@@ -799,6 +791,7 @@ impl ToolContext {
             hook_config: runtime::RuntimeHookConfig::default(),
             user_question_channel: Arc::new(Mutex::new(None)),
             active_model: Arc::new(Mutex::new(None)),
+            helper_model: Arc::new(Mutex::new(None)),
             active_model_home: Arc::new(Mutex::new(None)),
             active_model_pinned: Arc::new(Mutex::new(false)),
             session_id: Arc::new(Mutex::new(None)),
@@ -1180,6 +1173,46 @@ impl ToolContext {
             .clone()
     }
 
+    /// Set (or clear) the explicitly chosen session-default helper model for
+    /// delegated sub-agent calls. Propagates across all clones of this context;
+    /// a blank `model` clears the selection and a blank `effort` normalizes to
+    /// `None`.
+    pub fn set_helper_model(&self, choice: Option<HelperModel>) {
+        let normalized = choice.and_then(|mut choice| {
+            let trimmed = choice.model.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if trimmed.len() != choice.model.len() {
+                choice.model = trimmed.to_string();
+            }
+            choice.effort = choice.effort.and_then(|effort| {
+                let trimmed = effort.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() == effort.len() {
+                    Some(effort)
+                } else {
+                    Some(trimmed.to_string())
+                }
+            });
+            Some(choice)
+        });
+        *self
+            .helper_model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = normalized;
+    }
+
+    /// Snapshot the explicitly chosen session-default helper model, if any.
+    #[must_use]
+    pub fn helper_model(&self) -> Option<HelperModel> {
+        self.helper_model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Replace the foreground session id used to stamp spawned agent manifests.
     /// Blank input clears it; older/headless contexts can leave it unset and
     /// the display layer falls back to the existing time-scope behavior.
@@ -1530,7 +1563,7 @@ impl ToolContext {
     }
 
     /// Install this turn's [`TurnAgentPolicy`] (or clear it with `None`). Set by
-    /// the host at every model-led turn start; the `Agent` dispatch guard reads
+    /// the host at every model-led turn start; the `Agent` dispatch reads
     /// it via [`Self::turn_agent_policy`]. Overwritten per turn, like
     /// [`Self::set_active_turn_id`].
     pub fn set_turn_agent_policy(&self, policy: Option<TurnAgentPolicy>) {
@@ -1540,8 +1573,8 @@ impl ToolContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
     }
 
-    /// This turn's agent-delegation policy, or `None` when unknown (the guard
-    /// then fails open). See [`TurnAgentPolicy`].
+    /// This turn's agent-delegation policy, or `None` when unknown. See
+    /// [`TurnAgentPolicy`].
     #[must_use]
     pub fn turn_agent_policy(&self) -> Option<TurnAgentPolicy> {
         *self
@@ -1868,5 +1901,47 @@ mod audit_context_tests {
         assert_eq!(value["route_decisions"][0]["intent"], "analysis");
         assert_eq!(value["route_decisions"][0]["host_prespawn"], false);
         assert_eq!(value["route_decisions"][0]["semantic_triage"], true);
+    }
+
+    #[test]
+    fn helper_model_roundtrips_and_propagates_across_context_clones() {
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+        let clone = ctx.clone();
+        assert_eq!(ctx.helper_model(), None);
+
+        let choice = super::HelperModel {
+            model: "  gpt-5.5  ".to_string(),
+            effort: Some("  low  ".to_string()),
+        };
+        let encoded = serde_json::to_string(&choice).expect("HelperModel serializes");
+        let decoded: super::HelperModel =
+            serde_json::from_str(&encoded).expect("HelperModel deserializes");
+        assert_eq!(decoded, choice);
+
+        ctx.set_helper_model(Some(choice));
+        let expected = super::HelperModel {
+            model: "gpt-5.5".to_string(),
+            effort: Some("low".to_string()),
+        };
+        assert_eq!(ctx.helper_model(), Some(expected.clone()));
+        assert_eq!(clone.helper_model(), Some(expected));
+
+        // Blank effort normalizes to None; blank model clears the selection.
+        ctx.set_helper_model(Some(super::HelperModel {
+            model: "claude-sonnet-4-6".to_string(),
+            effort: Some("   ".to_string()),
+        }));
+        assert_eq!(
+            clone.helper_model(),
+            Some(super::HelperModel {
+                model: "claude-sonnet-4-6".to_string(),
+                effort: None,
+            })
+        );
+        ctx.set_helper_model(Some(super::HelperModel {
+            model: "   ".to_string(),
+            effort: Some("high".to_string()),
+        }));
+        assert_eq!(clone.helper_model(), None);
     }
 }

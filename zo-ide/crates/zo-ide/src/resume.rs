@@ -279,6 +279,14 @@ pub struct SessionSelection {
     /// provider serves. A reopen is held to it ([`Self::reopen_refusal`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider: Option<String>,
+    /// The helper model this conversation delegates on (`helperModel`), kept
+    /// so a reopen delegates as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) helper: Option<tools::HelperModel>,
+    /// The picker saved this conversation's choice for it alone (Ctrl+S
+    /// "this chat only"), so the defaults file was left as it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) session_only: bool,
 }
 
 impl SessionSelection {
@@ -297,6 +305,8 @@ impl SessionSelection {
                 }),
             effort: effort.map(|effort| effort.canonical().to_string()),
             provider: None,
+            helper: None,
+            session_only: false,
         }
     }
 
@@ -546,6 +556,7 @@ mod tests {
             model: Some("zq-shared".to_string()),
             effort: None,
             provider: Some("zqown".to_string()),
+            ..SessionSelection::default()
         };
         assert!(shared.reopen_refusal("zq-shared").is_some());
 

@@ -99,6 +99,7 @@ fn run(input: &Value, session: &str) -> Value {
         input,
         None,
         false,
+        None,
         &runtime::RuntimeHookConfig::default(),
         Some(session),
         None,

@@ -61,25 +61,20 @@ impl TurnHarness {
                 None,
             );
         }
-        Self::install_turn_agent_policy(runtime, input, &orchestration);
+        Self::install_turn_agent_policy(runtime, &orchestration);
         TurnSetup {
             assessment,
             orchestration,
         }
     }
 
-    /// 이번 턴의 [`tools::TurnAgentPolicy`] 를 공유 툴 컨텍스트에 설치 — 같은
-    /// 모델의 단순 구현 spawn 을 인라인으로 접는 `Agent` 디스패치 가드의 입력.
+    /// 이번 턴의 [`tools::TurnAgentPolicy`] 를 공유 툴 컨텍스트에 설치 — 사람이
+    /// 이름 부른 모델로 `Agent` spawn 을 못 박는 디스패치의 입력.
     fn install_turn_agent_policy(
         runtime: &mut BuiltRuntime,
-        input: &str,
         orchestration: &tools::TurnOrchestrationHint,
     ) {
         let policy = tools::TurnAgentPolicy {
-            user_complexity: tools::assess_turn_complexity(input),
-            user_shape: orchestration.shape,
-            user_need_count: orchestration.need_count,
-            user_requested_delegation: orchestration.user_requested_delegation(),
             user_named_model: orchestration.user_named_model,
         };
         if let Some(inner) = runtime.try_runtime_mut() {

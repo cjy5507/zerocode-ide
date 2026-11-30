@@ -122,10 +122,9 @@ pub(super) fn shape_input_with_evidence<'a>(
 ///
 /// The brief is deliberately absent. A brief routinely quotes the person ("the
 /// user wrote: 「병렬로 분석해」"), and folding it in let one lane of a fan-out
-/// read its own parent's context as a request to fan out again. The mirror
-/// image of [`super::turn::assess_agent_task`], which reads the prompt and
-/// ignores the labels: there the prompt is the only thing the child actually
-/// runs; here the labels are the only thing anyone claims about the child.
+/// read its own parent's context as a request to fan out again. The prompt is
+/// the only thing the child actually runs; the labels are the only thing
+/// anyone claims about the child.
 /// Everything else in the evidence — lane counting, findings, ownership,
 /// safety — keeps reading [`normalized_haystack`], because those are
 /// STRUCTURE, not a request.

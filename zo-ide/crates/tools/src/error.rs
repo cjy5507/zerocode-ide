@@ -19,8 +19,8 @@ pub enum ToolError {
     #[error("execution error: {0}")]
     Execution(String),
 
-    /// The dispatch policy declined the call — a small delegated task kept
-    /// inline, an implementation model reserved for orchestration. Not a
+    /// The dispatch policy declined the call — an implementation model
+    /// reserved for orchestration, for one. Not a
     /// failure of anything: the verdict tells the model what to do instead,
     /// and the screen heads it as a verdict, not a crash.
     #[error("declined: {0}")]
@@ -56,6 +56,7 @@ impl From<ToolError> for runtime::ToolError {
         let words = error.to_string();
         match error {
             ToolError::Declined(_) => runtime::ToolError::declined(words),
+            ToolError::PermissionDenied { .. } => runtime::ToolError::not_run(words),
             _ => runtime::ToolError::new(words),
         }
     }
@@ -70,6 +71,11 @@ mod declined_tests {
         let crossed = runtime::ToolError::from(ToolError::Declined("do it inline".to_owned()));
         assert!(crossed.is_declined());
         assert_eq!(crossed.to_string(), "declined: do it inline");
+        let denied = runtime::ToolError::from(ToolError::PermissionDenied {
+            tool: "write_file".to_owned(),
+            reason: "file writes are not allowed in 'read-only' mode".to_owned(),
+        });
+        assert_eq!(denied.kind(), runtime::ToolTextKind::NotRun);
         let failed = runtime::ToolError::from(ToolError::Execution("boom".to_owned()));
         assert!(!failed.is_declined());
         assert_eq!(failed.to_string(), "execution error: boom");

@@ -194,7 +194,7 @@ pub(crate) fn parse_tool_input_json(
     // Slips that keep the call's meaning (a fence, a stringified object, a raw
     // newline, a trailing comma) are mended; a cut-off call is not.
     core_types::tool_input::parse_tool_arguments(input).map_err(|error| {
-        ToolError::new(format!(
+        ToolError::not_run(format!(
             "tool input for `{tool_name}` was not valid JSON, so the tool was not executed. \
              Reissue the tool call with complete valid JSON arguments. Parser error: {error}. \
              Input preview: {}",

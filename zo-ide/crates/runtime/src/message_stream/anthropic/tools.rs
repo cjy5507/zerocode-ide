@@ -50,6 +50,17 @@ pub fn tool_input_print(input: &Value) -> String {
     format!("{:x}", sha2::Sha256::digest(input.to_string().as_bytes()))
 }
 
+/// The print of what an edit writes ([`ToolPreview::Edit::writes`]): its
+/// `new_string`, or the `new_string` of each of its `edits`, in order. A retry
+/// that corrects the old text keeps this print; another change does not.
+fn edit_writes_print(input: &Value) -> Option<String> {
+    let writes: Vec<&Value> = match input.get("edits").and_then(Value::as_array) {
+        Some(edits) => edits.iter().filter_map(|edit| edit.get("new_string")).collect(),
+        None => input.get("new_string").into_iter().collect(),
+    };
+    (!writes.is_empty()).then(|| tool_input_print(&Value::Array(writes.into_iter().cloned().collect())))
+}
+
 /// Convert a tool-call input JSON payload into a typed preview.
 ///
 /// Recognises the 15 canonical tool names handled by the legacy
@@ -105,7 +116,7 @@ pub fn preview_tool_input(name: &str, input: &Value) -> ToolPreview {
                 .or_else(|| input.get("edits"))
                 .and_then(Value::as_array)
                 .map_or(1, Vec::len);
-            ToolPreview::Edit { path, hunk_count }
+            ToolPreview::Edit { path, hunk_count, writes: edit_writes_print(input) }
         }
         // The glob tool takes a call with no `pattern` as "everything under
         // `path`", and under the working folder with no `path` either — the
@@ -490,6 +501,9 @@ fn format_plain_text_error_result(name: &str, raw: &str) -> ToolResultBody {
 }
 
 fn format_error_value_result(name: &str, value: &Value) -> ToolResultBody {
+    if matches!(CoreTool::of(name), Some(CoreTool::Bash)) && stored_bash_exit_code(value).is_some() {
+        return ToolResultBody::Bash(format_bash_result(value));
+    }
     match value {
         Value::String(text) => format_error_text_result(name, text),
         other => format_error_text_result(name, &other.to_string()),
@@ -687,16 +701,27 @@ fn interpreted_exit_code(value: &Value) -> Option<i64> {
     })
 }
 
-/// Bash result formatter. Pure; returns the structured
-/// [`BashResult`] the TUI expects.
+/// The exit status of a shell result envelope. A plain tool error has no exit code.
 #[must_use]
-pub fn format_bash_result(value: &Value) -> BashResult {
-    let exit_code = value
+pub fn stored_bash_exit_code(value: &Value) -> Option<i32> {
+    ["stdout", "stderr", "exit_code", "exitCode", "returnCodeInterpretation"].iter()
+        .any(|key| value.get(key).is_some()).then(|| bash_exit_code(value))
+}
+
+fn bash_exit_code(value: &Value) -> i32 {
+    value
         .get("exit_code")
         .or_else(|| value.get("exitCode"))
         .and_then(Value::as_i64)
         .or_else(|| interpreted_exit_code(value))
-        .unwrap_or(0) as i32;
+        .unwrap_or(0) as i32
+}
+
+/// Bash result formatter. Pure; returns the structured
+/// [`BashResult`] the TUI expects.
+#[must_use]
+pub fn format_bash_result(value: &Value) -> BashResult {
+    let exit_code = bash_exit_code(value);
     let (mut stdout, stdout_truncated) = truncate(
         value
             .get("stdout")
@@ -897,7 +922,7 @@ pub fn preview_summary(preview: &ToolPreview) -> String {
         ToolPreview::Bash { command } => truncate_one_line(command, 80),
         ToolPreview::Read { path, .. } => format!("read {path}"),
         ToolPreview::Write { path, byte_count } => format!("write {path} ({byte_count} bytes)"),
-        ToolPreview::Edit { path, hunk_count } => format!("edit {path} ({hunk_count} hunks)"),
+        ToolPreview::Edit { path, hunk_count, .. } => format!("edit {path} ({hunk_count} hunks)"),
         ToolPreview::Glob { pattern } => format!("glob {pattern}"),
         ToolPreview::Grep { pattern, path } => match path {
             Some(p) => format!("grep {pattern} in {p}"),
@@ -1140,6 +1165,28 @@ fn diff_hunks_from_replace(old_value: &str, new_value: &str) -> Vec<DiffHunk> {
 mod tests {
     use super::*;
 
+    /// A retry that corrects the old text writes the same new text, so its
+    /// preview carries the same print; another change to the file does not.
+    #[test]
+    fn an_edit_preview_prints_what_it_writes_not_what_it_replaces() {
+        let writes = |input: Value| match preview_tool_input("edit_file", &input) {
+            ToolPreview::Edit { writes, .. } => writes,
+            other => panic!("expected an edit preview, got {other:?}"),
+        };
+        let first = writes(json!({"path": "a.rs", "old_string": "x", "new_string": "b"}));
+        assert!(first.is_some());
+        assert_eq!(first, writes(json!({"path": "a.rs", "old_string": "a", "new_string": "b"})));
+        assert_ne!(first, writes(json!({"path": "a.rs", "old_string": "a", "new_string": "c"})));
+        assert_eq!(writes(json!({"path": "a.rs"})), None);
+        let multi = |news: [&str; 2]| match preview_tool_input("MultiEdit", &json!({"path": "a.rs", "edits": [
+            {"old_string": "1", "new_string": news[0]}, {"old_string": "2", "new_string": news[1]}]})) {
+            ToolPreview::Edit { writes, .. } => writes,
+            other => panic!("expected an edit preview, got {other:?}"),
+        };
+        assert_eq!(multi(["b", "d"]), multi(["b", "d"]));
+        assert_ne!(multi(["b", "d"]), multi(["d", "b"]));
+    }
+
     /// `write_file` answers with the same `structuredPatch` an edit does, so
     /// its result is a diff the transcript can count — `(+N -M)`, not the
     /// `(+0 -0)` a sentence leaves behind (2026-09-07 landing session: seven
@@ -1232,7 +1279,7 @@ mod tests {
                 }),
             );
             assert!(
-                matches!(&preview, ToolPreview::Edit { path, hunk_count } if path == "ui/tokens.css" && *hunk_count == 2),
+                matches!(&preview, ToolPreview::Edit { path, hunk_count, writes: Some(_) } if path == "ui/tokens.css" && *hunk_count == 2),
                 "{name}: {preview:?}"
             );
             let body = format_tool_result(

@@ -33,12 +33,20 @@ impl ScreenCell {
     const BLANK: Self = Self { glyph: Glyph::Blank, style: Style::new() };
 
     /// 눈에 보이는 모양만 — 빈칸에서는 글자색·굵기·희미함·기울임이 안 보이므로
-    /// 떼고, 지워진 칸과 글자 없는 공백 한 칸을 같은 것으로 본다.
+    /// 떼고, 지워진 칸과 글자 없는 공백 한 칸을 같은 것으로 본다. 반전된
+    /// 빈칸은 글자색이 바탕으로 보이므로 그 색은 남긴다(`rowdiff`와 같다).
     pub(super) fn looks(self) -> (Glyph, Style) {
         match self.glyph {
             Glyph::Blank | Glyph::Narrow(' ') => (
                 Glyph::Blank,
-                Style { fg: None, bold: false, dim: false, sgr_dim: false, italic: false, ..self.style },
+                Style {
+                    fg: if self.style.reverse { self.style.fg } else { None },
+                    bold: false,
+                    dim: false,
+                    sgr_dim: false,
+                    italic: false,
+                    ..self.style
+                },
             ),
             glyph => (glyph, self.style),
         }
@@ -285,6 +293,7 @@ impl TestScreen {
                 2 => pen.dim = true,
                 3 => pen.italic = true,
                 4 => pen.underline = true,
+                7 => pen.reverse = true,
                 9 => pen.strike = true,
                 22 => {
                     pen.bold = false;
@@ -292,6 +301,7 @@ impl TestScreen {
                 }
                 23 => pen.italic = false,
                 24 => pen.underline = false,
+                27 => pen.reverse = false,
                 29 => pen.strike = false,
                 30..=37 => pen.fg = Some(Color::Base(u8::try_from(code - 30).unwrap_or(0))),
                 90..=97 => pen.fg = Some(Color::BrightBase(u8::try_from(code - 90).unwrap_or(0))),
@@ -430,4 +440,25 @@ pub(super) fn mutate(line: &Line, random: &mut Lcg, cols: usize) -> Line {
         spans.pop();
     }
     Line::new(spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Glyph, TestScreen};
+    use crate::tui::ansi::Color;
+
+    /// The model menu's focused row is reverse video: the test screen takes
+    /// SGR 7 and 27 instead of stopping on them, and a reversed blank keeps
+    /// the ink it shows as its ground.
+    #[test]
+    fn reverse_video_is_read_and_a_reversed_blank_keeps_its_ink() {
+        let mut screen = TestScreen::new(4, 1);
+        screen.feed("\u{1b}[33;7m \u{1b}[27m \u{1b}[0m");
+        let row = screen.looks(0);
+        assert_eq!(row[0].0, Glyph::Blank);
+        assert!(row[0].1.reverse);
+        assert_eq!(row[0].1.fg, Some(Color::Base(3)));
+        assert!(!row[1].1.reverse);
+        assert_eq!(row[1].1.fg, None, "a plain blank shows no ink");
+    }
 }

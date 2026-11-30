@@ -2403,7 +2403,8 @@ pub(super) fn parse_jsonl_record(
             message.decline = object
                 .get("decline")
                 .and_then(JsonValue::as_str)
-                .and_then(DeclineKind::parse);
+                .and_then(DeclineKind::parse)
+                .filter(|kind| !kind.is_tool_verdict() || message.role == MessageRole::Tool);
             // And who opened the turn, when a window notice did (t-75726).
             message.origin = object
                 .get("origin")
@@ -2561,6 +2562,9 @@ fn vault_record(message: &ConversationMessage, vault_seq: u32) -> JsonValue {
         "vault_seq".to_string(),
         JsonValue::Number(i64::from(vault_seq)),
     );
+    if let Some(kind) = message.decline.filter(|kind| kind.is_tool_verdict()) {
+        object.insert("decline".to_owned(), JsonValue::String(kind.as_str().to_owned()));
+    }
     object.insert("message".to_string(), message.to_json());
     JsonValue::Object(object)
 }
@@ -2608,7 +2612,12 @@ fn parse_vault_line(line: &str) -> Option<(u32, ConversationMessage)> {
         .get("vault_seq")
         .and_then(JsonValue::as_i64)
         .and_then(|raw| u32::try_from(raw).ok())?;
-    let message = ConversationMessage::from_json(object.get("message")?).ok()?;
+    let mut message = ConversationMessage::from_json(object.get("message")?).ok()?;
+    if message.role == MessageRole::Tool {
+        if let Some(kind) = object.get("decline").and_then(JsonValue::as_str).and_then(DeclineKind::parse).filter(|kind| kind.is_tool_verdict()) {
+            message.decline = Some(kind);
+        }
+    }
     Some((seq, message))
 }
 

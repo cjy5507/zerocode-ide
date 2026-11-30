@@ -35,6 +35,7 @@ pub(crate) mod subagent_progress;
 mod task_continuity;
 mod tool_toggles;
 mod turn_harness;
+pub(crate) mod model_setup;
 pub(crate) mod turn_scaffold;
 pub mod user_question_bridge;
 

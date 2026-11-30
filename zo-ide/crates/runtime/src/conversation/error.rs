@@ -20,9 +20,9 @@ use crate::permission::PermissionError as AsyncPermissionError;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolError {
     message: String,
-    /// A declined verdict rather than a failure: the dispatch policy kept the
-    /// work inline and the message says what to do instead. Nothing broke.
-    declined: bool,
+    /// How the message is to be read: a failure, the dispatch policy's
+    /// declined verdict (nothing broke), or a call that was never run.
+    kind: ToolTextKind,
 }
 
 impl ToolError {
@@ -30,7 +30,7 @@ impl ToolError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            declined: false,
+            kind: ToolTextKind::Failure,
         }
     }
 
@@ -39,34 +39,44 @@ impl ToolError {
     pub fn declined(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            declined: true,
+            kind: ToolTextKind::Declined,
+        }
+    }
+
+    /// A call that was refused before it ran ([`ToolTextKind::NotRun`]).
+    #[must_use]
+    pub fn not_run(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: ToolTextKind::NotRun,
         }
     }
 
     #[must_use]
     pub const fn is_declined(&self) -> bool {
-        self.declined
+        matches!(self.kind, ToolTextKind::Declined)
     }
 
     /// How the text this error carries is to be read.
     #[must_use]
     pub const fn kind(&self) -> ToolTextKind {
-        if self.declined {
-            ToolTextKind::Declined
-        } else {
-            ToolTextKind::Failure
-        }
+        self.kind
     }
 }
 
-/// How a dispatched tool's text is to be read: an answer, a failure, or the
-/// dispatch policy's declined verdict. The wire has only `is_error` (the
-/// provider contract has no third state); the screen has three headings.
+/// How a dispatched tool's text is to be read: an answer, a failure, the
+/// dispatch policy's declined verdict, or a call that never ran. The wire has
+/// only `is_error` (the provider contract has no third state); the screen and
+/// the saved record keep the rest, so neither has to read the words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolTextKind {
     Answer,
     Failure,
     Declined,
+    /// The call was refused before it ran: a permission rule or mode, a
+    /// hook, a refused or expired approval, a repetition stop, or input that
+    /// was not a JSON object.
+    NotRun,
 }
 
 impl ToolTextKind {

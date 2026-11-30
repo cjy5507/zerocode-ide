@@ -72,6 +72,7 @@ pub mod markdown;
 pub mod mention;
 pub mod rerank;
 pub mod models;
+mod model_menu;
 pub mod painter;
 mod paint_probe;
 mod rowdiff;

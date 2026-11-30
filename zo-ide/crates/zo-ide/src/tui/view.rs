@@ -991,10 +991,10 @@ impl Picker {
     /// before that, and is not drawn on a pane too short for both.
     #[must_use]
     pub fn lines(&self, width: usize, max_rows: usize) -> Vec<Line> {
-        self.lines_with_focus(width, max_rows, palette::COMMAND_TOKEN)
+        self.lines_with_focus(width, max_rows, palette::COMMAND_TOKEN, None)
     }
 
-    fn lines_with_focus(&self, width: usize, max_rows: usize, focus: Color) -> Vec<Line> {
+    fn lines_with_focus(&self, width: usize, max_rows: usize, focus: Color, model_band: Option<Style>) -> Vec<Line> {
         let mut out = vec![Line::empty(), Line::empty()];
         out.push(
             Line::new(vec![
@@ -1014,7 +1014,7 @@ impl Picker {
         // The preview's rows and the blank row above them.
         let taken = if preview == 0 { 0 } else { preview + 1 };
         let budget = room.saturating_sub(taken).max(1);
-        out.extend(selection_rows(&self.rows, self.selected, width, budget, focus));
+        out.extend(selection_rows(&self.rows, self.selected, width, budget, focus, model_band));
         if preview > 0 {
             out.push(Line::empty());
             out.extend(self.preview.iter().take(preview).map(|row| {
@@ -1085,18 +1085,33 @@ fn selection_rows(
     width: usize,
     budget: usize,
     focus: Color,
+    model_band: Option<Style>,
 ) -> Vec<Line> {
-    let column = rows
-        .iter()
-        .map(|row| row.label.chars().count())
-        .max()
-        .unwrap_or(0);
+    let column = if model_band.is_some() {
+        0
+    } else {
+        rows.iter()
+            .map(|row| unicode_width::UnicodeWidthStr::width(row.label.as_str()))
+            .max()
+            .unwrap_or(0)
+    };
     // 번호가 먹는 칸(`1. ` / `10. `)까지 세야 설명 열이 캡처처럼 선다.
     let number = rows.len().to_string().chars().count() + 2;
     let continuation_indent = Span::raw(" ".repeat(column + 4));
     let render = |index: usize| {
         let row = &rows[index];
         let label = format!("{}. {}", index + 1, row.label);
+        if let Some(band) = model_band {
+            let active = index == selected;
+            let marker = if active { "❯ " } else { "  " };
+            let ink = if row.dim && !active { Style::new().dim() } else { Style::new() };
+            let line = Line::new(vec![Span::new(format!("{marker}{label}"), ink)]);
+            let mut lines = wrap_line(&line, width, &continuation_indent);
+            if active {
+                for line in &mut lines { line.fill_style(band, width); }
+            }
+            return lines;
+        }
         let marker = if index == selected { "› " } else { "  " };
         let line = two_column(
             marker,
@@ -1595,6 +1610,7 @@ impl Question {
             width,
             budget,
             focus,
+            None,
         ));
         out.push(Line::empty());
         out
@@ -1612,7 +1628,7 @@ fn two_column(
     dim: bool,
     focus: Color,
 ) -> Line {
-    let pad = " ".repeat(column.saturating_sub(name.chars().count()) + 2);
+    let pad = " ".repeat(column.saturating_sub(unicode_width::UnicodeWidthStr::width(name)) + 2);
     if selected {
         // A faded row under the cursor keeps the focus colour but not the
         // weight: it is the row being chosen, and still not a listed one.
@@ -2002,7 +2018,7 @@ pub struct Built {
 /// ([`super::painter::Painter::set_lifted_height`]).
 #[must_use]
 pub fn build_parts(frame: &Frame<'_>) -> Built {
-    build_with_focus(frame, palette::COMMAND_TOKEN)
+    build_with_model_band(frame, None)
 }
 
 fn build_question(
@@ -2047,7 +2063,8 @@ fn build_question(
     (rows, Some((col, composer_row + row)))
 }
 
-fn build_with_focus(frame: &Frame<'_>, focus: Color) -> Built {
+pub(super) fn build_with_model_band(frame: &Frame<'_>, model_band: Option<Style>) -> Built {
+    let focus = palette::COMMAND_TOKEN;
     // A surface that takes the viewport is one block: none of its rows is
     // the work in progress.
     let whole = |(rows, cursor): (Vec<Line>, Option<(u16, u16)>)| Built { rows, cursor, work_rows: 0 };
@@ -2055,7 +2072,7 @@ fn build_with_focus(frame: &Frame<'_>, focus: Color) -> Built {
         return whole((dialog.lines_with_focus(frame.width, focus), None));
     }
     if let Some(picker) = frame.picker {
-        return whole((picker.lines_with_focus(frame.width, frame.max_rows, focus), None));
+        return whole((picker.lines_with_focus(frame.width, frame.max_rows, focus, model_band), None));
     }
     if let Some(sessions) = frame.sessions {
         return whole((sessions.lines(frame.width, frame.max_rows), None));
@@ -2374,6 +2391,7 @@ fn clip_newest(active: &[Line], budget: usize) -> Vec<Line> {
 /// ([`super::shortcuts::card`]), where codex prints `/keymap customize`.
 #[must_use]
 pub fn shortcut_card() -> Vec<String> {
+    let catalog_row = |command: crate::slash::Slash| format!("{:<22}{}", command.name(), command.description());
     vec![
         "/model [alias]        switch model — no alias opens the model + effort picker".to_string(),
         "/permissions <mode>   read-only · workspace-write · danger-full-access".to_string(),
@@ -2395,6 +2413,8 @@ pub fn shortcut_card() -> Vec<String> {
         "/loop [command]       bounded count · interval · file-watch loops · read-only without --allow-writes unless Full Access".to_string(),
         "/status               model · permissions · effort · session · context".to_string(),
         "/context              what fills the context window · when it compacts".to_string(),
+        catalog_row(crate::slash::Slash::Harness),
+        catalog_row(crate::slash::Slash::Result),
         "/warnings             this conversation's warnings, one page each (F2 too)".to_string(),
         "/help                 this list          /exit  quit (Ctrl-D too)".to_string(),
         "/clear [name]         clear terminal + start a new chat".to_string(),
@@ -3187,7 +3207,7 @@ mod tests {
                 dim: false,
             },
         ];
-        let selected_first = selection_rows(&rows, 0, 80, 10, palette::COMMAND_TOKEN);
+        let selected_first = selection_rows(&rows, 0, 80, 10, palette::COMMAND_TOKEN, None);
         let astra = &selected_first[0];
         assert!(astra.plain().starts_with("› 1. gpt-6-astra (current)"));
         assert!(astra.spans.iter().all(|span| span.style.dim && !span.style.bold), "{astra:?}");
@@ -3195,11 +3215,31 @@ mod tests {
         let sol = &selected_first[1];
         assert!(!sol.spans[1].style.dim, "a listed row's label is not dim");
 
-        let selected_second = selection_rows(&rows, 1, 80, 10, palette::COMMAND_TOKEN);
+        let selected_second = selection_rows(&rows, 1, 80, 10, palette::COMMAND_TOKEN, None);
         let astra = &selected_second[0];
         assert!(astra.spans.iter().all(|span| span.style.dim && !span.style.bold && span.style.fg.is_none()), "{astra:?}");
         let sol = &selected_second[1];
         assert!(sol.spans.iter().all(|span| span.style.bold), "the listed selection keeps its weight");
+    }
+
+    #[test]
+    fn the_model_focus_covers_each_wrapped_line_and_moves_off_the_previous_option() {
+        let rows = [
+            PickerRow { label: "a-very-long-model-name-over-two-lines".into(), dim: true, ..Default::default() },
+            PickerRow { label: "짧은 모델".into(), ..Default::default() },
+        ];
+        let band = Style::new().bold().reversed().fg(super::Color::YELLOW);
+        for width in [16, 80, 139] {
+            let before = selection_rows(&rows, 0, width, 40, palette::COMMAND_TOKEN, Some(band));
+            let after = selection_rows(&rows, 1, width, 40, palette::COMMAND_TOKEN, Some(band));
+            let focused: Vec<_> = before.iter().filter(|line| line.style.reverse).collect();
+            assert!(!focused.is_empty() && focused[0].plain().starts_with("❯ 1."));
+            assert!(focused.iter().all(|line| line.width() == width && line.spans.iter().all(|span| span.style.reverse && !span.style.dim)));
+            assert!(after.iter().filter(|line| !line.plain().starts_with("❯ ")).all(|line| !line.style.reverse));
+            let current = after.iter().find(|line| line.style.reverse).unwrap();
+            assert!(current.plain().starts_with("❯ 2."));
+            assert_eq!(current.width(), width);
+        }
     }
 
     #[test]

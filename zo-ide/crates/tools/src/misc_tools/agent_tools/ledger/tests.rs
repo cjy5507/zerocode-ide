@@ -733,3 +733,44 @@ fn an_orphan_that_was_starting_a_ledger_worker_says_the_worker_is_lost() {
     assert!(plain_said.contains("orphaned: owning process exited"), "{plain_said}");
     assert!(!plain_said.contains("ledger worker"), "{plain_said}");
 }
+
+#[test]
+fn effective_effort_forwards_clamped_pinned_route_effort_for_zo_only() {
+    let mut input: AgentInput = serde_json::from_value(json!({
+        "description": "audit",
+        "prompt": "inspect module"
+    }))
+    .expect("agent input");
+    input.route_model = Some("gemini-3-flash".to_string());
+    input.route_effort = Some(api::EffortLevel::Xhigh);
+    input.route_source = Some("pin".to_string());
+
+    // Default `zo` launch forwards the clamped pinned helper effort.
+    let launch = Launch::default();
+    assert_eq!(
+        launch.effective_effort(&input, Some("gemini-3-flash")).as_deref(),
+        Some("high"),
+        "gemini clamps xhigh down to high before ledger worker-start"
+    );
+
+    // Explicit `launch.effort` wins over `route_effort`.
+    let explicit_effort = Launch {
+        effort: Some("low".to_string()),
+        ..Launch::default()
+    };
+    assert_eq!(
+        explicit_effort.effective_effort(&input, Some("gemini-3-flash")).as_deref(),
+        Some("low")
+    );
+
+    // Explicit non-zo agent never inherits zo's pinned helper effort.
+    let external_agent = Launch {
+        agent: Some("codex".to_string()),
+        ..Launch::default()
+    };
+    assert_eq!(external_agent.effective_effort(&input, None), None);
+
+    // Non-pinned automatic routes keep existing behavior (no forced --effort).
+    input.route_source = Some("auto".to_string());
+    assert_eq!(launch.effective_effort(&input, Some("gemini-3-flash")), None);
+}
