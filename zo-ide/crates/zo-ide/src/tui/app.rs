@@ -5388,6 +5388,7 @@ impl Ui {
     /// **화면만 만지는 것**(피커 열기·단축키 카드)은 그 자리에서 하고, 세션을
     /// 만져야 하는 것은 [`Deferred`] 로 담아 턴 직후에 돌린다 — 사용자에게는
     /// codex 와 같은 순간에 반응하고, 결과는 다음 턴부터 적용된다.
+    #[allow(clippy::too_many_lines)] // 턴 중 슬래시마다 한 arm.
     fn turn_slash(&mut self, command: &str) {
         let (name, arg) = match command.split_once(char::is_whitespace) {
             Some((name, arg)) => (name, arg.trim()),
@@ -13468,6 +13469,7 @@ mod tests {
     fn assert_marks_not_run_cancel_and_bg_outcomes() {
         use super::TurnEndKind;
         use crate::tui::palette;
+        use runtime::message_stream::types::ToolResultBody;
 
         let ids = BlockIdGen::default();
 

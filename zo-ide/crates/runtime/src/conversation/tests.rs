@@ -6562,6 +6562,7 @@ fn permission_prompt_timeout_defaults_to_wait_forever() {
 /// tool was never dispatched, so no timeout further down the tool path could
 /// have bounded it. Pins the dispatcher-level ceiling instead.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn streaming_permission_prompt_expiry_denies_and_lets_the_turn_finish() {
     use std::future::Future;
     use std::pin::Pin;
