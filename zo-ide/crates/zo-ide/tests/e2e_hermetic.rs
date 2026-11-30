@@ -11962,3 +11962,30 @@ async fn e2e_theme_dracula_keeps_its_contrast_on_a_terminal_background_said_to_b
     );
     assert!(service.request_bodies().await.is_empty(), "/theme asked the model");
 }
+
+/// A configured helper consumes no request until a tool delegates. Observe
+/// the requested model on the local provider, including the child's own user
+/// block, rather than counting a label the picker painted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn configured_helper_is_the_model_on_the_child_request() {
+    let layout = Layout::new();
+    layout.model_led();
+    let path = layout.home.join("settings.json");
+    let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let helper = api::resolve_catalog_alias("haiku");
+    settings["helperModel"] = serde_json::json!({"model":helper,"effort":"low"});
+    fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let service = ScriptedAnthropicService::spawn_agent("delegation completed").await.unwrap();
+    let mut live = pty_with_env(&layout, service.base_url(), &interactive_args(), &[("ZO_SUBAGENT_MODE","inline")]);
+    live.wait_for("directory:", TEST_TIMEOUT);
+    assert!(service.request_bodies().await.is_empty());
+    live.send(b"Delegate the survey\r").unwrap();
+    live.wait_for("delegation completed", TEST_TIMEOUT);
+    let requests = service.request_bodies().await;
+    let models: Vec<_> = requests.iter().map(|s|parse_body(s))
+        .filter(|request| user_text_contains(request, "look around and report"))
+        .map(|request| request["model"].as_str().unwrap_or_default().to_owned()).collect();
+    assert!(!models.is_empty(), "the fixture must receive a child's provider request");
+    assert!(models.iter().all(|model| model == &helper), "child models: {models:?}");
+    let _ = live.finish();
+}
