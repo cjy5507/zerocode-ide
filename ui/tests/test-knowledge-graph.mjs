@@ -1947,7 +1947,7 @@ ok(
     slicerScale.collapsedDefault &&
     (slicerScale.defaultLabel.includes("전체") || slicerScale.defaultLabel.includes("All")) &&
     slicerScale.opened &&
-    slicerScale.worstDragGap < 16 &&
+    frameBudgetHolds(slicerScale.worstDragGap, 16) &&
     slicerScale.membershipUnchanged &&
     slicerScale.coordsUnchanged &&
     slicerScale.noRelayout &&
@@ -1960,7 +1960,7 @@ ok(
     Math.abs(slicerScale.sliceEdgeOpacity - slicerScale.dimEdgeOpacity) < 0.01,
   JSON.stringify(slicerScale),
 );
-console.log(`   slicer worst drag gap at 1020 nodes: ${slicerScale.worstDragGap}ms`);
+console.log(`   slicer worst drag gap at 1020 nodes: ${slicerScale.worstDragGap}ms (${loadNote()})`);
 
 // Test 11: Paths (t-5966 G3). The calculator is the backend's (`second_brain_paths`); Shift-click asks it with
 // the two page keys and the vault, the answer's first path (fewest bare mentions at the shortest length) lights

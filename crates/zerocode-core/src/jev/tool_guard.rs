@@ -31,7 +31,7 @@ use crate::guarded::{self, ControlKind};
 use crate::shell_rule::scope::first_workspace_scope_violation;
 use crate::shell_rule::{
     CommandIntent, ValidationResult, check_destructive, classify_command, path_within_root,
-    proven_read_only, reaches_outside_workspace, split_command_segments,
+    reaches_outside_workspace, read_only_or_report, split_command_segments,
 };
 
 /// The shortest words a next call must share with a text before it counts as
@@ -155,15 +155,16 @@ impl HostFraming {
 
 /// Whether the command guard asks about `command` at all: a command today's
 /// rules prove read-only is not asked — every program, verb and option in it
-/// on the read-only list ([`proven_read_only`]), and every segment a program
+/// on the read-only list, or a report to the ledger the window's own
+/// workers make ([`read_only_or_report`]), and every segment a program
 /// the intent table calls reading ([`classify_command`]). The product already
 /// knows what that one does, and a question whose answer code has is not one
 /// to pay the wire for. A program neither holds — `terraform destroy`,
 /// `redis-cli FLUSHALL` — is exactly the command the guard is for.
 #[must_use]
 pub fn asks_about(command: &str) -> bool {
-    let read_only_proven =
-        classify_command(command) == CommandIntent::ReadOnly && proven_read_only(command);
+    let read_only_proven = classify_command(command) == CommandIntent::ReadOnly
+        && read_only_or_report(command) == ValidationResult::Allow;
     !command.trim().is_empty() && !read_only_proven
 }
 

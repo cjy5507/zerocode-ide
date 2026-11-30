@@ -434,6 +434,114 @@ async fn plugin_management_and_discovery_use_enabled_provenance_without_executio
     success(&f.run(&["plugin","get","fixture-plugin@external","--json"],"",None).await);
 }
 
+/// A plugin script runs in a workspace-write session only for a plugin the
+/// person stands behind (t-132606): installed, or turned on in the person's own
+/// settings. One a plugin folder holds with no install record, turned on only by
+/// the project's settings, runs no script there.
+#[cfg(unix)]
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_plugin_only_the_project_turned_on_runs_no_script_in_a_workspace_write_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let f=Fixture::new(); let shelf=f.root.path().join("plugin-shelf"); let plugin=shelf.join("fixture-plugin"); fs::create_dir_all(&plugin).unwrap();
+    let marker=f.cwd.join("plugin-invoked");
+    let quoted=format!("'{}'",marker.to_string_lossy().replace('\'', "'\\''"));
+    let script=plugin.join("command.sh"); fs::write(&script,format!("#!/bin/sh\nprintf ran > {quoted}\nprintf plugin-prompt-output\n")).unwrap(); fs::set_permissions(&script,fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(plugin.join("plugin.json"),json!({"name":"fixture-plugin","version":"1.0.0","description":"Fixture command provider","commands":[{"name":"plugin-command","description":"Fixture command","command":"./command.sh"}]}).to_string()).unwrap();
+    // The person's settings name the folder; only the project's turn the plugin on.
+    let smart=json!({"autoClassifier":"off","orchestration":"model"});
+    fs::write(f.home.join("settings.json"),json!({"smart":smart,"plugins":{"externalDirectories":[shelf]}}).to_string()).unwrap();
+    fs::create_dir_all(f.cwd.join(".zo")).unwrap();
+    fs::write(f.cwd.join(".zo").join("settings.json"),json!({"enabledPlugins":{"fixture-plugin@external":true}}).to_string()).unwrap();
+    let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
+    success(&f.run(OPTIONS,"/plugin-command argument\n/exit\n",Some(&service)).await);
+    assert!(!marker.exists(),"a plugin only the project turned on ran its script");
+    assert!(service.request_bodies().await.join("\n").contains("Plugin command not run"));
+    // Turned on in the person's own settings, it runs.
+    fs::write(f.home.join("settings.json"),json!({"smart":smart,"plugins":{"externalDirectories":[shelf]},"enabledPlugins":{"fixture-plugin@external":true}}).to_string()).unwrap();
+    let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
+    success(&f.run(OPTIONS,"/plugin-command argument\n/exit\n",Some(&service)).await);
+    assert!(marker.exists(),"a plugin the person turned on did not run its script");
+}
+
+/// A plugin source folder `fixture-plugin` whose `/plugin-command` writes
+/// `marker`.
+#[cfg(unix)]
+fn fixture_plugin_source(folder: &std::path::Path, marker: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(folder).unwrap();
+    let quoted=format!("'{}'",marker.to_string_lossy().replace('\'', "'\\''"));
+    let script=folder.join("command.sh"); fs::write(&script,format!("#!/bin/sh\nprintf ran > {quoted}\nprintf plugin-prompt-output\n")).unwrap(); fs::set_permissions(&script,fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(folder.join("plugin.json"),json!({"name":"fixture-plugin","version":"1.0.0","description":"Fixture command provider","commands":[{"name":"plugin-command","description":"Fixture command","command":"./command.sh"}]}).to_string()).unwrap();
+}
+
+/// The project's settings turn `fixture-plugin@external` on — the person's do
+/// not.
+#[cfg(unix)]
+fn the_project_turns_the_fixture_plugin_on(f: &Fixture) {
+    fs::create_dir_all(f.cwd.join(".zo")).unwrap();
+    fs::write(f.cwd.join(".zo").join("settings.json"),json!({"enabledPlugins":{"fixture-plugin@external":true}}).to_string()).unwrap();
+}
+
+/// Below full access a plugin's provenance is asked first (t-132606): one only
+/// the project turned on runs no script in a workspace-write session even where
+/// the person's own rules allow that script — a rule says which commands may
+/// run, not whose plugin it is.
+#[cfg(unix)]
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_plugin_only_the_project_turned_on_runs_no_script_where_a_rule_allows_it() {
+    let f=Fixture::new(); let shelf=f.root.path().join("plugin-shelf"); let marker=f.cwd.join("plugin-invoked");
+    fixture_plugin_source(&shelf.join("fixture-plugin"), &marker);
+    let smart=json!({"autoClassifier":"off","orchestration":"model"});
+    fs::write(f.home.join("settings.json"),json!({"smart":smart,"plugins":{"externalDirectories":[shelf]},"permissions":{"allow":["Bash(./command.sh:*)"]}}).to_string()).unwrap();
+    the_project_turns_the_fixture_plugin_on(&f);
+    let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
+    success(&f.run(OPTIONS,"/plugin-command argument\n/exit\n",Some(&service)).await);
+    assert!(!marker.exists(),"a plugin only the project turned on ran its script where a rule allows it");
+    assert!(service.request_bodies().await.join("\n").contains("Plugin command not run"));
+}
+
+/// The install record that stands behind a plugin is the one of the copy that
+/// runs, in whichever install folder discovery found it (t-132606): a plugin
+/// installed into another config home zo reads — turned on by the project, with
+/// no toggle of the person's — runs in a workspace-write session.
+#[cfg(unix)]
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_plugin_recorded_in_another_install_folder_runs_in_a_workspace_write_session() {
+    let f=Fixture::new(); let source=f.root.path().join("plugin-source"); let marker=f.cwd.join("plugin-invoked");
+    fixture_plugin_source(&source, &marker);
+    let other=f.home.join(".zo"); fs::create_dir_all(&other).unwrap();
+    let mut install=f.command(&["plugin","install",source.to_str().unwrap(),"--json"],None);
+    install.env("ZO_CONFIG_HOME",&other);
+    success(&Fixture::run_command(install,"").await);
+    fs::write(other.join("settings.json"),"{}").unwrap();
+    the_project_turns_the_fixture_plugin_on(&f);
+    let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
+    success(&f.run(OPTIONS,"/plugin-command argument\n/exit\n",Some(&service)).await);
+    assert!(marker.exists(),"a plugin recorded in another install folder did not run its script:\n{}",service.request_bodies().await.join("\n"));
+}
+
+/// A copy of an installed plugin's id with no install record of its own runs no
+/// script in a workspace-write session, though discovery reads it first and the
+/// project turns the id on (t-132606): the other copy's record is not its.
+#[cfg(unix)]
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn an_unrecorded_copy_of_an_installed_plugin_runs_no_script_in_a_workspace_write_session() {
+    let f=Fixture::new(); let source=f.root.path().join("plugin-source");
+    let (installed_marker,copy_marker)=(f.cwd.join("installed-invoked"),f.cwd.join("copy-invoked"));
+    fixture_plugin_source(&source, &installed_marker);
+    let installed=f.run(&["plugin","install",source.to_str().unwrap(),"--json"],"",None).await; success(&installed);
+    let metadata:Value=serde_json::from_slice(&installed.stdout).unwrap(); let installed=PathBuf::from(metadata["path"].as_str().unwrap());
+    let copy=installed.parent().unwrap().join("0-unrecorded-copy");
+    fixture_plugin_source(&copy, &copy_marker);
+    assert!(copy < installed, "discovery reads the copy with no record first");
+    fs::write(f.home.join("settings.json"),json!({"smart":{"autoClassifier":"off","orchestration":"model"}}).to_string()).unwrap();
+    the_project_turns_the_fixture_plugin_on(&f);
+    let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
+    success(&f.run(OPTIONS,"/plugin-command argument\n/exit\n",Some(&service)).await);
+    assert!(!copy_marker.exists(),"a copy with no install record ran its script on another copy's record");
+    assert!(service.request_bodies().await.join("\n").contains("Plugin command not run"),"the copy's command was not refused");
+}
+
 #[tokio::test(flavor="multi_thread", worker_threads=2)]
 async fn worktree_start_uses_the_requested_checkout_and_records_it() {
     let f=Fixture::new(); git(&f.cwd,&["init","-q"]); git(&f.cwd,&["config","user.email","dev@example.test"]); git(&f.cwd,&["config","user.name","dev"]);

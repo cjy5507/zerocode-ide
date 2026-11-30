@@ -92,6 +92,9 @@ test("one contract resolves package identity, artifacts and migration fixtures",
     assert.equal(before[0].id, "native-package-smoke-before");
     assert.equal(after[0].id, "native-package-smoke-after");
     assert.notDeepEqual(before, after);
+    // Ended runs, which the window's boot sweep leaves as they are: it rewrites a file holding a
+    // run with no ending, and the package smokes compare the migrated bytes.
+    for (const rows of [before, after]) assert.equal(typeof rows[0].ended_at_epoch_ms, "number");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

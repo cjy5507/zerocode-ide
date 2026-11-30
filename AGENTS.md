@@ -8,12 +8,18 @@ agent has no terminal of its own: its raw event stream floods whatever pane
 mirrors it, nobody can type to it, and the person watching sees noise instead
 of a colleague.
 
-Summon it through the ledger instead:
+Use the ledger to summon a worker that edits or builds.
 
-    zerocode-orc task-create --spec "<what needs doing>"
-    zerocode-orc worker-start --agent <requested-agent> --task <task-id> --prompt "<the slice>"
+    zerocode-orc task-create --spec-file <absolute-spec-path> --retry-request <create-request>
+    zerocode-orc worker-start --agent <requested-agent> --task <task-id> --worktree --prompt-file <absolute-brief-path> --retry-request <start-request>
     zerocode-orc check --wait
-    zerocode-orc send --to <pane-or-@group> --body "<message>"
+    zerocode-orc send --to <pane-or-@group> --type status --body-file <absolute-message-path> --retry-request <send-request>
+
+For a read-only review in the team leader's checkout, name the commit or path
+in the brief. Ask the reviewer to read those files and report findings without
+edits, builds, or changes to Git state.
+
+    zerocode-orc worker-start --agent <requested-agent> --task <review-task-id> --shared --prompt-file <absolute-review-brief-path> --retry-request <review-request>
 
 Each worker opens as a real CLI in its own terminal pane — a Codex window for
 Codex, a Claude window for Claude — and the ledger carries its briefing, its
@@ -79,7 +85,9 @@ from the checkout and running every gate, not grepping for it.
 
 The main checkout is reserved for merges and the release lane. Do all edits,
 builds, tests, commits, and version bumps in a worktree; never do task work on
-main. Coordinators sharing the checkout merge and gate in a detached coordinator
+main. A worker summoned without `--worktree` lands in the team leader's
+checkout. The ledger refuses that while another agent works there unless the
+summons says `--shared`. Coordinators sharing the checkout merge and gate in a detached coordinator
 worktree, without stashing or committing another pane's changes.
 Exception: update the main checkout's release lane driver from the landed commit
 when the lane needs it; replace the file atomically (git checkout or temp + rename).

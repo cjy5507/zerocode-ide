@@ -37,8 +37,25 @@ jobs:
         os: [macos-latest, windows-latest]
         shard: [cargo, browser]
     runs-on: ${{ matrix.os }}
+    # Each leg's count of the unlisted red names its solo judgment cleared,
+    # one output a leg as GitHub's "Using job outputs in a matrix job" has
+    # them (an output with an empty value is not set, so a leg that judged
+    # nothing overrides none). package-verification holds the run's sum to
+    # the release lane's MAX_SOLO_JUDGED, which the lane counts over both its
+    # gates together.
+    outputs:
+      unlisted-macos-latest-cargo: ${{ steps.judge.outputs.unlisted-macos-latest-cargo }}
+      unlisted-macos-latest-browser: ${{ steps.judge.outputs.unlisted-macos-latest-browser }}
+      unlisted-windows-latest-cargo: ${{ steps.judge.outputs.unlisted-windows-latest-cargo }}
+      unlisted-windows-latest-browser: ${{ steps.judge.outputs.unlisted-windows-latest-browser }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # When the job began, for the time a red recipe's solo judgment may take
+      # (tools/release/ci-solo-judge.sh --time). Set-up and checkout took at
+      # most 30 s in 147 green first attempts (2026-11-29).
+      - run: echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+        shell: bash
 
       # rust-toolchain.toml pins the channel and components; this installs
       # what that file asks for. The browser shard's recipes run only node, so
@@ -69,12 +86,60 @@ jobs:
       # The same gate a developer runs: the recipes the justfile's `verify`
       # names, read from the justfile. Unlike `just verify`, every recipe runs
       # even after an earlier one fails — a Windows flake in `test` hid the
-      # window crate's own tests for days (t-21326). The job is still red when
-      # any recipe is, and the log's last line names every red recipe.
-      - run: bash tools/release/verify-every-recipe.sh --as-written --shard ${{ matrix.shard }}
+      # window crate's own tests for days (t-21326). The log's last line names
+      # every red recipe. A red here is the solo judgment's to keep or clear,
+      # never dropped: the judge step below runs whenever this one failed, and
+      # the guard at the job's end fails the job unless that judgment ran and
+      # passed.
+      - run: bash tools/release/verify-every-recipe.sh --as-written --shard ${{ matrix.shard }} 2>&1 | tee "$RUNNER_TEMP/verify.log"
+        id: verify
+        continue-on-error: true
         shell: bash
         env:
           SETTINGS_QUALITY_REPORT: ${{ runner.temp }}/settings-quality.json
+
+      # A red recipe's failed tests judged as the release lane judges a red
+      # gate, by the lane's own judgment (lane.sh --judge-flakes, through
+      # tools/release/ci-solo-judge.sh): each alone three times, green only
+      # when every run of every red test passed; a recipe that named no test,
+      # or five unlisted names at once, stays red. The judgment may take what
+      # the job's timeout-minutes leaves after the steps below: in 147 green
+      # first attempts (2026-11-29) those took at most 905 s on the Windows
+      # cargo shard (the Computer Use acceptance, the cache save) and 110 s on
+      # any other leg.
+      - id: solo-time
+        if: steps.verify.outcome == 'failure'
+        run: bash tools/release/ci-solo-judge.sh --time ${{ matrix.os == 'windows-latest' && matrix.shard == 'cargo' && 20 || 3 }} "$RUNNER_TEMP/solo-judge" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Judge the red tests solo, as the release lane does
+        id: judge
+        if: steps.verify.outcome == 'failure'
+        timeout-minutes: ${{ fromJSON(steps.solo-time.outputs.minutes || '1') }}
+        run: bash tools/release/ci-solo-judge.sh --judge root "$RUNNER_TEMP/verify.log" "$RUNNER_TEMP/solo-judge"
+        shell: bash
+        env:
+          SOLO_LEG: ${{ matrix.os }}-${{ matrix.shard }}
+
+      # One line per judged test (ci-solo-judge <verdict> <passed>/<runs> …)
+      # and a table in the run's summary, also when the judgment was ended at
+      # its limit or cancelled; its logs, every solo run's output included, as
+      # an artifact.
+      - name: Record the solo judgment
+        if: always() && steps.verify.outcome == 'failure'
+        run: bash tools/release/ci-solo-judge.sh --record "$RUNNER_TEMP/solo-judge" "$JUDGE"
+        shell: bash
+        env:
+          JUDGE: ${{ steps.judge.outcome }}
+
+      - name: Upload the solo judgment's logs
+        if: always() && steps.verify.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: solo-judge-${{ matrix.os }}-${{ matrix.shard }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/solo-judge
 
       # Success and capability refusals are both evidence. Keep stdout even
       # when every assertion passes or an earlier verification recipe fails.
@@ -115,6 +180,17 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
           path: ${{ runner.temp }}/computer-use-acceptance/*
+
+      # Last, whatever came before: a red verify step passes only through a
+      # solo judgment that ran and passed. A judge step skipped, cancelled,
+      # ended at its limit or misnamed leaves the job red.
+      - name: Keep a red verify red unless its solo judgment passed
+        if: always()
+        run: bash tools/release/ci-solo-judge.sh --guard "$VERIFY" "$JUDGE"
+        shell: bash
+        env:
+          VERIFY: ${{ steps.verify.outcome }}
+          JUDGE: ${{ steps.judge.outcome }}
 
   # Whether a change reaches zo-ide, so that the job below runs only then.
   # tools/release/zo-ide-touched.py reads what zo-ide reads, anew each run:
@@ -171,11 +247,19 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    # As the root leg's outputs.
+    outputs:
+      unlisted-zo-macos-latest: ${{ steps.judge.outputs.unlisted-zo-macos-latest }}
+      unlisted-zo-windows-latest: ${{ steps.judge.outputs.unlisted-zo-windows-latest }}
     defaults:
       run:
         working-directory: zo-ide
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # When the job began, as in the root leg.
+      - run: echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+        shell: bash
 
       # zo-ide carries its own rust-toolchain.toml; rustup resolves it from
       # the working directory when cargo runs there.
@@ -190,9 +274,50 @@ jobs:
 
       - uses: taiki-e/install-action@9d3c324c3d96aa345b0602e11b7ca196bcd2d282 # just
 
-      # Every recipe of zo-ide's `verify`, as the root leg runs its own.
-      - run: bash ../tools/release/verify-every-recipe.sh --as-written
+      # Every recipe of zo-ide's `verify`, as the root leg runs its own, and
+      # a red one judged solo as there (the root leg's verify steps say how).
+      - run: bash ../tools/release/verify-every-recipe.sh --as-written 2>&1 | tee "$RUNNER_TEMP/verify.log"
+        id: verify
+        continue-on-error: true
         shell: bash
+
+      - id: solo-time
+        if: steps.verify.outcome == 'failure'
+        run: bash ../tools/release/ci-solo-judge.sh --time 3 "$RUNNER_TEMP/solo-judge" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Judge the red tests solo, as the release lane does
+        id: judge
+        if: steps.verify.outcome == 'failure'
+        timeout-minutes: ${{ fromJSON(steps.solo-time.outputs.minutes || '1') }}
+        run: bash ../tools/release/ci-solo-judge.sh --judge zo "$RUNNER_TEMP/verify.log" "$RUNNER_TEMP/solo-judge"
+        shell: bash
+        env:
+          SOLO_LEG: zo-${{ matrix.os }}
+
+      - name: Record the solo judgment
+        if: always() && steps.verify.outcome == 'failure'
+        run: bash ../tools/release/ci-solo-judge.sh --record "$RUNNER_TEMP/solo-judge" "$JUDGE"
+        shell: bash
+        env:
+          JUDGE: ${{ steps.judge.outcome }}
+
+      - name: Upload the solo judgment's logs
+        if: always() && steps.verify.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: solo-judge-zo-ide-${{ matrix.os }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/solo-judge
+
+      - name: Keep a red verify red unless its solo judgment passed
+        if: always()
+        run: bash ../tools/release/ci-solo-judge.sh --guard "$VERIFY" "$JUDGE"
+        shell: bash
+        env:
+          VERIFY: ${{ steps.verify.outcome }}
+          JUDGE: ${{ steps.judge.outcome }}
 
   # The six deterministic workflow judges are required before packaging.
   # Timing and heap samples remain observations; no timing threshold is used.
@@ -253,6 +378,8 @@ jobs:
           QUALITY_RESULT: ${{ needs['quality-baseline'].result }}
           ZO_REQUIRED: ${{ needs.changes.outputs.zo_ide }}
           EVENT_NAME: ${{ github.event_name }}
+          VERIFY_OUTPUTS: ${{ toJSON(needs.verify.outputs) }}
+          ZO_OUTPUTS: ${{ toJSON(needs['zo-ide-verify'].outputs) }}
 
   # Compiling zerocode-shell proves that its Rust and webview APIs type-check;
   # it does not run either native bundler. Build every format we claim to ship

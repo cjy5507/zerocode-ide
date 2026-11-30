@@ -36,6 +36,9 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [dev-dependencies]
 session-corpus = { path = "../session-corpus" }
+# One test in a child process of its own (the global config roots test), with
+# the helper the api crate's stall tests use (t-136206).
+test-own-process = { path = "../test-own-process" }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["fs"] }

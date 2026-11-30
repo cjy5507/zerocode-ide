@@ -150,7 +150,7 @@ summons a worker on it (`worker-start`'s own gates: the quota wall, `--on-quota-
 disk check for `--worktree`) and leaves the worker a letter that tells it its own worker,
 dispatch and task ids, which a worker cannot learn by itself. `zerocode-orc delegate --spec-file
 <file> --agent <a> [--title <t>] [--deps a,b] [--prompt-file <file>] [--model <id> [--effort
-<level>]] [--on-quota-wall …] [--worktree] --retry-request <name>`. The worker's first words
+<level>]] [--on-quota-wall …] [--worktree | --shared] --retry-request <name>`. The worker's first words
 are the spec unless you give `--prompt`. A refusal anywhere leaves no task, worker or letter
 behind; the same `--retry-request` answers with the first answer and makes nothing twice.
 With `--wait --timeout-ms <ms>` (up to ten minutes) the call holds its answer until that
@@ -166,7 +166,7 @@ beside it where a ride exists — plus `--retry-of <dispatchId>` to link a
 replacement to the ENDED attempt it replaces, `--inherit-checkout` beside
 it to seat that replacement in the ended attempt's own checkout (the same
 tree, uncommitted work and all — refused when nobody reported that
-checkout or it is gone, and exclusive with `--worktree`; the reply's
+checkout or it is gone, and exclusive with `--worktree` and `--shared`; the reply's
 `inheritCheckout` names the path), `--timeout-ms` as a
 readiness window: a summons that stays silent past it is reported to you
 once, as news, settling nothing — and `--on-quota-wall

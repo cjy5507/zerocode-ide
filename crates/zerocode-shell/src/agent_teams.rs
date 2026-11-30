@@ -257,6 +257,10 @@ impl WorkerSeatWords {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkerHostSpec {
     pub(crate) placement: WorkerHostPlacement,
+    /// The launch base already resolved by the summons, for Inherited and New.
+    pub(crate) leader_checkout: Option<std::path::PathBuf>,
+    /// The caller chose no placement, so the checkout must still be vacant.
+    pub(crate) check_checkout: bool,
     /// Whether the ledger records an `Existing` checkout as this worker's own
     /// cut (`Worker::in_worktree`): an inherited attempt's tree, a quota
     /// wall's handover, a reseat, a restored pane. Only there, and in the
@@ -1421,6 +1425,20 @@ pub trait Host {
     /// no such record answer `None`, and the read says it could not resolve
     /// a checkout rather than guessing one.
     fn worktree_of(&self, _term: u32) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// The actual launch base for a worker in the leader's checkout.
+    fn worker_destination(&self, leader: u32) -> Option<std::path::PathBuf> {
+        self.worktree_of(leader)
+    }
+
+    /// Agent terminals with or without a team.
+    fn agent_pane_terms(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
+    /// The current directory observed from an agent's terminal.
+    fn agent_cwd(&self, _term: u32) -> Option<std::path::PathBuf> {
         None
     }
     /// Whether this pane is a shell with nothing running in front of it — its

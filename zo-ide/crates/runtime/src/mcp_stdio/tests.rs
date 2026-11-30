@@ -2101,6 +2101,28 @@ fn manager_surfaces_parse_errors_from_tool_calls() {
     });
 }
 
+/// One `echo` call to `alpha`, made once more when it comes back as the test
+/// build's 200 ms `initialize` timeout: a restarted child the runner stalled
+/// past that wall twice (macOS CI, 2026-11-29) has been reset by then, and the
+/// next call starts it again. Says whether it had to.
+async fn call_echo_past_a_slow_restart(
+    manager: &mut McpServerManager,
+) -> (
+    Result<JsonRpcResponse<super::McpToolCallResult>, McpServerManagerError>,
+    bool,
+) {
+    let name = mcp_tool_name("alpha", "echo");
+    let arguments = || Some(json!({"text": "reconnect"}));
+    match manager.call_tool(&name, arguments()).await {
+        Err(McpServerManagerError::Timeout {
+            server_name,
+            method: "initialize",
+            ..
+        }) if server_name == "alpha" => (manager.call_tool(&name, arguments()).await, true),
+        other => (other, false),
+    }
+}
+
 #[test]
 fn given_child_exits_after_discovery_when_calling_twice_then_second_call_succeeds_after_reset() {
     let runtime = Builder::new_current_thread()
@@ -2141,21 +2163,18 @@ fn given_child_exits_after_discovery_when_calling_twice_then_second_call_succeed
             "manager server should record exit marker"
         );
 
-        let response = match manager
-            .call_tool(
-                &mcp_tool_name("alpha", "echo"),
-                Some(json!({"text": "reconnect"})),
-            )
-            .await
-        {
+        let (first, mut slow_restart) = call_echo_past_a_slow_restart(&mut manager).await;
+        let response = match first {
             Ok(response) => response,
             // The child can still be exiting when the call goes out; the
             // dropped call is then reset and handed back, never sent again.
+            // Only the first restart may meet a child that is still exiting: once the call
+            // was made again past a slow restart, a dropped call is a failure, not a retry.
             Err(McpServerManagerError::ToolCallNotResent {
                 cause,
                 server_reset: true,
                 ..
-            }) => {
+            }) if !slow_restart => {
                 let (server_name, method, source) = match *cause {
                     McpServerManagerError::Transport {
                         server_name,
@@ -2170,13 +2189,9 @@ fn given_child_exits_after_discovery_when_calling_twice_then_second_call_succeed
                     source.kind(),
                     ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe
                 ));
-                manager
-                    .call_tool(
-                        &mcp_tool_name("alpha", "echo"),
-                        Some(json!({"text": "reconnect"})),
-                    )
-                    .await
-                    .expect("second tool call should succeed after reset")
+                let (second, slow) = call_echo_past_a_slow_restart(&mut manager).await;
+                slow_restart |= slow;
+                second.expect("second tool call should succeed after reset")
             }
             Err(other) => panic!("expected transport reset path, got {other:?}"),
         };
@@ -2198,8 +2213,22 @@ fn given_child_exits_after_discovery_when_calling_twice_then_second_call_succeed
             Some(&json!(1))
         );
         let log = fs::read_to_string(&log_path).expect("read log");
+        let mut lines = log.lines().collect::<Vec<_>>();
+        if slow_restart {
+            // Each of the two timed-out restarts may have read its
+            // `initialize` before the reset killed it.
+            let lost = lines.len().saturating_sub(4);
+            assert!(
+                lost <= 2
+                    && lines
+                        .get(2..2 + lost)
+                        .is_some_and(|lost| lost.iter().all(|line| *line == "initialize")),
+                "unexpected log after a slow restart: {lines:?}"
+            );
+            lines.drain(2..2 + lost);
+        }
         assert_eq!(
-            log.lines().collect::<Vec<_>>(),
+            lines,
             vec!["initialize", "tools/list", "initialize", "tools/call"]
         );
 

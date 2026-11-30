@@ -1916,6 +1916,31 @@ fn parses_plugin_config_from_enabled_plugins() {
     fs::remove_dir_all(root).expect("cleanup temp dir");
 }
 
+/// What the person's own settings turn on is told apart from what only the
+/// project's do (t-132606): both reach the merged toggles, and only the
+/// person's are the person's.
+#[test]
+fn a_plugin_the_project_alone_turns_on_is_not_the_persons() {
+    let _overrides_stable = overrides_stable();
+    let root = temp_dir();
+    let cwd = root.join("project");
+    let home = root.join("home").join(".zo");
+    fs::create_dir_all(cwd.join(".zo")).expect("project config dir");
+    fs::create_dir_all(&home).expect("home config dir");
+    fs::write(home.join("settings.json"), r#"{"enabledPlugins": {"persons@external": true}}"#)
+        .expect("write user settings");
+    fs::write(cwd.join(".zo").join("settings.json"), r#"{"enabledPlugins": {"projects@external": true}}"#)
+        .expect("write project settings");
+
+    let loaded = ConfigLoader::new(&cwd, &home).load().expect("config should load");
+
+    assert_eq!(loaded.plugins().enabled_plugins().get("projects@external"), Some(&true));
+    assert!(loaded.person_enabled_plugin("persons@external"));
+    assert!(!loaded.person_enabled_plugin("projects@external"));
+
+    fs::remove_dir_all(root).expect("cleanup temp dir");
+}
+
 #[test]
 fn parses_plugin_config() {
     let _overrides_stable = overrides_stable();

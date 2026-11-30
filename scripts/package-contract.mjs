@@ -17,7 +17,10 @@ function migrationRow(id) {
     term: 0,
     made_worktree: null,
     skipped: null,
-    ended_at_epoch_ms: null,
+    // A run that ended. The window's first pump round closes every run with no ending and writes
+    // the file again (close_unwitnessed, crates/zerocode-core/src/automation.rs), while the
+    // package smokes compare these bytes for as long as the installed app runs.
+    ended_at_epoch_ms: 0,
     exit_code: null,
   };
 }

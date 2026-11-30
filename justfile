@@ -69,6 +69,7 @@ tools-test:
     macos beside "the release lane runs on this Mac: launchd, plutil, POSIX signals, the build line's done folder" tools/release/tests/test_lane.py; \
     t tools/release/tests/test_cargo_turn.py; \
     t tools/release/tests/test_coord_receipt.py; \
+    macos "puts a fake cargo first on a POSIX PATH, as test_lane.py's judgment tests do" tools/release/tests/test_ci_solo_judge.py; \
     t tools/release/tests/test_prebatch.py; \
     t tools/release/tests/test_lock_answer.py; \
     t tools/release/tests/test_link_node_modules.py; \

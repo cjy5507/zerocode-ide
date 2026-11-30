@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { parse } from "yaml";
-import { requirePackageVerification } from "./package-verification.mjs";
+import { laneMaxSoloJudged, requirePackageVerification, requireSoloJudgedWithinBound } from "./package-verification.mjs";
 
 test("both package paths wait for every workspace they bundle", async () => {
   const { jobs } = parse(await readFile(new URL("../.github/workflows/verify.yml", import.meta.url), "utf8"));
@@ -59,5 +59,167 @@ test("the package verifier consumes every dependency result in the workflow", as
     QUALITY_RESULT: "${{ needs['quality-baseline'].result }}",
     ZO_REQUIRED: "${{ needs.changes.outputs.zo_ide }}",
     EVENT_NAME: "${{ github.event_name }}",
+    VERIFY_OUTPUTS: "${{ toJSON(needs.verify.outputs) }}",
+    ZO_OUTPUTS: "${{ toJSON(needs['zo-ide-verify'].outputs) }}",
   });
+});
+
+test("the run judges no more unlisted red names solo than the release lane does", async () => {
+  const max = laneMaxSoloJudged(await readFile(new URL("../tools/release/lane.sh", import.meta.url), "utf8"));
+  assert(Number.isInteger(max) && max > 0, "lane.sh's own MAX_SOLO_JUDGED");
+  const legs = (...counts) => JSON.stringify(Object.fromEntries(counts.map((count, at) => [`unlisted-leg-${at}`, count])));
+  const ran = json => ({ json, result: "success" });
+  assert.doesNotThrow(() => requireSoloJudgedWithinBound({ outputs: [ran(legs("1", "", "2")), ran(legs("1"))], max: 4 }));
+  assert.doesNotThrow(() => requireSoloJudgedWithinBound({ outputs: [ran("{}"), ran("{}")], max: 4 }));
+  assert.throws(() => requireSoloJudgedWithinBound({ outputs: [ran(legs("1", "2")), ran(legs("2"))], max: 4 }), /5 unlisted red names/);
+  for (const count of ["two", "-1", "1.5", " 1", 1]) {
+    assert.throws(() => requireSoloJudgedWithinBound({ outputs: [ran(legs(count)), ran("{}")], max: 4 }), /is not a count/);
+  }
+  assert.throws(() => requireSoloJudgedWithinBound({ outputs: [ran(legs("1")), ran(undefined)], max: 4 }), /outputs are missing/);
+  assert.throws(() => laneMaxSoloJudged("SOLO_RUNS=3\n"), /names no MAX_SOLO_JUDGED/);
+});
+
+// zo-ide-verify is skipped on a PR that leaves zo alone, and what GitHub hands on as a skipped job's outputs — `{}`
+// or `null` — no document says (t-137362): `null` passes for a skipped job only, and nothing else that is not an object.
+test("only a skipped test job may hand on no outputs", () => {
+  const zo = (json, result) => () =>
+    requireSoloJudgedWithinBound({ outputs: [{ json: "{}", result: "success" }, { json, result }], max: 4 });
+  assert.doesNotThrow(zo("null", "skipped"));
+  assert.doesNotThrow(zo("{}", "skipped"));
+  assert.throws(zo("null", "success"), /a success test job's outputs are not an object: null/);
+  for (const result of ["skipped", "success"]) {
+    assert.throws(zo("", result), SyntaxError);
+    for (const json of ["[]", "[\"1\"]", "3", "\"3\""]) assert.throws(zo(json, result), /outputs are not an object/);
+  }
+});
+
+/* A red verify step passes only through a solo judgment that ran and passed (t-137236). A job whose verify step
+ * may fail without failing the job ends with the guard over that step and its judge step, and every step a step
+ * reads (`steps.<id>.`) is one before it: a misnamed id reads as an empty outcome, and a skipped judge step would
+ * otherwise leave a red test green. */
+const soloJudgeProblems = workflow => {
+  const problems = [];
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    const steps = job.steps ?? [];
+    const verifies = steps.filter(step => String(step.run ?? "").includes("verify-every-recipe.sh"));
+    if (verifies.length > 1) problems.push(`${name}: ${verifies.length} verify steps`);
+    const ids = new Set();
+    steps.forEach((step, at) => {
+      for (const [, id] of JSON.stringify(step).matchAll(/steps\.([A-Za-z_][\w-]*)\./g)) {
+        if (!ids.has(id)) problems.push(`${name}: step ${at} reads steps.${id}, which no step before it is`);
+      }
+      if (step.id) ids.add(step.id);
+    });
+    const forgiven = steps.filter(step => step["continue-on-error"]);
+    if (forgiven.length === 0) continue;
+    if (forgiven.length > 1 || forgiven[0] !== verifies[0] || forgiven[0].id !== "verify") {
+      problems.push(`${name}: only its verify step, id verify, may fail without failing the job`);
+    }
+    // bash, whose GitHub default runs -o pipefail: in the shell a runner falls back to, `| tee` would swallow a
+    // red verify step (macOS: bash with no pipefail), and the guard would read no outcomes (Windows: pwsh).
+    for (const id of ["verify", "solo-time", "judge"]) {
+      if (steps.find(step => step.id === id)?.shell !== "bash") problems.push(`${name}: its ${id} step does not run in bash`);
+    }
+    for (const verb of ["--record", "--guard"]) {
+      if (!steps.some(step => String(step.run ?? "").includes(`ci-solo-judge.sh ${verb} `) && step.shell === "bash")) {
+        problems.push(`${name}: its ${verb} step does not run in bash`);
+      }
+    }
+    // What the judgment reads, written before it reads it: when the job began (in pwsh `date +%s` fails, and
+    // solo-time could tell no time left), solo-time's minutes, on a red verify step only and into its outputs, and
+    // the record told the judge step's outcome, so a cancelled judgment is recorded as cancelled (t-137362).
+    if (!steps.some(step => step.run === 'echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"' && step.shell === "bash")) {
+      problems.push(`${name}: no bash step writes when the job began`);
+    }
+    const soloTime = steps.find(step => step.id === "solo-time");
+    if (soloTime?.if !== "steps.verify.outcome == 'failure'" || !/ci-solo-judge\.sh --time .* >> "\$GITHUB_OUTPUT"$/.test(soloTime.run ?? "")) {
+      problems.push(`${name}: solo-time does not write its minutes on a red verify step`);
+    }
+    const record = steps.find(step => String(step.run ?? "").includes("ci-solo-judge.sh --record "));
+    if (record?.if !== "always() && steps.verify.outcome == 'failure'" || !String(record.run).endsWith(' "$JUDGE"') ||
+        record.env?.JUDGE !== "${{ steps.judge.outcome }}") {
+      problems.push(`${name}: the record does not follow every red verify step with the judge step's outcome`);
+    }
+    const judge = steps.find(step => step.id === "judge");
+    if (judge?.if !== "steps.verify.outcome == 'failure'" || !String(judge.run ?? "").includes("ci-solo-judge.sh --judge ")) {
+      problems.push(`${name}: no judge step runs on a red verify step`);
+    }
+    // A number even where solo-time was skipped (a green verify step): no document says a skipped step's limit
+    // goes unread, and fromJSON('') is an error — which would turn every green run red.
+    if (judge && judge["timeout-minutes"] !== "${{ fromJSON(steps.solo-time.outputs.minutes || '1') }}") {
+      problems.push(`${name}: the judge step's limit is not solo-time's minutes, one when it said none`);
+    }
+    // Every leg names its count of unlisted names (SOLO_LEG) by an output the job declares: a leg left out would
+    // judge its names unseen by package-verification's bound.
+    const leg = judge?.env?.SOLO_LEG ?? "";
+    const legs = [{}];
+    for (const [key, values] of Object.entries(job.strategy?.matrix ?? {})) {
+      legs.splice(0, legs.length, ...legs.flatMap(at => [values].flat().map(value => ({ ...at, [key]: value }))));
+    }
+    const declared = Object.fromEntries(legs.map(at => {
+      const output = `unlisted-${leg.replace(/\$\{\{ matrix\.(\w+) \}\}/g, (_, key) => at[key])}`;
+      return [output, `\${{ steps.judge.outputs.${output} }}`];
+    }));
+    if (!leg || new Set(Object.keys(declared)).size !== legs.length ||
+        JSON.stringify(Object.entries(job.outputs ?? {}).filter(([key]) => key.startsWith("unlisted-")).sort()) !==
+        JSON.stringify(Object.entries(declared).sort())) {
+      problems.push(`${name}: its outputs are not one unlisted-<SOLO_LEG> count a leg`);
+    }
+    const guard = steps.at(-1);
+    if (guard.if !== "always()" || !/ci-solo-judge\.sh --guard "\$VERIFY" "\$JUDGE"$/.test(guard.run ?? "") ||
+        guard.env?.VERIFY !== "${{ steps.verify.outcome }}" || guard.env?.JUDGE !== "${{ steps.judge.outcome }}") {
+      problems.push(`${name}: its last step is not the guard over the verify and judge steps`);
+    }
+  }
+  return problems;
+};
+
+test("a red verify step passes only through a solo judgment that ran and passed", async () => {
+  const workflow = parse(await readFile(new URL("../.github/workflows/verify.yml", import.meta.url), "utf8"));
+  assert.deepEqual(soloJudgeProblems(workflow), []);
+  const judged = Object.keys(workflow.jobs).filter(name => workflow.jobs[name].steps?.some(step => step["continue-on-error"]));
+  assert.deepEqual(judged, ["verify", "zo-ide-verify"], "both test jobs judge their red recipes solo");
+  const mutated = (name, change) => {
+    const copy = structuredClone(workflow);
+    change(copy.jobs[name].steps);
+    return soloJudgeProblems(copy);
+  };
+  for (const name of judged) {
+    const at = (steps, id) => steps.findIndex(step => step.id === id);
+    const started = steps => steps.findIndex(step => String(step.run ?? "").includes("JOB_STARTED="));
+    const record = steps => steps.find(step => String(step.run ?? "").includes("ci-solo-judge.sh --record "));
+    const cases = {
+      "the job's start left out": steps => steps.splice(started(steps), 1),
+      "the job's start out of bash": steps => { delete steps[started(steps)].shell; },
+      "solo-time on a green verify step too": steps => { delete steps[at(steps, "solo-time")].if; },
+      "solo-time's minutes not written": steps => {
+        steps[at(steps, "solo-time")].run = steps[at(steps, "solo-time")].run.replace(' >> "$GITHUB_OUTPUT"', "");
+      },
+      "the record on success only": steps => { delete record(steps).if; },
+      "the record not told the judge step's outcome": steps => { delete record(steps).env.JUDGE; },
+      "the guard left out": steps => steps.pop(),
+      "the guard not last": steps => steps.push({ run: "true" }),
+      "the guard on success only": steps => { delete steps.at(-1).if; },
+      "the guard reading a misnamed judge step": steps => { steps.at(-1).env.JUDGE = "${{ steps.judgement.outcome }}"; },
+      "the judge step renamed": steps => { steps[at(steps, "judge")].id = "judgement"; },
+      "the judge step's limit read from a misnamed step": steps => {
+        steps[at(steps, "judge")]["timeout-minutes"] = "${{ fromJSON(steps.solo_time.outputs.minutes || '1') }}";
+      },
+      "the judge step's limit empty when solo-time said none": steps => {
+        steps[at(steps, "judge")]["timeout-minutes"] = "${{ fromJSON(steps.solo-time.outputs.minutes) }}";
+      },
+      "the judge step on another condition": steps => { steps[at(steps, "judge")].if = "steps.verify.outcome == 'cancelled'"; },
+      "a second verify step": steps => steps.splice(at(steps, "verify"), 0, { ...steps[at(steps, "verify")], id: "verify-again" }),
+      "another step forgiven": steps => { steps[0]["continue-on-error"] = true; },
+      "the verify step out of bash": steps => { delete steps[at(steps, "verify")].shell; },
+      "the guard out of bash": steps => { delete steps.at(-1).shell; },
+      "two legs one count": steps => { steps[at(steps, "judge")].env.SOLO_LEG = "${{ matrix.os }}"; },
+    };
+    for (const [change, edit] of Object.entries(cases)) {
+      assert.notDeepEqual(mutated(name, edit), [], `${name}: ${change} must be refused`);
+    }
+    const unseen = structuredClone(workflow);
+    delete unseen.jobs[name].outputs[Object.keys(unseen.jobs[name].outputs).at(-1)];
+    assert.notDeepEqual(soloJudgeProblems(unseen), [], `${name}: a leg with no output must be refused`);
+  }
 });

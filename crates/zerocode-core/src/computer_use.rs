@@ -5912,6 +5912,7 @@ fn validate_hotkey(key: &str) -> Result<(), String> {
 /// safety workflow; `--help` carries the vocabulary.
 #[must_use]
 pub fn usage() -> String {
+    const KEY_POSITION_HELP: &str = "    sends a key position through the active input source. With Korean input, Latin letter keys produce Hangul.";
     let text = [
         "zerocode-computer — inspect and operate local desktop apps",
         "  --background: macOS app/window-scoped input; no activation, shared pointer, clipboard or desktop fallback",
@@ -5940,7 +5941,13 @@ pub fn usage() -> String {
         "  zerocode-computer scroll --app <app> (--element-index N|--x X --y Y [--window-frame x,y,w,h]) --direction <up|down|left|right> [--json]",
         "  zerocode-computer drag --app <app> (--from-element-index N --to-element-index N|--from-x X --from-y Y --to-x X --to-y Y [--window-frame x,y,w,h]) [--json]",
         "  zerocode-computer type-text --app <app> (--text text|--text-stdin) [--json]",
+        "    In a grid that sheet-write cannot reach, send the whole value or formula, e.g. --text '=SUM(A1:A5)'. Use set-value for a writable field.",
+        "    Check the readback before press-key --app <app> --key Enter. Calc can accept a write and leave the cell empty.",
+        "    On value_mismatch or a refusal, treat the cell as unwritten.",
+        "    Do not retry its letters with press-key (see press-key --help for key positions). Try sheet-write on the file or open app document.",
+        "    If it cannot reach the cell and the person handed you the desktop, focus the cell editor and use type --foreground --text '=SUM(A1:A5)'. Otherwise use handoff.",
         "  zerocode-computer press-key --app <app> --key <key|modifier+key> [--json] (combinations run as hotkey)",
+        KEY_POSITION_HELP,
         "  zerocode-computer hotkey --app <app> --key <modifier+key> [--json]",
         "  zerocode-computer paste-text --app <app> (--text text|--text-stdin) [--json]",
         "  zerocode-computer set-value --app <app> --element-index N (--value text|--value-stdin) [--json]",
@@ -5955,7 +5962,9 @@ pub fn usage() -> String {
         "  zerocode-computer mouse-scroll --x X --y Y [--dx N] [--dy N] [--json]",
         "  zerocode-computer cursor-position [--json]",
         "  zerocode-computer key --key <key|modifier+key> [--json]",
+        KEY_POSITION_HELP,
         "  zerocode-computer hold-key --key <key> --ms N [--json]",
+        KEY_POSITION_HELP,
         "  zerocode-computer type (--text text|--text-stdin) [--json]",
         "  zerocode-computer wait --ms N [--settle] [--json]",
         "    --settle ends it once what the act before it painted has held still (a batch adds it to a wait after an act)",
@@ -11777,6 +11786,84 @@ mod tests {
             said.contains("the whole manual: zerocode-computer --help"),
             "{said}"
         );
+    }
+
+    #[test]
+    fn the_grid_example_writes_the_formula_as_text_and_only_presses_enter() {
+        let (_, fallback) = include_str!("../../../skills/computer-use/SKILL.md")
+            .split_once("- `empty_tree`:")
+            .expect("the grid fallback");
+        let grid = fallback.split("\n- ").next().unwrap();
+        let mut commands = grid
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("zerocode-computer "))
+            .map(|line| {
+                let argv =
+                    crate::launch::split_command_line(line).expect("the example's arguments");
+                parse_command(&argv).expect("a valid grid command")
+            });
+        for value in ["A6", "=SUM(A1:A5)"] {
+            let write = commands.next().expect("write the address or formula");
+            assert!(write.params["app"].is_string(), "name the grid's app");
+            let text = match write.method {
+                ComputerMethod::TypeText => &write.params["text"],
+                ComputerMethod::SetValue => &write.params["value"],
+                _ => panic!("send the whole address or formula as text"),
+            };
+            assert_eq!(text, value);
+            let confirm = commands.next().expect("confirm the write");
+            assert_eq!(confirm.params["app"], write.params["app"]);
+            assert_eq!(confirm.method, ComputerMethod::PressKey);
+            assert_eq!(confirm.params["key"], "Enter", "only press Enter");
+        }
+        assert!(commands.next().is_none());
+    }
+
+    #[test]
+    fn an_unwritten_grid_cell_is_never_retried_as_letter_keys() {
+        let skill = include_str!("../../../skills/computer-use/SKILL.md");
+        let grid = skill.split_once("- `empty_tree`:").unwrap().1;
+        let desktop = include_str!("../../../skills/computer-use/app-and-desktop.md");
+        let actions = desktop.split_once("## Actions").unwrap().1;
+        let help = usage_for("type-text").expect("type-text help");
+        for (place, text) in [
+            ("grid example", grid.split("\n- ").next().unwrap()),
+            ("desktop actions", actions.split("```").next().unwrap()),
+            ("type-text help", help.as_str()),
+        ] {
+            let (before, recovery) = text
+                .split_once("value_mismatch")
+                .unwrap_or_else(|| panic!("{place}: explain what to do after value_mismatch"));
+            assert!(
+                before.contains("sheet-write"),
+                "{place}: start with the table"
+            );
+            let (warning, routes) = recovery
+                .split_once("sheet-write")
+                .expect("try the file or app document");
+            assert!(
+                warning.contains("refus") && warning.contains("unwritten"),
+                "{place}"
+            );
+            assert!(
+                warning.split('.').any(|line| {
+                    line.to_ascii_lowercase().contains("do not") && line.contains("press-key")
+                }),
+                "{place}: rule out letter keys after a mismatch"
+            );
+            let (shared, otherwise) = routes
+                .split_once("type --foreground --text")
+                .expect("send the whole text");
+            assert!(
+                shared.contains("file") && shared.contains("document"),
+                "{place}"
+            );
+            assert!(
+                shared.contains("person") && shared.contains("cell editor"),
+                "{place}"
+            );
+            assert!(otherwise.contains("handoff"), "{place}: offer handoff");
+        }
     }
 
     #[test]

@@ -30,7 +30,10 @@ pub use check::{command_is_check_shaped, project_checks_in};
 pub use classify::classify_command;
 pub use parse::split_command_segments;
 use parse::{extract_first_command, extract_sudo_inner, strip_command_wrappers};
-pub use read_list::{branch_query, git_read_options, remote_query};
+pub use read_list::{
+    GIT_CONSTRAINED, GIT_DIFF_HELPERS_OFF, GIT_DIFF_VERBS, branch_query, git_read_options,
+    remote_query,
+};
 
 /// Result of validating a bash command before execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,24 +165,42 @@ fn find_uses_mutating_primary(command: &str) -> bool {
     })
 }
 
-/// Whether a read-only session may run `command`: every simple command in it
-/// — through `&&`, `;`, `|`, here-documents and subshells, read the way the
+/// Whether `command` is proven read-only: every simple command in it —
+/// through `&&`, `;`, `|`, here-documents and subshells, read the way the
 /// shell will run it — is a program, verb and options on the read-only list
-/// (`read_list`), with no `NAME=value` before it, no word the shell fills in
-/// at run time (`$X`, `$(…)`, a backtick) and no write redirection. Anything
+/// (`read_list`), with no `NAME=value` before it, no word, redirection target
+/// or here-document the shell fills in at run time (`$X`, `$(…)`, a backtick,
+/// `$((…))`, a `$'\x…'` escape), no here-document the shell may end or
+/// expand otherwise than it is read here, no line continuation outside
+/// quotes anywhere in it, and no write redirection. Anything
 /// else is refused, however harmless it looks: a list of what writes is never
-/// complete, so the list is of what only reads (t-132606).
+/// complete, so the list is of what only reads (t-132606). No git verb is on
+/// it.
 ///
 /// Corresponds to upstream `tools/BashTool/readOnlyValidation.ts`.
 #[must_use]
 pub fn read_only(command: &str) -> ValidationResult {
-    match read_only_refusal(command) {
+    validation(read_only_refusal(command, false))
+}
+
+/// What a read-only session may run: what [`read_only`] proves, or a report
+/// to the ledger — `zerocode-orc send`, `ask`, `reply` or `check` with the
+/// options a worker's report takes. A report writes the ledger, never a
+/// file, so it is not proven read-only; a read-only worker that could not
+/// report would only ever be heard as quiet (probe B1).
+#[must_use]
+pub fn read_only_or_report(command: &str) -> ValidationResult {
+    validation(read_only_refusal(command, true))
+}
+
+fn validation(refusal: Option<String>) -> ValidationResult {
+    match refusal {
         None => ValidationResult::Allow,
         Some(reason) => ValidationResult::Block { reason },
     }
 }
 
-fn read_only_refusal(command: &str) -> Option<String> {
+fn read_only_refusal(command: &str, reports: bool) -> Option<String> {
     // Very long commands are not worth proving safe: an attacker can pad a
     // mutating command past the point where a linear check stays reliable.
     if command.len() > MAX_ANALYZED_COMMAND_LEN {
@@ -199,6 +220,12 @@ fn read_only_refusal(command: &str) -> Option<String> {
     if read.overflowed {
         return Some(
             "Command substitutions nested too deep to read are not allowed in read-only mode"
+                .to_string(),
+        );
+    }
+    if read.continued {
+        return Some(
+            "The shell takes a line continuation outside quotes (a backslash at a line's end) out before it reads the command, which can join operators and words otherwise than they read here, so the command cannot be verified and is not allowed in read-only mode"
                 .to_string(),
         );
     }
@@ -230,12 +257,34 @@ fn read_only_refusal(command: &str) -> Option<String> {
                 "'${name}' is filled in by the shell when it runs, so the command cannot be verified and is not allowed in read-only mode"
             ));
         }
-        let words: Vec<(&str, bool)> = simple
+        if let Some(word) = simple.words.iter().find(|word| word.unread) {
+            return Some(format!(
+                "'{}' holds letters the shell decodes when it runs ($'\\x…', $\"…\"), so the command cannot be verified and is not allowed in read-only mode",
+                word.text
+            ));
+        }
+        if simple.filled {
+            return Some(
+                "What a redirection, here-string or here-document reads is filled in by the shell when it runs, so the command cannot be verified and is not allowed in read-only mode"
+                    .to_string(),
+            );
+        }
+        if simple.here_unread {
+            return Some(
+                "The shell may end or expand a here-document otherwise than it reads here (a $ or a backtick in its end word, a body line ending in a backslash, a carriage return), so the command cannot be verified and is not allowed in read-only mode"
+                    .to_string(),
+            );
+        }
+        let words: Vec<read_list::Arg<'_>> = simple
             .words
             .iter()
-            .map(|word| (word.text.as_str(), word.glob))
+            .map(|word| read_list::Arg {
+                text: word.text.as_str(),
+                glob: word.glob,
+                splits: word.splits,
+            })
             .collect();
-        if let Some(reason) = read_list::refusal(&words) {
+        if let Some(reason) = read_list::refusal(&words, reports) {
             return Some(reason);
         }
     }
@@ -252,8 +301,8 @@ pub fn proven_read_only(command: &str) -> bool {
 }
 
 /// Git subcommands the intent table calls reading ([`classify_command`]).
-/// The read-only proof does not lean on it: it reads git by the read-only
-/// list (`read_list`), which holds fewer — not `config`, `stash` or `fetch`.
+/// The read-only proof does not lean on it: the read-only list (`read_list`)
+/// holds no git verb (t-132606).
 const GIT_READ_ONLY_SUBCOMMANDS: &[&str] = &[
     "status",
     "log",

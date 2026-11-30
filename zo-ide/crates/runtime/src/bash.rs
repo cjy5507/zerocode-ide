@@ -39,6 +39,15 @@ pub struct BashCommandInput {
     /// JSON schema — injected server-side after deserialization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<std::path::PathBuf>,
+    /// Set by the tool, never by the model (`serde(skip)`), for a command it
+    /// proved: one the read-only rule allows in a session below full access,
+    /// or the inspection shell's query. It then runs as it was read
+    /// (t-132606, `RunAsRead`): in a shell started with no start-up file,
+    /// on a `PATH` outside the folders the session writes in, with no
+    /// start-up code or `rg` options its environment names — so the programs
+    /// it runs are the ones it was read with.
+    #[serde(skip)]
+    pub run_as_allowed: bool,
 }
 
 /// How a command ended, as [`BashCommandOutput::return_code_interpretation`]
@@ -261,6 +270,7 @@ mod transport_tests {
             command:format!("printf 'execution\\n' >> {count}; cat {reply}"), timeout:Some(5_000),
             description:None, run_in_background:None,
             cwd:Some(directory.to_path_buf()),
+            run_as_allowed: false,
         }).unwrap()
     }
 
@@ -852,7 +862,7 @@ pub fn execute_bash_with_tasks(
     let background = tasks.map(TaskRegistry::reach);
 
     if input.run_in_background.unwrap_or(false) {
-        let mut command = prepare_command(&input.command, &cwd, &sandbox_status, false)?;
+        let mut command = prepare_command(&input.command, &cwd, &sandbox_status, false, input.run_as_allowed)?;
 
         // Registry-integrated path: the background run becomes a real task so
         // `TaskOutput`/`TaskGet`/`TaskStop` work on it.
@@ -1025,7 +1035,7 @@ async fn execute_bash_async(
     owner_session: Option<String>,
     held_output_scope: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> io::Result<BashCommandOutput> {
-    let mut command = prepare_tokio_command(&input.command, &cwd, &sandbox_status, true)?;
+    let mut command = prepare_tokio_command(&input.command, &cwd, &sandbox_status, true, input.run_as_allowed)?;
 
     // Stream stdout/stderr instead of `command.output()` (which buffers the
     // entire payload before we get a chance to truncate). With unbounded
@@ -1373,6 +1383,88 @@ fn cached_settings_env(cwd: &std::path::Path) -> &'static BTreeMap<String, Strin
     })
 }
 
+/// How a command the tool proved runs ([`BashCommandInput::run_as_allowed`],
+/// t-132606): the programs it was read with, and no code it was not.
+///
+/// - A shell found on [`Self::path`], started with no start-up file
+///   ([`crate::sandbox::plain_shell_args`]): a profile's function or alias
+///   (`cat() {…}`, even an `unset() {…}`) and its `PATH` never reach it.
+/// - `PATH` cut to absolute folders outside the ones the session writes in
+///   ([`crate::sandbox::path_outside`]): a `cat` the session wrote into its
+///   own folder, or into one `PATH` names by its absolute path, is not the
+///   one it runs. With no folder left it does not run.
+/// - Out of its environment, what names code the shell or a program runs
+///   beside the command ([`Self::KEPT_OUT`], and exported functions).
+struct RunAsRead {
+    shell: std::path::PathBuf,
+    path: std::ffi::OsString,
+}
+
+impl RunAsRead {
+    /// `BASH_ENV` and `ENV` name a file a shell runs before the command, and
+    /// `RIPGREP_CONFIG_PATH` options `rg` reads beside the ones it was proven
+    /// with (`--pre` runs a program on every file it searches).
+    const KEPT_OUT: [&'static str; 3] = ["BASH_ENV", "ENV", "RIPGREP_CONFIG_PATH"];
+
+    /// The shell and `PATH` for a command run as read in `cwd`, from the
+    /// `PATH` the command would otherwise get (the settings', else the one
+    /// that reaches the ledger's command, else this process's), or why it
+    /// cannot run.
+    fn in_folder(cwd: &std::path::Path) -> io::Result<Self> {
+        let given = cached_settings_env(cwd)
+            .get("PATH")
+            .map(std::ffi::OsString::from)
+            .or_else(|| orchestration_path().cloned())
+            .or_else(|| env::var_os("PATH"))
+            .unwrap_or_default();
+        let mut written = vec![cwd.to_path_buf()];
+        written.extend(crate::file_ops::additional_workspace_roots());
+        let refused = |what: &str| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("not run: a command proven read-only runs only programs found outside the folders this session writes in, and PATH holds {what}"),
+            )
+        };
+        let path = crate::sandbox::path_outside(&given, &written)
+            .ok_or_else(|| refused("no folder outside them"))?;
+        let shell = crate::sandbox::shell_on(&path).ok_or_else(|| refused("no shell outside them"))?;
+        Ok(Self { shell, path })
+    }
+
+    /// What its shell is started with, for `command`.
+    fn shell_args(&self, command: &str) -> Vec<String> {
+        crate::sandbox::plain_shell_args(&self.shell, command)
+    }
+
+    /// A sandbox launcher's arguments with its shell and the shell's
+    /// arguments made this one's: the launcher ends in [`crate::sandbox::tool_shell`]
+    /// and its arguments.
+    fn launcher_args(&self, launcher: Vec<String>, command: &str) -> Vec<String> {
+        let mut args: Vec<String> = launcher
+            .into_iter()
+            .take_while(|arg| arg.as_str() != crate::sandbox::tool_shell())
+            .collect();
+        args.push(self.shell.to_string_lossy().into_owned());
+        args.extend(self.shell_args(command));
+        args
+    }
+
+    /// The names it keeps out of the environment: [`Self::KEPT_OUT`], and
+    /// every exported function (`BASH_FUNC_name%%`) in this process's
+    /// environment or the settings'.
+    fn kept_out(cwd: &std::path::Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<std::ffi::OsString> =
+            Self::KEPT_OUT.into_iter().map(std::ffi::OsString::from).collect();
+        names.extend(
+            env::vars_os()
+                .map(|(name, _)| name)
+                .chain(cached_settings_env(cwd).keys().map(std::ffi::OsString::from))
+                .filter(|name| name.to_string_lossy().starts_with("BASH_FUNC_")),
+        );
+        names
+    }
+}
+
 /// `PATH` for a shell child, reaching the window's installed ledger command
 /// (`zerocode-orc`) when nothing put its folder on this process's `PATH`: an
 /// agent typed into a plain shell pane is granted its team by file, and that
@@ -1450,26 +1542,41 @@ fn harden_noninteractive_tokio(prepared: &mut TokioCommand) {
     prepared.stdin(Stdio::null());
 }
 
+/// `command` prepared to run in `cwd` under the sandbox `sandbox_status`
+/// asks for; `as_read` runs it as a command the tool proved ([`RunAsRead`]).
 fn prepare_command(
     command: &str,
     cwd: &std::path::Path,
     sandbox_status: &SandboxStatus,
     create_dirs: bool,
+    as_read: bool,
 ) -> io::Result<Command> {
     fail_closed_if_sandbox_unavailable(sandbox_status)?;
+    let read = as_read.then(|| RunAsRead::in_folder(cwd)).transpose()?;
     if create_dirs {
         prepare_sandbox_dirs(cwd);
     }
 
     let mut prepared = if let Some(launcher) = wrap_sandbox_command(command, cwd, sandbox_status) {
         let mut prepared = Command::new(launcher.program);
-        prepared.args(launcher.args);
+        match &read {
+            Some(read) => prepared.args(read.launcher_args(launcher.args, command)),
+            None => prepared.args(launcher.args),
+        };
         prepared.current_dir(cwd);
         prepared.envs(launcher.env);
         prepared
     } else {
-        let mut prepared = Command::new(crate::sandbox::tool_shell());
-        prepared.args(crate::sandbox::tool_shell_args(command)).current_dir(cwd);
+        let mut prepared = if let Some(read) = &read {
+            let mut prepared = Command::new(&read.shell);
+            prepared.args(read.shell_args(command));
+            prepared
+        } else {
+            let mut prepared = Command::new(crate::sandbox::tool_shell());
+            prepared.args(crate::sandbox::tool_shell_args(command));
+            prepared
+        };
+        prepared.current_dir(cwd);
         if sandbox_status.home_tmp_redirected {
             let (home, tmp) = sandbox_scratch_dirs(cwd);
             prepared.env("HOME", home);
@@ -1491,29 +1598,49 @@ fn prepare_command(
     // settings.env can't re-open the /dev/tty prompt that corrupts the TUI.
     prepared.envs(cached_settings_env(cwd));
     harden_noninteractive_std(&mut prepared);
+    if let Some(read) = read {
+        for name in RunAsRead::kept_out(cwd) {
+            prepared.env_remove(name);
+        }
+        prepared.env("PATH", read.path);
+    }
     Ok(prepared)
 }
 
+/// [`prepare_command`] for the foreground's `tokio` run.
 fn prepare_tokio_command(
     command: &str,
     cwd: &std::path::Path,
     sandbox_status: &SandboxStatus,
     create_dirs: bool,
+    as_read: bool,
 ) -> io::Result<TokioCommand> {
     fail_closed_if_sandbox_unavailable(sandbox_status)?;
+    let read = as_read.then(|| RunAsRead::in_folder(cwd)).transpose()?;
     if create_dirs {
         prepare_sandbox_dirs(cwd);
     }
 
     let mut prepared = if let Some(launcher) = wrap_sandbox_command(command, cwd, sandbox_status) {
         let mut prepared = TokioCommand::new(launcher.program);
-        prepared.args(launcher.args);
+        match &read {
+            Some(read) => prepared.args(read.launcher_args(launcher.args, command)),
+            None => prepared.args(launcher.args),
+        };
         prepared.current_dir(cwd);
         prepared.envs(launcher.env);
         prepared
     } else {
-        let mut prepared = TokioCommand::new(crate::sandbox::tool_shell());
-        prepared.args(crate::sandbox::tool_shell_args(command)).current_dir(cwd);
+        let mut prepared = if let Some(read) = &read {
+            let mut prepared = TokioCommand::new(&read.shell);
+            prepared.args(read.shell_args(command));
+            prepared
+        } else {
+            let mut prepared = TokioCommand::new(crate::sandbox::tool_shell());
+            prepared.args(crate::sandbox::tool_shell_args(command));
+            prepared
+        };
+        prepared.current_dir(cwd);
         if sandbox_status.home_tmp_redirected {
             let (home, tmp) = sandbox_scratch_dirs(cwd);
             prepared.env("HOME", home);
@@ -1531,6 +1658,12 @@ fn prepare_tokio_command(
     // User settings.env first (see `prepare_command`): safety hardening wins.
     prepared.envs(cached_settings_env(cwd));
     harden_noninteractive_tokio(&mut prepared);
+    if let Some(read) = read {
+        for name in RunAsRead::kept_out(cwd) {
+            prepared.env_remove(name);
+        }
+        prepared.env("PATH", read.path);
+    }
     // Make the child its own process-group leader so a timeout/cancel can signal
     // the whole tree (`kill -- -pgid`), not just the direct child. Without this,
     // `kill_on_drop` SIGKILLs only the `sh`/`unshare` pid and any backgrounded
@@ -2051,6 +2184,7 @@ mod tests {
             description: None,
             run_in_background: Some(false),
             cwd: None,
+            run_as_allowed: false,
         }
     }
 
@@ -2141,6 +2275,7 @@ mod tests {
             description: None,
             run_in_background: Some(false),
             cwd: None,
+            run_as_allowed: false,
         }
     }
 
@@ -2967,6 +3102,7 @@ mod tests {
             description: None,
             run_in_background: Some(false),
             cwd: None,
+            run_as_allowed: false,
         })
         .expect("bash command should execute");
 
@@ -2999,6 +3135,7 @@ mod tests {
             description: None,
             run_in_background: Some(false),
             cwd: Some(canonical.clone()),
+            run_as_allowed: false,
         })
         .expect("bash command should execute");
         let reported = std::path::PathBuf::from(output.stdout.trim());
@@ -3024,6 +3161,7 @@ mod tests {
             description: None,
             run_in_background: Some(false),
             cwd: None,
+            run_as_allowed: false,
         })
         .expect("bash command should execute");
         assert_eq!(
@@ -3043,6 +3181,7 @@ mod tests {
             description: None,
             run_in_background: Some(false),
             cwd: None,
+            run_as_allowed: false,
         })
         .expect("bash command should execute");
         assert_eq!(output.stdout, "1", "a child of the shell tool must carry {TOOL_CHILD_ENV}");
@@ -3069,12 +3208,12 @@ mod tests {
                 .collect::<std::collections::HashSet<_>>()
         };
         let sync_removed = removed_keys(
-            super::prepare_command("true", &workspace, &status, false)
+            super::prepare_command("true", &workspace, &status, false, false)
                 .expect("prepare sync command")
                 .get_envs(),
         );
         let tokio_removed = removed_keys(
-            super::prepare_tokio_command("true", &workspace, &status, false)
+            super::prepare_tokio_command("true", &workspace, &status, false, false)
                 .expect("prepare tokio command")
                 .as_std()
                 .get_envs(),
@@ -3113,6 +3252,7 @@ mod tests {
             description: None,
             run_in_background: Some(false),
             cwd: None,
+            run_as_allowed: false,
         });
         match previous {
             Some(value) => std::env::set_var("ZO_TODO_STORE", value),
@@ -3137,6 +3277,7 @@ mod tests {
             description: None,
             run_in_background: Some(false),
             cwd: None,
+            run_as_allowed: false,
         })
         .expect("bash command should execute");
         assert!(!output.interrupted, "stdin EOF must not hang the command");
@@ -3161,6 +3302,7 @@ mod tests {
             description: None,
             run_in_background: Some(false),
             cwd: Some(workspace.path().to_path_buf()),
+            run_as_allowed: false,
         });
         match previous_config_home {
             Some(value) => std::env::set_var("ZO_CONFIG_HOME", value),
@@ -3238,7 +3380,7 @@ mod tests {
             ..SandboxStatus::default()
         };
 
-        let result = super::prepare_command("printf 'ran' > marker", &workspace, &status, false);
+        let result = super::prepare_command("printf 'ran' > marker", &workspace, &status, false, false);
         let marker_exists = marker.exists();
         let _ = std::fs::remove_dir_all(&workspace);
 
@@ -3271,6 +3413,7 @@ mod tests {
             description: None,
             run_in_background: Some(false),
             cwd: None,
+            run_as_allowed: false,
         })
         .expect("bash command should execute inside runtime");
 
@@ -3308,6 +3451,7 @@ mod tests {
             description: None,
             run_in_background: Some(false),
             cwd: Some(std::env::temp_dir()),
+            run_as_allowed: false,
         })
         .expect("bash command should execute");
         assert!(output.interrupted, "command should have timed out");
@@ -3405,7 +3549,7 @@ mod tests {
         // The fallback (non-Linux / no namespaces) path redirects HOME/TMPDIR
         // via env vars; assert those point outside the workspace.
         let command =
-            super::prepare_command("printf hi > \"$HOME/marker\"", &workspace, &status, true)
+            super::prepare_command("printf hi > \"$HOME/marker\"", &workspace, &status, true, false)
                 .expect("sandbox env fallback without fallback reason should prepare");
         let home = command
             .get_envs()
@@ -3856,6 +4000,7 @@ mod truncation_tests {
             description: None,
             run_in_background: Some(false),
             cwd: None,
+            run_as_allowed: false,
         })
         .expect("bash runs");
         let path = output.raw_output_path.clone().expect("a spill path");

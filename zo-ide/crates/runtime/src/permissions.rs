@@ -187,6 +187,73 @@ impl ReadOnlyHold {
     }
 }
 
+/// A refusal of the deep gate's PLAN/VERIFY phase, told again from its words
+/// (t-132606). The phase runs read-only and delegates nothing whatever the
+/// session's mode, in a held turn too, so — as with a [`ReadOnlyHold`] — no
+/// permission change lifts it: neither a repeat of the refusal nor the
+/// person's line may send anyone to change permissions or to `/permissions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PhaseRefusal {
+    /// A call the phase's read-only mode does not run
+    /// ([`PermissionPolicy::begin_phase_clamp`]).
+    ReadOnly,
+    /// A delegating tool the phase forbids outright
+    /// ([`PermissionPolicy::begin_phase_tool_block`]).
+    Delegation,
+}
+
+impl PhaseRefusal {
+    const ALL: [Self; 2] = [Self::ReadOnly, Self::Delegation];
+
+    /// The refusal's words that name the phase, by which [`Self::named_in`]
+    /// tells it again from the refusal alone.
+    const fn cause(self) -> &'static str {
+        match self {
+            Self::ReadOnly => {
+                "This block comes from the architect PLAN/VERIFY phase, which runs read-only by \
+                 design"
+            }
+            Self::Delegation => {
+                "Permission audit: this is a phase restriction, NOT the session permission mode"
+            }
+        }
+    }
+
+    /// The phase refusal a refusal's words name, if any.
+    #[must_use]
+    pub(crate) fn named_in(reason: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|refusal| reason.contains(refusal.cause()))
+    }
+
+    /// The one line the person sees for the first call the phase's read-only
+    /// mode refuses. A delegation the phase blocks keeps its warning line,
+    /// without the `/permissions` hint.
+    #[must_use]
+    pub(crate) fn skipped_line(tool_name: &str, required: &str) -> String {
+        format!(
+            "read-only PLAN/VERIFY phase skipped '{tool_name}' (needs {required}) \u{00b7} the \
+             phase only reads"
+        )
+    }
+
+    /// The sentence a repeated refusal of the same class ends with.
+    #[must_use]
+    pub(crate) const fn on_repeat(self) -> &'static str {
+        match self {
+            Self::ReadOnly => {
+                "The architect PLAN/VERIFY phase runs read-only whatever the session permission \
+                 mode is: finish this phase's plan/analysis output and do not ask the user to \
+                 change permissions."
+            }
+            Self::Delegation => {
+                "The architect PLAN/VERIFY phase delegates nothing whatever the session \
+                 permission mode is: do the work inline and do not ask the user to change \
+                 permissions."
+            }
+        }
+    }
+}
+
 /// A [`ReadOnlyHold`] in force, with the session mode it holds below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HeldMode {
@@ -198,9 +265,9 @@ struct HeldMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionPolicy {
     active_mode: PermissionMode,
-    /// The stronger session mode saved while a deep-gate PLAN/VERIFY sub-turn
-    /// temporarily downgrades `active_mode` (see [`Self::begin_phase_clamp`]).
-    /// Lets mode-based denial text name the phase clamp instead of
+    /// The session mode saved while a deep-gate PLAN/VERIFY sub-turn holds
+    /// `active_mode` at read-only (see [`Self::begin_phase_clamp`]), whatever
+    /// that mode is. Lets denial text name the phase instead of
     /// misattributing the restriction to the user's permission mode.
     phase_clamp_base: Option<PermissionMode>,
     /// The hold an unattended turn runs under and the session mode it holds
@@ -398,16 +465,14 @@ impl PermissionPolicy {
         std::mem::replace(&mut self.active_mode, mode)
     }
 
-    /// Swap in a temporarily downgraded sub-turn mode (deep-gate PLAN/VERIFY),
-    /// remembering a stronger base mode so mode-based denials can name the
-    /// phase clamp instead of telling the model to ask the user for a
-    /// permission the session already has. Returns the prior mode for
-    /// [`Self::end_phase_clamp`].
+    /// Swap in the read-only mode of a deep-gate PLAN/VERIFY sub-turn — the
+    /// only caller — remembering the session's mode, whatever it is, so every
+    /// denial in the phase names the phase instead of telling the model to
+    /// ask the user for a permission change no mode would grant there
+    /// (t-132606). Returns the prior mode for [`Self::end_phase_clamp`].
     pub fn begin_phase_clamp(&mut self, mode: PermissionMode) -> PermissionMode {
         let saved = std::mem::replace(&mut self.active_mode, mode);
-        if saved != mode && saved.satisfies(mode) {
-            self.phase_clamp_base = Some(saved);
-        }
+        self.phase_clamp_base = Some(saved);
         saved
     }
 
@@ -484,10 +549,10 @@ impl PermissionPolicy {
                 format!(
                     "tool '{shown}' is unavailable during this architect phase: the \
                      PLAN/VERIFY legs must reason for themselves and must not delegate. \
-                     Permission audit: this is a phase restriction, NOT the session \
-                     permission mode — do the work inline in this turn instead of spawning \
+                     {cause} — do the work inline in this turn instead of spawning \
                      anything, and it becomes available again once the phase ends.",
                     shown = wire_tool_name(tool_name),
+                    cause = PhaseRefusal::Delegation.cause(),
                 )
             })
     }
@@ -1097,16 +1162,28 @@ fn permission_audit_reason(reason: String, mode_audit: ModeAudit) -> String {
         audit.push_str(" To allow explicitly, remove or change the matching permission deny rule.");
     } else if reason.contains("ask rule") {
         audit.push_str(" To allow explicitly, approve the prompt in the TUI or change the matching permission ask rule.");
-    } else if phase_clamp_base.is_some_and(|base| base.satisfies(required_mode)) {
-        // The restriction is a temporary sub-turn clamp, not the user's mode:
-        // steer the model back to finishing the phase instead of sending it
-        // off to request a permission the session already has.
+    } else if let Some(base) = phase_clamp_base {
+        // The restriction is the PLAN/VERIFY phase, which runs read-only
+        // whatever the session's mode: steer the model back to finishing the
+        // phase, never off to request a permission (t-132606) — no mode
+        // change lifts the phase, and in a workspace-write session the advice
+        // named `/permissions danger-full-access` for a read the phase refuses.
+        audit.push(' ');
+        audit.push_str(PhaseRefusal::ReadOnly.cause());
+        if base.satisfies(required_mode) {
+            audit.push_str(
+                " — NOT from the session permission mode, which already allows this call. \
+                 Mutating tools come back automatically in the implementation phase.",
+            );
+        } else {
+            audit.push_str(
+                " whatever the session permission mode is: no permission change lifts it \
+                 while the phase runs.",
+            );
+        }
         audit.push_str(
-            " This block comes from the architect PLAN/VERIFY phase, which runs read-only by \
-             design — NOT from the session permission mode, which already allows this call. \
-             Mutating tools come back automatically in the implementation phase. Finish this \
-             phase's plan/analysis output; do not retry this call in this phase and do not \
-             ask the user to change permissions.",
+            " Finish this phase's plan/analysis output; do not retry this call in this phase \
+             and do not ask the user to change permissions.",
         );
     } else if let Some(held) =
         read_only_hold.filter(|_| !current_mode.satisfies(required_mode))
@@ -1800,15 +1877,16 @@ mod tests {
     }
 
     /// The screenshot regression: a read-only session must run provably
-    /// read-only bash (`git log`, `echo`, …) instead of hitting the static
+    /// read-only bash (`ls`, `echo`, …) instead of hitting the static
     /// tool-level `DangerFullAccess` wall before the classifier is consulted.
+    /// No git verb is provably read-only (t-132606).
     #[test]
     fn read_only_mode_allows_provably_read_only_bash() {
         let policy = PermissionPolicy::new(PermissionMode::ReadOnly)
             .with_tool_requirement("bash", PermissionMode::DangerFullAccess);
 
         for input in [
-            r#"{"command":"git log --oneline -50 && echo '=== status ===' && git status --short"}"#,
+            r#"{"command":"ls -la && echo '=== status ===' && wc -l notes.md"}"#,
             r#"{"command":"grep -r 'route hint' crates"}"#,
         ] {
             assert_eq!(
@@ -1829,7 +1907,7 @@ mod tests {
 
         for tool in ["Bash", "BASH"] {
             assert_eq!(
-                policy.authorize(tool, r#"{"command":"git status --short"}"#, None),
+                policy.authorize(tool, r#"{"command":"ls -la"}"#, None),
                 PermissionOutcome::Allow,
                 "{tool}: a read-only-safe command must pass"
             );
@@ -1921,10 +1999,11 @@ mod tests {
 
     #[test]
     fn temporary_allow_rule_permits_matching_read_only_bash_under_read_only() {
-        // Reproduces the /goal·/loop PLAN/VERIFY denial: bash requires
-        // DangerFullAccess, so under ReadOnly it is denied — until a scoped
-        // read-only allow rule is injected, which permits the matching command
-        // while leaving non-matching (write) bash denied.
+        // bash requires DangerFullAccess, so under ReadOnly it is denied —
+        // until a scoped allow rule is injected, which permits the matching
+        // command while leaving non-matching (write) bash denied. (A deep
+        // PLAN/VERIFY phase injects none since t-132606: it runs only what
+        // the read-only proof proves.)
         let mut policy = PermissionPolicy::new(PermissionMode::ReadOnly)
             .with_tool_requirement("bash", PermissionMode::DangerFullAccess);
 
@@ -1960,11 +2039,12 @@ mod tests {
 
     #[test]
     fn temporary_allow_rule_permits_typed_cargo_action_under_read_only() {
-        // The deep VERIFY/PLAN denial of the shell-free `Cargo` typed tool: it
-        // requires WorkspaceWrite (writes `target/`), so under a downgraded
-        // ReadOnly phase it is denied — until a scoped `Cargo(<verb>)` allow
-        // rule is injected. Its subject is the discrete `action` verb, so a
-        // per-verb rule targets one subcommand and leaves write verbs gated.
+        // The shell-free `Cargo` typed tool requires WorkspaceWrite (writes
+        // `target/`), so under ReadOnly it is denied — until a scoped
+        // `Cargo(<verb>)` allow rule is injected. Its subject is the discrete
+        // `action` verb, so a per-verb rule targets one subcommand and leaves
+        // write verbs gated. (A deep PLAN/VERIFY phase injects none since
+        // t-132606: cargo can run a build script, a proc-macro or a test.)
         let mut policy = PermissionPolicy::new(PermissionMode::ReadOnly)
             .with_tool_requirement("Cargo", PermissionMode::WorkspaceWrite);
 
@@ -2084,6 +2164,82 @@ mod tests {
             }
             PermissionOutcome::Allow => panic!("bash should be denied under read-only"),
         }
+    }
+
+    /// A PLAN/VERIFY phase refuses what it does not run without asking, and
+    /// its refusal names the phase whatever the session's mode (t-132606):
+    /// a workspace-write session's phase sent the model off to ask for
+    /// `/permissions danger-full-access` to run a read the phase refuses, and
+    /// a read-only, prompt or allow session's phase did the same. No cargo
+    /// command runs there, whatever its verb — the phase has no cargo
+    /// exception — and every mode's own rules decide again once it ends.
+    #[test]
+    fn a_read_only_phase_refuses_unasked_and_names_itself_in_every_session_mode() {
+        let calls = [
+            ("bash", r#"{"command":"git status"}"#),
+            ("bash", r#"{"command":"cargo test -p x"}"#),
+            ("bash", r#"{"command":"cargo check"}"#),
+            ("bash", r#"{"command":"cargo fmt --all -- --check"}"#),
+            ("Cargo", r#"{"action":"test"}"#),
+            ("write_file", r#"{"path":"a.rs","content":"x"}"#),
+        ];
+        let mut ran = Vec::new();
+        let mut asked = Vec::new();
+        let mut wrong = Vec::new();
+        for base in [
+            PermissionMode::ReadOnly,
+            PermissionMode::WorkspaceWrite,
+            PermissionMode::DangerFullAccess,
+            PermissionMode::Prompt,
+            PermissionMode::Allow,
+        ] {
+            let mut policy = PermissionPolicy::new(base)
+                .with_tool_requirement("bash", PermissionMode::DangerFullAccess)
+                .with_tool_requirement("Cargo", PermissionMode::WorkspaceWrite)
+                .with_tool_requirement("write_file", PermissionMode::WorkspaceWrite);
+            let saved = policy.begin_phase_clamp(PermissionMode::ReadOnly);
+            for (tool, input) in calls {
+                let mut prompter = RecordingPrompter {
+                    seen: Vec::new(),
+                    allow: true,
+                };
+                match policy.authorize(tool, input, Some(&mut prompter)) {
+                    PermissionOutcome::Allow => ran.push((base, input)),
+                    PermissionOutcome::Deny { reason } => {
+                        if !reason.contains("architect PLAN/VERIFY phase")
+                            || !reason.contains("do not ask the user to change permissions")
+                            || reason.contains("/permissions")
+                            || reason.contains("--permission-mode")
+                        {
+                            wrong.push((base, input, reason));
+                        }
+                    }
+                }
+                if !prompter.seen.is_empty() {
+                    asked.push((base, input));
+                }
+            }
+            policy.end_phase_clamp(saved);
+            assert_eq!(policy.active_mode(), base, "the phase's end restores the mode");
+        }
+        assert!(ran.is_empty(), "a read-only phase ran these: {ran:?}");
+        assert!(asked.is_empty(), "a read-only phase asked about these: {asked:?}");
+        assert!(
+            wrong.is_empty(),
+            "these phase refusals did not name the phase, or sent the model to change permissions: {wrong:#?}"
+        );
+
+        // Outside a phase, a workspace-write session asks about git again.
+        let mut policy = PermissionPolicy::new(PermissionMode::WorkspaceWrite)
+            .with_tool_requirement("bash", PermissionMode::DangerFullAccess);
+        let saved = policy.begin_phase_clamp(PermissionMode::ReadOnly);
+        policy.end_phase_clamp(saved);
+        let mut prompter = RecordingPrompter {
+            seen: Vec::new(),
+            allow: false,
+        };
+        let _ = policy.authorize("bash", r#"{"command":"git status"}"#, Some(&mut prompter));
+        assert_eq!(prompter.seen.len(), 1, "after the phase the session's mode decides again");
     }
 
     /// t-117004: a `/goal` or `/loop` run started without `--allow-writes`

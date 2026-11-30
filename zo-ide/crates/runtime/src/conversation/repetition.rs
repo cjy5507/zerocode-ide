@@ -1333,15 +1333,23 @@ where
             .and_modify(|count| *count += 1)
             .or_insert(1);
         if *count <= 1 {
-            body
-        } else if let Some(hold) = crate::permissions::ReadOnlyHold::named_in(&body) {
-            // An unattended run's hold, which a mode change would not lift
-            // (t-117004): the repeat keeps naming it.
+            return body;
+        }
+        // A refusal no mode change lifts keeps naming its cause on a repeat:
+        // the architect PLAN/VERIFY phase's, whatever the session's mode and
+        // in a held turn too (t-132606), or an unattended run's hold
+        // (t-117004). The phase comes first, as in the refusal's own words.
+        let lifts_nothing = crate::permissions::PhaseRefusal::named_in(&body)
+            .map(crate::permissions::PhaseRefusal::on_repeat)
+            .or_else(|| {
+                crate::permissions::ReadOnlyHold::named_in(&body)
+                    .map(crate::permissions::ReadOnlyHold::on_repeat)
+            });
+        if let Some(on_repeat) = lifts_nothing {
             format!(
                 "denied — same permission class as an earlier `{shown}` denial this turn \
                  (occurrence #{count}; {class}). This denial is deterministic: do not retry \
-                 the class. {}",
-                hold.on_repeat(),
+                 the class. {on_repeat}",
                 shown = core_types::tool_names::wire_tool_name(tool_name),
             )
         } else {

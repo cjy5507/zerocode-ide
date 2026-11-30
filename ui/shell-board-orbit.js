@@ -2019,6 +2019,7 @@ function wireAgentOrbitStage(state) {
   const hold = (hovered) => {
     if (hovered !== undefined) state.hovered = hovered;
     state.holdTarget = state.hovered || state.focused ? 0 : 1;
+    if (!agentOrbitEasing(state)) state.hold = state.holdTarget;
     agentOrbitWake();
   };
   host.onclick = (event) => {
@@ -2380,6 +2381,13 @@ function agentOrbitMoving(state) {
   const camera = state.camera;
   return state.dirty || state.pulsing || state.hold !== state.holdTarget
     || camera.turning !== 0 || camera.tilting !== 0 || (state.hold > 0 && (camera.spin || state.flowing));
+}
+
+/* 멈춤이 줄일 움직임이 있는가: 도는 카메라, 미끄러짐, 흐름, 막 끝난 로봇의 뜀. 없는 판의 멈춤은
+ * 그림 없이 바로 선다 — 바뀌지 않는 그림을 청하지 않는다(t-136469). */
+function agentOrbitEasing(state) {
+  const camera = state.camera;
+  return camera.spin || camera.turning !== 0 || camera.tilting !== 0 || state.flowing || state.pulsing;
 }
 
 /* 보이는 판마다: 움직일 판이면 박자를 걸고, 움직임을 줄인 판이면 바뀐 것이 있을
@@ -3083,8 +3091,9 @@ function agentOrbitDraw(state, step, stamp, { still = false } = {}) {
   if (!inks || !state.scene || state.width <= 0 || state.height <= 0 || !state.bounds) return;
   const scene = state.scene;
   const { renderer, bloom } = state.gl;
-  /* 멈춤은 곧게 줄어 `holdMs`에 정확히 선다 — 지수로 다가가면 끝내 조금씩 흐른다. */
-  const ramp = still ? 1 : step / ORBIT.holdMs;
+  /* 멈춤은 곧게 줄어 `holdMs`에 정확히 선다 — 지수로 다가가면 끝내 조금씩 흐른다. 줄일 움직임이
+   * 다 선 판(미끄러짐이 멈춤 도중에 끝남)은 이 장에서 선다. */
+  const ramp = still || !agentOrbitEasing(state) ? 1 : step / ORBIT.holdMs;
   state.hold = state.holdTarget < state.hold
     ? Math.max(state.holdTarget, state.hold - ramp) : Math.min(state.holdTarget, state.hold + ramp);
   const sim = still ? 0 : step * state.hold;

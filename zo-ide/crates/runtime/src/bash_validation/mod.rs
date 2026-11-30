@@ -28,8 +28,8 @@ use zerocode_core::shell_rule::parse::strip_command_wrappers;
 #[cfg(test)]
 use zerocode_core::shell_rule::parse::extract_first_command;
 use zerocode_core::shell_rule::{
-    command_targets_outside_workspace, proven_read_only, read_only,
-    FIND_MUTATING_PRIMARIES, MAX_ANALYZED_COMMAND_LEN,
+    command_targets_outside_workspace, read_only_or_report, FIND_MUTATING_PRIMARIES,
+    MAX_ANALYZED_COMMAND_LEN,
 };
 
 // ---------------------------------------------------------------------------
@@ -37,8 +37,9 @@ use zerocode_core::shell_rule::{
 // ---------------------------------------------------------------------------
 
 /// Validate that a command is allowed under read-only mode: every other mode
-/// allows it here, and read-only asks the core rule
-/// ([`zerocode_core::shell_rule::read_only`]).
+/// allows it here, and read-only asks the core rule — a command it proves
+/// read-only, or a report to the ledger
+/// ([`zerocode_core::shell_rule::read_only_or_report`]).
 ///
 /// Corresponds to upstream `tools/BashTool/readOnlyValidation.ts`.
 #[must_use]
@@ -46,20 +47,20 @@ pub fn validate_read_only(command: &str, mode: PermissionMode) -> ValidationResu
     if mode != PermissionMode::ReadOnly {
         return ValidationResult::Allow;
     }
-    read_only(command)
+    read_only_or_report(command)
 }
 
 /// Minimal permission mode a bash command actually needs, derived from the
 /// same rule that gates execution: a command whose every program, verb and
-/// option is on the read-only list (e.g. `git log`, `grep`) only needs
-/// [`PermissionMode::ReadOnly`], so read-only sessions can run it without
-/// escalating. Anything unprovable keeps the bash tool's static
+/// option is on the read-only list (e.g. `git log`, `grep`), or a report to
+/// the ledger, only needs [`PermissionMode::ReadOnly`], so read-only sessions
+/// can run it without escalating. Anything else keeps the bash tool's static
 /// `DangerFullAccess` requirement — writes are deliberately not downgraded
 /// to `WorkspaceWrite`, because shell path containment cannot be proven
-/// statically ([`zerocode_core::shell_rule::proven_read_only`]).
+/// statically ([`zerocode_core::shell_rule::read_only_or_report`]).
 #[must_use]
 pub fn required_mode_for_command(command: &str) -> PermissionMode {
-    if proven_read_only(command) {
+    if read_only_or_report(command) == ValidationResult::Allow {
         PermissionMode::ReadOnly
     } else {
         PermissionMode::DangerFullAccess
@@ -105,7 +106,7 @@ pub fn validate_mode(command: &str, mode: PermissionMode) -> ValidationResult {
 ///
 /// Shell-aware: a read-only session reads the whole line against the
 /// read-only list, every simple command of it as the shell will run it
-/// ([`read_only`]) — wrappers are not stripped first, because `env
+/// ([`read_only_or_report`]) — wrappers are not stripped first, because `env
 /// GIT_EXTERNAL_DIFF=… git diff` is not `git diff`. Other modes check
 /// **each** segment of a compound command (`a && b`, `a | b`, `a; b`, …)
 /// after wrapper-stripping, so a safe leading command can never smuggle in
@@ -115,7 +116,7 @@ pub fn validate_mode(command: &str, mode: PermissionMode) -> ValidationResult {
 pub fn validate_command(command: &str, mode: PermissionMode, workspace: &Path) -> ValidationResult {
     // 1. The mode's own rule.
     let result = if mode == PermissionMode::ReadOnly {
-        read_only(command)
+        read_only_or_report(command)
     } else {
         split_command_segments(command)
             .into_iter()

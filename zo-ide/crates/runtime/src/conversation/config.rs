@@ -1105,8 +1105,7 @@ where
     /// opaque grant to pass back to [`Self::remove_temporary_permission_allow_rules`].
     /// The unattended automation gate uses this so a forced-read-only loop/goal
     /// turn can still record its proposal into the team inbox (the "propose only"
-    /// half of the policy), the same relaxation `DeepSubturnPermissionGuard`
-    /// grants read-only inspection commands.
+    /// half of the policy).
     #[must_use]
     pub fn add_temporary_permission_allow_rules(&mut self, specs: &[&str]) -> TemporaryAllowGrant {
         self.permission_policy.add_temporary_allow_rules(specs)

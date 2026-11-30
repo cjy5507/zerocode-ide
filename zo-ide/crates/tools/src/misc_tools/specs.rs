@@ -148,7 +148,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
                     "name": { "type": "string" },
                     "agent": { "type": "string" },
                     "effort": { "type": "string" },
-                    "worktree": { "type": "boolean" },
+                    "worktree": { "type": "boolean", "description": "False = --shared (leader's checkout); the default only for code-reviewer." },
                     "model": { "type": "string", "description": "Ledger: exact CLI id. Native: inherit the session model; same provider family." },
                     "allow_cross_provider": { "type": "boolean", "description": "For user-requested read-only delegation only." },
                     "background": { "type": "boolean" },
@@ -383,7 +383,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
                                 "name": { "type": "string" },
                                 "agent": { "type": "string", "description": "Exact ZeroCode catalog id; defaults to zo inside ZeroCode." },
                                 "effort": { "type": "string", "description": "Exact ledger launch effort; never substituted." },
-                                "worktree": { "type": "boolean", "description": "Ledger checkout isolation; defaults to true. False only for readers that neither build nor change git state." },
+                                "worktree": { "type": "boolean", "description": "Ledger: true cuts a worktree. False sends --shared for the team leader's checkout. Defaults to false for code-reviewer and true otherwise." },
                                 "model": { "type": "string", "description": "Semantic model alias or explicit provider/model pin. Prefer versionless aliases and never infer a concrete release id from stale knowledge." },
                                 "allow_cross_provider": { "type": "boolean", "description": "Read-only delegation only, when the user named a cross-family model. Implementation exceptions require a launch/settings pin." },
                                 "sees": {

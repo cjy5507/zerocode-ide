@@ -2538,6 +2538,25 @@ export async function waitBootSettled(page) {
   await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
 }
 
+/* The boot's tab restore over (`browser_tabs_restored`), and nothing more. The restore runs on
+ * after `BOUND`, and its end brings the workspace's living agent tab to the front and focuses the
+ * terminal it opened (`settleVisitStage`): a page a check opened before that end is left behind, and
+ * the poll reads only the page in front (`pollHelperPages`) — D6 and D9 read a page that stopped at
+ * its first answer (CI 11-16, 11-27, t-136470). `openWindowTestPage` waits for it before it hands a
+ * page over; a page whose restore is over answers at once (0.6 ms, no frame). A restore that never
+ * ends is said with the phases the boot reached and the error it showed, not as a bare timeout. */
+export async function waitBootRestored(page) {
+  try {
+    await page.waitForFunction(() => window.__BOOT_PHASES__?.includes("browser_tabs_restored"));
+  } catch (error) {
+    const boot = await page.evaluate(() => ({
+      phases: window.__BOOT_PHASES__ ?? null,
+      shown: typeof stageError === "undefined" ? null : stageError,
+    })).catch((failure) => ({ unreadable: String(failure).slice(0, 200) }));
+    throw new Error(`the boot's tab restore did not end: ${JSON.stringify(boot)} | ${String(error).split("\n")[0]}`);
+  }
+}
+
 /* A fresh document for scenarios that own their timing, adapters or pane
  * layout — and, since t-4017, for every suite that owns its state: the page
  * dies with the suite, so nothing the suite moved (the active workspace, the
@@ -2549,10 +2568,13 @@ export async function waitBootSettled(page) {
  *   before — a hand on the page after the backend stands and before the
  *            window boots: the init script a fixture needs.
  *   rails  — the two rails on from the first script, as a person's narrow
- *            window boots; off by default (`railsOff`). */
-export async function openWindowTestPage(browser, origin, { faults = [], before = null, context: shape = {}, rails = false, boot = BOOT } = {}) {
+ *            window boots; off by default (`railsOff`).
+ *   restored — the page is handed over once the boot's tab restore is over
+ *            (`waitBootRestored`); false hands it over at `BOUND`, for a check
+ *            that holds the boot or makes it fail before the restore ends. */
+export async function openWindowTestPage(browser, origin, { faults = [], before = null, context: shape = {}, rails = false, boot = BOOT, restored = true } = {}) {
   const page = await reopenWhileOwnFilesUnreached((last) =>
-    openWindowTestPageOnce(browser, origin, { faults, before, shape, rails, boot, last }));
+    openWindowTestPageOnce(browser, origin, { faults, before, shape, rails, boot, restored, last }));
   return { page, faults };
 }
 
@@ -2688,7 +2710,7 @@ function reopenable(seen, said) {
  * turn is thrown away (`reopenable`) and this is not the `last` turn; every other failure is thrown. The caller's `faults` takes
  * this page's renderer errors once the page is kept or its failure is final — a turn that is thrown away leaves the
  * list as it was. */
-async function openWindowTestPageOnce(browser, origin, { faults, before, shape, rails, boot, last }) {
+async function openWindowTestPageOnce(browser, origin, { faults, before, shape, rails, boot, restored, last }) {
   // A context of its own, not `browser.newPage()`: a context a page owns
   // refuses `context.newPage()`, and the axe check opens its blank page that
   // way ("Please use browser.newContext()"). The context leaves with the page.
@@ -2727,6 +2749,8 @@ async function openWindowTestPageOnce(browser, origin, { faults, before, shape, 
    * the low-spec profile (tools/low-spec/profile.mjs). Chromium only. */
   const throttle = Number(process.env.WINDOW_CPU_THROTTLE ?? 0);
   if (throttle > 1) await (await context.newCDPSession(page)).send("Emulation.setCPUThrottlingRate", { rate: throttle });
+  // Every page keeps its boot's phases: the page is handed over once its tab restore is over (`waitBootRestored`).
+  await recordBootPhases(page);
   if (before) await before(page);
   try {
     await page.goto(`${origin}/index.html`);
@@ -2740,6 +2764,7 @@ async function openWindowTestPageOnce(browser, origin, { faults, before, shape, 
     // Windows run (2026-11-06, job 127718318662) read 「tabs is not defined」 in conversation-steps that way, in the run
     // whose terminal-close-result could not connect to this server at all (t-98327). The page says which file it lost.
     if (seen.own.length > 0) throw new Error(`the window's own files did not arrive: ${seen.own.map((one) => one.line).join(" | ")}`);
+    if (restored) await waitBootRestored(page);
   } catch (error) {
     if (!last && reopenable(seen, heard)) {
       await page.close().catch(() => {});

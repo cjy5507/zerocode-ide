@@ -2671,6 +2671,15 @@ impl RuntimeConfig {
         JsonValue::Object(self.persons_own.clone())
     }
 
+    /// Whether the person's own documents ([`Self::persons_own_json`]) turn
+    /// the plugin `plugin_id` on — `enabledPlugins` or `plugins.enabled` —
+    /// not a project's, which a repository writes (t-132606).
+    #[must_use]
+    pub fn person_enabled_plugin(&self, plugin_id: &str) -> bool {
+        parse_optional_plugin_config(&self.persons_own_json())
+            .is_ok_and(|plugins| plugins.enabled_plugins.get(plugin_id) == Some(&true))
+    }
+
     #[must_use]
     pub fn loaded_entries(&self) -> &[ConfigEntry] {
         &self.loaded_entries

@@ -455,11 +455,6 @@ fn cut_is_due(path: &Path) -> bool {
     due
 }
 
-/// Read a project's ledger, dropping any line that does not parse.
-pub fn read_request_timings(cwd: &Path) -> io::Result<Vec<RequestTimingRecord>> {
-    read_request_timings_at_path(&request_timings_path(cwd))
-}
-
 /// Read a ledger at an explicit path; a missing file is an empty ledger. A
 /// ledger written by this module holds at most twice `RETAINED_ROWS` rows.
 pub fn read_request_timings_at_path(path: &Path) -> io::Result<Vec<RequestTimingRecord>> {

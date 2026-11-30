@@ -146,7 +146,7 @@ elif verb == 'worker-start':
         until = time.time() + 10
         while not (base/'release').exists() and time.time() < until: time.sleep(0.02)
     (base/'started').write_text('yes')
-    out = {'workerId':'w-2','dispatchId':'dp-3','agent':'codex','model':'exact-model','effort':'low','pane':'%2','worktree':True}
+    out = {'workerId':'w-2','dispatchId':'dp-3','agent':'codex','model':'exact-model','effort':'low','pane':'%2','worktree':'--worktree' in args}
 elif verb == 'check':
     if '--ack' in args:
         if kind == 'ack_failure':
@@ -270,12 +270,55 @@ fn a_launch_hands_its_briefing_over_as_one_file_and_removes_it() {
     assert!(!Path::new(&briefing).exists(), "the briefing outlived its start: {briefing}");
 }
 
+/// A reader selects the team leader's checkout by saying so: the window refuses a start
+/// that names no placement while another agent works there (t-133029).
 #[test]
-fn worktree_defaults_to_isolation_and_an_explicit_reader_can_omit_it() {
+fn worktree_defaults_to_isolation_and_an_explicit_reader_says_shared() {
     let prompt = TextFile::new("read").unwrap();
-    assert!(start_args(&Launch::default(), None, "t-4", &prompt, "start-4").unwrap().contains(&"--worktree".into()));
+    let isolated = start_args(&Launch::default(), None, "t-4", &prompt, "start-4").unwrap();
+    assert!(isolated.contains(&"--worktree".into()) && !isolated.contains(&"--shared".into()), "{isolated:?}");
     let reader = Launch { worktree: Some(false), ..Launch::default() };
-    assert!(!start_args(&reader, None, "t-4", &prompt, "start-4").unwrap().contains(&"--worktree".into()));
+    let shared = start_args(&reader, None, "t-4", &prompt, "start-4").unwrap();
+    assert!(!shared.contains(&"--worktree".into()), "{shared:?}");
+    assert!(shared.contains(&"--shared".into()), "a reader named no placement: {shared:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn reviewer_placement_on_the_first_worker_start_depends_on_an_explicit_role() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (role, prompt, worktree, expected) in [
+        (Some("code-reviewer"), "Read commit HEAD and report findings.", None, "--shared"),
+        (Some("code-reviewer"), "Read commit HEAD and report findings.", Some(true), "--worktree"),
+        (Some("general-purpose"), "검토 결과를 반영해 고쳐 줘", None, "--worktree"),
+        (None, "검토 결과를 반영해 고쳐 줘", None, "--worktree"),
+        (Some(" "), "리뷰 결과를 반영해 고쳐 줘", None, "--worktree"),
+        (None, "커밋을 검토하고 결과를 보고해 줘", Some(false), "--shared"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let client = fake_door(root.path(), "worker_done", true);
+        let mut fields = json!({
+            "description":"fixture", "prompt":prompt, "agent":"codex", "worktree":worktree,
+        });
+        if let Some(role) = role {
+            fields["subagent_type"] = json!(role);
+        }
+        let mut input: AgentInput = serde_json::from_value(fields).unwrap();
+        input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-review", &root.path().join("store")));
+        let manifest = execute_with_client(input, client, None, None, None).unwrap();
+        let expected_role = role.filter(|role| !role.trim().is_empty()).unwrap_or("code-reviewer");
+        assert_eq!(manifest.subagent_type.as_deref(), Some(expected_role));
+        let results = super::super::wait_for_agent_completions(
+            std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10),
+        );
+        assert_eq!(results[0].status, "completed", "{results:?}");
+        let raw = std::fs::read_to_string(root.path().join("raw.jsonl")).unwrap();
+        let start = raw.lines().map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
+            .find(|call| call[0] == "worker-start").expect("the first worker-start");
+        let placements: Vec<&str> = start.iter().map(String::as_str)
+            .filter(|arg| matches!(*arg, "--worktree" | "--shared")).collect();
+        assert_eq!(placements, [expected], "worker placement for {role:?}: {prompt}");
+    }
 }
 
 #[cfg(unix)]

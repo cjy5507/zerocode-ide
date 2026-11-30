@@ -509,6 +509,65 @@ fn tool_shell_on(path: Option<&std::ffi::OsStr>) -> String {
     .unwrap_or_else(|| "sh".to_string())
 }
 
+/// `PATH` cut to the folders a command run as read may find its programs in
+/// (t-132606): each one absolute, there, and neither one of `written` — the
+/// folders a session writes in without asking — nor inside one, read as
+/// written and with every link resolved. So no program the session can write
+/// stands in for one the command was read with, wherever `PATH` puts its
+/// folder, and no empty or relative entry finds one in the command's own
+/// folder. `None` when no folder is left.
+#[must_use]
+pub fn path_outside(path: &std::ffi::OsStr, written: &[PathBuf]) -> Option<std::ffi::OsString> {
+    let resolved: Vec<PathBuf> = written
+        .iter()
+        .filter_map(|folder| folder.canonicalize().ok())
+        .collect();
+    let kept: Vec<PathBuf> = env::split_paths(path)
+        .filter(|folder| folder.is_absolute())
+        .filter(|folder| {
+            folder.canonicalize().is_ok_and(|real| {
+                !written
+                    .iter()
+                    .chain(&resolved)
+                    .any(|root| folder.starts_with(root) || real.starts_with(root))
+            })
+        })
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    env::join_paths(kept).ok()
+}
+
+/// The shell a command run as read starts in (t-132606): looked up on
+/// `path` — already [`path_outside`] the session's folders — never by the
+/// search the system would make from the command's folder. The first `bash`,
+/// else the first `sh`; on Windows the first `sh.exe` ([`tool_shell`] says
+/// why not `bash.exe`).
+#[must_use]
+pub fn shell_on(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) { &["sh.exe"] } else { &["bash", "sh"] };
+    names.iter().find_map(|name| {
+        env::split_paths(path)
+            .map(|folder| folder.join(name))
+            .find(|candidate| candidate.is_absolute() && is_executable_file(candidate))
+    })
+}
+
+/// The arguments that start `command` in `shell` with no start-up file at
+/// all, where [`tool_shell_args`] reads the login files: `--noprofile
+/// --norc -c` for bash, `-c` for any other shell. A profile's function, alias
+/// or `PATH` never reaches a command run as read (t-132606).
+#[must_use]
+pub fn plain_shell_args(shell: &Path, command: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    if shell.file_stem() == Some(std::ffi::OsStr::new("bash")) {
+        args.extend(["--noprofile".to_string(), "--norc".to_string()]);
+    }
+    args.extend(["-c".to_string(), command.to_string()]);
+    args
+}
+
 fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = fs::metadata(path) else {
         return false;
@@ -1200,6 +1259,53 @@ mod wi_e_backend_tests {
         assert!(script.starts_with("if [ -r /etc/profile ]; then . /etc/profile; fi; "), "{script}");
         assert!(script.ends_with("fi; echo hi\necho there"), "{script}");
         assert_eq!(script.lines().count(), 2, "the command's first line stays line 1: {script}");
+    }
+
+    /// A command run as read finds its programs only outside the folders the
+    /// session writes in (t-132606): an absolute `PATH` folder inside one, a
+    /// link into one, a relative or empty entry and a folder that is not
+    /// there are left out, and its shell is looked up on what is left — never
+    /// in the command's folder. With nothing left there is no `PATH` to run
+    /// it on. Its shell reads no start-up file.
+    #[test]
+    fn a_command_run_as_read_finds_its_shell_and_programs_outside_the_session_folders() {
+        use std::path::Path;
+        let base = tempfile::tempdir().expect("a folder");
+        let (work, outside) = (base.path().join("work"), base.path().join("outside"));
+        let shell = if cfg!(windows) { "sh.exe" } else { "bash" };
+        for folder in [work.join("bin"), outside.clone()] {
+            std::fs::create_dir_all(&folder).expect("a folder");
+            std::fs::write(folder.join(shell), "").expect("a shell");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(folder.join(shell), std::fs::Permissions::from_mode(0o755))
+                    .expect("it runs");
+            }
+        }
+        let path = |folders: &[&Path]| std::env::join_paths(folders).expect("a PATH");
+        let written = [work.clone()];
+        let gone = base.path().join("gone");
+        let kept = super::path_outside(
+            &path(&[&work.join("bin"), Path::new("bin"), Path::new(""), &gone, &outside]),
+            &written,
+        )
+        .expect("a folder outside");
+        assert_eq!(std::env::split_paths(&kept).collect::<Vec<_>>(), std::slice::from_ref(&outside));
+        assert_eq!(super::shell_on(&kept), Some(outside.join(shell)), "the shell outside the session's folders");
+        assert_eq!(
+            super::path_outside(&path(&[&work.join("bin"), Path::new("bin")]), &written),
+            None,
+            "no folder outside them"
+        );
+        #[cfg(unix)]
+        {
+            let link = base.path().join("into-work");
+            std::os::unix::fs::symlink(work.join("bin"), &link).expect("a link into the work folder");
+            assert_eq!(super::path_outside(&path(&[&link]), &written), None, "a link into the work folder is in it");
+        }
+        assert_eq!(super::plain_shell_args(Path::new("/bin/bash"), "ls"), ["--noprofile", "--norc", "-c", "ls"]);
+        assert_eq!(super::plain_shell_args(Path::new("/bin/sh"), "ls"), ["-c", "ls"]);
     }
 
     /// The tool's shell finds what a login `sh` would: `~/.profile` is read,

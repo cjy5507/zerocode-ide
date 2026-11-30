@@ -82,8 +82,6 @@ pub const MENTION_FILE: Color = Color::Indexed(6);
 /// The `@` popup's `Vault` tag and the active `Skills` mode — the magenta
 /// codex gives its non-file rows (`MentionType::Plugin`, `SearchMode::Tools`).
 pub const MENTION_PAGE: Color = Color::Indexed(5);
-/// 부팅 카드에서 effort 토큰.
-pub const CARD_EFFORT: Color = Color::Indexed(5);
 /// 경고 셀 `⚠`.
 pub const NOTICE_WARN: Color = Color::Indexed(3);
 /// The footer badge's `N warnings` — codex `style.rs::warning_notice_style`

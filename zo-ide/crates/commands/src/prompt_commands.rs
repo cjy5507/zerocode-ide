@@ -803,6 +803,7 @@ fn run_inline_command(
         description: None,
         run_in_background: None,
         cwd: Some(base_dir.to_path_buf()),
+        run_as_allowed: false,
     };
     match runtime::execute_bash(input) {
         Ok(output) => {

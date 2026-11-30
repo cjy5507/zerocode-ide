@@ -41,6 +41,8 @@ const PRIMARY_SELECTION_TARGET_TTL_MS = 750;
 const primarySelectionEncoder = new TextEncoder();
 let privatePrimarySelectionText = "";
 let primarySelectionCaptureTimer = 0;
+// The words the last selection event found, held from that moment until the capture remembers them.
+let primarySelectionCaptureText = "";
 let primarySelectionNativeWrite = Promise.resolve();
 let pendingPrimarySelectionTarget = null;
 
@@ -62,6 +64,8 @@ function rememberPrimarySelection(value) {
   const text = boundedPrimarySelectionText(value);
   if (text === null) return false;
   privatePrimarySelectionText = text;
+  // Newer than any words a selection event still holds for the capture.
+  primarySelectionCaptureText = "";
   if (usesLinuxPlatform) {
     primarySelectionNativeWrite = primarySelectionNativeWrite
       .then(() => invoke("write_primary_selection", { text }))
@@ -84,15 +88,32 @@ function selectedTextForPrimarySelection() {
   // A terminal's selection is the grid model's, not the document's, and it
   // is remembered by the view itself when its drag ends (`finishPointerGesture`
   // in `makeTermView`) — the text lives on the backend and arrives later.
-  return window.getSelection()?.toString() ?? "";
+  const selection = window.getSelection();
+  // A caret selects no words. This runs at every selection event and keyup, each keystroke, so a caret is not
+  // asked for its text: `toString()` brings the page's layout up to date before it reads.
+  return selection === null || selection.isCollapsed ? "" : selection.toString();
 }
 
-function capturePrimarySelectionLater() {
+/* The words are read when the selection event comes and remembered 100 ms after the last one. Read at the end of
+ * those 100 ms instead, a click into another field inside them — or one a busy main thread handled ahead of the
+ * timer — made the capture read that field, and the middle click pasted what was remembered before (t-136370). The
+ * 100 ms still gathers a drag into one capture: Linux's PRIMARY is written once per selection, not per event. */
+function capturePrimarySelectionLater(event) {
+  // A middle click pastes and selects nothing: the field it lands in is not a source.
+  if (event?.button === 1 || !primarySelectionPasteEnabled()) return;
+  const text = selectedTextForPrimarySelection();
+  // An empty selection keeps what an earlier event found, as it keeps what is remembered.
+  if (text !== "") primarySelectionCaptureText = text;
   clearTimeout(primarySelectionCaptureTimer);
-  primarySelectionCaptureTimer = setTimeout(() => {
-    primarySelectionCaptureTimer = 0;
-    rememberPrimarySelection(selectedTextForPrimarySelection());
-  }, PRIMARY_SELECTION_CAPTURE_DELAY_MS);
+  primarySelectionCaptureTimer = setTimeout(capturePrimarySelectionNow, PRIMARY_SELECTION_CAPTURE_DELAY_MS);
+}
+
+function capturePrimarySelectionNow() {
+  clearTimeout(primarySelectionCaptureTimer);
+  primarySelectionCaptureTimer = 0;
+  const text = primarySelectionCaptureText;
+  primarySelectionCaptureText = "";
+  if (text !== "") rememberPrimarySelection(text);
 }
 
 function primaryEditableTarget(node) {
@@ -191,6 +212,8 @@ function capturePrimaryPasteDestination(target) {
 
 async function readPrimarySelectionText() {
   if (!primarySelectionPasteEnabled()) return "";
+  // A selection whose capture is still waiting is the newest one: it is remembered before anything is read.
+  capturePrimarySelectionNow();
   if (usesLinuxPlatform) {
     await primarySelectionNativeWrite;
     try {
@@ -219,6 +242,7 @@ function primaryPasteOwnsPasteEvent() {
 
 function clearPrivatePrimarySelection() {
   privatePrimarySelectionText = "";
+  primarySelectionCaptureText = "";
   pendingPrimarySelectionTarget = null;
   clearTimeout(primarySelectionCaptureTimer);
   primarySelectionCaptureTimer = 0;

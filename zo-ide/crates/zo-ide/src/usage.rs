@@ -10,8 +10,6 @@
 //! 이미 든다(측정값 > 응답 헤더 > 429 추정). 여기서 다시 정하지 않는다 —
 //! 두 자리에 적힌 정책은 반드시 갈라진다.
 
-use std::time::Duration;
-
 use api::quota::{self, ProviderQuotaView};
 use api::ProviderKind;
 
@@ -116,13 +114,6 @@ fn window_from_view(view: ProviderQuotaView) -> UsageWindow {
 pub fn refresh_soon() {
     api::quota_probe::refresh_measured_quotas_soon();
 }
-
-/// 측정값이 아직 없을 때 프로브를 기다려 줄 만한 시간.
-///
-/// `/status` 는 사람이 답을 보려고 친 명령이라 빈 카드보다 반 박자 기다린
-/// 카드가 낫다. 창 하나가 몇 시간 단위로 움직이므로 이 정도 지연은 값이
-/// 낡을 위험이 없다.
-pub const PROBE_GRACE: Duration = Duration::from_millis(700);
 
 #[cfg(test)]
 mod tests {

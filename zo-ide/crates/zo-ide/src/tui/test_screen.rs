@@ -57,6 +57,8 @@ pub(super) struct TestScreen {
     pen: Style,
     top_margin: usize,
     bottom_margin: usize,
+    /// Whether the caret is drawn (`?25h` / `?25l`) — a terminal shows it until told otherwise.
+    cursor_shown: bool,
 }
 
 impl TestScreen {
@@ -71,6 +73,7 @@ impl TestScreen {
             pen: Style::new(),
             top_margin: 0,
             bottom_margin: rows - 1,
+            cursor_shown: true,
         }
     }
 
@@ -88,7 +91,19 @@ impl TestScreen {
         (self.col, self.row)
     }
 
+    /// Whether the caret is drawn.
+    pub(super) const fn cursor_shown(&self) -> bool {
+        self.cursor_shown
+    }
+
     pub(super) fn feed(&mut self, bytes: &str) {
+        self.feed_watching(bytes, |_| {});
+    }
+
+    /// [`Self::feed`], showing `after` the screen once each character and each
+    /// escape sequence has landed — every moment a terminal that holds no
+    /// frame (no DEC 2026) may paint.
+    pub(super) fn feed_watching(&mut self, bytes: &str, mut after: impl FnMut(&Self)) {
         let mut chars = bytes.chars().peekable();
         while let Some(ch) = chars.next() {
             match ch {
@@ -98,6 +113,7 @@ impl TestScreen {
                 ch if ch.is_control() => panic!("test screen: unexpected control {ch:?}"),
                 ch => self.print(ch),
             }
+            after(self);
         }
     }
 
@@ -164,8 +180,12 @@ impl TestScreen {
     }
 
     fn csi(&mut self, params: &str, final_byte: char) {
-        // Private modes (`?2026`, `?25`) and DECSCUSR (`0 q`) draw nothing.
+        // Private modes (`?2026`, `?25`) and DECSCUSR (`0 q`) draw nothing;
+        // `?25` decides whether the caret is drawn.
         if params.starts_with('?') || params.contains(' ') {
+            if params == "?25" {
+                self.cursor_shown = final_byte == 'h';
+            }
             return;
         }
         let values: Vec<usize> = params.split(';').map(|value| value.parse().unwrap_or(0)).collect();

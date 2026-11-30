@@ -75,6 +75,11 @@ fn letter(worker: &str, dispatch: &str, task: &str, title: &str, pane: &str) -> 
     )
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Created {
+    pub letter: Option<String>,
+}
+
 /// 일을 적고 워커를 띄우고 편지를 쓴다. 중간에 거절되면 적은 일을 거둔다.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan(
@@ -87,6 +92,7 @@ pub(super) fn plan(
     actor: &str,
     caller: &str,
     seat: &str,
+    summon: Option<&super::SummonObservation>,
 ) -> Result<Decided, String> {
     let run_id = bound(ledger, words, caller, seat)?;
     let spec = words
@@ -156,6 +162,7 @@ pub(super) fn plan(
         &super::evidence::ReceiptFiles::default(),
         None,
         None,
+        summon,
     );
     let mut decided = match started {
         Ok(decided) if decided.reply.exit_code == 0 => decided,
@@ -194,6 +201,11 @@ pub(super) fn plan(
             reply["letterId"] = serde_json::Value::Null;
             reply["letterError"] = serde_json::json!(why);
         }
+    }
+    if let Some(prepared) = decided.prepared_worker_start.as_mut() {
+        prepared.delegated = Some(Created {
+            letter: reply["letterId"].as_str().map(str::to_owned),
+        });
     }
     reply["delegated"] = serde_json::json!(true);
     reply["taskId"] = serde_json::json!(task);

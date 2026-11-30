@@ -22,6 +22,18 @@ look again only when you need more than that. Never infer numbers from
 
 ## Actions
 
+In a desktop grid that `sheet-write` cannot reach, use `type-text` for the
+whole cell value or formula, or `set-value` for a writable field. Check the
+readback before pressing Enter. Calc can accept a write and leave the cell empty.
+On `value_mismatch` or a refusal, treat the cell as unwritten. Do not retry
+its letters with `press-key`.
+`press-key`, `key` and `hold-key` send key positions through the active
+input source. With Korean input, Latin letter keys produce Hangul.
+
+Try `sheet-write` on the file or open app document. If it cannot reach the
+cell and the person handed you the desktop, focus the cell editor and send
+the whole value with `type --foreground --text '=SUM(A1:A5)'`. Otherwise use `handoff`.
+
 `press-key` accepts a single key or a modifier combination. For combinations,
 it runs `hotkey` and reports `ranAs: "hotkey"`. For example,
 `press-key --key cmd+v` and `hotkey --key Cmd+V` use the same input path.
@@ -32,8 +44,8 @@ zerocode-computer get-app-state --app <app> [--window-id <id>|--window-index <n>
 zerocode-computer click --app <app> (--element-index <n>|--x <x> --y <y>) [--mouse-button left|right|middle] [--modifiers CmdOrCtrl+Shift] --json
 zerocode-computer perform-secondary-action --app <app> --element-index <n> --action <advertised-name> --json
 zerocode-computer set-value --app <app> --element-index <n> --value <text> --json
-zerocode-computer type-text --app <app> --text <text> --json
-zerocode-computer press-key --app <app> --key Return --json
+zerocode-computer type-text --app <app> --text '=SUM(A1:A5)' --json
+zerocode-computer press-key --app <app> --key Enter --json
 zerocode-computer press-key --app <app> --key cmd+v --json
 zerocode-computer hotkey --app <app> --key CmdOrCtrl+A --json
 zerocode-computer paste-text --app <app> --text <text> --json

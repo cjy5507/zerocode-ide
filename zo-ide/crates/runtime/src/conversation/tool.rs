@@ -176,6 +176,16 @@ pub trait ToolExecutor {
     /// Server-pinned working directory used by Bash when input has no cwd.
     fn execution_cwd(&self) -> Option<&Path> { None }
 
+    /// The folder the file tools resolve a relative path against and keep
+    /// their writes in — by default the one Bash runs in. A worktree switch
+    /// moves the process's working directory, not this.
+    fn workspace_root(&self) -> Option<&Path> { self.execution_cwd() }
+
+    /// The session's live permission mode: the host moves it at once — a
+    /// `/plan on` mid-turn — while the running turn keeps the policy it
+    /// began with. `None` when the host keeps none.
+    fn live_permission_mode(&self) -> Option<Arc<std::sync::Mutex<Option<crate::PermissionMode>>>> { None }
+
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError>;
 
     fn execute_result(

@@ -710,7 +710,7 @@ function paintArtifactBundle(view) {
     });
   }
   const bundle = task ? artifactBundles.get(task) ?? null : null;
-  box.hidden = bundle === null;
+  writeHidden(box, bundle === null);
   if (bundle === null) {
     box._bundle = null;
     return;
