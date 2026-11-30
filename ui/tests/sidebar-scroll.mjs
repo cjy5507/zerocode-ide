@@ -50,6 +50,7 @@ import { median, quantile, webkitType } from "./coordinator-desk-perf.mjs";
  *      more per section, inside the frame (t-73874);
  *   ⑫ the header under the pointer holds while what stands above it changes;
  *   ⑬ a list only a little taller than its view keeps its scroll when a card's agent rows are drawn again;
+ *   ⑮ the branch rows in view hold while the conversation list over the scroller grows and shrinks;
  *   and, with no browser, two traces that show the mid-scroll classifier reads the page's order, not the clock.
  *
  *   node ui/tests/sidebar-scroll.mjs [--engine webkit] [--json <file>]   alone, with the frame trace
@@ -882,6 +883,301 @@ async function agentRowsRedrawHoldAShortList(browser, origin, faults, engine) {
   }
 }
 
+/* ⑮ The branch list holds while the conversation list over its scroller grows and shrinks (2026-11-29, the person:
+ * 「네비바 판이 리랜더링되면서 휠이 팅기는 현상이 다시 나타남」). The conversation list heads the column above the branch
+ * list's scroller (`paintChatList`), so a row coming or going there moved the scroller's top and every branch row in view
+ * with it — 43 px, on WebKit and Chromium alike: a coordinator's worker stands in 「작업 중」 until the ledger names it a
+ * moment later, so each worker that started moved the list down and back. No check above stood the conversation list:
+ * it shows where the settings say so, as the person's do. Six repositories of five workspaces, an agent in each — a
+ * worker the ledger names — and the person's own two conversations; the list scrolled 600 px down by the wheel. With
+ * the pointer over the list and then off the sidebar: a worker starts and the ledger names it 300 ms later; a
+ * conversation of the person's own starts, at rest and while the window counts the person as scrolling; and it is
+ * closed. The row the window holds is read in every painted frame, and so is the conversation list's height. */
+async function conversationListHolds(browser, origin, faults) {
+  const { page } = await openWindowTestPage(browser, origin, { faults, context: { viewport: { width: 1280, height: 800 } } });
+  try {
+    await page.waitForFunction(() => projectsRead);
+    await page.evaluate(async () => {
+      const tell = (name, payload) => {
+        for (const handler of window.__LISTENERS__[name] ?? []) handler({ payload });
+      };
+      const names = Array.from({ length: 6 }, (_, at) => `repo${at}`);
+      const row = (name, i) => ({ path: `/c/${name}/${i}`, branch: i ? `wt/${name}-${i}` : "main", base: i ? "main" : null,
+        is_main: i === 0, is_folder: false, active: name === "repo0" && i === 0, ownership: "zerocode-managed",
+        external_hidden: false, last_activity_ms: Date.now() - i * 60_000, host: null });
+      window.__ANSWER__.project_catalog = () => names.map((name) => ({ name, path: `/c/${name}`,
+        worktrees: Array.from({ length: 5 }, (_, i) => row(name, i)) }));
+      window.__ANSWER__.coordinator_seats = () => [];
+      sidebarGroupBy = "repo";
+      let term = 7800;
+      window.__ADD_AGENT__ = (path, state) => {
+        term += 1;
+        tabs.push({ kind: "term", worktree: path, id: `tab-${term}`, layout: { type: "leaf", term } });
+        paneAgents.set(term, "claude");
+        tell("hook:agent", { term, state, agent: "claude", session: `s-${term}`, model: "claude-opus-5" });
+        return term;
+      };
+      window.__STATE__ = (term, state) => tell("hook:agent", { term, state, agent: "claude", session: `s-${term}`, model: "claude-opus-5" });
+      window.__CLOSE_AGENT__ = (gone) => {
+        const at = tabs.findIndex((tab) => tab.layout?.term === gone);
+        if (at >= 0) tabs.splice(at, 1);
+        paneAgents.delete(gone);
+        hookStates.delete(gone);
+        scheduleAgentPaint(["cards", "tabs"]);
+      };
+      window.__ADD_AGENT__("/c/repo0/0", "working");
+      window.__ADD_AGENT__("/c/repo0/0", "done");
+      window.__LEDGER_ROWS__ = [];
+      for (const name of names) {
+        for (let i = 0; i < 5; i += 1) {
+          const worker = window.__ADD_AGENT__(`/c/${name}/${i}`, i % 2 ? "done" : "working");
+          window.__LEDGER_ROWS__.push({ term: worker, task: "작업", task_id: `t-${worker}` });
+        }
+      }
+      window.__ANSWER__.ledger_agents = () => window.__LEDGER_ROWS__;
+      await refreshPaneLedger();
+      document.documentElement.dataset.chatList = "on";
+      setEveryProjectClosed(false);
+      await refreshWorktrees();
+      paintChatList();
+      for (let beat = 0; beat < 3; beat += 1) await window.__PAINTED__();
+      const scroller = document.getElementById("sidebar-scroll");
+      // Every write of the scroll, and whether the window counted the person as scrolling when it came.
+      window.__WRITES__ = [];
+      const own = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop");
+      Object.defineProperty(scroller, "scrollTop", {
+        configurable: true,
+        get() {
+          return own.get.call(this);
+        },
+        set(value) {
+          window.__WRITES__.push({ scrolling: sidebarScrolling() });
+          own.set.call(this, value);
+        },
+      });
+      // The row the window holds: the one under the pointer when it is over the list (or the first below it), else the
+      // first whose top is in view — a branch row, or the team's when it stands.
+      window.__HELD_ROW__ = (point, rows = "#worktrees [data-row-key]", name = "rowKey") => {
+        const bounds = scroller.getBoundingClientRect();
+        const line = point ? point.y : bounds.top;
+        const node = [...document.querySelectorAll(rows)]
+          .find((one) => { const box = one.getBoundingClientRect(); return box.bottom > line && box.top < bounds.bottom; });
+        return node?.dataset[name] ?? null;
+      };
+      // One change, the held row's top and the conversation list's height read after every painted frame until the
+      // window has rested — its rest (SIDEBAR_REST_MS) past the change, no scroll counted, no debt, three painted frames
+      // in a row, or 3 s: the furthest the row stood from where it was, where it ended, how far the list moved, the most
+      // the window owed (its debt, read in the same frames), how many times it wrote the scroll while it counted the
+      // person as scrolling, and whether it never rested.
+      window.__HOLDS__ = (key, change, row = (one) => `#worktrees [data-row-key="${CSS.escape(one)}"]`) => new Promise((done) => {
+        const top = () => document.querySelector(row(key))?.getBoundingClientRect().top ?? null;
+        const tall = () => document.getElementById("chat-list").getBoundingClientRect().height;
+        const was = { top: top(), tall: tall(), scroll: scroller.scrollTop, writes: window.__WRITES__.length };
+        let worst = 0;
+        let grew = 0;
+        let peakDebt = 0;
+        let on = true;
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => {
+          const now = top();
+          if (now === null || was.top === null) worst = Infinity;
+          else if (Math.abs(now - was.top) > Math.abs(worst)) worst = now - was.top;
+          if (Math.abs(tall() - was.tall) > Math.abs(grew)) grew = tall() - was.tall;
+          if (Math.abs(sidebarDebt) > Math.abs(peakDebt)) peakDebt = sidebarDebt;
+        };
+        const frame = () => {
+          if (!on) return;
+          channel.port2.postMessage(0);
+          requestAnimationFrame(frame);
+        };
+        requestAnimationFrame(frame);
+        Promise.resolve(change()).then(() => {
+          const from = performance.now();
+          let quiet = 0;
+          const watch = () => {
+            const rested = performance.now() - from >= SIDEBAR_REST_MS && !sidebarScrolling() && sidebarDebt === 0;
+            quiet = rested ? quiet + 1 : 0;
+            const late = performance.now() - from > 3000;
+            if (quiet < 3 && !late) {
+              requestAnimationFrame(watch);
+              return;
+            }
+            on = false;
+            const end = top();
+            done({ worst: Math.round(worst * 10) / 10, end: end === null ? null : Math.round((end - was.top) * 10) / 10,
+              grew: Math.round(grew), scroll: Math.round(was.scroll), paid: Math.round(scroller.scrollTop - was.scroll),
+              peakDebt: Math.round(peakDebt),
+              mid: window.__WRITES__.slice(was.writes).filter((one) => one.scrolling).length, late, debt: sidebarDebt });
+          };
+          requestAnimationFrame(watch);
+        });
+      });
+    });
+    const view = await page.evaluate(() => {
+      const box = document.getElementById("sidebar-scroll").getBoundingClientRect();
+      return { x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height * 0.6), right: box.right };
+    });
+    await page.mouse.move(view.x, view.y);
+    for (let tick = 0; tick < 6; tick += 1) {
+      await page.mouse.wheel(0, 100);
+      await page.waitForTimeout(40);
+    }
+    await page.waitForTimeout(400);
+    const steps = {};
+    for (const pointer of ["over", "outside"]) {
+      if (pointer === "outside") await page.mouse.move(view.right + 400, view.y);
+      await page.waitForTimeout(100);
+      const key = await page.evaluate((point) => window.__HELD_ROW__(point), pointer === "over" ? view : null);
+      steps[pointer] = await page.evaluate(async (key) => {
+        const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+        const worker = await window.__HOLDS__(key, async () => {
+          const term = window.__ADD_AGENT__("/c/repo0/1", "working");
+          await wait(300);
+          window.__LEDGER_ROWS__.push({ term, task: "작업", task_id: `t-${term}` });
+          await refreshPaneLedger();
+        });
+        let own = null;
+        const started = await window.__HOLDS__(key, () => { own = window.__ADD_AGENT__("/c/repo0/0", "working"); });
+        const closed = await window.__HOLDS__(key, () => window.__CLOSE_AGENT__(own));
+        // While the window counts the person as scrolling (a wheel came a moment ago), the change is held as debt and
+        // paid once the person rests.
+        let mid = null;
+        const scrolling = await window.__HOLDS__(key, () => {
+          markSidebarScroll();
+          mid = window.__ADD_AGENT__("/c/repo0/0", "working");
+        });
+        const after = await window.__HOLDS__(key, () => window.__CLOSE_AGENT__(mid));
+        return { key, worker, started, closed, scrolling, after };
+      }, key);
+    }
+    // The list holds the room its hidden rows left (`holdChatListHeight`): six conversations of the person's own end
+    // their turns and go into the folded 「오늘 끝남」. The window is made shorter until that room outgrows the branch
+    // list's view, and then only the pane in front changes: the room is not given back outside the hold — no row moves.
+    const shorter = await page.evaluate(async () => {
+      const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+      window.__SIX__ = Array.from({ length: 6 }, () => window.__ADD_AGENT__("/c/repo0/0", "working"));
+      await wait(400);
+      for (const term of window.__SIX__) window.__STATE__(term, "done");
+      await wait(400);
+      return { room: document.getElementById("chat-list").style.minHeight };
+    });
+    let tall = 800;
+    let outgrown = false;
+    while (!outgrown && tall > 360) {
+      tall -= 40;
+      await page.setViewportSize({ width: 1280, height: tall });
+      await page.waitForTimeout(150);
+      outgrown = await page.evaluate(() => chatListHeld - chatListNatural > document.getElementById("sidebar-scroll").clientHeight);
+    }
+    await page.waitForTimeout(300);
+    shorter.tall = tall;
+    shorter.outgrown = outgrown;
+    shorter.held = await page.evaluate(async () => {
+      const key = window.__HELD_ROW__(null);
+      const front = await window.__HOLDS__(key, () => {
+        focusedTerm = focusedTerm === window.__SIX__[0] ? window.__SIX__[1] : window.__SIX__[0];
+        scheduleAgentPaint(["cards"]);
+      });
+      return { key, ...front };
+    });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    // The six close: the list gives their room back (a conversation that leaves takes its room with it).
+    await page.evaluate(() => { for (const term of window.__SIX__) window.__CLOSE_AGENT__(term); });
+    await page.waitForTimeout(400);
+    // Folded (⌘B): the column closes and the conversation list's words break a letter a line. A conversation
+    // started then holds nothing — no write of the scroll — and the scroll stands where it stood. It starts in the last
+    // workspace, below the view: a card that grows above the rows in view is held by its own resize (`sidebarRowResize`),
+    // folded or not.
+    const folded = await page.evaluate(async () => {
+      const scroller = document.getElementById("sidebar-scroll");
+      const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+      setPanelFolded("sidebar", true);
+      await wait(400);
+      const list = document.getElementById("chat-list");
+      const was = { folded: folded.sidebar, width: scroller.clientWidth, scroll: scroller.scrollTop, tall: list.getBoundingClientRect().height,
+        writes: window.__WRITES__.length };
+      const term = window.__ADD_AGENT__("/c/repo5/4", "working");
+      for (let beat = 0; beat < 3; beat += 1) await window.__PAINTED__();
+      await wait(400);
+      const seen = { folded: was.folded, width: was.width, scroll: Math.round(was.scroll), grew: Math.round(list.getBoundingClientRect().height - was.tall),
+        writes: window.__WRITES__.length - was.writes, debt: sidebarDebt, after: Math.round(scroller.scrollTop) };
+      setPanelFolded("sidebar", false);
+      await wait(400);
+      window.__CLOSE_AGENT__(term);
+      await wait(400);
+      return seen;
+    });
+    // Folded, a card above the rows in view grows — a worker the ledger names starts in /c/repo0/0, so the conversation
+    // list ends as it was — and its own resize holds the rows (`sidebarRowResize`) while the column is closed. Unfolded
+    // and at rest, the row that stood at the top of the view before the fold stands where it stood.
+    const foldedCard = await page.evaluate(async () => {
+      const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+      const key = window.__HELD_ROW__(null);
+      const top = () => document.querySelector(`#worktrees [data-row-key="${CSS.escape(key)}"]`)?.getBoundingClientRect().top ?? null;
+      const card = () => document.querySelector('#worktrees [data-row-key="/c/repo0/0"]')?.getBoundingClientRect().height ?? null;
+      const list = document.getElementById("chat-list");
+      const scroller = document.getElementById("sidebar-scroll");
+      const was = { top: top(), card: card(), tall: list.getBoundingClientRect().height, writes: window.__WRITES__.length };
+      setPanelFolded("sidebar", true);
+      await wait(400);
+      const before = { card: card(), scroll: scroller.scrollTop, writes: window.__WRITES__.length };
+      const term = window.__ADD_AGENT__("/c/repo0/0", "working");
+      window.__LEDGER_ROWS__.push({ term, task: "작업", task_id: `t-${term}` });
+      await refreshPaneLedger();
+      for (let beat = 0; beat < 3; beat += 1) await window.__PAINTED__();
+      await wait(400);
+      const folded = { cardGrew: before.card === null || card() === null ? null : Math.round(card() - before.card),
+        scrollMoved: Math.round(scroller.scrollTop - before.scroll), writes: window.__WRITES__.length - before.writes };
+      setPanelFolded("sidebar", false);
+      await wait(600);
+      for (let beat = 0; beat < 3; beat += 1) await window.__PAINTED__();
+      const end = top();
+      const seen = { key, folded, cardGrew: was.card === null || card() === null ? null : Math.round(card() - was.card),
+        listMoved: Math.round(list.getBoundingClientRect().height - was.tall),
+        moved: end === null || was.top === null ? null : Math.round((end - was.top) * 10) / 10, debt: sidebarDebt };
+      window.__CLOSE_AGENT__(term);
+      await wait(400);
+      return seen;
+    });
+    // The team stands in the scroller in the branch list's place (a coordinator sits): no windows there, so a debt the
+    // conversation list left while the person scrolled is paid by the team's own rest.
+    await page.evaluate(async () => {
+      window.__ANSWER__.coordinator_seats = () => Array.from({ length: 40 }, (_, at) => ({ run: `run-${at}`, name: `c${at}`,
+        seat: true, term: 9000 + at, held: true, generation: 1, vacated_ms: null, mail: 0, news: 0, landing: 0, batched: 0 }));
+      window.__ANSWER__.set_sidebar_view = () => null;
+      await refreshPaneLedger();
+      setSidebarView({ layout: "team" });
+      refreshSidebarTeam();
+      for (let tries = 0; tries < 100 && document.querySelectorAll("#sidebar-team > .team-row").length < 40; tries += 1) {
+        await new Promise((done) => setTimeout(done, 25));
+      }
+      for (let beat = 0; beat < 3; beat += 1) await window.__PAINTED__();
+    });
+    await page.mouse.move(view.x, view.y);
+    for (let tick = 0; tick < 6; tick += 1) {
+      await page.mouse.wheel(0, 100);
+      await page.waitForTimeout(40);
+    }
+    await page.waitForTimeout(400);
+    await page.mouse.move(view.right + 400, view.y);
+    await page.waitForTimeout(100);
+    const team = await page.evaluate(async () => {
+      const key = window.__HELD_ROW__(null, "#sidebar-team > .team-row", "teamKey");
+      const row = (one) => `#sidebar-team > [data-team-key="${CSS.escape(one)}"]`;
+      let mid = null;
+      const scrolling = await window.__HOLDS__(key, () => {
+        markSidebarScroll();
+        mid = window.__ADD_AGENT__("/c/repo0/0", "working");
+      }, row);
+      const after = await window.__HOLDS__(key, () => window.__CLOSE_AGENT__(mid), row);
+      return { key, windows: sidebarWindows.length, scrolling, after };
+    });
+    return { steps, shorter, folded, foldedCard, team };
+  } finally {
+    await page.close();
+  }
+}
+
 export async function testSidebarScroll({ browser, origin, ok, engine = "chromium" }) {
   const faults = [];
   const pages = [];
@@ -1276,6 +1572,46 @@ export async function testSidebarScroll({ browser, origin, ok, engine = "chromiu
     "⑬ a list only a little taller than its view keeps its scroll when the person presses an agent row and the card's rows are drawn again — the new rows go in before the old come out, so the list is never laid out shorter",
     short.went === "/projects/zz/0" && short.range >= 60 && short.scrollTop >= 40 && short.after === short.scrollTop && Math.abs(short.moved) <= 1,
     JSON.stringify({ engine, ...short }),
+  );
+  const over = await conversationListHolds(browser, origin, faults);
+  const stepsAtRest = Object.values(over.steps).flatMap(({ worker, started, closed, after }) => [worker, started, closed, after]);
+  const stepsScrolling = Object.values(over.steps).map(({ scrolling }) => scrolling);
+  const holds = (one) => one.scroll > 0 && Math.abs(one.grew) >= 20 && Math.abs(one.worst) <= 1 && one.end !== null &&
+    Math.abs(one.end) <= 1 && one.mid === 0 && !one.late && one.debt === 0;
+  // At rest the window pays by the scroll in the same frame and owes nothing; while the person scrolls it owes at least
+  // what the list grew (a card above the row that grows with the same agent owes too), and pays all it owed by the
+  // scroll once they rest.
+  const atRest = (one) => holds(one) && one.peakDebt === 0;
+  const owed = (one) => holds(one) && one.peakDebt >= one.grew - 1 && Math.abs(one.paid - one.peakDebt) <= 1;
+  ok(
+    "⑮ the branch rows in view hold, in every painted frame, while the conversation list over the scroller grows and shrinks — a worker standing there until the ledger names it, a conversation started at rest and mid-scroll, and closed — with the pointer over the list and off the sidebar; no write of the scroll while the window counts the person as scrolling, and the window rests with no debt",
+    Object.values(over.steps).every((one) => one.key !== null) && stepsAtRest.every(atRest) && stepsScrolling.every(owed),
+    JSON.stringify({ engine, ...over.steps }),
+  );
+  ok(
+    "⑮ with the room the list holds grown past the branch list's view (the window made shorter), a change of the pane in front alone moves no branch row",
+    over.shorter.room !== "" && over.shorter.outgrown && over.shorter.held.key !== null && over.shorter.held.scroll > 0 &&
+      Math.abs(over.shorter.held.worst) <= 1 && over.shorter.held.end !== null && Math.abs(over.shorter.held.end) <= 1 &&
+      over.shorter.held.mid === 0 && !over.shorter.held.late,
+    JSON.stringify({ engine, ...over.shorter }),
+  );
+  ok(
+    "⑮ folded (⌘B), a conversation started holds nothing: no write of the scroll, the scroll where it stood",
+    over.folded.folded === true && over.folded.scroll > 0 && Math.abs(over.folded.grew) >= 20 && over.folded.writes === 0 &&
+      over.folded.after === over.folded.scroll,
+    JSON.stringify({ engine, ...over.folded }),
+  );
+  ok(
+    "⑮ folded, a card above the rows in view grows and its own resize holds them; unfolded and at rest, the row at the top of the view before the fold stands where it stood",
+    over.foldedCard.key !== null && over.foldedCard.cardGrew !== null && over.foldedCard.cardGrew >= 20 &&
+      Math.abs(over.foldedCard.listMoved) <= 1 && over.foldedCard.moved !== null && Math.abs(over.foldedCard.moved) <= 1 &&
+      over.foldedCard.debt === 0,
+    JSON.stringify({ engine, ...over.foldedCard }),
+  );
+  ok(
+    "⑮ with the team in the scroller (no branch windows), a conversation started mid-scroll holds the team's rows and its debt is paid once the person rests; closed at rest, they hold again",
+    over.team.key !== null && over.team.windows === 0 && owed(over.team.scrolling) && atRest(over.team.after),
+    JSON.stringify({ engine, ...over.team }),
   );
   const cases = { first, second, bottom, cleanup, past, fling };
   const arrivals = Object.values(cases).flatMap((one) => one.held.arrivals);
