@@ -351,7 +351,7 @@ impl TurnFold {
     }
 
     /// Whether the viewport shows the work as its cell: its head row is the
-    /// cell's, not the working one ([`working_head`]).
+    /// cell's, not the working one ([`working_head_summary`]).
     #[must_use]
     pub fn is_folded(&self) -> bool {
         self.folded.is_some()

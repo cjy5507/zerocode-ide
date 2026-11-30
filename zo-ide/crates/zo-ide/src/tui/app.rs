@@ -2552,7 +2552,7 @@ impl Ui {
     }
 
     /// The `turns` view's head row over the work in the viewport
-    /// ([`turns::working_head`]): from the first call that stays a step —
+    /// ([`turns::working_head_summary`]): from the first call that stays a step —
     /// running or done — to the moment the fold is said, when the fold's own
     /// head row takes its screen row. A call that goes without a step
     /// ([`PendingTool::stays_a_step`]) brings none: it would leave the row
