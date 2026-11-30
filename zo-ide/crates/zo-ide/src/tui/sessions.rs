@@ -869,7 +869,7 @@ impl SessionPicker {
             let style = row_background_style(terminal_palette, selected);
             if selected || style.bg.is_some() {
                 for line in &mut lines {
-                    apply_row_style(line, style, width);
+                    line.fill_style(style, width);
                 }
             }
         }
@@ -1082,16 +1082,6 @@ fn row_background_style(
     style
 }
 
-fn apply_row_style(line: &mut Line, style: Style, width: usize) {
-    let padding = width.saturating_sub(line.width());
-    if padding > 0 {
-        line.spans.push(Span::new(" ".repeat(padding), style));
-    }
-    line.style = line.style.patch(style);
-    for span in &mut line.spans {
-        span.style = span.style.patch(style);
-    }
-}
 
 /// codex `dense_column_text` — 폭-1 로 자르고 폭까지 채운다.
 fn column_text(text: &str, width: usize) -> String {

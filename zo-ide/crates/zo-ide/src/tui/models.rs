@@ -18,6 +18,8 @@
 //! 모델일 때만 흐리게 서서 Enter 가 그 판을 고르며, 아무것도 내주지 않는 id 는
 //! 흐리게 서서 Enter 가 고르지 않는다. 키로 가는 줄과 다른 공급자의 줄은 그대로다.
 
+use std::collections::HashMap;
+
 use api::ModelClass;
 use runtime::model_discovery::{AntigravityList, AntigravityReach, DiscoveredCatalog};
 
@@ -54,6 +56,17 @@ pub struct ModelChoice {
 /// 모델이다.
 #[must_use]
 pub fn choices(current: &str) -> Vec<ModelChoice> {
+    indexed_choices(current).into_iter().map(|item| item.choice).collect()
+}
+
+pub(super) struct IndexedChoice {
+    pub choice: ModelChoice,
+    pub provider: &'static str,
+    /// Lowercase model, provider and aliases, built when discovery is read.
+    pub search: String,
+}
+
+pub(super) fn indexed_choices(current: &str) -> Vec<IndexedChoice> {
     let discovered = runtime::model_discovery::current();
     let catalog = runtime::model_catalog::ModelCatalog::load().ok();
     let route = |id: &str| {
@@ -62,7 +75,7 @@ pub fn choices(current: &str) -> Vec<ModelChoice> {
             .and_then(|catalog| catalog.auth_route_for_model(id))
             .unwrap_or(api::AuthRoute::Auto)
     };
-    choices_with(current, discovered.as_deref(), login_list(), &route)
+    indexed_choices_with(current, discovered.as_deref(), login_list(), &route)
 }
 
 /// 피커와 상태 줄이 읽는 구글 로그인의 목록. `modelUpdatePolicy` 가 `pinned`
@@ -77,21 +90,30 @@ fn login_list() -> AntigravityList {
 
 /// [`choices`] 를 주어진 발견 사진·구글 로그인 목록·줄마다의 길 위에서 —
 /// 시험이 모는 자리.
+#[cfg(test)]
 pub(crate) fn choices_with(
-    current: &str,
-    discovered: Option<&DiscoveredCatalog>,
-    list: AntigravityList,
+    current: &str, discovered: Option<&DiscoveredCatalog>, list: AntigravityList,
     route: &dyn Fn(&str) -> api::AuthRoute,
 ) -> Vec<ModelChoice> {
-    let mut out: Vec<ModelChoice> = Vec::new();
+    indexed_choices_with(current, discovered, list, route).into_iter().map(|item| item.choice).collect()
+}
+
+fn indexed_choices_with(
+    current: &str, discovered: Option<&DiscoveredCatalog>, list: AntigravityList,
+    route: &dyn Fn(&str) -> api::AuthRoute,
+) -> Vec<IndexedChoice> {
+    let mut out: Vec<IndexedChoice> = Vec::new();
+    let mut positions: HashMap<String, usize> = HashMap::new();
+    let mut available = HashMap::new();
     for entry in api::provider_catalog() {
-        if !api::provider_usable_for_smart_inventory(entry.provider) {
+        let provider = entry.provider.rate_limit_key();
+        if !*available.entry(provider).or_insert_with(|| api::provider_usable_for_smart_inventory(entry.provider)) {
             continue;
         }
-        if out
-            .iter()
-            .any(|choice| choice.id.eq_ignore_ascii_case(entry.canonical_model_id))
-        {
+        let key = entry.canonical_model_id.to_ascii_lowercase();
+        if let Some(&index) = positions.get(&key) {
+            out[index].search.push(' ');
+            out[index].search.push_str(&entry.alias.to_lowercase());
             continue;
         }
         let mut choice = ModelChoice {
@@ -108,7 +130,9 @@ pub(crate) fn choices_with(
         if over_the_login && !judge_gemini(&mut choice, current, discovered, list) {
             continue;
         }
-        out.push(choice);
+        let search = format!("{key} {provider} {}", entry.alias).to_lowercase();
+        positions.insert(key, out.len());
+        out.push(IndexedChoice { choice, provider, search });
     }
     // The providers the person connected — in the window's settings (API
     // 라우터) or through `/connect` — after the built-ins, each model as the
@@ -118,15 +142,12 @@ pub(crate) fn choices_with(
     for (provider, models) in api::custom_provider_usable_catalog() {
         for model in models {
             let id = api::format_provider_model_ref(provider, &model);
-            if out.iter().any(|choice| choice.id.eq_ignore_ascii_case(&id)) {
-                continue;
-            }
+            let std::collections::hash_map::Entry::Vacant(slot) = positions.entry(id.to_ascii_lowercase()) else { continue };
+            slot.insert(out.len());
             let description = describe_custom(provider, &id);
-            out.push(ModelChoice {
-                id,
-                description,
-                unlisted_since: None,
-                pick: Pick::Takes,
+            out.push(IndexedChoice {
+                search: format!("{id} {provider}").to_lowercase(), provider,
+                choice: ModelChoice { id, description, unlisted_since: None, pick: Pick::Takes },
             });
         }
     }
@@ -392,7 +413,9 @@ mod tests {
     /// 별칭이 여럿인 정규 id 도 한 줄이어야 한다.
     #[test]
     fn every_row_is_a_distinct_credentialled_model() {
-        let rows = choices("");
+        // Registry refusals have their own labels and coverage. A local
+        // Antigravity login must not change this catalog/deduplication check.
+        let rows = super::choices_with("", None, super::AntigravityList::NoLogin, &|_| api::AuthRoute::Auto);
         assert!(!rows.is_empty(), "anthropic rows are always available");
         let mut seen: Vec<&str> = Vec::new();
         for row in &rows {

@@ -54,6 +54,8 @@ use super::folds::{FoldIds, FoldMode};
 use super::input::TerminalEvents;
 use super::footer_hints::{EnterKey, FooterHints, HintMode, SHORTCUTS_CHAR, WARNINGS_FUNCTION_KEY};
 use super::models::{self, ModelChoice};
+use super::model_menu::{self, ModelMenu};
+use crate::session::model_setup::{ModelSetup, SelectionScope};
 use super::painter::{Painter, MIN_ROWS};
 use super::palette::LateOscGuard;
 use super::pending_input::PendingInputs;
@@ -432,7 +434,18 @@ enum Stage {
 }
 
 /// 떠 있는 `/model` 피커 — 목록·화면·단계.
-struct ModelPicker {
+enum ModelPicker {
+    Codex(Box<ClassicModelPicker>),
+    Marks(Box<ModelMenu>),
+}
+
+impl ModelPicker {
+    fn view(&self) -> &Picker {
+        match self { Self::Codex(picker) => &picker.view, Self::Marks(menu) => &menu.view }
+    }
+}
+
+struct ClassicModelPicker {
     models: Vec<ModelChoice>,
     view: Picker,
     stage: Stage,
@@ -538,7 +551,7 @@ struct ThemeEntry {
 /// 턴부터 적용된다.
 enum Deferred {
     /// `/model` 피커가 턴 중에 확정한 모델 + effort.
-    Choice(String, Effort),
+    Choice(ModelSetup),
     /// `/fast` 피커가 즉시 표시한 serving-tier 전환.
     Fast(bool),
     /// `/permissions` 피커가 즉시 표시한 permission-mode 전환.
@@ -555,7 +568,7 @@ enum KeyOutcome {
     Submitted(Submission),
     /// `/model` 피커가 확정한 모델과 effort. 세션을 만지는 일이라 화면이 아니라
     /// [`App`] 이 처리한다.
-    Chosen(String, Effort),
+    Chosen(ModelSetup),
     /// `/permissions` 피커가 고른 zo 권한 모드.
     Permission(PermissionMode),
     /// `/resume` 피커가 고른 세션 id. 세션을 갈아 끼우는 일이라 [`App`] 이 한다.
@@ -735,6 +748,9 @@ struct Ui {
     route_fact: Option<RouteFact>,
     parked: Option<Parked>,
     picker: Option<ModelPicker>,
+    helper_model: Option<tools::HelperModel>,
+    selection_scope: SelectionScope,
+    helpers_available: bool,
     /// 떠 있는 `/resume` 화면 — codex `resume_picker.rs` 를 옮긴 것
     /// ([`super::sessions::SessionPicker`]). 번호 피커와 달리 자기 크롬
     /// (검색·툴바·구분선)을 들고 있어서 [`Picker`] 가 아니다. `picker` 와 같은
@@ -2758,7 +2774,11 @@ impl Ui {
             max_rows: max_rows as usize,
             max_height: usize::from(self.painter.max_height()),
         };
-        let built = view::build_parts(&frame);
+        let model_band = match &self.picker {
+            Some(ModelPicker::Marks(menu)) => Some(menu.focus_style),
+            _ => None,
+        };
+        let built = view::build_with_model_band(&frame, model_band);
         let dense = self.work_opens_dense(tail_owns_slot) || self.tail_continues_its_answer(tail_owns_slot);
         self.place(built, whole, dense)
     }
@@ -3025,6 +3045,7 @@ impl Ui {
     fn resize(&mut self, cols: u16, rows: u16) {
         self.painter.resize(cols, rows);
         let width = self.width();
+        if let Some(ModelPicker::Marks(menu)) = &mut self.picker { menu.resize(width); }
         if let Segment::Text(_, stream) | Segment::Reasoning(_, stream) = &mut self.segment {
             stream.set_width(width);
         }
@@ -3185,7 +3206,7 @@ impl Ui {
     fn overlay(&self) -> Option<&Picker> {
         self.picker
             .as_ref()
-            .map(|picker| &picker.view)
+            .map(ModelPicker::view)
             .or_else(|| self.permissions.as_ref().map(|picker| &picker.view))
             .or_else(|| self.theme_picker.as_ref().map(|picker| &picker.view))
             .or_else(|| self.agents.as_ref().and_then(agents::Overview::picker))
@@ -3269,6 +3290,7 @@ impl Ui {
             Event::Paste(text) => {
                 if let Some(view) = self.transcript.as_mut() { view.paste(text); return KeyOutcome::Nothing; }
                 if self.recovery.is_some() { return KeyOutcome::Nothing; }
+                if self.paste_model_query(text) { return KeyOutcome::Nothing; }
                 if self
                     .agents
                     .as_mut()
@@ -3898,6 +3920,10 @@ impl Ui {
 
     /// `/help`: the `?` card, printed into the transcript whole.
     fn help_card(&mut self) {
+        if super::style::current().style == super::style::TuiStyle::Marks {
+            self.footer_view = Some(FooterView::Shortcuts);
+            return;
+        }
         let mut card = vec![Line::empty()];
         card.extend(shortcuts::card(self.width(), self.turn_running()));
         self.history(&card);
@@ -3927,7 +3953,7 @@ impl Ui {
         // live for this list, and the sources that have gone quiet for the
         // TTL are asked again for the next one (t-3054).
         crate::runtime_support::model_picker_opening();
-        let models = models::choices(&self.model);
+        let models = models::indexed_choices(&self.model);
         if models.is_empty() {
             self.note(
                 SystemLevel::Info,
@@ -3935,13 +3961,21 @@ impl Ui {
             );
             return;
         }
-        let view = Self::model_view(&models, &self.model);
-        self.picker = Some(ModelPicker {
-            models,
-            view,
-            stage: Stage::Model,
-            chosen: None,
-        });
+        if super::style::current().style == super::style::TuiStyle::Marks {
+            let setup = ModelSetup {
+                chose_lead: false, chose_helper: false, model: self.model.clone(),
+                effort: Effort::from_token(&self.effort).unwrap_or(crate::session::plain_session::DEFAULT_EFFORT),
+                helper: self.helper_model.clone(),
+                scope: self.selection_scope,
+            };
+            self.picker = Some(ModelPicker::Marks(Box::new(ModelMenu::new(models, setup, self.helpers_available, self.width()))));
+        } else {
+            let models = models.into_iter().map(|item| item.choice).collect::<Vec<_>>();
+            let view = Self::model_view(&models, &self.model);
+            self.picker = Some(ModelPicker::Codex(Box::new(ClassicModelPicker {
+                models, view, stage: Stage::Model, chosen: None,
+            })));
+        }
     }
 
     /// 고른 모델·effort 를 **화면에** 즉시 세운다 — codex
@@ -4161,11 +4195,31 @@ impl Ui {
         }
     }
 
+    fn paste_model_query(&mut self, text: &str) -> bool {
+        if let Some(ModelPicker::Marks(menu)) = &mut self.picker {
+            menu.paste(text);
+            return true;
+        }
+        false
+    }
+
     /// 피커가 떠 있는 동안의 키 — ↑↓ 와 숫자 둘 다, enter 확정 / esc 뒤로.
     fn picker_key(&mut self, key: KeyEvent) -> KeyOutcome {
+        if let Some(ModelPicker::Marks(menu)) = &mut self.picker {
+            match menu.key(key) {
+                model_menu::Action::Stay => {}
+                model_menu::Action::Close => self.picker = None,
+                model_menu::Action::Note(reason) => self.note(SystemLevel::Info, &reason),
+                model_menu::Action::Apply(setup) => {
+                    self.picker = None;
+                    return KeyOutcome::Chosen(setup);
+                }
+            }
+            return KeyOutcome::Nothing;
+        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let mut confirm = false;
-        if let Some(picker) = self.picker.as_mut() {
+        if let Some(ModelPicker::Codex(picker)) = self.picker.as_mut() {
             match key.code {
                 KeyCode::Up => picker.view.up(),
                 KeyCode::Down => picker.view.down(),
@@ -4475,7 +4529,7 @@ impl Ui {
     /// enter — 1단계면 effort 단계로 잇고, 2단계면 둘을 함께 확정한다.
     fn confirm_picker(&mut self) -> KeyOutcome {
         let current_effort = Effort::from_token(&self.effort);
-        let Some(picker) = self.picker.as_mut() else {
+        let Some(ModelPicker::Codex(picker)) = self.picker.as_mut() else {
             return KeyOutcome::Nothing;
         };
         match picker.stage {
@@ -4508,7 +4562,9 @@ impl Ui {
                 let model = picker.chosen.clone();
                 self.picker = None;
                 model.map_or(KeyOutcome::Nothing, |model| {
-                    KeyOutcome::Chosen(model, effort)
+                    KeyOutcome::Chosen(ModelSetup {
+                        chose_lead: true, chose_helper: false, model, effort, helper: self.helper_model.clone(), scope: self.selection_scope,
+                    })
                 })
             }
         }
@@ -4745,7 +4801,7 @@ impl Ui {
     /// esc — 2단계면 모델 목록으로 돌아가고, 1단계면 닫는다("esc to go back").
     fn retreat_picker(&mut self) {
         let model = self.model.clone();
-        let Some(picker) = self.picker.as_mut() else {
+        let Some(ModelPicker::Codex(picker)) = self.picker.as_mut() else {
             return;
         };
         if picker.stage == Stage::Effort {
@@ -5166,6 +5222,8 @@ impl Ui {
                 true
             }
             Event::Paste(text) => {
+                if let Some(view) = self.transcript.as_mut() { view.paste(text); return true; }
+                if self.recovery.is_some() || self.paste_model_query(text) { return true; }
                 if self
                     .agents
                     .as_mut()
@@ -5186,6 +5244,15 @@ impl Ui {
                 handled
             }
             _ => false,
+        }
+    }
+
+    fn choose_during_turn(&mut self, key: KeyEvent) {
+        if let KeyOutcome::Chosen(setup) = self.picker_key(key) {
+            self.show_choice(&setup.model, setup.effort);
+            self.helper_model.clone_from(&setup.helper);
+            self.selection_scope = setup.scope;
+            self.deferred.push(Deferred::Choice(setup));
         }
     }
 
@@ -5215,10 +5282,7 @@ impl Ui {
             // 턴 중에도 피커는 돌고, 확정은 codex 처럼 **그 자리에서**
             // 화면에 반영된다([`Ui::show_choice`]). 세션(엔진)만 턴
             // 경계로 미룬다 — 그 요청은 이미 옛 파라미터로 떠났다.
-            if let KeyOutcome::Chosen(model, effort) = self.picker_key(*key) {
-                self.show_choice(&model, effort);
-                self.deferred.push(Deferred::Choice(model, effort));
-            }
+            self.choose_during_turn(*key);
             return true;
         }
         if self.permissions.is_some() {
@@ -5425,13 +5489,7 @@ impl Ui {
             // 읽는다. 문구는 없다: codex 가 안 찍는다. 구글 로그인의 말은
             // 피커와 같다(t-71998): 다른 이름이면 그 판을, 아무것도 내주지
             // 않으면 고르지 않고 까닭을 남긴다.
-            Some(Slash::Model) => match models::typed_pick(arg) {
-                Ok(model) => {
-                    self.sync_model_display(&model);
-                    self.deferred.push(Deferred::Slash(format!("/model {model}")));
-                }
-                Err(text) => self.note(SystemLevel::Info, &text),
-            },
+            Some(Slash::Model) => self.turn_model(arg),
             Some(Slash::Fast) => {
                 if let Some(enabled) = self.toggle_fast_display() {
                     self.deferred.push(Deferred::Fast(enabled));
@@ -5454,9 +5512,9 @@ impl Ui {
             Some(Slash::Status) => self.status_card(),
             // The breakdown is the session's to count, and the turn holds the
             // session — so it is answered the moment the turn ends.
-            Some(Slash::Context) => {
+            Some(Slash::Context | Slash::Harness) => {
                 self.deferred.push(Deferred::Slash(command.to_string()));
-                self.note(SystemLevel::Info, "↳ /context runs when this turn ends");
+                self.note(SystemLevel::Info, &format!("↳ {command} runs when this turn ends"));
             }
             Some(Slash::Goal) if arg.is_empty() || matches!(arg, "status" | "show") => {
                 self.note(
@@ -5516,6 +5574,16 @@ impl Ui {
 
     /// `/plan` during a turn. The plan card's approval: the boundary moves now,
     /// the approval policy at the turn's end — Shift+Tab's mid-turn path.
+    fn turn_model(&mut self, arg: &str) {
+        match models::typed_pick(arg) {
+                Ok(model) => {
+                    self.sync_model_display(&model);
+                    self.deferred.push(Deferred::Slash(format!("/model {model}")));
+                }
+                Err(text) => self.note(SystemLevel::Info, &text),
+            }
+    }
+
     fn turn_plan(&mut self, arg: &str) {
         match plan_command(arg, self.permission_mode) {
             PlanCommand::Switch(mode) => self.take_permission_mode_mid_turn(mode),
@@ -6551,6 +6619,9 @@ impl App {
                 route_fact: None,
                 parked: None,
                 picker: None,
+                helper_model: session.helper_model(),
+                selection_scope: session.selection_scope,
+                helpers_available: session.helpers_available(),
                 sessions: None,
                 start: None,
                 view: super::style::current().view,
@@ -6711,7 +6782,7 @@ impl App {
                                     Box::pin(self.run_turn_chain(work, &mut events, None)).await;
                                 }
                             }
-                            KeyOutcome::Chosen(model, effort) => self.apply_choice(&model, effort),
+                            KeyOutcome::Chosen(setup) => self.apply_setup(&setup),
                             KeyOutcome::Permission(mode) => self.apply_permission_mode(mode),
                             KeyOutcome::Resumed(id) => self.resume_session(&id),
                             KeyOutcome::OpenAgents => self.open_agents(),
@@ -7452,6 +7523,10 @@ impl App {
                 // 꼬리 빈 줄 **하나** 뒤에 곧장 상자를 세운다(부팅 카드와 같다).
                 self.ui.history(&rows);
             }
+            Some(Slash::Harness) => {
+                let report = self.session().harness_summary();
+                self.ui.history(&report.lines().map(Line::from_text).collect::<Vec<_>>());
+            }
             Some(Slash::Context) => {
                 let report = self.session().runtime.context_breakdown_report();
                 let rows: Vec<Line> = report.lines().map(Line::from_text).collect();
@@ -7617,7 +7692,7 @@ impl App {
     fn drain_deferred(&mut self) {
         for work in std::mem::take(&mut self.ui.deferred) {
             match work {
-                Deferred::Choice(model, effort) => self.apply_choice(&model, effort),
+                Deferred::Choice(setup) => self.apply_setup(&setup),
                 Deferred::Fast(enabled) => self.set_fast_mode(enabled),
                 Deferred::Permission(mode) => self.apply_permission_mode(mode),
                 Deferred::Slash(command) => self.slash(&command),
@@ -7732,31 +7807,30 @@ impl App {
         self.ui.loops = status.loops;
     }
 
-    fn switch_effort(&mut self, effort: Effort) {
-        // 선택은 즉시 선다. 저장이 실패하면 그 사실만 알린다 — 다음 세션
-        // 기본값이 조용히 옛 값으로 돌아가는 편이 더 나쁘다.
-        if let Err(error) = self.session_mut().set_effort(effort) {
-            let text = format!("effort not saved for the next session: {error}");
-            self.ui.note(SystemLevel::Warn, &text);
+    fn sync_effort_display(&mut self, effort: Effort) {
+        let canonical = effort.canonical();
+        if self.ui.effort != canonical {
+            self.ui.effort_effect = None;
         }
-        self.ui.effort = effort.canonical().to_string();
+        canonical.clone_into(&mut self.ui.effort);
+        self.ui.effort_tier = EffortTier::from_effort(effort);
     }
 
-    /// 피커가 확정한 모델 + effort 를 **엔진에** 세운다. effort 를 먼저 세운다 —
-    /// `set_model` 이 런타임을 다시 세우면서 그때의 effort 로 thinking 설정을
-    /// 굽기 때문이다.
-    ///
-    /// 성공하면 아무것도 찍지 않는다: codex `model_popups.rs` 의 확정 액션은
-    /// `UpdateModel`/`UpdateReasoningEffort` 만 보내고 히스토리에는 아무 셀도
-    /// 넣지 않는다. 화면 값은 이미 [`Ui::show_choice`] 가 세웠으므로, 실패한
-    /// 때만 `switch_model` 의 빨간 줄 뒤로 세션의 진짜 값을 되읽어 되돌린다.
-    fn apply_choice(&mut self, model: &str, effort: Effort) {
-        // 유휴 피커도 턴 중 피커와 같은 즉시 화면 경로를 탄다. 턴 중에는 이미
-        // `show_choice`가 불렸으므로 같은 선택은 이펙트를 다시 시작하지 않는다.
-        self.ui.show_choice(model, effort);
-        self.switch_effort(effort);
-        if !self.switch_model(model) {
-            self.resync_model_display();
+    /// Apply the draft once at a turn boundary and always read the runtime's
+    /// final selection back, including after a settings-write failure.
+    fn apply_setup(&mut self, setup: &ModelSetup) {
+        let result = tokio::task::block_in_place(|| self.session_mut().apply_model_setup(setup));
+        if let Err(error) = result {
+            self.ui.note(SystemLevel::Error, &format!("model selection: {error}"));
+        } else {
+            self.ui.show_choice(&setup.model, setup.effort);
+            if super::style::current().style == super::style::TuiStyle::Marks {
+                self.ui.note(SystemLevel::Info, &setup.summary());
+            }
+        }
+        self.resync_model_display();
+        if let Some(reporter) = self.ui.reporter.as_ref() {
+            reporter.set_model(&self.session().model);
         }
     }
 
@@ -7766,14 +7840,18 @@ impl App {
         let invocation = self.session().invocation.clone();
         let launch: LaunchFlags = self.session().launch_flags();
         let current = self.session();
+        // A new marks conversation reads the same saved defaults as a fresh
+        // process. A session-only lead and a globally saved helper can coexist.
+        let inherit = super::style::current().style == super::style::TuiStyle::Codex
+            && current.selection_scope != SelectionScope::Session;
         let options = OpenOptions {
             person_model_pin: None,
             headless: false,
             cwd: current.cwd.clone(),
-            model: current.model.clone(),
+            model: if inherit { current.model.clone() } else { crate::DEFAULT_MODEL.to_owned() },
             permission_mode: current.permission_mode,
             named_permission_mode: launch.named_permission_mode,
-            effort: current.effort(),
+            effort: if inherit { current.effort() } else { None },
             resume: None,
             allowed_tools: launch.allowed_tools,
             disable_spawn_family: launch.disable_spawn_family,
@@ -8044,14 +8122,12 @@ impl App {
         let session_model = self.session().model.clone();
         self.ui.sync_model_display(&session_model);
         if let Some(effort) = self.session().effort() {
-            let canonical = effort.canonical();
-            if self.ui.effort != canonical {
-                self.ui.effort_effect = None;
-            }
-            self.ui.effort = canonical.to_string();
-            self.ui.effort_tier = EffortTier::from_effort(effort);
+            self.sync_effort_display(effort);
         }
         self.ui.permission_mode = self.session().permission_mode;
+        self.ui.helper_model = self.session().helper_model();
+        self.ui.selection_scope = self.session().selection_scope;
+        self.ui.helpers_available = self.session().helpers_available();
     }
 
     /// Run one submitted turn and any follow-ups which become runnable at its
@@ -9041,6 +9117,9 @@ fn test_ui() -> Ui {
         route_fact: None,
         parked: None,
         picker: None,
+        helper_model: None,
+        selection_scope: SelectionScope::NewSessions,
+        helpers_available: true,
         sessions: None,
         start: None,
         view: super::style::ConversationView::Full,

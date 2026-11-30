@@ -21,6 +21,7 @@ use super::agent_completion_pump::{
     register_for_surface, AgentCompletionPump,
 };
 use super::mcp_runtime::discover_pending_mcp_tools_in_background;
+use super::model_setup::{ModelSetup, SelectionScope};
 use super::stream::drive_render_stream;
 use super::task_continuity::{SendWords, TaskContinuity, TurnEnd, TurnOrigin};
 use super::{BuiltRuntime, SessionHandle, TurnHarness};
@@ -163,6 +164,7 @@ pub struct PlainSession {
     _held_bash_output: runtime::task_registry::HeldBashOutputGuard,
     pub(crate) invocation: crate::automation::Invocation,
     selection_origins: (&'static str, &'static str),
+    pub(crate) selection_scope: SelectionScope,
     model_selection: super::plan_execution::ModelSelection,
     pub cwd: PathBuf,
     pub model: String,
@@ -929,6 +931,11 @@ impl PlainSession {
         // another session rewrites the default for NEW sessions, not this one.
         // Best-effort like the `.cwd` sidecar — a failed write only leaves the
         // next reopen on the saved default, as before records began.
+        let scope = if recorded_selection.as_ref().is_some_and(|record| record.session_only) {
+            SelectionScope::Session
+        } else {
+            SelectionScope::NewSessions
+        };
         // The helper model a reopened conversation had is its own, like its
         // model; a new one opens on the saved default. A teammate or a helper
         // session runs on what its parent gave it, so it takes none.
@@ -941,6 +948,7 @@ impl PlainSession {
         };
         let mut record = selection_record(opening.model_selection, &opening.model, Some(opening.effort));
         record.helper.clone_from(&helper);
+        record.session_only = scope == SelectionScope::Session;
         let _ = crate::resume::write_session_selection(&handle.path, &record);
         let person_chose_the_model = opening.person_chose_the_model();
         let OpeningSelection {
@@ -1102,6 +1110,7 @@ impl PlainSession {
             inner.tool_executor().tool_registry().context().set_helper_model(helper);
         }
         let session = Self {
+            selection_scope: scope,
             _held_bash_output: tasks.held_bash_output_guard(),
             invocation: crate::automation::Invocation::default(),
             selection_origins,
@@ -2056,9 +2065,47 @@ impl PlainSession {
     /// `/model` — 같은 세션을 들고 런타임을 재빌드한다(제공자 클라이언트가
     /// 모델에 묶여 있어 라이브 교체가 불가능하다).
     pub fn set_model(&mut self, model: &str) -> Result<(), Box<dyn std::error::Error>> {
-        self.model_selection = super::plan_execution::ModelSelection::Pinned;
+        self.change_selection(model, self.effort, self.helper_model(), self.selection_scope, true, false)
+    }
+
+    /// The session's helper model for delegated work (`helperModel`), if one is set.
+    pub(crate) fn helper_model(&self) -> Option<tools::HelperModel> {
+        self.runtime.tool_executor().tool_registry().context().helper_model()
+    }
+
+    pub(crate) fn helpers_available(&self) -> bool {
+        if self.disable_spawn_family { return false; }
+        let denied = self.runtime.tool_executor().tool_registry().disabled_tool_names();
+        tools::ToolOffer::new(self.allowed_tools.as_ref(), Some(&denied)).reaches_delegation()
+    }
+
+    pub(crate) fn apply_model_setup(&mut self, choice: &ModelSetup) -> Result<(), Box<dyn std::error::Error>> {
+        self.change_selection(&choice.model, Some(choice.effort), choice.helper.clone(), choice.scope, choice.chose_lead, choice.chose_helper)
+    }
+
+    fn change_selection(
+        &mut self, model: &str, effort: Option<Effort>, helper: Option<tools::HelperModel>, scope: SelectionScope, chose_lead: bool, chose_helper: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let model = crate::cli_args::resolve_model_alias(model);
-        runtime::model_discovery::note_selected(&model);
+        // Effort is applied when the next turn builds its live client. A
+        // helper-only change also needs no new provider or transcript clone.
+        if chose_lead {
+            if self.model != model || self.runtime.api_client().model() != model {
+                self.rebuild_for_model(model, effort)?;
+            }
+            self.model_selection = super::plan_execution::ModelSelection::Pinned;
+            self.effort = effort;
+        }
+        self.selection_scope = scope;
+        if chose_helper { self.runtime.tool_executor().tool_registry().context().set_helper_model(helper); }
+        self.publish_selection();
+        self.persist_selection(chose_lead, chose_helper).map_err(|error| std::io::Error::other(
+            format!("selection active; could not save model preferences: {error}"),
+        ))?;
+        self.persist()
+    }
+
+    fn rebuild_for_model(&mut self, model: String, effort: Option<Effort>) -> Result<(), Box<dyn std::error::Error>> {
         // The person's switch, scored the way any other switch is: what the
         // scorer would have done from here and what the new model rewrites.
         // Log-only, and before the runtime it reads is rebuilt.
@@ -2068,32 +2115,14 @@ impl PlainSession {
             &self.handle.id,
             &model,
             (
-                self.effort.and_then(Effort::level),
-                self.effort.and_then(Effort::band_ceiling),
+                effort.and_then(Effort::level),
+                effort.and_then(Effort::band_ceiling),
             ),
         );
         let mut system_prompt = self.system_prompt.clone();
         runtime::retarget_prompt_model(&mut system_prompt, &model);
-        let mut session = self.runtime.session().clone();
-        // Mark the seam in the transcript BEFORE the new runtime takes over, so
-        // the note lands where the switch actually happened. Append-only, so
-        // the cached prefix behind it is untouched, and it rides a resume like
-        // any other message.
-        if let Some(note) = runtime::model_handoff_notice(&self.model, &model) {
-            if let Err(error) = session.push_message(runtime::ConversationMessage {
-                role: runtime::MessageRole::System,
-                blocks: vec![runtime::ContentBlock::Text { text: note }],
-                usage: None,
-                thought_signature: None,
-                reasoning_replay: None,
-                model: None,
-                updated_at_ms: None,
-                decline: None,
-                origin: None,
-            }) {
-                eprintln!("zo: could not record the model handoff ({error})");
-            }
-        }
+        let session = self.runtime.session().clone();
+        let handoff = runtime::model_handoff_notice(&self.model, &model);
         let had_goal_reminder = session_has_goal_reminder(&session);
         let mut new_runtime = build_runtime(
             &self.cwd,
@@ -2104,9 +2133,9 @@ impl PlainSession {
             system_prompt.clone(),
             self.allowed_tools.clone(),
             self.permission_mode,
-            thinking_config_for(self.effort),
-            self.effort.and_then(Effort::level),
-            self.effort.and_then(Effort::band_ceiling),
+            thinking_config_for(effort),
+            effort.and_then(Effort::level),
+            effort.and_then(Effort::band_ceiling),
             self.tasks.as_ref().clone(),
             self.remote_mcp.clone(),
         )?;
@@ -2120,11 +2149,21 @@ impl PlainSession {
             had_goal_reminder,
         );
         self.replace_runtime(new_runtime)?;
+        runtime::model_discovery::note_selected(&model);
         self.model = model;
         self.system_prompt = system_prompt;
-        self.publish_selection();
-        self.persist_preferences()?;
-        self.persist()
+        // Only put a handoff in the saved history after the provider changed.
+        if let Some(note) = handoff {
+            if let Err(error) = self.runtime.session_mut().push_message(runtime::ConversationMessage {
+                role: runtime::MessageRole::System,
+                blocks: vec![runtime::ContentBlock::Text { text: note }],
+                usage: None, thought_signature: None, reasoning_replay: None, model: None,
+                updated_at_ms: None, decline: None, origin: None,
+            }) {
+                eprintln!("zo: could not record the model handoff ({error})");
+            }
+        }
+        Ok(())
     }
 
     /// The shared cell the tool registry reads for the session's permission
@@ -2563,23 +2602,26 @@ impl PlainSession {
         }
     }
 
-    /// The session's helper model for delegated work (`helperModel`), if one is set.
-    pub(crate) fn helper_model(&self) -> Option<tools::HelperModel> {
-        self.runtime.tool_executor().tool_registry().context().helper_model()
-    }
-
     /// Persist the current model and effort: as this conversation's own
     /// preferences record, which a reopen of it reads, and as the defaults
     /// the next NEW session opens with.
     pub fn persist_preferences(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.persist_selection(true, false)
+    }
+
+    fn persist_selection(&self, save_lead: bool, save_helper: bool) -> Result<(), Box<dyn std::error::Error>> {
         let effort = self.effort.unwrap_or(DEFAULT_EFFORT);
         // The conversation's record first, so a defaults file that cannot be
         // written does not also cost this conversation its own choice.
         let mut record = selection_record(self.model_selection, &self.model, Some(effort));
         record.helper = self.helper_model();
-        let recorded = crate::resume::write_session_selection(&self.handle.path, &record);
-        crate::preferences::save(&self.model, effort)?;
-        recorded?;
+        record.session_only = self.selection_scope == SelectionScope::Session;
+        crate::resume::write_session_selection(&self.handle.path, &record)?;
+        if !record.session_only && (save_lead || save_helper) {
+            let helper = if save_helper { crate::preferences::HelperPreference::Set(record.helper.as_ref()) }
+                else { crate::preferences::HelperPreference::Preserve };
+            crate::preferences::save_model_setup(save_lead.then_some((self.model.as_str(), effort)), helper)?;
+        }
         Ok(())
     }
 
@@ -2802,6 +2844,33 @@ impl PlainSession {
             &self.system_prompt,
             &tools,
             &reminders,
+        )
+    }
+
+    /// A local diagnostic. The input estimate uses the current session's actual
+    /// tools and system text; reading it never asks a provider for a count.
+    pub(crate) fn harness_summary(&self) -> String {
+        let input = self.prompt_input();
+        let profile = input.harness;
+        let helper = if self.helpers_available() {
+            self.helper_model().map_or_else(|| "automatic when delegated".into(), |choice| {
+                format!("{} {} (when delegated)", choice.model, choice.effort.as_deref().unwrap_or("auto"))
+            })
+        } else { "disabled by session tool limits".into() };
+        let scope = if self.selection_scope == SelectionScope::Session { "this chat only" } else { "this chat and new chats" };
+        let saved = crate::preferences::load();
+        let next_lead = saved.model.as_deref().unwrap_or("automatic");
+        let next_effort = saved.effort.unwrap_or(DEFAULT_EFFORT).canonical();
+        let next_helper = saved.helper_model.as_ref().map_or_else(|| "automatic".to_owned(), |choice| {
+            format!("{} {}", choice.model, choice.effort.as_deref().unwrap_or("auto"))
+        });
+        format!(
+            "Lead        {} {}\nSidekick    {helper}\nPicker save {scope}\nNew chats   Lead {next_lead} {next_effort} · Sidekick {next_helper}\nPermission  {}\nCurrent     {} wire tools · ~{} fixed input tokens (chars/4)\nCatalog     prompt {} ({}) · tools {} ({})\n            edit {} ({}) · finish {} ({})",
+            self.model, self.effort.unwrap_or(DEFAULT_EFFORT).canonical(),
+            permission_label(self.permission_mode),
+            input.wire_tools, input.fixed_harness_tokens(),
+            profile.prompt_set.key(), profile.prompt_set_source.key(), profile.tool_set.key(), profile.tool_set_source.key(),
+            profile.edit_tool.key(), profile.edit_tool_source.key(), profile.finish_rule.key(), profile.finish_rule_source.key(),
         )
     }
 
