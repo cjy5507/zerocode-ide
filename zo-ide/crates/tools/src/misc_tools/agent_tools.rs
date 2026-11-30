@@ -742,30 +742,15 @@ pub(crate) fn person_named_model(
     Some(PersonNamedModel { model, corrected_from })
 }
 
-/// Parse a session helper's optional effort label into a provider-neutral
-/// [`api::EffortLevel`]. Blank values, `"off"`, `"none"`, `"disable"`,
-/// `"default"`, `"auto"`, and unrecognized strings yield `None` so no
-/// unsupported tier is invented.
-pub(crate) fn parse_helper_effort(raw: Option<&str>) -> Option<api::EffortLevel> {
-    let token = raw?.trim().to_ascii_lowercase();
-    match token.as_str() {
-        "low" | "minimal" => Some(api::EffortLevel::Low),
-        "medium" | "med" => Some(api::EffortLevel::Medium),
-        "high" => Some(api::EffortLevel::High),
-        "xhigh" => Some(api::EffortLevel::Xhigh),
-        "max" => Some(api::EffortLevel::Max),
-        "ultra" => Some(api::EffortLevel::Ultra),
-        _ => None,
-    }
-}
-
 /// Resolve a session helper's optional effort label against `resolved_model`,
-/// clamping to the highest tier that model declares/accepts.
+/// clamping to the highest tier that model declares/accepts. The label is read
+/// as every other effort label is ([`api::parse_effort_level`]); one it does not
+/// name (`auto`, `off`, blank) pins no tier.
 pub(crate) fn resolved_helper_effort(
     helper: &crate::HelperModel,
     resolved_model: &str,
 ) -> Option<api::EffortLevel> {
-    parse_helper_effort(helper.effort.as_deref())
+    api::parse_effort_level(helper.effort.as_deref()?)
         .map(|level| api::effective_effort_for_model(level, resolved_model))
 }
 
@@ -800,48 +785,73 @@ pub(crate) fn custom_agent_declares_model(
         .is_some_and(|model| !model.trim().is_empty())
 }
 
+/// What a delegated call says for itself about the model it runs on — the
+/// facts the session's helper model never overrides. One reading for every
+/// delegation road (`Agent`, each `SpawnMultiAgent` member, a `Workflow` agent).
+pub(crate) struct DelegatedCall<'a> {
+    /// The call's `subagent_type` as written: a fork runs on its parent.
+    pub subagent_type: Option<&'a str>,
+    /// The type to look a custom agent up by — `None` when zo inferred it.
+    pub explicit_subagent_type: Option<&'a str>,
+    /// An explicit launch agent (`agent`).
+    pub agent: Option<&'a str>,
+    /// An explicit model the call names.
+    pub model: Option<&'a str>,
+    /// An effort the call names; it wins over the helper's.
+    pub effort: Option<&'a str>,
+    pub description: &'a str,
+    pub prompt: &'a str,
+}
+
+/// The session helper's model and effort for `call`, or `None` when the call
+/// owns its model: a fork, an explicit `agent`, an explicit `model`, or a
+/// custom agent whose definition declares `model:` (one without it keeps its
+/// tools, permissions and prompt and runs on the helper).
+pub(crate) fn helper_route_for(
+    helper: &crate::HelperModel,
+    call: &DelegatedCall<'_>,
+) -> Option<(String, Option<api::EffortLevel>)> {
+    let named = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
+    let model = helper.model.trim();
+    if model.is_empty()
+        || is_fork_type(call.subagent_type)
+        || call.agent.is_some()
+        || named(call.model)
+        || custom_agent_declares_model(call.explicit_subagent_type, call.description, call.prompt)
+    {
+        return None;
+    }
+    let effort = if named(call.effort) { None } else { resolved_helper_effort(helper, model) };
+    Some((model.to_string(), effort))
+}
+
 /// Apply the session's explicitly selected [`crate::HelperModel`] to an
-/// [`AgentInput`] when no stronger call-level or profile-level choice owns it.
+/// [`AgentInput`] when the call does not own its model ([`helper_route_for`])
+/// and no route was chosen for it already.
 ///
 /// Returns `true` when the helper model was applied (so callers skip Smart
-/// auto-routing and probes). Never overrides `fork`, an explicit `launch.agent`,
-/// an explicit call `model`, an already-populated `route_model`, or a custom
-/// agent's own declared `model:`. Preserves any explicit `launch.effort`.
+/// auto-routing and probes).
 pub(crate) fn apply_helper_model_to_agent_input(
     input: &mut AgentInput,
     explicit_subagent_type: Option<&str>,
     helper: &crate::HelperModel,
 ) -> bool {
-    let model = helper.model.trim();
-    if model.is_empty() {
-        return false;
-    }
-    if is_fork_type(input.subagent_type.as_deref()) {
-        return false;
-    }
-    if input.launch.agent.is_some() {
-        return false;
-    }
-    if input.model.as_deref().is_some_and(|model| !model.trim().is_empty()) {
-        return false;
-    }
     if input.route_model.as_deref().is_some_and(|model| !model.trim().is_empty()) {
         return false;
     }
-    if custom_agent_declares_model(explicit_subagent_type, &input.description, &input.prompt) {
-        return false;
-    }
-    let has_explicit_effort = input
-        .launch
-        .effort
-        .as_deref()
-        .is_some_and(|effort| !effort.trim().is_empty());
-    let effort = if has_explicit_effort {
-        None
-    } else {
-        resolved_helper_effort(helper, model)
+    let call = DelegatedCall {
+        subagent_type: input.subagent_type.as_deref(),
+        explicit_subagent_type,
+        agent: input.launch.agent.as_deref(),
+        model: input.model.as_deref(),
+        effort: input.launch.effort.as_deref(),
+        description: &input.description,
+        prompt: &input.prompt,
     };
-    input.route_model = Some(model.to_string());
+    let Some((model, effort)) = helper_route_for(helper, &call) else {
+        return false;
+    };
+    input.route_model = Some(model);
     input.route_effort = effort;
     input.route_fallback_models.clear();
     input.route_source = Some(

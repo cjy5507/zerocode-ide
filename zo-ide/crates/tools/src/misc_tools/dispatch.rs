@@ -166,22 +166,18 @@ fn prepare_agent_input_routing(
         .turn_agent_policy()
         .and_then(|policy| policy.user_named_model);
     let helper_choice = ctx.helper_model();
-    let helper_applied = !ctx.active_model_pinned()
-        && !forking
-        && turn_named_model.is_none()
-        && helper_choice.as_ref().is_some_and(|helper| {
-            super::agent_tools::apply_helper_model_to_agent_input(
-                inp,
-                explicit_subagent_type,
-                helper,
-            )
-        });
     let custom_declares_model = helper_choice.is_some()
         && super::agent_tools::custom_agent_declares_model(
             explicit_subagent_type,
             &inp.description,
             &inp.prompt,
         );
+    let helper_applied = !ctx.active_model_pinned()
+        && !forking
+        && turn_named_model.is_none()
+        && helper_choice.as_ref().is_some_and(|helper| {
+            super::agent_tools::apply_helper_model_to_agent_input(inp, explicit_subagent_type, helper)
+        });
     let route = !ctx.active_model_pinned()
         && !forking
         && inp.launch.agent.is_none()
@@ -230,75 +226,42 @@ fn prepare_agent_input_routing(
     }
 }
 
+fn member_text<'a>(member: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    member.get(key).and_then(Value::as_str)
+}
+
+/// The session helper on each `SpawnMultiAgent` member that does not own its
+/// model ([`super::agent_tools::helper_route_for`]). The entry already took out
+/// any route key a model wrote into a member, so only zo's own keys go in.
 fn apply_helper_model_to_spawn_input(
     input: &mut SpawnMultiAgentInput,
     helper: &crate::HelperModel,
     auto_types: &[Option<String>],
 ) {
-    for member in &mut input.agents {
-        if let Some(object) = member.as_object_mut() {
-            object.retain(|key, _| !key.starts_with("__zo_route_"));
-        }
-    }
-    let model = helper.model.trim();
-    if model.is_empty() {
-        return;
-    }
     for (index, member) in input.agents.iter_mut().enumerate() {
         let Some(object) = member.as_object_mut() else {
             continue;
         };
-        let subagent_type = object
-            .get("subagent_type")
-            .or_else(|| object.get("subagentType"))
-            .and_then(Value::as_str);
-        if super::agent_tools::is_fork_type(subagent_type) {
-            continue;
-        }
-        if object.get("agent").and_then(Value::as_str).is_some() {
-            continue;
-        }
-        if object
-            .get("model")
-            .and_then(Value::as_str)
-            .is_some_and(|model| !model.trim().is_empty())
-        {
-            continue;
-        }
-        let explicit_subagent_type = auto_types
-            .get(index)
-            .and_then(Option::as_deref)
-            .is_none()
-            .then_some(subagent_type)
-            .flatten();
-        let description = object
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let prompt = object
-            .get("prompt")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if super::agent_tools::custom_agent_declares_model(
-            explicit_subagent_type,
-            description,
-            prompt,
-        ) {
-            continue;
-        }
-        let has_explicit_effort = object
-            .get("effort")
-            .and_then(Value::as_str)
-            .is_some_and(|effort| !effort.trim().is_empty());
-        let effort = if has_explicit_effort {
-            None
-        } else {
-            super::agent_tools::resolved_helper_effort(helper, model)
+        let view = &*object;
+        let subagent_type = member_text(view, "subagent_type").or_else(|| member_text(view, "subagentType"));
+        let call = super::agent_tools::DelegatedCall {
+            subagent_type,
+            explicit_subagent_type: auto_types
+                .get(index)
+                .and_then(Option::as_deref)
+                .is_none()
+                .then_some(subagent_type)
+                .flatten(),
+            agent: member_text(view, "agent"),
+            model: member_text(view, "model"),
+            effort: member_text(view, "effort"),
+            description: member_text(view, "description").unwrap_or_default(),
+            prompt: member_text(view, "prompt").unwrap_or_default(),
         };
-        object.insert(
-            ROUTE_MODEL_SMUGGLE_KEY.to_string(),
-            Value::String(model.to_string()),
-        );
+        let Some((model, effort)) = super::agent_tools::helper_route_for(helper, &call) else {
+            continue;
+        };
+        object.insert(ROUTE_MODEL_SMUGGLE_KEY.to_string(), Value::String(model));
         object.insert(
             ROUTE_REASON_SMUGGLE_KEY.to_string(),
             Value::String(super::agent_tools::helper_model_route_reason(effort)),
@@ -1208,7 +1171,7 @@ mod tests {
         let store = tempfile::tempdir().expect("agent store tempdir");
         let _store = EnvGuard::set("ZO_AGENT_STORE", store.path());
 
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
+        let ctx = ToolContext::new();
         ctx.set_active_model("claude-opus-4-8");
         ctx.set_helper_model(Some(crate::HelperModel {
             model: "gemini-3-flash".to_string(),
@@ -1282,8 +1245,10 @@ mod tests {
         let _cfg = EnvGuard::set("ZO_CONFIG_HOME", config_dir.path());
         let _home = EnvGuard::set("ZO_HOME", config_dir.path());
 
-        // Unset helper model keeps parent inheritance untouched.
-        let ctx_unset = crate::tests::tool_context_outside_cwd_windows();
+        // An unset helper follows the existing Smart router, including its
+        // parent fallback. Disable optional network probes for a deterministic catalog.
+        std::fs::write(config_dir.path().join("settings.json"), r#"{"smart":{"autoClassifier":"off"}}"#).unwrap();
+        let ctx_unset = ToolContext::new();
         ctx_unset.set_active_model("claude-opus-4-8");
         let mut unset_inp: AgentInput = serde_json::from_value(json!({
             "description": "Explore helper",
@@ -1291,6 +1256,10 @@ mod tests {
             "subagent_type": "Explore"
         }))
         .expect("agent input");
+        let parent = ctx_unset.spawn_parent_model();
+        let original_route = smart_parent_model_for_agent_with_auto_type(parent.as_deref(), &unset_inp, None);
+        let expected_model = original_route.as_ref().and_then(|route| route.model.as_deref()).or(parent.as_deref());
+        let expected_source = original_route.as_ref().map(|route| route.decision_meta.route_source.as_str());
         let unset_explicit = unset_inp.subagent_type.clone();
         prepare_agent_input_routing(
             &ctx_unset,
@@ -1308,11 +1277,11 @@ mod tests {
             None,
         )
         .expect("unset spawn succeeds");
-        assert_eq!(manifest_unset.model.as_deref(), Some("claude-opus-4-8"));
-        assert_eq!(manifest_unset.route_source, None);
+        assert_eq!(manifest_unset.model.as_deref(), expected_model);
+        assert_eq!(manifest_unset.route_source.as_deref(), expected_source);
 
         // Explicit `low` effort pin on a `code-reviewer` is not inflated by task difficulty.
-        let ctx_low = crate::tests::tool_context_outside_cwd_windows();
+        let ctx_low = ToolContext::new();
         ctx_low.set_active_model("claude-opus-4-8");
         ctx_low.set_helper_model(Some(crate::HelperModel {
             model: "claude-sonnet-4-6".to_string(),
@@ -1356,7 +1325,7 @@ mod tests {
         let _cfg = EnvGuard::set("ZO_CONFIG_HOME", config_dir.path());
         let _home = EnvGuard::set("ZO_HOME", config_dir.path());
 
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
+        let ctx = ToolContext::new();
         ctx.set_active_model("claude-opus-4-8");
         ctx.set_helper_model(Some(crate::HelperModel {
             model: "gpt-5.5".to_string(),
@@ -1433,7 +1402,7 @@ mod tests {
         .expect("write profile-only");
         let _defs = EnvGuard::set("ZO_AGENT_DEFS_DIR", custom_dir.path());
 
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
+        let ctx = ToolContext::new();
         ctx.set_active_model("claude-opus-4-8");
         ctx.set_helper_model(Some(crate::HelperModel {
             model: "gpt-5.5".to_string(),
@@ -1528,7 +1497,7 @@ mod tests {
         .expect("write custom-plain");
         let _defs = EnvGuard::set("ZO_AGENT_DEFS_DIR", custom_dir.path());
 
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
+        let ctx = ToolContext::new();
         ctx.set_active_model("claude-opus-4-8");
         ctx.set_helper_model(Some(crate::HelperModel {
             model: "gemini-3-flash".to_string(),

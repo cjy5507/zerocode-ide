@@ -43,9 +43,7 @@ use crate::session_registry::{
 /// 시작 effort — zo-cli 와 동일(`High`).
 pub const DEFAULT_EFFORT: Effort = Effort::High;
 
-/// 내부 병렬 에이전트 툴. zerocode-IDE 의 오케스트레이션(원장·워커 패인)이 그
-/// 역할을 맡으므로 이 프런트엔드에서는 기본으로 끈다.
-pub const SPAWN_FAMILY_TOOLS: &[&str] = &["Agent", "SpawnMultiAgent", "Workflow", "Task"];
+pub use core_types::tool_names::SPAWN_FAMILY_TOOLS;
 
 #[must_use]
 pub fn is_spawn_family_tool(name: &str) -> bool {
