@@ -1,4 +1,4 @@
-//! 이벤트 채널의 공유 비밀 — `port-staging/zo-cli/src/serve_auth.rs` 방식.
+//! 이벤트 채널의 공유 비밀 — git 기록의 `6edec6cdc:zo-ide/port-staging/zo-cli/src/serve_auth.rs` 방식.
 //!
 //! 두 가지만 옮겼다: **루프백 강제**와 **상수 시간 비교**.
 //!

@@ -4,7 +4,7 @@
 //! 포팅된 코어 모듈은 여기서 공개되고, 통합 테스트와 미래의 임베더가
 //! 바이너리를 거치지 않고 직접 닿는다.
 //!
-//! 포팅 진행 상태 (원본: `../../port-staging/zo-cli/src/STAGING.md`):
+//! 포팅 진행 상태 (원본: git 기록의 `6edec6cdc:zo-ide/port-staging/zo-cli/src/STAGING.md`):
 //! - [`util`] · [`sinks`] · [`render`] · [`tool_formatting`] — 렌더/와이어 (1차)
 //! - [`support`] · [`cli_args`] · [`effort`] — zo-cli 루트 헬퍼·타입의 새 집
 //! - [`runtime_support`] · [`cli_tool_executor`] · [`session`] — 엔진 빌드·턴 구동

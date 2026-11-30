@@ -157,8 +157,7 @@ zo-ide/
 │   ├── mock-anthropic-service/   시험용 목 서버
 │   └── zo-ide/         ★ 바이너리 `zo`: session/(plain_session·subagent_progress·completion pump)
 │                       tui/(app·view·painter·activity·strings) ide/(args·events·reporter·channel) autonomy/(limits·scheduler·runner·loops)
-├── docs/               events-channel · json-contract · model-catalog-discovery · code-rules · testing · analysis/ briefs/ bench/
-└── port-staging/       zo-cli 원재료(컴파일 제외, 참조 전용) — 세션 데몬 재료 보존
+└── docs/               events-channel · json-contract · model-catalog-discovery · code-rules · testing · analysis/ briefs/ bench/
 ```
 
 ## 데이터
@@ -222,4 +221,4 @@ Google 로그인(`/login google`·토큰 갱신)의 내장 OAuth 클라이언트
 ## 기원
 forge-code(zo)의 코어 크레이트(core-types·telemetry·plugins·decision-core·codegraph·api·runtime·tools·commands·mock)를 가져와
 IDE 전용 프런트엔드 `crates/zo-ide`를 새로 썼다. TUI·attach/serve·remote control·self-improve는 가져오지 않았고, 데몬 기반
-세션 연속성 재료는 `port-staging/`에 참조용으로만 남겼다(현재 연속성은 파일 영속 + `--resume`).
+세션 연속성 재료는 git 기록에만 남았다(`git show 6edec6cdc:zo-ide/port-staging/zo-cli/src/STAGING.md`, 현재 연속성은 파일 영속 + `--resume`).

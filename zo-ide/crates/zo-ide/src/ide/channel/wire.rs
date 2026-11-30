@@ -2,7 +2,7 @@
 //!
 //! 정본은 두 곳이다. 클라이언트 쪽은 이 저장소가 아닌 부모 저장소의
 //! `crates/zerocode-harness/src/lib.rs`("Client for the `zo serve` session
-//! server"), 서버 쪽 원문은 `port-staging/zo-cli/src/serve_protocol.rs` 다.
+//! server"), 서버 쪽 원문은 git 기록의 `6edec6cdc:zo-ide/port-staging/zo-cli/src/serve_protocol.rs` 다.
 //! 여기 있는 것은 그 둘의 **교집합**을 zo 패인 크기로 줄인 것 — 하네스가
 //! 기대하는 봉투·오류코드·구분 규칙만 담고, 하네스에 없는 것은 없다.
 //!

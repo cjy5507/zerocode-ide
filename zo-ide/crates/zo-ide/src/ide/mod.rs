@@ -1,6 +1,6 @@
 //! IDE 전용 plain 프런트엔드 — 모듈 지도 (스캐폴드, 로직 없음).
 //!
-//! | 모듈 | 책임 | 포팅/참조 원재료 (port-staging/zo-cli/src) |
+//! | 모듈 | 책임 | 포팅/참조 원재료 (git 기록의 `6edec6cdc:zo-ide/port-staging/zo-cli/src`) |
 //! |---|---|---|
 //! | [`args`] | CLI 인자 → `OpenOptions` + 렌더 옵션 | 신작 |
 //! | [`input`] | stdin 단일 소유자·붙여넣기 봉투 누적 | 신작 (`zerocode-pty` `encode_paste` 계약) |

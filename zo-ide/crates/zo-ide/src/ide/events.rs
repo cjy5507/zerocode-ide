@@ -2,7 +2,7 @@
 //!
 //! 계약: **TCP loopback + 토큰**(대화형 TUI의 자동 `127.0.0.1:0`, 또는
 //! `--events-bind 127.0.0.1:PORT`; 토큰은 `ZO_SERVE_TOKEN` 또는 자동 생성,
-//! `port-staging/zo-cli/src/serve_auth.rs` 방식)이다 — UDS가 아니라 TCP인 이유는
+//! git 기록의 `6edec6cdc:zo-ide/port-staging/zo-cli/src/serve_auth.rs` 방식)이다 — UDS가 아니라 TCP인 이유는
 //! IDE의 `zerocode-harness`가 TCP JSON-RPC 클라이언트라서, 어휘·프레이밍
 //! (`jsonrpc` 키 유무로 응답/프레임 구분)을 serve 와이어와 동일하게 유지하면
 //! 하네스를 **무변경**으로 재사용하기 때문이다.
@@ -10,8 +10,8 @@
 //! 포함) + status/turn 프레임. in = `permission.respond` / `question.respond` /
 //! `session.cancel_turn` / `session.steer`.
 //! 세션 연속성 확장 문: 같은 와이어 위에 `session.subscribe`/detach 계열을
-//! 다시 세울 재료가 `port-staging`의 serve.rs(rehydrate 608-644,
-//! `run_turn_detached`)·`serve/pair.rs`(스펙테이터 허브)에 보존돼 있다.
+//! 다시 세울 재료가 git 기록 `6edec6cdc:zo-ide/port-staging/zo-cli/src/`의 serve.rs(rehydrate 608-644,
+//! `run_turn_detached`)·`serve/pair.rs`(스펙테이터 허브)에 남아 있다.
 //!
 //! # 이 모듈이 여는 문 (프런트엔드가 잡는 손잡이)
 //!
