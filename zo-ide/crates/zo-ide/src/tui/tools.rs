@@ -678,9 +678,10 @@ impl RetryKey {
                 let norm = Self::normalize_command(target);
                 Self::hash_parts(4, &[&norm])
             }
+            // The same parts as `from_tool_kind` gives an edit with no print.
             StepKind::Edit => {
                 let norm = Self::normalize_path(target);
-                Self::hash_parts(5, &[&norm])
+                Self::hash_parts(5, &[&norm, ""])
             }
             StepKind::Fetch => Self::hash_parts(8, &[super::strings::address_shown(target).trim()]),
             StepKind::Other => Self::hash_parts(12, &[verb.trim(), target.trim()]),
@@ -1278,6 +1279,7 @@ impl ToolGroup {
                 interrupted.push((call.id.clone(), call.kind.clone()));
                 call.done = Some(Outcome {
                     declined: false,
+                    not_run: false,
                     ok: false,
                     output: super::strings::TOOL_CALL_INTERRUPTED.to_string(),
                     stderr: String::new(),
@@ -2690,6 +2692,7 @@ mod tests {
     fn ok(output: &str) -> Outcome {
         Outcome {
             declined: false,
+            not_run: false,
             ok: true,
             output: output.to_string(),
             stderr: String::new(),
@@ -2847,6 +2850,7 @@ mod tests {
             "a",
             Outcome {
                 declined: false,
+                not_run: false,
                 ok: false,
                 output: "boom".to_string(),
                 stderr: String::new(),
@@ -2867,6 +2871,18 @@ mod tests {
         let mut group = ToolGroup::new(bash("a", "ls"));
         assert!(group.complete("a", ok("x")));
         assert!(!group.should_flush());
+    }
+
+    /// A step built from its row's fields and one built from its call name
+    /// the same edit with the same key, so a retry matches across the two.
+    #[test]
+    fn an_edit_step_and_its_call_share_one_retry_key() {
+        use super::RetryKey;
+        use super::super::turns::StepKind;
+        assert_eq!(
+            RetryKey::from_step_fields(StepKind::Edit, "Edit", "src/a.rs"),
+            RetryKey::from_tool_kind(&ToolKind::Edit { path: "src/a.rs".into(), writes: None }).expect("an edit has a key"),
+        );
     }
 
     #[test]
@@ -3441,6 +3457,7 @@ mod tests {
             "agent-result-failed",
             Outcome {
                 declined: false,
+                not_run: false,
                 ok: false,
                 output: "[exit 1]\ntraceback line".to_string(),
                 stderr: String::new(),
@@ -3471,6 +3488,7 @@ mod tests {
             "agent-result",
             Outcome {
                 declined: false,
+                not_run: false,
                 ok: false,
                 output: String::new(),
                 stderr: String::new(),

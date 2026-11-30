@@ -5874,6 +5874,7 @@ impl Ui {
                                 },
                                 Outcome {
                                     declined: false,
+                                    not_run: false,
                                     ok: status == AgentResultStatus::Completed,
                                     output: body.clone(),
                                     stderr: String::new(),
@@ -12573,6 +12574,7 @@ mod tests {
         };
         let outcome = Outcome {
             declined: false,
+            not_run: false,
             ok: true,
             output: String::new(),
             stderr: String::new(),
@@ -12605,6 +12607,7 @@ mod tests {
 
         let outcome = Outcome {
             declined: false,
+            not_run: false,
             ok: true,
             output: "done".to_string(),
             stderr: String::new(),

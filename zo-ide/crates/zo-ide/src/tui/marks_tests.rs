@@ -666,6 +666,7 @@ fn a_failed_bare_tool_strips_redundant_prefix_and_keeps_its_result_two_columns_o
             Outcome {
                 ok: false,
                 declined: false,
+                not_run: false,
                 output: "ERROR:  function left(jsonb, integer) does not exist".to_string(),
                 stderr: String::new(),
                 change: None,
@@ -837,6 +838,7 @@ fn committed_fold_caps_long_failure_runs_while_keeping_total_in_head() {
                     Outcome {
                         ok: false,
                         declined: false,
+                        not_run: false,
                         output: format!("ERROR: probe {i} failed"),
                         stderr: String::new(),
                         change: None,
@@ -2485,6 +2487,7 @@ fn marks_fold_and_tool_rows_separate_failed_not_run_interrupted_and_retried() {
     let not_run = Outcome {
         ok: false,
         declined: false,
+        not_run: true,
         output: "Skipping `bash` because this turn already hit a repeated-tool no-progress stop. The tool was not executed.".into(),
         stderr: String::new(),
         change: None,
@@ -2522,6 +2525,7 @@ fn marks_fold_and_tool_rows_separate_failed_not_run_interrupted_and_retried() {
             Outcome {
                 ok: false,
                 declined: false,
+                not_run: true,
                 output: "tool 'edit_file' requires workspace-write permission; current mode is read-only. Permission audit: active mode is read-only; required mode is workspace-write.".into(),
                 stderr: String::new(),
                 change: None,
