@@ -110,21 +110,17 @@ impl AutonomyLimits {
                 .or_else(|| setting(key))
                 .unwrap_or(default)
         };
+        let configured = |key: &str, default: u64| setting(key).unwrap_or(default);
         let as_u32 = |value: u64, default: u32| u32::try_from(value).unwrap_or(default);
         let backoff = settings
             .and_then(|root| root.get("autonomy"))
             .and_then(|autonomy| autonomy.get("backoffSecs"))
             .and_then(Value::as_array);
-        let backoff_at = |index: usize, env_key: &str| {
-            env(env_key)
-                .and_then(|raw| raw.trim().parse::<u64>().ok())
+        let backoff_at = |index: usize| {
+            backoff
+                .and_then(|values| values.get(index))
+                .and_then(Value::as_u64)
                 .filter(|value| *value > 0)
-                .or_else(|| {
-                    backoff
-                        .and_then(|values| values.get(index))
-                        .and_then(Value::as_u64)
-                        .filter(|value| *value > 0)
-                })
                 .unwrap_or(defaults.backoff_secs[index])
         };
 
@@ -145,27 +141,23 @@ impl AutonomyLimits {
                 ),
                 defaults.max_assistant_turns,
             ),
-            max_output_tokens: number(
+            max_output_tokens: configured(
                 "maxOutputTokens",
-                "ZO_AUTONOMY_MAX_OUTPUT_TOKENS",
                 defaults.max_output_tokens,
             ),
-            max_wall_clock_secs: number(
+            max_wall_clock_secs: configured(
                 "maxWallClockSecs",
-                "ZO_AUTONOMY_MAX_WALL_CLOCK_SECS",
                 defaults.max_wall_clock_secs,
             ),
             max_loop_runs: as_u32(
-                number(
+                configured(
                     "maxLoopRuns",
-                    "ZO_AUTONOMY_MAX_LOOP_RUNS",
                     u64::from(defaults.max_loop_runs),
                 ),
                 defaults.max_loop_runs,
             ),
-            default_model_wakeup_secs: number(
+            default_model_wakeup_secs: configured(
                 "defaultModelWakeupSecs",
-                "ZO_AUTONOMY_DEFAULT_MODEL_WAKEUP_SECS",
                 defaults.default_model_wakeup_secs,
             ),
             min_model_wakeup_secs: number(
@@ -173,71 +165,61 @@ impl AutonomyLimits {
                 "ZO_AUTONOMY_MIN_MODEL_WAKEUP_SECS",
                 defaults.min_model_wakeup_secs,
             ),
-            max_model_wakeup_secs: number(
+            max_model_wakeup_secs: configured(
                 "maxModelWakeupSecs",
-                "ZO_AUTONOMY_MAX_MODEL_WAKEUP_SECS",
                 defaults.max_model_wakeup_secs,
             ),
             max_consecutive_noops: as_u32(
-                number(
+                configured(
                     "maxConsecutiveNoops",
-                    "ZO_AUTONOMY_MAX_CONSECUTIVE_NOOPS",
                     u64::from(defaults.max_consecutive_noops),
                 ),
                 defaults.max_consecutive_noops,
             ),
-            poll_interval_secs: number(
+            poll_interval_secs: configured(
                 "pollIntervalSecs",
-                "ZO_AUTONOMY_POLL_INTERVAL_SECS",
                 defaults.poll_interval_secs,
             ),
-            min_interval_secs: number(
+            min_interval_secs: configured(
                 "minIntervalSecs",
-                "ZO_AUTONOMY_MIN_INTERVAL_SECS",
                 defaults.min_interval_secs,
             ),
-            max_interval_secs: number(
+            max_interval_secs: configured(
                 "maxIntervalSecs",
-                "ZO_AUTONOMY_MAX_INTERVAL_SECS",
                 defaults.max_interval_secs,
             ),
             backoff_secs: [
-                backoff_at(0, "ZO_AUTONOMY_BACKOFF_1_SECS"),
-                backoff_at(1, "ZO_AUTONOMY_BACKOFF_2_SECS"),
-                backoff_at(2, "ZO_AUTONOMY_BACKOFF_3_SECS"),
+                backoff_at(0),
+                backoff_at(1),
+                backoff_at(2),
             ],
             max_plan_items: as_u32(
-                number(
+                configured(
                     "maxPlanItems",
-                    "ZO_AUTONOMY_MAX_PLAN_ITEMS",
                     u64::from(defaults.max_plan_items),
                 ),
                 defaults.max_plan_items,
             ),
             max_stalled_turns: as_u32(
-                number(
+                configured(
                     "maxStalledTurns",
-                    "ZO_AUTONOMY_MAX_STALLED_TURNS",
                     u64::from(defaults.max_stalled_turns),
                 ),
                 defaults.max_stalled_turns,
             ),
-            max_failure_output_chars: number(
+            max_failure_output_chars: configured(
                 "maxFailureOutputChars",
-                "ZO_AUTONOMY_MAX_FAILURE_OUTPUT_CHARS",
                 defaults.max_failure_output_chars,
             ),
-            stream_phase_after_secs: number(
+            stream_phase_after_secs: configured(
                 "streamPhaseAfterSecs",
-                "ZO_AUTONOMY_STREAM_PHASE_AFTER_SECS",
                 defaults.stream_phase_after_secs,
             ),
             idle_dream_delay_secs: number(
                 "idleDreamDelaySecs", "ZO_AUTONOMY_IDLE_DREAM_DELAY_SECS", defaults.idle_dream_delay_secs,
             ).min(DEFAULT_MAX_INTERVAL_SECS),
-            quiet_after_secs: number(
+            quiet_after_secs: configured(
                 "quietAfterSecs",
-                "ZO_AUTONOMY_QUIET_AFTER_SECS",
                 defaults.quiet_after_secs,
             ),
         };
@@ -254,8 +236,9 @@ impl AutonomyLimits {
 
     #[must_use]
     /// The table as this machine configures it: `autonomy.*` from zo's own
-    /// `settings.json` (the file every other zo preference lives in), under
-    /// `ZO_AUTONOMY_*` environment overrides.
+    /// `settings.json` (the file every other zo preference lives in), under the
+    /// four `ZO_AUTONOMY_*` environment overrides scripts set (continuations,
+    /// assistant turns, the minimum model wakeup and the idle dream delay).
     pub fn load() -> Self {
         let settings = std::fs::read(crate::preferences::preferences_path())
             .ok()
@@ -281,7 +264,6 @@ mod tests {
         let limits = AutonomyLimits::from_sources(Some(&settings), |name| {
             match name {
                 "ZO_AUTONOMY_MAX_CONTINUATIONS" => Some("3".to_string()),
-                "ZO_AUTONOMY_QUIET_AFTER_SECS" => Some("65".to_string()),
                 _ => None,
             }
         });
@@ -289,17 +271,17 @@ mod tests {
         assert_eq!(limits.max_continuations, 3);
         assert_eq!(limits.poll_interval_secs, 9);
         assert_eq!(limits.stream_phase_after_secs, 17);
-        assert_eq!(limits.quiet_after_secs, 65);
+        assert_eq!(limits.quiet_after_secs, 70);
     }
 
     #[test]
     fn invalid_or_zero_overrides_keep_finite_defaults() {
         let settings = serde_json::json!({"autonomy": {"maxLoopRuns": 0}});
         let limits = AutonomyLimits::from_sources(Some(&settings), |name| {
-            (name == "ZO_AUTONOMY_MAX_OUTPUT_TOKENS").then(|| "nope".to_string())
+            (name == "ZO_AUTONOMY_MAX_CONTINUATIONS").then(|| "nope".to_string())
         });
 
         assert!(limits.max_loop_runs > 0);
-        assert!(limits.max_output_tokens > 0);
+        assert!(limits.max_continuations > 0);
     }
 }
