@@ -1005,7 +1005,8 @@ async function conversationListHolds(browser, origin, faults) {
             on = false;
             const end = top();
             done({ worst: Math.round(worst * 10) / 10, end: end === null ? null : Math.round((end - was.top) * 10) / 10,
-              grew: Math.round(grew), scroll: Math.round(was.scroll), peakDebt: Math.round(peakDebt),
+              grew: Math.round(grew), scroll: Math.round(was.scroll), paid: Math.round(scroller.scrollTop - was.scroll),
+              peakDebt: Math.round(peakDebt),
               mid: window.__WRITES__.slice(was.writes).filter((one) => one.scrolling).length, late, debt: sidebarDebt });
           };
           requestAnimationFrame(watch);
@@ -1083,24 +1084,22 @@ async function conversationListHolds(browser, origin, faults) {
     // The six close: the list gives their room back (a conversation that leaves takes its room with it).
     await page.evaluate(() => { for (const term of window.__SIX__) window.__CLOSE_AGENT__(term); });
     await page.waitForTimeout(400);
-    // Folded (⌘B): the column is 0 px wide and the conversation list's words break a letter a line. A conversation
+    // Folded (⌘B): the column closes and the conversation list's words break a letter a line. A conversation
     // started then holds nothing — no write of the scroll, no debt — and the scroll stands where it stood.
     const folded = await page.evaluate(async () => {
       const scroller = document.getElementById("sidebar-scroll");
       const wait = (ms) => new Promise((done) => setTimeout(done, ms));
       setPanelFolded("sidebar", true);
-      for (let tries = 0; tries < 100 && scroller.clientWidth > 0; tries += 1) await wait(20);
       await wait(400);
       const list = document.getElementById("chat-list");
-      const was = { width: scroller.clientWidth, scroll: scroller.scrollTop, tall: list.getBoundingClientRect().height,
+      const was = { folded: folded.sidebar, width: scroller.clientWidth, scroll: scroller.scrollTop, tall: list.getBoundingClientRect().height,
         writes: window.__WRITES__.length };
       const term = window.__ADD_AGENT__("/c/repo0/0", "working");
       for (let beat = 0; beat < 3; beat += 1) await window.__PAINTED__();
       await wait(400);
-      const seen = { width: was.width, scroll: Math.round(was.scroll), grew: Math.round(list.getBoundingClientRect().height - was.tall),
+      const seen = { folded: was.folded, width: was.width, scroll: Math.round(was.scroll), grew: Math.round(list.getBoundingClientRect().height - was.tall),
         writes: window.__WRITES__.length - was.writes, debt: sidebarDebt, after: Math.round(scroller.scrollTop) };
       setPanelFolded("sidebar", false);
-      for (let tries = 0; tries < 100 && scroller.clientWidth === 0; tries += 1) await wait(20);
       await wait(400);
       window.__CLOSE_AGENT__(term);
       await wait(400);
@@ -1545,10 +1544,11 @@ export async function testSidebarScroll({ browser, origin, ok, engine = "chromiu
   const stepsScrolling = Object.values(over.steps).map(({ scrolling }) => scrolling);
   const holds = (one) => one.scroll > 0 && Math.abs(one.grew) >= 20 && Math.abs(one.worst) <= 1 && one.end !== null &&
     Math.abs(one.end) <= 1 && one.mid === 0 && !one.late && one.debt === 0;
-  // At rest the window pays by the scroll in the same frame and owes nothing; while the person scrolls it owes what the
-  // list grew, and pays it once they rest.
+  // At rest the window pays by the scroll in the same frame and owes nothing; while the person scrolls it owes at least
+  // what the list grew (a card above the row that grows with the same agent owes too), and pays all it owed by the
+  // scroll once they rest.
   const atRest = (one) => holds(one) && one.peakDebt === 0;
-  const owed = (one) => holds(one) && Math.abs(one.peakDebt - one.grew) <= 1;
+  const owed = (one) => holds(one) && one.peakDebt >= one.grew - 1 && Math.abs(one.paid - one.peakDebt) <= 1;
   ok(
     "⑮ the branch rows in view hold, in every painted frame, while the conversation list over the scroller grows and shrinks — a worker standing there until the ledger names it, a conversation started at rest and mid-scroll, and closed — with the pointer over the list and off the sidebar; no write of the scroll while the window counts the person as scrolling, and the window rests with no debt",
     Object.values(over.steps).every((one) => one.key !== null) && stepsAtRest.every(atRest) && stepsScrolling.every(owed),
@@ -1562,8 +1562,8 @@ export async function testSidebarScroll({ browser, origin, ok, engine = "chromiu
     JSON.stringify({ engine, ...over.shorter }),
   );
   ok(
-    "⑮ folded (⌘B, the column 0 px wide), a conversation started holds nothing: no write of the scroll, the scroll where it stood",
-    over.folded.width === 0 && over.folded.scroll > 0 && Math.abs(over.folded.grew) >= 20 && over.folded.writes === 0 &&
+    "⑮ folded (⌘B), a conversation started holds nothing: no write of the scroll, the scroll where it stood",
+    over.folded.folded === true && over.folded.scroll > 0 && Math.abs(over.folded.grew) >= 20 && over.folded.writes === 0 &&
       over.folded.after === over.folded.scroll,
     JSON.stringify({ engine, ...over.folded }),
   );

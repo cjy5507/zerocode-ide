@@ -6221,10 +6221,11 @@ function oweSidebarDrift(drift) {
  * 43 px in sidebar-scroll ⑮ (2026-11-29, the person: 「네비바 판이 리랜더링되면서 휠이 팅기는 현상이 다시 나타남」).
  * `change` makes such a move; the rows in view are held where they stood, as a row growing above the anchor holds them
  * (`sidebarRowResize`): at rest by the scroll, while the person scrolls by the debt. At its top the list stays at its
- * top. Folded (⌘B, a column 0 px wide) its words break a letter a line and nothing is in view to hold. */
+ * top. Folded (⌘B) nothing is in view to hold, and its words break a letter a line as the column closes — still 12 px
+ * wide by the scroller's measure once it has. */
 function holdSidebarRowsOver(change) {
   const scroll = sidebarScroller.scrollTop;
-  if (scroll <= 0 || sidebarScroller.clientWidth <= 0) {
+  if (scroll <= 0 || folded.sidebar) {
     change();
     return;
   }
