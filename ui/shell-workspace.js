@@ -17746,12 +17746,17 @@ function paintChatList() {
       parts.push(standChatGroup(group, rows));
     }
     reconcileElementOrder(el("chat-list-groups"), parts);
-    holdChatListHeight(host, [...groups.values()].reduce((sum, rows) => sum + rows.length, 0));
   };
-  // The list heads the column over the branch list's scroller: when its rows stand otherwise, the branch rows in view
-  // stay where they stand. A time word or the pane in front moves none, and reads no layout for it.
-  if (moves) holdSidebarRowsOver(paint);
-  else paint();
+  // A time word or the pane in front moves no row: the rows are put in place and no layout is read.
+  if (!moves) {
+    paint();
+    return;
+  }
+  // The list heads the column over the branch list's scroller: the branch rows in view stay where they stand.
+  holdSidebarRowsOver(() => {
+    paint();
+    holdChatListHeight(host, [...groups.values()].reduce((sum, rows) => sum + rows.length, 0));
+  });
 }
 
 /* The conversation list keeps the height it reached while agents come and go (v1.1.149, 「왼쪽 네비 판이 계속

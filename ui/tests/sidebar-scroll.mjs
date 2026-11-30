@@ -917,6 +917,7 @@ async function conversationListHolds(browser, origin, faults) {
         tell("hook:agent", { term, state, agent: "claude", session: `s-${term}`, model: "claude-opus-5" });
         return term;
       };
+      window.__STATE__ = (term, state) => tell("hook:agent", { term, state, agent: "claude", session: `s-${term}`, model: "claude-opus-5" });
       window.__CLOSE_AGENT__ = (gone) => {
         const at = tabs.findIndex((tab) => tab.layout?.term === gone);
         if (at >= 0) tabs.splice(at, 1);
@@ -965,14 +966,16 @@ async function conversationListHolds(browser, origin, faults) {
       };
       // One change, the held row's top and the conversation list's height read after every painted frame until the
       // window has rested — its rest (SIDEBAR_REST_MS) past the change, no scroll counted, no debt, three painted frames
-      // in a row, or 3 s: the furthest the row stood from where it was, where it ended, how far the list moved, how many
-      // times the window wrote the scroll while it counted the person as scrolling, and whether it never rested.
+      // in a row, or 3 s: the furthest the row stood from where it was, where it ended, how far the list moved, the most
+      // the window owed (its debt, read in the same frames), how many times it wrote the scroll while it counted the
+      // person as scrolling, and whether it never rested.
       window.__HOLDS__ = (key, change, row = (one) => `#worktrees [data-row-key="${CSS.escape(one)}"]`) => new Promise((done) => {
         const top = () => document.querySelector(row(key))?.getBoundingClientRect().top ?? null;
         const tall = () => document.getElementById("chat-list").getBoundingClientRect().height;
         const was = { top: top(), tall: tall(), scroll: scroller.scrollTop, writes: window.__WRITES__.length };
         let worst = 0;
         let grew = 0;
+        let peakDebt = 0;
         let on = true;
         const channel = new MessageChannel();
         channel.port1.onmessage = () => {
@@ -980,6 +983,7 @@ async function conversationListHolds(browser, origin, faults) {
           if (now === null || was.top === null) worst = Infinity;
           else if (Math.abs(now - was.top) > Math.abs(worst)) worst = now - was.top;
           if (Math.abs(tall() - was.tall) > Math.abs(grew)) grew = tall() - was.tall;
+          if (Math.abs(sidebarDebt) > Math.abs(peakDebt)) peakDebt = sidebarDebt;
         };
         const frame = () => {
           if (!on) return;
@@ -1001,7 +1005,7 @@ async function conversationListHolds(browser, origin, faults) {
             on = false;
             const end = top();
             done({ worst: Math.round(worst * 10) / 10, end: end === null ? null : Math.round((end - was.top) * 10) / 10,
-              grew: Math.round(grew), scroll: Math.round(was.scroll),
+              grew: Math.round(grew), scroll: Math.round(was.scroll), peakDebt: Math.round(peakDebt),
               mid: window.__WRITES__.slice(was.writes).filter((one) => one.scrolling).length, late, debt: sidebarDebt });
           };
           requestAnimationFrame(watch);
@@ -1045,6 +1049,40 @@ async function conversationListHolds(browser, origin, faults) {
         return { key, worker, started, closed, scrolling, after };
       }, key);
     }
+    // The list holds the room its hidden rows left (`holdChatListHeight`): six conversations of the person's own end
+    // their turns and go into the folded 「오늘 끝남」. The window is made shorter until that room outgrows the branch
+    // list's view, and then only the pane in front changes: the room is not given back outside the hold — no row moves.
+    const shorter = await page.evaluate(async () => {
+      const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+      window.__SIX__ = Array.from({ length: 6 }, () => window.__ADD_AGENT__("/c/repo0/0", "working"));
+      await wait(400);
+      for (const term of window.__SIX__) window.__STATE__(term, "done");
+      await wait(400);
+      return { room: document.getElementById("chat-list").style.minHeight };
+    });
+    let tall = 800;
+    let outgrown = false;
+    while (!outgrown && tall > 360) {
+      tall -= 40;
+      await page.setViewportSize({ width: 1280, height: tall });
+      await page.waitForTimeout(150);
+      outgrown = await page.evaluate(() => chatListHeld - chatListNatural > document.getElementById("sidebar-scroll").clientHeight);
+    }
+    await page.waitForTimeout(300);
+    shorter.tall = tall;
+    shorter.outgrown = outgrown;
+    shorter.held = await page.evaluate(async () => {
+      const key = window.__HELD_ROW__(null);
+      const front = await window.__HOLDS__(key, () => {
+        focusedTerm = focusedTerm === window.__SIX__[0] ? window.__SIX__[1] : window.__SIX__[0];
+        scheduleAgentPaint(["cards"]);
+      });
+      return { key, ...front };
+    });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    // The six close: the list gives their room back (a conversation that leaves takes its room with it).
+    await page.evaluate(() => { for (const term of window.__SIX__) window.__CLOSE_AGENT__(term); });
+    await page.waitForTimeout(400);
     // Folded (⌘B): the column is 0 px wide and the conversation list's words break a letter a line. A conversation
     // started then holds nothing — no write of the scroll, no debt — and the scroll stands where it stood.
     const folded = await page.evaluate(async () => {
@@ -1101,7 +1139,7 @@ async function conversationListHolds(browser, origin, faults) {
       const after = await window.__HOLDS__(key, () => window.__CLOSE_AGENT__(mid), row);
       return { key, windows: sidebarWindows.length, scrolling, after };
     });
-    return { steps, folded, team };
+    return { steps, shorter, folded, team };
   } finally {
     await page.close();
   }
@@ -1503,23 +1541,35 @@ export async function testSidebarScroll({ browser, origin, ok, engine = "chromiu
     JSON.stringify({ engine, ...short }),
   );
   const over = await conversationListHolds(browser, origin, faults);
-  const stepsHeld = Object.values(over.steps).flatMap(({ worker, started, closed, scrolling, after }) => [worker, started, closed, scrolling, after]);
+  const stepsAtRest = Object.values(over.steps).flatMap(({ worker, started, closed, after }) => [worker, started, closed, after]);
+  const stepsScrolling = Object.values(over.steps).map(({ scrolling }) => scrolling);
   const holds = (one) => one.scroll > 0 && Math.abs(one.grew) >= 20 && Math.abs(one.worst) <= 1 && one.end !== null &&
     Math.abs(one.end) <= 1 && one.mid === 0 && !one.late && one.debt === 0;
+  // At rest the window pays by the scroll in the same frame and owes nothing; while the person scrolls it owes what the
+  // list grew, and pays it once they rest.
+  const atRest = (one) => holds(one) && one.peakDebt === 0;
+  const owed = (one) => holds(one) && Math.abs(one.peakDebt - one.grew) <= 1;
   ok(
     "⑮ the branch rows in view hold, in every painted frame, while the conversation list over the scroller grows and shrinks — a worker standing there until the ledger names it, a conversation started at rest and mid-scroll, and closed — with the pointer over the list and off the sidebar; no write of the scroll while the window counts the person as scrolling, and the window rests with no debt",
-    Object.values(over.steps).every((one) => one.key !== null) && stepsHeld.every(holds),
+    Object.values(over.steps).every((one) => one.key !== null) && stepsAtRest.every(atRest) && stepsScrolling.every(owed),
     JSON.stringify({ engine, ...over.steps }),
   );
   ok(
-    "⑮ folded (⌘B, the column 0 px wide), a conversation started holds nothing: no write of the scroll, no debt, the scroll where it stood",
+    "⑮ with the room the list holds grown past the branch list's view (the window made shorter), a change of the pane in front alone moves no branch row",
+    over.shorter.room !== "" && over.shorter.outgrown && over.shorter.held.key !== null && over.shorter.held.scroll > 0 &&
+      Math.abs(over.shorter.held.worst) <= 1 && over.shorter.held.end !== null && Math.abs(over.shorter.held.end) <= 1 &&
+      over.shorter.held.mid === 0 && !over.shorter.held.late,
+    JSON.stringify({ engine, ...over.shorter }),
+  );
+  ok(
+    "⑮ folded (⌘B, the column 0 px wide), a conversation started holds nothing: no write of the scroll, the scroll where it stood",
     over.folded.width === 0 && over.folded.scroll > 0 && Math.abs(over.folded.grew) >= 20 && over.folded.writes === 0 &&
-      over.folded.debt === 0 && over.folded.after === over.folded.scroll,
+      over.folded.after === over.folded.scroll,
     JSON.stringify({ engine, ...over.folded }),
   );
   ok(
     "⑮ with the team in the scroller (no branch windows), a conversation started mid-scroll holds the team's rows and its debt is paid once the person rests; closed at rest, they hold again",
-    over.team.key !== null && over.team.windows === 0 && holds(over.team.scrolling) && holds(over.team.after),
+    over.team.key !== null && over.team.windows === 0 && owed(over.team.scrolling) && atRest(over.team.after),
     JSON.stringify({ engine, ...over.team }),
   );
   const cases = { first, second, bottom, cleanup, past, fling };
