@@ -2168,11 +2168,13 @@ fn given_child_exits_after_discovery_when_calling_twice_then_second_call_succeed
             Ok(response) => response,
             // The child can still be exiting when the call goes out; the
             // dropped call is then reset and handed back, never sent again.
+            // Only the first restart may meet a child that is still exiting: once the call
+            // was made again past a slow restart, a dropped call is a failure, not a retry.
             Err(McpServerManagerError::ToolCallNotResent {
                 cause,
                 server_reset: true,
                 ..
-            }) => {
+            }) if !slow_restart => {
                 let (server_name, method, source) = match *cause {
                     McpServerManagerError::Transport {
                         server_name,
