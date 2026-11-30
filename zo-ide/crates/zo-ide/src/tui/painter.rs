@@ -1734,6 +1734,66 @@ mod tests {
         String::from_utf8(std::mem::take(&mut painter.out)).expect("utf-8")
     }
 
+    /// A colourless painter (`NO_COLOR`) writes a row's words and nothing of
+    /// its style: the work's coloured rows (안 2 「길잡이」 — a bold verb, a
+    /// file's name and a command in their colours, a fold's counts) cost the
+    /// same bytes as the same words with no style at all.
+    #[test]
+    fn a_colourless_painter_writes_the_works_words_alone() {
+        use crate::tui::tools::{Explored, Outcome, ToolCall, ToolGroup, ToolKind};
+        use crate::tui::turns::{cell, Step, StepKind};
+        let done = |output: &str| Outcome {
+            ok: true,
+            declined: false,
+            not_run: false,
+            output: output.to_string(),
+            stderr: String::new(),
+            change: None,
+            exit_code: None,
+        };
+        let mut group = ToolGroup::new(ToolCall::new(
+            "r".to_string(),
+            ToolKind::Explore(vec![Explored::Read { name: "src/app.py".to_string() }]),
+        ));
+        assert!(group.complete("r", done("a\nb\n")));
+        group.push(ToolCall::new(
+            "c".to_string(),
+            ToolKind::Command { command: "sleep 3; python3 test_dates.py".to_string(), background: false },
+        ));
+        let mut rows = group.turns_live_rows(80, std::time::Duration::ZERO, false);
+        let step = |kind, verb: &str, target: &str, change| Step {
+            kind,
+            verb: verb.to_string(),
+            target: target.to_string(),
+            change,
+            ok: true,
+            declined: false,
+            outcome: None,
+            retry_key: None,
+            failure: None,
+            error: None,
+            result: None,
+            started: std::time::Instant::now(),
+            took: None,
+        };
+        rows.extend(cell(
+            &[step(StepKind::Edit, "Edit", "dates.py", Some((3, 2))), step(StepKind::Run, "Run", "cargo test", None)],
+            80,
+            std::time::Instant::now(),
+        ));
+        assert!(rows.iter().any(|row| row.spans.iter().any(|span| span.style != Style::new())), "the rows wear styles");
+        let words: Vec<Line> = rows.iter().map(|row| Line::from_text(row.plain())).collect();
+        let colourless = |rows: &[Line]| {
+            let mut painter = Painter::new(Vec::new(), 80, 20, 2, false);
+            painter.set_height(u16::try_from(rows.len()).expect("a few rows"));
+            painter.paint(rows);
+            drain(&mut painter)
+        };
+        let written = colourless(&rows);
+        assert_eq!(written, colourless(&words));
+        assert!(!written.contains("\u{1b}]8;"), "no link either");
+    }
+
     #[test]
     fn clear_terminal_purges_scrollback_and_forgets_the_old_screen() {
         let mut painter = painter(40, 12);

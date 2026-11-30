@@ -2541,3 +2541,344 @@ fn marks_fold_and_tool_rows_separate_failed_not_run_interrupted_and_retried() {
         "{mixed_plain:#?}"
     );
 }
+
+/// The SGR parameters written right before the first `text` the screen
+/// shows on `row`, as `write_spans` writes it. A file link's OSC 8 is taken
+/// out first: its address holds the file's name too, and is not shown.
+fn sgr_before(row: &Line, text: &str) -> Vec<String> {
+    let mut out = String::new();
+    super::ansi::write_spans(row, &mut out);
+    let mut shown = String::new();
+    let mut rest = out.as_str();
+    while let Some(start) = rest.find("\u{1b}]8;") {
+        shown.push_str(&rest[..start]);
+        rest = match rest[start..].find("\u{1b}\\") {
+            Some(end) => &rest[start + end + 2..],
+            None => "",
+        };
+    }
+    shown.push_str(rest);
+    let at = shown.find(text).unwrap_or_else(|| panic!("{text:?} in {shown:?}"));
+    let mut head = &shown[..at];
+    let mut codes = Vec::new();
+    loop {
+        match head.rfind("\u{1b}[") {
+            Some(start) if head.ends_with('m') && !head[start + 2..].contains('\u{1b}') => {
+                codes.extend(head[start + 2..head.len() - 1].split(';').map(str::to_string));
+                head = &head[..start];
+            }
+            _ => break,
+        }
+    }
+    codes
+}
+
+/// The text of each row as a `NO_COLOR` screen writes it (`ansi::write_plain`).
+fn no_color(rows: &[Line]) -> Vec<String> {
+    rows.iter()
+        .map(|row| {
+            let mut out = String::new();
+            super::ansi::write_plain(row, &mut out);
+            out
+        })
+        .collect()
+}
+
+/// A finished step as the fold takes it.
+fn colour_step(kind: super::turns::StepKind, verb: &str, target: &str) -> super::turns::Step {
+    super::turns::Step {
+        kind,
+        verb: verb.to_string(),
+        target: target.to_string(),
+        change: None,
+        ok: true,
+        declined: false,
+        outcome: None,
+        retry_key: None,
+        failure: None,
+        error: None,
+        result: None,
+        started: std::time::Instant::now(),
+        took: None,
+    }
+}
+
+/// A viewport of work: a read that ended, then a command still running.
+fn read_then_running(name: &str, command: &str, width: usize) -> Vec<Line> {
+    let mut group = ToolGroup::new(ToolCall::new(
+        "r".to_string(),
+        ToolKind::Explore(vec![Explored::Read { name: name.to_string() }]),
+    ));
+    assert!(group.complete("r", finished(&"line\n".repeat(12))));
+    group.push(ToolCall::new(
+        "c".to_string(),
+        ToolKind::Command { command: command.to_string(), background: false },
+    ));
+    group.turns_live_rows(width, Duration::ZERO, false)
+}
+
+/// The fold of a turn that read, searched, changed, ran, and ran one command
+/// that failed.
+fn colour_fold() -> Vec<Line> {
+    use super::turns::StepKind;
+    let mut edit = colour_step(StepKind::Edit, "Edit", "dates.py");
+    edit.change = Some((3, 2));
+    let mut run = colour_step(StepKind::Run, "Run", "cargo test");
+    run.took = Some(Duration::from_secs(3));
+    let mut failed = colour_step(StepKind::Run, "Run", "cat a.txt");
+    failed.ok = false;
+    failed.failure = Some("exit 1".to_string());
+    let steps = [
+        colour_step(StepKind::Read, "Read", "a.rs"),
+        colour_step(StepKind::Search, "Search", "\"fn main\" in src"),
+        edit,
+        run,
+        failed,
+    ];
+    super::turns::cell(&steps, 98, std::time::Instant::now())
+}
+
+/// 안 2 「길잡이」 (the person, 2026-11-30): in the work a verb is bold, a
+/// file's name stands in the blue slot (`34`, the inline code's) and a
+/// command in the code's colours, its name in the cyan slot (`36`); the
+/// working row's `✻` stands still in that cyan while its words keep the
+/// shimmer, and the head row's `✻` keeps the caret's role. No colour is an
+/// RGB or a 256-colour index (`38`), and the words are the ones drawn before.
+#[test]
+fn the_work_wears_the_colour_of_what_it_names() {
+    use super::ansi::{Color, Role, Style};
+
+    if !style::in_fresh_run(&path("the_work_wears_the_colour_of_what_it_names")) {
+        return;
+    }
+    style::init(&Preferences::default());
+    let slot = |codes: &[String], want: &str| {
+        assert!(codes.iter().any(|code| code == want), "{want} among {codes:?}");
+        assert!(!codes.iter().any(|code| code == "38"), "no RGB or 256-colour index among {codes:?}");
+    };
+    let bold = |codes: &[String]| assert!(codes.iter().any(|code| code == "1"), "bold among {codes:?}");
+
+    // The viewport while the turn runs.
+    let live = read_then_running("src/app.py", "sleep 3; python3 test_dates.py", 98);
+    assert_eq!(no_color(&live), ["  ⎿ Read(src/app.py)  12 lines", "  ⠋ Run(sleep 3; python3 test_dates.py)"]);
+    bold(&sgr_before(&live[0], "Read"));
+    slot(&sgr_before(&live[0], "src/app.py"), "34");
+    bold(&sgr_before(&live[1], "Run"));
+    slot(&sgr_before(&live[1], "sleep"), "36");
+    slot(&sgr_before(&live[1], "python3"), "36");
+
+    // Names with spaces and Hangul, quotes and a pipe: the same words, coloured.
+    let live = read_then_running("내 문서/보고 서.md", "echo \"a b\" 'c' | wc -l", 98);
+    assert_eq!(no_color(&live), ["  ⎿ Read(내 문서/보고 서.md)  12 lines", "  ⠋ Run(echo \"a b\" 'c' | wc -l)"]);
+    slot(&sgr_before(&live[0], "내 문서/보고 서.md"), "34");
+    slot(&sgr_before(&live[1], "wc"), "36");
+
+    // A row too short for its target: the cut's `…` is quiet, not the name's colour.
+    let narrow = read_then_running("src/a/very/long/folder/name/app.py", "cargo test --workspace --all-features", 30);
+    for row in &narrow {
+        let cut = row.spans.iter().find(|span| span.text == "…").unwrap_or_else(|| panic!("a cut row: {:?}", row.plain()));
+        assert_eq!(cut.style, Style::new().dim(), "{:?}", row.spans);
+        assert!(row.plain().ends_with("…)") || row.plain().contains("…)  "), "{:?}", row.plain());
+    }
+
+    // A command line past what is coloured (4 KiB) is drawn as it is: not
+    // parsed, nothing after its verb coloured, and not kept.
+    let long = format!("echo {}", "x".repeat(5000));
+    let kept = super::highlight::kept_commands();
+    super::highlight::probe::reset();
+    let live = read_then_running("a.rs", &long, 98);
+    assert_eq!(super::highlight::probe::read().0, 0, "not parsed");
+    assert_eq!(super::highlight::kept_commands(), kept, "not kept");
+    assert!(live[1].plain().starts_with("  ⠋ Run(echo xxx") && live[1].plain().ends_with("…)"), "{:?}", live[1].plain());
+    let verb = live[1].spans.iter().position(|span| span.text == "Run").expect("the verb");
+    assert!(live[1].spans[verb + 1..].iter().all(|span| span.style.fg.is_none()), "{:?}", live[1].spans);
+
+    // The fold the turn leaves.
+    let fold = colour_fold();
+    assert_eq!(
+        no_color(&fold[2..]),
+        [
+            "  ⎿ Read 1 file · searched 1 pattern",
+            "    Edited dates.py  +3 -2",
+            "    Ran cargo test  3.0s",
+            "    Run(cat a.txt)  exit 1",
+        ]
+    );
+    bold(&sgr_before(&fold[2], "Read"));
+    bold(&sgr_before(&fold[2], "searched"));
+    bold(&sgr_before(&fold[3], "Edited"));
+    slot(&sgr_before(&fold[3], "dates.py"), "34");
+    slot(&sgr_before(&fold[3], "+3"), "32");
+    slot(&sgr_before(&fold[3], "-2"), "31");
+    bold(&sgr_before(&fold[4], "Ran"));
+    slot(&sgr_before(&fold[4], "cargo"), "36");
+    bold(&sgr_before(&fold[5], "Run"));
+    slot(&sgr_before(&fold[5], "cat"), "36");
+
+    // The rows `ctrl+o` draws, and a check's row: the file and the command
+    // name as the fold draws them; a path a search looks in stays as it is.
+    let full = read_row("src/app.py").lines(WIDTH, Duration::ZERO);
+    slot(&sgr_before(&full[0], "src/app.py"), "34");
+    let mut search = ToolGroup::new(ToolCall::new(
+        "s".to_string(),
+        ToolKind::Explore(vec![Explored::Search { query: "fn main".to_string(), path: Some("src".to_string()) }]),
+    ));
+    assert!(search.complete("s", finished("")));
+    let row = &search.lines(WIDTH, Duration::ZERO)[0];
+    let path = row.spans.iter().find(|span| span.text == "src").unwrap_or_else(|| panic!("the path: {:?}", row.spans));
+    assert_eq!(path.style.fg, None, "{:?}", row.spans);
+    let mut command = ToolGroup::new(ToolCall::new(
+        "c".to_string(),
+        ToolKind::Command { command: "cargo test".to_string(), background: false },
+    ));
+    assert!(command.complete("c", finished("ok\n")));
+    slot(&sgr_before(&command.lines(WIDTH, Duration::ZERO)[0], "cargo"), "36");
+    slot(&sgr_before(&super::tools::check_row("cargo test parser", WIDTH), "cargo"), "36");
+
+    // The working row: its `✻` the same at two moments, its words moving.
+    let early = super::view::Status::working(Duration::from_millis(3000)).line(60);
+    let later = super::view::Status::working(Duration::from_millis(3700)).line(60);
+    assert_eq!(no_color(&[early.clone(), later.clone()]), ["✻ Working (3s · esc to interrupt)"; 2]);
+    assert_eq!(early.spans[0], later.spans[0], "the ✻ stands still");
+    let codes = sgr_before(&early, "✻");
+    slot(&codes, "36");
+    bold(&codes);
+    let words = |row: &Line| row.spans[2..9].iter().map(|span| span.style).collect::<Vec<_>>();
+    assert_ne!(words(&early), words(&later), "the words keep the shimmer");
+    // The head row's `✻` keeps the caret's role (11-20).
+    let head = &boot_card("zo", "1.1.133", "claude-opus-5", "high", "/srv/acme/project", WIDTH)[0];
+    assert_eq!(head.spans[0].style.fg, Some(Color::Role(Role::Caret)));
+}
+
+/// Under `NO_COLOR` a command is not parsed for colours at all — the screen
+/// shows none — and its rows say the same words.
+#[test]
+fn no_color_parses_no_command_and_keeps_the_words() {
+    if !style::in_fresh_run_with(&path("no_color_parses_no_command_and_keeps_the_words"), &[("NO_COLOR", "1")]) {
+        return;
+    }
+    style::init(&Preferences::default());
+    super::highlight::probe::reset();
+    let live = read_then_running("src/app.py", "sleep 3; python3 test_dates.py", 98);
+    let fold = colour_fold();
+    let check = super::tools::check_row("cargo test parser", WIDTH);
+    assert_eq!(super::highlight::probe::read().0, 0, "no line was parsed");
+    assert_eq!(no_color(&live), ["  ⎿ Read(src/app.py)  12 lines", "  ⠋ Run(sleep 3; python3 test_dates.py)"]);
+    assert_eq!(no_color(&fold[4..]), ["    Ran cargo test  3.0s", "    Run(cat a.txt)  exit 1"]);
+    assert!(check.plain().starts_with("✓ Check(cargo test parser)"), "{:?}", check.plain());
+}
+
+/// A named theme whose code falls back to the `ansi` theme (the window's
+/// slots) draws a command's name in the cyan slot too.
+#[test]
+fn a_named_theme_on_the_ansi_code_theme_colours_a_commands_name() {
+    use super::ansi::Color;
+
+    if !style::in_fresh_run_with(
+        &path("a_named_theme_on_the_ansi_code_theme_colours_a_commands_name"),
+        &[("COLORTERM", "truecolor")],
+    ) {
+        return;
+    }
+    style::init(&Preferences::default());
+    let theme = super::theme::builtin_names()
+        .into_iter()
+        .filter_map(super::theme::find_builtin)
+        .find(|theme| theme.name != "terminal" && theme.syntax_theme() == two_face::theme::EmbeddedThemeName::Ansi)
+        .expect("a named theme on the ansi code theme");
+    let name = theme.name.clone();
+    assert!(super::theme::set(theme));
+    let row = super::tools::check_row("cargo test parser", WIDTH);
+    let cargo = row.spans.iter().find(|span| span.text.trim() == "cargo").expect("the command's name");
+    assert_eq!(cargo.style.fg, Some(Color::CYAN), "{name}: {:?}", row.spans);
+}
+
+/// A command on screen is parsed once, however many frames draw it and in
+/// whichever view: the rows of an open call are drawn every frame.
+#[test]
+fn a_command_on_screen_is_parsed_once() {
+    if !style::in_fresh_run(&path("a_command_on_screen_is_parsed_once")) {
+        return;
+    }
+    style::init(&Preferences::default());
+    let mut group = ToolGroup::new(ToolCall::new(
+        "c".to_string(),
+        ToolKind::Command { command: "sleep 3; python3 test_dates.py".to_string(), background: false },
+    ));
+    super::highlight::probe::reset();
+    for frame in 0..5u64 {
+        let elapsed = Duration::from_millis(32 * frame);
+        let _ = group.turns_live_rows(98, elapsed, false);
+        let _ = group.lines(98, elapsed);
+    }
+    assert_eq!(super::highlight::probe::read().0, 1, "one parse for five frames of two views");
+    assert!(group.complete("c", finished("ok\n")));
+    for _ in 0..5 {
+        let _ = group.turns_live_rows(98, Duration::ZERO, false);
+        let _ = group.lines(98, Duration::ZERO);
+    }
+    assert_eq!(super::highlight::probe::read().0, 1, "the ended call is the same command");
+}
+
+/// A 16-colour terminal draws the work in the same named slots — no RGB, no
+/// 256-colour index.
+#[test]
+fn a_sixteen_colour_terminal_keeps_the_works_slots() {
+    // Every variable the colour depth is read from, set here (`palette::color_level_from_env`).
+    if !style::in_fresh_run_with_and_without(
+        &path("a_sixteen_colour_terminal_keeps_the_works_slots"),
+        &[("COLORTERM", ""), ("TERM", "xterm")],
+        &["WT_SESSION", "FORCE_COLOR"],
+    ) {
+        return;
+    }
+    assert_eq!(super::palette::color_level_from_env(), super::palette::ColorLevel::Ansi16);
+    style::init(&Preferences::default());
+    let slot = |codes: &[String], want: &str| {
+        assert!(codes.iter().any(|code| code == want), "{want} among {codes:?}");
+        assert!(!codes.iter().any(|code| code == "38"), "no RGB or 256-colour index among {codes:?}");
+    };
+    let live = read_then_running("src/app.py", "sleep 3; python3 test_dates.py", 98);
+    slot(&sgr_before(&live[0], "src/app.py"), "34");
+    slot(&sgr_before(&live[1], "sleep"), "36");
+    let row = super::view::Status::working(Duration::from_secs(3)).line(60);
+    slot(&sgr_before(&row, "✻"), "36");
+}
+
+/// The folded cell keeps its rows while it shows (t-137927), and a command in
+/// them wears its theme's colours: a change of theme while the work stands
+/// folded draws them again in the new theme's.
+#[test]
+fn a_folded_cell_follows_a_change_of_theme() {
+    if !style::in_fresh_run_with(&path("a_folded_cell_follows_a_change_of_theme"), &[("COLORTERM", "truecolor")]) {
+        return;
+    }
+    style::init(&Preferences::default());
+    let began = std::time::Instant::now();
+    let mut fold = super::turns::TurnFold::default();
+    let mut run = colour_step(super::turns::StepKind::Run, "Run", "cargo test");
+    run.started = began;
+    fold.take_steps(vec![run.clone()]);
+    fold.fold_above_a_text(began);
+    let cargo = |rows: &[Line]| {
+        rows.iter()
+            .flat_map(|row| row.spans.iter())
+            .find(|span| span.text.trim() == "cargo")
+            .map(|span| span.style)
+            .expect("the command's name")
+    };
+    let before = cargo(&fold.live_rows(98, 16));
+    assert_eq!(before, cargo(&fold.live_rows(98, 16)), "the same frame twice");
+    // The same step not folded yet: its row in the viewport is kept too.
+    let mut open = super::turns::TurnFold::default();
+    open.take_steps(vec![run.clone()]);
+    let open_before = cargo(&open.live_rows(98, 16));
+    assert_eq!(open_before, before, "one colour for the command in both");
+    let dracula = super::theme::find_builtin("dracula").expect("dracula");
+    assert_ne!(dracula.syntax_theme(), two_face::theme::EmbeddedThemeName::Ansi, "a theme with code colours of its own");
+    assert!(super::theme::set(dracula));
+    let after = cargo(&fold.live_rows(98, 16));
+    assert_ne!(after, before, "the folded rows follow the theme");
+    assert_eq!(cargo(&open.live_rows(98, 16)), after, "and so does a step's kept row");
+    assert_eq!(after, cargo(&super::turns::cell(&[run], 98, began)), "as a cell drawn now");
+}

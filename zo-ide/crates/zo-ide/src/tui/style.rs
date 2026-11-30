@@ -260,10 +260,22 @@ pub(crate) fn in_fresh_run(test: &str) -> bool {
 /// test draws at (`COLORTERM`), which the screen reads from the environment.
 #[cfg(test)]
 pub(crate) fn in_fresh_run_with(test: &str, env: &[(&str, &str)]) -> bool {
+    in_fresh_run_with_and_without(test, env, &[])
+}
+
+/// [`in_fresh_run_with`], with the variables `unset` taken out of the fresh
+/// run's environment as well — one read by its presence alone
+/// (`WT_SESSION`) cannot be told "no" by a value.
+#[cfg(test)]
+pub(crate) fn in_fresh_run_with_and_without(test: &str, env: &[(&str, &str)], unset: &[&str]) -> bool {
     if std::env::var_os(FRESH_RUN_ENV).is_some() {
         return true;
     }
-    let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+    let mut command = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+    for name in unset {
+        command.env_remove(name);
+    }
+    let output = command
         .arg(test)
         .args(["--exact", "--nocapture", "--test-threads=1"])
         .env(FRESH_RUN_ENV, "1")
@@ -271,6 +283,9 @@ pub(crate) fn in_fresh_run_with(test: &str, env: &[(&str, &str)]) -> bool {
         .env_remove(super::theme::THEME_ENV)
         .env_remove(super::ground::TERMINAL_BACKGROUND_ENV)
         .env_remove(super::ground::COLORFGBG_ENV)
+        // A colourless shell's `NO_COLOR` would draw every fresh run
+        // without colour; a test that wants it names it in `env`.
+        .env_remove("NO_COLOR")
         .envs(env.iter().copied())
         .output()
         .expect("run the test alone");

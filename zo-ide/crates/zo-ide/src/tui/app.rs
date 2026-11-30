@@ -1384,7 +1384,8 @@ fn turn_separator(
     if tally.calls > 0 {
         parts.push(super::turns::steps_word(tally.calls));
     }
-    if tally.added + tally.removed > 0 {
+    let counts_at = (tally.added + tally.removed > 0).then_some(parts.len());
+    if counts_at.is_some() {
         parts.push(format!("+{} -{}", tally.added, tally.removed));
     }
     if agent_count > 0 {
@@ -1392,7 +1393,7 @@ fn turn_separator(
     }
     let look = super::style::current();
     if look.style == super::style::TuiStyle::Marks {
-        return marks_turn_separator(look, width, end_kind, tally, parts, actions, checks);
+        return marks_turn_separator(look, width, end_kind, tally, parts, counts_at, actions, checks);
     }
     parts.extend(actions.iter().map(|action| (*action).to_string()));
     let label = format!("── {} ", parts.join(" · "));
@@ -1416,6 +1417,7 @@ fn marks_turn_separator(
     end_kind: TurnEndKind,
     tally: &TurnTally,
     mut parts: Vec<String>,
+    counts_at: Option<usize>,
     actions: &[&str],
     checks: &[String],
 ) -> Line {
@@ -1460,10 +1462,24 @@ fn marks_turn_separator(
         ),
     };
     let width = look.reading_width(width);
-    let mut spans = vec![
-        super::ansi::Span::new(format!("{mark} "), mark_style),
-        super::ansi::Span::dim(format!("{lead} {}", parts.join(" · "))),
-    ];
+    let mut spans = vec![super::ansi::Span::new(format!("{mark} "), mark_style)];
+    // The lines changed (`parts[counts_at]`) in the green and red they take
+    // on the rows above (안 2 「길잡이」); the rest of the words stay quiet.
+    let mut said = format!("{lead} ");
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            said.push_str(" · ");
+        }
+        if Some(index) == counts_at {
+            spans.push(super::ansi::Span::dim(std::mem::take(&mut said)));
+            spans.extend(super::tools::change_count_spans(tally.added, tally.removed));
+        } else {
+            said.push_str(part);
+        }
+    }
+    if !said.is_empty() {
+        spans.push(super::ansi::Span::dim(said));
+    }
     if failed > 0 {
         spans.push(super::ansi::Span::new(
             format!(" · {failed} {}", super::strings::TOOL_FAILED_RESULT),
@@ -13247,6 +13263,28 @@ mod tests {
             turn_separator(80, 5, 0, TurnEndKind::Completed, &tally, &[], &[]).plain(),
             "✓ Done in 5s · 3 steps · +1 -1"
         );
+        // The lines changed take the green and red of the rows above (안 2
+        // 「길잡이」); the words are the ones above, and they are all a
+        // `NO_COLOR` screen writes.
+        let row = turn_separator(80, 5, 0, TurnEndKind::Completed, &tally, &[], &[]);
+        let fg = |text: &str| row.spans.iter().find(|span| span.text == text).map(|span| span.style.fg);
+        assert_eq!(fg("+1"), Some(Some(crate::tui::ansi::Color::GREEN)), "{row:?}");
+        assert_eq!(fg("-1"), Some(Some(crate::tui::ansi::Color::RED)), "{row:?}");
+        let mut no_color = String::new();
+        crate::tui::ansi::write_plain(&row, &mut no_color);
+        assert_eq!(no_color, "✓ Done in 5s · 3 steps · +1 -1");
+        // On the screen: the green and red slots, `32` and `31`.
+        let mut written = String::new();
+        crate::tui::ansi::write_spans(&row, &mut written);
+        let sgr_before = |text: &str| -> Vec<String> {
+            let head = &written[..written.find(text).expect("the count")];
+            let sgr = &head[head.rfind("\u{1b}[").expect("an SGR") + 2..];
+            sgr.trim_end_matches('m').split(';').map(str::to_string).collect()
+        };
+        for (count, slot) in [("+1", "32"), ("-1", "31")] {
+            let codes = sgr_before(count);
+            assert!(codes.iter().any(|code| code == slot) && !codes.iter().any(|code| code == "38"), "{count}: {codes:?}");
+        }
         // The checks that passed ride on the left, the conversation actions on
         // the right, and the row is no wider than the reading width.
         let actions = ["/find", "/diff", "/rewind"];

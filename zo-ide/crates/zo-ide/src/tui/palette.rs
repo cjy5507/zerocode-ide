@@ -95,6 +95,20 @@ pub const TOOL_OK: Color = Color::Indexed(2);
 pub const TOOL_FAIL: Color = Color::Indexed(1);
 /// `Exploring` 목록과 MCP 셀의 도구 이름.
 pub const TOOL_LABEL: Color = Color::Indexed(6);
+/// The terminal slot a command's name and the marks look's working `✻` take:
+/// cyan, the slot of codex's command token (안 2 「길잡이」, 2026-11-30).
+pub const COMMAND_SLOT: u8 = 6;
+/// The marks look's working row `✻`: the named cyan slot (`36`), so a change
+/// of the window's theme recolours it (the person, 2026-11-30, 안 2 「길잡이」
+/// — it was the shimmer's grey before).
+pub const WORKING_MARK: Color = Color::Base(COMMAND_SLOT);
+/// A file's name on a tool row in the marks look: the inline-code slot, so a
+/// file reads in one colour in prose and in the work (안 2 「길잡이」).
+pub const FILE_NAME: Color = Color::Role(Role::Code);
+/// Lines a change added, wherever it is counted (`+3`).
+pub const CHANGE_ADDED: Color = Color::GREEN;
+/// Lines a change removed, wherever it is counted (`-2`).
+pub const CHANGE_REMOVED: Color = Color::RED;
 /// Accent for marks headings (H1/H2) and table headers.
 pub const HEADING_ACCENT: Color = Color::Role(Role::Heading);
 /// 표 헤더 행의 전경색.

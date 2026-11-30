@@ -30,13 +30,15 @@
 //! `markdown_render.rs::start_codeblock` 이 `code_block_lang` 을 `None` 으로
 //! 두고, `text()` 가 버퍼 대신 일반 경로로 흘려보낸다([`super::markdown`]).
 
+use std::str::FromStr;
 use std::sync::OnceLock;
 
 use two_face::re_exports::syntect;
 
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{
-    Color as SyntectColor, FontStyle, HighlightState, Highlighter, Style as SyntectStyle, Theme,
+    Color as SyntectColor, FontStyle, HighlightState, Highlighter, ScopeSelectors, Style as SyntectStyle,
+    StyleModifier, Theme, ThemeItem,
 };
 use syntect::parsing::{ParseState, Scope, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
@@ -133,11 +135,16 @@ fn theme_for(ground: Ground, color_level: super::palette::ColorLevel) -> &'stati
 /// 기준으로」). The codex look keeps codex's Catppuccin.
 fn code_theme_for(ground: Ground, color_level: super::palette::ColorLevel) -> &'static Theme {
     if super::style::current().style == super::style::TuiStyle::Marks && !use_named_syntax_theme(color_level) {
-        return EXTRA_THEMES
-            .get_or_init(two_face::theme::extra)
-            .get(two_face::theme::EmbeddedThemeName::Ansi);
+        return ansi_theme();
     }
     theme_for(ground, color_level)
+}
+
+/// The `ansi` theme: code in the terminal's own sixteen slots.
+fn ansi_theme() -> &'static Theme {
+    EXTRA_THEMES
+        .get_or_init(two_face::theme::extra)
+        .get(two_face::theme::EmbeddedThemeName::Ansi)
 }
 
 fn theme() -> &'static Theme {
@@ -340,6 +347,15 @@ fn highlight_to_line_spans(
     ground: Ground,
     color_level: super::palette::ColorLevel,
 ) -> Option<Vec<Vec<Span>>> {
+    highlight_in_theme(code, lang, code_theme_for(ground, color_level), ground.palette())
+}
+
+fn highlight_in_theme(
+    code: &str,
+    lang: &str,
+    theme: &Theme,
+    palette: Option<super::palette::TerminalPalette>,
+) -> Option<Vec<Vec<Span>>> {
     // 빈 입력은 강조할 것이 없다. 평문 경로가 빈 줄 하나를 옳게 만든다.
     if code.is_empty() {
         return None;
@@ -357,17 +373,120 @@ fn highlight_to_line_spans(
     }
 
     let syntax = find_syntax(lang)?;
-    let mut highlighter = HighlightLines::new(syntax, code_theme_for(ground, color_level));
+    let mut highlighter = HighlightLines::new(syntax, theme);
     let mut lines: Vec<Vec<Span>> = Vec::new();
 
     for line in LinesWithEndings::from(code) {
         #[cfg(test)]
         probe::highlighted(line.len());
         let ranges = highlighter.highlight_line(line, syntax_set()).ok()?;
-        lines.push(highlighted_line_spans(ranges, ground.palette()));
+        lines.push(highlighted_line_spans(ranges, palette));
     }
 
     Some(lines)
+}
+
+/// A command as a tool row shows it: bash in the code's colours. Where code
+/// is drawn in the terminal's sixteen slots — the `terminal` theme, and every
+/// named theme whose code falls back to the `ansi` theme — each command's
+/// name, the scope `variable.function`, which that theme leaves in the body's
+/// ink, takes [`super::palette::COMMAND_SLOT`], so a row says what ran at a
+/// glance (안 2 「길잡이」). `None` as [`highlight_block_to_lines`], and under
+/// `NO_COLOR`, which draws no colour to parse for.
+///
+/// The rows a command stands on are drawn again every frame while their call
+/// is open, and the command does not change, so what was parsed is kept for
+/// the [`COMMANDS_SHOWN`] commands drawn last ([`COLOURED_COMMANDS`]).
+pub(crate) fn highlight_command_to_lines(command: &str) -> Option<Vec<Line>> {
+    if crate::render::colour_off() {
+        return None;
+    }
+    let ground = super::ground::current();
+    let key = (super::theme::revision(), ground, super::style::current().style);
+    let kept = COLOURED_COMMANDS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        let at = kept.iter().position(|(on, text, _)| *on == key && text == command)?;
+        // The command drawn last goes to the back: the front is dropped first.
+        let entry = kept.remove(at);
+        let lines = entry.2.clone();
+        kept.push(entry);
+        Some(lines)
+    });
+    if kept.is_some() {
+        return kept;
+    }
+    let theme = code_theme_for(ground, production_color_level(ground.palette()));
+    let theme = if std::ptr::eq(theme, ansi_theme()) { command_theme() } else { theme };
+    let lines: Option<Vec<Line>> = highlight_in_theme(command, "bash", theme, ground.palette())
+        .map(|lines| lines.into_iter().map(|spans| Line::new(merged(spans))).collect());
+    // A command not coloured (past the limits) is not kept: it is not parsed
+    // again either, and its text may be long.
+    if let Some(lines) = &lines {
+        COLOURED_COMMANDS.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            kept.retain(|(on, ..)| *on == key);
+            if kept.len() >= COMMANDS_SHOWN {
+                kept.remove(0);
+            }
+            kept.push((key, command.to_string(), lines.clone()));
+        });
+    }
+    lines
+}
+
+/// How many commands this thread keeps parsed.
+#[cfg(test)]
+pub(crate) fn kept_commands() -> usize {
+    COLOURED_COMMANDS.with(|kept| kept.borrow().len())
+}
+
+/// The most commands one screen shows: the `turns` view's rows of work and
+/// the runs its fold names, or the calls of the full view's one open cell.
+const COMMANDS_SHOWN: usize = if super::turns::COMMANDS_SHOWN > super::tools::MAX_GROUPED_CALLS {
+    super::turns::COMMANDS_SHOWN
+} else {
+    super::tools::MAX_GROUPED_CALLS
+};
+
+/// What a command was parsed into, for the theme revision, the ground and the
+/// look it was parsed under.
+type ColouredCommand = ((u64, Ground, super::style::TuiStyle), String, Vec<Line>);
+
+thread_local! {
+    /// The commands drawn last and what they were parsed into, the one drawn
+    /// longest ago first.
+    static COLOURED_COMMANDS: std::cell::RefCell<Vec<ColouredCommand>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `spans` with each run of one style made one span — what a kept command
+/// costs to copy onto its row.
+fn merged(spans: Vec<Span>) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::with_capacity(spans.len());
+    for span in spans {
+        match out.last_mut() {
+            Some(last) if last.style == span.style && last.link == span.link => last.text.push_str(&span.text),
+            _ => out.push(span),
+        }
+    }
+    out
+}
+
+/// The `ansi` theme with a command's name in [`super::palette::COMMAND_SLOT`].
+fn command_theme() -> &'static Theme {
+    static COMMAND_THEME: OnceLock<Theme> = OnceLock::new();
+    COMMAND_THEME.get_or_init(|| {
+        let mut theme = ansi_theme().clone();
+        theme.scopes.push(ThemeItem {
+            scope: ScopeSelectors::from_str("variable.function").expect("a scope selector"),
+            style: StyleModifier {
+                foreground: Some(SyntectColor { r: super::palette::COMMAND_SLOT, g: 0, b: 0, a: ANSI_ALPHA_INDEX }),
+                background: None,
+                font_style: None,
+            },
+        });
+        theme
+    })
 }
 
 /// Whether a complete diff is too large to syntax-highlight without making a

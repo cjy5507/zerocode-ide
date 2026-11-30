@@ -53,7 +53,7 @@ use super::palette;
 use super::wrap::wrap_line;
 
 /// 한 셀에 묶는 도구 호출 수 상한 — codex `exec_cell/model.rs::MAX_GROUPED_COMMANDS`.
-const MAX_GROUPED_CALLS: usize = 32;
+pub(super) const MAX_GROUPED_CALLS: usize = 32;
 /// 도구 출력 미리보기가 차지할 수 있는 화면 행 수.
 ///
 /// codex 는 두 단으로 자른다: `output_lines` 가 논리 줄을
@@ -518,11 +518,11 @@ fn change_body(change: &Change, drawn: Vec<Line>) -> Vec<Line> {
     head
 }
 
-fn change_count_spans(added: usize, removed: usize) -> Vec<Span> {
+pub(super) fn change_count_spans(added: usize, removed: usize) -> Vec<Span> {
     vec![
-        Span::new(format!("+{added}"), Style::new().fg(Color::GREEN)),
+        Span::new(format!("+{added}"), Style::new().fg(palette::CHANGE_ADDED)),
         Span::raw(" "),
-        Span::new(format!("-{removed}"), Style::new().fg(Color::RED)),
+        Span::new(format!("-{removed}"), Style::new().fg(palette::CHANGE_REMOVED)),
     ]
 }
 
@@ -790,6 +790,10 @@ pub struct ToolCall {
     pub done: Option<Outcome>,
     /// How long the call ran, from its announce to its result.
     pub took: Option<Duration>,
+    /// Its steps' rows as the `turns` viewport last drew them, one a step:
+    /// the open cell's entries are made again every frame, and a finished
+    /// call's rows do not change.
+    kept_rows: RefCell<Vec<std::rc::Rc<super::turns::KeptRow>>>,
 }
 
 impl ToolCall {
@@ -801,7 +805,17 @@ impl ToolCall {
             started: Instant::now(),
             done: None,
             took: None,
+            kept_rows: RefCell::default(),
         }
+    }
+
+    /// The kept row of this call's step `at` ([`Self::kept_rows`]).
+    fn kept_row(&self, at: usize) -> std::rc::Rc<super::turns::KeptRow> {
+        let mut kept = self.kept_rows.borrow_mut();
+        while kept.len() <= at {
+            kept.push(std::rc::Rc::default());
+        }
+        std::rc::Rc::clone(&kept[at])
     }
 
     fn succeeded(&self) -> bool {
@@ -940,12 +954,12 @@ impl ToolGroup {
         width: usize,
         elapsed: Duration,
     ) -> Vec<super::turns::LiveEntry> {
-        use super::turns::LiveEntry;
+        use super::turns::{LiveEntry, StepKind};
         let mut entries = Vec::new();
         for call in &self.calls {
             if call.done.is_some() {
-                for step in Self::call_steps(call) {
-                    entries.push(LiveEntry::Step(step));
+                for (at, step) in Self::call_steps(call).into_iter().enumerate() {
+                    entries.push(LiveEntry::Step(step, call.kept_row(at)));
                 }
                 continue;
             }
@@ -958,7 +972,7 @@ impl ToolGroup {
                         spinner: glyph,
                         verb: super::strings::TOOL_RUN.to_string(),
                         target,
-                        address: false,
+                        kind: StepKind::Run,
                         note,
                         tail: live_tail_with_prefix(&call.id, &under, width),
                     });
@@ -970,7 +984,7 @@ impl ToolGroup {
                             spinner: glyph.clone(),
                             verb: verb.to_string(),
                             target: plain_text(&target),
-                            address: false,
+                            kind: explored_kind(item),
                             note: None,
                             tail: Vec::new(),
                         });
@@ -981,7 +995,7 @@ impl ToolGroup {
                         spinner: glyph,
                         verb: super::strings::TOOL_EDIT.to_string(),
                         target: shown_path(path),
-                        address: false,
+                        kind: StepKind::Edit,
                         note: None,
                         tail: Vec::new(),
                     });
@@ -991,7 +1005,7 @@ impl ToolGroup {
                         spinner: glyph,
                         verb: super::strings::TOOL_SEARCH.to_string(),
                         target: plain_text(&web_search_target(detail)),
-                        address: false,
+                        kind: StepKind::Search,
                         note: None,
                         tail: Vec::new(),
                     });
@@ -1001,7 +1015,7 @@ impl ToolGroup {
                         spinner: glyph,
                         verb: super::strings::TOOL_FETCH.to_string(),
                         target: super::strings::address_shown(url).to_string(),
-                        address: true,
+                        kind: StepKind::Fetch,
                         note: None,
                         tail: Vec::new(),
                     });
@@ -1011,7 +1025,7 @@ impl ToolGroup {
                         spinner: glyph,
                         verb: super::strings::mcp_name_shown(name),
                         target: detail.clone(),
-                        address: false,
+                        kind: StepKind::Other,
                         note: None,
                         tail: Vec::new(),
                     });
@@ -1061,12 +1075,7 @@ impl ToolGroup {
                 .iter()
                 .map(|item| {
                     let (verb, target) = explored_target(item);
-                    let kind = match item {
-                        Explored::Read { .. } => StepKind::Read,
-                        Explored::List { .. } => StepKind::List,
-                        Explored::Search { .. } => StepKind::Search,
-                    };
-                    let row = step(kind, verb, plain_text(&target), Some(RetryKey::from_explored(item)));
+                    let row = step(explored_kind(item), verb, plain_text(&target), Some(RetryKey::from_explored(item)));
                     with_result(row, explored_result(item, done))
                 })
                 .collect(),
@@ -1254,6 +1263,8 @@ impl ToolGroup {
         }
         call.took = Some(call.started.elapsed());
         call.done = Some(outcome);
+        // A call's rows are kept for how it ended: a second result redraws them.
+        call.kept_rows.get_mut().clear();
         self.diff_cache.get_mut().clear();
         true
     }
@@ -1439,14 +1450,14 @@ impl ToolGroup {
         let marker =
             background.then(|| Span::dim(format!(" {}", super::strings::COMMAND_BACKGROUND)));
         let (mut target, rest) = if call.done.is_some() {
-            let lines = super::highlight::highlight_block_to_lines(command, "bash")
+            let lines = super::highlight::highlight_command_to_lines(command)
                 .unwrap_or_else(|| command.lines().map(Line::from_text).collect());
             let budget = target_budget(super::strings::TOOL_RUN, &result, width)
                 .saturating_sub(marker.as_ref().map_or(0, Span::width));
             split_target(lines, budget)
         } else {
             let first = command.lines().next().unwrap_or_default();
-            let target = super::highlight::highlight_block_to_lines(first, "bash")
+            let target = super::highlight::highlight_command_to_lines(first)
                 .and_then(|lines| lines.into_iter().next())
                 .map_or_else(|| vec![Span::raw(first.to_string())], |line| line.spans);
             (target, Vec::new())
@@ -1478,7 +1489,7 @@ impl ToolGroup {
             _ => super::strings::TOOL_EDIT,
         });
         let target = change.map_or_else(|| shown_path(path), Change::display_path);
-        let target = path_span(target, path);
+        let target = file_name(path_span(target, path));
         let result = match (done, change) {
             (Some(done), _) if !done.ok => failure_result(done),
             (_, Some(change)) => change_count_spans(change.added, change.removed),
@@ -1771,7 +1782,7 @@ impl ToolGroup {
 /// harness saw pass after the turn's last edit, shaped like a call's row.
 #[must_use]
 pub fn check_row(command: &str, width: usize) -> Line {
-    let target = super::highlight::highlight_block_to_lines(command, "bash")
+    let target = super::highlight::highlight_command_to_lines(command)
         .and_then(|lines| lines.into_iter().next())
         .map_or_else(|| vec![Span::raw(command.to_string())], |line| line.spans);
     tool_row(
@@ -2001,9 +2012,19 @@ pub(super) fn call_closing() -> &'static str {
     if super::style::current().style == super::style::TuiStyle::Marks { ")" } else { "" }
 }
 
+/// What a look around does, as the `turns` view counts it — running and done.
+fn explored_kind(item: &Explored) -> super::turns::StepKind {
+    use super::turns::StepKind;
+    match item {
+        Explored::Read { .. } => StepKind::Read,
+        Explored::List { .. } => StepKind::List,
+        Explored::Search { .. } => StepKind::Search,
+    }
+}
+
 fn explored_target(item: &Explored) -> (&'static str, Vec<Span>) {
     match item {
-        Explored::Read { name } => (super::strings::TOOL_READ, vec![path_span(shown_path(name), name)]),
+        Explored::Read { name } => (super::strings::TOOL_READ, vec![file_name(path_span(shown_path(name), name))]),
         Explored::List { path } => (super::strings::TOOL_LIST, vec![Span::raw(shown_path(path))]),
         Explored::Search { query, path } => {
             let mut target = vec![Span::raw(super::strings::quoted(query))];
@@ -2014,6 +2035,16 @@ fn explored_target(item: &Explored) -> (&'static str, Vec<Span>) {
             (super::strings::TOOL_SEARCH, target)
         }
     }
+}
+
+/// The file a row reads or changes, in the marks look in [`palette::FILE_NAME`]
+/// — as the `turns` view draws it; a path a search looks in stays as it is in
+/// both views.
+fn file_name(span: Span) -> Span {
+    if super::style::current().style != super::style::TuiStyle::Marks {
+        return span;
+    }
+    Span { style: span.style.fg(palette::FILE_NAME), ..span }
 }
 
 /// A file's name as its row shows it (`shown`), which in the marks look also

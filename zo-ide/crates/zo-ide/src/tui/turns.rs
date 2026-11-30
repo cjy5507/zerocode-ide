@@ -29,7 +29,8 @@
 //! What a fold leaves out is not lost: the session's transcript keeps every
 //! call (`Ctrl+T`), and `ctrl+o` redraws the conversation a row a step.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use super::ansi::{Color, Line, Span, Style};
@@ -243,6 +244,9 @@ pub struct TurnFold {
     live: Vec<Shown>,
     /// The steps the viewport shows folded already ([`Self::fold_above_a_text`]).
     folded: Option<Folded>,
+    /// How far into [`Self::live`] the rows gone above the viewport have let
+    /// their kept rows go: a long turn does not hold every row it showed.
+    released: Cell<usize>,
 }
 
 /// Work the viewport shows as the cell it will be said as.
@@ -252,21 +256,34 @@ struct Folded {
     steps: usize,
     /// When they folded: the cell's clock stops there.
     at: Instant,
-    /// The cell's rows as last drawn, and the width they were drawn at: they
-    /// change only with the width until the work folds again, and the viewport
-    /// draws them every frame and every key (t-137927).
-    drawn: RefCell<Option<(usize, Vec<Line>)>>,
+    /// The cell's rows as last drawn, and what they were drawn for: they
+    /// change only with the width — and with the theme and the ground a
+    /// command's colours are taken from — until the work folds again, and the
+    /// viewport draws them every frame and every key (t-137927).
+    drawn: RefCell<Option<(DrawnFor, Vec<Line>)>>,
 }
+
+/// What a folded cell's rows were drawn for: the width, the theme revision
+/// and the ground.
+type DrawnFor = (usize, u64, super::ground::Ground);
+
+/// What a step's row was drawn for: the width, its hung mark, the theme
+/// revision and the ground.
+type RowDrawnFor = (usize, &'static str, u64, super::ground::Ground);
+
+/// A step's row as last drawn, and what for.
+pub(super) type KeptRow = RefCell<Option<(RowDrawnFor, Line)>>;
 
 impl Folded {
     /// The cell's rows at `width`, less the gap row every cell opens with.
     fn rows(&self, steps: &[Step], width: usize) -> Vec<Line> {
+        let key = (width, super::theme::revision(), super::ground::current());
         let mut drawn = self.drawn.borrow_mut();
-        if let Some((_, rows)) = drawn.as_ref().filter(|(at, _)| *at == width) {
+        if let Some((_, rows)) = drawn.as_ref().filter(|(at, _)| *at == key) {
             return rows.clone();
         }
         let rows: Vec<Line> = cell(&steps[..self.steps], width, self.at).into_iter().skip(1).collect();
-        *drawn = Some((width, rows.clone()));
+        *drawn = Some((key, rows.clone()));
         rows
     }
 }
@@ -274,7 +291,8 @@ impl Folded {
 /// A row of the work so far, as the viewport shows it while the turn runs.
 #[derive(Debug, Clone)]
 enum Shown {
-    Step(Step),
+    /// A finished step, and its row as last drawn ([`kept_step_row`]).
+    Step(Step, KeptRow),
     /// A row of a short text a call followed — what the model said it was
     /// about to do — as it stood, quiet.
     Said(Line),
@@ -297,14 +315,14 @@ impl TurnFold {
     /// new hung mark).
     #[must_use]
     pub fn ends_hanging(&self) -> bool {
-        matches!(self.live.last(), Some(Shown::Step(_)))
+        matches!(self.live.last(), Some(Shown::Step(..)))
     }
 
     /// Finished calls join the fold.
     pub fn take_steps(&mut self, steps: Vec<Step>) {
         for step in steps {
             self.tally.add(&step);
-            self.live.push(Shown::Step(step.clone()));
+            self.live.push(Shown::Step(step.clone(), RefCell::default()));
             self.steps.push(step);
         }
     }
@@ -432,7 +450,7 @@ impl TurnFold {
     /// 붙어있어", 2026-11-12).
     fn opens_a_group(&self, at: usize) -> bool {
         matches!(self.live[at], Shown::Said(_))
-            && if at == 0 { self.folded.is_some() } else { matches!(self.live[at - 1], Shown::Step(_)) }
+            && if at == 0 { self.folded.is_some() } else { matches!(self.live[at - 1], Shown::Step(..)) }
     }
 
     /// The viewport's rows for the work so far, in at most `room` rows: each
@@ -451,6 +469,7 @@ impl TurnFold {
     #[must_use]
     pub fn live_rows(&self, width: usize, room: usize) -> Vec<Line> {
         let glyphs = super::style::glyphs();
+        let drawn_for = (super::theme::revision(), super::ground::current());
         // The folded cell, less the gap row every cell opens with: the
         // viewport has one of its own.
         let mut rows: Vec<Line> = self.folded.as_ref().map_or_else(Vec::new, |folded| folded.rows(&self.steps, width));
@@ -485,6 +504,16 @@ impl TurnFold {
             kept = pinned.into_iter().filter(|at| *at < earlier).collect();
             kept.sort_unstable();
         }
+        // The rows that went above since the last frame let their kept rows
+        // go; one that comes back is drawn again.
+        for at in self.released.get().min(earlier)..earlier {
+            if let Shown::Step(_, drawn) = &self.live[at] {
+                if kept.binary_search(&at).is_err() {
+                    drawn.borrow_mut().take();
+                }
+            }
+        }
+        self.released.set(earlier);
         // Whether the row above is one a step hangs under with no mark of
         // its own: another step, or the count of the rows not shown.
         let mut hangs = false;
@@ -502,9 +531,9 @@ impl TurnFold {
                     rows.push(row.clone().truncated(width));
                     hangs = false;
                 }
-                Shown::Step(step) => {
+                Shown::Step(step, drawn) => {
                     let lead = if hangs { glyphs.result_rest } else { glyphs.result_first };
-                    rows.push(step_row(step, lead, width));
+                    rows.push(kept_step_row(step, drawn, (width, lead, drawn_for.0, drawn_for.1)));
                     if let Some(why) = why_row(step, width) {
                         rows.push(why);
                     }
@@ -518,23 +547,27 @@ impl TurnFold {
     /// Whether the entry at `at` is a step that failed — one that is not
     /// folded away into the count of earlier rows.
     fn failed(&self, at: usize) -> bool {
-        matches!(&self.live[at], Shown::Step(step) if !step.ok && !step.declined)
+        matches!(&self.live[at], Shown::Step(step, _) if !step.ok && !step.declined)
     }
 
     /// Whether a row under the entry at `at` says why its step failed.
     fn says_why(&self, at: usize) -> bool {
-        matches!(&self.live[at], Shown::Step(step) if step.error.is_some())
+        matches!(&self.live[at], Shown::Step(step, _) if step.error.is_some())
     }
 }
 
 /// One live entry from an open `ToolGroup` rendered in the `turns` view.
 pub(super) enum LiveEntry {
-    Step(Step),
+    /// A finished call's step, and the row it was last drawn as — kept with
+    /// the call, which the open cell's entries are made from again each frame.
+    Step(Step, Rc<KeptRow>),
     Running {
         spinner: Span,
         verb: String,
         target: String,
-        address: bool,
+        /// What the call is done to, as its step will be — a file's name, a
+        /// command, an address — which its row draws by.
+        kind: StepKind,
         note: Option<String>,
         tail: Vec<Line>,
     },
@@ -542,7 +575,7 @@ pub(super) enum LiveEntry {
 
 impl LiveEntry {
     fn is_failed(&self) -> bool {
-        matches!(self, Self::Step(step) if !step.ok && !step.declined)
+        matches!(self, Self::Step(step, _) if !step.ok && !step.declined)
     }
 
     fn is_running(&self) -> bool {
@@ -551,14 +584,14 @@ impl LiveEntry {
 
     fn base_cost(&self) -> usize {
         match self {
-            Self::Step(step) => 1 + usize::from(step.error.is_some()),
+            Self::Step(step, _) => 1 + usize::from(step.error.is_some()),
             Self::Running { .. } => 1,
         }
     }
 
     pub(super) fn total_cost(&self) -> usize {
         match self {
-            Self::Step(_) => self.base_cost(),
+            Self::Step(..) => self.base_cost(),
             Self::Running { tail, .. } => 1 + tail.len(),
         }
     }
@@ -718,20 +751,21 @@ fn push_live_entry(
 ) {
     let glyphs = super::style::glyphs();
     match entry {
-        LiveEntry::Step(step) => {
+        LiveEntry::Step(step, drawn) => {
             let lead = if *hangs { glyphs.result_rest } else { glyphs.result_first };
-            rows.push(step_row(step, lead, width));
+            let key = (width, lead, super::theme::revision(), super::ground::current());
+            rows.push(kept_step_row(step, drawn, key));
             if let Some(why) = why_row(step, width) {
                 rows.push(why);
             }
             *hangs = true;
         }
-        LiveEntry::Running { spinner, verb, target, address, note, tail } => {
+        LiveEntry::Running { spinner, verb, target, kind, note, tail } => {
             rows.push(running_step_row(
                 spinner.clone(),
                 verb,
                 target,
-                *address,
+                *kind,
                 note.as_deref(),
                 width,
             ));
@@ -747,7 +781,29 @@ fn push_live_entry(
 /// said it, and what it came to.
 pub(super) fn step_row(step: &Step, lead: &str, width: usize) -> Line {
     let tail = step_tail(step, true, true);
-    call_row(vec![Span::dim(lead)], &step.verb, &step.target, step.kind == StepKind::Fetch, Style::new().dim(), tail, width)
+    call_row(vec![Span::dim(lead)], &step.verb, &step.target, step.kind, Style::new().dim(), tail, width)
+}
+
+/// A finished step's row as [`step_row`] draws it, kept with the step: the
+/// viewport draws it every frame and every key while the turn runs, and it
+/// changes only with what it was drawn for ([`RowDrawnFor`]) — its command
+/// coloured once, not once a frame.
+fn kept_step_row(step: &Step, drawn: &KeptRow, key: RowDrawnFor) -> Line {
+    let mut drawn = drawn.borrow_mut();
+    if let Some((_, row)) = drawn.as_ref().filter(|(drawn_for, _)| *drawn_for == key) {
+        return row.clone();
+    }
+    #[cfg(test)]
+    STEP_ROWS_DRAWN.with(|drawn| drawn.set(drawn.get() + 1));
+    let row = step_row(step, key.1, key.0);
+    *drawn = Some((key, row.clone()));
+    row
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many kept step rows this test's thread has drawn anew.
+    static STEP_ROWS_DRAWN: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A running call's row in the `turns` viewport: the spinner where a
@@ -755,12 +811,12 @@ pub(super) fn step_row(step: &Step, lead: &str, width: usize) -> Line {
 /// it, at the same column and cut the same way — the row does not move or
 /// change its words when the call ends. `note` is what the call says beside
 /// its target while it runs (`+2 lines` of a command's script).
-pub(super) fn running_step_row(spinner: Span, verb: &str, target: &str, address: bool, note: Option<&str>, width: usize) -> Line {
+pub(super) fn running_step_row(spinner: Span, verb: &str, target: &str, kind: StepKind, note: Option<&str>, width: usize) -> Line {
     let mark = super::style::glyphs().result_first;
     let indent = mark.len() - mark.trim_start().len();
     let lead = vec![Span::raw(" ".repeat(indent)), spinner, Span::raw(" ")];
     let tail = note.map(|note| vec![Span::dim(format!("{RESULT_GAP}{note}"))]).unwrap_or_default();
-    call_row(lead, verb, target, address, Style::new(), tail, width)
+    call_row(lead, verb, target, kind, Style::new(), tail, width)
 }
 
 /// What stands between a call and what it came to, on every row that says
@@ -770,11 +826,12 @@ const RESULT_GAP: &str = "  ";
 /// A call's row: `lead`, the call — `Verb(target)`, or the verb alone — and
 /// `tail`. The tail is kept before the target is: a target that does not fit
 /// gives up its own end (an address its middle) so the result stays on the
-/// row.
-fn call_row(lead: Vec<Span>, verb: &str, target: &str, address: bool, style: Style, tail: Vec<Span>, width: usize) -> Line {
+/// row. The verb is bold and the target in its kind's colour
+/// ([`target_spans`]); the parentheses take `style`.
+fn call_row(lead: Vec<Span>, verb: &str, target: &str, kind: StepKind, style: Style, tail: Vec<Span>, width: usize) -> Line {
     let mut spans = lead;
     if target.is_empty() {
-        spans.push(Span::new(verb.to_string(), style));
+        spans.push(Span::bold(verb.to_string()));
         spans.extend(tail);
         return Line::new(spans).truncated(width);
     }
@@ -784,16 +841,52 @@ fn call_row(lead: Vec<Span>, verb: &str, target: &str, address: bool, style: Sty
         + super::ansi::str_width(&opening)
         + super::ansi::str_width(closing);
     let budget = width.saturating_sub(fixed).max(1);
-    let target = if super::ansi::str_width(target) <= budget {
-        target.to_string()
-    } else if address {
-        super::paths::center_truncate_path(target, budget)
-    } else {
-        Line::new(vec![Span::raw(target.to_string())]).truncated(budget).plain()
-    };
-    spans.push(Span::new(format!("{opening}{target}{closing}"), style));
+    spans.extend(verb_spans(verb, &opening, style));
+    spans.extend(fitted_target(kind, target, budget, style));
+    spans.push(Span::new(closing, style));
     spans.extend(tail);
     Line::new(spans).truncated(width)
+}
+
+/// A call's opening ([`super::tools::call_opening`]) as spans: the verb bold,
+/// what follows it in `style`.
+fn verb_spans(verb: &str, opening: &str, style: Style) -> [Span; 2] {
+    let rest = opening.strip_prefix(verb).unwrap_or(opening);
+    [Span::bold(verb.to_string()), Span::new(rest.to_string(), style)]
+}
+
+/// A call's target cut to `budget` columns, in its kind's colour
+/// ([`target_spans`]): an address gives up its middle, anything else its end,
+/// under the quiet `…` a cut row ends on.
+fn fitted_target(kind: StepKind, target: &str, budget: usize, style: Style) -> Vec<Span> {
+    if kind == StepKind::Fetch && super::ansi::str_width(target) > budget {
+        return vec![Span::new(super::paths::center_truncate_path(target, budget), style)];
+    }
+    Line::new(target_spans(kind, target, style)).truncated(budget).spans
+}
+
+/// What a call is done to, in its kind's colour: a file's name in
+/// [`palette::FILE_NAME`], a command as code ([`command_spans`]), anything
+/// else in `style` (안 2 「길잡이」).
+fn target_spans(kind: StepKind, target: &str, style: Style) -> Vec<Span> {
+    match kind {
+        StepKind::Read | StepKind::Edit => vec![Span::new(target, Style::new().fg(palette::FILE_NAME))],
+        StepKind::Run => command_spans(target).unwrap_or_else(|| vec![Span::new(target, style)]),
+        _ => vec![Span::new(target, style)],
+    }
+}
+
+/// The most commands the `turns` view shows at once: the viewport's rows of
+/// work, and the passed and failed runs a fold names.
+pub(super) const COMMANDS_SHOWN: usize = LIVE_ROWS_MAX + NAMED_RUNS + NAMED_FAILURES;
+
+/// A command's one row in the code's colours, or `None` where it is not
+/// coloured ([`super::highlight::highlight_command_to_lines`], which keeps
+/// what it parsed while the command shows).
+fn command_spans(command: &str) -> Option<Vec<Span>> {
+    super::highlight::highlight_command_to_lines(command)
+        .and_then(|lines| lines.into_iter().next())
+        .map(|line| line.spans)
 }
 
 /// A failed step's call in the fold, in the words its row said while the turn
@@ -803,7 +896,7 @@ fn call_row(lead: Vec<Span>, verb: &str, target: &str, address: bool, style: Sty
 fn failed_cell_spans(step: &Step, avail: usize, recovered: bool) -> Vec<Span> {
     let tail = step_tail_in(step, false, false, recovered);
     if step.target.is_empty() {
-        let mut row = vec![Span::dim(step.verb.clone())];
+        let mut row = vec![Span::bold(step.verb.clone())];
         row.extend(tail);
         return row;
     }
@@ -813,18 +906,9 @@ fn failed_cell_spans(step: &Step, avail: usize, recovered: bool) -> Vec<Span> {
         + super::ansi::str_width(closing)
         + tail.iter().map(Span::width).sum::<usize>();
     let budget = avail.saturating_sub(fixed).max(1);
-    let target = if super::ansi::str_width(&step.target) <= budget {
-        step.target.clone()
-    } else if step.kind == StepKind::Fetch {
-        super::paths::center_truncate_path(&step.target, budget)
-    } else {
-        Line::new(vec![Span::raw(step.target.clone())]).truncated(budget).plain()
-    };
-    let mut row = vec![
-        Span::dim(opening),
-        Span::raw(target),
-        Span::dim(closing.to_string()),
-    ];
+    let mut row = Vec::from(verb_spans(&step.verb, &opening, Style::new().dim()));
+    row.extend(fitted_target(step.kind, &step.target, budget, Style::new()));
+    row.push(Span::dim(closing.to_string()));
     row.extend(tail);
     row
 }
@@ -902,9 +986,9 @@ fn step_tail_in(step: &Step, quiet: bool, per_call: bool, recovered: bool) -> Ve
         };
         return vec![
             Span::raw(RESULT_GAP),
-            Span::new(format!("+{added}"), count(Color::GREEN)),
+            Span::new(format!("+{added}"), count(palette::CHANGE_ADDED)),
             Span::raw(" "),
-            Span::new(format!("-{removed}"), count(Color::RED)),
+            Span::new(format!("-{removed}"), count(palette::CHANGE_REMOVED)),
         ];
     }
     let mut tail = Vec::new();
@@ -1051,10 +1135,11 @@ fn head_row(steps: &[Step], summary: StepSummary, width: usize, now: Instant) ->
     head
 }
 
-/// Looking around, in one row: `Read 3 files · searched 2 patterns`.
+/// Looking around, in one row: `Read 3 files · searched 2 patterns`, each
+/// verb bold.
 fn looked_row(steps: &[Step]) -> Option<Vec<Span>> {
     let count = |kind: StepKind| steps.iter().filter(|step| step.ok && step.kind == kind).count();
-    let mut looked = Vec::new();
+    let mut row = Vec::new();
     for (kind, word, one, many) in [
         (StepKind::Read, "read", "file", "files"),
         (StepKind::Search, "searched", "pattern", "patterns"),
@@ -1063,17 +1148,18 @@ fn looked_row(steps: &[Step]) -> Option<Vec<Span>> {
     ] {
         let seen = count(kind);
         if seen > 0 {
-            looked.push(format!("{word} {}", counted(seen, one, many)));
+            if !row.is_empty() {
+                row.push(Span::dim(" · "));
+            }
+            let mut word = word.to_string();
+            if let Some(first) = word.get_mut(0..1).filter(|_| row.is_empty()) {
+                first.make_ascii_uppercase();
+            }
+            row.push(Span::bold(word));
+            row.push(Span::dim(format!(" {}", counted(seen, one, many))));
         }
     }
-    if looked.is_empty() {
-        return None;
-    }
-    let mut text = looked.join(" · ");
-    if let Some(first) = text.get_mut(0..1) {
-        first.make_ascii_uppercase();
-    }
-    Some(vec![Span::dim(text)])
+    (!row.is_empty()).then_some(row)
 }
 
 /// What changed, by file, in the order the files were first touched; the
@@ -1095,12 +1181,13 @@ fn edit_rows(steps: &[Step]) -> Vec<Vec<Span>> {
         .take(NAMED_EDITS)
         .map(|(path, verb, added, removed)| {
             vec![
-                Span::dim(format!("{verb} ")),
-                Span::raw(path.clone()),
-                Span::raw("  "),
-                Span::new(format!("+{added}"), Style::new().fg(Color::GREEN)),
+                Span::bold(*verb),
                 Span::raw(" "),
-                Span::new(format!("-{removed}"), Style::new().fg(Color::RED)),
+                Span::new(path.clone(), Style::new().fg(palette::FILE_NAME)),
+                Span::raw("  "),
+                Span::new(format!("+{added}"), Style::new().fg(palette::CHANGE_ADDED)),
+                Span::raw(" "),
+                Span::new(format!("-{removed}"), Style::new().fg(palette::CHANGE_REMOVED)),
             ]
         })
         .collect();
@@ -1131,12 +1218,8 @@ fn run_rows(steps: &[Step], avail: usize) -> Vec<Vec<Span>> {
         let prefix = format!("{} ", strings::RAN);
         let fixed = super::ansi::str_width(&prefix) + tail.iter().map(Span::width).sum::<usize>();
         let budget = avail.saturating_sub(fixed).max(1);
-        let target = if super::ansi::str_width(&step.target) <= budget {
-            step.target.clone()
-        } else {
-            Line::new(vec![Span::raw(step.target.clone())]).truncated(budget).plain()
-        };
-        let mut row = vec![Span::dim(prefix), Span::raw(target)];
+        let mut row = vec![Span::bold(strings::RAN), Span::raw(" ")];
+        row.extend(fitted_target(StepKind::Run, &step.target, budget, Style::new()));
         row.extend(tail);
         rows.push(row);
     }
@@ -1445,6 +1528,74 @@ mod tests {
         assert!(held.is_empty() && !fold.is_pending() && !fold.is_folded());
     }
 
+    /// A finished step's row is kept (t-138227): one key draws it once, and a
+    /// change of any of the key's four parts — the width, the hung mark, the
+    /// theme revision, the ground — once more; the viewport and an open
+    /// cell's ended call draw it once for many frames; a row gone above the
+    /// viewport lets it go and is drawn again when it comes back.
+    #[test]
+    fn a_kept_step_row_is_drawn_once_per_key_and_let_go_above_the_viewport() {
+        use super::{kept_step_row, render_live_entries, KeptRow, Shown, STEP_ROWS_DRAWN};
+        use crate::tui::ground::Ground;
+        use crate::tui::tools::{Outcome, ToolCall, ToolGroup, ToolKind};
+        let drawn = || STEP_ROWS_DRAWN.with(std::cell::Cell::get);
+        let run = step(StepKind::Run, "Run", "cargo test");
+        let row = KeptRow::default();
+        let key = (80, "  ⎿ ", 1u64, Ground::Unknown);
+        let before = drawn();
+        let first = kept_step_row(&run, &row, key);
+        for _ in 0..5 {
+            assert_eq!(kept_step_row(&run, &row, key), first);
+        }
+        assert_eq!(drawn() - before, 1, "one row for six frames");
+        let parts = [
+            (81, key.1, key.2, key.3),
+            (81, "    ", key.2, key.3),
+            (81, "    ", 2, key.3),
+            (81, "    ", 2, Ground::Lightness { light: true }),
+        ];
+        for (part, changed) in parts.into_iter().enumerate() {
+            let at = drawn();
+            let _ = kept_step_row(&run, &row, changed);
+            let _ = kept_step_row(&run, &row, changed);
+            assert_eq!(drawn() - at, 1, "part {part} of the key draws it again, once");
+        }
+
+        let mut fold = TurnFold::default();
+        fold.take_steps(vec![run.clone()]);
+        let at = drawn();
+        for _ in 0..5 {
+            let _ = fold.live_rows(80, LIVE_ROWS_MAX);
+        }
+        assert_eq!(drawn() - at, 1, "the viewport's step, once for five frames");
+
+        let done = Outcome { ok: true, declined: false, not_run: false, output: String::new(), stderr: String::new(), change: None, exit_code: None };
+        let command = |id: &str, text: &str| ToolCall::new(id.to_string(), ToolKind::Command { command: text.to_string(), background: false });
+        let mut group = ToolGroup::new(command("a", "cargo test"));
+        assert!(group.complete("a", done));
+        group.push(command("b", "sleep 9"));
+        let at = drawn();
+        for _ in 0..5 {
+            let entries = group.turns_live_entries(80, Duration::ZERO);
+            let _ = render_live_entries(&entries, 80, false, None);
+        }
+        assert_eq!(drawn() - at, 1, "an open cell's ended call, once for five frames");
+
+        // Above the viewport: let go; back in it: drawn again.
+        let kept = |fold: &TurnFold, at: usize| matches!(&fold.live[at], Shown::Step(_, row) if row.borrow().is_some());
+        let mut long = TurnFold::default();
+        long.take_steps((0..3).map(|n| step(StepKind::Read, "Read", &format!("f{n}.rs"))).collect());
+        let _ = long.live_rows(80, LIVE_ROWS_MAX);
+        assert!(kept(&long, 0), "a shown step keeps its row");
+        long.take_steps((3..40).map(|n| step(StepKind::Read, "Read", &format!("f{n}.rs"))).collect());
+        let _ = long.live_rows(80, LIVE_ROWS_MAX);
+        assert!(!kept(&long, 0) && kept(&long, 39), "the first went above and let its row go");
+        let at = drawn();
+        let all = long.live_rows(80, 100);
+        assert!(all.iter().any(|row| row.plain().contains("f0.rs")) && kept(&long, 0), "it came back");
+        assert!(drawn() - at >= 1, "drawn again");
+    }
+
     /// The folded cell is drawn once per width, not once per frame: the
     /// viewport asks for it on every tick and every key (t-137927). A new
     /// width or a new fold draws it again, and `flush` · `clear` leave none.
@@ -1516,7 +1667,7 @@ mod tests {
             spinner: Span::raw("⠋"),
             verb: "Run".to_string(),
             target: "cargo test".to_string(),
-            address: false,
+            kind: StepKind::Run,
             note: None,
             tail: ["t1", "t2", "t3", "t4"]
                 .into_iter()
@@ -1532,7 +1683,7 @@ mod tests {
             spinner: Span::raw("⠋"),
             verb: "Run".to_string(),
             target: "cargo test".to_string(),
-            address: false,
+            kind: StepKind::Run,
             note: None,
             tail: ["t1", "t2", "t3", "t4"]
                 .into_iter()
@@ -1549,13 +1700,13 @@ mod tests {
         use super::{render_live_entries, LiveEntry};
         use crate::tui::ansi::Span;
         let mut entries: Vec<LiveEntry> = (0..6)
-            .map(|i| LiveEntry::Step(step(StepKind::Read, "Read", &format!("src/f{i}.rs"))))
+            .map(|i| LiveEntry::Step(step(StepKind::Read, "Read", &format!("src/f{i}.rs")), std::rc::Rc::default()))
             .collect();
         entries.push(LiveEntry::Running {
             spinner: Span::raw("⠋"),
             verb: "Run".to_string(),
             target: "cargo test".to_string(),
-            address: false,
+            kind: StepKind::Run,
             note: None,
             tail: ["t1", "t2", "t3", "t4"]
                 .into_iter()
@@ -1576,18 +1727,18 @@ mod tests {
             let mut s = step(StepKind::Read, "Read", target);
             s.ok = false;
             s.error = Some("No such file".to_string());
-            LiveEntry::Step(s)
+            LiveEntry::Step(s, std::rc::Rc::default())
         };
         let running = |target: &str| LiveEntry::Running {
             spinner: Span::raw("⠋"),
             verb: "Read".to_string(),
             target: target.to_string(),
-            address: false,
+            kind: StepKind::Read,
             note: None,
             tail: Vec::new(),
         };
         let entries = vec![
-            LiveEntry::Step(step(StepKind::Read, "Read", "old_ok.rs")),
+            LiveEntry::Step(step(StepKind::Read, "Read", "old_ok.rs"), std::rc::Rc::default()),
             fail("newer_fail.rs"),
             fail("kept_fail_1.rs"),
             fail("kept_fail_2.rs"),
@@ -1612,13 +1763,13 @@ mod tests {
         use super::{render_live_entries, LiveEntry};
         use crate::tui::ansi::Span;
         let mut entries: Vec<LiveEntry> = (0..5)
-            .map(|i| LiveEntry::Step(step(StepKind::Read, "Read", &format!("src/f{i}.rs"))))
+            .map(|i| LiveEntry::Step(step(StepKind::Read, "Read", &format!("src/f{i}.rs")), std::rc::Rc::default()))
             .collect();
         entries.push(LiveEntry::Running {
             spinner: Span::raw("⠋"),
             verb: "Run".to_string(),
             target: "cargo test".to_string(),
-            address: false,
+            kind: StepKind::Run,
             note: None,
             tail: ["t1", "t2", "t3", "t4"]
                 .into_iter()
@@ -1629,7 +1780,7 @@ mod tests {
             spinner: Span::raw("⠋"),
             verb: "Run".to_string(),
             target: "git status".to_string(),
-            address: false,
+            kind: StepKind::Run,
             note: None,
             tail: Vec::new(),
         });
