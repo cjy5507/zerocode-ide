@@ -1107,6 +1107,38 @@ async function conversationListHolds(browser, origin, faults) {
       await wait(400);
       return seen;
     });
+    // Folded, a card above the rows in view grows — a worker the ledger names starts in /c/repo0/0, so the conversation
+    // list ends as it was — and its own resize holds the rows (`sidebarRowResize`) while the column is closed. Unfolded
+    // and at rest, the row that stood at the top of the view before the fold stands where it stood.
+    const foldedCard = await page.evaluate(async () => {
+      const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+      const key = window.__HELD_ROW__(null);
+      const top = () => document.querySelector(`#worktrees [data-row-key="${CSS.escape(key)}"]`)?.getBoundingClientRect().top ?? null;
+      const card = () => document.querySelector('#worktrees [data-row-key="/c/repo0/0"]')?.getBoundingClientRect().height ?? null;
+      const list = document.getElementById("chat-list");
+      const scroller = document.getElementById("sidebar-scroll");
+      const was = { top: top(), card: card(), tall: list.getBoundingClientRect().height, writes: window.__WRITES__.length };
+      setPanelFolded("sidebar", true);
+      await wait(400);
+      const before = { card: card(), scroll: scroller.scrollTop, writes: window.__WRITES__.length };
+      const term = window.__ADD_AGENT__("/c/repo0/0", "working");
+      window.__LEDGER_ROWS__.push({ term, task: "작업", task_id: `t-${term}` });
+      await refreshPaneLedger();
+      for (let beat = 0; beat < 3; beat += 1) await window.__PAINTED__();
+      await wait(400);
+      const folded = { cardGrew: before.card === null || card() === null ? null : Math.round(card() - before.card),
+        scrollMoved: Math.round(scroller.scrollTop - before.scroll), writes: window.__WRITES__.length - before.writes };
+      setPanelFolded("sidebar", false);
+      await wait(600);
+      for (let beat = 0; beat < 3; beat += 1) await window.__PAINTED__();
+      const end = top();
+      const seen = { key, folded, cardGrew: was.card === null || card() === null ? null : Math.round(card() - was.card),
+        listMoved: Math.round(list.getBoundingClientRect().height - was.tall),
+        moved: end === null || was.top === null ? null : Math.round((end - was.top) * 10) / 10, debt: sidebarDebt };
+      window.__CLOSE_AGENT__(term);
+      await wait(400);
+      return seen;
+    });
     // The team stands in the scroller in the branch list's place (a coordinator sits): no windows there, so a debt the
     // conversation list left while the person scrolled is paid by the team's own rest.
     await page.evaluate(async () => {
@@ -1140,7 +1172,7 @@ async function conversationListHolds(browser, origin, faults) {
       const after = await window.__HOLDS__(key, () => window.__CLOSE_AGENT__(mid), row);
       return { key, windows: sidebarWindows.length, scrolling, after };
     });
-    return { steps, shorter, folded, team };
+    return { steps, shorter, folded, foldedCard, team };
   } finally {
     await page.close();
   }
@@ -1568,6 +1600,13 @@ export async function testSidebarScroll({ browser, origin, ok, engine = "chromiu
     over.folded.folded === true && over.folded.scroll > 0 && Math.abs(over.folded.grew) >= 20 && over.folded.writes === 0 &&
       over.folded.after === over.folded.scroll,
     JSON.stringify({ engine, ...over.folded }),
+  );
+  ok(
+    "⑮ folded, a card above the rows in view grows and its own resize holds them; unfolded and at rest, the row at the top of the view before the fold stands where it stood",
+    over.foldedCard.key !== null && over.foldedCard.cardGrew !== null && over.foldedCard.cardGrew >= 20 &&
+      Math.abs(over.foldedCard.listMoved) <= 1 && over.foldedCard.moved !== null && Math.abs(over.foldedCard.moved) <= 1 &&
+      over.foldedCard.debt === 0,
+    JSON.stringify({ engine, ...over.foldedCard }),
   );
   ok(
     "⑮ with the team in the scroller (no branch windows), a conversation started mid-scroll holds the team's rows and its debt is paid once the person rests; closed at rest, they hold again",
