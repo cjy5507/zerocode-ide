@@ -1623,6 +1623,9 @@ class FlakePlan(LaneCase):
     coordinator's gate entries (coord-gate.sh, coord_receipt.py): the same plan of what may be judged solo,
     the same count and order of solo runs, the same stop at the first red — and nothing of the lane's home."""
 
+    GHOST = "ghost::tests::a_name_no_test_has"   # the fake cargo runs no test for it, and ends 0
+    PANICS = "row::tests::caught_in_debug_builds"   # a `#[should_panic]` test: `test <name> - should panic ... ok`
+
     def setUp(self):
         super().setUp()
         self.bin = self.lane.tmp / "fake-bin"
@@ -1631,6 +1634,10 @@ class FlakePlan(LaneCase):
         cargo.write_text('#!/bin/sh\necho "$(pwd -P) target=${CARGO_TARGET_DIR-unset} $*" >> "$(dirname "$0")/calls"\n'
                          'n=$(wc -l < "$(dirname "$0")/calls" | tr -d " ")\n'
                          'if grep -qx "$n" "$(dirname "$0")/red" 2>/dev/null; then echo "test $3 ... FAILED"; exit 101; fi\n'
+                         'case $3 in\n'
+                         f'  {self.GHOST}) echo "running 0 tests"; echo "test result: ok. 0 passed; 0 failed; 9 filtered out"; exit 0 ;;\n'
+                         f'  {self.PANICS}) echo "test $3 - should panic ... ok"; exit 0 ;;\n'
+                         'esac\n'
                          'echo "test $3 ... ok"\n')
         cargo.chmod(0o755)
         self.logs = self.lane.tmp / "gate-logs"
@@ -1716,6 +1723,71 @@ class FlakePlan(LaneCase):
                      ("root", "test", 1, str(self.logs / "missing.log"))):
             with self.subTest(args=args):
                 self.assertEqual(self.plan(*args).returncode, 2)
+
+    def test_a_solo_run_green_without_the_test_of_exactly_its_name_is_red(self):
+        # t-137287, the review's F1: `tools-test` (Python) fails with a fixture's cargo-shaped failures list in its
+        # output, naming a test no crate has. `cargo test --workspace <that name>` runs no test and ends 0, so three
+        # such runs cleared the broken recipe. A solo run is green only where it ran the test of exactly its name.
+        tools_test = (f"FAIL: test_y (__main__.T.test_y)\nAssertionError: the gate log said:\nfailures:\n    {self.GHOST}\n\n"
+                      "FAILED (failures=1)\nerror: recipe `tools-test` failed on line 68 with exit code 1\n")
+        for recipe, text in (("tools-test", tools_test), ("test", receipt_fixture.cargo_failures([self.GHOST]))):
+            with self.subTest(recipe=recipe):
+                (self.bin / "calls").unlink(missing_ok=True)
+                out = self.plan("root", recipe, 1, self.entry(recipe, text), mode="--judge-flakes")
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertIn(f"flakes: red — solo root {self.GHOST} run 1 rc=1", out.stdout.splitlines())
+                self.assertEqual(len((self.bin / "calls").read_text().splitlines()), 1, "the first red run ends it")
+                self.assertIn(f"solo: no `test {self.GHOST} ... ok` line", (self.logs / "solo.root.1.1.log").read_text())
+        # A `#[should_panic]` test passes by its own line.
+        (self.bin / "calls").unlink()
+        out = self.plan("root", "test", 101, self.entry("test", receipt_fixture.cargo_failures([self.PANICS])),
+                        mode="--judge-flakes")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(len((self.bin / "calls").read_text().splitlines()), 3)
+
+    @staticmethod
+    def cargo_run(*targets):
+        """One `cargo test --no-fail-fast` recipe's output: TARGETS, each a failed test target's text from cargo's
+        own line before it, then cargo's summary of them and just's last word."""
+        return "".join(targets) + f"error: {len(targets)} targets failed:\n" + \
+            "".join(f"    `-p x --target-{i}`\n" for i in range(len(targets))) + \
+            "error: recipe `test` failed on line 32 with exit code 101\n"
+
+    @staticmethod
+    def unit_failure(name):
+        """A test binary whose test NAME failed (receipt_fixture.cargo_failures without just's word)."""
+        return "     Running unittests src/lib.rs (target/debug/deps/x-0123)\n" + "".join(
+            line + "\n" for line in receipt_fixture.cargo_failures([name]).splitlines() if not line.startswith("error: recipe"))
+
+    DOCTEST_FAILURE = ("   Doc-tests x\n\nrunning 1 test\ntest src/lib.rs - parse (line 12) ... FAILED\n\nfailures:\n\n"
+                       "---- src/lib.rs - parse (line 12) stdout ----\nTest executable failed (exit status: 101).\n\n"
+                       "failures:\n    src/lib.rs - parse (line 12)\n\n"
+                       "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s\n\n"
+                       "error: doctest failed, to rerun pass `-p x --doc`\n")
+    DEAD_BINARY = ("     Running unittests src/lib.rs (target/debug/deps/y-0123)\n"
+                   "running 12 tests\n\nerror: test failed, to rerun pass `-p y --lib`\n\nCaused by:\n"
+                   "  process didn't exit successfully: `target/debug/deps/y-0123` (signal: 11, SIGSEGV: invalid memory reference)\n")
+
+    def test_an_unnamed_failure_beside_a_named_one_in_the_same_recipe_is_red_for_real(self):
+        # t-137287, the review's F2: in one `cargo test --no-fail-fast` run, a test binary names its failed test
+        # and a doctest (a name of another shape) or a binary that died names none. The recipe counted as named,
+        # so the named test's three green solo runs cleared the other failure too. cargo's own count of the
+        # failed targets now says one of them named nothing: the recipe is red for real.
+        named = "shell::tests::not_listed_yet"
+        for case, text in (("a doctest", self.cargo_run(self.unit_failure(named), self.DOCTEST_FAILURE)),
+                           ("a test binary that died", self.cargo_run(self.unit_failure(named), self.DEAD_BINARY))):
+            with self.subTest(case=case):
+                (self.bin / "calls").unlink(missing_ok=True)
+                log = self.entry("test", text)
+                self.assertEqual(self.said(self.plan("root", "test", 101, log), "real"), ["root:recipe:test"])
+                judged = self.plan("root", "test", 101, log, mode="--judge-flakes")
+                self.assertEqual(judged.returncode, 1, judged.stdout + judged.stderr)
+                self.assertFalse((self.bin / "calls").exists(), "nothing is judged solo when a red is real")
+        # Two binaries that each named their failed test: judged solo by those names, as before.
+        out = self.plan("root", "test", 101, self.entry("test", self.cargo_run(self.unit_failure("a_test"),
+                                                                                self.unit_failure("b_test"))))
+        self.assertEqual(self.said(out, "real"), [])
+        self.assertEqual(self.said(out, "unit"), ["root a_test", "root b_test"])
 
 
 class Queue(LaneCase):
@@ -3905,6 +3977,22 @@ class Quiet(LaneCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.lane.status()["outcome"], "green")
         self.assertEqual(len([line for line in self.lane.stub_lines() if " solo zo " in line]), 3)
+
+    def test_a_doctest_failure_beside_a_named_flake_is_red_for_real_on_the_lanes_own_gate(self):
+        if shutil.which("just") is None:
+            self.skipTest("just is not installed")
+        # t-137287, the review's F2, on the lane's own gate: one cargo run names a listed flake (it passes solo)
+        # and fails a doctest beside it. Before, the flake's three green solo runs cleared the gate.
+        said = self.lane.tmp / "cargo-said.txt"
+        said.write_text(FlakePlan.cargo_run(FlakePlan.unit_failure(f"pane::tests::{FLAKE_ZO}"), FlakePlan.DOCTEST_FAILURE))
+        work = self.justdir([("unit", f"cat '{posix(said)}'; exit 101"), ("green", "true")])
+        self.lane.enqueue(SHA_A)
+        r = self.lane.run(GATE_ZO_JUSTDIR=posix(work), SOLO_RCS="0")
+        st = self.lane.status()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(st["outcome"], "red", st)
+        self.assertIn("zo:recipe:unit", st["reason"])
+        self.assertFalse([line for line in self.lane.stub_lines() if " solo " in line], "nothing is judged solo when a red is real")
 
     def named_flake_then(self, end):
         """The lane's own gate over `unit`, which names a listed flake (it passes solo) and then ENDs, and
