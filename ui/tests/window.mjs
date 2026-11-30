@@ -34065,6 +34065,10 @@ const prLadder = await page.evaluate(async () => {
   });
   seen.opens = !open.hidden && !open.off && open.tip === created;
   seen.askedWith = JSON.stringify(asked.at(-1));
+  const synced = await walk({ branch: "fix-login", base: "main", can_create: true },
+    { upstream: { upstream: "origin/fix-login", ahead: 0, behind: 0 } });
+  seen.oneCreateAction = synced.hidden && !document.getElementById("scm-primary").disabled
+    && document.getElementById("scm-primary-label").textContent === t("pr.create", "PR 만들기");
 
   // 브랜치가 없다 — 인라인으로 말할 다음 걸음이 없으므로 진짜로 닫힌다.
   const detached = await walk({
@@ -34178,7 +34182,7 @@ const prLadder = await page.evaluate(async () => {
 });
 ok(
   "the review door wears its reason before anybody presses it",
-  prLadder.opens &&
+  prLadder.opens && prLadder.oneCreateAction &&
     prLadder.detachedShuts &&
     prLadder.defaultBranchStillPressable &&
     prLadder.dirtyPrepares &&
