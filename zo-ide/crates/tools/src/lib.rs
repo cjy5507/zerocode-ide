@@ -90,13 +90,9 @@ pub use dispatch::{
 };
 pub use error::ToolError;
 pub use fanout::{
-    clarify_intent, decompose_for_fanout, decompose_for_fanout_with_timeout,
-    decompose_for_fanout_with_timeout_and_hooks, decompose_for_fanout_with_width,
-    run_fanout_spawn, run_fanout_spawn_with_timeout,
-    diagnose_lens_labels, fanout_analysis, prelude_evidence, run_diagnose_fanout,
-    run_fanout_spawn_with_timeout_and_hooks, run_self_consistency_fanout, FanoutMode,
-    FanoutSubtask, IntentTriage, AUTO_FANOUT_AGENT_TIMEOUT, fanout_width_for,
-    AUTO_FANOUT_DECOMPOSE_TIMEOUT, MAX_FANOUT_SUBTASKS, MIN_FANOUT_SUBTASKS, SELF_CONSISTENCY_K,
+    decompose_for_fanout_with_width, fanout_analysis, prelude_evidence,
+    run_fanout_spawn_with_timeout_and_hooks, FanoutSubtask, AUTO_FANOUT_AGENT_TIMEOUT,
+    fanout_width_for, AUTO_FANOUT_DECOMPOSE_TIMEOUT, MAX_FANOUT_SUBTASKS, MIN_FANOUT_SUBTASKS,
 };
 pub use gateway::{
     summarize_invocations, AuditDenial, AuditSummary, RouteDecisionRecord, ToolErrorKind,
