@@ -30,10 +30,7 @@
 //! # 어시스턴트 마크다운
 //!
 //! `codex exec` 실측은 마크다운을 **원문 그대로** 흘린다 (`### Sample`,
-//! `- item`, 백틱이 전부 리터럴). 그래서 기본값이 원문이고, 포팅한
-//! [`crate::render::TerminalRenderer`] 는 [`RenderOptions::render_markdown`]
-//! 뒤로 물러난다. 그 옵션을 켜면 출력에 256색이 섞이므로 "30번대만" 규율은
-//! 실측 일치를 포기한 사용자의 선택이 된다.
+//! `- item`, 백틱이 전부 리터럴). 여기서도 원문 그대로다.
 //!
 //! # 블로킹 금지
 //!
@@ -54,7 +51,7 @@ use runtime::message_stream::{
     UserQuestionPrompt,
 };
 
-use crate::render::{MarkdownStreamState, TerminalRenderer, no_color_env};
+use crate::render::no_color_env;
 use crate::util::ansi::{sanitize_inline, strip_ansi};
 
 // ============================================================================
@@ -156,15 +153,10 @@ pub fn launch_refused_json(reason: &str, detail: &str, contract: &serde_json::Va
 
 /// 렌더러의 노브. 전부 기본값이 실측 일치(codex exec)다.
 ///
-/// 넷 다 독립된 on/off 다 — `RenderFlags` 와 같은 이유로 enum 이 아니다
+/// 셋 다 독립된 on/off 다 — `RenderFlags` 와 같은 이유로 enum 이 아니다
 /// (묶으면 조합이 곱해진다).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct RenderOptions {
-    /// 어시스턴트 텍스트를 마크다운으로 렌더할지. `false`(기본)면 실측대로
-    /// 원문 그대로 흘린다. `true` 면 [`TerminalRenderer`] 를 태우므로 출력에
-    /// 256색이 섞인다.
-    pub render_markdown: bool,
     /// [`RenderBlock::Reasoning`] 을 dim 으로 보일지. 기본은 숨김 —
     /// `codex exec` 는 reasoning summaries 를 끄고 돈다.
     pub show_thinking: bool,
@@ -203,7 +195,6 @@ pub enum InputSource {
 impl Default for RenderOptions {
     fn default() -> Self {
         Self {
-            render_markdown: false,
             show_thinking: false,
             color: true,
             cwd: String::new(),
@@ -317,8 +308,6 @@ pub struct Renderer<W: Write> {
     out: W,
     options: RenderOptions,
     clock: Box<dyn Clock>,
-    markdown: MarkdownStreamState,
-    terminal: TerminalRenderer,
     /// 같은 `tool_call_id` 로 Pending→Running→Ok 가 여러 번 온다. 이 맵이
     /// "exec 줄은 최초 1회" 를 지키고, `ToolResult`(id 만 들고 온다)에게
     /// 이름과 시작 시각을 돌려준다.
@@ -359,8 +348,6 @@ impl<W: Write> Renderer<W> {
             out,
             options,
             clock,
-            markdown: MarkdownStreamState::default(),
-            terminal: TerminalRenderer::new(),
             announced: HashMap::new(),
             open_text: None,
             open_reasoning: None,
@@ -731,16 +718,9 @@ impl<W: Write> Renderer<W> {
             self.open_text = Some(id);
         }
         if !text.is_empty() {
-            if self.options.render_markdown {
-                if let Some(rendered) = self.markdown.push(&self.terminal, text) {
-                    self.emit(&rendered);
-                }
-            } else {
-                self.emit(text);
-            }
+            self.emit(text);
         }
         if done {
-            self.flush_markdown();
             self.ensure_line_start();
             self.open_text = None;
         }
@@ -920,19 +900,9 @@ impl<W: Write> Renderer<W> {
 
     /// 열린 텍스트/reasoning 세그먼트를 닫고 줄을 맞춘다.
     fn close_segments(&mut self) {
-        self.flush_markdown();
         self.open_text = None;
         self.open_reasoning = None;
         self.ensure_line_start();
-    }
-
-    fn flush_markdown(&mut self) {
-        if !self.options.render_markdown {
-            return;
-        }
-        if let Some(rendered) = self.markdown.flush(&self.terminal) {
-            self.emit(&rendered);
-        }
     }
 
     fn ensure_line_start(&mut self) {

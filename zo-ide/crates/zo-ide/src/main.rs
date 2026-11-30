@@ -167,6 +167,7 @@ fn run(
         return answered;
     }
     let mut launch = args::parse(&argv)?;
+    for &entry in &launch.retired { eprintln!("{}", args::retired_notice(entry)); }
     install_settings_file(&launch);
     if let Some(done) = run_without_a_session(&launch)? {
         return Ok(done);

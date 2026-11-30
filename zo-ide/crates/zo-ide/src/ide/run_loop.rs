@@ -175,7 +175,6 @@ fn decide_unattended<W: Write>(
 /// 않는다. 테스트가 두 세계(패인 / 파이프)를 주입할 수 있어야 하기 때문이다.
 fn render_options(flags: RenderFlags, session: &PlainSession) -> RenderOptions {
     RenderOptions {
-        render_markdown: flags.render_markdown,
         show_thinking: flags.show_thinking,
         json: flags.json,
         input: if tools::stdin_is_terminal() {
