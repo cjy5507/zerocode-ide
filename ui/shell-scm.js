@@ -1107,6 +1107,16 @@ function paintScmPrimary() {
   const decision = scmPrimaryDecision();
   go.disabled = decision.off;
   go.dataset.tip = decision.title;
+  // PR 문의 낯은 자격 사다리가 정한다 — 문을 누르기 전에. 프라이머리와 같은
+  // 자리에서 칠해야 위쪽 상태만 바뀐 다시 그리기도 같은 「PR 만들기」를 두 번 보이지 않는다.
+  const prDoor = el("scm-pr-new");
+  const face = scmPrDoorFace();
+  const sameAction = decision.kind === "create_pr" && !decision.off && !face.disabled;
+  const moveFocus = sameAction && document.activeElement === prDoor;
+  prDoor.hidden = face.hidden || sameAction;
+  prDoor.disabled = face.disabled;
+  prDoor.dataset.tip = face.tip;
+  if (moveFocus) go.focus({ preventScroll: true });
   say(el("scm-primary-label"), () => scmPrimaryLabel(decision.kind));
   const glyph = SCM_PRIMARY_GLYPH[decision.kind];
   el("scm-primary-glyph").setAttribute("href", glyph ? `#${glyph}` : "");
@@ -2103,12 +2113,6 @@ function paintScm() {
     el("scm-review-label").textContent = `PR #${standing.number}`;
     pill.dataset.review = standing.state;
   }
-  // PR 문의 낯은 자격 사다리가 정한다 — 문을 누르기 전에.
-  const prDoor = el("scm-pr-new");
-  const face = scmPrDoorFace();
-  prDoor.hidden = face.hidden;
-  prDoor.disabled = face.disabled;
-  prDoor.dataset.tip = face.tip;
 }
 
 /* The two hands the message box owns — the primary decision and the corner
