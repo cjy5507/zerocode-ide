@@ -2566,9 +2566,11 @@ impl Ui {
         });
         let summary = match self.tool_cell.as_ref().map(ToolGroup::steps) {
             Some(live_steps) if !live_steps.is_empty() => {
-                let mut combined = self.fold.steps().to_vec();
-                combined.extend(live_steps);
-                turns::summarize_steps(&combined).0
+                let mut tally = self.fold.tally().clone();
+                for step in &live_steps {
+                    tally.add(step);
+                }
+                tally.summary()
             }
             _ => self.fold.summary(),
         };

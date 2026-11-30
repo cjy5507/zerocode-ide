@@ -139,81 +139,100 @@ impl StepSummary {
     }
 }
 
-/// Summarize `steps` with matching-key retry resolution, returning both the
-/// factual counts and a per-step flag indicating whether an earlier non-ok
-/// step was later recovered by a matching retry success.
-#[must_use]
-pub fn summarize_steps(steps: &[Step]) -> (StepSummary, Vec<bool>) {
-    use super::tools::{RetryKey, ToolOutcomeKind};
+/// The retry matching behind [`StepSummary`], kept as steps arrive: an open
+/// fold adds each finished step once, so the working row reads its counts on
+/// every frame without walking — or copying — the steps it already holds.
+#[derive(Debug, Clone, Default)]
+pub struct StepTally {
+    /// Unresolved non-ok steps by retry key and outcome, with their indices.
+    open: Vec<(super::tools::RetryKey, super::tools::ToolOutcomeKind, Vec<usize>)>,
+    /// Non-ok steps past [`Self::MAX_OPEN`] distinct keys: counted, never resolved.
+    overflow: StepSummary,
+    steps: usize,
+}
+
+impl StepTally {
     const MAX_OPEN: usize = 16;
 
-    let mut summary = StepSummary::default();
-    let mut recovered = vec![false; steps.len()];
-    let mut open: Vec<(RetryKey, ToolOutcomeKind, Vec<usize>)> = Vec::new();
-    let mut overflow_failed = 0usize;
-    let mut overflow_not_run = 0usize;
-    let mut overflow_interrupted = 0usize;
-
-    for (idx, step) in steps.iter().enumerate() {
+    /// Add the next step. Returns the indices of the earlier non-ok steps a
+    /// matching success recovered (none for any other step).
+    pub fn add(&mut self, step: &Step) -> Vec<usize> {
+        use super::tools::ToolOutcomeKind;
+        let idx = self.steps;
+        self.steps += 1;
         let kind = step.outcome_kind();
         let key = step.effective_retry_key();
+        let mut recovered = Vec::new();
         match kind {
             ToolOutcomeKind::Succeeded => {
-                if !open.is_empty() {
-                    let mut matched = false;
-                    let mut pos = 0;
-                    while pos < open.len() {
-                        if open[pos].0 == key {
-                            for &step_idx in &open[pos].2 {
-                                recovered[step_idx] = true;
-                            }
-                            open.swap_remove(pos);
-                            matched = true;
-                        } else {
-                            pos += 1;
-                        }
+                let mut pos = 0;
+                while pos < self.open.len() {
+                    if self.open[pos].0 == key {
+                        recovered.extend(self.open.swap_remove(pos).2);
+                    } else {
+                        pos += 1;
                     }
-                    if matched {
-                        summary.retried += 1;
-                    }
+                }
+                if !recovered.is_empty() {
+                    self.overflow.retried += 1;
                 }
             }
             ToolOutcomeKind::Failed | ToolOutcomeKind::NotRun | ToolOutcomeKind::Interrupted => {
-                if let Some(entry) = open.iter_mut().find(|(k, knd, _)| *k == key && *knd == kind) {
+                if let Some(entry) = self.open.iter_mut().find(|(k, knd, _)| *k == key && *knd == kind) {
                     entry.2.push(idx);
-                } else if open.len() < MAX_OPEN {
-                    open.push((key, kind, vec![idx]));
+                } else if self.open.len() < Self::MAX_OPEN {
+                    self.open.push((key, kind, vec![idx]));
                 } else {
                     match kind {
-                        ToolOutcomeKind::Failed => overflow_failed += 1,
-                        ToolOutcomeKind::NotRun => overflow_not_run += 1,
-                        ToolOutcomeKind::Interrupted => overflow_interrupted += 1,
+                        ToolOutcomeKind::Failed => self.overflow.failed += 1,
+                        ToolOutcomeKind::NotRun => self.overflow.not_run += 1,
+                        ToolOutcomeKind::Interrupted => self.overflow.interrupted += 1,
                         ToolOutcomeKind::Succeeded => {}
                     }
                 }
             }
         }
+        recovered
     }
 
-    summary.failed = overflow_failed;
-    summary.not_run = overflow_not_run;
-    summary.interrupted = overflow_interrupted;
-    for (_, kind, indices) in open {
-        match kind {
-            ToolOutcomeKind::Failed => summary.failed += indices.len(),
-            ToolOutcomeKind::NotRun => summary.not_run += indices.len(),
-            ToolOutcomeKind::Interrupted => summary.interrupted += indices.len(),
-            ToolOutcomeKind::Succeeded => {}
+    /// The counts of every step added so far.
+    #[must_use]
+    pub fn summary(&self) -> StepSummary {
+        use super::tools::ToolOutcomeKind;
+        let mut summary = self.overflow;
+        for (_, kind, indices) in &self.open {
+            match kind {
+                ToolOutcomeKind::Failed => summary.failed += indices.len(),
+                ToolOutcomeKind::NotRun => summary.not_run += indices.len(),
+                ToolOutcomeKind::Interrupted => summary.interrupted += indices.len(),
+                ToolOutcomeKind::Succeeded => {}
+            }
+        }
+        summary
+    }
+}
+
+/// Summarize `steps` with matching-key retry resolution, returning both the
+/// factual counts and a per-step flag indicating whether an earlier non-ok
+/// step was later recovered by a matching retry success.
+#[must_use]
+pub fn summarize_steps(steps: &[Step]) -> (StepSummary, Vec<bool>) {
+    let mut tally = StepTally::default();
+    let mut recovered = vec![false; steps.len()];
+    for step in steps {
+        for idx in tally.add(step) {
+            recovered[idx] = true;
         }
     }
-
-    (summary, recovered)
+    (tally.summary(), recovered)
 }
 
 /// The work held since the last fold was committed.
 #[derive(Debug, Default)]
 pub struct TurnFold {
     steps: Vec<Step>,
+    /// [`Self::steps`] counted as they arrived ([`Self::summary`]).
+    tally: StepTally,
     /// A short text block's rows, not in history yet.
     held: Vec<Line>,
     /// The open text block outgrew the hold: its rows go straight to history.
@@ -284,6 +303,7 @@ impl TurnFold {
     /// Finished calls join the fold.
     pub fn take_steps(&mut self, steps: Vec<Step>) {
         for step in steps {
+            self.tally.add(&step);
             self.live.push(Shown::Step(step.clone()));
             self.steps.push(step);
         }
@@ -370,6 +390,7 @@ impl TurnFold {
         };
         let cell = cell(&self.steps, width, now);
         self.steps.clear();
+        self.tally = StepTally::default();
         self.live.clear();
         (cell, std::mem::take(&mut self.held))
     }
@@ -377,12 +398,6 @@ impl TurnFold {
     /// Forget everything — the conversation was swapped or redrawn.
     pub fn clear(&mut self) {
         *self = Self::default();
-    }
-
-    /// The finished steps currently held by this fold.
-    #[must_use]
-    pub fn steps(&self) -> &[Step] {
-        &self.steps
     }
 
     /// How many steps the fold holds: the working row counts them
@@ -395,7 +410,14 @@ impl TurnFold {
     /// Factual outcome summary for the steps held in this fold.
     #[must_use]
     pub fn summary(&self) -> StepSummary {
-        summarize_steps(&self.steps).0
+        self.tally.summary()
+    }
+
+    /// The running counts behind [`Self::summary`], for a reader that adds
+    /// steps not held yet (the live cell's) without recounting these.
+    #[must_use]
+    pub fn tally(&self) -> &StepTally {
+        &self.tally
     }
 
     /// How many of the fold's steps remain unresolved failures.
@@ -1177,6 +1199,43 @@ mod tests {
 
     fn plain(rows: &[Line]) -> Vec<String> {
         rows.iter().map(Line::plain).collect()
+    }
+
+    /// The working row reads the fold's counts on every frame. The fold keeps
+    /// them as steps arrive, so a frame neither walks nor copies the steps —
+    /// and the counts are the ones a recount of every step gives, with the
+    /// live cell's steps added on top of a copy of the tally.
+    #[test]
+    fn the_folds_running_tally_matches_a_recount_of_every_step() {
+        use super::{summarize_steps, StepSummary};
+        let failed = |kind, verb: &str, target: &str| Step { ok: false, failure: Some("failed".into()), ..step(kind, verb, target) };
+        let declined = |kind, verb: &str, target: &str| Step { ok: false, declined: true, ..step(kind, verb, target) };
+        let steps = vec![
+            failed(StepKind::Run, "Run", "cargo test"),
+            step(StepKind::Read, "Read", "a.rs"),
+            declined(StepKind::Run, "Run", "rm -rf build"),
+            step(StepKind::Run, "Run", "cargo test"),
+            failed(StepKind::Read, "Read", "missing.rs"),
+        ];
+        let mut fold = TurnFold::default();
+        for (at, one) in steps.iter().enumerate() {
+            fold.take_steps(vec![one.clone()]);
+            assert_eq!(fold.summary(), summarize_steps(&steps[..=at]).0, "after step {at}");
+        }
+        assert_eq!(fold.summary(), StepSummary { failed: 1, not_run: 1, interrupted: 0, retried: 1 });
+        assert_eq!(summarize_steps(&steps).1, [true, false, false, false, false]);
+
+        let live = [step(StepKind::Read, "Read", "missing.rs")];
+        let mut tally = fold.tally().clone();
+        for one in &live {
+            tally.add(one);
+        }
+        let combined: Vec<Step> = steps.iter().chain(&live).cloned().collect();
+        assert_eq!(tally.summary(), summarize_steps(&combined).0);
+        assert_eq!(fold.summary().failed, 1, "a live step must not move the fold's own counts");
+
+        fold.flush(100, Instant::now());
+        assert_eq!(fold.summary(), StepSummary::default());
     }
 
     /// A fetch is looking around, as a read is: the fold counts the pages
