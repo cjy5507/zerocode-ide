@@ -1080,8 +1080,7 @@ fn preview_summary(preview: &ToolPreview, fallback: &str) -> String {
 }
 
 /// 툴 결과 본문 — codex 는 출력 **원문**을 그대로 흘린다. 여기서도 색·아이콘·
-/// 잘라내기를 얹지 않는다. (`crate::tool_formatting` 의 카드 포매터는 TUI 용
-/// 256색 어휘라 이 문법과 섞이지 않는다.)
+/// 잘라내기를 얹지 않는다.
 fn result_body_text(body: &ToolResultBody) -> String {
     match body {
         ToolResultBody::Bash(result) => bash_body_text(result),

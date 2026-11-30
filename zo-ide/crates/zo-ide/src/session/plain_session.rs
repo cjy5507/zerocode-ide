@@ -3498,7 +3498,6 @@ fn build_runtime(
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
     const ENABLE_TOOLS: bool = true;
-    const EMIT_OUTPUT: bool = false;
     // 한 길만 있다. `--mcp-config` 도 정본 빌더가 받는다 — 예전에는 이 자리에서
     // 빌더 앞부분을 복사해 분기했고, 그 복사본이 커스텀 프로바이더 env·모델
     // 와이어 env·세션 보존 청소·고아 수거와 단계 태그 에러를 빠뜨렸다.
@@ -3510,7 +3509,6 @@ fn build_runtime(
         model,
         system_prompt,
         ENABLE_TOOLS,
-        EMIT_OUTPUT,
         allowed_tools,
         permission_mode,
         thinking,

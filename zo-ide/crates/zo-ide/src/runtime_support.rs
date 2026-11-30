@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -17,9 +16,7 @@ use runtime::{
 use tools::GlobalToolRegistry;
 
 use crate::conversation_support::permission_policy;
-use crate::render::{MarkdownStreamState, TerminalRenderer};
 use crate::response_events::{push_output_block, push_prompt_cache_record, response_to_events};
-use crate::tool_formatting::format_tool_call_start;
 use crate::{
     AllowedToolSet, BuiltRuntime, CliToolExecutor, DisallowedToolSet, RuntimePluginState,
     cli_tool_executor::{
@@ -340,7 +337,6 @@ pub(crate) fn build_runtime_with_thinking(
     model: String,
     system_prompt: Vec<String>,
     enable_tools: bool,
-    emit_output: bool,
     allowed_tools: Option<AllowedToolSet>,
     permission_mode: PermissionMode,
     thinking: Option<api::ThinkingConfig>,
@@ -385,7 +381,6 @@ pub(crate) fn build_runtime_with_thinking(
         model,
         system_prompt,
         enable_tools,
-        emit_output,
         allowed_tools,
         permission_mode,
         runtime_plugin_state,
@@ -405,7 +400,6 @@ pub(crate) fn build_runtime_with_plugin_state(
     model: String,
     system_prompt: Vec<String>,
     enable_tools: bool,
-    emit_output: bool,
     allowed_tools: Option<AllowedToolSet>,
     permission_mode: PermissionMode,
     runtime_plugin_state: RuntimePluginState,
@@ -483,7 +477,6 @@ pub(crate) fn build_runtime_with_plugin_state(
     let tool_executor = CliToolExecutor::new(
         allowed_tools.clone(),
         disallowed_tools.clone(),
-        emit_output,
         tool_registry.clone(),
         mcp_state.clone(),
     )
@@ -498,7 +491,6 @@ pub(crate) fn build_runtime_with_plugin_state(
             session_id,
             model,
             enable_tools,
-            emit_output,
             allowed_tools.clone(),
             tool_registry.clone(),
             permission_mode,
@@ -577,9 +569,6 @@ pub(crate) fn build_runtime_with_plugin_state(
         long_running_registry.has_runtime_tool(name)
     }));
 
-    if emit_output {
-        runtime = runtime.with_hook_progress_reporter(Box::new(CliHookProgressReporter));
-    }
     Ok(BuiltRuntime::new(
         runtime,
         plugin_registry,
@@ -616,40 +605,6 @@ fn install_subagent_mcp_passthrough(
     ));
 }
 
-pub(crate) struct CliHookProgressReporter;
-
-impl runtime::HookProgressReporter for CliHookProgressReporter {
-    fn on_event(&mut self, event: &runtime::HookProgressEvent) {
-        match event {
-            runtime::HookProgressEvent::Started {
-                event,
-                tool_name,
-                command,
-            } => eprintln!(
-                "[hook {event_name}] {tool_name}: {command}",
-                event_name = event.as_str()
-            ),
-            runtime::HookProgressEvent::Completed {
-                event,
-                tool_name,
-                command,
-            } => eprintln!(
-                "[hook done {event_name}] {tool_name}: {command}",
-                event_name = event.as_str()
-            ),
-            runtime::HookProgressEvent::Cancelled {
-                event,
-                tool_name,
-                command,
-            } => eprintln!(
-                "[hook cancelled {event_name}] {tool_name}: {command}",
-                event_name = event.as_str()
-            ),
-        }
-    }
-}
-
-
 pub(crate) struct AnthropicRuntimeClient {
     client: ProviderClient,
     connections_generation: u64,
@@ -659,7 +614,6 @@ pub(crate) struct AnthropicRuntimeClient {
     model: String,
     auth_route: AuthRoute,
     enable_tools: bool,
-    emit_output: bool,
     allowed_tools: Option<AllowedToolSet>,
     tool_registry: GlobalToolRegistry,
     /// Extended-thinking budget applied to every request. Mirrors the
@@ -2042,7 +1996,6 @@ fn build_claude_runtime_client(
     session_id: &str,
     model: String,
     enable_tools: bool,
-    emit_output: bool,
     allowed_tools: Option<AllowedToolSet>,
     tool_registry: GlobalToolRegistry,
     permission_mode: PermissionMode,
@@ -2054,7 +2007,6 @@ fn build_claude_runtime_client(
         session_id,
         model,
         enable_tools,
-        emit_output,
         allowed_tools,
         tool_registry,
         permission_mode,
@@ -2289,7 +2241,6 @@ impl AnthropicRuntimeClient {
         session_id: &str,
         model: String,
         enable_tools: bool,
-        emit_output: bool,
         allowed_tools: Option<AllowedToolSet>,
         tool_registry: GlobalToolRegistry,
         permission_mode: PermissionMode,
@@ -2301,7 +2252,6 @@ impl AnthropicRuntimeClient {
             session_id,
             model,
             enable_tools,
-            emit_output,
             allowed_tools,
             tool_registry,
             permission_mode,
@@ -2317,7 +2267,6 @@ impl AnthropicRuntimeClient {
         session_id: &str,
         model: String,
         enable_tools: bool,
-        emit_output: bool,
         allowed_tools: Option<AllowedToolSet>,
         tool_registry: GlobalToolRegistry,
         _permission_mode: PermissionMode,
@@ -2358,7 +2307,6 @@ impl AnthropicRuntimeClient {
             model,
             auth_route,
             enable_tools,
-            emit_output,
             allowed_tools,
             tool_registry,
             thinking,
@@ -2429,37 +2377,6 @@ pub(crate) async fn refresh_claude_oauth_explained() -> Result<AuthSource, api::
             "the Claude credential lookup did not finish".to_string(),
         ))
     })
-}
-
-/// stdout wrapper for the text one-shot path: strips the SGR/ANSI escapes the
-/// markdown renderer and tool formatter emit when the output is machine-bound
-/// (`NO_COLOR` non-empty, or stdout is not a TTY), so a piped or `NO_COLOR`
-/// consumer gets clean text while an interactive terminal keeps the existing
-/// colored UX. JSON/NDJSON never reach here — they route to `io::sink`.
-pub(crate) struct StripAnsiWriter<W: Write> {
-    inner: W,
-    strip: bool,
-}
-
-impl<W: Write> Write for StripAnsiWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.strip {
-            // Each caller write is a complete rendered chunk (markdown
-            // push/flush, one formatted tool call, or one non-streaming block),
-            // so no escape sequence is split across writes and per-chunk
-            // stripping is safe.
-            let text = String::from_utf8_lossy(buf);
-            let stripped = crate::util::ansi::strip_ansi(&text);
-            self.inner.write_all(stripped.as_bytes())?;
-            Ok(buf.len())
-        } else {
-            self.inner.write(buf)
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
 }
 
 impl ApiClient for AnthropicRuntimeClient {
@@ -2578,26 +2495,6 @@ impl ApiClient for AnthropicRuntimeClient {
                 .stream_message(&message_request)
                 .await
                 .map_err(|error| RuntimeError::from_api_error(&error))?;
-            // Text one-shot stdout is the only branch that writes the
-            // markdown-renderer / tool-formatter ANSI to a real fd; strip those
-            // escapes when the output is machine-bound (`NO_COLOR` non-empty, or
-            // stdout is not a TTY) so a piped/NO_COLOR consumer gets clean text,
-            // while an interactive terminal keeps the existing colored UX. The
-            // JSON/NDJSON and TUI paths route to `sink` here, so they are
-            // unaffected.
-            let strip_color = crate::render::no_color_env() || !io::stdout().is_terminal();
-            let mut stdout = StripAnsiWriter {
-                inner: io::stdout(),
-                strip: strip_color,
-            };
-            let mut sink = io::sink();
-            let out: &mut dyn Write = if self.emit_output && !crate::tui_active() {
-                &mut stdout
-            } else {
-                &mut sink
-            };
-            let renderer = TerminalRenderer::new();
-            let mut markdown_stream = MarkdownStreamState::default();
             let mut events = Vec::new();
             // Tool-use blocks keyed by content-block index. Parallel calls
             // (OpenAI Responses backend) interleave across indices, so a single
@@ -2643,7 +2540,7 @@ impl ApiClient for AnthropicRuntimeClient {
                                     });
                                 }
                                 other => {
-                                    push_output_block(other, out, &mut events, &mut None, true)?;
+                                    push_output_block(other, &mut events, &mut None, true);
                                 }
                             }
                         }
@@ -2663,17 +2560,12 @@ impl ApiClient for AnthropicRuntimeClient {
                             pending_tools.insert(start.index, (id, name, buffered));
                         }
                         other => {
-                            push_output_block(other, out, &mut events, &mut None, true)?;
+                            push_output_block(other, &mut events, &mut None, true);
                         }
                     },
                     ApiStreamEvent::ContentBlockDelta(delta) => match delta.delta {
                         ContentBlockDelta::TextDelta { text } => {
                             if !text.is_empty() {
-                                if let Some(rendered) = markdown_stream.push(&renderer, &text) {
-                                    write!(out, "{rendered}")
-                                        .and_then(|()| out.flush())
-                                        .map_err(|error| RuntimeError::new(error.to_string()))?;
-                                }
                                 events.push(AssistantEvent::TextDelta(text));
                             }
                         }
@@ -2692,19 +2584,11 @@ impl ApiClient for AnthropicRuntimeClient {
                         }
                     },
                     ApiStreamEvent::ContentBlockStop(stop) => {
-                        if let Some(rendered) = markdown_stream.flush(&renderer) {
-                            write!(out, "{rendered}")
-                                .and_then(|()| out.flush())
-                                .map_err(|error| RuntimeError::new(error.to_string()))?;
-                        }
                         // A block index is either a thinking block or a tool.
                         if let Some((thinking, signature)) = pending_thinking.remove(&stop.index) {
                             events.push(AssistantEvent::Thinking { thinking, signature });
                         }
                         if let Some((id, name, input)) = pending_tools.remove(&stop.index) {
-                            writeln!(out, "\n{}", format_tool_call_start(&name, &input))
-                                .and_then(|()| out.flush())
-                                .map_err(|error| RuntimeError::new(error.to_string()))?;
                             events.push(AssistantEvent::ToolUse { id, name, input });
                         }
                     }
@@ -2743,11 +2627,6 @@ impl ApiClient for AnthropicRuntimeClient {
                     }
                     ApiStreamEvent::MessageStop(_) => {
                         saw_stop = true;
-                        if let Some(rendered) = markdown_stream.flush(&renderer) {
-                            write!(out, "{rendered}")
-                                .and_then(|()| out.flush())
-                                .map_err(|error| RuntimeError::new(error.to_string()))?;
-                        }
                         runtime::flush_pending_tool_events(&mut events, &mut pending_tools);
                         events.push(AssistantEvent::MessageStop);
                     }
@@ -2790,7 +2669,7 @@ impl ApiClient for AnthropicRuntimeClient {
                 })
                 .await
                 .map_err(|error| RuntimeError::from_api_error(&error))?;
-            let mut events = response_to_events(response, out)?;
+            let mut events = response_to_events(response);
             if let ProviderClient::Anthropic(client) = &self.client {
                 push_prompt_cache_record(client, &mut events);
             }
@@ -2882,7 +2761,7 @@ mod oauth_refresh_tests {
             client: ProviderClient::Anthropic(api::AnthropicClient::from_auth(api::AuthSource::None)),
             connection_name: None, connections_generation: api::provider_reload_generation(), connection_refresh_issue: None,
             session_id:"review-existing-session".to_string(), model: "fixture-existing-model".to_string(),
-            auth_route:AuthRoute::Auto,enable_tools:false,emit_output:false,allowed_tools:None,
+            auth_route:AuthRoute::Auto,enable_tools:false,allowed_tools:None,
             tool_registry:GlobalToolRegistry::builtin(),thinking:None,named_effort:None,effort_band_ceiling:None,session_tracer:None,
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -3181,7 +3060,6 @@ mod oauth_refresh_tests {
             model: "claude-opus-5".to_string(),
             auth_route: AuthRoute::Auto,
             enable_tools: false,
-            emit_output: false,
             allowed_tools: None,
             tool_registry: GlobalToolRegistry::builtin(),
             thinking: None,
@@ -3264,7 +3142,6 @@ mod oauth_refresh_tests {
             model: "claude-opus-5".to_string(),
             auth_route: AuthRoute::Auto,
             enable_tools: false,
-            emit_output: false,
             allowed_tools: None,
             tool_registry: GlobalToolRegistry::builtin(),
             thinking: None,
@@ -3368,7 +3245,6 @@ mod oauth_refresh_tests {
             model: "gemini-3-flash-preview".to_string(),
             auth_route: AuthRoute::Auto,
             enable_tools: false,
-            emit_output: false,
             allowed_tools: None,
             tool_registry: GlobalToolRegistry::builtin(),
             thinking: None,
@@ -3430,7 +3306,6 @@ mod oauth_refresh_tests {
             model: "gemini-3-flash-preview".to_string(),
             auth_route: AuthRoute::Auto,
             enable_tools: false,
-            emit_output: false,
             allowed_tools: None,
             tool_registry: GlobalToolRegistry::builtin(),
             thinking: None,
@@ -3751,7 +3626,6 @@ mod oauth_refresh_tests {
                 "model-home-held-test",
                 model.to_string(),
                 false,
-                false,
                 None,
                 GlobalToolRegistry::builtin(),
                 PermissionMode::ReadOnly,
@@ -3855,7 +3729,6 @@ mod oauth_refresh_tests {
                 "providers-unread-test",
                 model.to_string(),
                 false,
-                false,
                 None,
                 GlobalToolRegistry::builtin(),
                 PermissionMode::ReadOnly,
@@ -3900,7 +3773,6 @@ mod oauth_refresh_tests {
         let client = AnthropicRuntimeClient::new_with_auth_resolver(
             "boot-auth-gate-test",
             "gpt-5.5".to_string(),
-            false,
             false,
             None,
             GlobalToolRegistry::builtin(),
@@ -4495,7 +4367,7 @@ mod tests {
 
         let concurrent = dispatch_concurrent_tool_result(&registry, None, None, &turn_allowed, None, None, "CapabilityInvoke", input).unwrap();
         assert_eq!(concurrent.surface.as_ref(), Some(&expected));
-        let mut serial = crate::CliToolExecutor::new(None, None, false, registry.clone(), None);
+        let mut serial = crate::CliToolExecutor::new(None, None, registry.clone(), None);
         let resolved = serial.resolve_call("CapabilityInvoke", input).unwrap().unwrap();
         assert_eq!(resolved.name, "Computer");
         assert!(!resolved.input.contains("nonce"));
@@ -4508,7 +4380,7 @@ mod tests {
         let wrapper_only: AllowedToolSet = ["CapabilityInvoke".to_string()].into_iter().collect();
         let denied = dispatch_concurrent_tool_result(&registry, Some(&wrapper_only), None, &turn_allowed, None, None, "CapabilityInvoke", input).unwrap_err();
         assert!(denied.to_string().contains("--allowedTools"));
-        let mut denied_serial = crate::CliToolExecutor::new(Some(wrapper_only), None, false, registry, None);
+        let mut denied_serial = crate::CliToolExecutor::new(Some(wrapper_only), None, registry, None);
         assert!(denied_serial.execute_result("CapabilityInvoke", input).unwrap_err().to_string().contains("--allowedTools"));
         assert!(denied_serial.resolve_call("CapabilityInvoke", r#"{"name":"CapabilityInvoke"}"#).is_err());
     }
@@ -4582,7 +4454,7 @@ mod tests {
             let model_requests = Arc::new(AtomicUsize::new(0));
             let api = LoopApi { batches:Arc::new(Mutex::new(batches)), requests:Arc::clone(&model_requests) };
             let registry = GlobalToolRegistry::builtin();
-            let executor = crate::CliToolExecutor::new(None, None, false, registry.clone(), None);
+            let executor = crate::CliToolExecutor::new(None, None, registry.clone(), None);
             let mut conversation = ConversationRuntime::new(Session::new(), api.clone(), executor,
                 runtime::PermissionPolicy::new(runtime::PermissionMode::DangerFullAccess),
                 vec!["system".to_string()]).with_max_iterations(32);
@@ -4648,94 +4520,9 @@ mod tests {
     }
 }
 
-/// Regression coverage for the text one-shot stdout color seam: the same
-/// assistant-markdown and tool-formatting ANSI must survive to a TTY without
-/// `NO_COLOR`, and must be fully stripped for a machine-bound sink.
+/// The retention sweep's lock and the MCP discovery cooldown.
 #[cfg(test)]
-mod headless_color_tests {
-    use super::StripAnsiWriter;
-    use std::io::Write;
-
-    /// An input mixing the two real producers on this path: a
-    /// markdown-renderer SGR run and a `format_tool_call_start`-style
-    /// colored tool header.
-    fn ansi_sample() -> &'static str {
-        "\x1b[1mhello\x1b[0m world\n\x1b[38;5;245m╭─ \x1b[1;36mbash\x1b[0m\n"
-    }
-
-    /// Plain matrix: when the seam decides to strip (`NO_COLOR` or non-TTY),
-    /// every escape is removed and only the visible text reaches stdout.
-    #[test]
-    fn strip_true_removes_all_ansi() {
-        let mut buf: Vec<u8> = Vec::new();
-        {
-            let mut writer = StripAnsiWriter {
-                inner: &mut buf,
-                strip: true,
-            };
-            write!(writer, "{}", ansi_sample()).unwrap();
-            writer.flush().unwrap();
-        }
-        let out = String::from_utf8(buf).unwrap();
-        assert!(
-            !out.contains('\u{1b}'),
-            "no ESC byte must survive stripping: {out:?}"
-        );
-        assert_eq!(out, "hello world\n╭─ bash\n", "visible text is preserved");
-    }
-
-    /// Colored matrix: when the seam keeps colors (TTY without `NO_COLOR`),
-    /// the bytes pass through untouched so the interactive UX is preserved.
-    #[test]
-    fn strip_false_preserves_bytes_exactly() {
-        let mut buf: Vec<u8> = Vec::new();
-        {
-            let mut writer = StripAnsiWriter {
-                inner: &mut buf,
-                strip: false,
-            };
-            write!(writer, "{}", ansi_sample()).unwrap();
-            writer.flush().unwrap();
-        }
-        assert_eq!(
-            buf,
-            ansi_sample().as_bytes(),
-            "colored path is byte-identical to input"
-        );
-    }
-
-    /// The stripping wrapper must report the whole input as consumed even
-    /// though it writes fewer bytes, so `write!`/`write_all` do not loop or
-    /// error on the shrunk output.
-    #[test]
-    fn strip_reports_full_input_consumed() {
-        let mut buf: Vec<u8> = Vec::new();
-        let mut writer = StripAnsiWriter {
-            inner: &mut buf,
-            strip: true,
-        };
-        let input = ansi_sample().as_bytes();
-        let n = writer.write(input).unwrap();
-        assert_eq!(n, input.len(), "must claim the full buffer as written");
-    }
-
-    /// A chunk with no escapes is untouched under either mode — guards the
-    /// `strip_ansi` fast path and the pass-through branch alike.
-    #[test]
-    fn plain_text_unchanged_both_modes() {
-        for strip in [true, false] {
-            let mut buf: Vec<u8> = Vec::new();
-            {
-                let mut writer = StripAnsiWriter {
-                    inner: &mut buf,
-                    strip,
-                };
-                writeln!(writer, "plain, no escapes").unwrap();
-            }
-            assert_eq!(String::from_utf8(buf).unwrap(), "plain, no escapes\n");
-        }
-    }
-
+mod upkeep_tests {
     #[test]
     fn discovery_cooldown_blocks_immediate_duplicate_and_allows_after_window() {
         use crate::runtime_support::discovery_refresh_in_cooldown;
