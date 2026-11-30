@@ -20,7 +20,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use e2e::harness::{find_bytes, history_rows_raw, PtyRun, Screen, SYNC_END};
+use e2e::harness::{find_bytes, history_rows_raw, PtyRun, Screen, READY, SYNC_END};
 use e2e::scripted::ScriptedAnthropicService;
 use tempfile::TempDir;
 
@@ -134,7 +134,7 @@ async fn korean_table_body_and_following_sections_reach_the_screen() {
     )
     .expect("spawn zo in PTY");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r")
         .expect("send prompt");
@@ -187,7 +187,7 @@ async fn korean_table_after_a_tool_turn_in_an_ide_pane_uses_bare_tui_bytes() {
     )
     .expect("spawn zo in PTY");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r")
         .expect("send prompt");
@@ -247,7 +247,7 @@ async fn korean_table_streamed_in_eighty_pieces() {
         &["--permission-mode", "danger-full-access"],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r").expect("send prompt");
     let last_line_seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -293,7 +293,7 @@ async fn a_pane_resized_under_a_running_zo_is_laid_out_for_the_new_size() {
         &[("ZEROCODE_PANE_KEY", "e2e-pane")],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before_first = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r").expect("send prompt 1");
     run.wait_for_after("영향 없습니다", before_first, TEST_TIMEOUT);
@@ -357,7 +357,7 @@ async fn a_streaming_pane_reflows_when_it_grows() {
         &[("ZEROCODE_PANE_KEY", "e2e-pane")],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let prompt_at = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r")
         .expect("send prompt");
@@ -506,7 +506,7 @@ async fn a_pane_grown_without_sigwinch_is_noticed_by_the_size_poll() {
         .await
         .expect("start script");
     let mut run = spawn_pane(&layout, service.base_url(), 24, 133);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before_first = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r").expect("prompt 1");
     run.wait_for_after("영향 없습니다", before_first, TEST_TIMEOUT);
@@ -607,7 +607,7 @@ async fn a_pane_grown_without_sigwinch_is_put_right_by_the_next_key_and_not_by_a
         .await
         .expect("start script");
     let mut run = spawn_pane_without_signal(&layout, service.base_url(), 24, 133);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before_first = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r").expect("prompt 1");
     run.wait_for_after("영향 없습니다", before_first, TEST_TIMEOUT);
@@ -656,7 +656,7 @@ async fn a_pane_grown_without_sigwinch_and_without_a_key_is_put_right_within_the
         .await
         .expect("start script");
     let mut run = spawn_pane_without_signal(&layout, service.base_url(), 24, 133);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before_first = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r").expect("prompt 1");
     run.wait_for_after("영향 없습니다", before_first, TEST_TIMEOUT);
@@ -736,7 +736,7 @@ async fn a_pane_shrunk_with_sigwinch_loses_no_rows() {
         .await
         .expect("start script");
     let mut run = spawn_pane(&layout, service.base_url(), 44, 176);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before_first = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r").expect("prompt 1");
     run.wait_for_after("영향 없습니다", before_first, TEST_TIMEOUT);
@@ -770,7 +770,7 @@ async fn a_pane_shrunk_without_sigwinch_loses_no_rows() {
         .await
         .expect("start script");
     let mut run = spawn_pane_without_signal(&layout, service.base_url(), 44, 176);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let before_first = run.output_len();
     run.send(b"\xec\x98\x81\xed\x96\xa5\xeb\x8f\x84?\r").expect("prompt 1");
     run.wait_for_after("영향 없습니다", before_first, TEST_TIMEOUT);
@@ -822,7 +822,7 @@ async fn a_tool_cell_that_fills_the_pane_leaves_no_blank_band_before_the_answer(
         &[("ZEROCODE_PANE_KEY", "e2e-pane")],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let prompt_at = run.output_len();
     run.send(b"run the loop\r").expect("send prompt");
     run.wait_for_after("closes the turn", prompt_at, TEST_TIMEOUT);

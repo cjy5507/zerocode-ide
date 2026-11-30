@@ -1238,6 +1238,12 @@ pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[allow(dead_code)] // the pane and hermetic suites read it; the other test binaries do not
 pub const SYNC_END: &[u8] = b"\x1b[?2026l";
 
+/// What a scenario waits for before it types: the empty composer's hint,
+/// which every opening draws once the screen is up — after the head row, a
+/// replayed conversation or the start page alike.
+#[allow(dead_code)] // the pane and hermetic suites read it; the other test binaries do not
+pub const READY: &str = zo_ide::tui::view::PLACEHOLDER;
+
 
 /// `ps -o time=` prints `[[DD-]HH:]MM:SS.cc`.  Parsed here rather than shelled
 /// out to a formatter because a silently mis-parsed CPU number would make the

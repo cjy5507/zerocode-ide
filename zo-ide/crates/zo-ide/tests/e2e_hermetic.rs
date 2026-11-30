@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use e2e::contract::{self, Rule};
 use e2e::harness::{
     find_bytes, history_rows_raw, run_pipe, run_pipe_held_open, run_pipe_with_env, visible_row_occupancy, PtyRun, Screen,
-    SYNC_END,
+    READY, SYNC_END,
 };
 use e2e::scripted::{user_text_contains, ScriptedAnthropicService, HELPER_RENDEZVOUS_DEADLINE};
 use mock_anthropic_service::{CapturedRequest, MockAnthropicService};
@@ -583,7 +583,7 @@ async fn e2e_boot_card_and_direct_heading_answer() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Give me the deterministic heading and two bullets\r")
         .expect("send direct prompt");
     run.wait_for_history_row("second item", TEST_TIMEOUT);
@@ -603,7 +603,7 @@ async fn e2e_loop_three_runs_three_iterations_and_completes() {
         .expect("start loop mock service");
     let args = interactive_args();
     let mut run = pty(&layout, &service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/loop 3 PARITY_SCENARIO:streaming_text echo hi\r")
         .expect("start fixed loop");
     run.wait_for("runs 3/50", TEST_TIMEOUT);
@@ -885,7 +885,7 @@ async fn e2e_auth_reload_shows_the_account_label_once_in_the_idle_tui() {
         ],
     )
     .expect("spawn idle TUI");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     let mut client = connect_to_addr_file(&addr_file, TOKEN).await;
     let response = client
@@ -1045,7 +1045,7 @@ async fn e2e_a_notice_wakes_an_idle_root_and_leaves_the_draft() {
         &[("ZO_EVENTS_ADDR_FILE", address_text.as_str()), ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN)],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(DRAFT.as_bytes()).expect("type a draft");
     run.wait_for_screen(DRAFT, 40, TEST_TIMEOUT);
 
@@ -1172,7 +1172,7 @@ async fn e2e_interval_loop_wakes_twice_then_stops_from_human_input() {
         .expect("start interval-loop mock service");
     let args = interactive_args();
     let mut run = pty(&layout, &service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/loop every 1s PARITY_SCENARIO:streaming_text poll CI\r")
         .expect("start interval loop");
     let after_first = run.wait_for("Mock streaming says hello", TEST_TIMEOUT);
@@ -1193,7 +1193,7 @@ async fn e2e_goal_false_gate_repairs_once_then_stalls_without_rerunning() {
         .expect("start goal mock service");
     let args = interactive_args();
     let mut run = pty(&layout, &service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(
         b"/goal start PARITY_SCENARIO:bash_stdout_roundtrip repair me --check false --no-plan\r",
     )
@@ -1226,7 +1226,7 @@ async fn e2e_goal_gate_is_judged_by_the_commands_exit_code() {
             .expect("start goal gate mock service");
         let args = interactive_args();
         let mut run = pty(&layout, &service.base_url(), &args);
-        run.wait_for("directory:", TEST_TIMEOUT);
+        run.wait_for(READY, TEST_TIMEOUT);
         run.send(
             format!("/goal start PARITY_SCENARIO:goal_gate_exact ship it --check {check} --no-plan\r")
                 .as_bytes(),
@@ -1257,7 +1257,7 @@ async fn e2e_goal_resumes_after_provider_retry_after_and_reaches_its_condition()
         .expect("start rate-limit mock service");
     let args = interactive_args();
     let mut run = pty(&layout, &service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(
         b"/goal start PARITY_SCENARIO:goal_rate_limit_resume deploy --until true --no-plan\r",
     )
@@ -1303,7 +1303,7 @@ async fn e2e_bare_goal_starts_at_once_and_stops_when_nothing_changes() {
         .await
         .expect("start goal mock service");
     let mut run = pty(&layout, &service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(format!("{BARE_GOAL}\r").as_bytes()).expect("type the goal");
     let started = run.wait_for(BARE_GOAL_STARTED, TEST_TIMEOUT);
     run.wait_for_after("(paused)", started, TEST_TIMEOUT);
@@ -1338,7 +1338,7 @@ async fn e2e_bare_goal_in_a_writing_session_runs_read_only_and_stalls() {
         .await
         .expect("start goal mock service");
     let mut run = pty(&layout, &service.base_url(), &["--permission-mode", "workspace-write"]);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(format!("{BARE_GOAL}\r").as_bytes()).expect("type the goal");
     let started = run.wait_for(BARE_GOAL_STARTED, TEST_TIMEOUT);
     run.wait_for_after("(paused)", started, TEST_TIMEOUT);
@@ -1372,7 +1372,7 @@ async fn e2e_goal_start_without_a_gate_starts_too() {
         .await
         .expect("start goal mock service");
     let mut run = pty(&layout, &service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/goal start PARITY_SCENARIO:goal_turns go --max-turns 2\r")
         .expect("type the goal");
     let started = run.wait_for(BARE_GOAL_STARTED, TEST_TIMEOUT);
@@ -1398,7 +1398,7 @@ async fn e2e_bare_goal_stops_at_its_turn_limit() {
         .await
         .expect("start goal mock service");
     let mut run = pty(&layout, &service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(format!("{BARE_GOAL} --max-turns 2\r").as_bytes())
         .expect("type the goal");
     let started = run.wait_for(BARE_GOAL_STARTED, TEST_TIMEOUT);
@@ -1483,7 +1483,7 @@ async fn e2e_a_spent_budget_says_why_and_the_persons_start_or_resume_goes_on() {
         &[("ZO_AUTONOMY_MAX_CONTINUATIONS", "1")],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/goal start PARITY_SCENARIO:goal_turns go --check \"touch gate-ran\"\r")
         .expect("type the first goal");
     let first = run.wait_for(
@@ -1608,7 +1608,7 @@ async fn e2e_full_access_goal_without_allow_writes_plans_writes_and_runs_its_gat
         .await
         .expect("start goal mock service");
     let mut run = pty(&layout, &service.base_url(), &["--permission-mode", mode]);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(format!("{GOAL_TURNS_START}\r").as_bytes())
         .expect("start goal");
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
@@ -1651,7 +1651,7 @@ async fn e2e_full_access_loop_without_allow_writes_writes() {
         .await
         .expect("start loop mock service");
     let mut run = pty(&layout, &service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/loop 1 PARITY_SCENARIO:write_file_allowed make the file\r")
         .expect("start loop");
     run.wait_for("runs 1/", TEST_TIMEOUT);
@@ -1744,7 +1744,7 @@ async fn e2e_workspace_write_loop_without_allow_writes_names_the_flag_not_permis
         .await
         .expect("start loop mock service");
     let mut run = pty(&layout, &service.base_url(), &["--permission-mode", "workspace-write"]);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/loop 1 PARITY_SCENARIO:write_file_denied try the file\r")
         .expect("start loop");
     run.wait_for("runs 1/", TEST_TIMEOUT);
@@ -1900,7 +1900,7 @@ async fn e2e_allow_writes_goal_plans_and_stops_its_gate_for_a_person() {
         .await
         .expect("start goal mock service");
     let mut run = pty(&layout, &service.base_url(), &["--permission-mode", "workspace-write"]);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(format!("{GOAL_TURNS_START} --allow-writes\r").as_bytes())
         .expect("start goal");
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
@@ -2243,7 +2243,7 @@ async fn e2e_fresh_pane_ignores_quit_noise_then_accepts_composer_input() {
         .await
         .expect("start unused provider");
     let mut run = pty(&layout, service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     run.send(&[0x03, 0x03, 0x04])
         .expect("send launch-road quit noise");
@@ -2268,7 +2268,7 @@ async fn e2e_tool_turn_runs_bash_and_read_and_compacts_to_two_commands() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run Bash once and Read fixture.txt once, then summarize\r")
         .expect("send tool prompt");
     // The read's row: its bold verb, one space before the path (t-51389) —
@@ -2323,7 +2323,7 @@ async fn e2e_pane_key_preserves_bare_terminal_history_bytes() {
             )
         }
         .expect("spawn zo in PTY");
-        run.wait_for("directory:", TEST_TIMEOUT);
+        run.wait_for(READY, TEST_TIMEOUT);
         run.send(b"Run Bash once and Read fixture.txt once, then summarize\r")
             .expect("send tool prompt");
         // The composer placeholder can repaint while the final answer is still
@@ -2363,7 +2363,7 @@ async fn e2e_resume_picker_finds_a_session_below_home() {
         .expect("start first script");
     let args = interactive_args();
     let mut first = pty(&layout, first_service.base_url(), &args);
-    first.wait_for("directory:", TEST_TIMEOUT);
+    first.wait_for(READY, TEST_TIMEOUT);
     first
         .send(b"remember the home nested resume fixture\r")
         .expect("send first prompt");
@@ -2374,7 +2374,7 @@ async fn e2e_resume_picker_finds_a_session_below_home() {
         .await
         .expect("start second script");
     let mut second = pty(&layout, second_service.base_url(), &args);
-    second.wait_for("directory:", TEST_TIMEOUT);
+    second.wait_for(READY, TEST_TIMEOUT);
     second.send(b"/resume\r").expect("open resume picker");
     second.wait_for("Resume a previous session", TEST_TIMEOUT);
     second.wait_for_screen("remember the home nested resume fixture", 40, TEST_TIMEOUT);
@@ -2418,7 +2418,7 @@ async fn e2e_resume_picker_search_completion_wakes_without_another_key() {
     fs::File::open(path).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1)).unwrap();
     let service = ScriptedAnthropicService::text("unused").await.unwrap();
     let mut run = pty(&layout, service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/resume\r").unwrap();
     run.wait_for("Resume a previous session", TEST_TIMEOUT);
     run.send(b"discard").unwrap();
@@ -2441,7 +2441,7 @@ async fn e2e_new_and_clear_start_named_resumable_chats() {
         .expect("start script");
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     let new_at = run.output_len();
     run.send(b"/new planning pass\r").expect("start new chat");
@@ -2504,7 +2504,7 @@ async fn e2e_new_and_clear_are_disabled_during_an_active_turn() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the slow command\r").expect("send prompt");
     run.wait_for("sleep 3", TEST_TIMEOUT);
     let session_dir = layout.sessions.join("sessions");
@@ -2652,7 +2652,7 @@ async fn e2e_hook_context_reaches_the_model_and_never_the_screen() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run Bash once and Read fixture.txt once, then summarize\r")
         .expect("send tool prompt");
     run.wait_for_history_row("fixture read", TEST_TIMEOUT);
@@ -2726,7 +2726,7 @@ async fn e2e_a_blocking_hooks_refusal_is_not_its_prompt_material() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run Bash once and Read fixture.txt once, then summarize\r")
         .expect("send tool prompt");
     run.wait_for("fixture read", TEST_TIMEOUT);
@@ -2909,7 +2909,7 @@ async fn e2e_last_message_writes_the_settled_answer() {
     args.push("--last-message");
     args.push(&path_arg);
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Say the thing\r").expect("send prompt");
     run.wait_for("the settled answer", TEST_TIMEOUT);
     let _ = run.finish();
@@ -2948,7 +2948,7 @@ async fn e2e_ctrl_t_unfolds_the_tool_body_the_cell_hid() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run Bash once and Read fixture.txt once, then summarize\r")
         .expect("send tool prompt");
     run.wait_for("fixture read", TEST_TIMEOUT);
@@ -2989,7 +2989,7 @@ async fn e2e_a_delegation_cell_shows_its_task_not_its_arguments() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Delegate the survey\r").expect("send spawn prompt");
     // The humanized detail, straight off the wire's `subagent_type` and
     // `description`.
@@ -3065,7 +3065,7 @@ async fn e2e_headerless_thinking_names_the_status_row_and_commits_a_titled_cell(
     let mut run = pty(&layout, service.base_url(), &interactive_args());
     let timeout = Duration::from_secs(20);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Summarise the fixture\r").expect("send prompt");
 
     // The first sentence's word on the status row, and how long after its
@@ -3195,7 +3195,7 @@ async fn e2e_rewind_command_works_in_the_shipped_tui() {
     let mut run = pty(&layout, service.base_url(), &interactive_args());
     let timeout = Duration::from_secs(20);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"remember the ZEBRA-REWIND prompt\r").expect("send prompt");
     run.wait_for_history_row("rewind fixture answer", timeout);
     // The actions row under the answer is the turn's end: zo draws it after
@@ -3249,7 +3249,7 @@ async fn e2e_rewind_n_restores_the_guarded_write_and_refuses_a_changed_file_with
     let timeout = Duration::from_secs(20);
     let file = layout.cwd.join("rewound.txt");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"write one file\r").expect("send prompt");
     run.wait_for_history_row("one file written", timeout);
     wait_until_quiet(&run, Duration::from_millis(300), timeout);
@@ -3283,7 +3283,7 @@ async fn e2e_rewind_turn_after_a_model_switch_still_takes_the_last_turn() {
     let mut run = pty(&layout, service.base_url(), &interactive_args());
     let timeout = Duration::from_secs(20);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"remember the OKAPI-REWIND prompt\r").expect("send prompt");
     run.wait_for_history_row("handoff fixture answer", timeout);
     wait_until_quiet(&run, Duration::from_millis(300), timeout);
@@ -3342,7 +3342,7 @@ async fn one_attempt_key_joins_the_ledgers(service: &ScriptedAnthropicService) {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Delegate the survey\r").expect("send spawn prompt");
     // The delegation cell's detail, the one needle this screen paints without
     // an escape sequence through the middle of it.
@@ -3662,7 +3662,7 @@ fn first_tool_frame_shows_both_live_helpers(service: &ScriptedAnthropicService) 
     );
     let timeout = WORKFLOW_HELPER_WAIT;
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the two-helper workflow\r")
         .expect("send workflow prompt");
     run.wait_for_screen("agents 2 · running 2 · done 0", 40, timeout);
@@ -3707,7 +3707,7 @@ async fn e2e_a_large_turn_is_pre_analysed_by_the_host_before_the_model_turn() {
     .expect("start prelude script");
     let mut run = pty(&layout, service.base_url(), &interactive_args());
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send("레포 전체를 훑어서 parser/lexer 모듈을 모두 마이그레이션해줘. 여러 단계에 걸쳐 진행해야 한다.\r".as_bytes())
         .expect("send the large prompt");
     run.wait_for("pre-analysis fan-out", TEST_TIMEOUT);
@@ -3755,7 +3755,7 @@ async fn e2e_a_line_typed_during_a_running_tool_reaches_the_model() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the slow command\r").expect("send prompt");
     // The tool is now running for ~3s. Type into it, the way a person does.
     run.wait_for("sleep 3", TEST_TIMEOUT);
@@ -3816,7 +3816,7 @@ async fn e2e_tab_queues_a_follow_up_turn_without_optimistic_history() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the slow command\r").expect("send prompt");
     run.wait_for("sleep 3", TEST_TIMEOUT);
     run.send(b"R34_QUEUED_FOLLOW_UP\t")
@@ -3863,7 +3863,7 @@ async fn e2e_alt_up_edits_the_latest_queued_message() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the slow command\r").expect("send prompt");
     run.wait_for("sleep 3", TEST_TIMEOUT);
     run.send(b"R34_QUEUED_DRAFT\t")
@@ -3902,7 +3902,7 @@ async fn e2e_esc_with_pending_steer_resubmits_it_as_a_fresh_turn() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the slow command\r").expect("send prompt");
     run.wait_for("sleep 3", TEST_TIMEOUT);
     run.send(b"R34_SEND_NOW\r").expect("submit pending steer");
@@ -3962,7 +3962,7 @@ fn last_message(row: &e2e::measure::Recorded) -> String {
 /// the run and the screen offset of that reply.
 fn talk_session(layout: &Layout, service: &e2e::measure::MeasureService) -> (PtyRun, usize) {
     let mut run = pty(layout, service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(format!("{} build the board\r", e2e::measure::TALK_DELEGATE).as_bytes())
         .expect("send the task");
     let promised = run.wait_for(e2e::measure::TALK_PROMISE, TEST_TIMEOUT);
@@ -4198,7 +4198,7 @@ async fn e2e_esc_on_a_blocking_agent_call_keeps_the_helper_working_and_its_resul
         .await
         .expect("start the talk provider");
     let mut run = pty(&layout, service.base_url(), &interactive_args());
-    let ready = run.wait_for("directory:", TEST_TIMEOUT);
+    let ready = run.wait_for(READY, TEST_TIMEOUT);
     // The person asks for the delegation in words: a small task handed to a
     // helper without that is refused and done inline.
     run.send(format!("{} delegate the board and wait for it\r", e2e::measure::TALK_WAIT).as_bytes())
@@ -4442,7 +4442,7 @@ async fn stop_session(layout: &Layout, base_url: &str) -> StopSession {
         &[("ZO_EVENTS_ADDR_FILE", &address_text), ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN)],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let mut client = connect_to_addr_file(&address, HELPER_STOP_TOKEN).await;
     let info = client.call(method::INFO, serde_json::json!({})).await.expect("session.info");
     let session = info["id"].as_str().expect("the channel names its session").to_string();
@@ -4703,7 +4703,7 @@ async fn e2e_table_answer_is_held_until_the_final_commit() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Print the deterministic table exactly\r")
         .expect("send table prompt");
     run.wait_for_history_row("4444", TEST_TIMEOUT);
@@ -4788,7 +4788,7 @@ async fn repaint_cost() {
     let (service, prompt, marker) = repaint_scenario(&which).await;
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let mut line = prompt.as_bytes().to_vec();
     line.push(b'\r');
     run.send(&line).expect("send");
@@ -4898,7 +4898,7 @@ async fn long_session_rss() {
         .expect("table script");
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     let mut samples = Vec::new();
     for turn in 1..=12u32 {
@@ -4932,7 +4932,7 @@ async fn e2e_model_picker_opens_and_esc_returns_to_the_composer() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/model\r").expect("open model picker");
     run.wait_for("Select Model and Effort", TEST_TIMEOUT);
     run.wait_for("Press enter to confirm or esc to go back", TEST_TIMEOUT);
@@ -5018,7 +5018,7 @@ async fn e2e_grow_during_a_live_spinner_pins_the_footer_to_the_last_row() {
         .await
         .expect("start slow-tool provider");
     let mut run = growing_pty(&layout, service.base_url(), 18);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the slow command\r").expect("send prompt");
     run.wait_for("sleep 3", TEST_TIMEOUT);
 
@@ -5057,7 +5057,7 @@ async fn e2e_a_running_turn_footer_says_what_enter_and_tab_do() {
         &[],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the slow command\r").expect("send prompt");
     let at = run.wait_for("sleep 3", TEST_TIMEOUT);
     run.send(b"also check the tests").expect("type a draft mid-turn");
@@ -5089,7 +5089,7 @@ async fn e2e_grow_after_context_trim_with_a_live_spinner_pins_the_footer() {
         .await
         .expect("start context-trim provider");
     let mut run = growing_pty(&layout, service.base_url(), 12);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Trim old context\r").expect("send trim prompt");
     run.wait_for_history_row("Context trim", TEST_TIMEOUT);
     wait_until_quiet(&run, Duration::from_millis(250), TEST_TIMEOUT);
@@ -5116,7 +5116,7 @@ async fn e2e_a_late_silent_size_poll_pins_the_footer_to_the_last_row() {
         .await
         .expect("start idle provider");
     let mut run = growing_pty(&layout, service.base_url(), 18);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     let grow_at = run.output_len();
     run.resize_silently(60, 120).expect("grow PTY without SIGWINCH");
@@ -5310,7 +5310,7 @@ async fn e2e_a_background_bash_completes_as_the_foreground_ran_cell() {
         .expect("start foreground bash script");
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the command\r").expect("send foreground prompt");
     run.wait_for_history_row("foreground settled", TEST_TIMEOUT);
     wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
@@ -5331,7 +5331,7 @@ async fn e2e_a_background_bash_completes_as_the_foreground_ran_cell() {
     .await
     .expect("start background bash script");
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the command in the background\r").expect("send background prompt");
     run.wait_for(BACKGROUND_WORD, TEST_TIMEOUT);
     wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
@@ -5472,7 +5472,7 @@ async fn e2e_a_context_trim_stands_on_the_status_row_and_never_in_the_transcript
         &[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", WINDOW)],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the payload command many times\r").expect("send prompt");
 
     // The trim is painted while the next request is held: on the status row.
@@ -5630,7 +5630,7 @@ async fn e2e_a_trim_that_cannot_pay_back_is_declined_for_its_price_and_never_dra
         &[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", WINDOW)],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the payload command many times\r").expect("send prompt");
     run.wait_for_history_row("the ladder ran", Duration::from_secs(60));
     wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
@@ -5712,7 +5712,7 @@ async fn e2e_writes_announced_beside_a_bash_are_edited_files_never_a_failed_patc
     .expect("start writes/bash script");
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Write two files, then run a command\r").expect("send prompt");
     run.wait_for_history_row("both files written", TEST_TIMEOUT);
     wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
@@ -5796,7 +5796,7 @@ async fn e2e_a_tall_edit_cell_keeps_the_composer_on_the_floor() {
         &[],
     )
     .expect("spawn zo in a short PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Write five files\r").expect("send prompt");
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
         settled_screen(bytes, ROWS)
@@ -5872,7 +5872,7 @@ async fn e2e_a_draft_taller_than_the_pane_keeps_what_is_typed_at_its_end_on_scre
         &[],
     )
     .expect("spawn zo in a short PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let draft = (1..=60)
         .map(|number| format!("row {number:02} of the draft"))
         .collect::<Vec<_>>()
@@ -6026,7 +6026,7 @@ async fn e2e_model_picker_keeps_the_selected_model_its_source_stopped_listing() 
     )
     .expect("spawn zo in PTY");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let picker_at = run.output_len();
     run.send(b"/model\r").expect("open model picker");
     run.wait_for_after("Select Model and Effort", picker_at, TEST_TIMEOUT);
@@ -6119,7 +6119,7 @@ async fn e2e_continue_replays_two_completed_turns_from_the_same_session() {
     let args = interactive_args();
 
     let mut first = pty(&layout, &service.base_url(), &args);
-    first.wait_for("directory:", TEST_TIMEOUT);
+    first.wait_for(READY, TEST_TIMEOUT);
     let first_turn_start = first.output_len();
     first
         .send(b"PARITY_SCENARIO:streaming_text first deterministic turn\r")
@@ -6184,7 +6184,7 @@ async fn e2e_resume_after_a_tool_turn_died_mid_flight_sends_a_valid_request() {
     let args = interactive_args();
 
     let mut doomed = pty(&layout, service.base_url(), &args);
-    doomed.wait_for("directory:", TEST_TIMEOUT);
+    doomed.wait_for(READY, TEST_TIMEOUT);
     doomed
         .send(b"Run the long command and tell me when it lands\r")
         .expect("send the doomed tool prompt");
@@ -6255,7 +6255,7 @@ async fn e2e_resume_after_the_answer_died_mid_stream_sends_a_valid_request() {
     let args = interactive_args();
 
     let mut doomed = pty(&layout, service.base_url(), &args);
-    doomed.wait_for("directory:", TEST_TIMEOUT);
+    doomed.wait_for(READY, TEST_TIMEOUT);
     doomed
         .send(b"Answer at length so the restart can catch you talking\r")
         .expect("send the doomed text prompt");
@@ -6315,7 +6315,7 @@ async fn e2e_continue_after_a_tool_turn_died_mid_flight_sends_a_valid_request() 
     let args = interactive_args();
 
     let mut doomed = pty(&layout, service.base_url(), &args);
-    doomed.wait_for("directory:", TEST_TIMEOUT);
+    doomed.wait_for(READY, TEST_TIMEOUT);
     doomed
         .send(b"Run the long command and tell me when it lands\r")
         .expect("send the doomed tool prompt");
@@ -6433,7 +6433,7 @@ async fn e2e_compaction_after_a_tool_turn_died_sends_a_valid_summary_request() {
 fn r26_kill_a_session_mid_tool(layout: &Layout, base_url: &str) -> String {
     let args = interactive_args();
     let mut doomed = pty(layout, base_url, &args);
-    doomed.wait_for("directory:", TEST_TIMEOUT);
+    doomed.wait_for(READY, TEST_TIMEOUT);
     // `measured_turn` waits for the turn AND for the screen to go quiet: a
     // prompt sent before that lands as a steer inside the running turn instead
     // of starting a new one, and the scenario needs a turn of its own to kill.
@@ -7467,7 +7467,7 @@ async fn r23_turn_cpu() {
         .expect("start r23 provider");
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     // One warm-up turn first: allocator arenas, the lazily built caches, and
     // the first provider connection all land on turn 1, and folding them into
@@ -7604,7 +7604,7 @@ async fn r23_long_session() {
         &[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", window_text.as_str())],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     let turn_timeout = Duration::from_secs(60);
     let mut samples = Vec::new();
@@ -7849,7 +7849,7 @@ async fn r23_concurrent_children() {
         .expect("start r23 provider");
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
 
     let idle_rss = run.rss_kib().expect("alive");
     let idle_threads = run.thread_count().unwrap_or_default();
@@ -7971,7 +7971,7 @@ async fn e2e_a_tool_that_takes_the_terminal_does_not_take_the_pane_input() {
     )
     .expect("spawn zo on its own terminal");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the thief once, then say it is gone\r")
         .expect("send tool prompt");
     run.wait_for("the thief is gone", TEST_TIMEOUT);
@@ -8017,7 +8017,7 @@ async fn e2e_a_terminal_taken_while_zo_idles_is_taken_back_within_the_idle_bound
     )
     .expect("spawn zo on its own terminal");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Start the thief in the background, then say it is gone\r")
         .expect("send tool prompt");
     run.wait_for("the thief is gone", TEST_TIMEOUT);
@@ -8058,7 +8058,7 @@ async fn e2e_a_pane_closed_under_zo_ends_without_a_panic() {
     )
     .expect("spawn zo on its own terminal");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"answer once\r").expect("send prompt");
     run.wait_for("the summary is owed", TEST_TIMEOUT);
     // A written transcript is what puts a summary on the way out; a session
@@ -8094,7 +8094,7 @@ async fn e2e_a_pane_closed_mid_turn_ends_zo_without_a_hang_up_signal() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the held command and tell me when it lands\r")
         .expect("send the tool prompt");
     wait_for_path(&hold.join("started"), TEST_TIMEOUT);
@@ -8386,7 +8386,7 @@ async fn e2e_a_pane_closed_while_zo_idles_ends_zo_without_a_hang_up_signal() {
         &[("ZO_EVENTS_ADDR_FILE", address_text.as_str()), ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN)],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let mut client = connect_to_addr_file(&address, HELPER_STOP_TOKEN).await;
     let info = client.call(method::INFO, serde_json::json!({})).await.expect("session.info");
     let session = info["id"].as_str().expect("the channel names its session").to_string();
@@ -8437,7 +8437,7 @@ async fn e2e_a_usage_frame_names_the_window_the_session_status_names() {
         &[("ZO_EVENTS_ADDR_FILE", address_text.as_str()), ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN)],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let mut client = connect_to_addr_file(&address, HELPER_STOP_TOKEN).await;
     let info = client.call(method::INFO, serde_json::json!({})).await.expect("session.info");
     let session = info["id"].as_str().expect("the channel names its session").to_string();
@@ -8538,7 +8538,7 @@ async fn e2e_capabilities_report_real_build_and_keep_launch_immutable_across_ses
     let layout = Layout::new();
     let seed_service = ScriptedAnthropicService::text("saved capability fixture").await.unwrap();
     let mut seed = pty(&layout, seed_service.base_url(), &interactive_args());
-    seed.wait_for("directory:", TEST_TIMEOUT);
+    seed.wait_for(READY, TEST_TIMEOUT);
     seed.send(b"save the capability resume fixture\r").unwrap();
     seed.wait_for("saved capability fixture", TEST_TIMEOUT);
     let transcript = wait_for_transcript(&layout, "saved capability fixture", TEST_TIMEOUT);
@@ -8550,7 +8550,7 @@ async fn e2e_capabilities_report_real_build_and_keep_launch_immutable_across_ses
     let mut run = PtyRun::spawn_with_env(&layout.cwd,&layout.home,&layout.sessions,&layout.state,
         service.base_url(), &["--model","claude-fable-5-1","--effort","high","--permission-mode","danger-full-access"],
         &[("ZO_EVENTS_ADDR_FILE",&address_text),("ZO_SERVE_TOKEN","capability-canary-token")]).unwrap();
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let mut client = connect_to_addr_file(&address,"capability-canary-token").await;
     let initial = client.call("session.capabilities",serde_json::json!({})).await.unwrap();
     assert_eq!(initial["process"]["pid"],run.pid());
@@ -8743,7 +8743,7 @@ async fn e2e_launch_contract_accepts_an_exact_selection_and_reports_it_before_th
         service.base_url(),
         &["--launch-contract", "1", "--model", &model, "--effort", &accepted, "--permission-mode", "danger-full-access"],
         &[("ZO_EVENTS_ADDR_FILE", &address_text), ("ZO_SERVE_TOKEN", "accepted-canary-token")]).unwrap();
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let mut client = connect_to_addr_file(&address, "accepted-canary-token").await;
     let cap = client.call("session.capabilities", serde_json::json!({})).await.unwrap();
     assert_eq!(cap["launch"]["policy"], "exact", "{cap}");
@@ -9667,7 +9667,7 @@ async fn e2e_a_fork_answers_from_the_parents_context_while_a_plain_agent_reads_a
     .expect("start fork script");
     let mut run = pty(&layout, service.base_url(), &interactive_args());
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Read fixture.txt, then delegate the marker question twice\r")
         .expect("send fork prompt");
     run.wait_for("both children answered", Duration::from_secs(45));
@@ -9838,7 +9838,7 @@ async fn e2e_cron_aimed_at_the_next_minute_fires_within_five_seconds() {
     let layout = Layout::new();
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"register the cron\r").expect("send prompt");
     // A schedule zo asks for is a person's to approve, in full access too
     // (`runtime::schedule_guard`): the card stands with no row chosen, and the
@@ -9964,7 +9964,7 @@ async fn e2e_schedule_wakeup_fires_once_inside_ninety_seconds() {
         &args,
         &[("ZO_AUTONOMY_MIN_MODEL_WAKEUP_SECS", "1")],
     );
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let asked = Instant::now();
     run.send(b"check back on the build later\r").expect("send prompt");
     run.wait_for("wakeup scheduled", TEST_TIMEOUT);
@@ -10029,7 +10029,7 @@ async fn e2e_stopped_wakeup_never_fires() {
         &args,
         &[("ZO_AUTONOMY_MIN_MODEL_WAKEUP_SECS", "1")],
     );
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"schedule then cancel\r").expect("send prompt");
     run.wait_for("wakeup cancelled", TEST_TIMEOUT);
 
@@ -10125,7 +10125,7 @@ async fn e2e_push_notification_is_skipped_while_the_person_is_at_the_keyboard() 
     let layout = Layout::new();
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"tell me when the build is done\r").expect("send prompt");
     run.wait_for("push handled", TEST_TIMEOUT);
     let capture = run.finish();
@@ -10158,7 +10158,7 @@ async fn e2e_push_notification_rings_the_bare_terminal_when_nobody_is_at_the_key
         &args,
         &[("ZO_PUSH_ATTENDED_WINDOW_MS", "0")],
     );
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"tell me when the build is done\r").expect("send prompt");
     run.wait_for("push handled", TEST_TIMEOUT);
     let capture = run.finish();
@@ -10206,7 +10206,7 @@ async fn e2e_reserved_implementation_refusal_is_followed_by_inline_work() {
         ("bash", serde_json::json!({"command":"python3 - <<'PY'\nfrom pathlib import Path\nassert Path('inline-result.txt').read_text().strip()\nPY"})),
     ], "implementation-finished-marker").await.unwrap();
     let mut run = pty(&layout, service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     // Authorizes delegation, but never names or authorizes a model exception.
     run.send(b"Use one specialist to implement the copy.\r").unwrap();
     run.wait_for_history_row("implementation-finished-marker", TEST_TIMEOUT);
@@ -10231,7 +10231,7 @@ async fn e2e_background_exit_reaches_next_boundary_and_persisted_task_output() {
         ("bash", serde_json::json!({"command":"sleep 1; printf boundary-ready"})),
     ], "background-boundary-finished-marker").await.unwrap();
     let mut run = pty(&layout, service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the server in background and check it.\r").unwrap();
     run.wait_for_history_row("background-boundary-finished-marker", TEST_TIMEOUT);
     let capture = run.finish();
@@ -10307,7 +10307,7 @@ async fn terminal_background_group_ends_when_zo_exits(
     } else {
         pty(&layout, service.base_url(), &args)
     };
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Start a background server.\r").unwrap();
     run.wait_for_history_row("terminal-background-started", TEST_TIMEOUT);
     let (mut socket, _) = tokio::time::timeout(TEST_TIMEOUT, listener.accept())
@@ -10761,7 +10761,7 @@ async fn e2e_the_narrowing_notice_is_said_once_at_the_next_tui_start() {
     let squashed = |text: &str| strip_ansi(text).split_whitespace().collect::<String>();
 
     let mut run = pty(&layout, &service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.wait_for("zo narrowed", TEST_TIMEOUT);
     let first = squashed(&history_text(&run.finish()));
     let folder = fs::read_dir(layout.state.join("projects"))
@@ -10782,7 +10782,7 @@ async fn e2e_the_narrowing_notice_is_said_once_at_the_next_tui_start() {
     assert!(!folder.join("notice.json").exists(), "the notice is taken once said");
 
     let mut run = pty(&layout, &service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let second = squashed(&history_text(&run.finish()));
     assert!(!second.contains("zonarrowed"), "the second start says nothing:\n{second}");
 }
@@ -10914,7 +10914,7 @@ async fn e2e_a_turn_files_one_plan_shadow_row_beside_what_it_ran() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Give me the deterministic heading and two bullets\r")
         .expect("send direct prompt");
     run.wait_for_history_row("second item", TEST_TIMEOUT);
@@ -11103,7 +11103,7 @@ async fn e2e_at_popup_lists_files_and_tab_inserts_the_selected_path() {
     )
     .expect("spawn zo on a controlling pty");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"look at @comp").expect("type a mention");
     // Both files match `comp` at the same place and score alike; codex
     // `filter.rs::sort_rows` then orders by name, so `compose_tests.rs` is
@@ -11186,7 +11186,7 @@ async fn e2e_at_popup_offers_vault_pages_and_the_submitted_mention_carries_the_p
     )
     .expect("spawn zo with a vault");
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"@alpha-n").expect("type a page mention");
     let row_seen = run.wait_for("> alpha-notes.md  wiki/", TEST_TIMEOUT);
     // The popup is drawn over the rows above the composer and given back
@@ -11228,7 +11228,7 @@ async fn e2e_a_file_the_turn_read_stands_first_in_the_at_popup() {
     let args = interactive_args();
     let mut run = pty(&layout, service.base_url(), &args);
 
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run Bash once and Read fixture.txt once, then summarize\r")
         .expect("send tool prompt");
     run.wait_for_history_row("fixture read", TEST_TIMEOUT);
@@ -11543,7 +11543,7 @@ async fn e2e_a_rule_naming_no_zo_tool_is_warned_at_start_in_the_tui() {
         .await
         .expect("start mock service");
     let mut run = pty(&layout, &service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.wait_for("'Edti(x)'", TEST_TIMEOUT);
     let capture = run.finish();
     let rows = history_text(&capture);
@@ -11639,7 +11639,7 @@ async fn e2e_a_full_access_tui_refuses_a_kill_question_without_putting_it() {
         &[("ZEROCODE_WINDOW_PID", window.as_str())],
     )
     .expect("spawn zo in PTY");
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Stop the stray sleep.\r").expect("send the prompt");
     run.wait_for_history_row("kill-refused-unasked", TEST_TIMEOUT);
     let capture = run.finish();
@@ -11942,7 +11942,7 @@ async fn configured_helper_is_the_model_on_the_child_request() {
     fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
     let service = ScriptedAnthropicService::spawn_agent("delegation completed").await.unwrap();
     let mut live = pty_with_env(&layout, service.base_url(), &interactive_args(), &[("ZO_SUBAGENT_MODE","inline")]);
-    live.wait_for("directory:", TEST_TIMEOUT);
+    live.wait_for(READY, TEST_TIMEOUT);
     assert!(service.request_bodies().await.is_empty());
     live.send(b"Delegate the survey\r").unwrap();
     live.wait_for("delegation completed", TEST_TIMEOUT);

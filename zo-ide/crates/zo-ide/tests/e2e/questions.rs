@@ -27,7 +27,7 @@ async fn e2e_two_questions_are_asked_in_turn_and_answered_together() {
         .await
         .expect("start question script");
     let mut run = pty(&layout, service.base_url(), &interactive_args());
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Set up the cache\r").expect("send prompt");
     run.wait_for_screen("Question 1/2", ROWS, TEST_TIMEOUT);
     let at = run.output_len();

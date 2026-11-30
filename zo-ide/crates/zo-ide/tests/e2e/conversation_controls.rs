@@ -25,7 +25,7 @@ async fn conversation_controls_reach_the_real_owner_and_survive_a_fork() {
         service.base_url(), &interactive_args(),
         &[("ZO_EVENTS_ADDR_FILE", &address_text), ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN)],
     ).unwrap();
-    run.wait_for("directory:", TEST_TIMEOUT);
+    run.wait_for(READY, TEST_TIMEOUT);
     let mut client = connect_to_addr_file(&address, HELPER_STOP_TOKEN).await;
     let info = client.call(method::INFO, json!({})).await.unwrap();
     let parent = info["id"].as_str().unwrap().to_string();

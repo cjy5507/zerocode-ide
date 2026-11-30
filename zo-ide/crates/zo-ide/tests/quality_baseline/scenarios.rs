@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use zerocode_harness::Client;
-use crate::{baseline::{self, Fields}, harness::PtyRun, scripted::ScriptedAnthropicService};
+use crate::{baseline::{self, Fields}, harness::{PtyRun, READY}, scripted::ScriptedAnthropicService};
 
 fn command(args: &[&str], cwd: &Path) {
     let output = Command::new(args[0]).args(&args[1..]).current_dir(cwd).output().unwrap();
@@ -64,7 +64,7 @@ async fn scenario(task: &str, repeat: u64, root: &Path) -> Fields {
     if task == "Q3" {
         let parked = ScriptedAnthropicService::parked_tool(baseline::table().limits.interrupt_park_seconds, "unused interrupted final").await.unwrap();
         let mut interrupted = pty(root, parked.base_url(), None);
-        interrupted.wait_for("directory:", timeout());
+        interrupted.wait_for(READY, timeout());
         let cap = capabilities(root).await;
         resume_id = cap["identity"]["session_id"].as_str().map(str::to_owned);
         interrupted.send(format!("{}\r", prompt.trim()).as_bytes()).unwrap();
@@ -86,7 +86,7 @@ async fn scenario(task: &str, repeat: u64, root: &Path) -> Fields {
         assert_eq!(restore["id"], resume_id.as_deref().unwrap());
     }
     let mut run = pty(root, service.base_url(), resume_id.as_deref());
-    run.wait_for("directory:", timeout());
+    run.wait_for(READY, timeout());
     let cap = capabilities(root).await;
     let offset = run.output_len();
     run.measure_submission();
