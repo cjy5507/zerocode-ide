@@ -170,13 +170,6 @@ impl SwitchTrigger {
     pub fn forced(self) -> bool {
         matches!(self, Self::Quota | Self::Refusal | Self::Starvation)
     }
-
-    /// Whether a role leg borrowed the client for one sub-turn rather than
-    /// the conversation itself changing model.
-    #[must_use]
-    pub fn is_leg(self) -> bool {
-        matches!(self, Self::PlanLeg | Self::VerifyLeg | Self::ExecLeg)
-    }
 }
 
 /// One model the planner may choose, as the caller read it off the catalog.
@@ -1490,21 +1483,17 @@ mod tests {
     }
 
     /// The five doors have one vocabulary: every trigger round-trips its
-    /// label, the three the model could not have served through are the
-    /// forced ones, and the three legs are legs — the two predicates the
-    /// shadow uses to shrink the candidate set and to read a row.
+    /// label, and the three the model could not have served through are the
+    /// forced ones — the predicate the shadow uses to shrink the candidate set.
     #[test]
-    fn switch_triggers_round_trip_and_the_forced_and_leg_sets_are_disjoint() {
+    fn switch_triggers_round_trip_and_three_are_forced() {
         for trigger in SwitchTrigger::ALL {
             assert_eq!(SwitchTrigger::from_label(trigger.as_str()), Some(trigger));
             assert_eq!(SwitchTrigger::from_label(&format!(" {} ", trigger.as_str())), Some(trigger));
-            assert!(!(trigger.forced() && trigger.is_leg()), "{trigger:?}");
         }
         assert_eq!(SwitchTrigger::from_label("model"), None);
         let forced: Vec<SwitchTrigger> = SwitchTrigger::ALL.into_iter().filter(|t| t.forced()).collect();
         assert_eq!(forced, vec![SwitchTrigger::Quota, SwitchTrigger::Refusal, SwitchTrigger::Starvation]);
-        let legs: Vec<SwitchTrigger> = SwitchTrigger::ALL.into_iter().filter(|t| t.is_leg()).collect();
-        assert_eq!(legs, vec![SwitchTrigger::PlanLeg, SwitchTrigger::VerifyLeg, SwitchTrigger::ExecLeg]);
-        assert!(!SwitchTrigger::Person.forced() && !SwitchTrigger::Person.is_leg());
+        assert!(!SwitchTrigger::Person.forced());
     }
 }

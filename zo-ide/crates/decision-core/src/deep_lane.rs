@@ -63,25 +63,6 @@ pub enum VerifierParse {
     BudgetExhausted,
 }
 
-impl VerifierParse {
-    /// Parse from a wire token. Accepts the lowercase variant tokens (`json`,
-    /// `salvaged`, …) and the spec parse-mode names (`strict_valid`,
-    /// `salvage_valid`, `malformed`, `missing`) so a caller can pass either
-    /// boundary spelling.
-    #[must_use]
-    pub fn from_token(token: &str) -> Option<Self> {
-        Some(match token.trim() {
-            "json" | "strict_valid" => Self::Json,
-            "salvaged" | "salvage_valid" => Self::Salvaged,
-            "empty" | "missing" => Self::Empty,
-            "unparseable" | "malformed" => Self::Unparseable,
-            "timeout" => Self::Timeout,
-            "budget_exhausted" => Self::BudgetExhausted,
-            _ => return None,
-        })
-    }
-}
-
 /// Verdict the post-edit verifier returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifierVerdict {

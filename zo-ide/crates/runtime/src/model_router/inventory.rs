@@ -31,8 +31,6 @@ pub struct ModelDescriptor {
     rungs: BTreeSet<ImplRung>,
 }
 
-pub type UsableModel = ModelDescriptor;
-
 /// Release ranks per major version: a descriptor's release rank is the
 /// major version times this, plus the minor (`model_inventory::
 /// release_rank_for_model`) — so a generation is the rank divided by it.

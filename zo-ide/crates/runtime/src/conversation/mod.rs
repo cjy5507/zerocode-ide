@@ -56,8 +56,6 @@ pub use config::{
     ClassifierFallback, DEFAULT_TURN_DEADLINE_SECS,
     DEFAULT_TURN_INPUT_TOKEN_BUDGET, DEFAULT_TURN_OUTPUT_TOKEN_BUDGET,
 };
-#[allow(unused_imports)]
-pub use compaction::auto_compaction_threshold_from_env_or_model;
 pub use deep_gate::{
     bash_result_exited_zero, detect_check_command, DeepGateConfig, DeepMode, DeepOutcome,
     ExecContract,
@@ -70,7 +68,7 @@ use compaction::parse_auto_compaction_threshold;
 pub use error::{RuntimeError, StreamingTurnError, ToolError, ToolTextKind};
 pub use step_effort::step_rubric_words;
 pub use step_effort::{
-    decide as decide_step_effort, shift as shift_step_effort, step_questions, step_request,
+    step_questions, step_request,
     step_state, EffortStep, RungMove, StepAsk, StepAskContext, StepBatch, StepDecision,
     StepEffortConfig, StepEffortObserver, StepEffortSeat, StepEvent, StepJudgment, StepJudgmentRow,
     StepLabel, StepMove, StepReason, StepRow, StepSignals, LABEL_ROW_KIND, NO_IN_TURN_ROAD,

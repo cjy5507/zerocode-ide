@@ -1373,10 +1373,6 @@ pub(super) fn read_route_outcomes_from_path(path: &Path) -> io::Result<Vec<Route
         .collect())
 }
 
-pub fn read_route_outcome_summary(cwd: &Path) -> io::Result<RouteOutcomeSummary> {
-    Ok(summarize_route_outcomes(&read_route_outcomes(cwd)?))
-}
-
 #[must_use]
 pub fn summarize_route_outcomes(records: &[RouteOutcomeRecord]) -> RouteOutcomeSummary {
     summarize_route_outcomes_with_canonicalizer(records, ToString::to_string)

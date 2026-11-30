@@ -175,7 +175,7 @@ pub use config::{
 };
 pub use conversation::{is_fan_out_tool, ModelSwitch, SteeringObserver, SteeringQueue, SwitchObserver};
 pub use conversation::{
-    decide_step_effort, shift_step_effort, step_questions, step_request, step_state, EffortStep,
+    step_questions, step_request, step_state, EffortStep,
     RungMove, StepAsk, StepAskContext, StepBatch, StepDecision, StepEffortConfig,
     StepEffortObserver, StepEffortSeat, StepEvent, StepJudgment, StepJudgmentRow, StepLabel,
     StepMove, StepReason, StepRow, StepSignals, LABEL_ROW_KIND, NO_IN_TURN_ROAD,
@@ -298,12 +298,12 @@ pub use model_router::{
     axis_metrics, decision_questions, decision_request, judged_axes, routing_questions, routing_request,
     routing_state, validate_decision, validate_routing, LevelReading, OptionReading, RoutingFacts,
     RoutingReading,
-    AxisMetrics, AxisReading, AxisSample, DecisionAnswer, DecisionRejection, DecisionVerdict, ROUTE_TRUST_FLOOR,
+    AxisMetrics, AxisReading, AxisSample, DecisionAnswer, DecisionRejection, DecisionVerdict,
     CALIBRATION_BINS, PROBABILITY_SUM_TOLERANCE,
-    read_route_outcome_summary, read_route_outcomes, read_route_outcomes_across_projects,
+    read_route_outcomes, read_route_outcomes_across_projects,
     SEAT_SAMPLE_SOURCE,
     recommend_auto_assignments,
-    recommend_auto_assignments_with_feedback, recommend_auto_assignments_with_learned_specialty,
+    recommend_auto_assignments_with_feedback,
     recommend_auto_assignments_with_options,
     recommend_role_fallbacks, recommend_role_fallbacks_with_learned_specialty, record_route_outcome,
     recommended_effort_for,

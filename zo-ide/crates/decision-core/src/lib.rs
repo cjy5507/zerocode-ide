@@ -24,7 +24,7 @@ pub use dreamer::{
     LessonKind, LessonObservation, PromotedLesson, PromotionPolicy, SkipReason, SkippedLesson,
     TurnDigest,
 };
-pub use goal_contract::{pin_goal_criterion, screen_goal, AmbiguityCue, GoalAmbiguity};
+pub use goal_contract::{screen_goal, AmbiguityCue, GoalAmbiguity};
 pub use loop_fanout::{fold_lens_verdicts, ConsensusPolicy, LensVerdict};
 pub use spec_literal::{
     apply_case_fixes, detect_case_mismatched_literals, has_candidate_spec_literals, CaseMismatch,

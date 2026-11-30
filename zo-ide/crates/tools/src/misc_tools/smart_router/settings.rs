@@ -365,8 +365,7 @@ pub fn rerank_shadow_mode_from(loader: &runtime::ConfigLoader) -> Option<Decisio
 /// task by a judgment. Its own switch, not the other two's, because it sends
 /// something else off the machine — the name and description of every skill
 /// this machine has installed — and consent to one is not consent to another.
-pub const SKILL_SEARCH_SETTING: &str = zerocode_core::jev::SKILLS.setting;
-
+///
 /// `smart.skillSearch` from the settings `loader` merges, on the same terms
 /// as [`decision_shadow_mode_from`]. `on`, and an `auto` this seat's own
 /// evidence has raised, are its apply stage — and what they apply is the
@@ -381,11 +380,10 @@ pub fn skill_search_mode_from(loader: &runtime::ConfigLoader) -> Option<Decision
 /// `smart.skillSuggestion`: whether the turn-start suggestion — the two-stage
 /// question asked at every turn's boundary whether or not the agent
 /// searches — is asked, and whether its answer is handed to the turn. Its
-/// own switch beside [`SKILL_SEARCH_SETTING`] (t-6877): the two ask
-/// different words of the same catalog, and a seat is one question judged
-/// on its own rows.
-pub const SKILL_SUGGESTION_SETTING: &str = zerocode_core::jev::SKILL_SUGGESTION.setting;
-
+/// own switch beside `smart.skillSearch` (t-6877): the two ask different
+/// words of the same catalog, and a seat is one question judged on its own
+/// rows.
+///
 /// `smart.skillSuggestion` from the settings `loader` merges, on the same
 /// terms as [`skill_search_mode_from`] — and, while nobody wrote a word for
 /// it, the word written for the search (`zerocode_core::jev::JevUse::follows`,
@@ -441,8 +439,6 @@ pub fn jev_claim_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionSha
 
 /// `smart.jevFilePick` from the same merged settings root as the other Jev
 /// seats. The table's `recommended` word keeps a new seat in record-only mode.
-pub const JEV_FILE_PICK_SETTING: &str = zerocode_core::jev::FILE_PICK.setting;
-
 #[must_use]
 pub fn jev_file_pick_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::FILE_PICK.mode_in(&root))
@@ -456,8 +452,6 @@ pub fn jev_file_pick_mode_from(loader: &runtime::ConfigLoader) -> Option<Decisio
 /// carrying the head of the task — and consent to one seat is not consent to
 /// another. Read from the same merged root as every other Jev seat; `None`
 /// when the settings cannot be read.
-pub const JEV_CHALLENGER_SETTING: &str = zerocode_core::jev::CHALLENGER.setting;
-
 #[must_use]
 pub fn jev_challenger_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::CHALLENGER.mode_in(&root))
@@ -466,8 +460,6 @@ pub fn jev_challenger_mode_from(loader: &runtime::ConfigLoader) -> Option<Decisi
 /// `smart.jevCommandGuard`: whether a shell command is put to the command
 /// guard before it runs (t-6348), from the same merged root as the other Jev
 /// seats — `None` when the settings cannot be read.
-pub const JEV_COMMAND_GUARD_SETTING: &str = zerocode_core::jev::COMMAND_GUARD.setting;
-
 #[must_use]
 pub fn jev_command_guard_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::COMMAND_GUARD.mode_in(&root))
@@ -475,8 +467,6 @@ pub fn jev_command_guard_mode_from(loader: &runtime::ConfigLoader) -> Option<Dec
 
 /// `smart.jevToolTextGuard`: whether a text a tool hands back is put to the
 /// tool text guard before the model reads it (t-6348).
-pub const JEV_TOOL_TEXT_GUARD_SETTING: &str = zerocode_core::jev::TOOL_TEXT_GUARD.setting;
-
 #[must_use]
 pub fn jev_tool_text_guard_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::TOOL_TEXT_GUARD.mode_in(&root))
@@ -487,8 +477,7 @@ pub fn jev_tool_text_guard_mode_from(loader: &runtime::ConfigLoader) -> Option<D
 /// switch, because it sends something else off the machine again: not the
 /// product's words about a task, but whatever an agent chose to ask, and
 /// consent to one is not consent to the other.
-pub const AGENT_TOOL_SETTING: &str = zerocode_core::jev::AGENT_TOOL.setting;
-
+///
 /// `smart.agentTool` from the settings `loader` merges, on the same terms as
 /// [`decision_shadow_mode_from`]. `on` hands the answer to the agent; `shadow`
 /// asks, writes the row and hands over nothing; `off` sends nothing.

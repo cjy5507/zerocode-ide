@@ -29,12 +29,12 @@ mod tests;
 pub use attempt::{spawn_attempt_key, turn_attempt_key};
 pub use assignment::{
     recommend_auto_assignments, recommend_auto_assignments_with_feedback,
-    recommend_auto_assignments_with_learned_specialty, recommend_auto_assignments_with_options,
+    recommend_auto_assignments_with_options,
     recommend_role_fallbacks, recommend_role_fallbacks_with_learned_specialty, AssignmentConfidence,
     AssignmentSource, AutoAssignmentOptions, AutoAssignmentPlan, InventorySummary, TargetAssignment,
 };
 pub use inventory::{
-    ListPrice, ModelDescriptor, ModelInventory, ModelSource, UsableModel, UsableModelInventory, MICRO_USD_PER_USD, RELEASE_RANKS_PER_MAJOR,
+    ListPrice, ModelDescriptor, ModelInventory, ModelSource, UsableModelInventory, MICRO_USD_PER_USD, RELEASE_RANKS_PER_MAJOR,
 };
 pub use tier_judgment::{
     TIER_INSTRUCTIONS,
@@ -58,12 +58,12 @@ pub use decision::{
     axis_metrics, decision_questions, decision_request, judged_axes, routing_questions, routing_request,
     routing_state, validate_decision, validate_routing, LevelReading, OptionReading, RoutingFacts,
     RoutingReading,
-    AxisMetrics, AxisReading, AxisSample, DecisionAnswer, DecisionRejection, DecisionVerdict, ROUTE_TRUST_FLOOR,
+    AxisMetrics, AxisReading, AxisSample, DecisionAnswer, DecisionRejection, DecisionVerdict,
     CALIBRATION_BINS, PROBABILITY_SUM_TOLERANCE,
 };
 pub use learned::{learned_rate, LearnedSpecialtyEntry, LearnedSpecialtyHint};
 pub use outcome::{
-    is_terminal_outcome_status, read_route_outcome_summary, read_route_outcomes,
+    is_terminal_outcome_status, read_route_outcomes,
     record_route_outcome, resolve_verdict_basis, route_outcome_log_path,
     summarize_decisions_by_kind, summarize_route_outcomes,
     summarize_route_outcomes_with_canonicalizer, verify_metrics, weakest_decision_kind,
