@@ -2017,12 +2017,12 @@ fn latest_assistant_text(messages: &[ConversationMessage]) -> String {
 /// Agent/Spawn/Workflow because of it, and this text must not read like a
 /// roster and re-open that door.
 ///
-/// The vocabulary deliberately mirrors [`crate::build_design_guidance_reminder`]
+/// The vocabulary deliberately mirrors zo's former design-guidance reminder
 /// (token plan, the named AI-default clusters, the quality floor) so the
-/// verifier grades against the exact contract the implementer was handed. The
-/// nav-parity and Korean-line-breaking checks mirror the reminder's Korean-web
-/// block for the same reason: blind judges kept finding both defects in shipped
-/// zo output, so the grader must be able to name them.
+/// verifier grades against that same design contract. The nav-parity and
+/// Korean-line-breaking checks mirror the reminder's Korean-web block for the
+/// same reason: blind judges kept finding both defects in shipped zo output,
+/// so the grader must be able to name them.
 const DESIGN_LENS_CRITERIA: &str = "\
 - Token plan: if the turn stated one (named hex palette, typeface roles, a signature element), check the \
 result against those exact values and flag every drift.\n\

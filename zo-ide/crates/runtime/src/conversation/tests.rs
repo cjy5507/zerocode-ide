@@ -937,52 +937,6 @@ fn replace_by_prefix_keeps_exactly_one_reminder_across_repeated_injections() {
     );
 }
 
-/// The design-guidance reminder is HOST-installed before the turn starts
-/// streaming, so it must survive the streaming turn's own start-of-turn clear —
-/// otherwise it would be wiped on the very turn that armed it. Its turn scoping
-/// comes from the host's set-or-clear by prefix instead, exactly like the
-/// route-hint and skill-routing reminders.
-#[test]
-fn design_guidance_survives_the_turn_start_clear_and_is_scoped_by_prefix() {
-    let mut runtime = recall_hint_runtime(Session::new());
-    let body = crate::build_design_guidance_reminder(true);
-    runtime.replace_transient_system_reminder_by_prefix(
-        crate::DESIGN_GUIDANCE_REMINDER_PREFIX,
-        Some(&body),
-    );
-
-    // The clear that runs inside `begin_streaming_turn`, i.e. AFTER the host
-    // installed this.
-    runtime.clear_turn_start_transient_reminders();
-    assert!(
-        runtime
-            .transient_reminders
-            .join("\n")
-            .contains(crate::DESIGN_GUIDANCE_REMINDER_PREFIX),
-        "the turn-start clear must not wipe the guidance the host just installed"
-    );
-
-    // Repeated installs never accumulate, and the next turn's `None` clears it.
-    runtime.replace_transient_system_reminder_by_prefix(
-        crate::DESIGN_GUIDANCE_REMINDER_PREFIX,
-        Some(&body),
-    );
-    assert_eq!(
-        runtime
-            .transient_reminders
-            .iter()
-            .filter(|reminder| reminder.starts_with(crate::DESIGN_GUIDANCE_REMINDER_PREFIX))
-            .count(),
-        1
-    );
-    runtime
-        .replace_transient_system_reminder_by_prefix(crate::DESIGN_GUIDANCE_REMINDER_PREFIX, None);
-    assert!(!runtime
-        .transient_reminders
-        .join("\n")
-        .contains(crate::DESIGN_GUIDANCE_REMINDER_PREFIX));
-}
-
 #[test]
 fn recall_hint_injects_on_past_reference_and_clears_per_turn() {
     // A turn that refers back to an earlier conversation (Korean and English cues)

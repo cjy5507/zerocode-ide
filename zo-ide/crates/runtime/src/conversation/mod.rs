@@ -77,10 +77,7 @@ pub use step_effort::{
     ROUTINE_STEPS_FOR_LIGHTER, STEP_JUDGMENT_EVERY, STEP_ROW_KIND, STEP_RUBRIC_VERSION,
     STRONG_STEPS_FOR_HEAVIER,
 };
-pub use reminders::{
-    build_design_guidance_reminder, DESIGN_GUIDANCE_REMINDER_PREFIX, PRELUDE_FANNED_OUT_REMINDER,
-    ROUTE_HINT_REMINDER_PREFIX,
-};
+pub use reminders::{PRELUDE_FANNED_OUT_REMINDER, ROUTE_HINT_REMINDER_PREFIX};
 pub use tool::{
     is_fan_out_tool, ConcurrentDispatchFn, ConcurrentResultDispatchFn, LongRunningPredicate,
     ResolvedToolCall, StaticToolExecutor, ToolExecutionResult, ToolExecutor,

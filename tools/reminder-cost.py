@@ -173,7 +173,7 @@ KIND_SITES: dict[str, str] = {
     "history-attribution": "crates/runtime/src/turn_trace.rs:HISTORY_ATTRIBUTION_REMINDER",
     "route-hint": "crates/runtime/src/auto_fanout.rs:build_route_hint",
     "skill-routing": "crates/runtime/src/skills.rs:SKILL_RECOMMENDATION_REMINDER_PREFIX",
-    "design-guidance": "crates/runtime/src/conversation/reminders.rs:build_design_guidance_reminder",
+    "design-guidance": "(no live site -- corpus fossil)",
     "turn-confidence-contract": "(no live site -- corpus fossil)",
     "confidence-cascade": "(no live site -- corpus fossil)",
     "goal-clarify": "crates/runtime/src/conversation/reminders.rs:GOAL_CLARIFY_REMINDER_PREFIX",
