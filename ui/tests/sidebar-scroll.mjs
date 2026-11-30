@@ -1085,7 +1085,9 @@ async function conversationListHolds(browser, origin, faults) {
     await page.evaluate(() => { for (const term of window.__SIX__) window.__CLOSE_AGENT__(term); });
     await page.waitForTimeout(400);
     // Folded (⌘B): the column closes and the conversation list's words break a letter a line. A conversation
-    // started then holds nothing — no write of the scroll, no debt — and the scroll stands where it stood.
+    // started then holds nothing — no write of the scroll — and the scroll stands where it stood. It starts in the last
+    // workspace, below the view: a card that grows above the rows in view is held by its own resize (`sidebarRowResize`),
+    // folded or not.
     const folded = await page.evaluate(async () => {
       const scroller = document.getElementById("sidebar-scroll");
       const wait = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -1094,7 +1096,7 @@ async function conversationListHolds(browser, origin, faults) {
       const list = document.getElementById("chat-list");
       const was = { folded: folded.sidebar, width: scroller.clientWidth, scroll: scroller.scrollTop, tall: list.getBoundingClientRect().height,
         writes: window.__WRITES__.length };
-      const term = window.__ADD_AGENT__("/c/repo0/0", "working");
+      const term = window.__ADD_AGENT__("/c/repo5/4", "working");
       for (let beat = 0; beat < 3; beat += 1) await window.__PAINTED__();
       await wait(400);
       const seen = { folded: was.folded, width: was.width, scroll: Math.round(was.scroll), grew: Math.round(list.getBoundingClientRect().height - was.tall),
