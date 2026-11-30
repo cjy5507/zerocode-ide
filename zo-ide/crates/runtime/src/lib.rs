@@ -396,7 +396,7 @@ pub use stale_branch::{
     apply_policy, check_freshness, BranchFreshness, StaleBranchAction, StaleBranchEvent,
     StaleBranchPolicy,
 };
-pub use task_packet::{validate_packet, TaskPacket, TaskPacketValidationError, ValidatedPacket};
+pub use task_packet::TaskPacket;
 
 /// Env flag enabling per-phase turn timing logs (set to any value).
 pub const PROFILE_TURN_ENV: &str = "ZO_PROFILE_TURN";

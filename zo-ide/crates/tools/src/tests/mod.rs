@@ -17,7 +17,6 @@ use super::misc_tools::{
     execute_agent_with_spawn_and_parent_model_and_hooks, final_assistant_text,
     persist_agent_terminal_state, push_output_block, workflow_concurrency_limit,
 };
-use super::task_tools::run_task_packet;
 use super::{
     GlobalToolRegistry, ToolContext, ToolError, ToolFamily, ToolInvocationResult, ToolPolicyCheck,
     ToolPolicyDecision, execute_tool, mvp_tool_specs, normalize_shell_command,
@@ -27,7 +26,7 @@ use api::OutputContentBlock;
 use runtime::{
     ApiRequest, AssistantEvent, ConversationRuntime, LaneEventName, LaneFailureClass,
     PermissionMode, PermissionPolicy, RuntimeError, RuntimePermissionRuleConfig, Session,
-    TaskPacket, ToolExecutor, permission_enforcer::PermissionEnforcer,
+    ToolExecutor, permission_enforcer::PermissionEnforcer,
 };
 use serde_json::json;
 

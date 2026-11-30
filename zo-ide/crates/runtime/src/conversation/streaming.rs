@@ -263,11 +263,6 @@ fn extract_tool_summary(tool_name: &str, input: &str) -> Option<String> {
     }
     let summary = match tool_name {
         "Agent" => v.get("description").and_then(Value::as_str)?.to_string(),
-        "TaskCreate" => {
-            let desc = v.get("description").and_then(Value::as_str)?;
-            let short = truncate_chars(desc, 50);
-            short.to_string()
-        }
         "TaskUpdate" => {
             let id = v.get("id").and_then(Value::as_str).unwrap_or("?");
             let status = v.get("status").and_then(Value::as_str).unwrap_or("?");

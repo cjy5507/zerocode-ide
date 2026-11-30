@@ -348,8 +348,7 @@ const DEFERRED_TOOL_NAMES_EXTRA: &[&str] = &[
     // at it, and the TUI's plan screen reads the effective name. Reversible in
     // one word: `ZO_WIRE_TOOLS=ExitPlanModeV2`.
     "ExitPlanModeV2",
-    // task_tools: cross-session task ledger — TodoWrite stays. (TaskCreate /
-    // RunTaskPacket are not in the registered specs at all; see task_tools.)
+    // task_tools: cross-session task ledger — TodoWrite stays.
     "TaskGet",
     "TaskList",
     "TaskOutput",
@@ -2280,6 +2279,51 @@ mod tests {
                 )),
             "the resolvable getter must not alter wire advertisement"
         );
+    }
+
+    /// `TaskCreate` and `RunTaskPacket` are gone: a saved session that called
+    /// them opens with each call and its result as archived prose, never as a
+    /// tool block no handler answers.
+    #[test]
+    fn a_saved_call_of_a_removed_task_tool_opens_as_archived_activity() {
+        let registry = crate::tests::with_plugin_tools_outside_cwd_windows(Vec::new())
+            .expect("empty registry");
+        let resolvable = registry.resolvable_tool_names();
+        for name in ["TaskCreate", "RunTaskPacket"] {
+            assert!(!resolvable.contains(name), "{name} still resolves");
+            let messages = std::sync::Arc::new(vec![
+                runtime::ConversationMessage::assistant(vec![runtime::ContentBlock::ToolUse {
+                    id: "t1".to_string(),
+                    name: name.to_string(),
+                    input: "{}".to_string(),
+                }]),
+                runtime::ConversationMessage::tool_result("t1", name, "created", false),
+            ]);
+            let view =
+                runtime::session::reconcile_tool_history(&messages, &resolvable, &resolvable);
+            let texts: Vec<&str> = view
+                .iter()
+                .flat_map(|message| &message.blocks)
+                .filter_map(|block| match block {
+                    runtime::ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                texts,
+                vec![
+                    format!(
+                        "Archived tool activity: the removed tool \"{name}\" was called earlier. \
+                         Recorded input: {{}}."
+                    ),
+                    format!(
+                        "Archived tool activity: the removed tool \"{name}\" returned earlier. \
+                         Recorded output: created."
+                    ),
+                ],
+                "{name}"
+            );
+        }
     }
 
     #[test]

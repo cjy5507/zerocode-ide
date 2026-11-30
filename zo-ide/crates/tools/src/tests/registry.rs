@@ -987,36 +987,11 @@ fn tool_search_respects_disabled_tools_from_context() {
 }
 
 #[test]
-fn task_creation_tools_are_not_exposed_and_specs_are_honest() {
+fn task_read_and_manage_tools_stay_exposed() {
     let specs = mvp_tool_specs();
-
-    // Creation tools must not be advertised to the model: no runner drives
-    // a created task past `Created`, so exposing them invites hang-over.
     let names: Vec<_> = specs.iter().map(|spec| spec.name).collect();
-    assert!(!names.contains(&"TaskCreate"));
-    assert!(!names.contains(&"RunTaskPacket"));
-
-    // Read/manage tools stay exposed.
     assert!(names.contains(&"TaskGet"));
     assert!(names.contains(&"TaskList"));
-
-    // Even though they are hidden, the spec descriptions must no longer
-    // claim subprocess execution that the build cannot honor.
-    let task_specs = crate::task_tools::tool_specs_for_test();
-    for spec in &task_specs {
-        if matches!(spec.name, "TaskCreate" | "RunTaskPacket") {
-            assert!(
-                !spec.description.to_lowercase().contains("subprocess"),
-                "{} still claims subprocess execution",
-                spec.name
-            );
-            assert!(
-                spec.description.contains("not yet wired"),
-                "{} should disclose that execution is not wired",
-                spec.name
-            );
-        }
-    }
 }
 
 /// `PushNotification` is deferred like `ListAgents` (the wire is full and the

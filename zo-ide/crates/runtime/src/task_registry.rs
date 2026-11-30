@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::registry_io;
 use crate::secure_fs::Durability;
-use crate::{validate_packet, TaskPacket, TaskPacketValidationError};
+use crate::TaskPacket;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,7 +44,8 @@ impl TaskStatus {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
-    /// Generic `TaskCreate`, team, and task-packet work. This is the serde
+    /// Generic work: team tasks, and the `TaskCreate` / task-packet records an
+    /// earlier zo made. This is the serde
     /// default so registries written before task kinds existed remain generic
     /// and can never be mistaken for live operating-system processes.
     #[default]
@@ -506,20 +507,6 @@ impl TaskRegistry {
     ) -> LiveBackgroundProcessCount {
         self.live_background_processes
             .count_for_session(session_id)
-    }
-
-    pub fn create_from_packet(
-        &self,
-        packet: TaskPacket,
-    ) -> Result<Task, TaskPacketValidationError> {
-        let packet = validate_packet(packet)?.into_inner();
-        Ok(self.create_task(
-            packet.objective.clone(),
-            Some(packet.scope.clone()),
-            Some(packet),
-            TaskKind::Generic,
-            None,
-        ))
     }
 
     fn create_task(
@@ -1051,32 +1038,6 @@ mod tests {
 
         let fetched = registry.get(&task.task_id).expect("task should exist");
         assert_eq!(fetched.task_id, task.task_id);
-    }
-
-    #[test]
-    fn creates_task_from_packet() {
-        let registry = TaskRegistry::new_in_memory();
-        let packet = TaskPacket {
-            objective: "Ship task packet support".to_string(),
-            scope: "runtime/task system".to_string(),
-            repo: "zo-parity".to_string(),
-            branch_policy: "origin/main only".to_string(),
-            acceptance_tests: vec!["cargo test --workspace".to_string()],
-            commit_policy: "single commit".to_string(),
-            reporting_contract: "print commit sha".to_string(),
-            escalation_policy: "manual escalation".to_string(),
-        };
-
-        let task = registry
-            .create_from_packet(packet.clone())
-            .expect("packet-backed task should be created");
-
-        assert_eq!(task.prompt, packet.objective);
-        assert_eq!(task.description.as_deref(), Some("runtime/task system"));
-        assert_eq!(task.task_packet, Some(packet.clone()));
-
-        let fetched = registry.get(&task.task_id).expect("task should exist");
-        assert_eq!(fetched.task_packet, Some(packet));
     }
 
     #[test]
