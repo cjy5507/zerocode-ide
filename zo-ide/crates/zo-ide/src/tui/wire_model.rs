@@ -30,7 +30,6 @@ pub const fn label(source: WireModelSource) -> Option<&'static str> {
         WireModelSource::QuotaFallback => Some("quota fallback"),
         WireModelSource::OverloadDemotion => Some("overload fallback"),
         WireModelSource::Escalation => Some("escalated"),
-        WireModelSource::DeepPlan => Some("deep plan"),
         WireModelSource::DeepVerify => Some("deep verify"),
         WireModelSource::ExecImplementer => Some("implementer"),
     }

@@ -39,7 +39,6 @@ pub struct SmartTurnRouting {
     pub classifier_fallback: runtime::ClassifierFallback,
     pub quota_wait_band: std::time::Duration,
     pub deep_verify_model: Option<String>,
-    pub deep_plan_model: Option<String>,
     pub deep_tier_only: bool,
     pub deep_tier_models: Vec<String>,
     pub exec_impl_model: Option<String>,
@@ -996,7 +995,6 @@ pub(super) fn smart_turn_routing_with(
                 DEFAULT_QUOTA_WAIT_BAND_MINUTES.saturating_mul(60),
             ),
             deep_verify_model: None,
-            deep_plan_model: None,
             deep_tier_only: false,
             deep_tier_models: effective_deep_tier_models(&[], false, main_model, inventory),
             exec_impl_model: None,
@@ -1025,9 +1023,6 @@ pub(super) fn smart_turn_routing_with(
     let deep_tier_only = settings.enabled && settings.policy == SmartPolicy::Architect;
     let main_is_deep = runtime::is_deep_tier_model(main_model, &deep_tier_models);
     let deep_verify_model = route_deep_verify_model(main_model, &settings, &deep_tier_models, inventory);
-    let deep_plan_model = (deep_tier_only && !main_is_deep)
-        .then(|| first_distinct_deep_model(main_model, &deep_tier_models))
-        .flatten();
     let exec_impl_model = (deep_tier_only && main_is_deep)
         .then(|| route_exec_impl_model(main_model, &settings, &deep_tier_models, inventory, complexity))
         .flatten();
@@ -1039,7 +1034,6 @@ pub(super) fn smart_turn_routing_with(
             settings.quota_wait_band_minutes.saturating_mul(60),
         ),
         deep_verify_model,
-        deep_plan_model,
         deep_tier_only,
         deep_tier_models,
         exec_impl_model,
@@ -1324,13 +1318,6 @@ pub(super) fn preferred_verify_model(
     } else {
         candidates.into_iter().find(on_the_sessions_provider)
     }
-}
-
-fn first_distinct_deep_model(main_model: &str, deep_tier_models: &[String]) -> Option<String> {
-    deep_tier_models
-        .iter()
-        .find(|candidate| !same_smart_generation(candidate, main_model))
-        .cloned()
 }
 
 /// The same model, or another release of the same generation (a session on

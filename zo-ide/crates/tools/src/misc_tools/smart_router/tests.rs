@@ -1650,9 +1650,8 @@
     }
 
     #[test]
-    fn plan_lane_pool_is_the_connected_top_tier_filtered_by_the_configured_list() {
-        // A below-band main gets a PLAN model from the pool's top rank, and the
-        // pool itself is the connected top band — a configured second-band
+    fn deep_tier_pool_is_the_connected_top_tier_filtered_by_the_configured_list() {
+        // A below-band main's pool is the connected top band — a configured second-band
         // model (opus, sol) is dropped, a configured model that is not
         // connected (gemini pro) is dropped, and what remains is the band's
         // own order, not the list's.
@@ -1672,16 +1671,8 @@
             "gpt-5.6-terra",
         );
         assert_eq!(
-            (
-                routing.deep_tier_only,
-                routing.deep_plan_model,
-                routing.deep_tier_models,
-            ),
-            (
-                true,
-                Some("claude-fable-5-1".to_string()),
-                vec!["claude-fable-5-1".to_string()],
-            )
+            (routing.deep_tier_only, routing.deep_tier_models),
+            (true, vec!["claude-fable-5-1".to_string()])
         );
         let _ = fs::remove_dir_all(config_home);
     }
@@ -1689,8 +1680,8 @@
     #[test]
     fn verify_leg_of_a_top_tier_main_goes_to_the_other_top_tier_model_not_the_first_configured_entry() {
         // The operator's real list puts opus first. A top-tier main (astra)
-        // must be verified by the other top-tier model (fable), plan itself
-        // (no PLAN lane), and hand implementation to the rung below (terra).
+        // must be verified by the other top-tier model (fable) and hand
+        // implementation to the rung below (terra).
         let config_home = temp_config_home("foreground-top-tier-main");
         let routing = architect_routing(
             &config_home,
@@ -1707,17 +1698,16 @@
             "the main model is top band by inventory fact even when the list omits it"
         );
         assert_eq!(routing.deep_verify_model.as_deref(), Some("claude-fable-5-1"));
-        assert_eq!(routing.deep_plan_model, None, "a top-tier main plans itself");
         assert_eq!(routing.exec_impl_model.as_deref(), Some("gpt-5.6-terra"));
         let _ = fs::remove_dir_all(config_home);
     }
 
-    /// The person's allowlist bounds the Architect verify leg and plan stage
-    /// too, which pick from the connected top tier: a top-tier model of a
-    /// provider they left out is not picked, and where the list leaves none,
-    /// the session's own provider's are (152, review t-107910 · 7).
+    /// The person's allowlist bounds the Architect verify leg too, which picks
+    /// from the connected top tier: a top-tier model of a provider they left
+    /// out is not picked, and where the list leaves none, the session's own
+    /// provider's are (152, review t-107910 · 7).
     #[test]
-    fn the_persons_allowlist_bounds_the_architect_verify_leg_and_plan_stage() {
+    fn the_persons_allowlist_bounds_the_architect_verify_leg() {
         let config_home = temp_config_home("architect-allowlist");
         let listing = |providers: &[&str], main: &str| {
             architect_routing(
@@ -1730,14 +1720,11 @@
         // goes to another provider's top tier.
         let anthropic = listing(&["anthropic"], "claude-sonnet-5");
         assert_eq!(anthropic.deep_verify_model.as_deref(), Some("claude-fable-5-1"));
-        assert_eq!(anthropic.deep_plan_model.as_deref(), Some("claude-fable-5-1"));
         let openai = listing(&["openai"], "gpt-5.6-terra");
-        assert_eq!(openai.deep_plan_model.as_deref(), Some("gpt-6-astra"), "the pool's first is anthropic's");
         assert_eq!(openai.deep_verify_model.as_deref(), Some("gpt-6-astra"));
         // A list that leaves no top-tier model: the session's own provider's.
         let nothing_listed = listing(&["google"], "claude-sonnet-5");
         assert_eq!(nothing_listed.deep_verify_model.as_deref(), Some("claude-fable-5-1"));
-        assert_eq!(nothing_listed.deep_plan_model.as_deref(), Some("claude-fable-5-1"));
         let _ = fs::remove_dir_all(config_home);
     }
 
@@ -1757,7 +1744,6 @@
             routing.deep_tier_models,
             vec!["claude-fable-5-1".to_string(), "gpt-6-astra".to_string()]
         );
-        assert_eq!(routing.deep_plan_model.as_deref(), Some("claude-fable-5-1"));
         assert_eq!(routing.deep_verify_model.as_deref(), Some("claude-fable-5-1"));
         let _ = fs::remove_dir_all(config_home);
     }

@@ -20295,15 +20295,6 @@ fn wire_model_names_the_decision_behind_the_request_model() {
     );
     runtime.deep_verify_leg_active = false;
 
-    // A deep PLAN leg moves both.
-    runtime.deep_plan_leg_active = true;
-    runtime.deep_plan_client = Some((Arc::new(SilentAsyncClient), "claude-opus-5".to_string()));
-    assert_eq!(
-        runtime.wire_model(),
-        Some(("claude-opus-5", WireModelSource::DeepPlan))
-    );
-    assert_eq!(runtime.effective_request_model(), Some("claude-opus-5"));
-
     // A confidence-cascade escalation on a fresh turn names itself.
     let mut escalated = refusal_dry_test_runtime("claude-sonnet-5");
     escalated.set_escalation_model_override(Some("claude-opus-5".to_string()));

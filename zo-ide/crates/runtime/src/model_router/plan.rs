@@ -110,8 +110,6 @@ pub enum SwitchTrigger {
     Refusal,
     /// A provider overload shed this tier: the turn moved one rung down.
     Starvation,
-    /// The deep gate's PLAN leg ran on its own client.
-    PlanLeg,
     /// The deep gate's VERIFY leg ran on a ranked verifier client.
     VerifyLeg,
     /// The Architect contract's implementer ran the EXEC leg.
@@ -126,12 +124,11 @@ pub enum SwitchTrigger {
 
 impl SwitchTrigger {
     /// Every trigger, the one place the set is enumerated.
-    pub const ALL: [SwitchTrigger; 9] = [
+    pub const ALL: [SwitchTrigger; 8] = [
         Self::Person,
         Self::Quota,
         Self::Refusal,
         Self::Starvation,
-        Self::PlanLeg,
         Self::VerifyLeg,
         Self::ExecLeg,
         Self::Step,
@@ -146,7 +143,6 @@ impl SwitchTrigger {
             Self::Quota => "quota",
             Self::Refusal => "refusal",
             Self::Starvation => "starvation",
-            Self::PlanLeg => "plan-leg",
             Self::VerifyLeg => "verify-leg",
             Self::ExecLeg => "exec-leg",
             Self::Step => "step",

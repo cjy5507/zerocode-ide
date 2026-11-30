@@ -376,8 +376,6 @@ pub enum WireModelSource {
     OverloadDemotion,
     /// The confidence cascade escalated this turn to a stronger model.
     Escalation,
-    /// A deep-gate PLAN leg on its planner model.
-    DeepPlan,
     /// A deep-gate VERIFY leg on its verifier model.
     DeepVerify,
     /// An Architect EXEC leg on the implementer model.
@@ -387,14 +385,13 @@ pub enum WireModelSource {
 impl WireModelSource {
     /// Every source, in resolution order — the one table [`Self::as_tag`] and
     /// [`Self::from_tag`] both walk.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::Session,
         Self::RefusalFallback,
         Self::RefusalCooldown,
         Self::QuotaFallback,
         Self::OverloadDemotion,
         Self::Escalation,
-        Self::DeepPlan,
         Self::DeepVerify,
         Self::ExecImplementer,
     ];
@@ -409,7 +406,6 @@ impl WireModelSource {
             Self::QuotaFallback => "quota_fallback",
             Self::OverloadDemotion => "overload_demotion",
             Self::Escalation => "escalation",
-            Self::DeepPlan => "deep_plan",
             Self::DeepVerify => "deep_verify",
             Self::ExecImplementer => "exec_implementer",
         }

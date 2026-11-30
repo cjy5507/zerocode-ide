@@ -1362,14 +1362,6 @@ pub struct ConversationRuntime<C, T> {
     /// of the quota fallback shadowing the verifier. Restored by the guard's
     /// `Drop`, so a cancelled verify leg cannot leave it stuck on.
     deep_verify_leg_active: bool,
-    /// True while a PLAN leg uses [`Self::deep_plan_client`]. Kept separate
-    /// from VERIFY because only VERIFY walks the ranked candidate ladder.
-    deep_plan_leg_active: bool,
-    /// Cross-model PLAN client installed by the host when the session model is
-    /// not itself a reserved deep model. Under the Architect policy this keeps
-    /// every PLAN leg on the configured deep-tier pool independently of
-    /// EXEC-swap policy.
-    deep_plan_client: Option<(Arc<dyn AsyncApiClient>, String)>,
     /// Architect invariant for PLAN/VERIFY: never fall back to a non-reserved
     /// native session model when a deep-lane client is unavailable.
     deep_tier_only: bool,
@@ -2038,8 +2030,6 @@ where
             deep_verify_candidates: Vec::new(),
             deep_verify_candidate_idx: 0,
             deep_verify_succeeded_model: None,
-            deep_plan_leg_active: false,
-            deep_plan_client: None,
             deep_tier_only: false,
             deep_tier_models: crate::default_deep_tier_models(),
             exec_contract: None,

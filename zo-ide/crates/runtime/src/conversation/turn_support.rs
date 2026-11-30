@@ -709,14 +709,12 @@ where
             // turn leaves the client's bound model in use.
             //
             // Suppressed entirely whenever this request will NOT dispatch on
-            // the main bound client: a deep PLAN/VERIFY leg runs on its swapped
+            // the main bound client: a deep VERIFY leg runs on its swapped
             // client, and a quota-fallback turn runs on a different provider's
             // client — an override from
             // the main model's world riding either wire is a foreign model
             // id (400/404) or silently hijacks the verifier.
-            model_override: if self.deep_plan_leg_active
-                || self.deep_verify_leg_active
-                || self.cross_fallback_active()
+            model_override: if self.deep_verify_leg_active || self.cross_fallback_active()
             {
                 None
             } else {

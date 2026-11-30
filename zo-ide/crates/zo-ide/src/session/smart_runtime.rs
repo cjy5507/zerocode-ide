@@ -22,7 +22,6 @@ struct SmartTurnRouting {
     quota_wait_band: Duration,
     escalation_model_override: Option<String>,
     deep_verify_model: Option<String>,
-    deep_plan_model: Option<String>,
     deep_tier_only: bool,
     deep_tier_models: Vec<String>,
     exec_impl_model: Option<String>,
@@ -52,7 +51,6 @@ impl SmartTurnRouting {
             // installed by another host path.
             escalation_model_override: None,
             deep_verify_model: routing.deep_verify_model,
-            deep_plan_model: routing.deep_plan_model,
             deep_tier_only: routing.deep_tier_only,
             deep_tier_models: routing.deep_tier_models,
             exec_impl_model: contract_eligible
@@ -75,7 +73,6 @@ struct SmartTurnWiring {
     quota_wait_band: Duration,
     escalation_model_override: Option<String>,
     deep_verify_client: Option<(Arc<dyn AsyncApiClient>, String)>,
-    deep_plan_client: Option<(Arc<dyn AsyncApiClient>, String)>,
     deep_tier_only: bool,
     deep_tier_models: Vec<String>,
     exec_contract: Option<ExecContract>,
@@ -104,16 +101,6 @@ impl SmartTurnWiring {
             .and_then(|model| {
                 client_for(&model, SmartClientRole::DeepLane).map(|client| (client, model))
             });
-        let deep_plan_client = routing.deep_plan_model.and_then(|model| {
-            deep_verify_client
-                .as_ref()
-                .filter(|(_, verify_model)| verify_model == &model)
-                .cloned()
-                .or_else(|| {
-                    client_for(&model, SmartClientRole::DeepLane)
-                        .map(|client| (client, model))
-                })
-        });
         let exec_contract = routing.exec_impl_model.map(|impl_model| ExecContract {
             impl_client: routing
                 .exec_swap
@@ -129,7 +116,6 @@ impl SmartTurnWiring {
             quota_wait_band: routing.quota_wait_band,
             escalation_model_override: routing.escalation_model_override,
             deep_verify_client,
-            deep_plan_client,
             deep_tier_only: routing.deep_tier_only,
             deep_tier_models: routing.deep_tier_models,
             exec_contract,
@@ -148,7 +134,6 @@ impl SmartTurnWiring {
         target.set_quota_wait_band(self.quota_wait_band);
         target.set_escalation_model_override(self.escalation_model_override);
         target.set_deep_verify_client(self.deep_verify_client);
-        target.set_deep_plan_client(self.deep_plan_client);
         target.set_deep_tier_only(self.deep_tier_only);
         target.set_deep_tier_models(self.deep_tier_models);
         target.set_exec_contract(self.exec_contract);
@@ -873,7 +858,6 @@ mod tests {
             classifier_fallback: runtime::ClassifierFallback::Auto,
             quota_wait_band: Duration::from_secs(7 * 60),
             deep_verify_model: Some("google-latest".to_string()),
-            deep_plan_model: Some("claude-opus-5".to_string()),
             deep_tier_only: true,
             deep_tier_models: vec![
                 "claude-opus-5".to_string(),
@@ -952,13 +936,6 @@ mod tests {
         let runtime = install(routing());
 
         assert_eq!(runtime.deep_verify_model(), Some("google-latest"));
-    }
-
-    #[test]
-    fn deep_plan_setting_injects_client() {
-        let runtime = install(routing());
-
-        assert_eq!(runtime.deep_plan_model(), Some("claude-opus-5"));
     }
 
     #[test]
