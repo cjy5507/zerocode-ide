@@ -148,7 +148,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
                     "name": { "type": "string" },
                     "agent": { "type": "string" },
                     "effort": { "type": "string" },
-                    "worktree": { "type": "boolean", "description": "Ledger: true cuts a worktree. False sends --shared for the team leader's checkout. Defaults to false for code-reviewer and true otherwise." },
+                    "worktree": { "type": "boolean", "description": "False = --shared (leader's checkout); the default only for code-reviewer." },
                     "model": { "type": "string", "description": "Ledger: exact CLI id. Native: inherit the session model; same provider family." },
                     "allow_cross_provider": { "type": "boolean", "description": "For user-requested read-only delegation only." },
                     "background": { "type": "boolean" },
