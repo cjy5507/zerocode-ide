@@ -59,8 +59,7 @@ pub struct SmartTurnRouting {
 /// tunable without a rebuild; Phase 7 is expected to surface it on `/smart`.
 pub(super) const DEFAULT_FALLBACK_CANDIDATE_LIMIT: usize = 2;
 
-/// Default Phase 5 exploration cadence (`smart.explorationCadence`): a
-/// `route_key`'s exploration slot fires every Nth recorded outcome
+/// Phase 5 exploration cadence: a `route_key`'s exploration slot fires every Nth recorded outcome
 /// (`total_records_for_route_key % N == 0`). N=5 matches the routing plan's
 /// "1-in-5 spawns" acceptance criterion — frequent enough that a genuinely
 /// under-sampled rival accumulates decisive samples in a reasonable number
@@ -68,12 +67,10 @@ pub(super) const DEFAULT_FALLBACK_CANDIDATE_LIMIT: usize = 2;
 /// even while the incumbent's dominance is being contested.
 pub(super) const DEFAULT_EXPLORATION_CADENCE: usize = 5;
 
-/// Default `smart.headroomPenaltyThreshold` — the *remaining* quota-headroom
-/// percent below which the router starts DEDUCTING a candidate's score (graded,
-/// capped at the binary-cooldown penalty). 25%: leaves the healthy band
-/// untouched while nudging AUTO off a provider whose 5h/7d window (or
-/// recent-429 estimate) is running thin. Clamped to `1..=100` on read. Kept in
-/// lockstep by the CLI's `cli_snapshot_defaults_match_tools_crate_runtime_defaults`.
+/// The *remaining* quota-headroom percent below which the router starts
+/// DEDUCTING a candidate's score (graded, capped at the binary-cooldown
+/// penalty). 25%: leaves the healthy band untouched while nudging AUTO off a
+/// provider whose 5h/7d window (or recent-429 estimate) is running thin.
 pub(super) const DEFAULT_HEADROOM_PENALTY_THRESHOLD: u8 = 25;
 /// Default `smart.plan.minPassPercent`: a plan below an even chance of a
 /// verified end is not preferred on cost, whatever it costs.
@@ -287,21 +284,20 @@ pub(super) struct SmartRuntimeSettings {
     /// Ranked fallback-candidate count for quota/rate-limit escape
     /// (`smart.fallbackCandidateLimit`, default [`DEFAULT_FALLBACK_CANDIDATE_LIMIT`]).
     pub fallback_candidate_limit: usize,
-    /// Master switch for Phase 5 deterministic exploration (`smart.exploration`).
-    /// On by default: without it a zero/thin-history model that already
-    /// cleared every capability/tier prefilter can never accumulate outcome
-    /// samples (an established incumbent's feedback bound outlives any lane
-    /// window), the exact live-data problem this phase exists to fix. Still
-    /// gated per-route by risk/role hard gates regardless of this flag.
+    /// Phase 5 deterministic exploration, always on: without it a
+    /// zero/thin-history model that already cleared every capability/tier
+    /// prefilter can never accumulate outcome samples (an established
+    /// incumbent's feedback bound outlives any lane window), the exact
+    /// live-data problem this phase exists to fix. Still gated per-route by
+    /// risk/role hard gates regardless of this flag.
     pub exploration: bool,
-    /// Cadence divisor for Phase 5 exploration (`smart.explorationCadence`,
-    /// default [`DEFAULT_EXPLORATION_CADENCE`]).
+    /// Cadence divisor for Phase 5 exploration
+    /// ([`DEFAULT_EXPLORATION_CADENCE`]).
     pub exploration_cadence: usize,
     /// Phase 6 `smart.learnedSpecialty` mode (default [`LearnedSpecialtyMode::Shadow`]).
     pub learned_specialty: LearnedSpecialtyMode,
     /// Remaining-percent threshold below which low quota headroom starts
-    /// deducting route score (`smart.headroomPenaltyThreshold`, default
-    /// [`DEFAULT_HEADROOM_PENALTY_THRESHOLD`], clamped `1..=100`). Injected into
+    /// deducting route score ([`DEFAULT_HEADROOM_PENALTY_THRESHOLD`]). Injected into
     /// `RoutePolicyContext::headroom_penalty_threshold` for the graded penalty.
     pub headroom_penalty_threshold: u8,
     /// The Smart execution-contract flavor (`smart.policy`, default
@@ -606,7 +602,7 @@ pub struct SmartSettingDefaults {
     /// `true` when the default `learnedSpecialty` mode is `shadow` (today's
     /// documented default) rather than `off`/`on`.
     pub learned_specialty_defaults_to_shadow: bool,
-    /// Default `smart.headroomPenaltyThreshold` (`DEFAULT_HEADROOM_PENALTY_THRESHOLD`).
+    /// The headroom penalty threshold (`DEFAULT_HEADROOM_PENALTY_THRESHOLD`).
     pub headroom_penalty_threshold: u8,
     /// Default `smart.policy` (`Architect` — the role-separation contract is
     /// the live default; `classic` opts out).
@@ -729,16 +725,6 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
         .and_then(|value| usize::try_from(value).ok())
         .filter(|&value| value > 0)
         .unwrap_or(DEFAULT_FALLBACK_CANDIDATE_LIMIT);
-    let exploration = smart
-        .and_then(|smart| smart.get("exploration"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let exploration_cadence = smart
-        .and_then(|smart| smart.get("explorationCadence"))
-        .and_then(Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .filter(|&value| value > 0)
-        .unwrap_or(DEFAULT_EXPLORATION_CADENCE);
     let learned_specialty =
         LearnedSpecialtyMode::from_settings_value(smart.and_then(|smart| smart.get("learnedSpecialty")));
     let policy = SmartPolicy::from_settings_value(smart.and_then(|smart| smart.get("policy")));
@@ -747,16 +733,6 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
     let orchestration = HostOrchestration::from_settings_value(
         smart.and_then(|smart| smart.get("orchestration")),
     );
-    let headroom_penalty_threshold = smart
-        .and_then(|smart| smart.get("headroomPenaltyThreshold"))
-        .and_then(Value::as_u64)
-        // Clamp to 1..=100 (not `filter(>0)`): a 0 threshold would divide-by-zero
-        // the graded penalty, and >100 is meaningless — pin both ends into range
-        // rather than silently falling back to the default. Keep in lockstep with
-        // `snapshot_from_root` in the CLI.
-        .map(|value| value.clamp(1, 100))
-        .and_then(|value| u8::try_from(value).ok())
-        .unwrap_or(DEFAULT_HEADROOM_PENALTY_THRESHOLD);
     let plan = PlanShadowSettings::from_settings_value(smart.and_then(|smart| smart.get("plan")));
     let (mut subagents, mut roles) = configured_overrides(&root);
     let (own_subagents, own_roles) = configured_overrides(&persons);
@@ -787,10 +763,10 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
         subagents,
         roles,
         fallback_candidate_limit,
-        exploration,
-        exploration_cadence,
+        exploration: true,
+        exploration_cadence: DEFAULT_EXPLORATION_CADENCE,
         learned_specialty,
-        headroom_penalty_threshold,
+        headroom_penalty_threshold: DEFAULT_HEADROOM_PENALTY_THRESHOLD,
         policy,
         exec_swap,
         classifier_fallback,

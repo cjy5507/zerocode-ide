@@ -204,7 +204,7 @@ impl SmartRouteContext {
     /// half of `runtime::exploration_slot_for_route`'s contract: this method
     /// gathers the aggregated inputs (cadence, incumbent confidence,
     /// under-sampled-rival eligibility, decisive counts) and applies the
-    /// `smart.exploration` master switch, then defers the actual cadence
+    /// exploration switch, then defers the actual cadence
     /// math and the risk/role hard gates to the pure engine function so they
     /// stay unit-testable independent of settings parsing.
     ///

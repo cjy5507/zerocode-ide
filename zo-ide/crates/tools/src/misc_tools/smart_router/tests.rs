@@ -1835,8 +1835,7 @@
     }
 
     #[test]
-    fn headroom_penalty_threshold_parses_default_clamp_and_value() {
-        // Absent key → the documented default (25).
+    fn headroom_penalty_threshold_is_the_default() {
         let absent = temp_config_home("headroom-absent");
         write_settings(&absent, &json!({"smart": {"enabled": true}}));
         with_config_home(&absent, || {
@@ -1846,38 +1845,6 @@
             );
         });
         let _ = fs::remove_dir_all(absent);
-
-        // In-range value → used verbatim.
-        let explicit = temp_config_home("headroom-explicit");
-        write_settings(&explicit, &json!({"smart": {"headroomPenaltyThreshold": 40}}));
-        with_config_home(&explicit, || {
-            assert_eq!(
-                read_smart_runtime_settings().expect("settings").headroom_penalty_threshold,
-                40
-            );
-        });
-        let _ = fs::remove_dir_all(explicit);
-
-        // Out-of-range values clamp into 1..=100 rather than falling to default.
-        let low = temp_config_home("headroom-low");
-        write_settings(&low, &json!({"smart": {"headroomPenaltyThreshold": 0}}));
-        with_config_home(&low, || {
-            assert_eq!(
-                read_smart_runtime_settings().expect("settings").headroom_penalty_threshold,
-                1
-            );
-        });
-        let _ = fs::remove_dir_all(low);
-
-        let high = temp_config_home("headroom-high");
-        write_settings(&high, &json!({"smart": {"headroomPenaltyThreshold": 250}}));
-        with_config_home(&high, || {
-            assert_eq!(
-                read_smart_runtime_settings().expect("settings").headroom_penalty_threshold,
-                100
-            );
-        });
-        let _ = fs::remove_dir_all(high);
     }
 
     /// apply.rs injection core: the quota views fold into one binding
@@ -2216,7 +2183,7 @@
     }
 
     #[test]
-    fn exploration_settings_default_on_with_cadence_five_and_honor_overrides() {
+    fn exploration_is_on_with_cadence_five() {
         let default_home = temp_config_home("exploration-settings-default");
         write_settings(&default_home, &json!({"smart": {"enabled": true}}));
         with_config_home(&default_home, || {
@@ -2229,31 +2196,33 @@
             assert_eq!(settings.exploration_cadence, 5);
         });
         let _ = fs::remove_dir_all(default_home);
+    }
 
-        let off_home = temp_config_home("exploration-settings-off");
+    /// `smart.exploration`, `smart.explorationCadence` and
+    /// `smart.headroomPenaltyThreshold` are no longer read: a settings file that
+    /// still names them opens, and the router runs on the defaults.
+    #[test]
+    fn a_settings_file_naming_the_dropped_smart_keys_opens_on_the_defaults() {
+        let home = temp_config_home("dropped-smart-keys");
         write_settings(
-            &off_home,
-            &json!({"smart": {"enabled": true, "exploration": false, "explorationCadence": 3}}),
+            &home,
+            &json!({"smart": {
+                "enabled": true,
+                "exploration": false,
+                "explorationCadence": 3,
+                "headroomPenaltyThreshold": 40
+            }}),
         );
-        with_config_home(&off_home, || {
+        with_config_home(&home, || {
             let settings = read_smart_runtime_settings().expect("settings");
-            assert!(!settings.exploration);
-            assert_eq!(settings.exploration_cadence, 3);
+            assert!(settings.exploration);
+            assert_eq!(settings.exploration_cadence, super::settings::DEFAULT_EXPLORATION_CADENCE);
+            assert_eq!(
+                settings.headroom_penalty_threshold,
+                super::settings::DEFAULT_HEADROOM_PENALTY_THRESHOLD
+            );
         });
-        let _ = fs::remove_dir_all(off_home);
-
-        // Zero (and any non-positive/invalid value) falls back to the
-        // default rather than dividing by zero or exploring every route.
-        let zero_home = temp_config_home("exploration-cadence-zero");
-        write_settings(
-            &zero_home,
-            &json!({"smart": {"enabled": true, "explorationCadence": 0}}),
-        );
-        with_config_home(&zero_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.exploration_cadence, 5);
-        });
-        let _ = fs::remove_dir_all(zero_home);
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]
