@@ -160,7 +160,7 @@ pub enum SmartExecSwap {
     ///
     /// Swapping is a real economic win when the net works, so the mode stays;
     /// it just no longer applies to people who never asked for it. Turn it on
-    /// with `/smart execswap always`.
+    /// with `smart.execSwap: "always"`.
     #[default]
     Never,
 }
@@ -178,7 +178,7 @@ impl SmartExecSwap {
     }
 
     /// Stable `smart.execSwap` settings value — the exact inverse of
-    /// [`Self::from_settings_value`], so the `/smart execswap` writer and the
+    /// [`Self::from_settings_value`], so a writer of the setting and its
     /// reader can never drift apart on spelling.
     #[must_use]
     pub fn key(self) -> &'static str {
@@ -668,7 +668,7 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
         // Note the blast radius includes single-provider users too: the
         // inventory carries every catalog entry of a usable provider, so spawns
         // can land on a different same-provider model/effort tier. An explicit
-        // `smart.enabled: false` (or `/smart off`) still wins. Keep in lockstep
+        // `smart.enabled: false` still wins. Keep in lockstep
         // with `snapshot_from_root` in the CLI and `smart_setting_defaults()`.
         .unwrap_or(true);
     let allow_cross_provider_diversity = smart
@@ -678,8 +678,8 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
         // reviewer roles should land on a *different* provider than the main
         // model without any setup, and worker roles get best-of-breed instead of
         // same-provider anchoring. Single-provider pools are unaffected (the
-        // inventory only ever contains connected models), and `/smart` can still
-        // turn it off. Keep in lockstep with `snapshot_from_root` in the CLI.
+        // inventory only ever contains connected models), and
+        // `smart.allowCrossProviderDiversity: false` still turns it off. Keep in lockstep with `snapshot_from_root` in the CLI.
         .unwrap_or(true);
     let verify_cross_provider = smart
         .and_then(|smart| smart.get("verifyCrossProvider"))
@@ -708,7 +708,7 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
         // On by default: the outcome loop is how routing stays dynamic (learns who
         // performs the role) instead of frozen on the model-name/recency prior. It
         // is bounded + confidence-weighted (see `RouteOutcomeBucket`), and the user
-        // can still disable it via `/smart`.
+        // can still disable it with `smart.feedbackInformedAuto: false`.
         .unwrap_or(true);
     // Dynamic by default: a spawn's complexity is the fused verdict of the
     // keyword tables and one bounded Fast-tier probe (`Probed`), so "easy"

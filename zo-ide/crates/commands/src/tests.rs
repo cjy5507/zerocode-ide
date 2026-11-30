@@ -2,7 +2,7 @@ use super::{
     handle_plugins_slash_command, handle_slash_command, render_plugins_report,
     render_slash_command_help, render_slash_command_help_detail, resume_supported_slash_commands,
     slash_command_metadata, slash_command_specs, suggest_slash_commands,
-    validate_slash_command_input, DeepTierAction, DurationSpec, GoalCommand, GoalOptions,
+    validate_slash_command_input, DurationSpec, GoalCommand, GoalOptions,
     LoopCommand, SlashCommand, WorkspaceRewindAction,
 };
 use crate::plugins_agents::{
@@ -710,137 +710,6 @@ fn parses_mcp_auth_and_logout_forms() {
 }
 
 #[test]
-fn parses_smart_command_with_optional_action() {
-    assert_eq!(
-        SlashCommand::parse("/smart")
-            .expect("parse should succeed")
-            .expect("command expected"),
-        SlashCommand::Smart { arg: None }
-    );
-    assert_eq!(
-        SlashCommand::parse("/smart status")
-            .expect("parse should succeed")
-            .expect("command expected"),
-        SlashCommand::Smart {
-            arg: Some("status".to_string())
-        }
-    );
-}
-
-#[test]
-fn parses_deep_tier_management_commands() {
-    let parse = |input| {
-        SlashCommand::parse(input)
-            .expect("parse should succeed")
-            .expect("command expected")
-    };
-    assert_eq!(
-        parse("/tier"),
-        SlashCommand::DeepTier {
-            action: DeepTierAction::Show
-        }
-    );
-    assert_eq!(
-        parse("/tier add opus-5.0"),
-        SlashCommand::DeepTier {
-            action: DeepTierAction::Add {
-                model: "opus-5.0".to_string()
-            }
-        }
-    );
-    assert_eq!(
-        parse("/tier remove 2"),
-        SlashCommand::DeepTier {
-            action: DeepTierAction::Remove {
-                target: "2".to_string()
-            }
-        }
-    );
-    assert_eq!(
-        parse("/tier remove claude-opus-5"),
-        SlashCommand::DeepTier {
-            action: DeepTierAction::Remove {
-                target: "claude-opus-5".to_string()
-            }
-        }
-    );
-    assert_eq!(
-        parse("/tier set 2 claude-opus-5"),
-        SlashCommand::DeepTier {
-            action: DeepTierAction::Set {
-                target: "2".to_string(),
-                model: "claude-opus-5".to_string()
-            }
-        }
-    );
-    assert_eq!(
-        parse("/tier set gpt-5.6-sol claude-opus-5"),
-        SlashCommand::DeepTier {
-            action: DeepTierAction::Set {
-                target: "gpt-5.6-sol".to_string(),
-                model: "claude-opus-5".to_string()
-            }
-        }
-    );
-    assert_eq!(
-        parse("/tier move 3 1"),
-        SlashCommand::DeepTier {
-            action: DeepTierAction::Move { from: 3, to: 1 }
-        }
-    );
-    assert_eq!(
-        parse("/tier reset"),
-        SlashCommand::DeepTier {
-            action: DeepTierAction::Reset
-        }
-    );
-
-    for input in ["/tier replace opus-5", "/tier move 0 1", "/tier move one 2"] {
-        let error = SlashCommand::parse(input).expect_err("invalid move should be a usage error");
-        assert_eq!(
-            error.to_string(),
-            crate::DEEP_TIER_USAGE
-        );
-    }
-}
-
-/// The palette's argument hint is the only place most users learn what `/tier`
-/// can do, so an action the parser accepts but the hint omits is a feature
-/// nobody finds — `move` shipped that way. Pinned against the parser itself,
-/// not against a second hand-written list.
-#[test]
-fn tier_argument_hint_lists_every_parsed_action() {
-    let hint = crate::slash_help::slash_command_specs()
-        .iter()
-        .find(|spec| spec.name == "tier")
-        .expect("/tier has a spec")
-        .argument_hint
-        .expect("/tier takes arguments");
-
-    for (action, sample) in [
-        ("add", "/tier add claude-opus-5"),
-        ("set", "/tier set 2 claude-opus-5"),
-        ("remove", "/tier remove 2"),
-        ("move", "/tier move 2 1"),
-        ("reset", "/tier reset"),
-    ] {
-        assert!(
-            SlashCommand::parse(sample).is_ok_and(|parsed| parsed.is_some()),
-            "parser should accept {sample:?}"
-        );
-        assert!(
-            hint.contains(action),
-            "argument hint {hint:?} omits the parsed action {action:?}"
-        );
-        assert!(
-            crate::DEEP_TIER_USAGE.contains(action),
-            "usage {:?} omits the parsed action {action:?}",
-            crate::DEEP_TIER_USAGE
-        );
-    }
-}
-
-#[test]
 fn parses_workspace_rewind_commands() {
     let parse = |input| {
         SlashCommand::parse(input)
@@ -987,15 +856,10 @@ fn renders_help_from_shared_specs() {
     // +1 for the /auto reactive auto-verify toggle.
     // +1 for the /loop session-local scheduler command.
     // +1 for the /dream between-sessions memory curation command.
-    // +1 for the /smart Smart Model Router command.
     // +1 for the /dump transcript pager/editor escape hatch.
     // +1 for the /inbox TeamInbox viewer/report.
     // +1 for the /hunks attribution review modal.
     assert!(help.contains("/dream"));
-    assert!(help.contains(
-        "/smart [status|agents|doctor|on|off|pin|auto|reset|explore|learned|feedback|diversity|providers]"
-    ));
-    assert!(help.contains("/tier [add <model>|set <N> <model>|remove <model|N>|move <N> <M>|reset]"));
     assert!(help.contains("/dump [edit]"));
     // +1 for the /restart re-exec command (Control category).
     assert!(help.contains("/restart"));
@@ -1008,7 +872,7 @@ fn renders_help_from_shared_specs() {
     // +1 in 2026-08: /refine, the evidence-backed tuning report that seals
     // the attest ledger, shadow routing, and the /improve pipeline.
     assert!(help.contains("/refine"));
-    assert_eq!(slash_command_specs().len(), 162);
+    assert_eq!(slash_command_specs().len(), 160);
     assert!(resume_supported_slash_commands().len() >= 25);
 }
 

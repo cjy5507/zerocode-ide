@@ -18,9 +18,9 @@ pub use plugins_agents::{
 pub use goal_checks::GoalCheck;
 pub use remote_command::RemoteAction;
 pub use slash_commands::{
-    validate_slash_command_input, DeepTierAction, DurationSpec, GoalCommand, GoalOptions,
-    LoopCommand, SelfImproveAction, SlashCommand, SlashCommandParseError, WorkspaceRewindAction,
-    DEEP_TIER_USAGE, MAX_SESSION_NAME_CHARS,
+    validate_slash_command_input, DurationSpec, GoalCommand, GoalOptions, LoopCommand,
+    SelfImproveAction, SlashCommand, SlashCommandParseError, WorkspaceRewindAction,
+    MAX_SESSION_NAME_CHARS,
 };
 pub use slash_help::{
     public_slash_command_specs, public_slash_command_specs_iter, render_slash_command_help,
