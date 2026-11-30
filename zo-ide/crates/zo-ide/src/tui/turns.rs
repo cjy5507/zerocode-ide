@@ -980,7 +980,7 @@ fn past_tense(verb: &str) -> &'static str {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{cell, live_room, steps_word, Step, StepKind, TurnFold, HELD_ROWS, LIVE_ROWS_MAX, LIVE_ROWS_MIN};
+    use super::{cell, live_room, steps_word, Step, StepKind, TurnFold, CELLS_DRAWN, HELD_ROWS, LIVE_ROWS_MAX, LIVE_ROWS_MIN};
     use crate::tui::ansi::Line;
 
     fn step(kind: StepKind, verb: &str, target: &str) -> Step {
