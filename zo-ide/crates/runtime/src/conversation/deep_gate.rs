@@ -64,10 +64,6 @@ pub enum DeepMode {
     /// analysis turns pass straight through with zero overhead.
     #[default]
     Reactive,
-    /// Plan-first: force a structured read-only PLAN before any edit, then
-    /// implement → verify → retry. Stronger guarantee for hard tasks at the cost
-    /// of a read-only planning phase (bash is blocked there).
-    PlanFirst,
 }
 
 /// How many implementer attempts the Architect contract runs before
@@ -2791,7 +2787,7 @@ where
                     summary.deep_verifier_model = outcome.verifier_model;
                     summary
                 }
-                Some(DeepMode::PlanFirst | DeepMode::Reactive) => {
+                Some(DeepMode::Reactive) => {
                     let (mut summary, outcome) = match self
                         .run_deep_turn_streaming(
                             input.clone(),
@@ -3703,7 +3699,7 @@ where
     /// the turn honestly; `GiveUp` leaves the work tree in its last state rather
     /// than pretending success. Returns the combined summary of every phase.
     ///
-    /// This is the `PlanFirst` phase driver behind
+    /// This is the plan-first phase driver behind
     /// [`Self::run_turn_streaming_maybe_deep`]: it drives internal sub-turns
     /// only and deliberately skips the per-turn host lifecycle — the
     /// `UserPromptSubmit` hook and the `TeamInbox` digest injection/settle run

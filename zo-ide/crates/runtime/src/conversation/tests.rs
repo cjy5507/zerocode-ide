@@ -3,7 +3,7 @@ use super::{
     todo_progress_reminder_for, tool_preview_from, tool_summary_line, AgentNotification, ApiClient,
     ApiRequest, AssistantEvent, AssistantTurn, AsyncApiClient, BudgetExhausted,
     COMPACTION_RESUME_REMINDER,
-    ConcurrentDispatchFn, ConversationRuntime, DeepGateConfig, DeepMode, PromptCacheEvent,
+    ConcurrentDispatchFn, ConversationRuntime, DeepGateConfig, DeepMode, ExecContract, PromptCacheEvent,
     RuntimeError, StaticToolExecutor, ToolExecutor, TurnSummary,
     EMPTY_STREAM_CONTINUATION_REMINDER, EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX,
     EMPTY_STREAM_EXHAUSTED_FALLBACK_TEXT, FALLBACK_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD,
@@ -7950,7 +7950,7 @@ fn user_prompt_submit_deep_gate_outer_prompt_injects_first_subturn_context_once(
         }
     }
 
-    fn run_mode(mode: DeepMode, label: &str) {
+    fn run_mode(plan_first: bool, label: &str) {
         let marker = temp_session_path(label);
         let _ = fs::remove_file(&marker);
         let marker_str = marker.to_string_lossy().replace('\'', "'\\''");
@@ -7974,10 +7974,19 @@ fn user_prompt_submit_deep_gate_outer_prompt_injects_first_subturn_context_once(
             first_user_text: Arc::clone(&first_user_text),
         }));
         runtime.set_deep_gate(Some(DeepGateConfig {
-            mode,
+            mode: DeepMode::Reactive,
             check_command: None,
             max_attempts: 1,
         }));
+        // The plan-first driver runs for a Reactive gate under a plan-first
+        // Architect contract, as `smart_runtime` installs it.
+        if plan_first {
+            runtime.set_exec_contract(Some(ExecContract {
+                impl_client: None,
+                impl_model: String::new(),
+                plan_first: true,
+            }));
+        }
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -8021,14 +8030,8 @@ fn user_prompt_submit_deep_gate_outer_prompt_injects_first_subturn_context_once(
         assert!(calls.load(Ordering::SeqCst) >= 1);
     }
 
-    run_mode(
-        DeepMode::Reactive,
-        "deep-reactive-user-prompt-submit-context",
-    );
-    run_mode(
-        DeepMode::PlanFirst,
-        "deep-plan-first-user-prompt-submit-context",
-    );
+    run_mode(false, "deep-reactive-user-prompt-submit-context");
+    run_mode(true, "deep-plan-first-user-prompt-submit-context");
 }
 
 #[test]
