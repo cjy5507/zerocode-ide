@@ -1608,6 +1608,25 @@ mod tests {
         let (later, later_rest) = spinner(1_080);
         assert!(early != later && early_rest == later_rest, "the kept running row turns its spinner: {early:?} {later:?}");
 
+        // A second result for the ended call lets its kept rows go: frames that
+        // change nothing draw nothing, and after the result arrives again that
+        // call's row is drawn once more (review delta7 F1).
+        let frames = |group: &ToolGroup| {
+            for _ in 0..3 {
+                let entries = group.turns_live_entries(80, Duration::ZERO);
+                let _ = render_live_entries(&entries, 80, false, None);
+            }
+        };
+        frames(&group);
+        let at = drawn();
+        frames(&group);
+        assert_eq!(drawn() - at, 0, "kept rows draw nothing for frames that change nothing");
+        let failed = Outcome { ok: false, declined: false, not_run: false, output: "boom".to_string(), stderr: String::new(), change: None, exit_code: Some(1) };
+        assert!(group.complete("a", failed));
+        let at = drawn();
+        frames(&group);
+        assert_eq!(drawn() - at, 1, "a result that arrives again draws the ended call's row again, once");
+
         // Above the viewport: let go; back in it: drawn again.
         let kept = |fold: &TurnFold, at: usize| matches!(&fold.live[at], Shown::Step(_, row) if row.borrow().is_some());
         let mut long = TurnFold::default();
