@@ -1552,9 +1552,11 @@ fn tool_result_message(
     } else {
         ConversationMessage::tool_result_with_images(tool_use_id, tool_name, output, is_error, images)
     };
-    if kind == ToolTextKind::Declined {
-        message.with_decline(core_types::session::DeclineKind::ToolPolicy)
-    } else { message }
+    match kind {
+        ToolTextKind::Declined => message.with_decline(core_types::session::DeclineKind::ToolPolicy),
+        ToolTextKind::NotRun => message.with_decline(core_types::session::DeclineKind::NotRun),
+        ToolTextKind::Answer | ToolTextKind::Failure => message,
+    }
 }
 
 
@@ -3387,7 +3389,7 @@ where
                                 ),
                                 true,
                                 Vec::new(),
-                                ToolTextKind::Failure,
+                                ToolTextKind::NotRun,
                             )
                         } else {
                             // The command guard hears a shell command right
@@ -3531,6 +3533,7 @@ where
                             ),
                             true,
                         )
+                        .with_decline(core_types::session::DeclineKind::NotRun)
                     }
                 };
                 self.session

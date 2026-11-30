@@ -6640,18 +6640,32 @@ fn streaming_permission_prompt_expiry_denies_and_lets_the_turn_finish() {
         .build()
         .expect("tokio runtime");
     let started = std::time::Instant::now();
-    let summary = rt.block_on(async {
-        let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
-        // Drain renders so the bounded channel never back-pressures the turn
-        // and hides the ceiling behind a full-channel stall.
-        tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
+    let (summary, bodies) = rt.block_on(async {
+        // Room for every block this one-call turn renders, so the bounded
+        // channel never back-pressures the turn and hides the ceiling behind
+        // a full-channel stall; the results are read after the turn.
+        let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(1024);
         let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(NeverAnswersPrompter);
-        runtime
+        let summary = runtime
             .run_turn_streaming_maybe_deep("run it", Vec::new(), render_tx, prompter)
             .await
-            .expect("an expired prompt must finish the turn, not fail it")
+            .expect("an expired prompt must finish the turn, not fail it");
+        let mut bodies = Vec::new();
+        while let Ok(block) = render_rx.try_recv() {
+            if let RenderBlock::ToolResult { body, .. } = block {
+                bodies.push(body);
+            }
+        }
+        (summary, bodies)
     });
     let elapsed = started.elapsed();
+    // The call never ran, and both the screen and the saved record say so
+    // by kind, not by the words of the reason.
+    assert!(
+        matches!(bodies.as_slice(), [crate::message_stream::ToolResultBody::NotRun { reason }] if reason.contains("expired")),
+        "the expired call must render as not run: {bodies:?}"
+    );
+    assert_eq!(summary.tool_results[0].decline, Some(core_types::session::DeclineKind::NotRun));
 
     assert!(
         elapsed < Duration::from_secs(20),

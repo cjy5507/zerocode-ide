@@ -95,14 +95,15 @@ async fn await_cancellable_tool_dispatch(
     }
 }
 
-/// The body a tool's error text is drawn as. A declined verdict is its own
-/// body, so the screen can head it as a verdict rather than a failure; every
-/// other error is the tool's formatted error result.
+/// The body a tool's error text is drawn as. A declined verdict and a call
+/// that never ran are bodies of their own, so the screen heads them by what
+/// happened rather than by the words; every other error is the tool's
+/// formatted error result.
 fn tool_error_body(tool_name: &str, output: String, kind: ToolTextKind) -> ToolResultBody {
-    if kind == ToolTextKind::Declined {
-        ToolResultBody::Declined { reason: output }
-    } else {
-        format_tool_result_from_raw(tool_name, &output, true)
+    match kind {
+        ToolTextKind::Declined => ToolResultBody::Declined { reason: output },
+        ToolTextKind::NotRun => ToolResultBody::NotRun { reason: output },
+        ToolTextKind::Answer | ToolTextKind::Failure => format_tool_result_from_raw(tool_name, &output, true),
     }
 }
 
@@ -2882,6 +2883,7 @@ where
                                     ),
                                     true,
                                 )
+                                .with_decline(core_types::session::DeclineKind::NotRun)
                             } else {
                             // The command guard hears a shell command right
                             // before it runs (t-6348); it never holds it.
@@ -3013,7 +3015,7 @@ where
                                 id: result_block_id,
                                 tool_call_id: p.tool_call_id.clone(),
                                 is_error: true,
-                                body: format_tool_result_from_raw(&p.tool_name, reason, true),
+                                body: ToolResultBody::NotRun { reason: reason.clone() },
                             })
                             .await
                             .is_err()
@@ -3068,6 +3070,7 @@ where
                             ),
                             true,
                         )
+                        .with_decline(core_types::session::DeclineKind::NotRun)
                     }
                 }
                 };
@@ -3432,12 +3435,13 @@ where
         rollback_message_count: usize,
     ) -> Result<(), StreamingTurnError> {
         let result_block_id = id_gen.next();
+        // The call was skipped by the repetition stop: it never ran.
         if render_tx
             .send(RenderBlock::ToolResult {
                 id: result_block_id,
                 tool_call_id: p.tool_call_id.clone(),
                 is_error: true,
-                body: format_tool_result_from_raw(&p.tool_name, output, true),
+                body: ToolResultBody::NotRun { reason: output.to_owned() },
             })
             .await
             .is_err()

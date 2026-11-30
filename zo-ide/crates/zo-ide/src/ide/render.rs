@@ -1106,7 +1106,7 @@ fn result_body_text(body: &ToolResultBody) -> String {
         }
         ToolResultBody::Diff(diff) => diff_body_text(diff),
         ToolResultBody::Todos(items) => todos_body_text(items),
-        ToolResultBody::Declined { reason } => reason.trim_end_matches('\n').to_string(),
+        ToolResultBody::Declined { reason } | ToolResultBody::NotRun { reason } => reason.trim_end_matches('\n').to_string(),
     }
 }
 

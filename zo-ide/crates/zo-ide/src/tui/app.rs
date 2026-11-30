@@ -3130,7 +3130,7 @@ impl Ui {
                     });
                     if let Some(output) = output {
                         let body = if outcome == Some(ToolOutcomeKind::NotRun) {
-                            ToolResultBody::Declined { reason: output }
+                            ToolResultBody::NotRun { reason: output }
                         } else { format_tool_result_from_raw(&name, &output, is_error) };
                         self.block(RenderBlock::ToolResult {
                             id: ids.next(),
@@ -6465,6 +6465,7 @@ fn tool_result_profile(body: &ToolResultBody) -> String {
         ),
         ToolResultBody::Todos(items) => format!("Todos(items={})", items.len()),
         ToolResultBody::Declined { reason } => format!("Declined(len={})", reason.len()),
+        ToolResultBody::NotRun { reason } => format!("NotRun(len={})", reason.len()),
         ToolResultBody::Generic {
             name,
             content,
@@ -13214,11 +13215,12 @@ mod tests {
         use super::{TurnTally, MAX_OPEN_OUTCOMES};
         use crate::tui::tools::{Explored, Outcome, RetryKey, ToolKind};
 
-        let ok = Outcome { ok: true, declined: false, output: "ok".into(), stderr: String::new(), change: None, exit_code: Some(0) };
-        let fail = Outcome { ok: false, declined: false, output: "boom".into(), stderr: String::new(), change: None, exit_code: Some(1) };
+        let ok = Outcome { ok: true, declined: false, not_run: false, output: "ok".into(), stderr: String::new(), change: None, exit_code: Some(0) };
+        let fail = Outcome { ok: false, declined: false, not_run: false, output: "boom".into(), stderr: String::new(), change: None, exit_code: Some(1) };
         let not_run = Outcome {
             ok: false,
             declined: false,
+            not_run: true,
             output: "tool 'write_file' requires workspace-write permission; current mode is read-only. Permission audit: active mode is read-only; required mode is workspace-write.".into(),
             stderr: String::new(),
             change: None,
@@ -13288,7 +13290,7 @@ mod tests {
         use crate::tui::tools::{Outcome, RetryKey, ToolKind};
 
         let mut tally = TurnTally::default();
-        let fail = Outcome { ok: false, declined: false, output: "err".into(), stderr: String::new(), change: None, exit_code: Some(1) };
+        let fail = Outcome { ok: false, declined: false, not_run: false, output: "err".into(), stderr: String::new(), change: None, exit_code: Some(1) };
         let key = RetryKey::from_tool_kind(&ToolKind::Command { command: "cargo test".into(), background: false });
         tally.note_outcome(key, &fail);
         tally.added = 1;
@@ -13472,7 +13474,7 @@ mod tests {
             id: ids.next(),
             tool_call_id: ToolCallId("w-deny".into()),
             is_error: true,
-            body: format_tool_result_from_raw("write_file", deny_reason, true),
+            body: ToolResultBody::NotRun { reason: deny_reason.into() },
         });
         ui.retire_tool_cell();
         let full_lines: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();

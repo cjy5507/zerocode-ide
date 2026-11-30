@@ -80,6 +80,10 @@ pub enum DeclineKind {
     Standing,
     /// The dispatch policy returned a verdict without executing a tool.
     ToolPolicy,
+    /// The runtime refused the call before it ran: a permission rule or
+    /// mode, a hook, a refused or expired approval, a repetition stop, or
+    /// input that was not a JSON object.
+    NotRun,
 }
 
 impl DeclineKind {
@@ -90,7 +94,15 @@ impl DeclineKind {
             Self::Surfaced => "surfaced",
             Self::Standing => "standing",
             Self::ToolPolicy => "tool_policy",
+            Self::NotRun => "not_run",
         }
+    }
+
+    /// Whether this is a tool call's verdict, which only a tool-role record
+    /// carries.
+    #[must_use]
+    pub const fn is_tool_verdict(self) -> bool {
+        matches!(self, Self::ToolPolicy | Self::NotRun)
     }
 
     /// The decline a record's `decline` word names; `None` for a word this zo
@@ -101,6 +113,7 @@ impl DeclineKind {
             "surfaced" => Some(Self::Surfaced),
             "standing" => Some(Self::Standing),
             "tool_policy" => Some(Self::ToolPolicy),
+            "not_run" => Some(Self::NotRun),
             _ => None,
         }
     }

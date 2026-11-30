@@ -505,7 +505,7 @@ pub fn replay_items_from(messages: &[core_types::session::ConversationMessage]) 
                                 {
                                     *slot = Some(output.clone());
                                     let verdict = crate::tui::tools::ToolOutcomeKind::from_stored(
-                                        name, output, *is_error, message.decline == Some(core_types::session::DeclineKind::ToolPolicy),
+                                        name, output, *is_error, message.decline.is_some_and(core_types::session::DeclineKind::is_tool_verdict),
                                     );
                                     *outcome = Some(verdict);
                                     *error_slot = verdict != crate::tui::tools::ToolOutcomeKind::Succeeded;

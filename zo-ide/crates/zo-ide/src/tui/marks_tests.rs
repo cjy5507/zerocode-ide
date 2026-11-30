@@ -23,7 +23,7 @@ fn plain(lines: &[Line]) -> Vec<String> {
 }
 
 fn finished(output: &str) -> Outcome {
-    Outcome { ok: true, declined: false, output: output.to_string(), stderr: String::new(), change: None, exit_code: None }
+    Outcome { ok: true, declined: false, not_run: false, output: output.to_string(), stderr: String::new(), change: None, exit_code: None }
 }
 
 fn read_row(name: &str) -> ToolGroup {
@@ -460,7 +460,7 @@ fn the_screens_two_turns_are_drawn_again_in_one_vocabulary() {
 }
 
 fn failed(output: &str) -> Outcome {
-    Outcome { ok: false, declined: false, output: output.to_string(), stderr: String::new(), change: None, exit_code: None }
+    Outcome { ok: false, declined: false, not_run: false, output: output.to_string(), stderr: String::new(), change: None, exit_code: None }
 }
 
 /// Finished calls as the fold takes them: `(kind, outcome)` each in a cell of

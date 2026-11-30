@@ -4891,15 +4891,24 @@ fn no_turn_number_is_given_twice_whatever_shortens_the_transcript() {
 
 #[test]
 fn a_tool_policy_verdict_is_record_metadata_in_both_histories() {
-    let message = ConversationMessage::tool_result("call", "Agent", "Keep this task inline", true)
-        .with_decline(DeclineKind::ToolPolicy);
-    let record = super::message_record(&message, 0, None).render();
+    for (kind, word) in [(DeclineKind::ToolPolicy, "tool_policy"), (DeclineKind::NotRun, "not_run")] {
+        let message = ConversationMessage::tool_result("call", "Agent", "Keep this task inline", true)
+            .with_decline(kind);
+        let record = super::message_record(&message, 0, None).render();
+        let contents = format!("{}\n{record}\n",
+            r#"{"type":"session_meta","version":1,"session_id":"fixture","created_at_ms":1,"updated_at_ms":1}"#);
+        let restored = Session::from_jsonl(&contents, None).unwrap();
+        assert_eq!(restored.messages[0].decline, Some(kind));
+        assert!(!restored.messages[0].to_json().render().contains(word));
+        let (_, archived) = super::parse_vault_line(&super::vault_record(&message, 1).render()).unwrap();
+        assert_eq!(archived.decline, Some(kind));
+        assert_eq!(archived.to_json(), message.to_json());
+    }
+    // A tool verdict names a tool-role record only.
+    let said = ConversationMessage::assistant(vec![ContentBlock::Text { text: "hi".into() }])
+        .with_decline(DeclineKind::NotRun);
+    let record = super::message_record(&said, 0, None).render();
     let contents = format!("{}\n{record}\n",
         r#"{"type":"session_meta","version":1,"session_id":"fixture","created_at_ms":1,"updated_at_ms":1}"#);
-    let restored = Session::from_jsonl(&contents, None).unwrap();
-    assert_eq!(restored.messages[0].decline, Some(DeclineKind::ToolPolicy));
-    assert!(!restored.messages[0].to_json().render().contains("tool_policy"));
-    let (_, archived) = super::parse_vault_line(&super::vault_record(&message, 1).render()).unwrap();
-    assert_eq!(archived.decline, Some(DeclineKind::ToolPolicy));
-    assert_eq!(archived.to_json(), message.to_json());
+    assert_eq!(Session::from_jsonl(&contents, None).unwrap().messages[0].decline, None);
 }

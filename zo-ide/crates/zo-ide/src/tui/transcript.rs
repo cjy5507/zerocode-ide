@@ -914,7 +914,7 @@ mod tests {
                 name: "write_file".into(),
                 input: "{\"path\":\"a.rs\"}".into(),
                 output: Some("Permission audit: active mode is read-only; required mode is workspace-write.".into()),
-                is_error: true, outcome: None,
+                is_error: true, outcome: Some(super::super::tools::ToolOutcomeKind::NotRun),
             },
             ReplayItem::ToolCall {
                 name: "edit_file".into(),

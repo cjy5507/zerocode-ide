@@ -591,6 +591,13 @@ pub enum ToolResultBody {
         /// What to do instead, in the policy's words.
         reason: String,
     },
+    /// The runtime refused the call before it ran: a permission rule or
+    /// mode, a hook, a refused or expired approval, a repetition stop, or
+    /// input that was not a JSON object. `reason` is the text the model reads.
+    NotRun {
+        /// Why the call was not run, as the model is told.
+        reason: String,
+    },
 }
 
 /// One row of a [`ToolResultBody::Todos`] checklist. Mirrors the writer's

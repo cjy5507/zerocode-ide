@@ -683,23 +683,6 @@ impl RetryKey {
     }
 }
 
-/// Whether an error result's text states that the runtime did not execute the
-/// tool (permission denial, repetition hard-stop skip, malformed JSON input,
-/// or expired approval prompt). A command with an exit code already ran.
-#[must_use]
-fn is_not_run_result(output: &str) -> bool {
-    output.contains("Permission audit:")
-        || output.contains("user denied tool '")
-        || output.contains("so the call was not run")
-        || output.contains("This call was declined")
-        || output.contains("denied by hook")
-        || output.contains("requires confirmation in prompt mode")
-        || output.contains("is outside workspace root")
-        || output.contains("are not allowed in '")
-        || output.contains("requires approval to ")
-        || output.to_ascii_lowercase().contains("the tool was not executed")
-}
-
 /// 끝난 도구 호출의 결과.
 #[derive(Debug, Clone)]
 pub struct Outcome {
@@ -707,6 +690,10 @@ pub struct Outcome {
     /// The dispatch policy declined the call: `ok` is false, but nothing
     /// failed — the cell heads it as a verdict (`ToolResultBody::Declined`).
     pub declined: bool,
+    /// The runtime refused the call before it ran (`ToolResultBody::NotRun`):
+    /// a permission rule or mode, a hook, a refused or expired approval, a
+    /// repetition stop, or input that was not a JSON object.
+    pub not_run: bool,
     /// 미리보기로 보일 출력 원문.
     pub output: String,
     /// `BashResult::stderr` when separate from `stdout`, so failed steps pick
@@ -719,29 +706,33 @@ pub struct Outcome {
 }
 
 impl ToolOutcomeKind {
-    /// Prefer an actual exit code or policy verdict to words printed by a command.
-    pub(crate) fn from_evidence(is_error: bool, declined: bool, output: &str, exit: Option<i32>) -> Self {
-        if declined { return Self::NotRun; }
+    /// Read the runtime's own marks — a call it refused before running
+    /// (`not_run`: a policy verdict or a refusal), an exit code — never the
+    /// words a result holds, which a command can print too.
+    pub(crate) fn from_evidence(is_error: bool, not_run: bool, output: &str, exit: Option<i32>) -> Self {
+        if not_run { return Self::NotRun; }
         if !is_error && exit.unwrap_or(0) == 0 { return Self::Succeeded; }
         if exit.is_some() { return Self::Failed; }
-        if output == super::strings::TOOL_CALL_INTERRUPTED { return Self::Interrupted; }
-        if is_not_run_result(output) { Self::NotRun } else { Self::Failed }
+        if output == super::strings::TOOL_CALL_INTERRUPTED { Self::Interrupted } else { Self::Failed }
     }
 
     pub(crate) fn from_body(is_error: bool, body: &ToolResultBody, output: &str) -> Self {
         let exit = match body { ToolResultBody::Bash(shell) => Some(shell.exit_code), _ => None };
-        Self::from_evidence(is_error, matches!(body, ToolResultBody::Declined { .. }), output, exit)
+        let not_run = matches!(body, ToolResultBody::Declined { .. } | ToolResultBody::NotRun { .. });
+        Self::from_evidence(is_error, not_run, output, exit)
     }
 
-    pub(crate) fn from_stored(name: &str, raw: &str, is_error: bool, declined: bool) -> Self {
-        if !declined && name.eq_ignore_ascii_case("bash") && raw.trim_start().starts_with('{') {
+    /// A saved result's class. `not_run` is the record's own mark
+    /// ([`core_types::session::DeclineKind::is_tool_verdict`]).
+    pub(crate) fn from_stored(name: &str, raw: &str, is_error: bool, not_run: bool) -> Self {
+        if !not_run && name.eq_ignore_ascii_case("bash") && raw.trim_start().starts_with('{') {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
                 if let Some(code) = runtime::message_stream::anthropic::tools::stored_bash_exit_code(&value) {
                     return Self::from_evidence(is_error, false, raw, Some(code));
                 }
             }
         }
-        Self::from_evidence(is_error, declined, raw, None)
+        Self::from_evidence(is_error, not_run, raw, None)
     }
 }
 
@@ -749,7 +740,7 @@ impl Outcome {
     /// Factual outcome class shared by the live cell, pager and turn tally.
     #[must_use]
     pub fn kind(&self) -> ToolOutcomeKind {
-        ToolOutcomeKind::from_evidence(!self.ok, self.declined, &self.output, self.exit_code)
+        ToolOutcomeKind::from_evidence(!self.ok, self.declined || self.not_run, &self.output, self.exit_code)
     }
 
     /// `RenderBlock::ToolResult` 를 결과로 옮긴다.
@@ -758,7 +749,7 @@ impl Outcome {
         let ok = !is_error
             && match body {
                 ToolResultBody::Bash(result) => result.exit_code == 0,
-                ToolResultBody::Declined { .. } => false,
+                ToolResultBody::Declined { .. } | ToolResultBody::NotRun { .. } => false,
                 _ => true,
             };
         let change = match body {
@@ -772,6 +763,7 @@ impl Outcome {
         Self {
             ok,
             declined: matches!(body, ToolResultBody::Declined { .. }),
+            not_run: matches!(body, ToolResultBody::NotRun { .. }),
             output: body_text(body),
             stderr,
             change,
@@ -2596,7 +2588,7 @@ pub fn body_text(body: &ToolResultBody) -> String {
         }
         ToolResultBody::Diff(diff) => diff_body_text(diff),
         ToolResultBody::Todos(items) => todos_body_text(items),
-        ToolResultBody::Declined { reason } => reason.trim_end_matches('\n').to_string(),
+        ToolResultBody::Declined { reason } | ToolResultBody::NotRun { reason } => reason.trim_end_matches('\n').to_string(),
     }
 }
 
@@ -4494,7 +4486,7 @@ mod row_tests {
         assert_eq!(group.step_count_with(|id| id != "ts"), 0);
         assert!(group.complete(
             "ts",
-            Outcome { ok: false, declined: false, output: "no match".to_string(), stderr: String::new(), change: None, exit_code: None }
+            Outcome { ok: false, declined: false, not_run: false, output: "no match".to_string(), stderr: String::new(), change: None, exit_code: None }
         ));
         assert_eq!(group.step_count_with(|id| id != "ts"), 1);
     }
