@@ -128,6 +128,18 @@ pub fn carrying(name: &str, arguments: Value) -> Value {
     Value::Object(wrapper)
 }
 
+// The old 'Task' spelling occurs in imported agent transcripts. In zo's
+// dispatcher the same spelling is shorthand for TaskCreate.
+const LEGACY_SUBAGENT_TASK: &str = "Task";
+
+/// Names recognized as a spawn in transcripts, hooks and the launch deny list.
+pub const SPAWN_FAMILY_TOOLS: &[&str] = &["Agent", "SpawnMultiAgent", "Workflow", LEGACY_SUBAGENT_TASK];
+
+/// Tool handlers that can actually delegate a model call in this session.
+pub fn delegation_tools() -> impl Iterator<Item = &'static str> {
+    SPAWN_FAMILY_TOOLS.iter().copied().filter(|name| *name != LEGACY_SUBAGENT_TASK)
+}
+
 /// Alias keys that are zo's own shorthand rather than another agent's name for
 /// the same tool: Claude Code's `Task` starts a sub-agent (zo's `Agent`),
 /// while zo reads `task` as `TaskCreate`.

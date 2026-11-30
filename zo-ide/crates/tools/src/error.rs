@@ -19,8 +19,8 @@ pub enum ToolError {
     #[error("execution error: {0}")]
     Execution(String),
 
-    /// The dispatch policy declined the call — a small delegated task kept
-    /// inline, an implementation model reserved for orchestration. Not a
+    /// The dispatch policy declined the call — an implementation model
+    /// reserved for orchestration, for one. Not a
     /// failure of anything: the verdict tells the model what to do instead,
     /// and the screen heads it as a verdict, not a crash.
     #[error("declined: {0}")]

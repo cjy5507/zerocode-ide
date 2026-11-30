@@ -81,7 +81,9 @@ pub use artifacts::{
     prune_artifact_files_older_than, prune_artifact_stores_under, read_artifact, store_artifact,
     ArtifactKind, ArtifactRef,
 };
-pub use context::{ForkSource, SubagentIdentity, ToolContext, TurnAgentPolicy, UserQuestionChannel};
+pub use context::{
+    ForkSource, HelperModel, SubagentIdentity, ToolContext, TurnAgentPolicy, UserQuestionChannel,
+};
 pub use dispatch::{
     bound_tool_error, bound_tool_error_text, bound_tool_output_text, enforce_permission_check,
     execute_tool,
@@ -199,9 +201,9 @@ pub use misc_tools::{
     fold_background_completions_into_input, AGENT_NOTIFICATION_EMPTY_RESULT,
 };
 pub use misc_tools::{
-    assess_agent_task, assess_turn_complexity, assess_turn_complexity_probed,
+    assess_turn_complexity_probed,
     assess_turn_deterministic, assess_turn_orchestration, assess_turn_probed,
-    decide_host_prelude, turn_has_write_intent, AgentTaskAssessment, HostPrelude,
+    decide_host_prelude, turn_has_write_intent, HostPrelude,
     AssessmentReaders, TurnOrchestrationHint, TurnProbeAssessment,
 };
 pub use misc_tools::{

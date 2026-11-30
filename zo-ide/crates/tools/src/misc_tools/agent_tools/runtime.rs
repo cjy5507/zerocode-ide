@@ -352,6 +352,17 @@ fn build_subagent_tool_executor(
     tool_executor
 }
 
+/// The route effort the provider client floors and merges by. A tier the
+/// person pinned below `ultra` (the session helper's effort) already rides
+/// as the agent's thinking budget — that tier's preset, which reads back as
+/// the tier — so the client gets none and the router's floor cannot lift it
+/// to `max`. `ultra`, which no budget reads back as, and a tier the router
+/// chose pass as they are.
+fn client_route_effort(route_effort: Option<api::EffortLevel>, route_source: Option<&str>) -> Option<api::EffortLevel> {
+    let pinned = route_source.is_some_and(super::super::smart_router::route_source_is_a_persons);
+    route_effort.filter(|effort| !pinned || *effort == api::EffortLevel::Ultra)
+}
+
 pub(super) fn build_agent_runtime(
     job: &AgentJob,
     token_history: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
@@ -365,7 +376,7 @@ pub(super) fn build_agent_runtime(
             output_tokens_total,
             job.workflow_member,
             job.thinking_budget_tokens,
-            job.route_effort,
+            client_route_effort(job.route_effort, job.manifest.route_source.as_deref()),
             job.api_concurrency,
             job.route_fallback_models.clone(),
             Some(job.cancel_signal.clone()),
@@ -592,6 +603,17 @@ mod tests {
     use crate::misc_tools::agent_tools::AgentActivityTelemetry;
     use crate::misc_tools::agent_tools::AgentOutput;
     use crate::registry::{McpPassthrough, RuntimeToolDefinition};
+
+    #[test]
+    fn a_pinned_tier_below_ultra_reaches_the_client_as_its_budget_alone() {
+        use api::EffortLevel::{Low, Ultra};
+        assert_eq!(super::client_route_effort(Some(Low), Some("pin")), None);
+        assert_eq!(super::client_route_effort(Some(Low), Some("explicit")), None);
+        assert_eq!(super::client_route_effort(Some(Ultra), Some("pin")), Some(Ultra));
+        assert_eq!(super::client_route_effort(Some(Low), Some("smart")), Some(Low));
+        assert_eq!(super::client_route_effort(Some(Low), None), Some(Low));
+        assert_eq!(super::client_route_effort(None, Some("pin")), None);
+    }
 
     fn test_passthrough() -> McpPassthrough {
         McpPassthrough::for_tests(

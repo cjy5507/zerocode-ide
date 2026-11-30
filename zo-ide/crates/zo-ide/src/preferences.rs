@@ -18,6 +18,7 @@ use crate::effort::Effort;
 pub const PREFERENCES_FILE_NAME: &str = "settings.json";
 const MODEL_KEY: &str = "model";
 const EFFORT_KEY: &str = "reasoningEffort";
+const HELPER_MODEL_KEY: &str = "helperModel";
 const WORKSPACE_TRUST_KEY: &str = "workspaceTrust";
 const TOOL_DIGEST_KEY: &str = "toolDigest";
 /// Whether the interactive front shows thinking cells (t-5872). Absent means
@@ -61,6 +62,9 @@ pub const ALWAYS_FULL_WORKSPACE_TRUST: &str = "always-full";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Preferences {
     pub model: Option<String>,
+    /// `helperModel`: the model (and effort) delegated work runs on. Absent
+    /// leaves delegation to the existing router.
+    pub helper_model: Option<tools::HelperModel>,
     pub effort: Option<Effort>,
     /// Raw `workspaceTrust` value; only [`ALWAYS_FULL_WORKSPACE_TRUST`] has
     /// meaning today. Kept as the raw string so an unrecognized value keeps
@@ -136,6 +140,17 @@ pub fn load_from_path(path: &Path) -> Preferences {
     };
 
     Preferences {
+        helper_model: object.get(HELPER_MODEL_KEY)
+            .and_then(|value| serde_json::from_value::<tools::HelperModel>(value.clone()).ok())
+            .filter(|choice| !choice.model.trim().is_empty())
+            .map(|mut choice| {
+                // zo's own effort words (`none`, `med`, any case) read as they
+                // do in `reasoningEffort`; a word zo does not know passes on.
+                choice.effort = choice.effort.map(|word| {
+                    Effort::from_token(word.trim()).map_or(word, |level| level.canonical().to_owned())
+                });
+                choice
+            }),
         model: object
             .get(MODEL_KEY)
             .and_then(Value::as_str)
@@ -559,6 +574,21 @@ mod tests {
         ));
         fs::create_dir_all(&path).expect("create test directory");
         path.join("settings.json")
+    }
+
+    #[test]
+    fn a_saved_helper_model_is_read_and_a_blank_one_is_none() {
+        let path = path("helper-load");
+        fs::write(&path, r#"{"model":"kept","helperModel":{"model":"sample/model","effort":"low"}}"#).unwrap();
+        let helper = tools::HelperModel { model: "sample/model".into(), effort: Some("low".into()) };
+        assert_eq!(load_from_path(&path).helper_model, Some(helper));
+        fs::write(&path, r#"{"helperModel":{"model":"  ","effort":null}}"#).unwrap();
+        assert_eq!(load_from_path(&path).helper_model, None);
+        for (written, read) in [("none", "off"), ("HIGH", "high"), ("med", "medium"), ("minimal", "minimal")] {
+            fs::write(&path, format!(r#"{{"helperModel":{{"model":"sample/model","effort":"{written}"}}}}"#)).unwrap();
+            let effort = load_from_path(&path).helper_model.and_then(|choice| choice.effort);
+            assert_eq!(effort.as_deref(), Some(read), "{written}");
+        }
     }
 
     #[test]

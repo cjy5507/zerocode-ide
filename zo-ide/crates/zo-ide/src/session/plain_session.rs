@@ -43,9 +43,7 @@ use crate::session_registry::{
 /// 시작 effort — zo-cli 와 동일(`High`).
 pub const DEFAULT_EFFORT: Effort = Effort::High;
 
-/// 내부 병렬 에이전트 툴. zerocode-IDE 의 오케스트레이션(원장·워커 패인)이 그
-/// 역할을 맡으므로 이 프런트엔드에서는 기본으로 끈다.
-pub const SPAWN_FAMILY_TOOLS: &[&str] = &["Agent", "SpawnMultiAgent", "Workflow", "Task"];
+pub use core_types::tool_names::SPAWN_FAMILY_TOOLS;
 
 #[must_use]
 pub fn is_spawn_family_tool(name: &str) -> bool {
@@ -931,10 +929,19 @@ impl PlainSession {
         // another session rewrites the default for NEW sessions, not this one.
         // Best-effort like the `.cwd` sidecar — a failed write only leaves the
         // next reopen on the saved default, as before records began.
-        let _ = crate::resume::write_session_selection(
-            &handle.path,
-            &selection_record(opening.model_selection, &opening.model, Some(opening.effort)),
-        );
+        // The helper model a reopened conversation had is its own, like its
+        // model; a new one opens on the saved default. A teammate or a helper
+        // session runs on what its parent gave it, so it takes none.
+        let helper = if options.parent_registry.is_some() || options.teammate_harness.is_some() {
+            None
+        } else if resumed {
+            recorded_selection.as_ref().and_then(|record| record.helper.clone())
+        } else {
+            persisted_preferences.helper_model.clone()
+        };
+        let mut record = selection_record(opening.model_selection, &opening.model, Some(opening.effort));
+        record.helper.clone_from(&helper);
+        let _ = crate::resume::write_session_selection(&handle.path, &record);
         let person_chose_the_model = opening.person_chose_the_model();
         let OpeningSelection {
             model,
@@ -1091,6 +1098,9 @@ impl PlainSession {
             runtime::memory::dreamer::automatic_dream_enabled(&cwd), now_unix_ms(),
             autonomy.limits.idle_dream_delay_secs.saturating_mul(1000),
         );
+        if let Some(inner) = runtime.try_runtime() {
+            inner.tool_executor().tool_registry().context().set_helper_model(helper);
+        }
         let session = Self {
             _held_bash_output: tasks.held_bash_output_guard(),
             invocation: crate::automation::Invocation::default(),
@@ -2553,6 +2563,11 @@ impl PlainSession {
         }
     }
 
+    /// The session's helper model for delegated work (`helperModel`), if one is set.
+    pub(crate) fn helper_model(&self) -> Option<tools::HelperModel> {
+        self.runtime.tool_executor().tool_registry().context().helper_model()
+    }
+
     /// Persist the current model and effort: as this conversation's own
     /// preferences record, which a reopen of it reads, and as the defaults
     /// the next NEW session opens with.
@@ -2560,10 +2575,9 @@ impl PlainSession {
         let effort = self.effort.unwrap_or(DEFAULT_EFFORT);
         // The conversation's record first, so a defaults file that cannot be
         // written does not also cost this conversation its own choice.
-        let recorded = crate::resume::write_session_selection(
-            &self.handle.path,
-            &selection_record(self.model_selection, &self.model, Some(effort)),
-        );
+        let mut record = selection_record(self.model_selection, &self.model, Some(effort));
+        record.helper = self.helper_model();
+        let recorded = crate::resume::write_session_selection(&self.handle.path, &record);
         crate::preferences::save(&self.model, effort)?;
         recorded?;
         Ok(())
@@ -2875,6 +2889,7 @@ impl PlainSession {
             let context = runtime.tool_executor_mut().tool_registry_mut().context();
             context.copy_workspace_checkpoint_state_from(previous_context);
             context.set_inspection_shell(previous_context.inspection_shell());
+            context.set_helper_model(previous_context.helper_model());
             context.set_person_model_pin(previous_context.person_model_pin().as_deref());
         }
         // A gateway that refused zo's recalled memory refuses it under the next

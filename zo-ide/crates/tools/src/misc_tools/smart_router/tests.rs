@@ -857,10 +857,9 @@
     /// A lane's brief is what that lane EXECUTES, not what its parent was
     /// asked for — and a brief routinely quotes the person ("the user wrote:
     /// …"). Reading the quoted sentence as this lane's own request is how one
-    /// lane of a fan-out came to believe IT was asked to fan out. The mirror
-    /// image of `assess_agent_task`, which reads the prompt and ignores the
-    /// labels: there the prompt is the only thing the child runs; here the
-    /// labels are the only thing the parent claims this child IS.
+    /// lane of a fan-out came to believe IT was asked to fan out. The prompt is
+    /// the only thing the child runs; the labels are the only thing the parent
+    /// claims this child IS.
     #[test]
     fn a_quoted_sentence_in_a_lanes_brief_is_not_that_lanes_request() {
         let quoted = infer_route_shape_evidence(&RouteEvidenceInput {
@@ -1029,30 +1028,30 @@
         );
     }
 
-    /// The whole-turn complexity entry point (`assess_turn_complexity`) must
+    /// The whole-turn complexity entry point (`assess_turn_deterministic`) must
     /// agree with the corpus-pinned per-agent classifier — it feeds the Smart
     /// dynamic effort band's per-turn floor, so a drift here would silently
     /// under- or over-think live turns.
     #[test]
-    fn assess_turn_complexity_mirrors_the_per_agent_classifier() {
-        use super::super::assess_turn_complexity;
+    fn assess_turn_deterministic_mirrors_the_per_agent_classifier() {
+        use super::super::assess_turn_deterministic;
         assert_eq!(
-            assess_turn_complexity("fix the typo in the docs"),
+            assess_turn_deterministic("fix the typo in the docs").complexity,
             RouteTaskComplexity::Trivial
         );
         assert_eq!(
-            assess_turn_complexity("이 설정값이 뭔지 알려줘"),
+            assess_turn_deterministic("이 설정값이 뭔지 알려줘").complexity,
             RouteTaskComplexity::Small
         );
         assert_eq!(
-            assess_turn_complexity("이 함수의 버그를 수정해줘"),
+            assess_turn_deterministic("이 함수의 버그를 수정해줘").complexity,
             RouteTaskComplexity::Medium
         );
         assert_eq!(
-            assess_turn_complexity("레포 전체를 훑어서 모든 모듈을 마이그레이션해줘"),
+            assess_turn_deterministic("레포 전체를 훑어서 모든 모듈을 마이그레이션해줘").complexity,
             RouteTaskComplexity::Large
         );
-        assert_eq!(assess_turn_complexity("   "), RouteTaskComplexity::Unknown);
+        assert_eq!(assess_turn_deterministic("   ").complexity, RouteTaskComplexity::Unknown);
     }
 
     #[test]
@@ -4031,7 +4030,7 @@
 #[test]
 #[ignore = "requires provider credentials; run manually"]
 fn probe_rescues_design_asks_from_the_easy_band() {
-    use super::{assess_turn_complexity, assess_turn_complexity_probed};
+    use super::{assess_turn_complexity_probed, assess_turn_deterministic};
 
     for ask in [
         "랜딩페이지 디자인 만들어줘",
@@ -4040,7 +4039,7 @@ fn probe_rescues_design_asks_from_the_easy_band() {
         "이 설정값이 뭔지 알려줘",
         "오타 고쳐줘",
     ] {
-        let deterministic = assess_turn_complexity(ask);
+        let deterministic = assess_turn_deterministic(ask).complexity;
         let probed = assess_turn_complexity_probed(ask, "claude-opus-5");
         eprintln!("LIVE {ask:?}: keyword={deterministic:?} -> probed={probed:?}");
     }
