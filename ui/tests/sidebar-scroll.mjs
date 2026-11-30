@@ -941,22 +941,36 @@ async function conversationListHolds(browser, origin, faults) {
       paintChatList();
       for (let beat = 0; beat < 3; beat += 1) await window.__PAINTED__();
       const scroller = document.getElementById("sidebar-scroll");
+      // Every write of the scroll, and whether the window counted the person as scrolling when it came.
+      window.__WRITES__ = [];
+      const own = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop");
+      Object.defineProperty(scroller, "scrollTop", {
+        configurable: true,
+        get() {
+          return own.get.call(this);
+        },
+        set(value) {
+          window.__WRITES__.push({ scrolling: sidebarScrolling() });
+          own.set.call(this, value);
+        },
+      });
       // The row the window holds: the one under the pointer when it is over the list (or the first below it), else the
-      // first whose top is in view.
-      window.__HELD_ROW__ = (point) => {
+      // first whose top is in view — a branch row, or the team's when it stands.
+      window.__HELD_ROW__ = (point, rows = "#worktrees [data-row-key]", name = "rowKey") => {
         const bounds = scroller.getBoundingClientRect();
         const line = point ? point.y : bounds.top;
-        const node = [...document.querySelectorAll("#worktrees [data-row-key]")]
+        const node = [...document.querySelectorAll(rows)]
           .find((one) => { const box = one.getBoundingClientRect(); return box.bottom > line && box.top < bounds.bottom; });
-        return node?.dataset.rowKey ?? null;
+        return node?.dataset[name] ?? null;
       };
       // One change, the held row's top and the conversation list's height read after every painted frame until the
       // window has rested — its rest (SIDEBAR_REST_MS) past the change, no scroll counted, no debt, three painted frames
-      // in a row: the furthest the row stood from where it was, where it ended, how far the list moved.
-      window.__HOLDS__ = (key, change) => new Promise((done) => {
-        const top = () => document.querySelector(`#worktrees [data-row-key="${CSS.escape(key)}"]`)?.getBoundingClientRect().top ?? null;
+      // in a row, or 3 s: the furthest the row stood from where it was, where it ended, how far the list moved, how many
+      // times the window wrote the scroll while it counted the person as scrolling, and whether it never rested.
+      window.__HOLDS__ = (key, change, row = (one) => `#worktrees [data-row-key="${CSS.escape(one)}"]`) => new Promise((done) => {
+        const top = () => document.querySelector(row(key))?.getBoundingClientRect().top ?? null;
         const tall = () => document.getElementById("chat-list").getBoundingClientRect().height;
-        const was = { top: top(), tall: tall(), scroll: scroller.scrollTop };
+        const was = { top: top(), tall: tall(), scroll: scroller.scrollTop, writes: window.__WRITES__.length };
         let worst = 0;
         let grew = 0;
         let on = true;
@@ -979,14 +993,16 @@ async function conversationListHolds(browser, origin, faults) {
           const watch = () => {
             const rested = performance.now() - from >= SIDEBAR_REST_MS && !sidebarScrolling() && sidebarDebt === 0;
             quiet = rested ? quiet + 1 : 0;
-            if (quiet < 3) {
+            const late = performance.now() - from > 3000;
+            if (quiet < 3 && !late) {
               requestAnimationFrame(watch);
               return;
             }
             on = false;
             const end = top();
             done({ worst: Math.round(worst * 10) / 10, end: end === null ? null : Math.round((end - was.top) * 10) / 10,
-              grew: Math.round(grew), scroll: Math.round(was.scroll) });
+              grew: Math.round(grew), scroll: Math.round(was.scroll),
+              mid: window.__WRITES__.slice(was.writes).filter((one) => one.scrolling).length, late, debt: sidebarDebt });
           };
           requestAnimationFrame(watch);
         });
@@ -1029,7 +1045,63 @@ async function conversationListHolds(browser, origin, faults) {
         return { key, worker, started, closed, scrolling, after };
       }, key);
     }
-    return steps;
+    // Folded (⌘B): the column is 0 px wide and the conversation list's words break a letter a line. A conversation
+    // started then holds nothing — no write of the scroll, no debt — and the scroll stands where it stood.
+    const folded = await page.evaluate(async () => {
+      const scroller = document.getElementById("sidebar-scroll");
+      const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+      setPanelFolded("sidebar", true);
+      for (let tries = 0; tries < 100 && scroller.clientWidth > 0; tries += 1) await wait(20);
+      await wait(400);
+      const list = document.getElementById("chat-list");
+      const was = { width: scroller.clientWidth, scroll: scroller.scrollTop, tall: list.getBoundingClientRect().height,
+        writes: window.__WRITES__.length };
+      const term = window.__ADD_AGENT__("/c/repo0/0", "working");
+      for (let beat = 0; beat < 3; beat += 1) await window.__PAINTED__();
+      await wait(400);
+      const seen = { width: was.width, scroll: Math.round(was.scroll), grew: Math.round(list.getBoundingClientRect().height - was.tall),
+        writes: window.__WRITES__.length - was.writes, debt: sidebarDebt, after: Math.round(scroller.scrollTop) };
+      setPanelFolded("sidebar", false);
+      for (let tries = 0; tries < 100 && scroller.clientWidth === 0; tries += 1) await wait(20);
+      await wait(400);
+      window.__CLOSE_AGENT__(term);
+      await wait(400);
+      return seen;
+    });
+    // The team stands in the scroller in the branch list's place (a coordinator sits): no windows there, so a debt the
+    // conversation list left while the person scrolled is paid by the team's own rest.
+    await page.evaluate(async () => {
+      window.__ANSWER__.coordinator_seats = () => Array.from({ length: 40 }, (_, at) => ({ run: `run-${at}`, name: `c${at}`,
+        seat: true, term: 9000 + at, held: true, generation: 1, vacated_ms: null, mail: 0, news: 0, landing: 0, batched: 0 }));
+      window.__ANSWER__.set_sidebar_view = () => null;
+      await refreshPaneLedger();
+      setSidebarView({ layout: "team" });
+      refreshSidebarTeam();
+      for (let tries = 0; tries < 100 && document.querySelectorAll("#sidebar-team > .team-row").length < 40; tries += 1) {
+        await new Promise((done) => setTimeout(done, 25));
+      }
+      for (let beat = 0; beat < 3; beat += 1) await window.__PAINTED__();
+    });
+    await page.mouse.move(view.x, view.y);
+    for (let tick = 0; tick < 6; tick += 1) {
+      await page.mouse.wheel(0, 100);
+      await page.waitForTimeout(40);
+    }
+    await page.waitForTimeout(400);
+    await page.mouse.move(view.right + 400, view.y);
+    await page.waitForTimeout(100);
+    const team = await page.evaluate(async () => {
+      const key = window.__HELD_ROW__(null, "#sidebar-team > .team-row", "teamKey");
+      const row = (one) => `#sidebar-team > [data-team-key="${CSS.escape(one)}"]`;
+      let mid = null;
+      const scrolling = await window.__HOLDS__(key, () => {
+        markSidebarScroll();
+        mid = window.__ADD_AGENT__("/c/repo0/0", "working");
+      }, row);
+      const after = await window.__HOLDS__(key, () => window.__CLOSE_AGENT__(mid), row);
+      return { key, windows: sidebarWindows.length, scrolling, after };
+    });
+    return { steps, folded, team };
   } finally {
     await page.close();
   }
@@ -1431,12 +1503,24 @@ export async function testSidebarScroll({ browser, origin, ok, engine = "chromiu
     JSON.stringify({ engine, ...short }),
   );
   const over = await conversationListHolds(browser, origin, faults);
-  const stepsHeld = Object.values(over).flatMap(({ worker, started, closed, scrolling, after }) => [worker, started, closed, scrolling, after]);
+  const stepsHeld = Object.values(over.steps).flatMap(({ worker, started, closed, scrolling, after }) => [worker, started, closed, scrolling, after]);
+  const holds = (one) => one.scroll > 0 && Math.abs(one.grew) >= 20 && Math.abs(one.worst) <= 1 && one.end !== null &&
+    Math.abs(one.end) <= 1 && one.mid === 0 && !one.late && one.debt === 0;
   ok(
-    "⑮ the branch rows in view hold, in every painted frame, while the conversation list over the scroller grows and shrinks — a worker standing there until the ledger names it, a conversation started at rest and mid-scroll, and closed — with the pointer over the list and off the sidebar",
-    Object.values(over).every((one) => one.key !== null) &&
-      stepsHeld.every((one) => one.scroll > 0 && Math.abs(one.grew) >= 20 && Math.abs(one.worst) <= 1 && one.end !== null && Math.abs(one.end) <= 1),
-    JSON.stringify({ engine, ...over }),
+    "⑮ the branch rows in view hold, in every painted frame, while the conversation list over the scroller grows and shrinks — a worker standing there until the ledger names it, a conversation started at rest and mid-scroll, and closed — with the pointer over the list and off the sidebar; no write of the scroll while the window counts the person as scrolling, and the window rests with no debt",
+    Object.values(over.steps).every((one) => one.key !== null) && stepsHeld.every(holds),
+    JSON.stringify({ engine, ...over.steps }),
+  );
+  ok(
+    "⑮ folded (⌘B, the column 0 px wide), a conversation started holds nothing: no write of the scroll, no debt, the scroll where it stood",
+    over.folded.width === 0 && over.folded.scroll > 0 && Math.abs(over.folded.grew) >= 20 && over.folded.writes === 0 &&
+      over.folded.debt === 0 && over.folded.after === over.folded.scroll,
+    JSON.stringify({ engine, ...over.folded }),
+  );
+  ok(
+    "⑮ with the team in the scroller (no branch windows), a conversation started mid-scroll holds the team's rows and its debt is paid once the person rests; closed at rest, they hold again",
+    over.team.key !== null && over.team.windows === 0 && holds(over.team.scrolling) && holds(over.team.after),
+    JSON.stringify({ engine, ...over.team }),
   );
   const cases = { first, second, bottom, cleanup, past, fling };
   const arrivals = Object.values(cases).flatMap((one) => one.held.arrivals);
