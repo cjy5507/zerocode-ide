@@ -1029,6 +1029,7 @@ fn marks_quiet_fold_edit_counts_are_not_dimmed() {
         "a".to_string(),
         ToolKind::Edit {
             path: "src/lib.rs".to_string(),
+            writes: None,
         },
     ));
     assert!(group.complete(
@@ -2517,7 +2518,7 @@ fn marks_fold_and_tool_rows_separate_failed_not_run_interrupted_and_retried() {
         (ToolKind::Command { command: "cargo test".into(), background: false }, failed("boom")),
         (ToolKind::Command { command: "cargo test".into(), background: false }, finished("ok\n")),
         (
-            ToolKind::Edit { path: "src/lib.rs".into() },
+            ToolKind::Edit { path: "src/lib.rs".into(), writes: None },
             Outcome {
                 ok: false,
                 declined: false,

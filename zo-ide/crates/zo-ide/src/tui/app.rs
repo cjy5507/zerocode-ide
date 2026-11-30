@@ -1512,7 +1512,7 @@ fn status_detail_for(kind: &ToolKind) -> String {
         // Its first line: the status is one row, and a heredoc's script is
         // the transcript's to show.
         ToolKind::Command { command, .. } => command.lines().next().unwrap_or_default().to_string(),
-        ToolKind::Edit { path } => format!("editing {path}"),
+        ToolKind::Edit { path, .. } => format!("editing {path}"),
         ToolKind::Explore(items) => items
             .first()
             .map_or_else(|| "exploring".to_string(), explored_detail),
@@ -1656,6 +1656,7 @@ fn orphan_kind(outcome: &Outcome, announced: Option<&PendingTool>) -> ToolKind {
     if let Some(change) = outcome.change.as_ref() {
         return ToolKind::Edit {
             path: change.path.clone(),
+            writes: None,
         };
     }
     announced.map_or_else(
@@ -12585,12 +12586,13 @@ mod tests {
             path: "src/probe.rs".to_string(),
             kind: ToolKind::Edit {
                 path: "src/probe.rs".to_string(),
+                writes: None,
             },
             presentation: runtime::message_stream::ToolPresentation::Persistent,
         };
 
         assert!(
-            matches!(orphan_kind(&outcome, Some(&announced)), ToolKind::Edit { path } if path == "src/probe.rs"),
+            matches!(orphan_kind(&outcome, Some(&announced)), ToolKind::Edit { path, .. } if path == "src/probe.rs"),
             "an edit result must not degrade to a generic call cell"
         );
     }
@@ -12732,7 +12734,7 @@ mod tests {
             "python3 - <<'EOF'"
         );
         assert_eq!(
-            status_detail_for(&ToolKind::Edit { path: "src/lib.rs".into() }),
+            status_detail_for(&ToolKind::Edit { path: "src/lib.rs".into(), writes: None }),
             "editing src/lib.rs"
         );
         assert_eq!(
@@ -13242,8 +13244,8 @@ mod tests {
         assert_eq!(tally.unresolved_not_run(), 0);
 
         // Unrelated success does NOT clear an earlier failure or non-execution.
-        let edit_a = RetryKey::from_tool_kind(&ToolKind::Edit { path: "src/a.rs".into() });
-        let edit_b = RetryKey::from_tool_kind(&ToolKind::Edit { path: "src/b.rs".into() });
+        let edit_a = RetryKey::from_tool_kind(&ToolKind::Edit { path: "src/a.rs".into(), writes: None });
+        let edit_b = RetryKey::from_tool_kind(&ToolKind::Edit { path: "src/b.rs".into(), writes: None });
         let read_a = RetryKey::from_tool_kind(&ToolKind::Explore(vec![Explored::Read { name: "src/a.rs:1-40".into() }]));
         let run_test = RetryKey::from_tool_kind(&ToolKind::Command { command: "cargo test".into(), background: false });
         let run_status = RetryKey::from_tool_kind(&ToolKind::Command { command: "git status".into(), background: false });
@@ -13258,7 +13260,7 @@ mod tests {
         assert_eq!(tally.retried, 0);
 
         // Matching retry resolves ONLY its own target.
-        let edit_a_dot = RetryKey::from_tool_kind(&ToolKind::Edit { path: "./src/a.rs".into() });
+        let edit_a_dot = RetryKey::from_tool_kind(&ToolKind::Edit { path: "./src/a.rs".into(), writes: None });
         tally.note_outcome(edit_a_dot, &ok);
         assert_eq!(tally.unresolved_failed(), 1, "retrying src/a.rs clears only src/a.rs");
         assert_eq!(tally.unresolved_not_run(), 1);
@@ -13430,6 +13432,34 @@ mod tests {
         let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
         assert_eq!(end.plain(), "✓ Done in 4s · 2 steps · +1 -1 · 1 retried");
         assert_eq!(end.spans[0].style.fg, Some(palette::TOOL_OK));
+
+        // Another change to the same file is not a retry of the failed one:
+        // the failure stays on the head row (PR #29 review, 🟡6).
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        ui.block(tool_call(&ids, "e3", "edit_file", &json!({"path": "src/a.rs", "old_string": "x", "new_string": "c"})));
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("e3".into()),
+            is_error: true,
+            body: format_tool_result_from_raw("edit_file", "old_string not found", true),
+        });
+        ui.block(tool_call(&ids, "e4", "edit_file", &json!({"path": "src/a.rs", "old_string": "a", "new_string": "d"})));
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("e4".into()),
+            is_error: false,
+            body: format_tool_result_from_raw("edit_file", &edited("src/a.rs"), false),
+        });
+        ui.retire_tool_cell();
+        ui.flush_fold();
+        let fold_lines: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
+        assert!(
+            fold_lines.iter().any(|l| l.contains("Worked") && l.contains("2 steps · 1 failed") && !l.contains("retried")),
+            "a different change to the same file must not clear the failure: {fold_lines:#?}"
+        );
+        let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
+        assert!(end.plain().starts_with("✗ Ended in 4s · 2 steps") && end.plain().contains("1 failed"), "{}", end.plain());
     }
 
     fn assert_marks_not_run_cancel_and_bg_outcomes() {

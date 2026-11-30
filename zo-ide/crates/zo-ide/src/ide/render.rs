@@ -1071,7 +1071,7 @@ fn preview_summary(preview: &ToolPreview, fallback: &str) -> String {
             None => path.clone(),
         },
         ToolPreview::Write { path, byte_count } => format!("{path} ({byte_count} bytes)"),
-        ToolPreview::Edit { path, hunk_count } => format!("{path} ({hunk_count} hunks)"),
+        ToolPreview::Edit { path, hunk_count, .. } => format!("{path} ({hunk_count} hunks)"),
         ToolPreview::Glob { pattern } => pattern.clone(),
         ToolPreview::Grep { pattern, path } => match path {
             Some(path) => format!("{pattern} in {path}"),

@@ -88,7 +88,10 @@ pub enum ToolKind {
     /// Read·Grep·Glob 류. 한 호출이 여러 항목을 낼 수 있다(codex `parsed`).
     Explore(Vec<Explored>),
     /// Edit·Write: an `Edit`, `Create` or `Delete` row and its diff.
-    Edit { path: String },
+    /// `writes` is the print of the text an edit writes
+    /// (`ToolPreview::Edit::writes`): what tells a retry of one change from
+    /// another change to the same file.
+    Edit { path: String, writes: Option<String> },
     /// `TodoWrite` result. `Updated Plan` with an uncapped checklist.
     Plan(Vec<TodoResultItem>),
     /// Web search/fetch activity: a `Search` row whose target is the query
@@ -173,9 +176,8 @@ impl ToolKind {
                 query: sanitize(pattern, summary),
                 path: path.as_deref().map(|path| sanitize(path, "")),
             }]),
-            ToolPreview::Write { path, .. } | ToolPreview::Edit { path, .. } => Self::Edit {
-                path: sanitize(path, summary),
-            },
+            ToolPreview::Write { path, .. } => Self::Edit { path: sanitize(path, summary), writes: None },
+            ToolPreview::Edit { path, writes, .. } => Self::Edit { path: sanitize(path, summary), writes: writes.clone() },
             ToolPreview::Search { query, fetch: true } => Self::WebFetch { url: sanitize(query, summary) },
             ToolPreview::Search { query, fetch: false } => Self::WebSearch {
                 detail: sanitize(query, summary),
@@ -384,7 +386,7 @@ impl Change {
 /// error line while leaving real command stderr (`ERROR: ...`, `HTTP 404 ...`)
 /// intact.
 fn clean_step_error(first_line: &str, kind: &ToolKind) -> String {
-    if let ToolKind::Edit { path } = kind {
+    if let ToolKind::Edit { path, .. } = kind {
         return failure_reason(first_line, path);
     }
     let mut rest = first_line.trim();
@@ -632,9 +634,12 @@ impl RetryKey {
                     Some(Self(h))
                 }
             },
-            ToolKind::Edit { path } => {
+            // One change to one file: a retry that corrected the old text
+            // writes the same new text (Aider's failed SEARCH/REPLACE block is
+            // named by its REPLACE lines); a change elsewhere in the file does not.
+            ToolKind::Edit { path, writes } => {
                 let norm = Self::normalize_path(path);
-                (!norm.is_empty()).then(|| Self::hash_parts(5, &[&norm]))
+                (!norm.is_empty()).then(|| Self::hash_parts(5, &[&norm, writes.as_deref().unwrap_or_default()]))
             }
             ToolKind::Plan(_) => Some(Self::hash_parts(6, &[])),
             ToolKind::WebSearch { detail } => Some(Self::hash_parts(7, &[detail.trim()])),
@@ -970,7 +975,7 @@ impl ToolGroup {
                         });
                     }
                 }
-                ToolKind::Edit { path } => {
+                ToolKind::Edit { path, .. } => {
                     entries.push(LiveEntry::Running {
                         spinner: glyph,
                         verb: super::strings::TOOL_EDIT.to_string(),
@@ -1064,7 +1069,7 @@ impl ToolGroup {
                     with_result(row, explored_result(item, done))
                 })
                 .collect(),
-            ToolKind::Edit { path } => {
+            ToolKind::Edit { path, .. } => {
                 let change = done.change.as_ref().filter(|_| done.ok);
                 let verb = change.map_or(TOOL_EDIT, |c| match c.verb {
                     "Added" => TOOL_CREATE,
@@ -1352,7 +1357,7 @@ impl ToolGroup {
                     tool_row(self.row_glyph(call, elapsed), verb, target, result, width)
                 })
                 .collect(),
-            ToolKind::Edit { path } => self.edit_row(call, path, width, elapsed),
+            ToolKind::Edit { path, .. } => self.edit_row(call, path, width, elapsed),
             ToolKind::Plan(items) => super::cells::plan_update_cell(items, width),
             ToolKind::WebSearch { detail } => {
                 self.web_search_lines(call, detail, width, elapsed)
@@ -2868,7 +2873,8 @@ mod tests {
     fn edits_and_other_tools_never_join_a_group() {
         let group = ToolGroup::new(bash("a", "ls"));
         assert!(!group.accepts(&ToolKind::Edit {
-            path: "a.rs".to_string()
+            path: "a.rs".to_string(),
+            writes: None,
         }));
         assert!(!group.accepts(&ToolKind::Call {
             name: "Fetch".to_string(),
@@ -2908,6 +2914,7 @@ mod tests {
             "a".to_string(),
             ToolKind::Edit {
                 path: "a.rs".to_string(),
+                writes: None,
             },
         ));
         assert_eq!(
@@ -4369,6 +4376,7 @@ mod row_tests {
             "e".to_string(),
             ToolKind::Edit {
                 path: "src/app.py".to_string(),
+                writes: None,
             },
         ));
         assert!(group.complete(
@@ -4421,7 +4429,7 @@ mod row_tests {
             })
         }
         let edit = |id: &str, path: &str| {
-            ToolCall::new(id.to_string(), ToolKind::Edit { path: path.to_string() })
+            ToolCall::new(id.to_string(), ToolKind::Edit { path: path.to_string(), writes: None })
         };
         let mut group = ToolGroup::new(edit("a", "alpha.txt"));
         group.push(edit("b", "beta.txt"));

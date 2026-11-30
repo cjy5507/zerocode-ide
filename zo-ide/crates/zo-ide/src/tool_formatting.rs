@@ -99,7 +99,7 @@ pub(crate) fn format_tool_call_start_from_preview(
         ToolPreview::Write { path, byte_count } => format!(
             "\x1b[1;32m✏️ Writing {path}\x1b[0m \x1b[2m({byte_count} bytes)\x1b[0m"
         ),
-        ToolPreview::Edit { path, hunk_count } => format!(
+        ToolPreview::Edit { path, hunk_count, .. } => format!(
             "\x1b[1;33m📝 Editing {path}\x1b[0m \x1b[2m({hunk_count} hunk{})\x1b[0m",
             if *hunk_count == 1 { "" } else { "s" }
         ),

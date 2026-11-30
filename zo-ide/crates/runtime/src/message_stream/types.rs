@@ -489,6 +489,11 @@ pub enum ToolPreview {
         path: String,
         /// Number of hunks in the edit.
         hunk_count: usize,
+        /// A stable print of the text the edit writes — its `new_string`, or
+        /// every `edits[].new_string` in order — so the screen can tell a
+        /// retry of the same change (the old text corrected) from another
+        /// change to the same file. `None` when the input names none.
+        writes: Option<String>,
     },
     /// `glob`.
     Glob {
