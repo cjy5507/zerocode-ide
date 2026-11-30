@@ -560,7 +560,7 @@ impl TurnFold {
 pub(super) enum LiveEntry {
     /// A finished call's step, and the row it was last drawn as — kept with
     /// the call, which the open cell's entries are made from again each frame.
-    Step(Step, Rc<KeptRow>),
+    Step(Rc<Step>, Rc<KeptRow>),
     Running {
         spinner: Span,
         verb: String,
@@ -570,6 +570,8 @@ pub(super) enum LiveEntry {
         kind: StepKind,
         note: Option<String>,
         tail: Vec<Line>,
+        /// The row as last drawn: a running call's changes only in its spinner.
+        kept: Rc<KeptRow>,
     },
 }
 
@@ -760,15 +762,11 @@ fn push_live_entry(
             }
             *hangs = true;
         }
-        LiveEntry::Running { spinner, verb, target, kind, note, tail } => {
-            rows.push(running_step_row(
-                spinner.clone(),
-                verb,
-                target,
-                *kind,
-                note.as_deref(),
-                width,
-            ));
+        LiveEntry::Running { spinner, verb, target, kind, note, tail, kept } => {
+            let key = (width, "", super::theme::revision(), super::ground::current());
+            rows.push(kept_running_row(kept, key, spinner, || {
+                running_step_row(spinner.clone(), verb, target, *kind, note.as_deref(), width)
+            }));
             let take = tail.len().min(max_tail);
             let skip = tail.len() - take;
             rows.extend(tail.iter().skip(skip).cloned());
@@ -797,6 +795,25 @@ fn kept_step_row(step: &Step, drawn: &KeptRow, key: RowDrawnFor) -> Line {
     STEP_ROWS_DRAWN.with(|drawn| drawn.set(drawn.get() + 1));
     let row = step_row(step, key.1, key.0);
     *drawn = Some((key, row.clone()));
+    row
+}
+
+/// A running call's row, kept as [`kept_step_row`] keeps a step's: from one
+/// frame to the next only its spinner turns, and the spinner stands second on
+/// the row ([`running_step_row`]), so a kept row takes this frame's.
+fn kept_running_row(kept: &KeptRow, key: RowDrawnFor, spinner: &Span, draw: impl FnOnce() -> Line) -> Line {
+    let mut kept = kept.borrow_mut();
+    if let Some((_, row)) = kept.as_ref().filter(|(drawn_for, _)| *drawn_for == key) {
+        let mut row = row.clone();
+        if row.spans.len() > 2 {
+            row.spans[1] = spinner.clone();
+        }
+        return row;
+    }
+    #[cfg(test)]
+    STEP_ROWS_DRAWN.with(|drawn| drawn.set(drawn.get() + 1));
+    let row = draw();
+    *kept = Some((key, row.clone()));
     row
 }
 
@@ -1579,7 +1596,17 @@ mod tests {
             let entries = group.turns_live_entries(80, Duration::ZERO);
             let _ = render_live_entries(&entries, 80, false, None);
         }
-        assert_eq!(drawn() - at, 1, "an open cell's ended call, once for five frames");
+        assert_eq!(drawn() - at, 2, "an open cell's ended call and its running one, once each for five frames");
+        let spinner = |elapsed: u64| {
+            let entries = group.turns_live_entries(80, Duration::from_millis(elapsed));
+            let rows = render_live_entries(&entries, 80, false, None);
+            let running = rows.iter().find(|row| row.plain().contains("sleep 9")).expect("the running row").clone();
+            (running.spans[1].text.clone(), running.plain().replacen(&running.spans[1].text, "", 1))
+        };
+        // Past the call's own age, so the spinner's frame is the elapsed time's.
+        let (early, early_rest) = spinner(1_000);
+        let (later, later_rest) = spinner(1_080);
+        assert!(early != later && early_rest == later_rest, "the kept running row turns its spinner: {early:?} {later:?}");
 
         // Above the viewport: let go; back in it: drawn again.
         let kept = |fold: &TurnFold, at: usize| matches!(&fold.live[at], Shown::Step(_, row) if row.borrow().is_some());
@@ -1664,6 +1691,7 @@ mod tests {
         use super::{render_live_entries, LiveEntry};
         use crate::tui::ansi::Span;
         let running = LiveEntry::Running {
+            kept: std::rc::Rc::default(),
             spinner: Span::raw("⠋"),
             verb: "Run".to_string(),
             target: "cargo test".to_string(),
@@ -1680,6 +1708,7 @@ mod tests {
         assert!(rows_4[1].ends_with("│ t2") && rows_4[3].ends_with("│ t4"), "{rows_4:#?}");
 
         let running_1 = LiveEntry::Running {
+            kept: std::rc::Rc::default(),
             spinner: Span::raw("⠋"),
             verb: "Run".to_string(),
             target: "cargo test".to_string(),
@@ -1700,9 +1729,10 @@ mod tests {
         use super::{render_live_entries, LiveEntry};
         use crate::tui::ansi::Span;
         let mut entries: Vec<LiveEntry> = (0..6)
-            .map(|i| LiveEntry::Step(step(StepKind::Read, "Read", &format!("src/f{i}.rs")), std::rc::Rc::default()))
+            .map(|i| LiveEntry::Step(std::rc::Rc::new(step(StepKind::Read, "Read", &format!("src/f{i}.rs"))), std::rc::Rc::default()))
             .collect();
         entries.push(LiveEntry::Running {
+            kept: std::rc::Rc::default(),
             spinner: Span::raw("⠋"),
             verb: "Run".to_string(),
             target: "cargo test".to_string(),
@@ -1727,9 +1757,10 @@ mod tests {
             let mut s = step(StepKind::Read, "Read", target);
             s.ok = false;
             s.error = Some("No such file".to_string());
-            LiveEntry::Step(s, std::rc::Rc::default())
+            LiveEntry::Step(std::rc::Rc::new(s), std::rc::Rc::default())
         };
         let running = |target: &str| LiveEntry::Running {
+            kept: std::rc::Rc::default(),
             spinner: Span::raw("⠋"),
             verb: "Read".to_string(),
             target: target.to_string(),
@@ -1738,7 +1769,7 @@ mod tests {
             tail: Vec::new(),
         };
         let entries = vec![
-            LiveEntry::Step(step(StepKind::Read, "Read", "old_ok.rs"), std::rc::Rc::default()),
+            LiveEntry::Step(std::rc::Rc::new(step(StepKind::Read, "Read", "old_ok.rs")), std::rc::Rc::default()),
             fail("newer_fail.rs"),
             fail("kept_fail_1.rs"),
             fail("kept_fail_2.rs"),
@@ -1763,9 +1794,10 @@ mod tests {
         use super::{render_live_entries, LiveEntry};
         use crate::tui::ansi::Span;
         let mut entries: Vec<LiveEntry> = (0..5)
-            .map(|i| LiveEntry::Step(step(StepKind::Read, "Read", &format!("src/f{i}.rs")), std::rc::Rc::default()))
+            .map(|i| LiveEntry::Step(std::rc::Rc::new(step(StepKind::Read, "Read", &format!("src/f{i}.rs"))), std::rc::Rc::default()))
             .collect();
         entries.push(LiveEntry::Running {
+            kept: std::rc::Rc::default(),
             spinner: Span::raw("⠋"),
             verb: "Run".to_string(),
             target: "cargo test".to_string(),
@@ -1777,6 +1809,7 @@ mod tests {
                 .collect(),
         });
         entries.push(LiveEntry::Running {
+            kept: std::rc::Rc::default(),
             spinner: Span::raw("⠋"),
             verb: "Run".to_string(),
             target: "git status".to_string(),

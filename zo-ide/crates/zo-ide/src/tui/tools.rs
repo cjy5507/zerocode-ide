@@ -790,10 +790,18 @@ pub struct ToolCall {
     pub done: Option<Outcome>,
     /// How long the call ran, from its announce to its result.
     pub took: Option<Duration>,
-    /// Its steps' rows as the `turns` viewport last drew them, one a step:
-    /// the open cell's entries are made again every frame, and a finished
-    /// call's rows do not change.
-    kept_rows: RefCell<Vec<std::rc::Rc<super::turns::KeptRow>>>,
+    /// What the `turns` viewport last drew of it ([`KeptCall`]): the open
+    /// cell's entries are made again every frame, and a call's rows change
+    /// only when it ends, or — while it runs — only in their spinner.
+    kept: RefCell<KeptCall>,
+}
+
+/// A call's steps once it ended, each with its row as last drawn, and the
+/// rows of its items while it runs.
+#[derive(Debug, Clone, Default)]
+struct KeptCall {
+    steps: Option<Vec<(std::rc::Rc<super::turns::Step>, std::rc::Rc<super::turns::KeptRow>)>>,
+    running: Vec<std::rc::Rc<super::turns::KeptRow>>,
 }
 
 impl ToolCall {
@@ -805,17 +813,17 @@ impl ToolCall {
             started: Instant::now(),
             done: None,
             took: None,
-            kept_rows: RefCell::default(),
+            kept: RefCell::default(),
         }
     }
 
-    /// The kept row of this call's step `at` ([`Self::kept_rows`]).
-    fn kept_row(&self, at: usize) -> std::rc::Rc<super::turns::KeptRow> {
-        let mut kept = self.kept_rows.borrow_mut();
-        while kept.len() <= at {
-            kept.push(std::rc::Rc::default());
+    /// The kept row of this running call's item `at` ([`KeptCall::running`]).
+    fn running_row(&self, at: usize) -> std::rc::Rc<super::turns::KeptRow> {
+        let mut kept = self.kept.borrow_mut();
+        while kept.running.len() <= at {
+            kept.running.push(std::rc::Rc::default());
         }
-        std::rc::Rc::clone(&kept[at])
+        std::rc::Rc::clone(&kept.running[at])
     }
 
     fn succeeded(&self) -> bool {
@@ -958,9 +966,13 @@ impl ToolGroup {
         let mut entries = Vec::new();
         for call in &self.calls {
             if call.done.is_some() {
-                for (at, step) in Self::call_steps(call).into_iter().enumerate() {
-                    entries.push(LiveEntry::Step(step, call.kept_row(at)));
-                }
+                let mut kept = call.kept.borrow_mut();
+                let steps = kept.steps.get_or_insert_with(|| {
+                    Self::call_steps(call).into_iter().map(|step| (std::rc::Rc::new(step), std::rc::Rc::default())).collect()
+                });
+                entries.extend(
+                    steps.iter().map(|(step, row)| LiveEntry::Step(std::rc::Rc::clone(step), std::rc::Rc::clone(row))),
+                );
                 continue;
             }
             let glyph = self.row_glyph(call, elapsed);
@@ -975,10 +987,11 @@ impl ToolGroup {
                         kind: StepKind::Run,
                         note,
                         tail: live_tail_with_prefix(&call.id, &under, width),
+                        kept: call.running_row(0),
                     });
                 }
                 ToolKind::Explore(items) => {
-                    for item in items {
+                    for (at, item) in items.iter().enumerate() {
                         let (verb, target) = explored_target(item);
                         entries.push(LiveEntry::Running {
                             spinner: glyph.clone(),
@@ -987,6 +1000,7 @@ impl ToolGroup {
                             kind: explored_kind(item),
                             note: None,
                             tail: Vec::new(),
+                            kept: call.running_row(at),
                         });
                     }
                 }
@@ -998,6 +1012,7 @@ impl ToolGroup {
                         kind: StepKind::Edit,
                         note: None,
                         tail: Vec::new(),
+                        kept: call.running_row(0),
                     });
                 }
                 ToolKind::WebSearch { detail } => {
@@ -1008,6 +1023,7 @@ impl ToolGroup {
                         kind: StepKind::Search,
                         note: None,
                         tail: Vec::new(),
+                        kept: call.running_row(0),
                     });
                 }
                 ToolKind::WebFetch { url } => {
@@ -1018,6 +1034,7 @@ impl ToolGroup {
                         kind: StepKind::Fetch,
                         note: None,
                         tail: Vec::new(),
+                        kept: call.running_row(0),
                     });
                 }
                 ToolKind::Call { name, detail } => {
@@ -1028,6 +1045,7 @@ impl ToolGroup {
                         kind: StepKind::Other,
                         note: None,
                         tail: Vec::new(),
+                        kept: call.running_row(0),
                     });
                 }
                 ToolKind::Spawn { .. } | ToolKind::Plan(_) | ToolKind::AgentResult { .. } => {}
@@ -1264,7 +1282,7 @@ impl ToolGroup {
         call.took = Some(call.started.elapsed());
         call.done = Some(outcome);
         // A call's rows are kept for how it ended: a second result redraws them.
-        call.kept_rows.get_mut().clear();
+        *call.kept.get_mut() = KeptCall::default();
         self.diff_cache.get_mut().clear();
         true
     }
