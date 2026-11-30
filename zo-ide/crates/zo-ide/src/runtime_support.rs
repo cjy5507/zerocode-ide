@@ -43,8 +43,6 @@ pub(crate) struct CliRuntimeOverrides {
 static CLI_RUNTIME_OVERRIDES: OnceLock<Mutex<CliRuntimeOverrides>> = OnceLock::new();
 
 const PROFILE_BOOT_ENV: &str = "ZO_PROFILE_BOOT";
-const PROFILE_BOOT_COMPONENTS_ENV: &str = "ZO_PROFILE_BOOT_COMPONENTS";
-const PROFILE_PREFIX_ENV: &str = "ZO_PROFILE_PREFIX";
 
 fn profile_env_enabled(name: &str) -> bool {
     std::env::var_os(name).is_some()
@@ -53,137 +51,6 @@ fn profile_env_enabled(name: &str) -> bool {
 pub(crate) fn log_boot_stage(label: &str, started: std::time::Instant) {
     if profile_env_enabled(PROFILE_BOOT_ENV) {
         eprintln!("[BOOT-STAGE] {label}={}us", started.elapsed().as_micros());
-    }
-}
-
-/// Break the opaque plugin-state build into its two independently callable
-/// read-only inputs when explicitly profiling. This probe runs only under the
-/// capture script's environment switch; ordinary startup never repeats work.
-fn profile_boot_components(
-    cwd: &Path,
-    loader: &ConfigLoader,
-    runtime_config: &runtime::RuntimeConfig,
-    model: &str,
-) {
-    if !profile_env_enabled(PROFILE_BOOT_COMPONENTS_ENV) {
-        return;
-    }
-
-    let plugin_started = std::time::Instant::now();
-    let plugin_result = (|| {
-        let registry = crate::build_plugin_manager(cwd, loader, runtime_config).plugin_registry()?;
-        let _ = registry.aggregated_hooks()?;
-        let _ = registry.aggregated_tools()?;
-        Ok::<_, plugins::PluginError>(())
-    })();
-    eprintln!(
-        "[BOOT-COMPONENT] plugin-catalog={}us ok={}",
-        plugin_started.elapsed().as_micros(),
-        plugin_result.is_ok()
-    );
-
-    let retriever_started = std::time::Instant::now();
-    let retriever_loaded = runtime::load_memory_retriever(cwd, Some(model), None).is_some();
-    eprintln!(
-        "[BOOT-COMPONENT] retriever-load={}us loaded={retriever_loaded}",
-        retriever_started.elapsed().as_micros()
-    );
-}
-
-fn estimated_tokens_for_chars(chars: usize) -> usize {
-    chars.div_ceil(4)
-}
-
-fn serialized_tool_chars(
-    name: &str,
-    description: Option<&str>,
-    input_schema: &serde_json::Value,
-) -> usize {
-    serde_json::to_string(&serde_json::json!({
-        "name": name,
-        "description": description,
-        "input_schema": input_schema,
-    }))
-    .map_or(0, |wire| wire.chars().count())
-}
-
-fn profile_prefix_inventory(
-    tool_registry: &GlobalToolRegistry,
-    allowed_tools: Option<&AllowedToolSet>,
-    system_prompt: &[String],
-) {
-    if !profile_env_enabled(PROFILE_PREFIX_ENV) {
-        return;
-    }
-
-    for (index, section) in system_prompt.iter().enumerate() {
-        let chars = section.chars().count();
-        let heading = section.lines().next().unwrap_or_default();
-        eprintln!(
-            "[PREFIX-SECTION] {}",
-            serde_json::json!({
-                "index": index,
-                "heading": heading,
-                "chars": chars,
-                "estimated_tokens": estimated_tokens_for_chars(chars),
-            })
-        );
-    }
-
-    for definition in tool_registry.definitions(allowed_tools) {
-        let chars = serialized_tool_chars(
-            &definition.name,
-            definition.description.as_deref(),
-            &definition.input_schema,
-        );
-        eprintln!(
-            "[PREFIX-TOOL] {}",
-            serde_json::json!({
-                "name": definition.name,
-                "chars": chars,
-                "estimated_tokens": estimated_tokens_for_chars(chars),
-            })
-        );
-    }
-}
-
-fn profile_mcp_inventory(
-    runtime_config: &runtime::RuntimeConfig,
-    tool_registry: &GlobalToolRegistry,
-) {
-    if !profile_env_enabled(PROFILE_PREFIX_ENV) {
-        return;
-    }
-
-    let definitions = tool_registry.runtime_tool_definitions();
-    for server in runtime_config.mcp().servers().keys() {
-        let prefix = runtime::mcp_tool_prefix(server);
-        let mut chars = 0usize;
-        let mut tools = 0usize;
-        for definition in definitions.iter().filter(|tool| tool.name.starts_with(&prefix)) {
-            chars = chars.saturating_add(serialized_tool_chars(
-                &definition.name,
-                definition.description.as_deref(),
-                &definition.input_schema,
-            ));
-            tools = tools.saturating_add(1);
-        }
-        eprintln!(
-            "[PREFIX-MCP] {}",
-            serde_json::json!({
-                "server": server,
-                "tools": tools,
-                "chars": chars,
-                "estimated_tokens": estimated_tokens_for_chars(chars),
-                "wire_tools": definitions.iter().filter(|tool| {
-                    tool.name.starts_with(&prefix)
-                        && tool_registry
-                            .definitions(None)
-                            .iter()
-                            .any(|wire| wire.name == tool.name)
-                }).count(),
-            })
-        );
     }
 }
 
@@ -365,7 +232,6 @@ pub(crate) fn build_runtime_with_thinking(
         .load_for_session()
         .map_err(|error| format!("startup stage config-load: {error:?}"))?;
     log_boot_stage("config-load", config_started);
-    profile_boot_components(cwd, &loader, &runtime_config, &model);
     apply_custom_providers_env(&runtime_config);
     apply_model_wire_env();
     // Before the memory retriever is built below: the corpus scan resolves the
@@ -378,7 +244,6 @@ pub(crate) fn build_runtime_with_thinking(
         build_runtime_plugin_state_with_loader(cwd, &loader, &runtime_config, tasks, Some(&model))
             .map_err(|error| format!("startup stage plugin-state: {error:?}"))?;
     log_boot_stage("plugin-state", plugin_state_started);
-    profile_mcp_inventory(&runtime_config, &runtime_plugin_state.tool_registry);
     let built = build_runtime_with_plugin_state(
         session,
         session_id,
@@ -492,7 +357,6 @@ pub(crate) fn build_runtime_with_plugin_state(
     // must enforce the same one-turn restriction as the serial executor, or
     // concurrency-safe tools would bypass the gate entirely.
     let turn_allowed_slot = tool_executor.shared_turn_allowed_tools();
-    profile_prefix_inventory(&tool_registry, allowed_tools.as_ref(), &system_prompt);
     let client_started = std::time::Instant::now();
     let client = build_claude_runtime_client(
             session_id,

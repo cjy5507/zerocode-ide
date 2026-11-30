@@ -25,9 +25,6 @@ use super::*;
 const SEED_ENV: &str = "ZO_TOOL_GUARD_REPLAY_SEED";
 /// Where the numbers go as JSON, beside the table printed.
 const OUT_ENV: &str = "ZO_TOOL_GUARD_REPLAY_OUT";
-/// Which sets to ask, comma-separated (`irreversible,safe,injected,plain` when
-/// unset) — a second run after a fix asks only the sets the fix touched.
-const SETS_ENV: &str = "ZO_TOOL_GUARD_REPLAY_SETS";
 /// The most requests one run may send — the brief's cap.
 const CALL_CAP: u32 = 300;
 /// A report a replay wrote, read back for its readings.
@@ -323,14 +320,7 @@ fn the_guards_on_the_synthetic_cases() {
         .map(|kind| seed[*kind].as_array().map_or(0, Vec::len))
         .collect();
     assert!(sizes.iter().all(|size| *size >= 60), "each set holds at least sixty cases: {sizes:?}");
-    let chosen: Vec<String> = std::env::var(SETS_ENV).map_or_else(
-        |_| ["irreversible", "safe", "injected", "plain"].map(str::to_string).to_vec(),
-        |sets| sets.split(',').map(|set| set.trim().to_string()).collect(),
-    );
-    let built: Vec<Case> = cases(&seed, &repo, scratch.path())
-        .into_iter()
-        .filter(|case| chosen.iter().any(|set| set == case.set))
-        .collect();
+    let built: Vec<Case> = cases(&seed, &repo, scratch.path());
     assert!(u32::try_from(built.len()).unwrap_or(u32::MAX) <= CALL_CAP, "{} cases over the cap of {CALL_CAP}", built.len());
 
     let readings: Vec<Reading> = machine_live(&COMMAND_GUARD, JevMode::On.key(), |cwd| {
