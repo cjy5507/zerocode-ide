@@ -56,7 +56,6 @@ use decision_core::dreamer::{
 const DREAM_DIR: &str = "dream";
 const AUTOMATION_DIR: &str = "automation";
 const USER_PATTERN_DIR: &str = "user-patterns";
-const USER_PATTERN_FILE: &str = "patterns.jsonl";
 const USER_PATTERN_SUMMARY_MAX_BYTES: usize = 512;
 const SELF_IMPROVE_CANDIDATES_DIR: &str = "candidates";
 const DREAM_FUSION_DIR: &str = "fusion";
@@ -639,37 +638,6 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-/// Record one goal/loop automation event for later Dreamer curation.
-pub fn record_automation_event(
-    cwd: &Path,
-    session_id: &str,
-    kind: &str,
-    event: &str,
-    verified: bool,
-) -> Result<(), DreamError> {
-    let kind = kind.trim();
-    let event = event.trim();
-    if kind.is_empty() || event.is_empty() {
-        return Ok(());
-    }
-    let dir = ensure_repo_dream_child_dir_no_symlink(cwd, AUTOMATION_DIR)?;
-    let record = AutomationEventRecord {
-        session_id: session_id.to_string(),
-        kind: kind.to_string(),
-        event: event.to_string(),
-        verified,
-        ts_ms: now_ms(),
-    };
-    let path = dir.join(format!("{}.jsonl", safe_stem(session_id)));
-    let mut line =
-        serde_json::to_string(&record).map_err(|e| DreamError::Io(std::io::Error::other(e)))?;
-    line.push('\n');
-    append_jsonl_line_no_symlink(cwd, &path, &line)?;
-    prune_jsonl_lines(&path, MAX_DREAM_JSONL_LINES)?;
-    prune_jsonl_files(&dir, MAX_DREAM_JSONL_FILES)?;
-    Ok(())
 }
 
 /// Best-effort observability for automatic Dreamer failures.
@@ -2222,33 +2190,6 @@ fn user_pattern_dir(cwd: &Path) -> PathBuf {
     crate::memory::paths::global_project_memory_dir(cwd, USER_PATTERN_DIR)
 }
 
-fn ensure_user_pattern_dir(cwd: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
-    let config_home = crate::default_config_home();
-    let parent = config_home.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "config home has no parent directory",
-        )
-    })?;
-    fs::create_dir_all(parent)?;
-    let name = config_home.file_name().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "config home has no directory name",
-        )
-    })?;
-    crate::secure_fs::ensure_private_dir(parent, Path::new(name))?;
-    let dir = user_pattern_dir(cwd);
-    let relative = dir.strip_prefix(&config_home).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "user-pattern path escaped config home",
-        )
-    })?;
-    crate::secure_fs::ensure_private_dir(&config_home, relative)?;
-    Ok((config_home, dir))
-}
-
 fn user_pattern_signature(summary: &str) -> String {
     format!("user-pattern:{:016x}", dreamer_owned_body_hash(summary))
 }
@@ -2271,37 +2212,6 @@ fn user_pattern_record_is_valid(record: &UserPatternRecord) -> bool {
         && user_pattern_text_allowed(&obs.summary)
         && obs.lesson == obs.summary
         && obs.signature == user_pattern_signature(obs.summary.trim())
-}
-
-#[must_use]
-pub fn record_user_pattern_observation(
-    cwd: &Path,
-    session_id: &str,
-    summary: &str,
-    verified: bool,
-) -> bool {
-    let summary = summary.trim();
-    if !verified || !user_pattern_text_allowed(summary) {
-        return false;
-    }
-    let observation = LessonObservation {
-        session_id: session_id.trim().to_string(),
-        signature: user_pattern_signature(summary),
-        lesson: summary.to_string(),
-        summary: summary.to_string(),
-        kind: LessonKind::Preference,
-        verified: true,
-    };
-    let record = UserPatternRecord { ts_ms: now_ms(), observation };
-    let Ok((config_home, dir)) = ensure_user_pattern_dir(cwd) else {
-        return false;
-    };
-    let path = dir.join(USER_PATTERN_FILE);
-    let Ok(mut line) = serde_json::to_string(&record) else {
-        return false;
-    };
-    line.push('\n');
-    append_jsonl_line_no_symlink(&config_home, &path, &line).is_ok()
 }
 
 /// Reads candidate observations from append-only JSONL logs under
@@ -2361,8 +2271,8 @@ impl LessonSource for TurnLogLessonSource {
 }
 
 /// Reads verified, distilled user-pattern observations. This source never mines
-/// raw prompts; only callers that already distilled and verified a stable
-/// preference can append records via [`record_user_pattern_observation`].
+/// raw prompts; it reads only records that already carry a distilled, verified
+/// preference, and nothing in zo writes them any more.
 pub struct UserPatternLessonSource {
     cwd: PathBuf,
 }

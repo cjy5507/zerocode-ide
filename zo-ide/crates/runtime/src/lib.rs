@@ -333,7 +333,7 @@ pub use model_router::{
 };
 pub use memory::{
     dream_at_cwd, load_lexical_memory_retriever, load_memory_retriever, maybe_auto_dream,
-    parse_memory_index, record_auto_dream_failure, record_automation_event, record_observation,
+    parse_memory_index, record_auto_dream_failure, record_observation,
     record_verified_check, render_recalled_memory_section, DreamReport, Dreamer,
     LexicalMemoryRetriever,
 };
