@@ -184,9 +184,6 @@ pub struct RenderOptions {
     /// 파싱해야 한다. 장시간 자율 실행을 다른 도구가 몰려면 안정된 어휘가
     /// 필요하고, 이것이 그 어휘다.
     pub json: bool,
-    /// 어시스턴트 라벨 재정의. `None` 이면 기본 실측 라벨(`LABEL_AGENT` = "codex")을
-    /// 사용하고, 지정되면("zo" 등) 해당 라벨을 렌더링에 사용한다.
-    pub agent_label: Option<String>,
 }
 
 /// stdin 의 정체. 패인(cooked tty)과 파이프는 에코가 있고 없고가 다르다.
@@ -212,7 +209,6 @@ impl Default for RenderOptions {
             cwd: String::new(),
             input: InputSource::Pipe,
             json: false,
-            agent_label: None,
         }
     }
 }
@@ -728,15 +724,10 @@ impl<W: Write> Renderer<W> {
         self.emit_line(text);
     }
 
-    fn agent_label(&self) -> &str {
-        self.options.agent_label.as_deref().unwrap_or(LABEL_AGENT)
-    }
-
     fn text_delta(&mut self, id: u64, text: &str, done: bool) {
         if self.open_text != Some(id) {
             self.close_segments();
-            let label = self.agent_label().to_string();
-            self.label(AGENT_FG_ITALIC, &label, true);
+            self.label(AGENT_FG_ITALIC, LABEL_AGENT, true);
             self.open_text = Some(id);
         }
         if !text.is_empty() {
