@@ -1817,7 +1817,7 @@ fn record_transcript_entry(
     item: transcript::Entry,
     budget: usize,
 ) {
-    *bytes = bytes.saturating_add(entry_bytes(&item));
+    *bytes = bytes.saturating_add(item.retained_bytes());
     items.push(item);
     // 사용자 프롬프트와 답변은 작고 목록의 뼈대라 남긴다. 부피는 도구
     // 본문이고, 사람이 이 화면을 여는 건 거의 언제나 방금 일어난 일을
@@ -1838,27 +1838,6 @@ fn record_transcript_entry(
     }
 }
 
-fn entry_bytes(item: &transcript::Entry) -> usize {
-    match item {
-        transcript::Entry::Replay(item) => item_bytes(item),
-        transcript::Entry::Reasoning(text) => text.len(),
-        transcript::Entry::Diff(view) => view.hunks.iter().flat_map(|hunk| &hunk.lines).map(|line| line.text.len()).sum(),
-    }
-}
-
-/// 한 항목이 쥔 본문 바이트 — 트랜스크립트 예산이 세는 값.
-fn item_bytes(item: &ReplayItem) -> usize {
-    match item {
-        ReplayItem::User(text) | ReplayItem::Assistant(text) => text.len(),
-        ReplayItem::AgentResult { label, body, .. } => label.len() + body.len(),
-        ReplayItem::ToolCall {
-            name,
-            input,
-            output,
-            ..
-        } => name.len() + input.len() + output.as_ref().map_or(0, String::len),
-    }
-}
 
 impl Ui {
     fn width(&self) -> usize {
@@ -3125,7 +3104,7 @@ impl Ui {
                     name,
                     input,
                     output,
-                    is_error,
+                    is_error, outcome,
                 } => {
                     // 라이브 파서와 같은 폴백이다 — 입력이 JSON 이 아니면 그
                     // 문자열 자체를 값으로 삼는다(`parser.rs` 의
@@ -3148,7 +3127,9 @@ impl Ui {
                         status: ToolCallStatus::Running,
                     });
                     if let Some(output) = output {
-                        let body = format_tool_result_from_raw(&name, &output, is_error);
+                        let body = if outcome == Some(ToolOutcomeKind::NotRun) {
+                            ToolResultBody::Declined { reason: output }
+                        } else { format_tool_result_from_raw(&name, &output, is_error) };
                         self.block(RenderBlock::ToolResult {
                             id: ids.next(),
                             tool_call_id,
@@ -3728,6 +3709,11 @@ impl Ui {
     fn open_transcript(&mut self) {
         let items = self.transcript_items.clone();
         self.transcript = Some(transcript::Transcript::from_entries(&items, self.width()).with_source(self.transcript_source.clone()));
+    }
+
+    fn open_result(&mut self) {
+        self.open_transcript();
+        if let Some(view) = &mut self.transcript { view.focus_result(); }
     }
 
     fn transcript_key(&mut self, key: KeyEvent) {
@@ -5408,6 +5394,7 @@ impl Ui {
             Some(Slash::Fork | Slash::Rename | Slash::Export) => {
                 self.deferred.push(Deferred::Slash(command.to_string()));
             }
+            Some(Slash::Result) => self.open_result(),
             Some(Slash::Find) => {
                 self.open_transcript();
                 if let Some(view) = self.transcript.as_mut() { view.find(arg); }
@@ -5770,9 +5757,8 @@ impl Ui {
                 // 결과가 붙는 자리에서 한 번만 적는다. 아직 도는 도구는 화면에
                 // 살아 있으므로 여기 없어도 사람이 못 보는 것이 아니다 —
                 // 반대로 접혀서 못 보게 되는 것이 바로 이 `body` 다.
-                let transcript_is_error = is_error
-                    || matches!(&body, ToolResultBody::Bash(result) if result.exit_code != 0)
-                    || matches!(&body, ToolResultBody::Declined { .. });
+                let raw = super::tools::body_text(&body);
+                let verdict = ToolOutcomeKind::from_body(is_error, &body, &raw);
                 self.record_transcript(ReplayItem::ToolCall {
                     name: announced
                         .as_ref()
@@ -5781,8 +5767,8 @@ impl Ui {
                         .as_ref()
                         .map_or_else(String::new, |pending| pending.detail.clone()),
                     // 셀이 접기 전의 원문 — 색도 잘라내기도 얹기 전.
-                    output: Some(super::tools::body_text(&body)),
-                    is_error: transcript_is_error,
+                    output: Some(raw),
+                    is_error: verdict != ToolOutcomeKind::Succeeded, outcome: Some(verdict),
                 });
                 self.set_status_detail(None);
                 if !is_error
@@ -6259,7 +6245,7 @@ impl Ui {
                     name: pending.name,
                     input: pending.detail,
                     output: Some(super::strings::TOOL_CALL_INTERRUPTED.to_string()),
-                    is_error: true,
+                    is_error: true, outcome: Some(ToolOutcomeKind::Interrupted),
                 });
             }
         }
@@ -6285,7 +6271,7 @@ impl Ui {
                     name: pending.name,
                     input: pending.detail,
                     output: Some(super::strings::TOOL_CALL_INTERRUPTED.to_string()),
-                    is_error: true,
+                    is_error: true, outcome: Some(ToolOutcomeKind::Interrupted),
                 });
             }
         }
@@ -6300,7 +6286,7 @@ impl Ui {
                 name: pending.name,
                 input: pending.detail,
                 output: Some(super::strings::TOOL_CALL_INTERRUPTED.to_string()),
-                is_error: true,
+                is_error: true, outcome: Some(ToolOutcomeKind::Interrupted),
             });
         }
     }
@@ -7441,6 +7427,7 @@ impl App {
                 Ok(()) => self.ui.note(SystemLevel::Info, &format!("Exported to {arg}")),
                 Err(error) => self.ui.note(SystemLevel::Error, &error),
             },
+            Some(Slash::Result) => self.ui.open_result(),
             Some(Slash::Find) => {
                 self.ui.open_transcript();
                 if let Some(view) = self.ui.transcript.as_mut() { view.find(arg); }
@@ -9129,7 +9116,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        entry_bytes, events, format_tool_result_from_raw, item_bytes, preview_summary,
+        entry_bytes, events, format_tool_result_from_raw, preview_summary,
         preview_tool_input, record_transcript_item, test_ui, transcript, BlockIdGen, RenderBlock,
         PublishedActivity, ReplayItem, ToolCallId, ToolCallStatus, AgentResultStatus, Line,
         DROPPED_BODY,
@@ -12171,7 +12158,7 @@ mod tests {
             name: "bash".to_string(),
             input: format!("call {n}"),
             output: Some(format!("BODY_{n}_").repeat(body_bytes / 8)),
-            is_error: false,
+            is_error: false, outcome: None,
         }
     }
 
@@ -12280,12 +12267,12 @@ mod tests {
         const BUDGET: usize = 64 * 1024;
         let mut items = Vec::new();
         let mut bytes = 0;
-        let unbounded: usize = (0..400).map(|n| item_bytes(&tool(n, 4096))).sum();
+        let unbounded: usize = (0..400).map(|n| transcript::item_bytes(&tool(n, 4096))).sum();
 
         for n in 0..400 {
             record_transcript_item(&mut items, &mut bytes, tool(n, 4096), BUDGET);
             assert!(
-                bytes <= BUDGET.max(item_bytes(&tool(n, 4096))),
+                bytes <= BUDGET.max(transcript::item_bytes(&tool(n, 4096))),
                 "the store must never sit above its budget (at {n}: {bytes})"
             );
         }
@@ -13028,7 +13015,7 @@ mod tests {
         assert!(!active.contains_call("search-ok"));
         assert!(matches!(
             ui.transcript_items.last(),
-            Some(transcript::Entry::Replay(ReplayItem::ToolCall { name, input, output, is_error }))
+            Some(transcript::Entry::Replay(ReplayItem::ToolCall { name, input, output, is_error, .. }))
                 if name == "ToolSearch"
                     && input == "ToolSearch select:ToolSearch"
                     && output.as_deref() == Some("matched ToolSearch")
@@ -13322,6 +13309,28 @@ mod tests {
         super::super::style::init(&crate::preferences::Preferences::default());
         assert_marks_failure_and_retry_outcomes();
         assert_marks_not_run_cancel_and_bg_outcomes();
+    }
+
+    #[test]
+    fn the_live_result_and_pager_use_the_same_policy_and_shell_evidence() {
+        use super::super::tools::ToolOutcomeKind;
+        use runtime::message_stream::{BashResult, ToolResultBody};
+        let ids = BlockIdGen::default();
+        let mut ui = test_ui();
+        let statuses = [
+            ("refused", "Agent", ToolResultBody::Declined { reason: "Keep this task inline".into() }, ToolOutcomeKind::NotRun, "└ not run Keep this task inline"),
+            ("failed", "Bash", ToolResultBody::Bash(BashResult {
+                exit_code: 7, stdout: "Permission audit: this is subprocess output".into(), stderr: String::new(), truncated: false,
+            }), ToolOutcomeKind::Failed, "└ error Permission audit:"),
+        ];
+        for (id, name, body, expected, label) in statuses {
+            ui.block(tool_call(&ids, id, name, &json!({})));
+            ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.into()), is_error: true, body });
+            assert!(matches!(ui.transcript_items.last(), Some(transcript::Entry::Replay(ReplayItem::ToolCall { outcome: Some(kind), .. })) if *kind == expected));
+            let mut pager = transcript::Transcript::from_entries(&ui.transcript_items, 100);
+            let text = pager.lines(100, 40).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
+            assert!(text.contains(label), "{text}");
+        }
     }
 
     fn assert_marks_failure_and_retry_outcomes() {

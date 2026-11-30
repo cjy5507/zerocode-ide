@@ -62,6 +62,8 @@ pub enum Slash {
     /// compaction tier sits (`ConversationRuntime::context_breakdown_report`).
     /// Read-only, so it stands beside `/status`.
     Context,
+    /// Open the latest tool result and its saved evidence.
+    Result,
     /// codex 0.157.1 `/warnings`: page through the warnings this conversation
     /// has shown (F2 opens the same viewer). Read-only, so it stands beside
     /// `/status`.
@@ -278,6 +280,7 @@ impl Slash {
         Self::Loop,
         Self::Status,
         Self::Context,
+        Self::Result,
         Self::Warnings,
         Self::Help,
         Self::Exit,
@@ -308,6 +311,7 @@ impl Slash {
             Self::Loop => "/loop",
             Self::Status => "/status",
             Self::Context => "/context",
+            Self::Result => "/result",
             Self::Warnings => "/warnings",
             Self::Help => "/help",
             Self::Exit => "/exit",
@@ -349,6 +353,7 @@ impl Slash {
             Self::Loop => "repeat a prompt on a bounded session schedule · read-only without --allow-writes unless Full Access",
             Self::Status => "model, account, limits, session and context",
             Self::Context => "what fills the context window and when it compacts",
+            Self::Result => "inspect the last tool turn and its original result",
             // codex `slash_command.rs:117`.
             Self::Warnings => "view retained warnings and diagnostic details",
             Self::Help => "show the shortcut card",
@@ -387,6 +392,7 @@ impl Slash {
                 | Self::New
                 | Self::Resume
                 | Self::Find
+                | Self::Result
                 | Self::Diff
                 | Self::Warnings
                 | Self::Copy
@@ -822,6 +828,7 @@ mod tests {
                 "/loop",
                 "/status",
                 "/context",
+                "/result",
                 "/warnings",
                 "/help",
                 "/exit",

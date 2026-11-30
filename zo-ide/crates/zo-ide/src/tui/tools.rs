@@ -687,10 +687,7 @@ impl RetryKey {
 /// tool (permission denial, repetition hard-stop skip, malformed JSON input,
 /// or expired approval prompt). A command with an exit code already ran.
 #[must_use]
-pub(super) fn is_not_run_result(output: &str, exit_code: Option<i32>) -> bool {
-    if exit_code.is_some() {
-        return false;
-    }
+fn is_not_run_result(output: &str) -> bool {
     output.contains("Permission audit:")
         || output.contains("user denied tool '")
         || output.contains("so the call was not run")
@@ -721,20 +718,38 @@ pub struct Outcome {
     pub exit_code: Option<i32>,
 }
 
+impl ToolOutcomeKind {
+    /// Prefer an actual exit code or policy verdict to words printed by a command.
+    pub(crate) fn from_evidence(is_error: bool, declined: bool, output: &str, exit: Option<i32>) -> Self {
+        if declined { return Self::NotRun; }
+        if !is_error && exit.unwrap_or(0) == 0 { return Self::Succeeded; }
+        if exit.is_some() { return Self::Failed; }
+        if output == super::strings::TOOL_CALL_INTERRUPTED { return Self::Interrupted; }
+        if is_not_run_result(output) { Self::NotRun } else { Self::Failed }
+    }
+
+    pub(crate) fn from_body(is_error: bool, body: &ToolResultBody, output: &str) -> Self {
+        let exit = match body { ToolResultBody::Bash(shell) => Some(shell.exit_code), _ => None };
+        Self::from_evidence(is_error, matches!(body, ToolResultBody::Declined { .. }), output, exit)
+    }
+
+    pub(crate) fn from_stored(name: &str, raw: &str, is_error: bool, declined: bool) -> Self {
+        if !declined && name.eq_ignore_ascii_case("bash") && raw.trim_start().starts_with('{') {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+                if let Some(code) = runtime::message_stream::anthropic::tools::stored_bash_exit_code(&value) {
+                    return Self::from_evidence(is_error, false, raw, Some(code));
+                }
+            }
+        }
+        Self::from_evidence(is_error, declined, raw, None)
+    }
+}
+
 impl Outcome {
-    /// Factual outcome class for honest display and turn tallying.
+    /// Factual outcome class shared by the live cell, pager and turn tally.
     #[must_use]
     pub fn kind(&self) -> ToolOutcomeKind {
-        if self.ok {
-            return ToolOutcomeKind::Succeeded;
-        }
-        if self.output == super::strings::TOOL_CALL_INTERRUPTED {
-            return ToolOutcomeKind::Interrupted;
-        }
-        if self.declined || is_not_run_result(&self.output, self.exit_code) {
-            return ToolOutcomeKind::NotRun;
-        }
-        ToolOutcomeKind::Failed
+        ToolOutcomeKind::from_evidence(!self.ok, self.declined, &self.output, self.exit_code)
     }
 
     /// `RenderBlock::ToolResult` 를 결과로 옮긴다.
@@ -743,6 +758,7 @@ impl Outcome {
         let ok = !is_error
             && match body {
                 ToolResultBody::Bash(result) => result.exit_code == 0,
+                ToolResultBody::Declined { .. } => false,
                 _ => true,
             };
         let change = match body {

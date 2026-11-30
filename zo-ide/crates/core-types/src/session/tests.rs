@@ -4888,3 +4888,18 @@ fn no_turn_number_is_given_twice_whatever_shortens_the_transcript() {
     }
     assert!(given.len() > 250, "the walk took {} turns", given.len());
 }
+
+#[test]
+fn a_tool_policy_verdict_is_record_metadata_in_both_histories() {
+    let message = ConversationMessage::tool_result("call", "Agent", "Keep this task inline", true)
+        .with_decline(DeclineKind::ToolPolicy);
+    let record = super::message_record(&message, 0, None).render();
+    let contents = format!("{}\n{record}\n",
+        r#"{"type":"session_meta","version":1,"session_id":"fixture","created_at_ms":1,"updated_at_ms":1}"#);
+    let restored = Session::from_jsonl(&contents, None).unwrap();
+    assert_eq!(restored.messages[0].decline, Some(DeclineKind::ToolPolicy));
+    assert!(!restored.messages[0].to_json().render().contains("tool_policy"));
+    let (_, archived) = super::parse_vault_line(&super::vault_record(&message, 1).render()).unwrap();
+    assert_eq!(archived.decline, Some(DeclineKind::ToolPolicy));
+    assert_eq!(archived.to_json(), message.to_json());
+}

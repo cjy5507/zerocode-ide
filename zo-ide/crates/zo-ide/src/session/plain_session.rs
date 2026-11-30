@@ -266,6 +266,8 @@ pub enum ReplayItem {
         input: String,
         output: Option<String>,
         is_error: bool,
+        /// Structured verdict when the source carries one, including policy declines.
+        outcome: Option<crate::tui::tools::ToolOutcomeKind>,
     },
 }
 
@@ -498,11 +500,15 @@ pub fn replay_items_from(messages: &[core_types::session::ConversationMessage]) 
                                 if let Some(ReplayItem::ToolCall {
                                     output: slot,
                                     is_error: error_slot,
-                                    ..
+                                    name, outcome, ..
                                 }) = items.get_mut(*index)
                                 {
                                     *slot = Some(output.clone());
-                                    *error_slot = *is_error;
+                                    let verdict = crate::tui::tools::ToolOutcomeKind::from_stored(
+                                        name, output, *is_error, message.decline == Some(core_types::session::DeclineKind::ToolPolicy),
+                                    );
+                                    *outcome = Some(verdict);
+                                    *error_slot = verdict != crate::tui::tools::ToolOutcomeKind::Succeeded;
                                 }
                             }
                         }
@@ -534,7 +540,7 @@ pub fn replay_items_from(messages: &[core_types::session::ConversationMessage]) 
                                 name: name.clone(),
                                 input: input.clone(),
                                 output: None,
-                                is_error: false,
+                                is_error: false, outcome: None,
                             });
                         }
                         _ => {}
@@ -3581,7 +3587,7 @@ mod replay_tests {
             vec![
                 ReplayItem::User("ls 해줘".into()),
                 ReplayItem::Assistant("확인하겠습니다.".into()),
-                ReplayItem::ToolCall { name: "bash".into(), input: "ls".into(), output: Some("hello".into()), is_error: false },
+                ReplayItem::ToolCall { name: "bash".into(), input: "ls".into(), output: Some("hello".into()), is_error: false, outcome: Some(crate::tui::tools::ToolOutcomeKind::Succeeded) },
                 ReplayItem::Assistant("hello 하나뿐입니다.".into()),
             ]
         );

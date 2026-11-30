@@ -745,6 +745,7 @@ fn handle_slash<W: Write>(
             | Slash::New
             | Slash::Resume
             | Slash::Find
+            | Slash::Result
             | Slash::Diff
             | Slash::Warnings
             | Slash::Rewind

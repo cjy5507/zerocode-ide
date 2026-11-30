@@ -49,6 +49,30 @@ pub(crate) enum Entry {
     Diff(runtime::message_stream::DiffView),
 }
 
+impl Entry {
+    pub(super) fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Replay(item) => item_bytes(item),
+            Self::Reasoning(text) => text.len(),
+            Self::Diff(view) => view.hunks.iter().flat_map(|hunk| &hunk.lines).map(|line| line.text.len()).sum(),
+        }
+    }
+}
+
+/// 한 항목이 쥔 본문 바이트 — 트랜스크립트 예산이 세는 값.
+pub(super) fn item_bytes(item: &ReplayItem) -> usize {
+    match item {
+        ReplayItem::User(text) | ReplayItem::Assistant(text) => text.len(),
+        ReplayItem::AgentResult { label, summary, body, .. } => label.len() + body.len() + summary.as_ref().map_or(0, String::len),
+        ReplayItem::ToolCall {
+            name,
+            input,
+            output,
+            ..
+        } => name.len() + input.len() + output.as_ref().map_or(0, String::len),
+    }
+}
+
 /// The transcript overlay: a pager over pre-rendered lines.
 #[derive(Debug)]
 pub(crate) struct Transcript {
@@ -129,6 +153,18 @@ impl Transcript {
     }
 
     pub(crate) fn with_title(mut self, title: &'static str) -> Self { self.title = title; self }
+
+    /// Open on the latest turn that used a tool. Put a failed tool in view
+    /// before a later unrelated success while retaining the complete evidence.
+    pub(crate) fn focus_result(&mut self) {
+        self.title = "Execution result";
+        let Some(last) = self.items.iter().rposition(|entry| matches!(entry, Entry::Replay(ReplayItem::ToolCall { .. }))) else { return };
+        let start = self.items[..last].iter().rposition(|entry| matches!(entry, Entry::Replay(ReplayItem::User(_)))).unwrap_or(0);
+        let evidence = self.items[start..=last].iter().rposition(|entry| {
+            matches!(entry, Entry::Replay(ReplayItem::ToolCall { is_error: true, .. }))
+        }).map_or(last, |at| start + at);
+        if let Some(&line) = self.entry_lines.get(evidence) { self.offset = line; }
+    }
 
     pub(crate) fn find(&mut self, query: &str) {
         self.query = query.to_string();
@@ -498,7 +534,7 @@ fn render_item(item: &Entry, width: usize, out: &mut Vec<Line>) {
             name,
             input,
             output,
-            is_error,
+            is_error, outcome,
         }) => {
             let head = Line::new(vec![
                 Span::new("• ", palette::cell_marker()),
@@ -510,16 +546,13 @@ fn render_item(item: &Entry, width: usize, out: &mut Vec<Line>) {
             // body away, so print it whole.
             match output {
                 Some(body) => {
-                    let (marker, marker_style) = if *is_error {
-                        if super::tools::is_not_run_result(body, None) {
-                            ("  └ not run ", Style::new().fg(palette::NOTICE_WARN))
-                        } else if body == super::strings::TOOL_CALL_INTERRUPTED {
-                            ("  └ interrupted ", Style::new().fg(palette::NOTICE_WARN))
-                        } else {
-                            ("  └ error ", Style::new().fg(palette::TOOL_FAIL))
-                        }
-                    } else {
-                        ("  └ ", Style::new().dim())
+                    use super::tools::ToolOutcomeKind;
+                    let kind = outcome.unwrap_or_else(|| ToolOutcomeKind::from_stored(name, body, *is_error, false));
+                    let (marker, marker_style) = match kind {
+                        ToolOutcomeKind::NotRun => ("  └ not run ", Style::new().fg(palette::NOTICE_WARN)),
+                        ToolOutcomeKind::Interrupted => ("  └ interrupted ", Style::new().fg(palette::NOTICE_WARN)),
+                        ToolOutcomeKind::Failed => ("  └ error ", Style::new().fg(palette::TOOL_FAIL)),
+                        ToolOutcomeKind::Succeeded => ("  └ ", Style::new().dim()),
                     };
                     push_body(out, Span::new(marker, marker_style), body, width, Style::new().dim());
                 }
@@ -669,12 +702,24 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn result_opens_on_the_failure_before_an_unrelated_later_success() {
+        let failed = ReplayItem::ToolCall {
+            name: "Read".into(), input: "missing.txt".into(), output: Some("missing".into()), is_error: true, outcome: None,
+        };
+        let items = [Entry::Replay(ReplayItem::User("check both".into())), Entry::Replay(failed), Entry::Replay(tool("ok"))];
+        let mut view = Transcript::from_entries(&items, 80);
+        view.focus_result();
+        assert_eq!(view.offset, view.entry_lines[1]);
+        assert_eq!(view.title, "Execution result");
+    }
+
     fn tool(output: &str) -> ReplayItem {
         ReplayItem::ToolCall {
             name: "bash".to_string(),
             input: "{\"command\":\"ls\"}".to_string(),
             output: Some(output.to_string()),
-            is_error: false,
+            is_error: false, outcome: None,
         }
     }
 
@@ -808,7 +853,7 @@ mod tests {
             name: "write_file".to_string(),
             input: "{\"path\":\"a.rs\"}".to_string(),
             output: Some(String::new()),
-            is_error: false,
+            is_error: false, outcome: None,
         }];
         let mut transcript = Transcript::new(&items, 60);
         let joined = plain_text(&transcript.lines(60, 20)).join("\n");
@@ -863,19 +908,19 @@ mod tests {
                 name: "bash".into(),
                 input: "{\"command\":\"cargo test\"}".into(),
                 output: Some("test failed\n".into()),
-                is_error: true,
+                is_error: true, outcome: None,
             },
             ReplayItem::ToolCall {
                 name: "write_file".into(),
                 input: "{\"path\":\"a.rs\"}".into(),
                 output: Some("Permission audit: active mode is read-only; required mode is workspace-write.".into()),
-                is_error: true,
+                is_error: true, outcome: None,
             },
             ReplayItem::ToolCall {
                 name: "edit_file".into(),
                 input: "{\"path\":\"b.rs\"}".into(),
                 output: None,
-                is_error: true,
+                is_error: true, outcome: None,
             },
         ];
         let mut transcript = Transcript::new(&items, 100);

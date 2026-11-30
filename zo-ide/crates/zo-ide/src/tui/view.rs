@@ -2374,6 +2374,7 @@ fn clip_newest(active: &[Line], budget: usize) -> Vec<Line> {
 /// ([`super::shortcuts::card`]), where codex prints `/keymap customize`.
 #[must_use]
 pub fn shortcut_card() -> Vec<String> {
+    let catalog_row = |command: crate::slash::Slash| format!("{:<22}{}", command.name(), command.description());
     vec![
         "/model [alias]        switch model — no alias opens the model + effort picker".to_string(),
         "/permissions <mode>   read-only · workspace-write · danger-full-access".to_string(),
@@ -2395,6 +2396,7 @@ pub fn shortcut_card() -> Vec<String> {
         "/loop [command]       bounded count · interval · file-watch loops · read-only without --allow-writes unless Full Access".to_string(),
         "/status               model · permissions · effort · session · context".to_string(),
         "/context              what fills the context window · when it compacts".to_string(),
+        catalog_row(crate::slash::Slash::Result),
         "/warnings             this conversation's warnings, one page each (F2 too)".to_string(),
         "/help                 this list          /exit  quit (Ctrl-D too)".to_string(),
         "/clear [name]         clear terminal + start a new chat".to_string(),

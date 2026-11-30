@@ -490,6 +490,9 @@ fn format_plain_text_error_result(name: &str, raw: &str) -> ToolResultBody {
 }
 
 fn format_error_value_result(name: &str, value: &Value) -> ToolResultBody {
+    if matches!(CoreTool::of(name), Some(CoreTool::Bash)) && stored_bash_exit_code(value).is_some() {
+        return ToolResultBody::Bash(format_bash_result(value));
+    }
     match value {
         Value::String(text) => format_error_text_result(name, text),
         other => format_error_text_result(name, &other.to_string()),
@@ -687,16 +690,27 @@ fn interpreted_exit_code(value: &Value) -> Option<i64> {
     })
 }
 
-/// Bash result formatter. Pure; returns the structured
-/// [`BashResult`] the TUI expects.
+/// The exit status of a shell result envelope. A plain tool error has no exit code.
 #[must_use]
-pub fn format_bash_result(value: &Value) -> BashResult {
-    let exit_code = value
+pub fn stored_bash_exit_code(value: &Value) -> Option<i32> {
+    ["stdout", "stderr", "exit_code", "exitCode", "returnCodeInterpretation"].iter()
+        .any(|key| value.get(key).is_some()).then(|| bash_exit_code(value))
+}
+
+fn bash_exit_code(value: &Value) -> i32 {
+    value
         .get("exit_code")
         .or_else(|| value.get("exitCode"))
         .and_then(Value::as_i64)
         .or_else(|| interpreted_exit_code(value))
-        .unwrap_or(0) as i32;
+        .unwrap_or(0) as i32
+}
+
+/// Bash result formatter. Pure; returns the structured
+/// [`BashResult`] the TUI expects.
+#[must_use]
+pub fn format_bash_result(value: &Value) -> BashResult {
+    let exit_code = bash_exit_code(value);
     let (mut stdout, stdout_truncated) = truncate(
         value
             .get("stdout")
