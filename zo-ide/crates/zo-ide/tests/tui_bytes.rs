@@ -1312,6 +1312,7 @@ fn bash(id: &str, command: &str) -> ToolCall {
 fn ok(output: &str) -> Outcome {
     Outcome {
         declined: false,
+        not_run: false,
         ok: true,
         output: output.to_string(),
         stderr: String::new(),

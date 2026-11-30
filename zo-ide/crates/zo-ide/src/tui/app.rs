@@ -13343,6 +13343,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // 장면 셋(실패 · 재시도 · 같은 파일의 다른 고침)이 한 묶음.
     fn assert_marks_failure_and_retry_outcomes() {
         use super::{EndRow, ReplayCut, TurnEndKind};
         use crate::tui::palette;
