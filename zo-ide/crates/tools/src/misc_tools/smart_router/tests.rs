@@ -1254,67 +1254,7 @@
     }
 
     #[test]
-    fn exec_swap_defaults_never_and_reads_the_merged_settings_overlay() {
-        let config_home = temp_config_home("exec-swap-merged-default");
-        write_settings(&config_home, &json!({"smart": {"execSwap": "always"}}));
-        let overlay = config_home.join("overlay-settings.json");
-        fs::write(
-            &overlay,
-            serde_json::to_string(&json!({"smart": {"execSwap": "never"}})).expect("json"),
-        )
-        .expect("write overlay");
-        with_config_home(&config_home, || {
-            runtime::ConfigLoader::set_cli_overrides(runtime::CliConfigOverrides {
-                settings_file: Some(overlay.clone()),
-                ..Default::default()
-            });
-            let settings = read_smart_runtime_settings().expect("merged settings");
-            assert_eq!(
-                settings.exec_swap,
-                super::settings::SmartExecSwap::Never,
-                "highest-precedence overlay must disable the swap"
-            );
-            assert_eq!(
-                super::settings::smart_exec_swap(),
-                super::settings::SmartExecSwap::Never
-            );
-            runtime::ConfigLoader::set_cli_overrides(runtime::CliConfigOverrides::default());
-            assert_eq!(
-                super::settings::smart_exec_swap(),
-                super::settings::SmartExecSwap::Always,
-                "without the overlay, explicit smart.execSwap=always must preserve the original swap behavior"
-            );
-        });
-        let _ = fs::remove_dir_all(config_home);
-
-        // Absent key → `Never`: an unconfigured session keeps the model the
-        // user chose on the leg that writes the code. `Always` relied on an
-        // escalation net that could not fire (see `SmartExecSwap::Never`).
-        let default_home = temp_config_home("exec-swap-default-never");
-        write_settings(&default_home, &json!({"smart": {}}));
-        with_config_home(&default_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.exec_swap, super::settings::SmartExecSwap::Never);
-            assert_eq!(
-                super::settings::smart_setting_defaults().exec_swap,
-                super::settings::SmartExecSwap::Never
-            );
-        });
-        let _ = fs::remove_dir_all(default_home);
-
-        // The conservative band stays reachable as an explicit opt-out: it is
-        // no longer the default, so a user who wants the reserved model to do
-        // the real coding must now say so.
-        let easy_home = temp_config_home("exec-swap-explicit-easy");
-        write_settings(&easy_home, &json!({"smart": {"execSwap": "easy"}}));
-        with_config_home(&easy_home, || {
-            assert_eq!(
-                super::settings::smart_exec_swap(),
-                super::settings::SmartExecSwap::Easy
-            );
-        });
-        let _ = fs::remove_dir_all(easy_home);
-
+    fn an_empty_deep_tier_pool_behaves_as_unset() {
         let empty_home = temp_config_home("deep-tier-models-empty");
         write_settings(&empty_home, &json!({"smart": {"deepTierModels": []}}));
         with_config_home(&empty_home, || {
@@ -1790,37 +1730,6 @@
     }
 
     #[test]
-    fn exec_swap_easy_maps_only_to_the_lowest_implementation_band() {
-        use super::settings::SmartExecSwap;
-
-        assert!(SmartExecSwap::Easy.arms_for(RouteTaskComplexity::Trivial));
-        for complexity in [
-            RouteTaskComplexity::Small,
-            RouteTaskComplexity::Medium,
-            RouteTaskComplexity::Large,
-            RouteTaskComplexity::Unknown,
-        ] {
-            assert!(!SmartExecSwap::Easy.arms_for(complexity), "{complexity:?}");
-        }
-        // The default arms every band — including the ones that carry the real
-        // work. `Easy` narrowing the swap to `Trivial` was the default until it
-        // was measured against `plan_first`, which only fires from `Medium` up:
-        // the two bands never overlapped, so the contract planned without ever
-        // handing off and implemented without ever planning.
-        for complexity in [
-            RouteTaskComplexity::Trivial,
-            RouteTaskComplexity::Small,
-            RouteTaskComplexity::Medium,
-            RouteTaskComplexity::Large,
-            RouteTaskComplexity::Unknown,
-        ] {
-            assert!(SmartExecSwap::Always.arms_for(complexity), "{complexity:?}");
-            assert!(!SmartExecSwap::Never.arms_for(complexity), "{complexity:?}");
-        }
-        assert_eq!(SmartExecSwap::default(), SmartExecSwap::Never);
-    }
-
-    #[test]
     fn headroom_penalty_threshold_is_the_default() {
         let absent = temp_config_home("headroom-absent");
         write_settings(&absent, &json!({"smart": {"enabled": true}}));
@@ -2184,9 +2093,10 @@
         let _ = fs::remove_dir_all(default_home);
     }
 
-    /// `smart.exploration`, `smart.explorationCadence` and
-    /// `smart.headroomPenaltyThreshold` are no longer read: a settings file that
-    /// still names them opens, and the router runs on the defaults.
+    /// `smart.exploration`, `smart.explorationCadence`,
+    /// `smart.headroomPenaltyThreshold` and `smart.execSwap` are no longer
+    /// read: a settings file that still names them opens, and the router runs
+    /// on the defaults.
     #[test]
     fn a_settings_file_naming_the_dropped_smart_keys_opens_on_the_defaults() {
         let home = temp_config_home("dropped-smart-keys");
@@ -2196,7 +2106,8 @@
                 "enabled": true,
                 "exploration": false,
                 "explorationCadence": 3,
-                "headroomPenaltyThreshold": 40
+                "headroomPenaltyThreshold": 40,
+                "execSwap": "always"
             }}),
         );
         with_config_home(&home, || {

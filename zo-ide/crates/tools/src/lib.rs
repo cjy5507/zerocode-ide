@@ -202,10 +202,10 @@ pub use misc_tools::{
     AssessmentReaders, TurnOrchestrationHint, TurnProbeAssessment,
 };
 pub use misc_tools::{
-    smart_deep_tier_models, smart_deep_tier_models_for, smart_exec_swap, smart_setting_defaults,
+    smart_deep_tier_models, smart_deep_tier_models_for, smart_setting_defaults,
     smart_turn_routing_and_inventory_for, smart_turn_routing_for, DeepTierModelsSetting,
     HostOrchestration, PlanShadowSettings,
-    SmartExecSwap, SmartSettingDefaults, SmartTurnRouting,
+    SmartSettingDefaults, SmartTurnRouting,
 };
 pub use misc_tools::ToolSearchOutput;
 pub use misc_tools::{

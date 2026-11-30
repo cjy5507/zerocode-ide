@@ -161,10 +161,10 @@ pub use settings::{
     JEV_MENTION_RERANK_SETTING, JEV_PATCH_REVIEW_SETTING,
     RERANK_SHADOW_SETTING,
     cache_settings_for, cache_settings_from_root, CACHE_ANCHOR_TTL_ENV,
-    smart_deep_tier_models, smart_deep_tier_models_for, smart_exec_swap, smart_setting_defaults,
+    smart_deep_tier_models, smart_deep_tier_models_for, smart_setting_defaults,
     smart_turn_routing_and_inventory_for, smart_turn_routing_for, DeepTierModelsSetting,
     HostOrchestration, PlanShadowSettings,
-    SmartExecSwap, SmartSettingDefaults, SmartTurnRouting,
+    SmartSettingDefaults, SmartTurnRouting,
     merged_settings_root,
 };
 pub use turn::{

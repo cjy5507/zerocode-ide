@@ -12,7 +12,6 @@ enum SmartClientRole {
     QuotaFallback,
     RefusalFallback,
     DeepLane,
-    Exec,
 }
 
 struct SmartTurnRouting {
@@ -25,7 +24,6 @@ struct SmartTurnRouting {
     deep_tier_only: bool,
     deep_tier_models: Vec<String>,
     exec_impl_model: Option<String>,
-    exec_swap: bool,
     plan_first: bool,
     verify_intent: RouteTaskIntent,
 }
@@ -56,7 +54,6 @@ impl SmartTurnRouting {
             exec_impl_model: contract_eligible
                 .then_some(routing.exec_impl_model)
                 .flatten(),
-            exec_swap: routing.exec_swap.arms_for(assessment.complexity),
             plan_first: matches!(
                 assessment.complexity,
                 runtime::RouteTaskComplexity::Medium | runtime::RouteTaskComplexity::Large
@@ -102,10 +99,7 @@ impl SmartTurnWiring {
                 client_for(&model, SmartClientRole::DeepLane).map(|client| (client, model))
             });
         let exec_contract = routing.exec_impl_model.map(|impl_model| ExecContract {
-            impl_client: routing
-                .exec_swap
-                .then(|| client_for(&impl_model, SmartClientRole::Exec))
-                .flatten(),
+            impl_client: None,
             impl_model,
             plan_first: routing.plan_first,
         });
@@ -298,7 +292,6 @@ pub(crate) fn install_smart_turn(
         let (named_effort, effort_band_ceiling) = match role {
             SmartClientRole::QuotaFallback | SmartClientRole::RefusalFallback => (None, None),
             SmartClientRole::DeepLane => (Some(api::EffortLevel::Xhigh), None),
-            SmartClientRole::Exec => turn_effort,
         };
         super::runtime_builder::build_smart_live_client(
             runtime,
@@ -866,7 +859,6 @@ mod tests {
                 "google-latest".to_string(),
             ],
             exec_impl_model: Some("gpt-5.6-terra".to_string()),
-            exec_swap: tools::SmartExecSwap::Always,
             orchestration: tools::HostOrchestration::Auto,
             plan: tools::PlanShadowSettings::default(),
         };
@@ -964,7 +956,7 @@ mod tests {
                 contract.impl_client.is_some(),
                 contract.plan_first,
             )),
-            Some(("gpt-5.6-terra".to_string(), true, true))
+            Some(("gpt-5.6-terra".to_string(), false, true))
         );
     }
 

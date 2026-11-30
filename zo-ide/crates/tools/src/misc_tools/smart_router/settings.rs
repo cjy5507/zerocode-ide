@@ -42,7 +42,6 @@ pub struct SmartTurnRouting {
     pub deep_tier_only: bool,
     pub deep_tier_models: Vec<String>,
     pub exec_impl_model: Option<String>,
-    pub exec_swap: SmartExecSwap,
     /// Whether the host may run a difficulty-driven pre-analysis fan-out
     /// before the model turn (`smart.orchestration`).
     pub orchestration: HostOrchestration,
@@ -127,74 +126,6 @@ impl HostOrchestration {
             Self::Auto => "auto",
             Self::ModelLed => "model",
             Self::Off => "off",
-        }
-    }
-}
-
-/// When the foreground Architect contract may swap an EXEC leg from the
-/// session model to the routed implementer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SmartExecSwap {
-    /// Swap every implementation-shaped turn: the deep session model plans and
-    /// verifies, the routed implementer writes the code. Opt-in, not the
-    /// default — see [`Self::Never`] for why.
-    Always,
-    /// Swap only the router's lowest implementation-capable complexity band,
-    /// keeping everything else on the session model. The conservative opt-out
-    /// for someone who wants the reserved model to do the real coding.
-    Easy,
-    /// Keep every EXEC leg on the session model. The default.
-    ///
-    /// `Always` used to be the default, justified by the contract carrying its
-    /// own quality net: two failed implementer attempts escalate the EXEC leg
-    /// back to the session model. That net was unreachable. Interactive turns
-    /// run `max_attempts: 2`, the attempt loop is `1..=max`, and escalation
-    /// requires `attempt > ARCHITECT_IMPL_ATTEMPTS` where that constant is
-    /// also 2 — so the escalating attempt never ran, and every
-    /// implementation-shaped turn was authored end to end by a model the
-    /// router had classified as *not* premium, whichever model the user chose.
-    ///
-    /// Swapping is a real economic win when the net works, so the mode stays;
-    /// it just no longer applies to people who never asked for it. Turn it on
-    /// with `smart.execSwap: "always"`.
-    #[default]
-    Never,
-}
-
-impl SmartExecSwap {
-    /// Parse `smart.execSwap`; absent or unrecognized values use the documented
-    /// `never` default.
-    #[must_use]
-    pub fn from_settings_value(value: Option<&Value>) -> Self {
-        match value.and_then(Value::as_str).map(str::trim) {
-            Some(value) if value.eq_ignore_ascii_case("always") => Self::Always,
-            Some(value) if value.eq_ignore_ascii_case("easy") => Self::Easy,
-            _ => Self::Never,
-        }
-    }
-
-    /// Stable `smart.execSwap` settings value — the exact inverse of
-    /// [`Self::from_settings_value`], so a writer of the setting and its
-    /// reader can never drift apart on spelling.
-    #[must_use]
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Always => "always",
-            Self::Easy => "easy",
-            Self::Never => "never",
-        }
-    }
-
-    /// Whether this mode arms the implementer client for the classified turn.
-    #[must_use]
-    pub fn arms_for(self, complexity: RouteTaskComplexity) -> bool {
-        match self {
-            Self::Always => true,
-            // `Trivial` is the classifier's lowest implementation-capable
-            // band (write intent is checked separately by the host). `Small`
-            // is the next graded band, so it intentionally stays native.
-            Self::Easy => complexity == RouteTaskComplexity::Trivial,
-            Self::Never => false,
         }
     }
 }
@@ -305,10 +236,6 @@ pub(super) struct SmartRuntimeSettings {
     /// `RoutePolicyContext::policy` so the implementation gate and the
     /// Verifier ladder enforce the contract on every smart-routed spawn.
     pub policy: SmartPolicy,
-    /// When the foreground deep gate may swap EXEC legs to the routed
-    /// implementer (`smart.execSwap`, default `always`). This does not affect
-    /// spawn routing or verifier selection.
-    pub exec_swap: SmartExecSwap,
     /// `smart.classifierFallback`: `off`, `ask` (the default) or `auto` — see
     /// [`runtime::ClassifierFallback`]. A word that is none of them reads as
     /// the default, like every other malformed smart value.
@@ -595,9 +522,6 @@ pub struct SmartSettingDefaults {
     /// Default `smart.policy` (`Architect` — the role-separation contract is
     /// the live default; `classic` opts out).
     pub policy: SmartPolicy,
-    /// Default `smart.execSwap` (`never` — see [`SmartExecSwap::Never`] for
-    /// why `always` was demoted).
-    pub exec_swap: SmartExecSwap,
     /// Default `smart.orchestration` (`auto`).
     pub orchestration: HostOrchestration,
 }
@@ -621,7 +545,6 @@ pub fn smart_setting_defaults() -> SmartSettingDefaults {
         ),
         headroom_penalty_threshold: DEFAULT_HEADROOM_PENALTY_THRESHOLD,
         policy: SmartPolicy::Architect,
-        exec_swap: SmartExecSwap::Never,
         orchestration: HostOrchestration::Auto,
     }
 }
@@ -716,8 +639,6 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
     let learned_specialty =
         LearnedSpecialtyMode::from_settings_value(smart.and_then(|smart| smart.get("learnedSpecialty")));
     let policy = SmartPolicy::from_settings_value(smart.and_then(|smart| smart.get("policy")));
-    let exec_swap =
-        SmartExecSwap::from_settings_value(smart.and_then(|smart| smart.get("execSwap")));
     let orchestration = HostOrchestration::from_settings_value(
         smart.and_then(|smart| smart.get("orchestration")),
     );
@@ -756,7 +677,6 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
         learned_specialty,
         headroom_penalty_threshold: DEFAULT_HEADROOM_PENALTY_THRESHOLD,
         policy,
-        exec_swap,
         classifier_fallback,
         orchestration,
         plan,
@@ -916,13 +836,6 @@ pub fn cache_settings_from_root(root: Option<&Value>) -> api::CacheSettings {
     }
 }
 
-/// The foreground Architect EXEC-swap policy from merged
-/// [`runtime::ConfigLoader`] settings, so project and `--settings` overlays
-/// participate. A loader failure keeps EXEC native.
-#[must_use]
-pub fn smart_exec_swap() -> SmartExecSwap {
-    read_smart_runtime_settings().map_or(SmartExecSwap::Never, |settings| settings.exec_swap)
-}
 
 /// Ordered Architect PLAN/VERIFY pool from merged [`runtime::ConfigLoader`]
 /// settings. A load failure keeps the built-in safety pool.
@@ -998,7 +911,6 @@ pub(super) fn smart_turn_routing_with(
             deep_tier_only: false,
             deep_tier_models: effective_deep_tier_models(&[], false, main_model, inventory),
             exec_impl_model: None,
-            exec_swap: SmartExecSwap::Never,
             // No readable settings: the host never spawns on its own, and
             // the shadow scorer stays quiet too.
             orchestration: HostOrchestration::ModelLed,
@@ -1037,7 +949,6 @@ pub(super) fn smart_turn_routing_with(
         deep_tier_only,
         deep_tier_models,
         exec_impl_model,
-        exec_swap: settings.exec_swap,
         orchestration: settings.orchestration,
         plan: settings.plan,
     }
