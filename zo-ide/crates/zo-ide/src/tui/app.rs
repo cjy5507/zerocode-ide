@@ -9120,7 +9120,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        entry_bytes, events, format_tool_result_from_raw, preview_summary,
+        events, format_tool_result_from_raw, preview_summary,
         preview_tool_input, record_transcript_item, test_ui, transcript, BlockIdGen, RenderBlock,
         PublishedActivity, ReplayItem, ToolCallId, ToolCallStatus, AgentResultStatus, Line,
         DROPPED_BODY,
@@ -12331,7 +12331,7 @@ mod tests {
         for n in 0..60 {
             record_transcript_item(&mut items, &mut bytes, tool(n, 4096), BUDGET);
         }
-        let live: usize = items.iter().map(entry_bytes).sum();
+        let live: usize = items.iter().map(transcript::Entry::retained_bytes).sum();
         assert_eq!(
             bytes, live,
             "the running counter must equal what the list actually holds"
