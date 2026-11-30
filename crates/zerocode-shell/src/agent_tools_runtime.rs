@@ -723,6 +723,11 @@ pub(super) fn leader_worktree(env: &[(String, String)]) -> Option<PathBuf> {
     pane_worktree(env).filter(|path| path.is_dir())
 }
 
+/// The same launch base for planning a worker and for spawning one.
+fn split_checkout(state: &AppState, leader_env: &[(String, String)]) -> PathBuf {
+    leader_worktree(leader_env).unwrap_or_else(|| state.active_root())
+}
+
 /// The checkout a pane was launched into, whether or not it still stands.
 ///
 /// The same read as [`leader_worktree`] without the `is_dir` filter, because
@@ -1469,6 +1474,29 @@ impl agent_teams::Host for TeamWindow {
             .or_else(|| seated_worktree(&state, term).map(PathBuf::from))
     }
 
+    fn worker_destination(&self, leader: TermId) -> Option<PathBuf> {
+        let state = self.app.state::<AppState>();
+        let env = state.team_envs().get(&leader).cloned()?;
+        Some(split_checkout(&state, &env))
+    }
+
+    fn agent_pane_terms(&self) -> Vec<u32> {
+        self.app
+            .state::<AppState>()
+            .agent_terms()
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    fn agent_cwd(&self, term: TermId) -> Option<PathBuf> {
+        self.app
+            .state::<AppState>()
+            .pane_cwds()
+            .get(&term)
+            .map(PathBuf::from)
+    }
+
     fn shell_in_front(&self, term: TermId) -> bool {
         shell_in_front_of(&self.app.state::<AppState>(), term)
     }
@@ -1542,7 +1570,12 @@ impl agent_teams::Host for TeamWindow {
         // read the window's active workspace, which is the very answer the
         // paragraph above rules out. The leader's own environment carries the
         // tree it was started in, so the honest answer was already in hand.
-        let seated = leader_worktree(&leader_env).unwrap_or_else(|| state.active_root());
+        let seated = || {
+            worker_host
+                .as_ref()
+                .and_then(|ask| ask.leader_checkout.clone())
+                .unwrap_or_else(|| split_checkout(&state, &leader_env))
+        };
         /* A `--worktree` worker gets a fresh checkout of the leader's own
          * repository, cut by the same machinery as the automations' per-run
          * checkouts — the person's workspace-creation preferences included —
@@ -1563,12 +1596,12 @@ impl agent_teams::Host for TeamWindow {
         let placed = placement.clone();
         let recorded_own = worker_host.as_ref().is_some_and(|ask| ask.in_worktree);
         let (isolated, root) = match placement {
-            agent_teams::WorkerHostPlacement::Inherited => (None, seated),
+            agent_teams::WorkerHostPlacement::Inherited => (None, seated()),
             agent_teams::WorkerHostPlacement::New(name) => {
                 let prefs = load_settings_for_boot(state.settings())
                     .document
                     .workspace_creation_prefs;
-                match worker_worktree(&seated, &name, &prefs) {
+                match worker_worktree(&seated(), &name, &prefs) {
                     Ok((orchestrator, path)) => {
                         let isolated = IsolatedWorkerCheckout { orchestrator, path };
                         let root = isolated.path.clone();
@@ -1666,6 +1699,25 @@ impl agent_teams::Host for TeamWindow {
         // pointer route and the acknowledgement transport below are each the
         // table's answer, not a name this door knows.
         let caps = named.and_then(zerocode_core::agent_capabilities);
+        let launches = &crate::conversation_wake::PANE_LAUNCHES;
+        let opening = if worker_host.as_ref().is_some_and(|ask| ask.check_checkout) {
+            // The window can open a teamless terminal alongside this split.
+            // Check and register the new launch under the same lock it uses.
+            match launches.opening_checked(term, named, &root, |current| {
+                crate::orchestration::peer_room::checkout_beside_during_spawn(
+                    self, &root, from_term, current,
+                )
+                .and_then(|checkout| checkout.refusal(None, ""))
+            }) {
+                Ok(opening) => Some(opening),
+                Err(reason) => {
+                    carry_worker_start_refusal(token, worker_surface, &reason);
+                    return None;
+                }
+            }
+        } else {
+            named.map(|agent| launches.opening(term, Some(agent), &root))
+        };
         // A Codex teammate may share the mirror with workers from another
         // blocking team task, or with a worker from a previous window during
         // restart. Keep its inter-process launch lease alive through the PTY
@@ -1873,8 +1925,6 @@ impl agent_teams::Host for TeamWindow {
             (None, None)
         };
         let previous_pane_token = agent_teams::remember_pane_token(team, pane, token.to_string());
-        let opening = named
-            .map(|agent| crate::conversation_wake::PANE_LAUNCHES.opening(term, Some(agent), &root));
         if let Some(session) = worker_host.as_ref().and_then(|ask| ask.session.clone()) {
             state.pane_sessions().insert(term, session);
         }

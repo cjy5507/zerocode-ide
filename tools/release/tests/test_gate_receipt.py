@@ -246,8 +246,13 @@ class ReceiptTests(unittest.TestCase):
                 self.args.timeout = 0.1 if label == "timeout" else 10
                 ledger = FakeLedger()
                 result = self.produce(ledger)
-                self.assertEqual(result["outcome"], outcome)
-                self.assertEqual(result["tests"], count)
+                # The timeout's one "unknown" on CI (11-18) has two orders behind it that the
+                # outcome alone cannot tell apart: the reader still running a second after the
+                # kill (rc -9, a second or more) or the child ending by itself before the
+                # producer looked at the clock again (rc 0, ten seconds or more).
+                seen = {key: ledger.metadata[key] for key in ("rc", "durationMs")}
+                self.assertEqual(result["outcome"], outcome, seen)
+                self.assertEqual(result["tests"], count, seen)
 
     def test_source_changes_during_execution_are_not_hidden_by_rc_zero(self):
         self.args.command = [sys.executable, "-c",

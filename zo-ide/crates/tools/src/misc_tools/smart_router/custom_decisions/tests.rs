@@ -770,7 +770,7 @@ fn a_read_only_command_asks_nothing_and_writes_no_row() {
     machine_words(&words(Some(JevMode::On.key())), &mock.base_url, |cwd| {
         keep(&yes_no("Cleanup", Point::BeforeCommand), JevMode::On);
         let guard = ToolGuardJudge::at(cwd);
-        let commands = ["git status", "ls -la crates && git log --oneline -3", "grep -rn guard zo-ide | head"];
+        let commands = ["ls -la crates && wc -l Cargo.toml", "grep -rn guard zo-ide | head"];
         for (id, command) in commands.iter().enumerate() {
             assert!(!asks_about(command), "{command}: today's rule proves it read-only");
             let id = id.to_string();

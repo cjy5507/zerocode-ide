@@ -24,7 +24,8 @@ pub use self::allow_always_narrow::{
     NarrowedRule,
 };
 pub use self::mcp_edit::{
-    remove_mcp_server, trust_mcp_server, untrust_mcp_server, write_mcp_server, McpEdit,
+    refuse_trust_where_no_record_counts, remove_mcp_server, trust_mcp_server,
+    untrust_mcp_server, write_mcp_server, McpEdit,
 };
 pub use self::mcp_secrets::{
     mcp_literal_secrets, move_mcp_literal_to_reference, persons_own_literal_secrets,
@@ -2668,6 +2669,15 @@ impl RuntimeConfig {
     #[must_use]
     pub fn persons_own_json(&self) -> JsonValue {
         JsonValue::Object(self.persons_own.clone())
+    }
+
+    /// Whether the person's own documents ([`Self::persons_own_json`]) turn
+    /// the plugin `plugin_id` on — `enabledPlugins` or `plugins.enabled` —
+    /// not a project's, which a repository writes (t-132606).
+    #[must_use]
+    pub fn person_enabled_plugin(&self, plugin_id: &str) -> bool {
+        parse_optional_plugin_config(&self.persons_own_json())
+            .is_ok_and(|plugins| plugins.enabled_plugins.get(plugin_id) == Some(&true))
     }
 
     #[must_use]

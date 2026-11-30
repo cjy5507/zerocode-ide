@@ -71,7 +71,7 @@ async fn a_hook_acknowledges_only_context_it_successfully_forwards() {
                 .env(env_var::WORKTREE_ID, &temp)
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             if let Some(value) = std::env::var_os("SYSTEMROOT") { command.env("SYSTEMROOT", value); }
-            let mut child = command.spawn().unwrap();
+            let mut child = command.spawn_alone().unwrap();
             if broken_output { drop(child.stdout.take()); }
             child.stdin.take().unwrap().write_all(br#"{"hook_event_name":"UserPromptSubmit","session_id":"s-receipt","prompt":"continue"}"#).unwrap();
             child.wait_with_output().unwrap()
@@ -142,7 +142,7 @@ fn antigravity_status_install_does_not_deny_tools_with_an_empty_decision() {
                     .args(["-c", command])
                     .env_clear()
                     .stdin(Stdio::null())
-                    .output()
+                    .output_alone()
                     .expect("installed hook");
                 assert!(output.status.success());
                 let reply = serde_json::from_slice(&output.stdout).expect("reply");
@@ -152,6 +152,41 @@ fn antigravity_status_install_does_not_deny_tools_with_an_empty_decision() {
                 );
             }
         }
+    }
+}
+
+/// Every child this binary starts, it starts under this lock (t-136471).
+///
+/// On macOS std makes a pipe with `pipe()` and marks its ends close-on-exec
+/// only after it, so a child another test starts in between keeps them. One
+/// can be the write end of a hook script's stdin: the script's `cat` then
+/// waits for that other test's child to end, and the hook's time counts it.
+static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// [`Command::spawn`] and [`Command::output`], each started under
+/// [`SPAWNING`].
+trait SpawnAlone {
+    fn spawn_alone(&mut self) -> std::io::Result<std::process::Child>;
+    fn output_alone(&mut self) -> std::io::Result<std::process::Output>;
+}
+
+impl SpawnAlone for Command {
+    fn spawn_alone(&mut self) -> std::io::Result<std::process::Child> {
+        let _alone = SPAWNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.spawn()
+    }
+
+    /// As `output` does, the child gets no stdin and both outputs are read.
+    /// The lock is let go once the child has started, so no other test's
+    /// start waits for this child to end.
+    fn output_alone(&mut self) -> std::io::Result<std::process::Output> {
+        self.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn_alone()?
+            .wait_with_output()
     }
 }
 
@@ -168,7 +203,7 @@ fn run_script(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_alone()
         .expect("spawn hook script");
     child
         .stdin
@@ -683,7 +718,7 @@ async fn a_live_bridge_answers_the_tmux_shim_and_refuses_a_stranger() {
                 // must not leak into the child fixture.
                 .env_remove(zerocode_core::agent_teams::TEAM_PANE_VAR)
                 .env("TMUX_PANE", "%1")
-                .output()
+                .output_alone()
                 .expect("sh")
         })
     };

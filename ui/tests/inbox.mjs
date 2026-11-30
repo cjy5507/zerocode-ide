@@ -144,6 +144,18 @@ export async function testInbox(browser, origin, standBackend, ok) {
   });
   ok("the status bar says 답할 일 7 — the same number, before any tab opens", owed.shown && owed.words === "답할 일 7", JSON.stringify(owed));
 
+  // The same answer in another language (I-audit1129-8): the inbox repaints only when its
+  // answer changes, so the language change has to repaint the line itself. Back to Korean
+  // after, for the words the rest of this suite reads.
+  const owedEn = await page.evaluate(async () => {
+    await setLocale("en", { refresh: false, persist: false });
+    const row = document.getElementById("sb-owed");
+    const seen = { words: row?.querySelector("#sb-owed-words")?.textContent ?? null, label: row?.getAttribute("aria-label") ?? null };
+    await setLocale("ko", { refresh: false, persist: false });
+    return seen;
+  });
+  ok("in English the same line says 7 to answer", owedEn.words === "7 to answer" && owedEn.label === "7 waiting on you — open the inbox", JSON.stringify(owedEn));
+
   // One screen from the start to the answer sent (the old road crossed three: sidebar card,
   // task board, the answer box). A screen is the active tab; its changes are counted.
   const screens = await page.evaluate(() => {
@@ -664,9 +676,9 @@ export async function testInbox(browser, origin, standBackend, ok) {
     document.querySelector('.inbox-view:not([hidden]) .inbox-tab[data-inbox-tab="all"]').click();
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "A", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
     const pressed = document.querySelector('.inbox-view:not([hidden]) .inbox-tab[aria-pressed="true"]');
-    return { tab: pressed?.dataset.inboxTab ?? null, modal: !document.getElementById("action-hub-scrim")?.hidden };
+    return { tab: pressed?.dataset.inboxTab ?? null };
   });
-  ok("the 주의 필요 chord opens the inbox on 막힘, not the old modal", chord.tab === "blocked" && chord.modal === false, JSON.stringify(chord));
+  ok("the 주의 필요 chord opens the inbox on 막힘", chord.tab === "blocked", JSON.stringify(chord));
 
   // 100 letters, median of nine. Gated: the worst case, where every letter's words changed
   // (a minute turned, or the ledger moved them all). Reported: the steady repaint, where the

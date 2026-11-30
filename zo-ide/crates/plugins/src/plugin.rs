@@ -48,6 +48,21 @@ pub struct ExternalPlugin {
     pub(crate) commands: Vec<PluginCommandManifest>,
 }
 
+impl PluginDefinition {
+    /// The same plugin, its copy marked as one that came with an install
+    /// record ([`PluginMetadata::install_record`]).
+    #[must_use]
+    pub(crate) fn with_install_record(mut self) -> Self {
+        let metadata = match &mut self {
+            Self::Builtin(plugin) => &mut plugin.metadata,
+            Self::Bundled(plugin) => &mut plugin.metadata,
+            Self::External(plugin) => &mut plugin.metadata,
+        };
+        metadata.install_record = true;
+        self
+    }
+}
+
 pub trait Plugin {
     fn metadata(&self) -> &PluginMetadata;
     fn hooks(&self) -> &PluginHooks;

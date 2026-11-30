@@ -59,8 +59,7 @@ pub use config::{
 #[allow(unused_imports)]
 pub use compaction::auto_compaction_threshold_from_env_or_model;
 pub use deep_gate::{
-    bash_result_exited_zero, detect_check_command, read_only_bash_allow_rules,
-    take_verifier_calibration_events,
+    bash_result_exited_zero, detect_check_command, take_verifier_calibration_events,
     DeepGateConfig, DeepMode, DeepOutcome, ExecContract, VerifierCalibrationEvent,
     AUTO_RETRY_MARKER, DEEP_EXEC_MARKER, DEEP_PLAN_MARKER, DEEP_VERIFY_MARKER,
 };
@@ -548,7 +547,9 @@ fn agent_notification_text(notification: &AgentNotification) -> String {
 /// model verbatim in the `tool_result`; the on-screen banner keeps only the
 /// first sentence so an expected-mode denial (e.g. `bash` in read-only) reads
 /// as one calm line instead of a multi-line warning wall. `/permissions`
-/// remains the discoverable inspection path and is appended as a short hint.
+/// remains the discoverable inspection path and is appended as a short hint —
+/// but not to a refusal of the architect PLAN/VERIFY phase, which no
+/// permission change lifts (t-132606).
 fn denial_banner(tool_name: &str, reason: &str) -> String {
     let tool_name = core_types::tool_names::wire_tool_name(tool_name);
     let first = reason
@@ -558,7 +559,11 @@ fn denial_banner(tool_name: &str, reason: &str) -> String {
         .trim()
         .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
     let head = if first.is_empty() { reason } else { first };
-    format!("denied '{tool_name}': {head} \u{00b7} /permissions")
+    if crate::permissions::PhaseRefusal::named_in(reason).is_some() {
+        format!("denied '{tool_name}': {head}")
+    } else {
+        format!("denied '{tool_name}': {head} \u{00b7} /permissions")
+    }
 }
 
 /// Classify a denied call for the transcript without changing the full,
@@ -566,7 +571,9 @@ fn denial_banner(tool_name: &str, reason: &str) -> String {
 /// skip: show one quiet hint per turn, then suppress repeats. Hook blocks,
 /// explicit user denials, and other exceptional reasons remain warnings. A
 /// skip an unattended run's hold made names the hold and the way past it,
-/// not `/permissions`, which cannot lift it (t-117004).
+/// not `/permissions`, which cannot lift it (t-117004); a skip the architect
+/// PLAN/VERIFY phase made names the phase, which runs read-only whatever the
+/// session's mode, and no permission change lifts it either (t-132606).
 fn permission_denial_notice(
     tool_name: &str,
     reason: &str,
@@ -586,6 +593,9 @@ fn permission_denial_notice(
             || !prelude.contains(&format!("requires {required} permission"))
         {
             return None;
+        }
+        if crate::permissions::PhaseRefusal::named_in(reason).is_some() {
+            return Some(crate::permissions::PhaseRefusal::skipped_line(tool_name, required));
         }
         Some(crate::permissions::ReadOnlyHold::named_in(reason).map_or_else(
             || format!("{active} mode skipped '{tool_name}' (needs {required}) \u{00b7} /permissions"),
@@ -1112,6 +1122,10 @@ pub struct ConversationRuntime<C, T> {
     /// read at the start of the next); consumed by
     /// [`Self::install_turn_budget_continuation_reminder`].
     budget_closer_pending: bool,
+    /// The files this turn's own file tools wrote, as each tool left it — the
+    /// only files the spec-literal gate may rewrite (t-132606). Started over
+    /// with each turn; kept only while the gate is on.
+    turn_writes: turn_end::TurnWrites,
     /// When set, the tool the agent must call before the turn can end (workflow
     /// 8c). After the natural loop, if the agent has not called it, `run_turn`
     /// forces one final turn with `tool_choice = Tool { name }` so a schema
@@ -1983,6 +1997,7 @@ where
             heuristic_stop_nudges: 0,
             progress_marker_at_last_signal: 0,
             budget_closer_pending: false,
+            turn_writes: turn_end::TurnWrites::default(),
             structured_output_tool: None,
             deep_gate: None,
             workspace_cwd: None,
@@ -2369,15 +2384,14 @@ where
         // several legs; the returned summary is the last leg's, so re-derive the
         // turn total here (cumulative is monotonic within this runtime instance).
         let turn_base_output = self.usage_tracker.cumulative_usage().output_tokens;
-        // The files this turn's own tools edited, over every Stop-loop leg —
+        // The files this turn's own tools write, over every Stop-loop leg —
         // the only files the spec-literal gate may rewrite.
-        let mut edited = Vec::new();
+        self.turn_writes = turn_end::TurnWrites::default();
         let result = loop {
             let (mut summary, followup) = match self.run_turn_once(input, &mut prompter, loop_count) {
                 Ok(value) => value,
                 Err(error) => break Err(error),
             };
-            turn_end::add_edited_files(&mut edited, &summary);
             match followup {
                 Some(followup) if loop_count < self.max_stop_loops => {
                     loop_count += 1;
@@ -2391,8 +2405,11 @@ where
                     // (deterministic — a model repair only fixes the casing ~50%
                     // of the time, measured).
                     if self.spec_literal_gate_runs() {
-                        let root = std::env::current_dir().unwrap_or_default();
-                        let patched = turn_end::spec_literal_autopatch(&original, &edited, &root);
+                        let root = self.file_tool_root();
+                        let live = self.tool_executor.live_permission_mode();
+                        let writable = || turn_end::still_writes(live.as_deref());
+                        let written = self.turn_writes.take();
+                        let patched = turn_end::spec_literal_autopatch(&original, &written, &root, &writable);
                         if !patched.is_empty() {
                             eprintln!("[zo] {}", turn_end::spec_literal_patched_note(&patched));
                         }
@@ -3400,6 +3417,8 @@ where
                         // The seats beside a result know a call by the tool
                         // that ran: the one a wrapper carried.
                         let told_name = ToldCall::of(&p.tool_name, p.effective_input.as_ref()).name.into_owned();
+                        // The files its own tool wrote, before any hook speaks.
+                        self.note_file_writes(&told_name, &output, is_error);
                         // Kept before any hook merges text into it: the patch
                         // review seat reads the tool's own envelope (t-6203).
                         let reviewed = (!is_error && self.reviews_edits_of(&told_name))

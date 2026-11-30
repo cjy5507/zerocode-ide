@@ -51,20 +51,23 @@ fn blocks_sudo_write_in_read_only() {
     ));
 }
 
+/// No git verb is on the read-only list (t-132606): the refusal names git.
 #[test]
 fn blocks_git_push_in_read_only() {
     assert!(matches!(
         validate_read_only("git push origin main", PermissionMode::ReadOnly),
-        ValidationResult::Block { reason } if reason.contains("push")
+        ValidationResult::Block { reason } if reason.contains("'git'")
     ));
 }
 
+/// No git verb is on the read-only list (t-132606): a read-only session
+/// asks about `git status` like any other command it cannot prove.
 #[test]
-fn allows_git_status_in_read_only() {
-    assert_eq!(
+fn blocks_git_status_in_read_only() {
+    assert!(matches!(
         validate_read_only("git status", PermissionMode::ReadOnly),
-        ValidationResult::Allow
-    );
+        ValidationResult::Block { .. }
+    ));
 }
 
 #[test]
@@ -1138,13 +1141,11 @@ fn rm_recursive_force_warning_fires_on_genuine_recursive_deletes() {
 #[test]
 fn required_mode_for_command_downgrades_provably_read_only_commands() {
     for cmd in [
-        "git log --oneline -50",
-        "git status --short",
         "grep -r 'pattern' .",
         "ls -la",
         "echo '=== status ==='",
         "find . -name '*.rs'",
-        "git log --oneline -50 && echo '=== status ===' && git status --short",
+        "ls -la && echo '=== status ===' && grep -c x a.txt",
     ] {
         assert_eq!(
             required_mode_for_command(cmd),
@@ -1167,8 +1168,11 @@ fn required_mode_for_command_keeps_full_access_for_unprovable_commands() {
         "find . -fprintf /tmp/list '%p\\n'",
         "find . -okdir echo {} \\;",
         // A safe-looking first segment must not mask a mutating later one.
-        "git log --oneline && rm notes.txt",
+        "ls -la && rm notes.txt",
         "ls -la | tee out.txt",
+        // No git verb is on the read-only list (t-132606).
+        "git log --oneline -50",
+        "git status --short",
     ] {
         assert_eq!(
             required_mode_for_command(cmd),
@@ -1184,8 +1188,9 @@ fn required_mode_for_command_keeps_full_access_for_unprovable_commands() {
 /// `zerocode-orc send/ask/check` — goes through the bash tool, so the shapes
 /// the ledger's preamble asks for must stay provably read-only: a read-only
 /// worker that cannot report is one the ledger only ever hears as
-/// `went_quiet: never_spoke`. The read-only list holds these verbs for that
-/// (`zerocode-orc` in the core's `read_list`, t-132606); this pin keeps them
+/// `went_quiet: never_spoke`. They write the ledger, so the read-only list
+/// does not prove them; the report rule lets a read-only session run them by
+/// name (the core's `read_only_or_report`, t-132606). This pin keeps them
 /// there across classifier changes.
 #[test]
 fn ledger_reporting_verbs_stay_provably_read_only() {

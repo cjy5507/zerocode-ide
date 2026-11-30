@@ -199,7 +199,7 @@ pub(super) fn a_run(host: &dyn Host, leader: u32, name: &str) -> (String, String
     (team, run)
 }
 
-/// One worker summoned into that run with `launch` (agent, model, effort),
+/// One worker summoned into the shared checkout with `launch` (agent, model, effort),
 /// and — unless `session` is `None` — the conversation it reported. Answers
 /// the task, the worker and the terminal its pane holds.
 pub(super) fn a_worker(
@@ -214,7 +214,7 @@ pub(super) fn a_worker(
     let started: serde_json::Value = serde_json::from_str(&say(
         host,
         team,
-        &format!("worker-start {launch} --task {task}"),
+        &format!("worker-start {launch} --task {task} --shared"),
     ))
     .expect("a worker");
     let worker = started["workerId"]

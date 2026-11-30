@@ -2,16 +2,27 @@
 //! may use and still be proven read-only. Anything not listed — a program, a
 //! verb, an option — is not proven, however harmless it looks: a list of what
 //! writes is never complete (`python x.py`, `make`, `curl -T`, `git config`,
-//! `find -fprint`), a list of what only reads can be checked. Shaped like the
-//! inspection shell's table (zo's `bash_validation::inspection`), which reads
-//! git's options by the lists kept here.
+//! `find -fprint`), a list of what only reads can be checked.
+//!
+//! No git verb is on it (the person's call, 2026-11-28): whatever the verb,
+//! the configuration git reads — the system's, the person's, the
+//! repository's — and the attributes a repository carries name programs git
+//! runs on its own (an fsmonitor hook, a `clean` filter on every file `git
+//! status` compares, a signature program behind `log.showSignature`), and
+//! `git status` rewrites the index. A git command is asked like any other.
+//!
+//! The inspection shell (zo's `bash_validation::inspection`) has a table of
+//! its own, shaped like this one, and reads git's options by the lists kept
+//! here ([`git_read_options`], [`GIT_CONSTRAINED`]).
 
 /// How the words after a listed program (and its verb) are read.
 #[derive(Clone, Copy)]
 enum Reading {
-    /// Getopt options: short ones may be clustered (`-la`), a value-taking
-    /// one carries the rest of its cluster as its value (`-d,`, `-n5`), a
-    /// bare count (`-20`) is a number, and `--` ends the options.
+    /// Getopt options, read in order: short ones may be clustered (`-la`), a
+    /// value-taking one takes the rest of its cluster as its value (`-d,`,
+    /// `-n5`) or, ending it, the next word whatever it holds (`-e -x`), a bare
+    /// count (`-20`) is a number, and a `--` that is no option's value ends
+    /// the options — `rg -e -- --pre=x` still reads `--pre=x` as an option.
     Flags,
     /// Every option a whole word of its own: `find`'s `-name`, `-maxdepth`.
     /// A number with a sign (`-mtime -1`, `-size -10k`) is a value.
@@ -22,37 +33,58 @@ enum Reading {
 
 #[derive(Clone, Copy)]
 enum Rule {
-    /// `git status`, `log`, `diff`, `show`: [`git_read_options`].
-    GitRead,
-    /// `git branch` listing: [`branch_query`].
-    GitBranch,
-    /// `git remote` reading: [`remote_query`].
-    GitRemote,
     /// `sed -n '<N>p'`: [`sed_prints_lines`].
     SedPrint,
     /// `uniq` on its input: [`uniq_reads_its_input`].
     UniqInput,
+    /// `zerocode-orc check` that only reads: [`ledger_check_reads`].
+    LedgerCheck,
+    /// `zerocode-orc run-current`: no word but `--run`.
+    LedgerRun,
 }
 
 impl Rule {
     fn holds(self, args: &[&str]) -> bool {
         match self {
-            Self::GitRead => git_read_options(args),
-            Self::GitBranch => branch_query(args),
-            Self::GitRemote => remote_query(args),
             Self::SedPrint => sed_prints_lines(args),
             Self::UniqInput => uniq_reads_its_input(args),
+            Self::LedgerCheck => ledger_check_reads(args),
+            Self::LedgerRun => ledger_flags(args, &[]).is_some(),
         }
     }
+
+    /// Whether the rule reads a word as an option's value ([`LEDGER_VALUES`]):
+    /// there a word the shell may turn into several, or none, moves every
+    /// word after it out of the place the rule read it in.
+    fn takes_values(self) -> bool {
+        matches!(self, Self::LedgerCheck | Self::LedgerRun)
+    }
+}
+
+/// One word of a simple command as the shell hands it over — none of it
+/// filled in at run time — with what the shell may still make of it.
+#[derive(Clone, Copy)]
+pub(super) struct Arg<'a> {
+    pub(super) text: &'a str,
+    /// It starts with an unquoted `*`, `?`, `[` or `{`: one of the words the
+    /// shell turns it into may start with `-`.
+    pub(super) glob: bool,
+    /// It holds an unquoted `*`, `?`, `[` or `{` anywhere: the shell may turn
+    /// it into several words, or none.
+    pub(super) splits: bool,
 }
 
 struct Query {
     program: &'static str,
     subcommand: Option<&'static str>,
     /// Every option it may carry: `--long` (read by its name before `=`),
-    /// `-x` (a short one), or `-name` (a whole word, [`Reading::Words`]).
+    /// `-x` (a short one), or `-name` (a whole word, [`Reading::Words`]). A
+    /// long one that takes a value ends in `=` — written `--long value`, it
+    /// takes the next word — and in `==` when it takes two (`jq --arg NAME
+    /// VALUE`).
     options: &'static [&'static str],
-    /// The short options whose value is the rest of their cluster.
+    /// The short options that take a value: the rest of their cluster, or the
+    /// next word when nothing of the cluster is left.
     values: &'static str,
     reading: Reading,
     /// Some option it is not listed with writes a file or runs a program, so
@@ -145,34 +177,34 @@ const LS: &[&str] = &[
     "--all",
     "--almost-all",
     "--author",
-    "--block-size",
+    "--block-size=",
     "--classify",
     "--color",
     "--directory",
     "--dereference",
     "--file-type",
-    "--format",
+    "--format=",
     "--full-time",
     "--group-directories-first",
-    "--hide",
+    "--hide=",
     "--human-readable",
-    "--ignore",
+    "--ignore=",
     "--ignore-backups",
-    "--indicator-style",
+    "--indicator-style=",
     "--inode",
     "--literal",
     "--no-group",
     "--numeric-uid-gid",
     "--quote-name",
-    "--quoting-style",
+    "--quoting-style=",
     "--recursive",
     "--reverse",
     "--si",
     "--size",
-    "--sort",
-    "--time",
-    "--time-style",
-    "--width",
+    "--sort=",
+    "--time=",
+    "--time-style=",
+    "--width=",
 ];
 const CAT: &[&str] = &[
     "-A",
@@ -199,8 +231,8 @@ const HEAD: &[&str] = &[
     "-q",
     "-v",
     "-z",
-    "--bytes",
-    "--lines",
+    "--bytes=",
+    "--lines=",
     "--quiet",
     "--silent",
     "--verbose",
@@ -217,14 +249,14 @@ const TAIL: &[&str] = &[
     "-s",
     "-v",
     "-z",
-    "--bytes",
+    "--bytes=",
     "--follow",
-    "--lines",
-    "--pid",
+    "--lines=",
+    "--pid=",
     "--quiet",
     "--retry",
     "--silent",
-    "--sleep-interval",
+    "--sleep-interval=",
     "--verbose",
     "--zero-terminated",
 ];
@@ -255,8 +287,8 @@ const STAT: &[&str] = &[
     "-x",
     "--dereference",
     "--file-system",
-    "--format",
-    "--printf",
+    "--format=",
+    "--printf=",
     "--terse",
 ];
 const GREP: &[&str] = &[
@@ -293,36 +325,36 @@ const GREP: &[&str] = &[
     "-w",
     "-x",
     "-z",
-    "--after-context",
+    "--after-context=",
     "--basic-regexp",
-    "--before-context",
+    "--before-context=",
     "--binary",
-    "--binary-files",
+    "--binary-files=",
     "--byte-offset",
     "--color",
     "--colour",
-    "--context",
+    "--context=",
     "--count",
     "--dereference-recursive",
-    "--devices",
-    "--directories",
-    "--exclude",
-    "--exclude-dir",
-    "--exclude-from",
+    "--devices=",
+    "--directories=",
+    "--exclude=",
+    "--exclude-dir=",
+    "--exclude-from=",
     "--extended-regexp",
-    "--file",
+    "--file=",
     "--files-with-matches",
     "--files-without-match",
     "--fixed-strings",
     "--ignore-case",
-    "--include",
+    "--include=",
     "--initial-tab",
     "--invert-match",
-    "--label",
+    "--label=",
     "--line-buffered",
     "--line-number",
     "--line-regexp",
-    "--max-count",
+    "--max-count=",
     "--no-filename",
     "--no-ignore-case",
     "--no-messages",
@@ -331,7 +363,7 @@ const GREP: &[&str] = &[
     "--perl-regexp",
     "--quiet",
     "--recursive",
-    "--regexp",
+    "--regexp=",
     "--silent",
     "--text",
     "--with-filename",
@@ -377,38 +409,38 @@ const RG: &[&str] = &[
     "-x",
     "-0",
     "-.",
-    "--after-context",
-    "--before-context",
+    "--after-context=",
+    "--before-context=",
     "--byte-offset",
     "--case-sensitive",
-    "--color",
-    "--colors",
+    "--color=",
+    "--colors=",
     "--column",
-    "--context",
+    "--context=",
     "--count",
     "--count-matches",
     "--crlf",
-    "--encoding",
-    "--file",
+    "--encoding=",
+    "--file=",
     "--files",
     "--files-with-matches",
     "--files-without-match",
     "--fixed-strings",
     "--follow",
-    "--glob",
+    "--glob=",
     "--heading",
     "--hidden",
-    "--iglob",
+    "--iglob=",
     "--ignore-case",
-    "--ignore-file",
+    "--ignore-file=",
     "--invert-match",
     "--json",
     "--line-number",
     "--line-regexp",
-    "--max-columns",
-    "--max-count",
-    "--max-depth",
-    "--max-filesize",
+    "--max-columns=",
+    "--max-count=",
+    "--max-depth=",
+    "--max-filesize=",
     "--multiline",
     "--multiline-dotall",
     "--no-config",
@@ -425,18 +457,18 @@ const RG: &[&str] = &[
     "--pcre2",
     "--pretty",
     "--quiet",
-    "--regexp",
-    "--replace",
+    "--regexp=",
+    "--replace=",
     "--smart-case",
-    "--sort",
-    "--sortr",
+    "--sort=",
+    "--sortr=",
     "--stats",
     "--text",
-    "--threads",
+    "--threads=",
     "--trim",
-    "--type",
+    "--type=",
     "--type-list",
-    "--type-not",
+    "--type-not=",
     "--unrestricted",
     "--vimgrep",
     "--with-filename",
@@ -520,13 +552,13 @@ const CUT: &[&str] = &[
     "-n",
     "-s",
     "-z",
-    "--bytes",
-    "--characters",
+    "--bytes=",
+    "--characters=",
     "--complement",
-    "--delimiter",
-    "--fields",
+    "--delimiter=",
+    "--fields=",
     "--only-delimited",
-    "--output-delimiter",
+    "--output-delimiter=",
     "--zero-terminated",
 ];
 const TR: &[&str] = &[
@@ -565,17 +597,17 @@ const SORT: &[&str] = &[
     "-z",
     "--check",
     "--dictionary-order",
-    "--field-separator",
+    "--field-separator=",
     "--general-numeric-sort",
     "--human-numeric-sort",
     "--ignore-case",
     "--ignore-leading-blanks",
     "--ignore-nonprinting",
-    "--key",
+    "--key=",
     "--merge",
     "--month-sort",
     "--numeric-sort",
-    "--parallel",
+    "--parallel=",
     "--random-sort",
     "--reverse",
     "--stable",
@@ -594,13 +626,13 @@ const UNIQ: &[&str] = &[
     "-w",
     "-z",
     "--all-repeated",
-    "--check-chars",
+    "--check-chars=",
     "--count",
     "--group",
     "--ignore-case",
     "--repeated",
-    "--skip-chars",
-    "--skip-fields",
+    "--skip-chars=",
+    "--skip-fields=",
     "--unique",
     "--zero-terminated",
 ];
@@ -633,18 +665,18 @@ const DIFF: &[&str] = &[
     "--brief",
     "--color",
     "--context",
-    "--exclude",
-    "--exclude-from",
+    "--exclude=",
+    "--exclude-from=",
     "--expand-tabs",
-    "--from-file",
+    "--from-file=",
     "--ignore-all-space",
     "--ignore-blank-lines",
     "--ignore-case",
-    "--ignore-matching-lines",
+    "--ignore-matching-lines=",
     "--ignore-space-change",
     "--ignore-tab-expansion",
     "--ignore-trailing-space",
-    "--label",
+    "--label=",
     "--minimal",
     "--new-file",
     "--no-dereference",
@@ -656,10 +688,10 @@ const DIFF: &[&str] = &[
     "--strip-trailing-cr",
     "--suppress-common-lines",
     "--text",
-    "--to-file",
+    "--to-file=",
     "--unidirectional-new-file",
     "--unified",
-    "--width",
+    "--width=",
 ];
 const CMP: &[&str] = &[
     "-b",
@@ -667,8 +699,8 @@ const CMP: &[&str] = &[
     "-l",
     "-n",
     "-s",
-    "--bytes",
-    "--ignore-initial",
+    "--bytes=",
+    "--ignore-initial=",
     "--print-bytes",
     "--quiet",
     "--silent",
@@ -690,17 +722,17 @@ const DU: &[&str] = &[
     "-x",
     "--all",
     "--apparent-size",
-    "--block-size",
+    "--block-size=",
     "--bytes",
     "--count-links",
     "--dereference",
-    "--exclude",
+    "--exclude=",
     "--human-readable",
-    "--max-depth",
+    "--max-depth=",
     "--one-file-system",
     "--si",
     "--summarize",
-    "--threshold",
+    "--threshold=",
     "--total",
 ];
 const DF: &[&str] = &[
@@ -715,8 +747,8 @@ const DF: &[&str] = &[
     "-P",
     "-T",
     "--all",
-    "--block-size",
-    "--exclude-type",
+    "--block-size=",
+    "--exclude-type=",
     "--human-readable",
     "--inodes",
     "--local",
@@ -725,7 +757,7 @@ const DF: &[&str] = &[
     "--print-type",
     "--si",
     "--total",
-    "--type",
+    "--type=",
 ];
 // Left out: `-o` writes the listing to a file, `-H`/`-R` write HTML pages.
 const TREE: &[&str] = &[
@@ -752,17 +784,17 @@ const TREE: &[&str] = &[
     "-v",
     "-x",
     "-X",
-    "--charset",
+    "--charset=",
     "--dirsfirst",
     "--du",
-    "--filelimit",
+    "--filelimit=",
     "--filesfirst",
     "--gitignore",
     "--matchdirs",
     "--noreport",
     "--prune",
     "--si",
-    "--sort",
+    "--sort=",
 ];
 // Left out: `-C` compiles a magic file, `-z`/`-Z` may run decompressors.
 const FILE: &[&str] = &[
@@ -793,15 +825,15 @@ const JQ: &[&str] = &[
     "-R",
     "-s",
     "-S",
-    "--arg",
+    "--arg==",
     "--args",
-    "--argjson",
+    "--argjson==",
     "--ascii-output",
     "--color-output",
     "--compact-output",
     "--exit-status",
-    "--from-file",
-    "--indent",
+    "--from-file=",
+    "--indent=",
     "--join-output",
     "--jsonargs",
     "--monochrome-output",
@@ -809,15 +841,15 @@ const JQ: &[&str] = &[
     "--raw-input",
     "--raw-output",
     "--raw-output0",
-    "--rawfile",
+    "--rawfile==",
     "--seq",
     "--slurp",
-    "--slurpfile",
+    "--slurpfile==",
     "--sort-keys",
     "--stream",
     "--tab",
 ];
-const BASENAME: &[&str] = &["-a", "-s", "-z", "--multiple", "--suffix", "--zero"];
+const BASENAME: &[&str] = &["-a", "-s", "-z", "--multiple", "--suffix=", "--zero"];
 const REALPATH: &[&str] = &[
     "-e",
     "-L",
@@ -832,8 +864,8 @@ const REALPATH: &[&str] = &[
     "--no-symlinks",
     "--physical",
     "--quiet",
-    "--relative-base",
-    "--relative-to",
+    "--relative-base=",
+    "--relative-to=",
     "--strip",
     "--zero",
 ];
@@ -881,54 +913,22 @@ const SEQ: &[&str] = &[
     "-t",
     "-w",
     "--equal-width",
-    "--format",
-    "--separator",
+    "--format=",
+    "--separator=",
 ];
 const PASTE: &[&str] = &[
     "-d",
     "-s",
     "-z",
-    "--delimiters",
+    "--delimiters=",
     "--serial",
     "--zero-terminated",
 ];
-const GIT_REV_PARSE: &[&str] = &[
-    "-q",
-    "--abbrev-ref",
-    "--absolute-git-dir",
-    "--git-common-dir",
-    "--git-dir",
-    "--is-inside-work-tree",
-    "--quiet",
-    "--short",
-    "--show-cdup",
-    "--show-prefix",
-    "--show-toplevel",
-    "--symbolic-full-name",
-    "--verify",
-];
-const GIT_LS_FILES: &[&str] = &[
-    "-c",
-    "-d",
-    "-i",
-    "-m",
-    "-o",
-    "-s",
-    "-t",
-    "-z",
-    "--cached",
-    "--deleted",
-    "--directory",
-    "--error-unmatch",
-    "--exclude-standard",
-    "--full-name",
-    "--ignored",
-    "--modified",
-    "--others",
-    "--stage",
-];
-/// zo's ledger reporting verbs (probe B1): a read-only worker reports only
-/// through them, so they stay provable. They change the ledger, never a file.
+/// The options of zo's ledger reports (probe B1): a read-only worker reports
+/// only through `zerocode-orc send`, `ask`, `reply` and `check`. They write
+/// the ledger — a letter, a delivery, a receipt — never a file, so they are
+/// not proven read-only ([`QUERIES`] holds only the reads); [`REPORTS`] lets
+/// a read-only session run them by name (`read_only_or_report`).
 const ORC: &[&str] = &[
     "--ack",
     "--all",
@@ -960,7 +960,7 @@ const QUERIES: &[Query] = &[
     flags("grep", GREP, "ABCdDefm"),
     flags("egrep", GREP, "ABCdDefm"),
     flags("fgrep", GREP, "ABCdDefm"),
-    flags("rg", RG, "ABCeEfgjmMtT").armed(),
+    flags("rg", RG, "ABCeEfgjmMrtT").armed(),
     Query {
         reading: Reading::Words,
         ..flags("find", FIND, "").armed()
@@ -995,20 +995,44 @@ const QUERIES: &[Query] = &[
     flags("jq", JQ, "f"),
     flags("uname", UNAME, ""),
     flags("whoami", &[], ""),
-    rule("git", Some("status"), Rule::GitRead),
-    rule("git", Some("log"), Rule::GitRead),
-    rule("git", Some("diff"), Rule::GitRead),
-    rule("git", Some("show"), Rule::GitRead),
-    rule("git", Some("branch"), Rule::GitBranch),
-    rule("git", Some("remote"), Rule::GitRemote),
-    flags("git", GIT_REV_PARSE, "").verb("rev-parse").armed(),
-    flags("git", GIT_LS_FILES, "").verb("ls-files").armed(),
+    rule("zerocode-orc", Some("check"), Rule::LedgerCheck),
+    rule("zerocode-orc", Some("run-current"), Rule::LedgerRun),
+];
+
+/// The ledger reports a read-only session may run beside what [`QUERIES`]
+/// proves ([`ORC`]).
+const REPORTS: &[Query] = &[
     flags("zerocode-orc", ORC, "").verb("send"),
     flags("zerocode-orc", ORC, "").verb("ask"),
     flags("zerocode-orc", ORC, "").verb("check"),
     flags("zerocode-orc", ORC, "").verb("reply"),
-    flags("zerocode-orc", ORC, "").verb("run-current"),
 ];
+
+/// The options of the ledger's own word reading (`orchestration::split_words`)
+/// that take a value: the next word, unless written `--name=value`.
+const LEDGER_VALUES: &[&str] = &["--run", "--types"];
+
+/// How the inspection shell (zo's `bash_validation::inspection`) runs git:
+/// no lazy fetch and no terminal prompt, no pager, no optional lock (`git
+/// status` would rewrite the index under one), no fsmonitor hook and no
+/// hooks — programs the repository's own configuration names.
+pub const GIT_CONSTRAINED: &[&str] = &[
+    "env",
+    "GIT_NO_LAZY_FETCH=1",
+    "GIT_TERMINAL_PROMPT=0",
+    "git",
+    "--no-pager",
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+];
+/// The verbs that show a diff, which take [`GIT_DIFF_HELPERS_OFF`] after them.
+pub const GIT_DIFF_VERBS: &[&str] = &["log", "diff", "show"];
+/// No external diff program and no textconv program — both named by the
+/// repository's configuration and attributes.
+pub const GIT_DIFF_HELPERS_OFF: &[&str] = &["--no-ext-diff", "--no-textconv"];
 
 const BRANCH_OPTIONS: &[&str] = &[
     "--list",
@@ -1157,117 +1181,217 @@ fn sed_prints_lines(args: &[&str]) -> bool {
 /// the file it writes.
 fn uniq_reads_its_input(args: &[&str]) -> bool {
     args.iter()
-        .all(|arg| arg.starts_with('-') && arg.len() > 1 && flag_listed(arg, UNIQ, "fsw"))
+        .all(|arg| arg.starts_with('-') && arg.len() > 1 && listed_flag(arg, UNIQ, "fsw").is_some())
+}
+
+/// `zerocode-orc check` that only reads: `--peek` or `--all` given as a flag
+/// — not as `--types`' value — beside `--types`, `--format` and `--run`. A
+/// plain `check` opens new deliveries, `--ack` closes one, `--wait` holds a
+/// waiting place and `--retry-request` stores a receipt.
+fn ledger_check_reads(args: &[&str]) -> bool {
+    ledger_flags(args, &["--peek", "--all", "--format"])
+        .is_some_and(|given| given.iter().any(|flag| matches!(*flag, "--peek" | "--all")))
+}
+
+/// The ledger's reading of a verb's words: each one of `flags`, standing
+/// alone, or one of [`LEDGER_VALUES`] with its value. The flags given come
+/// back; `None` when any other word stands there.
+fn ledger_flags<'a>(args: &[&'a str], flags: &[&str]) -> Option<Vec<&'a str>> {
+    let mut given = Vec::new();
+    let mut words = args.iter();
+    while let Some(&word) = words.next() {
+        if flags.contains(&word) {
+            given.push(word);
+            continue;
+        }
+        let name = word.split_once('=').map_or(word, |(name, _)| name);
+        if !LEDGER_VALUES.contains(&name) {
+            return None;
+        }
+        if name == word {
+            words.next()?;
+        }
+    }
+    Some(given)
 }
 
 /// Why a simple command — its words as the shell hands them over, none of
-/// them filled in at run time — is not proven read-only, or `None` when the
-/// list holds its program, verb and every option.
-pub(super) fn refusal(words: &[(&str, bool)]) -> Option<String> {
-    let Some((&(program, _), rest)) = words.split_first() else {
+/// them filled in at run time, each with what the shell may still make of it
+/// ([`Arg`]) — is not proven read-only, or `None` when the list holds its
+/// program, verb and every option. With `reports`, a ledger report
+/// ([`REPORTS`]) is let through as well.
+pub(super) fn refusal(words: &[Arg<'_>], reports: bool) -> Option<String> {
+    let Some((named, rest)) = words.split_first() else {
         return Some("A line that runs no program is not on the read-only list, so it is not allowed in read-only mode".to_string());
     };
-    let texts: Vec<&str> = rest.iter().map(|(text, _)| *text).collect();
-    let mut args = texts.as_slice();
-    if program == "git" {
-        args = match git_globals(args) {
-            Some(after) => after,
-            None => {
-                return Some(format!(
-                    "A git option before the verb in '{}' is not on the read-only list, so it is not allowed in read-only mode",
-                    words_of(words)
-                ));
-            }
-        };
-    }
-    let rows: Vec<&Query> = QUERIES
+    let program = named.text;
+    let texts: Vec<&str> = rest.iter().map(|arg| arg.text).collect();
+    let args = texts.as_slice();
+    let tables: &[&[Query]] = if reports {
+        &[QUERIES, REPORTS]
+    } else {
+        &[QUERIES]
+    };
+    let rows: Vec<&Query> = tables
         .iter()
+        .flat_map(|table| table.iter())
         .filter(|query| query.program == program)
         .collect();
-    let query = match rows.as_slice() {
-        [] => {
-            return Some(format!(
-                "Command '{program}' is not on the read-only list, so it is not allowed in read-only mode"
-            ));
-        }
-        [only] if only.subcommand.is_none() => *only,
-        _ => {
-            let verb = args.first().copied().unwrap_or_default();
-            let Some(query) = rows.iter().find(|query| query.subcommand == Some(verb)) else {
-                return Some(format!(
-                    "'{program} {verb}' is not on the read-only list, so it is not allowed in read-only mode"
-                ));
-            };
-            args = &args[1..];
-            *query
-        }
-    };
-    let at = words.len() - args.len();
-    if query.armed
-        && let Some((word, _)) = words[at..]
-            .iter()
-            .take_while(|(text, _)| matches!(query.reading, Reading::Words) || *text != "--")
-            .find(|(_, glob)| *glob)
-    {
+    if rows.is_empty() {
         return Some(format!(
-            "'{word}' is a pattern the shell may turn into an option of '{program}', so it is not allowed in read-only mode"
+            "Command '{program}' is not on the read-only list, so it is not allowed in read-only mode"
         ));
     }
-    match query.reading {
-        Reading::Flags => args
-            .iter()
-            .take_while(|arg| **arg != "--")
-            .find(|arg| arg.starts_with('-') && **arg != "-" && !flag_listed(arg, query.options, query.values))
-            .map(|arg| format!("Option '{arg}' of '{program}' is not on the read-only list, so it is not allowed in read-only mode")),
-        Reading::Words => args
-            .iter()
-            .find(|arg| arg.starts_with('-') && !query.options.contains(arg) && !signed_number(arg))
-            .map(|arg| format!("'{program} {arg}' is not on the read-only list, so it is not allowed in read-only mode")),
-        Reading::Rule(rule) => (!rule.holds(args)).then(|| {
-            format!("'{}' is not in a form on the read-only list, so it is not allowed in read-only mode", words_of(words))
-        }),
-    }
-}
-
-/// git's options before its verb: `-C <folder>` and `--no-pager` only —
-/// `-c` sets configuration (an alias, a pager, an external diff) and
-/// `--git-dir`/`--work-tree` move the repository.
-fn git_globals<'a>(mut args: &'a [&'a str]) -> Option<&'a [&'a str]> {
-    loop {
-        match args {
-            ["-C", _, rest @ ..] => args = rest,
-            ["--no-pager", rest @ ..] => args = rest,
-            [first, ..] if first.starts_with('-') => return None,
-            _ => return Some(args),
+    let verb = args.first().copied().unwrap_or_default();
+    let mut first = None;
+    for query in rows {
+        let after = match query.subcommand {
+            None => args,
+            Some(subcommand) if subcommand == verb => &args[1..],
+            Some(_) => continue,
+        };
+        match query_refusal(
+            program,
+            query,
+            words,
+            &words[words.len() - after.len()..],
+            after,
+        ) {
+            None => return None,
+            Some(reason) => {
+                if first.is_none() {
+                    first = Some(reason);
+                }
+            }
         }
     }
+    Some(first.unwrap_or_else(|| {
+        format!("'{program} {verb}' is not on the read-only list, so it is not allowed in read-only mode")
+    }))
 }
 
-/// Whether one getopt word is listed: a `--long` by its name, a count
-/// (`-20`), or a cluster of listed short options whose value-taking one
-/// carries the rest (`-la`, `-n5`, `-d,`).
-fn flag_listed(arg: &str, options: &[&str], values: &str) -> bool {
-    if arg.starts_with("--") {
-        return options.contains(&arg.split('=').next().unwrap_or(arg));
+/// Why the words after a listed program and verb (`after`, its texts
+/// `args`) are not in the form `query` lists.
+fn query_refusal(
+    program: &str,
+    query: &Query,
+    words: &[Arg<'_>],
+    after: &[Arg<'_>],
+    args: &[&str],
+) -> Option<String> {
+    match query.reading {
+        Reading::Flags => flags_refusal(program, query, after),
+        Reading::Words => query
+            .armed
+            .then(|| after.iter().find(|arg| arg.glob))
+            .flatten()
+            .map(|arg| glob_refusal(program, arg.text))
+            .or_else(|| {
+                args.iter()
+                    .find(|arg| arg.starts_with('-') && !query.options.contains(arg) && !signed_number(arg))
+                    .map(|arg| format!("'{program} {arg}' is not on the read-only list, so it is not allowed in read-only mode"))
+            }),
+        Reading::Rule(rule) => query
+            .armed
+            .then(|| {
+                after
+                    .iter()
+                    .take_while(|arg| arg.text != "--")
+                    .find(|arg| if rule.takes_values() { arg.splits } else { arg.glob })
+            })
+            .flatten()
+            .map(|arg| glob_refusal(program, arg.text))
+            .or_else(|| {
+                (!rule.holds(args)).then(|| {
+                    format!("'{}' is not in a form on the read-only list, so it is not allowed in read-only mode", words_of(words))
+                })
+            }),
+    }
+}
+
+/// A getopt reading of the words after a program and verb, in order: every
+/// option listed, a value-taking one taking its value first — whatever it
+/// holds, so the `--` of `rg -e --` ends nothing — and the first `--` that
+/// is no value ending the options. Where an option the list leaves out may
+/// write or run ([`Query::armed`]), a word the shell may still turn into
+/// other words is refused anywhere before that end: it may become an
+/// option, or push a value into an option's place — and in a value's place
+/// any word the shell may turn into several, or none (t-132606): `rg -e
+/// -{x,-pre=./x}` hands rg `-e -x --pre=./x`.
+fn flags_refusal(program: &str, query: &Query, after: &[Arg<'_>]) -> Option<String> {
+    let mut values = 0usize;
+    for arg in after {
+        let word = arg.text;
+        if query.armed && arg.glob {
+            return Some(glob_refusal(program, word));
+        }
+        if values > 0 {
+            if query.armed && arg.splits {
+                return Some(format!(
+                    "'{word}' stands where an option of '{program}' takes one word, and the shell may turn it into several or none, so it is not allowed in read-only mode"
+                ));
+            }
+            values -= 1;
+            continue;
+        }
+        if word == "--" {
+            return None;
+        }
+        if word.starts_with('-') && word != "-" {
+            let Some(taken) = listed_flag(word, query.options, query.values) else {
+                return Some(format!(
+                    "Option '{word}' of '{program}' is not on the read-only list, so it is not allowed in read-only mode"
+                ));
+            };
+            values = taken;
+        }
+    }
+    None
+}
+
+fn glob_refusal(program: &str, word: &str) -> String {
+    format!(
+        "'{word}' is a pattern the shell may turn into an option of '{program}', so it is not allowed in read-only mode"
+    )
+}
+
+/// Whether one getopt word is listed, and how many of the words after it it
+/// takes as its values; `None` when it is not listed. A `--long` is read by
+/// its name (a listed name ending in `=` takes the next word unless written
+/// `--long=value`, `==` the next two), a count (`-20`) takes none, and in a
+/// cluster of listed short options a value-taking one takes the rest of the
+/// cluster (`-n5`, `-d,`) or, ending it, the next word (`-e PATTERN`).
+fn listed_flag(arg: &str, options: &[&str], values: &str) -> Option<usize> {
+    if let Some(long) = arg.strip_prefix("--") {
+        let (name, inline) = long
+            .split_once('=')
+            .map_or((long, false), |(name, _)| (name, true));
+        let listed = options.iter().find(|option| {
+            option
+                .strip_prefix("--")
+                .is_some_and(|option| option.trim_end_matches('=') == name)
+        })?;
+        let takes = listed.len() - listed.trim_end_matches('=').len();
+        return Some(takes.saturating_sub(usize::from(inline)));
     }
     let letters = &arg[1..];
     if !letters.is_empty() && letters.bytes().all(|b| b.is_ascii_digit()) {
-        return true;
+        return Some(0);
     }
-    for letter in letters.chars() {
+    for (at, letter) in letters.char_indices() {
         let listed = options.iter().any(|option| {
             option
                 .strip_prefix('-')
                 .is_some_and(|short| short.chars().eq([letter]))
         });
         if !listed {
-            return false;
+            return None;
         }
         if values.contains(letter) {
-            return true;
+            return Some(usize::from(at + letter.len_utf8() == letters.len()));
         }
     }
-    true
+    Some(0)
 }
 
 /// `-1`, `-10k`, `-644`: a value with a sign (find's `-mtime -1`), never a primary.
@@ -1276,10 +1400,10 @@ fn signed_number(arg: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn words_of(words: &[(&str, bool)]) -> String {
+fn words_of(words: &[Arg<'_>]) -> String {
     words
         .iter()
-        .map(|(text, _)| *text)
+        .map(|arg| arg.text)
         .collect::<Vec<_>>()
         .join(" ")
 }

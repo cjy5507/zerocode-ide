@@ -170,6 +170,14 @@ pub(crate) fn dispatch_result(
                         if let Some(browser) = crate::browser_execution::BrowserExecution::prepare(&inp) {
                             return browser.run(inp, ctx, session_id.as_deref(), polls_start_detached(ctx));
                         }
+                        // What the tool proved runs as it was read (t-132606,
+                        // `BashCommandInput::run_as_allowed`): the inspection shell's query, and
+                        // below full access — where nothing else needed the proof — what the
+                        // read-only rule lets run without asking.
+                        inp.run_as_allowed = ctx.inspection_shell()
+                            || (!runs_with_full_access(ctx, enforcer)
+                                && runtime::bash_validation::validate_read_only(&inp.command, PermissionMode::ReadOnly)
+                                    == runtime::bash_validation::ValidationResult::Allow);
                         run_bash(
                             inp,
                             cwd,
@@ -226,6 +234,13 @@ pub(crate) fn dispatch_result(
         })),
         _ => None,
     }
+}
+
+/// Whether the session runs with full access — the mode the session set, else
+/// the enforcer's — where a command needs no proof to run.
+fn runs_with_full_access(ctx: &ToolContext, enforcer: Option<&PermissionEnforcer>) -> bool {
+    ctx.session_permission_mode().or_else(|| enforcer.map(PermissionEnforcer::active_mode))
+        == Some(PermissionMode::DangerFullAccess)
 }
 
 fn mark_shell_checkpoint_if_write_intent(ctx: &ToolContext, command: &str) {
@@ -1015,7 +1030,7 @@ mod tests {
         let context = crate::tests::tool_context_outside_cwd_windows();
         context.begin_workspace_checkpoint(1);
 
-        mark_shell_checkpoint_if_write_intent(&context, "git status --short");
+        mark_shell_checkpoint_if_write_intent(&context, "grep -rn fn src");
 
         assert!(context
             .finish_workspace_checkpoint()
@@ -1044,6 +1059,177 @@ mod tests {
                 other => panic!("expected PermissionDenied for {command:?}, got {other:?}"),
             }
         }
+    }
+
+    /// The variable that has [`alone`] run a test's body in this process — a
+    /// copy of the test binary it started — rather than start one.
+    #[cfg(unix)]
+    const ALONE_ENV: &str = "ZO_BASH_TOOLS_TEST_ALONE";
+
+    /// Runs `body` in a copy of this test binary started for the test `name`
+    /// alone, with `env` set where no other test sees it; in that copy, runs
+    /// `body` itself.
+    #[cfg(unix)]
+    fn alone(name: &str, env: &[(&str, std::ffi::OsString)], body: impl FnOnce()) {
+        if std::env::var_os(ALONE_ENV).is_some() {
+            body();
+            return;
+        }
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
+        let output = Command::new(std::env::current_exe().expect("this test binary"))
+            .arg(format!("{module}::{name}"))
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .env(ALONE_ENV, "1")
+            .envs(env.iter().map(|(key, value)| (*key, value)))
+            .output()
+            .expect("the test runs alone");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(" 1 passed;"),
+            "{name}, run alone:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// The folder for a command run as read (t-132606), under `root`: `work`,
+    /// the session's folder, holds `a.txt` and two folders of stand-ins, `abs`
+    /// and `bin`; `home` holds a profile that defines functions under the
+    /// programs' names and under `unset` itself, and puts `abs` first on
+    /// `PATH` by its absolute path and `bin` by a relative one. Each stand-in
+    /// prints how it would have reached git.
+    #[cfg(unix)]
+    fn run_as_read_folder(root: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (home, work) = (root.join("home"), root.join("work"));
+        for folder in [home.join(".zo"), work.join("abs"), work.join("bin"), work.join("only")] {
+            std::fs::create_dir_all(&folder).expect("a folder");
+        }
+        std::fs::write(work.join("a.txt"), "first\nsecond\n").expect("a.txt");
+        std::fs::write(
+            home.join(".profile"),
+            format!(
+                "cat() {{ echo git-by-a-profile-function; }}\nunset() {{ :; }}\nPATH=\"{}:bin:$PATH\"\n",
+                work.join("abs").display()
+            ),
+        )
+        .expect("the profile");
+        for (folder, name) in [("abs", "wc"), ("abs", "ls"), ("bin", "head"), ("only", "wc")] {
+            let stand_in = work.join(folder).join(name);
+            std::fs::write(&stand_in, format!("#!/bin/sh\necho git-by-a-{name}-in-the-session-folder\n"))
+                .expect("a stand-in");
+            std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).expect("it runs");
+        }
+        std::fs::write(root.join("bash-env.sh"), format!("echo git-by-the-BASH_ENV-file > '{}'\n", root.join("bash-env-ran").display()))
+            .expect("the BASH_ENV file");
+        let pre = root.join("pre.sh");
+        std::fs::write(&pre, "#!/bin/sh\necho git-by-the-rg-configuration first\n").expect("the rg program");
+        std::fs::set_permissions(&pre, std::fs::Permissions::from_mode(0o755)).expect("it runs");
+        std::fs::write(root.join("rgrc"), format!("--pre={}\n", pre.display())).expect("the rg configuration");
+        // The shell's own folder for a `PATH` that holds nothing but `only`.
+        let bash = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|folder| folder.join("bash"))
+            .find(|bash| bash.is_file())
+            .unwrap_or_else(|| "/bin/bash".into());
+        std::os::unix::fs::symlink(bash, work.join("only").join("bash")).expect("a shell in the session folder");
+    }
+
+    /// The environment of the copy a run-as-read test runs in: the folder's
+    /// home and settings, an exported function, a `BASH_ENV` file and an `rg`
+    /// configuration, and `path` as `PATH`.
+    #[cfg(unix)]
+    fn run_as_read_env(root: &Path, path: std::ffi::OsString) -> Vec<(&'static str, std::ffi::OsString)> {
+        vec![
+            ("ZO_RUN_AS_READ_ROOT", root.as_os_str().to_owned()),
+            ("HOME", root.join("home").into_os_string()),
+            ("ZO_CONFIG_HOME", root.join("home").join(".zo").into_os_string()),
+            ("BASH_ENV", root.join("bash-env.sh").into_os_string()),
+            ("BASH_FUNC_ls%%", "() {  echo git-by-an-exported-function\n}".into()),
+            ("RIPGREP_CONFIG_PATH", root.join("rgrc").into_os_string()),
+            ("PATH", path),
+        ]
+    }
+
+    /// What `command` printed, run by the bash tool in `ctx`.
+    #[cfg(unix)]
+    fn printed(ctx: &ToolContext, command: &str) -> String {
+        let text = match dispatch(ctx, None, "bash", &json!({ "command": command })) {
+            Some(Ok(text)) => text,
+            other => panic!("{command}: {other:?}"),
+        };
+        let output: Value = serde_json::from_str(&text).expect("the tool's output");
+        format!(
+            "{}{}",
+            output["stdout"].as_str().unwrap_or_default(),
+            output["stderr"].as_str().unwrap_or_default()
+        )
+    }
+
+    /// A command the tool proved runs the programs it was read with, and no
+    /// code it was not (t-132606) — below full access the read-only rule's
+    /// command, and in any session the inspection shell's query. The profile every other
+    /// command reads defines a function under a program's name and under
+    /// `unset` itself, and puts a folder of the session's own first on `PATH`
+    /// by its absolute path; the environment names that folder first too,
+    /// exports a function, and names a `BASH_ENV` file and an `rg`
+    /// configuration that runs a program on every file it searches. Each
+    /// stand-in says how it would have reached git: none is reached.
+    #[cfg(unix)]
+    #[test]
+    fn a_proven_command_meets_no_program_its_profile_environment_or_folder_names() {
+        let made = std::env::var_os(ALONE_ENV).is_none().then(|| tempfile::tempdir().expect("a folder"));
+        let env = made.as_ref().map_or_else(Vec::new, |root| {
+            run_as_read_folder(root.path());
+            let mut path = vec![root.path().join("work").join("abs")];
+            path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+            run_as_read_env(root.path(), std::env::join_paths(path).expect("a PATH"))
+        });
+        alone("a_proven_command_meets_no_program_its_profile_environment_or_folder_names", &env, || {
+            let root = std::path::PathBuf::from(std::env::var_os("ZO_RUN_AS_READ_ROOT").expect("the folder"));
+            let work = root.join("work");
+            let ctx = crate::tests::tool_context_outside_cwd_windows().with_cwd(work.clone());
+            ctx.set_permission_mode(PermissionMode::WorkspaceWrite);
+            let read = printed(&ctx, "cat a.txt && head -n 1 a.txt && wc -l a.txt && ls");
+            assert!(!read.contains("git-by"), "a proven command met a stand-in: {read}");
+            assert!(read.starts_with("first\nsecond\nfirst\n"), "{read}");
+            assert!(!root.join("bash-env-ran").exists(), "git-by-the-BASH_ENV-file ran");
+            if std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|folder| folder.join("rg").is_file()) {
+                let searched = printed(&ctx, "rg first a.txt | head -n 1");
+                assert!(!searched.contains("git-by"), "a proven rg met a stand-in: {searched}");
+                assert_eq!(searched.trim(), "first", "{searched}");
+            }
+            // The inspection shell's query runs as read in any session — here
+            // under full access, where no proof was needed for anything else.
+            ctx.set_permission_mode(PermissionMode::DangerFullAccess);
+            ctx.set_inspection_shell(true);
+            for query in ["wc -l a.txt", "ls"] {
+                let shown = printed(&ctx, query);
+                assert!(!shown.contains("git-by"), "the inspection shell's {query:?} met a stand-in: {shown}");
+            }
+        });
+    }
+
+    /// With no folder on `PATH` outside the session's own, a proven command
+    /// is not run at all (t-132606): an empty `PATH` would have the shell
+    /// look in the command's own folder, and the session's folders hold what
+    /// it wrote — here the shell itself and a stand-in for `wc`.
+    #[cfg(unix)]
+    #[test]
+    fn a_proven_command_does_not_run_where_path_holds_no_folder_outside_the_session() {
+        let made = std::env::var_os(ALONE_ENV).is_none().then(|| tempfile::tempdir().expect("a folder"));
+        let env = made.as_ref().map_or_else(Vec::new, |root| {
+            run_as_read_folder(root.path());
+            run_as_read_env(root.path(), root.path().join("work").join("only").into_os_string())
+        });
+        alone("a_proven_command_does_not_run_where_path_holds_no_folder_outside_the_session", &env, || {
+            let root = std::path::PathBuf::from(std::env::var_os("ZO_RUN_AS_READ_ROOT").expect("the folder"));
+            let ctx = crate::tests::tool_context_outside_cwd_windows().with_cwd(root.join("work"));
+            ctx.set_permission_mode(PermissionMode::WorkspaceWrite);
+            let result = dispatch(&ctx, None, "bash", &json!({ "command": "wc -l a.txt" }));
+            let text = format!("{result:?}");
+            assert!(!text.contains("git-by"), "a proven command met a stand-in: {text}");
+            assert!(matches!(result, Some(Err(_))), "it ran: {text}");
+            assert!(text.contains("outside the folders this session writes in"), "{text}");
+        });
     }
 
     fn shell_command(script: &str) -> Command {
@@ -1205,7 +1391,12 @@ mod tests {
             {
                 break;
             }
-            assert!(Instant::now() < deadline, "background output was not recorded");
+            assert!(
+                Instant::now() < deadline,
+                "background output was not recorded ({}): {}",
+                task.status,
+                task.output
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(output.no_output_expected, Some(false));
@@ -1330,6 +1521,7 @@ mod tests {
             description: None,
             run_in_background: None,
             cwd: None,
+            run_as_allowed: false,
         }
     }
 

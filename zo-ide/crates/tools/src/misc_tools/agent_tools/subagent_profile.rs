@@ -352,7 +352,7 @@ pub(super) fn builtin_harness_instruction(subagent_type: &str) -> String {
         }
     };
     let shell = if super::inspection_shell_for_subagent(subagent_type) {
-        " Use bash directly for local inspection (git status/log/remote/branch/diff/show, ls/cat/head/tail/wc/find/stat); one foreground command per call, no writes or network. Do not search for a shell tool."
+        " Use bash directly for local inspection (ls/cat/head/tail/wc/find/stat, and git status/log/remote/branch/diff/show only where the session has full access); one foreground command per call, no writes or network. Do not search for a shell tool."
     } else { "" };
     format!(
         "{role}{shell} Work only on the delegated task, use only the tools available to you, do not ask the user questions, and finish with a concise result. {AGENT_COMPLETION_CONTRACT}"

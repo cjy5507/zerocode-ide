@@ -85,6 +85,11 @@ fn origins() -> &'static std::sync::Mutex<std::collections::HashMap<OriginKey, H
 }
 /// Ephemeral host observation for one actor call, never a caller-supplied path.
 pub(super) struct Origin(OriginKey);
+impl Origin {
+    pub(super) fn id(&self) -> &str {
+        &self.0[2]
+    }
+}
 impl Drop for Origin {
     fn drop(&mut self) {
         origins()
@@ -93,11 +98,19 @@ impl Drop for Origin {
             .remove(&self.0);
     }
 }
-pub(super) fn origin(key: [&str; 3], checkout: Option<std::path::PathBuf>, fresh: bool) -> Origin {
+pub(super) fn origin(
+    team: &str,
+    pane: &str,
+    checkout: Option<std::path::PathBuf>,
+    fresh: bool,
+) -> Origin {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed).to_string();
     // Read the table outside the ledger actor. A handover has already sealed
     // its launch settings, including an explicitly inherited CLI default.
     origin_held(
-        key,
+        [team, pane, &id],
         checkout,
         fresh,
         Wire::of_this_machine().settings_root(),

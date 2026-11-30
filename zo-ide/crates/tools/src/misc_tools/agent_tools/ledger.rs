@@ -239,7 +239,9 @@ fn start_args(launch: &Launch, model: Option<&str>, task: &str, prompt: &TextFil
         "--task".into(), task.into(), "--prompt-file".into(), prompt.path()?.into(), "--retry-request".into(), retry.into()];
     if let Some(model) = model { args.extend(["--model".into(), model.into()]); }
     if let Some(effort) = &launch.effort { args.extend(["--effort".into(), effort.clone()]); }
-    if launch.worktree.unwrap_or(true) { args.push("--worktree".into()); }
+    // `false` selects the team leader's checkout on purpose. The window
+    // refuses a start that says neither while another agent works there.
+    args.push(if launch.worktree.unwrap_or(true) { "--worktree" } else { "--shared" }.into());
     validate_words(&args)?;
     Ok(args)
 }
@@ -289,7 +291,7 @@ fn receipt_honours(receipt: &Value, agent: &str, model: Option<&str>, effort: Op
 }
 
 pub(crate) fn execute(
-    mut input: AgentInput,
+    input: AgentInput,
     parent: Option<&str>,
     lsp: Option<&runtime::lsp_client::LspRegistry>,
     hooks: Option<&runtime::RuntimeHookConfig>,
@@ -300,14 +302,40 @@ pub(crate) fn execute(
     if input.parent_permission_mode.is_some_and(|mode| mode != runtime::PermissionMode::DangerFullAccess) {
         return Err(error("ledger worker launch cannot enforce this session's restricted permission mode"));
     }
+    let door = availability::current().map_err(|why| error(format!("ledger launch unavailable: {why}")))?;
+    let client = Client { program: door.program, run: None };
+    execute_with_client(input, client, parent, lsp, hooks)
+}
+
+fn execute_with_client(
+    mut input: AgentInput,
+    client: Client,
+    parent: Option<&str>,
+    lsp: Option<&runtime::lsp_client::LspRegistry>,
+    hooks: Option<&runtime::RuntimeHookConfig>,
+) -> Result<AgentOutput, ToolError> {
     input.launch.selected = true;
     let mut launch = input.launch.clone();
     let model = launch.model(&input);
     launch.effort = launch.effective_effort(&input, model.as_deref());
-    let door = availability::current().map_err(|why| error(format!("ledger launch unavailable: {why}")))?;
-    let client = Client { program: door.program, run: None };
     validate_catalog(&client, &launch, model.as_deref())?;
-    super::execute_agent_with_spawn_and_parent_model_and_hooks(input, move |job| spawn(&client, &launch, model, job), parent, lsp, hooks)
+    let explicitly_typed = input
+        .subagent_type
+        .as_deref()
+        .is_some_and(|role| !role.trim().is_empty());
+    super::execute_agent_with_spawn_and_parent_model_and_hooks(
+        input,
+        move |job| {
+            // The manifest holds the resolved role, including roles inferred from the task.
+            if explicitly_typed && job.manifest.subagent_type.as_deref() == Some("code-reviewer") {
+                launch.worktree.get_or_insert(false);
+            }
+            spawn(&client, &launch, model, job)
+        },
+        parent,
+        lsp,
+        hooks,
+    )
 }
 
 fn spawn(client: &Client, launch: &Launch, model: Option<String>, job: AgentJob) -> Result<(), ToolError> {
@@ -318,17 +346,22 @@ fn spawn(client: &Client, launch: &Launch, model: Option<String>, job: AgentJob)
     if job.cwd.is_some() {
         return Err(error("ledger workers use worktree:true; native workflow isolation cannot be combined with a ledger launch"));
     }
+    let reviewer = job.manifest.subagent_type.as_deref() == Some("code-reviewer");
+    let launch = launch.clone();
     let id = job.manifest.agent_id.clone();
     let mut prompt = job.prompt.clone();
     if !job.system_prompt.is_empty() {
         prompt = format!("{}\n\nTask:\n{prompt}", job.system_prompt.join("\n"));
+    }
+    if reviewer && launch.worktree == Some(false) {
+        prompt.push_str("\nRead the requested commit or path. Report findings without editing files, building, or changing Git state.");
     }
     if let Some(schema) = &job.schema {
         let _ = write!(prompt, "\nReturn a JSON value matching this schema in worker_done's structured field: {schema}");
     }
     prompt.push_str("\nReport through zerocode-orc send --type worker_done, with ok and summary in its JSON body. Preserve any requested agent, model and effort exactly. Use a unique --retry-request for each mutation.");
     let prompt = TextFile::new(&prompt)?;
-    start_args(launch, model.as_deref(), "pending", &prompt, &id)?;
+    start_args(&launch, model.as_deref(), "pending", &prompt, &id)?;
     let client = bind(client, &id)?;
     let task = client.change(&["task-create", "--title", &job.manifest.description, "--spec-file", prompt.path()?], &format!("zo-task-{id}"))?;
     let task = required(&task, "taskId")?;
@@ -344,7 +377,6 @@ fn spawn(client: &Client, launch: &Launch, model: Option<String>, job: AgentJob)
     // channel every agent settles through.
     let start = Start { run: client.run.clone().ok_or_else(|| error("ledger run missing"))?, task, retry_request: start_request(&id, 0) };
     super::manifest::stamp_agent_lifecycle(&job.manifest, |lifecycle| lifecycle.ledger_start = Some(start.clone()));
-    let launch = launch.clone();
     let starting = job.manifest.clone();
     start_in_background(&starting, move || {
         std::thread::Builder::new().name(format!("zo-ledger-{id}"))

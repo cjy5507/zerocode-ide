@@ -16,9 +16,12 @@ nothing in the product is advice for some other product.
   `zerocode-orchestrator` owns that lifetime — a workspace is a real
   `git worktree`, made and removed by the window — and `worker-start
   --worktree` cuts a fresh one from the leader's repository and starts the
-  worker THERE. Without the flag a worker lands in the tree you are already
-  in. A leader outside any repository is refused the flag rather than quietly
-  handed the shared tree.
+  worker THERE. The default location is the team leader's checkout. The
+  ledger refuses an implicit start while another agent works there. Choose
+  `--worktree` for a new checkout or `--shared` to work there together.
+  `--inherit-checkout` selects the ended attempt's checkout. A leader outside
+  any repository is refused `--worktree` rather than quietly handed the shared
+  tree.
 
   What decides the flag is not "is this analysis or implementation" but WHAT
   THE WORKER TOUCHES:
@@ -52,7 +55,7 @@ nothing in the product is advice for some other product.
     window brings it back. If your workers are VERIFYING rather than
     building, tell them so — the coordinator runs the gate, and a reader
     that never builds costs a fraction of a builder.
-  - **Reads only — files, `grep`, docs, an analysis — no worktree.** Many
+  - **Reads only — files, `grep`, docs, an analysis — `--shared`, no worktree.** Many
     readers in one tree are safe, and a tree cut for one buys nothing: a
     checkout, a `target/` that grows the moment anyone forgets the no-build
     rule, and a reclaim later. Say so in the briefing, though: tell it not to
@@ -76,8 +79,10 @@ With a team grant and `zerocode-orc` on `PATH`, zo's `Agent`, members of
 Claude Code or Codex coordinator. Set `agent` to an exact catalog id and
 carry any requested `model` and `effort` unchanged. The tools validate the
 catalog and the launch receipt; a refusal is returned without a provider
-substitution. Each ledger worker defaults to `worktree: true`. Set it false
-only for a reader that neither builds nor changes git state.
+substitution. The **code-reviewer** role defaults to `worktree: false` and
+sends `--shared` for the team leader's checkout. Give it the commit or path
+to read. Other roles default to `worktree: true`. Set `worktree: true` when
+the reviewer will build or change Git state.
 
 The tool reuses the pane's current run, including when this pane is a
 worker, and creates a run on first summon only when none is bound. The

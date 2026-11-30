@@ -1,5 +1,9 @@
 const TEST_HEADROOM_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
+mod worker_checkout;
+
+pub(super) use worker_checkout::before_summon_plan;
+
 /// One snapshot as the window's poll writes it: a session and a week,
 /// each `(used_percent, resets_at)`, or neither for a read that failed.
 fn usage_snapshot(
@@ -9656,7 +9660,7 @@ fn a_leader_that_exits_leaves_no_child_holding_a_dispatch_nobody_can_reach() {
     let idle = summoned(
         &Splitting::in_project(IDLE_TERM, crate::test_host::existing_directory()),
         &team,
-        "worker-start --agent claude",
+        "worker-start --agent claude --shared",
     );
     // Somebody else's, in a team whose leader is alive and well.
     let bystanding = summoned(
@@ -9665,7 +9669,7 @@ fn a_leader_that_exits_leaves_no_child_holding_a_dispatch_nobody_can_reach() {
             crate::test_host::existing_directory(),
         ),
         &bystander,
-        &format!("worker-start --agent claude --run {run_id}"),
+        &format!("worker-start --agent claude --run {run_id} --shared"),
     );
 
     // By id, not by seat: half of what this test asks about is a worker
@@ -11935,6 +11939,15 @@ fn a_federated_attach_summons_relays_and_stops_through_local_law() {
     assert_eq!(said["state"], "ready", "{said}");
     let worker = said["workerId"].as_str().expect("a worker").to_string();
     let pane = said["pane"].as_str().expect("a pane").to_string();
+    // A worktree of its own: the server's leader seat sits in its checkout,
+    // and a summons that names no placement is refused beside it (t-133029).
+    assert!(
+        the_rows()
+            .workers
+            .iter()
+            .any(|row| row.id == worker && row.in_worktree),
+        "the borrowed pane was summoned into the leader's checkout"
+    );
     // A replayed attach is the standing seat, not a second pane — the
     // summons rode a durable retry name derived from (home, dispatch).
     let again = serve("home-fp-xyz", attach);
@@ -18378,9 +18391,11 @@ fn a_reseated_continuation_reports_unknown_delivery_without_claiming_submission(
 
 /// t-68069 (2): a summons whose pane opened in a checkout another worker
 /// still sits in says who, in the answer's own JSON and in one stderr
-/// line — and is not refused: where a pane opens is the coordinator's
-/// choice. Nobody beside it, or an answer that is not an object, leaves
-/// the answer as it was.
+/// line. Since t-133029 such a summons said `--shared` (or inherited the
+/// tree): one that named no placement was refused before the plan
+/// (`the_window_names_the_agents_in_the_leaders_checkout_before_the_plan`),
+/// so the answer here is said, never refused. Nobody beside it, or an
+/// answer that is not an object, leaves the answer as it was.
 #[test]
 fn a_summons_into_a_neighbours_checkout_says_who_shares_it() {
     let summoned = || zerocode_core::agent_teams::Reply::ok("{\"workerId\":\"w-2\"}\n");
@@ -18390,7 +18405,10 @@ fn a_summons_into_a_neighbours_checkout_says_who_shares_it() {
         "claude".to_string(),
     )];
     let told = super::with_shared_checkout(summoned(), "/wt/main", &sharing);
-    assert_eq!(told.exit_code, 0, "a shared checkout refused the summons");
+    assert_eq!(
+        told.exit_code, 0,
+        "a summons that said --shared was refused"
+    );
     let body: serde_json::Value = serde_json::from_str(&told.stdout).expect("json");
     assert_eq!(body["workerId"], "w-2");
     assert_eq!(body["sharedCheckout"]["checkout"], "/wt/main");
@@ -18414,6 +18432,197 @@ fn a_summons_into_a_neighbours_checkout_says_who_shares_it() {
         super::with_shared_checkout(text.clone(), "/wt/main", &sharing),
         text
     );
+}
+
+/// t-133029: before the ledger plans a summons, the window says who works in
+/// the leader's checkout — every agent pane open there, at rest or at work,
+/// whatever team holds it, a subfolder or another spelling of the checkout
+/// included — and a summons that names no placement is refused while one
+/// does, by name, with no pane cut. A shell there, an agent in another
+/// worktree of the same repository and the summoner itself are nobody beside
+/// it; the same summons with `--shared` opens the pane in the leader's
+/// checkout.
+#[test]
+fn the_window_names_the_agents_in_the_leaders_checkout_before_the_plan() {
+    const LEADER: u32 = 133_020;
+    const NEIGHBOUR: u32 = 133_021;
+    const SHELL: u32 = 133_022;
+    const ELSEWHERE: u32 = 133_023;
+    const WORKER: u32 = 133_024;
+    let _window = the_window();
+    let team = format!("team-beside-{LEADER}");
+    let other = format!("team-beside-other-{NEIGHBOUR}");
+    seat_a_team(&team, LEADER);
+    seat_a_team(&other, NEIGHBOUR);
+    let leader = zerocode_core::agent_teams::LEADER_PANE;
+    {
+        let mut teams = crate::agent_teams::teams();
+        let held = teams.get_mut(&other).expect("the other team");
+        held.record_split(
+            "%2",
+            SHELL,
+            leader,
+            zerocode_core::agent_teams::Direction::Vertical,
+        );
+        held.record_split(
+            "%3",
+            ELSEWHERE,
+            leader,
+            zerocode_core::agent_teams::Direction::Vertical,
+        );
+    }
+    // The leader's checkout, a folder inside it, and a linked worktree of
+    // the same repository beside it — each a checkout by its own `.git`.
+    let main = tempfile::tempdir().expect("a checkout");
+    std::fs::create_dir_all(main.path().join(".git/worktrees/side")).expect("its git dir");
+    std::fs::create_dir_all(main.path().join("crates")).expect("a folder inside");
+    let side = tempfile::tempdir().expect("a worktree");
+    std::fs::write(
+        side.path().join(".git"),
+        format!(
+            "gitdir: {}\n",
+            main.path().join(".git/worktrees/side").display()
+        ),
+    )
+    .expect("the worktree's pointer");
+
+    struct Placed {
+        main: std::path::PathBuf,
+        inside: std::path::PathBuf,
+        side: std::path::PathBuf,
+        asked: Mutex<Vec<Option<crate::agent_teams::WorkerHostSpec>>>,
+    }
+    impl Host for Placed {
+        fn worktree_of(&self, term: u32) -> Option<std::path::PathBuf> {
+            match term {
+                LEADER | SHELL | WORKER => Some(self.main.clone()),
+                NEIGHBOUR => Some(self.inside.clone()),
+                ELSEWHERE => Some(self.side.clone()),
+                _ => None,
+            }
+        }
+        fn agent_of(&self, term: u32) -> Option<String> {
+            match term {
+                LEADER | WORKER => Some("claude".to_string()),
+                NEIGHBOUR | ELSEWHERE => Some("codex".to_string()),
+                _ => None,
+            }
+        }
+        fn split(
+            &self,
+            _team: &str,
+            _leader_term: u32,
+            _from_term: u32,
+            _pane: &str,
+            _direction: zerocode_core::agent_teams::Direction,
+            _command: &str,
+            token: &str,
+        ) -> Option<u32> {
+            self.asked
+                .lock()
+                .unwrap_or_else(|held| held.into_inner())
+                .push(crate::agent_teams::take_worker_host_ask(token));
+            Some(WORKER)
+        }
+        fn send(&self, _term: u32, _text: &str) -> bool {
+            true
+        }
+        fn capture(&self, _term: u32) -> Option<String> {
+            Some(String::new())
+        }
+        fn focus(&self, _term: u32) -> bool {
+            true
+        }
+        fn close(&self, _term: u32) {}
+        fn actor_for(&self, term: u32) -> Option<String> {
+            Some(test_actor(term))
+        }
+    }
+    // The leader's checkout as written, the neighbour's through its
+    // canonical spelling (`/private/var/…` of `/var/…` on macOS).
+    let host = Placed {
+        main: main.path().to_path_buf(),
+        inside: main
+            .path()
+            .canonicalize()
+            .expect("canonical")
+            .join("crates"),
+        side: side.path().to_path_buf(),
+        asked: Mutex::new(Vec::new()),
+    };
+    let opened = run(
+        &host,
+        Vec::new(),
+        &team,
+        leader,
+        TEST_CAPABILITY,
+        &words("run-create --name beside"),
+        clock(),
+    );
+    assert_eq!(opened.exit_code, 0, "{}", opened.stderr);
+
+    let bare = run(
+        &host,
+        Vec::new(),
+        &team,
+        leader,
+        TEST_CAPABILITY,
+        &words("worker-start --agent claude"),
+        clock(),
+    );
+    assert_eq!(bare.exit_code, 1, "{}", bare.stdout);
+    let neighbour = format!("pane:{other}/{leader} (codex)");
+    assert!(
+        bare.stderr.contains(&neighbour)
+            && bare.stderr.contains("1 other agent works")
+            && bare.stderr.contains("--shared"),
+        "{}",
+        bare.stderr
+    );
+    for nobody in [
+        format!("{other}/%2"),
+        format!("{other}/%3"),
+        format!("{team}/{leader}"),
+    ] {
+        assert!(
+            !bare.stderr.contains(&nobody),
+            "{nobody} counted: {}",
+            bare.stderr
+        );
+    }
+    assert!(
+        host.asked
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .is_empty(),
+        "a refused summons cut a pane"
+    );
+
+    let shared = run(
+        &host,
+        Vec::new(),
+        &team,
+        leader,
+        TEST_CAPABILITY,
+        &words("worker-start --agent claude --shared"),
+        clock(),
+    );
+    assert_eq!(shared.exit_code, 0, "{}", shared.stderr);
+    let asked = host
+        .asked
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .clone();
+    assert!(
+        matches!(
+            asked.as_slice(),
+            [Some(ask)] if ask.placement == crate::agent_teams::WorkerHostPlacement::Inherited
+        ),
+        "--shared did not open the pane in the leader's checkout: {asked:?}"
+    );
+    for term in [LEADER, NEIGHBOUR, SHELL, ELSEWHERE, WORKER] {
+        crate::agent_teams::forget_term(term);
+    }
 }
 
 #[test]
@@ -19112,7 +19321,7 @@ fn an_orphan_is_adopted_in_place_or_reseated_once_its_pane_is_proven_gone() {
         .to_string();
     let gone = say(
         &gone_host,
-        &format!("worker-start --agent codex --task {other}"),
+        &format!("worker-start --agent codex --task {other} --shared"),
     )["workerId"]
         .as_str()
         .expect("a worker id")
@@ -22259,6 +22468,15 @@ fn a_standing_order_summons_a_worker_with_nobody_typing() {
             .is_some_and(|worker| worker.prompt.contains(spec)),
         "the task's spec was cut on its way to the worker: {worker:?}; command={command}"
     );
+    // A worktree of its own: a beat that named no placement would be refused
+    // beside the seat's own chair (t-133029).
+    assert!(
+        worker.as_ref().is_some_and(|worker| matches!(
+            worker.placement,
+            crate::agent_teams::WorkerHostPlacement::New(_)
+        )),
+        "the beat summoned a worker into its seat's checkout: {worker:?}"
+    );
 
     // The ceiling holds on the very next beat, with nothing said between.
     assert_eq!(tick(&watching, &[], clock()), 0, "the ceiling did not hold");
@@ -23434,9 +23652,8 @@ fn stop_rejects_respawn_and_human_takeover_between_plan_and_effect_without_settl
             &host,
             actor,
             *decided,
-            "stop-fenced",
-            "%1",
-            TEST_CAPABILITY,
+            ("stop-fenced", "%1", TEST_CAPABILITY),
+            None,
             clock(),
         );
         assert_ne!(refused.exit_code, 0, "{change}");
@@ -23801,9 +24018,8 @@ fn a_handover_split_rechecks_the_order_after_planning_and_rolls_back_its_reserva
             &host,
             &held.actor,
             *decided,
-            &stood.team,
-            "%1",
-            TEST_CAPABILITY,
+            (&stood.team, "%1", TEST_CAPABILITY),
+            None,
             clock(),
         );
         let rows = the_rows();
@@ -23914,9 +24130,8 @@ fn an_early_release_refusal_settles_unknown_and_replays_without_reading_or_closi
             &host,
             &held.actor,
             *decided,
-            "early-release-caller",
-            "%1",
-            TEST_CAPABILITY,
+            ("early-release-caller", "%1", TEST_CAPABILITY),
+            None,
             clock(),
         );
         assert_eq!(answer.exit_code, 0, "{}", answer.stderr);

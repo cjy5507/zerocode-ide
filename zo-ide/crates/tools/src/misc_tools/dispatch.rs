@@ -251,6 +251,15 @@ fn stamp_inferred_spawn_types(input: &mut SpawnMultiAgentInput) -> Vec<Option<St
         .collect()
 }
 
+// The checkout choice uses the caller's role selection after the router has used its inferred types.
+fn clear_inferred_spawn_types(input: &mut SpawnMultiAgentInput, auto_types: &[Option<String>]) {
+    for (member, auto_type) in input.agents.iter_mut().zip(auto_types) {
+        if let Some(object) = member.as_object_mut().filter(|_| auto_type.is_some()) {
+            object.remove("subagent_type");
+        }
+    }
+}
+
 fn annotate_auto_type_reason(reason: Option<String>, auto_type: Option<&str>) -> Option<String> {
     let auto_type = auto_type?;
     Some(reason.map_or_else(
@@ -610,6 +619,9 @@ pub(crate) fn dispatch(
                     if inp.background.is_none() {
                         inp.background = Some(ctx.background_agent_default());
                     }
+                    // The launch resolves the role again from the original input. Only an
+                    // explicit reviewer role can request a shared checkout by default.
+                    inp.subagent_type = explicit_subagent_type;
                     run_agent(
                         inp,
                         parent.as_deref(),
@@ -714,6 +726,7 @@ pub(crate) fn dispatch(
                     inp.parent_permission_mode = active_parent_mode(ctx, enforcer);
                     inp.tool_call_id = smuggled_tool_call_id(input);
                     inp.mcp_passthrough = ctx.mcp_passthrough();
+                    clear_inferred_spawn_types(&mut inp, &auto_types);
                     run_spawn_multi_agent(
                         &inp,
                         parent.as_deref(),
@@ -1583,6 +1596,10 @@ mod tests {
             "type=Explore (auto)"
         );
         assert!(input.agents[1].get(ROUTE_REASON_SMUGGLE_KEY).is_none());
+
+        clear_inferred_spawn_types(&mut input, &auto_types);
+        assert!(input.agents[0].get("subagent_type").is_none());
+        assert_eq!(input.agents[1]["subagent_type"], "classifier");
     }
 
     #[test]

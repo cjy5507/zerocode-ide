@@ -1002,9 +1002,12 @@ mod tests {
 
     #[test]
     fn global_config_deep_merges_inherited_roots_and_writes_only_primary() {
-        let _guard = crate::tests::env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        const CHILD_ROOT: &str = "ZO_TEST_GLOBAL_CONFIG_ROOTS_CHILD";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            check_global_config_roots(Path::new(&root));
+            return;
+        }
+
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock")
@@ -1036,12 +1039,34 @@ mod tests {
         )
         .expect("write primary settings");
 
-        let previous_config_home = std::env::var_os("ZO_CONFIG_HOME");
-        let previous_zo_home = std::env::var_os("ZO_HOME");
-        let previous_home = std::env::var_os("HOME");
-        std::env::set_var("ZO_CONFIG_HOME", &primary);
-        std::env::set_var("ZO_HOME", &secondary);
-        std::env::set_var("HOME", &user_home);
+        test_own_process::run(|child| {
+            child
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .env(CHILD_ROOT, &root)
+                .env("ZO_CONFIG_HOME", &primary)
+                .env("ZO_HOME", &secondary)
+                .env("HOME", &user_home)
+                .env_remove("USERPROFILE");
+        });
+
+        let cleanup = std::fs::remove_dir_all(&root);
+        #[cfg(windows)]
+        if cleanup.is_err() {
+            report_remaining_config_paths(&root);
+        }
+        cleanup.expect("remove temporary config roots");
+    }
+
+    fn check_global_config_roots(root: &Path) {
+        let primary = root.join("primary");
+        let secondary = root.join("secondary");
+        let user_home = root.join("user-home");
+        let fallback = user_home.join(".zo");
+        for (key, expected) in [
+            ("ZO_CONFIG_HOME", &primary), ("ZO_HOME", &secondary), ("HOME", &user_home),
+        ] {
+            assert_eq!(std::env::var_os(key).as_deref(), Some(expected.as_os_str()), "{key}");
+        }
 
         let merged = read_global_config_object().expect("read merged global settings");
         assert_eq!(
@@ -1096,18 +1121,42 @@ mod tests {
             get_nested_value(&fallback_after, &["theme"]),
             Some(&Value::String(String::from("fallback")))
         );
+    }
 
-        for (name, previous) in [
-            ("ZO_CONFIG_HOME", previous_config_home),
-            ("ZO_HOME", previous_zo_home),
-            ("HOME", previous_home),
-        ] {
-            match previous {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
+    #[cfg(windows)]
+    fn report_remaining_config_paths(root: &Path) {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        eprintln!("Post-failure inspection under {} (DELETE-open results only):", root.display());
+        let mut paths = vec![(root.to_owned(), PathBuf::from("."))];
+        while let Some((path, relative)) = paths.pop() {
+            let probe = std::fs::OpenOptions::new()
+                .access_mode(DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)
+                .map(drop);
+            eprintln!("{}: DELETE-open {probe:?}", relative.display());
+            let listing = path.symlink_metadata().and_then(|metadata| {
+                if metadata.is_dir()
+                    && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                {
+                    for entry in path.read_dir()? {
+                        match entry {
+                            Ok(entry) => paths.push((entry.path(), relative.join(entry.file_name()))),
+                            Err(error) => eprintln!("{}: read directory entry {error:?}", relative.display()),
+                        }
+                    }
+                }
+                Ok(())
+            });
+            if let Err(error) = listing {
+                eprintln!("{}: list remaining paths {error:?}", relative.display());
             }
         }
-        std::fs::remove_dir_all(root).expect("remove temporary config roots");
     }
 
     #[test]

@@ -1874,7 +1874,8 @@ function applyBoardBadge(answer) {
   const badge = el("board-badge");
   if (!badge) return;
   const stuck = answer.attention_count ?? 0;
-  updateActionHub(answer);
+  attentionCards = answer.columns?.find((c) => c.bucket === "attention")?.cards ?? [];
+  paintYourTurn();
   if (stuck === boardStuck) return;
   boardStuck = stuck;
   badge.hidden = stuck === 0;
@@ -1886,100 +1887,6 @@ function applyBoardBadge(answer) {
 }
 
 let attentionCards = [];
-
-function updateActionHub(answer) {
-  if (isPopout) return;
-  const attCol = answer.columns?.find((c) => c.bucket === "attention");
-  attentionCards = attCol?.cards ?? [];
-  const stuck = answer.attention_count ?? attentionCards.length;
-
-  const hubBadge = el("action-hub-badge");
-  if (hubBadge) hubBadge.textContent = String(stuck);
-  paintYourTurn();
-
-  const scrim = el("action-hub-scrim");
-  if (scrim && !scrim.hidden) {
-    paintActionHubModal();
-  }
-}
-
-function openActionHub() {
-  const scrim = el("action-hub-scrim");
-  if (!scrim) return;
-  paintActionHubModal();
-  showModal(scrim);
-}
-
-function closeActionHub() {
-  const scrim = el("action-hub-scrim");
-  if (scrim) hideModal(scrim);
-}
-
-function paintActionHubModal() {
-  const list = el("action-hub-list");
-  const empty = el("action-hub-empty");
-  const badge = el("action-hub-badge");
-  if (!list || !empty) return;
-
-  const count = attentionCards.length;
-  if (badge) badge.textContent = String(count);
-  empty.hidden = count > 0;
-  list.replaceChildren();
-
-  for (const card of attentionCards) {
-    const item = document.createElement("div");
-    item.className = "action-hub-item";
-
-    const isQuestion = Boolean(card.ask);
-    const stateLabel = isQuestion ? t("actionHub.stateAsk", "질문 대기") : t("actionHub.stateGated", "권한 승인 대기");
-    const preview = card.ask || card.said || card.heading || card.task || t("actionHub.noContent", "대기 중인 내용 없음");
-
-    const head = document.createElement("div");
-    head.className = "action-hub-item-head";
-    const left = document.createElement("div");
-    left.className = "action-hub-item-left";
-
-    const agentTag = document.createElement("span");
-    agentTag.className = "action-hub-agent-tag";
-    agentTag.textContent = card.agent || "Agent";
-
-    const stateTag = document.createElement("span");
-    stateTag.className = "action-hub-state-tag";
-    stateTag.textContent = stateLabel;
-
-    const titleSpan = document.createElement("span");
-    titleSpan.className = "action-hub-item-title";
-    titleSpan.textContent = card.worktree || card.project || "";
-
-    left.append(agentTag, stateTag, titleSpan);
-    head.appendChild(left);
-
-    const previewP = document.createElement("p");
-    previewP.className = "action-hub-preview";
-    previewP.textContent = preview;
-
-    const acts = document.createElement("div");
-    acts.className = "action-hub-actions";
-    const jumpBtn = document.createElement("button");
-    jumpBtn.className = "btn btn--primary btn--sm action-hub-jump-btn";
-    jumpBtn.type = "button";
-    jumpBtn.textContent = t("actionHub.jump", "즉시 이동");
-    jumpBtn.addEventListener("click", () => {
-      closeActionHub();
-      openBoardCard(card, "attention");
-    });
-    acts.appendChild(jumpBtn);
-
-    item.append(head, previewP, acts);
-    list.appendChild(item);
-  }
-}
-
-window.openActionHub = openActionHub;
-window.closeActionHub = closeActionHub;
-
-el("action-hub-close")?.addEventListener("click", closeActionHub);
-el("action-hub-dismiss")?.addEventListener("click", closeActionHub);
 
 /* ---- 당신 차례: the chip, the list it drops, the sidebar group (2차 B) ----
  *
@@ -18645,14 +18552,7 @@ function workerComposerNode(run, owner = null) {
   // send.
   const spec = installedAgents().find((row) => row.id === run.agent) ?? null;
   const cwd = owner?.worktree ?? helperBase(run);
-  if (spec) {
-    tools.appendChild(composerAgentChip(run, spec));
-    // The effort the pane runs at, beside the model it runs (t-81532) — a
-    // pane's own, so a wire's composer, which has no pane, wears none.
-    if (!run.wire && run.term !== undefined && run.term !== null) tools.appendChild(composerEffortChip(run));
-    tools.appendChild(composerModeChip(run, spec));
-    tools.appendChild(composerContextChip(run, spec));
-  }
+  if (spec) tools.append(...composerAgentChips(run, spec));
   // Beside the context chip: a message waiting in the queue goes with the next turn (t-95969 G3).
   const next = document.createElement("span");
   next.className = "worker-composer-next";
@@ -18952,6 +18852,34 @@ function paintWorkerComposerState(form, run, delivered = null) {
 function syncWorkerComposers(run, delivered = null) {
   for (const form of document.querySelectorAll(".worker-composer")) {
     if (form.__workerRun === run) paintWorkerComposerState(form, run, delivered);
+  }
+}
+
+/* The chips a composer wears for its agent's catalog row, in the row's order:
+ * the agent chip (mark · name · model), the effort, the permission mode, the
+ * context. */
+function composerAgentChips(run, spec) {
+  const chips = [composerAgentChip(run, spec)];
+  // The effort the pane runs at, beside the model it runs (t-81532) — a
+  // pane's own, so a wire's composer, which has no pane, wears none.
+  if (!run.wire && run.term !== undefined && run.term !== null) chips.push(composerEffortChip(run));
+  chips.push(composerModeChip(run, spec), composerContextChip(run, spec));
+  return chips;
+}
+
+/* A composer built before the agent catalog answered has no row to build its
+ * chips from — and the boot asks for the catalog only after the tabs are back,
+ * while the conversation woken in front stands its page at its agent's first
+ * report (t-136395). Once the rows are in, each such composer gets the chips
+ * its creation would have given it, where its creation puts them. */
+function wearCatalogChips() {
+  for (const form of document.querySelectorAll(".worker-composer")) {
+    const run = form.__workerRun;
+    if (!run || form.querySelector(".worker-composer-agent")) continue;
+    const spec = installedAgents().find((row) => row.id === run.agent) ?? null;
+    if (!spec) continue;
+    form.querySelector(".worker-composer-next").before(...composerAgentChips(run, spec));
+    paintWorkerComposerState(form, run);
   }
 }
 

@@ -650,8 +650,11 @@ mod tests {
         ));
     }
 
+    /// No git verb is on the read-only list (t-132606): the configuration
+    /// and attributes git reads name programs any verb may run, so a
+    /// read-only session runs none of them.
     #[test]
-    fn read_only_still_allows_safe_git_subcommands() {
+    fn read_only_denies_every_git_subcommand() {
         let enforcer = make_enforcer(PermissionMode::ReadOnly);
         for cmd in [
             "git log --oneline",
@@ -659,10 +662,9 @@ mod tests {
             "git diff",
             "git show HEAD",
         ] {
-            assert_eq!(
-                enforcer.check_bash(cmd),
-                EnforcementResult::Allowed,
-                "expected allowed: {cmd}"
+            assert!(
+                matches!(enforcer.check_bash(cmd), EnforcementResult::Denied { .. }),
+                "expected denied: {cmd}"
             );
         }
     }

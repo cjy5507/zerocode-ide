@@ -33,7 +33,6 @@ const MODAL_SPECS = Object.freeze({
       } else closeAutoForm();
     },
   },
-  "action-hub-scrim": { initial: "action-hub-close", cancel: () => closeActionHub() },
   "qc-scrim": { initial: "qc-label", cancel: () => closeQuickCommandEditor() },
   "continue-scrim": { initial: "continue-agent", cancel: () => closeContinueDialog() },
   "qo-scrim": { initial: "qo-input", cancel: () => closePalette() },

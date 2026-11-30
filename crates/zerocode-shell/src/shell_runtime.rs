@@ -2702,8 +2702,13 @@ pub(super) fn spawn_shell(
             &root,
             program,
         ));
+        let opening = agent_for_program(program)
+            .map(|agent| crate::conversation_wake::PANE_LAUNCHES.opening(term, Some(agent), &seat));
         match PtyLane::spawn(program, &args, Some(&seat), &launch_env, rows, cols) {
             Ok(pty) => {
+                if let Some(opening) = opening {
+                    opening.opened();
+                }
                 if !team_env.is_empty() {
                     state.team_envs().insert(term, launch_env.clone());
                 }

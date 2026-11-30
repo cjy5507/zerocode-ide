@@ -2348,11 +2348,6 @@ impl PlainSession {
         self.autonomy.loops.quiet_streak(id)
     }
 
-    #[must_use]
-    pub fn loop_status_report(&self) -> String {
-        self.autonomy.loops.status_report(None)
-    }
-
     pub fn dispatch_loop_turn(&mut self) -> Result<Option<LoopTurn>, String> {
         self.adopt_wakeups()?;
         if let Some(reason) = self.autonomy.exhaustion() {

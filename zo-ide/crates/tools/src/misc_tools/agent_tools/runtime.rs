@@ -196,6 +196,14 @@ impl ToolExecutor for SubagentToolExecutor {
         self.context.cwd.as_deref()
     }
 
+    fn workspace_root(&self) -> Option<&std::path::Path> {
+        self.context.workspace_root.as_deref().or(self.context.cwd.as_deref())
+    }
+
+    fn live_permission_mode(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<runtime::PermissionMode>>>> {
+        Some(std::sync::Arc::clone(&self.context.session_permission_mode))
+    }
+
     fn begin_user_turn(&mut self) {
         self.context.begin_skill_turn();
     }
@@ -938,6 +946,10 @@ mod tests {
         assert_eq!(counts, [3, 0]);
     }
 
+    /// The inspection roles inspect directly, with no tool search, and refuse
+    /// mutations. git reaches their shell only under full access: no git verb
+    /// is on the read-only list (t-132606), so a read-only session refuses it
+    /// like any command it cannot prove, and the role lists its folder instead.
     #[test]
     fn inspection_roles_run_git_without_tool_search_and_refuse_mutations() {
         let dir = tempfile::tempdir().unwrap();
@@ -951,8 +963,14 @@ mod tests {
             job.cwd = Some(dir.path().to_path_buf());
             let policy = agent_permission_policy(mode, None);
             let mut executor = build_subagent_tool_executor(&job, job.allowed_tools.clone(), &policy);
-            executor.execute("bash", r#"{"command":"git remote -v"}"#)
-                .unwrap_or_else(|error| panic!("{role} must inspect directly: {error}"));
+            let git = executor.execute("bash", r#"{"command":"git remote -v"}"#);
+            if mode == PermissionMode::ReadOnly {
+                assert!(git.is_err(), "{role}: git ran in a read-only session");
+                executor.execute("bash", r#"{"command":"ls"}"#)
+                    .unwrap_or_else(|error| panic!("{role} must inspect directly: {error}"));
+            } else {
+                git.unwrap_or_else(|error| panic!("{role} must inspect directly: {error}"));
+            }
             assert_eq!(executor.context.tool_invocations().iter()
                 .filter(|call| call.request.tool_name == "ToolSearch").count(), 0);
             for command in ["git branch sneaky", "git remote add bad https://example.com", "git fetch", "find . -delete", "cat x > y", "curl https://example.com", "git diff --output=leak", "git log --ext-diff", "git -c core.pager=sh log"] {

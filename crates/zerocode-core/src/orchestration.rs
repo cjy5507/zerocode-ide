@@ -84,11 +84,6 @@ pub const DELIVERY_MAX: usize = 50;
 /// second number here would be a second answer to one question.
 pub const READ_LINES: usize = agent_teams::CAPTURE_LINES;
 
-/// The addresses that name a set rather than one holder.
-pub const GROUP_ALL: &str = "@all";
-/// Every worker with no dispatched task in flight.
-pub const GROUP_IDLE: &str = "@idle";
-
 /* ---- the nouns ------------------------------------------------------- */
 
 /// Where a task stands.
@@ -10226,6 +10221,7 @@ impl Ledger {
             .map_or_else(|| worker_id.clone(), Task::worker_worktree_title);
         let prepared = PreparedWorkerStart {
             handover: None,
+            delegated: None,
             run: run_id.to_string(),
             worker: worker_id,
             dispatch: dispatch_id,
@@ -10295,14 +10291,50 @@ impl Ledger {
             .as_ref()
             .and_then(|task| run.tasks.iter().position(|held| held.id == *task));
         let address = worker_address(&prepared.worker);
-        let has_new_mail = run.messages.iter().any(|message| {
-            message.from == address
-                || message.to == address
-                || prepared
-                    .dispatch
-                    .as_deref()
-                    .is_some_and(|dispatch| message.dispatch.as_deref() == Some(dispatch))
-        }) || run.inboxes.iter().any(|(held, _)| held == &address);
+        let created_task = prepared.delegated.as_ref().and(prepared.task.as_deref());
+        let created_letter = prepared
+            .delegated
+            .as_ref()
+            .and_then(|held| held.letter.as_deref());
+        // Only the letter this attempt wrote may be taken back with it.
+        let own_letter = |message: &Message| {
+            created_letter == Some(message.id.as_str())
+                && message.kind == MessageKind::Status
+                && message.to == address
+                && message.task.as_deref() == created_task
+                && message.dispatch == prepared.dispatch
+        };
+        let has_new_mail = run
+            .messages
+            .iter()
+            .filter(|message| !own_letter(message))
+            .any(|message| {
+                message.from == address
+                    || message.to == address
+                    || prepared
+                        .dispatch
+                        .as_ref()
+                        .is_some_and(|dispatch| message.dispatch.as_ref() == Some(dispatch))
+                    || created_task.is_some_and(|task| message.task.as_deref() == Some(task))
+                    || created_letter
+                        .is_some_and(|letter| message.thread.as_deref() == Some(letter))
+            })
+            || run.inboxes.iter().any(|(held, inbox)| {
+                held == &address
+                    && !(inbox.open.is_none()
+                        && inbox.acked.is_none()
+                        && inbox.acked_history.is_empty()
+                        && inbox.pending.len() == 1
+                        && inbox.pending.front().map(String::as_str) == created_letter)
+            });
+        if created_task.is_some_and(|task| {
+            run.tasks.iter().any(|held| {
+                held.parent.as_deref() == Some(task)
+                    || held.deps.iter().any(|dependency| dependency == task)
+            })
+        }) {
+            return Err(stale());
+        }
 
         // The exact postimage is the idempotent second-call case. Look across
         // every run as well: ids are ledger-global, so a matching id elsewhere
@@ -10318,7 +10350,10 @@ impl Ledger {
                     .any(|held| held.dispatches.iter().any(|one| one.id == *dispatch))
             });
             let task_restored = match (&prepared.task_preimage, task_at) {
-                (Some(before), Some(at)) => task_matches(&run.tasks[at], before, TaskStatus::Ready),
+                (Some(before), Some(at)) if created_task.is_none() => {
+                    task_matches(&run.tasks[at], before, TaskStatus::Ready)
+                }
+                (_, None) if created_task.is_some() => !run.messages.iter().any(own_letter),
                 (None, None) => true,
                 _ => false,
             };
@@ -10395,7 +10430,11 @@ impl Ledger {
             .position(|held| held.id == prepared.worker)
             .expect("validated worker");
         run.workers.remove(at);
-        if let Some(task) = prepared.task.as_ref() {
+        if let Some(task) = created_task {
+            run.tasks.retain(|held| held.id != task);
+            run.messages.retain(|message| !own_letter(message));
+            run.inboxes.retain(|(held, _)| held != &address);
+        } else if let Some(task) = prepared.task.as_ref() {
             run.tasks
                 .iter_mut()
                 .find(|held| held.id == *task)
@@ -16631,6 +16670,7 @@ const BOOL_FLAGS: &[&str] = &[
     "--return-preamble",
     "--preamble",
     "--worktree",
+    "--shared",
     "--brief",
     "--tasks",
     "--messages",
@@ -16881,6 +16921,134 @@ pub trait Launcher {
     /// knows, which counts every letter the pair ever wrote.
     fn person_input_ms(&self, _seat: &str) -> Option<i64> {
         None
+    }
+}
+
+/// The checkout an implicit summons would open in and the agent panes
+/// the window found there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckoutBeside {
+    /// The leader's checkout, as the window recorded it at the launch.
+    pub checkout: String,
+    pub panes: Vec<PaneBeside>,
+}
+
+/// One agent pane the window has open in a [`CheckoutBeside`]'s checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneBeside {
+    /// `team/pane`, as the pane's own `pane:` address carries it.
+    pub seat: Option<String>,
+    pub term: u32,
+    /// The catalog id of the agent the window launched there.
+    pub agent: String,
+}
+
+/// The placement words of a summons on this machine: each says where the
+/// pane sits — a fresh worktree, beside the agents in its leader's checkout,
+/// or the ended attempt's checkout — so a summons says one at most.
+const PLACEMENT_WORDS: [&str; 3] = ["--worktree", "--shared", "--inherit-checkout"];
+
+fn uses_implicit_checkout(words: &Words) -> bool {
+    words.value("--on").is_none() && !PLACEMENT_WORDS.iter().any(|flag| words.has(flag))
+}
+
+/// The fields the window needs before it submits a summon for planning.
+/// Read with the ledger's grammar, including equals signs, repeated options
+/// and the argument terminator.
+pub struct SummonArguments {
+    pub retry_request: String,
+    pub check_checkout: bool,
+}
+
+pub fn summon_arguments(argv: &[String]) -> Option<SummonArguments> {
+    let (verb, rest) = argv.split_first()?;
+    if !matches!(verb.as_str(), "worker-start" | delegate::VERB) {
+        return None;
+    }
+    let words = split_words(rest, BOOL_FLAGS);
+    Some(SummonArguments {
+        retry_request: words.value(RETRY_REQUEST).unwrap_or_default().to_owned(),
+        check_checkout: uses_implicit_checkout(&words),
+    })
+}
+
+/// The host observations for one call. The checkout travels with the
+/// command. The origin names this invocation's difficulty and consent data.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SummonObservation {
+    pub origin: Option<String>,
+    pub checkout: Option<CheckoutBeside>,
+}
+
+impl SummonObservation {
+    pub fn bytes(&self) -> usize {
+        self.origin.as_ref().map_or(0, String::len)
+            + self.checkout.as_ref().map_or(0, |checkout| {
+                checkout.checkout.len()
+                    + checkout
+                        .panes
+                        .iter()
+                        .map(|pane| pane.seat.as_ref().map_or(0, String::len) + pane.agent.len())
+                        .sum::<usize>()
+            })
+    }
+}
+
+impl CheckoutBeside {
+    /// The summoning terminal is excluded by the window. The seat argument
+    /// also lets a ledger-only caller supply an observation including itself.
+    pub fn refusal(&self, ledger: Option<&Ledger>, summoner: &str) -> Option<String> {
+        let named: Vec<String> = self
+            .panes
+            .iter()
+            .filter(|pane| pane.seat.as_deref() != Some(summoner))
+            .map(|pane| match pane.seat.as_deref() {
+                Some(seat) => ledger.map_or_else(
+                    || format!("{PANE_ADDRESS_PREFIX}{seat} ({})", pane.agent),
+                    |ledger| who_sits(ledger, seat, &pane.agent),
+                ),
+                None => format!("terminal {} ({})", pane.term, pane.agent),
+            })
+            .collect();
+        if named.is_empty() {
+            return None;
+        }
+        let (count, verb) = match named.len() {
+            1 => ("1 other agent".to_string(), "works"),
+            many => (format!("{many} other agents"), "work"),
+        };
+        Some(format!(
+            "worker-start without --worktree opens the worker in {}, where {count} {verb}: {} — \
+             add --worktree for a checkout of its own, or --shared to work beside them on purpose",
+            self.checkout,
+            named.join(", ")
+        ))
+    }
+}
+
+/// How a refusal names the agent in the pane at `seat`: the worker the ledger
+/// seated there, the run whose chair it is, or the pane alone — one no run
+/// holds, such as the person's own.
+fn who_sits(ledger: &Ledger, seat: &str, agent: &str) -> String {
+    let worker = seat.split_once('/').and_then(|(team, pane)| {
+        ledger
+            .runs()
+            .iter()
+            .find_map(|run| run.worker_in_pane(team, pane).map(|held| (run, held)))
+    });
+    if let Some((run, held)) = worker {
+        return format!("{} ({agent} · {})", held.id, run.id);
+    }
+    match ledger
+        .runs()
+        .iter()
+        .find(|run| run.seat_is_coordinator(seat) == Some(true))
+    {
+        Some(run) => format!(
+            "{PANE_ADDRESS_PREFIX}{seat} ({agent} · coordinator of {})",
+            run.id
+        ),
+        None => format!("{PANE_ADDRESS_PREFIX}{seat} ({agent})"),
     }
 }
 
@@ -21109,7 +21277,7 @@ pub const VERBS: &[(&str, &str, Doing)] = &[
         "worker-start",
         "--agent <a> [--task <id>] [--prompt <p>] [--model <id> [--effort <level>]] \
          [--retry-of <dispatch> [--inherit-checkout]] [--on-quota-wall wait|<agent[:model[:effort]]>] \
-         [--worktree] [--horizontal] [--bare] [--on <server>] · summon an \
+         [--worktree | --shared] [--horizontal] [--bare] [--on <server>] · summon an \
          agent into a pane",
         Doing::Mutation,
     ),
@@ -21117,7 +21285,7 @@ pub const VERBS: &[(&str, &str, Doing)] = &[
         delegate::VERB,
         "--spec <text> --agent <a> [--title <t>] [--deps a,b] [--parent <id>] [--prompt <p>] \
          [--model <id> [--effort <level>]] [--on-quota-wall wait|<agent[:model[:effort]]>] \
-         [--worktree] [--horizontal] [--timeout-ms <ms>] [--wait] · write the work down, summon a \
+         [--worktree | --shared] [--horizontal] [--timeout-ms <ms>] [--wait] · write the work down, summon a \
          worker on it and leave the worker a letter with its own ids, in one step; --wait holds \
          the answer until the worker reports or asks (--timeout-ms is then how long, up to ten \
          minutes); without --wait, --timeout-ms is the readiness window, as for worker-start",
@@ -21531,6 +21699,8 @@ pub struct PreparedWorkerStart {
     binding_revision: u64,
     started_ms: i64,
     task_preimage: Option<Task>,
+    /// A delegate created its task and optionally filed an introductory letter.
+    delegated: Option<delegate::Created>,
 }
 
 impl std::fmt::Debug for PreparedWorkerStart {
@@ -23385,9 +23555,29 @@ pub fn plan_in_project(
     job: Option<&gate_reuse::JobContext>,
     project: Option<&str>,
 ) -> Decided {
+    plan_with_summon(
+        ledger, team, launcher, argv, pane, now_ms, actor, receipts, job, project, None,
+    )
+}
+
+/// [`plan_in_project`] with observations carried by the window for this summons.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_with_summon(
+    ledger: &mut Ledger,
+    team: &mut Team,
+    launcher: &dyn Launcher,
+    argv: &[String],
+    pane: &str,
+    now_ms: i64,
+    actor: Option<&str>,
+    receipts: &evidence::ReceiptFiles,
+    job: Option<&gate_reuse::JobContext>,
+    project: Option<&str>,
+    summon: Option<&SummonObservation>,
+) -> Decided {
     let runs_before = ledger.runs().len();
     match plan_inner(
-        ledger, team, launcher, argv, pane, now_ms, actor, receipts, job, project,
+        ledger, team, launcher, argv, pane, now_ms, actor, receipts, job, project, summon,
     ) {
         Ok(decided) => decided,
         Err(why) => {
@@ -23618,6 +23808,7 @@ fn plan_inner(
     receipts: &evidence::ReceiptFiles,
     job: Option<&gate_reuse::JobContext>,
     project: Option<&str>,
+    summon: Option<&SummonObservation>,
 ) -> Result<Decided, String> {
     let (verb, rest) = argv
         .split_first()
@@ -24936,7 +25127,7 @@ fn plan_inner(
         }
 
         delegate::VERB => delegate::plan(
-            ledger, team, launcher, &words, pane, now_ms, actor, &caller, &seat,
+            ledger, team, launcher, &words, pane, now_ms, actor, &caller, &seat, summon,
         )?,
 
         "worker-start" => {
@@ -25045,7 +25236,10 @@ fn plan_inner(
             let summons_origin = [
                 summons_team.as_str(),
                 pane,
-                words.value("--retry-request").unwrap_or_default(),
+                summon
+                    .and_then(|observation| observation.origin.as_deref())
+                    .or_else(|| words.value(RETRY_REQUEST))
+                    .unwrap_or_default(),
             ];
             // What the summons asks about the work, and whether the dials the
             // person left open are the seats' to fill. Neither depends on the
@@ -25491,7 +25685,10 @@ fn plan_inner(
              * refused by name: where the borrowed pane sits is the server
              * window's placement decision. */
             if let Some(server) = words.value("--on") {
-                for placing in ["--worktree", "--horizontal", "--bare", "--inherit-checkout"] {
+                for placing in PLACEMENT_WORDS
+                    .into_iter()
+                    .chain(["--horizontal", "--bare"])
+                {
                     if words.has(placing) {
                         return Err(format!(
                             "{placing} is the summoning window's placement word — a \
@@ -25594,13 +25791,27 @@ fn plan_inner(
                 .find_map(|run| run.worker_in_pane(&team.id, pane))
                 .map(|worker| worker.id.clone());
             let isolated = words.has("--worktree");
+            // One place for one pane: the placement words exclude each other.
+            let placing: Vec<&str> = PLACEMENT_WORDS
+                .into_iter()
+                .filter(|word| words.has(word))
+                .collect();
+            if let [one, other, ..] = placing.as_slice() {
+                return Err(format!(
+                    "{one} and {other} are two placements — a worker sits in a fresh \
+                     worktree (--worktree), beside the agents in its leader's checkout \
+                     (--shared), or in an ended attempt's checkout (--inherit-checkout), \
+                     one of them"
+                ));
+            }
             /* `--inherit-checkout`: the replacement sits in the ENDED
              * attempt's own tree (§2.3), so a handover keeps the walled
              * worker's uncommitted work under the next pair of hands. It
              * needs the `--retry-of` link — that is the attempt whose tree
-             * it is — it is a placement word and so refuses `--worktree`
-             * beside it, and a tree nobody reported or one the window says
-             * is gone is refused here, before anything is minted. */
+             * it is — it is a placement word and so refuses the other two
+             * beside it (above), and a tree nobody reported or one the
+             * window says is gone is refused here, before anything is
+             * minted. */
             let inherit_checkout = if words.has("--inherit-checkout") {
                 let Some(prior) = retry_of.as_deref() else {
                     return Err("--inherit-checkout seats the replacement in the ended \
@@ -25608,14 +25819,6 @@ fn plan_inner(
                          <dispatchId>"
                         .to_string());
                 };
-                if isolated {
-                    return Err(
-                        "--inherit-checkout and --worktree are two placements — the \
-                         replacement sits in the ended attempt's checkout, or in a \
-                         fresh worktree, not both"
-                            .to_string(),
-                    );
-                }
                 let run = ledger.run(&run_id).ok_or_else(|| unknown_run(&run_id))?;
                 let dispatch = run
                     .dispatch(prior)
@@ -25641,7 +25844,16 @@ fn plan_inner(
                 None
             };
             // Before the reservation: a refusal here leaves the ledger as it
-            // was, which is the whole point of asking first.
+            // was, which is the whole point of asking first. A pane with no
+            // placement word joins its leader's checkout, which is refused
+            // while another agent works there (t-133029); an inherited tree
+            // is a placement of its own, chosen on purpose.
+            if uses_implicit_checkout(&words)
+                && let Some(checkout) = summon.and_then(|observation| observation.checkout.as_ref())
+                && let Some(reason) = checkout.refusal(Some(ledger), &seat)
+            {
+                return Err(reason);
+            }
             let disk_notice = if isolated {
                 disk_room_for_a_worktree(ledger, launcher)?
             } else {

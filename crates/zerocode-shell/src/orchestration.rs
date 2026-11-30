@@ -58,8 +58,8 @@ use zerocode_core::agent_teams::{Effect, capture_reply};
 use zerocode_core::launch::{LaunchOverride, join_command_line, launch_plan};
 use zerocode_core::orchestration::{
     CONVERSATION_FILE_GONE, Decided, Launcher, Ledger, NO_SESSION_RECORDED, PANE_ADDRESS_PREFIX,
-    RESEAT_GRACE_MS, RESUME_UNSUPPORTED, RestCause, Restarted, VERBS, WAIT_SECONDS, Worker,
-    WorkerState,
+    RESEAT_GRACE_MS, RESUME_UNSUPPORTED, RestCause, Restarted, SummonObservation, VERBS,
+    WAIT_SECONDS, Worker, WorkerState, summon_arguments,
 };
 use zerocode_orchestrator::effect_journal::{
     BeginEffect, EffectPermit, EffectRequest, EffectSettlement, HostEffectFailure, HostEffectKind,
@@ -592,7 +592,7 @@ fn reseat_sleeping_in_line(
             Ok(Err(_)) | Err(_) => continue,
         };
         let now_ms = crate::now_epoch_ms();
-        let answered = carried(host, &held.actor, decided, &team, &pane, "", now_ms);
+        let answered = carried(host, &held.actor, decided, (&team, &pane, ""), None, now_ms);
         if answered.exit_code == 0 {
             restored += 1;
             forget_switch_mark(&worker);
@@ -11431,12 +11431,17 @@ fn beat(host: &dyn Host, overrides: &[(String, LaunchOverride)], now_ms: i64) ->
         // a SECOND pane for work already being done. Task plus attempt is the
         // same string for the same summoning and a different one for the next.
         let named = beat_request_name(&one);
+        // A worktree of its own: the beat summons a worker to do the task,
+        // and a summons that says no placement is refused while another
+        // agent works in the seat's checkout (t-133029) — the seat's own
+        // chair, for one.
         let argv = vec![
             "worker-start".to_string(),
             "--agent".to_string(),
             one.agent.clone(),
             "--task".to_string(),
             one.task.clone(),
+            "--worktree".to_string(),
             "--retry-request".to_string(),
             named,
             "--prompt".to_string(),
@@ -11991,10 +11996,17 @@ fn run_seated(
      * itself, and a caller that held it while waiting on the mailbox would
      * deadlock the window. The guard ends at the end of this statement.
      */
-    let caller = crate::agent_teams::teams()
-        .get(team_id)
-        .and_then(|team| team.term_of(pane))
-        .and_then(|term| host.actor_for(term));
+    let (leader, term, caller) =
+        crate::agent_teams::teams()
+            .get(team_id)
+            .map_or((None, None, None), |team| {
+                let term = team.term_of(pane);
+                (
+                    Some(team.leader_term),
+                    term,
+                    term.and_then(|term| host.actor_for(term)),
+                )
+            });
     /* The project boundary (t-65286), asked before the plan for the reason
      * the capability is: a refusal written after it would come after the
      * effect. What comes back is the project the caller's pane works in,
@@ -12043,60 +12055,95 @@ fn run_seated(
         },
         None => command,
     };
-    // The consent origin is the window's own checkout observation, not an
-    // argv path or the application's process cwd. Carry it across the actor
-    // call under this command's identity; its guard drops even on refusal.
-    let _difficulty_origin = matches!(
-        argv.first().map(String::as_str),
-        Some("worker-start" | "delegate")
-    )
-    .then(|| {
-        let term = crate::agent_teams::teams()
-            .get(team_id)
-            .and_then(|team| team.term_of(pane));
-        let checkout = term.and_then(|term| host.worktree_of(term));
-        let request = argv
-            .windows(2)
-            .find(|pair| pair[0] == "--retry-request")
-            .map_or("", |pair| pair[1].as_str());
-        summon_difficulty::origin([team_id, pane, request], checkout, authority.is_none())
-    });
-    /* `delegate` writes the work, reserves the worker and posts the letter in ONE plan, so a second
-     * plan under the same name while the first is still opening its pane would write all three a
-     * second time: the first one's receipt is filed only after its pane is open. The same name waits
-     * its turn here and then finds the first answer; a wait that asks for no length is refused
-     * before anything is written. */
+    let summon = summon_arguments(argv);
     let delegating =
         argv.first().map(String::as_str) == Some(zerocode_core::orchestration::delegate::VERB);
-    let waiting = match delegating {
-        true => match zerocode_core::orchestration::delegate::wait_budget(argv) {
+    let waiting = if delegating {
+        match zerocode_core::orchestration::delegate::wait_budget(argv) {
             Ok(budget) => budget,
             Err(why) => return refused(why),
-        },
-        false => None,
+        }
+    } else {
+        None
     };
-    let flight = match delegating {
-        true => {
-            let request = argv
-                .windows(2)
-                .find(|pair| pair[0] == "--retry-request")
-                .map_or("", |pair| pair[1].as_str());
-            match DelegateFlight::enter(format!("{team_id}\u{1f}{pane}\u{1f}{request}")) {
-                Some(flight) => Some(flight),
-                None => {
-                    return refused(
-                        "a delegate under this --retry-request is still being carried out — ask \
-                         again in a moment and you will be given its answer",
-                    );
-                }
+    // A delegate files its receipt after opening the pane. Hold its name
+    // through that effect so a retry cannot create a second task and letter.
+    let flight = if let Some(args) = summon.as_ref().filter(|_| delegating) {
+        match DelegateFlight::enter(format!("{team_id}\u{1f}{pane}\u{1f}{}", args.retry_request)) {
+            Some(flight) => Some(flight),
+            None => {
+                return refused(
+                    "a delegate under this --retry-request is still being carried out — ask \
+                     again in a moment and you will be given its answer",
+                );
             }
         }
-        false => None,
+    } else {
+        None
     };
-    let decided = match actor.plan(command) {
-        Ok((decided, _)) => *decided,
-        Err(why) => return refused_by_runtime(why),
+    let origin = summon.as_ref().map(|_| {
+        summon_difficulty::origin(
+            team_id,
+            pane,
+            term.and_then(|term| host.worktree_of(term)),
+            authority.is_none(),
+        )
+    });
+    let implicit = summon
+        .as_ref()
+        .filter(|args| args.check_checkout)
+        .and_then(|_| {
+            Some((
+                term?,
+                leader.and_then(|leader| host.worker_destination(leader)),
+            ))
+        });
+    let observe = || {
+        let (summoner, path) = implicit.as_ref()?;
+        let path = path.as_deref()?;
+        let ledger = actor.view().ok().map(|image| cached_ledger(&held, &image));
+        peer_room::checkout_beside(host, path, *summoner, ledger.as_deref())
     };
+    let checkout = observe();
+    let retry = checkout
+        .as_ref()
+        .filter(|seen| !seen.panes.is_empty())
+        .map(|seen| (command.clone(), seen.clone()));
+    let plan = |command: PlanCommand, checkout| {
+        let command = if let Some(origin) = &origin {
+            command
+                .with_summon(SummonObservation {
+                    origin: Some(origin.id().to_string()),
+                    checkout,
+                })
+                .map_err(refused_by_runtime)?
+        } else {
+            command
+        };
+        actor
+            .plan(command)
+            .map(|(decided, _)| *decided)
+            .map_err(refused_by_runtime)
+    };
+    #[cfg(test)]
+    tests::before_summon_plan();
+    let mut decided = match plan(command, checkout) {
+        Ok(decided) => decided,
+        Err(answer) => return answer,
+    };
+    if let Some((command, before)) = retry
+        && decided.reply.exit_code != 0
+    {
+        // A neighbour can leave while the actor plans. Retry a refusal once
+        // when the observation itself changed, using the same destination.
+        let checkout = observe();
+        if checkout.as_ref() != Some(&before) {
+            decided = match plan(command, checkout) {
+                Ok(decided) => decided,
+                Err(answer) => return answer,
+            };
+        }
+    }
     if let Some(flight) = &flight
         && let Ok(said) = serde_json::from_str::<serde_json::Value>(decided.reply.stdout.trim())
         && let Some(worker) = said["workerId"].as_str()
@@ -12104,7 +12151,7 @@ fn run_seated(
         flight.seating(worker);
     }
     rang(decided.requires_durability);
-    let mut answered = carried(host, actor, decided, team_id, pane, pane_token, now_ms);
+    let mut answered = carried(host, actor, decided, seat, implicit.as_ref(), now_ms);
     drop(flight);
     project_scope::listing(team_id, pane, argv, &gate, &mut answered);
     // The window's own half of a worker observation, laid over the answer on
@@ -12317,9 +12364,8 @@ fn carried(
     host: &dyn Host,
     actor: &RuntimeActor,
     decided: Decided,
-    team_id: &str,
-    pane: &str,
-    pane_token: &str,
+    (team_id, pane, pane_token): (&str, &str, &str),
+    implicit: Option<&(u32, Option<PathBuf>)>,
     now_ms: i64,
 ) -> zerocode_hookd::TeamAnswer {
     match decided.effect.clone() {
@@ -12513,19 +12559,27 @@ fn carried(
              * another project's tree, gets no worker for a run whose project
              * was stated: the reservation goes back, with the reason. A
              * restart's reseat puts a worker back where it already was. */
+            let leader_checkout = decided
+                .prepared_worker_start
+                .as_ref()
+                .filter(|prepared| prepared.inherit_checkout.is_none())
+                .and_then(|_| {
+                    implicit.and_then(|(_, path)| path.clone()).or_else(|| {
+                        let leader = crate::agent_teams::teams().get(team_id)?.leader_term;
+                        host.worker_destination(leader)
+                    })
+                });
             if let Some(prepared) = decided.prepared_worker_start.as_ref() {
-                let leader = crate::agent_teams::teams()
-                    .get(team_id)
-                    .map(|team| team.leader_term);
-                let checkout = match prepared.inherit_checkout.as_deref() {
-                    Some(path) => Some(PathBuf::from(path)),
-                    None => leader.and_then(|leader| host.worktree_of(leader)),
-                };
+                let checkout = prepared
+                    .inherit_checkout
+                    .as_deref()
+                    .map(Path::new)
+                    .or(leader_checkout.as_deref());
                 if let Err(why) = project_scope::worker_checkout(
                     prepared.project.as_ref(),
                     &prepared.run,
                     &prepared.worker,
-                    checkout.as_deref(),
+                    checkout,
                 ) {
                     return roll_back_the_seat(actor, minted.as_deref(), now_ms, &why);
                 }
@@ -12564,6 +12618,8 @@ fn carried(
                         ),
                         (None, false) => crate::agent_teams::WorkerHostPlacement::Inherited,
                     },
+                    leader_checkout: leader_checkout.clone(),
+                    check_checkout: implicit.is_some(),
                     in_worktree: prepared.in_worktree,
                     prompt: prepared.prompt.clone(),
                     timeout_ms: prepared.prompt_timeout_ms,
@@ -12578,6 +12634,8 @@ fn carried(
                             placement: crate::agent_teams::WorkerHostPlacement::Existing(
                                 prepared.checkout.clone(),
                             ),
+                            leader_checkout: None,
+                            check_checkout: false,
                             in_worktree: prepared.in_worktree,
                             prompt: prepared.prompt.clone(),
                             timeout_ms: prepared.prompt_timeout_ms,
@@ -12798,6 +12856,25 @@ fn carried(
              * actor's fence, never under them (t-51380): a lease holder, a
              * resume opening its team, may itself be waiting for that table. */
             let launch = host.prepare_launch(lease.command());
+            if let Some((summoner, _)) = implicit
+                && let Some(root) = leader_checkout.as_deref()
+            {
+                // Other splits could have completed while this one queued.
+                let ledger = runtime().and_then(|held| {
+                    held.actor
+                        .view()
+                        .ok()
+                        .map(|image| cached_ledger(&held, &image))
+                });
+                if let Some(reason) =
+                    peer_room::checkout_beside(host, root, *summoner, ledger.as_deref())
+                        .and_then(|checkout| checkout.refusal(ledger.as_deref(), ""))
+                {
+                    drop(launch);
+                    settle_unstarted(actor, lease, HostEffectFailure::Refused, now_ms);
+                    return roll_back_unopened_summon(actor, &decided, now_ms, &reason);
+                }
+            }
             /* A host that PANICS mid-walk must not take the permit down
              * with it: a dropped permit is a fence nothing ever lifts, and
              * every later spawn in this window would wait out the line and be
@@ -13144,9 +13221,10 @@ fn carried(
                     {
                         rang(moved);
                         /* Two workers in one folder (t-68069) are said in
-                         * the answer, never refused: where a pane opens is
-                         * the coordinator's choice. Read off the rows the
-                         * report above just wrote. */
+                         * the answer. A summons that did not choose it was
+                         * refused before the plan (t-133029); this one said
+                         * `--shared` or inherited the tree. Read off the rows
+                         * the report above just wrote. */
                         sharing = worker_named(&decided.reply.stdout).and_then(|worker| {
                             let image = actor.view().ok()?;
                             let others =
@@ -13190,7 +13268,11 @@ fn carried(
                             Err(why) => return refused_by_runtime(why),
                         }
                     }
-                    roll_back_the_seat(actor, minted.as_deref(), now_ms, &reason)
+                    if implicit.is_some() {
+                        roll_back_unopened_summon(actor, &decided, now_ms, &reason)
+                    } else {
+                        roll_back_the_seat(actor, minted.as_deref(), now_ms, &reason)
+                    }
                 }
                 Err(why) => {
                     // The fence refused to run the host at all — the source
@@ -13780,6 +13862,20 @@ fn roll_back_the_seat(
 ) -> zerocode_hookd::TeamAnswer {
     if let Some(worker) = minted
         && let Ok((moved, _)) = actor.seat_never_opened(worker, now_ms)
+    {
+        rang(moved);
+    }
+    refused(why)
+}
+
+fn roll_back_unopened_summon(
+    actor: &RuntimeActor,
+    decided: &Decided,
+    now_ms: i64,
+    why: &str,
+) -> zerocode_hookd::TeamAnswer {
+    if let Some(prepared) = decided.prepared_worker_start.as_ref()
+        && let Ok((moved, _)) = actor.worker_start_never_opened(prepared, now_ms)
     {
         rang(moved);
     }
@@ -14736,12 +14832,17 @@ pub(crate) fn federation_serve(host: &dyn Host, home: &str, body: &serde_json::V
             ) {
                 return refuse(why);
             }
+            // Where the borrowed pane sits is this window's word, and it
+            // says a worktree of its own: the server's leader seat sits in
+            // its checkout, and a summons that names no placement is refused
+            // beside another agent (t-133029).
             let mut argv = vec![
                 "worker-start".to_string(),
                 "--run".to_string(),
                 fed_run.clone(),
                 "--agent".to_string(),
                 agent.to_string(),
+                "--worktree".to_string(),
                 "--prompt".to_string(),
                 prompt.to_string(),
                 "--retry-request".to_string(),

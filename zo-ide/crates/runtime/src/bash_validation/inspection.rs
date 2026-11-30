@@ -3,8 +3,10 @@
 
 use super::{FIND_MUTATING_PRIMARIES, MAX_ANALYZED_COMMAND_LEN};
 // Git's read options are the core's read-only list's (t-132606): one list
-// for what a read-only session may run and what this shell may.
+// for what a read-only session may run and what this shell may — and one
+// way git runs in both ([`GIT_CONSTRAINED`]).
 pub(crate) use zerocode_core::shell_rule::{branch_query, git_read_options, remote_query};
+use zerocode_core::shell_rule::{GIT_CONSTRAINED, GIT_DIFF_HELPERS_OFF, GIT_DIFF_VERBS};
 
 struct Query {
     program: &'static str,
@@ -71,11 +73,11 @@ fn command_words(words: &[String]) -> Result<String, String> {
     let quote = |arg: &str| shlex::try_quote(arg).map(std::borrow::Cow::into_owned).map_err(|_| DENIAL.to_string());
     let mut command_words = Vec::new();
     if program == "git" {
-        command_words.extend(["env", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0", "git", "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"].into_iter().map(str::to_string));
+        command_words.extend(GIT_CONSTRAINED.iter().copied().map(str::to_string));
         command_words.extend(words[1..offset].iter().map(|arg| quote(arg)).collect::<Result<Vec<_>, _>>()?);
         command_words.push(quote(query.subcommand.unwrap_or_default())?);
-        if matches!(query.subcommand, Some("log" | "diff" | "show")) {
-            command_words.extend(["--no-ext-diff".to_string(), "--no-textconv".to_string()]);
+        if query.subcommand.is_some_and(|verb| GIT_DIFF_VERBS.contains(&verb)) {
+            command_words.extend(GIT_DIFF_HELPERS_OFF.iter().copied().map(str::to_string));
         }
         command_words.extend(args.iter().map(|arg| quote(arg)).collect::<Result<Vec<_>, _>>()?);
     } else {

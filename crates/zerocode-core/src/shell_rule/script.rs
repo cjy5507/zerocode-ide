@@ -29,6 +29,12 @@ pub(crate) struct Script {
     pub(crate) pipelines: Vec<Pipeline>,
     /// Substitutions nested past [`MAX_DEPTH`] were left unread.
     pub(crate) overflowed: bool,
+    /// A line continuation stood outside quotes somewhere in it — a
+    /// backslash and the newline after it, which the shell takes out before
+    /// it splits the text into words and operators (t-132606): `<\⏎<EOF` is
+    /// the here-document `<<EOF` there, and `<<\⏎-EOF` is `<<-EOF`, where
+    /// this reader meets the operator's letters one at a time.
+    pub(crate) continued: bool,
 }
 
 /// Commands joined by `|`: each one's output is the next one's input.
@@ -49,6 +55,22 @@ pub(crate) struct Command {
     /// environment (`GIT_EXTERNAL_DIFF=… git diff`), and alone they set the
     /// shell's own (`PATH=…`).
     pub(crate) assigned: bool,
+    /// A redirection target, here-string or unquoted here-document body of
+    /// it holds what the shell fills in when it runs (`< $F`, `<<< $((x))`,
+    /// a `$X` in the body) — the words above never show it.
+    pub(crate) filled: bool,
+    /// A here-document of it may end where the shell, not this reader, finds
+    /// its end, or expand where this reader reads letters (t-132606): its end
+    /// word holds a `$` or a backtick, which the shell keeps as letters or
+    /// decodes (`<<"$X"` ends at a line `$X`, `<<$'E\x4fF'` at `EOF`); an
+    /// unquoted body has a line ending in a backslash, which the shell joins
+    /// to the next before it compares (`E\` and `OF` end at `EOF`); or a
+    /// carriage return stands on its line or in its body, which the shell
+    /// keeps as a letter (`<<EOF␍` ends at the line `EOF␍`). What stands
+    /// after that end may be read here as the body, and run there as
+    /// commands. A line continuation in its end word (`E\⏎OF`) marks the
+    /// whole script ([`Script::continued`]).
+    pub(crate) here_unread: bool,
 }
 
 /// One word as the shell hands it to a command.
@@ -66,12 +88,23 @@ pub(crate) struct Word {
     /// it into other words, and one of them may start with `-` — a file
     /// named `-delete` makes `find *` delete.
     pub(crate) glob: bool,
+    /// It holds an unquoted `*`, `?`, `[` or `{` anywhere: the shell may turn
+    /// it into several words, or none (t-132606) — `-{x,-pre=./x}` is `-x
+    /// --pre=./x`, and `-*` is every file whose name starts with `-`.
+    pub(crate) splits: bool,
+    /// It holds letters the shell decodes when it runs in a way not read
+    /// here: a `$'…'` escape past `\n`, `\t` and the quotes (`$'\x2d'` runs
+    /// as `-`), or a `$"…"` the locale may translate.
+    pub(crate) unread: bool,
+    /// Where it stands, in characters of the text its reader read — the
+    /// command itself for a word of the command's own.
+    pub(crate) at: std::ops::Range<usize>,
 }
 
 impl Word {
     /// Whether the shell fills any of it in when it runs.
     pub(crate) fn expands(&self) -> bool {
-        !self.params.is_empty() || !self.subs.is_empty() || self.arithmetic
+        !self.params.is_empty() || !self.subs.is_empty() || self.arithmetic || self.unread
     }
 
     /// Its letters, when nothing of it is filled in at run time.
@@ -98,9 +131,11 @@ pub(crate) fn read(command: &str) -> Script {
         at: 0,
         depth: 0,
         overflowed: false,
+        continued: false,
     };
     let mut script = reader.script(Until::End);
     script.overflowed |= reader.overflowed;
+    script.continued |= reader.continued;
     script
 }
 
@@ -119,6 +154,8 @@ struct Pending {
     quoted: bool,
     /// `<<-`: leading tabs are taken off each line.
     strip_tabs: bool,
+    /// Where its `<<` stands.
+    opened: usize,
     /// Which command of the pipeline being read it belongs to.
     command: usize,
 }
@@ -128,6 +165,8 @@ struct Reader<'a> {
     at: usize,
     depth: usize,
     overflowed: bool,
+    /// A line continuation outside quotes was passed ([`Script::continued`]).
+    continued: bool,
 }
 
 impl Reader<'_> {
@@ -152,9 +191,11 @@ impl Reader<'_> {
             at: 0,
             depth: self.depth + 1,
             overflowed: false,
+            continued: false,
         };
         let script = inner.script(Until::End);
         self.overflowed |= inner.overflowed;
+        self.continued |= inner.continued;
         script
     }
 
@@ -247,6 +288,7 @@ impl Reader<'_> {
                 self.at += 1;
             } else if c == '\\' && self.peek_at(1) == Some('\n') {
                 self.at += 2;
+                self.continued = true;
             } else {
                 break;
             }
@@ -278,6 +320,7 @@ impl Reader<'_> {
     /// `<`, `>`, `>>`, `>&`, `<&`, `<>`, `>|`, `<<<`, `<<`, `<<-`, and the
     /// process substitutions `<(` / `>(`.
     fn redirection(&mut self, command: &mut Command, pending: &mut Vec<Pending>, at: usize) {
+        let opened = self.at;
         let first = self.peek().unwrap_or('>');
         self.at += 1;
         if self.peek() == Some('(') {
@@ -302,15 +345,20 @@ impl Reader<'_> {
                 self.at += 1;
             }
             self.skip_blanks();
-            let quoted = self.chars[self.at..]
-                .iter()
-                .take_while(|c| !is_word_end(**c))
-                .any(|c| matches!(*c, '\'' | '"' | '\\'));
+            // The end word is only unquoted by the shell, never expanded: its
+            // letters as written, quotes taken off. A `$` or a backtick in it
+            // the shell keeps as letters or decodes, so where it ends is not
+            // read here (t-132606). A line continuation in it (`E\⏎OF`, the
+            // unquoted `EOF` there) marks the whole script, as one anywhere
+            // outside quotes does ([`Script::continued`]).
             let word = self.word();
+            let written: String = self.chars[word.at.clone()].iter().collect();
+            command.here_unread |= written.contains(['$', '`']);
             pending.push(Pending {
                 delimiter: word.text,
-                quoted,
+                quoted: written.contains(['\'', '"', '\\']),
                 strip_tabs,
+                opened,
                 command: at,
             });
             return;
@@ -329,14 +377,24 @@ impl Reader<'_> {
             return None;
         }
         let target = self.word();
+        command.filled |= target.expands();
         command.nested.extend(target.subs);
         Some(target.text)
     }
 
     /// Read the bodies of the here-documents opened on the line just ended.
     fn read_heredocs(&mut self, pending: &mut Vec<Pending>, pipeline: &mut Pipeline) {
+        // Just past the newline that ended the line they were opened on.
+        let line_end = self.at;
         for doc in pending.drain(..) {
             let mut body = String::new();
+            // An unquoted body's line that ends in a backslash is joined to
+            // the next before the shell compares it with the end word.
+            let mut joined = false;
+            // The shell keeps a carriage return as a letter, where this
+            // reader takes it for a blank (t-132606): written with CR LF line
+            // ends, `<<EOF` ends at the line `EOF␍` there and runs on here.
+            let mut carriage = self.chars[doc.opened..line_end].contains(&'\r');
             while self.peek().is_some() {
                 let start = self.at;
                 while self.peek().is_some_and(|c| c != '\n') {
@@ -346,6 +404,7 @@ impl Reader<'_> {
                 if self.peek().is_some() {
                     self.at += 1;
                 }
+                carriage |= line.contains('\r');
                 let compared = if doc.strip_tabs {
                     line.trim_start_matches('\t')
                 } else {
@@ -354,13 +413,14 @@ impl Reader<'_> {
                 if compared == doc.delimiter {
                     break;
                 }
+                joined |= !doc.quoted && line.ends_with('\\');
                 body.push_str(&line);
                 body.push('\n');
             }
             // An unquoted body expands like a double-quoted word, and what
             // it substitutes runs whichever command it was written for.
-            let scripts = if doc.quoted {
-                Vec::new()
+            let expanded = if doc.quoted {
+                Word::default()
             } else {
                 self.expanded_text(&body)
             };
@@ -370,32 +430,37 @@ impl Reader<'_> {
                 pipeline.push(Command::default());
                 pipeline.len() - 1
             };
-            pipeline[at].nested.extend(scripts);
+            pipeline[at].here_unread |= joined || carriage;
+            pipeline[at].filled |= expanded.expands();
+            pipeline[at].nested.extend(expanded.subs);
             pipeline[at].here.push(body);
         }
     }
 
-    /// The substitutions in text the shell expands but does not split into
-    /// words (an unquoted here-document's body).
-    fn expanded_text(&mut self, text: &str) -> Vec<Script> {
+    /// Text the shell expands but does not split into words (an unquoted
+    /// here-document's body), read as one double-quoted word.
+    fn expanded_text(&mut self, text: &str) -> Word {
         let chars: Vec<char> = text.chars().collect();
         let mut inner = Reader {
             chars: &chars,
             at: 0,
             depth: self.depth,
             overflowed: false,
+            continued: false,
         };
         let mut word = Word::default();
         while inner.peek().is_some() {
             inner.double_quoted_char(&mut word);
         }
         self.overflowed |= inner.overflowed;
-        word.subs
+        self.continued |= inner.continued;
+        word
     }
 
     /// One word, up to an unquoted blank or operator.
     fn word(&mut self) -> Word {
         let mut word = Word::default();
+        let start = self.at;
         while let Some(c) = self.peek() {
             if is_word_end(c) {
                 break;
@@ -404,7 +469,10 @@ impl Reader<'_> {
                 '\\' => {
                     self.at += 1;
                     match self.peek() {
-                        Some('\n') => self.at += 1,
+                        Some('\n') => {
+                            self.at += 1;
+                            self.continued = true;
+                        }
                         Some(escaped) => {
                             word.text.push(escaped);
                             self.at += 1;
@@ -432,12 +500,15 @@ impl Reader<'_> {
                 }
                 '$' => self.dollar(&mut word, false),
                 _ => {
-                    word.glob |= word.text.is_empty() && matches!(c, '*' | '?' | '[' | '{');
+                    let pattern = matches!(c, '*' | '?' | '[' | '{');
+                    word.glob |= word.text.is_empty() && pattern;
+                    word.splits |= pattern;
                     word.text.push(c);
                     self.at += 1;
                 }
             }
         }
+        word.at = start..self.at;
         word
     }
 
@@ -552,8 +623,10 @@ impl Reader<'_> {
                 self.ansi_c(word);
             }
             Some('"') if !quoted => {
+                // A locale string: the shell may run its translation.
                 self.at += 1;
                 self.double_quoted(word);
+                word.unread = true;
             }
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
                 let mut name = String::new();
@@ -575,7 +648,10 @@ impl Reader<'_> {
         }
     }
 
-    /// `$'…'`: letters, with the escapes it takes.
+    /// `$'…'`: letters, with the escapes it takes. `\n`, `\t`, a backslash
+    /// and the quotes are decoded; any other escape — an octal or hex
+    /// number, `\u`, `\c`, `\e` — is left as written and marks the word
+    /// [`Word::unread`].
     fn ansi_c(&mut self, word: &mut Word) {
         while let Some(c) = self.peek() {
             self.at += 1;
@@ -584,11 +660,16 @@ impl Reader<'_> {
                 '\\' => {
                     let Some(escaped) = self.peek() else { return };
                     self.at += 1;
-                    word.text.push(match escaped {
-                        'n' => '\n',
-                        't' => '\t',
-                        other => other,
-                    });
+                    match escaped {
+                        'n' => word.text.push('\n'),
+                        't' => word.text.push('\t'),
+                        '\\' | '\'' | '"' => word.text.push(escaped),
+                        other => {
+                            word.text.push('\\');
+                            word.text.push(other);
+                            word.unread = true;
+                        }
+                    }
                 }
                 _ => word.text.push(c),
             }
@@ -671,7 +752,8 @@ fn is_word_end(c: char) -> bool {
 /// Close the command being read into the pipeline, its leading assignments
 /// and compound keywords taken off. Their substitutions still run, so they
 /// stay with the command as scripts it nests; that there were assignments
-/// stays too, even when nothing else does.
+/// stays too, even when nothing else does — and so does what its
+/// redirections fill in or leave unread (`< $F` alone, t-132606).
 fn end_command(pipeline: &mut Pipeline, command: &mut Command) {
     let mut taken = std::mem::take(command);
     let lead = taken
@@ -692,6 +774,8 @@ fn end_command(pipeline: &mut Pipeline, command: &mut Command) {
         || !taken.nested.is_empty()
         || !taken.here.is_empty()
         || taken.assigned
+        || taken.filled
+        || taken.here_unread
     {
         pipeline.push(taken);
     }

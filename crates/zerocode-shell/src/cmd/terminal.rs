@@ -129,7 +129,6 @@ pub(crate) fn open_term_tab_in(
     // 트리의 "Open in Terminal"(Orca :204-212)이 앉힐 자리 — 담장 안의
     // 디렉터리만. 인자가 없으면 그 체크아웃의 루트에 앉는다.
     let seat = fenced_seat(&root, cwd)?;
-    let opened_in = seat.clone();
     // The id is taken BEFORE the spawn: the shell's own environment has to
     // carry the pane key it will report under, and a key minted after the child
     // exists is a key the child never saw.
@@ -151,9 +150,6 @@ pub(crate) fn open_term_tab_in(
     // from its first frame — the send menu should know without waiting for
     // anything to be typed.
     if let Some(agent) = agent_for_program(&program) {
-        crate::conversation_wake::PANE_LAUNCHES
-            .opening(id, Some(agent), &opened_in)
-            .opened();
         state.agent_terms().insert(id, agent);
     }
     // A shell prints its prompt the moment it starts, and that first frame is

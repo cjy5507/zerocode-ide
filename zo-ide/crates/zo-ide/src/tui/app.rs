@@ -782,9 +782,16 @@ struct Ui {
     /// ([`thinking::HeldRow`]).
     thinking_row: thinking::HeldRow,
     /// An answer's line shows as far as it has come while it is written
-    /// ([`MarkdownStream::showing_unfinished`]), with the working row kept
-    /// under it — the marks look's.
+    /// ([`MarkdownStream::showing_unfinished`]) — the marks look's.
     unfinished_lines: bool,
+    /// The turn's newest content is an answer's words, on screen: from the
+    /// piece that draws a cell of them until a call, a thinking block, the
+    /// stream's next phase, or anything said after them — a note, a result,
+    /// a notice, a prompt, the working row's own housekeeping word. The
+    /// turn's clock when the last of them was drawn: the working row stands
+    /// aside while they come, where lines show unfinished
+    /// ([`Self::paint_rows`]).
+    words_newest: Option<Duration>,
     /// When the thinking block that is open began.
     reasoning_started: Option<Instant>,
     /// What the working row said the open thinking block was about — its
@@ -2538,6 +2545,12 @@ impl Ui {
         let used_by_fold = fold_rows.len() + held.len();
         rows.extend(fold_rows);
         if !held.is_empty() {
+            // Where lines show as they are written, a held text with nothing
+            // of the work above it stands on the viewport's own gap row, where
+            // it is said: the gap row its first emission opens with put it a
+            // row under the line it was written as, until the turn said it.
+            let opens_the_work = rows.is_empty() && self.unfinished_lines;
+            let held = if opens_the_work { held.strip_prefix(&[Line::empty()]).unwrap_or(held) } else { held };
             rows.extend(held.iter().cloned());
         }
         if needed_cell_rows > 0 {
@@ -2558,9 +2571,10 @@ impl Ui {
     /// running or done — to the moment the fold is said, when the fold's own
     /// head row takes its screen row. A call that goes without a step
     /// ([`PendingTool::stays_a_step`]) brings none: it would leave the row
-    /// with it.
+    /// with it. Nor does work the viewport shows folded: the cell's own head
+    /// row stands there ([`turns::TurnFold::fold_above_a_text`]).
     fn work_head(&self, width: usize) -> Option<Line> {
-        if !self.folding() {
+        if !self.folding() || self.fold.is_folded() {
             return None;
         }
         let running = self.tool_cell.as_ref().is_some_and(|cell| {
@@ -2599,6 +2613,17 @@ impl Ui {
             Segment::Text(_, stream) | Segment::Reasoning(_, stream) => stream.tail(),
         };
         if !tail.is_empty() {
+            // Under the work the `turns` view holds, a text's first rows are
+            // held under the gap row their first emission opens with: the
+            // line being written stands under it from its first word, where
+            // its newline leaves it, not a row higher until then.
+            let held_under_a_gap = self.unfinished_lines
+                && self.folding()
+                && self.fold.is_pending()
+                && matches!(&self.segment, Segment::Text(_, stream) if stream.is_empty());
+            if held_under_a_gap {
+                return (std::iter::once(Line::empty()).chain(tail).collect(), true);
+            }
             return (tail, true);
         }
         match self.tool_cell.as_ref() {
@@ -2714,9 +2739,9 @@ impl Ui {
             status: self.status.as_ref(),
             pending_input: (!pending_input.is_empty()).then_some(pending_input.as_slice()),
             active: (!active.is_empty()).then_some(active.as_slice()),
-            // Where an answer shows as it is written the working row stays
-            // under it: what the turn is doing is on screen at all times.
-            tail_owns_slot: tail_owns_slot && !self.unfinished_lines,
+            // Where an answer shows as it is written, the working row stands
+            // aside while the answer's words come ([`Self::words_come`]).
+            tail_owns_slot: if self.unfinished_lines { self.words_come() } else { tail_owns_slot },
             // So do the rows of a turn's work: the call that runs now is
             // the last of them, and a short pane must not cut it off.
             active_keeps_newest: (tail_owns_slot && self.unfinished_lines) || self.fold.is_pending(),
@@ -2753,6 +2778,25 @@ impl Ui {
         let built = view::build_with_model_band(&frame, model_band);
         let dense = self.work_opens_dense(tail_owns_slot) || self.tail_continues_its_answer(tail_owns_slot);
         self.place(built, whole, dense)
+    }
+
+    /// Whether the answer's words come: they are the turn's newest
+    /// ([`Self::words_newest`]), the last of them drawn less than the look's
+    /// wait bar ago ([`super::view::WAIT_NAMED_AFTER`]), and no wait has a
+    /// name. The working row stands aside that long — codex's rule,
+    /// `hide_status_indicator` while a stream tail stands. Under the growing
+    /// answer it moved down a row for every row said and back up as they went
+    /// into the transcript (t-135806: 11 moves in 15.7 s on 100×30). It comes
+    /// back for a call, a thinking block, the stream's next phase, anything
+    /// said after the words, a wait it can name, and words that stop for the
+    /// bar: no phase need say the stream went quiet.
+    fn words_come(&self) -> bool {
+        self.words_newest.is_some_and(|drawn_at| {
+            self.status.as_ref().is_none_or(|status| {
+                status.elapsed.saturating_sub(drawn_at) < super::view::WAIT_NAMED_AFTER
+                    && status.activity().is_none()
+            })
+        })
     }
 
     /// Whether the work in the viewport stands on the row right under the
@@ -3005,6 +3049,7 @@ impl Ui {
     }
 
     fn note(&mut self, level: SystemLevel, text: &str) {
+        self.words_newest = None;
         self.warnings.record(level, text);
         let width = self.width();
         let cell = cells::system_cell(level, text, width);
@@ -5602,6 +5647,7 @@ impl Ui {
         let width = self.width();
         match block {
             RenderBlock::StreamPhase(phase) => {
+                self.words_newest = None;
                 if let Some(status) = self.status.as_mut() {
                     status.note_stream_phase(phase);
                 }
@@ -5613,7 +5659,26 @@ impl Ui {
                 let text = self.absorb_passport_label(&text, done);
                 self.transcript_answer.push_str(&text);
                 if let Segment::Text(_, stream) = &mut self.segment {
+                    // The words are the turn's newest once a cell of them is
+                    // drawn: this piece's, painted next, or the block's end,
+                    // which says a line held back. The line being written is
+                    // rendered here for the frame this piece brings, which
+                    // finds it rendered.
+                    let before = stream.drawn();
                     stream.push(&text);
+                    let drew = if done {
+                        stream.written() > before
+                    } else {
+                        stream.refresh_unfinished();
+                        stream.drawn() > before
+                    };
+                    if drew {
+                        let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
+                        self.words_newest = Some(elapsed);
+                        // And the work above them folds in the same frame:
+                        // they stand where the turn says them from the first.
+                        self.fold.fold_above_a_text(Instant::now());
+                    }
                 }
                 if done {
                     let answer = std::mem::take(&mut self.transcript_answer);
@@ -5628,6 +5693,7 @@ impl Ui {
                 }
             }
             RenderBlock::Reasoning { id, text, done, .. } => {
+                self.words_newest = None;
                 self.note_stream_content();
                 // The shimmer word is updated first and unconditionally: the
                 // heading is the answer to "what is it doing", and hiding the
@@ -5655,6 +5721,7 @@ impl Ui {
                 status,
                 ..
             } => {
+                self.words_newest = None;
                 self.note_stream_content();
                 self.end_thinking_tail();
                 if status == ToolCallStatus::Pending || self.tools.contains_key(&tool_call_id.0) {
@@ -5738,6 +5805,7 @@ impl Ui {
                 if already_committed {
                     return;
                 }
+                self.words_newest = None;
                 if !is_error
                     && announced
                         .as_ref()
@@ -5856,6 +5924,7 @@ impl Ui {
                 // 묶음에 끼지 않는 제 셀이다(`history_cell/mcp.rs`). 배경
                 // bash 의 완료만은 같은 명령을 전경에서 돌린 `Ran` 셀이다
                 // (t-3177) — 전사에 남는 본문은 위에서 이미 원문 그대로 적었다.
+                self.words_newest = None;
                 self.close_segment();
                 self.flush_tool_cell();
                 let (kind, outcome) =
@@ -5892,6 +5961,7 @@ impl Ui {
                     // that the pending steer crossed a model boundary. Commit
                     // the completed tool first, retire the preview, then add
                     // exactly one normal user cell at that boundary.
+                    self.words_newest = None;
                     self.close_segment();
                     self.flush_tool_cell();
                     self.pending_input.acknowledge_steer(steer);
@@ -5920,6 +5990,8 @@ impl Ui {
                     // the streaming text is not closed around it (t-3177).
                     // Outside a turn there is no status row and nothing to
                     // say — the wire and the plain frontends still carry it.
+                    // The word is the working row's own, so the row is back.
+                    self.words_newest = None;
                     if let Some(status) = self.status.as_mut() {
                         status.note_housekeeping(&text);
                     }
@@ -5929,6 +6001,7 @@ impl Ui {
                 }
             }
             RenderBlock::UserNotice { message, .. } => {
+                self.words_newest = None;
                 self.close_segment();
                 let cell = cells::verbatim_cell(&message, width);
                 self.history(&cell);
@@ -5940,6 +6013,7 @@ impl Ui {
                 road,
                 ..
             } => {
+                self.words_newest = None;
                 self.close_segment();
                 let cell = cells::system_cell(
                     level,
@@ -5954,15 +6028,18 @@ impl Ui {
                 }
             }
             RenderBlock::Card { card, .. } => {
+                self.words_newest = None;
                 self.close_segment();
                 let cell = cells::verbatim_cell(&card.plain_text(), width);
                 self.history(&cell);
             }
             RenderBlock::PermissionPrompt(prompt) => {
+                self.words_newest = None;
                 self.close_segment();
                 self.park(PendingPrompt::Permission(prompt));
             }
             RenderBlock::UserQuestionPrompt(prompt) => {
+                self.words_newest = None;
                 self.close_segment();
                 self.park(PendingPrompt::Question(prompt));
             }
@@ -6549,6 +6626,7 @@ impl App {
                 thinking_said: String::new(),
                 thinking_row: thinking::HeldRow::default(),
                 unfinished_lines: super::style::current().style == super::style::TuiStyle::Marks,
+                words_newest: None,
                 reasoning_started: None,
                 reasoning_about: None,
                 start_notes: Vec::new(),
@@ -8219,6 +8297,7 @@ impl App {
         ui.paint_probe = super::paint_probe::begin();
         let started = Instant::now();
         ui.had_work_activity = false;
+        ui.words_newest = None;
         ui.turn_agent_count = 0;
         ui.turn_tally = TurnTally::default();
         ui.committed_tool_calls.clear();
@@ -9045,6 +9124,7 @@ fn test_ui() -> Ui {
         thinking_said: String::new(),
         thinking_row: thinking::HeldRow::default(),
         unfinished_lines: false,
+        words_newest: None,
         reasoning_started: None,
         reasoning_about: None,
         start_notes: Vec::new(),
@@ -10200,7 +10280,8 @@ mod tests {
     ///    frame before it did;
     /// 3. no frame in between is without it;
     /// 4. a row that stood before the head came moves down once, by one
-    ///    row, when it comes, and no row moves after that.
+    ///    row, when it comes, and no row moves after that until the work
+    ///    folds — in the frame the answer's first words are drawn in.
     fn assert_the_head_stands_still(frames: &[Vec<String>], preamble: bool) {
         let glyphs = crate::tui::style::glyphs();
         let head_at = |rows: &[String]| {
@@ -10223,10 +10304,13 @@ mod tests {
         let before = answer(&frames[last - 1]) - at;
         let after = answer(&frames[last]) - at;
         assert!(after <= before, "the turn's end grew the work from {before} rows to {after}: {:#?}", frames[last]);
-        // 4: each row's screen row, from the frame it first stands in.
+        // 4: each row's screen row, from the frame it first stands in to the
+        // one the steps fold in, which is the answer's first (t-136394).
+        let folded = (first..frames.len()).find(|index| frames[*index][at].contains(crate::tui::strings::WORKED));
+        assert_eq!(folded, Some(last - 1), "the work folds as the answer's words are drawn: {:#?}", frames[last - 1]);
         let tracked = ["I will read the parser first.", "src/parser.rs", "cargo test parser", "fn parse"];
         for words in tracked {
-            let shown: Vec<(usize, usize)> = frames[..last]
+            let shown: Vec<(usize, usize)> = frames[..last - 1]
                 .iter()
                 .enumerate()
                 .filter_map(|(index, rows)| rows.iter().position(|row| row.contains(words)).map(|row| (index, row)))
@@ -10358,9 +10442,10 @@ mod tests {
             is_error: false,
             body: ToolResultBody::Text { content: "ok\n".to_string(), truncated: false },
         });
-        // The next words send the finished call to the fold; the viewport
-        // shows it above them.
-        says(&mut ui, &ids, "Next.");
+        // The next call — an edit, which no command's cell takes in — sends
+        // the finished call to the fold; the viewport shows it above that
+        // call. (Words would fold it: t-136394.)
+        ui.block(tool_call(&ids, "toolu_edit", "edit_file", &json!({ "path": "hook.rs", "old_string": "a", "new_string": "b" })));
         assert!(ui.fold.has_steps(), "the finished call went to the fold");
         let live: Vec<String> = ui.active_cell(200).0.iter().map(Line::plain).collect();
         assert!(live.iter().any(|row| row.contains(&command)), "the command was cut on a pane with room for it: {live:#?}");
@@ -10567,14 +10652,16 @@ mod tests {
         says(&mut ui, &ids, "Fixed.");
         assert!(ui.fold.has_steps(), "the finished cell went to the fold when the answer opened");
         assert!(history(&ui).is_empty(), "a short text waits to learn what it is: {:#?}", history(&ui));
-        // The viewport shows the work while it is held.
+        // From its first word the viewport shows the work above it folded,
+        // the cell it will be said as: the steps and the words that led into
+        // them stand no longer a row a step (t-136394).
         let live: Vec<String> = ui.active_cell(80).0.iter().map(Line::plain).collect();
-        assert!(live.iter().any(|row| row.contains("Read src/parser.rs")), "{live:#?}");
-        assert!(live.iter().any(|row| row.contains("Fixed.")), "{live:#?}");
-        // And the words that led into it stay above it until the fold is said.
-        let preamble = live.iter().position(|row| row.contains("I will read the parser first."));
-        let read = live.iter().position(|row| row.contains("Read src/parser.rs"));
-        assert!(preamble.is_some() && preamble < read, "{live:#?}");
+        let folded = live.iter().position(|row| row.contains("Worked")).expect("the work, folded");
+        assert!(live.iter().position(|row| row.contains("Fixed.")) > Some(folded + 2), "{live:#?}");
+        assert!(
+            !live.iter().any(|row| row.contains("Read src/parser.rs") || row.contains("I will read the parser first.")),
+            "{live:#?}"
+        );
 
         // The turn's end.
         ui.close_segment();
@@ -10582,6 +10669,7 @@ mod tests {
         ui.flush_fold();
         let said = history(&ui);
         let worked = said.iter().position(|row| row.contains("Worked")).expect("the fold's row");
+        assert_eq!(said[worked..=worked + 2], live[folded..=folded + 2], "the cell is said as it stood");
         assert!(said[worked].contains("2 steps"), "{said:#?}");
         assert!(said[worked + 1].contains("Read 1 file"), "{said:#?}");
         assert!(said[worked + 2].contains("Ran cargo test parser"), "{said:#?}");
@@ -10813,6 +10901,584 @@ mod tests {
         assert!(shown(&ui).contains("I read the lexer and the parser"), "not before its dwell: {}", shown(&ui));
         ui.tick_status(start + crate::tui::thinking::ROW_DWELL);
         assert!(shown(&ui).contains("Then the che"), "the clock moved on and no delta came: {}", shown(&ui));
+    }
+
+    /// One frame — the stream's due rows handed over, the head painted —
+    /// fed to a terminal, and what that terminal's rows then read.
+    fn painted(ui: &mut super::Ui, screen: &mut crate::tui::test_screen::TestScreen) -> Vec<String> {
+        use crate::tui::test_screen::Glyph;
+        ui.commit_stream(std::time::Instant::now());
+        let _ = ui.paint_rows();
+        screen.feed(&ui.painter.take_frame());
+        (0..screen.rows())
+            .map(|row| {
+                screen
+                    .looks(row)
+                    .iter()
+                    .filter_map(|(glyph, _)| match glyph {
+                        Glyph::Blank => Some(' '),
+                        Glyph::Narrow(ch) | Glyph::WideHead(ch) => Some(*ch),
+                        Glyph::WideTail => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Where an answer's lines show unfinished (the marks look), the working
+    /// row stands aside while the answer's words are the turn's newest —
+    /// codex's rule, `hide_status_indicator` while a stream tail stands. Under
+    /// the growing answer it moved down a row for every row said and back up
+    /// as they went into the transcript: 11 moves in 15.7 s on 100×30
+    /// (t-135806). (가) None while the words come. (나) None once the last
+    /// piece has closed the text and the turn has not ended — the turn's end
+    /// came 24 ms after it in the recording, and a row that stood for those
+    /// 24 ms was a flash of its own. (다) Back for a call, for a thinking
+    /// block, and for a wait it can name.
+    #[test]
+    fn the_working_row_stands_aside_while_an_answers_words_are_the_turns_newest() {
+        use crate::tui::test_screen::TestScreen;
+        use runtime::message_stream::types::{StreamPhase, ToolResultBody};
+        let working = |rows: &[String]| rows.iter().any(|row| row.contains("to interrupt"));
+        let words = |ui: &mut super::Ui, id, text: &str| {
+            ui.block(RenderBlock::TextDelta { id, text: text.to_string(), done: false });
+        };
+        let mut ui = test_ui();
+        ui.unfinished_lines = true;
+        ui.work_under_transcript = true;
+        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
+        let mut screen = TestScreen::new(80, 24);
+        let ids = BlockIdGen::default();
+        let shown = painted(&mut ui, &mut screen);
+        assert!(working(&shown), "before anything is said the row says the turn runs: {shown:#?}");
+
+        // (가) Twelve lines, each in two pieces.
+        let id = ids.next();
+        for n in 1..=12 {
+            for piece in [format!("{n}. the case "), format!("number {n} holds.\n")] {
+                words(&mut ui, id, &piece);
+                let shown = painted(&mut ui, &mut screen);
+                assert!(!working(&shown), "line {n}: the working row stands under the words: {shown:#?}");
+            }
+        }
+
+        // (나) The last piece closes the text; the turn has not ended.
+        ui.block(RenderBlock::TextDelta { id, text: String::new(), done: true });
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "the text closed and the turn has not ended: {shown:#?}");
+        ui.tick_status(Duration::from_secs(2));
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "a tick before the turn's end: {shown:#?}");
+
+        // (다) A call, and its result …
+        ui.block(tool_call(&ids, "toolu_read", "read_file", &json!({ "path": "src/parser.rs" })));
+        let shown = painted(&mut ui, &mut screen);
+        assert!(working(&shown), "a call brings the working row back: {shown:#?}");
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("toolu_read".to_string()),
+            is_error: false,
+            body: ToolResultBody::Text { content: "fn parse() {}\n".to_string(), truncated: false },
+        });
+        // … a thinking block …
+        let id = ids.next();
+        words(&mut ui, id, "More words come.");
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "words again: the row stands aside: {shown:#?}");
+        ui.block(RenderBlock::Reasoning {
+            id: ids.next(),
+            text: "Weighing the cases".to_string(),
+            signature: None,
+            done: false,
+        });
+        let shown = painted(&mut ui, &mut screen);
+        assert!(working(&shown), "a thinking block brings it back: {shown:#?}");
+        // … and a wait it can name.
+        let id = ids.next();
+        words(&mut ui, id, "And more words.");
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "words again: the row stands aside: {shown:#?}");
+        ui.block(RenderBlock::StreamPhase(StreamPhase::QuietWaiting { since_secs: 15 }));
+        let shown = painted(&mut ui, &mut screen);
+        assert!(working(&shown), "a named wait brings it back: {shown:#?}");
+    }
+
+    /// The codex look keeps its own rule: the working row stands aside only
+    /// while a stream tail owns the live slot — a table held until it ends —
+    /// and stands under a line that has gone into the transcript.
+    #[test]
+    fn the_codex_look_hides_the_working_row_only_while_a_tail_owns_the_slot() {
+        let working = |rows: &[String]| rows.iter().any(|row| row.contains("to interrupt"));
+        let mut ui = test_ui();
+        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
+        let mut screen = crate::tui::test_screen::TestScreen::new(80, 24);
+        let ids = BlockIdGen::default();
+        let id = ids.next();
+        ui.block(RenderBlock::TextDelta { id, text: "A line that lands whole.\n".to_string(), done: false });
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!ui.active_cell(80).1, "a landed line leaves no tail");
+        assert!(working(&shown), "a landed line: the working row stands under it: {shown:#?}");
+        ui.block(RenderBlock::TextDelta { id, text: "\n| a | b |\n| --- | --- |\n| 1 | 2 |\n".to_string(), done: false });
+        let shown = painted(&mut ui, &mut screen);
+        assert!(ui.active_cell(80).1, "a table is held as the stream's tail");
+        assert!(!working(&shown), "no working row while the tail owns the slot: {shown:#?}");
+    }
+
+    /// A turn at work in the marks look, its clock at one second: lines show
+    /// as they are written and the work stands under the transcript.
+    fn marks_turn() -> super::Ui {
+        let mut ui = test_ui();
+        ui.unfinished_lines = true;
+        ui.work_under_transcript = true;
+        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
+        ui
+    }
+
+    /// The working row stands aside from the frame the answer's first cell is
+    /// drawn, not from its first piece. A piece that draws nothing — an empty
+    /// one, blank space, the label held back at a block's start, a number
+    /// waiting for its marker — leaves the row with its clock and its
+    /// interrupt key, where before the row went at once and the screen showed
+    /// neither the words nor the turn at work (t-135806, the second review).
+    /// In every frame the row stands exactly while nothing of the answer does.
+    #[test]
+    fn the_working_row_stands_aside_once_a_word_of_the_answer_is_drawn() {
+        use crate::tui::test_screen::TestScreen;
+        use runtime::message_stream::types::StreamPhase;
+        let working = |rows: &[String]| rows.iter().any(|row| row.contains("1s") && row.contains("to interrupt"));
+        let drawn = |rows: &[String], words: &str| rows.iter().any(|row| row.contains(words));
+        let label = runtime::REASONING_PASSPORT_LABEL;
+        let rest_of_the_label = format!("{}\nWords.", &label[8..]);
+        for (first, then) in [
+            ("", "Words."),
+            ("   ", "Words."),
+            ("\n", "Words."),
+            (&label[..8], rest_of_the_label.as_str()),
+            ("42", " is the answer. Words."),
+        ] {
+            let mut ui = marks_turn();
+            let mut screen = TestScreen::new(80, 24);
+            let id = BlockIdGen::default().next();
+            ui.block(RenderBlock::TextDelta { id, text: first.to_string(), done: false });
+            let shown = painted(&mut ui, &mut screen);
+            let of_it = first.trim();
+            if of_it.is_empty() || !drawn(&shown, of_it) {
+                assert!(working(&shown), "{first:?} draws nothing and the working row went with it: {shown:#?}");
+            } else {
+                assert!(!working(&shown), "{first:?} is drawn and the working row stands under it: {shown:#?}");
+            }
+            ui.block(RenderBlock::TextDelta { id, text: then.to_string(), done: false });
+            let shown = painted(&mut ui, &mut screen);
+            assert!(drawn(&shown, "Words."), "{first:?} + {then:?}: the words stand: {shown:#?}");
+            assert!(!working(&shown), "{first:?} + {then:?}: the words are drawn, the row stands aside: {shown:#?}");
+        }
+
+        // A number under a list item waits for its marker and draws nothing:
+        // the row the quiet stream brought back stays until the item's words.
+        let mut ui = marks_turn();
+        let mut screen = TestScreen::new(80, 24);
+        let id = BlockIdGen::default().next();
+        ui.block(RenderBlock::TextDelta { id, text: "1. one\n".to_string(), done: false });
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "the first item is drawn: {shown:#?}");
+        ui.block(RenderBlock::StreamPhase(StreamPhase::QuietWaiting { since_secs: 15 }));
+        let shown = painted(&mut ui, &mut screen);
+        assert!(working(&shown), "the quiet stream brings the row back: {shown:#?}");
+        for piece in ["4", "2", "."] {
+            ui.block(RenderBlock::TextDelta { id, text: piece.to_string(), done: false });
+            let shown = painted(&mut ui, &mut screen);
+            assert!(!drawn(&shown, "42"), "{piece:?}: the number waits for its marker: {shown:#?}");
+            assert!(working(&shown), "{piece:?}: nothing new is drawn and the working row went: {shown:#?}");
+        }
+        ui.block(RenderBlock::TextDelta { id, text: " forty-two".to_string(), done: false });
+        let shown = painted(&mut ui, &mut screen);
+        assert!(drawn(&shown, "forty-two"), "the item stands: {shown:#?}");
+        assert!(!working(&shown), "the item's words are drawn, the row stands aside: {shown:#?}");
+    }
+
+    /// What is said after the answer's words is newer than they are, and the
+    /// working row is back in the frame that shows it: an error, a notice, a
+    /// result no call announced, and the housekeeping word only the working
+    /// row carries — a context trim said while the row stood aside was not
+    /// read until the next words (t-135806, the second review).
+    #[test]
+    fn the_working_row_comes_back_for_what_is_said_after_the_words() {
+        use crate::tui::test_screen::TestScreen;
+        use runtime::message_stream::types::ToolResultBody;
+        use runtime::message_stream::{NotificationRoad, SystemLevel};
+        let working = |rows: &[String]| rows.iter().any(|row| row.contains("to interrupt"));
+        let ids = BlockIdGen::default();
+        let trim = "Context trim · cleared 3 old results";
+        let cases = [
+            (
+                "an error",
+                RenderBlock::System {
+                    id: ids.next(),
+                    level: SystemLevel::Error,
+                    text: "the provider refused the request".to_string(),
+                },
+                "the provider refused the request",
+            ),
+            (
+                "a notice",
+                RenderBlock::Notification {
+                    id: ids.next(),
+                    title: "zo".to_string(),
+                    body: "the build is green".to_string(),
+                    level: SystemLevel::Info,
+                    road: NotificationRoad::Window,
+                },
+                "the build is green",
+            ),
+            (
+                "a result no call announced",
+                RenderBlock::ToolResult {
+                    id: ids.next(),
+                    tool_call_id: ToolCallId("toolu_unannounced".to_string()),
+                    is_error: false,
+                    body: ToolResultBody::Text { content: "unannounced output\n".to_string(), truncated: false },
+                },
+                "unannounced output",
+            ),
+            (
+                "housekeeping",
+                RenderBlock::System { id: ids.next(), level: SystemLevel::Housekeeping, text: trim.to_string() },
+                trim,
+            ),
+        ];
+        for (what, block, says) in cases {
+            let mut ui = marks_turn();
+            let mut screen = TestScreen::new(80, 24);
+            ui.block(RenderBlock::TextDelta { id: ids.next(), text: "The words come first.".to_string(), done: false });
+            let shown = painted(&mut ui, &mut screen);
+            assert!(!working(&shown), "{what}: the words stand and the row stands aside: {shown:#?}");
+            ui.block(block);
+            let shown = painted(&mut ui, &mut screen);
+            assert!(shown.iter().any(|row| row.contains(says)), "{what} is on screen: {shown:#?}");
+            assert!(working(&shown), "{what} is newer than the words and the working row is not back: {shown:#?}");
+        }
+    }
+
+    /// Words that stop for as long as the marks look waits before it names a
+    /// request's wait ([`crate::tui::view::WAIT_NAMED_AFTER`]) bring the
+    /// working row back on the clock alone: no phase need say the stream went
+    /// quiet, and without one the row stayed away until the quiet bar, a
+    /// minute by default (t-135806, the second review). Within that the row
+    /// stays aside; the next words send it aside again, and a piece that
+    /// draws nothing does not.
+    #[test]
+    fn the_working_row_comes_back_when_the_words_stop() {
+        use crate::tui::test_screen::TestScreen;
+        use crate::tui::view::WAIT_NAMED_AFTER;
+        let working = |rows: &[String]| rows.iter().any(|row| row.contains("to interrupt"));
+        let words = |ui: &mut super::Ui, id, text: &str| {
+            ui.block(RenderBlock::TextDelta { id, text: text.to_string(), done: false });
+        };
+        let mut ui = marks_turn();
+        let mut screen = TestScreen::new(80, 24);
+        let id = BlockIdGen::default().next();
+        let first = ui.status.as_ref().map(|status| status.elapsed).unwrap_or_default();
+        let just_under = WAIT_NAMED_AFTER.saturating_sub(Duration::from_millis(1));
+        words(&mut ui, id, "The words come.");
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "the words stand: {shown:#?}");
+        ui.tick_status(first + just_under);
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "within the bar the row stays aside: {shown:#?}");
+        ui.tick_status(first + WAIT_NAMED_AFTER);
+        let shown = painted(&mut ui, &mut screen);
+        assert!(working(&shown), "the words stopped for the bar and no phase came: {shown:#?}");
+
+        words(&mut ui, id, "");
+        let shown = painted(&mut ui, &mut screen);
+        assert!(working(&shown), "a piece that draws nothing leaves the row: {shown:#?}");
+        let again = first + WAIT_NAMED_AFTER;
+        words(&mut ui, id, " More words.");
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "the next words send it aside: {shown:#?}");
+        ui.tick_status(again + just_under);
+        let shown = painted(&mut ui, &mut screen);
+        assert!(!working(&shown), "the bar counts from the newest words: {shown:#?}");
+        ui.tick_status(again + WAIT_NAMED_AFTER);
+        let shown = painted(&mut ui, &mut screen);
+        assert!(working(&shown), "and past it the row is back: {shown:#?}");
+    }
+
+    /// The answer's first line stands where its newline leaves it from its
+    /// first word. The `turns` view holds a text's first rows under the gap
+    /// row their first emission opens with, and the line drawn while it was
+    /// written stood without it: as the line ended it went a row down on a
+    /// screen with room, and on a full one the rows above it went a row up
+    /// (t-135806, the second review: 14 → 15). The frame its newline brings
+    /// changes nothing on screen — after a step and before any, on an empty
+    /// screen and a full one.
+    #[test]
+    fn the_answers_first_line_stands_where_its_newline_leaves_it() {
+        use crate::tui::test_screen::TestScreen;
+        use runtime::message_stream::types::ToolResultBody;
+        for (what, full, step) in [
+            ("an empty screen, after a step", false, true),
+            ("an empty screen, before any step", false, false),
+            ("a full screen, after a step", true, true),
+            ("a full screen, before any step", true, false),
+        ] {
+            let mut ui = marks_turn();
+            ui.view = super::super::style::ConversationView::Turns;
+            let mut screen = TestScreen::new(80, 24);
+            if full {
+                let earlier: Vec<Line> = (0..40).map(|n| Line::from_text(format!("earlier row {n}"))).collect();
+                ui.history(&earlier);
+            }
+            ui.user_cell("Fix the dates.");
+            painted(&mut ui, &mut screen);
+            let ids = BlockIdGen::default();
+            if step {
+                ui.block(tool_call(&ids, "toolu_read", "read_file", &json!({ "path": "src/dates.rs" })));
+                ui.block(RenderBlock::ToolResult {
+                    id: ids.next(),
+                    tool_call_id: ToolCallId("toolu_read".to_string()),
+                    is_error: false,
+                    body: ToolResultBody::Text { content: "fn main() {}\n".to_string(), truncated: false },
+                });
+                painted(&mut ui, &mut screen);
+            }
+            let id = ids.next();
+            for piece in ["1. The first ", "case holds."] {
+                ui.block(RenderBlock::TextDelta { id, text: piece.to_string(), done: false });
+                painted(&mut ui, &mut screen);
+            }
+            let written = painted(&mut ui, &mut screen);
+            assert!(
+                written.iter().any(|row| row.contains("The first case holds.")),
+                "{what}: the line stands as it is written: {written:#?}"
+            );
+            ui.block(RenderBlock::TextDelta { id, text: "\n".to_string(), done: false });
+            let landed = painted(&mut ui, &mut screen);
+            assert_eq!(landed, written, "{what}: the newline moved rows on screen");
+        }
+    }
+
+    /// What a turn's stream brings, an event at a time, for [`turn_frames`].
+    enum Event {
+        /// Words, eight characters a piece as the recording's server sent
+        /// them, then the block's end.
+        Says(String),
+        /// A thinking block, whole.
+        Thinks(String),
+        /// A call, then its result.
+        Step(&'static str, &'static str, Value, runtime::message_stream::types::ToolResultBody),
+    }
+
+    /// A turn on a pane `cols` × `rows` in the marks look: the person's
+    /// `words`, the `events`, and the turn's end — what the screen showed
+    /// after every event, and after every piece of words. `banded`: the
+    /// person's band closes on a blank row of its own, as where the terminal
+    /// answers the colour query.
+    fn turn_frames(cols: u16, rows: u16, banded: bool, words: &str, events: Vec<Event>) -> Vec<Vec<String>> {
+        use crate::tui::test_screen::TestScreen;
+        let mut ui = marks_turn();
+        ui.view = super::super::style::ConversationView::Turns;
+        ui.painter = super::super::painter::Painter::new(std::io::stdout(), cols, rows, 1, false);
+        ui.painter.set_height(1);
+        ui.painter.take_frame();
+        let mut screen = TestScreen::new(cols, rows);
+        let ids = BlockIdGen::default();
+        ui.user_cell(words);
+        if banded {
+            ui.history_tail = super::HistoryTail::UserBand;
+        }
+        let mut frames = vec![painted(&mut ui, &mut screen)];
+        for event in events {
+            match event {
+                Event::Says(text) => {
+                    let id = ids.next();
+                    let chars: Vec<char> = text.chars().collect();
+                    for piece in chars.chunks(8) {
+                        ui.block(RenderBlock::TextDelta { id, text: piece.iter().collect(), done: false });
+                        frames.push(painted(&mut ui, &mut screen));
+                    }
+                    ui.block(RenderBlock::TextDelta { id, text: String::new(), done: true });
+                }
+                Event::Thinks(text) => ui.block(RenderBlock::Reasoning { id: ids.next(), text, signature: None, done: true }),
+                Event::Step(id, name, input, body) => {
+                    ui.block(tool_call(&ids, id, name, &input));
+                    frames.push(painted(&mut ui, &mut screen));
+                    ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.to_string()), is_error: false, body });
+                }
+            }
+            frames.push(painted(&mut ui, &mut screen));
+        }
+        // The turn's end, as `run_turn` says it.
+        ui.close_segment();
+        ui.retire_tool_cell();
+        if ui.fold.is_pending() {
+            ui.flush_fold();
+        }
+        ui.status = None;
+        ui.history(&[Line::empty(), Line::from_text("✓ Done in 3s")]);
+        frames.push(painted(&mut ui, &mut screen));
+        frames
+    }
+
+    /// (frame, 1-based screen row) of every frame a row holding `words`
+    /// stands in, the topmost such row.
+    fn rows_of(frames: &[Vec<String>], words: &str) -> Vec<(usize, usize)> {
+        frames
+            .iter()
+            .enumerate()
+            .filter_map(|(index, shown)| shown.iter().position(|row| row.contains(words)).map(|row| (index, row + 1)))
+            .collect()
+    }
+
+    /// The person's turn from the recording (t-135806, F6): a preamble, two
+    /// reads, a preamble, an edit and a run, then `answer`.
+    fn leap_year_turn_frames(cols: u16, rows: u16, banded: bool, answer: &str) -> Vec<Vec<String>> {
+        use runtime::message_stream::types::ToolResultBody;
+        let text = |content: &str| ToolResultBody::Text { content: content.to_string(), truncated: false };
+        let edited = json!({
+            "filePath": "dates.py", "oldString": "28", "newString": "29 if leap else 28",
+            "structuredPatch": [{"oldStart": 3, "oldLines": 1, "newStart": 3, "newLines": 1, "lines": ["-28", "+29 if leap else 28"]}]
+        })
+        .to_string();
+        let edit = json!({ "path": "dates.py", "old_string": "28", "new_string": "29 if leap else 28" });
+        let run = format_tool_result_from_raw("bash", r#"{"stdout": "OK", "stderr": "", "exit_code": 0}"#, false);
+        let events = vec![
+            Event::Says("I will read the code and its tests first.".to_string()),
+            Event::Step("toolu_read_1", "read_file", json!({ "path": "dates.py" }), text("def days(month, year):\n")),
+            Event::Step("toolu_read_2", "read_file", json!({ "path": "test_dates.py" }), text("import unittest\n")),
+            Event::Says("February always has 28 days here. I will add the leap-year rule.".to_string()),
+            Event::Step("toolu_edit", "edit_file", edit, format_tool_result_from_raw("edit_file", &edited, false)),
+            Event::Step("toolu_run", "bash", json!({ "command": "python3 test_dates.py" }), run),
+            Event::Says(answer.to_string()),
+        ];
+        turn_frames(cols, rows, banded, "Make the month counts right for leap years and run the tests.", events)
+    }
+
+    /// The answer's first sentence stands on the row it is first drawn on
+    /// until the turn ends. The `turns` view folded the turn's steps once the
+    /// answer outgrew the rows it holds, and the sentence the person was
+    /// reading went up by the rows the fold saved: 15 → 11 on 100×30
+    /// (t-135806, F6). The person's decision (11-29): the steps fold as the
+    /// answer starts. A preamble that follows steps keeps its row as well,
+    /// for as long as it stands. On 100×30, 80×24 and 120×40, under the band
+    /// and not, with an answer that stops short of the composer — no row
+    /// scrolls, so a row that moves is moved by the fold.
+    #[test]
+    fn the_answers_first_sentence_stands_where_it_is_first_drawn_until_the_turn_ends() {
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
+        if !super::super::style::in_fresh_run(&format!(
+            "{module}::the_answers_first_sentence_stands_where_it_is_first_drawn_until_the_turn_ends"
+        )) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let answer = (1..=6).map(|n| format!("{n}. Case {n} holds at the month's end.\n")).collect::<Vec<_>>().concat();
+        for (cols, rows, banded) in [(100u16, 30u16, false), (100, 30, true), (80, 24, false), (80, 24, true), (120, 40, false), (120, 40, true)] {
+            let frames = leap_year_turn_frames(cols, rows, banded, &answer);
+            let last = frames.len() - 1;
+            let pane = format!("{cols}×{rows}{}", if banded { " under the band" } else { "" });
+            let said = rows_of(&frames, "Make the month counts");
+            assert!(
+                said.len() == frames.len() && said.iter().all(|(_, row)| *row == said[0].1),
+                "{pane}: the screen scrolled, the person's words stood on {said:?}: {:#?}",
+                frames[last]
+            );
+            let sentence = rows_of(&frames, "1. Case");
+            let (first, row) = *sentence.first().unwrap_or_else(|| panic!("{pane}: the answer is drawn: {:#?}", frames[last]));
+            let moved: Vec<(usize, usize)> = sentence.iter().copied().filter(|(_, at)| *at != row).collect();
+            assert!(
+                moved.is_empty() && sentence.len() == last - first + 1,
+                "{pane}: the answer's first sentence was drawn on row {row} in frame {first}, and stood on (frame, row) \
+                 {moved:?} by the turn's end in frame {last}: {:#?}\n{:#?}",
+                frames[first],
+                frames[last]
+            );
+            let preamble = rows_of(&frames, "February always");
+            let (first, row) = *preamble.first().unwrap_or_else(|| panic!("{pane}: the preamble is drawn: {:#?}", frames[last]));
+            let moved: Vec<(usize, usize)> = preamble.iter().copied().filter(|(_, at)| *at != row).collect();
+            assert!(
+                moved.is_empty(),
+                "{pane}: the preamble after the steps was drawn on row {row} in frame {first} and moved to (frame, row) {moved:?}: {:#?}",
+                frames[first]
+            );
+        }
+    }
+
+    /// What folding as the answer starts keeps of the rest (t-136394), in
+    /// the marks look:
+    /// - a turn that answers, works again and answers again (100×30): the
+    ///   second run of work stands right under the first answer (the
+    ///   person's 11-11 decision), folds as the second answer starts, and
+    ///   the scrollback keeps a fold on each side of the first answer;
+    /// - a turn that only thinks before it answers (100×30) folds nothing,
+    ///   and its answer stands where it is first drawn;
+    /// - an answer longer than the pane (80×24) moves only as the pane
+    ///   scrolls, a row up a line.
+    #[test]
+    fn folding_as_the_answer_starts_keeps_the_rest_of_the_turn() {
+        use runtime::message_stream::types::ToolResultBody;
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
+        if !super::super::style::in_fresh_run(&format!("{module}::folding_as_the_answer_starts_keeps_the_rest_of_the_turn")) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let text = |content: &str| ToolResultBody::Text { content: content.to_string(), truncated: false };
+        let lines = |word: &str, count: usize| -> String { (1..=count).map(|n| format!("{n}. {word} {n} holds at the month's end.\n")).collect::<Vec<_>>().concat() };
+        // Steps it runs fold apart, one on each side of the first answer.
+        let frames = turn_frames(100, 30, false, "Check the dates twice.", vec![
+            Event::Step("toolu_read", "read_file", json!({ "path": "dates.py" }), text("def days(month, year):\n")),
+            Event::Says(lines("First", 6)),
+            Event::Step("toolu_run", "bash", json!({ "command": "python3 test_dates.py" }), text("OK\n")),
+            Event::Says(lines("Second", 3)),
+        ]);
+        let last = frames.len() - 1;
+        let working = rows_of(&frames, crate::tui::strings::WORKING);
+        let answered = rows_of(&frames, "6. First 6 holds");
+        let again = working.iter().find(|(index, _)| answered.first().is_some_and(|(said, _)| index > said));
+        let (index, row) = *again.unwrap_or_else(|| panic!("the second run of work has its head row: {:#?}", frames[last]));
+        let under = answered.iter().find(|(at, _)| *at == index).map(|(_, row)| *row);
+        assert_eq!(under.map(|row| row + 2), Some(row), "the work stands right under the first answer: {:#?}", frames[index]);
+        let second = rows_of(&frames, "1. Second");
+        let (first, row) = second[0];
+        assert!(
+            second.iter().all(|(_, at)| *at == row) && second.len() == last - first + 1,
+            "the second answer's first sentence was drawn on row {row} and stood on {second:?}: {:#?}",
+            frames[last]
+        );
+        let folds: Vec<usize> = frames[last].iter().enumerate().filter(|(_, shown)| shown.contains("Worked")).map(|(at, _)| at).collect();
+        let first_answer = frames[last].iter().position(|shown| shown.contains("1. First 1 holds"));
+        assert!(
+            folds.len() == 2 && first_answer.is_some_and(|at| folds[0] < at && at < folds[1]),
+            "a fold on each side of the first answer: {:#?}",
+            frames[last]
+        );
+
+        // A turn that only thinks first folds nothing.
+        let frames = turn_frames(100, 30, false, "Say when February has 29 days.", vec![
+            Event::Thinks("**Weighing the leap years**\n\nEvery fourth year, less the centuries.".to_string()),
+            Event::Says(lines("Case", 6)),
+        ]);
+        let last = frames.len() - 1;
+        let sentence = rows_of(&frames, "1. Case");
+        let (first, row) = sentence[0];
+        assert!(
+            sentence.iter().all(|(_, at)| *at == row) && sentence.len() == last - first + 1,
+            "the answer after the thinking was drawn on row {row} and stood on {sentence:?}: {:#?}",
+            frames[last]
+        );
+        assert!(!frames.iter().flatten().any(|shown| shown.contains("Worked")), "{:#?}", frames[last]);
+
+        // An answer longer than the pane, after the person's turn's steps.
+        let frames = leap_year_turn_frames(80, 24, false, &lines("Case", 30));
+        let last = frames.len() - 1;
+        // Its own words: "11. Case …" holds "1. Case" too.
+        let sentence = rows_of(&frames[..last], "1. Case 1 holds");
+        let moves: Vec<(usize, usize, usize)> =
+            sentence.windows(2).filter(|pair| pair[0].1 != pair[1].1).map(|pair| (pair[1].0, pair[0].1, pair[1].1)).collect();
+        assert!(
+            !moves.is_empty() && moves.iter().all(|(_, from, to)| *to + 1 == *from),
+            "the first sentence moves a row up as each line scrolls the pane, and only so: (frame, from, to) {moves:?}"
+        );
     }
 
     /// An answer's line shows in the live rows from its first word, and its

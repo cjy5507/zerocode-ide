@@ -34,13 +34,6 @@ pub const SKILL_FILE: &str = "SKILL.md";
 pub const MAX_DEPTH: usize = DEFAULT_POLICY.max_depth;
 pub const MAX_PLUGIN_DEPTH: usize = DEFAULT_POLICY.max_plugin_depth;
 
-/// A cap on how much of a `SKILL.md` is read for its summary.
-///
-/// Only the frontmatter and the first paragraph are wanted, and both are at the
-/// top. Without a cap this walks whatever somebody put in a file that happens to
-/// be named `SKILL.md` — and these are directories full of arbitrary content.
-pub const MAX_SUMMARY_BYTES: usize = DEFAULT_POLICY.max_summary_bytes;
-
 /// Where a skill came from, which is what the row's badge says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -769,10 +762,7 @@ fn read_head(path: &Path, limit: usize) -> Option<String> {
 ///
 /// The number is a hint about size, not an inventory — so a directory with more
 /// than the cap reports the cap rather than being walked to the end. Links are
-/// skipped here for the same reason as in `walk` — a private helper, so it is
-/// named rather than linked: rustdoc refuses a public item pointing at one.
-pub const MAX_COUNTED_FILES: usize = DEFAULT_POLICY.max_counted_files;
-
+/// skipped here for the same reason as in `walk`.
 fn count_files(at: &Path, policy: &Policy) -> usize {
     let mut total = 0;
     let mut queue = vec![at.to_path_buf()];
@@ -1385,6 +1375,9 @@ pub struct Policy {
     pub max_roots: usize,
     pub max_skills_per_root: usize,
     pub max_entries_per_root: usize,
+    /// How much of a `SKILL.md` is read for its summary. Only the frontmatter
+    /// and the first paragraph are wanted, and both are at the top; without a
+    /// cap this walks whatever somebody put in a file named `SKILL.md`.
     pub max_summary_bytes: usize,
     pub summary_chars: usize,
     pub max_detail_bytes: usize,

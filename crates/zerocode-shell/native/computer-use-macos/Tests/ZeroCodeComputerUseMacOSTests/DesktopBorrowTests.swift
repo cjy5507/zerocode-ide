@@ -479,6 +479,34 @@ final class DesktopBorrowTests: XCTestCase {
         return source[start.upperBound..<end.lowerBound]
     }
 
+    // These private entry points post immediately. Inspect their choice here;
+    // WindowEventEncodingTests inspects the resulting events without a poster.
+    func testTextVerbsChooseUnicodeAndKeyVerbsChoosePhysicalStrokes() throws {
+        let source = try helperSource()
+        for (signature, piece) in [("static func typeText(_ text:", "stroke"), ("static func windowText(_ text:", "chunk")] {
+            let text = try body(of: signature, in: source)
+            for down in ["true", "false"] {
+                XCTAssertTrue(text.contains("HandEvent(.unicode(\(piece), down: \(down))"), signature)
+            }
+            XCTAssertFalse(text.contains("KeyMap.parse"), signature)
+        }
+        for signature in ["static func pressKey(_ key:", "static func desktopHoldKey(_ key:", "static func windowKey(_ key:"] {
+            let key = try body(of: signature, in: source)
+            XCTAssertTrue(key.contains("KeyMap.parse(key).stroke"), signature)
+            XCTAssertTrue(key.contains("stroke.downs(") && key.contains("stroke.ups("), signature)
+            XCTAssertFalse(key.contains(".unicode("), signature)
+        }
+        let encoder = try body(of: "private func make(_ event: HandEvent)", in: source)
+        let cases = encoder.components(separatedBy: "\n        case ")
+        let physical = try XCTUnwrap(cases.first { $0.hasPrefix("let .key(") })
+        XCTAssertTrue(physical.contains("virtualKey: code, keyDown: down"))
+        XCTAssertFalse(physical.contains("keyboardSetUnicodeString"))
+        let literal = try XCTUnwrap(cases.first { $0.hasPrefix("let .unicode(") })
+        XCTAssertTrue(literal.contains("virtualKey: 0, keyDown: down"))
+        XCTAssertTrue(literal.contains("Array(text.utf16)"))
+        XCTAssertTrue(literal.contains("keyboardSetUnicodeString"))
+    }
+
     /// The look just before an act's first event still refuses at once: nothing
     /// waits between an act's look at the screen and its press.
     func testTheLookJustBeforeAnActDoesNotWait() throws {

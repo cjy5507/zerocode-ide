@@ -1363,6 +1363,56 @@ impl MarkdownStream {
         }
     }
 
+    /// How far into its source the answer stands on screen, to its last
+    /// visible character: said, or drawn in the live rows as
+    /// [`Self::refresh_unfinished`] last rendered them. A piece that draws
+    /// nothing — an empty one, blank space, a line held until its shape is
+    /// known — leaves it where it was.
+    #[must_use]
+    pub fn drawn(&self) -> usize {
+        let unfinished_shows = self.unfinished.as_ref().is_some_and(|drawn| {
+            drawn.committed == self.committed.len() && drawn.pending == self.pending.len() && !drawn.rows.is_empty()
+        });
+        if unfinished_shows {
+            self.written()
+        } else {
+            self.committed.trim_end().len()
+        }
+    }
+
+    /// [`Self::drawn`] once the block ends: [`Self::finish`] says the line
+    /// still being written, held or not.
+    #[must_use]
+    pub fn written(&self) -> usize {
+        if self.pending.trim().is_empty() {
+            self.committed.trim_end().len()
+        } else {
+            self.committed.len() + self.pending.trim_end().len()
+        }
+    }
+
+    /// Whether the line being written is a number with no words after it yet
+    /// — `3`, `34`, `34.` — at most three columns in, right under a list item:
+    /// the next item's marker on its way. Drawn as it came it stood as the
+    /// item above's lazy continuation, columns in from where the item lands a
+    /// frame later (t-135806). Anywhere else — a year, an answer that is a
+    /// number, an indented line of code, a quote's line — it is drawn as it
+    /// comes.
+    fn waits_for_its_marker(&self) -> bool {
+        let line = self.pending.trim_end();
+        let number = line.trim_start_matches(' ');
+        let indent = line.len() - number.len();
+        let number = number.strip_suffix(['.', ')']).unwrap_or(number);
+        indent <= 3
+            && (1..=9).contains(&number.len())
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+            && self
+                .committed
+                .strip_suffix('\n')
+                .and_then(|committed| committed.rsplit('\n').next())
+                .is_some_and(is_list_item)
+    }
+
     /// Render the line still being written as it will stand when its newline
     /// lands: the block it belongs to rendered with it, less the rows that
     /// stand already. So a list item, a heading or a quote reads as one from
@@ -1404,6 +1454,7 @@ impl MarkdownStream {
             || opens.starts_with("~~~")
             || opens.starts_with('|')
             || is_bare_markup(&self.pending)
+            || self.waits_for_its_marker()
         {
             return Vec::new();
         }
@@ -1886,6 +1937,17 @@ fn is_bare_markup(text: &str) -> bool {
         || trimmed
             .chars()
             .all(|ch| matches!(ch, '-' | '*' | '_' | '=') || ch.is_whitespace())
+}
+
+/// Whether a source line opens a list item: a bullet (`-`, `*`, `+`) or an
+/// ordered number (`1.`, `2)`), then a space.
+fn is_list_item(line: &str) -> bool {
+    let line = line.trim_start();
+    let after = line.strip_prefix(['-', '*', '+']).or_else(|| {
+        let digits = line.len() - line.trim_start_matches(|ch: char| ch.is_ascii_digit()).len();
+        (1..=9).contains(&digits).then(|| &line[digits..]).and_then(|rest| rest.strip_prefix(['.', ')']))
+    });
+    after.is_some_and(|rest| rest.starts_with([' ', '\t']))
 }
 
 #[cfg(test)]
@@ -2417,6 +2479,95 @@ mod tests {
             stream.tail().len()
         };
         assert!(rows(long.trim_end()) > 10, "the long case wraps over ten rows");
+    }
+
+    /// A list item's number can arrive before its marker is whole — `3`,
+    /// then `4`, then `.` — and every screen drawn for the line on its way is
+    /// the screen its newline leaves, cut short: the rows said above it stand
+    /// as they were, where they were; no row stands that does not land; each
+    /// row is the row it lands as, its text only growing in place. Drawn as
+    /// soon as it came, the bare number stood as the item above's lazy
+    /// continuation, columns in, and jumped left a frame later (t-135806: 14
+    /// of the 60 items of a streamed list, at 8 characters a piece). Each
+    /// frame is held against the rows said, not against the last frame
+    /// before them: a row too many in the middle passed that (the second
+    /// review).
+    #[test]
+    fn a_list_items_number_is_drawn_where_the_item_lands() {
+        for (before, pieces) in [
+            ("33. thirty-three\n", ["3", "4", ".", " thirty-four"]),
+            ("1. first\n", ["2", ")", " ", "second"]),
+            ("", ["1", "0", ".", " ten"]),
+        ] {
+            let mut stream = MarkdownStream::answer(40).showing_unfinished(true);
+            let mut said = Vec::new();
+            stream.push(before);
+            let above = frame(&mut stream, &mut said);
+            let mut screens = Vec::new();
+            for piece in pieces {
+                stream.push(piece);
+                screens.push(frame(&mut stream, &mut said));
+            }
+            stream.push("\n");
+            let mut landed = frame(&mut stream, &mut said);
+            // A stream's first rows are said under a gap row of their own,
+            // where the viewport's gap stood while they were written.
+            if above.is_empty() && landed.first().is_some_and(String::is_empty) {
+                landed.remove(0);
+            }
+            assert!(landed.len() > above.len(), "{before:?} + {pieces:?}: the item is said: {landed:#?}");
+            for screen in &screens {
+                assert_eq!(
+                    screen[..above.len()],
+                    above[..],
+                    "{before:?} + {pieces:?}: the rows above moved: {screens:#?}"
+                );
+                assert!(
+                    screen.len() <= landed.len(),
+                    "{before:?} + {pieces:?}: a row stood that does not land: {screens:#?} → {landed:#?}"
+                );
+                for (row, lands) in screen.iter().zip(&landed).skip(above.len()) {
+                    assert!(
+                        lands.starts_with(row.trim_end()) && row.trim().is_empty() == lands.trim().is_empty(),
+                        "{before:?} + {pieces:?}: {row:?} stood where {lands:?} lands: {screens:#?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A number is drawn as it comes anywhere but right under a list item.
+    /// Held everywhere, a year or an answer that is a number stood blank until
+    /// its line ended, or until the turn did (t-135806, the second review): `2`,
+    /// `20`, `202`, `2026` each stand as they arrive, after a paragraph, in a
+    /// quote, as an indented line of code. A block that ends on a number keeps
+    /// it, in a list and out.
+    #[test]
+    fn a_number_outside_a_list_is_drawn_as_it_comes() {
+        let mut stream = MarkdownStream::answer(40).showing_unfinished(true);
+        let mut said = Vec::new();
+        let mut so_far = String::new();
+        for piece in ["2", "0", "2", "6"] {
+            stream.push(piece);
+            so_far.push_str(piece);
+            let rows = frame(&mut stream, &mut said);
+            assert!(rows.iter().any(|row| row.trim() == so_far), "{so_far:?} stands as it came: {rows:#?}");
+        }
+        for (before, line) in [("intro\n\n", "42"), ("> quoted\n", "42"), ("intro\n\n", "    42")] {
+            let mut stream = MarkdownStream::answer(40).showing_unfinished(true);
+            stream.push(before);
+            stream.push(line);
+            stream.refresh_unfinished();
+            let rows = plain_tail(&stream);
+            assert!(rows.iter().any(|row| row.contains("42")), "{before:?} + {line:?} stands as it came: {rows:#?}");
+        }
+        for before in ["", "1. one\n"] {
+            let mut stream = MarkdownStream::answer(40).showing_unfinished(true);
+            stream.push(before);
+            stream.push("42");
+            let said: Vec<String> = stream.finish().iter().map(Line::plain).collect();
+            assert!(said.iter().any(|row| row.contains("42")), "{before:?} + \"42\" ended and left it out: {said:#?}");
+        }
     }
 
     /// A line whose shape is not settled until it ends is not drawn early: a

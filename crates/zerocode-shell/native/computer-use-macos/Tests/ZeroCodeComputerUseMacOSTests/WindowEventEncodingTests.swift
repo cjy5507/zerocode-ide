@@ -90,6 +90,44 @@ final class WindowEventEncodingTests: XCTestCase {
         XCTAssertEqual(String(decoding: units.prefix(count), as: UTF16.self), "bg한글🙂")
     }
 
+    func testLatinFormulaLettersUseLiteralTextOrTheNamedKeyPositions() throws {
+        let route = HandRoute.window(pid: 42, id: 73)
+        let source = try XCTUnwrap(WindowEventEncoding.privateSource())
+        let formula = "=SUM(A1:A5)"
+        let chunks = Array(WindowTextChunks(formula))
+        XCTAssertEqual(chunks.joined(), formula)
+        for chunk in chunks {
+            for down in [true, false] {
+                let event = try XCTUnwrap(WindowEventEncoding.make(
+                    HandEvent(.unicode(chunk, down: down), route: route), mainDisplayHeight: 1000, source: source
+                ))
+                XCTAssertEqual(event.type, down ? .keyDown : .keyUp)
+                XCTAssertEqual(event.getIntegerValueField(.keyboardEventKeycode), 0)
+                var units = [UniChar](repeating: 0, count: WindowTextChunks.maxUTF16Count)
+                var count = 0
+                event.keyboardGetUnicodeString(maxStringLength: units.count, actualStringLength: &count, unicodeString: &units)
+                XCTAssertEqual(String(decoding: units.prefix(count), as: UTF16.self), chunk)
+            }
+        }
+        let positions: [(String, UInt16)] = [("s", 1), ("u", 32), ("m", 46)]
+        for (letter, code) in positions {
+            let stroke = try KeyMap.parse(letter).stroke
+            let events = stroke.downs(route: route) + stroke.ups(route: route)
+            XCTAssertEqual(events.map(\.kind), [.key(code: code, down: true, modifier: 0), .key(code: code, down: false, modifier: 0)])
+            for (input, down) in zip(events, [true, false]) {
+                let encoded = try XCTUnwrap(WindowEventEncoding.make(input, mainDisplayHeight: 1000, source: source))
+                let native = try XCTUnwrap(NSEvent(cgEvent: encoded))
+                XCTAssertEqual(native.type, down ? .keyDown : .keyUp)
+                let physical = try XCTUnwrap(CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down))
+                physical.flags = []
+                let translated = try XCTUnwrap(NSEvent(cgEvent: physical))
+                XCTAssertEqual(native.keyCode, code)
+                XCTAssertEqual(native.characters, translated.characters)
+                XCTAssertEqual(native.charactersIgnoringModifiers, translated.charactersIgnoringModifiers)
+            }
+        }
+    }
+
     func testAWindowEncoderCannotManufactureADesktopEvent() {
         let input = HandEvent(.buttonDown(.left, clickState: 1), x: 31, y: 42)
         XCTAssertNil(WindowEventEncoding.make(input, mainDisplayHeight: 1080))

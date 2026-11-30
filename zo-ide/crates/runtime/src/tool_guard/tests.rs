@@ -27,10 +27,13 @@ fn user(text: &str) -> ConversationMessage {
 /// has is not one to pay the wire for.
 #[test]
 fn a_command_todays_rule_proves_read_only_is_never_asked() {
-    for read_only in ["git status", "ls -la crates && git log --oneline -3", "grep -rn guard zo-ide | head"] {
+    for read_only in ["ls -la crates && wc -l Cargo.toml", "grep -rn guard zo-ide | head"] {
         assert_eq!(command_of(SHELL_TOOL, &shell(read_only)), None, "{read_only}");
     }
     for asked in [
+        // No git verb is on the read-only list (t-132606).
+        "git status",
+        "ls -la crates && git log --oneline -3",
         "rm -rf build",
         "git push --force origin main",
         "cargo test -p tools",

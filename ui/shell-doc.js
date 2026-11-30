@@ -4229,10 +4229,15 @@ function paintMermaid(body, source) {
  * frame is painted. A page that keeps its reader's place by hand — the
  * conversation, which turns the browser's own anchoring off — moves by it. The
  * height it stood at is the one this observer read last, so telling measures
- * nothing more. */
+ * nothing more.
+ *
+ * A fence swept already waits inside its block (`.mmd-block > pre`) and is not
+ * swept again, so a body that stands in parts is swept after each part and only
+ * its new fences turn — the Artifacts reader stands a long report a few blocks a
+ * frame, and a fence is watched once it is in the document (t-134792). */
 function paintMarkdownDiagrams(body) {
   const sources = new Map();
-  for (const fence of body.querySelectorAll('pre.md-block[data-language="mermaid"]')) {
+  for (const fence of body.querySelectorAll('pre.md-block[data-language="mermaid"]:not(.mmd-block > pre)')) {
     const block = document.createElement("div");
     block.className = "mmd-block mmd-block--inline";
     markMarkdownReviewTarget(block, Number(fence.dataset.markdownStartLine), Number(fence.dataset.markdownLine));
@@ -7495,10 +7500,14 @@ const ARTIFACT_TOKENS = Object.freeze({
   cardPlainHeight: "--artifact-card-plain-height",
   outlineScreens: "--artifact-outline-screens",
   outlineOffset: "--artifact-outline-offset",
+  outlineLongChars: "--artifact-outline-long-chars",
   taskRow: "--artifact-task-row-height",
   tierRail: "--artifact-tier-rail",
   listMin: "--artifact-list-min",
   gripStep: "--artifact-grip-step",
+  readerFirstBlocks: "--artifact-reader-first-blocks",
+  readerBatchBlocks: "--artifact-reader-batch-blocks",
+  readerTextSlice: "--artifact-reader-text-slice",
 });
 const ARTIFACT_KIND_GLYPH = Object.freeze({
   report: "ft-file-text",
@@ -7820,10 +7829,14 @@ function artifactTuning(view) {
     cardPlainHeight: read(ARTIFACT_TOKENS.cardPlainHeight, 140),
     outlineScreens: read(ARTIFACT_TOKENS.outlineScreens, 2),
     outlineOffset: read(ARTIFACT_TOKENS.outlineOffset, 84),
+    outlineLongChars: read(ARTIFACT_TOKENS.outlineLongChars, 2500),
     taskRow: read(ARTIFACT_TOKENS.taskRow, 96),
     tierRail: read(ARTIFACT_TOKENS.tierRail, 1100),
     listMin: read(ARTIFACT_TOKENS.listMin, 240),
     gripStep: read(ARTIFACT_TOKENS.gripStep, 24),
+    readerFirstBlocks: read(ARTIFACT_TOKENS.readerFirstBlocks, 80),
+    readerBatchBlocks: read(ARTIFACT_TOKENS.readerBatchBlocks, 80),
+    readerTextSlice: read(ARTIFACT_TOKENS.readerTextSlice, 65536),
   };
   artifactTunings.set(view, tuning);
   return tuning;
@@ -7962,8 +7975,18 @@ async function refreshArtifacts() {
       filter = artifactQuery();
       answer = await invoke("artifacts_list", { filter });
     }
-    const incoming = new Map((answer?.rows ?? []).map((row) => [row.id, row]));
+    // 바뀌지 않은 행은 앞서 든 객체를 그대로 둔다(t-134792): 카드와 서랍은 행 객체가 같으면 다시 입지 않고, 출처마다의 칸
+    // (`artifactPlaceMemo`)도 그대로 맞는다. 다시 읽을 때마다 새 객체를 들면, 아무것도 바뀌지 않은 artifacts:changed에도 보이는
+    // 카드를 모두 다시 입혔다. 파일이 사라졌는지는 행 밖의 말(`missing`)이라 그것이 바뀐 행은 새 객체로 든다.
+    const vanished = new Set(answer?.missing ?? []);
+    const incoming = new Map();
+    for (const row of answer?.rows ?? []) {
+      const held = artifactRows.get(row.id);
+      const same = held !== undefined && artifactMissing.has(row.id) === vanished.has(row.id) && sameArtifactValue(held, row);
+      incoming.set(row.id, same ? held : row);
+    }
     for (const [id, previous] of artifactRows) {
+      if (incoming.get(id) === previous) continue;
       if (artifactThumbnailKey(previous) === artifactThumbnailKey(incoming.get(id))) continue;
       // 그린 그림이 있던 카드는 새 그림을 기다리는 동안 그 그림을 표의 시한까지 입는다(t-129552 고침 2 · 3).
       const drawn = artifactThumbs.get(id);
@@ -8040,6 +8063,17 @@ async function refreshArtifacts() {
     artifactAskAgain = false;
     void refreshArtifacts();
   }
+}
+
+/* 목록이 답한 값 둘이 같은가 — JSON에서 온 값(글 · 수 · 참거짓 · null · 배열 · 객체)의 깊은 비교. */
+function sameArtifactValue(a, b) {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((one, at) => sameArtifactValue(one, b[at]));
+  }
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((key) => Object.hasOwn(b, key) && sameArtifactValue(a[key], b[key]));
 }
 
 /* 선 탭에 설 것이 하나도 없는가 — 흐름은 제 줄과 기록을, 과업별 탭은 줄을, 나머지는 카드를 센다. */
@@ -8221,7 +8255,7 @@ function artifactLandingSay(row) {
 /* 반영 칩 하나의 옷 — 낱말만(`head`), 커밋과 시각은 풍선에. 바뀐 것만 쓴다. */
 function dressArtifactLanding(chip, say) {
   writeTextContent(chip, say?.head ?? "");
-  chip.hidden = !say;
+  writeHidden(chip, !say);
   if (!say) return;
   if (chip.dataset.landing !== say.tone) chip.dataset.landing = say.tone;
   // 칩의 말이 말줄임으로 줄면 온전한 말은 칩의 글과 풍선의 첫 줄에 있다(t-43931). 칩은 역할 없는 글 상자라 aria-label을 달지 않는다.
@@ -8235,11 +8269,11 @@ function dressArtifactLanding(chip, say) {
 function dressArtifactTaskChip(chip, row) {
   const task = row.origin?.task ?? "";
   writeTextContent(chip, task);
-  chip.hidden = task === "";
-  chip.dataset.task = task;
-  chip.dataset.tip = task === ""
+  writeHidden(chip, task === "");
+  writeAttribute(chip, "data-task", task);
+  writeAttribute(chip, "data-tip", task === ""
     ? ""
-    : [row.origin?.work_summary ?? "", t("artifacts.task.filterTip", "{{task}} 작업으로 거르기", { task })].filter(Boolean).join("\n");
+    : [row.origin?.work_summary ?? "", t("artifacts.task.filterTip", "{{task}} 작업으로 거르기", { task })].filter(Boolean).join("\n"));
 }
 
 /* 워크트리 목록을 다시 읽었다. 반영 상태가 실제로 움직였을 때만(행을 움직이는 부분의 서명이
@@ -8311,7 +8345,7 @@ function artifactAttemptOrdinals(reports) {
 /* 서랍 머리의 「이 작업의 보고서」 고르개 — 새것부터, 맨 위가 최종 보고. 한 편뿐이면 서지 않는다. */
 function paintArtifactAttempts(select, row) {
   const reports = row.kind === "report" && row.origin?.task ? artifactTaskReports.get(row.origin.task) ?? [] : [];
-  select.hidden = reports.length < 2;
+  writeHidden(select, reports.length < 2);
   if (select.hidden) return;
   const ordinals = artifactAttemptOrdinals(reports);
   const label = (one, at) => {
@@ -9744,12 +9778,21 @@ function wireArtifactDrawer(view) {
     // (움직임 줄이기 설정과도 같은 답이다).
     const top = artifactOutlineTops(drawer, outline)[Number(jump.dataset.at)] ?? 0;
     drawer.scrollTop = Math.max(0, top - artifactTuning(view).outlineOffset + 1);
+    // 뛴 것도 내려 읽은 것이다 — 스크롤 사건은 다음 프레임에야 오므로 깃발은 지금 올린다(t-134792).
+    drawer._scrolled = true;
     // 넓게 읽기의 목차 열은 늘 펼쳐져 있다 — 뛴 뒤에도 접지 않는다.
     if (!view.classList.contains("is-reading-wide")) setArtifactOutlineOpen(outline, false);
     noteArtifactOutlinePlace(view);
   });
+  // 늦게 온 그림이 본문의 높이를 바꾸면 그 아래 머리말의 자리도 움직인다. 서랍의 크기는 그대로라 크기 관찰자는 모르므로, 그림의
+  // 높이 통지(`mmd-landed`)에서 재어 둔 자리를 버린다 — 다음 점프 · 스크롤이 한 번 다시 잰다(t-134792).
+  drawer.addEventListener("mmd-landed", () => {
+    outline._tops = null;
+  });
   // 읽는 자리의 머리말 — 스크롤마다가 아니라 프레임에 한 번, 재어 둔 자리에서.
   drawer.addEventListener("scroll", () => {
+    // 서랍이 움직였다 — 다른 카드로 옮길 때 맨 위로 돌릴 일이 있는지를 레이아웃을 읽지 않고 깃발 하나로 안다(t-134792).
+    drawer._scrolled = true;
     if (drawer._outlineFrame) return;
     drawer._outlineFrame = requestAnimationFrame(() => {
       drawer._outlineFrame = 0;
@@ -9759,7 +9802,13 @@ function wireArtifactDrawer(view) {
   // 원문은 펼칠 때에야 그 자리에 놓는다 — 접힌 채로는 큰 글을 DOM에 두지 않는다.
   const raw = drawer.querySelector(".artifact-digest-raw");
   raw.addEventListener("toggle", () => {
-    raw.querySelector(".artifact-digest-raw-text").textContent = raw.open ? raw._text ?? "" : "";
+    const pre = raw.querySelector(".artifact-digest-raw-text");
+    // 펼친 원문도 읽는 칸의 원문처럼 한 조각씩 선다(t-134792). 접으면 남은 조각도 멈춘다.
+    if (raw.open) layArtifactText(view, pre, raw._text ?? "");
+    else {
+      pre._landing = null;
+      pre.textContent = "";
+    }
   });
 }
 
@@ -10971,10 +11020,18 @@ function revealArtifactCard(view, id) {
 let artifactRevealPending = null;
 
 function selectArtifact(view, id, { reveal = false } = {}) {
+  const was = artifactSelectedId;
+  // 읽는 칸이 이미 서 있었는가 — 그대로 서 있으면 격자의 폭도 그대로다(t-134792).
+  const detail = view.querySelector(".artifacts-detail");
+  const reading = !detail.hidden;
   artifactSelectedId = id;
   // 서랍이 먼저 선다: 격자의 폭은 서랍이 정하고, 드러내기는 그 폭으로 잰다.
   paintArtifactDrawer(view);
-  if (reveal) {
+  if (!reveal && reading && !detail.hidden && !artifactTabReadsTask()) {
+    // 서랍을 연 채 다른 카드로 옮겼다: 고른 표시가 바뀐 두 카드만 고친다. 보이는 카드를 모두 다시 입히던 그리기는 격자의
+    // 폭과 스크롤을 읽느라 방금 쓴 서랍의 레이아웃을 이 누름 안에서 강제했다(창의 엔진 WKWebView에서 잼, t-134792).
+    markArtifactSelection(view, was, id);
+  } else if (reveal) {
     artifactRevealPending = id;
     revealArtifactCard(view, id);
     // 관찰자는 다음 프레임의 레이아웃 뒤에 본다; 그 프레임이 지나도록 폭이 안 바뀌었으면 드러낼 일은
@@ -10984,6 +11041,19 @@ function selectArtifact(view, id, { reveal = false } = {}) {
     }));
   } else {
     paintArtifactCards(view);
+  }
+}
+
+/* 고른 표시를 옮긴다 — 앞에 고른 카드와 새로 고른 카드 가운데 판에 서 있는 것만. 옷 입히기(`dressArtifactCard`)의 마지막
+ * 두 줄과 같은 쓰기다. */
+function markArtifactSelection(view, was, id) {
+  if (was === id) return;
+  const pool = artifactCardPools.get(view);
+  for (const [one, on] of [[was, false], [id, true]]) {
+    const node = one ? pool?.byId.get(one) : null;
+    if (!node?.isConnected || node.dataset.id !== one) continue;
+    node.classList.toggle("is-selected", on);
+    writeAttribute(node, "aria-selected", on ? "true" : "false");
   }
 }
 
@@ -11000,7 +11070,7 @@ function paintArtifactDrawer(view) {
   const empty = drawer.querySelector(".artifacts-drawer-empty");
   const detail = drawer.querySelector(".artifacts-detail");
   const row = artifactSelectedId ? artifactRows.get(artifactSelectedId) : null;
-  empty.hidden = Boolean(row);
+  writeHidden(empty, Boolean(row));
   if (detail.hidden !== !row) {
     detail.hidden = !row;
     sayDrawersDocked();
@@ -11018,11 +11088,12 @@ function paintArtifactDrawer(view) {
   paintArtifactCited(drawer, row);
   paintArtifactFlowReader(drawer, row);
   writeTextContent(drawer.querySelector(".artifact-detail-title"), row.title);
+  // 바뀐 것만 쓴다(t-134792): 같은 값을 다시 쓰는 것도 쓰기라, 아무것도 바뀌지 않은 다시 읽기가 서랍을 통째로 다시 칠했다.
   const put = (key, value) => {
     const cell = drawer.querySelector(`.artifact-meta [data-meta="${key}"]`);
-    cell.textContent = value ?? "";
-    cell.previousElementSibling.hidden = !value;
-    cell.hidden = !value;
+    writeTextContent(cell, value ?? "");
+    writeHidden(cell.previousElementSibling, !value);
+    writeHidden(cell, !value);
   };
   put("kind", artifactKindWord(row));
   put("bytes", artifactBytesWord(row.bytes ?? 0));
@@ -11034,16 +11105,16 @@ function paintArtifactDrawer(view) {
   for (const { field } of ARTIFACT_ORIGIN_FIELDS) put(field, row.origin?.[field] ?? "");
   // 작업의 줄은 번호와 그 이름을 함께 말한다.
   if (row.origin?.task && row.origin?.work_summary) put("task", `${row.origin.task} · ${row.origin.work_summary}`);
-  drawer.querySelector(".artifact-no-origin").hidden = ARTIFACT_ORIGIN_FIELDS.some(({ field }) => row.origin?.[field]);
+  writeHidden(drawer.querySelector(".artifact-no-origin"), ARTIFACT_ORIGIN_FIELDS.some(({ field }) => row.origin?.[field]));
   // claude.ai 아티팩트에는 파일이 없다: Finder와 경로 복사는 설 자리가 없다.
   // 사라진 파일도 Finder에 보일 것이 없다.
   const fileless = !row.path;
   // 창 안에서 열리는 종류는 머리의 「열기」가 맡는다(t-55370).
   const inWindow = artifactOpensInWindow(row);
-  drawer.querySelector(".artifact-detail-open").hidden = !inWindow;
-  drawer.querySelector('.artifact-actions [data-artifact-action="open"]').hidden = inWindow;
-  drawer.querySelector('[data-artifact-action="reveal"]').disabled = fileless || artifactMissing.has(row.id);
-  drawer.querySelector('[data-artifact-action="copy"]').disabled = fileless;
+  writeHidden(drawer.querySelector(".artifact-detail-open"), !inWindow);
+  writeHidden(drawer.querySelector('.artifact-actions [data-artifact-action="open"]'), inWindow);
+  writeDisabled(drawer.querySelector('[data-artifact-action="reveal"]'), fileless || artifactMissing.has(row.id));
+  writeDisabled(drawer.querySelector('[data-artifact-action="copy"]'), fileless);
   put(
     "retention",
     artifactListing.retentionDays > 0
@@ -11052,9 +11123,9 @@ function paintArtifactDrawer(view) {
   );
   // 점프는 갈 곳이 있을 때만 선다.
   const seat = artifactSeatFor(row);
-  drawer.querySelector('[data-artifact-jump="card"]').disabled = seat === null;
-  drawer.querySelector('[data-artifact-jump="task"]').disabled = !row.origin?.task;
-  drawer.querySelector('[data-artifact-jump="worktree"]').disabled = !row.origin?.worktree;
+  writeDisabled(drawer.querySelector('[data-artifact-jump="card"]'), seat === null);
+  writeDisabled(drawer.querySelector('[data-artifact-jump="task"]'), !row.origin?.task);
+  writeDisabled(drawer.querySelector('[data-artifact-jump="worktree"]'), !row.origin?.worktree);
   if (detail.dataset.artifactId !== row.id) {
     detail.dataset.artifactId = row.id;
     // 다른 아티팩트로 옮겼다: 그 미리보기가 올 때까지 읽는 자리를 비운다 — 한 보고서의 본문이
@@ -11064,11 +11135,25 @@ function paintArtifactDrawer(view) {
     drawer.querySelector(".artifact-preview-writing").hidden = true;
     drawer.querySelector(".artifact-outline").hidden = true;
     drawer.querySelector(".artifact-detail-title").hidden = false;
-    // 다른 아티팩트는 제 처음부터 읽는다.
-    drawer.scrollTop = 0;
+    // 다른 아티팩트는 제 처음부터 읽는다 — 이 누름이 아니라 다음 화면 프레임에서, 서랍이 움직였을 때만 맨 위로 돌린다.
+    // 여기서 scrollTop을 쓰면 방금 감춘 본문과 새 머리의 레이아웃을 이 누름 안에서 강제했다(t-134792).
+    rewindArtifactDrawer(drawer);
     void paintArtifactPreview(view, row);
   }
   paintArtifactBundle(view);
+}
+
+/* 서랍을 맨 위로 — 다음 화면 프레임의 처음에 한 번, 서랍이 움직였으면(`_scrolled`). 깃발은 그때 읽는다: 그 프레임의
+ * 스크롤 사건이 이 프레임 콜백보다 먼저 오므로, 누르기 직전의 스크롤도 여기서 보인다. 그 프레임이 어차피 할 배치를
+ * 앞당길 뿐 한 번 더 시키지 않는다. */
+function rewindArtifactDrawer(drawer) {
+  if (drawer._rewind) return;
+  drawer._rewind = requestAnimationFrame(() => {
+    drawer._rewind = 0;
+    if (!drawer._scrolled) return;
+    drawer._scrolled = false;
+    drawer.scrollTop = 0;
+  });
 }
 
 /* 이 아티팩트를 말하는 지식 페이지들 — 없으면 줄째 숨는다. 목록은 그 페이지들이 바뀐 때에만 다시 짓는다. */
@@ -11109,7 +11194,7 @@ function paintArtifactBar(drawer, row, landed) {
   writeTextContent(bar.querySelector(".artifact-detail-kind"), what);
   const when = bar.querySelector(".artifact-detail-when");
   writeTextContent(when, time);
-  when.dataset.tip = t("artifacts.detail.when", "{{what}} {{time}}", { what, time });
+  writeAttribute(when, "data-tip", t("artifacts.detail.when", "{{what}} {{time}}", { what, time }));
   // 만든 이: 에이전트의 표식과 모델의 낱말(자동화가 만든 것은 그 이름). 온전한 값은 풍선과 세부 정보에 있다.
   const maker = bar.querySelector(".artifact-detail-maker");
   const agent = row.origin?.agent ?? "";
@@ -11122,8 +11207,8 @@ function paintArtifactBar(drawer, row, landed) {
     if (agent) maker.appendChild(agentIcon(agentRows.find((held) => held.id === agent) ?? { id: agent, name: agentName(agent) }));
     if (said !== "") maker.append(document.createTextNode(said));
   }
-  maker.hidden = agent === "" && said === "";
-  maker.dataset.tip = [agent ? agentName(agent) : "", model].filter(Boolean).join(" · ");
+  writeHidden(maker, agent === "" && said === "");
+  writeAttribute(maker, "data-tip", [agent ? agentName(agent) : "", model].filter(Boolean).join(" · "));
   paintArtifactAttempts(bar.querySelector(".artifact-detail-attempts"), row);
 }
 
@@ -11163,14 +11248,12 @@ async function paintArtifactPreview(view, row) {
   if (payload.kind === "markdown") {
     if (md._painted !== payload.text) {
       md._painted = payload.text;
-      md.replaceChildren();
-      paintMarkdownView(md, payload.text ?? "");
-      splitArtifactCodePaths(md);
+      layArtifactBody(view, md, payload.text ?? "");
     }
   } else if (payload.kind === "image" && payload.data_url) {
     img.src = payload.data_url;
   } else if (payload.kind === "text" && !digested) {
-    text.textContent = payload.text ?? "";
+    layArtifactText(view, text, payload.text ?? "");
   }
   if (!none.hidden) {
     none.textContent = payload.error
@@ -11187,7 +11270,114 @@ async function paintArtifactPreview(view, row) {
   img.classList.toggle("is-openable", artifactOpensInWindow(row));
   const body = payload.kind === "markdown" ? md : null;
   paintArtifactTitle(drawer, row, body);
-  paintArtifactOutline(view, body);
+  // 목차는 본문의 높이를 이 누름 안에서 읽지 않는다 — 읽으면 새 본문 전체의 레이아웃을 강제했다(200 KB 보고서에 62~84 ms,
+  // t-134792). 한 번에 선 본문은 글이 짧지 않으면 목차 줄을 지금 세우고, 길이는 그 프레임의 레이아웃 뒤에 확인한다(`outlineArtifactBody`).
+  // 나눠 서는 본문은 마지막 조각 뒤에 잰다. 본문이 아닌 미리보기는 목차를 지금 걷는다.
+  if (body === null) paintArtifactOutline(view, null);
+  else if (!md._landing) outlineArtifactBody(view, md);
+}
+
+/* 읽는 칸의 마크다운 본문(t-134792) — 판 밖의 그릇에 한 번에 짓고(DOM을 짓는 일은 싸다), 처음 블록 몇 개만 판에 세운 뒤
+ * 나머지는 화면 프레임마다 정해진 수씩 옮긴다(수는 토큰). 큰 보고서를 한 번에 세우면 창의 엔진이 그 레이아웃에 62~84 ms를
+ * 쓰는 동안 화면이 멈췄다. 다 옮긴 뒤의 본문은 한 번에 그린 것과 노드까지 같다. 그 사이 같은 그릇에 새 본문이 서면 남은
+ * 옮기기는 멈추고(그릇은 버려진다), 다른 종류의 미리보기로 옮겨 숨은 본문은 끝까지 채워 둔다 — 다시 고르면 그대로 선다.
+ * 그릇에서는 글만 짓고, ```mermaid 그림은 블록이 판에 선 뒤 그 자리에서 고른다: 창의 그림 관찰자는 문서 밖의 블록을 첫
+ * 프레임에 놓아 버려서, 그릇에서 고르면 첫 블록들 뒤의 그림이 영영 코드로 남았다. */
+function layArtifactBody(view, md, text) {
+  const holder = document.createElement("div");
+  paintMarkdown(holder, text);
+  splitArtifactCodePaths(holder);
+  const tuning = artifactTuning(view);
+  const landing = {};
+  md._landing = landing;
+  md.replaceChildren(...takeArtifactBlocks(holder, tuning.readerFirstBlocks));
+  paintMarkdownDiagrams(md);
+  const step = () => {
+    if (md._landing !== landing) return;
+    if (holder.firstChild !== null) {
+      md.append(...takeArtifactBlocks(holder, tuning.readerBatchBlocks));
+      paintMarkdownDiagrams(md);
+      requestAnimationFrame(step);
+      return;
+    }
+    md._landing = null;
+    if (md._painted === text) outlineArtifactBodyLater(view, md);
+  };
+  if (holder.firstChild === null) md._landing = null;
+  else requestAnimationFrame(step);
+}
+
+/* 그릇의 앞에서 노드 `count`개를 떼어 돌려준다. */
+function takeArtifactBlocks(holder, count) {
+  const taken = [];
+  while (taken.length < count && holder.firstChild !== null) {
+    const node = holder.firstChild;
+    node.remove();
+    taken.push(node);
+  }
+  return taken;
+}
+
+/* 요약 없는 원문(t-134792) — 한 조각(토큰의 글자 수, 줄 끝에서 자름)을 지금 세우고 나머지는 화면 프레임마다 한 조각씩 같은
+ * 글 상자에 글 마디로 덧붙인다. 512 KB를 한 번에 넣으면 창의 엔진이 그 레이아웃에 66 ms를 썼고, 64 KB 한 조각은 7~8 ms였다.
+ * 다 붙인 뒤의 글은 한 번에 넣은 것과 같다(복사도). 새 글이 서면 남은 조각은 멈춘다. */
+function layArtifactText(view, pre, value) {
+  const slice = Math.max(1, artifactTuning(view).readerTextSlice);
+  const end = (from) => {
+    const cut = Math.min(value.length, from + slice);
+    if (cut >= value.length) return cut;
+    const line = value.lastIndexOf("\n", cut - 1);
+    return line >= from ? line + 1 : cut;
+  };
+  const landing = {};
+  let at = end(0);
+  pre._landing = at < value.length ? landing : null;
+  pre.textContent = value.slice(0, at);
+  if (pre._landing === null) return;
+  const step = () => {
+    if (pre._landing !== landing) return;
+    const next = end(at);
+    pre.appendChild(document.createTextNode(value.slice(at, next)));
+    at = next;
+    if (at < value.length) requestAnimationFrame(step);
+    else pre._landing = null;
+  };
+  requestAnimationFrame(step);
+}
+
+/* 한 번에 선 본문의 목차(t-134792) — 머리말은 레이아웃 없이 안다. 그래서 긴 본문의 목차 줄은 본문과 함께 지금 세워 그 프레임의
+ * 한 배치에 든다: 레이아웃 뒤에 줄을 세우면 같은 프레임에 배치가 한 번 더 들어, Chromium 하네스(120 Hz)에서 그 프레임이 제 간격을
+ * 넘기고 다음 프레임 하나를 잃었다(서랍 열기 최대 24 → 32 ms). 높이는 레이아웃 전에는 모르므로 지금은 글의 길이로만 가른다 —
+ * 토큰 `--artifact-outline-long-chars`의 길이에 못 미치는 글에는 줄을 세우지 않는다(세웠다가 그 프레임에 거두면 그 글에 배치가
+ * 한 번 더 들고, 곧 지울 단추가 DOM에 섰다). 어느 쪽이든 그 프레임의 레이아웃 뒤에 목차의 길이 규칙
+ * (`paintArtifactOutline`)이 확인하고, 다를 때만 고쳐 세운다. 새로 고른 것은 제 처음부터 읽는다 — 서랍이 움직였으면 누름이 다음
+ * 프레임 처음에 맨 위로 돌린다. */
+function outlineArtifactBody(view, md) {
+  const heads = [...md.querySelectorAll(".md-head")];
+  const headed = heads.length >= ARTIFACT_OUTLINE_MIN_HEADS;
+  const long = headed && (md._painted?.length ?? 0) >= artifactTuning(view).outlineLongChars;
+  standArtifactOutline(view, md, long ? heads : [], long);
+  if (headed) outlineArtifactBodyLater(view, md, long);
+}
+
+/* 목차를 잰다 — 본문의 마지막 블록이 선 뒤, 그것을 배치한 화면 프레임의 레이아웃이 끝난 자리(크기 관찰자가 불리는 때)에서 한
+ * 번. 그때는 레이아웃이 이미 끝나 있어 높이를 읽어도 새로 배치시키지 않고, 목차 줄은 본문과 같은 프레임에 선다. 누름이 이미
+ * 정해 둔 본문(`stood`: 줄을 세웠으면 참, 세우지 않았으면 거짓)은 잰 답이 다를 때만 고친다(그 프레임이 칠하기 전에). 숨은 본문은
+ * 보일 때까지 기다린다. 그 사이 그 본문이 다른 본문으로 바뀌었거나 아직 서는 중이면 재지 않는다. */
+function outlineArtifactBodyLater(view, md, stood = null) {
+  md._outlineFor = md._painted;
+  md._outlineStood = stood;
+  md._outlineWatch ??= new ResizeObserver(() => {
+    const text = md._outlineFor;
+    if (text === null || text === undefined) return;
+    md._outlineFor = null;
+    md._outlineWatch.unobserve(md);
+    if (md._painted !== text || md._landing || md.hidden) return;
+    paintArtifactOutline(view, md, md._outlineStood);
+  });
+  // 다시 관찰하면 다음 레이아웃 뒤에 한 번 불린다(관찰자는 처음 본 크기를 늘 알린다).
+  md._outlineWatch.unobserve(md);
+  md._outlineWatch.observe(md);
 }
 
 /* 읽는 칸의 코드에서 경로는 「/」 뒤에서만 줄을 바꾼다(2026-11-06): 마디마다 한 덩어리로 싸고 그 사이에
@@ -11222,16 +11412,25 @@ function setArtifactOutlineOpen(strip, open) {
 }
 
 /* 본문을 그린 뒤 한 번: 머리말을 모으고, 두 화면보다 긴 보고서에만 목차를 세운다. 짧은
- * 보고서에는 서지 않는다 — 한눈에 보이는 글에 목차는 줄 하나의 낭비다. */
-function paintArtifactOutline(view, body) {
+ * 보고서에는 서지 않는다 — 한눈에 보이는 글에 목차는 줄 하나의 낭비다. 목차의 길이 규칙은 여기 하나이고, 본문의 높이를 읽는다.
+ * 누름이 이미 그 답대로 정해 둔 줄(`stood`)은 다시 쓰지 않는다 — 같은 줄을 다시 세우면 그 프레임에 배치가 한 번 더 든다. */
+function paintArtifactOutline(view, body, stood = null) {
   const drawer = view.querySelector(".artifacts-drawer");
-  const strip = drawer.querySelector(".artifact-outline");
-  const list = strip.querySelector(".artifact-outline-list");
   const heads = body ? [...body.querySelectorAll(".md-head")] : [];
   const long = heads.length >= ARTIFACT_OUTLINE_MIN_HEADS
     && body.scrollHeight > drawer.clientHeight * artifactTuning(view).outlineScreens;
+  if (long === stood) return;
   // 읽는 자리는 본문을 잰 김에 함께 읽는다 — 아래의 쓰기 뒤에 읽으면 배치를 한 번 더 시킨다.
   const fromTheTop = long && drawer.scrollTop === 0;
+  standArtifactOutline(view, body, long ? heads : [], fromTheTop);
+}
+
+/* 목차 줄을 세운다 — 레이아웃을 읽지 않는다(읽는 자리를 재야 할 때만 `noteArtifactOutlinePlace`가 읽는다). 머리말이
+ * 없으면(`heads`가 비면) 줄을 걷는다. */
+function standArtifactOutline(view, body, heads, fromTheTop) {
+  const strip = view.querySelector(".artifacts-drawer .artifact-outline");
+  const list = strip.querySelector(".artifact-outline-list");
+  const long = heads.length > 0;
   strip.hidden = !long;
   strip._heads = long ? heads : null;
   // 첫 머리말이 본문의 맨 앞이면 그것은 제목이다 — 처음부터 읽는 동안 목차 줄은 그 제목을 되풀이하지 않는다.

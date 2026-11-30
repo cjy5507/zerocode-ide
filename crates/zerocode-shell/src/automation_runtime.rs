@@ -816,6 +816,8 @@ pub(super) fn start_automation(
         &root,
         inherited_path.as_deref(),
     ));
+    let opening = driving
+        .map(|agent| crate::conversation_wake::PANE_LAUNCHES.opening(term, Some(agent), &root));
     let pty = match PtyLane::spawn(
         &program,
         &args,
@@ -864,10 +866,10 @@ pub(super) fn start_automation(
     // The record says which agent this run drives; the terminal it opened is
     // therefore a send target like any other agent terminal.
     if let Some(driving) = driving {
-        crate::conversation_wake::PANE_LAUNCHES
-            .opening(term, Some(driving), &root)
-            .opened();
         state.agent_terms().insert(term, driving);
+    }
+    if let Some(opening) = opening {
+        opening.opened();
     }
     note_pane_account(&state, term, &env);
     // Its own delivery, waiting on the agent the same way a person's prompt

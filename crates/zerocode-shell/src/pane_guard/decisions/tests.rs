@@ -547,7 +547,7 @@ fn a_read_only_command_asks_nothing_and_a_call_reported_twice_asks_once() {
             guards,
             &home,
             &standing,
-            vec![about(Some("call-1"), "git status", project.path())]
+            vec![about(Some("call-1"), "ls -la", project.path())]
         ),
         0
     );

@@ -196,13 +196,21 @@ fn prune(snapshots: &Path, keep: usize) -> usize {
             (modified, entry.path())
         })
         .collect::<Vec<_>>();
-    // Newest first, so everything past `keep` is the older half.
-    aside.sort_by(|left, right| right.0.cmp(&left.0));
+    newest_first(&mut aside);
     aside
         .into_iter()
         .skip(keep)
         .filter(|(_, path)| remove(path))
         .count()
+}
+
+/// Newest first, so everything past `keep` is the older half. Two folders
+/// moved aside within one tick of the filesystem's clock carry the same
+/// stamp; their names then decide — a name is the day it was moved aside and,
+/// for a second break that day, its attempt — so the order never falls to
+/// whatever order the directory listed them in.
+fn newest_first(aside: &mut [(std::time::SystemTime, PathBuf)]) {
+    aside.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
 }
 
 fn remove(path: &Path) -> bool {
@@ -461,9 +469,57 @@ mod tests {
         assert_eq!(set, 0, "utimes");
     }
 
-    #[cfg(not(unix))]
-    fn filetime(_path: &Path, _epoch_secs: i64) {
-        // The prune order falls back to the filesystem's own stamps, which are
-        // written oldest-first by the loop above.
+    /// The same on Windows: folders written one after another can share a
+    /// stamp there, so the fixture's own order is written in as it is above.
+    /// A folder opens only with backup semantics, and its times need only the
+    /// right to write attributes.
+    #[cfg(windows)]
+    fn filetime(path: &Path, epoch_secs: i64) {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let folder = std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .expect("open the fixture folder");
+        let stamp = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(u64::try_from(epoch_secs).expect("fixture stamp"));
+        folder
+            .set_modified(stamp)
+            .expect("set the fixture folder's modified time");
+    }
+
+    #[test]
+    fn folders_with_one_stamp_are_ordered_by_their_names_newest_first() {
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        let name = |suffix: &str| PathBuf::from(format!("{STALE_PREFIX}{suffix}"));
+        // Listed in no order of their own, as a directory listing may give them.
+        let mut aside = [
+            "2026-09-02",
+            "2026-09-04",
+            "2026-09-01",
+            "2026-09-04.2",
+            "2026-09-03",
+        ]
+        .map(|suffix| (stamp, name(suffix)))
+        .to_vec();
+        newest_first(&mut aside);
+        let order = aside
+            .iter()
+            .map(|(_, path)| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            [
+                "2026-09-04.2",
+                "2026-09-04",
+                "2026-09-03",
+                "2026-09-02",
+                "2026-09-01"
+            ]
+            .map(|suffix| name(suffix).to_string_lossy().into_owned()),
+            "one stamp: the later name is the newer one"
+        );
     }
 }

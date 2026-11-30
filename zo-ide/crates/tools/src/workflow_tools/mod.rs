@@ -216,7 +216,7 @@ fn workflow_phase_schema() -> Value {
             "subagent_type": { "type": "string" },
             "agent": { "type": "string", "description": "Exact ZeroCode catalog id for this phase." },
             "effort": { "type": "string", "description": "Exact worker CLI effort inside ZeroCode." },
-            "worktree": { "type": "boolean", "description": "Use the ledger checkout; defaults to true inside ZeroCode." },
+            "worktree": { "type": "boolean", "description": "Ledger: true cuts a worktree. False sends --shared for the team leader's checkout. Defaults to false for code-reviewer and true otherwise." },
             "model": { "type": "string",
                 "description": "Optional semantic model alias or explicit provider/model pin for this phase; prefer versionless aliases and never infer a concrete release id from stale knowledge. Keeps `subagent_type` as the harness/role selector. Outside ZeroCode, `ZO_AGENT_MODEL` forces native sub-agents if set; ledger launch pins stay exact." },
             "schema": { "type": "object",

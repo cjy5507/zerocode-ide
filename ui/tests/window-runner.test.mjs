@@ -251,6 +251,61 @@ test("a suite that never ends is one FAIL line naming how far it got, and the su
   assert.ok(results.some((one) => one.name === "last speaks" && one.pass));
 });
 
+/* A suite's last words (t-136654): what it registered is said on its FAIL line with the last check it landed — once,
+ * when it does not reach its end (a throw or a stall), never when it does; words that cannot be said say so, words
+ * that come as a promise are waited for, and words that never come are given up on at the bound. */
+test("a suite that does not reach its end says its last words on its FAIL line, with the last check it landed", async () => {
+  const runner = createRunner({ log() {}, env: { WINDOW_SUITE_STALL_MS: "40", WINDOW_LAST_WORDS_MS: "60" }, argv: [] });
+  let asked = 0;
+  runner.suite("thrown", async ({ ok, lastWords }) => {
+    lastWords(() => {
+      asked += 1;
+      return "no main-frame event\nwithin the wait";
+    });
+    ok("thrown spoke once", true);
+    throw new Error("page.evaluate: Execution context was destroyed, most likely because of a navigation.");
+  });
+  runner.suite("stuck", async ({ ok, lastWords }) => {
+    lastWords(() => "still on its page");
+    ok("stuck spoke once", true);
+    await new Promise(() => {});
+  });
+  runner.suite("mute", async ({ lastWords }) => {
+    lastWords(() => {
+      throw new Error("no page to read");
+    });
+    throw new Error("down");
+  });
+  runner.suite("slow", async ({ ok, lastWords }) => {
+    lastWords(() => new Promise((done) => setTimeout(() => done("the page moved meanwhile"), 20)));
+    ok("slow spoke once", true);
+    throw new Error("gone");
+  });
+  runner.suite("silent", async ({ lastWords }) => {
+    lastWords(() => new Promise(() => {}));
+    throw new Error("gone too");
+  });
+  runner.suite("whole", async ({ ok, lastWords }) => {
+    lastWords(() => {
+      asked += 100;
+      return "never said";
+    });
+    ok("whole speaks", true);
+  });
+  const { results } = await runner.run({});
+  const end = (suite) => results.find((one) => one.suite === suite && !one.pass);
+  assert.match(end("slow").detail, / \| last words: the page moved meanwhile \| the last check it landed: slow spoke once$/);
+  assert.match(end("silent").detail, / \| last words: not said within 60 ms \| the last check it landed: none$/);
+  assert.match(end("thrown").detail,
+    /Execution context was destroyed.* \| last words: no main-frame event within the wait \| the last check it landed: thrown spoke once$/);
+  assert.ok(!end("thrown").detail.includes("\n"));
+  assert.match(end("stuck").detail,
+    /^Error: still not done: .* \| last words: still on its page \| the last check it landed: stuck spoke once$/);
+  assert.match(end("mute").detail, / \| last words: could not be said: Error: no page to read \| the last check it landed: none$/);
+  assert.equal(end("whole"), undefined);
+  assert.equal(asked, 1, "said once by the suite that ended early, never by the one that reached its end");
+});
+
 /* The watch is a silence, not a total (SUITE_STALL_MS): a suite that keeps landing checks runs as long as it takes —
  * here five times the stall in all, a check every 10 ms against a stall of 40 — and the next suite's watch starts fresh. */
 test("a suite that keeps landing checks is not stuck however long it runs in all", async () => {

@@ -27,10 +27,13 @@ product.
 - **Worktrees are real.** `zerocode-orchestrator` owns them: a workspace is a
   real `git worktree`, made and removed by the window, and `worker-start
   --worktree` starts the worker in a fresh one. A worker that changes git
-  state or builds always gets `--worktree`; a reader that only reads gets none
-  and is told not to change git state and not to build. Count the disk before
-  you summon: one worktree that runs this repo's gate measured about 10 GB, and
-  a full disk stops the ledger itself until the window restarts.
+  state or builds always gets `--worktree`; a reader that only reads gets
+  `--shared` and is told not to change git state and not to build. With
+  neither, `worker-start` is refused while another agent works in the team
+  leader's checkout. Count the
+  disk before you summon: one worktree that runs this repo's gate measured
+  about 10 GB, and a full disk stops the ledger itself until the window
+  restarts.
 - **Panes are where agents live.** A worker runs in a terminal pane of this
   window, and the sidebar draws the parent/child lineage.
 - **The window IS a channel.** There is a run, there are tasks, dispatch ids
@@ -199,7 +202,15 @@ text with a quoted heredoc and name the file:
 cat > <your scratchpad>/slice-<task-id>.md <<'EOF'
 Any characters at all: backticks, $(not run), $HOME, "quotes", 한글.
 EOF
-zerocode-orc worker-start --agent <name> --task <id> --prompt-file <your scratchpad>/slice-<task-id>.md --retry-request start-<id>
+zerocode-orc worker-start --agent <name> --task <id> --worktree --prompt-file <your scratchpad>/slice-<task-id>.md --retry-request start-<id>
+```
+
+For a read-only review in the team leader's checkout, put the commit or path
+to inspect in the briefing. Ask for findings and tell the reviewer to leave
+the files and Git state alone and skip builds.
+
+```sh
+zerocode-orc worker-start --agent <name> --task <review-id> --shared --prompt-file <absolute-review-brief-path> --retry-request review-<id>
 ```
 
 A text and its file form together are refused, and so is a file that is
@@ -310,7 +321,9 @@ As a coordinator, split a large task like this:
    slice becomes a `task-create`, so the list survives you.
 2. Give each code-touching child `--worktree` on its `worker-start`.
    Parallel children in one checkout trample each other's diffs; one
-   worktree per child keeps every diff reviewable on its own.
+   worktree per child keeps every diff reviewable on its own. A reader that
+   uses the team leader's checkout says so with `--shared`. A start without
+   a choice is refused while another agent works there.
 3. Prompt each child with only its slice — the goal, the files, the
    done-condition. A child that knows the whole plan starts editing outside
    its slice.

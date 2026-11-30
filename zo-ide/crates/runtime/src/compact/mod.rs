@@ -1832,13 +1832,21 @@ const EDIT_RESULT_TOOL_LEAF_VERBS: &[&str] = &["write_file", "edit_file"];
 /// way a built-in `edit_file` is, instead of being cleared and then reverted.
 #[must_use]
 pub fn is_edit_result_tool(tool_name: &str) -> bool {
-    if EDIT_RESULT_TOOL_NAMES.contains(&tool_name) {
+    if is_builtin_edit_tool(tool_name) {
         return true;
     }
     // Leaf matching applies only to *namespaced* tools (containing `__`); a bare
     // name is authoritative via the exact list above, never broadened here.
     let leaf = tool_name.rsplit("__").next().unwrap_or(tool_name);
     leaf != tool_name && EDIT_RESULT_TOOL_LEAF_VERBS.contains(&leaf)
+}
+
+/// Whether `tool_name` is one of the built-in file tools that edit or write a
+/// file on this machine — by its own name, never a namespaced MCP or plugin
+/// tool's leaf.
+#[must_use]
+pub fn is_builtin_edit_tool(tool_name: &str) -> bool {
+    EDIT_RESULT_TOOL_NAMES.contains(&tool_name)
 }
 
 /// Extract the distinct file paths mutated by edit/write tool results in

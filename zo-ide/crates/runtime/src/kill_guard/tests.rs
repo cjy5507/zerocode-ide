@@ -738,6 +738,7 @@ mod real_run {
             description: None,
             run_in_background: Some(false),
             cwd: None,
+            run_as_allowed: false,
         })
     }
 

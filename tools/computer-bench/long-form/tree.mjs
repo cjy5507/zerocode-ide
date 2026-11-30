@@ -33,9 +33,13 @@ function childrenOf(pid) {
   }
 }
 
-/** `pid` and everything under it, the deepest first. */
+/** `pid` and everything under it, each parent before what is under it, so a TERM reaches
+ * the child before anything below it: sent the deepest first, a child whose own child
+ * ended first left on its own before its TERM came, and its cleanup never ran (t-136765).
+ * The KILL after the grace keeps no order on purpose: nothing can catch it, and it goes
+ * to what `ps` lists as still standing, in the order `ps` lists it. */
 function treeOf(pid) {
-  return [...childrenOf(pid).flatMap(treeOf), pid];
+  return [pid, ...childrenOf(pid).flatMap(treeOf)];
 }
 
 function send(pids, name) {
