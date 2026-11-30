@@ -39,8 +39,6 @@ pub struct PlanVerdict {
 /// How the verifier's verdict was recovered from its output.
 ///
 /// Each variant maps to one spec parse mode via [`VerifierParse::spec_mode`].
-/// [`VerifierParse::as_str`] keeps the original wire tokens so existing ledgers
-/// and the shell harness stay stable across versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifierParse {
     /// A strict `{"accepted":bool,"issues":[..]}` object. Spec: `strict_valid`.
@@ -68,19 +66,6 @@ pub enum VerifierParse {
 }
 
 impl VerifierParse {
-    /// Lowercase token used on CLI/JSON boundaries. Stable across versions.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Json => "json",
-            Self::Salvaged => "salvaged",
-            Self::Empty => "empty",
-            Self::Unparseable => "unparseable",
-            Self::Timeout => "timeout",
-            Self::BudgetExhausted => "budget_exhausted",
-        }
-    }
-
     /// The spec-aligned parse-mode name used by the decision matrix and the
     /// fairness ledger: `strict_valid`, `salvage_valid`, `malformed`,
     /// `missing`, or `timeout`.
@@ -98,8 +83,9 @@ impl VerifierParse {
         }
     }
 
-    /// Parse from a wire token. Accepts the [`Self::as_str`] tokens and the
-    /// [`Self::spec_mode`] names so a caller can pass either boundary spelling.
+    /// Parse from a wire token. Accepts the lowercase variant tokens (`json`,
+    /// `salvaged`, …) and the [`Self::spec_mode`] names so a caller can pass
+    /// either boundary spelling.
     #[must_use]
     pub fn from_token(token: &str) -> Option<Self> {
         Some(match token.trim() {

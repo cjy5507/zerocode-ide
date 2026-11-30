@@ -1157,82 +1157,6 @@ fn issue_count_label(count: usize) -> String {
     }
 }
 
-/// One VERIFY fold's (objective, verifier) pairing, buffered in-process for
-/// the host to drain via [`take_verifier_calibration_events`].
-#[derive(Debug, Clone)]
-pub struct VerifierCalibrationEvent {
-    /// Unix milliseconds at fold time.
-    pub ts_ms: u64,
-    /// Session the VERIFY leg folded in.
-    pub session_id: String,
-    /// What the objective check observed (green = true).
-    pub objective_ok: bool,
-    /// What the verifier claimed.
-    pub accepted: bool,
-    /// Verdict parse class (`VerifierParse::as_str`).
-    pub parse: &'static str,
-}
-
-/// Never-drained backstop: a host that installs no persist guard must not
-/// grow the buffer for the life of the process.
-const VERIFIER_CALIBRATION_BUFFER_CAP: usize = 4096;
-
-fn verifier_calibration_buffer() -> &'static std::sync::Mutex<Vec<VerifierCalibrationEvent>> {
-    static BUFFER: std::sync::OnceLock<std::sync::Mutex<Vec<VerifierCalibrationEvent>>> =
-        std::sync::OnceLock::new();
-    BUFFER.get_or_init(|| std::sync::Mutex::new(Vec::new()))
-}
-
-/// Drain every buffered VERIFY calibration event, oldest first. The host owns
-/// persistence (zo-cli appends to `~/.zo/evidence/verifier-calibration.jsonl`
-/// behind the same guard that persists harness attest); a process that never
-/// drains simply discards the buffer at exit.
-#[must_use]
-pub fn take_verifier_calibration_events() -> Vec<VerifierCalibrationEvent> {
-    std::mem::take(
-        &mut *verifier_calibration_buffer()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    )
-}
-
-/// Verifier-calibration evidence: one event per VERIFY fold pairing what the
-/// OBJECTIVE check observed with what the VERIFIER claimed. The matrix this
-/// accumulates is the false-accept measurement the pillar map called missing:
-/// `objectiveOk:false, accepted:true` is a verifier rubber-stamp the gate
-/// caught — a measured LOWER BOUND on the false-accept rate (accepts of
-/// semantically-wrong-but-tests-green changes stay invisible, and the event
-/// says so by construction, not by claim). Kept out of the route-outcome
-/// ledger on purpose: those records feed routing feedback, and calibration
-/// counts would warp what they tune (the one-predicate-two-questions class).
-///
-/// Buffered in-process instead of appended straight to disk, mirroring the
-/// harness-attest ledger: only a host that installs a persist guard writes
-/// the file, so a dependent crate's test suite driving deep folds against
-/// mock providers never pollutes the real ledger. (The direct-append version
-/// wrote ~30 mock rows per `cargo test -p zo-cli` run — a runtime-side
-/// `cfg(test)` seam cannot see a dependent crate's tests, which compile this
-/// crate without `cfg(test)`.)
-fn record_verifier_calibration(session_id: &str, objective_ok: bool, verdict: &VerifierVerdict) {
-    let ts_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0);
-    let mut buffer = verifier_calibration_buffer()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if buffer.len() >= VERIFIER_CALIBRATION_BUFFER_CAP {
-        return;
-    }
-    buffer.push(VerifierCalibrationEvent {
-        ts_ms,
-        session_id: session_id.to_string(),
-        objective_ok,
-        accepted: verdict.accepted,
-        parse: verdict.parse.as_str(),
-    });
-}
-
 /// Iteration budget for one VERIFY leg. Production distribution (223 legs,
 /// 2026-08-07): p50 3, p90 7, p99 19, max 51 — the cap leaves the typical
 /// inspection untouched and kills the runaway tail (a 51-iteration leg spends
@@ -3288,7 +3212,6 @@ where
             // objective-red post-edit check remains blocking rather than delaying
             // the first token to classify it as a pre-existing failure.
             let gating_objective_ok = objective_ok;
-            record_verifier_calibration(&self.session.session_id, gating_objective_ok, &verifier);
             let folded = fold_verification_attempt(
                 attempt,
                 max,
@@ -4147,7 +4070,6 @@ where
             // A still-red baseline failure is out of scope: only an edit-introduced
             // regression gates the deep loop. The verifier still sees raw objective.
             let gating_objective_ok = objective_ok || !baseline_objective_green;
-            record_verifier_calibration(&self.session.session_id, gating_objective_ok, &verifier);
             // Keep accept/retry/stall policy in decision-core; this runtime only
             // supplies observed IO facts from the live VERIFY sub-turn.
             let folded = fold_verification_attempt(

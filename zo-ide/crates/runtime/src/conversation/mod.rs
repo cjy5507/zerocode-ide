@@ -59,8 +59,8 @@ pub use config::{
 #[allow(unused_imports)]
 pub use compaction::auto_compaction_threshold_from_env_or_model;
 pub use deep_gate::{
-    bash_result_exited_zero, detect_check_command, take_verifier_calibration_events,
-    DeepGateConfig, DeepMode, DeepOutcome, ExecContract, VerifierCalibrationEvent,
+    bash_result_exited_zero, detect_check_command, DeepGateConfig, DeepMode, DeepOutcome,
+    ExecContract,
     AUTO_RETRY_MARKER, DEEP_EXEC_MARKER, DEEP_PLAN_MARKER, DEEP_VERIFY_MARKER,
 };
 // `parse_auto_compaction_threshold` is only touched from `#[cfg(test)]`,
