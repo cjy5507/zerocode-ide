@@ -833,13 +833,25 @@ fn record_output_sample_into(
 /// this exact number.
 const ROUTE_EFFORT_MIN_BUDGET_TOKENS: u32 = 28_000;
 
+/// The reasoning floor a route-recommended named effort implies: that tier's
+/// own preset budget ([`api::EffortLevel::preset_budget_tokens`]), so a `low`
+/// or `medium` route is not inflated to a budget that
+/// [`api::effort_level_for_budget`] reads back as `max`. `Ultra`, which no
+/// budget reads back as, keeps [`ROUTE_EFFORT_MIN_BUDGET_TOKENS`].
+const fn route_effort_floor(effort: api::EffortLevel) -> u32 {
+    match effort {
+        api::EffortLevel::Ultra => ROUTE_EFFORT_MIN_BUDGET_TOKENS,
+        level => level.preset_budget_tokens(),
+    }
+}
+
 /// Combine the deep-gate's numeric escalation floor with the numeric floor a
-/// route-recommended named effort implies ([`ROUTE_EFFORT_MIN_BUDGET_TOKENS`]),
+/// route-recommended named effort implies ([`route_effort_floor`]),
 /// taking the max of whichever are present. `(None, None)` ⇒ `None`, so a
 /// `route_effort`-free agent (the byte-identical default) sees exactly the
 /// deep-gate floor it always has.
 fn combined_effort_floor(deep_gate_floor: Option<u32>, route_effort: Option<api::EffortLevel>) -> Option<u32> {
-    let route_floor = route_effort.map(|_| ROUTE_EFFORT_MIN_BUDGET_TOKENS);
+    let route_floor = route_effort.map(route_effort_floor);
     match (deep_gate_floor.filter(|&floor| floor > 0), route_floor) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (Some(a), None) => Some(a),
@@ -2852,6 +2864,35 @@ mod tests {
         assert_eq!(
             combined_effort_floor(Some(ROUTE_EFFORT_MIN_BUDGET_TOKENS + 5_000), Some(api::EffortLevel::Ultra)),
             Some(ROUTE_EFFORT_MIN_BUDGET_TOKENS + 5_000)
+        );
+    }
+
+    #[test]
+    fn combined_effort_floor_preserves_each_named_tier_without_inflating_low_tiers() {
+        for level in [
+            api::EffortLevel::Low,
+            api::EffortLevel::Medium,
+            api::EffortLevel::High,
+            api::EffortLevel::Xhigh,
+            api::EffortLevel::Max,
+        ] {
+            let floor = combined_effort_floor(None, Some(level)).expect("tier floor");
+            assert_eq!(floor, level.preset_budget_tokens());
+            assert_eq!(
+                api::effort_level_for_budget(floor),
+                level,
+                "budget floor for {level:?} must round-trip to the same tier"
+            );
+            assert_eq!(
+                merge_route_effort(Some(level), Some(api::effort_level_for_budget(floor))),
+                Some(level),
+                "merging a tier with its own budget floor must not inflate {level:?}"
+            );
+        }
+        assert_eq!(
+            combined_effort_floor(Some(16_000), Some(api::EffortLevel::Low)),
+            Some(16_000),
+            "a higher deep-gate floor still raises a lower named tier"
         );
     }
 
