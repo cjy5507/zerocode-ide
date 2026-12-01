@@ -9,11 +9,14 @@ import { openWindowTestPage } from "./window-boot.mjs";
  * and the backend keep it in memory, and a restart empties it. Who opened the coordinator's pane changed nothing.
  *
  *   ① the same checkout, after a restart (`paneParents` empty) and before: the worker stands under its coordinator
- *      from the ledger alone, one step in with its elbow;
- *   ② the coordinator leaves — its seat vacated, the person taking the worker's pane over, the seat handed to another
- *      pane (a new generation), that pane ending: no row is lost, and the worker stands the same before and after a
- *      restart — a root where nobody sits in its run's seat, under the pane that sits in it otherwise;
- *   ③ a pane the ledger holds no run of — a helper's split — stands under the pane that opened it, as before. */
+ *      from the ledger's seat, one step in with its elbow;
+ *   ② the seat moves while the rows stand: handed to another pane (a new generation) the worker stands under that pane,
+ *      before a restart too; with the seat empty, or the worker's pane taken over by the person, the ledger names no
+ *      seat and the worker stands where the pane that opened it puts it — under it before a restart, a root after;
+ *      it comes back under the seat when the ledger names one again; the seated pane ending leaves it a root. No row
+ *      is lost, and a row whose depth moved wears its new indent;
+ *   ③ a pane the ledger holds no run of — a helper's split — stands under the pane that opened it, and follows its
+ *      worker's depth as the worker's seat goes and comes. */
 
 const RUN = "run-hier";
 const LEAD = 9801;
@@ -114,11 +117,18 @@ const standsUnder = (drawn, term, lead) => {
   }
   return false;
 };
-const isRoot = (drawn, term) => rowOf(drawn, term)?.depth === 0;
+const isRoot = (drawn, term) => rowOf(drawn, term)?.depth === 0 && rowOf(drawn, term)?.elbow === false;
+const seatMoves = (page, seat) => page.evaluate(async (next) => {
+  window.__SEAT__ = next;
+  await window.__LEDGER_MOVED__();
+}, seat);
 
 export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
   for (const parented of [false, true]) {
     const when = parented ? "before a restart (paneParents holds the edge)" : "after a restart (paneParents empty)";
+    // Where the ledger names no seat for the worker, the pane that opened it decides — and a restart forgot it.
+    const unseated = (drawn) => (parented ? standsUnder(drawn, WORKER, LEAD) : isRoot(drawn, WORKER));
+    const unseatedWords = parented ? "it stands under the pane that opened it, as before" : "it stands as a root";
     const { page } = await openWindowTestPage(browser, origin, { faults });
     try {
       /* ① the same checkout. */
@@ -131,48 +141,51 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         JSON.stringify({ edges, stood }),
       );
 
-      /* ② the seat vacated: nobody sits in the worker's run. */
-      await page.evaluate(async () => {
-        window.__SEAT__ = { term: null, held: false, generation: 2 };
-        await window.__LEDGER_MOVED__();
-      });
+      /* ② the seat vacated: the ledger names nobody for the worker's run. */
+      await seatMoves(page, { term: null, held: false, generation: 2 });
       const vacated = await rows(page);
       ok(
-        `② the seat vacated: the worker stands as a root of the card, no row lost, ${when}`,
-        isRoot(vacated, WORKER) && isRoot(vacated, LEAD) && vacated.length === 2,
+        `② the seat vacated: the ledger names no seat for the worker — ${unseatedWords} — and no row is lost, ${when}`,
+        unseated(vacated) && isRoot(vacated, LEAD) && vacated.length === 2,
         JSON.stringify(vacated),
       );
 
       /* ② the seat handed to another pane, a new generation. */
-      await page.evaluate(async ({ next }) => {
-        window.__PANE__(next, "/r/main");
-        window.__SEAT__ = { term: next, held: true, generation: 3 };
-        await window.__LEDGER_MOVED__();
-      }, { next: NEXT });
+      await page.evaluate(({ next }) => window.__PANE__(next, "/r/main"), { next: NEXT });
+      await seatMoves(page, { term: NEXT, held: true, generation: 3 });
       const handed = await rows(page);
       ok(
         `② the seat handed to another pane: the worker stands under the pane that sits in it now, ${when}`,
-        standsUnder(handed, WORKER, NEXT) && !standsUnder(handed, WORKER, LEAD) && isRoot(handed, LEAD) && handed.length === 3,
+        standsUnder(handed, WORKER, NEXT) && !standsUnder(handed, WORKER, LEAD) && isRoot(handed, LEAD) && isRoot(handed, NEXT)
+          && handed.length === 3,
         JSON.stringify(handed),
       );
 
-      /* ② the person takes the worker's pane over: it answers to no coordinator. */
+      /* ② the person takes the worker's pane over: it answers to no seat. */
       await page.evaluate(async () => {
         window.__LEDGER__[0].taken_over = true;
         await window.__LEDGER_MOVED__();
       });
       const taken = await rows(page);
       ok(
-        `② the person took the worker's pane over: it stands as a root, under no coordinator, ${when}`,
-        isRoot(taken, WORKER) && taken.length === 3,
+        `② the person took the worker's pane over: it leaves the seat's pane — ${unseatedWords}, ${when}`,
+        unseated(taken) && !standsUnder(taken, WORKER, NEXT) && taken.length === 3,
         JSON.stringify(taken),
       );
+
+      /* ② and handed back: the ledger names the seat again. */
       await page.evaluate(async () => {
         window.__LEDGER__[0].taken_over = false;
         await window.__LEDGER_MOVED__();
       });
+      const back = await rows(page);
+      ok(
+        `② the pane handed back: the worker stands under the seat's pane again, wearing that depth, ${when}`,
+        standsUnder(back, WORKER, NEXT) && back.length === 3,
+        JSON.stringify(back),
+      );
 
-      /* ② the seated coordinator's pane ends. */
+      /* ② the seated coordinator's pane ends while the ledger still names it. */
       await page.evaluate(async ({ next }) => {
         const at = tabs.findIndex((tab) => tab.id === `tab-${next}`);
         if (at >= 0) tabs.splice(at, 1);
@@ -181,7 +194,7 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
       }, { next: NEXT });
       const ended = await rows(page);
       ok(
-        `② the seated coordinator's pane ends: the worker is a root again, not lost, ${when}`,
+        `② the seated coordinator's pane ends: the worker is a root, its elbow gone, and not lost, ${when}`,
         isRoot(ended, WORKER) && rowOf(ended, NEXT) === null && ended.length === 2,
         JSON.stringify(ended),
       );
@@ -190,11 +203,11 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
     }
   }
 
-  /* ③ a pane the ledger holds no run of. */
+  /* ③ a pane the ledger holds no run of, under a worker whose seat goes and comes. */
   {
     const { page } = await openWindowTestPage(browser, origin, { faults });
     try {
-      await standScene(page, { parented: true });
+      await standScene(page, { parented: false });
       await page.evaluate(async ({ helper, worker }) => {
         window.__PANE__(helper, "/r/main");
         paneParents.set(helper, worker);
@@ -205,6 +218,21 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         "③ a pane the ledger holds no run of stands under the pane that opened it: a helper's split under its worker, two steps in",
         standsUnder(split, HELPER, WORKER) && rowOf(split, HELPER)?.depth === 2 && standsUnder(split, WORKER, LEAD) && split.length === 3,
         JSON.stringify(split),
+      );
+      await seatMoves(page, { term: null, held: false, generation: 2 });
+      const dropped = await rows(page);
+      ok(
+        "③ the worker's seat vacated: the worker is a root and its helper follows it one step out — one step in, not two",
+        isRoot(dropped, WORKER) && standsUnder(dropped, HELPER, WORKER) && rowOf(dropped, HELPER)?.depth === 1 && dropped.length === 3,
+        JSON.stringify(dropped),
+      );
+      await seatMoves(page, { term: LEAD, held: true, generation: 3 });
+      const reseated = await rows(page);
+      ok(
+        "③ the seat taken again: the worker stands under it and its helper two steps in again",
+        standsUnder(reseated, WORKER, LEAD) && standsUnder(reseated, HELPER, WORKER) && rowOf(reseated, HELPER)?.depth === 2
+          && reseated.length === 3,
+        JSON.stringify(reseated),
       );
     } finally {
       await page.close();

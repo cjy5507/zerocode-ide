@@ -10672,13 +10672,14 @@ function ledgerSeatOf(term) {
 }
 
 /* The pane a pane's row stands under (t-139200; the person, 11-30: 「코디가 소환한 워커 밑으로 계층형으로
- * 표시되야하는데 … 될때도있고 안될때도있고」). A pane the ledger holds a run of answers by the ledger alone — its
- * run's seated coordinator, or nobody when that seat is empty or the person took the pane over — so the tree reads
- * the same before and after a restart: `paneParents` lives in memory only, and a restart empties it. Any other pane
- * (a helper's, a split's) stands under the pane that opened it, as before. `undefined` for a pane nobody started. */
+ * 표시되야하는데 … 될때도있고 안될때도있고」): the pane seated in its run, in the ledger's words, else the pane that
+ * opened it. `paneParents` was the one edge the rows read; it lives in memory only, so after a restart every worker
+ * stood as a root beside its coordinator. The ledger's seat outlives the restart and follows a seat handed to another
+ * pane. Where the ledger names no seat for the pane — a helper's split, a worker whose run's seat is empty or sits in
+ * another window, a pane the person took over — the pane stands under the one that opened it, as before: a finished
+ * child still folds into 「완료 N개」 there. `undefined` for a pane nobody started. */
 function agentParentOf(term) {
-  if (paneLedger.get(term)?.run) return ledgerSeatOf(term)?.term;
-  return paneParents.get(term);
+  return ledgerSeatOf(term)?.term ?? paneParents.get(term);
 }
 
 /* The agents to draw under one workspace, parents first and children under
@@ -12082,6 +12083,9 @@ function fittedAgentRowWords(node, row) {
   // again on every press (v1.1.149, 「왼쪽 네비 판이 계속 깜박」).
   const here = agentRowHere(row);
   const classes = agentRowClasses(state, here, foldedSummary, row);
+  // A row whose generation moved wears another indent and elbow (`makeAgentRow`): it is stood again, not dressed in
+  // place (t-139200 — a row's parent is its run's seat now, and a seat moves while the rows under it stand).
+  if ((node.dataset.depth ?? "0") !== String(row.depth ?? 0)) return null;
   // A coordinator's crew line wears its term and what it says, and nothing of its lead's agent or role
   // (`makeAgentRow`): read against the checks below it never fitted, so it was built again on every paint of its card
   // — each tool call of any agent — and its ring began again each time (v1.1.149, 「왼쪽 네비 판이 계속 깜박」).
