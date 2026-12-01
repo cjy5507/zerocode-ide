@@ -422,6 +422,34 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
       JSON.stringify(crew.kept),
     );
 
+    /* The collapsed rail draws faces and dots: a worker's line has neither, so it is not drawn there, and the arrows
+     * walk past it (the read of 5dd2733f3 — hidden, it stopped them). */
+    const railed = await page.evaluate(({ lead }) => {
+      const threads = document.querySelector(".threads");
+      const host = document.querySelector('.wt-agents[data-worktree-path="/r/main"]');
+      const line = host.querySelector(".wt-agent.is-crew");
+      const leadRow = host.querySelector(`.wt-agent[data-term="${lead}"]:not(.is-history):not(.is-crew)`);
+      threads.classList.add("is-railed");
+      try {
+        const display = getComputedStyle(line).display;
+        leadRow.focus();
+        leadRow.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+        const landed = document.activeElement;
+        return {
+          display, moved: landed !== leadRow, onLine: landed === line,
+          landedDrawn: landed.getClientRects().length > 0, landed: landed.className,
+        };
+      } finally {
+        threads.classList.remove("is-railed");
+        document.activeElement?.blur?.();
+      }
+    }, { lead: LEAD });
+    ok(
+      "the collapsed rail draws no worker line, and Down from the coordinator's row lands on the next row the rail draws — not on the hidden line, and not nowhere",
+      railed.display === "none" && railed.moved && !railed.onLine && railed.landedDrawn,
+      JSON.stringify(railed),
+    );
+
     /* ⑤ — helpers only. */
     const solo = await page.evaluate(() => window.__HISTORY__("/r/solo"));
     ok(

@@ -11339,7 +11339,9 @@ function stepAgentRows(event) {
   const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
   // Any other key is not this list's: nothing is read for it.
   if (!fold && step === 0 && event.key !== "Home" && event.key !== "End") return;
-  const rows = agentRowsOf(event.currentTarget);
+  // A row the column does not draw is no stop: the rail draws no worker line under a coordinator (t-139200), and a
+  // key that landed on one stayed where it was.
+  const rows = agentRowsOf(event.currentTarget).filter((one) => one.getClientRects().length > 0);
   const rowOf = (node) => rows.find((one) => one.contains(node) ||
     (one.parentElement.classList.contains("wt-agent-line") && one.parentElement.contains(node))) ?? null;
   if (fold) {
