@@ -12,7 +12,7 @@
 //! 유휴에서 컴포저가 비어 있으면 Ctrl-C 두 번이 종료, 비어 있지 않으면
 //! 한 번은 지우기다.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -42,7 +42,6 @@ use super::agents;
 use super::bell;
 use super::transcript;
 use super::tty;
-use super::turns;
 use super::ansi::{char_width, Line, Style};
 use super::cells::{self, MarkdownStream};
 use super::clipboard_paste::paste_image_to_temp_png;
@@ -630,10 +629,11 @@ enum PublishedActivity {
 }
 
 /// What history took last — a tool cell's rows, or any other cell's
-/// ([`Ui::commit_tool_rows`]).
+/// ([`Ui::commit_group`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HistoryTail {
     ToolCell,
+    Answer,
     /// The person's words on their band, whose last row is blank: the cell
     /// that follows leaves off the gap row it opens with (the marks look).
     UserBand,
@@ -676,7 +676,7 @@ struct Ui {
     /// because a `bash` was announced after them (t-3063). Now it waits
     /// here and is seated when the cell finishes ([`Ui::seat_waiting_tools`]);
     /// a result that arrives first lands as its own committed cell.
-    unseated: Vec<String>,
+    unseated: VecDeque<ToolCall>,
     /// 아직 히스토리로 안 내려간 도구 셀 — codex `transcript.active_cell` 에
     /// 앉는 `ExecCell` 하나다. 전부 성공으로 끝나도 닫지 않는다: 다음 명령이
     /// 와서 `Ran N commands` 로 접힐 수 있게 열어 둔다
@@ -760,14 +760,12 @@ struct Ui {
     /// The empty conversation's page, until the first thing is said in it —
     /// see [`start`]. The session's head row waits with it and is committed
     /// when it ends ([`Ui::history`]).
-    /// How finished turns stand: folded, or a row a step. The look's choice
+    /// Compact tool rows or full detail. The look's choice
     /// when the session opens; `ctrl+o` turns it.
     view: super::style::ConversationView,
     /// The work in progress is said right under the transcript while the
     /// composer keeps the floor ([`Ui::place`]) — the look's choice.
     work_under_transcript: bool,
-    /// The turn's work the `turns` view is holding for its one cell.
-    fold: turns::TurnFold,
     /// A finished thinking block stands as one row
     /// ([`thinking::one_line`]) — the marks look's first step of `/thinking`.
     thinking_line: bool,
@@ -1305,7 +1303,8 @@ impl TurnTally {
         }
     }
 
-    fn note_outcome(&mut self, key: Option<RetryKey>, outcome: &Outcome) {
+    fn note_outcome(&mut self, key: Option<RetryKey>, outcome: &Outcome) -> bool {
+        let before = self.retried;
         self.calls += 1;
         match outcome.kind() {
             ToolOutcomeKind::Succeeded => {
@@ -1338,6 +1337,7 @@ impl TurnTally {
             ToolOutcomeKind::NotRun => self.record_open(key, OpenOutcomeKind::NotRun),
             ToolOutcomeKind::Interrupted => self.record_open(key, OpenOutcomeKind::Interrupted),
         }
+        self.retried > before
     }
 
     fn note_interrupted(&mut self, key: Option<RetryKey>) {
@@ -1384,7 +1384,7 @@ fn turn_separator(
     end_kind: TurnEndKind,
     tally: &TurnTally,
     actions: &[&str],
-    checks: &[String],
+    full_view_checks: Option<&[String]>,
 ) -> Line {
     let mut parts = vec![super::shimmer::fmt_elapsed_compact(elapsed_seconds)];
     if tally.calls > 0 {
@@ -1396,7 +1396,7 @@ fn turn_separator(
     }
     let look = super::style::current();
     if look.style == super::style::TuiStyle::Marks {
-        return marks_turn_separator(look, width, end_kind, tally, parts, actions, checks);
+        return marks_turn_separator(look, width, end_kind, tally, parts, actions, full_view_checks);
     }
     parts.extend(actions.iter().map(|action| (*action).to_string()));
     let label = format!("── {} ", parts.join(" · "));
@@ -1421,9 +1421,10 @@ fn marks_turn_separator(
     tally: &TurnTally,
     mut parts: Vec<String>,
     actions: &[&str],
-    checks: &[String],
+    full_view_checks: Option<&[String]>,
 ) -> Line {
-    if !checks.is_empty() {
+    use super::ansi::Span;
+    if let Some(checks) = full_view_checks.filter(|checks| !checks.is_empty()) {
         parts.push(format!("{} {}", super::strings::VERIFIED_BY, checks.join(", ")));
     }
     let failed = tally.unresolved_failed();
@@ -1484,6 +1485,7 @@ fn marks_turn_separator(
     if !said.is_empty() {
         spans.push(super::ansi::Span::dim(said));
     }
+    let outcome_start = spans.len();
     if failed > 0 {
         spans.push(super::ansi::Span::new(
             format!(" · {failed} {}", super::strings::TOOL_FAILED_RESULT),
@@ -1508,17 +1510,56 @@ fn marks_turn_separator(
             super::strings::TOOL_RETRIED_RESULT
         )));
     }
-    let mut right = Vec::new();
-    for (index, action) in actions.iter().enumerate() {
-        if index > 0 {
-            right.push(super::ansi::Span::dim(" · "));
-        }
-        right.push(super::ansi::Span::bold(*action));
+    if full_view_checks.is_none() && spans.len() > outcome_start && spans.iter().map(Span::width).sum::<usize>() > width {
+        let outcome = spans.split_off(outcome_start);
+        let available = width.saturating_sub(outcome.iter().map(Span::width).sum::<usize>());
+        spans = Line::new(spans).truncated(available).spans;
+        spans.extend(outcome);
     }
-    let left_width: usize = spans.iter().map(super::ansi::Span::width).sum();
-    let right_width: usize = right.iter().map(super::ansi::Span::width).sum();
-    if right_width > 0 && left_width + 2 + right_width <= width {
-        spans.push(super::ansi::Span::raw(" ".repeat(width - left_width - right_width)));
+    fit_end_actions(spans, width, actions, full_view_checks.is_none(), tally.calls)
+}
+
+/// Reserve the left-hand verdict before fitting the view hint and shortcuts.
+fn fit_end_actions(mut spans: Vec<super::ansi::Span>, width: usize, actions: &[&str], compact: bool, calls: usize) -> Line {
+    use super::ansi::Span;
+    use super::strings::{KEY_VIEW, TO_EXPAND};
+    const LABEL_GAP: usize = 2;
+    const BETWEEN_ACTIONS: &str = " · ";
+    let left_width: usize = spans.iter().map(Span::width).sum();
+    let room = width.saturating_sub(left_width + LABEL_GAP);
+    let mut right = Vec::new();
+    let mut used = 0;
+    if compact && calls > 0 {
+        let key = Span::bold(KEY_VIEW);
+        if key.width() > room {
+            return Line::new(spans).truncated(width);
+        }
+        used = key.width();
+        right.push(key);
+        let description = Span::dim(TO_EXPAND);
+        if used + description.width() <= room {
+            used += description.width();
+            right.push(description);
+        }
+    }
+    for action in actions {
+        let gap = if right.is_empty() { "" } else { BETWEEN_ACTIONS };
+        let item = Span::bold(*action);
+        let needed = super::ansi::str_width(gap) + item.width();
+        if used + needed > room {
+            if !compact {
+                right.clear();
+            }
+            break;
+        }
+        if !gap.is_empty() {
+            right.push(Span::dim(gap));
+        }
+        right.push(item);
+        used += needed;
+    }
+    if !right.is_empty() {
+        spans.push(Span::raw(" ".repeat(width - left_width - used)));
         spans.extend(right);
     }
     Line::new(spans).truncated(width)
@@ -2014,24 +2055,17 @@ impl Ui {
             Instant::now,
             |decision_now| stream.tick(decision_now),
         );
-        self.say_stream(out);
+        self.say_stream(&out);
     }
 
-    /// Rows a text block gives up as it streams, or its last rows as it
-    /// closes. In the `turns` view a block's first rows are held: a short
-    /// block before a tool call is that call's preamble, and only a block
-    /// that outgrows the hold — or ends the turn — is an answer.
-    fn say_stream(&mut self, rows: Vec<Line>) {
-        if rows.is_empty() {
-            return;
-        }
-        if !self.folding() || !matches!(self.segment, Segment::Text(..)) {
-            self.history(&rows);
-            return;
-        }
-        if let Some(rows) = self.fold.take_text(rows) {
-            // An answer: the work before it is said first.
-            self.history(&rows);
+    /// The same Markdown rows enter history whether the next block is a call
+    /// or an answer. Its unfinished last line remains owned by the stream.
+    fn say_stream(&mut self, rows: &[Line]) {
+        if !rows.is_empty() {
+            self.history(rows);
+            if self.compact_turns() && matches!(self.segment, Segment::Text(..)) {
+                self.history_tail = HistoryTail::Answer;
+            }
         }
     }
 
@@ -2429,7 +2463,6 @@ impl Ui {
         self.quiet_candidate = None;
         self.turn_tally = TurnTally::default();
         self.turn_checks.clear();
-        self.fold.clear();
         self.history_tail = HistoryTail::Other;
         self.last_commit = None;
     }
@@ -2460,7 +2493,6 @@ impl Ui {
         self.turn_tally = TurnTally::default();
         self.turn_checks.clear();
         self.end_rows.clear();
-        self.fold.clear();
         self.status = None;
         self.tool_status_detail = None;
         self.subagent_progress.clear();
@@ -2518,110 +2550,13 @@ impl Ui {
     /// 두 번째 값은 "꼬리가 칸을 쥐었는가" — 그때 codex 는 Working 줄을
     /// 감춘다(`sync_active_stream_tail` → `hide_status_indicator`).
     fn active_cell(&self, width: usize) -> (Vec<Line>, bool) {
-        let head_row = self.work_head(width);
-        let room = turns::live_room(usize::from(self.painter.max_height())).saturating_sub(usize::from(head_row.is_some()));
-        let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
-        let active_turns_tool = self.tool_cell.as_ref().filter(|cell| {
-            self.folding() && cell.is_active() && cell.uses_turns_live_rows()
-        });
-        let (cell, tail_owns_slot, turns_entries) = if let Some(tool_cell) = active_turns_tool {
-            (Vec::new(), false, Some(tool_cell.turns_live_entries(width, elapsed)))
-        } else {
-            let (cell, tail_owns_slot) = self.live_cell(width);
-            let entries = (!tail_owns_slot && self.folding())
-                .then(|| {
-                    self.tool_cell
-                        .as_ref()
-                        .filter(|tool_cell| tool_cell.uses_turns_live_rows())
-                        .map(|tool_cell| tool_cell.turns_live_entries(width, elapsed))
-                })
-                .flatten();
-            (cell, tail_owns_slot, entries)
-        };
-        if !self.fold.is_pending() {
-            let cell = match turns_entries.as_deref() {
-                Some(entries) => turns::render_live_entries(entries, width, false, Some(room)),
-                None => cell,
-            };
-            return (head_row.into_iter().chain(cell).collect(), tail_owns_slot);
-        }
-        // The `turns` view: the finished steps, the texts that led into them
-        // and the text it holds stand above whatever is live, one under
-        // another, so the work shows while it runs and no row of it goes
-        // away before the fold is said — under the head row the fold's cell
-        // will open with.
-        let held = self.fold.held();
-        let fold_budget = room.saturating_sub(held.len());
-        let needed_cell_rows = turns_entries
-            .as_deref()
-            .map_or(cell.len(), |entries| entries.iter().map(turns::LiveEntry::total_cost).sum());
-        let fold_room = if needed_cell_rows == 0 {
-            fold_budget.max(1)
-        } else {
-            let reserve = needed_cell_rows.min(fold_budget.saturating_sub(turns::LIVE_ROWS_MIN).max(1));
-            fold_budget.saturating_sub(reserve).max(turns::LIVE_ROWS_MIN.min(fold_budget).max(1))
-        };
-        let mut rows: Vec<Line> = head_row.into_iter().collect();
-        let fold_rows = self.fold.live_rows(width, fold_room);
-        let used_by_fold = fold_rows.len() + held.len();
-        rows.extend(fold_rows);
-        if !held.is_empty() {
-            // Where lines show as they are written, a held text with nothing
-            // of the work above it stands on the viewport's own gap row, where
-            // it is said: the gap row its first emission opens with put it a
-            // row under the line it was written as, until the turn said it.
-            let opens_the_work = rows.is_empty() && self.unfinished_lines;
-            let held = if opens_the_work { held.strip_prefix(&[Line::empty()]).unwrap_or(held) } else { held };
-            rows.extend(held.iter().cloned());
-        }
-        if needed_cell_rows > 0 {
-            let cell = match turns_entries.as_deref() {
-                Some(entries) => {
-                    let cell_budget = room.saturating_sub(used_by_fold).max(1);
-                    turns::render_live_entries(entries, width, self.fold.ends_hanging(), Some(cell_budget))
-                }
-                None => cell,
-            };
-            rows.extend(cell);
-        }
-        (rows, tail_owns_slot)
-    }
-
-    /// The `turns` view's head row over the work in the viewport
-    /// ([`turns::working_head_summary`]): from the first call that stays a step —
-    /// running or done — to the moment the fold is said, when the fold's own
-    /// head row takes its screen row. A call that goes without a step
-    /// ([`PendingTool::stays_a_step`]) brings none: it would leave the row
-    /// with it. Nor does work the viewport shows folded: the cell's own head
-    /// row stands there ([`turns::TurnFold::fold_above_a_text`]).
-    fn work_head(&self, width: usize) -> Option<Line> {
-        if !self.folding() || self.fold.is_folded() {
-            return None;
-        }
-        let running = self.tool_cell.as_ref().is_some_and(|cell| {
-            cell.call_ids().any(|id| self.tools.get(id).is_none_or(PendingTool::stays_a_step))
-        });
-        let summary = match self.tool_cell.as_ref().map(ToolGroup::steps) {
-            Some(live_steps) if !live_steps.is_empty() => {
-                let mut tally = self.fold.tally().clone();
-                for step in &live_steps {
-                    tally.add(step);
-                }
-                tally.summary()
+        if self.compact_turns() {
+            if let Some(cell) = self.tool_cell.as_ref().filter(|cell| cell.uses_turns_live_rows()) {
+                let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
+                return (cell.turns_live_rows(width, elapsed, self.history_tail == HistoryTail::ToolCell), false);
             }
-            _ => self.fold.summary(),
-        };
-        (self.fold.has_steps() || running || summary.has_unresolved() || summary.retried > 0)
-            .then(|| turns::working_head_summary(self.work_steps(), summary, width))
-    }
-
-    /// The steps the open fold has taken: the ones it holds and the calls of
-    /// the cell still live.
-    fn work_steps(&self) -> usize {
-        self.fold.step_count()
-            + self.tool_cell.as_ref().map_or(0, |cell| {
-                cell.step_count_with(|id| self.tools.get(id).is_none_or(PendingTool::stays_a_step))
-            })
+        }
+        self.live_cell(width)
     }
 
     /// The one live cell: the running tool cell, the stream's unsettled tail,
@@ -2636,17 +2571,6 @@ impl Ui {
             Segment::Text(_, stream) | Segment::Reasoning(_, stream) => stream.tail(),
         };
         if !tail.is_empty() {
-            // Under the work the `turns` view holds, a text's first rows are
-            // held under the gap row their first emission opens with: the
-            // line being written stands under it from its first word, where
-            // its newline leaves it, not a row higher until then.
-            let held_under_a_gap = self.unfinished_lines
-                && self.folding()
-                && self.fold.is_pending()
-                && matches!(&self.segment, Segment::Text(_, stream) if stream.is_empty());
-            if held_under_a_gap {
-                return (std::iter::once(Line::empty()).chain(tail).collect(), true);
-            }
             return (tail, true);
         }
         match self.tool_cell.as_ref() {
@@ -2767,7 +2691,7 @@ impl Ui {
             tail_owns_slot: if self.unfinished_lines { self.words_come() } else { tail_owns_slot },
             // So do the rows of a turn's work: the call that runs now is
             // the last of them, and a short pane must not cut it off.
-            active_keeps_newest: (tail_owns_slot && self.unfinished_lines) || self.fold.is_pending(),
+            active_keeps_newest: tail_owns_slot && self.unfinished_lines,
             dialog,
             question,
             picker: self.overlay(),
@@ -2826,12 +2750,12 @@ impl Ui {
     /// transcript's last, with no gap row above it — where the cell it
     /// becomes is committed: any cell under the person's band, whose last row
     /// is blank already ([`Self::push_history`]), and a tool cell under a
-    /// tool cell ([`Self::commit_tool_rows`]). With the gap it would stand a
+    /// tool cell ([`Self::commit_group`]). With the gap it would stand a
     /// row lower than it lands, and jump when it is said.
     fn work_opens_dense(&self, tail_owns_slot: bool) -> bool {
         match self.history_tail {
             HistoryTail::UserBand => true,
-            HistoryTail::ToolCell => !tail_owns_slot && !self.fold.is_pending() && self.tool_cell.is_some(),
+            HistoryTail::ToolCell | HistoryTail::Answer => !tail_owns_slot && self.tool_cell.is_some(),
             HistoryTail::Other => false,
         }
     }
@@ -2843,7 +2767,6 @@ impl Ui {
     fn tail_continues_its_answer(&self, tail_owns_slot: bool) -> bool {
         tail_owns_slot
             && self.unfinished_lines
-            && !self.fold.is_pending()
             && matches!(&self.segment, Segment::Text(_, stream) if !stream.is_empty())
     }
 
@@ -2913,10 +2836,10 @@ impl Ui {
             self.pending_history.extend(card);
             self.pending_history.extend(notes);
         }
-        // Whatever is said next is said after the work the `turns` view is
-        // holding: its fold goes in first, and the text it held under it.
-        if self.fold.is_pending() {
-            self.flush_fold();
+        // A notice, a new message or an answer closes an open count before
+        // its first row is handed to the terminal.
+        if self.compact_turns() {
+            self.flush_tool_cell();
         }
         self.push_history(lines);
     }
@@ -2940,39 +2863,33 @@ impl Ui {
         self.pending_history.extend_from_slice(lines);
     }
 
-    /// Whether finished work is held for a fold instead of committed a row a
-    /// step — the `turns` view.
-    fn folding(&self) -> bool {
+    /// Whether this conversation uses compact chronological tool rows.
+    fn compact_turns(&self) -> bool {
         self.view == super::style::ConversationView::Turns
     }
 
-    /// Say what the `turns` view held: the fold's one cell, then the text
-    /// that waited under it.
-    fn flush_fold(&mut self) {
+    /// Commit the open group in the same grammar the person saw. Specialized
+    /// cards and the full view carry their own leading gap.
+    fn commit_group(&mut self, group: &ToolGroup) {
         let width = self.width();
-        let (cell, held) = self.fold.flush(width, Instant::now());
-        self.push_history(&cell);
-        self.push_history(&held);
-    }
-
-    /// A committed tool cell into history. Right after another tool cell it
-    /// leaves off the gap row it opens with ([`ToolGroup::committed`]).
-    fn commit_tool_rows(&mut self, mut lines: Vec<Line>, steps: Vec<turns::Step>) {
-        // The `turns` view keeps a finished cell for its fold; a cell with
-        // nothing finished in it — a note the tool cell carried — is said.
-        if self.folding() && !steps.is_empty() {
-            self.fold.take_steps(steps);
-            return;
-        }
-        if self.history_tail == HistoryTail::ToolCell
-            && lines.first().is_some_and(|line| *line == Line::empty())
-        {
+        let compact = self.compact_turns() && group.uses_turns_live_rows();
+        let mut lines = if compact {
+            group.turns_live_rows(width, Duration::ZERO, self.history_tail == HistoryTail::ToolCell)
+        } else {
+            group.committed(width, &mut self.folds, self.fold_mode)
+        };
+        if lines.is_empty() { return; }
+        if compact {
+            if self.history_tail == HistoryTail::Other {
+                self.history(&[Line::empty()]);
+            }
+        } else if (self.history_tail == HistoryTail::ToolCell
+            || (self.compact_turns() && self.history_tail == HistoryTail::Answer))
+            && lines.first() == Some(&Line::empty()) {
             lines.remove(0);
         }
         self.history(&lines);
-        if !lines.is_empty() {
-            self.history_tail = HistoryTail::ToolCell;
-        }
+        self.history_tail = HistoryTail::ToolCell;
     }
 
     fn begin_quiet_candidate(&mut self) {
@@ -3119,12 +3036,14 @@ impl Ui {
     /// the live stream feeds — `App::replay_history` hands it the items.
     fn replay(&mut self, items: Vec<ReplayItem>) {
         let ids = BlockIdGen::default();
+        self.committed_tool_calls.clear();
         for (index, item) in items.into_iter().enumerate() {
             match item {
                 ReplayItem::User(text) => {
                     // As the live echo does: the finished cell goes first.
                     self.close_segment();
                     self.flush_tool_cell();
+                    self.turn_tally = TurnTally::default();
                     self.said(&text);
                 }
                 ReplayItem::Assistant(text) => self.block(RenderBlock::TextDelta {
@@ -3180,6 +3099,10 @@ impl Ui {
                             is_error,
                             body,
                         });
+                    } else if self.compact_turns() {
+                        // Replay has already paired each saved result with its
+                        // call. A missing result cannot arrive in a later turn.
+                        self.retire_tool_cell();
                     }
                 }
             }
@@ -3188,9 +3111,7 @@ impl Ui {
         // 접는다(결과 없이 끝난 호출은 codex `mark_failed` 처럼 닫힌다).
         self.close_segment();
         self.retire_tool_cell();
-        if self.fold.is_pending() {
-            self.flush_fold();
-        }
+        if self.compact_turns() { self.retire_unseated_tools(); }
     }
 
     /// Codex's Ctrl/Alt-V path: clipboards can offer a Finder file list or
@@ -5186,7 +5107,7 @@ impl Ui {
             row.end_kind,
             &row.tally,
             &riding_actions(row.actions),
-            &row.checks,
+            (!self.compact_turns()).then_some(row.checks.as_slice()),
         );
         self.history(&[Line::empty(), separator]);
     }
@@ -5201,7 +5122,7 @@ impl Ui {
             end_kind,
             &self.turn_tally,
             actions,
-            &self.turn_checks,
+            (!self.compact_turns()).then_some(self.turn_checks.as_slice()),
         )
     }
 
@@ -5655,12 +5576,11 @@ impl Ui {
         self.count_steps();
     }
 
-    /// The `turns` view's working row says how many steps the open fold has
-    /// taken: the ones it holds and the calls of the cell still live. The
-    /// rows above it show them one under another, as many as the pane has
-    /// room for.
+    /// Count completed calls and the announced calls still waiting for a result.
     fn count_steps(&mut self) {
-        let steps = if self.folding() { self.work_steps() } else { 0 };
+        let steps = if self.compact_turns() {
+            self.turn_tally.calls + self.tools.values().filter(|tool| tool.stays_a_step()).count()
+        } else { 0 };
         if let Some(status) = self.status.as_mut() {
             status.set_steps(steps);
         }
@@ -5699,9 +5619,6 @@ impl Ui {
                     if drew {
                         let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
                         self.words_newest = Some(elapsed);
-                        // And the work above them folds in the same frame:
-                        // they stand where the turn says them from the first.
-                        self.fold.fold_above_a_text(Instant::now());
                     }
                 }
                 if done {
@@ -5724,9 +5641,9 @@ impl Ui {
                 // thinking body must not also hide that.
                 self.absorb_reasoning_heading(id.0, &text, done);
                 self.absorb_thinking_tail(&text, done);
-                // The `turns` view folds thinking with the rest of the work:
-                // its heading is on the working row, the block in Ctrl+T.
-                if !self.flags.show_thinking || self.folding() {
+                // The compact view shows live thinking under the status row.
+                // Its full text is available in the transcript.
+                if !self.flags.show_thinking || self.compact_turns() {
                     return;
                 }
                 self.open_reasoning(id.0);
@@ -5751,6 +5668,11 @@ impl Ui {
                 if status == ToolCallStatus::Pending || self.tools.contains_key(&tool_call_id.0) {
                     return;
                 }
+                if self.compact_turns() {
+                    // A new announcement can reuse an earlier completed ID.
+                    // Its result belongs to this occurrence, in its original queue position.
+                    self.committed_tool_calls.remove(&tool_call_id.0);
+                }
                 let kind = ToolKind::from_preview(&preview, &summary);
                 let presentation = preview.presentation();
                 let activity = super::activity::Activity::from_preview(&name, &preview);
@@ -5772,26 +5694,17 @@ impl Ui {
                 // 들어오면 활성 칸을 비우고(`flush_active_cell`) 그 자리에
                 // ExecCell 을 앉힌다. 칸은 하나다.
                 self.close_segment();
-                // A short text the `turns` view was holding said what this
-                // call is for: it stays in the viewport with the steps, and
-                // does not go into history.
-                self.fold.preamble_joins_the_work();
-                if self.may_take_the_live_slot(LiveSlotRequest::Tool(&kind)) {
-                    self.open_tool(tool_call_id.0.clone(), kind.clone());
-                } else {
-                    self.unseated.push(tool_call_id.0.clone());
+                let pending = PendingTool { name, result_name, detail: summary, path: detail, kind, presentation };
+                if !self.compact_turns() || pending.stays_a_step() {
+                    let call = ToolCall::new(tool_call_id.0.clone(), pending.kind.clone());
+                    if self.may_take_the_live_slot(LiveSlotRequest::Tool(&call.kind))
+                        && (!self.compact_turns() || self.unseated.is_empty()) {
+                        self.open_tool(call);
+                    } else {
+                        self.unseated.push_back(call);
+                    }
                 }
-                self.tools.insert(
-                    tool_call_id.0,
-                    PendingTool {
-                        name,
-                        result_name,
-                        detail: summary,
-                        path: detail,
-                        kind,
-                        presentation,
-                    },
-                );
+                self.tools.insert(tool_call_id.0, pending);
             }
             RenderBlock::ToolResult {
                 tool_call_id,
@@ -5819,14 +5732,18 @@ impl Ui {
                 // A result that came before its call was seated: the call
                 // lands as its own committed cell (or is discarded as a
                 // transient) and never needs the slot.
-                self.unseated.retain(|waiting| *waiting != tool_call_id.0);
+                if !self.compact_turns() {
+                    self.unseated.retain(|call| call.id != tool_call_id.0);
+                }
                 let already_committed = announced.is_none()
                     && self.committed_tool_calls.contains(&tool_call_id.0)
                     && !self
                         .tool_cell
                         .as_ref()
                         .is_some_and(|cell| cell.contains_call(&tool_call_id.0));
-                if already_committed {
+                if already_committed || (self.compact_turns() && announced.is_none()
+                    && (self.unseated.iter().any(|call| call.id == tool_call_id.0 && call.done.is_some())
+                        || self.tool_cell.as_ref().is_some_and(|cell| cell.has_result(&tool_call_id.0)))) {
                     return;
                 }
                 self.words_newest = None;
@@ -5921,13 +5838,14 @@ impl Ui {
                 let effective_kind = result_kind
                     .as_ref()
                     .or_else(|| announced.as_ref().map(|pending| &pending.kind));
-                self.turn_tally
+                let retried = self.turn_tally
                     .note_outcome(effective_kind.and_then(RetryKey::from_tool_kind), &outcome);
                 self.complete_tool(
                     &tool_call_id.0,
                     outcome,
                     announced.as_ref(),
                     result_kind,
+                    retried,
                 );
             }
             RenderBlock::AgentResult {
@@ -5973,12 +5891,10 @@ impl Ui {
                             )
                         },
                     );
-                self.turn_tally
-                    .note_outcome(RetryKey::from_tool_kind(&kind), &outcome);
+                let retried = self.turn_tally.note_outcome(RetryKey::from_tool_kind(&kind), &outcome);
                 let mut group = ToolGroup::new(ToolCall::new(AGENT_RESULT_ID.to_string(), kind));
-                group.complete(AGENT_RESULT_ID, outcome);
-                let cell = group.committed(width, &mut self.folds, self.fold_mode);
-                self.commit_tool_rows(cell, group.steps());
+                group.complete_as(AGENT_RESULT_ID, outcome, None, retried);
+                self.commit_group(&group);
             }
             RenderBlock::System { level, text, .. } => {
                 if let Some(steer) = text.strip_prefix(runtime::STEERING_ECHO_PREFIX) {
@@ -6156,10 +6072,7 @@ impl Ui {
             }
         };
         if matches!(self.segment, Segment::Text(..)) {
-            // While the block is still the open segment, so its last rows
-            // are held or passed as the rest of it was.
-            self.say_stream(tail);
-            self.fold.text_closed();
+            self.say_stream(&tail);
             self.segment = Segment::None;
             self.last_commit = None;
             return;
@@ -6203,8 +6116,12 @@ impl Ui {
             LiveSlotRequest::Tool(kind) => self
                 .tool_cell
                 .as_ref()
-                .is_none_or(|cell| cell.accepts(kind) || !cell.is_active()),
+                .is_none_or(|cell| self.cell_accepts(cell, kind) || !cell.is_active()),
         }
+    }
+
+    fn cell_accepts(&self, cell: &ToolGroup, kind: &ToolKind) -> bool {
+        if self.compact_turns() { cell.accepts_turn_call(kind) } else { cell.accepts(kind) }
     }
 
     /// Seat the calls that waited for the live cell, in announce order, now
@@ -6214,31 +6131,33 @@ impl Ui {
     /// opens its own, which is the picture the person expects — the edits
     /// committed as `Edited N files`, the command that followed them live.
     fn seat_waiting_tools(&mut self) {
-        while self.tool_cell.as_ref().is_none_or(|cell| !cell.is_active()) {
-            if self.unseated.is_empty() {
-                return;
+        while let Some(next) = self.unseated.front() {
+            let compact = self.compact_turns();
+            if self.tool_cell.as_ref().is_some_and(|cell| cell.is_active()
+                && !(compact && cell.accepts_turn_call(&next.kind))) {
+                break;
             }
-            let id = self.unseated.remove(0);
-            let Some(kind) = self.tools.get(&id).map(|pending| pending.kind.clone()) else {
-                continue;
-            };
-            self.open_tool(id, kind);
+            let Some(mut call) = self.unseated.pop_front() else { break };
+            if call.done.is_none() && !self.tools.contains_key(&call.id) { continue; }
+            if !compact { call.started = Instant::now(); }
+            self.open_tool(call);
         }
     }
 
     /// 새 호출을 지금 셀에 붙이거나, 못 붙이면 셀을 갈아 끼운다 —
     /// codex `ExecCell::add_call` 이 거짓을 내면 `chatwidget` 이 셀을 새로
     /// 여는 그 흐름이다.
-    fn open_tool(&mut self, id: String, kind: ToolKind) {
+    fn open_tool(&mut self, call: ToolCall) {
         self.had_work_activity = true;
         if let Some(cell) = self.tool_cell.as_mut() {
-            if cell.accepts(&kind) {
-                cell.push(ToolCall::new(id, kind));
-                return;
-            }
+            let joins = match self.view {
+                super::style::ConversationView::Turns => cell.accepts_turn_call(&call.kind),
+                super::style::ConversationView::Full => cell.accepts(&call.kind),
+            };
+            if joins { cell.push(call); return; }
         }
         self.retire_tool_cell();
-        self.tool_cell = Some(ToolGroup::new(ToolCall::new(id, kind)));
+        self.tool_cell = Some(ToolGroup::new(call));
     }
 
     /// 결과를 셀에 붙이고, codex 의 `should_flush` 가 참이면 히스토리로 접는다.
@@ -6252,17 +6171,19 @@ impl Ui {
         outcome: Outcome,
         announced: Option<&PendingTool>,
         result_kind: Option<ToolKind>,
+        retried: bool,
     ) {
-        let attached = self.tool_cell.as_mut().is_some_and(|cell| {
-            match result_kind.as_ref() {
-                Some(kind) => cell.complete_with_kind(id, outcome.clone(), kind.clone()),
-                None => cell.complete(id, outcome.clone()),
-            }
-        });
-        if !attached {
-            if self.committed_tool_calls.contains(id) {
+        if self.compact_turns() {
+            if let Some(waiting) = self.unseated.iter_mut().find(|call| call.id == id && call.done.is_none()) {
+                waiting.complete(outcome, result_kind, retried);
+                self.seat_waiting_tools();
                 return;
             }
+        }
+        if let Some(cell) = self.tool_cell.as_mut().filter(|cell| cell.contains_call(id)) {
+            cell.complete_as(id, outcome, result_kind, retried);
+        } else {
+            if announced.is_none() && self.committed_tool_calls.contains(id) { return; }
             // The open cell is only retired when nothing in it is still
             // running. Retiring an active one calls `mark_failed`, which writes
             // `ok: false, output: "", change: None` into every unfinished call —
@@ -6275,24 +6196,22 @@ impl Ui {
             }
             let kind = result_kind.unwrap_or_else(|| orphan_kind(&outcome, announced));
             let mut orphan = ToolGroup::new(ToolCall::new(id.to_string(), kind));
-            orphan.complete(id, outcome);
-            let width = self.width();
-            let cell = orphan.committed(width, &mut self.folds, self.fold_mode);
-            self.commit_tool_rows(cell, orphan.steps());
+            orphan.complete_as(id, outcome, None, retried);
+            self.commit_group(&orphan);
             self.committed_tool_calls.insert(id.to_string());
             self.seat_waiting_tools();
             return;
         }
-        // The `turns` view folds a cell as soon as nothing in it is running.
-        // Left open for the next command to join — what the full view's
-        // `Ran N commands` needs — the whole group stood in the viewport,
-        // every command and its output, for as long as commands kept coming:
-        // six `Run` cells under one prompt where the view promises the newest
-        // three steps and the one that is running (2026-11-11).
-        let folds_now = self.folding() && !self.tool_cell.as_ref().is_some_and(ToolGroup::is_active);
-        if folds_now || self.tool_cell.as_ref().is_some_and(ToolGroup::should_flush) {
-            self.flush_tool_cell();
-        }
+        // Only an uninterrupted successful read/search needs its finished
+        // row to remain mutable for the next announcement.
+        let close = self.tool_cell.as_ref().is_some_and(|cell| {
+            if self.compact_turns() {
+                !cell.is_active() && !cell.can_extend_count()
+            } else {
+                cell.should_flush()
+            }
+        });
+        if close { self.flush_tool_cell(); }
         self.seat_waiting_tools();
         self.refresh_status_details();
     }
@@ -6302,6 +6221,7 @@ impl Ui {
     /// Its transcript entry is recorded before this point, so Ctrl+T retains
     /// the existing detail while ordinary history returns to useful work.
     fn discard_transient_tool(&mut self, id: &str) {
+        self.unseated.retain(|call| call.id != id);
         if self.tool_cell.as_mut().is_some_and(|cell| cell.discard(id))
             && self.tool_cell.as_ref().is_some_and(ToolGroup::is_empty)
         {
@@ -6344,16 +6264,20 @@ impl Ui {
         }
         self.committed_tool_calls
             .extend(cell.call_ids().map(str::to_string));
-        let width = self.width();
-        let lines = cell.committed(width, &mut self.folds, self.fold_mode);
-        self.commit_tool_rows(lines, cell.steps());
+        self.commit_group(&cell);
     }
 
     /// Account for announced calls that were never seated and never received a
     /// result before the turn ended or was cancelled.
     fn retire_unseated_tools(&mut self) {
         let queued = std::mem::take(&mut self.unseated);
-        for id in queued {
+        for call in queued {
+            if self.compact_turns() {
+                self.open_tool(call);
+                self.retire_tool_cell();
+                continue;
+            }
+            let id = call.id;
             if self.committed_tool_calls.contains(&id) {
                 continue;
             }
@@ -6611,7 +6535,7 @@ impl App {
                 pending_input: PendingInputs::default(),
                 segment: Segment::None,
                 tools: HashMap::new(),
-                unseated: Vec::new(),
+                unseated: VecDeque::new(),
                 committed_tool_calls: HashSet::new(),
                 tool_cell: None,
                 quiet_loop_cell: None,
@@ -6646,8 +6570,7 @@ impl App {
                 start: None,
                 view: super::style::current().view,
                 work_under_transcript: super::style::current().work_under_transcript,
-                fold: turns::TurnFold::default(),
-                thinking_line: super::style::current().thinking_line,
+                    thinking_line: super::style::current().thinking_line,
                 thinking_tail: super::style::current().style == super::style::TuiStyle::Marks,
                 thinking_said: String::new(),
                 thinking_row: thinking::HeldRow::default(),
@@ -7221,7 +7144,7 @@ impl App {
         }
     }
 
-    /// `ctrl+o`: draw the conversation in its other view — folded turns, or a
+    /// `ctrl+o`: draw the conversation in its other view — compact rows, or a
     /// row a step. The scrollback cannot be rewritten, so the screen is
     /// cleared and the session's saved turns are drawn again, as a restore
     /// draws them; nothing of the session itself changes.
@@ -8555,11 +8478,6 @@ impl App {
         // `mark_failed` 로 닫고 커밋한다.
         ui.retire_tool_cell();
         ui.retire_unseated_tools();
-        // The turn is over: the `turns` view says the work it held, and the
-        // text it held under it is the answer.
-        if ui.fold.is_pending() {
-            ui.flush_fold();
-        }
         if let Some(parked) = ui.parked.take() {
             parked.prompt.dismiss();
         }
@@ -9109,7 +9027,7 @@ fn test_ui() -> Ui {
         pending_input: PendingInputs::default(),
         segment: Segment::None,
         tools: HashMap::new(),
-        unseated: Vec::new(),
+        unseated: VecDeque::new(),
         committed_tool_calls: HashSet::new(),
         tool_cell: None,
         quiet_loop_cell: None,
@@ -9144,7 +9062,6 @@ fn test_ui() -> Ui {
         start: None,
         view: super::style::ConversationView::Full,
         work_under_transcript: false,
-        fold: turns::TurnFold::default(),
         thinking_line: false,
         thinking_tail: false,
         thinking_said: String::new(),
@@ -10289,99 +10206,46 @@ mod tests {
         // The turn's end, as `run_turn` says it.
         ui.close_segment();
         ui.retire_tool_cell();
-        if ui.fold.is_pending() {
-            ui.flush_fold();
-        }
         ui.status = None;
         ui.history(&[Line::empty(), Line::from_text("✓ Done")]);
         frames.push(work_screen(ui, width));
         frames
     }
 
-    /// The four things that make the work's head row stand still, read off
-    /// the frames of [`three_calls_frames`]:
-    /// 1. from the first frame it stands in to the turn's end, the head row
-    ///    is on one screen row — `Working · N steps`, then `Worked …`;
-    /// 2. the frame the turn is said in gives the work no more rows than the
-    ///    frame before it did;
-    /// 3. no frame in between is without it;
-    /// 4. a row that stood before the head came moves down once, by one
-    ///    row, when it comes, and no row moves after that until the work
-    ///    folds — in the frame the answer's first words are drawn in.
-    fn assert_the_head_stands_still(frames: &[Vec<String>], preamble: bool) {
-        let glyphs = crate::tui::style::glyphs();
-        let head_at = |rows: &[String]| {
-            rows.iter().position(|row| {
-                row.starts_with(&format!("{}{}", glyphs.answer, crate::tui::strings::WORKING))
-                    || row.starts_with(&format!("{} {}", glyphs.tool_done, crate::tui::strings::WORKED))
-            })
-        };
-        let first = frames.iter().position(|rows| head_at(rows).is_some()).expect("a head row stands");
-        let at = head_at(&frames[first]).expect("the head row");
-        let last = frames.len() - 1;
-        for (index, rows) in frames.iter().enumerate().skip(first) {
-            assert_eq!(head_at(rows), Some(at), "frame {index} of {last}: {rows:#?}");
-        }
-        assert!(frames[first][at].contains(crate::tui::strings::WORKING), "{:#?}", frames[first]);
-        assert!(frames[last][at].contains(crate::tui::strings::WORKED), "{:#?}", frames[last]);
-        assert!(frames[last - 1][at].contains("3 steps · 1 failed"), "{:#?}", frames[last - 1]);
-        // 2: the work, from its head row to the answer under it.
-        let answer = |rows: &[String]| rows.iter().position(|row| row.contains("Fixed.")).expect("the answer");
-        let before = answer(&frames[last - 1]) - at;
-        let after = answer(&frames[last]) - at;
-        assert!(after <= before, "the turn's end grew the work from {before} rows to {after}: {:#?}", frames[last]);
-        // 4: each row's screen row, from the frame it first stands in to the
-        // one the steps fold in, which is the answer's first (t-136394).
-        let folded = (first..frames.len()).find(|index| frames[*index][at].contains(crate::tui::strings::WORKED));
-        assert_eq!(folded, Some(last - 1), "the work folds as the answer's words are drawn: {:#?}", frames[last - 1]);
-        let tracked = ["I will read the parser first.", "src/parser.rs", "cargo test parser", "fn parse"];
-        for words in tracked {
-            let shown: Vec<(usize, usize)> = frames[..last - 1]
-                .iter()
-                .enumerate()
-                .filter_map(|(index, rows)| rows.iter().position(|row| row.contains(words)).map(|row| (index, row)))
-                .collect();
-            let moves: Vec<(usize, usize, usize)> = shown
-                .windows(2)
-                .filter(|pair| pair[0].1 != pair[1].1)
-                .map(|pair| (pair[1].0, pair[0].1, pair[1].1))
-                .collect();
-            match moves.as_slice() {
-                [] => {}
-                [(frame, from, to)] => {
-                    assert!(preamble && *frame == first && *to == from + 1, "{words:?} moved in frame {frame}: {moves:?}");
-                }
-                _ => panic!("{words:?} moved more than once: {moves:?}"),
+    /// Every painted call keeps its row through its result and subsequent prose.
+    fn assert_call_rows_stand_still(frames: &[Vec<String>], preamble: bool) {
+        let final_frame = frames.last().expect("turn end");
+        for marker in ["src/parser.rs", "cargo test parser", "fn parse", "Fixed."] {
+            let (first, at) = rows_of(frames, marker)[0];
+            for rows in &frames[first..] {
+                assert!(rows[at - 1].contains(marker), "{marker} moved from row {at}: {rows:#?}");
             }
         }
-    }
+        if preamble {
+            let p = rows_of(frames, "I will read the parser first.")[0];
+            let read = rows_of(frames, "src/parser.rs")[0];
+            assert_eq!(read.1, p.1 + 1);
+        }
+        assert!(!final_frame.iter().any(|r| r.contains("Worked") || r.contains("Working ·")));
+        assert!(final_frame.iter().any(|r| r.contains("cargo test parser") && r.contains("failed")));
+}
 
-    /// While a turn's work runs in the `turns` view it stands under one head
-    /// row, which becomes the fold's `Worked for …` row when the turn is said
-    /// — on the screen row it stood on. A turn whose model called its tools
-    /// before it said a word hung its first steps under the person's words
-    /// with no head ("첫 묶음의 머리 줄", v1.1.150): the head comes with the
-    /// first call, so no row moves; after a text it comes over the text,
-    /// which moves down once.
     #[test]
-    fn the_work_stands_under_one_head_row_from_its_first_call_to_the_turns_end() {
+    fn work_rows_keep_their_positions_from_first_call_to_turn_end() {
         for preamble in [false, true] {
             let mut ui = test_ui();
             ui.view = super::super::style::ConversationView::Turns;
             ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
             let frames = three_calls_frames(&mut ui, preamble, 80);
-            assert_the_head_stands_still(&frames, preamble);
+            assert_call_rows_stand_still(&frames, preamble);
         }
     }
 
-    /// The same under the marks look's band: the work stands on the row
-    /// right under the person's words while it runs, and so does the fold
-    /// when it is said.
     #[test]
-    fn the_marks_look_keeps_the_works_head_row_on_the_row_under_the_band() {
+    fn marks_keeps_each_call_under_its_message_across_widths() {
         let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
         if !super::super::style::in_fresh_run(&format!(
-            "{module}::the_marks_look_keeps_the_works_head_row_on_the_row_under_the_band"
+            "{module}::marks_keeps_each_call_under_its_message_across_widths"
         )) {
             return;
         }
@@ -10399,19 +10263,14 @@ mod tests {
                 }
                 ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
                 let frames = three_calls_frames(&mut ui, preamble, width);
-                assert_the_head_stands_still(&frames, preamble);
+                assert_call_rows_stand_still(&frames, preamble);
             }
         }
     }
 
-    /// A call that leaves no step when it goes through — `ToolSearch`, which
-    /// many models open a turn with — brings no head row: a head that came
-    /// with it would go with it. The head comes with the first call that
-    /// stays a step, and a call of that kind that fails stays one.
     #[test]
-    fn a_call_that_leaves_no_step_brings_no_head_row() {
+    fn transient_calls_only_draw_a_row_on_failure() {
         use runtime::message_stream::types::ToolResultBody;
-        let working = format!("{}{}", crate::tui::style::glyphs().answer, crate::tui::strings::WORKING);
         let first = |ui: &super::Ui| ui.active_cell(80).0.first().map(Line::plain).unwrap_or_default();
         let result = |ids: &BlockIdGen, call: &str, is_error: bool| RenderBlock::ToolResult {
             id: ids.next(),
@@ -10424,18 +10283,20 @@ mod tests {
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
         let ids = BlockIdGen::default();
         ui.block(tool_call(&ids, "toolu_search", "ToolSearch", &json!({ "query": "select:WebFetch" })));
-        assert!(!first(&ui).starts_with(&working), "{:#?}", ui.active_cell(80).0);
+        assert!(!ui.status.as_ref().unwrap().line(80).plain().contains("step"));
+        assert!(first(&ui).is_empty(), "{:#?}", ui.active_cell(80).0);
         ui.block(result(&ids, "toolu_search", false));
-        assert!(!first(&ui).starts_with(&working), "{:#?}", ui.active_cell(80).0);
+        assert!(first(&ui).is_empty(), "{:#?}", ui.active_cell(80).0);
         ui.block(tool_call(&ids, "toolu_read", "read_file", &json!({ "path": "src/parser.rs" })));
-        assert!(first(&ui).starts_with(&format!("{working} · 1 step")), "{:#?}", ui.active_cell(80).0);
+        assert!(first(&ui).contains("src/parser.rs"), "{:#?}", ui.active_cell(80).0);
 
         let mut failed = test_ui();
         failed.view = super::super::style::ConversationView::Turns;
         failed.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
         failed.block(tool_call(&ids, "toolu_search", "ToolSearch", &json!({ "query": "select:Nothing" })));
         failed.block(result(&ids, "toolu_search", true));
-        assert!(first(&failed).starts_with(&format!("{working} · 1 step · 1 failed")), "{:#?}", failed.active_cell(80).0);
+        assert!(failed.status.as_ref().unwrap().line(80).plain().contains("1 step"));
+        assert!(history(&failed).iter().any(|s| s.contains("failed")) && failed.turn_tally.calls == 1, "{:#?}", failed.active_cell(80).0);
     }
 
     /// Under the marks look prose keeps to the reading width — 100 columns.
@@ -10462,34 +10323,25 @@ mod tests {
         assert!(command.len() > 120 && command.len() < 180, "{}", command.len());
         says(&mut ui, &ids, "I will look at the hook.");
         ui.block(tool_call(&ids, "toolu_run", "bash", &json!({ "command": command })));
-        ui.block(RenderBlock::ToolResult {
-            id: ids.next(),
-            tool_call_id: ToolCallId("toolu_run".to_string()),
-            is_error: false,
-            body: ToolResultBody::Text { content: "ok\n".to_string(), truncated: false },
-        });
-        // The next call — an edit, which no command's cell takes in — sends
-        // the finished call to the fold; the viewport shows it above that
-        // call. (Words would fold it: t-136394.)
-        ui.block(tool_call(&ids, "toolu_edit", "edit_file", &json!({ "path": "hook.rs", "old_string": "a", "new_string": "b" })));
-        assert!(ui.fold.has_steps(), "the finished call went to the fold");
-        let live: Vec<String> = ui.active_cell(200).0.iter().map(Line::plain).collect();
-        assert!(live.iter().any(|row| row.contains(&command)), "the command was cut on a pane with room for it: {live:#?}");
-        // On a pane narrower than the command it is cut at that pane's edge.
-        let narrow: Vec<String> = ui.active_cell(80).0.iter().map(Line::plain).collect();
-        // The result stays on the row; the command gives up its own end.
-        assert!(
-            narrow.iter().any(|row| row.contains("Run(git -C") && row.contains('…') && row.ends_with(")  1 line")),
-            "{narrow:#?}"
-        );
+        let call = ui.tool_cell.as_mut().expect("visible command");
+        let result = super::Outcome::from_result(false, &ToolResultBody::Text { content: "ok\n".into(), truncated: false }, "");
+        assert!(call.complete("toolu_run", result));
+        for width in [80, 200] {
+            let rows = call.turns_live_rows(width, Duration::ZERO, false);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].width() <= width);
+            let words = rows[0].plain();
+            assert_eq!(words.contains(&command), width == 200, "{words}");
+            assert!(words.ends_with(")  1 line"), "{words}");
+        }
     }
 
     #[test]
-    fn the_marks_turns_view_draws_live_and_folded_steps_in_one_grammar() {
+    fn marks_turns_count_reads_before_the_next_command() {
         use runtime::message_stream::types::ToolResultBody;
         let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
         if !super::super::style::in_fresh_run(&format!(
-            "{module}::the_marks_turns_view_draws_live_and_folded_steps_in_one_grammar"
+            "{module}::marks_turns_count_reads_before_the_next_command"
         )) {
             return;
         }
@@ -10529,15 +10381,8 @@ mod tests {
             body: ToolResultBody::Text { content: "line\n".repeat(12), truncated: false },
         });
 
-        let live: Vec<String> = ui.active_cell(98).0.iter().map(Line::plain).collect();
-        assert!(
-            live.iter().any(|row| row == "  ⎿ Read(controlled/types.go)  12 lines"),
-            "finished live Read must use turns hung grammar, not 0-col right-aligned tool_row: {live:#?}"
-        );
-        assert!(
-            live.iter().any(|row| row == "    Read(server/controlled.go)  12 lines"),
-            "{live:#?}"
-        );
+        let live = work_screen(&ui, 98);
+        assert!(live.iter().any(|row| row == "  ⎿ Read 2 files"), "{live:#?}");
         assert!(
             live.iter().any(|row| row.contains("Run(docker compose exec -T runner sh -c 'python3 -c \" …)  +2 lines") && row.starts_with("  ")),
             "{live:#?}"
@@ -10549,7 +10394,7 @@ mod tests {
     }
 
     #[test]
-    fn work_head_counts_active_tool_cell_failures_and_skips_transient_calls() {
+    fn a_counted_read_names_a_failure_while_its_sibling_runs() {
         use runtime::message_stream::types::ToolResultBody;
         let mut ui = test_ui();
         ui.view = super::super::style::ConversationView::Turns;
@@ -10568,24 +10413,23 @@ mod tests {
 
         let head = ui.active_cell(98).0.first().map(Line::plain).unwrap_or_default();
         assert!(
-            head.contains("Working · 2 steps · 1 failed"),
+            head.contains("0 of 2") && head.contains("missing.rs") && head.contains("No such file"),
             "head must show failure inside live tool_cell while sibling is running: {head:?}"
         );
     }
 
     #[test]
-    fn active_cell_caps_large_parallel_tool_cell_within_live_room() {
+    fn a_parallel_read_batch_starts_on_one_counted_row() {
         let mut ui = test_ui();
         ui.view = super::super::style::ConversationView::Turns;
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
         let ids = BlockIdGen::default();
-        let room = super::super::turns::live_room(usize::from(ui.painter.max_height()));
         for i in 0..24 {
             ui.block(tool_call(&ids, &format!("r{i}"), "read_file", &json!({ "path": format!("src/f{i}.rs") })));
         }
         let rows: Vec<String> = ui.active_cell(98).0.iter().map(Line::plain).collect();
-        assert!(rows.len() <= room, "active_cell exceeded live_room ({room}): {} rows: {rows:#?}", rows.len());
-        assert!(rows.iter().any(|row| row.contains("earlier")), "missing earlier summary: {rows:#?}");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains("Read 24 files"), "{rows:#?}");
     }
 
     #[test]
@@ -10627,7 +10471,88 @@ mod tests {
     }
 
     #[test]
-    fn active_cell_pins_failed_call_and_reason_when_parallel_batch_overflows_room() {
+    fn compact_command_preview_keeps_the_rows_already_drawn() {
+        use runtime::message_stream::types::ToolResultBody;
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        let id = "command-preview-in-history";
+        let handle = runtime::live_output::register(Some(id));
+        ui.block(tool_call(&ids, id, "bash", &json!({ "command": "cargo test" })));
+        handle.writer().append_stdout(b"one\ntwo\n");
+        let first = work_screen(&ui, 80);
+        handle.writer().append_stdout(b"three\nfour\nfive\n");
+        let before = work_screen(&ui, 80);
+        assert_eq!(&first[..], &before[..first.len()]);
+        assert!(before.last().is_some_and(|s| s.ends_with("five")));
+        drop(handle);
+        ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.into()), is_error: false,
+            body: ToolResultBody::Text { content: "one\ntwo\nthree\nfour\nfive\n".into(), truncated: false } });
+        let after = history(&ui);
+        let cmd = before.iter().position(|r| r.contains("cargo test")).expect("command shown");
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before[cmd+1..], after[cmd+1..]);
+        assert!(after[cmd].contains("cargo test"));
+    }
+
+    #[test]
+    fn compact_parallel_results_publish_in_announcement_order() {
+        use runtime::message_stream::types::ToolResultBody;
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        ui.block(tool_call(&ids, "first", "bash", &json!({ "command": "cargo test" })));
+        ui.block(tool_call(&ids, "second", "read_file", &json!({ "path": "after.rs" })));
+        let finish = |id: &str| RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.into()), is_error: false,
+            body: ToolResultBody::Text { content: "ok".into(), truncated: false } };
+        ui.block(finish("second"));
+        ui.block(finish("second"));
+        assert!(!work_screen(&ui, 80).iter().any(|r| r.contains("after.rs")));
+        ui.block(finish("first"));
+        ui.retire_tool_cell();
+        let words = history(&ui);
+        let at = words.iter().position(|r| r.contains("cargo test")).expect("earlier command");
+        assert!(words[at + 1].contains("after.rs"));
+        assert_eq!(ui.turn_tally.calls, 2);
+    }
+
+    #[test]
+    fn mixed_exploration_keeps_the_input_visible_and_commits_every_item() {
+        use super::super::tools::Explored;
+        use super::super::test_screen::TestScreen;
+        const ROWS: u16 = 18;
+        const COLS: u16 = 80;
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, path)| path);
+        if !super::super::style::in_fresh_run(&format!("{module}::mixed_exploration_keeps_the_input_visible_and_commits_every_item")) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let mut ui = marks_turn();
+        ui.view = crate::tui::style::ConversationView::Turns;
+        ui.painter = super::super::painter::Painter::new(std::io::stdout(), COLS, ROWS, 1, false);
+        ui.painter.set_height(1);
+        ui.painter.take_frame();
+        let mut screen = TestScreen::new(COLS, ROWS);
+        ui.user_cell("Show the batch.");
+        let input_row = |frame: &[String]| frame.iter().position(|row| row.contains("Ask zo")).expect("input on screen");
+        let before = painted(&mut ui, &mut screen);
+        let floor = input_row(&before);
+        assert!(floor >= usize::from(ROWS) - 4, "input before the batch: {before:#?}");
+        let items = (0..ROWS).flat_map(|n| [Explored::Read { name: format!("read-{n}.rs") },
+            Explored::List { path: format!("dir-{n}") }]).collect();
+        ui.open_tool(super::ToolCall::new("batch".into(), super::ToolKind::Explore(items)));
+        let live = painted(&mut ui, &mut screen);
+        assert!(live.iter().any(|r| r.contains("more lines")), "{live:?}");
+        assert_eq!(input_row(&live), floor, "input while the oversized batch is active: {live:#?}");
+        ui.retire_tool_cell();
+        let rows = history(&ui);
+        for n in 0..ROWS {
+            assert_eq!(rows.iter().filter(|r| r.contains(&format!("read-{n}.rs"))).count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_parallel_read_batch_keeps_the_failed_target_and_reason() {
         use runtime::message_stream::types::ToolResultBody;
         let mut ui = test_ui();
         ui.view = super::super::style::ConversationView::Turns;
@@ -10646,65 +10571,27 @@ mod tests {
         });
 
         let rows: Vec<String> = ui.active_cell(98).0.iter().map(Line::plain).collect();
-        assert!(
-            rows.iter().any(|row| row.contains("Read missing.rs") && row.contains("failed")),
-            "failed step row must stay pinned above earlier collapse: {rows:#?}"
-        );
-        assert!(
-            rows.iter().any(|row| row.contains("No such file")),
-            "failed step reason row must stay pinned under its call: {rows:#?}"
-        );
-        assert!(
-            rows.iter().any(|row| row.contains("2 earlier")),
-            "hidden call count must reflect the 2 hidden running calls, not raw lines: {rows:#?}"
-        );
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains("0 of 10") && rows[0].contains("missing.rs") && rows[0].contains("No such file"), "{rows:#?}");
     }
 
-    /// The `turns` view: finished calls are held for one cell, a short text
-    /// before a call goes with it, and what the turn says last stands under
-    /// the fold.
     #[test]
-    fn the_turns_view_folds_a_turns_work_above_its_answer() {
+    fn a_short_answer_follows_the_original_work_rows() {
         let mut ui = test_ui();
         ui.view = super::super::style::ConversationView::Turns;
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
         let ids = BlockIdGen::default();
         says(&mut ui, &ids, "I will read the parser first.");
         read_then_run(&mut ui, &ids);
-        assert!(history(&ui).is_empty(), "nothing is said while the work runs: {:#?}", history(&ui));
-        // The working row counts the steps the rows above it show the newest of.
-        let working = ui.status.as_ref().map(|status| status.line(80).plain()).unwrap_or_default();
-        assert!(working.contains("2 steps"), "{working}");
+        let before = work_screen(&ui, 80);
         says(&mut ui, &ids, "Fixed.");
-        assert!(ui.fold.has_steps(), "the finished cell went to the fold when the answer opened");
-        assert!(history(&ui).is_empty(), "a short text waits to learn what it is: {:#?}", history(&ui));
-        // From its first word the viewport shows the work above it folded,
-        // the cell it will be said as: the steps and the words that led into
-        // them stand no longer a row a step (t-136394).
-        let live: Vec<String> = ui.active_cell(80).0.iter().map(Line::plain).collect();
-        let folded = live.iter().position(|row| row.contains("Worked")).expect("the work, folded");
-        assert!(live.iter().position(|row| row.contains("Fixed.")) > Some(folded + 2), "{live:#?}");
-        assert!(
-            !live.iter().any(|row| row.contains("Read src/parser.rs") || row.contains("I will read the parser first.")),
-            "{live:#?}"
-        );
-
-        // The turn's end.
-        ui.close_segment();
-        ui.retire_tool_cell();
-        ui.flush_fold();
-        let said = history(&ui);
-        let worked = said.iter().position(|row| row.contains("Worked")).expect("the fold's row");
-        assert_eq!(said[worked..=worked + 2], live[folded..=folded + 2], "the cell is said as it stood");
-        assert!(said[worked].contains("2 steps"), "{said:#?}");
-        assert!(said[worked + 1].contains("Read 1 file"), "{said:#?}");
-        assert!(said[worked + 2].contains("Ran cargo test parser"), "{said:#?}");
-        let answer = said.iter().position(|row| row.contains("Fixed.")).expect("the answer");
-        assert!(answer > worked + 2, "the answer stands under the fold: {said:#?}");
-        assert!(!said.iter().any(|row| row.contains("I will read the parser first.")), "the preamble went with the fold");
-        assert!(!said.iter().any(|row| row.contains("Read src/parser.rs")), "no row a step: {said:#?}");
-        assert!(!ui.fold.is_pending());
-    }
+        let after = work_screen(&ui, 80);
+        assert_eq!(after[..before.len()], before);
+        assert!(after.iter().any(|r| r.contains("I will read the parser first.")));
+        assert!(after.iter().any(|r| r.contains("src/parser.rs")));
+        assert!(after.last().is_some_and(|r| r.contains("Fixed.")));
+        assert!(ui.tool_cell.is_none());
+}
 
     /// A text that outgrows the hold is an answer already: the work before it
     /// is said first, then the text, in the order they happened.
@@ -10717,11 +10604,11 @@ mod tests {
         let long = (1..=8).map(|n| format!("paragraph {n}")).collect::<Vec<_>>().join("\n\n");
         says(&mut ui, &ids, &long);
         let said = history(&ui);
-        let worked = said.iter().position(|row| row.contains("Worked")).expect("the fold went in");
+        let worked = said.iter().position(|row| row.contains("cargo test parser")).expect("the command was recorded");
         let first = said.iter().position(|row| row.contains("paragraph 1")).expect("the text went in");
         assert!(first > worked, "{said:#?}");
         assert!(said.iter().any(|row| row.contains("paragraph 8")), "{said:#?}");
-        assert!(!ui.fold.is_pending(), "nothing is held once an answer passed");
+        assert!(ui.tool_cell.is_none(), "the previous call is in history");
     }
 
     /// The work in the viewport opens on the row right under the transcript
@@ -10742,22 +10629,8 @@ mod tests {
         assert!(ui.work_opens_dense(false), "a tool cell under a tool cell leaves its gap row off");
         assert!(!ui.work_opens_dense(true), "a stream's tail under a tool cell keeps it");
         ui.view = super::super::style::ConversationView::Turns;
-        ui.fold.take_steps(vec![crate::tui::turns::Step {
-            kind: crate::tui::turns::StepKind::Read,
-            verb: "Read".to_string(),
-            target: "src/lib.rs".to_string(),
-            change: None,
-            ok: true,
-            declined: false,
-            outcome: None,
-            retry_key: None,
-            failure: None,
-            error: None,
-            result: None,
-            started: std::time::Instant::now(),
-            took: None,
-        }]);
-        assert!(!ui.work_opens_dense(false), "held work becomes a fold, which keeps its gap row here");
+        ui.history_tail = super::HistoryTail::Answer;
+        assert!(ui.work_opens_dense(false), "a tool hangs directly under its preamble");
     }
 
     /// While the model thinks, the row under the working row shows the
@@ -11313,7 +11186,22 @@ mod tests {
         if banded {
             ui.history_tail = super::HistoryTail::UserBand;
         }
-        let mut frames = vec![painted(&mut ui, &mut screen)];
+        // Keep real scrollback with every frame so ordinary scrolling after
+        // saturation cannot be mistaken for a call folding or disappearing.
+        let frame = |ui: &mut super::Ui, screen: &mut TestScreen| {
+            use crate::tui::test_screen::Glyph;
+            let visible = painted(ui, screen);
+            let mut rows: Vec<String> = screen.scrollback.iter().map(|line| {
+                line.iter().filter_map(|cell| match cell.glyph {
+                    Glyph::Blank => Some(' '),
+                    Glyph::Narrow(c) | Glyph::WideHead(c) => Some(c),
+                    Glyph::WideTail => None,
+                }).collect()
+            }).collect();
+            rows.extend(visible);
+            rows
+        };
+        let mut frames = vec![frame(&mut ui, &mut screen)];
         for event in events {
             match event {
                 Event::Says(text) => {
@@ -11321,28 +11209,25 @@ mod tests {
                     let chars: Vec<char> = text.chars().collect();
                     for piece in chars.chunks(8) {
                         ui.block(RenderBlock::TextDelta { id, text: piece.iter().collect(), done: false });
-                        frames.push(painted(&mut ui, &mut screen));
+                        frames.push(frame(&mut ui, &mut screen));
                     }
                     ui.block(RenderBlock::TextDelta { id, text: String::new(), done: true });
                 }
                 Event::Thinks(text) => ui.block(RenderBlock::Reasoning { id: ids.next(), text, signature: None, done: true }),
                 Event::Step(id, name, input, body) => {
                     ui.block(tool_call(&ids, id, name, &input));
-                    frames.push(painted(&mut ui, &mut screen));
+                    frames.push(frame(&mut ui, &mut screen));
                     ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.to_string()), is_error: false, body });
                 }
             }
-            frames.push(painted(&mut ui, &mut screen));
+            frames.push(frame(&mut ui, &mut screen));
         }
         // The turn's end, as `run_turn` says it.
         ui.close_segment();
         ui.retire_tool_cell();
-        if ui.fold.is_pending() {
-            ui.flush_fold();
-        }
         ui.status = None;
         ui.history(&[Line::empty(), Line::from_text("✓ Done in 3s")]);
-        frames.push(painted(&mut ui, &mut screen));
+        frames.push(frame(&mut ui, &mut screen));
         frames
     }
 
@@ -11380,15 +11265,221 @@ mod tests {
         turn_frames(cols, rows, banded, "Make the month counts right for leap years and run the tests.", events)
     }
 
-    /// The answer's first sentence stands on the row it is first drawn on
-    /// until the turn ends. The `turns` view folded the turn's steps once the
-    /// answer outgrew the rows it holds, and the sentence the person was
-    /// reading went up by the rows the fold saved: 15 → 11 on 100×30
-    /// (t-135806, F6). The person's decision (11-29): the steps fold as the
-    /// answer starts. A preamble that follows steps keeps its row as well,
-    /// for as long as it stands. On 100×30, 80×24 and 120×40, under the band
-    /// and not, with an answer that stops short of the composer — no row
-    /// scrolls, so a row that moves is moved by the fold.
+    /// Replays the two preambles, reads, edit and command in the position report.
+    /// Include the waiting row in the bottom edge: the next words take its place.
+    #[test]
+    fn turns_work_bottom_never_rises_between_frames() {
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, path)| path);
+        if !super::super::style::in_fresh_run(&format!("{module}::turns_work_bottom_never_rises_between_frames")) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let frames = leap_year_turn_frames(100, 30, true, "All checks passed.");
+        let bottom = |rows: &[String]| {
+            let composer = rows.iter().position(|row| row.trim_start().starts_with('╭')).expect("marks composer");
+            rows[..composer].iter().rposition(|row| !row.trim().is_empty()).expect("work above composer")
+        };
+        for (index, pair) in frames.windows(2).enumerate() {
+            assert!(bottom(&pair[1]) >= bottom(&pair[0]), "frame {index} → {}: bottom {} → {}\n{:#?}\n{:#?}",
+                index + 1, bottom(&pair[0]) + 1, bottom(&pair[1]) + 1, pair[0], pair[1]);
+        }
+    }
+
+    fn review_result(ids: &BlockIdGen, id: &str, error: bool, text: &str) -> RenderBlock {
+        RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.into()), is_error: error,
+            body: runtime::message_stream::types::ToolResultBody::Text { content: text.into(), truncated: false } }
+    }
+
+    #[test]
+    fn review_regression_replay_closes_missing_results_in_place() {
+        let mut ui = test_ui();
+        ui.view = crate::tui::style::ConversationView::Turns;
+        let call = |name: &str, command: &str, result: Option<&str>| ReplayItem::ToolCall {
+            name: name.into(), input: json!({"command":command}).to_string(),
+            output: result.map(str::to_owned), is_error: false, outcome: None,
+        };
+        ui.replay(vec![
+            ReplayItem::User("first request".into()), call("bash", "cargo build", None),
+            ReplayItem::Assistant("First answer.".into()), ReplayItem::User("second request".into()),
+            call("bash", "cargo test", Some("tests passed")), ReplayItem::Assistant("Second answer.".into()),
+        ]);
+        let rows = history(&ui);
+        let locate = |text: &str| rows.iter().position(|r| r.contains(text)).unwrap_or_else(|| panic!("missing {text}: {rows:?}"));
+        let positions = ["first request", "cargo build", "First answer.", "second request", "cargo test", "Second answer."].map(locate);
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{rows:?}");
+        assert!(rows[positions[1]].contains("interrupted"));
+        assert!(ui.unseated.is_empty() && ui.tools.is_empty() && ui.tool_cell.is_none());
+    }
+
+    #[test]
+    fn replay_keeps_retries_within_each_saved_turn() {
+        let mut ui = test_ui();
+        ui.view = crate::tui::style::ConversationView::Turns;
+        let command = |failed| ReplayItem::ToolCall {
+            name: "bash".into(), input: json!({"command":"cargo test"}).to_string(),
+            output: Some(if failed { "check failed" } else { "ok" }.into()), is_error: failed, outcome: None,
+        };
+        ui.replay(vec![
+            ReplayItem::User("First turn".into()), command(true), ReplayItem::Assistant("Stopped.".into()),
+            ReplayItem::User("Second turn".into()), command(false), command(true), command(false),
+            ReplayItem::Assistant("Finished.".into()),
+        ]);
+        let rows = history(&ui);
+        let commands: Vec<_> = rows.iter().filter(|row| row.contains("cargo test")).collect();
+        assert_eq!(commands.len(), 4);
+        assert!(!commands[1].contains("retried"), "an earlier turn marked an independent success: {commands:?}");
+        assert!(commands[3].contains("retried"), "the same-turn retry should be marked: {commands:?}");
+    }
+
+    #[test]
+    fn review_regression_specialized_cell_commits_under_its_preamble() {
+        use runtime::message_stream::{TodoResultItem, TodoResultStatus};
+        let mut ui = test_ui();
+        ui.view = crate::tui::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        says(&mut ui, &ids, "Checking the plan.");
+        let kind = super::ToolKind::Plan(vec![TodoResultItem {
+            content: "Compare dates".into(), active_form: "Comparing dates".into(), status: TodoResultStatus::Pending,
+        }]);
+        ui.open_tool(super::ToolCall::new("p".into(), kind));
+        let live = work_screen(&ui, 80);
+        ui.retire_tool_cell();
+        let committed = history(&ui);
+        let at = |rows: &[String]| rows.iter().position(|r| r.contains("Compare dates")).expect("plan row");
+        assert_eq!(at(&committed), at(&live), "plan handoff moved: {live:?} -> {committed:?}");
+    }
+
+    #[test]
+    fn review_regression_reused_id_is_a_new_announcement_after_completion() {
+        let mut ui = test_ui();
+        ui.view = crate::tui::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        for command in ["cargo build", "cargo test"] {
+            ui.block(tool_call(&ids, "same", "bash", &json!({"command":command})));
+            ui.block(review_result(&ids, "same", false, "done"));
+            ui.block(review_result(&ids, "same", false, "duplicate result"));
+        }
+        assert_eq!(ui.turn_tally.calls, 2, "two announcements and two distinct results");
+        assert_eq!(history(&ui).iter().filter(|row| row.contains("cargo ")).count(), 2);
+    }
+
+    #[test]
+    fn review_regression_partial_stdout_can_finish_after_stderr() {
+        let mut ui = test_ui();
+        ui.view = crate::tui::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        let id = "interleaved-partial-lines";
+        let handle = runtime::live_output::register(Some(id));
+        ui.block(tool_call(&ids, id, "bash", &json!({"command":"cargo test"})));
+        let writer = handle.writer();
+        writer.append_stdout(b"compil");
+        writer.append_stderr(b"diagnostic complete\n");
+        let first = work_screen(&ui, 100);
+        writer.append_stdout(b"ation complete\n");
+        let finished = work_screen(&ui, 100);
+        assert!(finished.len() >= first.len());
+        assert!(finished.iter().any(|row| row.ends_with("compilation complete")), "{finished:?}");
+        assert!(finished.iter().any(|row| row.ends_with("diagnostic complete")), "{finished:?}");
+        drop(handle);
+        ui.block(review_result(&ids, id, false, "ok"));
+        assert!(!history(&ui).iter().any(|row| row.ends_with("compil")));
+    }
+
+    #[test]
+    fn review_regression_successful_retry_names_recovery_on_its_own_row() {
+        let mut ui = test_ui();
+        ui.view = crate::tui::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        for (id,failed) in [("failed",true),("retry",false)] {
+            ui.block(tool_call(&ids, id, "bash", &json!({"command":"cargo test"})));
+            ui.block(review_result(&ids, id, failed, if failed { "failed" } else { "ok" }));
+        }
+        let rows=history(&ui);
+        let calls: Vec<_> = rows.iter().filter(|r| r.contains("cargo test")).collect();
+        assert_eq!(calls.len(), 2);
+        assert!(!calls[0].contains("retried") && calls[1].contains("retried"), "{calls:?}");
+        assert_eq!(ui.turn_tally.retried, 1);
+    }
+
+    /// Once the screen is full, work uses exactly the space above the
+    /// bottom input box even when a noisy command ends and prose starts.
+    #[test]
+    fn full_pane_keeps_the_gap_between_work_and_composer() {
+        use crate::tui::test_screen::TestScreen;
+        use runtime::message_stream::types::ToolResultBody;
+        const COLS: u16 = 212;
+        const ROWS: u16 = 75;
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, path)| path);
+        if !super::super::style::in_fresh_run(&format!("{module}::full_pane_keeps_the_gap_between_work_and_composer")) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let mut ui = marks_turn();
+        ui.view = super::super::style::ConversationView::Turns;
+        ui.painter = super::super::painter::Painter::new(std::io::stdout(), COLS, ROWS, 1, false);
+        ui.painter.set_height(1);
+        ui.painter.take_frame();
+        let mut screen = TestScreen::new(COLS, ROWS);
+        let earlier: Vec<_> = (0..2 * ROWS).map(|i| Line::from_text(format!("Earlier row {i}"))).collect();
+        ui.history(&earlier);
+        let _ = painted(&mut ui, &mut screen);
+        assert!(!screen.scrollback.is_empty());
+        let geometry = |rows: &[String]| {
+            let top = rows.iter().position(|r| r.trim_start().starts_with('╭')).expect("input border");
+            let last = rows[..top].iter().rposition(|r| !r.trim().is_empty()).expect("visible work");
+            (top, top - last - 1)
+        };
+        ui.user_cell("Check the rows again.");
+        let base = geometry(&painted(&mut ui, &mut screen));
+        let ids = BlockIdGen::default();
+        says(&mut ui, &ids, "Reading the outputs.");
+        assert_eq!(geometry(&painted(&mut ui, &mut screen)), base);
+        for id in ["output-one", "output-two"] {
+            let handle = runtime::live_output::register(Some(id));
+            ui.block(tool_call(&ids, id, "bash", &json!({ "command": "cargo test" })));
+            assert_eq!(geometry(&painted(&mut ui, &mut screen)), base, "call start");
+            for line in ["a\n", "b\n", "c\n", "d\n", "e\n"] {
+                handle.writer().append_stdout(line.as_bytes());
+                assert_eq!(geometry(&painted(&mut ui, &mut screen)), base, "live output {line}");
+            }
+            drop(handle);
+            ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.into()), is_error: false,
+                body: ToolResultBody::Text { content: "a\nb\nc\nd\ne\n".into(), truncated: false } });
+            assert_eq!(geometry(&painted(&mut ui, &mut screen)), base, "command completed");
+        }
+        let answer = ids.next();
+        for (text, done) in [("All", false), (" checked.", false), ("", true)] {
+            ui.block(RenderBlock::TextDelta { id: answer, text: text.into(), done });
+            assert_eq!(geometry(&painted(&mut ui, &mut screen)), base, "answer fragment {text:?}");
+        }
+        ui.status = None;
+        ui.history(&[Line::empty(), ui.turn_summary(5, super::TurnEndKind::Completed, &[])]);
+        assert_eq!(geometry(&painted(&mut ui, &mut screen)), base, "turn ended");
+    }
+
+    #[test]
+    fn turns_preambles_and_answer_stay_at_their_first_visible_row() {
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, path)| path);
+        if !super::super::style::in_fresh_run(&format!("{module}::turns_preambles_and_answer_stay_at_their_first_visible_row")) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        for (cols, rows) in [(80, 24), (100, 30), (140, 40)] {
+            let frames = leap_year_turn_frames(cols, rows, true, "All checks passed.");
+            for prefix in ["I will", "February", "All chec"] {
+                let marked = format!("{}{prefix}", super::super::style::glyphs().answer);
+                let (first, row) = rows_of(&frames, &marked)[0];
+                for (offset, frame) in frames[first..].iter().enumerate() {
+                    let copies = frame.iter().filter(|line| line.trim_start().starts_with(&marked)).count();
+                    assert!(copies == 1 && frame[row - 1].trim_start().starts_with(&marked),
+                        "{cols}×{rows} frame {}: {prefix:?} first drawn on row {row} in frame {first}\n{frame:#?}", first + offset);
+                }
+            }
+        }
+    }
+
+    /// An answer that fits in the pane keeps its first row from the first
+    /// streamed fragment through the final frame, both under a band and on a plain terminal.
     #[test]
     fn the_answers_first_sentence_stands_where_it_is_first_drawn_until_the_turn_ends() {
         let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
@@ -11430,27 +11521,17 @@ mod tests {
         }
     }
 
-    /// What folding as the answer starts keeps of the rest (t-136394), in
-    /// the marks look:
-    /// - a turn that answers, works again and answers again (100×30): the
-    ///   second run of work stands right under the first answer (the
-    ///   person's 11-11 decision), folds as the second answer starts, and
-    ///   the scrollback keeps a fold on each side of the first answer;
-    /// - a turn that only thinks before it answers (100×30) folds nothing,
-    ///   and its answer stands where it is first drawn;
-    /// - an answer longer than the pane (80×24) moves only as the pane
-    ///   scrolls, a row up a line.
     #[test]
-    fn folding_as_the_answer_starts_keeps_the_rest_of_the_turn() {
+    fn work_and_text_interleave_in_place_until_the_pane_scrolls() {
         use runtime::message_stream::types::ToolResultBody;
         let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
-        if !super::super::style::in_fresh_run(&format!("{module}::folding_as_the_answer_starts_keeps_the_rest_of_the_turn")) {
+        if !super::super::style::in_fresh_run(&format!("{module}::work_and_text_interleave_in_place_until_the_pane_scrolls")) {
             return;
         }
         super::super::style::init(&crate::preferences::Preferences::default());
         let text = |content: &str| ToolResultBody::Text { content: content.to_string(), truncated: false };
         let lines = |word: &str, count: usize| -> String { (1..=count).map(|n| format!("{n}. {word} {n} holds at the month's end.\n")).collect::<Vec<_>>().concat() };
-        // Steps it runs fold apart, one on each side of the first answer.
+        // The second call goes under the last line of the intermediate explanation.
         let frames = turn_frames(100, 30, false, "Check the dates twice.", vec![
             Event::Step("toolu_read", "read_file", json!({ "path": "dates.py" }), text("def days(month, year):\n")),
             Event::Says(lines("First", 6)),
@@ -11458,12 +11539,10 @@ mod tests {
             Event::Says(lines("Second", 3)),
         ]);
         let last = frames.len() - 1;
-        let working = rows_of(&frames, crate::tui::strings::WORKING);
-        let answered = rows_of(&frames, "6. First 6 holds");
-        let again = working.iter().find(|(index, _)| answered.first().is_some_and(|(said, _)| index > said));
-        let (index, row) = *again.unwrap_or_else(|| panic!("the second run of work has its head row: {:#?}", frames[last]));
-        let under = answered.iter().find(|(at, _)| *at == index).map(|(_, row)| *row);
-        assert_eq!(under.map(|row| row + 2), Some(row), "the work stands right under the first answer: {:#?}", frames[index]);
+        let last_paragraph = rows_of(&frames, "6. First 6 holds");
+        let command = rows_of(&frames, "Run(python3 test_dates.py)");
+        let (index, row) = command[0];
+        assert!(last_paragraph.contains(&(index, row - 1)), "the command is under its preamble: {:#?}", frames[index]);
         let second = rows_of(&frames, "1. Second");
         let (first, row) = second[0];
         assert!(
@@ -11471,13 +11550,9 @@ mod tests {
             "the second answer's first sentence was drawn on row {row} and stood on {second:?}: {:#?}",
             frames[last]
         );
-        let folds: Vec<usize> = frames[last].iter().enumerate().filter(|(_, shown)| shown.contains("Worked")).map(|(at, _)| at).collect();
-        let first_answer = frames[last].iter().position(|shown| shown.contains("1. First 1 holds"));
-        assert!(
-            folds.len() == 2 && first_answer.is_some_and(|at| folds[0] < at && at < folds[1]),
-            "a fold on each side of the first answer: {:#?}",
-            frames[last]
-        );
+        let ordered = ["Read(dates.py)", "1. First 1 holds", "Run(python3 test_dates.py)", "1. Second"];
+        let positions: Vec<_> = ordered.iter().map(|s| frames[last].iter().position(|row| row.contains(s)).expect("recorded")).collect();
+        assert!(positions.windows(2).all(|p| p[0] < p[1]), "{:#?}", frames[last]);
 
         // A turn that only thinks first folds nothing.
         let frames = turn_frames(100, 30, false, "Say when February has 29 days.", vec![
@@ -11498,13 +11573,16 @@ mod tests {
         let frames = leap_year_turn_frames(80, 24, false, &lines("Case", 30));
         let last = frames.len() - 1;
         // Its own words: "11. Case …" holds "1. Case" too.
-        let sentence = rows_of(&frames[..last], "1. Case 1 holds");
-        let moves: Vec<(usize, usize, usize)> =
-            sentence.windows(2).filter(|pair| pair[0].1 != pair[1].1).map(|pair| (pair[1].0, pair[0].1, pair[1].1)).collect();
-        assert!(
-            !moves.is_empty() && moves.iter().all(|(_, from, to)| *to + 1 == *from),
-            "the first sentence moves a row up as each line scrolls the pane, and only so: (frame, from, to) {moves:?}"
-        );
+        let sentence = rows_of(&frames, "1. Case 1 holds");
+        let (first, row) = sentence[0];
+        assert!(sentence.iter().all(|(_, at)| *at == row) && sentence.len() == last - first + 1);
+        let pane_height = 24;
+        assert!(frames[last].len() - pane_height >= row, "the first line actually reached scrollback");
+        let physical: Vec<_> = sentence.iter().filter_map(|(at, logical)| {
+            logical.checked_sub(frames[*at].len() - pane_height).filter(|screen_row| *screen_row > 0)
+        }).collect();
+        assert!(physical.windows(2).any(|p| p[1] < p[0]));
+        assert!(physical.windows(2).all(|p| p[0] == p[1] || p[0] == p[1] + 1));
     }
 
     /// An answer's line shows in the live rows from its first word, and its
@@ -11566,15 +11644,8 @@ mod tests {
         }
     }
 
-    /// The `turns` view stacks a turn's work in the viewport: every finished
-    /// call adds a row under the one before it and takes none away, a short
-    /// text a call followed stays above that call, and the working row counts
-    /// them. It showed the newest three, so a turn of six calls showed rows
-    /// that came and went ("보였다 사라졌다", 2026-11-12: `5 steps` over three
-    /// rows). The turn over, one cell says the work and nothing of it is left
-    /// in the viewport.
     #[test]
-    fn the_turns_view_stacks_every_step_under_the_one_before_it() {
+    fn a_series_of_reads_increments_one_row_under_the_preamble() {
         use runtime::message_stream::types::ToolResultBody;
         let read = |ui: &mut super::Ui, ids: &BlockIdGen, n: usize| {
             let call = format!("toolu_read_{n}");
@@ -11586,58 +11657,25 @@ mod tests {
                 body: ToolResultBody::Text { content: "fn main() {}\n".to_string(), truncated: false },
             });
         };
-        let live = |ui: &super::Ui| ui.active_cell(80).0.iter().map(Line::plain).collect::<Vec<_>>();
-        let at = |rows: &[String], words: &str| {
-            rows.iter().position(|row| row.contains(words)).unwrap_or_else(|| panic!("no row says {words}: {rows:#?}"))
-        };
-
         let mut ui = test_ui();
         ui.view = super::super::style::ConversationView::Turns;
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
         let ids = BlockIdGen::default();
         says(&mut ui, &ids, "I will read the sources.");
-        let mut before: Vec<String> = Vec::new();
         for n in 0..6 {
             read(&mut ui, &ids, n);
-            let rows = live(&ui);
-            assert!(rows.len() > before.len(), "call {n} added a row: {rows:#?}");
-            // The head row counts the steps; every row under it stays put.
-            assert!(rows[0].contains(crate::tui::strings::WORKING), "{rows:#?}");
-            if !before.is_empty() {
-                assert_eq!(rows[1..before.len()], before[1..], "and moved none of the rows above it");
-            }
-            before = rows;
+            let open = ui.active_cell(80).0;
+            assert_eq!(open.len(), 1);
+            if n > 0 { assert!(open[0].plain().contains(&format!("Read {} files", n + 1))); }
         }
-        for n in 0..6 {
-            assert_eq!(
-                before.iter().filter(|row| row.contains(&format!("src/f{n}.rs"))).count(),
-                1,
-                "call {n} has its row: {before:#?}"
-            );
-        }
-        assert!(at(&before, "I will read the sources.") < at(&before, "src/f0.rs"), "{before:#?}");
-        assert!(at(&before, "src/f0.rs") < at(&before, "src/f5.rs"), "{before:#?}");
-        let working = ui.status.as_ref().map(|status| status.line(80).plain()).unwrap_or_default();
-        assert!(working.contains("6 steps"), "{working}");
-        assert!(history(&ui).is_empty(), "nothing is said while the work runs: {:#?}", history(&ui));
-
-        // The turn's end: one cell says the six, and the viewport holds none.
-        ui.close_segment();
+        let before = work_screen(&ui, 80);
         ui.retire_tool_cell();
-        ui.flush_fold();
-        let said = history(&ui);
-        assert_eq!(said.iter().filter(|row| row.contains("Worked")).count(), 1, "{said:#?}");
-        assert!(said.iter().any(|row| row.contains("6 steps")), "{said:#?}");
-        assert!(!said.iter().any(|row| row.contains("src/f3.rs")), "no row a step: {said:#?}");
-        assert!(live(&ui).is_empty() && !ui.fold.is_pending(), "{:#?}", live(&ui));
+        assert_eq!(history(&ui), before, "handoff preserves every row");
+        assert!(ui.status.unwrap().line(80).plain().contains("6 steps"));
     }
 
-    /// The `turns` view folds each call as it finishes: commands that come
-    /// one after another do not pile up whole in the viewport. What shows
-    /// while the next one runs is a row a finished step and the running call;
-    /// the full view keeps the group open for the next command, as before.
     #[test]
-    fn the_turns_view_folds_each_call_as_it_finishes() {
+    fn a_finished_command_enters_history_on_its_original_row() {
         use runtime::message_stream::types::ToolResultBody;
         let result = |ids: &BlockIdGen, call: &str, content: &str| RenderBlock::ToolResult {
             id: ids.next(),
@@ -11655,21 +11693,16 @@ mod tests {
         assert!(ui.tool_cell.is_some(), "the running command has the live cell");
         ui.block(result(&ids, "toolu_one", "built\n"));
         assert!(ui.tool_cell.is_none(), "a finished command leaves the live cell at once");
-        assert_eq!(ui.fold.step_count(), 1);
+        assert_eq!(ui.turn_tally.calls, 1);
 
         ui.block(run(&ids, "toolu_two", "cargo test parser"));
-        let live: Vec<String> = ui.active_cell(80).0.iter().map(Line::plain).collect();
-        assert_eq!(
-            live.iter().filter(|row| row.contains("cargo build")).count(),
-            1,
-            "the finished command is one row: {live:#?}"
-        );
-        assert!(!live.iter().any(|row| row.contains("built")), "and its output is not shown: {live:#?}");
-        assert!(live.iter().any(|row| row.contains("cargo test parser")), "the running one shows: {live:#?}");
+        let live = work_screen(&ui, 80);
+        assert_eq!(live.iter().filter(|row| row.contains("cargo build")).count(), 1);
+        assert!(live.iter().any(|row| row.contains("cargo test parser")));
         ui.block(result(&ids, "toolu_two", "test result: ok\n"));
         assert!(ui.tool_cell.is_none());
-        assert_eq!(ui.fold.step_count(), 2);
-        assert!(history(&ui).is_empty(), "nothing is said while the work runs: {:#?}", history(&ui));
+        assert_eq!(ui.turn_tally.calls, 2);
+        assert_eq!(history(&ui).iter().filter(|row| row.contains("cargo ")).count(), 2);
 
         // The full view keeps a finished group open for the next command.
         let mut full = test_ui();
@@ -13206,18 +13239,18 @@ mod tests {
         // drawn once, when the turn ends, so its count does not tick.
         let quiet = TurnTally::default();
         for (seconds, label) in [(0, "── 0s ─"), (23, "── 23s ─"), (59, "── 59s ─"), (60, "── 1m 00s ─")] {
-            let short = turn_separator(40, seconds, 0, TurnEndKind::Completed, &quiet, &[], &[]);
+            let short = turn_separator(40, seconds, 0, TurnEndKind::Completed, &quiet, &[], Some(&[]));
             assert!(short.plain().starts_with(label), "{:?}", short.plain());
             assert_eq!(short.width(), 40);
             assert!(short.style.dim);
         }
 
-        let labelled = turn_separator(30, 125, 0, TurnEndKind::Completed, &quiet, &[], &[]);
+        let labelled = turn_separator(30, 125, 0, TurnEndKind::Completed, &quiet, &[], Some(&[]));
         assert!(labelled.plain().starts_with("── 2m 05s ─"));
         assert_eq!(labelled.width(), 30);
         assert!(labelled.style.dim);
 
-        let clipped = turn_separator(8, 61, 0, TurnEndKind::Completed, &quiet, &[], &[]);
+        let clipped = turn_separator(8, 61, 0, TurnEndKind::Completed, &quiet, &[], Some(&[]));
         assert_eq!(clipped.plain(), "── 1m 01");
         assert_eq!(clipped.width(), 8);
     }
@@ -13227,8 +13260,8 @@ mod tests {
         use super::{turn_separator, TurnEndKind, TurnTally};
 
         let quiet = TurnTally::default();
-        assert!(!turn_separator(50, 30, 0, TurnEndKind::Completed, &quiet, &[], &[]).plain().contains("agents"));
-        let agent_turn = turn_separator(50, 30, 2, TurnEndKind::Completed, &quiet, &[], &[]);
+        assert!(!turn_separator(50, 30, 0, TurnEndKind::Completed, &quiet, &[], Some(&[])).plain().contains("agents"));
+        let agent_turn = turn_separator(50, 30, 2, TurnEndKind::Completed, &quiet, &[], Some(&[]));
         assert!(
             agent_turn.plain().starts_with("── 30s · agents 2 ─"),
             "separator was {:?}",
@@ -13243,7 +13276,7 @@ mod tests {
     fn the_actions_ride_in_the_divider_before_its_fill() {
         use super::{turn_separator, TurnEndKind, TurnTally};
         let tally = TurnTally { calls: 3, added: 1, removed: 1, ..TurnTally::default() };
-        let line = turn_separator(80, 5, 0, TurnEndKind::Completed, &tally, &["/find", "/diff", "/rewind"], &[]).plain();
+        let line = turn_separator(80, 5, 0, TurnEndKind::Completed, &tally, &["/find", "/diff", "/rewind"], Some(&[])).plain();
         assert!(line.starts_with("── 5s · 3 steps · +1 -1 · /find · /diff · /rewind ─"), "{line}");
     }
 
@@ -13258,13 +13291,13 @@ mod tests {
         super::super::style::init(&crate::preferences::Preferences::default());
         let tally = TurnTally { calls: 3, added: 1, removed: 1, ..TurnTally::default() };
         assert_eq!(
-            turn_separator(80, 5, 0, TurnEndKind::Completed, &tally, &[], &[]).plain(),
+            turn_separator(80, 5, 0, TurnEndKind::Completed, &tally, &[], Some(&[])).plain(),
             "✓ Done in 5s · 3 steps · +1 -1"
         );
         // The lines changed take the green and red of the rows above (안 2
         // 「길잡이」); the words are the ones above, and they are all a
         // `NO_COLOR` screen writes.
-        let row = turn_separator(80, 5, 0, TurnEndKind::Completed, &tally, &[], &[]);
+        let row = turn_separator(80, 5, 0, TurnEndKind::Completed, &tally, &[], Some(&[]));
         let fg = |text: &str| row.spans.iter().find(|span| span.text == text).map(|span| span.style.fg);
         assert_eq!(fg("+1"), Some(Some(crate::tui::ansi::Color::GREEN)), "{row:?}");
         assert_eq!(fg("-1"), Some(Some(crate::tui::ansi::Color::RED)), "{row:?}");
@@ -13287,7 +13320,12 @@ mod tests {
         // the right, and the row is no wider than the reading width.
         let actions = ["/find", "/diff", "/rewind"];
         let checks = ["cargo test parser".to_string()];
-        let row = turn_separator(201, 5, 0, TurnEndKind::Completed, &tally, &actions, &checks);
+        let compact = |width| turn_separator(width, 5, 0, TurnEndKind::Completed, &tally, &actions, None).plain();
+        assert!(compact(201).trim_end().ends_with("ctrl+o to expand · /find · /diff · /rewind"));
+        assert!(!compact(201).contains("verified by"));
+        let short = compact(44);
+        assert!(short.starts_with("✓ Done in 5s · 3 steps · +1 -1") && short.ends_with("ctrl+o"), "{short}");
+        let row = turn_separator(201, 5, 0, TurnEndKind::Completed, &tally, &actions, Some(&checks));
         assert_eq!(row.width(), super::super::style::DEFAULT_PROSE_WIDTH);
         let plain = row.plain();
         assert!(
@@ -13297,32 +13335,27 @@ mod tests {
         assert!(plain.ends_with("  /find · /diff · /rewind"), "{plain}");
         // A row too short for both keeps how the turn went.
         assert_eq!(
-            turn_separator(44, 5, 0, TurnEndKind::Completed, &tally, &actions, &[]).plain(),
+            turn_separator(44, 5, 0, TurnEndKind::Completed, &tally, &actions, Some(&[])).plain(),
             "✓ Done in 5s · 3 steps · +1 -1"
         );
     }
 
-    /// The screen of 1.1.148 said `Worked for 39s · 5 steps` and, under the
-    /// answer, `Done in 1m 14s · 5 tool calls`: two words for one count. The
-    /// fold's clock runs from its first step to the moment it is said and the
-    /// turn's from the request to its end, so the seconds differ and stay;
-    /// the calls both count are steps in both.
     #[test]
-    fn the_turns_line_counts_steps_as_the_fold_does() {
+    fn the_turn_end_counts_singular_and_plural_steps() {
         use super::{turn_separator, TurnEndKind, TurnTally};
         let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
-        if !super::super::style::in_fresh_run(&format!("{module}::the_turns_line_counts_steps_as_the_fold_does")) {
+        if !super::super::style::in_fresh_run(&format!("{module}::the_turn_end_counts_singular_and_plural_steps")) {
             return;
         }
         super::super::style::init(&crate::preferences::Preferences::default());
         let tally = TurnTally { calls: 5, added: 0, removed: 0, ..TurnTally::default() };
         assert_eq!(
-            turn_separator(80, 74, 0, TurnEndKind::Completed, &tally, &[], &[]).plain(),
+            turn_separator(80, 74, 0, TurnEndKind::Completed, &tally, &[], Some(&[])).plain(),
             "✓ Done in 1m 14s · 5 steps"
         );
         let one = TurnTally { calls: 1, added: 0, removed: 0, ..TurnTally::default() };
         assert_eq!(
-            turn_separator(80, 3, 0, TurnEndKind::Completed, &one, &[], &[]).plain(),
+            turn_separator(80, 3, 0, TurnEndKind::Completed, &one, &[], Some(&[])).plain(),
             "✓ Done in 3s · 1 step"
         );
     }
@@ -13416,7 +13449,7 @@ mod tests {
         tally.note_outcome(key, &fail);
         tally.added = 1;
         tally.removed = 1;
-        let line = turn_separator(60, 5, 0, TurnEndKind::Completed, &tally, &[], &[]).plain();
+        let line = turn_separator(60, 5, 0, TurnEndKind::Completed, &tally, &[], Some(&[])).plain();
         assert!(line.starts_with("── 5s · 1 step · +1 -1 ──"), "{line}");
         assert_eq!(line.chars().count(), 60);
     }
@@ -13539,18 +13572,11 @@ mod tests {
             body: format_tool_result_from_raw("edit_file", &edited("src/a.rs"), false),
         });
         ui.retire_tool_cell();
-        ui.flush_fold();
-        let fold_lines: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
-        assert!(
-            fold_lines.iter().any(|l| l.contains("Worked") && l.contains("2 steps · 1 retried") && !l.contains("1 failed")),
-            "fold head should report recovered retry: {fold_lines:#?}"
-        );
-        assert!(
-            fold_lines.iter().any(|l| l.contains("Edit(src/a.rs)") && l.contains("failed · retried")),
-            "earlier failed attempt stays visible and tagged retried: {fold_lines:#?}"
-        );
+        let rows = history(&ui);
+        assert!(rows.iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("failed")));
+        assert!(rows.iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("+1 -1")));
         let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
-        assert_eq!(end.plain(), "✓ Done in 4s · 2 steps · +1 -1 · 1 retried");
+        assert!(end.plain().starts_with("✓ Done in 4s · 2 steps · +1 -1 · 1 retried"));
         assert_eq!(end.spans[0].style.fg, Some(palette::TOOL_OK));
 
         // Another change to the same file is not a retry of the failed one:
@@ -13572,12 +13598,7 @@ mod tests {
             body: format_tool_result_from_raw("edit_file", &edited("src/a.rs"), false),
         });
         ui.retire_tool_cell();
-        ui.flush_fold();
-        let fold_lines: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
-        assert!(
-            fold_lines.iter().any(|l| l.contains("Worked") && l.contains("2 steps · 1 failed") && !l.contains("retried")),
-            "a different change to the same file must not clear the failure: {fold_lines:#?}"
-        );
+        assert!(history(&ui).iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("failed")));
         let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
         assert!(end.plain().starts_with("✗ Ended in 4s · 2 steps") && end.plain().contains("1 failed"), "{}", end.plain());
     }
@@ -13589,6 +13610,12 @@ mod tests {
 
         let ids = BlockIdGen::default();
 
+        let mut mixed = test_ui();
+        mixed.view = super::super::style::ConversationView::Turns;
+        mixed.turn_tally = super::TurnTally { calls: 3, overflow_not_run: 1, retried: 1, ..Default::default() };
+        let verdict = mixed.turn_summary(3, TurnEndKind::Completed, &[]);
+        assert!(verdict.plain().contains("1 not run · 1 retried"), "{}", verdict.plain());
+        assert_eq!(verdict.spans[0].style.fg, Some(palette::NOTICE_WARN));
         // Different tool succeeding later must NOT erase an earlier failure.
         let mut ui = test_ui();
         ui.view = super::super::style::ConversationView::Turns;
@@ -13607,14 +13634,9 @@ mod tests {
             body: format_tool_result_from_raw("read_file", "fn main() {}\n", false),
         });
         ui.retire_tool_cell();
-        ui.flush_fold();
-        let fold_lines: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
-        assert!(
-            fold_lines.iter().any(|l| l.contains("Worked") && l.contains("2 steps · 1 failed")),
-            "unrelated Read must not clear Edit failure in fold: {fold_lines:#?}"
-        );
+        assert!(history(&ui).iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("failed")));
         let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
-        assert_eq!(end.plain(), "✗ Ended in 4s · 2 steps · 1 failed");
+        assert!(end.plain().starts_with("✗ Ended in 4s · 2 steps · 1 failed"));
 
         // Not executed (permission denied) -> `not run` (amber, NOT green check, NOT red fail).
         let mut ui = test_ui();
@@ -13984,7 +14006,7 @@ mod tests {
         let cell = ui.tool_cell.as_ref().expect("the edits keep the live cell");
         assert!(cell.is_editing() && cell.is_active(), "the bash announce closed the edits");
         assert!(cell.contains_call("edit-1") && cell.contains_call("edit-2"));
-        assert_eq!(ui.unseated, vec!["bash-1".to_string()], "the bash waits for the cell");
+        assert_eq!(ui.unseated.iter().map(|call| call.id.as_str()).collect::<Vec<_>>(), ["bash-1"], "the bash waits for the cell");
         assert!(ui.pending_history.is_empty(), "nothing was committed by an announce");
 
         for (call, name, path) in [("edit-1", "edit_file", "src/a.rs"), ("edit-2", "MultiEdit", "src/b.rs")] {
@@ -14026,7 +14048,7 @@ mod tests {
         ui.block(tool_call(&ids, "edit-1", "edit_file", &json!({"path": "src/a.rs", "old_string": "a", "new_string": "b"})));
         let cell = ui.tool_cell.as_ref().expect("the command keeps the live cell");
         assert!(cell.contains_call("bash-1") && cell.is_active(), "the edit announce closed the command");
-        assert_eq!(ui.unseated, vec!["edit-1".to_string()]);
+        assert_eq!(ui.unseated.iter().map(|call| call.id.as_str()).collect::<Vec<_>>(), ["edit-1"]);
 
         ui.block(RenderBlock::ToolResult {
             id: ids.next(),

@@ -8131,14 +8131,10 @@ async fn e2e_a_pane_closed_mid_turn_ends_zo_without_a_hang_up_signal() {
     let _ = resumed.finish();
 }
 
-/// A turn's work stacks in the marks look's viewport: every call that has
-/// finished keeps its row, one under another, while a later one runs. The
-/// viewport showed the newest three, so by the sixth call the first three had
-/// come and gone ("보였다 사라졌다", 2026-11-12: `5 steps` over three rows).
-/// The turn over, the rows are the one folded cell with the answer under it,
-/// and nothing of them is left between the answer and the composer.
+/// Six consecutive reads have one row while the next command is running.
+/// That row stays at the same position when the answer and its end arrive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_marks_a_turns_steps_stack_while_it_runs_and_fold_when_it_ends() {
+async fn e2e_marks_counted_reads_keep_their_row_through_turn_end() {
     const ROWS: usize = 40;
     const COMPOSER: &str = "Ask zo to do anything";
     const FILES: usize = 6;
@@ -8177,63 +8173,32 @@ async fn e2e_marks_a_turns_steps_stack_while_it_runs_and_fold_when_it_ends() {
         screen.visible()
     };
     let row_of = |visible: &[String], words: &str| visible.iter().position(|row| row.contains(words));
-    // The rows that name each file read, in the order the files were read.
-    let read_rows = |visible: &[String]| -> Vec<Vec<usize>> {
-        (1..=FILES)
-            .map(|n| {
-                let name = format!("stacked{n}.txt");
-                (0..visible.len()).filter(|row| visible[*row].contains(&name)).collect()
-            })
-            .collect()
-    };
-
+    let count = format!("Read {FILES} files");
     run.wait_for_screen(COMPOSER, ROWS, TEST_TIMEOUT);
     run.send(b"Read the six files and then wait\r").expect("send the prompt");
     wait_for_path(&hold.join("started"), TEST_TIMEOUT);
-    // The seventh call is held, so the screen rests on a turn at work with
-    // six calls behind it: each has its row.
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
         let visible = screen_of(bytes);
-        row_of(&visible, "esc to interrupt").is_some() && read_rows(&visible).iter().all(|rows| !rows.is_empty())
+        row_of(&visible, "esc to interrupt").is_some() && row_of(&visible, &count).is_some()
     });
-    let visible = screen_of(&run.snapshot_output());
-    let working = row_of(&visible, "esc to interrupt").expect("the working row");
-    let reads = read_rows(&visible);
-    assert!(
-        reads.iter().all(|rows| rows.len() == 1),
-        "each finished read has one row while the turn runs: {reads:?}\n{visible:#?}"
-    );
-    let reads: Vec<usize> = reads.iter().map(|rows| rows[0]).collect();
-    assert!(
-        reads.windows(2).all(|pair| pair[1] == pair[0] + 1),
-        "one under another, in the order they ran: {reads:?}\n{visible:#?}"
-    );
-    assert!(reads[FILES - 1] < working, "and above the working row: {visible:#?}");
+    let live = screen_of(&run.snapshot_output());
+    let read = row_of(&live, &count).expect("one counted read row");
+    let working = row_of(&live, "esc to interrupt").expect("the working row");
+    assert!(read < working);
+    assert_eq!(live.iter().filter(|row| row.contains(&count)).count(), 1);
 
     fs::write(hold.join("release"), b"").expect("let the held command go");
     run.wait_for_screen("the stack landed", ROWS, TEST_TIMEOUT);
-    // The turn's end frame: nobody is working, and the work is one cell.
-    run.wait_until(0, TEST_TIMEOUT, |bytes| {
-        let visible = screen_of(bytes);
-        row_of(&visible, "esc to interrupt").is_none() && row_of(&visible, "Worked").is_some()
-    });
+    run.wait_for_screen("Done in", ROWS, TEST_TIMEOUT);
     let visible = screen_of(&run.snapshot_output());
-    assert_eq!(
-        visible.iter().filter(|row| row.contains("Worked")).count(),
-        1,
-        "the work is one folded cell: {visible:#?}"
-    );
-    assert!(
-        read_rows(&visible).iter().all(Vec::is_empty),
-        "no step's row is left once the fold says them: {visible:#?}"
-    );
+    assert_eq!(row_of(&visible, &count), Some(read), "{visible:#?}");
     let words = row_of(&visible, "Read the six files").expect("the person's words");
-    let worked = row_of(&visible, "Worked").expect("the turn's folded work");
+    let worked = read;
     let answer = row_of(&visible, "the stack landed").expect("the answer");
     let composer = row_of(&visible, COMPOSER).expect("the composer");
     assert!(
         worked > words && worked - words <= 3,
-        "the work folded where it ran, right under the words: {visible:#?}"
+        "the work stayed where it ran, right under the words: {visible:#?}"
     );
     assert!(answer > worked, "the answer stands under the work: {visible:#?}");
     assert!(
@@ -8253,7 +8218,7 @@ async fn e2e_marks_a_turns_steps_stack_while_it_runs_and_fold_when_it_ends() {
 /// bottom pane stood on the floor: a conversation shorter than the pane showed
 /// its work at the bottom with every row under the person's words empty
 /// ("위에 부분이 비어있고 밑에만 나오자나", 2026-11-11). The turn over, its
-/// work stands folded where it ran and the answer under it.
+/// work stands where it ran and the answer under it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_marks_work_in_progress_stands_under_the_words_and_the_composer_on_the_floor() {
     const ROWS: usize = 40;
@@ -8322,16 +8287,16 @@ async fn e2e_marks_work_in_progress_stands_under_the_words_and_the_composer_on_t
     // The turn's end frame: nobody is working, and the composer is empty.
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
         let visible = screen_of(bytes);
-        row_of(&visible, "esc to interrupt").is_none() && row_of(&visible, "Worked").is_some()
+        row_of(&visible, "esc to interrupt").is_none() && row_of(&visible, "Done in").is_some()
     });
     let visible = screen_of(&run.snapshot_output());
     let words = row_of(&visible, "Run the held command").expect("the person's words");
-    let worked = row_of(&visible, "Worked").expect("the turn's folded work");
+    let worked = row_of(&visible, "Run(").expect("the completed command");
     let answer = row_of(&visible, "the held command landed").expect("the answer");
     let composer = row_of(&visible, COMPOSER).expect("the composer");
     assert!(
         worked > words && worked - words <= 3,
-        "the work folded where it ran, right under the words: {visible:#?}"
+        "the work stayed where it ran, right under the words: {visible:#?}"
     );
     assert!(answer > worked, "the answer stands under the work: {visible:#?}");
     assert!(
