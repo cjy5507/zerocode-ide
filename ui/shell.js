@@ -10659,6 +10659,28 @@ function openSettledWork(path, worker) {
   });
 }
 
+/* The seat of the run a ledger worker answers to, when a pane of this window holds it (t-139200): who started the
+ * worker, in the ledger's words — which outlive a window restart, and follow a seat handed to another pane, as the
+ * board's columns do (`agentGraphTeamLayout`, E2). `null` for a pane the ledger holds no run of, one the person took
+ * over, a run whose seat is empty, and the seat's own pane. One reading, for a worker's second line
+ * (`agentRowCrewOf`) and for the tree the cards draw (`agentParentOf`). */
+function ledgerSeatOf(term) {
+  const entry = paneLedger.get(term);
+  if (!entry?.run || entry.takenOver) return null;
+  const seat = coordinatorSeats.find((one) => one.run === entry.run && one.held && one.term !== null);
+  return seat && seat.term !== term ? seat : null;
+}
+
+/* The pane a pane's row stands under (t-139200; the person, 11-30: 「코디가 소환한 워커 밑으로 계층형으로
+ * 표시되야하는데 … 될때도있고 안될때도있고」). A pane the ledger holds a run of answers by the ledger alone — its
+ * run's seated coordinator, or nobody when that seat is empty or the person took the pane over — so the tree reads
+ * the same before and after a restart: `paneParents` lives in memory only, and a restart empties it. Any other pane
+ * (a helper's, a split's) stands under the pane that opened it, as before. `undefined` for a pane nobody started. */
+function agentParentOf(term) {
+  if (paneLedger.get(term)?.run) return ledgerSeatOf(term)?.term;
+  return paneParents.get(term);
+}
+
 /* The agents to draw under one workspace, parents first and children under
  * them.
  *
@@ -10727,6 +10749,8 @@ function worktreeAgentRows(path) {
     });
   }
   const held = new Set(here.map((row) => row.term));
+  // Who each row stands under (`agentParentOf`), read once a row.
+  const parentOf = new Map(here.map((row) => [row.term, agentParentOf(row.term)]));
   const ordered = [];
   const seen = new Set();
   // Whether anything under this row — a helper still at work, a child pane
@@ -10739,7 +10763,7 @@ function worktreeAgentRows(path) {
     if ((paneSubagents.get(row.term) ?? []).some((sub) => sub.state !== "done")) return true;
     return here.some(
       (child) =>
-        paneParents.get(child.term) === row.term &&
+        parentOf.get(child.term) === row.term &&
         (LIVE_HOOK_STATES.has(child.state) || liveBelow(child, visiting)),
     );
   };
@@ -10750,7 +10774,7 @@ function worktreeAgentRows(path) {
   const walk = (row, depth, buried = false, inHistory = false) => {
     if (seen.has(row.term)) return;
     seen.add(row.term);
-    const children = here.filter((child) => paneParents.get(child.term) === row.term);
+    const children = here.filter((child) => parentOf.get(child.term) === row.term);
     // 한 신원, 한 행(t-3024). zo 판 레인의 헬퍼는 두 길로 온다 — 훅이 세운
     // 헬퍼 행(`paneSubagents`)과 split이 세운 판 행(`paneParents`) — 그리고
     // `term:split`이 실어 온 헬퍼 id(`paneHelpers`)가 둘을 잇는다. 판 행이
@@ -10853,7 +10877,7 @@ function worktreeAgentRows(path) {
     for (const child of finished) walk(child, depth + 1, hideBelow || !historyShown, true);
   };
   for (const row of here) {
-    const parent = paneParents.get(row.term);
+    const parent = parentOf.get(row.term);
     if (parent !== undefined && held.has(parent)) continue;
     walk(row, 0);
   }
@@ -11034,15 +11058,13 @@ function agentRowAccount(row) {
  * stands, in the card of its own checkout. `null` for anything that is not a seated worker's own pane. */
 function agentRowCrewOf(row) {
   if (row.sub || row.work || row.history || row.crew || typeof row.term !== "number") return null;
-  const entry = paneLedger.get(row.term);
-  if (!entry?.run || entry.takenOver) return null;
-  const seat = coordinatorSeats.find((one) => one.run === entry.run && one.held && one.term !== null);
-  const lead = seat && seat.term !== row.term
+  const seat = ledgerSeatOf(row.term);
+  const lead = seat
     ? paneLedger.get(seat.term)?.task?.trim() || agentPaneName(tabOfTerm(seat.term), seat.term, paneAgents.get(seat.term) ?? "") || seat.name
     : "";
   // Without a seated coordinator to name, the row keeps its usual second line (agent · model · tool).
   if (!lead) return null;
-  return { taskId: entry.taskId, lead };
+  return { taskId: paneLedger.get(row.term).taskId, lead };
 }
 
 /* Whether a row wears its model chip (t-95957, draft v4): a row at work, on its second line — and not a worker's,
