@@ -17813,6 +17813,44 @@ mod tests {
         );
     }
 
+    /// A coordinator's workers at panes elsewhere stand a line each under its
+    /// row (t-139200; the person, 11-30: 「코디가 소환한 워커 밑으로 계층형으로
+    /// 표시되야하는데」). They were one counted line — 「워커 N」 with the most
+    /// pressing state — so which worker it was, and how the others stood, took
+    /// a press or a search for their cards. Pinned: the card stands a row a
+    /// worker, each named by the reading the worker's own row uses and ordered
+    /// by how much the person is wanted, and a press goes to that worker.
+    #[test]
+    fn a_coordinators_workers_elsewhere_stand_a_line_each_under_its_row() {
+        let window = window_source();
+        let rows = block_after(window, "function worktreeAgentRows(path) {");
+        assert!(
+            rows.contains("for (const crew of coordinatorCrew(row, held)) {"),
+            "a coordinator's workers are counted on one line again:\n{rows}"
+        );
+        let crew = block_after(window, "function coordinatorCrew(row, drawn = new Set()) {");
+        assert!(
+            crew.contains("name: agentRowPrimary(")
+                && crew.contains("{ term, get tab() { return tabOfTerm(term); }, agent: paneAgents.get(term) ?? null },")
+                && crew.contains(".sort((a, b) => a.mood.rank - b.mood.rank || a.term - b.term);"),
+            "a worker's line is not named as its own row is — its tab looked up only on demand — the most pressing first:\n{crew}"
+        );
+        let drawing = block_after(window, "function makeAgentRow(row, gutter = false) {");
+        assert!(
+            drawing.contains("name.textContent = row.crew.name;")
+                && drawing.contains("const seat = tabOfTerm(row.crew.term);"),
+            "a worker's line lost its name or its press goes to another pane:\n{drawing}"
+        );
+        // And a line whose words moved is stood again in its own button — built anew, it dropped the keyboard's focus.
+        let standing = block_after(window, "function samePaneSlot(standing, taken, row) {");
+        assert!(
+            standing.contains(
+                "if (slot.dataset.term === String(row.term) && slot.dataset.crewTerm === String(row.crew.term)) return slot;"
+            ) && drawing.contains("node.dataset.crewTerm = String(row.crew.term);"),
+            "a worker's line is built again each time its state moves:\n{standing}"
+        );
+    }
+
     /// The agents in a workspace card are drawn from what the window already
     /// has, and never polled for.
     ///

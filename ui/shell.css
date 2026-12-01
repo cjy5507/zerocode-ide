@@ -2979,20 +2979,26 @@ kbd {
   margin-right: 2px;
 }
 
-/* A coordinator's crew, one line under its row (2026-11-05, the familiar-frame
- * draft): 「워커 N · 상태 · 과업」. Quiet like the history line — it stands for
- * other panes — with the state in its own word and tone, and the count in the
- * row's ink so it reads as a name. */
+/* A coordinator's crew, a line a worker under its row (the familiar-frame
+ * draft of 2026-11-05 counted them on one line; each has its own since
+ * t-139200): 「이름 · 상태 · 과업」. Quiet like the history line — it stands for
+ * another pane — with the state in its own word and tone, and the worker's
+ * name in the row's ink. The name gives way first, so a long task never cuts
+ * the state's word off. */
 .wt-agent.is-crew {
   color: var(--ink-mist);
 }
 
 .wt-agent.is-crew .wt-agent-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
   color: var(--ink-chalk);
   font-weight: 500;
+  text-overflow: ellipsis;
 }
 
-/* The words after the count — the crew's state and tasks, and the history
+/* The words after the name — the worker's state and task, and the history
  * line's reclaim — follow it on the same line, a middle dot between. */
 .wt-agent-crew-mood,
 .wt-agent-crew-tasks,
@@ -3014,9 +3020,6 @@ kbd {
 }
 
 .wt-agent-crew-tasks {
-  flex: 0 1 auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
   font-family: var(--font-mono);
   font-size: var(--text-3xs);
 }
@@ -3253,6 +3256,14 @@ svg.wt-agent-dot {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* A worker's line under its coordinator lays its words out as a row, so its name can give way first (the rule
+ * that says how is with the line's other rules, above). It stands after the body's own rule on purpose: the
+ * source contract reads the first `.wt-agent-body {` in this sheet as the body's rule. */
+.wt-agent.is-crew .wt-agent-body {
+  display: flex;
+  align-items: center;
 }
 
 .wt-agent-name {
@@ -65073,6 +65084,12 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
 }
 
 .threads.is-railed .wt-agent > :not(.agent-ico, .wt-agent-dot) {
+  display: none;
+}
+
+/* A worker's line under its coordinator has no face or dot to show: in the rail it would be an empty button a worker.
+ * The worker's own row, in its card, is the one the rail draws. */
+.threads.is-railed .wt-agent.is-crew {
   display: none;
 }
 
