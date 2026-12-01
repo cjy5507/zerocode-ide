@@ -11380,6 +11380,46 @@ mod tests {
         turn_frames(cols, rows, banded, "Make the month counts right for leap years and run the tests.", events)
     }
 
+    /// Replays the two preambles, reads, edit and command in the position report.
+    /// Include the waiting row in the bottom edge: the next words take its place.
+    #[test]
+    fn turns_work_bottom_never_rises_between_frames() {
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, path)| path);
+        if !super::super::style::in_fresh_run(&format!("{module}::turns_work_bottom_never_rises_between_frames")) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let frames = leap_year_turn_frames(100, 30, true, "All checks passed.");
+        let bottom = |rows: &[String]| {
+            let composer = rows.iter().position(|row| row.trim_start().starts_with('╭')).expect("marks composer");
+            rows[..composer].iter().rposition(|row| !row.trim().is_empty()).expect("work above composer")
+        };
+        for (index, pair) in frames.windows(2).enumerate() {
+            assert!(bottom(&pair[1]) >= bottom(&pair[0]), "frame {index} → {}: bottom {} → {}\n{:#?}\n{:#?}",
+                index + 1, bottom(&pair[0]) + 1, bottom(&pair[1]) + 1, pair[0], pair[1]);
+        }
+    }
+
+    #[test]
+    fn turns_preambles_and_answer_stay_at_their_first_visible_row() {
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, path)| path);
+        if !super::super::style::in_fresh_run(&format!("{module}::turns_preambles_and_answer_stay_at_their_first_visible_row")) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        for (cols, rows) in [(80, 24), (100, 30), (140, 40)] {
+            let frames = leap_year_turn_frames(cols, rows, true, "All checks passed.");
+            for prefix in ["I will", "February", "All chec"] {
+                let (first, row) = rows_of(&frames, prefix)[0];
+                for (offset, frame) in frames[first..].iter().enumerate() {
+                    let copies = frame.iter().filter(|line| line.contains(prefix)).count();
+                    assert!(copies == 1 && frame[row - 1].contains(prefix),
+                        "{cols}×{rows} frame {}: {prefix:?} first drawn on row {row} in frame {first}\n{frame:#?}", first + offset);
+                }
+            }
+        }
+    }
+
     /// The answer's first sentence stands on the row it is first drawn on
     /// until the turn ends. The `turns` view folded the turn's steps once the
     /// answer outgrew the rows it holds, and the sentence the person was
