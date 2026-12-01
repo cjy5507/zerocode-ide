@@ -41,12 +41,8 @@ static CLI_RUNTIME_OVERRIDES: OnceLock<Mutex<CliRuntimeOverrides>> = OnceLock::n
 
 const PROFILE_BOOT_ENV: &str = "ZO_PROFILE_BOOT";
 
-fn profile_env_enabled(name: &str) -> bool {
-    std::env::var_os(name).is_some()
-}
-
 pub(crate) fn log_boot_stage(label: &str, started: std::time::Instant) {
-    if profile_env_enabled(PROFILE_BOOT_ENV) {
+    if std::env::var_os(PROFILE_BOOT_ENV).is_some() {
         eprintln!("[BOOT-STAGE] {label}={}us", started.elapsed().as_micros());
     }
 }
