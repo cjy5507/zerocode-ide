@@ -513,7 +513,8 @@ fn phone(handle: &str) -> Result<Arc<Phone>, ProviderError> {
             .and_then(|dir| supply::xctestrun_in(&dir))
             .ok_or_else(|| std::io::Error::other("no build stands"))?;
         let address = read_phone(&dir_handle).ok().and_then(|facts| facts.address);
-        let child = runner_command(&plan, &udid, address.as_deref())?.spawn()?;
+        let child =
+            runner::sealed_runner(runner_command(&plan, &udid, address.as_deref())?).spawn()?;
         Ok(runner::Started {
             child,
             bound: address.unwrap_or_default(),

@@ -17,6 +17,10 @@
 
 use std::ffi::OsStr;
 
+mod sealed;
+
+pub(crate) use sealed::{Io, SealedChild, SealedCommand, SealedStdin};
+
 /// 콘솔 창 없이 자식을 시작한다 (`winbase.h` 의 `CREATE_NO_WINDOW`).
 ///
 /// 이 크레이트에서 이 상수를 적는 곳은 여기 한 줄뿐이다.
