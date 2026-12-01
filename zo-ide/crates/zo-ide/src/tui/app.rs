@@ -10521,18 +10521,28 @@ mod tests {
         use super::super::test_screen::TestScreen;
         const ROWS: u16 = 18;
         const COLS: u16 = 80;
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, path)| path);
+        if !super::super::style::in_fresh_run(&format!("{module}::mixed_exploration_keeps_the_input_visible_and_commits_every_item")) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
         let mut ui = marks_turn();
         ui.view = crate::tui::style::ConversationView::Turns;
         ui.painter = super::super::painter::Painter::new(std::io::stdout(), COLS, ROWS, 1, false);
+        ui.painter.set_height(1);
+        ui.painter.take_frame();
         let mut screen = TestScreen::new(COLS, ROWS);
         ui.user_cell("Show the batch.");
+        let input_row = |frame: &[String]| frame.iter().position(|row| row.contains("Ask zo")).expect("input on screen");
+        let before = painted(&mut ui, &mut screen);
+        let floor = input_row(&before);
+        assert!(floor >= usize::from(ROWS) - 4, "input before the batch: {before:#?}");
         let items = (0..ROWS).flat_map(|n| [Explored::Read { name: format!("read-{n}.rs") },
             Explored::List { path: format!("dir-{n}") }]).collect();
         ui.open_tool(super::ToolCall::new("batch".into(), super::ToolKind::Explore(items)));
         let live = painted(&mut ui, &mut screen);
         assert!(live.iter().any(|r| r.contains("more lines")), "{live:?}");
-        let composer = live.iter().position(|r| r.contains("Ask zo")).expect("input on screen");
-        assert!(composer >= usize::from(ROWS)-5);
+        assert_eq!(input_row(&live), floor, "input while the oversized batch is active: {live:#?}");
         ui.retire_tool_cell();
         let rows = history(&ui);
         for n in 0..ROWS {
