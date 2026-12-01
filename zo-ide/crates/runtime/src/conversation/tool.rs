@@ -397,7 +397,7 @@ pub(super) fn is_long_running(tool_name: &str) -> bool {
 /// 2026-09-03).
 #[must_use]
 pub fn is_fan_out_tool(tool_name: &str) -> bool {
-    core_types::tool_names::SPAWN_FAMILY_TOOLS.contains(&tool_name)
+    matches!(tool_name, "Agent" | "Task" | "SpawnMultiAgent" | "Workflow")
 }
 
 /// Whether a tool may run in a wave with its neighbours: a read, or a spawn.

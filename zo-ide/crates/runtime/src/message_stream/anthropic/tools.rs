@@ -159,7 +159,7 @@ pub fn preview_tool_input(name: &str, input: &Value) -> ToolPreview {
 /// So: name the field that says what the call DOES, and if the input has no
 /// such field, say nothing at all and let the tool's name carry the cell.
 fn humanize_tool_input(name: &str, input: &Value) -> String {
-    if core_types::tool_names::SPAWN_FAMILY_TOOLS.contains(&name) {
+    if matches!(name, "Agent" | "SpawnMultiAgent" | "Workflow" | "Task") {
         return humanize_spawn_input(input);
     }
     // Everything else: the first field that reads as a sentence. Ordered by
@@ -310,7 +310,7 @@ pub fn format_tool_result(name: &str, output: &Value, is_error: bool) -> ToolRes
         "TodoWrite" => {
             format_todos_result(output).unwrap_or_else(|| format_generic_result(name, output))
         }
-        name if core_types::tool_names::SPAWN_FAMILY_TOOLS.contains(&name) => {
+        "Agent" | "SpawnMultiAgent" | "Workflow" | "Task" => {
             format_delegation_result(name, output)
                 .unwrap_or_else(|| format_generic_result(name, output))
         }

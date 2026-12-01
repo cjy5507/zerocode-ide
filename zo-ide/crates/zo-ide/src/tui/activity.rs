@@ -109,7 +109,7 @@ impl Activity {
             "Bash" => "bash".to_string(),
             "Grep" | "Glob" => "grep".to_string(),
             "WebSearch" => "websearch".to_string(),
-            name if core_types::tool_names::SPAWN_FAMILY_TOOLS.contains(&name) => "task".to_string(),
+            "Agent" | "SpawnMultiAgent" | "Workflow" | "Task" => "task".to_string(),
             other => other.to_string(),
         }
     }
