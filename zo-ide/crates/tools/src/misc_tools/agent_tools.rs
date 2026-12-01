@@ -1483,6 +1483,10 @@ where
     // harness` reads this value like any other. A ledger worker builds its own
     // session prompt, so its task carries only the agent's role
     // (`ledger::spawn`); a ledger agent is never resumed here.
+    // The allow-list comes first: the prompt teaches only the tools in it.
+    let mut allowed_tools =
+        allowed_tools_for_resolved(&resolved_subagent_type, custom_agent.as_ref());
+    extend_allowed_tools_with_mcp(&mut allowed_tools, input.mcp_passthrough.as_ref(), custom_agent.as_ref());
     let system_prompt = match fork_source.as_ref() {
         Some(source) => source.system_prompt.clone(),
         None if input.launch.selected => {
@@ -1492,11 +1496,9 @@ where
             &resolved_subagent_type,
             custom_agent.as_ref(),
             Some(&model),
+            &allowed_tools,
         )?,
     };
-    let mut allowed_tools =
-        allowed_tools_for_resolved(&resolved_subagent_type, custom_agent.as_ref());
-    extend_allowed_tools_with_mcp(&mut allowed_tools, input.mcp_passthrough.as_ref(), custom_agent.as_ref());
 
     // Information-topology edges resolve BEFORE any durable state exists, so
     // a bad reference fails the spawn without leaving a running-status
@@ -1920,14 +1922,15 @@ where
     );
     // Resume rebuilds the harness on the model the agent was spawned onto, so
     // the resumed prompt names the same model the original run did.
+    let mut fresh_allowed_tools =
+        allowed_tools_for_resolved(&resolved_subagent_type, custom_agent.as_ref());
+    extend_allowed_tools_with_mcp(&mut fresh_allowed_tools, mcp_passthrough.as_ref(), custom_agent.as_ref());
     let fresh_system_prompt = build_agent_system_prompt(
         &resolved_subagent_type,
         custom_agent.as_ref(),
         manifest.resolved_model.as_deref(),
+        &fresh_allowed_tools,
     )?;
-    let mut fresh_allowed_tools =
-        allowed_tools_for_resolved(&resolved_subagent_type, custom_agent.as_ref());
-    extend_allowed_tools_with_mcp(&mut fresh_allowed_tools, mcp_passthrough.as_ref(), custom_agent.as_ref());
     let fresh_permission_rules = custom_agent
         .as_ref()
         .and_then(|agent| agent.permission.clone());

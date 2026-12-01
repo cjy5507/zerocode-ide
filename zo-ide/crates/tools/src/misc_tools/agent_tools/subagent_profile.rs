@@ -2,6 +2,8 @@
 //! for a spawn. Behaviour-preserving split out of `agent_tools.rs`; the entry
 //! points stay reachable via re-export so call sites are unchanged.
 
+use std::collections::BTreeSet;
+
 use runtime::load_system_prompt;
 
 use super::custom::CustomAgent;
@@ -368,6 +370,7 @@ pub(super) fn build_agent_system_prompt(
     subagent_type: &str,
     custom: Option<&CustomAgent>,
     model: Option<&str>,
+    allowed_tools: &BTreeSet<String>,
 ) -> Result<Vec<String>, String> {
     // The classifier harness is a micro prompt, not the full system prompt.
     // Its callers (fan-out triage / decomposition) run one-shot classification
@@ -391,6 +394,9 @@ pub(super) fn build_agent_system_prompt(
         std::env::consts::OS,
         "unknown",
         model,
+        // The sections the agent's own allow-list leaves it no tool for are
+        // not sent: the list is what the runtime enforces at the wire.
+        runtime::PromptToolReach::from_fn(|tool| allowed_tools.contains(tool)),
     )
     .map_err(|error| error.to_string())?;
     prompt.extend(agent_role_prompt(subagent_type, custom));
@@ -783,8 +789,13 @@ mod tests {
         // re-billed there for a one-sentence JSON answer. The identity line
         // must stay first — the Claude Max OAuth path 429s on any other first
         // system block.
-        let prompt = build_agent_system_prompt("classifier", None, Some("claude-fable-5"))
-            .expect("classifier prompt");
+        let prompt = build_agent_system_prompt(
+            "classifier",
+            None,
+            Some("claude-fable-5"),
+            &crate::misc_tools::allowed_tools_for_subagent("classifier"),
+        )
+        .expect("classifier prompt");
         assert_eq!(prompt[0], runtime::CLAUDE_CODE_IDENTITY);
         let total_chars: usize = prompt.iter().map(String::len).sum();
         assert!(
@@ -804,6 +815,32 @@ mod tests {
         );
     }
 
+    /// A sub-agent's prompt teaches only the tools its allow-list holds: the
+    /// built-in roles hold none of `Agent`, `AskUserQuestion` or `MemoryWrite`,
+    /// so the delegation, clarifying-question and memory sections are not sent,
+    /// and an allow-list that names them keeps them.
+    #[test]
+    fn a_sub_agent_prompt_teaches_only_the_tools_its_allow_list_holds() {
+        let sent = |tools: &std::collections::BTreeSet<String>| {
+            build_agent_system_prompt("general-purpose", None, Some("claude-fable-5"), tools)
+                .expect("agent prompt")
+                .join("\n\n")
+        };
+        let default_tools = crate::misc_tools::allowed_tools_for_subagent("general-purpose");
+        let plain = sent(&default_tools);
+        for gone in ["# Delegation and workflow routing", "# Clarifying questions", "# Persistent memory"] {
+            assert!(!plain.contains(gone), "{gone} teaches tools this agent cannot call");
+        }
+        assert!(plain.contains("# Skills and library documentation"), "it holds Skill");
+
+        let mut wide = default_tools;
+        wide.extend(["Agent", "AskUserQuestion", "MemoryWrite"].map(String::from));
+        let wide = sent(&wide);
+        for kept in ["# Delegation and workflow routing", "# Clarifying questions", "# Persistent memory"] {
+            assert!(wide.contains(kept), "{kept} is taught when the agent can call its tool");
+        }
+    }
+
     /// A sub-agent's prompt names the model the sub-agent RESOLVED onto.
     ///
     /// Regression: the prompt carried a hardcoded `Model family: Claude Opus
@@ -813,8 +850,13 @@ mod tests {
     #[test]
     fn agent_prompt_names_the_resolved_agent_model() {
         let family_line = |model: &str| {
-            build_agent_system_prompt("general-purpose", None, Some(model))
-                .expect("agent prompt")
+            build_agent_system_prompt(
+                "general-purpose",
+                None,
+                Some(model),
+                &crate::misc_tools::allowed_tools_for_subagent("general-purpose"),
+            )
+            .expect("agent prompt")
                 .join("\n\n")
                 .lines()
                 .find(|line| line.starts_with(" - Model family: "))

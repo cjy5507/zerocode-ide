@@ -77,26 +77,16 @@ pub fn section_key(heading: &str) -> String {
 pub struct PromptAblationError {
     /// The token that could not be honored.
     pub token: String,
-    /// True when the token names a real section that may not be held out.
-    pub not_ablatable: bool,
 }
 
 impl std::fmt::Display for PromptAblationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.not_ablatable {
-            write!(
-                f,
-                "{PROMPT_ABLATION_ENV}: `{}` may not be held out — the arm without it is \
-                 unsafe, not merely different",
-                self.token
-            )
-        } else {
-            write!(
-                f,
-                "{PROMPT_ABLATION_ENV}: `{}` is not a prompt section",
-                self.token
-            )
-        }
+        write!(
+            f,
+            "{PROMPT_ABLATION_ENV}: `{}` may not be held out — the arm without it is \
+             unsafe, not merely different",
+            self.token
+        )
     }
 }
 
@@ -154,7 +144,6 @@ impl PromptAblation {
             if NOT_ABLATABLE.contains(&key.as_str()) {
                 return Err(PromptAblationError {
                     token: token.to_string(),
-                    not_ablatable: true,
                 });
             }
             keys.insert(key);
@@ -222,8 +211,7 @@ mod tests {
             "action_scope_and_permission",
             "# Action scope and permission",
         ] {
-            let error = PromptAblation::parse(spec).expect_err("action policy must stay");
-            assert!(error.not_ablatable, "{spec}");
+            PromptAblation::parse(spec).expect_err("action policy must stay");
         }
         let all = PromptAblation::parse("all").expect("blanket arm");
         assert!(!all.suppresses("# Action scope and permission"));
@@ -241,7 +229,6 @@ mod tests {
 
         for forbidden in NOT_ABLATABLE {
             let error = PromptAblation::parse(forbidden).expect_err("must refuse");
-            assert!(error.not_ablatable, "{forbidden} is refused as unsafe");
             assert!(error.to_string().contains("unsafe, not merely different"));
         }
     }

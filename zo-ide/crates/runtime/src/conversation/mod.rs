@@ -1405,7 +1405,7 @@ pub struct ConversationRuntime<C, T> {
     /// `Drop`, so a cancelled leg cannot leave it stuck on.
     exec_impl_leg_active: bool,
     /// True while an Architect EXEC leg intentionally runs on the session's
-    /// native client because `smart.execSwap` did not arm for the turn. This
+    /// native client because the implementer swap did not arm for the turn. This
     /// remains a defensive edit-gate exemption if a host manually arms the
     /// gate; it does not affect fallback or effective-model selection because
     /// no client swap occurred.

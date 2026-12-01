@@ -583,7 +583,7 @@ printf 'pwsh:%s' "$1"
     let marker_exists = marker.exists();
     // The prompt a session builds here: its sandbox line, read from the same
     // settings and the same `PATH`.
-    let prompt = runtime::load_system_prompt(cwd.clone(), "2026-03-31", "test", "test", None);
+    let prompt = runtime::load_system_prompt(cwd.clone(), "2026-03-31", "test", "test", None, runtime::PromptToolReach::default());
 
     std::env::set_current_dir(original_dir).expect("restore cwd");
     std::env::set_var("PATH", original_path);

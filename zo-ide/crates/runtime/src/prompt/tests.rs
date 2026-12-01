@@ -1962,7 +1962,7 @@ fn load_system_prompt_reads_context_files_and_config() {
             )
             .expect("write settings");
 
-            let prompt = super::load_system_prompt(root, "2026-03-31", "linux", "6.8", None)
+            let prompt = super::load_system_prompt(root, "2026-03-31", "linux", "6.8", None, PromptToolReach::default())
                 .expect("system prompt should load")
                 .join("\n\n");
             assert!(prompt.contains("Project rules"));
@@ -1988,7 +1988,7 @@ fn twenty_prompt_loads_never_hand_their_root_to_a_test_beside_them() {
 
     fn load(root: &Path) {
         fs::write(root.join("context.md"), "Project rules").expect("write instructions");
-        let prompt = super::load_system_prompt(root, "2026-03-31", "linux", "6.8", None)
+        let prompt = super::load_system_prompt(root, "2026-03-31", "linux", "6.8", None, PromptToolReach::default())
             .expect("system prompt should load")
             .join("\n\n");
         assert!(prompt.contains("Project rules"));
@@ -2104,7 +2104,7 @@ fn a_subagent_prompt_skips_the_git_status_snapshot_the_main_prompt_carries() {
     let main_prompt = super::load_system_prompt_for_main(&root, "2026-03-31", "linux", "6.8", None)
         .expect("main prompt should load")
         .join("\n\n");
-    let subagent_prompt = super::load_system_prompt(&root, "2026-03-31", "linux", "6.8", None)
+    let subagent_prompt = super::load_system_prompt(&root, "2026-03-31", "linux", "6.8", None, PromptToolReach::default())
         .expect("subagent prompt should load")
         .join("\n\n");
 
@@ -2155,7 +2155,7 @@ fn output_style_applies_to_main_prompt_only() {
                 super::load_system_prompt_for_main(root, "2026-03-31", "linux", "6.8", None)
                     .expect("main prompt should load")
                     .join("\n\n");
-            let subagent_prompt = super::load_system_prompt(root, "2026-03-31", "linux", "6.8", None)
+            let subagent_prompt = super::load_system_prompt(root, "2026-03-31", "linux", "6.8", None, PromptToolReach::default())
                 .expect("subagent prompt should load")
                 .join("\n\n");
 

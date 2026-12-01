@@ -6,6 +6,8 @@ use runtime::{
     RouteToolNeed, RouteVerificationNeed,
 };
 
+use super::evidence::contains_any;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RouteSignal {
     pub source: RouteSignalSource,
@@ -546,5 +548,3 @@ fn push_keyword_signals(signals: &mut Vec<RouteSignal>, source: RouteSignalSourc
         }
     }
 }
-
-fn contains_any(text: &str, needles: &[&str]) -> bool { needles.iter().any(|needle| text.contains(needle)) }

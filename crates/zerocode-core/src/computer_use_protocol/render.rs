@@ -259,16 +259,6 @@ pub fn looks_like_secure_text(haystack: &str) -> bool {
     SECURE_TEXT_WORDS.iter().any(|word| haystack.contains(word))
 }
 
-/// An attribute is worth asking for only when the element advertises it; an
-/// element that advertises nothing is asked for everything.
-#[must_use]
-pub fn supports_attribute(
-    attribute: &str,
-    advertised: Option<&std::collections::HashSet<String>>,
-) -> bool {
-    advertised.is_none_or(|set| set.contains(attribute))
-}
-
 fn sanitize_str(value: &str) -> String {
     value.replace(['\n', '\r'], " ")
 }
@@ -1042,15 +1032,6 @@ mod tests {
     }
 
     // ---- SnapshotRenderingTests.swift, case for case ----
-
-    #[test]
-    fn skips_unsupported_advertised_attributes() {
-        let advertised: std::collections::HashSet<String> =
-            strings(&["AXRole", "AXChildren"]).into_iter().collect();
-        assert!(supports_attribute("AXRole", Some(&advertised)));
-        assert!(!supports_attribute("AXTitle", Some(&advertised)));
-        assert!(supports_attribute("AXTitle", None));
-    }
 
     #[test]
     fn secure_text_metadata_only_probes_text_like_roles() {

@@ -873,7 +873,7 @@ impl RouteOutcomeSummary {
 
     /// Total records (every status, not just decisive) ever seen for a
     /// `route_key` — the Phase 5 exploration cadence input
-    /// (`total % smart.explorationCadence == 0`). Sums `RouteOutcomeBucket::total`
+    /// (`total % cadence == 0`). Sums `RouteOutcomeBucket::total`
     /// across every model bucket sharing the `route_key`, so it reflects the
     /// SAME retained history `decisive_counts_for_route_key` reads (subject
     /// to the same P3 bucket/global caps).

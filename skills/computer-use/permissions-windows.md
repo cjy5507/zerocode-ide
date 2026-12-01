@@ -40,7 +40,7 @@ flags, result schema and error codes apply, with these platform facts:
 - `type-text` writes through accessibility when the focused field allows a
   read AND a write, and reports `verified`/`value_mismatch`/`write_unconfirmed`
   on that road; it never types the same text again after such a write. A
-  field whose value cannot be read (a password field) is typed
+  field whose value cannot be read is typed
   synthetically and reported with `fallbackReason: value_unreadable`.
 - A right-click on an element asks the element for its own context menu
   first (`actionName: ShowContextMenu`); the menu that opens under the
