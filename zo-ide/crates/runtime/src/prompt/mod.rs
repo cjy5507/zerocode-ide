@@ -2092,13 +2092,16 @@ fn collapse_blank_lines(content: &str) -> String {
 /// delegated agents).
 ///
 /// `model` is the model this prompt will run on (a sub-agent's resolved model);
-/// `None` falls back to [`frontier_model_name`].
+/// `None` falls back to [`frontier_model_name`]. `tool_reach` is the tools the
+/// sub-agent's allow-list lets it call: a section that teaches only tools it
+/// cannot reach is not sent.
 pub fn load_system_prompt(
     cwd: impl Into<PathBuf>,
     current_date: impl Into<String>,
     os_name: impl Into<String>,
     os_version: impl Into<String>,
     model: Option<&str>,
+    tool_reach: PromptToolReach,
 ) -> Result<Vec<String>, PromptBuildError> {
     load_system_prompt_with_options(
         &cwd.into(),
@@ -2108,9 +2111,7 @@ pub fn load_system_prompt(
         model,
         false,
         PromptMode::Subagent,
-        // A sub-agent keeps every section: it can still delegate further, and
-        // the host's `--no-spawn` is enforced at the wire, not by this prompt.
-        PromptToolReach::default(),
+        tool_reach,
         None,
     )
 }
