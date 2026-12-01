@@ -235,23 +235,6 @@ where
         self.deep_verify_candidates = candidates;
     }
 
-    /// Install the Architect PLAN client for a session whose native model is
-    /// not reserved deep-tier. Set-or-cleared on every turn entry.
-    pub fn set_deep_plan_client(
-        &mut self,
-        client: Option<(Arc<dyn AsyncApiClient>, String)>,
-    ) {
-        self.deep_plan_client = client;
-    }
-
-    /// The Architect PLAN client model currently installed by the host.
-    #[must_use]
-    pub fn deep_plan_model(&self) -> Option<&str> {
-        self.deep_plan_client
-            .as_ref()
-            .map(|(_, model)| model.as_str())
-    }
-
     /// Enforce the Architect invariant that PLAN and VERIFY never fall back to
     /// a non-deep native session model. Set-or-cleared on every turn entry.
     pub fn set_deep_tier_only(&mut self, required: bool) {

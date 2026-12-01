@@ -10,6 +10,8 @@
 //! | [`auth_reload`] | IDE 가 고른 계정의 재적재 | `docs/design/zo-ide-account-oauth.md` §2.3 |
 //! | [`state`] | 팬아웃·프롬프트 등록부·명령 큐 | `port-staging/.../socket_permission.rs` 의 responder 맵 |
 //! | [`server`] | 소켓과 메서드 배차 | `port-staging/.../serve.rs` 의 dispatch |
+//!
+//! `port-staging/…`는 git 기록에만 있다: `git show 6edec6cdc:zo-ide/port-staging/zo-cli/src/<파일>`.
 
 pub mod capabilities;
 pub mod auth;

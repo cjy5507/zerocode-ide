@@ -175,17 +175,14 @@ pub use config::{
 };
 pub use conversation::{is_fan_out_tool, ModelSwitch, SteeringObserver, SteeringQueue, SwitchObserver};
 pub use conversation::{
-    decide_step_effort, shift_step_effort, step_questions, step_request, step_state, EffortStep,
+    step_questions, step_request, step_state, EffortStep,
     RungMove, StepAsk, StepAskContext, StepBatch, StepDecision, StepEffortConfig,
     StepEffortObserver, StepEffortSeat, StepEvent, StepJudgment, StepJudgmentRow, StepLabel,
     StepMove, StepReason, StepRow, StepSignals, LABEL_ROW_KIND, NO_IN_TURN_ROAD,
     ROUTINE_STEPS_FOR_LIGHTER, STEP_JUDGMENT_EVERY, STEP_ROW_KIND, STEP_RUBRIC_VERSION,
     STRONG_STEPS_FOR_HEAVIER,
 };
-pub use conversation::{
-    build_design_guidance_reminder, DESIGN_GUIDANCE_REMINDER_PREFIX, PRELUDE_FANNED_OUT_REMINDER,
-    ROUTE_HINT_REMINDER_PREFIX,
-};
+pub use conversation::{PRELUDE_FANNED_OUT_REMINDER, ROUTE_HINT_REMINDER_PREFIX};
 pub use conversation::{
     AgentNotification, AgentNotificationInbox, AgentNotificationKind, BackgroundWorkProbe,
 };
@@ -195,7 +192,6 @@ pub use conversation::{
     declare_attendance, declare_classifier_fallback, declared_attendance,
     declared_classifier_fallback, env_deadline_extension, env_turn_budgets,
     final_assistant_text, ClassifierFallback,
-    take_verifier_calibration_events, VerifierCalibrationEvent,
     flush_pending_tool_events, prompt_cache_record_to_event, record_non_anthropic_prompt_cache_usage, push_output_block, push_refusal_category, redacted_thinking_data_to_string, refusal_category_of, response_to_events, ApiClient, ApiRequest,
     AssistantEvent, AsyncApiClient, Attendance, AutoCompactionEvent, BudgetExhausted,
     ConcurrentDispatchFn, ConcurrentResultDispatchFn, ConversationRuntime, DeepGateConfig, DeepMode, ManualCompaction,
@@ -302,12 +298,12 @@ pub use model_router::{
     axis_metrics, decision_questions, decision_request, judged_axes, routing_questions, routing_request,
     routing_state, validate_decision, validate_routing, LevelReading, OptionReading, RoutingFacts,
     RoutingReading,
-    AxisMetrics, AxisReading, AxisSample, DecisionAnswer, DecisionRejection, DecisionVerdict, ROUTE_TRUST_FLOOR,
+    AxisMetrics, AxisReading, AxisSample, DecisionAnswer, DecisionRejection, DecisionVerdict,
     CALIBRATION_BINS, PROBABILITY_SUM_TOLERANCE,
-    read_route_outcome_summary, read_route_outcomes, read_route_outcomes_across_projects,
+    read_route_outcomes, read_route_outcomes_across_projects,
     SEAT_SAMPLE_SOURCE,
     recommend_auto_assignments,
-    recommend_auto_assignments_with_feedback, recommend_auto_assignments_with_learned_specialty,
+    recommend_auto_assignments_with_feedback,
     recommend_auto_assignments_with_options,
     recommend_role_fallbacks, recommend_role_fallbacks_with_learned_specialty, record_route_outcome,
     recommended_effort_for,
@@ -337,7 +333,7 @@ pub use model_router::{
 };
 pub use memory::{
     dream_at_cwd, load_lexical_memory_retriever, load_memory_retriever, maybe_auto_dream,
-    parse_memory_index, record_auto_dream_failure, record_automation_event, record_observation,
+    parse_memory_index, record_auto_dream_failure, record_observation,
     record_verified_check, render_recalled_memory_section, DreamReport, Dreamer,
     LexicalMemoryRetriever,
 };
@@ -400,7 +396,7 @@ pub use stale_branch::{
     apply_policy, check_freshness, BranchFreshness, StaleBranchAction, StaleBranchEvent,
     StaleBranchPolicy,
 };
-pub use task_packet::{validate_packet, TaskPacket, TaskPacketValidationError, ValidatedPacket};
+pub use task_packet::TaskPacket;
 
 /// Env flag enabling per-phase turn timing logs (set to any value).
 pub const PROFILE_TURN_ENV: &str = "ZO_PROFILE_TURN";

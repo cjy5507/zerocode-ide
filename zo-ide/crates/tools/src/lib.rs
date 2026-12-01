@@ -90,13 +90,9 @@ pub use dispatch::{
 };
 pub use error::ToolError;
 pub use fanout::{
-    clarify_intent, decompose_for_fanout, decompose_for_fanout_with_timeout,
-    decompose_for_fanout_with_timeout_and_hooks, decompose_for_fanout_with_width,
-    run_fanout_spawn, run_fanout_spawn_with_timeout,
-    diagnose_lens_labels, fanout_analysis, prelude_evidence, run_diagnose_fanout,
-    run_fanout_spawn_with_timeout_and_hooks, run_self_consistency_fanout, FanoutMode,
-    FanoutSubtask, IntentTriage, AUTO_FANOUT_AGENT_TIMEOUT, fanout_width_for,
-    AUTO_FANOUT_DECOMPOSE_TIMEOUT, MAX_FANOUT_SUBTASKS, MIN_FANOUT_SUBTASKS, SELF_CONSISTENCY_K,
+    decompose_for_fanout_with_width, fanout_analysis, prelude_evidence,
+    run_fanout_spawn_with_timeout_and_hooks, FanoutSubtask, AUTO_FANOUT_AGENT_TIMEOUT,
+    fanout_width_for, AUTO_FANOUT_DECOMPOSE_TIMEOUT, MAX_FANOUT_SUBTASKS, MIN_FANOUT_SUBTASKS,
 };
 pub use gateway::{
     summarize_invocations, AuditDenial, AuditSummary, RouteDecisionRecord, ToolErrorKind,
@@ -117,7 +113,7 @@ pub use misc_tools::{custom_decide, CustomVerdict};
 pub use misc_tools::{
     agent_tool_mode_from, agent_tool_path, jev_decide, AgentToolRow, JevAnswer, JevCaller,
     JevInvalid, JevQuestion, JevShape, JevVerdict, ScoredItem, AGENT_TOOL_FILE,
-    AGENT_TOOL_OUTCOME_ANSWERED, AGENT_TOOL_SETTING,
+    AGENT_TOOL_OUTCOME_ANSWERED,
 };
 pub use misc_tools::{
     basis_points, check_system_one, check_system_one_for, decision_shadow_mode_from, decision_shadow_path,
@@ -149,19 +145,18 @@ pub use misc_tools::{
 pub use misc_tools::{tier_judgment_for, tier_judgment_path, tier_seat_mode, TierRow, TIER_JUDGMENT_FILE};
 pub use misc_tools::{
     file_pick_path, jev_file_pick_mode_from, note_file_pick_turn, FilePickJudge,
-    FilePickLabelRow, FilePickRow, JEV_FILE_PICK_SETTING, FILE_PICK_FILE,
+    FilePickLabelRow, FilePickRow, FILE_PICK_FILE,
     FILE_PICK_OUTCOME_ANSWERED,
 };
 pub use misc_tools::{
     challenger_path, jev_challenger_mode_from, note_challenger_verdicts, read_learning_outcomes,
     ChallengerRow, CHALLENGER_FILE, CHALLENGER_ROUTE_SOURCE, CHALLENGER_RUBRIC_VERSION,
-    JEV_CHALLENGER_SETTING,
 };
 pub use misc_tools::{
     command_guard_path, jev_command_guard_mode_from, jev_tool_text_guard_mode_from,
     note_tool_guard_turn, tool_text_guard_path, CommandGuardLabelRow, CommandGuardRow,
     ToolGuardJudge, ToolTextGuardLabelRow, ToolTextGuardRow, COMMAND_GUARD_FILE,
-    JEV_COMMAND_GUARD_SETTING, JEV_TOOL_TEXT_GUARD_SETTING, TOOL_GUARD_OUTCOME_ANSWERED,
+    TOOL_GUARD_OUTCOME_ANSWERED,
     TOOL_TEXT_GUARD_FILE,
 };
 pub use misc_tools::{
@@ -173,7 +168,7 @@ pub use misc_tools::{
     note_loaded_skill, note_search_answer, skill_search, skill_search_mode_from,
     skill_search_path,
     Chosen, Searched, SkillLabelRow, SkillRequestName, SkillSearchRow, SkillSuggestionJudge,
-    SKILL_OUTCOME_ANSWERED, SKILL_SEARCH_DEADLINE, SKILL_SEARCH_FILE, SKILL_SEARCH_SETTING, SKILL_SUGGESTION_SETTING,
+    SKILL_OUTCOME_ANSWERED, SKILL_SEARCH_DEADLINE, SKILL_SEARCH_FILE,
     judge_step_effort_ledger, record_step_event, step_effort_path, step_effort_raised,
     step_effort_word, step_effort_word_in, StepEffortWord, StepJudgmentRow, StepSeat,
     JUDGMENT_ROW_KIND, STEP_EFFORT_FILE, STEP_EFFORT_SETTING, STEP_JUDGMENT_DEADLINE,
@@ -207,10 +202,10 @@ pub use misc_tools::{
     AssessmentReaders, TurnOrchestrationHint, TurnProbeAssessment,
 };
 pub use misc_tools::{
-    smart_deep_tier_models, smart_deep_tier_models_for, smart_exec_swap, smart_setting_defaults,
+    smart_deep_tier_models, smart_deep_tier_models_for, smart_setting_defaults,
     smart_turn_routing_and_inventory_for, smart_turn_routing_for, DeepTierModelsSetting,
     HostOrchestration, PlanShadowSettings,
-    SmartExecSwap, SmartSettingDefaults, SmartTurnRouting,
+    SmartSettingDefaults, SmartTurnRouting,
 };
 pub use misc_tools::ToolSearchOutput;
 pub use misc_tools::{

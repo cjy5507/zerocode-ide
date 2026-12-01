@@ -3,7 +3,7 @@ use super::{
     todo_progress_reminder_for, tool_preview_from, tool_summary_line, AgentNotification, ApiClient,
     ApiRequest, AssistantEvent, AssistantTurn, AsyncApiClient, BudgetExhausted,
     COMPACTION_RESUME_REMINDER,
-    ConcurrentDispatchFn, ConversationRuntime, DeepGateConfig, DeepMode, PromptCacheEvent,
+    ConcurrentDispatchFn, ConversationRuntime, DeepGateConfig, DeepMode, ExecContract, PromptCacheEvent,
     RuntimeError, StaticToolExecutor, ToolExecutor, TurnSummary,
     EMPTY_STREAM_CONTINUATION_REMINDER, EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX,
     EMPTY_STREAM_EXHAUSTED_FALLBACK_TEXT, FALLBACK_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD,
@@ -935,52 +935,6 @@ fn replace_by_prefix_keeps_exactly_one_reminder_across_repeated_injections() {
         0,
         "exiting Plan clears the reminder"
     );
-}
-
-/// The design-guidance reminder is HOST-installed before the turn starts
-/// streaming, so it must survive the streaming turn's own start-of-turn clear —
-/// otherwise it would be wiped on the very turn that armed it. Its turn scoping
-/// comes from the host's set-or-clear by prefix instead, exactly like the
-/// route-hint and skill-routing reminders.
-#[test]
-fn design_guidance_survives_the_turn_start_clear_and_is_scoped_by_prefix() {
-    let mut runtime = recall_hint_runtime(Session::new());
-    let body = crate::build_design_guidance_reminder(true);
-    runtime.replace_transient_system_reminder_by_prefix(
-        crate::DESIGN_GUIDANCE_REMINDER_PREFIX,
-        Some(&body),
-    );
-
-    // The clear that runs inside `begin_streaming_turn`, i.e. AFTER the host
-    // installed this.
-    runtime.clear_turn_start_transient_reminders();
-    assert!(
-        runtime
-            .transient_reminders
-            .join("\n")
-            .contains(crate::DESIGN_GUIDANCE_REMINDER_PREFIX),
-        "the turn-start clear must not wipe the guidance the host just installed"
-    );
-
-    // Repeated installs never accumulate, and the next turn's `None` clears it.
-    runtime.replace_transient_system_reminder_by_prefix(
-        crate::DESIGN_GUIDANCE_REMINDER_PREFIX,
-        Some(&body),
-    );
-    assert_eq!(
-        runtime
-            .transient_reminders
-            .iter()
-            .filter(|reminder| reminder.starts_with(crate::DESIGN_GUIDANCE_REMINDER_PREFIX))
-            .count(),
-        1
-    );
-    runtime
-        .replace_transient_system_reminder_by_prefix(crate::DESIGN_GUIDANCE_REMINDER_PREFIX, None);
-    assert!(!runtime
-        .transient_reminders
-        .join("\n")
-        .contains(crate::DESIGN_GUIDANCE_REMINDER_PREFIX));
 }
 
 #[test]
@@ -7996,7 +7950,7 @@ fn user_prompt_submit_deep_gate_outer_prompt_injects_first_subturn_context_once(
         }
     }
 
-    fn run_mode(mode: DeepMode, label: &str) {
+    fn run_mode(plan_first: bool, label: &str) {
         let marker = temp_session_path(label);
         let _ = fs::remove_file(&marker);
         let marker_str = marker.to_string_lossy().replace('\'', "'\\''");
@@ -8020,10 +7974,19 @@ fn user_prompt_submit_deep_gate_outer_prompt_injects_first_subturn_context_once(
             first_user_text: Arc::clone(&first_user_text),
         }));
         runtime.set_deep_gate(Some(DeepGateConfig {
-            mode,
+            mode: DeepMode::Reactive,
             check_command: None,
             max_attempts: 1,
         }));
+        // The plan-first driver runs for a Reactive gate under a plan-first
+        // Architect contract, as `smart_runtime` installs it.
+        if plan_first {
+            runtime.set_exec_contract(Some(ExecContract {
+                impl_client: None,
+                impl_model: String::new(),
+                plan_first: true,
+            }));
+        }
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -8067,14 +8030,8 @@ fn user_prompt_submit_deep_gate_outer_prompt_injects_first_subturn_context_once(
         assert!(calls.load(Ordering::SeqCst) >= 1);
     }
 
-    run_mode(
-        DeepMode::Reactive,
-        "deep-reactive-user-prompt-submit-context",
-    );
-    run_mode(
-        DeepMode::PlanFirst,
-        "deep-plan-first-user-prompt-submit-context",
-    );
+    run_mode(false, "deep-reactive-user-prompt-submit-context");
+    run_mode(true, "deep-plan-first-user-prompt-submit-context");
 }
 
 #[test]
@@ -20337,15 +20294,6 @@ fn wire_model_names_the_decision_behind_the_request_model() {
         "refusal judgement keeps the ordinary turn model during a verify leg"
     );
     runtime.deep_verify_leg_active = false;
-
-    // A deep PLAN leg moves both.
-    runtime.deep_plan_leg_active = true;
-    runtime.deep_plan_client = Some((Arc::new(SilentAsyncClient), "claude-opus-5".to_string()));
-    assert_eq!(
-        runtime.wire_model(),
-        Some(("claude-opus-5", WireModelSource::DeepPlan))
-    );
-    assert_eq!(runtime.effective_request_model(), Some("claude-opus-5"));
 
     // A confidence-cascade escalation on a fresh turn names itself.
     let mut escalated = refusal_dry_test_runtime("claude-sonnet-5");

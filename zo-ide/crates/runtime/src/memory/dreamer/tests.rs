@@ -2306,6 +2306,49 @@ fn a_pass_with_no_model_to_name_promotes_untagged_entries() {
     });
 }
 
+/// The file a person's distilled preferences were kept in. Nothing in zo
+/// writes it any more; the reader still takes what an earlier zo left there.
+const USER_PATTERN_FILE: &str = "patterns.jsonl";
+
+fn append_line(path: &Path, line: &str) {
+    use std::io::Write as _;
+    let mut file = fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+    writeln!(file, "{line}").unwrap();
+}
+
+/// One verified preference record, as an earlier zo wrote it.
+fn seed_user_pattern(cwd: &Path, session_id: &str, summary: &str) {
+    let dir = super::user_pattern_dir(cwd);
+    fs::create_dir_all(&dir).unwrap();
+    let record = super::UserPatternRecord {
+        ts_ms: 0,
+        observation: LessonObservation {
+            session_id: session_id.to_string(),
+            signature: super::user_pattern_signature(summary),
+            lesson: summary.to_string(),
+            summary: summary.to_string(),
+            kind: LessonKind::Preference,
+            verified: true,
+        },
+    };
+    append_line(&dir.join(USER_PATTERN_FILE), &serde_json::to_string(&record).unwrap());
+}
+
+/// One goal/loop automation event, as an earlier zo wrote it.
+fn seed_automation_event(cwd: &Path, session_id: &str, kind: &str, event: &str, verified: bool) {
+    let dir = super::dream_dir(cwd).join(super::AUTOMATION_DIR);
+    fs::create_dir_all(&dir).unwrap();
+    let record = super::AutomationEventRecord {
+        session_id: session_id.to_string(),
+        kind: kind.to_string(),
+        event: event.to_string(),
+        verified,
+        ts_ms: 0,
+    };
+    let path = dir.join(format!("{}.jsonl", super::safe_stem(session_id)));
+    append_line(&path, &serde_json::to_string(&record).unwrap());
+}
+
 #[test]
 fn user_pattern_source_promotes_verified_structured_preferences_only() {
     let env_lock = crate::test_env_lock();
@@ -2316,16 +2359,8 @@ fn user_pattern_source_promotes_verified_structured_preferences_only() {
     let summary = "pattern-7a";
 
     with_config_home(&env_lock, &config_home, || {
-        assert!(!super::record_user_pattern_observation(&cwd, "s0", summary, false));
-        assert!(!super::record_user_pattern_observation(
-            &cwd,
-            "s0",
-            "pattern-7a
-raw-extra",
-            true
-        ));
-        assert!(super::record_user_pattern_observation(&cwd, "s1", summary, true));
-        assert!(super::record_user_pattern_observation(&cwd, "s2", summary, true));
+        seed_user_pattern(&cwd, "s1", summary);
+        seed_user_pattern(&cwd, "s2", summary);
 
         let report = dream_at_cwd(&cwd, None).unwrap();
         assert_eq!(report.applied.len(), 1);
@@ -2351,7 +2386,7 @@ fn user_pattern_reader_revalidates_direct_jsonl_records() {
         let dir = super::user_pattern_dir(&cwd);
         fs::create_dir_all(&dir).unwrap();
         fs::write(
-            dir.join(super::USER_PATTERN_FILE),
+            dir.join(USER_PATTERN_FILE),
             r#"{"ts_ms":1,"observation":{"signature":"user-pattern:wrong","session_id":"s1","lesson":"pattern-7a","summary":"pattern-7a","kind":"preference","verified":true}}
 {"ts_ms":2,"observation":{"signature":"user-pattern:wrong","session_id":"s2","lesson":"pattern-7a","summary":"pattern-7a","kind":"preference","verified":true}}
 "#,
@@ -2361,25 +2396,6 @@ fn user_pattern_reader_revalidates_direct_jsonl_records() {
         let source = super::UserPatternLessonSource::at_cwd(&cwd);
 
         assert!(source.observations().is_empty());
-    });
-}
-
-#[cfg(unix)]
-#[test]
-fn user_pattern_writer_uses_global_state_not_symlinked_workspace_zo_dir() {
-    let env_lock = crate::test_env_lock();
-    let tmp = tempfile::tempdir().unwrap();
-    let cwd = tmp.path().join("repo");
-    let target = tmp.path().join("target");
-    let config_home = tmp.path().join("home").join(".zo");
-    fs::create_dir_all(&cwd).unwrap();
-    fs::create_dir_all(&target).unwrap();
-    std::os::unix::fs::symlink(&target, cwd.join(core_types::paths::ZO_DIR_NAME)).unwrap();
-
-    with_config_home(&env_lock, &config_home, || {
-        assert!(super::record_user_pattern_observation(&cwd, "s1", "pattern-7a", true));
-        assert!(!target.join(super::DREAM_DIR).exists());
-        assert!(super::user_pattern_dir(&cwd).starts_with(&config_home));
     });
 }
 
@@ -2615,7 +2631,7 @@ fn composite_source_merges_both_producers() {
 
         // Producer 2: the same verified pattern in two sessions.
         for session in ["s1", "s2"] {
-            assert!(super::record_user_pattern_observation(cwd, session, "pattern-7a", true));
+            seed_user_pattern(cwd, session, "pattern-7a");
         }
 
         let report = dream_at_cwd(cwd, None).unwrap();
@@ -2745,7 +2761,7 @@ fn automatic_dreaming_sees_each_source_including_global_user_patterns() {
             if source == 0 {
                 super::record_observation(cwd, &obs("observed once", "s1", true)).unwrap();
             } else {
-                assert!(super::record_user_pattern_observation(cwd, "s1", "Prefer concise verification summaries", true));
+                seed_user_pattern(cwd, "s1", "Prefer concise verification summaries");
                 assert!(!super::dream_dir(cwd).exists(), "preferences are stored outside the trace directory");
             }
             assert!(super::has_automatic_curation_evidence(cwd), "missed source {source}");
@@ -2769,7 +2785,7 @@ fn a_turn_trace_or_an_automation_event_alone_starts_no_automatic_pass() {
                 record.error_tools = vec!["bash".to_string()];
                 crate::turn_trace::append(cwd, &record).unwrap();
             } else {
-                super::record_automation_event(cwd, "s1", "goal", "repair_queued", false).unwrap();
+                seed_automation_event(cwd, "s1", "goal", "repair_queued", false);
             }
             assert!(!super::has_automatic_curation_evidence(cwd), "source {source} counted");
             assert!(super::maybe_auto_dream(cwd, std::time::Duration::ZERO, None).unwrap().is_none(), "source {source} ran a pass");
@@ -3215,10 +3231,10 @@ fn automation_events_are_no_lesson() {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path();
 
-        super::record_automation_event(cwd, "sess-1", "goal", "repair_queued", false).unwrap();
-        super::record_automation_event(cwd, "sess-1", "goal", "succeeded", true).unwrap();
-        super::record_automation_event(cwd, "sess-2", "goal", "repair_queued", false).unwrap();
-        super::record_automation_event(cwd, "sess-2", "goal", "succeeded", true).unwrap();
+        seed_automation_event(cwd, "sess-1", "goal", "repair_queued", false);
+        seed_automation_event(cwd, "sess-1", "goal", "succeeded", true);
+        seed_automation_event(cwd, "sess-2", "goal", "repair_queued", false);
+        seed_automation_event(cwd, "sess-2", "goal", "succeeded", true);
 
         let report = dream_at_cwd(cwd, None).unwrap();
         assert!(report.applied.is_empty(), "{:?}", report.applied);

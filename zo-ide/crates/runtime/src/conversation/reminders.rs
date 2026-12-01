@@ -72,9 +72,9 @@ pub(super) const GOAL_CLARIFY_REMINDER_PREFIX: &str = "[zo:goal-clarify]";
 
 /// Prefix marking the transient route-hint reminder: what the host decided
 /// about this turn's orchestration. Turn-scoped by REPLACE-BY-PREFIX at the
-/// host's turn entry exactly like [`DESIGN_GUIDANCE_REMINDER_PREFIX`] — the
-/// host passes `None` on every turn it did not fan out — so it is NOT cleared
-/// by `ConversationRuntime::clear_turn_start_transient_reminders`.
+/// host's turn entry — the host passes `None` on every turn it did not fan
+/// out — so it is NOT cleared by
+/// `ConversationRuntime::clear_turn_start_transient_reminders`.
 pub const ROUTE_HINT_REMINDER_PREFIX: &str = "[zo:route-hint]";
 
 /// Installed after the host ran a pre-analysis fan-out this turn: the
@@ -83,85 +83,6 @@ pub const ROUTE_HINT_REMINDER_PREFIX: &str = "[zo:route-hint]";
 /// The host and the model never both spawn for one turn; this is where that
 /// invariant is said to the model.
 pub const PRELUDE_FANNED_OUT_REMINDER: &str = "[zo:route-hint] <system-reminder>Pre-analysis already ran this turn and its findings are in this turn's context as a SpawnMultiAgent result. Build on them — do NOT start another fan-out (Agent/SpawnMultiAgent/Workflow) unless you uncover genuinely new, independent work the pre-analysis did not cover.</system-reminder>";
-
-/// Prefix marking the transient design-guidance reminder, injected when the
-/// turn's model-probed intent reads `Design`.
-///
-/// Turn-scoped by REPLACE-BY-PREFIX at the host's turn entry (the route-hint /
-/// skill-routing pattern), not by [`ConversationRuntime::
-/// clear_turn_start_transient_reminders`]: the host installs it before the
-/// turn starts streaming, and that clear runs inside the streaming turn — so
-/// clearing it there would wipe it every time. The host passes `None` on every
-/// turn that does not arm it, which is the same guarantee.
-///
-/// Like every reminder it rides the newest user wire message rather than the
-/// system prompt, so it costs nothing in prefix-cache invalidation.
-pub const DESIGN_GUIDANCE_REMINDER_PREFIX: &str = "[zo:design-guidance]";
-
-/// The design-guidance body. Compact on purpose: this rides EVERY design turn,
-/// so it carries the distilled core rather than a manual — the taste content
-/// lives in the `frontend-design` skill on disk, which the first line mandates
-/// loading when the session actually has one.
-///
-/// What survived distillation is what the reference systems agree on: ground
-/// the work in the concrete subject, plan a token system BEFORE writing code,
-/// name the AI-default clusters explicitly so free axes are not spent on them,
-/// spend boldness once, hold a quality floor without announcing it, and verify
-/// visually before claiming done. Naming the clusters is load-bearing — a
-/// generic "don't look AI-generated" just moves the model to a different fixed
-/// default.
-///
-/// Two blocks were added from measured bench defects. The visual-verification
-/// line is permission-aware because the bare "verify visually" instruction made
-/// a model burn minutes retrying a PERMISSION-DENIED bash escalation for a
-/// screenshot it was never going to get; the escape hatch is a static
-/// self-review, never a retry. The Korean-web block names the four craft defects
-/// blind judges kept finding in zo output: a mobile nav that `display: none`s a
-/// link out of existence instead of reflowing, sibling card grids whose data
-/// rows fall out of register, `word-break: keep-all` silently undone by a
-/// blanket `overflow-wrap: anywhere`, and sliced display type centered on the
-/// line box rather than the glyphs.
-#[must_use]
-pub fn build_design_guidance_reminder(has_frontend_design_skill: bool) -> String {
-    let skill_mandate = if has_frontend_design_skill {
-        "Before writing ANY UI code this turn, you MUST load the frontend-design skill with the \
-         Skill tool and follow it — the guidance below is the floor, not a replacement.\n"
-    } else {
-        ""
-    };
-    format!(
-        "{DESIGN_GUIDANCE_REMINDER_PREFIX} <system-reminder>\nThis turn asks for design work \
-         (user-visible UI/UX). Treat it as a design lead would, not as a code task that happens \
-         to render.\n{skill_mandate}\
-         - Ground it in the concrete subject: name the subject, its audience, and the page or \
-         screen's single job before choosing anything. Distinctive choices come from the \
-         subject's own world.\n\
-         - Write a compact token plan FIRST — 4-6 named hex values, 2+ typeface roles (a \
-         characterful display face used with restraint, a body face), and one signature element \
-         the result is remembered by — then derive every color, type, and spacing decision from \
-         it.\n\
-         - Where the request pins a direction, follow it exactly. Where it leaves an axis free, \
-         do NOT spend that freedom on the current AI defaults: warm cream (#F4F1EA) + serif \
-         display + terracotta accent; near-black with a lone acid-green or vermilion pop; \
-         purple-to-blue gradient on white; Inter or the system font for everything; emoji as \
-         section markers; rounded cards with an accent rail.\n\
-         - Spend boldness in exactly ONE place. Let the signature element be the memorable \
-         thing and keep everything around it quiet and disciplined; cut decoration that does not \
-         serve the brief.\n\
-         - Hold the quality floor without announcing it: responsive down to mobile, visible \
-         keyboard focus, reduced motion respected, real content instead of lorem.\n\
-         - Korean-web craft, when the copy is Korean: a small-viewport nav must REFLOW its links \
-         (wrap, stack, or fold them into a disclosure) — never `display: none` a destination away, \
-         which deletes it; align the data rows of sibling cards with shared grid tracks (one \
-         template or subgrid across the set) instead of per-card min-height fudges; keep \
-         `word-break: keep-all` for Korean and never let a blanket `overflow-wrap: anywhere` undo \
-         it; optically center sliced or clipped display type on the GLYPHS, not the line box.\n\
-         - Verify the result visually using a tool the CURRENT permission mode already allows. If \
-         a screenshot/browser tool is unavailable or an escalation is denied, do NOT retry the \
-         denied call — do ONE static self-review pass against your token plan instead and say \
-         plainly that you could not view it.\n</system-reminder>"
-    )
-}
 
 /// Past-reference cues that arm the recall hint. Literal phrases only (no LLM
 /// detection): the English set is matched as whole words against the lowercased
@@ -574,13 +495,6 @@ where
         // the turn just falsified) must never survive into the next turn. See
         // [`ConversationRuntime::inject_verified_state_reminder`].
         self.replace_transient_system_reminder_by_prefix(VERIFIED_STATE_REMINDER_PREFIX, None);
-        // NOT cleared here: [`DESIGN_GUIDANCE_REMINDER_PREFIX`] is installed by
-        // the HOST before the turn starts streaming, and this clear runs
-        // inside `begin_streaming_turn` — i.e. after that install. Clearing it
-        // here would wipe it every turn. It is turn-scoped the same way the
-        // route-hint and skill-routing reminders are: the host set-or-clears
-        // it by prefix on every turn entry, passing `None` on the turns that
-        // do not arm it.
         // The verification-treadmill advisory is turn-scoped like the others: the
         // counter resets each turn, so a stale advisory from a prior turn must not
         // linger into one that never treadmills.
@@ -689,56 +603,6 @@ mod past_reference_tests {
         for input in ["what did we settle in previous sessions", "the last sessions went fine", "the last times it broke"] {
             assert!(input_refers_to_past_conversation(input), "{input:?}");
         }
-    }
-}
-
-#[cfg(test)]
-mod design_guidance_tests {
-    use super::{build_design_guidance_reminder, DESIGN_GUIDANCE_REMINDER_PREFIX};
-
-    #[test]
-    fn design_guidance_carries_the_distilled_core() {
-        let reminder = build_design_guidance_reminder(false);
-        assert!(reminder.starts_with(DESIGN_GUIDANCE_REMINDER_PREFIX));
-        assert!(reminder.contains("<system-reminder>"));
-        assert!(reminder.ends_with("</system-reminder>"));
-        for anchor in [
-            "Ground it in the concrete subject",
-            "4-6 named hex values",
-            "signature element",
-            "#F4F1EA",
-            "Inter",
-            "boldness in exactly ONE place",
-            "reduced motion respected",
-            "Verify the result visually",
-            // The permission-aware verification block: the bench defect was a
-            // model retrying a denied escalation instead of falling back.
-            "CURRENT permission mode",
-            "do NOT retry the denied call",
-            "static self-review pass",
-            // The Korean-web craft floor, one anchor per judged defect.
-            "must REFLOW its links",
-            "`display: none` a destination away",
-            "shared grid tracks",
-            "`word-break: keep-all`",
-            "`overflow-wrap: anywhere`",
-            "on the GLYPHS, not the line box",
-        ] {
-            assert!(reminder.contains(anchor), "missing guidance anchor: {anchor}");
-        }
-        // Compact by construction — it rides every design turn.
-        assert!(
-            reminder.lines().count() <= 22,
-            "reminder grew past the compact budget: {} lines",
-            reminder.lines().count()
-        );
-    }
-
-    #[test]
-    fn the_skill_mandate_appears_only_when_a_skill_exists() {
-        let with_skill = build_design_guidance_reminder(true);
-        assert!(with_skill.contains("MUST load the frontend-design skill"));
-        assert!(!build_design_guidance_reminder(false).contains("frontend-design skill"));
     }
 }
 

@@ -64,10 +64,6 @@ pub enum DeepMode {
     /// analysis turns pass straight through with zero overhead.
     #[default]
     Reactive,
-    /// Plan-first: force a structured read-only PLAN before any edit, then
-    /// implement → verify → retry. Stronger guarantee for hard tasks at the cost
-    /// of a read-only planning phase (bash is blocked there).
-    PlanFirst,
 }
 
 /// How many implementer attempts the Architect contract runs before
@@ -163,9 +159,6 @@ impl std::fmt::Debug for ExecContract {
 enum SubturnClient {
     /// The session's native client (reserved PLAN or EXEC without a contract).
     Native,
-    /// The Architect deep-tier PLAN client; falls back to Native only when the
-    /// session model is itself reserved deep-tier.
-    Plan,
     /// A native-client Architect EXEC leg. It remains exempt from the edit
     /// gate without pretending that an implementer client was swapped in.
     NativeExec,
@@ -1157,82 +1150,6 @@ fn issue_count_label(count: usize) -> String {
     }
 }
 
-/// One VERIFY fold's (objective, verifier) pairing, buffered in-process for
-/// the host to drain via [`take_verifier_calibration_events`].
-#[derive(Debug, Clone)]
-pub struct VerifierCalibrationEvent {
-    /// Unix milliseconds at fold time.
-    pub ts_ms: u64,
-    /// Session the VERIFY leg folded in.
-    pub session_id: String,
-    /// What the objective check observed (green = true).
-    pub objective_ok: bool,
-    /// What the verifier claimed.
-    pub accepted: bool,
-    /// Verdict parse class (`VerifierParse::as_str`).
-    pub parse: &'static str,
-}
-
-/// Never-drained backstop: a host that installs no persist guard must not
-/// grow the buffer for the life of the process.
-const VERIFIER_CALIBRATION_BUFFER_CAP: usize = 4096;
-
-fn verifier_calibration_buffer() -> &'static std::sync::Mutex<Vec<VerifierCalibrationEvent>> {
-    static BUFFER: std::sync::OnceLock<std::sync::Mutex<Vec<VerifierCalibrationEvent>>> =
-        std::sync::OnceLock::new();
-    BUFFER.get_or_init(|| std::sync::Mutex::new(Vec::new()))
-}
-
-/// Drain every buffered VERIFY calibration event, oldest first. The host owns
-/// persistence (zo-cli appends to `~/.zo/evidence/verifier-calibration.jsonl`
-/// behind the same guard that persists harness attest); a process that never
-/// drains simply discards the buffer at exit.
-#[must_use]
-pub fn take_verifier_calibration_events() -> Vec<VerifierCalibrationEvent> {
-    std::mem::take(
-        &mut *verifier_calibration_buffer()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    )
-}
-
-/// Verifier-calibration evidence: one event per VERIFY fold pairing what the
-/// OBJECTIVE check observed with what the VERIFIER claimed. The matrix this
-/// accumulates is the false-accept measurement the pillar map called missing:
-/// `objectiveOk:false, accepted:true` is a verifier rubber-stamp the gate
-/// caught — a measured LOWER BOUND on the false-accept rate (accepts of
-/// semantically-wrong-but-tests-green changes stay invisible, and the event
-/// says so by construction, not by claim). Kept out of the route-outcome
-/// ledger on purpose: those records feed routing feedback, and calibration
-/// counts would warp what they tune (the one-predicate-two-questions class).
-///
-/// Buffered in-process instead of appended straight to disk, mirroring the
-/// harness-attest ledger: only a host that installs a persist guard writes
-/// the file, so a dependent crate's test suite driving deep folds against
-/// mock providers never pollutes the real ledger. (The direct-append version
-/// wrote ~30 mock rows per `cargo test -p zo-cli` run — a runtime-side
-/// `cfg(test)` seam cannot see a dependent crate's tests, which compile this
-/// crate without `cfg(test)`.)
-fn record_verifier_calibration(session_id: &str, objective_ok: bool, verdict: &VerifierVerdict) {
-    let ts_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0);
-    let mut buffer = verifier_calibration_buffer()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if buffer.len() >= VERIFIER_CALIBRATION_BUFFER_CAP {
-        return;
-    }
-    buffer.push(VerifierCalibrationEvent {
-        ts_ms,
-        session_id: session_id.to_string(),
-        objective_ok,
-        accepted: verdict.accepted,
-        parse: verdict.parse.as_str(),
-    });
-}
-
 /// Iteration budget for one VERIFY leg. Production distribution (223 legs,
 /// 2026-08-07): p50 3, p90 7, p99 19, max 51 — the cap leaves the typical
 /// inspection untouched and kills the runaway tail (a 51-iteration leg spends
@@ -1807,7 +1724,6 @@ impl<'a, C, T> DeepSubturnPermissionGuard<'a, C, T> {
         }
         let swap: Option<(Arc<dyn AsyncApiClient>, String)> = match client {
             SubturnClient::Native | SubturnClient::NativeExec => None,
-            SubturnClient::Plan => runtime.deep_plan_client.clone(),
             // `verify_subturn` picks which ranked candidate this leg runs on
             // by setting `deep_verify_candidate_idx` first; swap that one in.
             SubturnClient::Verify => runtime
@@ -1841,7 +1757,6 @@ impl<'a, C, T> DeepSubturnPermissionGuard<'a, C, T> {
         // prompt alone). `plan_shadow` files the row; the runtime keeps none.
         if let Some((_, leg_model)) = &swap {
             let trigger = match client {
-                SubturnClient::Plan => Some(crate::SwitchTrigger::PlanLeg),
                 SubturnClient::Verify => Some(crate::SwitchTrigger::VerifyLeg),
                 SubturnClient::Implementer => Some(crate::SwitchTrigger::ExecLeg),
                 SubturnClient::Native | SubturnClient::NativeExec => None,
@@ -1853,7 +1768,6 @@ impl<'a, C, T> DeepSubturnPermissionGuard<'a, C, T> {
         }
         let saved_async_client = swap.map(|(client_arc, _)| {
             match client {
-                SubturnClient::Plan => runtime.deep_plan_leg_active = true,
                 SubturnClient::Verify => runtime.deep_verify_leg_active = true,
                 SubturnClient::Implementer => runtime.exec_impl_leg_active = true,
                 SubturnClient::Native | SubturnClient::NativeExec => {}
@@ -1953,7 +1867,6 @@ impl<C, T> Drop for DeepSubturnPermissionGuard<'_, C, T> {
         if let Some(prior) = self.saved_async_client.take() {
             self.runtime.async_api_client = prior;
             match self.swapped {
-                Some(SubturnClient::Plan) => self.runtime.deep_plan_leg_active = false,
                 Some(SubturnClient::Verify) => self.runtime.deep_verify_leg_active = false,
                 Some(SubturnClient::Implementer) => self.runtime.exec_impl_leg_active = false,
                 Some(SubturnClient::Native | SubturnClient::NativeExec) | None => {}
@@ -2093,12 +2006,12 @@ fn latest_assistant_text(messages: &[ConversationMessage]) -> String {
 /// Agent/Spawn/Workflow because of it, and this text must not read like a
 /// roster and re-open that door.
 ///
-/// The vocabulary deliberately mirrors [`crate::build_design_guidance_reminder`]
+/// The vocabulary deliberately mirrors zo's former design-guidance reminder
 /// (token plan, the named AI-default clusters, the quality floor) so the
-/// verifier grades against the exact contract the implementer was handed. The
-/// nav-parity and Korean-line-breaking checks mirror the reminder's Korean-web
-/// block for the same reason: blind judges kept finding both defects in shipped
-/// zo output, so the grader must be able to name them.
+/// verifier grades against that same design contract. The nav-parity and
+/// Korean-line-breaking checks mirror the reminder's Korean-web block for the
+/// same reason: blind judges kept finding both defects in shipped zo output,
+/// so the grader must be able to name them.
 const DESIGN_LENS_CRITERIA: &str = "\
 - Token plan: if the turn stated one (named hex palette, typeface roles, a signature element), check the \
 result against those exact values and flag every drift.\n\
@@ -2867,7 +2780,7 @@ where
                     summary.deep_verifier_model = outcome.verifier_model;
                     summary
                 }
-                Some(DeepMode::PlanFirst | DeepMode::Reactive) => {
+                Some(DeepMode::Reactive) => {
                     let (mut summary, outcome) = match self
                         .run_deep_turn_streaming(
                             input.clone(),
@@ -3288,7 +3201,6 @@ where
             // objective-red post-edit check remains blocking rather than delaying
             // the first token to classify it as a pre-existing failure.
             let gating_objective_ok = objective_ok;
-            record_verifier_calibration(&self.session.session_id, gating_objective_ok, &verifier);
             let folded = fold_verification_attempt(
                 attempt,
                 max,
@@ -3408,11 +3320,6 @@ where
     }
 
     fn plan_leg_client(&self) -> Result<SubturnClient, StreamingTurnError> {
-        if self.deep_plan_client.as_ref().is_some_and(|(_, model)| {
-            !self.deep_tier_only || crate::is_deep_tier_model(model, &self.deep_tier_models)
-        }) {
-            return Ok(SubturnClient::Plan);
-        }
         if !self.deep_tier_only || self.native_model_is_deep_tier() {
             return Ok(SubturnClient::Native);
         }
@@ -3780,7 +3687,7 @@ where
     /// the turn honestly; `GiveUp` leaves the work tree in its last state rather
     /// than pretending success. Returns the combined summary of every phase.
     ///
-    /// This is the `PlanFirst` phase driver behind
+    /// This is the plan-first phase driver behind
     /// [`Self::run_turn_streaming_maybe_deep`]: it drives internal sub-turns
     /// only and deliberately skips the per-turn host lifecycle — the
     /// `UserPromptSubmit` hook and the `TeamInbox` digest injection/settle run
@@ -4147,7 +4054,6 @@ where
             // A still-red baseline failure is out of scope: only an edit-introduced
             // regression gates the deep loop. The verifier still sees raw objective.
             let gating_objective_ok = objective_ok || !baseline_objective_green;
-            record_verifier_calibration(&self.session.session_id, gating_objective_ok, &verifier);
             // Keep accept/retry/stall policy in decision-core; this runtime only
             // supplies observed IO facts from the live VERIFY sub-turn.
             let folded = fold_verification_attempt(
@@ -6646,8 +6552,7 @@ mod tests {
     /// A leg on its own client is a model switch the router never saw, and
     /// the guard tells the switch observer: which leg, from the main model to
     /// the leg's model, with the context the leg actually sends — nothing for
-    /// an isolated VERIFY leg, the conversation for a PLAN leg — and the
-    /// turn's attempt. A native leg swaps nothing and says nothing.
+    /// an isolated VERIFY leg — and the turn's attempt. A native leg swaps nothing and says nothing.
     #[test]
     fn a_leg_on_its_own_client_reaches_the_switch_observer_with_what_it_sends() {
         use std::future::Future;
@@ -6693,7 +6598,6 @@ mod tests {
         let context = u64::try_from(runtime.estimated_tokens()).unwrap();
         assert!(context > 0);
         runtime.set_deep_verify_candidates(vec![(Arc::new(StubAsyncClient), "verifier-x".to_string())]);
-        runtime.set_deep_plan_client(Some((Arc::new(StubAsyncClient), "planner-y".to_string())));
         {
             let seen = Arc::clone(&seen);
             runtime.set_switch_observer(Some(Arc::new(move |switch: &ModelSwitch| {
@@ -6712,29 +6616,16 @@ mod tests {
             let _guard = DeepSubturnPermissionGuard::new(
                 &mut runtime,
                 PermissionMode::ReadOnly,
-                SubturnClient::Plan,
-                DeepSubturnPhase::Plan,
-            );
-        }
-        {
-            let _guard = DeepSubturnPermissionGuard::new(
-                &mut runtime,
-                PermissionMode::ReadOnly,
                 SubturnClient::Native,
                 DeepSubturnPhase::Plan,
             );
         }
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "two swapped legs, one native: {seen:?}");
+        assert_eq!(seen.len(), 1, "one swapped leg, one native: {seen:?}");
         assert_eq!(
             (seen[0].trigger, seen[0].from.as_str(), seen[0].to.as_str(), seen[0].context_tokens),
             (SwitchTrigger::VerifyLeg, "main-model", "verifier-x", 0),
             "VERIFY is isolated: it sends its prompt alone"
-        );
-        assert_eq!(
-            (seen[1].trigger, seen[1].from.as_str(), seen[1].to.as_str(), seen[1].context_tokens),
-            (SwitchTrigger::PlanLeg, "main-model", "planner-y", context),
-            "PLAN reads the conversation"
         );
         // The guards restored the conversation for the next leg.
         assert_eq!(runtime.estimated_tokens(), usize::try_from(context).unwrap());
@@ -7508,10 +7399,7 @@ mod tests {
     }
 
     #[test]
-    fn architect_plan_uses_a_deep_client_or_reserved_native_only() {
-        use std::future::Future;
-        use std::pin::Pin;
-
+    fn architect_plan_runs_on_a_reserved_native_model_only() {
         use crate::conversation::{ApiRequest, AssistantEvent, RuntimeError, StaticToolExecutor};
         use crate::session::Session;
 
@@ -7519,21 +7407,6 @@ mod tests {
         impl ApiClient for NoopApiClient {
             fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
                 Ok(vec![AssistantEvent::MessageStop])
-            }
-        }
-        struct NeverAsyncClient;
-        impl AsyncApiClient for NeverAsyncClient {
-            fn stream_async<'a>(
-                &'a self,
-                _request: ApiRequest,
-                _render_tx: mpsc::Sender<RenderBlock>,
-                _text_block_id: crate::message_stream::types::BlockId,
-            ) -> Pin<
-                Box<
-                    dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a,
-                >,
-            > {
-                Box::pin(std::future::pending())
             }
         }
 
@@ -7546,13 +7419,6 @@ mod tests {
         );
         runtime.set_context_model("gpt-5.6-terra");
         runtime.set_deep_tier_only(true);
-        runtime.set_deep_plan_client(Some((
-            Arc::new(NeverAsyncClient),
-            "claude-fable-5-1".to_string(),
-        )));
-        assert_eq!(runtime.plan_leg_client().unwrap(), SubturnClient::Plan);
-
-        runtime.set_deep_plan_client(None);
         assert!(
             runtime.plan_leg_client().is_err(),
             "an implementer-tier native model must not inherit PLAN"

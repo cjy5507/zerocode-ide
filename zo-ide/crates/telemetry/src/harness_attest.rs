@@ -108,9 +108,6 @@ pub enum HarnessFeature {
     /// multi-turn conversation re-derives its reasoning every turn — the
     /// "retained reasoning" setting that tripled OpenAI's own ARC-AGI-3 score.
     ReasoningReplayTurnFinal,
-    /// The `[zo:design-guidance]` reminder injected for a turn whose resolved
-    /// intent is `Design`.
-    DesignGuidance,
     /// Information-topology `sees` edges (the Fugu access-list gap): a spawn
     /// or steer that injected a finished agent's deliverable into another
     /// agent's context engine-side, instead of the parent re-narrating it.
@@ -199,7 +196,6 @@ impl HarnessFeature {
             Self::PatchReview => "patch_review",
             Self::ReasoningReplayCall => "reasoning_replay_call",
             Self::ReasoningReplayTurnFinal => "reasoning_replay_turn_final",
-            Self::DesignGuidance => "design_guidance",
             Self::InformationTopology => "info_topology",
             Self::WorkflowRelay => "workflow_relay",
             Self::EmptyRetryDeescalation => "empty_retry_deescalation",
@@ -224,7 +220,6 @@ impl HarnessFeature {
             Self::PatchReview => "patch review (edit judgment)",
             Self::ReasoningReplayCall => "reasoning replay (tool call)",
             Self::ReasoningReplayTurnFinal => "reasoning replay (turn boundary)",
-            Self::DesignGuidance => "design guidance reminder",
             Self::InformationTopology => "information topology (sees edges)",
             Self::WorkflowRelay => "workflow {seen} relay",
             Self::EmptyRetryDeescalation => "empty-response retry de-escalation",
@@ -269,7 +264,6 @@ impl HarnessFeature {
             Self::ReasoningReplayCall | Self::ReasoningReplayTurnFinal => {
                 "OpenAI Responses wire only; silent on an Anthropic-only session"
             }
-            Self::DesignGuidance => "requires a turn whose resolved intent is Design",
             Self::InformationTopology => {
                 "requires an Agent spawn with sees:[...] or a SendMessage with attach_results"
             }
@@ -308,7 +302,6 @@ impl HarnessFeature {
             Self::PatchReview,
             Self::ReasoningReplayCall,
             Self::ReasoningReplayTurnFinal,
-            Self::DesignGuidance,
             Self::InformationTopology,
             Self::WorkflowRelay,
             Self::EmptyRetryDeescalation,
@@ -893,14 +886,14 @@ mod tests {
 
     #[test]
     fn declines_alone_are_gated_off_never_failing() {
-        // A session with no design turn declines the reminder on every turn.
+        // A session with the skill search off declines it on every turn.
         // Reporting that as a defect is how a diagnostic table loses its
         // reader, so it must land in a different health state entirely.
         let mut ledger = HarnessAttestLedger::new();
         for _ in 0..40 {
-            ledger.record_declined(HarnessFeature::DesignGuidance, "intent_not_design");
+            ledger.record_declined(HarnessFeature::SkillSearch, "off");
         }
-        let guidance = ledger.attestation(HarnessFeature::DesignGuidance);
+        let guidance = ledger.attestation(HarnessFeature::SkillSearch);
         assert_eq!(guidance.health(), FeatureHealth::GatedOff);
         assert_eq!(guidance.declined_total(), 40);
         assert_eq!(guidance.failed_total(), 0);
@@ -1007,12 +1000,12 @@ mod tests {
 
     #[test]
     fn an_ablation_spec_parses_keys_tolerating_spacing_and_expands_all() {
-        let parsed = AblationSet::parse(" routing_probe , design_guidance ,")
+        let parsed = AblationSet::parse(" routing_probe , skill_search ,")
             .expect("spacing and a trailing comma are not errors");
         assert!(parsed.contains(HarnessFeature::RoutingProbe));
-        assert!(parsed.contains(HarnessFeature::DesignGuidance));
+        assert!(parsed.contains(HarnessFeature::SkillSearch));
         assert!(!parsed.contains(HarnessFeature::InformationTopology));
-        assert_eq!(parsed.keys(), vec!["routing_probe", "design_guidance"]);
+        assert_eq!(parsed.keys(), vec!["routing_probe", "skill_search"]);
 
         assert!(AblationSet::parse("").expect("empty spec").is_empty());
         assert_eq!(
@@ -1026,12 +1019,12 @@ mod tests {
     fn an_unknown_ablation_token_is_an_error_that_names_it_and_the_alternatives() {
         // A typo'd treatment that silently applied nothing would report a
         // completed experiment measuring the production arm twice.
-        let error = AblationSet::parse("routing_probe,desgin_guidance")
+        let error = AblationSet::parse("routing_probe,skil_search")
             .expect_err("a misspelled feature must not be skipped");
-        assert_eq!(error.token, "desgin_guidance");
+        assert_eq!(error.token, "skil_search");
         let rendered = error.to_string();
-        assert!(rendered.contains("desgin_guidance"), "{rendered}");
-        assert!(rendered.contains("design_guidance"), "{rendered}");
+        assert!(rendered.contains("skil_search"), "{rendered}");
+        assert!(rendered.contains("skill_search"), "{rendered}");
         assert!(rendered.contains(ABLATION_ENV), "{rendered}");
         // The alternatives list is an offer of valid tokens, so a feature that
         // parse would then reject has no business appearing in it.
@@ -1149,9 +1142,9 @@ mod tests {
     fn a_firing_outside_the_ablation_is_never_marked_as_a_leak() {
         let mut ledger =
             HarnessAttestLedger::with_ablation(AblationSet::parse("routing_probe").expect("spec"));
-        ledger.record_fired(HarnessFeature::DesignGuidance);
+        ledger.record_fired(HarnessFeature::SkillSearch);
 
-        let guidance = ledger.attestation(HarnessFeature::DesignGuidance);
+        let guidance = ledger.attestation(HarnessFeature::SkillSearch);
         assert_eq!(guidance.leaked, 0);
         assert_eq!(guidance.health(), FeatureHealth::Alive);
         assert!(ledger.ablation_leaks().is_empty());
@@ -1165,13 +1158,13 @@ mod tests {
         // upstream of `probe_exec`'s gate, so a failure under a holdout is not
         // evidence that anything bypassed the gate.
         let mut ledger = HarnessAttestLedger::with_ablation(AblationSet::all());
-        assert!(ledger.record_ablation(HarnessFeature::DesignGuidance));
-        ledger.record_failed(HarnessFeature::DesignGuidance, "settings_unavailable");
+        assert!(ledger.record_ablation(HarnessFeature::SkillSearch));
+        ledger.record_failed(HarnessFeature::SkillSearch, "settings_unavailable");
 
-        let guidance = ledger.attestation(HarnessFeature::DesignGuidance);
+        let guidance = ledger.attestation(HarnessFeature::SkillSearch);
         assert_eq!(guidance.leaked, 0, "a failure is not a firing");
         assert_eq!(guidance.health(), FeatureHealth::Failing);
-        assert_eq!(ledger.failing_features(), vec![HarnessFeature::DesignGuidance]);
+        assert_eq!(ledger.failing_features(), vec![HarnessFeature::SkillSearch]);
         assert!(
             ledger.ablation_leaks().is_empty(),
             "an upstream-attested failure must not condemn a sound control arm"
@@ -1204,11 +1197,11 @@ mod tests {
         // The global is process-wide, so this asserts only DELTAS, never
         // absolute counts — a sibling test touching the same feature must not
         // be able to break it.
-        let before = harness_attest_snapshot().attestation(HarnessFeature::DesignGuidance);
-        attest_fired(HarnessFeature::DesignGuidance);
-        attest_failed(HarnessFeature::DesignGuidance, "test_failure");
-        attest_declined(HarnessFeature::DesignGuidance, "test_decline");
-        let after = harness_attest_snapshot().attestation(HarnessFeature::DesignGuidance);
+        let before = harness_attest_snapshot().attestation(HarnessFeature::SkillSearch);
+        attest_fired(HarnessFeature::SkillSearch);
+        attest_failed(HarnessFeature::SkillSearch, "test_failure");
+        attest_declined(HarnessFeature::SkillSearch, "test_decline");
+        let after = harness_attest_snapshot().attestation(HarnessFeature::SkillSearch);
         assert!(after.fired > before.fired, "attest_fired must reach the global ledger");
         assert!(
             after.failed_total() > before.failed_total(),

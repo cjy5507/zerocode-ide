@@ -1254,67 +1254,7 @@
     }
 
     #[test]
-    fn exec_swap_defaults_never_and_reads_the_merged_settings_overlay() {
-        let config_home = temp_config_home("exec-swap-merged-default");
-        write_settings(&config_home, &json!({"smart": {"execSwap": "always"}}));
-        let overlay = config_home.join("overlay-settings.json");
-        fs::write(
-            &overlay,
-            serde_json::to_string(&json!({"smart": {"execSwap": "never"}})).expect("json"),
-        )
-        .expect("write overlay");
-        with_config_home(&config_home, || {
-            runtime::ConfigLoader::set_cli_overrides(runtime::CliConfigOverrides {
-                settings_file: Some(overlay.clone()),
-                ..Default::default()
-            });
-            let settings = read_smart_runtime_settings().expect("merged settings");
-            assert_eq!(
-                settings.exec_swap,
-                super::settings::SmartExecSwap::Never,
-                "highest-precedence overlay must disable the swap"
-            );
-            assert_eq!(
-                super::settings::smart_exec_swap(),
-                super::settings::SmartExecSwap::Never
-            );
-            runtime::ConfigLoader::set_cli_overrides(runtime::CliConfigOverrides::default());
-            assert_eq!(
-                super::settings::smart_exec_swap(),
-                super::settings::SmartExecSwap::Always,
-                "without the overlay, explicit smart.execSwap=always must preserve the original swap behavior"
-            );
-        });
-        let _ = fs::remove_dir_all(config_home);
-
-        // Absent key → `Never`: an unconfigured session keeps the model the
-        // user chose on the leg that writes the code. `Always` relied on an
-        // escalation net that could not fire (see `SmartExecSwap::Never`).
-        let default_home = temp_config_home("exec-swap-default-never");
-        write_settings(&default_home, &json!({"smart": {}}));
-        with_config_home(&default_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.exec_swap, super::settings::SmartExecSwap::Never);
-            assert_eq!(
-                super::settings::smart_setting_defaults().exec_swap,
-                super::settings::SmartExecSwap::Never
-            );
-        });
-        let _ = fs::remove_dir_all(default_home);
-
-        // The conservative band stays reachable as an explicit opt-out: it is
-        // no longer the default, so a user who wants the reserved model to do
-        // the real coding must now say so.
-        let easy_home = temp_config_home("exec-swap-explicit-easy");
-        write_settings(&easy_home, &json!({"smart": {"execSwap": "easy"}}));
-        with_config_home(&easy_home, || {
-            assert_eq!(
-                super::settings::smart_exec_swap(),
-                super::settings::SmartExecSwap::Easy
-            );
-        });
-        let _ = fs::remove_dir_all(easy_home);
-
+    fn an_empty_deep_tier_pool_behaves_as_unset() {
         let empty_home = temp_config_home("deep-tier-models-empty");
         write_settings(&empty_home, &json!({"smart": {"deepTierModels": []}}));
         with_config_home(&empty_home, || {
@@ -1650,9 +1590,8 @@
     }
 
     #[test]
-    fn plan_lane_pool_is_the_connected_top_tier_filtered_by_the_configured_list() {
-        // A below-band main gets a PLAN model from the pool's top rank, and the
-        // pool itself is the connected top band — a configured second-band
+    fn deep_tier_pool_is_the_connected_top_tier_filtered_by_the_configured_list() {
+        // A below-band main's pool is the connected top band — a configured second-band
         // model (opus, sol) is dropped, a configured model that is not
         // connected (gemini pro) is dropped, and what remains is the band's
         // own order, not the list's.
@@ -1672,16 +1611,8 @@
             "gpt-5.6-terra",
         );
         assert_eq!(
-            (
-                routing.deep_tier_only,
-                routing.deep_plan_model,
-                routing.deep_tier_models,
-            ),
-            (
-                true,
-                Some("claude-fable-5-1".to_string()),
-                vec!["claude-fable-5-1".to_string()],
-            )
+            (routing.deep_tier_only, routing.deep_tier_models),
+            (true, vec!["claude-fable-5-1".to_string()])
         );
         let _ = fs::remove_dir_all(config_home);
     }
@@ -1689,8 +1620,8 @@
     #[test]
     fn verify_leg_of_a_top_tier_main_goes_to_the_other_top_tier_model_not_the_first_configured_entry() {
         // The operator's real list puts opus first. A top-tier main (astra)
-        // must be verified by the other top-tier model (fable), plan itself
-        // (no PLAN lane), and hand implementation to the rung below (terra).
+        // must be verified by the other top-tier model (fable) and hand
+        // implementation to the rung below (terra).
         let config_home = temp_config_home("foreground-top-tier-main");
         let routing = architect_routing(
             &config_home,
@@ -1707,17 +1638,16 @@
             "the main model is top band by inventory fact even when the list omits it"
         );
         assert_eq!(routing.deep_verify_model.as_deref(), Some("claude-fable-5-1"));
-        assert_eq!(routing.deep_plan_model, None, "a top-tier main plans itself");
         assert_eq!(routing.exec_impl_model.as_deref(), Some("gpt-5.6-terra"));
         let _ = fs::remove_dir_all(config_home);
     }
 
-    /// The person's allowlist bounds the Architect verify leg and plan stage
-    /// too, which pick from the connected top tier: a top-tier model of a
-    /// provider they left out is not picked, and where the list leaves none,
-    /// the session's own provider's are (152, review t-107910 · 7).
+    /// The person's allowlist bounds the Architect verify leg too, which picks
+    /// from the connected top tier: a top-tier model of a provider they left
+    /// out is not picked, and where the list leaves none, the session's own
+    /// provider's are (152, review t-107910 · 7).
     #[test]
-    fn the_persons_allowlist_bounds_the_architect_verify_leg_and_plan_stage() {
+    fn the_persons_allowlist_bounds_the_architect_verify_leg() {
         let config_home = temp_config_home("architect-allowlist");
         let listing = |providers: &[&str], main: &str| {
             architect_routing(
@@ -1730,14 +1660,11 @@
         // goes to another provider's top tier.
         let anthropic = listing(&["anthropic"], "claude-sonnet-5");
         assert_eq!(anthropic.deep_verify_model.as_deref(), Some("claude-fable-5-1"));
-        assert_eq!(anthropic.deep_plan_model.as_deref(), Some("claude-fable-5-1"));
         let openai = listing(&["openai"], "gpt-5.6-terra");
-        assert_eq!(openai.deep_plan_model.as_deref(), Some("gpt-6-astra"), "the pool's first is anthropic's");
         assert_eq!(openai.deep_verify_model.as_deref(), Some("gpt-6-astra"));
         // A list that leaves no top-tier model: the session's own provider's.
         let nothing_listed = listing(&["google"], "claude-sonnet-5");
         assert_eq!(nothing_listed.deep_verify_model.as_deref(), Some("claude-fable-5-1"));
-        assert_eq!(nothing_listed.deep_plan_model.as_deref(), Some("claude-fable-5-1"));
         let _ = fs::remove_dir_all(config_home);
     }
 
@@ -1757,7 +1684,6 @@
             routing.deep_tier_models,
             vec!["claude-fable-5-1".to_string(), "gpt-6-astra".to_string()]
         );
-        assert_eq!(routing.deep_plan_model.as_deref(), Some("claude-fable-5-1"));
         assert_eq!(routing.deep_verify_model.as_deref(), Some("claude-fable-5-1"));
         let _ = fs::remove_dir_all(config_home);
     }
@@ -1804,39 +1730,7 @@
     }
 
     #[test]
-    fn exec_swap_easy_maps_only_to_the_lowest_implementation_band() {
-        use super::settings::SmartExecSwap;
-
-        assert!(SmartExecSwap::Easy.arms_for(RouteTaskComplexity::Trivial));
-        for complexity in [
-            RouteTaskComplexity::Small,
-            RouteTaskComplexity::Medium,
-            RouteTaskComplexity::Large,
-            RouteTaskComplexity::Unknown,
-        ] {
-            assert!(!SmartExecSwap::Easy.arms_for(complexity), "{complexity:?}");
-        }
-        // The default arms every band — including the ones that carry the real
-        // work. `Easy` narrowing the swap to `Trivial` was the default until it
-        // was measured against `plan_first`, which only fires from `Medium` up:
-        // the two bands never overlapped, so the contract planned without ever
-        // handing off and implemented without ever planning.
-        for complexity in [
-            RouteTaskComplexity::Trivial,
-            RouteTaskComplexity::Small,
-            RouteTaskComplexity::Medium,
-            RouteTaskComplexity::Large,
-            RouteTaskComplexity::Unknown,
-        ] {
-            assert!(SmartExecSwap::Always.arms_for(complexity), "{complexity:?}");
-            assert!(!SmartExecSwap::Never.arms_for(complexity), "{complexity:?}");
-        }
-        assert_eq!(SmartExecSwap::default(), SmartExecSwap::Never);
-    }
-
-    #[test]
-    fn headroom_penalty_threshold_parses_default_clamp_and_value() {
-        // Absent key → the documented default (25).
+    fn headroom_penalty_threshold_is_the_default() {
         let absent = temp_config_home("headroom-absent");
         write_settings(&absent, &json!({"smart": {"enabled": true}}));
         with_config_home(&absent, || {
@@ -1846,38 +1740,6 @@
             );
         });
         let _ = fs::remove_dir_all(absent);
-
-        // In-range value → used verbatim.
-        let explicit = temp_config_home("headroom-explicit");
-        write_settings(&explicit, &json!({"smart": {"headroomPenaltyThreshold": 40}}));
-        with_config_home(&explicit, || {
-            assert_eq!(
-                read_smart_runtime_settings().expect("settings").headroom_penalty_threshold,
-                40
-            );
-        });
-        let _ = fs::remove_dir_all(explicit);
-
-        // Out-of-range values clamp into 1..=100 rather than falling to default.
-        let low = temp_config_home("headroom-low");
-        write_settings(&low, &json!({"smart": {"headroomPenaltyThreshold": 0}}));
-        with_config_home(&low, || {
-            assert_eq!(
-                read_smart_runtime_settings().expect("settings").headroom_penalty_threshold,
-                1
-            );
-        });
-        let _ = fs::remove_dir_all(low);
-
-        let high = temp_config_home("headroom-high");
-        write_settings(&high, &json!({"smart": {"headroomPenaltyThreshold": 250}}));
-        with_config_home(&high, || {
-            assert_eq!(
-                read_smart_runtime_settings().expect("settings").headroom_penalty_threshold,
-                100
-            );
-        });
-        let _ = fs::remove_dir_all(high);
     }
 
     /// apply.rs injection core: the quota views fold into one binding
@@ -2216,7 +2078,7 @@
     }
 
     #[test]
-    fn exploration_settings_default_on_with_cadence_five_and_honor_overrides() {
+    fn exploration_is_on_with_cadence_five() {
         let default_home = temp_config_home("exploration-settings-default");
         write_settings(&default_home, &json!({"smart": {"enabled": true}}));
         with_config_home(&default_home, || {
@@ -2229,31 +2091,35 @@
             assert_eq!(settings.exploration_cadence, 5);
         });
         let _ = fs::remove_dir_all(default_home);
+    }
 
-        let off_home = temp_config_home("exploration-settings-off");
+    /// `smart.exploration`, `smart.explorationCadence`,
+    /// `smart.headroomPenaltyThreshold` and `smart.execSwap` are no longer
+    /// read: a settings file that still names them opens, and the router runs
+    /// on the defaults.
+    #[test]
+    fn a_settings_file_naming_the_dropped_smart_keys_opens_on_the_defaults() {
+        let home = temp_config_home("dropped-smart-keys");
         write_settings(
-            &off_home,
-            &json!({"smart": {"enabled": true, "exploration": false, "explorationCadence": 3}}),
+            &home,
+            &json!({"smart": {
+                "enabled": true,
+                "exploration": false,
+                "explorationCadence": 3,
+                "headroomPenaltyThreshold": 40,
+                "execSwap": "always"
+            }}),
         );
-        with_config_home(&off_home, || {
+        with_config_home(&home, || {
             let settings = read_smart_runtime_settings().expect("settings");
-            assert!(!settings.exploration);
-            assert_eq!(settings.exploration_cadence, 3);
+            assert!(settings.exploration);
+            assert_eq!(settings.exploration_cadence, super::settings::DEFAULT_EXPLORATION_CADENCE);
+            assert_eq!(
+                settings.headroom_penalty_threshold,
+                super::settings::DEFAULT_HEADROOM_PENALTY_THRESHOLD
+            );
         });
-        let _ = fs::remove_dir_all(off_home);
-
-        // Zero (and any non-positive/invalid value) falls back to the
-        // default rather than dividing by zero or exploring every route.
-        let zero_home = temp_config_home("exploration-cadence-zero");
-        write_settings(
-            &zero_home,
-            &json!({"smart": {"enabled": true, "explorationCadence": 0}}),
-        );
-        with_config_home(&zero_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.exploration_cadence, 5);
-        });
-        let _ = fs::remove_dir_all(zero_home);
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]

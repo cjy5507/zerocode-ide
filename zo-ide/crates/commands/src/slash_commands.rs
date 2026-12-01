@@ -6,9 +6,6 @@ use crate::remote_command::{RemoteAction, parse_remote_action};
 use crate::slash_help::render_slash_command_help_detail;
 
 pub const MAX_SESSION_NAME_CHARS: usize = 24;
-pub const DEEP_TIER_USAGE: &str =
-    "Usage: /tier [add <model>|set <N|model> <model>|remove <model|N>|move <N> <M>|reset]";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelfImproveAction {
     Propose,
@@ -23,20 +20,6 @@ pub enum SelfImproveAction {
 /// digests.
 fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeepTierAction {
-    Show,
-    Add { model: String },
-    /// Replace the entry at `target` (1-based position or model name) in place,
-    /// keeping its rank. Swapping a planner without `remove` + `add` + `move`
-    /// is the difference between one keystroke and three, and it is the only
-    /// mutation that cannot change the pool's order by accident.
-    Set { target: String, model: String },
-    Remove { target: String },
-    Move { from: usize, to: usize },
-    Reset,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,13 +181,6 @@ pub enum SlashCommand {
     Files,
     Fast {
         mode: Option<String>,
-    },
-    /// `/smart` opens Smart Model Router GUI; `/smart status` shows current setup.
-    Smart {
-        arg: Option<String>,
-    },
-    DeepTier {
-        action: DeepTierAction,
     },
     New,
     Connect {
@@ -606,30 +582,6 @@ pub fn validate_slash_command_input(
             SlashCommand::Files
         }
         "fast" => SlashCommand::Fast { mode: remainder },
-        "smart" => SlashCommand::Smart { arg: remainder },
-        "tier" => SlashCommand::DeepTier {
-            action: match args.as_slice() {
-                [] => DeepTierAction::Show,
-                ["add", model] => DeepTierAction::Add {
-                    model: (*model).to_string(),
-                },
-                ["set", target, model] => DeepTierAction::Set {
-                    target: (*target).to_string(),
-                    model: (*model).to_string(),
-                },
-                ["remove", target] => DeepTierAction::Remove {
-                    target: (*target).to_string(),
-                },
-                ["move", from, to] => DeepTierAction::Move {
-                    from: parse_deep_tier_index(from)?,
-                    to: parse_deep_tier_index(to)?,
-                },
-                ["reset"] => DeepTierAction::Reset,
-                _ => {
-                    return Err(SlashCommandParseError::new(DEEP_TIER_USAGE));
-                }
-            },
-        },
         "new" => {
             validate_no_args(command, &args)?;
             SlashCommand::New
@@ -762,13 +714,6 @@ pub fn validate_slash_command_input(
     }))
 }
 
-fn parse_deep_tier_index(value: &str) -> Result<usize, SlashCommandParseError> {
-    value
-        .parse::<usize>()
-        .ok()
-        .filter(|index| *index > 0)
-        .ok_or_else(|| SlashCommandParseError::new(DEEP_TIER_USAGE))
-}
 fn validate_no_args(command: &str, args: &[&str]) -> Result<(), SlashCommandParseError> {
     if args.is_empty() {
         return Ok(());

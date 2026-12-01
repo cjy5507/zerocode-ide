@@ -56,11 +56,9 @@ pub use config::{
     ClassifierFallback, DEFAULT_TURN_DEADLINE_SECS,
     DEFAULT_TURN_INPUT_TOKEN_BUDGET, DEFAULT_TURN_OUTPUT_TOKEN_BUDGET,
 };
-#[allow(unused_imports)]
-pub use compaction::auto_compaction_threshold_from_env_or_model;
 pub use deep_gate::{
-    bash_result_exited_zero, detect_check_command, take_verifier_calibration_events,
-    DeepGateConfig, DeepMode, DeepOutcome, ExecContract, VerifierCalibrationEvent,
+    bash_result_exited_zero, detect_check_command, DeepGateConfig, DeepMode, DeepOutcome,
+    ExecContract,
     AUTO_RETRY_MARKER, DEEP_EXEC_MARKER, DEEP_PLAN_MARKER, DEEP_VERIFY_MARKER,
 };
 // `parse_auto_compaction_threshold` is only touched from `#[cfg(test)]`,
@@ -70,17 +68,14 @@ use compaction::parse_auto_compaction_threshold;
 pub use error::{RuntimeError, StreamingTurnError, ToolError, ToolTextKind};
 pub use step_effort::step_rubric_words;
 pub use step_effort::{
-    decide as decide_step_effort, shift as shift_step_effort, step_questions, step_request,
+    step_questions, step_request,
     step_state, EffortStep, RungMove, StepAsk, StepAskContext, StepBatch, StepDecision,
     StepEffortConfig, StepEffortObserver, StepEffortSeat, StepEvent, StepJudgment, StepJudgmentRow,
     StepLabel, StepMove, StepReason, StepRow, StepSignals, LABEL_ROW_KIND, NO_IN_TURN_ROAD,
     ROUTINE_STEPS_FOR_LIGHTER, STEP_JUDGMENT_EVERY, STEP_ROW_KIND, STEP_RUBRIC_VERSION,
     STRONG_STEPS_FOR_HEAVIER,
 };
-pub use reminders::{
-    build_design_guidance_reminder, DESIGN_GUIDANCE_REMINDER_PREFIX, PRELUDE_FANNED_OUT_REMINDER,
-    ROUTE_HINT_REMINDER_PREFIX,
-};
+pub use reminders::{PRELUDE_FANNED_OUT_REMINDER, ROUTE_HINT_REMINDER_PREFIX};
 pub use tool::{
     is_fan_out_tool, ConcurrentDispatchFn, ConcurrentResultDispatchFn, LongRunningPredicate,
     ResolvedToolCall, StaticToolExecutor, ToolExecutionResult, ToolExecutor,
@@ -1367,14 +1362,6 @@ pub struct ConversationRuntime<C, T> {
     /// of the quota fallback shadowing the verifier. Restored by the guard's
     /// `Drop`, so a cancelled verify leg cannot leave it stuck on.
     deep_verify_leg_active: bool,
-    /// True while a PLAN leg uses [`Self::deep_plan_client`]. Kept separate
-    /// from VERIFY because only VERIFY walks the ranked candidate ladder.
-    deep_plan_leg_active: bool,
-    /// Cross-model PLAN client installed by the host when the session model is
-    /// not itself a reserved deep model. Under the Architect policy this keeps
-    /// every PLAN leg on the configured deep-tier pool independently of
-    /// EXEC-swap policy.
-    deep_plan_client: Option<(Arc<dyn AsyncApiClient>, String)>,
     /// Architect invariant for PLAN/VERIFY: never fall back to a non-reserved
     /// native session model when a deep-lane client is unavailable.
     deep_tier_only: bool,
@@ -2043,8 +2030,6 @@ where
             deep_verify_candidates: Vec::new(),
             deep_verify_candidate_idx: 0,
             deep_verify_succeeded_model: None,
-            deep_plan_leg_active: false,
-            deep_plan_client: None,
             deep_tier_only: false,
             deep_tier_models: crate::default_deep_tier_models(),
             exec_contract: None,

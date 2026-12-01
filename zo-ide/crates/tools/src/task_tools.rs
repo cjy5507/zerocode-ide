@@ -4,14 +4,7 @@ use serde_json::{json, Value};
 use super::{
     from_value, maybe_enforce_permission_check, to_pretty_json, ToolContext, ToolError, ToolSpec,
 };
-use runtime::{task_registry::{Task, TaskRegistry}, PermissionMode, TaskPacket};
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct TaskCreateInput {
-    pub prompt: String,
-    #[serde(default)]
-    pub description: Option<String>,
-}
+use runtime::{task_registry::{Task, TaskRegistry}, PermissionMode};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct TaskIdInput {
@@ -108,28 +101,8 @@ pub(crate) struct TodoWriteOutput {
     pub persistence_warning: Option<String>,
 }
 
-pub(crate) fn tool_specs() -> Vec<ToolSpec> {
-    let mut specs = all_task_tool_specs();
-
-    // Task *creation* tools are intentionally not exposed to the model: no
-    // runner advances a created task past `Created`, so advertising them would
-    // invite the model to delegate work that never executes (hang-over risk).
-    // The dispatch arms and `run_task_*` functions remain so existing internal
-    // callers (and direct tests) keep working. Read/manage tools stay exposed
-    // because they operate safely on whatever records exist.
-    specs.retain(|spec| !matches!(spec.name, "TaskCreate" | "RunTaskPacket"));
-    specs
-}
-
-/// Test-only accessor for the full (unfiltered) task tool spec list, including
-/// the hidden creation tools, so spec-string assertions can inspect them.
-#[cfg(test)]
-pub(crate) fn tool_specs_for_test() -> Vec<ToolSpec> {
-    all_task_tool_specs()
-}
-
 #[allow(clippy::too_many_lines)] // a flat spec table, clearer unsplit
-fn all_task_tool_specs() -> Vec<ToolSpec> {
+pub(crate) fn tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "TodoWrite",
@@ -162,55 +135,6 @@ fn all_task_tool_specs() -> Vec<ToolSpec> {
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::WorkspaceWrite,
-        },
-        ToolSpec {
-            name: "TaskCreate",
-            description: "Create a tracked task record (Created state). \
-                Execution is not yet wired — no runner advances it to Running/Completed.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "prompt": { "type": "string" },
-                    "description": { "type": "string" }
-                },
-                "required": ["prompt"],
-                "additionalProperties": false
-            }),
-            required_permission: PermissionMode::DangerFullAccess,
-        },
-        ToolSpec {
-            name: "RunTaskPacket",
-            description:
-                "Create a tracked task record from a structured task packet (Created state). \
-                Execution is not yet wired — no runner advances it to Running/Completed.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "objective": { "type": "string" },
-                    "scope": { "type": "string" },
-                    "repo": { "type": "string" },
-                    "branch_policy": { "type": "string" },
-                    "acceptance_tests": {
-                        "type": "array",
-                        "items": { "type": "string" }
-                    },
-                    "commit_policy": { "type": "string" },
-                    "reporting_contract": { "type": "string" },
-                    "escalation_policy": { "type": "string" }
-                },
-                "required": [
-                    "objective",
-                    "scope",
-                    "repo",
-                    "branch_policy",
-                    "acceptance_tests",
-                    "commit_policy",
-                    "reporting_contract",
-                    "escalation_policy"
-                ],
-                "additionalProperties": false
-            }),
-            required_permission: PermissionMode::DangerFullAccess,
         },
         ToolSpec {
             name: "TaskGet",
@@ -293,16 +217,6 @@ pub(crate) fn dispatch(
                     .and_then(|i| run_todo_write(ctx.plan_session_id().as_deref(), i))
             }),
         ),
-        "TaskCreate" => Some(
-            maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
-                from_value::<TaskCreateInput>(input).and_then(|i| run_task_create(reg, &i))
-            }),
-        ),
-        "RunTaskPacket" => Some(
-            maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
-                from_value::<TaskPacket>(input).and_then(|i| run_task_packet(reg, i))
-            }),
-        ),
         "TaskGet" => Some(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
                 from_value::<TaskIdInput>(input)
@@ -351,39 +265,6 @@ fn require_task_session(task: &Task, session_id: Option<&str>) -> Result<(), Too
         task.session_id.as_deref().unwrap_or("<none>"),
         session_id.unwrap_or("<none>")
     )))
-}
-
-pub(crate) fn run_task_create(
-    registry: &TaskRegistry,
-    input: &TaskCreateInput,
-) -> Result<String, ToolError> {
-    let task = registry.create(&input.prompt, input.description.as_deref());
-    to_pretty_json(json!({
-        "task_id": task.task_id,
-        "status": task.status,
-        "prompt": task.prompt,
-        "description": task.description,
-        "task_packet": task.task_packet,
-        "created_at": task.created_at
-    }))
-}
-
-pub(crate) fn run_task_packet(
-    registry: &TaskRegistry,
-    input: TaskPacket,
-) -> Result<String, ToolError> {
-    let task = registry
-        .create_from_packet(input)
-        .map_err(|error| ToolError::Execution(error.to_string()))?;
-
-    to_pretty_json(json!({
-        "task_id": task.task_id,
-        "status": task.status,
-        "prompt": task.prompt,
-        "description": task.description,
-        "task_packet": task.task_packet,
-        "created_at": task.created_at
-    }))
 }
 
 pub(crate) fn run_task_get(

@@ -95,24 +95,6 @@ pub fn recommend_auto_assignments_with_feedback(
     recommend_auto_assignments_inner(inventory, options, Some(feedback), &LearnedSpecialtyHint::disabled())
 }
 
-/// Same as [`recommend_auto_assignments_with_feedback`], additionally folding
-/// in Phase 6's learned-specialty hint — unlike route-outcome feedback (keyed
-/// to one subagent's specific `route_key`), learned specialty is keyed by
-/// (role, model) alone, so it applies to every subagent profile's role
-/// uniformly. Exists mainly so the shared `effective_specialty_adjustment`
-/// scorer term has a dashboard-side caller to prove parity against the live
-/// router (see the `learned_specialty_blend_agrees_between_live_route_and_dashboard_scorer`
-/// test); Phase 7 is expected to wire this into the real `/smart` dashboard.
-#[must_use]
-pub fn recommend_auto_assignments_with_learned_specialty(
-    inventory: &ModelInventory,
-    options: &AutoAssignmentOptions,
-    feedback: Option<&RouteOutcomeSummary>,
-    learned: &LearnedSpecialtyHint,
-) -> AutoAssignmentPlan {
-    recommend_auto_assignments_inner(inventory, options, feedback, learned)
-}
-
 fn recommend_auto_assignments_inner(
     inventory: &ModelInventory,
     options: &AutoAssignmentOptions,
@@ -148,9 +130,9 @@ pub fn recommend_role_fallbacks(
 }
 
 /// Same as [`recommend_role_fallbacks`], additionally folding in Phase 6's
-/// learned-specialty hint (role-keyed, so — unlike route-outcome feedback —
-/// it DOES apply to role-fallback previews; see
-/// [`recommend_auto_assignments_with_learned_specialty`]'s doc for why).
+/// learned-specialty hint (role-keyed — keyed by (role, model) alone, not by
+/// one subagent's `route_key` — so, unlike route-outcome feedback, it DOES
+/// apply to role-fallback previews).
 #[must_use]
 pub fn recommend_role_fallbacks_with_learned_specialty(
     inventory: &ModelInventory,

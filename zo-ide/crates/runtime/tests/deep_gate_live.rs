@@ -30,10 +30,20 @@ use runtime::permission::{
 use runtime::session::Session;
 use runtime::{
     ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, DeepGateConfig, DeepMode,
-    PermissionMode, PermissionPolicy, RuntimeError, StaticToolExecutor,
+    ExecContract, PermissionMode, PermissionPolicy, RuntimeError, StaticToolExecutor,
     DEFAULT_STREAMING_CHANNEL_CAPACITY,
 };
 use tokio::sync::mpsc;
+
+/// The plan-first driver: a Reactive gate under a plan-first Architect
+/// contract with no implementer swap, as `smart_runtime` installs it.
+fn plan_first_contract() -> ExecContract {
+    ExecContract {
+        impl_client: None,
+        impl_model: String::new(),
+        plan_first: true,
+    }
+}
 
 const VALID_PLAN: &str = "## Target files\n- a.rs: add the field\n\
      ## Invariants\n- public API unchanged\n\
@@ -122,10 +132,11 @@ fn deep_runtime(
         vec!["system".to_string()],
     );
     runtime.set_deep_gate(Some(DeepGateConfig {
-        mode: DeepMode::PlanFirst,
+        mode: DeepMode::Reactive,
         check_command: None,
         max_attempts,
     }));
+    runtime.set_exec_contract(Some(plan_first_contract()));
     (runtime, calls)
 }
 
@@ -255,10 +266,11 @@ async fn deep_plan_phase_is_read_only_but_implement_can_write() {
         vec!["system".to_string()],
     );
     runtime.set_deep_gate(Some(DeepGateConfig {
-        mode: DeepMode::PlanFirst,
+        mode: DeepMode::Reactive,
         check_command: None,
         max_attempts: 1,
     }));
+    runtime.set_exec_contract(Some(plan_first_contract()));
 
     let (_summary, outcome) = run_deep(&mut runtime).await;
 
@@ -486,10 +498,11 @@ async fn deep_escalates_effort_on_retry_and_clears_it_for_verify() {
         vec!["system".to_string()],
     );
     runtime.set_deep_gate(Some(DeepGateConfig {
-        mode: DeepMode::PlanFirst,
+        mode: DeepMode::Reactive,
         check_command: None,
         max_attempts: 3,
     }));
+    runtime.set_exec_contract(Some(plan_first_contract()));
 
     let (tx, mut rx) = mpsc::channel::<RenderBlock>(DEFAULT_STREAMING_CHANNEL_CAPACITY);
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });

@@ -679,38 +679,6 @@ fn the_enforcer_reports_what_each_mode_permits() {
     );
 }
 
-#[test]
-fn run_task_packet_creates_packet_backed_task() {
-    let ctx = test_ctx();
-    let result = run_task_packet(
-        &ctx.tasks,
-        TaskPacket {
-            objective: "Ship packetized runtime task".to_string(),
-            scope: "runtime/task system".to_string(),
-            repo: "zo-parity".to_string(),
-            branch_policy: "origin/main only".to_string(),
-            acceptance_tests: vec![
-                "cargo build --workspace".to_string(),
-                "cargo test --workspace".to_string(),
-            ],
-            commit_policy: "single commit".to_string(),
-            reporting_contract: "print build/test result and sha".to_string(),
-            escalation_policy: "manual escalation".to_string(),
-        },
-    )
-    .expect("task packet should create a task");
-
-    let output: serde_json::Value = serde_json::from_str(&result).expect("json");
-    assert_eq!(output["status"], "created");
-    assert_eq!(output["prompt"], "Ship packetized runtime task");
-    assert_eq!(output["description"], "runtime/task system");
-    assert_eq!(output["task_packet"]["repo"], "zo-parity");
-    assert_eq!(
-        output["task_packet"]["acceptance_tests"][1],
-        "cargo test --workspace"
-    );
-}
-
 // --- Monitor tool tests ---
 
 #[test]

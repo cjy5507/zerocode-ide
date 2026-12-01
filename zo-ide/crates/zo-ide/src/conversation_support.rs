@@ -198,8 +198,8 @@ fn unowned_local_settings_warning(unused: &[&str], session_only: bool) -> Option
 /// One line for each configured permission rule whose tool name no tool zo
 /// knows answers to: a rule meets a call by the tool's key
 /// (`core_types::tool_names::tool_key` — case, `-`/`_` and another agent's name
-/// for the same tool aside, so `Edit` is `edit_file` while Claude Code's `Task`
-/// is not zo's `TaskCreate`), and such a rule never applies. The line names
+/// for the same tool aside, so `Edit` is `edit_file`), and such a rule never
+/// applies. The line names
 /// the rule, its list and its settings file. An MCP tool is not judged: its
 /// server registers it after start.
 pub(crate) fn unknown_rule_warnings(
@@ -890,16 +890,14 @@ mod unknown_rule_warning_tests {
     /// is warned of too; a tool that is only turned off is still zo's. A rule
     /// under another agent's name for the same tool reaches it (`Edit` is
     /// `edit_file`, t-96186) and is not warned of — while Claude Code's
-    /// `Task`, a sub-agent, is not zo's `TaskCreate`.
+    /// `Task`, a sub-agent, names no zo tool.
     #[test]
     fn unknown_rule_warnings_name_the_rule_and_its_files_and_spare_another_agents_name_for_a_zo_tool() {
         let (lines, home, project) = warnings_for(
             r#"{"permissions": {"deny": ["Edti(x)", "WebSearch", "Task(x)", "Edit(*.env)"]}}"#,
             Some(r#"{"permissions": {"deny": ["Edti(x)"]}}"#),
             &["WebSearch"],
-            // zo keeps `TaskCreate` from the model today; were it offered, a
-            // rule written for Claude Code's `Task` must still not point at it.
-            &["TaskCreate"],
+            &[],
         );
         assert!(
             lines.contains(&format!(
@@ -925,7 +923,7 @@ mod unknown_rule_warning_tests {
             lines.contains(&format!(
                 "permissions.deny rule 'Task(x)' in {home} names no zo tool, so it never applies"
             )),
-            "Claude Code's Task is pointed at zo's TaskCreate: {lines:#?}"
+            "Claude Code's Task is pointed at a zo tool: {lines:#?}"
         );
         assert!(
             !lines.iter().any(|line| line.contains("'Edit(*.env)'")),

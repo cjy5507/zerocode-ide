@@ -706,7 +706,7 @@ mod tests {
             vec!["claude-sonnet-5", "gpt-5.6-sol"]
         );
         // The person and the legs are compared against the full set.
-        for trigger in [SwitchTrigger::Person, SwitchTrigger::PlanLeg, SwitchTrigger::VerifyLeg, SwitchTrigger::ExecLeg] {
+        for trigger in [SwitchTrigger::Person, SwitchTrigger::VerifyLeg, SwitchTrigger::ExecLeg] {
             assert_eq!(switch_candidates(trigger, "claude-opus-5", &models), models, "{trigger:?}");
         }
 

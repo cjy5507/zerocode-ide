@@ -679,12 +679,9 @@ where
     /// turn with no client installed (impossible today — arming requires the
     /// client) degrades to the native client rather than panicking.
     pub(super) fn active_async_client(&self) -> Option<&Arc<dyn AsyncApiClient>> {
-        // A deep-gate leg's swapped client (cross-model planner/verifier or the
+        // A deep-gate leg's swapped client (cross-model verifier or the
         // Architect implementer) wins over the cross-provider fallback.
-        if !self.deep_plan_leg_active
-            && !self.deep_verify_leg_active
-            && !self.exec_impl_leg_active
-        {
+        if !self.deep_verify_leg_active && !self.exec_impl_leg_active {
             if let Some((client, _)) = self.active_cross_fallback_client() {
                 return Some(client);
             }
@@ -693,8 +690,8 @@ where
     }
     /// The model the current request goes out on and the decision that put it
     /// there — the ONE answer to "which model is on the wire", most specific
-    /// first: an Architect EXEC leg (the implementer), a deep PLAN or VERIFY leg
-    /// (their swapped clients), the cross-provider quota fallback, then the
+    /// first: an Architect EXEC leg (the implementer), a deep VERIFY leg (its
+    /// swapped client), the cross-provider quota fallback, then the
     /// same-provider overrides on the bound client in recency order (overload
     /// demotion, refusal fallback, escalation), and finally the session model.
     /// `None` when the host never reported a model (bare test harness).
@@ -717,11 +714,6 @@ where
                 ));
             }
         }
-        if self.deep_plan_leg_active {
-            if let Some((_, model)) = &self.deep_plan_client {
-                return Some((model.as_str(), WireModelSource::DeepPlan));
-            }
-        }
         if self.deep_verify_leg_active {
             if let Some((_, model)) = self
                 .deep_verify_candidates
@@ -739,7 +731,7 @@ where
     /// when a cooldown pre-armed it, else `RefusalFallback`); a quota swap wears
     /// the quota badge.
     fn cross_wire_model(&self) -> Option<(&str, WireModelSource)> {
-        if self.deep_plan_leg_active || self.deep_verify_leg_active || self.exec_impl_leg_active {
+        if self.deep_verify_leg_active || self.exec_impl_leg_active {
             return None;
         }
         let source = match self.active_cross_fallback? {
@@ -815,7 +807,7 @@ where
     }
 
     /// Model whose provider owns capacity errors from the active stream: the
-    /// wire model. Deep PLAN/VERIFY swap only the client, so the leg model must
+    /// wire model. Deep VERIFY swaps only the client, so the leg model must
     /// override the ordinary turn model for quota accounting — the verifier
     /// included, unlike `effective_request_model`.
     pub(super) fn rate_limit_model_for_active_stream(&self) -> Option<&str> {
@@ -1560,13 +1552,13 @@ where
         self.decide_quota_escape_with_gate(error, ::api::quota::quota_fallback_permitted)
     }
 
-    /// Whether a deep-gate PLAN / VERIFY / EXEC-implementer leg owns the client
+    /// Whether a deep-gate VERIFY / EXEC-implementer leg owns the client
     /// this turn is streaming on. A capacity wall there belongs to that leg's
     /// provider, not the main model's window, so both the escape decider and the
     /// retry cap in front of it stand aside — from one reading, so they cannot
     /// come to disagree about which legs count.
     pub(super) fn deep_leg_owns_the_wire(&self) -> bool {
-        self.deep_plan_leg_active || self.deep_verify_leg_active || self.exec_impl_leg_active
+        self.deep_verify_leg_active || self.exec_impl_leg_active
     }
 
     /// How many capacity retries the MAIN turn's stream may spend before the

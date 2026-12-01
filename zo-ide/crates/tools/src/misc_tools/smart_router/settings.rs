@@ -39,11 +39,9 @@ pub struct SmartTurnRouting {
     pub classifier_fallback: runtime::ClassifierFallback,
     pub quota_wait_band: std::time::Duration,
     pub deep_verify_model: Option<String>,
-    pub deep_plan_model: Option<String>,
     pub deep_tier_only: bool,
     pub deep_tier_models: Vec<String>,
     pub exec_impl_model: Option<String>,
-    pub exec_swap: SmartExecSwap,
     /// Whether the host may run a difficulty-driven pre-analysis fan-out
     /// before the model turn (`smart.orchestration`).
     pub orchestration: HostOrchestration,
@@ -59,8 +57,7 @@ pub struct SmartTurnRouting {
 /// tunable without a rebuild; Phase 7 is expected to surface it on `/smart`.
 pub(super) const DEFAULT_FALLBACK_CANDIDATE_LIMIT: usize = 2;
 
-/// Default Phase 5 exploration cadence (`smart.explorationCadence`): a
-/// `route_key`'s exploration slot fires every Nth recorded outcome
+/// Phase 5 exploration cadence: a `route_key`'s exploration slot fires every Nth recorded outcome
 /// (`total_records_for_route_key % N == 0`). N=5 matches the routing plan's
 /// "1-in-5 spawns" acceptance criterion — frequent enough that a genuinely
 /// under-sampled rival accumulates decisive samples in a reasonable number
@@ -68,12 +65,10 @@ pub(super) const DEFAULT_FALLBACK_CANDIDATE_LIMIT: usize = 2;
 /// even while the incumbent's dominance is being contested.
 pub(super) const DEFAULT_EXPLORATION_CADENCE: usize = 5;
 
-/// Default `smart.headroomPenaltyThreshold` — the *remaining* quota-headroom
-/// percent below which the router starts DEDUCTING a candidate's score (graded,
-/// capped at the binary-cooldown penalty). 25%: leaves the healthy band
-/// untouched while nudging AUTO off a provider whose 5h/7d window (or
-/// recent-429 estimate) is running thin. Clamped to `1..=100` on read. Kept in
-/// lockstep by the CLI's `cli_snapshot_defaults_match_tools_crate_runtime_defaults`.
+/// The *remaining* quota-headroom percent below which the router starts
+/// DEDUCTING a candidate's score (graded, capped at the binary-cooldown
+/// penalty). 25%: leaves the healthy band untouched while nudging AUTO off a
+/// provider whose 5h/7d window (or recent-429 estimate) is running thin.
 pub(super) const DEFAULT_HEADROOM_PENALTY_THRESHOLD: u8 = 25;
 /// Default `smart.plan.minPassPercent`: a plan below an even chance of a
 /// verified end is not preferred on cost, whatever it costs.
@@ -131,74 +126,6 @@ impl HostOrchestration {
             Self::Auto => "auto",
             Self::ModelLed => "model",
             Self::Off => "off",
-        }
-    }
-}
-
-/// When the foreground Architect contract may swap an EXEC leg from the
-/// session model to the routed implementer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SmartExecSwap {
-    /// Swap every implementation-shaped turn: the deep session model plans and
-    /// verifies, the routed implementer writes the code. Opt-in, not the
-    /// default — see [`Self::Never`] for why.
-    Always,
-    /// Swap only the router's lowest implementation-capable complexity band,
-    /// keeping everything else on the session model. The conservative opt-out
-    /// for someone who wants the reserved model to do the real coding.
-    Easy,
-    /// Keep every EXEC leg on the session model. The default.
-    ///
-    /// `Always` used to be the default, justified by the contract carrying its
-    /// own quality net: two failed implementer attempts escalate the EXEC leg
-    /// back to the session model. That net was unreachable. Interactive turns
-    /// run `max_attempts: 2`, the attempt loop is `1..=max`, and escalation
-    /// requires `attempt > ARCHITECT_IMPL_ATTEMPTS` where that constant is
-    /// also 2 — so the escalating attempt never ran, and every
-    /// implementation-shaped turn was authored end to end by a model the
-    /// router had classified as *not* premium, whichever model the user chose.
-    ///
-    /// Swapping is a real economic win when the net works, so the mode stays;
-    /// it just no longer applies to people who never asked for it. Turn it on
-    /// with `/smart execswap always`.
-    #[default]
-    Never,
-}
-
-impl SmartExecSwap {
-    /// Parse `smart.execSwap`; absent or unrecognized values use the documented
-    /// `never` default.
-    #[must_use]
-    pub fn from_settings_value(value: Option<&Value>) -> Self {
-        match value.and_then(Value::as_str).map(str::trim) {
-            Some(value) if value.eq_ignore_ascii_case("always") => Self::Always,
-            Some(value) if value.eq_ignore_ascii_case("easy") => Self::Easy,
-            _ => Self::Never,
-        }
-    }
-
-    /// Stable `smart.execSwap` settings value — the exact inverse of
-    /// [`Self::from_settings_value`], so the `/smart execswap` writer and the
-    /// reader can never drift apart on spelling.
-    #[must_use]
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Always => "always",
-            Self::Easy => "easy",
-            Self::Never => "never",
-        }
-    }
-
-    /// Whether this mode arms the implementer client for the classified turn.
-    #[must_use]
-    pub fn arms_for(self, complexity: RouteTaskComplexity) -> bool {
-        match self {
-            Self::Always => true,
-            // `Trivial` is the classifier's lowest implementation-capable
-            // band (write intent is checked separately by the host). `Small`
-            // is the next graded band, so it intentionally stays native.
-            Self::Easy => complexity == RouteTaskComplexity::Trivial,
-            Self::Never => false,
         }
     }
 }
@@ -287,21 +214,20 @@ pub(super) struct SmartRuntimeSettings {
     /// Ranked fallback-candidate count for quota/rate-limit escape
     /// (`smart.fallbackCandidateLimit`, default [`DEFAULT_FALLBACK_CANDIDATE_LIMIT`]).
     pub fallback_candidate_limit: usize,
-    /// Master switch for Phase 5 deterministic exploration (`smart.exploration`).
-    /// On by default: without it a zero/thin-history model that already
-    /// cleared every capability/tier prefilter can never accumulate outcome
-    /// samples (an established incumbent's feedback bound outlives any lane
-    /// window), the exact live-data problem this phase exists to fix. Still
-    /// gated per-route by risk/role hard gates regardless of this flag.
+    /// Phase 5 deterministic exploration, always on: without it a
+    /// zero/thin-history model that already cleared every capability/tier
+    /// prefilter can never accumulate outcome samples (an established
+    /// incumbent's feedback bound outlives any lane window), the exact
+    /// live-data problem this phase exists to fix. Still gated per-route by
+    /// risk/role hard gates regardless of this flag.
     pub exploration: bool,
-    /// Cadence divisor for Phase 5 exploration (`smart.explorationCadence`,
-    /// default [`DEFAULT_EXPLORATION_CADENCE`]).
+    /// Cadence divisor for Phase 5 exploration
+    /// ([`DEFAULT_EXPLORATION_CADENCE`]).
     pub exploration_cadence: usize,
     /// Phase 6 `smart.learnedSpecialty` mode (default [`LearnedSpecialtyMode::Shadow`]).
     pub learned_specialty: LearnedSpecialtyMode,
     /// Remaining-percent threshold below which low quota headroom starts
-    /// deducting route score (`smart.headroomPenaltyThreshold`, default
-    /// [`DEFAULT_HEADROOM_PENALTY_THRESHOLD`], clamped `1..=100`). Injected into
+    /// deducting route score ([`DEFAULT_HEADROOM_PENALTY_THRESHOLD`]). Injected into
     /// `RoutePolicyContext::headroom_penalty_threshold` for the graded penalty.
     pub headroom_penalty_threshold: u8,
     /// The Smart execution-contract flavor (`smart.policy`, default
@@ -310,10 +236,6 @@ pub(super) struct SmartRuntimeSettings {
     /// `RoutePolicyContext::policy` so the implementation gate and the
     /// Verifier ladder enforce the contract on every smart-routed spawn.
     pub policy: SmartPolicy,
-    /// When the foreground deep gate may swap EXEC legs to the routed
-    /// implementer (`smart.execSwap`, default `always`). This does not affect
-    /// spawn routing or verifier selection.
-    pub exec_swap: SmartExecSwap,
     /// `smart.classifierFallback`: `off`, `ask` (the default) or `auto` — see
     /// [`runtime::ClassifierFallback`]. A word that is none of them reads as
     /// the default, like every other malformed smart value.
@@ -369,8 +291,7 @@ pub fn rerank_shadow_mode_from(loader: &runtime::ConfigLoader) -> Option<Decisio
 /// task by a judgment. Its own switch, not the other two's, because it sends
 /// something else off the machine — the name and description of every skill
 /// this machine has installed — and consent to one is not consent to another.
-pub const SKILL_SEARCH_SETTING: &str = zerocode_core::jev::SKILLS.setting;
-
+///
 /// `smart.skillSearch` from the settings `loader` merges, on the same terms
 /// as [`decision_shadow_mode_from`]. `on`, and an `auto` this seat's own
 /// evidence has raised, are its apply stage — and what they apply is the
@@ -385,11 +306,10 @@ pub fn skill_search_mode_from(loader: &runtime::ConfigLoader) -> Option<Decision
 /// `smart.skillSuggestion`: whether the turn-start suggestion — the two-stage
 /// question asked at every turn's boundary whether or not the agent
 /// searches — is asked, and whether its answer is handed to the turn. Its
-/// own switch beside [`SKILL_SEARCH_SETTING`] (t-6877): the two ask
-/// different words of the same catalog, and a seat is one question judged
-/// on its own rows.
-pub const SKILL_SUGGESTION_SETTING: &str = zerocode_core::jev::SKILL_SUGGESTION.setting;
-
+/// own switch beside `smart.skillSearch` (t-6877): the two ask different
+/// words of the same catalog, and a seat is one question judged on its own
+/// rows.
+///
 /// `smart.skillSuggestion` from the settings `loader` merges, on the same
 /// terms as [`skill_search_mode_from`] — and, while nobody wrote a word for
 /// it, the word written for the search (`zerocode_core::jev::JevUse::follows`,
@@ -445,8 +365,6 @@ pub fn jev_claim_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionSha
 
 /// `smart.jevFilePick` from the same merged settings root as the other Jev
 /// seats. The table's `recommended` word keeps a new seat in record-only mode.
-pub const JEV_FILE_PICK_SETTING: &str = zerocode_core::jev::FILE_PICK.setting;
-
 #[must_use]
 pub fn jev_file_pick_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::FILE_PICK.mode_in(&root))
@@ -460,8 +378,6 @@ pub fn jev_file_pick_mode_from(loader: &runtime::ConfigLoader) -> Option<Decisio
 /// carrying the head of the task — and consent to one seat is not consent to
 /// another. Read from the same merged root as every other Jev seat; `None`
 /// when the settings cannot be read.
-pub const JEV_CHALLENGER_SETTING: &str = zerocode_core::jev::CHALLENGER.setting;
-
 #[must_use]
 pub fn jev_challenger_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::CHALLENGER.mode_in(&root))
@@ -470,8 +386,6 @@ pub fn jev_challenger_mode_from(loader: &runtime::ConfigLoader) -> Option<Decisi
 /// `smart.jevCommandGuard`: whether a shell command is put to the command
 /// guard before it runs (t-6348), from the same merged root as the other Jev
 /// seats — `None` when the settings cannot be read.
-pub const JEV_COMMAND_GUARD_SETTING: &str = zerocode_core::jev::COMMAND_GUARD.setting;
-
 #[must_use]
 pub fn jev_command_guard_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::COMMAND_GUARD.mode_in(&root))
@@ -479,8 +393,6 @@ pub fn jev_command_guard_mode_from(loader: &runtime::ConfigLoader) -> Option<Dec
 
 /// `smart.jevToolTextGuard`: whether a text a tool hands back is put to the
 /// tool text guard before the model reads it (t-6348).
-pub const JEV_TOOL_TEXT_GUARD_SETTING: &str = zerocode_core::jev::TOOL_TEXT_GUARD.setting;
-
 #[must_use]
 pub fn jev_tool_text_guard_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::TOOL_TEXT_GUARD.mode_in(&root))
@@ -491,8 +403,7 @@ pub fn jev_tool_text_guard_mode_from(loader: &runtime::ConfigLoader) -> Option<D
 /// switch, because it sends something else off the machine again: not the
 /// product's words about a task, but whatever an agent chose to ask, and
 /// consent to one is not consent to the other.
-pub const AGENT_TOOL_SETTING: &str = zerocode_core::jev::AGENT_TOOL.setting;
-
+///
 /// `smart.agentTool` from the settings `loader` merges, on the same terms as
 /// [`decision_shadow_mode_from`]. `on` hands the answer to the agent; `shadow`
 /// asks, writes the row and hands over nothing; `off` sends nothing.
@@ -606,14 +517,11 @@ pub struct SmartSettingDefaults {
     /// `true` when the default `learnedSpecialty` mode is `shadow` (today's
     /// documented default) rather than `off`/`on`.
     pub learned_specialty_defaults_to_shadow: bool,
-    /// Default `smart.headroomPenaltyThreshold` (`DEFAULT_HEADROOM_PENALTY_THRESHOLD`).
+    /// The headroom penalty threshold (`DEFAULT_HEADROOM_PENALTY_THRESHOLD`).
     pub headroom_penalty_threshold: u8,
     /// Default `smart.policy` (`Architect` — the role-separation contract is
     /// the live default; `classic` opts out).
     pub policy: SmartPolicy,
-    /// Default `smart.execSwap` (`never` — see [`SmartExecSwap::Never`] for
-    /// why `always` was demoted).
-    pub exec_swap: SmartExecSwap,
     /// Default `smart.orchestration` (`auto`).
     pub orchestration: HostOrchestration,
 }
@@ -637,7 +545,6 @@ pub fn smart_setting_defaults() -> SmartSettingDefaults {
         ),
         headroom_penalty_threshold: DEFAULT_HEADROOM_PENALTY_THRESHOLD,
         policy: SmartPolicy::Architect,
-        exec_swap: SmartExecSwap::Never,
         orchestration: HostOrchestration::Auto,
     }
 }
@@ -668,7 +575,7 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
         // Note the blast radius includes single-provider users too: the
         // inventory carries every catalog entry of a usable provider, so spawns
         // can land on a different same-provider model/effort tier. An explicit
-        // `smart.enabled: false` (or `/smart off`) still wins. Keep in lockstep
+        // `smart.enabled: false` still wins. Keep in lockstep
         // with `snapshot_from_root` in the CLI and `smart_setting_defaults()`.
         .unwrap_or(true);
     let allow_cross_provider_diversity = smart
@@ -678,8 +585,8 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
         // reviewer roles should land on a *different* provider than the main
         // model without any setup, and worker roles get best-of-breed instead of
         // same-provider anchoring. Single-provider pools are unaffected (the
-        // inventory only ever contains connected models), and `/smart` can still
-        // turn it off. Keep in lockstep with `snapshot_from_root` in the CLI.
+        // inventory only ever contains connected models), and
+        // `smart.allowCrossProviderDiversity: false` still turns it off. Keep in lockstep with `snapshot_from_root` in the CLI.
         .unwrap_or(true);
     let verify_cross_provider = smart
         .and_then(|smart| smart.get("verifyCrossProvider"))
@@ -708,7 +615,7 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
         // On by default: the outcome loop is how routing stays dynamic (learns who
         // performs the role) instead of frozen on the model-name/recency prior. It
         // is bounded + confidence-weighted (see `RouteOutcomeBucket`), and the user
-        // can still disable it via `/smart`.
+        // can still disable it with `smart.feedbackInformedAuto: false`.
         .unwrap_or(true);
     // Dynamic by default: a spawn's complexity is the fused verdict of the
     // keyword tables and one bounded Fast-tier probe (`Probed`), so "easy"
@@ -729,34 +636,12 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
         .and_then(|value| usize::try_from(value).ok())
         .filter(|&value| value > 0)
         .unwrap_or(DEFAULT_FALLBACK_CANDIDATE_LIMIT);
-    let exploration = smart
-        .and_then(|smart| smart.get("exploration"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let exploration_cadence = smart
-        .and_then(|smart| smart.get("explorationCadence"))
-        .and_then(Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-        .filter(|&value| value > 0)
-        .unwrap_or(DEFAULT_EXPLORATION_CADENCE);
     let learned_specialty =
         LearnedSpecialtyMode::from_settings_value(smart.and_then(|smart| smart.get("learnedSpecialty")));
     let policy = SmartPolicy::from_settings_value(smart.and_then(|smart| smart.get("policy")));
-    let exec_swap =
-        SmartExecSwap::from_settings_value(smart.and_then(|smart| smart.get("execSwap")));
     let orchestration = HostOrchestration::from_settings_value(
         smart.and_then(|smart| smart.get("orchestration")),
     );
-    let headroom_penalty_threshold = smart
-        .and_then(|smart| smart.get("headroomPenaltyThreshold"))
-        .and_then(Value::as_u64)
-        // Clamp to 1..=100 (not `filter(>0)`): a 0 threshold would divide-by-zero
-        // the graded penalty, and >100 is meaningless — pin both ends into range
-        // rather than silently falling back to the default. Keep in lockstep with
-        // `snapshot_from_root` in the CLI.
-        .map(|value| value.clamp(1, 100))
-        .and_then(|value| u8::try_from(value).ok())
-        .unwrap_or(DEFAULT_HEADROOM_PENALTY_THRESHOLD);
     let plan = PlanShadowSettings::from_settings_value(smart.and_then(|smart| smart.get("plan")));
     let (mut subagents, mut roles) = configured_overrides(&root);
     let (own_subagents, own_roles) = configured_overrides(&persons);
@@ -787,12 +672,11 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
         subagents,
         roles,
         fallback_candidate_limit,
-        exploration,
-        exploration_cadence,
+        exploration: true,
+        exploration_cadence: DEFAULT_EXPLORATION_CADENCE,
         learned_specialty,
-        headroom_penalty_threshold,
+        headroom_penalty_threshold: DEFAULT_HEADROOM_PENALTY_THRESHOLD,
         policy,
-        exec_swap,
         classifier_fallback,
         orchestration,
         plan,
@@ -952,13 +836,6 @@ pub fn cache_settings_from_root(root: Option<&Value>) -> api::CacheSettings {
     }
 }
 
-/// The foreground Architect EXEC-swap policy from merged
-/// [`runtime::ConfigLoader`] settings, so project and `--settings` overlays
-/// participate. A loader failure keeps EXEC native.
-#[must_use]
-pub fn smart_exec_swap() -> SmartExecSwap {
-    read_smart_runtime_settings().map_or(SmartExecSwap::Never, |settings| settings.exec_swap)
-}
 
 /// Ordered Architect PLAN/VERIFY pool from merged [`runtime::ConfigLoader`]
 /// settings. A load failure keeps the built-in safety pool.
@@ -1031,11 +908,9 @@ pub(super) fn smart_turn_routing_with(
                 DEFAULT_QUOTA_WAIT_BAND_MINUTES.saturating_mul(60),
             ),
             deep_verify_model: None,
-            deep_plan_model: None,
             deep_tier_only: false,
             deep_tier_models: effective_deep_tier_models(&[], false, main_model, inventory),
             exec_impl_model: None,
-            exec_swap: SmartExecSwap::Never,
             // No readable settings: the host never spawns on its own, and
             // the shadow scorer stays quiet too.
             orchestration: HostOrchestration::ModelLed,
@@ -1060,9 +935,6 @@ pub(super) fn smart_turn_routing_with(
     let deep_tier_only = settings.enabled && settings.policy == SmartPolicy::Architect;
     let main_is_deep = runtime::is_deep_tier_model(main_model, &deep_tier_models);
     let deep_verify_model = route_deep_verify_model(main_model, &settings, &deep_tier_models, inventory);
-    let deep_plan_model = (deep_tier_only && !main_is_deep)
-        .then(|| first_distinct_deep_model(main_model, &deep_tier_models))
-        .flatten();
     let exec_impl_model = (deep_tier_only && main_is_deep)
         .then(|| route_exec_impl_model(main_model, &settings, &deep_tier_models, inventory, complexity))
         .flatten();
@@ -1074,11 +946,9 @@ pub(super) fn smart_turn_routing_with(
             settings.quota_wait_band_minutes.saturating_mul(60),
         ),
         deep_verify_model,
-        deep_plan_model,
         deep_tier_only,
         deep_tier_models,
         exec_impl_model,
-        exec_swap: settings.exec_swap,
         orchestration: settings.orchestration,
         plan: settings.plan,
     }
@@ -1359,13 +1229,6 @@ pub(super) fn preferred_verify_model(
     } else {
         candidates.into_iter().find(on_the_sessions_provider)
     }
-}
-
-fn first_distinct_deep_model(main_model: &str, deep_tier_models: &[String]) -> Option<String> {
-    deep_tier_models
-        .iter()
-        .find(|candidate| !same_smart_generation(candidate, main_model))
-        .cloned()
 }
 
 /// The same model, or another release of the same generation (a session on
