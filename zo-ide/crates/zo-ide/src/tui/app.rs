@@ -11241,6 +11241,102 @@ mod tests {
         }
     }
 
+    fn review_result(ids: &BlockIdGen, id: &str, error: bool, text: &str) -> RenderBlock {
+        RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.into()), is_error: error,
+            body: runtime::message_stream::types::ToolResultBody::Text { content: text.into(), truncated: false } }
+    }
+
+    #[test]
+    fn review_regression_replay_closes_missing_results_in_place() {
+        let mut ui = test_ui();
+        ui.view = crate::tui::style::ConversationView::Turns;
+        let call = |name: &str, command: &str, result: Option<&str>| ReplayItem::ToolCall {
+            name: name.into(), input: json!({"command":command}).to_string(),
+            output: result.map(str::to_owned), is_error: false, outcome: None,
+        };
+        ui.replay(vec![
+            ReplayItem::User("first request".into()), call("bash", "cargo build", None),
+            ReplayItem::Assistant("First answer.".into()), ReplayItem::User("second request".into()),
+            call("bash", "cargo test", Some("tests passed")), ReplayItem::Assistant("Second answer.".into()),
+        ]);
+        let rows = history(&ui);
+        let locate = |text: &str| rows.iter().position(|r| r.contains(text)).unwrap_or_else(|| panic!("missing {text}: {rows:?}"));
+        let positions = ["first request", "cargo build", "First answer.", "second request", "cargo test", "Second answer."].map(locate);
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{rows:?}");
+        assert!(rows[positions[1]].contains("interrupted"));
+        assert!(ui.unseated.is_empty() && ui.tools.is_empty() && ui.tool_cell.is_none());
+    }
+
+    #[test]
+    fn review_regression_specialized_cell_commits_under_its_preamble() {
+        use runtime::message_stream::{TodoResultItem, TodoResultStatus};
+        let mut ui = test_ui();
+        ui.view = crate::tui::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        says(&mut ui, &ids, "Checking the plan.");
+        let kind = super::ToolKind::Plan(vec![TodoResultItem {
+            content: "Compare dates".into(), active_form: "Comparing dates".into(), status: TodoResultStatus::Pending,
+        }]);
+        ui.open_tool(super::ToolCall::new("p".into(), kind));
+        let live = work_screen(&ui, 80);
+        ui.retire_tool_cell();
+        let committed = history(&ui);
+        let at = |rows: &[String]| rows.iter().position(|r| r.contains("Compare dates")).expect("plan row");
+        assert_eq!(at(&committed), at(&live), "plan handoff moved: {live:?} -> {committed:?}");
+    }
+
+    #[test]
+    fn review_regression_reused_id_is_a_new_announcement_after_completion() {
+        let mut ui = test_ui();
+        ui.view = crate::tui::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        for command in ["cargo build", "cargo test"] {
+            ui.block(tool_call(&ids, "same", "bash", &json!({"command":command})));
+            ui.block(review_result(&ids, "same", false, "done"));
+            ui.block(review_result(&ids, "same", false, "duplicate result"));
+        }
+        assert_eq!(ui.turn_tally.calls, 2, "two announcements and two distinct results");
+        assert_eq!(history(&ui).iter().filter(|row| row.contains("cargo ")).count(), 2);
+    }
+
+    #[test]
+    fn review_regression_partial_stdout_can_finish_after_stderr() {
+        let mut ui = test_ui();
+        ui.view = crate::tui::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        let id = "interleaved-partial-lines";
+        let handle = runtime::live_output::register(Some(id));
+        ui.block(tool_call(&ids, id, "bash", &json!({"command":"cargo test"})));
+        let writer = handle.writer();
+        writer.append_stdout(b"compil");
+        writer.append_stderr(b"diagnostic complete\n");
+        let first = work_screen(&ui, 100);
+        writer.append_stdout(b"ation complete\n");
+        let finished = work_screen(&ui, 100);
+        assert!(finished.len() >= first.len());
+        assert!(finished.iter().any(|row| row.ends_with("compilation complete")), "{finished:?}");
+        assert!(finished.iter().any(|row| row.ends_with("diagnostic complete")), "{finished:?}");
+        drop(handle);
+        ui.block(review_result(&ids, id, false, "ok"));
+        assert!(!history(&ui).iter().any(|row| row.ends_with("compil")));
+    }
+
+    #[test]
+    fn review_regression_successful_retry_names_recovery_on_its_own_row() {
+        let mut ui = test_ui();
+        ui.view = crate::tui::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        for (id,failed) in [("failed",true),("retry",false)] {
+            ui.block(tool_call(&ids, id, "bash", &json!({"command":"cargo test"})));
+            ui.block(review_result(&ids, id, failed, if failed { "failed" } else { "ok" }));
+        }
+        let rows=history(&ui);
+        let calls: Vec<_> = rows.iter().filter(|r| r.contains("cargo test")).collect();
+        assert_eq!(calls.len(), 2);
+        assert!(!calls[0].contains("retried") && calls[1].contains("retried"), "{calls:?}");
+        assert_eq!(ui.turn_tally.retried, 1);
+    }
+
     /// Once the screen is full, work uses exactly the space above the
     /// bottom input box even when a noisy command ends and prose starts.
     #[test]
