@@ -2989,11 +2989,6 @@ kbd {
   color: var(--ink-mist);
 }
 
-.wt-agent.is-crew .wt-agent-body {
-  display: flex;
-  align-items: center;
-}
-
 .wt-agent.is-crew .wt-agent-name {
   flex: 0 1 auto;
   min-width: 0;
@@ -3261,6 +3256,14 @@ svg.wt-agent-dot {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* A worker's line under its coordinator lays its words out as a row, so its name can give way first (the rule
+ * that says how is with the line's other rules, above). It stands after the body's own rule on purpose: the
+ * source contract reads the first `.wt-agent-body {` in this sheet as the body's rule. */
+.wt-agent.is-crew .wt-agent-body {
+  display: flex;
+  align-items: center;
 }
 
 .wt-agent-name {
