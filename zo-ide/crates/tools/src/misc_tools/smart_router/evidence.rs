@@ -305,4 +305,4 @@ fn is_generic_domain(value: &str) -> bool {
     )
 }
 
-fn contains_any(text: &str, needles: &[&str]) -> bool { needles.iter().any(|needle| text.contains(needle)) }
+pub(super) fn contains_any(text: &str, needles: &[&str]) -> bool { needles.iter().any(|needle| text.contains(needle)) }
