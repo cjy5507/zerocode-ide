@@ -48,9 +48,15 @@ ACTS = {"activate", "key", "type", "hold-key", "mouse-click", "mouse-move", "qui
 
 
 def count(name):
+    """How many times `name` was counted before this call. The file is replaced, never rewritten in place: a call
+    killed between the truncate and the write left it empty (the bench's own test signals the whole process group
+    while the watch polls status), and every later call died reading it. An empty file reads as nothing counted."""
     path = state / name
-    n = int(path.read_text()) if path.exists() else 0
-    path.write_text(str(n + 1))
+    text = path.read_text().strip() if path.exists() else ""
+    n = int(text) if text else 0
+    fresh = path.with_name(f"{path.name}.{os.getpid()}")
+    fresh.write_text(str(n + 1))
+    os.replace(fresh, path)
     return n
 
 

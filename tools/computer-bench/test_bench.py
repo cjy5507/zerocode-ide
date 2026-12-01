@@ -336,6 +336,18 @@ class Bench(unittest.TestCase):
             self.top.mkdir()
             (self.state / "running").unlink(missing_ok=True)  # the stop left TextEdit up: the next bench would refuse
 
+    def test_a_count_cut_off_mid_write_does_not_end_the_fake_window(self):
+        # A release gate's red (12-01): the signal test below killed a status poll between the truncate and the
+        # write of its counter, the file stayed empty, and every later status died on int("") — the bench refused
+        # with "SMOKE RED; no helper session stands (status says None)". An empty counter reads as nothing counted,
+        # and the fake window still answers.
+        (self.state / "status-polls").write_text("")
+        out = subprocess.run([str(self.bin / "zerocode-computer"), "status", "--json"], env=self.environment(),
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIsInstance(json.loads(out.stdout)["result"]["helper"], dict)
+        self.assertEqual((self.state / "status-polls").read_text(), "1")
+
     def test_a_signal_to_the_runner_kills_zo_and_puts_the_clipboard_back(self):
         # The run's budget outlasts the test, so the signal is what ends it: with
         # the table's 5 s (+1 s grace), a loaded machine (the release gate, load
