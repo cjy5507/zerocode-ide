@@ -49867,6 +49867,13 @@ const agentFold = await page.evaluate(async () => {
   }, true);
   seen.gutterAligns =
     lone.querySelector(".wt-agent-fold.is-quiet")?.getAttribute("aria-hidden") === "true";
+  // A row under another keeps the seat too (t-140292): without it the parent's chevron takes back the row's one step
+  // of indent, and a worker's dot stands on its coordinator's axis. A helper's row is such a row as well.
+  const under = makeAgentRow(opened.find((row) => row.term === 7902 && !row.sub), true);
+  const helper = makeAgentRow(opened.find((row) => row.sub?.id === "h1"), true);
+  seen.gutterStepsIn =
+    under.querySelector(":scope > .wt-agent-fold.is-quiet")?.getAttribute("aria-hidden") === "true" &&
+    helper.querySelector(":scope > .wt-agent-fold.is-quiet")?.getAttribute("aria-hidden") === "true";
 
   // ③ 이름의 사다리 — 지은 이름, 말한 제목(장식 벗김), 정체성·경로는 버림.
   const named = makeAgentRow({
@@ -49916,7 +49923,7 @@ ok(
   "child agents fold under a chevron, and the row's first name is the conversation's",
   agentFold.buriedKids && agentFold.openKids && agentFold.foldStands &&
     agentFold.foldSummary && agentFold.foldTurns && agentFold.signatureSeesFold &&
-    agentFold.flipRemembers && agentFold.gutterAligns && agentFold.nameLadder &&
+    agentFold.flipRemembers && agentFold.gutterAligns && agentFold.gutterStepsIn && agentFold.nameLadder &&
     agentFold.labelBelow,
   JSON.stringify(agentFold),
 );

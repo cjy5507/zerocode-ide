@@ -16,7 +16,12 @@ import { openWindowTestPage } from "./window-boot.mjs";
  *      it comes back under the seat when the ledger names one again; the seated pane ending leaves it a root. No row
  *      is lost, and a row whose depth moved wears its new indent;
  *   ③ a pane the ledger holds no run of — a helper's split — stands under the pane that opened it, and follows its
- *      worker's depth as the worker's seat goes and comes. */
+ *      worker's depth as the worker's seat goes and comes;
+ *   ④ the depth is drawn (t-140292). The person, 12-01 13:57, over the before/after pictures of ①: 「이런 뎁스 느낌이
+ *      아닌데.. 너무 워커랑 코디랑 같은위치인데」. Measured on those pictures: the worker's row stood 1px LEFT of its
+ *      coordinator's — the chevron's seat stood on root rows only, so it took back the one step a row under another is
+ *      indented by. Every row keeps the seat now: a row under another has its state mark a step right of its parent's,
+ *      at each depth, and the rows under one parent keep one column whether or not they have rows of their own. */
 
 const RUN = "run-hier";
 const LEAD = 9801;
@@ -101,6 +106,8 @@ async function standScene(page, { parented }) {
           term: Number(one.dataset.term),
           depth: Number(one.dataset.depth ?? 0),
           elbow: one.style.getPropertyValue("--card-depth") !== "",
+          // Where the row's state mark starts, in whole pixels: what the eye reads a row's depth from.
+          mark: Math.round(one.querySelector(".wt-agent-dot")?.getBoundingClientRect().left ?? -1),
         })) : [];
     };
   }, { lead: LEAD, worker: WORKER, parented, run: RUN });
@@ -108,12 +115,18 @@ async function standScene(page, { parented }) {
 
 const rows = (page) => page.evaluate(() => window.__ROWS__());
 const rowOf = (drawn, term) => drawn.find((row) => row.term === term) ?? null;
-/* A row under another: one step in with its elbow, and the first row above it one step out is that other's. */
+/* The least a row under another is drawn in from it: the chevron's box (`.wt-agent-fold`, 16px). */
+const STEP_IN = 16;
+/* A row under another: one step in with its elbow, the first row above it one step out is that other's, and it is
+ * DRAWN a step in — its state mark right of the other's (④). */
 const standsUnder = (drawn, term, lead) => {
   const at = drawn.findIndex((row) => row.term === term);
   if (at < 0 || !drawn[at].elbow || drawn[at].depth < 1) return false;
   for (let above = at - 1; above >= 0; above -= 1) {
-    if (drawn[above].depth < drawn[at].depth) return drawn[above].term === lead && drawn[above].depth === drawn[at].depth - 1;
+    if (drawn[above].depth < drawn[at].depth) {
+      return drawn[above].term === lead && drawn[above].depth === drawn[at].depth - 1
+        && drawn[at].mark - drawn[above].mark >= STEP_IN;
+    }
   }
   return false;
 };
@@ -233,6 +246,26 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         standsUnder(reseated, WORKER, LEAD) && standsUnder(reseated, HELPER, WORKER) && rowOf(reseated, HELPER)?.depth === 2
           && reseated.length === 3,
         JSON.stringify(reseated),
+      );
+
+      /* ④ the depth is drawn: a second pane under the coordinator, with no rows of its own, beside the worker (which
+       * has its helper). */
+      await page.evaluate(async ({ next, lead }) => {
+        window.__PANE__(next, "/r/main");
+        paneParents.set(next, lead);
+        await window.__LEDGER_MOVED__();
+      }, { next: NEXT, lead: LEAD });
+      const deep = await rows(page);
+      const mark = (term) => rowOf(deep, term)?.mark ?? NaN;
+      ok(
+        "④ a row under another is drawn a step in from it at each depth: the worker's state mark right of its coordinator's, the helper's right of its worker's",
+        mark(WORKER) - mark(LEAD) >= STEP_IN && mark(HELPER) - mark(WORKER) >= STEP_IN && deep.length === 4,
+        JSON.stringify(deep),
+      );
+      ok(
+        "④ the rows under one parent keep one column: a pane with no rows of its own starts where its sibling with a chevron does",
+        standsUnder(deep, NEXT, LEAD) && rowOf(deep, NEXT)?.depth === 1 && mark(NEXT) === mark(WORKER),
+        JSON.stringify(deep),
       );
     } finally {
       await page.close();
