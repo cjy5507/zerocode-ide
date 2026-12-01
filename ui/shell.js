@@ -12510,7 +12510,9 @@ function makeAgentRow(row, gutter = false) {
   // either, so there is no class here that nothing can ever wear.
   // 자식이 있는 행은 셰브론을(누르면 그 밑이 열리고 닫힌다), 없는 행은 같은
   // 폭의 빈 자리를 — 형제 중 하나라도 셰브론을 차면 점들이 한 줄에 선다
-  // (실측: reserveDisclosureGutter).
+  // (실측: reserveDisclosureGutter). 깊이가 몇이든 그렇다(t-140292, 「너무 워커랑 코디랑 같은위치」): 그 자리가
+  // 깊이 0에만 서면 밑에 선 행의 들여쓰기 한 단을 부모의 셰브론 자리가 그대로 지워, 워커의 점이 코디의 점과 같은
+  // 세로줄(1px 차)에 선다. 모든 행이 자리를 지키면 밑에 선 행의 점은 부모의 점보다 한 단 안에 선다.
   // 행이 단추 하나다(t-95957 r2): 셰브론은 눈에 그려질 뿐 aria-hidden이고 역할도 탭 자리도 없다. 열렸는지는 행이
   // aria-expanded로 말하고, 셰브론에 닿은 누름은 아래 행의 누름이 같은 접힘으로 받는다(`flipAgentFold`). 단추 안의
   // 두 번째 손은 한 번의 누름에 이름이 둘이다 — axe의 nested-interactive. 「완료 N개」 줄과 워커 한 줄이 이미 그렇다.
@@ -12521,7 +12523,7 @@ function makeAgentRow(row, gutter = false) {
     fold.setAttribute("aria-hidden", "true");
     fold.innerHTML = icon("chevron", row.kidsShown);
     node.setAttribute("aria-expanded", String(row.kidsShown));
-  } else if (gutter && !row.sub && row.depth === 0) {
+  } else if (gutter) {
     fold = document.createElement("span");
     fold.className = "wt-agent-fold is-quiet";
     fold.setAttribute("aria-hidden", "true");

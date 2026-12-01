@@ -17921,6 +17921,16 @@ mod tests {
                 && styles.contains(".wt-agent[style*=\"--card-depth\"]::after"),
             "the card's rows do not cap visual depth with a lineage guide:\n{row_style}"
         );
+        // And the step is drawn (t-140292, the person over the before/after pictures: 「너무 워커랑 코디랑
+        // 같은위치인데」). The chevron's seat stood on root rows only, so a parent's chevron took back the one step its
+        // child is indented by — measured, the worker's row stood 1px LEFT of its coordinator's. Every row with no
+        // rows of its own keeps the seat, whatever its depth and whether it is a pane's row or a helper's.
+        let drawing = block_after(window, "function makeAgentRow(row, gutter = false) {");
+        assert!(
+            drawing.contains("  } else if (gutter) {\n    fold = document.createElement(\"span\");\n    fold.className = \"wt-agent-fold is-quiet\";")
+                && !drawing.contains("row.depth === 0"),
+            "a row under another lost the chevron's seat, so it stands on its parent's axis again:\n{drawing}"
+        );
     }
 
     /// The helpers an agent runs inside its own process reach a surface.

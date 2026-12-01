@@ -16,7 +16,12 @@ import { openWindowTestPage } from "./window-boot.mjs";
  *      it comes back under the seat when the ledger names one again; the seated pane ending leaves it a root. No row
  *      is lost, and a row whose depth moved wears its new indent;
  *   ③ a pane the ledger holds no run of — a helper's split — stands under the pane that opened it, and follows its
- *      worker's depth as the worker's seat goes and comes. */
+ *      worker's depth as the worker's seat goes and comes;
+ *   ④ the depth is drawn (t-140292). The person, 12-01 13:57, over the before/after pictures of ①: 「이런 뎁스 느낌이
+ *      아닌데.. 너무 워커랑 코디랑 같은위치인데」. Measured on those pictures: the worker's row stood 1px LEFT of its
+ *      coordinator's — the chevron's seat stood on root rows only, so it took back the one step a row under another is
+ *      indented by. Every row keeps the seat now: a row under another has its state mark a step right of its parent's,
+ *      at each depth, and the rows under one parent keep one column whether or not they have rows of their own. */
 
 const RUN = "run-hier";
 const LEAD = 9801;
@@ -101,6 +106,31 @@ async function standScene(page, { parented }) {
           term: Number(one.dataset.term),
           depth: Number(one.dataset.depth ?? 0),
           elbow: one.style.getPropertyValue("--card-depth") !== "",
+          // Where the row's state mark starts, in whole pixels: what the eye reads a row's depth from. Its place in
+          // the row's layout (`offsetLeft`), not its painted box — the working ring turns, and a turned box reads up
+          // to 2px left of where it stands. -1: the row has no mark.
+          mark: (() => {
+            const dot = one.querySelector(".wt-agent-dot");
+            if (dot === null) return -1;
+            // A glyph mark is an svg: it has no place in the row's layout to ask for, and it does not turn.
+            if (!(dot instanceof HTMLElement)) return Math.round(dot.getBoundingClientRect().left);
+            return Math.round(one.getBoundingClientRect().left + one.clientLeft + dot.offsetLeft);
+          })(),
+          // How far in from the start of the row's own room (past its border and padding) the mark stands: 0 when
+          // nothing stands before it. -1: no mark to ask.
+          inset: (() => {
+            const dot = one.querySelector(".wt-agent-dot");
+            return dot instanceof HTMLElement ? Math.round(dot.offsetLeft - parseFloat(getComputedStyle(one).paddingLeft)) : -1;
+          })(),
+          // How far the row's last word runs past the room the row's words have — its right edge less its padding —
+          // in whole pixels (0: it fits).
+          spill: (() => {
+            const last = one.lastElementChild;
+            if (last === null) return 0;
+            const room = one.getBoundingClientRect().right - parseFloat(getComputedStyle(one).paddingRight);
+            return Math.max(0, Math.round(last.getBoundingClientRect().right - room));
+          })(),
+          seat: Math.round(one.querySelector(":scope > .wt-agent-fold.is-quiet")?.getBoundingClientRect().width ?? -1),
         })) : [];
     };
   }, { lead: LEAD, worker: WORKER, parented, run: RUN });
@@ -108,12 +138,18 @@ async function standScene(page, { parented }) {
 
 const rows = (page) => page.evaluate(() => window.__ROWS__());
 const rowOf = (drawn, term) => drawn.find((row) => row.term === term) ?? null;
-/* A row under another: one step in with its elbow, and the first row above it one step out is that other's. */
+/* The least a row under another is drawn in from it: the chevron's box (`.wt-agent-fold`, 16px). */
+const STEP_IN = 16;
+/* A row under another: one step in with its elbow, the first row above it one step out is that other's, and it is
+ * DRAWN a step in — its state mark right of the other's (④). */
 const standsUnder = (drawn, term, lead) => {
   const at = drawn.findIndex((row) => row.term === term);
   if (at < 0 || !drawn[at].elbow || drawn[at].depth < 1) return false;
   for (let above = at - 1; above >= 0; above -= 1) {
-    if (drawn[above].depth < drawn[at].depth) return drawn[above].term === lead && drawn[above].depth === drawn[at].depth - 1;
+    if (drawn[above].depth < drawn[at].depth) {
+      return drawn[above].term === lead && drawn[above].depth === drawn[at].depth - 1
+        && drawn[at].mark >= 0 && drawn[above].mark >= 0 && drawn[at].mark - drawn[above].mark >= STEP_IN;
+    }
   }
   return false;
 };
@@ -233,6 +269,49 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         standsUnder(reseated, WORKER, LEAD) && standsUnder(reseated, HELPER, WORKER) && rowOf(reseated, HELPER)?.depth === 2
           && reseated.length === 3,
         JSON.stringify(reseated),
+      );
+
+      /* ④ the depth is drawn: a second pane under the coordinator, with no rows of its own, beside the worker (which
+       * has its helper). */
+      await page.evaluate(async ({ next, lead }) => {
+        window.__PANE__(next, "/r/main");
+        paneParents.set(next, lead);
+        await window.__LEDGER_MOVED__();
+      }, { next: NEXT, lead: LEAD });
+      const deep = await rows(page);
+      const mark = (term) => rowOf(deep, term)?.mark ?? NaN;
+      ok(
+        "④ a row under another is drawn a step in from it at each depth: the worker's state mark right of its coordinator's, the helper's right of its worker's",
+        [LEAD, WORKER, HELPER, NEXT].every((term) => mark(term) >= 0)
+          && mark(WORKER) - mark(LEAD) >= STEP_IN && mark(HELPER) - mark(WORKER) >= STEP_IN && deep.length === 4,
+        JSON.stringify(deep),
+      );
+      ok(
+        "④ the rows under one parent keep one column: a pane with no rows of its own starts where its sibling with a chevron does",
+        standsUnder(deep, NEXT, LEAD) && rowOf(deep, NEXT)?.depth === 1 && mark(NEXT) === mark(WORKER),
+        JSON.stringify(deep),
+      );
+
+      /* ④ and the seat is the first thing to go where there is no room: at the narrowest sidebar the row under the
+       * coordinator still shows its state and its clock inside the column — its seat has given the room back. Two
+       * steps in there is less room than the row's words need whatever the seat does: that seat is gone altogether,
+       * and it leaves no gap behind — the mark stands at the very start of the row's room. */
+      const wide = rowOf(deep, NEXT);
+      await page.evaluate(async () => {
+        setPanelWidth("sidebar", PANEL_BOUNDS.sidebar.min);
+        await window.__SETTLE__();
+      });
+      const narrow = await rows(page);
+      ok(
+        "④ at the narrowest sidebar a row under another keeps its last word inside the row: its quiet seat gives way first",
+        wide?.seat > 0 && wide?.spill === 0 && rowOf(narrow, NEXT)?.spill === 0 && rowOf(narrow, NEXT)?.seat < wide.seat
+          && rowOf(narrow, NEXT)?.seat >= 0,
+        JSON.stringify({ wide, narrow }),
+      );
+      ok(
+        "④ a seat that has given way altogether leaves no gap behind: two steps in at the narrowest sidebar, the mark stands at the start of the row's room",
+        rowOf(deep, HELPER)?.inset > 0 && rowOf(narrow, HELPER)?.seat === 0 && rowOf(narrow, HELPER)?.inset === 0,
+        JSON.stringify({ wide: rowOf(deep, HELPER), narrow: rowOf(narrow, HELPER) }),
       );
     } finally {
       await page.close();
