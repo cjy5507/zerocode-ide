@@ -106,8 +106,19 @@ async function standScene(page, { parented }) {
           term: Number(one.dataset.term),
           depth: Number(one.dataset.depth ?? 0),
           elbow: one.style.getPropertyValue("--card-depth") !== "",
-          // Where the row's state mark starts, in whole pixels: what the eye reads a row's depth from.
-          mark: Math.round(one.querySelector(".wt-agent-dot")?.getBoundingClientRect().left ?? -1),
+          // Where the row's state mark starts, in whole pixels: what the eye reads a row's depth from. Its place in
+          // the row's layout (`offsetLeft`), not its painted box — the working ring turns, and a turned box reads up
+          // to 2px left of where it stands. -1: the row has no mark.
+          mark: (() => {
+            const dot = one.querySelector(".wt-agent-dot");
+            return dot === null ? -1 : Math.round(one.getBoundingClientRect().left + dot.offsetLeft);
+          })(),
+          // How far the row's last word runs past the row's own right edge, in whole pixels (0: it fits).
+          spill: (() => {
+            const last = one.lastElementChild;
+            return last === null ? 0 : Math.max(0, Math.round(last.getBoundingClientRect().right - one.getBoundingClientRect().right));
+          })(),
+          seat: Math.round(one.querySelector(":scope > .wt-agent-fold.is-quiet")?.getBoundingClientRect().width ?? -1),
         })) : [];
     };
   }, { lead: LEAD, worker: WORKER, parented, run: RUN });
@@ -125,7 +136,7 @@ const standsUnder = (drawn, term, lead) => {
   for (let above = at - 1; above >= 0; above -= 1) {
     if (drawn[above].depth < drawn[at].depth) {
       return drawn[above].term === lead && drawn[above].depth === drawn[at].depth - 1
-        && drawn[at].mark - drawn[above].mark >= STEP_IN;
+        && drawn[at].mark >= 0 && drawn[above].mark >= 0 && drawn[at].mark - drawn[above].mark >= STEP_IN;
     }
   }
   return false;
@@ -259,13 +270,29 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
       const mark = (term) => rowOf(deep, term)?.mark ?? NaN;
       ok(
         "④ a row under another is drawn a step in from it at each depth: the worker's state mark right of its coordinator's, the helper's right of its worker's",
-        mark(WORKER) - mark(LEAD) >= STEP_IN && mark(HELPER) - mark(WORKER) >= STEP_IN && deep.length === 4,
+        [LEAD, WORKER, HELPER, NEXT].every((term) => mark(term) >= 0)
+          && mark(WORKER) - mark(LEAD) >= STEP_IN && mark(HELPER) - mark(WORKER) >= STEP_IN && deep.length === 4,
         JSON.stringify(deep),
       );
       ok(
         "④ the rows under one parent keep one column: a pane with no rows of its own starts where its sibling with a chevron does",
         standsUnder(deep, NEXT, LEAD) && rowOf(deep, NEXT)?.depth === 1 && mark(NEXT) === mark(WORKER),
         JSON.stringify(deep),
+      );
+
+      /* ④ and the seat is the first thing to go where there is no room: at the narrowest sidebar the row under the
+       * coordinator still shows its state and its clock inside the column — its seat has given the room back. */
+      const wide = rowOf(deep, NEXT);
+      await page.evaluate(async () => {
+        setPanelWidth("sidebar", PANEL_BOUNDS.sidebar.min);
+        await window.__SETTLE__();
+      });
+      const narrow = await rows(page);
+      ok(
+        "④ at the narrowest sidebar a row under another keeps its last word inside the row: its quiet seat gives way first",
+        wide?.seat > 0 && wide?.spill === 0 && rowOf(narrow, NEXT)?.spill === 0 && rowOf(narrow, NEXT)?.seat < wide.seat
+          && rowOf(narrow, NEXT)?.seat >= 0,
+        JSON.stringify({ wide, narrow }),
       );
     } finally {
       await page.close();

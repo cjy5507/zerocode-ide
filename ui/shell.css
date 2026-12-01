@@ -24869,12 +24869,13 @@ button.integration-context-action:hover {
 /* 세션 행의 자식 디스클로저(1-g68b) — 실측 size-4 버튼, 셰브론은 icon--twist
  * 관용이 돈다. 조용한 것은 자리만 지킨다(형제의 점들이 한 줄에 서게). */
 .wt-agent-fold {
+  --wt-agent-fold-size: 16px;
   display: inline-flex;
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: var(--wt-agent-fold-size);
+  height: var(--wt-agent-fold-size);
   border-radius: var(--radius-xs);
   color: var(--ink-mist);
   transition:
@@ -24885,6 +24886,19 @@ button.integration-context-action:hover {
 .wt-agent-fold:hover {
   background: var(--row-hover);
   color: var(--ink-chalk);
+}
+
+/* A quiet seat only keeps the column — every row with no rows of its own has one, so a row under another stands a
+ * step in (t-140292). It is the first thing a row gives back when it runs out of room: at the narrowest sidebar it
+ * would otherwise push the row's state and clock out of the column (measured in the review: 14px at depth 1). It is
+ * drawn one gap wider and takes that gap back with its margin, so a seat that has given way leaves no gap behind
+ * either. And nothing is there to press, or to light up under the pointer. */
+.wt-agent-fold.is-quiet {
+  flex-shrink: 1;
+  min-width: 0;
+  width: calc(var(--wt-agent-fold-size) + var(--space-1));
+  margin-right: calc(-1 * var(--space-1));
+  pointer-events: none;
 }
 
 .wt-agent-fold .icon {
