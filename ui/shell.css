@@ -2979,20 +2979,31 @@ kbd {
   margin-right: 2px;
 }
 
-/* A coordinator's crew, one line under its row (2026-11-05, the familiar-frame
- * draft): 「워커 N · 상태 · 과업」. Quiet like the history line — it stands for
- * other panes — with the state in its own word and tone, and the count in the
- * row's ink so it reads as a name. */
+/* A coordinator's crew, a line a worker under its row (the familiar-frame
+ * draft of 2026-11-05 counted them on one line; each has its own since
+ * t-139200): 「이름 · 상태 · 과업」. Quiet like the history line — it stands for
+ * another pane — with the state in its own word and tone, and the worker's
+ * name in the row's ink. The name gives way first, so a long task never cuts
+ * the state's word off. */
 .wt-agent.is-crew {
   color: var(--ink-mist);
 }
 
-.wt-agent.is-crew .wt-agent-name {
-  color: var(--ink-chalk);
-  font-weight: 500;
+.wt-agent.is-crew .wt-agent-body {
+  display: flex;
+  align-items: center;
 }
 
-/* The words after the count — the crew's state and tasks, and the history
+.wt-agent.is-crew .wt-agent-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-chalk);
+  font-weight: 500;
+  text-overflow: ellipsis;
+}
+
+/* The words after the name — the worker's state and task, and the history
  * line's reclaim — follow it on the same line, a middle dot between. */
 .wt-agent-crew-mood,
 .wt-agent-crew-tasks,
@@ -3014,9 +3025,6 @@ kbd {
 }
 
 .wt-agent-crew-tasks {
-  flex: 0 1 auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
   font-family: var(--font-mono);
   font-size: var(--text-3xs);
 }

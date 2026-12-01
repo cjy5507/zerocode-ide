@@ -10808,10 +10808,11 @@ function worktreeAgentRows(path) {
     if (!buried) {
       const reclaimOf = inHistory ? finishedPaneReclaim(paneLedger.get(row.term) ?? null) : null;
       ordered.push({ ...row, depth, kids, kidsShown: shown, ...(reclaimOf?.word ? { reclaimOf } : {}) });
-      // A coordinator's workers, counted on one line under it (2026-11-05, `coordinatorCrew`).
-      // `held` is this card's own panes: a worker already standing here is not counted on the line again.
-      const crew = coordinatorCrew(row, held);
-      if (crew !== null) ordered.push({ ...row, depth: depth + 1, sub: null, kids: 0, kidsShown: false, crew });
+      // A coordinator's workers at panes elsewhere, a line each under it (`coordinatorCrew`). `held` is this card's
+      // own panes: a worker already standing here has its row and gets no line.
+      for (const crew of coordinatorCrew(row, held)) {
+        ordered.push({ ...row, depth: depth + 1, sub: null, kids: 0, kidsShown: false, crew });
+      }
     } else if (live) {
       ordered.push({
         ...row, depth, kids, kidsShown: shown,
@@ -11096,27 +11097,27 @@ function agentRowTipTail(row) {
   return parts.join(" · ");
 }
 
-/* A coordinator's crew (2026-11-05): the workers its run has seated, counted on one line under its row — how many,
- * the most pressing of their states and their tasks — so a coordinator reads with its workers although each works
- * in a checkout (and a card) of its own. A worker already standing in this card (`drawn`, the card's own rows) is
- * not counted again. Ordered by how much the person is wanted, the way the team view ranks a family. `null` for a
- * row that holds no seat or whose run has no worker at a pane elsewhere. */
+/* A coordinator's crew: the workers its run has seated at panes elsewhere, a line each under its row — the worker's
+ * name as its own row says it, its state and its task — so a coordinator reads with every worker it summoned
+ * although each works in a checkout (and a card) of its own (the person, 11-30: 「코디가 소환한 워커 밑으로
+ * 계층형으로 표시되야하는데」). They stood as one counted line, 「워커 N」 with the most pressing state (2026-11-05):
+ * which worker, and how the others were doing, took a press or a search for their cards. A worker already standing in
+ * this card (`drawn`, the card's own rows) has its row and gets no line. Ordered by how much the person is wanted,
+ * the way the team view ranks a family. Empty for a row that holds no seat or whose run has no worker elsewhere. */
 function coordinatorCrew(row, drawn = new Set()) {
-  if (row.sub || row.work || row.history || row.crew || typeof row.term !== "number") return null;
+  if (row.sub || row.work || row.history || row.crew || typeof row.term !== "number") return [];
   const seat = coordinatorSeats.find((one) => one.term === row.term && one.held);
-  if (!seat) return null;
-  const workers = [...paneLedger.entries()]
+  if (!seat) return [];
+  return [...paneLedger.entries()]
     .filter(([term, entry]) => term !== row.term && !drawn.has(term) && entry.run === seat.run && !entry.takenOver)
-    .map(([term, entry]) => ({ term, entry, mood: crewMood(term, entry) }))
+    .map(([term, entry]) => ({
+      term,
+      mood: crewMood(term, entry),
+      taskId: entry.taskId,
+      // Its name, read the way its own row reads it.
+      name: agentRowPrimary({ term, tab: tabOfTerm(term), agent: paneAgents.get(term) ?? null }, hookStates.get(term) ?? "working"),
+    }))
     .sort((a, b) => a.mood.rank - b.mood.rank || a.term - b.term);
-  if (workers.length === 0) return null;
-  return {
-    count: workers.length,
-    mood: workers[0].mood,
-    head: workers[0].term,
-    tasks: workers.map((one) => one.entry.taskId).filter(Boolean),
-    lines: workers.map((one) => [one.entry.taskId, one.entry.task?.trim(), one.mood.word].filter(Boolean).join(" · ")),
-  };
 }
 
 /* One worker's state on its coordinator's crew line, by how much the person is wanted: a question first, then a
@@ -11138,7 +11139,7 @@ function crewMood(term, entry) {
 }
 
 function crewSaid(crew) {
-  return crew ? `${crew.count}|${crew.mood.tone}|${crew.mood.word}|${crew.head}|${crew.tasks.join(",")}|${crew.lines.join("/")}` : "";
+  return crew ? `${crew.term}|${crew.mood.tone}|${crew.mood.word}|${crew.taskId}|${crew.name}` : "";
 }
 
 /* Where one finished pane stands with the window's reclaim (2026-11-05): a refused or unconfirmed close is 보류 with
@@ -12381,8 +12382,8 @@ function makeAgentRow(row, gutter = false) {
   // The tooltip stands BESIDE the row, off the list: below it, it stood over
   // the next agent's row (t-11827, "한 줄은 떠 있는 풍선말에 가려 있다").
   node.dataset.tipSide = "end";
-  // A coordinator's crew (2026-11-05, `coordinatorCrew`): 「워커 N · 상태 · 과업」 under its row. A press goes to the
-  // most pressing worker's pane, where that state is — the chevron says the line leads somewhere.
+  // One of a coordinator's workers at a pane elsewhere (`coordinatorCrew`): 「이름 · 상태 · 과업」 under the
+  // coordinator's row. A press goes to that worker's pane — the chevron says the line leads somewhere.
   if (row.crew) {
     node.dataset.crew = crewSaid(row.crew);
     node.dataset.depth = String(row.depth ?? 0);
@@ -12395,7 +12396,7 @@ function makeAgentRow(row, gutter = false) {
     body.className = "wt-agent-body";
     const name = document.createElement("span");
     name.className = "wt-agent-name";
-    name.textContent = t("agent.crew.count", "워커 {{count}}", { count: row.crew.count });
+    name.textContent = row.crew.name;
     const mood = document.createElement("span");
     mood.className = `wt-agent-crew-mood is-${row.crew.mood.tone}`;
     if (row.crew.mood.tone === "work") {
@@ -12406,22 +12407,21 @@ function makeAgentRow(row, gutter = false) {
     }
     mood.append(row.crew.mood.word);
     body.append(name, mood);
-    if (row.crew.tasks.length > 0) {
+    if (row.crew.taskId) {
       const tasks = document.createElement("span");
       tasks.className = "wt-agent-crew-tasks";
-      tasks.textContent = row.crew.tasks.length > 1
-        ? t("agent.crew.tasks", "{{first}} 외 {{more}}", { first: row.crew.tasks[0], more: row.crew.tasks.length - 1 })
-        : row.crew.tasks[0];
+      tasks.textContent = row.crew.taskId;
       body.appendChild(tasks);
     }
     node.append(fold, body);
-    const words = [t("agent.crew.tip", "이 코디가 띄운 워커 — 누르면 가장 급한 워커의 판으로 갑니다"), ...row.crew.lines].join("\n");
-    node.dataset.tip = words;
-    node.setAttribute("aria-label", [name.textContent, row.crew.mood.word, ...row.crew.tasks].join(" · "));
+    // The whole of what the line says, for a name the column cut short and for a reader that hears it.
+    const said = [row.crew.name, row.crew.mood.word, row.crew.taskId].filter(Boolean).join(" · ");
+    node.dataset.tip = [t("agent.crew.tip", "이 코디가 띄운 워커 — 누르면 이 워커의 판으로 갑니다"), said].join("\n");
+    node.setAttribute("aria-label", said);
     node.addEventListener("click", (event) => {
       event.stopPropagation();
-      const seat = tabOfTerm(row.crew.head);
-      void focusAgentPane(seat?.worktree ?? row.worktree, seat?.id ?? null, row.crew.head, paneAgents.get(row.crew.head) ?? null);
+      const seat = tabOfTerm(row.crew.term);
+      void focusAgentPane(seat?.worktree ?? row.worktree, seat?.id ?? null, row.crew.term, paneAgents.get(row.crew.term) ?? null);
     });
     return node;
   }

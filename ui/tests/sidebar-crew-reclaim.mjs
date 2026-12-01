@@ -7,7 +7,9 @@ import { ownedChildrenViolations } from "./sidebar-aria.mjs";
  * worker's second line, so a ledger change that only set `release_held` left 「회수 중」 standing and no test saw it.
  * The scene is a synthetic ledger built from the window's own roads (`hook:agent`, `ledger:changed` over
  * `ledger_agents` and `coordinator_seats`, `project_catalog`), with the sidebar at the 313px the draft is drawn at:
- *   ① a coordinator's crew line says 「워커 N · 상태 · t-…」, and a worker's second line its task and its coordinator;
+ *   ① a coordinator's crew is a line a worker under its row — 「과업 이름 · 상태 · t-…」, the most pressing first, each
+ *      press its own worker's pane, a long name giving way before the state's word (t-139200; they were one counted
+ *      line, 「워커 N」) — and a worker's second line says its task and its coordinator;
  *   ② a refused reclaim the ledger reports by `release_held` alone turns 「회수 중」 into 보류 — on the 「완료 N개」 line
  *      and on the coordinator's crew line;
  *   ③ the 「완료 N개」 line breaks its finished panes down — 「회수 중 2 · 보류 1」 — and, opened, each row says its own
@@ -30,6 +32,7 @@ const WORKER = 9902;
 const FINISHED = [9903, 9904, 9905];
 const RESTING = 9906;
 const SOLO = 9907;
+const SECOND = 9908;
 const PATHS = ["/r/main", "/r/w-a", "/r/solo"];
 const HELD_REASON = "입력칸에 사람 글자가 있어 판을 닫지 않음";
 
@@ -135,6 +138,27 @@ export async function standCrewReclaimScene(page) {
         inner: node.querySelectorAll('[role="button"], [tabindex]').length,
       };
     };
+    // Every worker's line under the coordinator, in the order they stand, with what a 313px column leaves of each.
+    window.__CREWS__ = (path) => [...(card(path)?.querySelectorAll(".wt-agent.is-crew") ?? [])].map((node) => {
+      const name = node.querySelector(".wt-agent-name");
+      const edge = node.querySelector(".wt-agent-body").getBoundingClientRect().right + 0.5;
+      const within = (selector) => {
+        const part = node.querySelector(selector);
+        return part ? part.getBoundingClientRect().right <= edge : false;
+      };
+      return {
+        name: name?.textContent ?? "",
+        clipped: name ? name.scrollWidth > name.clientWidth + 1 : false,
+        mood: node.querySelector(".wt-agent-crew-mood")?.textContent ?? "",
+        moodRead: within(".wt-agent-crew-mood"),
+        tasks: node.querySelector(".wt-agent-crew-tasks")?.textContent ?? "",
+        tasksRead: within(".wt-agent-crew-tasks"),
+        depth: Number(node.dataset.depth ?? 0),
+        aria: node.getAttribute("aria-label") ?? "",
+        tip: node.dataset.tip ?? "",
+        inner: node.querySelectorAll('[role="button"], [tabindex]').length,
+      };
+    });
     window.__ROW__ = (term) => {
       const node = document.querySelector(`.wt-agent[data-term="${term}"]:not(.is-history):not(.is-crew)`);
       if (!node) return null;
@@ -233,7 +257,7 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
       going: t("agent.reclaim.going", "회수 중"),
       held: t("agent.crew.held", "회수 보류"),
       lead: t("agent.crew.lead", "코디 {{name}}", { name: "검증까지 끝나면 main commit push" }),
-      crew: t("agent.crew.count", "워커 {{count}}", { count: 1 }),
+      asking: t("agent.crew.asking", "답 기다림"),
       working: bucketWord("working"),
       history3: t("board.historyShow", "완료 {{count}}개 펼치기", { count: 3 }),
       history1: t("board.historyShow", "완료 {{count}}개 펼치기", { count: 1 }),
@@ -242,15 +266,63 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
     /* ① — the crew line and the worker's second line. */
     const first = await page.evaluate(({ worker }) => ({ crew: window.__CREW__("/r/main"), worker: window.__ROW__(worker) }), { worker: WORKER });
     ok(
-      "a coordinator's crew line reads 「워커 1 · 작업 중 · t-9902」 under its row, as one button with nothing pressable inside",
-      first.crew?.name === words.crew && first.crew?.mood === words.working && first.crew?.tone === "work" &&
-        first.crew?.tasks === "t-9902" && first.crew?.inner === 0,
-      JSON.stringify(first.crew),
+      "a coordinator's worker at a pane elsewhere has a line under its row — 「워커 과업 · 작업 중 · t-9902」, the worker's name as its own row says it — as one button with nothing pressable inside",
+      first.crew?.name === "워커 과업" && first.crew?.name === first.worker?.name && first.crew?.mood === words.working &&
+        first.crew?.tone === "work" && first.crew?.tasks === "t-9902" && first.crew?.inner === 0,
+      JSON.stringify(first),
     );
     ok(
       "a worker at work says its task and its coordinator on its second line — 「t-9902 · 코디 …」 — and not its model",
       first.worker?.task === "t-9902" && first.worker?.lead === words.lead && first.worker?.model === null,
       JSON.stringify(first.worker),
+    );
+
+    /* ① — a second worker elsewhere: a line each, the one that asks first, each press its own pane. */
+    const two = await page.evaluate(async ({ second }) => {
+      const crewLines = () => document.querySelectorAll('.wt-agents[data-worktree-path="/r/main"] .wt-agent.is-crew');
+      const long = "끝까지 다 들어가지 않을 만큼 아주 긴 이름을 받은 둘째 워커의 과업";
+      tabs.push({ kind: "term", worktree: "/r/solo", id: `tab-${second}`, layout: { type: "leaf", term: second } });
+      paneAgents.set(second, "codex");
+      window.__TELL__("hook:agent", { term: second, state: "working", agent: "codex", session: `s-${second}`, model: "gpt-6-astra" });
+      window.__LEDGER__ = [...window.__LEDGER__, {
+        ...window.__LEDGER__[0], term: second, checkout: "/r/solo", worker: "w-b", task: long, task_id: "t-9908", asking: true,
+      }];
+      await window.__LEDGER_MOVED__(() => paneLedger.has(second) && crewLines().length === 2);
+      const lines = window.__CREWS__("/r/main");
+      const went = [];
+      const real = window.focusAgentPane;
+      window.focusAgentPane = (...args) => { went.push(args[2]); return Promise.resolve(); };
+      try {
+        for (const node of crewLines()) node.click();
+      } finally {
+        window.focusAgentPane = real;
+      }
+      // Back to the one worker elsewhere the checks below stand on.
+      tabs.splice(tabs.findIndex((tab) => tab.id === `tab-${second}`), 1);
+      paneAgents.delete(second);
+      window.__LEDGER__ = window.__LEDGER__.filter((row) => row.term !== second);
+      window.__TELL__("term:exited", { term: second });
+      await window.__LEDGER_MOVED__(() => !paneLedger.has(second) && crewLines().length === 1);
+      return { lines, went, long, left: window.__CREWS__("/r/main").map((line) => line.tasks) };
+    }, { second: SECOND });
+    ok(
+      "two workers elsewhere are two lines under the coordinator, one step in — the one that asks first, then the one at work — each saying its own name, state and task, where one counted line 「워커 2」 named only the most pressing",
+      two.lines.length === 2 && two.lines.every((line) => line.depth === 1 && line.inner === 0) &&
+        two.lines[0].name === two.long && two.lines[0].mood === words.asking && two.lines[0].tasks === "t-9908" &&
+        two.lines[1].name === "워커 과업" && two.lines[1].mood === words.working && two.lines[1].tasks === "t-9902",
+      JSON.stringify(two.lines),
+    );
+    ok(
+      "a name longer than the 313px column gives way first: it is cut with its whole words in the tooltip and the button's name, and the state's word and the task are still read",
+      two.lines[0].clipped && two.lines[0].moodRead && two.lines[0].tasksRead &&
+        two.lines[0].tip.includes(two.long) && two.lines[0].aria.includes(two.long) && two.lines[0].aria.includes(words.asking) &&
+        !two.lines[1].clipped && two.lines[1].moodRead && two.lines[1].tasksRead,
+      JSON.stringify(two.lines),
+    );
+    ok(
+      "a press on a worker's line goes to that worker's pane — each line its own — and the line of a worker whose pane ended is gone",
+      JSON.stringify(two.went) === JSON.stringify([SECOND, WORKER]) && JSON.stringify(two.left) === JSON.stringify(["t-9902"]),
+      JSON.stringify({ went: two.went, left: two.left }),
     );
 
     /* ② and ③ — a reason alone turns 회수 중 into 보류, and the line breaks the panes down. */
