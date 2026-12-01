@@ -84,28 +84,6 @@ pub fn steps(click_count: usize) -> Vec<Step> {
     plan
 }
 
-/// The click-state field for a step; 0 leaves it unset.
-#[must_use]
-pub const fn click_state(step: Step) -> i64 {
-    match step {
-        Step::Move => 0,
-        Step::ButtonDown { press_index } | Step::ButtonUp { press_index } => press_index as i64,
-    }
-}
-
-/// The one candidate a predicate picks, or `None` when it picks none or more
-/// than one — an ambiguous frame match must not choose a window.
-pub fn unique_window_candidate<C>(candidates: &[C], predicate: impl Fn(&C) -> bool) -> Option<&C> {
-    let mut found = None;
-    for candidate in candidates.iter().filter(|candidate| predicate(candidate)) {
-        if found.is_some() {
-            return None;
-        }
-        found = Some(candidate);
-    }
-    found
-}
-
 /// Deliver the plan. `observe` is asked before each press and after each
 /// release, and told which ([`Look`]); `make_event` builds the platform
 /// event for a step (it may fail, in which case nothing of that pair is
@@ -278,20 +256,6 @@ mod tests {
         );
         assert_eq!(steps(0), steps(1));
         assert_eq!(steps(usize::MAX).len(), 7);
-        assert_eq!(click_state(Step::Move), 0);
-        assert_eq!(click_state(Step::ButtonDown { press_index: 1 }), 1);
-        assert_eq!(click_state(Step::ButtonUp { press_index: 2 }), 2);
-    }
-
-    #[test]
-    fn an_ambiguous_window_frame_fallback_selects_nothing() {
-        let candidates = [(101, 7), (202, 7)];
-        assert!(unique_window_candidate(&candidates, |c| c.1 == 7).is_none());
-        assert!(unique_window_candidate(&candidates, |c| c.1 == 8).is_none());
-        assert_eq!(
-            unique_window_candidate(&candidates, |c| c.0 == 101),
-            Some(&(101, 7))
-        );
     }
 
     #[test]
