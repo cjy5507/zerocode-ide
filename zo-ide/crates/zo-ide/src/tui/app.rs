@@ -3043,6 +3043,7 @@ impl Ui {
                     // As the live echo does: the finished cell goes first.
                     self.close_segment();
                     self.flush_tool_cell();
+                    self.turn_tally = TurnTally::default();
                     self.said(&text);
                 }
                 ReplayItem::Assistant(text) => self.block(RenderBlock::TextDelta {
