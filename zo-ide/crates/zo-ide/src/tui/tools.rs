@@ -38,7 +38,7 @@
 //! `flush_active_cell()` 이 그것을 히스토리 셀로 넘긴다. 우리도 같다 —
 //! [`ToolGroup::lines`] 하나가 두 자리를 다 그린다.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::time::{Duration, Instant};
 
 use runtime::message_stream::{
@@ -145,6 +145,16 @@ impl ToolKind {
 
     const fn is_spawn(&self) -> bool {
         matches!(self, Self::Spawn { .. })
+    }
+
+    /// The unit counted by a consecutive run in the compact view. A
+    /// mixed list or a directory listing keeps its individual targets.
+    fn counted_exploration(&self) -> Option<(super::turns::StepKind, usize)> {
+        let Self::Explore(items) = self else { return None };
+        let kind = explored_kind(items.first()?);
+        (matches!(kind, super::turns::StepKind::Read | super::turns::StepKind::Search)
+            && items.iter().all(|item| explored_kind(item) == kind))
+            .then_some((kind, items.len()))
     }
 
     /// 도구 호출 preview 를 셀 종류로 옮긴다. 도구의 이름은 읽지 않는다 —
@@ -659,34 +669,6 @@ impl RetryKey {
         }
     }
 
-    /// Fallback retry identity built from a [`super::turns::Step`]'s visible
-    /// fields when the step was constructed directly (e.g. in unit tests).
-    #[must_use]
-    pub(super) fn from_step_fields(kind: super::turns::StepKind, verb: &str, target: &str) -> Self {
-        use super::turns::StepKind;
-        match kind {
-            StepKind::Read => {
-                let path = Self::normalize_read_path(target);
-                Self::hash_parts(1, &[&path])
-            }
-            StepKind::List => {
-                let norm = Self::normalize_path(target);
-                Self::hash_parts(2, &[&norm])
-            }
-            StepKind::Search => Self::hash_parts(3, &[target.trim()]),
-            StepKind::Run => {
-                let norm = Self::normalize_command(target);
-                Self::hash_parts(4, &[&norm])
-            }
-            // The same parts as `from_tool_kind` gives an edit with no print.
-            StepKind::Edit => {
-                let norm = Self::normalize_path(target);
-                Self::hash_parts(5, &[&norm, ""])
-            }
-            StepKind::Fetch => Self::hash_parts(8, &[super::strings::address_shown(target).trim()]),
-            StepKind::Other => Self::hash_parts(12, &[verb.trim(), target.trim()]),
-        }
-    }
 }
 
 /// 끝난 도구 호출의 결과.
@@ -786,6 +768,7 @@ impl Outcome {
 pub struct ToolCall {
     pub id: String,
     pub kind: ToolKind,
+    counted_at_start: Option<(super::turns::StepKind, usize)>,
     pub started: Instant,
     pub done: Option<Outcome>,
     /// How long the call ran, from its announce to its result.
@@ -794,14 +777,16 @@ pub struct ToolCall {
     /// cell's entries are made again every frame, and a call's rows change
     /// only when it ends, or — while it runs — only in their spinner.
     kept: RefCell<KeptCall>,
+    /// The preview the person actually saw, retained through completion.
+    preview: RefCell<Vec<String>>,
 }
 
 /// A call's steps once it ended, each with its row as last drawn, and the
 /// rows of its items while it runs.
 #[derive(Debug, Clone, Default)]
 struct KeptCall {
-    steps: Option<Vec<(std::rc::Rc<super::turns::Step>, std::rc::Rc<super::turns::KeptRow>)>>,
-    running: Vec<std::rc::Rc<super::turns::KeptRow>>,
+    steps: Option<Vec<(super::turns::Step, super::turns::KeptRow)>>,
+    running: Vec<super::turns::KeptRow>,
 }
 
 impl ToolCall {
@@ -809,21 +794,42 @@ impl ToolCall {
     pub fn new(id: String, kind: ToolKind) -> Self {
         Self {
             id,
+            counted_at_start: kind.counted_exploration(),
             kind,
             started: Instant::now(),
             done: None,
             took: None,
             kept: RefCell::default(),
+            preview: RefCell::default(),
         }
     }
 
-    /// The kept row of this running call's item `at` ([`KeptCall::running`]).
-    fn running_row(&self, at: usize) -> std::rc::Rc<super::turns::KeptRow> {
-        let mut kept = self.kept.borrow_mut();
-        while kept.running.len() <= at {
-            kept.running.push(std::rc::Rc::default());
+    /// Earlier lines keep their places. At the cap only the last preview
+    /// line follows output; a result snapshot cannot take any rows back.
+    fn update_preview(&self) {
+        let Some(tail) = runtime::live_output::snapshot(&self.id, LIVE_TAIL_BYTES) else { return };
+        let mut shown = self.preview.borrow_mut();
+        let fixed = shown.len().saturating_sub(1);
+        let stdout = runtime::live_output::sanitize_live_output(&tail.stdout_tail);
+        let stderr = runtime::live_output::sanitize_live_output(&tail.stderr_tail);
+        let mut lines = stdout.lines().chain(stderr.lines()).filter(|line| !line.trim().is_empty());
+        for slot in 0..LIVE_TAIL_ROWS {
+            let line = if slot + 1 == LIVE_TAIL_ROWS { lines.next_back() } else { lines.next() };
+            let Some(line) = line else { break };
+            if slot < fixed { continue; }
+            if slot == shown.len() {
+                shown.push(line.to_owned());
+            } else if shown[slot] != line {
+                line.clone_into(&mut shown[slot]);
+            }
         }
-        std::rc::Rc::clone(&kept.running[at])
+    }
+
+    pub(super) fn complete(&mut self, outcome: Outcome, kind: Option<ToolKind>) {
+        if let Some(kind) = kind { self.kind = kind; }
+        self.took = Some(self.started.elapsed());
+        self.done = Some(outcome);
+        *self.kept.get_mut() = KeptCall::default();
     }
 
     fn succeeded(&self) -> bool {
@@ -833,6 +839,17 @@ impl ToolCall {
     fn failed(&self) -> bool {
         self.done.as_ref().is_some_and(|done| !done.ok)
     }
+}
+
+/// Facts shared by a row of consecutive reads or searches. Cached between
+/// tool events so repainting the spinner does not visit the finished calls.
+#[derive(Debug)]
+struct ExplorationCount {
+    kind: super::turns::StepKind,
+    total: usize,
+    succeeded: usize,
+    first_failure: Option<usize>,
+    running: Option<usize>,
 }
 
 /// 한 자리(뷰포트의 활성 셀 / 히스토리의 한 셀)를 차지하는 도구 호출 묶음 —
@@ -845,12 +862,14 @@ pub struct ToolGroup {
     /// its rendered lines; mutations clear this cache below. Keyed by call id:
     /// a group holds several edits.
     diff_cache: RefCell<Vec<(String, usize, Vec<Line>)>>,
+    counted_row: super::turns::KeptRow,
+    count: OnceCell<Option<ExplorationCount>>,
 }
 
 impl ToolGroup {
     #[must_use]
     pub fn new(call: ToolCall) -> Self {
-        Self { calls: vec![call], diff_cache: RefCell::default() }
+        Self { calls: vec![call], ..Self::default() }
     }
 
     #[must_use]
@@ -864,26 +883,6 @@ impl ToolGroup {
         self.calls.len()
     }
 
-    /// How many steps this cell contributes to `Working · N steps`, skipping
-    /// transient calls unless they failed and counting each item inside a
-    /// batched `Explore` call so the count matches the folded steps.
-    #[must_use]
-    pub(super) fn step_count_with(&self, stays_a_step: impl Fn(&str) -> bool) -> usize {
-        self.calls
-            .iter()
-            .map(|call| {
-                let failed = call.done.as_ref().is_some_and(|done| !done.ok);
-                if !failed && !stays_a_step(&call.id) {
-                    return 0;
-                }
-                match &call.kind {
-                    ToolKind::Explore(items) => items.len(),
-                    _ => 1,
-                }
-            })
-            .sum()
-    }
-
     /// Stable call ids represented by this cell.
     pub(super) fn call_ids(&self) -> impl Iterator<Item = &str> {
         self.calls.iter().map(|call| call.id.as_str())
@@ -893,6 +892,10 @@ impl ToolGroup {
     #[must_use]
     pub(super) fn contains_call(&self, id: &str) -> bool {
         self.calls.iter().any(|call| call.id == id)
+    }
+
+    pub(super) fn has_result(&self, id: &str) -> bool {
+        self.calls.iter().any(|call| call.id == id && call.done.is_some())
     }
 
     /// 아직 도는 호출이 있는가 — codex `ExecCell::is_active`.
@@ -919,9 +922,9 @@ impl ToolGroup {
         !self.calls.is_empty() && self.calls.iter().all(|call| call.kind.is_spawn())
     }
 
-    /// The cell's finished calls as the `turns` view folds them
-    /// ([`super::turns`]): what each did, to what, and how it ended.
+    /// Finished call summaries in announcement order.
     #[must_use]
+    #[cfg(test)]
     pub(super) fn steps(&self) -> Vec<super::turns::Step> {
         self.calls.iter().flat_map(Self::call_steps).collect()
     }
@@ -930,128 +933,146 @@ impl ToolGroup {
     /// layout while live instead of switching to full-width `tool_row` grammar.
     #[must_use]
     pub(super) fn uses_turns_live_rows(&self) -> bool {
-        !self.calls.is_empty()
-            && !self.is_spawning()
-            && !self
-                .calls
-                .iter()
-                .any(|call| matches!(call.kind, ToolKind::Plan(_) | ToolKind::AgentResult { .. }))
+        // Only reads of the same kind or parallel spawns share a compact
+        // cell; specialized cards therefore never mix with ordinary calls.
+        self.calls.first().is_some_and(|call| !matches!(call.kind,
+            ToolKind::Spawn { .. } | ToolKind::Plan(_) | ToolKind::AgentResult { .. }))
     }
 
-    /// Render every call in this group (finished and still running) in the
-    /// `turns` view's unified indented step grammar so calls never jump or
-    /// split across two formats mid-turn.
-    #[cfg(test)]
-    #[must_use]
-    pub(super) fn turns_live_rows(
-        &self,
-        width: usize,
-        elapsed: Duration,
-        hangs: bool,
-    ) -> Vec<Line> {
-        let entries = self.turns_live_entries(width, elapsed);
-        super::turns::render_live_entries(&entries, width, hangs, None)
+    /// Join adjacent reads or searches at announcement. Once a failure is
+    /// visible, the next call gets a new row, including a retry of that call.
+    pub(super) fn accepts_turn_call(&self, kind: &ToolKind) -> bool {
+        if self.calls.first().is_some_and(|call| call.kind.is_spawn()) {
+            return self.accepts(kind);
+        }
+        self.exploration_count().is_some_and(|count| count.first_failure.is_none()
+            && kind.counted_exploration().is_some_and(|(next, _)| next == count.kind))
     }
 
-    /// Build the ordered list of [`super::turns::LiveEntry`] items for this
-    /// group once so the caller can read its total row count and render within
-    /// a budget without repeating live output snapshots.
-    #[must_use]
-    pub(super) fn turns_live_entries(
-        &self,
-        width: usize,
-        elapsed: Duration,
-    ) -> Vec<super::turns::LiveEntry> {
-        use super::turns::{LiveEntry, StepKind};
-        let mut entries = Vec::new();
+    pub(super) fn can_extend_count(&self) -> bool {
+        self.exploration_count().is_some_and(|count| count.first_failure.is_none())
+    }
+
+    pub(super) fn turns_live_rows(&self, width: usize, elapsed: Duration, hangs: bool) -> Vec<Line> {
+        if let Some(row) = self.counted_row(width, elapsed, hangs) {
+            return vec![row];
+        }
+        let mut rows = Vec::new();
+        let glyphs = super::style::glyphs();
         for call in &self.calls {
             if call.done.is_some() {
                 let mut kept = call.kept.borrow_mut();
                 let steps = kept.steps.get_or_insert_with(|| {
-                    Self::call_steps(call).into_iter().map(|step| (std::rc::Rc::new(step), std::rc::Rc::default())).collect()
+                    Self::call_steps(call).into_iter().map(|step| (step, super::turns::KeptRow::default())).collect()
                 });
-                entries.extend(
-                    steps.iter().map(|(step, row)| LiveEntry::Step(std::rc::Rc::clone(step), std::rc::Rc::clone(row))),
-                );
-                continue;
+                for (step, cache) in steps {
+                    let lead = if hangs || !rows.is_empty() { glyphs.result_rest } else { glyphs.result_first };
+                    let key = (width, lead, super::theme::revision(), super::ground::current());
+                    rows.push(super::turns::cached_row(cache, key, None, || super::turns::completed_row(step, lead, width)));
+                }
+            } else {
+                self.push_running_rows(call, width, elapsed, &mut rows);
             }
-            let glyph = self.row_glyph(call, elapsed);
-            match &call.kind {
-                ToolKind::Command { command, .. } => {
-                    let (target, note) = turns_command_target(command);
-                    let under = format!("{}{LIVE_TAIL_BAR}", super::style::glyphs().result_rest);
-                    entries.push(LiveEntry::Running {
-                        spinner: glyph,
-                        verb: super::strings::TOOL_RUN.to_string(),
-                        target,
-                        kind: StepKind::Run,
-                        note,
-                        tail: live_tail_with_prefix(&call.id, &under, width),
-                        kept: call.running_row(0),
-                    });
+            if matches!(call.kind, ToolKind::Command { .. }) || !call.preview.borrow().is_empty() {
+                if call.done.is_none() {
+                    call.update_preview();
                 }
-                ToolKind::Explore(items) => {
-                    for (at, item) in items.iter().enumerate() {
-                        let (verb, target) = explored_target(item);
-                        entries.push(LiveEntry::Running {
-                            spinner: glyph.clone(),
-                            verb: verb.to_string(),
-                            target: plain_text(&target),
-                            kind: explored_kind(item),
-                            note: None,
-                            tail: Vec::new(),
-                            kept: call.running_row(at),
-                        });
-                    }
-                }
-                ToolKind::Edit { path, .. } => {
-                    entries.push(LiveEntry::Running {
-                        spinner: glyph,
-                        verb: super::strings::TOOL_EDIT.to_string(),
-                        target: shown_path(path),
-                        kind: StepKind::Edit,
-                        note: None,
-                        tail: Vec::new(),
-                        kept: call.running_row(0),
-                    });
-                }
-                ToolKind::WebSearch { detail } => {
-                    entries.push(LiveEntry::Running {
-                        spinner: glyph,
-                        verb: super::strings::TOOL_SEARCH.to_string(),
-                        target: plain_text(&web_search_target(detail)),
-                        kind: StepKind::Search,
-                        note: None,
-                        tail: Vec::new(),
-                        kept: call.running_row(0),
-                    });
-                }
-                ToolKind::WebFetch { url } => {
-                    entries.push(LiveEntry::Running {
-                        spinner: glyph,
-                        verb: super::strings::TOOL_FETCH.to_string(),
-                        target: super::strings::address_shown(url).to_string(),
-                        kind: StepKind::Fetch,
-                        note: None,
-                        tail: Vec::new(),
-                        kept: call.running_row(0),
-                    });
-                }
-                ToolKind::Call { name, detail } => {
-                    entries.push(LiveEntry::Running {
-                        spinner: glyph,
-                        verb: super::strings::mcp_name_shown(name),
-                        target: detail.clone(),
-                        kind: StepKind::Other,
-                        note: None,
-                        tail: Vec::new(),
-                        kept: call.running_row(0),
-                    });
-                }
-                ToolKind::Spawn { .. } | ToolKind::Plan(_) | ToolKind::AgentResult { .. } => {}
+                rows.extend(call.preview.borrow().iter().map(|text| {
+                    Line::new(vec![Span::dim(glyphs.result_rest), Span::dim(LIVE_TAIL_BAR), Span::dim(text.as_str())]).truncated(width)
+                }));
             }
         }
-        entries
+        rows
+    }
+
+    fn push_running_rows(&self, call: &ToolCall, width: usize, elapsed: Duration, rows: &mut Vec<Line>) {
+        use super::turns::{cached_row, running_step_row, StepKind};
+        let spinner = self.row_glyph(call, elapsed);
+        let key = (width, "", super::theme::revision(), super::ground::current());
+        let count = match &call.kind { ToolKind::Explore(items) => items.len(), _ => 1 };
+        let mut kept = call.kept.borrow_mut();
+        kept.running.resize_with(count, super::turns::KeptRow::default);
+        for (at, cache) in kept.running.iter().enumerate() {
+            rows.push(cached_row(cache, key, Some(&spinner), || {
+                let (verb, target, kind, note) = match &call.kind {
+                    ToolKind::Command { command, .. } => {
+                        let (target, note) = turns_command_target(command);
+                        (super::strings::TOOL_RUN, target, StepKind::Run, note)
+                    }
+                    ToolKind::Explore(items) => {
+                        let (verb, target) = explored_target(&items[at]);
+                        (verb, plain_text(&target), explored_kind(&items[at]), None)
+                    }
+                    ToolKind::Edit { path, .. } => (super::strings::TOOL_EDIT, shown_path(path), StepKind::Edit, None),
+                    ToolKind::WebSearch { detail } => (super::strings::TOOL_SEARCH, plain_text(&web_search_target(detail)), StepKind::Search, None),
+                    ToolKind::WebFetch { url } => (super::strings::TOOL_FETCH, super::strings::address_shown(url).to_string(), StepKind::Fetch, None),
+                    ToolKind::Call { name, detail } => return running_step_row(spinner.clone(), &super::strings::mcp_name_shown(name), detail, StepKind::Other, None, width),
+                    ToolKind::Spawn { .. } | ToolKind::Plan(_) | ToolKind::AgentResult { .. } => unreachable!("specialized cell"),
+                };
+                running_step_row(spinner.clone(), verb, &target, kind, note.as_deref(), width)
+            }));
+        }
+    }
+
+    fn exploration_count(&self) -> Option<&ExplorationCount> {
+        self.count.get_or_init(|| {
+            let (kind, _) = self.calls.first()?.counted_at_start?;
+            let mut count = ExplorationCount { kind, total: 0, succeeded: 0, first_failure: None, running: None };
+            for (at, call) in self.calls.iter().enumerate() {
+                let (next, items) = call.counted_at_start?;
+                if next != kind { return None; }
+                count.total += items;
+                match &call.done {
+                    Some(outcome) if outcome.ok => count.succeeded += items,
+                    Some(_) => { count.first_failure.get_or_insert(at); }
+                    None => { count.running.get_or_insert(at); }
+                }
+            }
+            Some(count)
+        }).as_ref()
+    }
+
+    fn counted_row(&self, width: usize, elapsed: Duration, hangs: bool) -> Option<Line> {
+        let count = self.exploration_count().filter(|count| count.total > 1)?;
+        let glyphs = super::style::glyphs();
+        let lead = if hangs { glyphs.result_rest } else { glyphs.result_first };
+        let spinner = count.running.map(|at| self.row_glyph(&self.calls[at], elapsed));
+        let key = (width, lead, super::theme::revision(), super::ground::current());
+        Some(super::turns::cached_row(&self.counted_row, key, spinner.as_ref(), || {
+            let (verb, unit) = match count.kind {
+                super::turns::StepKind::Read => (super::strings::TOOL_READ, super::strings::COUNTED_FILES),
+                _ => (super::strings::TOOL_SEARCH, super::strings::COUNTED_PATTERNS),
+            };
+            let mut spans = match spinner.as_ref() {
+                Some(spinner) => vec![Span::raw(" ".repeat(glyphs.result_first.len() - glyphs.result_first.trim_start().len())),
+                                     spinner.clone(), Span::raw(" ")],
+                None => vec![Span::dim(lead)],
+            };
+            spans.push(Span::bold(verb));
+            if let Some(failed) = count.first_failure.map(|at| &self.calls[at]) {
+                spans.push(Span::dim(format!(" {} of {} · ", count.succeeded, count.total)));
+                if let Some(step) = Self::call_steps(failed).first() {
+                    let outcome = step.failure.as_deref().unwrap_or(super::strings::TOOL_FAILED_RESULT);
+                    let mut detail = outcome.to_owned();
+                    if let Some(why) = step.error.as_deref().filter(|why| *why != outcome) {
+                        detail.push_str("  ");
+                        detail.push_str(why);
+                    }
+                    const CAUSE_SEPARATOR: &str = ": ";
+                    let remaining = width.saturating_sub(spans.iter().map(Span::width).sum::<usize>() + CAUSE_SEPARATOR.len());
+                    let target_width = super::ansi::str_width(&step.target).min(remaining / 2);
+                    let detail = Line::new(vec![Span::new(detail, step.failure_style())]).truncated(remaining - target_width);
+                    let target_room = remaining.saturating_sub(detail.width()).max(1);
+                    let target = Line::new(vec![Span::new(step.target.clone(), Style::new().fg(super::palette::FILE_NAME))]);
+                    spans.extend(target.truncated(target_room).spans);
+                    spans.push(Span::dim(CAUSE_SEPARATOR));
+                    spans.extend(detail.spans);
+                }
+            } else {
+                spans.push(Span::dim(format!(" {} {unit}", count.total)));
+            }
+            Line::new(spans).truncated(width)
+        }))
     }
 
     fn call_steps(call: &ToolCall) -> Vec<super::turns::Step> {
@@ -1064,8 +1085,7 @@ impl ToolGroup {
         let failure = (!done.ok)
             .then(|| failure_result(done).iter().map(|span| span.text.as_str()).collect::<String>());
         let error = first_failure_reason(done, &call.kind);
-        let default_key = RetryKey::from_tool_kind(&call.kind);
-        let step = |kind: StepKind, verb: &str, target: String, retry_key: Option<RetryKey>| Step {
+        let step = |kind: StepKind, verb: &str, target: String| Step {
             kind,
             verb: verb.to_string(),
             target,
@@ -1073,11 +1093,9 @@ impl ToolGroup {
             ok: done.ok,
             declined: done.declined,
             outcome: Some(outcome_kind),
-            retry_key,
             failure: failure.clone(),
             error: error.clone(),
             result: None,
-            started: call.started,
             took: call.took,
         };
         let with_result = |mut s: Step, result: Vec<Span>| {
@@ -1087,13 +1105,13 @@ impl ToolGroup {
         match &call.kind {
             ToolKind::Command { command, .. } => {
                 let (target, _) = turns_command_target(command);
-                vec![with_result(step(StepKind::Run, TOOL_RUN, target, default_key), command_result(done))]
+                vec![with_result(step(StepKind::Run, TOOL_RUN, target), command_result(done))]
             }
             ToolKind::Explore(items) => items
                 .iter()
                 .map(|item| {
                     let (verb, target) = explored_target(item);
-                    let row = step(explored_kind(item), verb, plain_text(&target), Some(RetryKey::from_explored(item)));
+                    let row = step(explored_kind(item), verb, plain_text(&target));
                     with_result(row, explored_result(item, done))
                 })
                 .collect(),
@@ -1105,25 +1123,25 @@ impl ToolGroup {
                     _ => TOOL_EDIT,
                 });
                 let target = change.map_or_else(|| shown_path(path), Change::display_path);
-                let mut edit = step(StepKind::Edit, verb, target, default_key);
+                let mut edit = step(StepKind::Edit, verb, target);
                 edit.change = change.map(|c| (c.added, c.removed));
                 vec![edit]
             }
-            ToolKind::Plan(_) => vec![step(StepKind::Other, super::strings::STEP_PLAN, String::new(), default_key)],
+            ToolKind::Plan(_) => vec![step(StepKind::Other, super::strings::STEP_PLAN, String::new())],
             ToolKind::WebSearch { detail } => {
                 let target = plain_text(&web_search_target(detail));
-                vec![with_result(step(StepKind::Search, TOOL_SEARCH, target, default_key), web_result(done))]
+                vec![with_result(step(StepKind::Search, TOOL_SEARCH, target), web_result(done))]
             }
             ToolKind::WebFetch { url } => {
                 let target = super::strings::address_shown(url).to_string();
-                vec![with_result(step(StepKind::Fetch, TOOL_FETCH, target, default_key), web_result(done))]
+                vec![with_result(step(StepKind::Fetch, TOOL_FETCH, target), web_result(done))]
             }
-            ToolKind::Spawn { label, .. } => vec![step(StepKind::Other, TOOL_SPAWN, label.clone(), default_key)],
+            ToolKind::Spawn { label, .. } => vec![step(StepKind::Other, TOOL_SPAWN, label.clone())],
             ToolKind::AgentResult { label, .. } => {
-                vec![step(StepKind::Other, super::strings::STEP_AGENT, label.clone(), default_key)]
+                vec![step(StepKind::Other, super::strings::STEP_AGENT, label.clone())]
             }
             ToolKind::Call { name, detail } => {
-                vec![step(StepKind::Other, &super::strings::mcp_name_shown(name), detail.clone(), default_key)]
+                vec![step(StepKind::Other, &super::strings::mcp_name_shown(name), detail.clone())]
             }
         }
     }
@@ -1246,9 +1264,15 @@ impl ToolGroup {
         changed
     }
 
+    fn invalidate_rows(&mut self) {
+        self.diff_cache.get_mut().clear();
+        *self.counted_row.get_mut() = None;
+        let _ = self.count.take();
+    }
+
     pub fn push(&mut self, call: ToolCall) {
         self.calls.push(call);
-        self.diff_cache.get_mut().clear();
+        self.invalidate_rows();
     }
 
     /// 결과를 붙인다. 그 id 의 호출이 없으면 거짓 — codex 도
@@ -1263,7 +1287,7 @@ impl ToolGroup {
             return false;
         };
         self.calls.remove(index);
-        self.diff_cache.get_mut().clear();
+        self.invalidate_rows();
         true
     }
 
@@ -1276,14 +1300,8 @@ impl ToolGroup {
         let Some(call) = self.calls.iter_mut().rev().find(|call| call.id == id) else {
             return false;
         };
-        if let Some(kind) = kind {
-            call.kind = kind;
-        }
-        call.took = Some(call.started.elapsed());
-        call.done = Some(outcome);
-        // A call's rows are kept for how it ended: a second result redraws them.
-        *call.kept.get_mut() = KeptCall::default();
-        self.diff_cache.get_mut().clear();
+        call.complete(outcome, kind);
+        self.invalidate_rows();
         true
     }
 
@@ -1318,7 +1336,7 @@ impl ToolGroup {
             }
         }
         if !interrupted.is_empty() {
-            self.diff_cache.get_mut().clear();
+            self.invalidate_rows();
         }
         interrupted
     }
@@ -2925,14 +2943,29 @@ mod tests {
     /// A step built from its row's fields and one built from its call name
     /// the same edit with the same key, so a retry matches across the two.
     #[test]
-    fn an_edit_step_and_its_call_share_one_retry_key() {
-        use super::RetryKey;
-        use super::super::turns::StepKind;
-        assert_eq!(
-            RetryKey::from_step_fields(StepKind::Edit, "Edit", "src/a.rs"),
-            RetryKey::from_tool_kind(&ToolKind::Edit { path: "src/a.rs".into(), writes: None }).expect("an edit has a key"),
-        );
+    fn consecutive_searches_share_their_row_at_announcement() {
+        let search = |id: &str| ToolCall::new(id.into(), ToolKind::Explore(vec![Explored::Search {
+            query: id.into(), path: None,
+        }]));
+        let mut group = ToolGroup::new(search("alpha"));
+        assert!(group.complete("alpha", ok("src/lib.rs:1:alpha")));
+        assert!(group.accepts_turn_call(&search("beta").kind));
+        group.push(search("beta"));
+        for done in [false, true] {
+            if done { assert!(group.complete("beta", ok("src/lib.rs:2:beta"))); }
+            let rows = group.turns_live_rows(80, Duration::ZERO, false);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].plain().ends_with("Search 2 patterns"), "{rows:?}");
+        }
+        assert!(!group.accepts_turn_call(&read("r", "lib.rs").kind));
     }
+
+    #[test]
+    fn edit_retries_use_the_normalized_target() {
+        let edit = |path: &str| super::RetryKey::from_tool_kind(&ToolKind::Edit { path: path.into(), writes: None });
+        assert_eq!(edit("src/a.rs"), edit("./src/a.rs"));
+        assert_ne!(edit("src/a.rs"), edit("src/b.rs"));
+}
 
     #[test]
     fn edits_and_other_tools_never_join_a_group() {
@@ -4552,17 +4585,4 @@ mod row_tests {
         drop(handle);
     }
 
-    #[test]
-    fn step_count_with_skips_transient_calls_unless_failed() {
-        let mut group = ToolGroup::new(ToolCall::new(
-            "ts".to_string(),
-            ToolKind::Call { name: "ToolSearch".to_string(), detail: "select:WebFetch".to_string() },
-        ));
-        assert_eq!(group.step_count_with(|id| id != "ts"), 0);
-        assert!(group.complete(
-            "ts",
-            Outcome { ok: false, declined: false, not_run: false, output: "no match".to_string(), stderr: String::new(), change: None, exit_code: None }
-        ));
-        assert_eq!(group.step_count_with(|id| id != "ts"), 1);
-    }
 }

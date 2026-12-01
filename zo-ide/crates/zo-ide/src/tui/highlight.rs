@@ -442,11 +442,7 @@ pub(crate) fn kept_commands() -> usize {
 
 /// The most commands one screen shows: the `turns` view's rows of work and
 /// the runs its fold names, or the calls of the full view's one open cell.
-const COMMANDS_SHOWN: usize = if super::turns::COMMANDS_SHOWN > super::tools::MAX_GROUPED_CALLS {
-    super::turns::COMMANDS_SHOWN
-} else {
-    super::tools::MAX_GROUPED_CALLS
-};
+const COMMANDS_SHOWN: usize = super::tools::MAX_GROUPED_CALLS;
 
 /// What a command was parsed into, for the theme revision, the ground and the
 /// look it was parsed under.

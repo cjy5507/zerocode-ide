@@ -23,23 +23,15 @@ pub const START_CONTINUE: &str = "Continue a conversation";
 pub const START_TIPS: [(&str, &str); 4] =
     [("/", "commands"), ("@", "files"), ("shift+tab", "permissions"), ("?", "shortcuts")];
 
-/// The `turns` view's folded cell: `⏺ Worked for 8s · 7 steps`, and the words
-/// its rows open with.
-pub const WORKED: &str = "Worked";
-pub const WORKED_FOR: &str = "Worked for";
-pub const RAN: &str = "Ran";
-pub const EDITED: &str = "Edited";
-pub const CREATED: &str = "Created";
-pub const DELETED: &str = "Deleted";
-/// The key that turns the conversation between its two views, and what the
-/// folded cell says of it.
 /// A plan update and a helper's report, as the fold counts them.
 pub const STEP_PLAN: &str = "Plan";
 pub const STEP_AGENT: &str = "Agent";
+pub const COUNTED_FILES: &str = "files";
+pub const COUNTED_PATTERNS: &str = "patterns";
 pub const KEY_VIEW: &str = "ctrl+o";
 pub const TO_EXPAND: &str = " to expand";
-pub const VIEW_TURNS: &str = "turns view · each turn's work is folded · ctrl+o shows every step";
-pub const VIEW_FULL: &str = "full view · every step has its row · ctrl+o folds the turns";
+pub const VIEW_TURNS: &str = "turns view · work stays under each message · ctrl+o shows details";
+pub const VIEW_FULL: &str = "full view · every step has its row · ctrl+o shows the compact view";
 
 /// Before the checks named on the row a turn ends on.
 pub const VERIFIED_BY: &str = "verified by";
@@ -273,12 +265,6 @@ pub fn command_more_lines(more: usize) -> String {
 /// After a command's first line that leaves a quote or a pipe open: the line
 /// shown is not the whole command.
 pub const COMMAND_CONTINUES: &str = " …";
-/// The first row of a turn's work in the viewport when not all of it fits:
-/// how many rows of it stand above the ones shown ([`super::turns`]).
-#[must_use]
-pub fn earlier_rows(earlier: usize) -> String {
-    format!("… {earlier} earlier")
-}
 /// The header of a message a peer agent sent with `SendMessage`.
 pub const PEER_MESSAGE: &str = "Message";
 

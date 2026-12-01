@@ -319,9 +319,7 @@ fn running_words(kind: ToolKind) -> String {
 fn ended_words(kind: ToolKind) -> String {
     let mut group = ToolGroup::new(ToolCall::new("a".to_string(), kind));
     assert!(group.complete("a", finished("")));
-    let mut fold = super::turns::TurnFold::default();
-    fold.take_steps(group.steps());
-    let row = fold.live_rows(100, 16)[0].plain();
+    let row = group.turns_live_rows(100, Duration::ZERO, false)[0].plain();
     let words = row.strip_prefix("  ⎿ ").unwrap_or_else(|| panic!("a step opens hung under the mark: {row:?}"));
     // What the call brought back follows its words after two spaces.
     words.split("  ").next().unwrap_or_default().trim_end().to_string()
@@ -369,93 +367,26 @@ fn a_call_reads_the_same_while_it_runs_and_after_it_ends() {
 /// body), and the second's steps among the model's lines, the search quoted.
 #[test]
 fn the_screens_two_turns_are_drawn_again_in_one_vocabulary() {
-    use std::time::Instant;
-
-    use super::turns::{cell, Step, StepKind, TurnFold};
-
-    if !style::in_fresh_run(&path("the_screens_two_turns_are_drawn_again_in_one_vocabulary")) {
-        return;
-    }
+    if !style::in_fresh_run(&path("the_screens_two_turns_are_drawn_again_in_one_vocabulary")) { return; }
     style::init(&Preferences::default());
-    let now = Instant::now();
-    let step = |kind, verb: &str, target: &str| Step {
-        kind,
-        verb: verb.to_string(),
-        target: target.to_string(),
-        change: None,
-        ok: true,
-        declined: false,
-        outcome: None,
-        retry_key: None,
-        failure: None,
-        error: None,
-        result: None,
-        started: now.checked_sub(Duration::from_secs(39)).unwrap_or(now),
-        took: None,
-    };
-    let steps = vec![
-        step(StepKind::Read, "Read", "a.md"),
-        step(StepKind::Read, "Read", "b.md"),
-        step(StepKind::Read, "Read", "c.md"),
-        step(StepKind::Run, "Run", "ls -la"),
-        step(StepKind::Run, "Run", "ls -d crates/* zo-ide/crates/* ui/*"),
-    ];
-    let rows = plain(&cell(&steps, 80, now));
-    assert_eq!(
-        rows,
-        [
-            "",
-            "⏺ Worked for 39s · 5 steps                                      ctrl+o to expand",
-            "  ⎿ Read 3 files",
-            "    Ran ls -la",
-            "    Ran ls -d crates/* zo-ide/crates/* ui/*",
-        ]
-    );
-
-    let mut fold = TurnFold::default();
-    let said = |fold: &mut TurnFold, words: &str| {
-        assert!(fold.take_text(vec![Line::from_text(format!("⏺ {words}"))]).is_none());
-        fold.text_closed();
-        fold.preamble_joins_the_work();
-    };
-    // The steps come from finished calls, as the screen's did.
-    let found = |query: &str, path: Option<&str>| {
-        let mut group = ToolGroup::new(ToolCall::new(
-            "a".to_string(),
-            ToolKind::Explore(vec![Explored::Search { query: query.to_string(), path: path.map(str::to_string) }]),
-        ));
-        assert!(group.complete("a", finished("")));
-        group.steps()
-    };
-    let query = "끝났다고 하기 전에 확인했는가";
-    said(&mut fold, "프로젝트 내 규칙을 확인하기 위해 설정을 봅니다");
-    fold.take_steps(found(query, Some(".zo")));
-    said(&mut fold, "판단 기준이 정의된 위치를 찾습니다");
-    fold.take_steps(found(query, None));
-    let wide = plain(&fold.live_rows(80, 16));
-    assert_eq!(
-        wide,
-        [
-            "⏺ 프로젝트 내 규칙을 확인하기 위해 설정을 봅니다",
-            "  ⎿ Search(\"끝났다고 하기 전에 확인했는가\" in .zo)  no matches",
-            "",
-            "⏺ 판단 기준이 정의된 위치를 찾습니다",
-            "  ⎿ Search(\"끝났다고 하기 전에 확인했는가\")  no matches",
-        ]
-    );
-    // On a pane 40 columns wide a full-width (two-column) query is cut at the
-    // edge by columns, not by characters: no row is wider than the pane.
-    for row in fold.live_rows(40, 16) {
-        assert!(row.width() <= 40, "{:?} is {} columns", row.plain(), row.width());
+    let mut group = read_row("a.md");
+    for (id, file) in [("b", "b.md"), ("c", "c.md")] {
+        let call = ToolCall::new(id.into(), ToolKind::Explore(vec![Explored::Read { name: file.into() }]));
+        assert!(group.accepts_turn_call(&call.kind));
+        group.push(call);
     }
-    let running = ToolGroup::new(ToolCall::new(
-        "a".to_string(),
-        ToolKind::Explore(vec![Explored::Search { query: query.to_string(), path: Some("/work/.zo".to_string()) }]),
-    ));
-    for width in [40, 60] {
-        for row in running.lines(width, Duration::ZERO) {
-            assert!(row.width() <= width, "{:?} is {} columns", row.plain(), row.width());
-        }
+    assert_eq!(group.turns_live_rows(80, Duration::ZERO, false).len(), 1);
+    assert!(group.turns_live_rows(80, Duration::ZERO, false)[0].plain().ends_with("Read 3 files"));
+    let search = ToolKind::Explore(vec![Explored::Search { query: "끝났다고 하기 전에 확인했는가".into(), path: Some(".zo".into()) }]);
+    assert!(!group.accepts_turn_call(&search));
+    let mut search = ToolGroup::new(ToolCall::new("s".into(), search));
+    let wide = search.turns_live_rows(80, Duration::ZERO, false)[0].plain();
+    assert!(wide.contains("Search(\"끝났다고 하기 전에 확인했는가\" in .zo)"), "{wide}");
+    assert!(search.complete("s", finished("")));
+    for width in [40, 60, 80] {
+        let rows = search.turns_live_rows(width, Duration::ZERO, false);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].width() <= width && rows[0].plain().ends_with("no matches"));
     }
 }
 
@@ -465,6 +396,14 @@ fn failed(output: &str) -> Outcome {
 
 /// Finished calls as the fold takes them: `(kind, outcome)` each in a cell of
 /// its own, in the order they are given.
+fn completed_rows(steps: &[super::turns::Step], width: usize) -> Vec<Line> {
+    let marks = style::glyphs();
+    steps.iter().enumerate().map(|(at, step)| {
+        let lead = if at == 0 { marks.result_first } else { marks.result_rest };
+        super::turns::completed_row(step, lead, width)
+    }).collect()
+}
+
 fn steps_of(calls: Vec<(ToolKind, Outcome)>) -> Vec<super::turns::Step> {
     let mut group: Option<ToolGroup> = None;
     for (at, (kind, _)) in calls.iter().enumerate() {
@@ -479,6 +418,22 @@ fn steps_of(calls: Vec<(ToolKind, Outcome)>) -> Vec<super::turns::Step> {
         assert!(group.complete(&format!("c{at}"), outcome));
     }
     group.steps()
+}
+
+#[test]
+fn each_edit_keeps_its_own_target_and_line_counts() {
+    use super::turns::StepKind;
+    let paths = ["first.rs", "first.rs", "b.rs", "c.rs", "d.rs", "last.rs"];
+    let steps: Vec<_> = paths.iter().enumerate().map(|(at, path)| {
+        let mut step = colour_step(StepKind::Edit, "Edit", path);
+        step.change = Some((at + 1, at));
+        step
+    }).collect();
+    let rows = completed_rows(&steps, WIDTH);
+    assert_eq!(rows.len(), paths.len());
+    for (at, (row, path)) in rows.iter().zip(paths).enumerate() {
+        assert!(row.plain().contains(path) && row.plain().ends_with(&format!("+{} -{at}", at + 1)), "{row:?}");
+    }
 }
 
 fn fetch(url: &str) -> ToolKind {
@@ -515,14 +470,11 @@ fn a_run_of_fetches_reads_as_calls_with_their_results() {
         ),
         (ToolKind::Command { command: "ls -la".to_string(), background: false }, finished("a\nb\nc\n")),
     ]);
-    let mut fold = super::turns::TurnFold::default();
-    fold.take_steps(steps);
     assert_eq!(
-        plain(&fold.live_rows(80, 16)),
+        plain(&completed_rows(&steps, 80)),
         [
             "  ⎿ Fetch(huggingface.co/api/models/acme/alpha)  3.1 KB",
-            "    Fetch(huggingface.co/api/models/acme/beta)  failed",
-            "      HTTP 404 Not Found",
+            "    Fetch(huggingface.co/api/models/acme/beta)  failed  HTTP 404 Not Found",
             "    Search(\"https://example.test/a\" on the web)  812 B",
             "    almanac · read_webpage(https://example.test/page)",
             "    almanac · whoami",
@@ -551,21 +503,17 @@ fn a_steps_result_is_kept_when_its_target_is_cut() {
             finished("a:1:x\n"),
         ),
     ]);
-    let mut fold = super::turns::TurnFold::default();
-    fold.take_steps(steps);
-    for row in fold.live_rows(40, 16) {
+    for row in completed_rows(&steps, 40) {
         assert!(row.width() <= 40, "{:?} is {} columns", row.plain(), row.width());
     }
-    let rows = plain(&fold.live_rows(40, 16));
+    let rows = plain(&completed_rows(&steps, 40));
     assert!(rows[0].starts_with("  ⎿ Fetch(") && rows[0].contains('…') && rows[0].ends_with(")  3.1 KB"), "{rows:?}");
     assert!(rows[1].starts_with("    Search(\"끝났다고") && rows[1].ends_with("…)  1 match"), "{rows:?}");
 }
 
-/// A step that failed is not folded away into `… N earlier`, and the fold's
-/// head counts it; the calls stand in the order they were made.
 #[test]
-fn a_failed_step_stays_when_the_rest_fold_away() {
-    if !style::in_fresh_run(&path("a_failed_step_stays_when_the_rest_fold_away")) {
+fn a_failed_step_keeps_its_position_and_cause() {
+    if !style::in_fresh_run(&path("a_failed_step_keeps_its_position_and_cause")) {
         return;
     }
     style::init(&Preferences::default());
@@ -573,25 +521,11 @@ fn a_failed_step_stays_when_the_rest_fold_away() {
         .map(|n| (ToolKind::Explore(vec![Explored::Read { name: format!("f{n}.rs") }]), finished("l\n")))
         .collect();
     calls[1] = (ToolKind::Explore(vec![Explored::Read { name: "gone.rs".to_string() }]), failed("No such file: gone.rs"));
-    let steps = steps_of(calls);
-    let mut fold = super::turns::TurnFold::default();
-    fold.take_steps(steps.clone());
-    assert_eq!(
-        plain(&fold.live_rows(80, 6)),
-        [
-            "  ⎿ … 6 earlier",
-            "    Read(gone.rs)  failed",
-            "      No such file: gone.rs",
-            "    Read(f7.rs)  1 line",
-            "    Read(f8.rs)  1 line",
-            "    Read(f9.rs)  1 line",
-        ]
-    );
-    let head = plain(&super::turns::cell(&steps, 100, std::time::Instant::now()));
-    assert!(head[1].starts_with("⏺ Worked · 10 steps · 1 failed"), "{head:?}");
-    assert!(head.iter().any(|row| row.trim() == "No such file: gone.rs"), "{head:?}");
-    // The failed call reads in the fold as its row read while the turn ran.
-    assert!(head.iter().any(|row| row.ends_with("Read(gone.rs)  failed")), "{head:?}");
+    let rows = completed_rows(&steps_of(calls), 80);
+    assert_eq!(rows.len(), 10);
+    assert!(rows[1].plain().contains("Read(gone.rs)  failed  No such file: gone.rs"));
+    assert!(rows[9].plain().contains("Read(f9.rs)"));
+
 }
 
 /// Calls made together stand in the order they were made, not in the order
@@ -651,8 +585,8 @@ fn turns_live_rows_aligns_finished_and_running_calls_and_marks_multiline_command
 }
 
 #[test]
-fn a_failed_bare_tool_strips_redundant_prefix_and_keeps_its_result_two_columns_off() {
-    if !style::in_fresh_run(&path("a_failed_bare_tool_strips_redundant_prefix_and_keeps_its_result_two_columns_off")) {
+fn a_failed_bare_tool_shows_the_cause_on_its_result_row() {
+    if !style::in_fresh_run(&path("a_failed_bare_tool_shows_the_cause_on_its_result_row")) {
         return;
     }
     style::init(&Preferences::default());
@@ -674,17 +608,11 @@ fn a_failed_bare_tool_strips_redundant_prefix_and_keeps_its_result_two_columns_o
             },
         ),
     ]);
-    let mut fold = super::turns::TurnFold::default();
-    fold.take_steps(steps);
-    assert_eq!(
-        plain(&fold.live_rows(98, 16)),
-        [
-            "  ⎿ session_recall  failed",
-            "      provide `query` to search across sessions, or `session_id`",
-            "    Run(psql -c 'select 1')  exit 1",
-            "      ERROR:  function left(jsonb, integer) does not exist",
-        ]
-    );
+    let rows = plain(&completed_rows(&steps, 98));
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].starts_with("  ⎿ session_recall  failed  provide `query`"));
+    assert!(rows[1].starts_with("    Run(psql -c 'select 1')  exit 1  ERROR:"));
+
 }
 
 #[test]
@@ -807,7 +735,7 @@ fn failed_bash_prefers_stderr_and_error_lines_over_leading_stdout_headers() {
             merged_stdout,
         ),
     ]);
-    let cell = plain(&super::turns::cell(&steps, 78, std::time::Instant::now()));
+    let cell = plain(&completed_rows(&steps, 78));
     assert!(
         cell.iter().any(|row| row.contains(")  exit 1") && row.contains("Run(docker exec")),
         "failed command row must keep closing paren and exit 1 on 78-col pane: {cell:#?}"
@@ -825,8 +753,8 @@ fn failed_bash_prefers_stderr_and_error_lines_over_leading_stdout_headers() {
 }
 
 #[test]
-fn committed_fold_caps_long_failure_runs_while_keeping_total_in_head() {
-    if !style::in_fresh_run(&path("committed_fold_caps_long_failure_runs_while_keeping_total_in_head")) {
+fn completed_failed_commands_remain_in_order() {
+    if !style::in_fresh_run(&path("completed_failed_commands_remain_in_order")) {
         return;
     }
     style::init(&Preferences::default());
@@ -848,12 +776,11 @@ fn committed_fold_caps_long_failure_runs_while_keeping_total_in_head() {
             })
             .collect(),
     );
-    let cell = plain(&super::turns::cell(&steps, 98, std::time::Instant::now()));
-    assert!(cell[1].contains("10 steps · 10 failed"), "{cell:#?}");
-    assert!(cell.iter().any(|row| row.contains("… +6 earlier failures")), "{cell:#?}");
-    assert!(!cell.iter().any(|row| row.contains("probe_5")), "{cell:#?}");
-    assert!(cell.iter().any(|row| row.contains("probe_6")), "{cell:#?}");
-    assert!(cell.iter().any(|row| row.contains("probe_9")), "{cell:#?}");
+    let cell = plain(&completed_rows(&steps, 98));
+    assert_eq!(cell.len(), 10);
+    for (n, row) in cell.iter().enumerate() {
+        assert!(row.contains(&format!("Run(probe_{n})  exit 1  ERROR: probe {n} failed")), "{row}");
+    }
 }
 
 #[test]
@@ -1000,9 +927,9 @@ fn marks_table_header_drops_syntect_colour_without_palette() {
 }
 
 #[test]
-fn marks_quiet_fold_edit_counts_are_not_dimmed() {
+fn completed_edit_counts_are_not_dimmed() {
     use runtime::message_stream::{DiffHunk, DiffLine, DiffLineKind, DiffView, ToolResultBody};
-    if !style::in_fresh_run(&path("marks_quiet_fold_edit_counts_are_not_dimmed")) {
+    if !style::in_fresh_run(&path("completed_edit_counts_are_not_dimmed")) {
         return;
     }
     style::init(&Preferences::default());
@@ -1038,9 +965,7 @@ fn marks_quiet_fold_edit_counts_are_not_dimmed() {
         "a",
         Outcome::from_result(false, &ToolResultBody::Diff(view), "src/lib.rs"),
     ));
-    let mut fold = super::turns::TurnFold::default();
-    fold.take_steps(group.steps());
-    let rows = fold.live_rows(100, 16);
+    let rows = group.turns_live_rows(100, Duration::ZERO, false);
     let plus = rows[0]
         .spans
         .iter()
@@ -2476,10 +2401,10 @@ fn in_the_window_the_terminal_footer_takes_its_roles() {
 }
 
 #[test]
-fn marks_fold_and_tool_rows_separate_failed_not_run_interrupted_and_retried() {
+fn compact_and_full_calls_show_the_individual_outcome() {
     use super::palette;
 
-    if !style::in_fresh_run(&path("marks_fold_and_tool_rows_separate_failed_not_run_interrupted_and_retried")) {
+    if !style::in_fresh_run(&path("compact_and_full_calls_show_the_individual_outcome")) {
         return;
     }
     style::init(&Preferences::default());
@@ -2502,44 +2427,17 @@ fn marks_fold_and_tool_rows_separate_failed_not_run_interrupted_and_retried() {
     assert_eq!(denied_rows[0].spans[0].style.fg, Some(palette::NOTICE_WARN));
     assert!(denied_rows[0].plain().ends_with("not run"), "{:?}", denied_rows[0].plain());
 
-    // A matching retry clears the failure count and reports `1 retried`.
-    let retried_steps = steps_of(vec![
-        (ToolKind::Command { command: "cargo test".into(), background: false }, failed("exit 101")),
-        (ToolKind::Command { command: "cargo test".into(), background: false }, finished("ok\n")),
-    ]);
-    let retried_cell = super::turns::cell(&retried_steps, 100, std::time::Instant::now());
-    assert_eq!(retried_cell[1].spans[0].style.fg, Some(palette::TOOL_OK));
-    let retried_plain = plain(&retried_cell);
-    assert!(
-        retried_plain[1].starts_with("⏺ Worked · 2 steps · 1 retried") && !retried_plain[1].contains("failed"),
-        "{retried_plain:#?}"
-    );
-    assert!(retried_plain.iter().any(|r| r.contains("Run(cargo test)") && r.contains("failed · retried")), "{retried_plain:#?}");
-
-    // Mixed: one target retried + another target still not run -> amber head, both facts shown.
-    let mixed_steps = steps_of(vec![
+    // Each result keeps the colour it had when it happened. The existing
+    // TurnTally tests check the aggregate outcome after a matching retry.
+    let rows = completed_rows(&steps_of(vec![
         (ToolKind::Command { command: "cargo test".into(), background: false }, failed("boom")),
-        (ToolKind::Command { command: "cargo test".into(), background: false }, finished("ok\n")),
-        (
-            ToolKind::Edit { path: "src/lib.rs".into(), writes: None },
-            Outcome {
-                ok: false,
-                declined: false,
-                not_run: true,
-                output: "tool 'edit_file' requires workspace-write permission; current mode is read-only. Permission audit: active mode is read-only; required mode is workspace-write.".into(),
-                stderr: String::new(),
-                change: None,
-                exit_code: None,
-            },
-        ),
-    ]);
-    let mixed_cell = super::turns::cell(&mixed_steps, 100, std::time::Instant::now());
-    assert_eq!(mixed_cell[1].spans[0].style.fg, Some(palette::NOTICE_WARN));
-    let mixed_plain = plain(&mixed_cell);
-    assert!(
-        mixed_plain[1].starts_with("⏺ Worked · 3 steps · 1 not run · 1 retried"),
-        "{mixed_plain:#?}"
-    );
+        (ToolKind::Command { command: "cargo test".into(), background: false }, finished("ok")),
+    ]), WIDTH);
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].spans.iter().any(|s| s.text == "failed" && s.style.fg == Some(palette::TOOL_FAIL)));
+    assert!(rows[1].plain().contains("Run(cargo test)") && !rows[1].plain().contains("failed"));
+    let denied = denied_group.turns_live_rows(WIDTH, Duration::ZERO, false);
+    assert!(denied[0].spans.iter().any(|s| s.text == "not run" && s.style.fg == Some(palette::NOTICE_WARN)));
 }
 
 /// The SGR parameters written right before the first `text` the screen
@@ -2594,11 +2492,9 @@ fn colour_step(kind: super::turns::StepKind, verb: &str, target: &str) -> super:
         ok: true,
         declined: false,
         outcome: None,
-        retry_key: None,
         failure: None,
         error: None,
         result: None,
-        started: std::time::Instant::now(),
         took: None,
     }
 }
@@ -2619,7 +2515,7 @@ fn read_then_running(name: &str, command: &str, width: usize) -> Vec<Line> {
 
 /// The fold of a turn that read, searched, changed, ran, and ran one command
 /// that failed.
-fn colour_fold() -> Vec<Line> {
+fn coloured_work_rows() -> Vec<Line> {
     use super::turns::StepKind;
     let mut edit = colour_step(StepKind::Edit, "Edit", "dates.py");
     edit.change = Some((3, 2));
@@ -2635,7 +2531,7 @@ fn colour_fold() -> Vec<Line> {
         run,
         failed,
     ];
-    super::turns::cell(&steps, 98, std::time::Instant::now())
+    completed_rows(&steps, 98)
 }
 
 /// 안 2 「길잡이」 (the person, 2026-11-30): in the work a verb is bold, a
@@ -2693,27 +2589,19 @@ fn the_work_wears_the_colour_of_what_it_names() {
     let verb = live[1].spans.iter().position(|span| span.text == "Run").expect("the verb");
     assert!(live[1].spans[verb + 1..].iter().all(|span| span.style.fg.is_none()), "{:?}", live[1].spans);
 
-    // The fold the turn leaves.
-    let fold = colour_fold();
-    assert_eq!(
-        no_color(&fold[2..]),
-        [
-            "  ⎿ Read 1 file · searched 1 pattern",
-            "    Edited dates.py  +3 -2",
-            "    Ran cargo test  3.0s",
-            "    Run(cat a.txt)  exit 1",
-        ]
-    );
-    bold(&sgr_before(&fold[2], "Read"));
-    bold(&sgr_before(&fold[2], "searched"));
-    bold(&sgr_before(&fold[3], "Edited"));
-    slot(&sgr_before(&fold[3], "dates.py"), "34");
-    slot(&sgr_before(&fold[3], "+3"), "32");
-    slot(&sgr_before(&fold[3], "-2"), "31");
-    bold(&sgr_before(&fold[4], "Ran"));
-    slot(&sgr_before(&fold[4], "cargo"), "36");
-    bold(&sgr_before(&fold[5], "Run"));
-    slot(&sgr_before(&fold[5], "cat"), "36");
+    let done = coloured_work_rows();
+    assert_eq!(no_color(&done), [
+        "  ⎿ Read(a.rs)", "    Search(\"fn main\" in src)", "    Edit(dates.py)  +3 -2",
+        "    Run(cargo test)  3.0s", "    Run(cat a.txt)  exit 1",
+    ]);
+    for (row, verb) in done.iter().zip(["Read", "Search", "Edit", "Run", "Run"]) {
+        bold(&sgr_before(row, verb));
+    }
+    for (word, colour) in [("dates.py", "34"), ("+3", "32"), ("-2", "31")] {
+        slot(&sgr_before(&done[2], word), colour);
+    }
+    slot(&sgr_before(&done[3], "cargo"), "36");
+    slot(&sgr_before(&done[4], "cat"), "36");
 
     // The rows `ctrl+o` draws, and a check's row: the file and the command
     // name as the fold draws them; a path a search looks in stays as it is.
@@ -2760,11 +2648,11 @@ fn no_color_parses_no_command_and_keeps_the_words() {
     style::init(&Preferences::default());
     super::highlight::probe::reset();
     let live = read_then_running("src/app.py", "sleep 3; python3 test_dates.py", 98);
-    let fold = colour_fold();
+    let fold = coloured_work_rows();
     let check = super::tools::check_row("cargo test parser", WIDTH);
     assert_eq!(super::highlight::probe::read().0, 0, "no line was parsed");
     assert_eq!(no_color(&live), ["  ⎿ Read(src/app.py)  12 lines", "  ⠋ Run(sleep 3; python3 test_dates.py)"]);
-    assert_eq!(no_color(&fold[4..]), ["    Ran cargo test  3.0s", "    Run(cat a.txt)  exit 1"]);
+    assert_eq!(no_color(&fold[3..]), ["    Run(cargo test)  3.0s", "    Run(cat a.txt)  exit 1"]);
     assert!(check.plain().starts_with("✓ Check(cargo test parser)"), "{:?}", check.plain());
 }
 
@@ -2849,17 +2737,13 @@ fn a_sixteen_colour_terminal_keeps_the_works_slots() {
 /// them wears its theme's colours: a change of theme while the work stands
 /// folded draws them again in the new theme's.
 #[test]
-fn a_folded_cell_follows_a_change_of_theme() {
-    if !style::in_fresh_run_with(&path("a_folded_cell_follows_a_change_of_theme"), &[("COLORTERM", "truecolor")]) {
+fn an_open_call_row_follows_a_change_of_theme() {
+    if !style::in_fresh_run_with(&path("an_open_call_row_follows_a_change_of_theme"), &[("COLORTERM", "truecolor")]) {
         return;
     }
     style::init(&Preferences::default());
-    let began = std::time::Instant::now();
-    let mut fold = super::turns::TurnFold::default();
-    let mut run = colour_step(super::turns::StepKind::Run, "Run", "cargo test");
-    run.started = began;
-    fold.take_steps(vec![run.clone()]);
-    fold.fold_above_a_text(began);
+    let mut group = ToolGroup::new(ToolCall::new("r".into(), ToolKind::Command { command: "cargo test".into(), background: false }));
+    assert!(group.complete("r", finished("ok")));
     let cargo = |rows: &[Line]| {
         rows.iter()
             .flat_map(|row| row.spans.iter())
@@ -2867,18 +2751,10 @@ fn a_folded_cell_follows_a_change_of_theme() {
             .map(|span| span.style)
             .expect("the command's name")
     };
-    let before = cargo(&fold.live_rows(98, 16));
-    assert_eq!(before, cargo(&fold.live_rows(98, 16)), "the same frame twice");
-    // The same step not folded yet: its row in the viewport is kept too.
-    let mut open = super::turns::TurnFold::default();
-    open.take_steps(vec![run.clone()]);
-    let open_before = cargo(&open.live_rows(98, 16));
-    assert_eq!(open_before, before, "one colour for the command in both");
-    let dracula = super::theme::find_builtin("dracula").expect("dracula");
-    assert_ne!(dracula.syntax_theme(), two_face::theme::EmbeddedThemeName::Ansi, "a theme with code colours of its own");
-    assert!(super::theme::set(dracula));
-    let after = cargo(&fold.live_rows(98, 16));
-    assert_ne!(after, before, "the folded rows follow the theme");
-    assert_eq!(cargo(&open.live_rows(98, 16)), after, "and so does a step's kept row");
-    assert_eq!(after, cargo(&super::turns::cell(&[run], 98, began)), "as a cell drawn now");
+    let before = cargo(&group.turns_live_rows(98, Duration::ZERO, false));
+    assert_eq!(before, cargo(&group.turns_live_rows(98, Duration::ZERO, false)));
+    assert!(super::theme::set(super::theme::find_builtin("dracula").expect("dracula")));
+    let after = cargo(&group.turns_live_rows(98, Duration::ZERO, false));
+    assert_ne!(before, after);
+    assert_eq!(after, cargo(&completed_rows(&group.steps(), 98)));
 }

@@ -110,7 +110,7 @@ pub enum ConversationView {
     /// `ctrl+o` opens.
     #[default]
     Full,
-    /// The turn's work folded into one cell above its answer.
+    /// Compact tool results in chronological order under their preambles.
     Turns,
 }
 

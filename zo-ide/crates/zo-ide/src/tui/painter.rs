@@ -1741,7 +1741,7 @@ mod tests {
     #[test]
     fn a_colourless_painter_writes_the_works_words_alone() {
         use crate::tui::tools::{Explored, Outcome, ToolCall, ToolGroup, ToolKind};
-        use crate::tui::turns::{cell, Step, StepKind};
+        use crate::tui::turns::{completed_row, Step, StepKind};
         let done = |output: &str| Outcome {
             ok: true,
             declined: false,
@@ -1769,18 +1769,14 @@ mod tests {
             ok: true,
             declined: false,
             outcome: None,
-            retry_key: None,
             failure: None,
             error: None,
             result: None,
-            started: std::time::Instant::now(),
             took: None,
         };
-        rows.extend(cell(
-            &[step(StepKind::Edit, "Edit", "dates.py", Some((3, 2))), step(StepKind::Run, "Run", "cargo test", None)],
-            80,
-            std::time::Instant::now(),
-        ));
+        for step in [step(StepKind::Edit, "Edit", "dates.py", Some((3, 2))), step(StepKind::Run, "Run", "cargo test", None)] {
+            rows.push(completed_row(&step, crate::tui::style::glyphs().result_rest, 80));
+        }
         assert!(rows.iter().any(|row| row.spans.iter().any(|span| span.style != Style::new())), "the rows wear styles");
         let words: Vec<Line> = rows.iter().map(|row| Line::from_text(row.plain())).collect();
         let colourless = |rows: &[Line]| {
