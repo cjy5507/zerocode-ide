@@ -851,8 +851,8 @@ fn look(
             "the helper answered without a frame",
         )
     })?;
-    // Decoded once, for the diff and for the marks alike.
-    let clean = decode_png(&png);
+    // Decoded once, for the diff and for the marks alike; a plain look needs neither.
+    let clean = (diffing || marks).then(|| decode_png(&png)).flatten();
     let placed = placement(&frame);
     let text = if params.get("ocr").and_then(Value::as_bool) == Some(true) {
         let mut read = ask.clone();
