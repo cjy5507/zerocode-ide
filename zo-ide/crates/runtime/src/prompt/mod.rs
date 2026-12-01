@@ -2438,9 +2438,9 @@ mod reminder_tests {
     //! The reminder block: what it says, what it costs, and where it sits.
 
     use super::{
-        render_reminders, ReminderCandidate, SystemPromptBuilder, MAX_REMINDER_LINES,
-        MAX_REMINDER_TOKENS, REMINDERS_SECTION_HEADING, REMINDER_LINE_PREFIX,
-        SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+        estimated_tokens, render_reminders, ReminderCandidate, SystemPromptBuilder,
+        MAX_REMINDER_LINES, MAX_REMINDER_TOKENS, REMINDERS_SECTION_HEADING,
+        REMINDER_LINE_PREFIX, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
     };
 
     fn candidate(slug: &str, lesson: &str) -> ReminderCandidate {
@@ -2459,10 +2459,6 @@ mod reminder_tests {
                 )
             })
             .collect()
-    }
-
-    fn estimated_tokens(text: &str) -> usize {
-        text.chars().count() / 4 + 1
     }
 
     #[test]
