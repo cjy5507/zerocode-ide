@@ -397,18 +397,29 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
 
     /* ② on the crew line — the worker's pane ends, then its reclaim is refused by a reason alone. */
     const crew = await page.evaluate(async ({ worker, reason }) => {
+      const line = () => document.querySelector('.wt-agents[data-worktree-path="/r/main"] .wt-agent.is-crew');
+      // The keyboard rests on the worker's line while its state moves twice.
+      const stood = line();
+      stood.focus();
       window.__TELL__("hook:agent", { term: worker, state: "done", agent: "claude", session: `s-${worker}`, model: "claude-opus-5-5" });
       await window.__MOVE__(worker, { ledger: "reclaimable", state: "done" });
       const ending = window.__CREW__("/r/main");
       await window.__MOVE__(worker, { release_held: reason });
       const held = window.__CREW__("/r/main");
-      return { ending, held };
+      const kept = { same: line() === stood, focused: document.activeElement === stood, lines: document.querySelectorAll(".wt-agent.is-crew").length };
+      stood.blur();
+      return { ending, held, kept };
     }, { worker: WORKER, reason: HELD_REASON });
     ok(
       "the coordinator's crew line says 회수 중 while the worker's finished pane is being closed, and 회수 보류 once the ledger gives a reason alone",
       crew.ending?.mood === words.going && crew.ending?.tone === "busy" &&
         crew.held?.mood === words.held && crew.held?.tone === "held",
       JSON.stringify(crew),
+    );
+    ok(
+      "a worker's line whose state moved is drawn again in the button that stands — the same node, the keyboard's focus still on it, and no second line beside it",
+      crew.kept.same && crew.kept.focused && crew.kept.lines === 1,
+      JSON.stringify(crew.kept),
     );
 
     /* ⑤ — helpers only. */

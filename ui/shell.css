@@ -65084,6 +65084,12 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
   display: none;
 }
 
+/* A worker's line under its coordinator has no face or dot to show: in the rail it would be an empty button a worker.
+ * The worker's own row, in its card, is the one the rail draws. */
+.threads.is-railed .wt-agent.is-crew {
+  display: none;
+}
+
 /* The state at the agent's corner, on a ring of the plane so it reads over the face. */
 .threads.is-railed .wt-agent:has(.agent-ico) > .wt-agent-dot {
   position: absolute;

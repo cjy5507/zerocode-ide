@@ -163,7 +163,8 @@ export async function installFlickerProbe(page) {
       if (node.matches(".wt-node")) return `checkout:${node.querySelector(".wt-row")?.dataset.worktreePath ?? "?"}`;
       if (node.matches(".wt-agent")) {
         return `agent:${node.dataset.term ?? ""}|${node.dataset.sub ?? ""}|${node.dataset.history ? "history" : ""}`
-          + `|${node.dataset.crew !== undefined ? "crew" : ""}|${node.dataset.work ?? ""}`;
+          // A coordinator's workers stand a line each, all wearing the coordinator's term: the worker tells them apart.
+          + `|${node.dataset.crew !== undefined ? `crew:${node.dataset.crewTerm ?? ""}` : ""}|${node.dataset.work ?? ""}`;
       }
       if (node.matches(".chat-row")) {
         return `chat:${node.dataset.term ?? node.querySelector(".chat-row-title")?.textContent ?? "?"}`;

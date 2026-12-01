@@ -12217,13 +12217,19 @@ function fittedOrMadeAgentSlots(host, rows) {
   });
 }
 
-/* A standing slot that draws the same pane's own row as `row` — the same term, helper and released work — with the
- * press `makeAgentRow` holds on its node. A helper's line (its row beside its reading hand), the 「완료 N개」 line and
- * a coordinator's crew line are not stood again: they are built, as before. */
+/* A standing slot that draws the same pane's own row as `row` — the same term, helper and released work — or the
+ * same worker's line under its coordinator, with the press `makeAgentRow` holds on its node. A worker's line is its
+ * worker's whatever it says now: built again each time its state moved, it dropped the keyboard's focus (t-139200,
+ * the read of 7dc120452). A helper's line (its row beside its reading hand) and the 「완료 N개」 line are not stood
+ * again: they are built, as before. */
 function samePaneSlot(standing, taken, row) {
-  if (row.history || row.crew) return null;
+  if (row.history) return null;
   for (const slot of standing) {
     if (taken.has(slot) || !slot.classList.contains("wt-agent") || typeof slot.__press !== "function") continue;
+    if (row.crew) {
+      if (slot.dataset.term === String(row.term) && slot.dataset.crewTerm === String(row.crew.term)) return slot;
+      continue;
+    }
     if (slot.dataset.term === String(row.term) && (slot.dataset.sub ?? "") === (row.sub?.id ?? "")
       && (slot.dataset.work ?? "") === (row.work?.worker ?? "") && slot.dataset.history === undefined
       && slot.dataset.crew === undefined) return slot;
@@ -12390,6 +12396,7 @@ function makeAgentRow(row, gutter = false) {
   // coordinator's row. A press goes to that worker's pane — the chevron says the line leads somewhere.
   if (row.crew) {
     node.dataset.crew = crewSaid(row.crew);
+    node.dataset.crewTerm = String(row.crew.term);
     node.dataset.depth = String(row.depth ?? 0);
     if (row.depth > 0) node.style.setProperty("--card-depth", String(row.depth));
     const fold = document.createElement("span");
@@ -12422,11 +12429,14 @@ function makeAgentRow(row, gutter = false) {
     const said = [row.crew.name, row.crew.mood.word, row.crew.taskId].filter(Boolean).join(" · ");
     node.dataset.tip = [t("agent.crew.tip", "이 코디가 띄운 워커 — 누르면 이 워커의 판으로 갑니다"), said].join("\n");
     node.setAttribute("aria-label", said);
-    node.addEventListener("click", (event) => {
+    // The press is held on the node, as a pane's row holds its own: a line whose words moved is stood again in the
+    // node that stands (`samePaneSlot`) and takes the new press with them.
+    node.addEventListener("click", (event) => node.__press(event));
+    node.__press = (event) => {
       event.stopPropagation();
       const seat = tabOfTerm(row.crew.term);
       void focusAgentPane(seat?.worktree ?? row.worktree, seat?.id ?? null, row.crew.term, paneAgents.get(row.crew.term) ?? null);
-    });
+    };
     return node;
   }
   // 「완료 N개」 — 정착한 헬퍼 이력의 한 줄. 누르면 그 N개가 각각의 전사 손을

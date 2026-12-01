@@ -17841,6 +17841,14 @@ mod tests {
                 && drawing.contains("const seat = tabOfTerm(row.crew.term);"),
             "a worker's line lost its name or its press goes to another pane:\n{drawing}"
         );
+        // And a line whose words moved is stood again in its own button — built anew, it dropped the keyboard's focus.
+        let standing = block_after(window, "function samePaneSlot(standing, taken, row) {");
+        assert!(
+            standing.contains(
+                "if (slot.dataset.term === String(row.term) && slot.dataset.crewTerm === String(row.crew.term)) return slot;"
+            ) && drawing.contains("node.dataset.crewTerm = String(row.crew.term);"),
+            "a worker's line is built again each time its state moves:\n{standing}"
+        );
     }
 
     /// The agents in a workspace card are drawn from what the window already
