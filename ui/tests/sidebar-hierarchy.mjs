@@ -111,12 +111,24 @@ async function standScene(page, { parented }) {
           // to 2px left of where it stands. -1: the row has no mark.
           mark: (() => {
             const dot = one.querySelector(".wt-agent-dot");
-            return dot === null ? -1 : Math.round(one.getBoundingClientRect().left + dot.offsetLeft);
+            if (dot === null) return -1;
+            // A glyph mark is an svg: it has no place in the row's layout to ask for, and it does not turn.
+            if (!(dot instanceof HTMLElement)) return Math.round(dot.getBoundingClientRect().left);
+            return Math.round(one.getBoundingClientRect().left + one.clientLeft + dot.offsetLeft);
           })(),
-          // How far the row's last word runs past the row's own right edge, in whole pixels (0: it fits).
+          // How far in from the start of the row's own room (past its border and padding) the mark stands: 0 when
+          // nothing stands before it. -1: no mark to ask.
+          inset: (() => {
+            const dot = one.querySelector(".wt-agent-dot");
+            return dot instanceof HTMLElement ? Math.round(dot.offsetLeft - parseFloat(getComputedStyle(one).paddingLeft)) : -1;
+          })(),
+          // How far the row's last word runs past the room the row's words have — its right edge less its padding —
+          // in whole pixels (0: it fits).
           spill: (() => {
             const last = one.lastElementChild;
-            return last === null ? 0 : Math.max(0, Math.round(last.getBoundingClientRect().right - one.getBoundingClientRect().right));
+            if (last === null) return 0;
+            const room = one.getBoundingClientRect().right - parseFloat(getComputedStyle(one).paddingRight);
+            return Math.max(0, Math.round(last.getBoundingClientRect().right - room));
           })(),
           seat: Math.round(one.querySelector(":scope > .wt-agent-fold.is-quiet")?.getBoundingClientRect().width ?? -1),
         })) : [];
@@ -281,7 +293,9 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
       );
 
       /* ④ and the seat is the first thing to go where there is no room: at the narrowest sidebar the row under the
-       * coordinator still shows its state and its clock inside the column — its seat has given the room back. */
+       * coordinator still shows its state and its clock inside the column — its seat has given the room back. Two
+       * steps in there is less room than the row's words need whatever the seat does: that seat is gone altogether,
+       * and it leaves no gap behind — the mark stands at the very start of the row's room. */
       const wide = rowOf(deep, NEXT);
       await page.evaluate(async () => {
         setPanelWidth("sidebar", PANEL_BOUNDS.sidebar.min);
@@ -293,6 +307,11 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         wide?.seat > 0 && wide?.spill === 0 && rowOf(narrow, NEXT)?.spill === 0 && rowOf(narrow, NEXT)?.seat < wide.seat
           && rowOf(narrow, NEXT)?.seat >= 0,
         JSON.stringify({ wide, narrow }),
+      );
+      ok(
+        "④ a seat that has given way altogether leaves no gap behind: two steps in at the narrowest sidebar, the mark stands at the start of the row's room",
+        rowOf(deep, HELPER)?.inset > 0 && rowOf(narrow, HELPER)?.seat === 0 && rowOf(narrow, HELPER)?.inset === 0,
+        JSON.stringify({ wide: rowOf(deep, HELPER), narrow: rowOf(narrow, HELPER) }),
       );
     } finally {
       await page.close();
