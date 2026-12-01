@@ -728,10 +728,11 @@ class Syntax(LaneCase):
         gathered = gathering.index('archive="$target/release/bundle/macos/$APP_NAME.tar.gz"')
         self.assertTrue(built < sealed < gathered, "the seal runs between the build and the gathering")
 
-    def _seal_with_a_fake_hdiutil(self, fails):
+    def _seal_with_a_fake_hdiutil(self, fails, copy_fails=False):
         """Run seal_updater_bundle alone with a fake hdiutil that fails its first `fails` calls
-        and says why on stderr; the real hdiutil is never called."""
-        work = self.lane.tmp / f"seal-{fails}"
+        and says why on stderr; the real hdiutil is never called. `copy_fails`: the staging copy
+        (a fake cp) fails instead."""
+        work = self.lane.tmp / f"seal-{fails}-{int(copy_fails)}"
         (work / "bin").mkdir(parents=True)
         (work / "target/release/bundle/macos/ZeroCode.app").mkdir(parents=True)
         count = work / "count.txt"
@@ -740,6 +741,9 @@ class Syntax(LaneCase):
             f'if [ "$(wc -l < "{count}")" -le {fails} ]; then echo "hdiutil: create failed - Resource busy" >&2; exit 1; fi\n'
             'for last; do :; done; echo dmg > "$last"\n')
         (work / "bin/hdiutil").chmod(0o755)
+        if copy_fails:
+            (work / "bin/cp").write_text('#!/bin/sh\necho "cp: No space left on device" >&2\nexit 1\n')
+            (work / "bin/cp").chmod(0o755)
         script = ('eval "$(bash "$0" --table)"; eval "$(sed -n \'/^seal_updater_bundle()/,/^}/p\' "$0")"; '
                   'sign_updater_asset() { :; }; codesign() { :; }; asset_base() { echo ZeroCode_t; }; '
                   'log() { :; }; APP_NAME=ZeroCode.app; unset APPLE_SIGNING_IDENTITY; '
@@ -749,7 +753,7 @@ class Syntax(LaneCase):
         log = work / "step.log"
         run = subprocess.run([BASH, "-c", script, posix(LANE), posix(work / "target"), posix(log)],
                              env=env, capture_output=True, text=True)
-        return run, log.read_text(), len(count.read_text().splitlines())
+        return run, log.read_text(), len(count.read_text().splitlines()) if count.exists() else 0
 
     def test_a_dmg_that_fails_once_is_made_again_and_its_first_words_stay_in_the_log(self):
         run, log, calls = self._seal_with_a_fake_hdiutil(fails=1)
@@ -757,6 +761,15 @@ class Syntax(LaneCase):
         self.assertEqual(calls, 2)
         self.assertIn("create failed - Resource busy", log)
         self.assertIn("passed on the second try", log)
+
+    def test_a_staging_copy_that_fails_is_red_and_hdiutil_is_never_asked(self):
+        # The retry is hdiutil's alone: a failed copy once fell into it, and a DMG of a half-copied
+        # app would have passed on the "second try".
+        run, log, calls = self._seal_with_a_fake_hdiutil(fails=0, copy_fails=True)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(calls, 0, "hdiutil ran on a staging folder the copy did not fill")
+        self.assertIn("WHY=stage ZeroCode.app for the DMG", run.stdout)
+        self.assertIn("No space left on device", log)
 
     def test_a_dmg_that_fails_twice_is_red_and_the_why_holds_the_words(self):
         run, log, calls = self._seal_with_a_fake_hdiutil(fails=2)

@@ -1249,8 +1249,11 @@ seal_updater_bundle() { # TARGET PASSWORD LOG -> rc; WHY on failure
     # No -quiet: hdiutil's own words are the only reason a failed create ever gives (1.1.185,
     # 12-01: rc=1 with nothing in the log). One failure is retried once after a pause; a pass
     # on the second try is green and the log keeps the first try's words.
-    cp -R "$app" "$staging/" && ln -s /Applications "$staging/Applications" \
-      && hdiutil create -volname "${APP_NAME%.app}" -srcfolder "$staging" -ov -format UDZO "$dmg" >> "$log" 2>&1
+    # The staging copy is not retried and never stands in for hdiutil's failure: a DMG made from a
+    # half-copied app would pass the second try and ship.
+    cp -R "$app" "$staging/" >> "$log" 2>&1 && ln -s /Applications "$staging/Applications" >> "$log" 2>&1 \
+      || { rm -rf "$staging"; WHY="stage $APP_NAME for the DMG ($log)"; return 1; }
+    hdiutil create -volname "${APP_NAME%.app}" -srcfolder "$staging" -ov -format UDZO "$dmg" >> "$log" 2>&1
     rc=$?
     if [ "$rc" != 0 ]; then
       first=$rc
@@ -1262,7 +1265,7 @@ seal_updater_bundle() { # TARGET PASSWORD LOG -> rc; WHY on failure
       [ "$rc" = 0 ] || WHY="hdiutil create $dmg rc=$first then rc=$rc on the retry ($log): $(tail -n 4 "$log" | tr '\n' ' ')"
     fi
     rm -rf "$staging"
-    [ "$rc" = 0 ] || { [ "${first:-0}" != 0 ] || WHY="hdiutil create $dmg rc=$rc ($log)"; return 1; }
+    [ "$rc" = 0 ] || return 1
     log "bundle-updater: archive and DMG packed from build-app's sealed $APP_NAME, the installed one"
   fi
   codesign --verify --deep --strict "$app" >> "$log" 2>&1 || { WHY="the DMG's app does not verify (codesign --deep --strict, $log)"; return 1; }
