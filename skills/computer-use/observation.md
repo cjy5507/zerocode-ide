@@ -34,7 +34,7 @@ Every accepted macOS background act moves a separate pointer to where it
 happened, in the agent's own colour with its name, so a person can watch several
 agents at once. It is faint over a window they have covered. It cannot take
 keyboard focus or receive mouse input, and agents' screen captures leave it out.
-A stop clears it, and it goes 5 s after the agent's last act. The helper status
+A stop clears it, and it goes 15 s after the agent's last act. The helper status
 reports its latest accepted
 window-local point separately from the point actually displayed; neither is
 the person's hardware cursor. This indicator is not a separate desktop or a
