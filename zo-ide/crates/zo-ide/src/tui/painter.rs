@@ -1767,6 +1767,7 @@ mod tests {
             target: target.to_string(),
             change,
             ok: true,
+            retried: false,
             declined: false,
             outcome: None,
             failure: None,

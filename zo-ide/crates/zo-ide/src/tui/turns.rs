@@ -35,6 +35,7 @@ pub(super) struct Step {
     /// Lines added and removed, for an edit that went through.
     pub change: Option<(usize, usize)>,
     pub ok: bool,
+    pub retried: bool,
     pub declined: bool,
     /// Explicit factual outcome class when derived from a tool `Outcome`.
     pub outcome: Option<super::tools::ToolOutcomeKind>,
@@ -92,6 +93,7 @@ pub(super) type KeptRow = RefCell<Option<(RowDrawnFor, Line)>>;
 pub(super) fn completed_row(step: &Step, lead: &str, width: usize) -> Line {
     const TARGET_SHARE: usize = 3;
     let mut tail = step_tail(step);
+    if step.retried { tail.push(Span::dim(format!(" · {}", strings::TOOL_RETRIED_RESULT))); }
     if let Some(why) = step.error.as_deref() {
         let room = width.saturating_sub(super::ansi::str_width(lead) + super::ansi::str_width(&step.verb)
             + super::ansi::str_width(RESULT_GAP) + tail.iter().map(Span::width).sum::<usize>());

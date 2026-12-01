@@ -2490,6 +2490,7 @@ fn colour_step(kind: super::turns::StepKind, verb: &str, target: &str) -> super:
         target: target.to_string(),
         change: None,
         ok: true,
+        retried: false,
         declined: false,
         outcome: None,
         failure: None,

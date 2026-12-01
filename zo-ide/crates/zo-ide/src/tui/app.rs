@@ -1303,7 +1303,8 @@ impl TurnTally {
         }
     }
 
-    fn note_outcome(&mut self, key: Option<RetryKey>, outcome: &Outcome) {
+    fn note_outcome(&mut self, key: Option<RetryKey>, outcome: &Outcome) -> bool {
+        let before = self.retried;
         self.calls += 1;
         match outcome.kind() {
             ToolOutcomeKind::Succeeded => {
@@ -1336,6 +1337,7 @@ impl TurnTally {
             ToolOutcomeKind::NotRun => self.record_open(key, OpenOutcomeKind::NotRun),
             ToolOutcomeKind::Interrupted => self.record_open(key, OpenOutcomeKind::Interrupted),
         }
+        self.retried > before
     }
 
     fn note_interrupted(&mut self, key: Option<RetryKey>) {
@@ -2881,7 +2883,9 @@ impl Ui {
             if self.history_tail == HistoryTail::Other {
                 self.history(&[Line::empty()]);
             }
-        } else if self.history_tail == HistoryTail::ToolCell && lines.first() == Some(&Line::empty()) {
+        } else if (self.history_tail == HistoryTail::ToolCell
+            || (self.compact_turns() && self.history_tail == HistoryTail::Answer))
+            && lines.first() == Some(&Line::empty()) {
             lines.remove(0);
         }
         self.history(&lines);
@@ -3094,6 +3098,10 @@ impl Ui {
                             is_error,
                             body,
                         });
+                    } else if self.compact_turns() {
+                        // Replay has already paired each saved result with its
+                        // call. A missing result cannot arrive in a later turn.
+                        self.retire_tool_cell();
                     }
                 }
             }
@@ -3102,6 +3110,7 @@ impl Ui {
         // 접는다(결과 없이 끝난 호출은 codex `mark_failed` 처럼 닫힌다).
         self.close_segment();
         self.retire_tool_cell();
+        if self.compact_turns() { self.retire_unseated_tools(); }
     }
 
     /// Codex's Ctrl/Alt-V path: clipboards can offer a Finder file list or
@@ -5631,8 +5640,8 @@ impl Ui {
                 // thinking body must not also hide that.
                 self.absorb_reasoning_heading(id.0, &text, done);
                 self.absorb_thinking_tail(&text, done);
-                // The `turns` view folds thinking with the rest of the work:
-                // its heading is on the working row, the block in Ctrl+T.
+                // The compact view shows live thinking under the status row.
+                // Its full text is available in the transcript.
                 if !self.flags.show_thinking || self.compact_turns() {
                     return;
                 }
@@ -5655,11 +5664,13 @@ impl Ui {
                 self.words_newest = None;
                 self.note_stream_content();
                 self.end_thinking_tail();
-                if status == ToolCallStatus::Pending || self.tools.contains_key(&tool_call_id.0)
-                    || (self.compact_turns() && (self.committed_tool_calls.contains(&tool_call_id.0)
-                        || self.tool_cell.as_ref().is_some_and(|cell| cell.contains_call(&tool_call_id.0))
-                        || self.unseated.iter().any(|call| call.id == tool_call_id.0))) {
+                if status == ToolCallStatus::Pending || self.tools.contains_key(&tool_call_id.0) {
                     return;
+                }
+                if self.compact_turns() {
+                    // A new announcement can reuse an earlier completed ID.
+                    // Its result belongs to this occurrence, in its original queue position.
+                    self.committed_tool_calls.remove(&tool_call_id.0);
                 }
                 let kind = ToolKind::from_preview(&preview, &summary);
                 let presentation = preview.presentation();
@@ -5826,13 +5837,14 @@ impl Ui {
                 let effective_kind = result_kind
                     .as_ref()
                     .or_else(|| announced.as_ref().map(|pending| &pending.kind));
-                self.turn_tally
+                let retried = self.turn_tally
                     .note_outcome(effective_kind.and_then(RetryKey::from_tool_kind), &outcome);
                 self.complete_tool(
                     &tool_call_id.0,
                     outcome,
                     announced.as_ref(),
                     result_kind,
+                    retried,
                 );
             }
             RenderBlock::AgentResult {
@@ -5878,10 +5890,9 @@ impl Ui {
                             )
                         },
                     );
-                self.turn_tally
-                    .note_outcome(RetryKey::from_tool_kind(&kind), &outcome);
+                let retried = self.turn_tally.note_outcome(RetryKey::from_tool_kind(&kind), &outcome);
                 let mut group = ToolGroup::new(ToolCall::new(AGENT_RESULT_ID.to_string(), kind));
-                group.complete(AGENT_RESULT_ID, outcome);
+                group.complete_as(AGENT_RESULT_ID, outcome, None, retried);
                 self.commit_group(&group);
             }
             RenderBlock::System { level, text, .. } => {
@@ -6159,24 +6170,19 @@ impl Ui {
         outcome: Outcome,
         announced: Option<&PendingTool>,
         result_kind: Option<ToolKind>,
+        retried: bool,
     ) {
         if self.compact_turns() {
-            if let Some(waiting) = self.unseated.iter_mut().find(|call| call.id == id) {
-                waiting.complete(outcome, result_kind);
+            if let Some(waiting) = self.unseated.iter_mut().find(|call| call.id == id && call.done.is_none()) {
+                waiting.complete(outcome, result_kind, retried);
                 self.seat_waiting_tools();
                 return;
             }
         }
-        let attached = self.tool_cell.as_mut().is_some_and(|cell| {
-            match result_kind.as_ref() {
-                Some(kind) => cell.complete_with_kind(id, outcome.clone(), kind.clone()),
-                None => cell.complete(id, outcome.clone()),
-            }
-        });
-        if !attached {
-            if self.committed_tool_calls.contains(id) {
-                return;
-            }
+        if let Some(cell) = self.tool_cell.as_mut().filter(|cell| cell.contains_call(id)) {
+            cell.complete_as(id, outcome, result_kind, retried);
+        } else {
+            if announced.is_none() && self.committed_tool_calls.contains(id) { return; }
             // The open cell is only retired when nothing in it is still
             // running. Retiring an active one calls `mark_failed`, which writes
             // `ok: false, output: "", change: None` into every unfinished call —
@@ -6189,7 +6195,7 @@ impl Ui {
             }
             let kind = result_kind.unwrap_or_else(|| orphan_kind(&outcome, announced));
             let mut orphan = ToolGroup::new(ToolCall::new(id.to_string(), kind));
-            orphan.complete(id, outcome);
+            orphan.complete_as(id, outcome, None, retried);
             self.commit_group(&orphan);
             self.committed_tool_calls.insert(id.to_string());
             self.seat_waiting_tools();
@@ -10276,6 +10282,7 @@ mod tests {
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
         let ids = BlockIdGen::default();
         ui.block(tool_call(&ids, "toolu_search", "ToolSearch", &json!({ "query": "select:WebFetch" })));
+        assert!(!ui.status.as_ref().unwrap().line(80).plain().contains("step"));
         assert!(first(&ui).is_empty(), "{:#?}", ui.active_cell(80).0);
         ui.block(result(&ids, "toolu_search", false));
         assert!(first(&ui).is_empty(), "{:#?}", ui.active_cell(80).0);
@@ -10287,6 +10294,7 @@ mod tests {
         failed.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
         failed.block(tool_call(&ids, "toolu_search", "ToolSearch", &json!({ "query": "select:Nothing" })));
         failed.block(result(&ids, "toolu_search", true));
+        assert!(failed.status.as_ref().unwrap().line(80).plain().contains("1 step"));
         assert!(history(&failed).iter().any(|s| s.contains("failed")) && failed.turn_tally.calls == 1, "{:#?}", failed.active_cell(80).0);
     }
 
@@ -10505,6 +10513,31 @@ mod tests {
         let at = words.iter().position(|r| r.contains("cargo test")).expect("earlier command");
         assert!(words[at + 1].contains("after.rs"));
         assert_eq!(ui.turn_tally.calls, 2);
+    }
+
+    #[test]
+    fn mixed_exploration_keeps_the_input_visible_and_commits_every_item() {
+        use super::super::tools::Explored;
+        use super::super::test_screen::TestScreen;
+        const ROWS: u16 = 18;
+        const COLS: u16 = 80;
+        let mut ui = marks_turn();
+        ui.view = crate::tui::style::ConversationView::Turns;
+        ui.painter = super::super::painter::Painter::new(std::io::stdout(), COLS, ROWS, 1, false);
+        let mut screen = TestScreen::new(COLS, ROWS);
+        ui.user_cell("Show the batch.");
+        let items = (0..ROWS).flat_map(|n| [Explored::Read { name: format!("read-{n}.rs") },
+            Explored::List { path: format!("dir-{n}") }]).collect();
+        ui.open_tool(super::ToolCall::new("batch".into(), super::ToolKind::Explore(items)));
+        let live = painted(&mut ui, &mut screen);
+        assert!(live.iter().any(|r| r.contains("more lines")), "{live:?}");
+        let composer = live.iter().position(|r| r.contains("Ask zo")).expect("input on screen");
+        assert!(composer >= usize::from(ROWS)-5);
+        ui.retire_tool_cell();
+        let rows = history(&ui);
+        for n in 0..ROWS {
+            assert_eq!(rows.iter().filter(|r| r.contains(&format!("read-{n}.rs"))).count(), 1);
+        }
     }
 
     #[test]
@@ -13546,6 +13579,12 @@ mod tests {
 
         let ids = BlockIdGen::default();
 
+        let mut mixed = test_ui();
+        mixed.view = super::super::style::ConversationView::Turns;
+        mixed.turn_tally = super::TurnTally { calls: 3, overflow_not_run: 1, retried: 1, ..Default::default() };
+        let verdict = mixed.turn_summary(3, TurnEndKind::Completed, &[]);
+        assert!(verdict.plain().contains("1 not run · 1 retried"), "{}", verdict.plain());
+        assert_eq!(verdict.spans[0].style.fg, Some(palette::NOTICE_WARN));
         // Different tool succeeding later must NOT erase an earlier failure.
         let mut ui = test_ui();
         ui.view = super::super::style::ConversationView::Turns;

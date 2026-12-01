@@ -773,12 +773,13 @@ pub struct ToolCall {
     pub done: Option<Outcome>,
     /// How long the call ran, from its announce to its result.
     pub took: Option<Duration>,
+    retried: bool,
     /// What the `turns` viewport last drew of it ([`KeptCall`]): the open
     /// cell's entries are made again every frame, and a call's rows change
     /// only when it ends, or — while it runs — only in their spinner.
     kept: RefCell<KeptCall>,
     /// The preview the person actually saw, retained through completion.
-    preview: RefCell<Vec<String>>,
+    preview: RefCell<Option<Box<CommandPreview>>>,
 }
 
 /// A call's steps once it ended, each with its row as last drawn, and the
@@ -787,6 +788,43 @@ pub struct ToolCall {
 struct KeptCall {
     steps: Option<Vec<(super::turns::Step, super::turns::KeptRow)>>,
     running: Vec<super::turns::KeptRow>,
+}
+
+/// Only newline-terminated records can enter history. Count the frozen prefix
+/// per stream: later stdout can finish after a complete stderr row was shown.
+#[derive(Debug, Clone, Default)]
+struct CommandPreview {
+    rows: Vec<String>,
+    pinned: [usize; 2],
+    latest: [String; 2],
+}
+
+impl CommandPreview {
+    fn observe(&mut self, stream: usize, raw: &str) {
+        // The extra byte in the snapshot tells us whether its first line
+        // might start outside the retained window; never freeze that suffix.
+        let raw = if raw.len() > LIVE_TAIL_BYTES {
+            raw.split_once('\n').map_or("", |(_, rest)| rest)
+        } else { raw };
+        let Some((complete, _unfinished)) = raw.rsplit_once('\n') else { return };
+        let text = runtime::live_output::sanitize_live_output(complete);
+        let mut lines = text.lines().filter(|line| !line.trim().is_empty()).skip(self.pinned[stream]);
+        let mut fixed = self.pinned.iter().sum::<usize>();
+        while fixed + 1 < LIVE_TAIL_ROWS {
+            let Some(line) = lines.next() else { return };
+            self.rows.push(line.to_owned());
+            self.pinned[stream] += 1;
+            fixed += 1;
+        }
+        if let Some(last) = lines.last().filter(|line| *line != self.latest[stream]) {
+            last.clone_into(&mut self.latest[stream]);
+            if self.rows.len() == fixed {
+                self.rows.push(last.to_owned());
+            } else {
+                last.clone_into(&mut self.rows[fixed]);
+            }
+        }
+    }
 }
 
 impl ToolCall {
@@ -799,6 +837,7 @@ impl ToolCall {
             started: Instant::now(),
             done: None,
             took: None,
+            retried: false,
             kept: RefCell::default(),
             preview: RefCell::default(),
         }
@@ -807,25 +846,16 @@ impl ToolCall {
     /// Earlier lines keep their places. At the cap only the last preview
     /// line follows output; a result snapshot cannot take any rows back.
     fn update_preview(&self) {
-        let Some(tail) = runtime::live_output::snapshot(&self.id, LIVE_TAIL_BYTES) else { return };
-        let mut shown = self.preview.borrow_mut();
-        let fixed = shown.len().saturating_sub(1);
-        let stdout = runtime::live_output::sanitize_live_output(&tail.stdout_tail);
-        let stderr = runtime::live_output::sanitize_live_output(&tail.stderr_tail);
-        let mut lines = stdout.lines().chain(stderr.lines()).filter(|line| !line.trim().is_empty());
-        for slot in 0..LIVE_TAIL_ROWS {
-            let line = if slot + 1 == LIVE_TAIL_ROWS { lines.next_back() } else { lines.next() };
-            let Some(line) = line else { break };
-            if slot < fixed { continue; }
-            if slot == shown.len() {
-                shown.push(line.to_owned());
-            } else if shown[slot] != line {
-                line.clone_into(&mut shown[slot]);
-            }
-        }
+        let Some(tail) = runtime::live_output::snapshot(&self.id, LIVE_TAIL_BYTES + 1) else { return };
+        if !tail.stdout_tail.contains('\n') && !tail.stderr_tail.contains('\n') { return; }
+        let mut kept = self.preview.borrow_mut();
+        let preview = kept.get_or_insert_with(Box::default);
+        preview.observe(0, &tail.stdout_tail);
+        preview.observe(1, &tail.stderr_tail);
     }
 
-    pub(super) fn complete(&mut self, outcome: Outcome, kind: Option<ToolKind>) {
+    pub(super) fn complete(&mut self, outcome: Outcome, kind: Option<ToolKind>, retried: bool) {
+        self.retried = retried;
         if let Some(kind) = kind { self.kind = kind; }
         self.took = Some(self.started.elapsed());
         self.done = Some(outcome);
@@ -848,6 +878,7 @@ struct ExplorationCount {
     kind: super::turns::StepKind,
     total: usize,
     succeeded: usize,
+    retried: usize,
     first_failure: Option<usize>,
     running: Option<usize>,
 }
@@ -973,11 +1004,11 @@ impl ToolGroup {
             } else {
                 self.push_running_rows(call, width, elapsed, &mut rows);
             }
-            if matches!(call.kind, ToolKind::Command { .. }) || !call.preview.borrow().is_empty() {
-                if call.done.is_none() {
-                    call.update_preview();
-                }
-                rows.extend(call.preview.borrow().iter().map(|text| {
+            if call.done.is_none() && matches!(call.kind, ToolKind::Command { .. }) {
+                call.update_preview();
+            }
+            if let Some(preview) = call.preview.borrow().as_deref() {
+                rows.extend(preview.rows.iter().map(|text| {
                     Line::new(vec![Span::dim(glyphs.result_rest), Span::dim(LIVE_TAIL_BAR), Span::dim(text.as_str())]).truncated(width)
                 }));
             }
@@ -1017,11 +1048,12 @@ impl ToolGroup {
     fn exploration_count(&self) -> Option<&ExplorationCount> {
         self.count.get_or_init(|| {
             let (kind, _) = self.calls.first()?.counted_at_start?;
-            let mut count = ExplorationCount { kind, total: 0, succeeded: 0, first_failure: None, running: None };
+            let mut count = ExplorationCount { kind, total: 0, succeeded: 0, retried: 0, first_failure: None, running: None };
             for (at, call) in self.calls.iter().enumerate() {
                 let (next, items) = call.counted_at_start?;
                 if next != kind { return None; }
                 count.total += items;
+                count.retried += usize::from(call.retried);
                 match &call.done {
                     Some(outcome) if outcome.ok => count.succeeded += items,
                     Some(_) => { count.first_failure.get_or_insert(at); }
@@ -1071,6 +1103,9 @@ impl ToolGroup {
             } else {
                 spans.push(Span::dim(format!(" {} {unit}", count.total)));
             }
+            if count.retried > 0 {
+                spans.push(Span::dim(format!(" · {} {}", count.retried, super::strings::TOOL_RETRIED_RESULT)));
+            }
             Line::new(spans).truncated(width)
         }))
     }
@@ -1093,6 +1128,7 @@ impl ToolGroup {
             ok: done.ok,
             declined: done.declined,
             outcome: Some(outcome_kind),
+            retried: call.retried,
             failure: failure.clone(),
             error: error.clone(),
             result: None,
@@ -1278,7 +1314,7 @@ impl ToolGroup {
     /// 결과를 붙인다. 그 id 의 호출이 없으면 거짓 — codex 도
     /// `complete_call` 의 거짓을 "라우팅 불일치" 신호로 쓴다.
     pub fn complete(&mut self, id: &str, outcome: Outcome) -> bool {
-        self.complete_as(id, outcome, None)
+        self.complete_as(id, outcome, None, false)
     }
 
     /// Remove a completed transient call after its transcript entry is stored.
@@ -1291,16 +1327,16 @@ impl ToolGroup {
         true
     }
 
-    /// Complete a call and replace its preview kind with a result-specific cell.
     pub fn complete_with_kind(&mut self, id: &str, outcome: Outcome, kind: ToolKind) -> bool {
-        self.complete_as(id, outcome, Some(kind))
+        self.complete_as(id, outcome, Some(kind), false)
     }
 
-    fn complete_as(&mut self, id: &str, outcome: Outcome, kind: Option<ToolKind>) -> bool {
+    /// Complete the newest announcement and preserve its effective kind and retry outcome.
+    pub(super) fn complete_as(&mut self, id: &str, outcome: Outcome, kind: Option<ToolKind>, retried: bool) -> bool {
         let Some(call) = self.calls.iter_mut().rev().find(|call| call.id == id) else {
             return false;
         };
-        call.complete(outcome, kind);
+        call.complete(outcome, kind, retried);
         self.invalidate_rows();
         true
     }
