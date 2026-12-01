@@ -97,13 +97,11 @@ fn zero_copy_emission_matches_contract() {
     let color_opts = RenderOptions {
         color: true,
         input: InputSource::Pipe,
-        agent_label: Some("zo".to_string()),
         ..RenderOptions::default()
     };
     let plain_opts = RenderOptions {
         color: false,
         input: InputSource::Pipe,
-        agent_label: Some("zo".to_string()),
         ..RenderOptions::default()
     };
 
@@ -130,12 +128,12 @@ fn zero_copy_emission_matches_contract() {
     let color_str = String::from_utf8(color_out).expect("valid utf8");
     let plain_str = String::from_utf8(plain_out).expect("valid utf8");
 
-    // 컬러 출력은 SGR 이스케이프를 포함하고 에이전트 라벨 "zo"를 담고 있어야 함
-    assert!(color_str.contains("\u{1b}[35m\u{1b}[3mzo\u{1b}[0m\u{1b}[0m"));
+    // 컬러 출력은 SGR 이스케이프를 포함하고 에이전트 라벨 "codex"를 담고 있어야 함
+    assert!(color_str.contains("\u{1b}[35m\u{1b}[3mcodex\u{1b}[0m\u{1b}[0m"));
     assert!(color_str.contains("Zero-copy streaming test line."));
 
-    // 비컬러 출력은 이스케이프 없이 평문 "zo"와 텍스트만 담겨 있어야 함
+    // 비컬러 출력은 이스케이프 없이 평문 "codex"와 텍스트만 담겨 있어야 함
     assert!(!plain_str.contains("\u{1b}["));
-    assert!(plain_str.contains("zo\n"));
+    assert!(plain_str.contains("codex\n"));
     assert!(plain_str.contains("Zero-copy streaming test line."));
 }

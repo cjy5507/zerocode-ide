@@ -1,33 +1,11 @@
-//! Output sinks for non-interactive CLI runs.
-//!
-//! A [`Sink`] consumes `runtime::RenderBlock` values and writes them
-//! to an output surface. Sinks are the L4 boundary between the
-//! conversation runtime (which produces blocks) and the user's terminal
-//! or a machine-readable stream.
-//!
-//! ## Living standard (L1 mirror)
-//!
-//! 1. Module layout — this directory has `mod.rs` plus one file per
-//!    concrete sink (`ndjson.rs`, `json.rs`, `text.rs`).
-//! 2. Errors — one [`SinkError`] `thiserror` enum for the whole module,
-//!    no `anyhow`.
-//! 3. Async — the [`Sink`] trait is synchronous; all writes go through
-//!    `std::io::Write` so callers pick the concrete runtime.
-//! 4. Tests — integration tests live at
-//!    `tests/ndjson_sink.rs` and follow the `<area>_<scenario>` naming
-//!    rule.
-//! 5. Docs — every public item carries a `///` doc comment.
-
-use std::io;
+//! The wire projection of render blocks: [`SerializableRenderBlock`] is
+//! the JSON frame the IDE event channel (`ide::events`) streams for each
+//! `runtime::RenderBlock`.
 
 use runtime::message_stream::RenderBlock;
 
-pub mod json;
-pub mod ndjson;
-pub mod text;
+mod text;
 
-pub use json::JsonSink;
-pub use ndjson::NdjsonSink;
 /// Decode a wire permission-decision tag (`allow_once` / … / `deny_always`)
 /// into a render-block [`runtime::message_stream::PermissionDecision`]. Shared
 /// by the wire serializer and the `zo serve` `permission.respond` handler.
@@ -41,48 +19,8 @@ pub use serializable::permission_decision_tag;
 /// job buffer can hold projected frames (`from_block`) and replay them through
 /// `session.job_result`, byte-identical to the live stream.
 pub use serializable::SerializableRenderBlock;
-pub use text::TextSink;
 
-/// Errors produced by [`Sink`] implementations.
-#[derive(Debug, thiserror::Error)]
-pub enum SinkError {
-    /// The underlying writer returned an I/O error.
-    #[error("sink io error: {0}")]
-    Io(#[from] io::Error),
-    /// JSON serialization failed (only produced by JSON-shaped sinks).
-    #[error("sink json error: {0}")]
-    Json(#[from] serde_json::Error),
-    /// The sink has already been finalized and cannot accept more data.
-    #[error("sink already finalized")]
-    AlreadyFinalized,
-}
-
-/// Trait implemented by every non-interactive output sink.
-///
-/// Sinks receive [`RenderBlock`]s one at a time via [`Sink::emit`] and
-/// flush any buffered state when [`Sink::finalize`] is called. Dropping
-/// a sink without calling `finalize` is allowed but may leave buffered
-/// state unflushed.
-pub trait Sink {
-    /// Emit a single [`RenderBlock`].
-    ///
-    /// # Errors
-    /// Returns [`SinkError::Io`] if the underlying writer fails, or
-    /// [`SinkError::Json`] if serialization fails for JSON-shaped sinks.
-    fn emit(&mut self, block: &RenderBlock) -> Result<(), SinkError>;
-
-    /// Flush and finalize the sink, consuming it.
-    ///
-    /// After `finalize` returns, the sink is done and cannot be reused.
-    ///
-    /// # Errors
-    /// Returns [`SinkError::Io`] if the final flush fails, or
-    /// [`SinkError::Json`] if buffered JSON cannot be serialized.
-    fn finalize(self: Box<Self>) -> Result<(), SinkError>;
-}
-
-/// Serializable projection of a [`RenderBlock`] used by JSON-shaped
-/// sinks.
+/// Serializable projection of a [`RenderBlock`] for the wire.
 ///
 /// Kept in the sinks module (not in `runtime::message_stream::types`)
 /// so runtime does not gain a serde contract it does not own. The shape

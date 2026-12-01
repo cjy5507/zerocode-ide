@@ -1,24 +1,15 @@
-use std::io::Write;
-
 use api::{AnthropicClient, MessageResponse, OutputContentBlock};
-use runtime::{AssistantEvent, ProviderStateBlob, RuntimeError};
-
-use crate::render::TerminalRenderer;
+use runtime::{AssistantEvent, ProviderStateBlob};
 
 pub(crate) fn push_output_block(
     block: OutputContentBlock,
-    out: &mut (impl Write + ?Sized),
     events: &mut Vec<AssistantEvent>,
     pending_tool: &mut Option<(String, String, String)>,
     streaming_tool_input: bool,
-) -> Result<(), RuntimeError> {
+) {
     match block {
         OutputContentBlock::Text { text } => {
             if !text.is_empty() {
-                let rendered = TerminalRenderer::new().markdown_to_ansi(&text);
-                write!(out, "{rendered}")
-                    .and_then(|()| out.flush())
-                    .map_err(|error| RuntimeError::new(error.to_string()))?;
                 events.push(AssistantEvent::TextDelta(text));
             }
         }
@@ -47,18 +38,14 @@ pub(crate) fn push_output_block(
             });
         }
     }
-    Ok(())
 }
 
-pub(crate) fn response_to_events(
-    response: MessageResponse,
-    out: &mut (impl Write + ?Sized),
-) -> Result<Vec<AssistantEvent>, RuntimeError> {
+pub(crate) fn response_to_events(response: MessageResponse) -> Vec<AssistantEvent> {
     let mut events = Vec::new();
     let mut pending_tool = None;
 
     for block in response.content {
-        push_output_block(block, out, &mut events, &mut pending_tool, false)?;
+        push_output_block(block, &mut events, &mut pending_tool, false);
         if let Some((id, name, input)) = pending_tool.take() {
             events.push(AssistantEvent::ToolUse { id, name, input });
         }
@@ -94,7 +81,7 @@ pub(crate) fn response_to_events(
             .and_then(|details| details.category.as_deref()),
     );
     events.push(AssistantEvent::MessageStop);
-    Ok(events)
+    events
 }
 
 pub(crate) fn push_prompt_cache_record(client: &AnthropicClient, events: &mut Vec<AssistantEvent>) {

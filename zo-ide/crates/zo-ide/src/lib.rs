@@ -5,7 +5,7 @@
 //! 바이너리를 거치지 않고 직접 닿는다.
 //!
 //! 포팅 진행 상태 (원본: git 기록의 `6edec6cdc:zo-ide/port-staging/zo-cli/src/STAGING.md`):
-//! - [`util`] · [`sinks`] · [`render`] · [`tool_formatting`] — 렌더/와이어 (1차)
+//! - [`util`] · [`sinks`] · [`render`] — 렌더/와이어 (1차)
 //! - [`support`] · [`cli_args`] · [`effort`] — zo-cli 루트 헬퍼·타입의 새 집
 //! - [`runtime_support`] · [`cli_tool_executor`] · [`session`] — 엔진 빌드·턴 구동
 //! - [`session_registry`] · [`permission_mode`] · [`workspace_trust`] — 영속·권한
@@ -64,7 +64,6 @@ pub mod sinks;
 pub mod status_format;
 pub mod support;
 pub mod teammate;
-pub mod tool_formatting;
 pub mod tui;
 pub mod usage;
 pub mod util;
@@ -81,10 +80,9 @@ pub(crate) use session_format::{
 pub(crate) use session_registry::write_atomic;
 pub(crate) use support::{
     build_plugin_manager, current_cli_cwd, default_prompt_date, filter_tool_specs,
-    max_tokens_for_model, tui_active, DEFAULT_MODEL, LATEST_SESSION_REFERENCE,
+    max_tokens_for_model, DEFAULT_MODEL, LATEST_SESSION_REFERENCE,
     LEGACY_SESSION_EXTENSION, PRIMARY_SESSION_EXTENSION, SESSION_REFERENCE_ALIASES,
 };
-pub(crate) use tool_formatting::format_tool_result;
 
 pub use doctor::{diagnose as diagnose_environment, DoctorReport, Finding as DoctorFinding};
 pub use preferences::{load as load_preferences, preferences_path, save as save_preferences};

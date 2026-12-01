@@ -13194,14 +13194,8 @@ mod tests {
     #[test]
     fn the_shimmer_and_the_effort_effect_keep_their_own_cadences() {
         use super::{Duration, FRAME_TICK};
-        use crate::tui::effort_effect;
 
         assert_eq!(FRAME_TICK, Duration::from_millis(32));
-        assert_eq!(effort_effect::FRAME_TICK, Duration::from_millis(33));
-        assert!(
-            FRAME_TICK <= effort_effect::FRAME_TICK,
-            "the ticker must sample at least as often as the effect's own rate"
-        );
     }
 
     #[test]

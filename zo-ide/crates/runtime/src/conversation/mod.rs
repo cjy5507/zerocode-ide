@@ -861,9 +861,9 @@ pub struct ConversationRuntime<C, T> {
     tool_cancel_signal: crate::tool_cancel::ToolCancelSignal,
     // `+ Send` so the whole `ConversationRuntime` is `Send`: `zo serve`
     // builds sessions on a `spawn_blocking` worker and shares them across the
-    // multi-thread runtime's tasks. The two impls (`CliHookProgressReporter`,
-    // the test recorder) are already `Send`; the bound is on the box type, not
-    // the trait, so `&mut dyn HookProgressReporter` call sites are unaffected.
+    // multi-thread runtime's tasks. The test recorder is already `Send`; the
+    // bound is on the box type, not the trait, so `&mut dyn
+    // HookProgressReporter` call sites are unaffected.
     hook_progress_reporter: Option<Box<dyn HookProgressReporter + Send>>,
     session_tracer: Option<SessionTracer>,
     async_api_client: Option<Arc<dyn AsyncApiClient>>,

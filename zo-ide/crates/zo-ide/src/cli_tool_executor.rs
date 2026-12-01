@@ -2,11 +2,9 @@
 //!
 //! A behaviour-preserving SRP split lifting the tool-execution concern out of
 //! `main.rs`: it routes a tool call to the search tool, an MCP runtime tool, or
-//! the built-in registry, and (outside the TUI) streams the formatted result to
-//! stdout. The crate root re-exports it so existing `crate::CliToolExecutor`
-//! references are unchanged.
+//! the built-in registry. The crate root re-exports it so existing
+//! `crate::CliToolExecutor` references are unchanged.
 
-use std::io;
 use std::sync::{Arc, Mutex};
 
 use runtime::{ToolError, ToolExecutor};
@@ -14,9 +12,7 @@ use runtime::{ResolvedToolCall, ToolExecutionResult};
 use tools::GlobalToolRegistry;
 
 use crate::cli_args::{AllowedToolSet, DisallowedToolSet};
-use crate::render::TerminalRenderer;
 use crate::session::{PendingMcpImages, RuntimeMcpState, ToolSearchRequest};
-use crate::{format_tool_result, tui_active};
 
 const TOOL_INPUT_PREVIEW_CHARS: usize = 240;
 
@@ -32,8 +28,6 @@ const TOOL_INPUT_PREVIEW_CHARS: usize = 240;
 pub(crate) type SharedTurnAllowedTools = Arc<Mutex<Option<AllowedToolSet>>>;
 
 pub(crate) struct CliToolExecutor {
-    renderer: TerminalRenderer,
-    emit_output: bool,
     allowed_tools: Option<AllowedToolSet>,
     disallowed_tools: Option<DisallowedToolSet>,
     turn_allowed_tools: SharedTurnAllowedTools,
@@ -51,7 +45,6 @@ impl CliToolExecutor {
     pub(crate) fn new(
         allowed_tools: Option<AllowedToolSet>,
         disallowed_tools: Option<DisallowedToolSet>,
-        emit_output: bool,
         tool_registry: GlobalToolRegistry,
         mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
     ) -> Self {
@@ -59,8 +52,6 @@ impl CliToolExecutor {
             .as_ref()
             .and_then(Self::pending_image_sink_from_state);
         Self {
-            renderer: TerminalRenderer::new(),
-            emit_output,
             allowed_tools,
             disallowed_tools,
             turn_allowed_tools: Arc::new(Mutex::new(None)),
@@ -344,7 +335,7 @@ impl ToolExecutor for CliToolExecutor {
             input
         };
         let value = parse_tool_input_json(tool_name, input)?;
-        let result = if tool_name == "ToolSearch" {
+        if tool_name == "ToolSearch" {
             self.execute_search_tool(value).map(ToolExecutionResult::from)
         } else if self.tool_registry.has_runtime_tool(tool_name) {
             self.execute_runtime_tool(tool_name, value).map(ToolExecutionResult::from)
@@ -352,31 +343,6 @@ impl ToolExecutor for CliToolExecutor {
             self.tool_registry
                 .execute_result(tool_name, &value)
                 .map_err(ToolError::from)
-        };
-        // While the TUI owns the terminal, suppress stdout markdown
-        // streaming — the TUI renders tool results through RenderBlock
-        // events, and any direct stdout write would corrupt the
-        // alt-screen frame (the "staircase" bug).
-        let should_emit = self.emit_output && !tui_active();
-        match result {
-            Ok(output) => {
-                if should_emit {
-                    let markdown = format_tool_result(tool_name, &output.text, false);
-                    self.renderer
-                        .stream_markdown(&markdown, &mut io::stdout())
-                        .map_err(|error| ToolError::new(error.to_string()))?;
-                }
-                Ok(output)
-            }
-            Err(error) => {
-                if should_emit {
-                    let markdown = format_tool_result(tool_name, &error.to_string(), true);
-                    self.renderer
-                        .stream_markdown(&markdown, &mut io::stdout())
-                        .map_err(|stream_error| ToolError::new(stream_error.to_string()))?;
-                }
-                Err(error)
-            }
         }
     }
 
@@ -426,7 +392,6 @@ mod tests {
         let mut executor = CliToolExecutor::new(
             Some(tools.clone()),
             Some(tools),
-            false,
             GlobalToolRegistry::builtin(),
             None,
         );
@@ -449,7 +414,6 @@ mod tests {
         let mut executor = CliToolExecutor::new(
             None,
             Some(denied),
-            false,
             GlobalToolRegistry::builtin(),
             None,
         );
@@ -475,7 +439,6 @@ mod tests {
         let mut executor = CliToolExecutor::new(
             Some(allowed),
             None,
-            false,
             GlobalToolRegistry::builtin(),
             None,
         );
@@ -501,7 +464,7 @@ mod tests {
                 .any(|definition| definition.name == "Audit"),
             "precondition: Audit is deferred"
         );
-        let mut executor = CliToolExecutor::new(None, None, false, registry, None);
+        let mut executor = CliToolExecutor::new(None, None, registry, None);
         let output = executor
             .execute("CapabilityInvoke", r#"{"name":"Audit"}"#)
             .expect("a deferred tool is reachable by name");
@@ -513,7 +476,7 @@ mod tests {
     #[test]
     fn a_malformed_capability_invoke_is_an_actionable_error() {
         let mut executor =
-            CliToolExecutor::new(None, None, false, GlobalToolRegistry::builtin(), None);
+            CliToolExecutor::new(None, None, GlobalToolRegistry::builtin(), None);
         let error = executor
             .execute("CapabilityInvoke", "{}")
             .expect_err("no name");
@@ -587,7 +550,7 @@ mod tests {
         }
 
         let mut executor =
-            CliToolExecutor::new(None, None, false, registry, Some(Arc::clone(&mcp_state)));
+            CliToolExecutor::new(None, None, registry, Some(Arc::clone(&mcp_state)));
         assert!(
             executor.mcp_pending_images.is_some(),
             "executor should cache the MCP image sink before background discovery can contend"
@@ -633,7 +596,6 @@ mod tests {
         let mut executor = CliToolExecutor::new(
             None,
             None,
-            false,
             GlobalToolRegistry::builtin(),
             Some(Arc::clone(&mcp_state)),
         );
@@ -678,7 +640,7 @@ mod tests {
     #[test]
     fn the_executor_says_what_a_tool_that_joined_later_declares() {
         let registry = GlobalToolRegistry::builtin();
-        let executor = CliToolExecutor::new(None, None, false, registry.clone(), None);
+        let executor = CliToolExecutor::new(None, None, registry.clone(), None);
         assert_eq!(executor.declared_mode("mcp__docs__search"), None, "before its server was found");
 
         registry

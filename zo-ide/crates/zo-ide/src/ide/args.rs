@@ -15,7 +15,7 @@ use crate::session::plain_session::OpenOptions;
 pub const USAGE: &str = "\
 zo [<prompt>…] [--prompt-file <file|->] [--model <alias>] [--permission-mode <mode>] [--effort <level>]
        [--resume [<id|latest|name|path>]] [--continue] [--mcp-config <file>] [--settings <file>] [--cwd <dir>]
-       [--no-spawn] [--allowed-tools <names>] [--render-markdown] [--show-thinking] [--verbose-stderr]
+       [--no-spawn] [--allowed-tools <names>] [--show-thinking] [--verbose-stderr]
        [--teammate <dir> [--resume-transcript <path>]] [--launch-contract <version>]
        [--classifier-fallback off|ask|auto]
        [--events-bind <addr>] [-p|--plain] [--json] [--last-message <file>]
@@ -143,14 +143,24 @@ zo decision-shadow check [--json]
                      cache; settings `modelUpdatePolicy` (auto|notify|pinned)
                      decides whether aliases follow a new release";
 
+/// Flags zo took once and no longer offers, each with what zo does instead.
+/// The parser still takes them, so a pipe that passes one keeps running;
+/// `USAGE` leaves them out, and `main` says so once on stderr
+/// ([`retired_notice`]).
+pub const RETIRED_FLAGS: &[(&str, &str)] = &[("--render-markdown", "the answer prints as plain text")];
+
+/// The stderr line for a retired flag the command line gave.
+#[must_use]
+pub fn retired_notice((flag, instead): (&str, &str)) -> String {
+    format!("[zo] {flag} was removed; {instead}")
+}
+
 /// 렌더러에 넘기는 표시 옵션.
 ///
 /// 넷 다 독립된 on/off 플래그다 — enum 으로 묶으면 조합이 곱해진다.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RenderFlags {
-    /// codex exec 실측은 마크다운을 원문 그대로 찍는다 — 렌더는 opt-in.
-    pub render_markdown: bool,
     /// `--show-thinking`. The pipe front keeps thinking hidden without it
     /// (`codex exec` runs with reasoning summaries off); the interactive
     /// front shows thinking by default and reads the `showThinking` setting
@@ -231,6 +241,9 @@ pub struct Launch {
     /// the person's own, merged after every other, for each settings read
     /// this process makes. Read against the `--cwd` folder, canonical.
     pub settings_file: Option<PathBuf>,
+    /// The [`RETIRED_FLAGS`] the command line gave, each once, for `main` to
+    /// name on stderr.
+    pub retired: Vec<(&'static str, &'static str)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,10 +292,18 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
     let reviewing = args.first().is_some_and(|word| word == "review");
     let mut review_target = None;
     let mut action = Action::Repl;
+    let mut retired = Vec::new();
 
     let mut index = 0;
     while index < args.len() {
         let flag = args[index].as_str();
+        if let Some(&entry) = RETIRED_FLAGS.iter().find(|(name, _)| *name == flag) {
+            if !retired.contains(&entry) {
+                retired.push(entry);
+            }
+            index += 1;
+            continue;
+        }
         let value = |name: &str| -> Result<String, String> {
             args.get(index + 1)
                 .filter(|value| !value.starts_with('-') || value.as_str() == "-")
@@ -432,10 +453,6 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
                 // person reading the pane's argv sees it is a continuation.
                 resume = Some(value("--resume-transcript")?);
                 index += 2;
-            }
-            "--render-markdown" => {
-                render.render_markdown = true;
-                index += 1;
             }
             "--show-thinking" => {
                 render.show_thinking = true;
@@ -634,6 +651,7 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
         worktree,
         review_target,
         settings_file,
+        retired,
     })
 }
 
@@ -832,7 +850,6 @@ mod tests {
         assert_eq!(launch.action, Action::Repl);
         assert!(!launch.open.disable_spawn_family);
         assert!(!launch.permission_mode_explicit);
-        assert!(!launch.render.render_markdown);
         assert!(!launch.render.verbose_stderr);
         assert!(launch.open.resume.is_none());
     }
@@ -872,7 +889,6 @@ mod tests {
             "max",
             "--continue",
             "--no-spawn",
-            "--render-markdown",
             "--verbose-stderr",
             "--status",
         ]))
@@ -883,8 +899,22 @@ mod tests {
         assert_eq!(launch.open.effort, Some(Effort::Max));
         assert_eq!(launch.open.resume.as_deref(), Some("latest"));
         assert!(launch.open.disable_spawn_family);
-        assert!(launch.render.render_markdown);
         assert!(launch.render.verbose_stderr);
+    }
+
+    /// `--render-markdown` is retired: a pipe that still passes it runs on,
+    /// and `main` is handed it once however often it is given, with the line
+    /// that says what zo does instead.
+    #[test]
+    fn a_retired_flag_is_handed_to_main_once_with_its_notice() {
+        let launch = parse(&args(&["--render-markdown", "-p", "--render-markdown"])).expect("parse");
+        assert!(launch.render.plain);
+        assert_eq!(launch.retired.len(), 1);
+        assert_eq!(
+            super::retired_notice(launch.retired[0]),
+            "[zo] --render-markdown was removed; the answer prints as plain text"
+        );
+        assert!(parse(&args(&[])).expect("parse").retired.is_empty());
     }
 
     /// A bench that hands zo one tool needs zo to hold to it: the list is the
@@ -921,8 +951,16 @@ mod tests {
     /// same way — a flag can be added to the match arm and simply forgotten in
     /// the help text, and nothing said so. The parser is the authority here, so
     /// read the arms out of the source and hold the text to them.
+    ///
+    /// A retired flag (`RETIRED_FLAGS`) is the one exception, and it is held
+    /// the other way: the parser still takes it, and the help must not
+    /// offer it.
     #[test]
     fn every_parsed_flag_is_documented_in_usage() {
+        for &(flag, _) in super::RETIRED_FLAGS {
+            assert!(!super::USAGE.contains(flag), "{flag} is retired but USAGE still offers it");
+            assert!(parse(&args(&[flag])).is_ok(), "{flag} is retired but the parser refuses it");
+        }
         // The match arms are the parser's own list; a new flag joins it by
         // construction, which is exactly why it is the authority.
         let source = include_str!("args.rs");

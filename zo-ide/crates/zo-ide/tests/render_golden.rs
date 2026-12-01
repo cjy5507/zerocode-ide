@@ -289,24 +289,6 @@ fn markdown_is_verbatim_by_default() {
     );
 }
 
-#[test]
-fn markdown_rendering_is_opt_in() {
-    let blocks = vec![text(1, "### Sample\n\n- First item\n")];
-    let verbatim = render(RenderOptions::default(), Box::new(FrozenClock(0)), blocks);
-    let options = RenderOptions {
-        render_markdown: true,
-        ..RenderOptions::default()
-    };
-    let rendered = render(
-        options,
-        Box::new(FrozenClock(0)),
-        vec![text(1, "### Sample\n\n- First item\n")],
-    );
-    assert!(verbatim.contains("### Sample"));
-    assert_ne!(verbatim, rendered, "opt-in 이 켜지면 출력이 달라져야 한다");
-    assert!(strip_ansi(&rendered).contains("Sample"));
-}
-
 // ============================================================================
 // 패인(tty) 대 파이프
 // ============================================================================

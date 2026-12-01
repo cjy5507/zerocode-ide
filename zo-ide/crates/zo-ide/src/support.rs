@@ -2,8 +2,7 @@
 //!
 //! 포팅된 엔진 파일들은 `crate::current_cli_cwd()` 처럼 루트 경로로 이들을
 //! 부른다. `lib.rs` 가 같은 이름으로 재수출하므로 원본 파일의 경로는 그대로
-//! 컴파일된다. TUI 전용이던 항목은 여기서 **평면 CLI 의미로 고정**된다 —
-//! `tui_active()` 는 항상 `false` (이 바이너리는 터미널을 장악하지 않는다).
+//! 컴파일된다.
 
 use std::env;
 use std::io;
@@ -21,14 +20,6 @@ pub const PRIMARY_SESSION_EXTENSION: &str = "jsonl";
 pub const LEGACY_SESSION_EXTENSION: &str = "json";
 pub const LATEST_SESSION_REFERENCE: &str = "latest";
 pub const SESSION_REFERENCE_ALIASES: &[&str] = &[LATEST_SESSION_REFERENCE, "last", "recent"];
-
-/// zo-cli 의 `TUI_ACTIVE` 게이트. 이 프런트엔드는 raw mode·alt screen 을 절대
-/// 켜지 않으므로 항상 `false` — 레거시 stdout 직배출 분기(`emit_output &&
-/// !tui_active()`)는 `emit_output=false` 로 런타임을 빌드해 막는다.
-#[must_use]
-pub const fn tui_active() -> bool {
-    false
-}
 
 /// Per-response output-token cap for `model` — 카탈로그 단일 진실
 /// [`api::max_tokens_for_model`] 위임.

@@ -85,19 +85,6 @@ impl TuiUserQuestionChannel {
         multi_select: bool,
         step: Option<runtime::message_stream::QuestionStep>,
     ) -> Result<Vec<String>, ToolError> {
-
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if matches!(
-                handle.runtime_flavor(),
-                tokio::runtime::RuntimeFlavor::CurrentThread
-            ) && crate::tui_active()
-            {
-                return Err(ToolError::Execution(
-                    "AskUserQuestion cannot block the single-threaded TUI runtime".to_string(),
-                ));
-            }
-        }
-
         let (responder, response) = tokio::sync::oneshot::channel();
         let prompt = UserQuestionPrompt {
             id: self.ids.next(),

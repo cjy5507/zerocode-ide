@@ -30,10 +30,7 @@
 //! # 어시스턴트 마크다운
 //!
 //! `codex exec` 실측은 마크다운을 **원문 그대로** 흘린다 (`### Sample`,
-//! `- item`, 백틱이 전부 리터럴). 그래서 기본값이 원문이고, 포팅한
-//! [`crate::render::TerminalRenderer`] 는 [`RenderOptions::render_markdown`]
-//! 뒤로 물러난다. 그 옵션을 켜면 출력에 256색이 섞이므로 "30번대만" 규율은
-//! 실측 일치를 포기한 사용자의 선택이 된다.
+//! `- item`, 백틱이 전부 리터럴). 여기서도 원문 그대로다.
 //!
 //! # 블로킹 금지
 //!
@@ -54,15 +51,14 @@ use runtime::message_stream::{
     UserQuestionPrompt,
 };
 
-use crate::render::{MarkdownStreamState, TerminalRenderer, no_color_env};
+use crate::render::no_color_env;
+use crate::tui::ansi::RESET;
 use crate::util::ansi::{sanitize_inline, strip_ansi};
 
 // ============================================================================
 // 측정된 SGR 어휘 (docs/codex-capture-v0.149.1.txt)
 // ============================================================================
 
-/// SGR 0. 캡처는 `codex`/`exec` 라벨 뒤에만 이걸 **두 번** 붙인다.
-const RESET: &str = "\u{1b}[0m";
 /// SGR 1 — 배너 라벨과 명령줄의 볼드.
 const BOLD: &str = "\u{1b}[1m";
 /// SGR 2 — `tokens used` 푸터와 `System` 줄의 dim.
@@ -156,15 +152,10 @@ pub fn launch_refused_json(reason: &str, detail: &str, contract: &serde_json::Va
 
 /// 렌더러의 노브. 전부 기본값이 실측 일치(codex exec)다.
 ///
-/// 넷 다 독립된 on/off 다 — `RenderFlags` 와 같은 이유로 enum 이 아니다
+/// 셋 다 독립된 on/off 다 — `RenderFlags` 와 같은 이유로 enum 이 아니다
 /// (묶으면 조합이 곱해진다).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct RenderOptions {
-    /// 어시스턴트 텍스트를 마크다운으로 렌더할지. `false`(기본)면 실측대로
-    /// 원문 그대로 흘린다. `true` 면 [`TerminalRenderer`] 를 태우므로 출력에
-    /// 256색이 섞인다.
-    pub render_markdown: bool,
     /// [`RenderBlock::Reasoning`] 을 dim 으로 보일지. 기본은 숨김 —
     /// `codex exec` 는 reasoning summaries 를 끄고 돈다.
     pub show_thinking: bool,
@@ -184,9 +175,6 @@ pub struct RenderOptions {
     /// 파싱해야 한다. 장시간 자율 실행을 다른 도구가 몰려면 안정된 어휘가
     /// 필요하고, 이것이 그 어휘다.
     pub json: bool,
-    /// 어시스턴트 라벨 재정의. `None` 이면 기본 실측 라벨(`LABEL_AGENT` = "codex")을
-    /// 사용하고, 지정되면("zo" 등) 해당 라벨을 렌더링에 사용한다.
-    pub agent_label: Option<String>,
 }
 
 /// stdin 의 정체. 패인(cooked tty)과 파이프는 에코가 있고 없고가 다르다.
@@ -206,13 +194,11 @@ pub enum InputSource {
 impl Default for RenderOptions {
     fn default() -> Self {
         Self {
-            render_markdown: false,
             show_thinking: false,
             color: true,
             cwd: String::new(),
             input: InputSource::Pipe,
             json: false,
-            agent_label: None,
         }
     }
 }
@@ -321,8 +307,6 @@ pub struct Renderer<W: Write> {
     out: W,
     options: RenderOptions,
     clock: Box<dyn Clock>,
-    markdown: MarkdownStreamState,
-    terminal: TerminalRenderer,
     /// 같은 `tool_call_id` 로 Pending→Running→Ok 가 여러 번 온다. 이 맵이
     /// "exec 줄은 최초 1회" 를 지키고, `ToolResult`(id 만 들고 온다)에게
     /// 이름과 시작 시각을 돌려준다.
@@ -363,8 +347,6 @@ impl<W: Write> Renderer<W> {
             out,
             options,
             clock,
-            markdown: MarkdownStreamState::default(),
-            terminal: TerminalRenderer::new(),
             announced: HashMap::new(),
             open_text: None,
             open_reasoning: None,
@@ -728,28 +710,16 @@ impl<W: Write> Renderer<W> {
         self.emit_line(text);
     }
 
-    fn agent_label(&self) -> &str {
-        self.options.agent_label.as_deref().unwrap_or(LABEL_AGENT)
-    }
-
     fn text_delta(&mut self, id: u64, text: &str, done: bool) {
         if self.open_text != Some(id) {
             self.close_segments();
-            let label = self.agent_label().to_string();
-            self.label(AGENT_FG_ITALIC, &label, true);
+            self.label(AGENT_FG_ITALIC, LABEL_AGENT, true);
             self.open_text = Some(id);
         }
         if !text.is_empty() {
-            if self.options.render_markdown {
-                if let Some(rendered) = self.markdown.push(&self.terminal, text) {
-                    self.emit(&rendered);
-                }
-            } else {
-                self.emit(text);
-            }
+            self.emit(text);
         }
         if done {
-            self.flush_markdown();
             self.ensure_line_start();
             self.open_text = None;
         }
@@ -929,19 +899,9 @@ impl<W: Write> Renderer<W> {
 
     /// 열린 텍스트/reasoning 세그먼트를 닫고 줄을 맞춘다.
     fn close_segments(&mut self) {
-        self.flush_markdown();
         self.open_text = None;
         self.open_reasoning = None;
         self.ensure_line_start();
-    }
-
-    fn flush_markdown(&mut self) {
-        if !self.options.render_markdown {
-            return;
-        }
-        if let Some(rendered) = self.markdown.flush(&self.terminal) {
-            self.emit(&rendered);
-        }
     }
 
     fn ensure_line_start(&mut self) {
@@ -1089,8 +1049,7 @@ fn preview_summary(preview: &ToolPreview, fallback: &str) -> String {
 }
 
 /// 툴 결과 본문 — codex 는 출력 **원문**을 그대로 흘린다. 여기서도 색·아이콘·
-/// 잘라내기를 얹지 않는다. (`crate::tool_formatting` 의 카드 포매터는 TUI 용
-/// 256색 어휘라 이 문법과 섞이지 않는다.)
+/// 잘라내기를 얹지 않는다.
 fn result_body_text(body: &ToolResultBody) -> String {
     match body {
         ToolResultBody::Bash(result) => bash_body_text(result),
