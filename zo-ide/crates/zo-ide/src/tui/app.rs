@@ -11311,6 +11311,26 @@ mod tests {
     }
 
     #[test]
+    fn replay_keeps_retries_within_each_saved_turn() {
+        let mut ui = test_ui();
+        ui.view = crate::tui::style::ConversationView::Turns;
+        let command = |failed| ReplayItem::ToolCall {
+            name: "bash".into(), input: json!({"command":"cargo test"}).to_string(),
+            output: Some(if failed { "check failed" } else { "ok" }.into()), is_error: failed, outcome: None,
+        };
+        ui.replay(vec![
+            ReplayItem::User("First turn".into()), command(true), ReplayItem::Assistant("Stopped.".into()),
+            ReplayItem::User("Second turn".into()), command(false), command(true), command(false),
+            ReplayItem::Assistant("Finished.".into()),
+        ]);
+        let rows = history(&ui);
+        let commands: Vec<_> = rows.iter().filter(|row| row.contains("cargo test")).collect();
+        assert_eq!(commands.len(), 4);
+        assert!(!commands[1].contains("retried"), "an earlier turn marked an independent success: {commands:?}");
+        assert!(commands[3].contains("retried"), "the same-turn retry should be marked: {commands:?}");
+    }
+
+    #[test]
     fn review_regression_specialized_cell_commits_under_its_preamble() {
         use runtime::message_stream::{TodoResultItem, TodoResultStatus};
         let mut ui = test_ui();
