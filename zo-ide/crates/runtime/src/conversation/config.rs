@@ -263,7 +263,7 @@ where
     /// Install (or clear with `None`) the per-turn Architect execution
     /// contract for a `smart.policy=architect` implementation-shaped turn
     /// whose session main model is reserved for plan/verify duty. Its optional
-    /// implementer client records whether `smart.execSwap` armed for this
+    /// implementer client records whether the implementer swap armed for this
     /// turn; plan-first promotion and edit-gate metadata remain installed when
     /// EXEC stays native. The host
     /// sets-or-clears this on every turn entry (like

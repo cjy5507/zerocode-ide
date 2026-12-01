@@ -600,7 +600,7 @@ pub struct RoutePolicyContext {
     /// `empty_headroom_set_is_byte_identical…` test.
     pub provider_headroom: Vec<(String, u8)>,
     /// Remaining-percent threshold below which [`Self::provider_headroom`]
-    /// starts deducting score (`smart.headroomPenaltyThreshold`, default 25,
+    /// starts deducting score (default 25,
     /// injected by `apply.rs`). At/above it a provider is treated as healthy
     /// (no penalty); at `0%` remaining the penalty reaches the full
     /// `COOLDOWN_DEPRIORITIZE_PENALTY` (same ceiling as the binary cooldown).
@@ -2127,7 +2127,7 @@ fn exploration_decisive_count(request: &RouteRequest, model_id: &str) -> u32 {
 /// tests below.
 ///
 /// Fires (`Some(slot)`) only when EVERY one of:
-/// - `exploration_enabled` (`smart.exploration`) is `true`,
+/// - `exploration_enabled` is `true`,
 /// - `risk` is not `High`/`Critical` — safety-sensitive routes never
 ///   explore,
 /// - `role` is not `Verifier`/`Reviewer`/`Judge` — a judging role stays on
@@ -2135,7 +2135,7 @@ fn exploration_decisive_count(request: &RouteRequest, model_id: &str) -> u32 {
 ///   else's work would undermine the check itself,
 /// - the `route_key`'s cadence has come due
 ///   (`total_records_for_route_key % cadence == 0`; `cadence` is
-///   `smart.explorationCadence`, apply.rs's default 5),
+///   apply.rs's default 5),
 /// - the incumbent has reached full feedback confidence
 ///   (`top_incumbent_decisive >= CONFIDENT_DECISIVE_SAMPLES` — exploring
 ///   before any incumbent is even established would just be noise, not the

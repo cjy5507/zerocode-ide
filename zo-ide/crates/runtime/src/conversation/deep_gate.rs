@@ -120,7 +120,7 @@ const TEST_PATH_MARKERS: &[&str] = &["test", "_test.", ".test.", "spec"];
 /// [`ConversationRuntime::set_exec_contract`] — set-or-cleared, mirroring
 /// `set_deep_verify_candidates`, so it can never outlive its turn. `None`
 /// keeps the pre-contract behavior. The optional implementer client gates only
-/// the EXEC swap (`smart.execSwap`); plan-first promotion can remain active
+/// the EXEC swap; plan-first promotion can remain active
 /// while EXEC runs on the native client, but the foreground edit gate arms only
 /// for a live swap. PLAN and VERIFY use their independent deep-lane clients.
 #[derive(Clone)]
@@ -3328,7 +3328,7 @@ where
         ))
     }
 
-    /// Which client the EXEC leg of `attempt` runs on. When `smart.execSwap`
+    /// Which client the EXEC leg of `attempt` runs on. When the implementer swap
     /// did not arm for this turn, every attempt remains native while retaining
     /// the Architect EXEC edit-gate exemption. When armed, two implementer
     /// failures escalate to the native model, mirroring the router escape.

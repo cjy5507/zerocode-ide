@@ -2340,7 +2340,7 @@ pub fn builtin_provider_catalog() -> &'static [ProviderCatalogEntry] {
 /// This is the single source for both the routing policy's reserved set and
 /// the default PLAN/VERIFY pool, so declaring a new reasoning-first model is a
 /// catalog row change and nothing else. Aliases rather than canonical ids
-/// because this list is also what a user sees and edits via `/tier`.
+/// because users name models by alias.
 ///
 /// Derived once: the routing policy calls this per candidate while filtering.
 #[must_use]
