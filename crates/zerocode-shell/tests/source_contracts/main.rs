@@ -17830,9 +17830,10 @@ mod tests {
         );
         let crew = block_after(window, "function coordinatorCrew(row, drawn = new Set()) {");
         assert!(
-            crew.contains("name: agentRowPrimary({ term, tab: tabOfTerm(term), agent: paneAgents.get(term) ?? null }")
+            crew.contains("name: agentRowPrimary(")
+                && crew.contains("{ term, get tab() { return tabOfTerm(term); }, agent: paneAgents.get(term) ?? null },")
                 && crew.contains(".sort((a, b) => a.mood.rank - b.mood.rank || a.term - b.term);"),
-            "a worker's line is not named as its own row is, the most pressing first:\n{crew}"
+            "a worker's line is not named as its own row is — its tab looked up only on demand — the most pressing first:\n{crew}"
         );
         let drawing = block_after(window, "function makeAgentRow(row, gutter = false) {");
         assert!(

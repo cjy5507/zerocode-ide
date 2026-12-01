@@ -11114,8 +11114,12 @@ function coordinatorCrew(row, drawn = new Set()) {
       term,
       mood: crewMood(term, entry),
       taskId: entry.taskId,
-      // Its name, read the way its own row reads it.
-      name: agentRowPrimary({ term, tab: tabOfTerm(term), agent: paneAgents.get(term) ?? null }, hookStates.get(term) ?? "working"),
+      // Its name, read the way its own row reads it. The tab is looked up only if that reading asks for it — a worker
+      // with no task — since a card's rows are read many times a paint and `tabOfTerm` walks every tab's leaves.
+      name: agentRowPrimary(
+        { term, get tab() { return tabOfTerm(term); }, agent: paneAgents.get(term) ?? null },
+        hookStates.get(term) ?? "working",
+      ),
     }))
     .sort((a, b) => a.mood.rank - b.mood.rank || a.term - b.term);
 }
