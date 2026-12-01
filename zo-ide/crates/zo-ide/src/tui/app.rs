@@ -1422,9 +1422,6 @@ fn marks_turn_separator(
     full_view_checks: Option<&[String]>,
 ) -> Line {
     use super::ansi::Span;
-    use super::strings::{KEY_VIEW, TO_EXPAND};
-    const LABEL_GAP: usize = 2;
-    const BETWEEN_ACTIONS: &str = " · ";
     if let Some(checks) = full_view_checks.filter(|checks| !checks.is_empty()) {
         parts.push(format!("{} {}", super::strings::VERIFIED_BY, checks.join(", ")));
     }
@@ -1517,11 +1514,20 @@ fn marks_turn_separator(
         spans = Line::new(spans).truncated(available).spans;
         spans.extend(outcome);
     }
+    fit_end_actions(spans, width, actions, full_view_checks.is_none(), tally.calls)
+}
+
+/// Reserve the left-hand verdict before fitting the view hint and shortcuts.
+fn fit_end_actions(mut spans: Vec<super::ansi::Span>, width: usize, actions: &[&str], compact: bool, calls: usize) -> Line {
+    use super::ansi::Span;
+    use super::strings::{KEY_VIEW, TO_EXPAND};
+    const LABEL_GAP: usize = 2;
+    const BETWEEN_ACTIONS: &str = " · ";
     let left_width: usize = spans.iter().map(Span::width).sum();
     let room = width.saturating_sub(left_width + LABEL_GAP);
     let mut right = Vec::new();
     let mut used = 0;
-    if full_view_checks.is_none() && tally.calls > 0 {
+    if compact && calls > 0 {
         let key = Span::bold(KEY_VIEW);
         if key.width() > room {
             return Line::new(spans).truncated(width);
@@ -1539,7 +1545,7 @@ fn marks_turn_separator(
         let item = Span::bold(*action);
         let needed = super::ansi::str_width(gap) + item.width();
         if used + needed > room {
-            if full_view_checks.is_some() {
+            if !compact {
                 right.clear();
             }
             break;
@@ -2047,14 +2053,14 @@ impl Ui {
             Instant::now,
             |decision_now| stream.tick(decision_now),
         );
-        self.say_stream(out);
+        self.say_stream(&out);
     }
 
     /// The same Markdown rows enter history whether the next block is a call
     /// or an answer. Its unfinished last line remains owned by the stream.
-    fn say_stream(&mut self, rows: Vec<Line>) {
+    fn say_stream(&mut self, rows: &[Line]) {
         if !rows.is_empty() {
-            self.history(&rows);
+            self.history(rows);
             if self.compact_turns() && matches!(self.segment, Segment::Text(..)) {
                 self.history_tail = HistoryTail::Answer;
             }
@@ -6054,7 +6060,7 @@ impl Ui {
             }
         };
         if matches!(self.segment, Segment::Text(..)) {
-            self.say_stream(tail);
+            self.say_stream(&tail);
             self.segment = Segment::None;
             self.last_commit = None;
             return;
@@ -11136,7 +11142,22 @@ mod tests {
         if banded {
             ui.history_tail = super::HistoryTail::UserBand;
         }
-        let mut frames = vec![painted(&mut ui, &mut screen)];
+        // Keep real scrollback with every frame so ordinary scrolling after
+        // saturation cannot be mistaken for a call folding or disappearing.
+        let frame = |ui: &mut super::Ui, screen: &mut TestScreen| {
+            use crate::tui::test_screen::Glyph;
+            let visible = painted(ui, screen);
+            let mut rows: Vec<String> = screen.scrollback.iter().map(|line| {
+                line.iter().filter_map(|cell| match cell.glyph {
+                    Glyph::Blank => Some(' '),
+                    Glyph::Narrow(c) | Glyph::WideHead(c) => Some(c),
+                    Glyph::WideTail => None,
+                }).collect()
+            }).collect();
+            rows.extend(visible);
+            rows
+        };
+        let mut frames = vec![frame(&mut ui, &mut screen)];
         for event in events {
             match event {
                 Event::Says(text) => {
@@ -11144,25 +11165,25 @@ mod tests {
                     let chars: Vec<char> = text.chars().collect();
                     for piece in chars.chunks(8) {
                         ui.block(RenderBlock::TextDelta { id, text: piece.iter().collect(), done: false });
-                        frames.push(painted(&mut ui, &mut screen));
+                        frames.push(frame(&mut ui, &mut screen));
                     }
                     ui.block(RenderBlock::TextDelta { id, text: String::new(), done: true });
                 }
                 Event::Thinks(text) => ui.block(RenderBlock::Reasoning { id: ids.next(), text, signature: None, done: true }),
                 Event::Step(id, name, input, body) => {
                     ui.block(tool_call(&ids, id, name, &input));
-                    frames.push(painted(&mut ui, &mut screen));
+                    frames.push(frame(&mut ui, &mut screen));
                     ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.to_string()), is_error: false, body });
                 }
             }
-            frames.push(painted(&mut ui, &mut screen));
+            frames.push(frame(&mut ui, &mut screen));
         }
         // The turn's end, as `run_turn` says it.
         ui.close_segment();
         ui.retire_tool_cell();
         ui.status = None;
         ui.history(&[Line::empty(), Line::from_text("✓ Done in 3s")]);
-        frames.push(painted(&mut ui, &mut screen));
+        frames.push(frame(&mut ui, &mut screen));
         frames
     }
 
@@ -11226,13 +11247,13 @@ mod tests {
     fn full_pane_keeps_the_gap_between_work_and_composer() {
         use crate::tui::test_screen::TestScreen;
         use runtime::message_stream::types::ToolResultBody;
+        const COLS: u16 = 212;
+        const ROWS: u16 = 75;
         let module = module_path!().split_once("::").map_or(module_path!(), |(_, path)| path);
         if !super::super::style::in_fresh_run(&format!("{module}::full_pane_keeps_the_gap_between_work_and_composer")) {
             return;
         }
         super::super::style::init(&crate::preferences::Preferences::default());
-        const COLS: u16 = 212;
-        const ROWS: u16 = 75;
         let mut ui = marks_turn();
         ui.view = super::super::style::ConversationView::Turns;
         ui.painter = super::super::painter::Painter::new(std::io::stdout(), COLS, ROWS, 1, false);
@@ -11286,10 +11307,11 @@ mod tests {
         for (cols, rows) in [(80, 24), (100, 30), (140, 40)] {
             let frames = leap_year_turn_frames(cols, rows, true, "All checks passed.");
             for prefix in ["I will", "February", "All chec"] {
-                let (first, row) = rows_of(&frames, prefix)[0];
+                let marked = format!("{}{prefix}", super::super::style::glyphs().answer);
+                let (first, row) = rows_of(&frames, &marked)[0];
                 for (offset, frame) in frames[first..].iter().enumerate() {
-                    let copies = frame.iter().filter(|line| line.contains(prefix)).count();
-                    assert!(copies == 1 && frame[row - 1].contains(prefix),
+                    let copies = frame.iter().filter(|line| line.trim_start().starts_with(&marked)).count();
+                    assert!(copies == 1 && frame[row - 1].trim_start().starts_with(&marked),
                         "{cols}×{rows} frame {}: {prefix:?} first drawn on row {row} in frame {first}\n{frame:#?}", first + offset);
                 }
             }
@@ -11391,13 +11413,16 @@ mod tests {
         let frames = leap_year_turn_frames(80, 24, false, &lines("Case", 30));
         let last = frames.len() - 1;
         // Its own words: "11. Case …" holds "1. Case" too.
-        let sentence = rows_of(&frames[..last], "1. Case 1 holds");
-        let moves: Vec<(usize, usize, usize)> =
-            sentence.windows(2).filter(|pair| pair[0].1 != pair[1].1).map(|pair| (pair[1].0, pair[0].1, pair[1].1)).collect();
-        assert!(
-            !moves.is_empty() && moves.iter().all(|(_, from, to)| *to + 1 == *from),
-            "the first sentence moves a row up as each line scrolls the pane, and only so: (frame, from, to) {moves:?}"
-        );
+        let sentence = rows_of(&frames, "1. Case 1 holds");
+        let (first, row) = sentence[0];
+        assert!(sentence.iter().all(|(_, at)| *at == row) && sentence.len() == last - first + 1);
+        let pane_height = 24;
+        assert!(frames[last].len() - pane_height >= row, "the first line actually reached scrollback");
+        let physical: Vec<_> = sentence.iter().filter_map(|(at, logical)| {
+            logical.checked_sub(frames[*at].len() - pane_height).filter(|screen_row| *screen_row > 0)
+        }).collect();
+        assert!(physical.windows(2).any(|p| p[1] < p[0]));
+        assert!(physical.windows(2).all(|p| p[0] == p[1] || p[0] == p[1] + 1));
     }
 
     /// An answer's line shows in the live rows from its first word, and its

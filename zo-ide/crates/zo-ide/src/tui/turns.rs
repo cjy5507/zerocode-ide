@@ -90,12 +90,12 @@ pub(super) type KeptRow = RefCell<Option<(RowDrawnFor, Line)>>;
 /// A completed compact call keeps its header height. Its outcome has
 /// priority over its cause and target when the terminal is narrow.
 pub(super) fn completed_row(step: &Step, lead: &str, width: usize) -> Line {
+    const TARGET_SHARE: usize = 3;
     let mut tail = step_tail(step);
     if let Some(why) = step.error.as_deref() {
         let room = width.saturating_sub(super::ansi::str_width(lead) + super::ansi::str_width(&step.verb)
             + super::ansi::str_width(RESULT_GAP) + tail.iter().map(Span::width).sum::<usize>());
         let available = room.saturating_sub(super::tools::call_closing().len());
-        const TARGET_SHARE: usize = 3;
         let target = super::ansi::str_width(&step.target).min(available / TARGET_SHARE);
         let style = tail.last().map_or(Style::new().dim(), |outcome| outcome.style);
         let cause = Line::new(vec![Span::new(format!("{RESULT_GAP}{why}"), style)]).truncated(available - target);

@@ -1033,6 +1033,7 @@ impl ToolGroup {
     }
 
     fn counted_row(&self, width: usize, elapsed: Duration, hangs: bool) -> Option<Line> {
+        const CAUSE_SEPARATOR: &str = ": ";
         let count = self.exploration_count().filter(|count| count.total > 1)?;
         let glyphs = super::style::glyphs();
         let lead = if hangs { glyphs.result_rest } else { glyphs.result_first };
@@ -1058,7 +1059,6 @@ impl ToolGroup {
                         detail.push_str("  ");
                         detail.push_str(why);
                     }
-                    const CAUSE_SEPARATOR: &str = ": ";
                     let remaining = width.saturating_sub(spans.iter().map(Span::width).sum::<usize>() + CAUSE_SEPARATOR.len());
                     let target_width = super::ansi::str_width(&step.target).min(remaining / 2);
                     let detail = Line::new(vec![Span::new(detail, step.failure_style())]).truncated(remaining - target_width);
