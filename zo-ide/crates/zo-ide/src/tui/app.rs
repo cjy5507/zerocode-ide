@@ -695,6 +695,8 @@ struct Ui {
     /// from live progress rows: a fast child may finish between watcher polls.
     turn_agent_count: usize,
     turn_tally: TurnTally,
+    /// The matching runtime notice immediately after a compact permission result.
+    displayed_mode_notice: Option<(u64, String)>,
     /// The checks the harness saw pass after this turn's last edit, for the
     /// row the turn ends on (the marks look; codex's look commits a row each).
     turn_checks: Vec<String>,
@@ -1259,6 +1261,7 @@ struct OpenOutcome {
 /// What a turn did, for the line it ends on (t-48216, t-135096).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TurnTally {
+    mode_hint_shown: bool,
     calls: usize,
     added: usize,
     removed: usize,
@@ -5597,6 +5600,11 @@ impl Ui {
     /// One block of the stream into the screen's cells, then the working
     /// row's count of the steps taken so far.
     fn block(&mut self, block: RenderBlock) {
+        let repeats_call_row = self.displayed_mode_notice.take().is_some_and(|(after, expected)|
+            matches!(&block, RenderBlock::System { id, level: SystemLevel::Info, text } if id.0 == after && text == &expected));
+        if repeats_call_row {
+            return;
+        }
         self.take_block(block);
         self.count_steps();
     }
@@ -5735,7 +5743,7 @@ impl Ui {
                 tool_call_id,
                 is_error,
                 body,
-                ..
+                id,
             } => {
                 if let Some(status) = self.status.as_mut() {
                     status.note_tool_finished(&tool_call_id.0);
@@ -5853,7 +5861,18 @@ impl Ui {
                     .as_ref()
                     .map(|(kind, _)| kind.clone())
                     .or_else(|| ToolKind::from_result(shown));
-                let outcome = Outcome::from_result(is_error, shown, path);
+                let mut outcome = Outcome::from_result(is_error, shown, path);
+                let mode_skip = announced.as_ref()
+                    .filter(|_| self.compact_turns() && self.work_under_transcript && outcome.not_run)
+                    .and_then(|pending| runtime::adjustable_mode_skip(&pending.result_name, &outcome.output));
+                if let Some((active, required, notice)) = mode_skip {
+                    // The full reason is already in the transcript. In this view the
+                    // call keeps the reason, and the first such call carries the key.
+                    let hint = if self.turn_tally.mode_hint_shown { "" } else { " · shift+tab to change" };
+                    outcome.output = format!("{active}{hint} · needs {required}");
+                    self.turn_tally.mode_hint_shown = true;
+                    self.displayed_mode_notice = Some((id.0.saturating_add(1), notice));
+                }
                 write_tool_profile(format_args!(
                     "session=ui block=Outcome id={} ok={} change={}",
                     tool_call_id.0,
@@ -6569,6 +6588,7 @@ impl App {
                 context_window: ModelWindow::default(),
                 turn_agent_count: 0,
                 turn_tally: TurnTally::default(),
+                displayed_mode_notice: None,
                 turn_checks: Vec::new(),
                 end_rows: Vec::new(),
                 folds: FoldIds::default(),
@@ -9069,6 +9089,7 @@ fn test_ui() -> Ui {
         context_window: ModelWindow::default(),
         turn_agent_count: 0,
         turn_tally: TurnTally::default(),
+        displayed_mode_notice: None,
         turn_checks: Vec::new(),
         end_rows: Vec::new(),
         folds: FoldIds::default(),
@@ -10339,6 +10360,34 @@ mod tests {
                 body: runtime::message_stream::ToolResultBody::Text { content: String::new(), truncated: false } });
             assert_eq!(row(&ui, 80).contains("Check calendar dates"), visible);
         }
+    }
+
+    #[test]
+    fn a_mode_skip_explains_its_next_action_once_and_retains_the_audit() {
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, name)| name);
+        if !super::super::style::in_fresh_run(&format!("{module}::a_mode_skip_explains_its_next_action_once_and_retains_the_audit")) { return; }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        use runtime::message_stream::{SystemLevel, ToolResultBody};
+        let ids = BlockIdGen::default();
+        let mut ui = test_ui();
+        ui.work_under_transcript = true;
+        ui.view = super::super::style::ConversationView::Turns;
+        let reason = "tool 'Bash' requires workspace-write permission; current mode is read-only. Permission audit: active mode is read-only; required mode is workspace-write.";
+        for name in ["one", "two"] {
+            ui.block(tool_call(&ids, name, "Bash", &json!({"command":"make"})));
+            ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(name.into()), is_error: true,
+                body: ToolResultBody::NotRun { reason: reason.into() } });
+            if name == "one" {
+                ui.block(RenderBlock::System { id: ids.next(), level: SystemLevel::Info,
+                    text: "read-only mode skipped 'Bash' (needs workspace-write) · /permissions".into() });
+            }
+        }
+        let shown = history(&ui).join("\n");
+        assert_eq!(shown.matches("shift+tab").count(), 1, "{shown}");
+        assert!(!shown.contains("mode skipped") && !shown.contains("Permission audit"), "{shown}");
+        assert!(shown.contains("read-only") && shown.contains("not run"), "{shown}");
+        assert!(ui.transcript_items.iter().any(|entry| matches!(entry, transcript::Entry::Replay(ReplayItem::ToolCall {
+            output: Some(raw), .. }) if raw.contains("Permission audit"))));
     }
 
     #[test]

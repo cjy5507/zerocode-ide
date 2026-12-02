@@ -576,24 +576,12 @@ fn permission_denial_notice(
 ) -> Option<(SystemLevel, String)> {
     let tool_name = core_types::tool_names::wire_tool_name(tool_name);
     let mode_notice = (|| {
-        let audit = denial_audit_class(reason)?;
-        let modes = audit.strip_prefix("Permission audit: active mode is ")?;
-        let (active, required) = modes.split_once("; required mode is ")?;
-        let active = active.trim();
-        let required = required.trim().trim_end_matches('.');
-        let prelude = reason.split("Permission audit:").next()?.trim();
-        if active.is_empty()
-            || required.is_empty()
-            || !prelude.contains(&format!("current mode is {active}"))
-            || !prelude.contains(&format!("requires {required} permission"))
-        {
-            return None;
-        }
+        let (active, required) = denial_modes(reason)?;
         if crate::permissions::PhaseRefusal::named_in(reason).is_some() {
             return Some(crate::permissions::PhaseRefusal::skipped_line(tool_name, required));
         }
         Some(crate::permissions::ReadOnlyHold::named_in(reason).map_or_else(
-            || format!("{active} mode skipped '{tool_name}' (needs {required}) \u{00b7} /permissions"),
+            || mode_skip_notice(tool_name, active, required),
             |hold| hold.skipped_line(tool_name, required),
         ))
     })();
@@ -603,6 +591,39 @@ fn permission_denial_notice(
         Some(text) => Some((SystemLevel::Info, text)),
         None => Some((SystemLevel::Warn, denial_banner(tool_name, reason))),
     }
+}
+
+fn denial_modes(reason: &str) -> Option<(&str, &str)> {
+    let audit = denial_audit_class(reason)?;
+    let modes = audit.strip_prefix("Permission audit: active mode is ")?;
+    let (active, required) = modes.split_once("; required mode is ")?;
+    let active = active.trim();
+    let required = required.trim().trim_end_matches('.');
+    let prelude = reason.split("Permission audit:").next()?.trim();
+    if active.is_empty()
+        || required.is_empty()
+        || !prelude.contains(&format!("current mode is {active}"))
+        || !prelude.contains(&format!("requires {required} permission"))
+    {
+        return None;
+    }
+    Some((active, required))
+}
+
+fn mode_skip_notice(tool: &str, active: &str, required: &str) -> String {
+    format!("{active} mode skipped '{tool}' (needs {required}) · /permissions")
+}
+
+/// A session-mode refusal that the interactive permission switch can change.
+/// Holds and phase restrictions keep their own explanation.
+#[must_use]
+pub fn adjustable_mode_skip<'a>(tool: &str, reason: &'a str) -> Option<(&'a str, &'a str, String)> {
+    let (active, required) = denial_modes(reason)?;
+    if crate::permissions::PhaseRefusal::named_in(reason).is_some() || crate::permissions::ReadOnlyHold::named_in(reason).is_some() {
+        return None;
+    }
+    let notice = mode_skip_notice(core_types::tool_names::wire_tool_name(tool), active, required);
+    Some((active, required, notice))
 }
 
 /// Model-visible body for a denied tool call (never the on-screen banner).
