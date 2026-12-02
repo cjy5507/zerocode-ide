@@ -14032,6 +14032,8 @@ const worktreeWorkerDepth = await page.evaluate(() => {
     getComputedStyle(document.documentElement).getPropertyValue("--nav-indent"),
   );
   const border = getComputedStyle(node).borderTopColor;
+  // The group is a ground a step above the plane, not a frame (t-144282): its edge rests transparent.
+  const ground = getComputedStyle(node).backgroundColor;
   agents.replaceChildren();
   agents.hidden = true;
   node.classList.remove("has-agents");
@@ -14046,8 +14048,9 @@ const worktreeWorkerDepth = await page.evaluate(() => {
       rootBox.bottom < nodeBox.bottom,
     childStep: childBox.left - rootBox.left,
     indent,
-    boundaryVisible: !/rgba\(0, 0, 0, 0\)|transparent/.test(border),
+    boundaryVisible: !/rgba\(0, 0, 0, 0\)|transparent/.test(ground),
     border,
+    ground,
   };
 });
 ok(

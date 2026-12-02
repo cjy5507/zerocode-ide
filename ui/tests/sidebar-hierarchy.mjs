@@ -22,8 +22,10 @@ import { openWindowTestPage } from "./window-boot.mjs";
  *      coordinator's — the chevron's seat stood on root rows only, so it took back the one step a row under another is
  *      indented by. Every row keeps the seat now: a row under another has its state mark a step right of its parent's,
  *      at each depth, and the rows under one parent keep one column whether or not they have rows of their own;
- *   ⑤ the guide reads (t-141733): the line that ties a row to the one above it is 3:1 or more against its ground,
- *      on a selected card and on one that is not, in both themes — it was 1.02:1 on a selected light card. */
+ *   ⑤ the guide reads (t-141733): the line that ties a row to the one above it is 2:1 or more against its ground,
+ *      on a selected card and on one that is not, in both themes — it was 1.02:1 on a selected light card. 3:1 was
+ *      asked first and made the dark tree louder than the card it stands in (12-02, 「미감이 떨어지는거같지 않아」):
+ *      the indent of ④ says who stands under whom, the line follows it (t-144282). */
 
 const RUN = "run-hier";
 const LEAD = 9801;
@@ -317,10 +319,11 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
       );
 
       /* ⑤ the guide reads (t-141733). Measured on 1.1.185: the line that ties a row to the row above it was
-       * `--edge-rule`, 1.53:1 on the dark ground and 1.02:1 on a selected light card — drawn, and not seen. It stands
-       * alone, so it wears `--edge-mark`: at least 3:1 (WCAG 1.4.11, a graphic that carries meaning) against the
-       * card it stands on and against a card that is not selected, in both themes. Computed styles, composited down
-       * to the page — never a screenshot. */
+       * `--edge-rule`, 1.53:1 on the dark ground and 1.02:1 on a selected light card — drawn, and not seen. The card's
+       * rail, the row's stem and its elbow are at least 2:1 against the card they stand on and against a card that is
+       * not selected, in both themes. Not 3:1: the line is not what carries the meaning — ④'s indent is — and at
+       * 3:1 the dark tree outshone its card (t-144282). Computed styles, composited down to the page — never a
+       * screenshot. */
       const guide = await page.evaluate(async ({ worker }) => {
         const rgba = (text) => {
           const srgb = /^color\(srgb\s+([\d.eE+-]+)\s+([\d.eE+-]+)\s+([\d.eE+-]+)(?:\s*\/\s*([\d.eE+-]+%?))?\)$/.exec(text.trim());
@@ -365,7 +368,7 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
           const other = document.querySelector('.wt-row[data-worktree-path="/r/idle"]');
           if (!row || !other) { read[theme] = null; continue; }
           const lines = [
-            getComputedStyle(row).borderLeftColor,
+            getComputedStyle(host, "::before").borderLeftColor,
             getComputedStyle(row, "::before").borderLeftColor,
             getComputedStyle(row, "::after").borderTopColor,
           ].map(rgba);
@@ -379,9 +382,9 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         return read;
       }, { worker: WORKER });
       const reads = (theme) => Array.isArray(guide[theme]) && guide[theme].length === 3
-        && guide[theme].every((one) => one !== null && one.here >= 3 && one.away >= 3);
+        && guide[theme].every((one) => one !== null && one.here >= 2 && one.away >= 2);
       ok(
-        "⑤ the guide that ties a row to the row above it reads at 3:1 or more — on its own card and on one not selected, dark and light",
+        "⑤ the guide that ties a row to the row above it reads at 2:1 or more — on its own card and on one not selected, dark and light",
         reads("dark") && reads("light"),
         JSON.stringify(guide),
       );
