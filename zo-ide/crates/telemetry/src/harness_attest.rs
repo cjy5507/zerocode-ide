@@ -154,31 +154,8 @@ pub enum HarnessFeature {
     /// outside a dispatch is inert, and a tool that finishes in the same poll
     /// wins the race deliberately); neither leaves a trace of its own.
     ToolCancelSettled,
-    /// The `[zo:verified-state]` observation injected at turn start: the
-    /// check-shaped bash commands the runtime recorded exiting 0 in this
-    /// session, plus which files have been edited since each one.
-    ///
-    /// Attested because the injection is CONDITIONAL and therefore silently
-    /// skippable: a session that never ran a check produces no block at all
-    /// (deliberately — byte neutrality), which is byte-for-byte identical to a
-    /// session whose ledger never got bound, never got persisted, or lost its
-    /// sidecar across a stage boundary. Without a counter the two are the same
-    /// observation, and the failure mode being guarded here — a ledger that is
-    /// empty at exactly the moment it should have spoken — is precisely the
-    /// invisible one.
-    VerifiedStateObservation,
     /// Session-ledger green checks joined into a deep-gate VERIFY leg's
     /// objective section, beside this attempt's own post-edit greens.
-    ///
-    /// Counted apart from [`Self::VerifiedStateObservation`] because they
-    /// measure different things and can diverge completely: the observation
-    /// fires whenever the session has ANY recorded check, while the leg join
-    /// fires only when the ledger knows a still-fresh check the attempt's own
-    /// summary does not. Since the attempt's edits invalidate every older
-    /// check by construction, that surplus is narrow by design — which is
-    /// exactly why it needs its own counter rather than an assumption. Folded
-    /// into the observation's row, a busy observation count would have made a
-    /// join that never once contributed look perfectly healthy.
     VerifiedStateVerifyLeg,
 }
 
@@ -202,7 +179,6 @@ impl HarnessFeature {
             Self::DeepRetryConversion => "deep_retry_conversion",
             Self::SteeringReissue => "steering_reissue",
             Self::ToolCancelSettled => "tool_cancel_settled",
-            Self::VerifiedStateObservation => "verified_state_observation",
             Self::VerifiedStateVerifyLeg => "verified_state_verify_leg",
         }
     }
@@ -226,7 +202,6 @@ impl HarnessFeature {
             Self::DeepRetryConversion => "deep retry conversion",
             Self::SteeringReissue => "mid-generation steering re-issue",
             Self::ToolCancelSettled => "Esc tool cancel (settled)",
-            Self::VerifiedStateObservation => "verified-state observation",
             Self::VerifiedStateVerifyLeg => "verified-state checks in VERIFY leg",
         }
     }
@@ -278,9 +253,6 @@ impl HarnessFeature {
                 "requires steering typed while a call is still generating, before it emits any tool_use"
             }
             Self::ToolCancelSettled => "requires Esc pressed while a tool dispatch is in flight",
-            Self::VerifiedStateObservation => {
-                "requires a turn start after this session recorded a check-shaped bash command exiting 0"
-            }
             Self::VerifiedStateVerifyLeg => {
                 "requires a deep-gate VERIFY leg while the ledger holds a still-fresh check the attempt did not itself report"
             }
@@ -308,7 +280,6 @@ impl HarnessFeature {
             Self::DeepRetryConversion,
             Self::SteeringReissue,
             Self::ToolCancelSettled,
-            Self::VerifiedStateObservation,
             Self::VerifiedStateVerifyLeg,
         ]
     }
