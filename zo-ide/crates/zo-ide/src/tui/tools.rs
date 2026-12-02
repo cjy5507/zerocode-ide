@@ -795,6 +795,7 @@ struct KeptCall {
 #[derive(Debug, Clone, Default)]
 struct CommandPreview {
     rows: Vec<String>,
+    skipped: bool,
     pinned: [usize; 2],
     latest: [String; 2],
 }
@@ -816,12 +817,17 @@ impl CommandPreview {
             self.pinned[stream] += 1;
             fixed += 1;
         }
-        if let Some(last) = lines.last().filter(|line| *line != self.latest[stream]) {
+        let Some(next) = lines.next() else { return };
+        let newer = lines.last();
+        self.skipped |= newer.is_some();
+        let last = newer.unwrap_or(next);
+        if last != self.latest[stream] {
             last.clone_into(&mut self.latest[stream]);
-            if self.rows.len() == fixed {
-                self.rows.push(last.to_owned());
+            if let Some(row) = self.rows.get_mut(fixed) {
+                self.skipped = true;
+                last.clone_into(row);
             } else {
-                last.clone_into(&mut self.rows[fixed]);
+                self.rows.push(last.to_owned());
             }
         }
     }
@@ -1008,8 +1014,9 @@ impl ToolGroup {
                 call.update_preview();
             }
             if let Some(preview) = call.preview.borrow().as_deref() {
-                rows.extend(preview.rows.iter().map(|text| {
-                    Line::new(vec![Span::dim(glyphs.result_rest), Span::dim(LIVE_TAIL_BAR), Span::dim(text.as_str())]).truncated(width)
+                rows.extend(preview.rows.iter().enumerate().map(|(at, text)| {
+                    let bar = if preview.skipped && at + 1 == preview.rows.len() { "⋮ " } else { LIVE_TAIL_BAR };
+                    Line::new(vec![Span::dim(glyphs.result_rest), Span::dim(bar), Span::dim(text.as_str())]).truncated(width)
                 }));
             }
         }

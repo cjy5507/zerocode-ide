@@ -10645,10 +10645,13 @@ mod tests {
         ui.block(tool_call(&ids, id, "bash", &json!({ "command": "cargo test" })));
         handle.writer().append_stdout(b"one\ntwo\n");
         let first = work_screen(&ui, 80);
-        handle.writer().append_stdout(b"three\nfour\nfive\n");
+        handle.writer().append_stdout(b"three\nfour\n");
+        let full = work_screen(&ui, 80);
+        assert!(full.last().is_some_and(|s| s.ends_with("│ four")), "{full:?}");
+        handle.writer().append_stdout(b"five\n");
         let before = work_screen(&ui, 80);
         assert_eq!(&first[..], &before[..first.len()]);
-        assert!(before.last().is_some_and(|s| s.ends_with("five")));
+        assert!(before.last().is_some_and(|s| s.ends_with("⋮ five")));
         drop(handle);
         ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.into()), is_error: false,
             body: ToolResultBody::Text { content: "one\ntwo\nthree\nfour\nfive\n".into(), truncated: false } });
