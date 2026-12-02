@@ -203,8 +203,9 @@ fn next_label() -> String {
 /// what it writes (its standard output), `to_window` what it reads (its
 /// standard input). The look goes first. Two threads, so neither side's full
 /// pipe stalls the other: the writer drains the window's queue; the reader
-/// answers the window's lines through `door` and, at the end of its output,
-/// lets it go, forgets its declaration and calls `ended`.
+/// answers the window's lines through `door` and, at the end of its output or
+/// past its longest line, lets it go, forgets its declaration and calls
+/// `ended`.
 fn connect(
     label: String,
     term: TermId,
@@ -242,12 +243,23 @@ fn write_lines(mut to_window: impl Write, lines: Receiver<Cow<'static, [u8]>>) {
 }
 
 /// The reader: each line the window writes, answered in order, until the end
-/// of its output. A line that is not a message is passed over.
+/// of its output or a line past [`LINE_BYTES`]. A line that is not a message
+/// is passed over.
 fn read_lines(label: &str, from_window: impl Read, door: &impl Door) {
-    for line in BufReader::new(from_window).split(b'\n') {
-        let Ok(line) = line else {
-            return;
-        };
+    let mut from_window = BufReader::new(from_window);
+    loop {
+        let mut line = Vec::new();
+        // Read no further than the longest line, so one that never ends
+        // holds no more than that before its window is let go.
+        match from_window
+            .by_ref()
+            .take(LINE_BYTES as u64)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) | Err(_) => return,
+            Ok(_) if line.len() == LINE_BYTES && !line.ends_with(b"\n") => return,
+            Ok(_) => {}
+        }
         let Ok(said) = serde_json::from_slice::<FromWindow>(&line) else {
             continue;
         };
