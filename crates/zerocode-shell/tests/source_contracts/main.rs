@@ -4354,12 +4354,15 @@ mod tests {
                 && rail.contains("left: calc(var(--nav-indent) / 2)"),
             "the worker list has no lineage rail under its workspace:\n{rail}"
         );
+        // The card keeps its group as a ground a step above the plane, not as a frame (t-144282,
+        // 「테두리가 생겨서 … 미감이 떨어지는」): its rest-drawn border stays transparent, and the
+        // ground stops inside it, so two cards that stand together stay two.
         let occupied = block_after_css(styles, ".wt-node.has-agents {");
         assert!(
-            occupied.contains(
-                "border-color: color-mix(in srgb, var(--nav-plane-rule) 50%, transparent)"
-            ),
-            "an inactive worker-owning worktree's edge is not the quiet half-rule:\n{occupied}"
+            occupied.contains("background: color-mix(in srgb, var(--nav-plane-ink) 4%, transparent)")
+                && occupied.contains("background-clip: padding-box")
+                && !occupied.contains("border-color"),
+            "an inactive worker-owning worktree is not a quiet ground inside a transparent edge:\n{occupied}"
         );
         let painting = block_after(window, "function paintWorktreeAgents() {");
         assert!(

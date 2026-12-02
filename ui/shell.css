@@ -3463,10 +3463,15 @@ svg.wt-agent-dot {
  * token show that ownership. Active and selected recipes below remain the
  * stronger states. */
 .wt-node.has-agents {
-  /* Half the rule: the rail and the indent carry ownership now, and a full
-   * frame around every working workspace made routine navigation read as a
-   * wall of cards. */
-  border-color: color-mix(in srgb, var(--nav-plane-rule) 50%, transparent);
+  /* A ground, not a frame (t-144282): the half rule drew a box around every
+   * working workspace, and inside it the tree's own lines — a box of lines
+   * (「테두리가 생겨서 … 미감이 떨어지는」, 12-02). The card keeps its group as a
+   * tone a step above the plane, four parts of the plane's ink — 1.07:1 on dark,
+   * 1.09:1 on light, a third of the active card's wash — and the rest-drawn
+   * border stays transparent, so the ground stops inside it: two cards that
+   * stand together keep two pixels of plane between them. */
+  background: color-mix(in srgb, var(--nav-plane-ink) 4%, transparent);
+  background-clip: padding-box;
 }
 
 /* Orca's `cardBody`, measured (`WorktreeCard-D1AQ61B3.js`): `ml-1 … pt-1.25
