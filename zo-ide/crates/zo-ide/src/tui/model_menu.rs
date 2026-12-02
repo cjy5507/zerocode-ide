@@ -38,6 +38,7 @@ pub(super) struct ModelMenu {
     pub(super) view: Picker,
     pub(super) focus_style: Style,
     models: Vec<IndexedChoice>,
+    recent_count: usize,
     visible: Vec<Row>,
     query: String,
     draft: ModelSetup,
@@ -52,8 +53,9 @@ pub(super) struct ModelMenu {
 
 impl ModelMenu {
     pub(super) fn new(
-        models: Vec<IndexedChoice>,
+        mut models: Vec<IndexedChoice>,
         initial: ModelSetup,
+        recent: &[String],
         helpers_available: bool,
         width: usize,
     ) -> Self {
@@ -65,6 +67,19 @@ impl ModelMenu {
                     .next()
                     .is_some_and(|lang| lang.eq_ignore_ascii_case("ko"))
             });
+        // Order only on opening. Current selections and models actually used
+        // in this process come first. Each provider keeps its catalog order.
+        let rank = |id: &str| {
+            std::iter::once(initial.model.as_str())
+                .chain(initial.helper.iter().map(|helper| helper.model.as_str()))
+                .chain(recent.iter().rev().map(String::as_str))
+                .position(|used| used.eq_ignore_ascii_case(id))
+        };
+        let recent_count = models.iter().filter(|entry| rank(&entry.choice.id).is_some()).count();
+        models.sort_by_cached_key(|entry| match rank(&entry.choice.id) {
+            Some(at) => (false, at, ""),
+            None => (true, 0, entry.provider),
+        });
         let mut menu = Self {
             focus_style: super::palette::model_selection_style(),
             view: Picker {
@@ -77,6 +92,7 @@ impl ModelMenu {
                 preview: Vec::new(),
             },
             models,
+            recent_count,
             visible: Vec::new(),
             query: String::new(),
             draft: initial.clone(),
@@ -140,6 +156,7 @@ impl ModelMenu {
             Role::Lead => Some(self.initial.model.as_str()),
             Role::Helper => self.initial.helper.as_ref().map(|h| h.model.as_str()),
         };
+        let mut last_group = None;
         for (index, entry) in self.models.iter().enumerate() {
             let item = &entry.choice;
             if !entry.search.contains(&query) {
@@ -149,6 +166,12 @@ impl ModelMenu {
             let mut label = item.id.clone();
             if active.is_some_and(|m| m.eq_ignore_ascii_case(&item.id)) {
                 label.push_str(self.tr(" (current)", " (현재)"));
+            }
+            let group = if index < self.recent_count { self.tr("Recent", "최근") } else { entry.provider };
+            if last_group != Some(group) {
+                label.push_str("  ·  ");
+                label.push_str(group);
+                last_group = Some(group);
             }
             self.view.rows.push(PickerRow {
                 label,
@@ -520,6 +543,7 @@ mod tests {
                 model("unavailable", "third", Pick::Refused),
             ],
             initial,
+            &[],
             helpers,
             80,
         )
@@ -531,6 +555,18 @@ mod tests {
         for c in query.chars() {
             let _ = press(menu, KeyCode::Char(c));
         }
+    }
+
+    #[test]
+    fn recent_and_provider_groups_keep_their_digit_shortcuts_after_search() {
+        let mut menu = menu(true);
+        assert!(menu.view.rows[0].label.contains(menu.tr("Recent", "최근")));
+        assert!(menu.view.rows[1].label.contains("second"));
+        type_query(&mut menu, "sample-42");
+        assert!(menu.view.rows[0].label.contains("second"));
+        let mut menu = self::menu(true);
+        let Action::Apply(choice) = press(&mut menu, KeyCode::Char('2')) else { panic!("digit selects the model") };
+        assert_eq!(choice.model, "sample-42");
     }
 
     #[test]

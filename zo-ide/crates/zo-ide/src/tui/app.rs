@@ -748,6 +748,7 @@ struct Ui {
     route_fact: Option<RouteFact>,
     parked: Option<Parked>,
     picker: Option<ModelPicker>,
+    recent_models: Vec<String>,
     helper_model: Option<tools::HelperModel>,
     selection_scope: SelectionScope,
     helpers_available: bool,
@@ -3921,7 +3922,7 @@ impl Ui {
                 helper: self.helper_model.clone(),
                 scope: self.selection_scope,
             };
-            self.picker = Some(ModelPicker::Marks(Box::new(ModelMenu::new(models, setup, self.helpers_available, self.width()))));
+            self.picker = Some(ModelPicker::Marks(Box::new(ModelMenu::new(models, setup, &self.recent_models, self.helpers_available, self.width()))));
         } else {
             let models = models.into_iter().map(|item| item.choice).collect::<Vec<_>>();
             let view = Self::model_view(&models, &self.model);
@@ -4032,7 +4033,12 @@ impl Ui {
     /// Provider model id를 표시 이름과 transient fast 토큰으로 나눈다.
     fn sync_model_display(&mut self, model: &str) {
         let (model, fast) = fast::display(model);
-        self.model = model;
+        if self.work_under_transcript && !self.model.eq_ignore_ascii_case(&model) {
+            self.recent_models.retain(|used| !used.eq_ignore_ascii_case(&self.model));
+            self.recent_models.push(std::mem::replace(&mut self.model, model));
+        } else {
+            self.model = model;
+        }
         self.fast = fast;
         // A pick (or a session resync) is the setting again; a swap that is
         // still on the wire announces itself anew with the next request.
@@ -6582,6 +6588,7 @@ impl App {
                 route_fact: None,
                 parked: None,
                 picker: None,
+                recent_models: Vec::new(),
                 helper_model: session.helper_model(),
                 selection_scope: session.selection_scope,
                 helpers_available: session.helpers_available(),
@@ -9081,6 +9088,7 @@ fn test_ui() -> Ui {
         route_fact: None,
         parked: None,
         picker: None,
+        recent_models: Vec::new(),
         helper_model: None,
         selection_scope: SelectionScope::NewSessions,
         helpers_available: true,
