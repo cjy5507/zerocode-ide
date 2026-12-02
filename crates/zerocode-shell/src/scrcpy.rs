@@ -32,6 +32,8 @@ use std::io::Read;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 
+use crate::proc::{Io, SealedCommand};
+
 /// The server version this client's protocol is written against.
 ///
 /// The original pinned 2.4 (`SCRCPY_SERVER_VERSION = '2.4'`); that server dies on
@@ -88,7 +90,7 @@ const STREAM_PATIENCE: std::time::Duration = std::time::Duration::from_millis(25
 /// behind survives the window that opened it and a server left behind holds
 /// the device's display.
 pub struct Session {
-    server: std::process::Child,
+    server: crate::proc::SealedChild,
     video: TcpStream,
     adb: PathBuf,
     serial: String,
@@ -241,32 +243,36 @@ pub fn start(
         .trim()
         .parse()
         .map_err(|_| "adb가 터널 포트를 말해 주지 않았습니다".to_string())?;
-    let mut server = adb(adb_path, serial)
-        .args([
-            "shell",
-            &format!("CLASSPATH={DEVICE_JAR}"),
-            "app_process",
-            "/",
-            "com.genymobile.scrcpy.Server",
-            SERVER_VERSION,
-            &format!("scid={scid}"),
-            "log_level=info",
-            "tunnel_forward=true",
-            "audio=false",
-            // The original asks for a control socket; this window does not,
-            // because its taps and keystrokes already go out through
-            // `adb shell input` — a road that is measured, injected and
-            // gated on a live serial. A second control channel would be a
-            // second answer to "who may touch this device".
-            "control=false",
-            "cleanup=true",
-            "clipboard_autosync=false",
-            "video_codec=h264",
-            &format!("max_size={max_size}"),
-            &format!("video_bit_rate={bit_rate}"),
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+    let mut command = adb(adb_path, serial);
+    command.args([
+        "shell",
+        &format!("CLASSPATH={DEVICE_JAR}"),
+        "app_process",
+        "/",
+        "com.genymobile.scrcpy.Server",
+        SERVER_VERSION,
+        &format!("scid={scid}"),
+        "log_level=info",
+        "tunnel_forward=true",
+        "audio=false",
+        // The original asks for a control socket; this window does not,
+        // because its taps and keystrokes already go out through
+        // `adb shell input` — a road that is measured, injected and
+        // gated on a live serial. A second control channel would be a
+        // second answer to "who may touch this device".
+        "control=false",
+        "cleanup=true",
+        "clipboard_autosync=false",
+        "video_codec=h264",
+        &format!("max_size={max_size}"),
+        &format!("video_bit_rate={bit_rate}"),
+    ]);
+    // Through the sealed door (t-136780): the server lives as long as the
+    // mirror, and a pipe end it took from a spawn beside it would hold that
+    // pipe open as long.
+    let mut server = SealedCommand::from(command)
+        .stdout(Io::Null)
+        .stderr(Io::Null)
         .spawn()
         .map_err(|error| error.to_string())?;
     let Some(video) = knock(port) else {
