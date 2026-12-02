@@ -987,6 +987,7 @@ mod tests {
         RenderBlock::PermissionPrompt(PermissionPrompt {
             id: BlockId(id),
             tool_call_id: ToolCallId(String::new()),
+            file_target: None,
             tool_name: "Bash".to_string(),
             reasoning: "run ls".to_string(),
             audit_hint: Some("[y] Allow".to_string()),

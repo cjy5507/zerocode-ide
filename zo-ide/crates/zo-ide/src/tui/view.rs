@@ -783,11 +783,11 @@ impl Dialog {
         }
     }
 
-    /// The whole command a permission card asks about, over its reason.
+    /// The command or file path the permission card asks about.
     #[must_use]
-    pub fn with_command(mut self, command: &str) -> Self {
-        let command: Vec<String> = command.lines().map(crate::util::ansi::sanitize_inline).collect();
-        self.body = format!("{}\n\n{}", command.join("\n"), self.body);
+    pub fn with_target(mut self, target: &str) -> Self {
+        let target: Vec<String> = target.lines().map(crate::util::ansi::sanitize_inline).collect();
+        self.body = format!("{}\n\n{}", target.join("\n"), self.body);
         self
     }
 

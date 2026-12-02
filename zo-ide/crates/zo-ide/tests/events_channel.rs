@@ -54,6 +54,7 @@ fn parked_permission(block_id: u64) -> (RenderBlock, PendingPrompt, oneshot::Rec
     let prompt = PermissionPrompt {
         id: BlockId(block_id),
         tool_call_id: ToolCallId(String::new()),
+        file_target: None,
         tool_name: "Bash".to_string(),
         reasoning: "run cargo test".to_string(),
         audit_hint: Some("[y] Allow once  [n] Deny".to_string()),
@@ -82,6 +83,7 @@ fn parked_permission(block_id: u64) -> (RenderBlock, PendingPrompt, oneshot::Rec
     let twin = RenderBlock::PermissionPrompt(PermissionPrompt {
         id: BlockId(block_id),
         tool_call_id: ToolCallId(String::new()),
+        file_target: None,
         tool_name: prompt.tool_name.clone(),
         reasoning: prompt.reasoning.clone(),
         audit_hint: prompt.audit_hint.clone(),
@@ -354,6 +356,7 @@ async fn a_question_zo_puts_to_the_person_crosses_the_channel_as_a_question() {
     let question = RenderBlock::PermissionPrompt(PermissionPrompt {
         id: BlockId(1),
         tool_call_id: ToolCallId(String::new()),
+        file_target: None,
         tool_name: String::new(),
         reasoning: "The safety classifier declined the answer twice. Continue this turn on the \
                     category's route?"

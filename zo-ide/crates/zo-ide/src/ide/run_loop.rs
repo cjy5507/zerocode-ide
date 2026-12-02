@@ -1669,6 +1669,7 @@ mod tests {
             id: BlockId(1),
             tool_call_id: ToolCallId(String::new()),
             // A question names no tool (t-17474).
+            file_target: None,
             tool_name: if question.is_some() { String::new() } else { "bash".to_string() },
             reasoning: "decide in the person's absence".to_string(),
             audit_hint: None,

@@ -222,7 +222,7 @@ pub(crate) fn tool_input_print_from(input: &str) -> String {
 }
 
 pub(crate) fn tool_summary_line(tool_name: &str, input: &str) -> String {
-    if let Some(summary) = extract_tool_summary(tool_name, input) {
+    if let Some(summary) = extract_tool_summary(tool_name, input, false) {
         return summary;
     }
     let trimmed = input.trim();
@@ -252,14 +252,14 @@ pub(crate) fn tool_summary_line(tool_name: &str, input: &str) -> String {
 /// expose only their canonical command/path/query preview; unknown payloads are
 /// withheld rather than leaking short JSON values verbatim.
 fn permission_input_summary(tool_name: &str, input: &str) -> String {
-    extract_tool_summary(tool_name, input).unwrap_or_else(|| "Input details hidden".to_string())
+    extract_tool_summary(tool_name, input, true).unwrap_or_else(|| "Input details hidden".to_string())
 }
 
-fn extract_tool_summary(tool_name: &str, input: &str) -> Option<String> {
+fn extract_tool_summary(tool_name: &str, input: &str, full_file_path: bool) -> Option<String> {
     let v: Value = serde_json::from_str(input).ok()?;
     // The core tools under any of their names (`core_types::tool_names`).
     if let Some(tool) = CoreTool::of(tool_name) {
-        return core_tool_summary(tool, &v);
+        return core_tool_summary(tool, &v, full_file_path);
     }
     let summary = match tool_name {
         "Agent" => v.get("description").and_then(Value::as_str)?.to_string(),
@@ -313,15 +313,17 @@ fn extract_tool_summary(tool_name: &str, input: &str) -> Option<String> {
 }
 
 /// A core tool's call in the permission line: the file's name, the command
-/// cut to sixty characters, or the pattern searched.
-fn core_tool_summary(tool: CoreTool, v: &Value) -> Option<String> {
+/// cut to sixty characters, or the pattern searched. An approval asks
+/// about the full path, so two files with the same name stay distinguishable.
+fn core_tool_summary(tool: CoreTool, v: &Value, full_file_path: bool) -> Option<String> {
     Some(match tool {
         CoreTool::Read | CoreTool::Edit | CoreTool::MultiEdit | CoreTool::Write => {
             let path = v
                 .get("file_path")
                 .or_else(|| v.get("path"))
                 .and_then(Value::as_str)?;
-            path.rsplit('/').next().unwrap_or(path).to_string()
+            let shown = if full_file_path { path } else { path.rsplit('/').next().unwrap_or(path) };
+            shown.to_string()
         }
         CoreTool::Bash => {
             let cmd = v.get("command").and_then(Value::as_str)?;
@@ -414,6 +416,16 @@ mod permission_metadata_tests {
             person_only: false,
         });
         assert_eq!(bash.input_summary, "cargo test -p runtime");
+    }
+
+    #[test]
+    fn file_approval_uses_the_path_and_the_call_row_uses_the_name() {
+        let input = r#"{"file_path":"notes/check-note.txt","content":"Calendar checked"}"#;
+        assert_eq!(
+            super::permission_input_summary("Write", input),
+            "notes/check-note.txt"
+        );
+        assert_eq!(super::tool_summary_line("Write", input), "check-note.txt");
     }
 
     /// t-80732: a `kill_guard` question offers this once or not at all, so an

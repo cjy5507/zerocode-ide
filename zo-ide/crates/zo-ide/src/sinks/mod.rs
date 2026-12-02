@@ -158,6 +158,9 @@ pub(crate) mod serializable {
             prompt_id: u64,
             /// Canonical tool name the prompt gates.
             tool_name: String,
+            /// Display-safe file path. Older servers omit this detail.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            file_target: Option<String>,
             /// Human-readable justification.
             reasoning: String,
             /// Short audit line explaining risk and explicit unblock action.
@@ -449,6 +452,7 @@ pub(crate) mod serializable {
                     // id, so the two coincide; carry it explicitly for clarity
                     // and forward compatibility.
                     prompt_id: prompt.id.0,
+                    file_target: prompt.file_target.clone(),
                     tool_name: prompt.tool_name.clone(),
                     reasoning: prompt.reasoning.clone(),
                     audit_hint: prompt.audit_hint.clone(),
@@ -708,6 +712,7 @@ pub(crate) mod serializable {
                 id,
                 prompt_id,
                 tool_name,
+                file_target,
                 reasoning,
                 audit_hint,
                 risk_level,
@@ -737,6 +742,7 @@ pub(crate) mod serializable {
                     RenderBlock::PermissionPrompt(PermissionPrompt {
                         id: BlockId(*prompt_id),
                         tool_call_id: ToolCallId(String::new()),
+                        file_target: file_target.clone(),
                         tool_name: tool_name.clone(),
                         reasoning: reasoning.clone(),
                         audit_hint: audit_hint.clone(),
@@ -1106,6 +1112,7 @@ mod prompt_wire_tests {
         RenderBlock::PermissionPrompt(PermissionPrompt {
             id: BlockId(7),
             tool_call_id: ToolCallId(String::new()),
+            file_target: None,
             tool_name: if question.is_some() { String::new() } else { "Bash".to_string() },
             reasoning: "run ls".to_string(),
             audit_hint: question.is_none().then(|| "risk: high; explicitly unblock".to_string()),
@@ -1151,7 +1158,7 @@ mod prompt_wire_tests {
     fn a_tool_prompt_gains_no_key_and_an_older_frame_is_a_tool_prompt() {
         let json = serde_json::to_value(SerializableRenderBlock::from_block(&prompt(None)))
             .expect("serialize");
-        for absent in ["kind", "topic", "title"] {
+        for absent in ["kind", "topic", "title", "file_target"] {
             assert!(json.get(absent).is_none(), "`{absent}` on a tool prompt: {json}");
         }
         let older = serde_json::json!({
@@ -1167,6 +1174,25 @@ mod prompt_wire_tests {
             RenderBlock::PermissionPrompt(back) => {
                 assert_eq!(back.question, None);
                 assert_eq!(back.tool_name, "Bash");
+            }
+            other => panic!("not a permission prompt: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_permission_file_target_survives_attach() {
+        let RenderBlock::PermissionPrompt(mut asked) = prompt(None) else {
+            panic!("the fixture is a permission prompt");
+        };
+        asked.tool_name = "Write".to_string();
+        asked.file_target = Some("check-note.txt".to_string());
+        let json = serde_json::to_value(SerializableRenderBlock::from_block(
+            &RenderBlock::PermissionPrompt(asked),
+        ))
+        .expect("serialize");
+        match render_block_from_value(&json).expect("deserialize") {
+            RenderBlock::PermissionPrompt(back) => {
+                assert_eq!(back.file_target.as_deref(), Some("check-note.txt"));
             }
             other => panic!("not a permission prompt: {other:?}"),
         }

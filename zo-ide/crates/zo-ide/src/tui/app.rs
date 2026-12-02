@@ -5164,8 +5164,14 @@ impl Ui {
         let screen = match &prompt {
             PendingPrompt::Permission(permission) => {
                 let dialog = Dialog::for_permission(permission);
-                ParkedScreen::Dialog(match self.pending_command(&permission.tool_name) {
-                    Some(command) => dialog.with_command(&command),
+                let command = self.pending_command(&permission.tool_name);
+                let file_target = if self.work_under_transcript {
+                    permission.file_target.as_deref()
+                } else {
+                    None
+                };
+                ParkedScreen::Dialog(match command.as_deref().or(file_target) {
+                    Some(target) => dialog.with_target(target),
                     None => dialog,
                 })
             }
@@ -9481,6 +9487,7 @@ mod tests {
         let block = RenderBlock::PermissionPrompt(PermissionPrompt {
             id: ids.next(),
             tool_call_id: ToolCallId(call_id.to_string()),
+            file_target: None,
             tool_name: tool_name.to_string(),
             reasoning: "writes outside the workspace".to_string(),
             audit_hint: None,
@@ -14629,6 +14636,38 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains(long), "the whole command is on the card:\n{text}");
+    }
+
+    #[test]
+    fn marks_permission_shows_the_requested_file_path() {
+        use runtime::permission::{PermissionRequest, RiskLevel};
+
+        let mut ui = test_ui();
+        let ids = BlockIdGen::default();
+        let request = PermissionRequest {
+            tool: "write_file".to_string(),
+            input_summary: "notes/check-note.txt".to_string(),
+            input_hash: String::new(),
+            reasoning: "The write needs approval.".to_string(),
+            choices: Vec::new(),
+            risk_level: RiskLevel::High,
+            person_only: false,
+            question: None,
+        };
+        for marks in [true, false] {
+            ui.work_under_transcript = marks;
+            let (responder, _answer) = tokio::sync::oneshot::channel();
+            ui.block(RenderBlock::PermissionPrompt(
+                crate::session::permission_bridge::build_render_prompt(
+                    &request, responder, ids.next(),
+                ),
+            ));
+            let parked = ui.parked.as_ref().expect("the card is up");
+            let super::ParkedScreen::Dialog(dialog) = &parked.screen else {
+                panic!("a permission prompt parks a dialog");
+            };
+            assert_eq!(dialog.body.contains(&request.input_summary), marks, "{}", dialog.body);
+        }
     }
 
     /// A prompt only a person may answer takes no answer from a bare Enter:

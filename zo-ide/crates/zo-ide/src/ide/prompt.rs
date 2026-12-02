@@ -161,6 +161,7 @@ mod tests {
         PermissionPrompt {
             id: BlockId(1),
             tool_call_id: ToolCallId(String::new()),
+            file_target: None,
             tool_name: "Bash".to_string(),
             reasoning: "ls".to_string(),
             audit_hint: None,

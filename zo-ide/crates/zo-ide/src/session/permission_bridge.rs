@@ -9,6 +9,7 @@
 //! 포팅: zo-cli `session/permission_bridge.rs`. 원격(폰) 승인 경쟁
 //! (`remote_control`) 은 이 트리에서 제거 — 응답자는 패인/이벤트 채널뿐이다.
 
+use core_types::tool_names::CoreTool;
 use runtime::message_stream::{
     BlockId, BlockIdGen, PermissionChoice as RenderPermissionChoice,
     PermissionDecision as RenderPermissionDecision, PermissionPrompt, RenderBlock,
@@ -66,8 +67,16 @@ pub fn build_render_prompt(
     id: BlockId,
 ) -> PermissionPrompt {
     let choices = request.choices.iter().map(map_choice).collect::<Vec<_>>();
+    let file_target = (request.question.is_none()
+        && matches!(
+            CoreTool::of(&request.tool),
+            Some(CoreTool::Read | CoreTool::Write | CoreTool::Edit | CoreTool::MultiEdit)
+        )
+        && !request.input_summary.trim().is_empty())
+    .then(|| crate::util::ansi::sanitize_inline(&request.input_summary));
     PermissionPrompt {
         id,
+        file_target,
         tool_call_id: runtime::message_stream::ToolCallId(String::new()),
         tool_name: request.tool.clone(),
         reasoning: request.reasoning.clone(),

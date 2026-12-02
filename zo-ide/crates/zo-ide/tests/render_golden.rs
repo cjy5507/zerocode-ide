@@ -676,6 +676,7 @@ fn a_permission_prompt_is_parked_not_answered() {
         renderer.push(RenderBlock::PermissionPrompt(PermissionPrompt {
             id: BlockId(1),
             tool_call_id: ToolCallId("call_1".to_string()),
+            file_target: None,
             tool_name: "bash".to_string(),
             reasoning: "run ls".to_string(),
             audit_hint: None,
