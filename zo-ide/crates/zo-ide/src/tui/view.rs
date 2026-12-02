@@ -1984,7 +1984,7 @@ pub struct Frame<'a> {
     /// The `?` card ([`super::shortcuts::card`]), grown above the composer
     /// while it is open; cut to the rows the frame has.
     pub shortcuts: Option<&'a [Line]>,
-    /// The F2 viewer's page ([`super::warnings::Viewer::lines`]). It takes
+    /// The F2 viewer's page (the rows [`super::warnings::Viewer`] laid out). It takes
     /// the viewport as the pager does — the draft waits under it.
     pub warnings: Option<&'a [Line]>,
     /// What the footer's second row says ([`super::footer_hints::hint_row`]).
