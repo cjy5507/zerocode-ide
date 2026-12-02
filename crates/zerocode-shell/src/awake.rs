@@ -203,7 +203,7 @@ impl Drop for AwakeService {
 /// nowhere else.
 fn keeper_loop(shared: &Arc<(Mutex<Inner>, Condvar)>) {
     let (lock, nudge) = &**shared;
-    let mut child: Option<std::process::Child> = None;
+    let mut child: Option<crate::proc::SealedChild> = None;
     let mut retry_not_before: Option<Instant> = None;
     loop {
         let mut inner = lock
@@ -271,18 +271,28 @@ fn assertion_command(watch: u32) -> std::process::Command {
     let mut command = crate::proc::quiet_command("/usr/bin/caffeinate");
     command
         .args(["-d", "-i", "-s", "-w"])
-        .arg(watch.to_string())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .arg(watch.to_string());
     command
+}
+
+/// The hold started, its three streams on `/dev/null`, through the sealed
+/// door (t-136780): it lives as long as agents work, and a pipe end it took
+/// from a spawn beside it would hold that pipe open as long.
+#[cfg(target_os = "macos")]
+fn hold(watch: u32) -> std::io::Result<crate::proc::SealedChild> {
+    use crate::proc::{Io, SealedCommand};
+    SealedCommand::from(assertion_command(watch))
+        .stdin(Io::Null)
+        .stdout(Io::Null)
+        .stderr(Io::Null)
+        .spawn()
 }
 
 /// The platform's own "stay up" process, or `None` where none exists or it
 /// could not start — the keeper retries on its own clock.
 #[cfg(target_os = "macos")]
-fn start_assertion() -> Option<std::process::Child> {
-    assertion_command(std::process::id()).spawn().ok()
+fn start_assertion() -> Option<crate::proc::SealedChild> {
+    hold(std::process::id()).ok()
 }
 
 // The same question macOS answers with `-w` is open here: `systemd-inhibit`
@@ -313,7 +323,7 @@ fn start_assertion() -> Option<std::process::Child> {
     None
 }
 
-fn release_assertion(child: &mut Option<std::process::Child>) {
+fn release_assertion(child: &mut Option<crate::proc::SealedChild>) {
     if let Some(mut held) = child.take() {
         let _ = held.kill();
         let _ = held.wait();
@@ -448,7 +458,7 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("a stand-in for the window");
-        let mut held = assertion_command(window.id()).spawn().expect("the hold");
+        let mut held = hold(window.id()).expect("the hold");
 
         window.kill().expect("SIGKILL the stand-in window");
         let _ = window.wait();
