@@ -2460,7 +2460,7 @@ where
                             })
                             .await;
                         self.session
-                            .push_user_text(self.turn_end_gate_reminder_text(issue))
+                            .push_user_text(super::turn_end_gate::turn_end_gate_reminder(issue))
                             .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;
                         continue;
                     }

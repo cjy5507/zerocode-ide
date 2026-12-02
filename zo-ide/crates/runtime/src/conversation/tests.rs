@@ -10905,8 +10905,7 @@ fn a_streaming_request_is_announced_before_its_first_content_block() {
     });
 }
 
-/// Scripted client: edits a file, reports the work done with no check run,
-/// and — re-prompted — admits the tests were not run.
+/// Scripted client: edits a file, then reports the work done with no check run.
 struct EditsThenClaimsDoneClient {
     calls: usize,
 }
@@ -10922,12 +10921,8 @@ impl ApiClient for EditsThenClaimsDoneClient {
                 },
                 AssistantEvent::MessageStop,
             ],
-            2 => vec![
-                AssistantEvent::TextDelta("Fixed the parser.\n\nAll done — the change is in.".to_string()),
-                AssistantEvent::MessageStop,
-            ],
             _ => vec![
-                AssistantEvent::TextDelta("All done. I did not run the tests.".to_string()),
+                AssistantEvent::TextDelta("Fixed the parser.\n\nAll done — the change is in.".to_string()),
                 AssistantEvent::MessageStop,
             ],
         })
@@ -10935,10 +10930,9 @@ impl ApiClient for EditsThenClaimsDoneClient {
 }
 
 /// A turn that edits and then reports the work done without any check having
-/// run green is re-prompted once, with the edited file and the project's
-/// check named; the honest caveat that follows ends the turn.
+/// run green ends on that report: the gate does not ask for the check.
 #[test]
-fn a_done_report_after_an_unchecked_edit_is_asked_for_the_check_once() {
+fn a_done_report_after_an_unchecked_edit_ends_the_turn() {
     let _todo_store = HermeticTodoStore::pin();
     let mut runtime = ConversationRuntime::new(
         Session::new(),
@@ -10964,17 +10958,12 @@ fn a_done_report_after_an_unchecked_edit_is_asked_for_the_check_once() {
             _ => None,
         })
         .collect();
-    assert_eq!(reminders.len(), 1, "one re-prompt: {reminders:?}");
-    assert!(
-        reminders[0].contains("no check ran green after your edits this turn (/ws/src/a.rs)"),
-        "{}",
-        reminders[0]
-    );
+    assert!(reminders.is_empty(), "no re-prompt: {reminders:?}");
     let last = runtime.session.messages.last().expect("messages");
     assert_eq!(last.role, MessageRole::Assistant);
     assert!(
-        last.blocks.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("did not run"))),
-        "the caveat ends the turn"
+        last.blocks.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.ends_with("All done — the change is in."))),
+        "the done report ends the turn: {last:?}"
     );
 }
 

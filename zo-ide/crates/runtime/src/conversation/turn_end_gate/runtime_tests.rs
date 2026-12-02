@@ -109,7 +109,6 @@ fn seen(session: &Session) -> Seen {
         TurnEndingIssue::Promise,
         TurnEndingIssue::Question,
         TurnEndingIssue::TextualToolCall,
-        TurnEndingIssue::UnverifiedCompletion,
     ];
     let reprompts = session
         .messages
