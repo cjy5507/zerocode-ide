@@ -44,6 +44,7 @@ mod readiness;
 mod recipe_store;
 mod release_versions;
 mod scm_observer_lock;
+mod sealed_children;
 mod seat_follows;
 mod secret_prompt;
 mod self_surface;
