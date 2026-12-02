@@ -16109,9 +16109,11 @@ fn repeated_auto_compaction_replaces_reminders_instead_of_stacking() {
     runtime.session.messages = ::std::sync::Arc::new(messages);
     record.seq = 1;
     record.files_edited = vec!["crates/second_round.rs".to_string()];
-    // A later turn also committed — the ledger entry the second round's
-    // history-attribution reminder must enumerate (replacing round one's
-    // no-ledger fallback copy rather than stacking beside it).
+    // Older sessions can carry a blanket ownership reminder. Replace it with
+    // the observed transition when compacting the resumed session.
+    runtime.transient_reminders.push(
+        "[system: Commits and edits already in this session are YOUR OWN work ...]".into(),
+    );
     record.head_transitions = vec![crate::commit_ledger::HeadTransition {
         old: Some("a".repeat(40)),
         new: "b".repeat(40),
@@ -16301,6 +16303,12 @@ fn auto_compaction_without_edits_injects_no_edited_files_section() {
     assert!(
         !prompt.contains("# Files already edited this session"),
         "no recorded edits must mean no edited-files section"
+    );
+
+    assert!(
+        !runtime.transient_reminders.iter().any(|section|
+            crate::turn_trace::is_history_attribution_reminder(section)),
+        "no observed commits means no claim about who made them"
     );
 
     match restore {

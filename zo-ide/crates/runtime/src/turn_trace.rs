@@ -373,27 +373,7 @@ pub fn session_edited_files(cwd: &Path, session_id: &str) -> Vec<String> {
     ordered
 }
 
-/// Post-compaction reminder that history the model no longer remembers is its
-/// own work. Emitted unconditionally by every compaction round.
-///
-/// Compaction summarizes away the tool results that proved *this* session made a
-/// commit. [`render_edited_files_reminder`] covers files, but nothing covered
-/// history, so on resume `git log` shows commits the model has no context for
-/// and it reasons about them as another session's — then plans around its own
-/// changes instead of owning them. Observed: five commits from one session were
-/// attributed to a phantom concurrent session across several turns.
-///
-/// Unconditional on purpose. Unlike the file list this has nothing to enumerate,
-/// and the case it must cover — a session whose commits are the only trace left
-/// — is exactly the case where a file list would be empty and a gated reminder
-/// would stay silent. Names the check rather than urging caution, because the
-/// data was never missing: `git log` was always available, the instruction to
-/// consult it was not.
-pub const HISTORY_ATTRIBUTION_REMINDER: &str = "[system: Commits and edits already in this session are YOUR OWN work (state preserved across compaction). History you do not remember was almost certainly made earlier in this same session and summarized away — confirm with `git log --format='%h %an %ar %s'` before treating it as another session's, and do not plan around it as foreign.]";
-
-/// Stable opening shared by BOTH history-attribution forms (the enumerated
-/// ledger and the no-ledger fallback [`HISTORY_ATTRIBUTION_REMINDER`]) — the
-/// dedup key compaction uses to replace (not stack) the previous round's copy.
+/// Identifies commit reminders, including the blanket form in older sessions.
 pub const HISTORY_ATTRIBUTION_REMINDER_PREFIX: &str = "[system: Commits";
 
 /// True when `prompt` is a history-attribution reminder in either form.
@@ -404,21 +384,14 @@ pub fn is_history_attribution_reminder(prompt: &str) -> bool {
         .starts_with(HISTORY_ATTRIBUTION_REMINDER_PREFIX)
 }
 
-/// Render the post-compaction history-attribution reminder. With a non-empty
-/// ledger this ENUMERATES the session's own commits (observed HEAD
-/// transitions, see [`crate::commit_ledger`]) instead of the blanket "history
-/// you do not remember is yours" claim — which mis-attributes in both
-/// directions once several sessions share one repository: the model either
-/// re-verifies its own commits as foreign (no enumeration to check against)
-/// or claims another session's commits as its own (the blanket claim). Falls
-/// back to [`HISTORY_ATTRIBUTION_REMINDER`] when nothing was observed
-/// (non-git workspace, or a session that never moved HEAD).
+/// Name the commits observed during this session's own tool calls. Without an
+/// observed transition there is no evidence to attribute a commit to it.
 #[must_use]
 pub fn render_history_attribution_reminder(
     transitions: &[crate::commit_ledger::HeadTransition],
-) -> String {
+) -> Option<String> {
     if transitions.is_empty() {
-        return HISTORY_ATTRIBUTION_REMINDER.to_string();
+        return None;
     }
     let mut out = String::from(
         "[system: Commits THIS session created — HEAD transitions observed during this \
@@ -446,7 +419,7 @@ pub fn render_history_attribution_reminder(
          or may be the user's or another session's: confirm with \
          `git log --format='%h %an %ar %s'` before assuming either way.]",
     );
-    out
+    Some(out)
 }
 
 /// Stable opening of the edited-files reminder — the dedup key compaction uses
@@ -810,19 +783,6 @@ mod tests {
     }
 
     #[test]
-    fn history_attribution_reminder_names_the_authorship_check() {
-        let reminder = super::HISTORY_ATTRIBUTION_REMINDER;
-        // Both halves are load-bearing. The ownership claim is what stops the
-        // model treating its own summarized-away commits as another session's;
-        // the concrete command is what settles it. A caution without the command
-        // is what failed before — `git log` was always available, the
-        // instruction to consult it was not.
-        assert!(reminder.contains("YOUR OWN work"));
-        assert!(reminder.contains("git log --format="));
-        assert!(reminder.contains("preserved across compaction"));
-    }
-
-    #[test]
     fn head_transitions_survive_jsonl_round_trip_and_old_logs_parse_empty() {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path();
@@ -844,12 +804,8 @@ mod tests {
     }
 
     #[test]
-    fn render_history_attribution_reminder_enumerates_or_falls_back() {
-        // Empty ledger → the blanket fallback, verbatim.
-        assert_eq!(
-            super::render_history_attribution_reminder(&[]),
-            super::HISTORY_ATTRIBUTION_REMINDER
-        );
+    fn history_attribution_only_names_observed_commits() {
+        assert!(super::render_history_attribution_reminder(&[]).is_none());
 
         let rendered = super::render_history_attribution_reminder(&[
             crate::commit_ledger::HeadTransition {
@@ -862,7 +818,8 @@ mod tests {
                 new: "deadbeef".repeat(5),
                 subject: "deadbeef fix: thing".into(),
             },
-        ]);
+        ])
+        .expect("the session recorded commits");
         // Enumerated form: short OIDs, root marker, subjects, and the
         // both-directions caution (own work vs possibly-foreign commits).
         assert!(rendered.contains("(root) → c0ffee00"));
@@ -870,10 +827,10 @@ mod tests {
         assert!(rendered.contains("fix: thing"));
         assert!(rendered.contains("your own work"));
         assert!(rendered.contains("git log --format="));
-        // Both forms share the dedup prefix compaction replaces on.
+        // Keep recognizing the form stored by older versions.
         assert!(super::is_history_attribution_reminder(&rendered));
         assert!(super::is_history_attribution_reminder(
-            super::HISTORY_ATTRIBUTION_REMINDER
+            "[system: Commits and edits already in this session are YOUR OWN work ...]"
         ));
         assert!(!super::is_history_attribution_reminder(
             "[system: Files this session has ALREADY edited]"

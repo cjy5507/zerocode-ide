@@ -2180,24 +2180,13 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         {
             new_prompt.push(reminder);
         }
-        // Same failure one level up, so it ships unconditionally: compaction also
-        // drops the tool results that proved this session's *commits*. The
-        // commit ledger (observed HEAD transitions around this session's own
-        // bash calls, persisted in the turn trace) lets the reminder ENUMERATE
-        // those commits by OID — the blanket "unremembered history is yours"
-        // fallback only covers the sessions where nothing was observed, since
-        // with several sessions on one repo it mis-claims foreign commits.
-        // Baked once per compaction round (never re-rendered per turn), so the
-        // reminder text stays byte-stable between rounds — prompt-cache safe.
-        let head_transitions = self
-            .trace_cwd()
-            .map(|cwd| {
-                crate::commit_ledger::session_head_transitions(&cwd, &self.session.session_id)
-            })
-            .unwrap_or_default();
-        new_prompt.push(crate::turn_trace::render_history_attribution_reminder(
-            &head_transitions,
-        ));
+        if let Some(reminder) = self.trace_cwd().and_then(|cwd| {
+            let transitions =
+                crate::commit_ledger::session_head_transitions(&cwd, &self.session.session_id);
+            crate::turn_trace::render_history_attribution_reminder(&transitions)
+        }) {
+            new_prompt.push(reminder);
+        }
         self.transient_reminders = new_prompt;
         // With the reminders above in place, on the figure the next preflight
         // compares with Warn: no answer is on record since the compaction, so
