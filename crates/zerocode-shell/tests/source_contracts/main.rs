@@ -17933,10 +17933,13 @@ mod tests {
         );
         // The lineage line stands alone on the row's ground, so it is drawn in `--edge-mark`:
         // `--edge-rule` is border-only and measured 1.02:1 on the light theme (t-141733).
-        let lineage = &styles[styles.find(".wt-agent[style*=\"--card-depth\"] {").expect("lineage rule")
+        let lineage = &styles[styles
+            .find(".wt-agent[style*=\"--card-depth\"] {")
+            .expect("lineage rule")
             ..styles.find(".wt-agent-dot {").expect("rule after lineage")];
         assert!(
-            lineage.matches("var(--edge-mark)").count() == 3 && !lineage.contains("var(--edge-rule)"),
+            lineage.matches("var(--edge-mark)").count() == 3
+                && !lineage.contains("var(--edge-rule)"),
             "the lineage guide, rail and elbow must all be drawn in --edge-mark:\n{lineage}"
         );
     }
