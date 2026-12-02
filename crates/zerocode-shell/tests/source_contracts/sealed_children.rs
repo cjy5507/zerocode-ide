@@ -5,88 +5,94 @@
 //! 자식이 사는 내내 끝(EOF)을 받지 못한다. 몇 분 · 몇 시간 사는 자식은 그래서
 //! 문으로 뜬다. 아래 목록은 문으로 옮긴 자리들이다 — 창의 모든 띄우기가 아니다.
 
-use super::quiet_children::shell_sources;
 use super::support::{block_after, strip_rust_comments};
+use std::path::Path;
 
-/// 문으로 띄우는 자리: 파일, 자식을 띄우는 함수, 그 함수가 문을 부르는 철자.
-const SEALED_SITES: &[(&str, &str, &str)] = &[
+/// File, declaration (inside its impl for a method), and call that seals the child.
+const SEALED_SITES: &[(&str, &[&str], &str)] = &[
     (
         "wire_runtime.rs",
-        "pub(crate) fn start(",
+        &["impl WireRuntime {", "    pub(crate) fn start("],
         "SealedCommand::from(",
     ),
-    ("emulator/wda.rs", "fn phone(", "runner::sealed_runner("),
+    ("emulator/wda.rs", &["fn phone("], "runner::sealed_runner("),
     (
         "emulator/wda/runner.rs",
-        "fn sealed_runner(",
+        &["pub(super) fn sealed_runner("],
         "SealedCommand::from(",
     ),
-    ("emulator/ios_hid.rs", "fn start(", "SealedCommand::from("),
-    ("awake.rs", "fn hold(", "SealedCommand::from("),
-    ("scrcpy.rs", "pub fn start(", "SealedCommand::from("),
+    (
+        "emulator/ios_hid.rs",
+        &["impl InputClient {", "    fn start("],
+        "SealedCommand::from(",
+    ),
+    ("awake.rs", &["fn hold("], "SealedCommand::from("),
+    ("scrcpy.rs", &["pub fn start("], "SealedCommand::from("),
     (
         "codex_queue.rs",
-        "fn start_sidecar(",
+        &["fn start_sidecar("],
         "SealedCommand::from(",
     ),
     (
         "emulator/android.rs",
-        "fn boot_android_device(",
+        &["fn boot_android_device("],
         "SealedCommand::from(",
     ),
     (
         "vendor_cli.rs",
-        "fn spawn_streaming(",
+        &["pub(crate) fn spawn_streaming("],
         "SealedCommand::from(",
     ),
     (
         "cmd/build_buttons.rs",
-        "fn start_until(",
+        &["fn start_until("],
         "SealedCommand::from(",
     ),
-    ("land_check.rs", "fn spawn(", "SealedCommand::from("),
-    ("emulator/process.rs", "fn run(", "SealedCommand::from("),
+    ("land_check.rs", &["fn spawn("], "SealedCommand::from("),
+    ("emulator/process.rs", &["fn run("], "SealedCommand::from("),
     (
         "cli_login.rs",
-        "fn run_login_within(",
+        &["fn run_login_within("],
         "SealedCommand::from(",
     ),
 ];
 
-/// Each site's function, its comments taken out, with what names it.
+/// Functions that prepare the Command before a sealed site receives it.
+const COMMAND_BUILDERS: &[(&str, &[&str])] = &[
+    ("cmd/build_buttons.rs", &["fn zo_build("]),
+    ("emulator/wda/runner.rs", &["pub(super) fn watched("]),
+    ("cli_login.rs", &["pub(crate) fn command("]),
+    ("cli_login.rs", &["impl CliLogin {", "    fn command("]),
+];
+
+/// Match declarations at their own indentation so a test helper can share a name.
 ///
 /// Comments only: `code_only` reads `'"'` as a string's start and swallows
 /// the code after it, which hid `wire_runtime.rs`'s `start` from this walk.
-fn site_bodies() -> Vec<(String, String, &'static str)> {
-    let sources = shell_sources();
-    SEALED_SITES
-        .iter()
-        .map(|(file, opens, door)| {
-            let code = sources
-                .iter()
-                .find(|(name, _)| name == file)
-                .map(|(_, source)| strip_rust_comments(source))
-                .unwrap_or_else(|| panic!("{file} is gone; a sealed site moved"));
-            assert_eq!(
-                code.matches(opens).count(),
-                1,
-                "`{opens}` is not one function in {file}; name the sealed site so it is"
-            );
-            (
-                format!("{file} `{opens}`"),
-                block_after(&code, opens).to_owned(),
-                *door,
-            )
-        })
-        .collect()
+fn function_body(file: &str, declarations: &[&str]) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file);
+    let source = std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{file}: {error}"));
+    let code = strip_rust_comments(&source);
+    let mut scope = code.as_str();
+    for &opens in declarations {
+        let mut matches = scope
+            .match_indices(opens)
+            .filter(|(at, _)| *at == 0 || scope[..*at].ends_with('\n'));
+        let (at, _) = matches
+            .next()
+            .unwrap_or_else(|| panic!("missing `{opens}` in {file}"));
+        assert!(matches.next().is_none(), "ambiguous `{opens}` in {file}");
+        scope = block_after(&scope[at..], opens.trim_start());
+    }
+    scope.to_owned()
 }
 
 #[test]
 fn every_long_lived_child_starts_through_the_sealed_door() {
-    let gone: Vec<String> = site_bodies()
-        .into_iter()
-        .filter(|(_, body, door)| !body.contains(door))
-        .map(|(site, _, door)| format!("{site}: no `{door}`"))
+    let gone: Vec<String> = SEALED_SITES
+        .iter()
+        .filter(|&&(file, decl, door)| !function_body(file, decl).contains(door))
+        .map(|(file, decl, door)| format!("{file} {}: no `{door}`", decl.join(" ")))
         .collect();
     assert!(
         gone.is_empty(),
@@ -115,21 +121,31 @@ fn a_sealed_site_sets_its_group_and_cleared_environment_on_the_door() {
     /// the door, and the Codex queue's wrapper of it.
     const CLEARED_BUILDERS: [&str; 2] = ["quiet_command_in_env(", "command_under("];
     let mut wrong = Vec::new();
-    for (site, body, _) in site_bodies() {
+    let sites = SEALED_SITES
+        .iter()
+        .map(|&(file, decl, _)| (file, decl, true));
+    let builders = COMMAND_BUILDERS
+        .iter()
+        .map(|&(file, decl)| (file, decl, false));
+    for (file, decl, seals_command) in sites.chain(builders) {
+        let body = function_body(file, decl);
         for spelling in ON_THE_COMMAND {
             if body.contains(spelling) {
                 wrong.push(format!(
-                    "{site}: `{spelling}` on the Command; the door reads neither on macOS"
+                    "{file} {}: `{spelling}` on the Command; the door reads neither on macOS",
+                    decl.join(" ")
                 ));
             }
         }
-        if CLEARED_BUILDERS
-            .iter()
-            .any(|builder| body.contains(builder))
+        if seals_command
+            && CLEARED_BUILDERS
+                .iter()
+                .any(|builder| body.contains(builder))
             && !body.contains(".env_cleared()")
         {
             wrong.push(format!(
-                "{site}: a cleared environment the door is not told of (`.env_cleared()`)"
+                "{file} {}: a cleared environment the door is not told of (`.env_cleared()`)",
+                decl.join(" ")
             ));
         }
     }
