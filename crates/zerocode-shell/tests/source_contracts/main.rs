@@ -17931,6 +17931,17 @@ mod tests {
                 && !drawing.contains("row.depth === 0"),
             "a row under another lost the chevron's seat, so it stands on its parent's axis again:\n{drawing}"
         );
+        // The lineage line stands alone on the row's ground, so it is drawn in `--edge-mark`:
+        // `--edge-rule` is border-only and measured 1.02:1 on the light theme (t-141733).
+        let lineage = &styles[styles
+            .find(".wt-agent[style*=\"--card-depth\"] {")
+            .expect("lineage rule")
+            ..styles.find(".wt-agent-dot {").expect("rule after lineage")];
+        assert!(
+            lineage.matches("var(--edge-mark)").count() == 3
+                && !lineage.contains("var(--edge-rule)"),
+            "the lineage guide, rail and elbow must all be drawn in --edge-mark:\n{lineage}"
+        );
     }
 
     /// The helpers an agent runs inside its own process reach a surface.

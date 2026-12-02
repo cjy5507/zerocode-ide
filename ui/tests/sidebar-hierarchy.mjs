@@ -21,7 +21,9 @@ import { openWindowTestPage } from "./window-boot.mjs";
  *      아닌데.. 너무 워커랑 코디랑 같은위치인데」. Measured on those pictures: the worker's row stood 1px LEFT of its
  *      coordinator's — the chevron's seat stood on root rows only, so it took back the one step a row under another is
  *      indented by. Every row keeps the seat now: a row under another has its state mark a step right of its parent's,
- *      at each depth, and the rows under one parent keep one column whether or not they have rows of their own. */
+ *      at each depth, and the rows under one parent keep one column whether or not they have rows of their own;
+ *   ⑤ the guide reads (t-141733): the line that ties a row to the one above it is 3:1 or more against its ground,
+ *      on a selected card and on one that is not, in both themes — it was 1.02:1 on a selected light card. */
 
 const RUN = "run-hier";
 const LEAD = 9801;
@@ -312,6 +314,76 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         "④ a seat that has given way altogether leaves no gap behind: two steps in at the narrowest sidebar, the mark stands at the start of the row's room",
         rowOf(deep, HELPER)?.inset > 0 && rowOf(narrow, HELPER)?.seat === 0 && rowOf(narrow, HELPER)?.inset === 0,
         JSON.stringify({ wide: rowOf(deep, HELPER), narrow: rowOf(narrow, HELPER) }),
+      );
+
+      /* ⑤ the guide reads (t-141733). Measured on 1.1.185: the line that ties a row to the row above it was
+       * `--edge-rule`, 1.53:1 on the dark ground and 1.02:1 on a selected light card — drawn, and not seen. It stands
+       * alone, so it wears `--edge-mark`: at least 3:1 (WCAG 1.4.11, a graphic that carries meaning) against the
+       * card it stands on and against a card that is not selected, in both themes. Computed styles, composited down
+       * to the page — never a screenshot. */
+      const guide = await page.evaluate(async ({ worker }) => {
+        const rgba = (text) => {
+          const srgb = /^color\(srgb\s+([\d.eE+-]+)\s+([\d.eE+-]+)\s+([\d.eE+-]+)(?:\s*\/\s*([\d.eE+-]+%?))?\)$/.exec(text.trim());
+          if (srgb) {
+            const a = srgb[4] === undefined ? 1 : (srgb[4].endsWith("%") ? parseFloat(srgb[4]) / 100 : parseFloat(srgb[4]));
+            return [parseFloat(srgb[1]) * 255, parseFloat(srgb[2]) * 255, parseFloat(srgb[3]) * 255, a];
+          }
+          const parts = text.match(/[\d.]+%?/g) ?? [];
+          if (!/^rgba?\(/.test(text.trim()) || parts.length < 3) return null;
+          const a = parts[3] === undefined ? 1 : (parts[3].endsWith("%") ? parseFloat(parts[3]) / 100 : parseFloat(parts[3]));
+          return [parseFloat(parts[0]), parseFloat(parts[1]), parseFloat(parts[2]), a];
+        };
+        const over = (top, under) => top.slice(0, 3).map((c, at) => c * top[3] + under[at] * (1 - top[3])).concat(1);
+        // What a node stands on: every ground from the page down to it, each laid over the one beneath.
+        const groundOf = (node) => {
+          const chain = [];
+          for (let at = node; at; at = at.parentElement) chain.unshift(at);
+          let ground = [255, 255, 255, 1];
+          for (const at of chain) {
+            const paint = rgba(getComputedStyle(at).backgroundColor);
+            if (paint && paint[3] > 0) ground = over(paint, ground);
+          }
+          return ground;
+        };
+        const luminance = (c) => {
+          const [r, g, b] = c.slice(0, 3).map((v) => {
+            const s = v / 255;
+            return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+          });
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        const contrast = (a, b) => {
+          const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+          return Math.round(((hi + 0.05) / (lo + 0.05)) * 100) / 100;
+        };
+        const read = {};
+        for (const theme of ["dark", "light"]) {
+          document.documentElement.dataset.theme = theme;
+          await window.__SETTLE__();
+          const host = document.querySelector('.wt-agents[data-worktree-path="/r/main"]');
+          const row = agentRowsOf(host).find((one) => Number(one.dataset.term) === worker);
+          const other = document.querySelector('.wt-row[data-worktree-path="/r/idle"]');
+          if (!row || !other) { read[theme] = null; continue; }
+          const lines = [
+            getComputedStyle(row).borderLeftColor,
+            getComputedStyle(row, "::before").borderLeftColor,
+            getComputedStyle(row, "::after").borderTopColor,
+          ].map(rgba);
+          const here = groundOf(row);
+          const away = groundOf(other);
+          read[theme] = lines.map((line) => (line === null ? null : {
+            here: contrast(over(line, here), here),
+            away: contrast(over(line, away), away),
+          }));
+        }
+        return read;
+      }, { worker: WORKER });
+      const reads = (theme) => Array.isArray(guide[theme]) && guide[theme].length === 3
+        && guide[theme].every((one) => one !== null && one.here >= 3 && one.away >= 3);
+      ok(
+        "⑤ the guide that ties a row to the row above it reads at 3:1 or more — on its own card and on one not selected, dark and light",
+        reads("dark") && reads("light"),
+        JSON.stringify(guide),
       );
     } finally {
       await page.close();

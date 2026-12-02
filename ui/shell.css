@@ -3115,10 +3115,12 @@ kbd {
 
 /* A child is drawn against a guide rule, which is how Orca says "this one was
  * opened by the one above" (`.worktree-agent-lineage-children` carries a 1px
- * `border-left`, I18nProvider-0D3bXbhN.css:25499). */
+ * `border-left`, I18nProvider-0D3bXbhN.css:25499). The line stands alone on the
+ * row's ground, so it takes `--edge-mark`, not the divider's `--edge-rule`
+ * (1.02:1 on light) — the design contract's pick for what must read alone. */
 .wt-agent[style*="--card-depth"] {
   position: relative;
-  border-left: 1px solid var(--edge-rule);
+  border-left: 1px solid var(--edge-mark);
 }
 
 /* Keep the relationship visible when two deep generations share the capped
@@ -3131,7 +3133,7 @@ kbd {
   top: calc(-1 * var(--space-1));
   bottom: 0;
   left: calc(-1 * var(--nav-indent) / 2);
-  border-left: 1px solid var(--edge-rule);
+  border-left: 1px solid var(--edge-mark);
   pointer-events: none;
 }
 
@@ -3141,7 +3143,7 @@ kbd {
   top: 50%;
   left: calc(-1 * var(--nav-indent) / 2);
   width: calc(var(--nav-indent) / 2);
-  border-top: 1px solid var(--edge-rule);
+  border-top: 1px solid var(--edge-mark);
   pointer-events: none;
 }
 
