@@ -132,14 +132,21 @@ pub(crate) use mac::SealedChild;
 
 /// std 의 `Child` 와 [`SealedChild`] 를 함께 끝내는 손잡이 (t-141880). 짧은
 /// 자식은 std 로, 오래 사는 자식은 문으로 띄우면서 끝내는 길 하나를 같이 쓰는
-/// 곳 — 에뮬레이터의 시간 제한 실행 — 이 쓴다.
+/// 두 곳 — 에뮬레이터의 시간 제한 실행과 CLI 로그인의 내리기 — 이 쓴다.
 pub(crate) trait Ends {
+    // Read by the CLI login's take-down on Windows only.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn id(&self) -> u32;
     fn kill(&mut self) -> std::io::Result<()>;
     fn wait(&mut self) -> std::io::Result<std::process::ExitStatus>;
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>>;
 }
 
 impl Ends for std::process::Child {
+    fn id(&self) -> u32 {
+        std::process::Child::id(self)
+    }
+
     fn kill(&mut self) -> std::io::Result<()> {
         std::process::Child::kill(self)
     }
@@ -155,6 +162,10 @@ impl Ends for std::process::Child {
 
 #[cfg(target_os = "macos")]
 impl Ends for SealedChild {
+    fn id(&self) -> u32 {
+        SealedChild::id(self)
+    }
+
     fn kill(&mut self) -> std::io::Result<()> {
         SealedChild::kill(self)
     }
