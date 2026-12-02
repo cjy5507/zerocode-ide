@@ -2593,6 +2593,12 @@ impl Ui {
             .or_else(|| self.recovery.as_ref().map(|view| view.lines(width, rows)))
     }
 
+    fn layout_footer_page(&mut self, width: usize) {
+        if let Some(FooterView::Page(viewer)) = &mut self.footer_view {
+            viewer.layout(width, usize::from(self.painter.popup_budget()));
+        }
+    }
+
     fn show_runtime_notices(&mut self) {
         // Catalog discoveries and warnings from a rebuilt runtime arrive between turns.
         for text in crate::runtime_support::drain_catalog_notices() {
@@ -2622,9 +2628,7 @@ impl Ui {
         let pager = self.pager_lines(pager_width, pager_rows);
         let shortcuts = matches!(self.footer_view, Some(FooterView::Shortcuts))
             .then(|| shortcuts::card(pager_width, self.turn_running()));
-        if let Some(FooterView::Page(viewer)) = &mut self.footer_view {
-            viewer.layout(pager_width, usize::from(self.painter.popup_budget()));
-        }
+        self.layout_footer_page(pager_width);
         let dialog = self.parked_dialog();
         let question = self
             .parked_question()
@@ -10364,10 +10368,11 @@ mod tests {
 
     #[test]
     fn a_mode_skip_explains_its_next_action_once_and_retains_the_audit() {
+        use runtime::message_stream::{SystemLevel, ToolResultBody};
+
         let module = module_path!().split_once("::").map_or(module_path!(), |(_, name)| name);
         if !super::super::style::in_fresh_run(&format!("{module}::a_mode_skip_explains_its_next_action_once_and_retains_the_audit")) { return; }
         super::super::style::init(&crate::preferences::Preferences::default());
-        use runtime::message_stream::{SystemLevel, ToolResultBody};
         let ids = BlockIdGen::default();
         let mut ui = test_ui();
         ui.work_under_transcript = true;
@@ -10542,10 +10547,11 @@ mod tests {
 
     #[test]
     fn the_turn_keeps_a_bounded_edit_preview_directly_under_its_file() {
+        use runtime::message_stream::{DiffHunk, DiffLine, DiffLineKind, DiffView, ToolResultBody};
+
         let module = module_path!().split_once("::").map_or(module_path!(), |(_, name)| name);
         if !super::super::style::in_fresh_run(&format!("{module}::the_turn_keeps_a_bounded_edit_preview_directly_under_its_file")) { return; }
         super::super::style::init(&crate::preferences::Preferences::default());
-        use runtime::message_stream::{DiffHunk, DiffLine, DiffLineKind, DiffView, ToolResultBody};
         let mut ui = test_ui();
         ui.view = super::super::style::ConversationView::Turns;
         ui.work_under_transcript = true;
