@@ -343,3 +343,146 @@ mod mac {
             .collect()
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::process::Stdio;
+
+    use super::{Io, SealedCommand};
+
+    /// What one start gave back: the child's stdout, its exit code, and
+    /// whether it led a process group of its own.
+    type Ran = (Vec<u8>, Option<i32>, bool);
+
+    fn leads_its_own_group(pid: u32) -> bool {
+        let pid = libc::pid_t::try_from(pid).expect("a pid");
+        // SAFETY: `getpgid` reads a pid; the child is running and not yet
+        // collected, so the pid is still its.
+        unsafe { libc::getpgid(pid) == pid }
+    }
+
+    fn by_std(mut command: std::process::Command, input: &[u8], own_tree: bool) -> Ran {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if own_tree {
+            zerocode_core::process_tree::lead_own_tree(&mut command);
+        }
+        let mut child = command.spawn().expect("std starts it");
+        let leads = leads_its_own_group(child.id());
+        child
+            .stdin
+            .take()
+            .expect("a stdin")
+            .write_all(input)
+            .expect("the child reads its stdin");
+        let mut said = Vec::new();
+        child
+            .stdout
+            .take()
+            .expect("a stdout")
+            .read_to_end(&mut said)
+            .expect("the child's stdout reads to its end");
+        (said, child.wait().expect("std collects it").code(), leads)
+    }
+
+    fn by_door(command: std::process::Command, input: &[u8], own_tree: bool, cleared: bool) -> Ran {
+        let mut door = SealedCommand::from(command);
+        door.stdin(Io::Piped).stdout(Io::Piped).stderr(Io::Null);
+        if own_tree {
+            door.lead_own_tree();
+        }
+        if cleared {
+            door.env_cleared();
+        }
+        let mut child = door.spawn().expect("the door starts it");
+        let leads = leads_its_own_group(child.id());
+        child
+            .stdin
+            .take()
+            .expect("a stdin")
+            .write_all(input)
+            .expect("the child reads its stdin");
+        let mut said = Vec::new();
+        child
+            .stdout
+            .take()
+            .expect("a stdout")
+            .read_to_end(&mut said)
+            .expect("the child's stdout reads to its end");
+        (
+            said,
+            child.wait().expect("the door collects it").code(),
+            leads,
+        )
+    }
+
+    /// The door starts what std starts from the same `Command` (t-136780): the
+    /// same arguments, a variable set and one removed, the same folder, the
+    /// same stdin read to its end, the same exit code, and a group of its own
+    /// exactly when asked for one.
+    #[test]
+    fn the_door_starts_what_std_starts() {
+        let folder = tempfile::tempdir().expect("a folder for the child");
+        let report = r#"printf '%s|%s|%s|%s|%s\n' "$0" "$1" "${SEALED_SET-unset}" "${HOME-unset}" "$(pwd -P)"; cat; exit 7"#;
+        let command = || {
+            let mut command = super::super::quiet_command("/bin/sh");
+            command
+                .args(["-c", report, "zero", "one"])
+                .env("SEALED_SET", "set")
+                .env_remove("HOME")
+                .current_dir(folder.path());
+            command
+        };
+        for own_tree in [false, true] {
+            let std_ran = by_std(command(), b"from stdin\n", own_tree);
+            let door_ran = by_door(command(), b"from stdin\n", own_tree, false);
+            let said = String::from_utf8_lossy(&std_ran.0).into_owned();
+            let saw = format!(
+                "zero|one|set|unset|{}\nfrom stdin\n",
+                folder.path().canonicalize().expect("the folder").display()
+            );
+            assert_eq!(
+                said, saw,
+                "the child std started did not see what it was given"
+            );
+            assert_eq!(std_ran.1, Some(7));
+            assert_eq!(std_ran.2, own_tree);
+            assert_eq!(
+                door_ran,
+                std_ran,
+                "the door started something else than std (own tree: {own_tree}): {:?}",
+                String::from_utf8_lossy(&door_ran.0)
+            );
+        }
+    }
+
+    /// After `env_clear` the child's environment is the `Command`'s variables
+    /// alone, through the door as through std.
+    #[test]
+    fn a_cleared_environment_stays_cleared_through_the_door() {
+        let command = || {
+            let mut command =
+                super::super::quiet_command_in_env("/bin/sh", &[("SEALED_ONLY", "only")]);
+            command.args(["-c", "/usr/bin/env"]);
+            command
+        };
+        let lines = |ran: Ran| {
+            let mut lines: Vec<String> = String::from_utf8_lossy(&ran.0)
+                .lines()
+                .map(str::to_string)
+                .collect();
+            lines.sort();
+            lines
+        };
+        let std_env = lines(by_std(command(), b"", false));
+        let door_env = lines(by_door(command(), b"", false, true));
+        assert!(
+            std_env.iter().any(|line| line == "SEALED_ONLY=only"),
+            "std's child lost the one variable it was given: {std_env:?}"
+        );
+        assert_eq!(door_env, std_env);
+    }
+}
