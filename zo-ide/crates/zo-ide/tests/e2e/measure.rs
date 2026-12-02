@@ -681,8 +681,8 @@ fn talk_answer(value: &Value, last: &Value, plan: Plan) -> Option<Answer> {
         return None;
     }
     // The host may put a reminder of its own after the words that opened the
-    // turn (a recall hint, for one), so the child's words are looked for in
-    // every user message since the main last spoke.
+    // turn, so the child's words are looked for in every user message since
+    // the main last spoke.
     let turn = messages
         .iter()
         .rev()

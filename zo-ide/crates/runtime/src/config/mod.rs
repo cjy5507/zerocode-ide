@@ -214,11 +214,6 @@ pub struct RuntimeFeatureConfig {
     spec_literal_autopatch_enabled: bool,
     team_inbox_digest_enabled: bool,
     team_inbox_digest_max_updates: usize,
-    /// Settings `recallHintEnabled`: whether a turn that references a past
-    /// conversation ("earlier", "그때", …) gets a one-line reminder pointing at
-    /// `session_recall`. Defaults on; the hint never recalls anything itself, so
-    /// disabling it only silences the affordance.
-    recall_hint_enabled: bool,
     /// Settings `deskGuard`: whether a shell command of the model's that
     /// moves the person's screen is refused ([`crate::desk_guard`],
     /// t-104888). Defaults on; only a person's own settings turn it off — a
@@ -271,7 +266,6 @@ impl Default for RuntimeFeatureConfig {
             spec_literal_autopatch_enabled: false,
             team_inbox_digest_enabled: true,
             team_inbox_digest_max_updates: 8,
-            recall_hint_enabled: true,
             desk_guard: true,
             checkpoint_durable: false,
             tui_inline_mode: None,
@@ -1162,7 +1156,6 @@ impl ConfigLoader {
                 "teamInboxDigestEnabled",
             )?,
             team_inbox_digest_max_updates: parse_team_inbox_digest_max_updates(&merged_value)?,
-            recall_hint_enabled: parse_enabled_flag(&merged_value, "recallHintEnabled")?,
             desk_guard: parse_enabled_flag(&merged_value, DESK_GUARD_KEY)?,
             checkpoint_durable: parse_checkpoint_durable(&merged_value)?,
             tui_inline_mode: parse_tui_inline_mode(&merged_value)?,
@@ -2908,12 +2901,6 @@ impl RuntimeFeatureConfig {
     }
 
     #[must_use]
-    pub fn with_recall_hint_enabled(mut self, enabled: bool) -> Self {
-        self.recall_hint_enabled = enabled;
-        self
-    }
-
-    #[must_use]
     pub fn hooks(&self) -> &RuntimeHookConfig {
         &self.hooks
     }
@@ -3024,11 +3011,6 @@ impl RuntimeFeatureConfig {
     #[must_use]
     pub fn team_inbox_digest_max_updates(&self) -> usize {
         self.team_inbox_digest_max_updates
-    }
-
-    #[must_use]
-    pub fn recall_hint_enabled(&self) -> bool {
-        self.recall_hint_enabled
     }
 
     /// Settings `deskGuard`: whether the desk guard refuses a shell command
@@ -3789,11 +3771,9 @@ mod feature_toggle_tests {
         assert!(config.dream_automation_enabled());
         assert!(config.team_inbox_digest_enabled());
         assert_eq!(config.team_inbox_digest_max_updates(), 8);
-        assert!(config.recall_hint_enabled());
 
         let empty = JsonValue::Object(BTreeMap::new());
         assert!(parse_enabled_flag(&empty, "autoCompactEnabled").unwrap());
-        assert!(parse_enabled_flag(&empty, "recallHintEnabled").unwrap());
     }
 
     #[test]

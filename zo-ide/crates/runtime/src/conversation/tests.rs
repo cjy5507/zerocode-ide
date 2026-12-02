@@ -7,7 +7,7 @@ use super::{
     RuntimeError, StaticToolExecutor, ToolExecutor, TurnSummary,
     EMPTY_STREAM_CONTINUATION_REMINDER, EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX,
     EMPTY_STREAM_EXHAUSTED_FALLBACK_TEXT, FALLBACK_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD,
-    GOAL_CLARIFY_REMINDER_PREFIX, MAX_PARALLEL_SAFE_TOOL_DISPATCHES, RECALL_HINT_REMINDER_PREFIX,
+    GOAL_CLARIFY_REMINDER_PREFIX, MAX_PARALLEL_SAFE_TOOL_DISPATCHES,
     STATE_DISTILL_REMINDER_PREFIX, TODO_PROGRESS_REMINDER_PREFIX,
 };
 use crate::compact::{CompactionConfig, CompactionResult, SummaryShape};
@@ -938,35 +938,6 @@ fn replace_by_prefix_keeps_exactly_one_reminder_across_repeated_injections() {
 }
 
 #[test]
-fn recall_hint_injects_on_past_reference_and_clears_per_turn() {
-    // A turn that refers back to an earlier conversation (Korean and English cues)
-    // arms the one-line recall hint; it is cleared at the next turn start so it
-    // never accumulates.
-    for input in ["저번에 얘기했던 그 버그 다시 보자", "fix the bug we discussed earlier"] {
-        let mut runtime = recall_hint_runtime(Session::new());
-        runtime.inject_recall_hint_reminder(input);
-        let reminders = runtime.transient_reminders.join("\n");
-        assert!(
-            reminders.contains(RECALL_HINT_REMINDER_PREFIX),
-            "past-reference cue arms the hint for {input:?}: {reminders}"
-        );
-        assert!(
-            reminders.contains("session_recall"),
-            "hint names the tool: {reminders}"
-        );
-
-        runtime.clear_turn_start_transient_reminders();
-        assert!(
-            !runtime
-                .transient_reminders
-                .join("\n")
-                .contains(RECALL_HINT_REMINDER_PREFIX),
-            "hint is cleared at turn start for {input:?}"
-        );
-    }
-}
-
-#[test]
 fn the_hint_rides_after_the_cache_breakpoint_and_labels_the_turn_edits() {
     let mut runtime = recall_hint_runtime(Session::new());
     runtime
@@ -999,8 +970,7 @@ fn the_hint_rides_after_the_cache_breakpoint_and_labels_the_turn_edits() {
         "the hint only appends after the prior cacheable message prefix"
     );
     // The note is persisted inside the reminder wrapper (`<system-reminder>`),
-    // so the prefix is read through it, the way the recall hint's test reads
-    // its own line — not off the block's first byte.
+    // so the prefix is read through it — not off the block's first byte.
     assert!(after.messages.iter().any(|message| {
         message.role == MessageRole::System
             && message.blocks.iter().any(|block| {
@@ -1100,58 +1070,6 @@ fn goal_clarify_hint_not_injected_on_clear_requests() {
             "{input:?} must not arm the clarify hint"
         );
     }
-}
-
-#[test]
-fn recall_hint_not_injected_without_a_past_reference_cue() {
-    let mut runtime = recall_hint_runtime(Session::new());
-    runtime.inject_recall_hint_reminder("add a retry to the http client");
-    assert!(
-        !runtime
-            .transient_reminders
-            .join("\n")
-            .contains(RECALL_HINT_REMINDER_PREFIX),
-        "ordinary request must not arm the hint"
-    );
-}
-
-#[test]
-fn recall_hint_suppressed_on_a_compacted_session() {
-    // A compacted session already carries the post-compaction / resume reminders
-    // that name the same session_recall recovery path, so a second input hint
-    // would only duplicate that guidance.
-    let mut session = Session::new();
-    session.record_compaction("summary of earlier work", 3);
-    let mut runtime = recall_hint_runtime(session);
-    runtime.inject_recall_hint_reminder("what did we discuss earlier about the parser");
-    assert!(
-        !runtime
-            .transient_reminders
-            .join("\n")
-            .contains(RECALL_HINT_REMINDER_PREFIX),
-        "compacted session suppresses the input hint"
-    );
-}
-
-#[test]
-fn recall_hint_not_injected_when_setting_is_off() {
-    let feature_config = RuntimeFeatureConfig::default().with_recall_hint_enabled(false);
-    let mut runtime = ConversationRuntime::new_with_features(
-        Session::new(),
-        StopApiClient,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-        &feature_config,
-    );
-    runtime.inject_recall_hint_reminder("fix the bug we discussed earlier");
-    assert!(
-        !runtime
-            .transient_reminders
-            .join("\n")
-            .contains(RECALL_HINT_REMINDER_PREFIX),
-        "recallHintEnabled=false suppresses the hint even on a matching cue"
-    );
 }
 
 #[test]

@@ -126,7 +126,7 @@ use reminders::{
 // Reminder seams the `#[cfg(test)] mod tests` reaches through `super::`.
 #[cfg(test)]
 use reminders::{
-    todo_progress_reminder_for, GOAL_CLARIFY_REMINDER_PREFIX, RECALL_HINT_REMINDER_PREFIX,
+    todo_progress_reminder_for, GOAL_CLARIFY_REMINDER_PREFIX,
     USER_PROMPT_HOOK_CONTEXT_MAX_CHARS, USER_PROMPT_HOOK_CONTEXT_TRUNCATED_MARKER,
 };
 // Spec-literal-gate seams the `#[cfg(test)] mod tests` reaches through `super::`.
@@ -881,9 +881,6 @@ pub struct ConversationRuntime<C, T> {
     /// max-updates value of 0 disables injection even when this is true.
     team_inbox_digest_enabled: bool,
     team_inbox_digest_max_updates: usize,
-    /// User-facing gate for the input-triggered recall hint. Defaults on; when
-    /// off, a past-reference cue never injects [`RECALL_HINT_REMINDER`].
-    recall_hint_enabled: bool,
     /// Settings `specLiteralAutopatchEnabled`: whether a finished turn runs the
     /// spec-literal gate ([`turn_end::spec_literal_autopatch`]). Defaults off.
     spec_literal_autopatch_enabled: bool,
@@ -1942,7 +1939,6 @@ where
             auto_compaction_enabled: feature_config.auto_compact_enabled(),
             team_inbox_digest_enabled: feature_config.team_inbox_digest_enabled(),
             team_inbox_digest_max_updates: feature_config.team_inbox_digest_max_updates(),
-            recall_hint_enabled: feature_config.recall_hint_enabled(),
             spec_literal_autopatch_enabled: feature_config.spec_literal_autopatch_enabled(),
             state_distill_deferred_precompaction: false,
             overflow_recovery: overflow_recovery::OverflowRecovery::default(),
@@ -2317,7 +2313,6 @@ where
         match self.apply_user_prompt_submit_hook(user_input) {
             PromptSubmitDecision::Proceed => {
                 self.inject_team_inbox_digest_reminder();
-                self.inject_recall_hint_reminder(user_input);
                 self.inject_goal_clarify_reminder(user_input);
                 self.install_turn_budget_continuation_reminder();
                 self.ask_file_pick(user_input);
@@ -2475,7 +2470,6 @@ where
             }
         }
         self.inject_team_inbox_digest_reminder();
-        self.inject_recall_hint_reminder(&user_input);
         self.inject_goal_clarify_reminder(&user_input);
         self.install_turn_budget_continuation_reminder();
         if !is_continuation {

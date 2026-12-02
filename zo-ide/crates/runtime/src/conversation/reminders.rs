@@ -1,5 +1,5 @@
 //! Transient wire-reminder management for [`ConversationRuntime`]: the
-//! recall-hint, todo-progress, working-state, and `UserPromptSubmit`-context
+//! todo-progress, working-state, and `UserPromptSubmit`-context
 //! reminders plus the per-turn reminder toggles. Split out of `mod.rs` so the
 //! turn loops there read as orchestration. Behaviour-preserving: these were
 //! `ConversationRuntime` methods and module-level helpers, now `pub(super)`
@@ -50,18 +50,6 @@ pub(super) const USER_PROMPT_HOOK_CONTEXT_TRUNCATED_MARKER: &str = "[truncated]"
 /// appears exactly once, on the turn that can act on it, and never accumulates.
 pub(super) const TURN_BUDGET_CONTINUATION_REMINDER_PREFIX: &str = "[zo:turn-budget-continuation]";
 
-/// Prefix marking the transient recall-hint reminder, injected when a turn
-/// refers back to an earlier conversation ("earlier", "그때", …). Replace-by-prefix
-/// and a turn-start clear keep it turn-scoped: it reappears only on turns that
-/// carry a past-reference cue, never accumulating across turns.
-pub(super) const RECALL_HINT_REMINDER_PREFIX: &str = "[zo:recall-hint]";
-/// The recall-hint reminder body. Mirrors the [`POST_COMPACTION_SYSTEM_REMINDER`]
-/// tone but fires on INPUT, not compaction: it only points the model at
-/// `session_recall` so it fetches the referenced context itself — the hint never
-/// recalls anything, keeping the affordance lossless (the raw originals are
-/// pullable) without spending tokens on context the model may not need.
-const RECALL_HINT_REMINDER: &str = "[zo:recall-hint] <system-reminder>This turn seems to refer back to an earlier conversation that may not be in the current context. If you need it, call session_recall: search mode (a `query`, no `session_ref`) finds which past session discussed it, then recall it by id or \"latest\"; narrow the scan with `since_days`/`before_days`. Recovery is lossless — the exact originals are pullable, so do not guess at forgotten detail.</system-reminder>";
-
 /// Prefix marking the transient goal-clarify reminder, injected when a turn's
 /// input pairs a totality quantifier with an ambiguous success metric
 /// ("100프로 커버리지") and pins no decidable check
@@ -82,63 +70,6 @@ pub const ROUTE_HINT_REMINDER_PREFIX: &str = "[zo:route-hint]";
 /// The host and the model never both spawn for one turn; this is where that
 /// invariant is said to the model.
 pub const PRELUDE_FANNED_OUT_REMINDER: &str = "[zo:route-hint] <system-reminder>Pre-analysis already ran this turn and its findings are in this turn's context as a SpawnMultiAgent result. Build on them — do NOT start another fan-out (Agent/SpawnMultiAgent/Workflow) unless you uncover genuinely new, independent work the pre-analysis did not cover.</system-reminder>";
-
-/// Past-reference cues that arm the recall hint. Literal phrases only (no LLM
-/// detection): the English set is matched as whole words against the lowercased
-/// input, the Korean set anywhere in the original (Hangul is unchanged by
-/// `to_lowercase`, and particles attach to the cue: 그때는, 아까부터). Kept
-/// deliberately narrow — phrases that point at a PRIOR exchange rather than the
-/// current turn — so an ordinary request never trips the hint. Precedent:
-/// `auto_fanout::build_route_hint`'s keyword tables.
-const PAST_REFERENCE_CUES_EN: &[&str] = &[
-    "earlier",
-    "last time",
-    "last session",
-    "previous session",
-    "previously",
-    "you said",
-    "we discussed",
-    "we talked about",
-    "remember when",
-    "back when",
-];
-const PAST_REFERENCE_CUES_KO: &[&str] = &[
-    "그때",
-    "저번",
-    "지난번",
-    "이전 세션",
-    "지난 세션",
-    "아까",
-    "전에 말한",
-    "전에 했던",
-    "전에 얘기",
-];
-
-/// Whether `user_input` refers back to a prior conversation, by a literal-cue
-/// scan (no LLM). English cues match the lowercased text as whole words: a cue
-/// inside a longer word refers to nothing ("feedback when" holds "back when",
-/// and zo's own system prompt says it). Korean cues match the original, since
-/// `to_lowercase` leaves Hangul unchanged. Any hit arms the recall hint.
-fn input_refers_to_past_conversation(user_input: &str) -> bool {
-    let lower = user_input.to_lowercase();
-    PAST_REFERENCE_CUES_EN
-        .iter()
-        .any(|cue| contains_whole_words(&lower, cue))
-        || PAST_REFERENCE_CUES_KO
-            .iter()
-            .any(|cue| user_input.contains(cue))
-}
-
-/// Whether `phrase` occurs in `text` as words of its own — one plural `s` may
-/// follow it ("previous sessions") — with no letter or digit joined to either end.
-fn contains_whole_words(text: &str, phrase: &str) -> bool {
-    text.match_indices(phrase).any(|(at, _)| {
-        let before = text[..at].chars().next_back();
-        let rest = &text[at + phrase.len()..];
-        let after = rest.strip_prefix('s').unwrap_or(rest).chars().next();
-        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
-    })
-}
 
 
 /// Build the mid-turn todo-progress reminder for session `session_id` in `cwd`
@@ -478,7 +409,6 @@ where
             None,
         );
         self.replace_transient_system_reminder_by_prefix(TEAM_INBOX_REMINDER_PREFIX, None);
-        self.replace_transient_system_reminder_by_prefix(RECALL_HINT_REMINDER_PREFIX, None);
         self.replace_transient_system_reminder_by_prefix(GOAL_CLARIFY_REMINDER_PREFIX, None);
         self.replace_transient_system_reminder_by_prefix(crate::FILE_PICK_NOTE_PREFIX, None);
         self.replace_transient_system_reminder_by_prefix(
@@ -495,34 +425,6 @@ where
         self.replace_transient_system_reminder_by_prefix(VERIFY_TREADMILL_REMINDER_PREFIX, None);
     }
 
-
-    /// Inject the input-triggered recall hint when this turn refers back to an
-    /// earlier conversation. Unlike the compaction affordances (which advertise
-    /// THIS session's vault after a summarize round), this fires on the user's
-    /// wording alone and points at `session_recall` so the model fetches the
-    /// referenced context itself. Turn-scoped: cleared at turn start
-    /// ([`Self::clear_turn_start_transient_reminders`]) and re-armed here only on
-    /// a matching turn, mirroring the other transient reminders.
-    ///
-    /// Suppressed when the current session is itself compacted: the
-    /// post-compaction / resume reminders already name the same
-    /// `session_recall` recovery path for this session, so a second hint would
-    /// only duplicate that guidance.
-    pub(super) fn inject_recall_hint_reminder(&mut self, user_input: &str) {
-        if !self.recall_hint_enabled {
-            return;
-        }
-        if self.session.compaction.is_some() {
-            return;
-        }
-        if !input_refers_to_past_conversation(user_input) {
-            return;
-        }
-        self.replace_transient_system_reminder_by_prefix(
-            RECALL_HINT_REMINDER_PREFIX,
-            Some(RECALL_HINT_REMINDER),
-        );
-    }
 
     /// Inject the goal-clarify hint when this turn's input demands an extreme
     /// of an ambiguous metric with nothing pinning the reading (the "100프로
@@ -563,40 +465,6 @@ where
             GOAL_CLARIFY_REMINDER_PREFIX,
             Some(&reminder),
         );
-    }
-}
-
-#[cfg(test)]
-mod past_reference_tests {
-    use super::input_refers_to_past_conversation;
-
-    #[test]
-    fn a_cue_inside_a_longer_word_is_not_a_past_reference() {
-        // The first line is zo's own `# System` section: a ledger task that
-        // carried the launching session's prompt armed the recall hint for the
-        // worker's whole turn through "feedback when".
-        for input in [
-            "Users may configure hooks that behave like user feedback when they block or redirect a tool call.",
-            "use the fallback when the key is missing",
-            "fire the callback when the stream ends",
-        ] {
-            assert!(!input_refers_to_past_conversation(input), "{input:?}");
-        }
-        for input in [
-            "Back when we set this up, which port did we pick?",
-            "as you said earlier, keep it short",
-            "(earlier) the parser failed",
-            "저번에 얘기했던 그 버그 다시 보자",
-        ] {
-            assert!(input_refers_to_past_conversation(input), "{input:?}");
-        }
-    }
-
-    #[test]
-    fn a_plural_cue_still_reads_as_a_past_reference() {
-        for input in ["what did we settle in previous sessions", "the last sessions went fine", "the last times it broke"] {
-            assert!(input_refers_to_past_conversation(input), "{input:?}");
-        }
     }
 }
 

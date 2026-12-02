@@ -24,7 +24,7 @@ pub(super) const VERIFY_TREADMILL_HARD_STOP_MARGIN: usize = 4;
 
 /// Transient wire-reminder prefix for the soft advisory, so it is refreshed
 /// (replace-by-prefix) as the round count climbs and cleared at turn start
-/// rather than accumulating — mirrors [`super::RECALL_HINT_REMINDER_PREFIX`].
+/// rather than accumulating, like the other turn-scoped reminders.
 pub(super) const VERIFY_TREADMILL_REMINDER_PREFIX: &str = "[zo:verify-treadmill]";
 
 /// Tools that plan / validate / delegate rather than directly changing the
