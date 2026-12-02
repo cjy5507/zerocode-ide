@@ -60,7 +60,7 @@ impl PlanTurn {
             ctx, models: &start.shadow.models, priors: &priors, records: &[],
             price: &tools::model_price_for, cache: &[], actual: actual.clone(), trigger: None, category: None,
         };
-        let selected = (start.shadow.settings.apply && start.shadow.held.is_none()
+        let selected = (start.shadow.settings.apply && objective && start.shadow.held.is_none()
             && start.shadow.effort.is_some() && shape == PlanShape::Solo
             && !start.setup.orchestration.user_requested_delegation())
             .then(|| tools::read_plan_receipts(&start.shadow.cwd).ok()
