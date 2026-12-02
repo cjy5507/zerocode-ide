@@ -1,7 +1,7 @@
 //! Verified-state observation: the conversation-layer half of
 //! [`crate::verified_state`].
 //!
-//! Three seams, all on paths the sync and streaming loops already share:
+//! Two seams, both on paths the sync and streaming loops already share:
 //!
 //! * **record** — [`ConversationRuntime::record_verified_state_from_tool`] runs
 //!   at `record_tool_finished`, folding each settled tool result into the
@@ -9,18 +9,9 @@
 //!   next stage's process sees them). `record_turn_completed` only closes the
 //!   turn counter ([`ConversationRuntime::note_verified_state_turn_boundary`]);
 //!   it records no facts, so nothing can be counted twice.
-//! * **observe** — [`ConversationRuntime::inject_verified_state_reminder`] runs
-//!   at turn start next to the other input-triggered reminders, so the
-//!   observation lands where the model PLANS the stage.
 //! * **cite** — [`ConversationRuntime::verify_leg_session_checks`] hands the
 //!   deep gate's VERIFY leg the session checks that are still fresh, joining
 //!   them to this attempt's own `exec_green_checks`.
-//!
-//! That placement is the whole lesson of the reverted attempt (`0c39f26`),
-//! which appended a "you already saved this file" note to the tail of tool
-//! RESULTS and measured zero adoption in a paid run: by the time a result is
-//! read the plan that will re-verify has already been made. Turn start is the
-//! only moment the observation can change what the model decides to do.
 //!
 //! ## Why the classifier is shared, not re-derived
 //!
@@ -49,10 +40,8 @@
 //! every check they invalidate is already excluded by
 //! [`crate::verified_state::VerifiedStateLedger::fresh_green_checks`].
 //!
-//! Only fresh checks join. An invalidated one is genuinely useful at turn start
-//! — the planner can weigh "this ran green BUT these files changed" against
-//! what it knows the check covers — but a verifier is handed facts to CITE, and
-//! a fact it must qualify for itself is one it can only be misled by.
+//! Only fresh checks join: a verifier is handed facts to CITE, and a fact it
+//! must qualify for itself is one it can only be misled by.
 //!
 //! The join is therefore narrow ON PURPOSE, and its firing rate is the thing
 //! worth watching rather than assuming: since this attempt's edits invalidate
@@ -61,13 +50,7 @@
 //! since the previous attempt's green run, a leg whose turn ran checks without
 //! edits, and fresh checks that fell off `exec_green_checks`' newest-3 cap.
 //! Hence [`telemetry::HarnessFeature::VerifiedStateVerifyLeg`], which counts
-//! those separately from the turn-start observation.
-//!
-//! The standing turn-start observation is still RETIRED at the turn's first
-//! successful mutation
-//! ([`ConversationRuntime::retire_verified_state_observation_on_mutation`]):
-//! the block's TEXT was rendered at turn start and does not re-render, so it
-//! ages even though the ledger behind it no longer does.
+//! those.
 
 use super::deep_gate::{
     bash_command_is_foreground_check, bash_result_exited_zero, tool_result_path, truncate_on_boundary,
@@ -76,7 +59,7 @@ use super::deep_gate::{
 use super::{
     ApiClient, ContentBlock, ConversationMessage, ConversationRuntime, ToolExecutor,
 };
-use crate::verified_state::{VerifiedStateEvent, VERIFIED_STATE_REMINDER_PREFIX};
+use crate::verified_state::VerifiedStateEvent;
 
 /// One settled tool result's ledger-worthy facts.
 ///
@@ -300,89 +283,19 @@ where
             );
             return Vec::new();
         }
-        // Checked after the content gate, like the turn-start injection: an
-        // ablation decline must count the legs that would really have carried a
-        // session line, not every leg that ran.
+        // Checked after the content gate: an ablation decline must count the
+        // legs that would really have carried a session line, not every leg
+        // that ran.
         if telemetry::attest_ablated(telemetry::HarnessFeature::VerifiedStateVerifyLeg) {
             return Vec::new();
         }
         telemetry::attest_fired(telemetry::HarnessFeature::VerifiedStateVerifyLeg);
         joined
     }
-
-    /// Install this turn's verified-state observation, or nothing at all.
-    ///
-    /// Turn-scoped like the other input-triggered reminders: cleared at turn
-    /// start by `clear_turn_start_transient_reminders`, re-armed here. It rides
-    /// the transient-reminder path, so it is absorbed into the transcript as a
-    /// trailing `System` message at request-build time
-    /// (`absorb_wire_reminders_into_session`) — an APPEND behind the new user
-    /// message, never a rewrite of the cached prefix.
-    ///
-    /// A ledger with no green check renders `None` and installs nothing, which
-    /// is the byte-neutrality guarantee: the feature costs zero until the
-    /// session has actually verified something.
-    pub(super) fn inject_verified_state_reminder(&mut self) {
-        let root = self.trace_cwd();
-        let Some(body) = self.verified_state.render_observation(root.as_deref()) else {
-            // A distinct decline from the ablation one below: "this session has
-            // verified nothing yet" is normal operation, while a held-out arm
-            // means a block WAS available and an experiment suppressed it.
-            // Conflating them is how a never-firing feature reads as idle.
-            telemetry::attest_declined(
-                telemetry::HarnessFeature::VerifiedStateObservation,
-                "no_green_checks",
-            );
-            return;
-        };
-        // Checked after the content gate so an ablation decline counts turns
-        // that would really have carried an observation.
-        if telemetry::attest_ablated(telemetry::HarnessFeature::VerifiedStateObservation) {
-            return;
-        }
-        telemetry::attest_fired(telemetry::HarnessFeature::VerifiedStateObservation);
-        self.replace_transient_system_reminder_by_prefix(
-            VERIFIED_STATE_REMINDER_PREFIX,
-            Some(&body),
-        );
-    }
-
-    /// Stop re-asserting the observation once this turn has actually mutated
-    /// the workspace.
-    ///
-    /// The ledger settles at turn end, so mid-turn the standing block cannot
-    /// know about the edit that just happened — and the reminder absorber
-    /// re-appends a standing set near the tail when it drifts past its dedupe
-    /// window, which would place a stale "nothing edited since" BELOW the edits
-    /// that falsified it. Two places would have read that lie: the model's next
-    /// iteration, and a deep-lane VERIFY leg (an internal subturn, which by
-    /// design does not re-run the turn-start injection).
-    ///
-    /// Retiring rather than re-rendering keeps the feature's cost honest: a
-    /// mid-turn refresh would append a fresh block after every mutating batch,
-    /// which is exactly the automatic token burn this feature is not allowed to
-    /// become. The copy persisted at turn-start position is left alone — it was
-    /// true where it sits, and the model reads the turn's edits after it.
-    pub(super) fn retire_verified_state_observation_on_mutation(
-        &mut self,
-        message: &ConversationMessage,
-    ) {
-        let mutated = message.blocks.iter().any(|block| {
-            matches!(
-                block,
-                ContentBlock::ToolResult { tool_name, is_error, .. }
-                    if !is_error && super::is_edit_or_write_tool(tool_name)
-            )
-        });
-        if mutated {
-            self.replace_transient_system_reminder_by_prefix(VERIFIED_STATE_REMINDER_PREFIX, None);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::VERIFIED_STATE_REMINDER_PREFIX;
     use crate::conversation::{
         ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError,
         StaticToolExecutor,
@@ -541,146 +454,19 @@ mod tests {
             vec!["cargo build --tests", "cargo test -p runtime"],
             "only foreground exit-0 check shapes are evidence"
         );
-        let block = runtime
-            .verified_state
-            .render_observation(None)
-            .expect("observation");
-        assert!(
-            block.contains(
-                "`cargo build --tests` — ran green BUT these files changed since: \
-                 /repo/src/main.rs"
-            ),
-            "{block}"
-        );
-        assert!(
-            block.contains("`cargo test -p runtime` — ran green, nothing edited since"),
-            "the post-edit check is still fresh: {block}"
-        );
-        assert!(
-            !block.contains("/repo/src/other.rs"),
-            "a failed edit must not appear at all: {block}"
-        );
-    }
-
-    /// (a) Record in one turn, observe at the next turn's start — the FRESH
-    /// form, wired end to end through the runtime rather than the ledger alone.
-    #[test]
-    fn a_recorded_green_check_is_injected_at_the_next_turn_start() {
-        let mut runtime = static_runtime();
-        settle_green_bash(&mut runtime, "c1", "cargo test -p runtime");
-        runtime.note_verified_state_turn_boundary();
-
-        runtime.clear_turn_start_transient_reminders();
-        runtime.inject_verified_state_reminder();
-        let reminders = runtime.transient_reminders.join("\n");
-        assert!(reminders.contains(VERIFIED_STATE_REMINDER_PREFIX), "{reminders}");
-        assert!(
-            reminders.contains("`cargo test -p runtime` — ran green, nothing edited since"),
-            "{reminders}"
-        );
-
-        // Turn-scoped: the next turn's clear drops it, and it never accumulates.
-        runtime.clear_turn_start_transient_reminders();
-        assert!(!runtime
-            .transient_reminders
-            .join("\n")
-            .contains(VERIFIED_STATE_REMINDER_PREFIX));
-        runtime.inject_verified_state_reminder();
-        runtime.inject_verified_state_reminder();
         assert_eq!(
-            runtime
-                .transient_reminders
-                .iter()
-                .filter(|reminder| reminder.starts_with(VERIFIED_STATE_REMINDER_PREFIX))
-                .count(),
-            1
-        );
-    }
-
-    /// (b) An edit recorded after the check surfaces as the invalidated form,
-    /// naming the changed file.
-    #[test]
-    fn an_edit_after_the_check_surfaces_as_invalidated_with_the_path() {
-        let mut runtime = static_runtime();
-        settle_green_bash(&mut runtime, "c1", "cargo test -p runtime");
-        runtime.note_verified_state_turn_boundary();
-        settle_edit(&mut runtime, "e1", "/repo/crates/runtime/src/a.rs", false);
-        runtime.note_verified_state_turn_boundary();
-
-        runtime.inject_verified_state_reminder();
-        let reminders = runtime.transient_reminders.join("\n");
-        assert!(
-            reminders.contains(
-                "ran green BUT these files changed since: /repo/crates/runtime/src/a.rs"
-            ),
-            "{reminders}"
-        );
-    }
-
-    /// (c) Byte neutrality: with no green check on record the turn start
-    /// installs nothing, so the request is byte-identical to one built without
-    /// this feature — including on a turn that only edited files.
-    #[test]
-    fn without_a_green_check_the_turn_start_is_byte_neutral() {
-        let mut runtime = static_runtime();
-        let before = runtime.transient_reminders.clone();
-        runtime.inject_verified_state_reminder();
-        assert_eq!(runtime.transient_reminders, before);
-
-        settle_edit(&mut runtime, "e1", "/repo/a.rs", false);
-        runtime.note_verified_state_turn_boundary();
-        runtime.inject_verified_state_reminder();
-        assert_eq!(
-            runtime.transient_reminders, before,
-            "an edit-only session must stay byte-neutral"
-        );
-    }
-
-    /// A standing observation is retired the moment the turn mutates anything,
-    /// so the absorber's tail re-anchor can never re-assert "nothing edited
-    /// since" below the edits that falsified it. A FAILED edit changed nothing
-    /// and must leave the observation standing.
-    #[test]
-    fn a_successful_mutation_retires_the_standing_observation() {
-        let mut runtime = static_runtime();
-        settle_green_bash(&mut runtime, "c1", "cargo test -p runtime");
-        runtime.note_verified_state_turn_boundary();
-        runtime.inject_verified_state_reminder();
-        assert!(runtime
-            .transient_reminders
-            .join("\n")
-            .contains(VERIFIED_STATE_REMINDER_PREFIX));
-
-        // A read is not a mutation; a failed edit is not one either.
-        runtime.record_tool_finished(
-            1,
-            &ConversationMessage::tool_result("r1", "read_file", r#"{"path":"/repo/a.rs"}"#, false),
-            r#"{"path":"/repo/a.rs"}"#,
-        );
-        settle_edit(&mut runtime, "e0", "/repo/a.rs", true);
-        assert!(
-            runtime
-                .transient_reminders
-                .join("\n")
-                .contains(VERIFIED_STATE_REMINDER_PREFIX),
-            "only a SUCCESSFUL mutation may retire the observation"
-        );
-
-        settle_edit(&mut runtime, "e1", "/repo/a.rs", false);
-        assert!(
-            !runtime
-                .transient_reminders
-                .join("\n")
-                .contains(VERIFIED_STATE_REMINDER_PREFIX),
-            "a successful edit must stop the observation being re-asserted"
+            runtime.verified_state.fresh_green_checks(8),
+            vec!["cargo test -p runtime"],
+            "the edit invalidated the earlier check, the post-edit check is still \
+             fresh, and a failed edit invalidated nothing"
         );
     }
 
     /// (d) Sidecar round trip THROUGH the runtime seam: a stage records, a
-    /// freshly built runtime rebinds the same sidecar, and the observation
-    /// survives the process boundary. This is the multi-stage bench case.
+    /// freshly built runtime rebinds the same sidecar, and the ledger survives
+    /// the process boundary. This is the multi-stage bench case.
     #[test]
-    fn the_observation_survives_a_runtime_rebuild_via_the_sidecar() {
+    fn the_ledger_survives_a_runtime_rebuild_via_the_sidecar() {
         let dir = std::env::temp_dir().join(format!(
             "zo-verified-state-runtime-{}",
             std::time::SystemTime::now()
@@ -702,16 +488,13 @@ mod tests {
         // ledger was rebound to the sidecar.
         let mut stage_two = static_runtime();
         assert!(
-            stage_two.verified_state.render_observation(None).is_none(),
+            stage_two.verified_state.green_check_commands().is_empty(),
             "an unbound runtime starts empty"
         );
         stage_two.reset_verified_state_session(Some(sidecar));
-        stage_two.inject_verified_state_reminder();
-        assert!(
-            stage_two
-                .transient_reminders
-                .join("\n")
-                .contains("cargo test -p runtime"),
+        assert_eq!(
+            stage_two.verified_state.green_check_commands(),
+            vec!["cargo test -p runtime"],
             "the sidecar must carry the ledger across the stage boundary"
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -746,20 +529,6 @@ mod tests {
         assert!(
             runtime.verify_leg_session_checks(&[]).is_empty(),
             "a check the turn's own edits invalidated must never reach the leg"
-        );
-
-        // The turn-start observation still reports it — with the delta — because
-        // that surface exists to let the PLANNER judge coverage. The leg gets
-        // facts to cite; the planner gets facts to weigh.
-        let block = runtime
-            .verified_state
-            .render_observation(None)
-            .expect("observation");
-        assert!(
-            block.contains(
-                "ran green BUT these files changed since: /repo/crates/runtime/src/a.rs"
-            ),
-            "{block}"
         );
     }
 

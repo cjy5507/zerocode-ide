@@ -21,7 +21,7 @@ use crate::prompt_cache::{PromptCache, PromptCacheRecord, PromptCacheStats};
 
 use crate::sse::SseParser;
 use crate::types::{
-    ContextManagementResponse, MessageDeltaEvent, MessageRequest, MessageResponse,
+    MessageDeltaEvent, MessageRequest, MessageResponse,
     MessageStartEvent, ReasoningRequest, StreamEvent, Usage,
 };
 
@@ -384,61 +384,11 @@ impl From<OAuthTokenSet> for AuthSource {
     }
 }
 
-/// Latched once a surface has 400'd rejecting the `context-management` beta, so
-/// context editing forces off process-wide from then on (see
-/// [`mark_context_edit_surface_unsupported`]). Process-global rather than
-/// per-client: the same surface backs the foreground client and every sub-agent
-/// client, so one probe's finding must silence them all.
-static CONTEXT_EDIT_SURFACE_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
-
-// Default off: a firing invalidates and re-bills the cached prefix at the 1h write premium,
-// a measured net loss at realistic sizes; the local proportional microcompact tier
-// (clearable >= context/5) is the default hygiene path.
-const CONTEXT_EDIT_CLEAR_AT_LEAST_TOKENS: u64 = 20_000;
-
-/// Server-side context editing (`clear_tool_uses`) on Anthropic requests:
-/// **default OFF**, opt in with `ZO_ANTHROPIC_CONTEXT_EDIT=1|true|on|yes`.
-/// A firing invalidates and re-bills the cached prefix at the 1h write premium,
-/// a measured net loss at realistic context sizes; the local proportional
-/// microcompact tier (clearable >= context/5) is the default hygiene path and
-/// stands down while this is active (see `anthropic_server_trim_active`).
-/// Forced off once a surface proved it lacks the beta — a 400 latched
-/// `CONTEXT_EDIT_SURFACE_UNSUPPORTED` — which hands
-/// tool-result hygiene back to the local tier without a restart.
-#[must_use]
-pub fn anthropic_context_editing_enabled() -> bool {
-    if CONTEXT_EDIT_SURFACE_UNSUPPORTED.load(Ordering::Relaxed) {
-        return false;
-    }
-    match std::env::var("ZO_ANTHROPIC_CONTEXT_EDIT") {
-        Ok(raw) => matches!(raw.trim(), "1" | "true" | "on" | "yes"),
-        Err(_) => false,
-    }
-}
-
-/// Latch context editing off for the rest of the process after a surface
-/// returned a 400 rejecting the `context-management` beta. Idempotent; logs
-/// once on the transition so the fallback to local trimming is diagnosable.
-pub fn mark_context_edit_surface_unsupported() {
-    if !CONTEXT_EDIT_SURFACE_UNSUPPORTED.swap(true, Ordering::Relaxed) {
-        eprintln!(
-            "[zo] Anthropic surface rejected the context-management beta; \
-             using local context trimming for the rest of this process"
-        );
-    }
-}
-
 /// Whether this failed attempt is resent at once, because the error taught the
 /// client something the retry will carry: the Claude Code version the API
-/// wants, or that the `context-management` edit this attempt sent is not
-/// served — in which case the process-global latch is lowered here, even if
-/// another in-flight 400 already lowered it before this response was handled.
+/// wants, or that the per-message effort this attempt sent is not served.
 fn retries_at_once(error: &ApiError, sent: SentOptIns) -> bool {
     if learned_newer_client_version(error) {
-        return true;
-    }
-    if sent.context_edit && is_context_edit_unsupported(error) {
-        mark_context_edit_surface_unsupported();
         return true;
     }
     if sent.effort_marks && is_per_message_effort_unsupported(error) {
@@ -457,7 +407,6 @@ fn retries_at_once(error: &ApiError, sent: SentOptIns) -> bool {
 /// and whose refusal the retry drops.
 #[derive(Debug, Clone, Copy, Default)]
 struct SentOptIns {
-    context_edit: bool,
     effort_marks: bool,
 }
 
@@ -510,27 +459,14 @@ fn learned_newer_client_version(error: &ApiError) -> bool {
         .is_some_and(|required| telemetry::learn_claude_code_version(&required))
 }
 
-/// True when `error` is a 400 rejecting the `context-management` beta / its
-/// `clear_tool_uses` edit — the signal to drop context editing and retry. Kept
-/// broad (checks both the parsed message and the raw body) so a wording change
-/// on the API side doesn't silently defeat the fallback.
-fn is_context_edit_unsupported(error: &ApiError) -> bool {
-    is_400_naming(error, &["context-management", "context_management", "clear_tool_uses"])
-}
-
-/// The `anthropic-beta` header one attempt sends: the profile's betas, minus
-/// context editing once a surface refused it, plus the preserved-thinking
-/// control when the request binds its thinking (`bind_thinking_for_wire`).
-fn wire_beta_header(profile_betas: &str, context_edit_on: bool, bind_thinking: bool) -> String {
-    let value = if context_edit_on {
-        profile_betas.to_string()
-    } else {
-        strip_context_management_beta(profile_betas)
-    };
+/// The `anthropic-beta` header one attempt sends: the profile's betas, plus
+/// the preserved-thinking control when the request binds its thinking
+/// (`bind_thinking_for_wire`).
+fn wire_beta_header(profile_betas: &str, bind_thinking: bool) -> String {
     if bind_thinking {
-        with_beta(&value, THINKING_BINDING_BETA)
+        with_beta(profile_betas, THINKING_BINDING_BETA)
     } else {
-        value
+        profile_betas.to_string()
     }
 }
 
@@ -543,17 +479,6 @@ fn with_beta(value: &str, beta: &str) -> String {
         return beta.to_string();
     }
     format!("{value},{beta}")
-}
-
-/// Drop the `context-management` beta from a comma-joined `anthropic-beta`
-/// header value, preserving order and the other betas. Returns the value
-/// unchanged when the beta is absent.
-fn strip_context_management_beta(betas: &str) -> String {
-    betas
-        .split(',')
-        .filter(|beta| !beta.trim().starts_with("context-management"))
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 /// Reject a serialized body that already exceeds the endpoint's DECLARED
@@ -582,37 +507,6 @@ fn request_too_large_preflight(
         payload_len,
         crate::providers::declared_max_request_bytes_for_model(model),
         refused,
-    )
-}
-
-fn context_edit_analytics_event(
-    request_id: Option<&str>,
-    context_management: Option<&ContextManagementResponse>,
-) -> Option<AnalyticsEvent> {
-    let context_management = context_management?;
-    if context_management.applied_edits.is_empty() {
-        return None;
-    }
-    Some(
-        AnalyticsEvent::new("api", "context_edit_applied")
-            .with_property(
-                "request_id",
-                request_id.map_or(Value::Null, |id| Value::String(id.to_string())),
-            )
-            .with_property(
-                "applied_edit_count",
-                Value::from(
-                    u64::try_from(context_management.applied_edits.len()).unwrap_or(u64::MAX),
-                ),
-            )
-            .with_property(
-                "cleared_tool_uses",
-                Value::from(context_management.cleared_tool_uses()),
-            )
-            .with_property(
-                "cleared_input_tokens",
-                Value::from(context_management.cleared_input_tokens()),
-            ),
     )
 }
 
@@ -1170,38 +1064,6 @@ impl AnthropicClient {
         self
     }
 
-    /// Server-side trim (**default OFF**, opt in with
-    /// `ZO_ANTHROPIC_CONTEXT_EDIT=1|true|on|yes`): when
-    /// [`anthropic_context_editing_enabled`], attach the context-management
-    /// beta and a `clear_tool_uses` edit so the API clears old tool results
-    /// server-side. A firing invalidates and re-bills the cached prefix at the
-    /// 1h write premium, a measured net loss at realistic context sizes; the
-    /// local proportional microcompact tier (clearable >= context/5) is the
-    /// default hygiene path. This attaches optimistically: a surface that lacks
-    /// the beta 400s, which `send_with_retry` catches to latch the beta off
-    /// process-wide and retry without it (handing hygiene back to the local
-    /// microcompact tier). The per-request strip in `send_raw_request` then
-    /// keeps it off for every later request.
-    #[must_use]
-    pub fn with_env_context_editing(self) -> Self {
-        if !anthropic_context_editing_enabled() {
-            return self;
-        }
-        self.with_beta("context-management-2025-06-27")
-            .with_extra_body_param(
-                "context_management",
-                serde_json::json!({
-                    "edits": [{
-                        "type": "clear_tool_uses_20250919",
-                        "clear_at_least": {
-                            "type": "input_tokens",
-                            "value": CONTEXT_EDIT_CLEAR_AT_LEAST_TOKENS
-                        }
-                    }]
-                }),
-            )
-    }
-
     #[must_use]
     pub fn with_prompt_cache(mut self, prompt_cache: PromptCache) -> Self {
         self.effort_marks = session_effort_marks(&prompt_cache.session_id());
@@ -1329,12 +1191,6 @@ impl AnthropicClient {
             self.store_last_prompt_cache_record(record);
         }
         if let Some(session_tracer) = &self.session_tracer {
-            if let Some(event) = context_edit_analytics_event(
-                response.request_id.as_deref(),
-                response.context_management.as_ref(),
-            ) {
-                session_tracer.record_analytics(event);
-            }
             session_tracer.record_analytics(
                 AnalyticsEvent::new("api", "message_usage")
                     .with_property(
@@ -1696,9 +1552,9 @@ impl AnthropicClient {
                     }
                     Err(error) if retries_at_once(&error, sent) => {
                         // A 400 that taught the client something — the version
-                        // the API wants, or that context editing is not served
-                        // here — is answered by the same request again, at
-                        // once, without spending retry budget.
+                        // the API wants, or that per-message effort is not
+                        // served here — is answered by the same request again,
+                        // at once, without spending retry budget.
                         self.record_request_failure(attempts, &error);
                         attempts -= 1;
                         continue;
@@ -1790,13 +1646,11 @@ impl AnthropicClient {
     }
 
     /// Every header of the request profile, its `anthropic-beta` cut to what
-    /// this attempt sends: context editing only while a surface serves it, the
-    /// preserved-thinking control when the thinking is bound, and per-message
-    /// effort when the body carries an effort change.
+    /// this attempt sends: the preserved-thinking control when the thinking is
+    /// bound, and per-message effort when the body carries an effort change.
     fn with_profile_headers(
         &self,
         mut request_builder: reqwest::RequestBuilder,
-        context_edit_on: bool,
         bind_thinking: bool,
         effort_marked: bool,
     ) -> reqwest::RequestBuilder {
@@ -1811,7 +1665,7 @@ impl AnthropicClient {
         for (header_name, header_value) in self.request_profile.header_pairs() {
             let header_value = if header_name == "anthropic-beta" {
                 beta_header_sent = true;
-                with_effort_marks(wire_beta_header(&header_value, context_edit_on, bind_thinking))
+                with_effort_marks(wire_beta_header(&header_value, bind_thinking))
             } else {
                 header_value
             };
@@ -1896,22 +1750,6 @@ impl AnthropicClient {
         // An effort change rides in the conversation instead of moving the
         // top-level effort, which the cached messages are keyed on.
         let effort_marked = self.mark_effort_changes(&request.model, gateway.is_some(), &mut request_body);
-        // Capture what this exact attempt is about to send. The process-global
-        // latch can change while the request is in flight, so the 400 fallback
-        // must not re-read global state when the response arrives.
-        let context_edit_on = anthropic_context_editing_enabled();
-        let context_edit_configured = request_body.get("context_management").is_some()
-            || self
-                .request_profile
-                .betas
-                .iter()
-                .any(|beta| beta.starts_with("context-management"));
-        let context_edit_sent = context_edit_on && context_edit_configured;
-        if !context_edit_on {
-            if let Some(object) = request_body.as_object_mut() {
-                object.remove("context_management");
-            }
-        }
         if let Some(gateway) = gateway {
             gateway.adapt_body(&mut request_body);
         }
@@ -1948,7 +1786,7 @@ impl AnthropicClient {
             None => self.auth.apply(request_builder),
         };
         request_builder = self
-            .with_profile_headers(request_builder, context_edit_on, bind_thinking, effort_marked)
+            .with_profile_headers(request_builder, bind_thinking, effort_marked)
             .body(payload);
 
         // Debug: log request details on first attempt
@@ -1975,7 +1813,6 @@ impl AnthropicClient {
                 (
                     response,
                     SentOptIns {
-                        context_edit: context_edit_sent,
                         effort_marks: effort_marked,
                     },
                 )
@@ -3007,23 +2844,11 @@ impl MessageStream {
             StreamEvent::MessageStart(MessageStartEvent { message }) => {
                 self.start_usage = Some(message.usage);
             }
-            StreamEvent::MessageDelta(MessageDeltaEvent {
-                usage,
-                context_management,
-                ..
-            }) => {
+            StreamEvent::MessageDelta(MessageDeltaEvent { usage, .. }) => {
                 if let Some(start) = self.start_usage {
                     *usage = usage.with_what_the_start_gave(start);
                 }
                 self.latest_usage = Some(*usage);
-                if let Some(event) = context_edit_analytics_event(
-                    self.request_id.as_deref(),
-                    context_management.as_ref(),
-                ) {
-                    if let Some(session_tracer) = &self.client.session_tracer {
-                        session_tracer.record_analytics(event);
-                    }
-                }
             }
             StreamEvent::MessageStop(_) => {
                 if !self.usage_recorded {

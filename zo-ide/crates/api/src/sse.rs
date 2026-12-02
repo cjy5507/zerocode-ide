@@ -233,8 +233,8 @@ static THINKING_DROP_SAID: AtomicBool = AtomicBool::new(false);
 /// harness changed the history behind them (keep-tail compaction, wire-time
 /// tool-result trimming), `model_binding_mismatch` after a model switch. The
 /// request went through; what was lost is the reasoning those blocks carried,
-/// so the model re-plans. Said once per process, like the context-editing
-/// latch, so a long session hears it without a line per turn. Every kind of
+/// so the model re-plans. Said once per process, so a long session hears it
+/// without a line per turn. Every kind of
 /// transformation is also kept in `seen` for the request ledger, where the
 /// cache-break classifier reads it (a rewritten prompt is not an unchanged
 /// prefix). The event is handed back untouched.

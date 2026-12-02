@@ -7,7 +7,7 @@ use super::{
     RuntimeError, StaticToolExecutor, ToolExecutor, TurnSummary,
     EMPTY_STREAM_CONTINUATION_REMINDER, EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX,
     EMPTY_STREAM_EXHAUSTED_FALLBACK_TEXT, FALLBACK_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD,
-    GOAL_CLARIFY_REMINDER_PREFIX, MAX_PARALLEL_SAFE_TOOL_DISPATCHES, RECALL_HINT_REMINDER_PREFIX,
+    GOAL_CLARIFY_REMINDER_PREFIX, MAX_PARALLEL_SAFE_TOOL_DISPATCHES,
     STATE_DISTILL_REMINDER_PREFIX, TODO_PROGRESS_REMINDER_PREFIX,
 };
 use crate::compact::{CompactionConfig, CompactionResult, SummaryShape};
@@ -938,35 +938,6 @@ fn replace_by_prefix_keeps_exactly_one_reminder_across_repeated_injections() {
 }
 
 #[test]
-fn recall_hint_injects_on_past_reference_and_clears_per_turn() {
-    // A turn that refers back to an earlier conversation (Korean and English cues)
-    // arms the one-line recall hint; it is cleared at the next turn start so it
-    // never accumulates.
-    for input in ["저번에 얘기했던 그 버그 다시 보자", "fix the bug we discussed earlier"] {
-        let mut runtime = recall_hint_runtime(Session::new());
-        runtime.inject_recall_hint_reminder(input);
-        let reminders = runtime.transient_reminders.join("\n");
-        assert!(
-            reminders.contains(RECALL_HINT_REMINDER_PREFIX),
-            "past-reference cue arms the hint for {input:?}: {reminders}"
-        );
-        assert!(
-            reminders.contains("session_recall"),
-            "hint names the tool: {reminders}"
-        );
-
-        runtime.clear_turn_start_transient_reminders();
-        assert!(
-            !runtime
-                .transient_reminders
-                .join("\n")
-                .contains(RECALL_HINT_REMINDER_PREFIX),
-            "hint is cleared at turn start for {input:?}"
-        );
-    }
-}
-
-#[test]
 fn the_hint_rides_after_the_cache_breakpoint_and_labels_the_turn_edits() {
     let mut runtime = recall_hint_runtime(Session::new());
     runtime
@@ -999,8 +970,7 @@ fn the_hint_rides_after_the_cache_breakpoint_and_labels_the_turn_edits() {
         "the hint only appends after the prior cacheable message prefix"
     );
     // The note is persisted inside the reminder wrapper (`<system-reminder>`),
-    // so the prefix is read through it, the way the recall hint's test reads
-    // its own line — not off the block's first byte.
+    // so the prefix is read through it — not off the block's first byte.
     assert!(after.messages.iter().any(|message| {
         message.role == MessageRole::System
             && message.blocks.iter().any(|block| {
@@ -1100,58 +1070,6 @@ fn goal_clarify_hint_not_injected_on_clear_requests() {
             "{input:?} must not arm the clarify hint"
         );
     }
-}
-
-#[test]
-fn recall_hint_not_injected_without_a_past_reference_cue() {
-    let mut runtime = recall_hint_runtime(Session::new());
-    runtime.inject_recall_hint_reminder("add a retry to the http client");
-    assert!(
-        !runtime
-            .transient_reminders
-            .join("\n")
-            .contains(RECALL_HINT_REMINDER_PREFIX),
-        "ordinary request must not arm the hint"
-    );
-}
-
-#[test]
-fn recall_hint_suppressed_on_a_compacted_session() {
-    // A compacted session already carries the post-compaction / resume reminders
-    // that name the same session_recall recovery path, so a second input hint
-    // would only duplicate that guidance.
-    let mut session = Session::new();
-    session.record_compaction("summary of earlier work", 3);
-    let mut runtime = recall_hint_runtime(session);
-    runtime.inject_recall_hint_reminder("what did we discuss earlier about the parser");
-    assert!(
-        !runtime
-            .transient_reminders
-            .join("\n")
-            .contains(RECALL_HINT_REMINDER_PREFIX),
-        "compacted session suppresses the input hint"
-    );
-}
-
-#[test]
-fn recall_hint_not_injected_when_setting_is_off() {
-    let feature_config = RuntimeFeatureConfig::default().with_recall_hint_enabled(false);
-    let mut runtime = ConversationRuntime::new_with_features(
-        Session::new(),
-        StopApiClient,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-        &feature_config,
-    );
-    runtime.inject_recall_hint_reminder("fix the bug we discussed earlier");
-    assert!(
-        !runtime
-            .transient_reminders
-            .join("\n")
-            .contains(RECALL_HINT_REMINDER_PREFIX),
-        "recallHintEnabled=false suppresses the hint even on a matching cue"
-    );
 }
 
 #[test]
@@ -10905,8 +10823,7 @@ fn a_streaming_request_is_announced_before_its_first_content_block() {
     });
 }
 
-/// Scripted client: edits a file, reports the work done with no check run,
-/// and — re-prompted — admits the tests were not run.
+/// Scripted client: edits a file, then reports the work done with no check run.
 struct EditsThenClaimsDoneClient {
     calls: usize,
 }
@@ -10922,12 +10839,8 @@ impl ApiClient for EditsThenClaimsDoneClient {
                 },
                 AssistantEvent::MessageStop,
             ],
-            2 => vec![
-                AssistantEvent::TextDelta("Fixed the parser.\n\nAll done — the change is in.".to_string()),
-                AssistantEvent::MessageStop,
-            ],
             _ => vec![
-                AssistantEvent::TextDelta("All done. I did not run the tests.".to_string()),
+                AssistantEvent::TextDelta("Fixed the parser.\n\nAll done — the change is in.".to_string()),
                 AssistantEvent::MessageStop,
             ],
         })
@@ -10935,10 +10848,9 @@ impl ApiClient for EditsThenClaimsDoneClient {
 }
 
 /// A turn that edits and then reports the work done without any check having
-/// run green is re-prompted once, with the edited file and the project's
-/// check named; the honest caveat that follows ends the turn.
+/// run green ends on that report: the gate does not ask for the check.
 #[test]
-fn a_done_report_after_an_unchecked_edit_is_asked_for_the_check_once() {
+fn a_done_report_after_an_unchecked_edit_ends_the_turn() {
     let _todo_store = HermeticTodoStore::pin();
     let mut runtime = ConversationRuntime::new(
         Session::new(),
@@ -10964,17 +10876,12 @@ fn a_done_report_after_an_unchecked_edit_is_asked_for_the_check_once() {
             _ => None,
         })
         .collect();
-    assert_eq!(reminders.len(), 1, "one re-prompt: {reminders:?}");
-    assert!(
-        reminders[0].contains("no check ran green after your edits this turn (/ws/src/a.rs)"),
-        "{}",
-        reminders[0]
-    );
+    assert!(reminders.is_empty(), "no re-prompt: {reminders:?}");
     let last = runtime.session.messages.last().expect("messages");
     assert_eq!(last.role, MessageRole::Assistant);
     assert!(
-        last.blocks.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("did not run"))),
-        "the caveat ends the turn"
+        last.blocks.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.ends_with("All done — the change is in."))),
+        "the done report ends the turn: {last:?}"
     );
 }
 
@@ -17990,8 +17897,8 @@ fn repeated_mode_denials_fold_within_a_turn() {
     assert!(fresh.contains("Permission audit:"), "{fresh}");
 }
 
-// ── CC 압축 최적화 (P2a `/context`, P4 요약 모델 라우팅, P5 캐시 보존 셰이프,
-//    P6a 서버사이드 트림) ─────────────────────────────────────────────────
+// ── CC 압축 최적화 (P2a `/context`, P4 요약 모델 라우팅, P5 캐시 보존 셰이프)
+// ─────────────────────────────────────────────────────────────────────────
 
 use super::compaction::compaction_model_override;
 
@@ -19048,65 +18955,6 @@ fn the_compaction_summary_request_leaves_an_answered_tool_use_alone() {
         "exactly the one real result:\n{}",
         request_shape(&request.messages),
     );
-}
-
-/// P6a: server-side context editing defaults off for Anthropic sessions, so the
-/// local microcompact tier runs there. Explicit opt-in makes the local tier
-/// stand down; a non-Anthropic model keeps local tool-result trimming active.
-#[test]
-fn anthropic_server_trim_gate_controls_local_microcompact() {
-    let _env = crate::test_env_lock();
-    std::env::remove_var("ZO_DISABLE_MICROCOMPACT");
-    let _ctx_edit = EnvVarGuard::unset("ZO_ANTHROPIC_CONTEXT_EDIT");
-    let seeded_runtime = |model: &str| {
-        let mut runtime = compaction_test_runtime();
-        runtime.set_context_model(model);
-        for i in 0..40 {
-            runtime
-                .session
-                .push_message(ConversationMessage::tool_result(
-                    format!("tool-{i}"),
-                    "Read",
-                    "z".repeat(20_000),
-                    false,
-                ))
-                .expect("message");
-        }
-        runtime
-    };
-
-    // This probe is about WHO owns the trim, not about its economics, so it
-    // drives context to the hard ceiling — the one tier that still bypasses the
-    // break-even bar — rather than depending on batch size.
-    let over_ceiling =
-        |runtime: &ConversationRuntime<_, _>| runtime.context_window() * 95 / 100 + 1;
-
-    let mut default_off = seeded_runtime("claude-opus-4-8");
-    let ceiling = over_ceiling(&default_off);
-    assert!(!default_off.anthropic_server_trim_active());
-    assert!(
-        default_off.maybe_microcompact_for_tokens(ceiling).is_some(),
-        "local trim remains the default Anthropic hygiene path"
-    );
-
-    {
-        let _opt_in = EnvVarGuard::set("ZO_ANTHROPIC_CONTEXT_EDIT", "1");
-        let mut opted_in = seeded_runtime("claude-opus-4-8");
-        let ceiling = over_ceiling(&opted_in);
-        assert!(opted_in.anthropic_server_trim_active());
-        assert!(
-            opted_in.maybe_microcompact_for_tokens(ceiling).is_none(),
-            "explicit opt-in hands trimming to the server executor"
-        );
-
-        let mut non_anthropic = seeded_runtime("gpt-5.6-sol");
-        let ceiling = over_ceiling(&non_anthropic);
-        assert!(!non_anthropic.anthropic_server_trim_active());
-        assert!(
-            non_anthropic.maybe_microcompact_for_tokens(ceiling).is_some(),
-            "GPT sessions keep the local trim under the Anthropic-only gate"
-        );
-    }
 }
 
 /// **Opus 분류기 거절 회귀 핀** — refusal 자동복구는 Fable→Opus 폴백뿐이라,

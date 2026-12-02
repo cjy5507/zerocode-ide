@@ -1384,14 +1384,6 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         if std::env::var_os("ZO_DISABLE_MICROCOMPACT").is_some() {
             return None;
         }
-        // P6a: with the Anthropic server-side trim executor active, tool-result
-        // hygiene happens in the API. Running the local trim too would rewrite
-        // the same blocks client-side and make the server policy redundant.
-        // Full compaction (the summary tier) is untouched; `clear_tool_uses`
-        // only covers tool results.
-        if self.anthropic_server_trim_active() {
-            return None;
-        }
         let micro_threshold = self.microcompact_input_tokens_threshold();
         if micro_threshold == 0 || context_tokens < micro_threshold {
             // Pressure cleared: the session is back under the trim floor, so
@@ -1732,17 +1724,6 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             Some(growth) => token_count(room) / token_count(growth),
             None => token_count(MICROCOMPACT_PAYBACK_REQUESTS),
         }
-    }
-
-    /// True when the P6a Anthropic server-side trim executor owns tool-result
-    /// hygiene for this session: the gate is on AND the bound model actually
-    /// talks to the Anthropic endpoint (the flag on a GPT/Gemini session is
-    /// inert — those providers have no edit operation to hand off to).
-    pub(super) fn anthropic_server_trim_active(&self) -> bool {
-        ::api::anthropic_context_editing_enabled()
-            && self.context_model.as_deref().is_some_and(|model| {
-                ::api::detect_provider_kind(model) == ::api::ProviderKind::Anthropic
-            })
     }
 
     pub(super) fn maybe_microcompact(&mut self) -> Option<MicrocompactEvent> {

@@ -77,17 +77,13 @@ pub enum VerifiedStateEvent {
     Edit(String),
 }
 
-/// Newest commands kept in the ledger. Larger than the render cap so a session
-/// that alternates between two check sets does not thrash its own history.
+/// Newest commands kept in the ledger, so a session that alternates between
+/// two check sets does not thrash its own history.
 const STORED_MAX_CHECKS: usize = 12;
 /// Newest edited paths kept. Only paths newer than the oldest retained check
 /// survive pruning anyway; this bounds the pathological case (a huge refactor
 /// right after one check).
 const STORED_MAX_EDITS: usize = 64;
-/// Commands reported in one observation block (newest kept).
-const RENDER_MAX_CHECKS: usize = 6;
-/// Paths listed on one invalidated command's line before it summarizes.
-const RENDER_MAX_FILES: usize = 8;
 
 /// Reminder prefix, owned here so the producer and every recognizer bind to one
 /// constant. Public because the host-side tests and the conversation layer both
@@ -148,8 +144,8 @@ pub struct VerifiedStateLedger {
     /// Edits of the open turn a later run that exited 0 named, with the
     /// ledger's sequence when it ran ([`Self::note_named_run`]). Only the
     /// turn-end gate reads it, and it is NOT persisted: the
-    /// gate asks about the turn in flight, and the sidecar, the observation
-    /// and the receipt stay what they were.
+    /// gate asks about the turn in flight, and the sidecar and the receipt
+    /// stay what they were.
     named_runs: Vec<EditRecord>,
 }
 
@@ -289,78 +285,13 @@ impl VerifiedStateLedger {
         }
     }
 
-    /// The observation block for a turn start, or `None` when the ledger holds
-    /// no green check at all.
-    ///
-    /// `None` is the byte-neutrality guarantee: a session that never ran a
-    /// check must produce a request byte-identical to one built without this
-    /// feature, so an automatic observation can never become an automatic tax.
-    ///
-    /// `root` shortens display paths only (edit tools report canonical absolute
-    /// paths); it never affects what is stored or compared.
-    #[must_use]
-    pub fn render_observation(&self, root: Option<&Path>) -> Option<String> {
-        if self.state.checks.is_empty() {
-            return None;
-        }
-        let start = self.state.checks.len().saturating_sub(RENDER_MAX_CHECKS);
-        let mut lines = String::new();
-        for check in &self.state.checks[start..] {
-            lines.push_str("- `");
-            lines.push_str(&first_line(&check.command));
-            lines.push_str("` — ");
-            lines.push_str(&self.status_for(check.seq, root));
-            lines.push('\n');
-        }
-        Some(format!(
-            "{VERIFIED_STATE_REMINDER_PREFIX} <system-reminder>\nVerification already on record \
-             for THIS session — each line is a check-shaped bash command the runtime observed \
-             exiting 0 (recorded IO facts, not claims), followed by what has been edited since it \
-             ran:\n{lines}A command whose line says nothing edited since has a result you already \
-             have; re-running it re-derives a fact the harness is holding for you. The harness \
-             does NOT know which files a command covers — when files are listed, judge for \
-             yourself whether they can affect that command's outcome before re-running \
-             it.\n</system-reminder>"
-        ))
-    }
-
-    /// `"ran green, nothing edited since"` or the invalidated form naming the
-    /// paths, capped and newest-first.
-    fn status_for(&self, since_seq: u64, root: Option<&Path>) -> String {
-        let mut changed: Vec<&EditRecord> = self
-            .state
-            .edits
-            .iter()
-            .filter(|edit| edit.seq > since_seq)
-            .collect();
-        if changed.is_empty() {
-            return "ran green, nothing edited since".to_string();
-        }
-        changed.reverse();
-        let overflow = changed.len().saturating_sub(RENDER_MAX_FILES);
-        let listed = changed
-            .iter()
-            .take(RENDER_MAX_FILES)
-            .map(|edit| display_path(&edit.path, root))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if overflow == 0 {
-            format!("ran green BUT these files changed since: {listed}")
-        } else {
-            format!("ran green BUT these files changed since: {listed} (+{overflow} more)")
-        }
-    }
-
     /// The commands that ran green with NOTHING recorded as edited since, newest
     /// last, at most `max`.
     ///
-    /// This is the ONLY slice of the ledger fit to hand a verifier. The turn-start
-    /// observation deliberately reports invalidated checks too — telling the
-    /// planner "this ran green BUT these files changed" is the useful half there,
-    /// because the planner can judge coverage. A VERIFY leg is a different
-    /// contract: it is handed harness-owned IO facts to CITE, so a line it cannot
-    /// verify is a line it can only be misled by. Anything with an edit after it
-    /// is therefore withheld rather than qualified.
+    /// This is the ONLY slice of the ledger fit to hand a verifier. A VERIFY
+    /// leg is handed harness-owned IO facts to CITE, so a line it cannot
+    /// verify is a line it can only be misled by. Anything with an edit after
+    /// it is therefore withheld rather than qualified.
     ///
     /// Because the seam records this turn's edits in real time, an attempt that
     /// edited anything invalidates every earlier check by construction — which is
@@ -594,22 +525,9 @@ pub fn first_line(command: &str) -> String {
     }
 }
 
-/// Display-only shortening against the session's workspace root.
-fn display_path(path: &str, root: Option<&Path>) -> String {
-    let Some(root) = root else {
-        return path.to_string();
-    };
-    Path::new(path)
-        .strip_prefix(root)
-        .map_or_else(|_| path.to_string(), |rest| rest.display().to_string())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        VerifiedStateEvent, VerifiedStateLedger, RENDER_MAX_CHECKS, STORED_MAX_CHECKS,
-        VERIFIED_STATE_REMINDER_PREFIX,
-    };
+    use super::{VerifiedStateEvent, VerifiedStateLedger, STORED_MAX_CHECKS};
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -641,8 +559,6 @@ mod tests {
         ledger.note_turn_boundary();
     }
 
-    /// (a) A green check recorded in one turn is observable at the next turn's
-    /// start, and reads as FRESH while nothing has been edited since.
     /// This turn's edits with no green check after them are the unverified
     /// half; a check after the last edit turns them into a receipt; and a
     /// session that never ran a check still remembers the open turn's edits.
@@ -712,45 +628,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn a_green_check_with_no_later_edit_renders_as_fresh() {
-        let mut ledger = VerifiedStateLedger::new();
-        record_turn(&mut ledger, &[green("cargo test -p runtime")]);
-        let block = ledger.render_observation(None).expect("observation");
-        assert!(block.starts_with(VERIFIED_STATE_REMINDER_PREFIX));
-        assert!(block.contains("`cargo test -p runtime` — ran green, nothing edited since"));
-        assert!(!block.contains("changed since"));
-    }
-
-    /// (b) An edit recorded AFTER the check invalidates it, and the changed
-    /// paths are named — the harness reports the delta and judges nothing.
-    #[test]
-    fn an_edit_after_the_check_marks_it_invalidated_and_names_the_files() {
-        let mut ledger = VerifiedStateLedger::new();
-        record_turn(&mut ledger, &[
-            green("cargo test -p runtime"),
-            edit("/repo/crates/runtime/src/a.rs"),
-        ]);
-        let block = ledger
-            .render_observation(Some(std::path::Path::new("/repo")))
-            .expect("observation");
-        assert!(
-            block.contains(
-                "`cargo test -p runtime` — ran green BUT these files changed since: \
-                 crates/runtime/src/a.rs"
-            ),
-            "{block}"
-        );
-    }
-
     /// An edit that PRECEDES the check does not invalidate it — the check saw
     /// that edit's tree. This is the ordering the event slice encodes.
     #[test]
     fn an_edit_before_the_check_leaves_it_fresh() {
         let mut ledger = VerifiedStateLedger::new();
         record_turn(&mut ledger, &[edit("/repo/a.rs"), green("cargo test")]);
-        let block = ledger.render_observation(None).expect("observation");
-        assert!(block.contains("ran green, nothing edited since"), "{block}");
+        assert_eq!(ledger.fresh_green_checks(8), vec!["cargo test"]);
         // The now-unanswerable edit stays only while its turn is open — the
         // turn-end receipt asks about it — and the next event after the turn
         // closes prunes it rather than carrying it forever.
@@ -766,35 +650,31 @@ mod tests {
     fn rerunning_a_check_restores_freshness_and_prunes_the_stale_edit() {
         let mut ledger = VerifiedStateLedger::new();
         record_turn(&mut ledger, &[green("cargo test"), edit("/repo/a.rs")]);
-        assert!(ledger
-            .render_observation(None)
-            .expect("observation")
-            .contains("changed since"));
+        assert!(ledger.fresh_green_checks(8).is_empty());
         record_turn(&mut ledger, &[green("cargo test")]);
-        let block = ledger.render_observation(None).expect("observation");
-        assert!(block.contains("ran green, nothing edited since"), "{block}");
+        assert_eq!(ledger.fresh_green_checks(8), vec!["cargo test"]);
         assert_eq!(ledger.green_check_commands(), vec!["cargo test"]);
         assert!(ledger.state.edits.is_empty());
     }
 
-    /// (c) No green check anywhere = no observation at all. This is the
-    /// byte-neutrality pin: an edit-only session must render nothing.
+    /// (c) No green check anywhere = no check on record: an edit-only session
+    /// holds none.
     #[test]
-    fn without_any_green_check_the_observation_is_empty() {
+    fn without_any_green_check_no_check_is_on_record() {
         let mut ledger = VerifiedStateLedger::new();
-        assert!(ledger.render_observation(None).is_none());
+        assert!(ledger.green_check_commands().is_empty());
         record_turn(&mut ledger, &[edit("/repo/a.rs"), edit("/repo/b.rs")]);
         assert!(
-            ledger.render_observation(None).is_none(),
-            "edits alone must not produce an observation"
+            ledger.green_check_commands().is_empty(),
+            "edits alone must not produce a check"
         );
         record_turn(&mut ledger, &[]);
         assert_eq!(ledger.recorded_turns(), 1, "an empty turn records nothing");
     }
 
     /// (d) Sidecar round trip: a ledger written by one process is restored by a
-    /// freshly rebound one, and still renders the same observation. This is the
-    /// stage-boundary guarantee.
+    /// freshly rebound one, and still holds the same checks and edits. This is
+    /// the stage-boundary guarantee.
     #[test]
     fn sidecar_roundtrip_survives_a_new_ledger() {
         let dir = temp_dir("roundtrip");
@@ -807,9 +687,8 @@ mod tests {
 
         let mut resumed = VerifiedStateLedger::new();
         resumed.rebind_sidecar(Some(sidecar.clone()));
-        let block = resumed.render_observation(None).expect("observation");
-        assert!(block.contains("cargo test -p runtime"), "{block}");
-        assert!(block.contains("/repo/a.rs"), "{block}");
+        assert_eq!(resumed.green_check_commands(), vec!["cargo test -p runtime"]);
+        assert!(resumed.fresh_green_checks(8).is_empty(), "the edit after it is restored too");
         assert_eq!(resumed.recorded_turns(), 1);
 
         // A later stage keeps counting from where the previous one stopped.
@@ -835,7 +714,6 @@ mod tests {
         let mut ledger = VerifiedStateLedger::new();
         ledger.rebind_sidecar(Some(sidecar));
         assert!(ledger.is_empty());
-        assert!(ledger.render_observation(None).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -855,7 +733,6 @@ mod tests {
 
         ledger.rebind_sidecar(Some(new));
         assert!(ledger.is_empty(), "the fresh session starts empty");
-        assert!(ledger.render_observation(None).is_none());
 
         let mut resumed = VerifiedStateLedger::new();
         resumed.rebind_sidecar(Some(old));
@@ -863,8 +740,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// (e) Both caps keep the NEWEST evidence: storage prunes the oldest
-    /// commands, and the render shows only the most recent ones.
+    /// (e) The storage cap keeps the NEWEST evidence: it prunes the oldest
+    /// commands.
     #[test]
     fn caps_keep_the_newest_checks() {
         let mut ledger = VerifiedStateLedger::new();
@@ -875,34 +752,6 @@ mod tests {
         assert_eq!(stored.len(), STORED_MAX_CHECKS);
         assert_eq!(stored[0], "cargo test case4");
         assert_eq!(stored[STORED_MAX_CHECKS - 1], "cargo test case15");
-
-        let block = ledger.render_observation(None).expect("observation");
-        assert_eq!(
-            block.matches("ran green").count(),
-            RENDER_MAX_CHECKS,
-            "render cap keeps the block short: {block}"
-        );
-        assert!(block.contains("cargo test case15"), "newest is kept");
-        assert!(!block.contains("cargo test case9"), "oldest is dropped");
-    }
-
-    /// The per-line file cap summarizes the tail instead of printing a wall.
-    #[test]
-    fn the_file_list_is_capped_and_summarized() {
-        let mut ledger = VerifiedStateLedger::new();
-        let mut events = vec![green("cargo test")];
-        for index in 0..12 {
-            events.push(edit(&format!("/repo/f{index}.rs")));
-        }
-        record_turn(&mut ledger, &events);
-        let block = ledger.render_observation(None).expect("observation");
-        assert!(block.contains("(+4 more)"), "{block}");
-        // Newest-first: the last edit leads the list.
-        assert!(
-            block.contains("changed since: /repo/f11.rs, /repo/f10.rs"),
-            "{block}"
-        );
-        assert!(!block.contains("/repo/f3.rs"), "{block}");
     }
 
     /// The VERIFY-leg slice reports only checks with nothing edited since, and
@@ -942,16 +791,5 @@ mod tests {
             vec!["cargo test case3", "cargo test case4"]
         );
         assert!(ledger.fresh_green_checks(0).is_empty());
-    }
-
-    /// A heredoc check script renders as ONE line — the observation must stay
-    /// compact no matter how large the command that produced it was.
-    #[test]
-    fn a_multiline_command_renders_on_a_single_line() {
-        let mut ledger = VerifiedStateLedger::new();
-        record_turn(&mut ledger, &[green("python3 - <<'PY'\nassert 1\nPY")]);
-        let block = ledger.render_observation(None).expect("observation");
-        assert!(block.contains("`python3 - <<'PY' …` — ran green"), "{block}");
-        assert!(!block.contains("assert 1"), "{block}");
     }
 }

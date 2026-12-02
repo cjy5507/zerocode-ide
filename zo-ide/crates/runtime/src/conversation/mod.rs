@@ -126,7 +126,7 @@ use reminders::{
 // Reminder seams the `#[cfg(test)] mod tests` reaches through `super::`.
 #[cfg(test)]
 use reminders::{
-    todo_progress_reminder_for, GOAL_CLARIFY_REMINDER_PREFIX, RECALL_HINT_REMINDER_PREFIX,
+    todo_progress_reminder_for, GOAL_CLARIFY_REMINDER_PREFIX,
     USER_PROMPT_HOOK_CONTEXT_MAX_CHARS, USER_PROMPT_HOOK_CONTEXT_TRUNCATED_MARKER,
 };
 // Spec-literal-gate seams the `#[cfg(test)] mod tests` reaches through `super::`.
@@ -717,14 +717,11 @@ pub struct ConversationRuntime<C, T> {
     /// request, not one per turn. First-party models never land here.
     recall_withheld_gateways: HashSet<String>,
     /// Session-lifetime record of the check-shaped bash commands this session
-    /// observed exiting 0 and the files edited after each of them, rendered
-    /// into a turn-start observation by
-    /// [`Self::inject_verified_state_reminder`] (see
+    /// observed exiting 0 and the files edited after each of them (see
     /// `conversation::verified_state`).
     ///
-    /// Owned by the runtime rather than the tool context because the seam that
-    /// CONSUMES it is a turn-start reminder, and because both recording seams
-    /// (`record_turn_completed`) already sit here. Bound to a session sidecar
+    /// Owned by the runtime rather than the tool context because both
+    /// recording seams (`record_turn_completed`) already sit here. Bound to a session sidecar
     /// by [`Self::reset_verified_state_session`], which the hosts call from the
     /// same places they bind the file-read registry — including inside
     /// `build_runtime`, since headless rebuilds a runtime every turn and an
@@ -884,9 +881,6 @@ pub struct ConversationRuntime<C, T> {
     /// max-updates value of 0 disables injection even when this is true.
     team_inbox_digest_enabled: bool,
     team_inbox_digest_max_updates: usize,
-    /// User-facing gate for the input-triggered recall hint. Defaults on; when
-    /// off, a past-reference cue never injects [`RECALL_HINT_REMINDER`].
-    recall_hint_enabled: bool,
     /// Settings `specLiteralAutopatchEnabled`: whether a finished turn runs the
     /// spec-literal gate ([`turn_end::spec_literal_autopatch`]). Defaults off.
     spec_literal_autopatch_enabled: bool,
@@ -1945,7 +1939,6 @@ where
             auto_compaction_enabled: feature_config.auto_compact_enabled(),
             team_inbox_digest_enabled: feature_config.team_inbox_digest_enabled(),
             team_inbox_digest_max_updates: feature_config.team_inbox_digest_max_updates(),
-            recall_hint_enabled: feature_config.recall_hint_enabled(),
             spec_literal_autopatch_enabled: feature_config.spec_literal_autopatch_enabled(),
             state_distill_deferred_precompaction: false,
             overflow_recovery: overflow_recovery::OverflowRecovery::default(),
@@ -2320,12 +2313,7 @@ where
         match self.apply_user_prompt_submit_hook(user_input) {
             PromptSubmitDecision::Proceed => {
                 self.inject_team_inbox_digest_reminder();
-                self.inject_recall_hint_reminder(user_input);
                 self.inject_goal_clarify_reminder(user_input);
-                // Every streaming entry point — TUI and all three headless
-                // output formats — funnels through here, so this one call
-                // covers the whole streaming dispatcher.
-                self.inject_verified_state_reminder();
                 self.install_turn_budget_continuation_reminder();
                 self.ask_file_pick(user_input);
                 self.ask_skill_suggestion(user_input);
@@ -2482,15 +2470,7 @@ where
             }
         }
         self.inject_team_inbox_digest_reminder();
-        self.inject_recall_hint_reminder(&user_input);
         self.inject_goal_clarify_reminder(&user_input);
-        // The sync loop gets the observation too. It is the deep-gate-less
-        // path, so it was eligible to be deferred — but the injection is one
-        // call on a seam that already exists here, and a session that mixes
-        // both loops (a sub-agent turn, `zo -p` with `--output-format text`
-        // on the sync fallback) would otherwise record facts it can never
-        // report.
-        self.inject_verified_state_reminder();
         self.install_turn_budget_continuation_reminder();
         if !is_continuation {
             self.inject_skill_suggestion(&user_input);
@@ -3174,7 +3154,7 @@ where
                     if let Some(issue) = issue {
                         eprintln!("[zo] {}", turn_end_gate::turn_end_gate_banner(issue));
                         self.session
-                            .push_user_text(self.turn_end_gate_reminder_text(issue))
+                            .push_user_text(turn_end_gate::turn_end_gate_reminder(issue))
                             .map_err(|error| RuntimeError::new(error.to_string()))?;
                         continue;
                     }

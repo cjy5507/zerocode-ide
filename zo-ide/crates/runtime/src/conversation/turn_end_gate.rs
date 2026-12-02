@@ -35,11 +35,6 @@ pub(super) enum TurnEndingIssue {
     /// ended on `…to understand why X wasn't set.call:default_api:read_file{…}`
     /// with the work half done.
     TextualToolCall,
-    /// The final paragraph reports the work as done — or passing — while the
-    /// verified-state ledger shows edits this turn that no check ran green
-    /// after, and the reply does not say so. A completion without evidence is
-    /// asked for the check, or for the honest caveat.
-    UnverifiedCompletion,
 }
 
 /// Fragments by which a final paragraph reports the work as done or passing.
@@ -87,32 +82,6 @@ pub(super) fn reports_unverified_completion(final_text: &str, unverified_edits: 
     !unverified_edits.is_empty()
         && claims_completion(last_paragraph(final_text))
         && !admits_unverified(final_text)
-}
-
-/// Files listed on the reminder before it summarizes.
-const REMINDER_MAX_EDITS: usize = 6;
-
-/// The re-prompt for [`TurnEndingIssue::UnverifiedCompletion`], naming the
-/// edits and the project's check so the model can act on it in one call.
-#[must_use]
-pub(super) fn unverified_completion_reminder(edits: &[&str], check: Option<&str>) -> String {
-    let listed = edits
-        .iter()
-        .copied()
-        .take(REMINDER_MAX_EDITS)
-        .collect::<Vec<&str>>()
-        .join(", ");
-    let files = match edits.len().saturating_sub(REMINDER_MAX_EDITS) {
-        0 => listed,
-        more => format!("{listed} and {more} more"),
-    };
-    let check = check.map_or_else(
-        || "the project's own check (its test runner, build, or gate recipe)".to_string(),
-        |command| format!("`{command}` or the project's own gate"),
-    );
-    format!(
-        "[zo:turn-end-gate] <system-reminder>Your reply reports the work as done, but no check ran green after your edits this turn ({files}). A completion without evidence is not a completion. Either run {check} now and report its actual result, or say plainly in the final answer that it was not run and why.</system-reminder>"
-    )
 }
 
 /// How the receipt opens — words a person reads, not an internal tag
@@ -372,13 +341,6 @@ pub(super) fn turn_end_gate_reminder(issue: TurnEndingIssue) -> &'static str {
              task truly cannot proceed without the user's decision — and then say exactly what \
              input is needed and what you completed.</system-reminder>"
         }
-        // Composed with the ledger's facts by the runtime
-        // (`turn_end_gate_reminder_text`); this static form is the fallback.
-        TurnEndingIssue::UnverifiedCompletion => {
-            "[zo:turn-end-gate] <system-reminder>Your reply reports the work as done, but no \
-             check ran green after your edits this turn. Run the project's check now and report \
-             its actual result, or say plainly that it was not run.</system-reminder>"
-        }
     }
 }
 
@@ -394,9 +356,6 @@ pub(super) fn turn_end_gate_banner(issue: TurnEndingIssue) -> &'static str {
         }
         TurnEndingIssue::TextualToolCall => {
             "[turn-gate] reply wrote a tool call as text — nothing ran; asking the model for a real call"
-        }
-        TurnEndingIssue::UnverifiedCompletion => {
-            "[turn-gate] reply reports completion but no check ran green after this turn's edits — asking for the check or an honest caveat"
         }
     }
 }
@@ -421,21 +380,7 @@ where
             return None;
         }
         let lint_questions = self.autonomous_surface || level >= 2;
-        // The completion screen stands down inside a deep-lane leg: an EXEC
-        // leg edits and reports, and the VERIFY leg that follows is its check.
-        // The completion screen asks once a turn, and only as the turn's first
-        // re-prompt: a second ask over the same edits is a nag (seen live — a
-        // reply that had read the file back to "verify" it was asked again),
-        // and a reply already re-prompted for a promise has been told enough.
-        let issue = screen_turn_ending(final_text, lint_questions).or_else(|| {
-            (reprompts_taken(*reprompts) == 0
-                && self.deep_subturn_depth == 0
-                && reports_unverified_completion(
-                    final_text,
-                    &self.verified_state.unverified_edits_this_turn(),
-                ))
-            .then_some(TurnEndingIssue::UnverifiedCompletion)
-        })?;
+        let issue = screen_turn_ending(final_text, lint_questions)?;
         if issue == TurnEndingIssue::Promise {
             if self.waits_on_background_work() || (*reprompts & PROMISE_ASKED) != 0 {
                 return None;
@@ -444,18 +389,6 @@ where
         }
         *reprompts += 1;
         Some(issue)
-    }
-
-    /// The reminder for `issue`, with the ledger's facts folded in where the
-    /// issue has them: the unverified edits and the project's check command.
-    pub(super) fn turn_end_gate_reminder_text(&self, issue: TurnEndingIssue) -> String {
-        match issue {
-            TurnEndingIssue::UnverifiedCompletion => unverified_completion_reminder(
-                &self.verified_state.unverified_edits_this_turn(),
-                super::deep_gate::detect_check_command().as_deref(),
-            ),
-            other => turn_end_gate_reminder(other).to_string(),
-        }
     }
 
     /// The receipt line for a turn that edited and then ran a check green, or
@@ -711,8 +644,6 @@ mod tests {
         );
         assert!(!reports_unverified_completion("Here is what I found in the code.", &edits));
         assert!(!reports_unverified_completion("All done.", &[]));
-        let reminder = unverified_completion_reminder(&edits, Some("cargo build --tests"));
-        assert!(reminder.contains("(/ws/src/a.rs)") && reminder.contains("`cargo build --tests`"));
         assert_eq!(
             completion_receipt(&["cargo test -p runtime\n# second line", "just clippy"]),
             "Checks passed after the last edit: cargo test -p runtime … · just clippy"

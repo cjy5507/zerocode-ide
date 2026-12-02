@@ -428,12 +428,6 @@ pub(crate) fn supported_config_setting(setting: &str) -> Option<ConfigSettingSpe
             path: &["autoDreamEnabled"],
             options: None,
         },
-        "recallHintEnabled" => ConfigSettingSpec {
-            scope: ConfigScope::Settings,
-            kind: ConfigKind::Boolean,
-            path: &["recallHintEnabled"],
-            options: None,
-        },
         "fileCheckpointingEnabled" => ConfigSettingSpec {
             scope: ConfigScope::Global,
             kind: ConfigKind::Boolean,
