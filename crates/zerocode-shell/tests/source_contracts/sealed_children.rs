@@ -55,6 +55,7 @@ const SEALED_SITES: &[(&str, &[&str], &str)] = &[
         &["fn run_login_within("],
         "SealedCommand::from(",
     ),
+    ("native_screen.rs", &["fn start("], "SealedCommand::from("),
 ];
 
 /// Functions that prepare the Command before a sealed site receives it.

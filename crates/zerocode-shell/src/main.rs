@@ -159,6 +159,7 @@ mod low_memory;
 mod model_connection_checks;
 #[path = "model_connections.rs"]
 mod model_connection_store;
+mod native_screen;
 mod native_tray;
 mod notify_call;
 mod opencode_home;
