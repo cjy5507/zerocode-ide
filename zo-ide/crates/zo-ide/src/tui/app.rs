@@ -2140,10 +2140,17 @@ impl Ui {
                 *slot = None;
             }
         }
-        self.reasoning_about = Some(heading.clone());
         if let Some(status) = self.status.as_mut() {
-            status.offer_header(Some(&heading));
+            // A plain sentence already appears under the marks status.
+            // Keep the body row and give its header the phase instead.
+            let header = if self.work_under_transcript && self.flags.show_thinking && !titled {
+                super::strings::THINKING
+            } else {
+                &heading
+            };
+            status.offer_header(Some(header));
         }
+        self.reasoning_about = Some(heading);
     }
 
     /// The sentence the thinking is writing, onto the row under the working
@@ -10836,6 +10843,40 @@ mod tests {
         reason(&mut as_before, ids.next(), "I should read the parser", false);
         assert!(shown(&as_before).is_empty(), "{}", shown(&as_before));
         assert_eq!(header(&as_before), crate::tui::view::Status::DEFAULT_HEADER);
+    }
+
+    #[test]
+    fn plain_thinking_appears_once_in_the_marks_status() {
+        let mut ui = test_ui();
+        ui.work_under_transcript = true;
+        ui.thinking_tail = true;
+        ui.view = super::super::style::ConversationView::Turns;
+        ui.status = Some(super::Status::working(Duration::from_secs(3)));
+        let ids = BlockIdGen::default();
+        let thought = "Checking the leap year rule";
+        let text = format!("{thought}. ");
+        ui.block(RenderBlock::Reasoning {
+            id: ids.next(),
+            text: text.clone(),
+            signature: None,
+            done: false,
+        });
+
+        let status = ui.status.as_ref().expect("the turn is active");
+        assert_eq!(status.header, super::super::strings::THINKING);
+        let details = status.detail_lines(80);
+        assert_eq!(details.len(), 1);
+        assert!(details[0].plain().contains(thought));
+
+        ui.flags.show_thinking = false;
+        ui.block(RenderBlock::Reasoning {
+            id: ids.next(),
+            text,
+            signature: None,
+            done: false,
+        });
+        let status = ui.status.as_ref().expect("the turn is active");
+        assert_eq!(status.header, thought);
     }
 
     /// The row under the working row is one row while the model thinks, at
