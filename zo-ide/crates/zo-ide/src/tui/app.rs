@@ -757,9 +757,6 @@ struct Ui {
     /// 뷰포트 자리를 쓰므로 둘이 동시에 뜨는 일은 없다
     /// ([`Ui::open_resume_picker`] 가 먼저 확인한다).
     sessions: Option<sessions::SessionPicker>,
-    /// The empty conversation's page, until the first thing is said in it —
-    /// see [`start`]. The session's head row waits with it and is committed
-    /// when it ends ([`Ui::history`]).
     /// Compact tool rows or full detail. The look's choice
     /// when the session opens; `ctrl+o` turns it.
     view: super::style::ConversationView,
@@ -797,7 +794,7 @@ struct Ui {
     reasoning_about: Option<String>,
     start: Option<start::StartPage>,
     /// What was said before the page's first frame — a startup warning. On
-    /// the page while it stands, under the head row once it ends.
+    /// the page while it stands, above the first message once it ends.
     start_notes: Vec<Line>,
     session_scan: Option<tokio::sync::mpsc::Receiver<SessionScanResult>>,
     session_scan_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2831,12 +2828,10 @@ impl Ui {
         if lines.is_empty() {
             return;
         }
-        // The first thing said ends the empty conversation's page: the
-        // session's head row goes in above it, as it stood at boot before.
+        // The first message takes the place of the start page. Its pending
+        // notices still belong above that message.
         if self.start.is_some() {
             let notes = self.close_start_page();
-            let card = self.session_card_lines();
-            self.pending_history.extend(card);
             self.pending_history.extend(notes);
         }
         // A notice, a new message or an answer closes an open count before
@@ -4589,14 +4584,12 @@ impl Ui {
     // ------------------------------------------------------------------
 
     /// Stand the start page and ask the disk for the folder's conversations.
-    /// The session's head row is not committed while it stands.
     fn open_start_page(&mut self) {
         self.start = Some(start::StartPage::new(start::inset_allowed_here()));
         self.start_recent_scan();
     }
 
-    /// The page is over. What was said before its first frame goes to
-    /// whoever commits the head row.
+    /// Return the startup notices to the conversation when the start page closes.
     fn close_start_page(&mut self) -> Vec<Line> {
         if self.start.take().is_some() && self.sessions.is_none() {
             self.session_scan_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4605,8 +4598,12 @@ impl Ui {
         std::mem::take(&mut self.start_notes)
     }
 
-    /// The session's head — codex's boot card, or the marks look's one row.
+    /// A line-style start keeps its header. With the default start page,
+    /// the footer already shows the model and folder on every turn.
     fn session_card_lines(&self) -> Vec<Line> {
+        if super::style::current().start_page {
+            return Vec::new();
+        }
         let display_effort = fast::display_effort(&self.effort, self.fast);
         cells::boot_card(
             crate::status_format::PRODUCT,
@@ -7471,6 +7468,9 @@ impl App {
             }
             Some(Slash::Harness) => {
                 let report = self.session().harness_summary();
+                if super::style::current().start_page {
+                    self.ui.history(&[Line::from_text(concat!("Harness · zo ", env!("CARGO_PKG_VERSION")))]);
+                }
                 self.ui.history(&report.lines().map(Line::from_text).collect::<Vec<_>>());
             }
             Some(Slash::Context) => {
@@ -10232,6 +10232,22 @@ mod tests {
         assert!(!final_frame.iter().any(|r| r.contains("Worked") || r.contains("Working ·")));
         assert!(final_frame.iter().any(|r| r.contains("cargo test parser") && r.contains("failed")));
 }
+
+    #[test]
+    fn the_default_start_page_keeps_its_notes_without_repeating_the_session_header() {
+        let this_test = "the_default_start_page_keeps_its_notes_without_repeating_the_session_header";
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, name)| name);
+        if !super::super::style::in_fresh_run(&format!("{module}::{this_test}")) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let mut ui = test_ui();
+        ui.start = Some(super::start::StartPage::new(false));
+        ui.start_notes.push(Line::from_text("Startup notice"));
+        ui.history(&[Line::from_text("First question")]);
+        assert_eq!(history(&ui), ["Startup notice", "First question"]);
+        assert!(ui.session_card_lines().is_empty(), "a resume or redraw uses the same header");
+    }
 
     #[test]
     fn work_rows_keep_their_positions_from_first_call_to_turn_end() {
