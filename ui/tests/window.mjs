@@ -14049,6 +14049,8 @@ const worktreeWorkerDepth = await page.evaluate(() => {
     childStep: childBox.left - rootBox.left,
     indent,
     boundaryVisible: !/rgba\(0, 0, 0, 0\)|transparent/.test(ground),
+    // …and the ground stops inside the rest border, which no rule of this card may paint: a painted edge is the frame again.
+    edgeRests: /rgba\(0, 0, 0, 0\)|transparent/.test(border),
     border,
     ground,
   };
@@ -14059,7 +14061,8 @@ ok(
     worktreeWorkerDepth.siblingTitlesAligned &&
     worktreeWorkerDepth.rootInside &&
     Math.abs(worktreeWorkerDepth.childStep - worktreeWorkerDepth.indent) < 0.5 &&
-    worktreeWorkerDepth.boundaryVisible,
+    worktreeWorkerDepth.boundaryVisible &&
+    worktreeWorkerDepth.edgeRests,
   JSON.stringify(worktreeWorkerDepth),
 );
 
