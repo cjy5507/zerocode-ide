@@ -3677,6 +3677,11 @@ struct WebviewNotices<'a>(&'a AppHandle);
 
 impl zerocode_pty::DirtyNotices for WebviewNotices<'_> {
     fn dirty(&self, label: &str) {
+        // A Rust terminal window hears its notice down its own pipe
+        // (t-124579); with none open, every label is a webview's.
+        if crate::native_screen::tell_dirty(label) {
+            return;
+        }
         let Self(app) = self;
         let _ = app.emit(&dirty_event_for(label), ());
     }

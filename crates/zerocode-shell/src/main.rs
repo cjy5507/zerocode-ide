@@ -3582,6 +3582,7 @@ fn main() -> ExitCode {
             lane_lines,
             term_view_to_line,
             term_focus,
+            native_screen::open_native_term,
             terminal_prefs,
             terminal_windows_status,
             preview_warp_terminal_themes,

@@ -1,30 +1,163 @@
 //! A pane's terminal in a Rust window of its own (t-124579): the shell's side
 //! of the channel to that window.
 //!
-//! Tests first: the channel's tests below are written and nothing answers
-//! them yet — every part answers as if the window were not there.
+//! GPUI cannot draw inside a Tauri window, so the window is a process of its
+//! own. Only the person starts it, with their own open of a terminal
+//! ([`open_native_term`], on the person-only list); nothing in this window
+//! starts it by itself. It is the one file the setting
+//! `native_terminal_window` names — an absolute path to a file that is there —
+//! started with no argument.
+//!
+//! The channel is the window's standard input and output, one JSON message a
+//! line: no socket, so nothing else can join it. The window reads the one
+//! terminal it was opened on, and no message names a terminal, so nothing it
+//! says reaches another.
+//!
+//! What it says goes to the page's own commands (`term_key`, `term_text`,
+//! `term_paste`, `term_scroll`, `term_focus`, `term_mouse`, `term_lines`) and
+//! its frames are the page's own pull ([`crate::cmd::board::pulled_bytes`])
+//! under a label of its own: a key from either screen writes the same bytes and
+//! takes the same pane over, and both screens read the same frames.
+//!
+//! Off — the setting empty, the default — there is no window, thread or label:
+//! the open refuses before anything starts, every notice the pump tells is a
+//! webview's, and a terminal's end finds nothing to let go.
 
 use std::borrow::Cow;
-use std::io::{Read, Write};
+use std::io::{BufRead as _, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager as _, State};
 use zerocode_pty::{KeyPress, MouseEvent, TermId, TermPoint};
+use zerocode_shell_state::AppState;
 
-/// What every Rust window's label starts with.
+use crate::ShellStateExt as _;
+use crate::computer_use::self_surface::Hand;
+
+/// What every Rust window's label starts with. No webview is named so, so a
+/// notice under this name is never a webview's.
 const LABEL_PREFIX: &str = "native:";
 
-pub(crate) fn tell_dirty(_label: &str) -> bool {
-    false
+/// How many lines may wait for a window that is not reading: a pull's answer,
+/// a selection's text and the notices between them.
+const QUEUE_LINES: usize = 64;
+
+/// The notice itself, carrying nothing — the webviews' `term:dirty:<label>`.
+const DIRTY: &[u8] = b"{\"type\":\"dirty\"}\n";
+
+/// A Rust window open now: its label, the terminal it reads, and the queue its
+/// writer drains into the window's standard input.
+struct Screen {
+    label: String,
+    term: TermId,
+    queue: SyncSender<Cow<'static, [u8]>>,
 }
 
-pub(crate) fn term_gone(_term: TermId) {}
+/// The Rust windows open now — none while the setting is off.
+static SCREENS: Mutex<Vec<Screen>> = Mutex::new(Vec::new());
 
+fn screens() -> MutexGuard<'static, Vec<Screen>> {
+    SCREENS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A pump notice for `label`, when `label` is a Rust window's: put on its
+/// queue, and `true`, so no webview hears it. Every other label is a webview's
+/// and gets `false` after one comparison, with no lock taken.
+pub(crate) fn tell_dirty(label: &str) -> bool {
+    if !label.starts_with(LABEL_PREFIX) {
+        return false;
+    }
+    if let Some(screen) = screens().iter().find(|screen| screen.label == label) {
+        // A full queue is a window that is not reading; the notice comes
+        // again (`zerocode_pty::RENOTIFY_AFTER`), so nothing waits for it.
+        let _ = screen.queue.try_send(Cow::Borrowed(DIRTY));
+    }
+    true
+}
+
+/// The terminal `term` is gone: each Rust window reading it is let go. Its
+/// queue closes, so its writer ends and closes the window's standard input,
+/// and the window ends on that. Called where the window forgets a terminal
+/// (`forget_term_state`), whichever road ended it; it waits on nothing.
+pub(crate) fn term_gone(term: TermId) {
+    screens().retain(|screen| screen.term != term);
+}
+
+/// Opens terminal `term` in a Rust window of its own: the person's own open
+/// (`PERSON_ONLY_COMMANDS`), never this window by itself. Off — the setting
+/// `native_terminal_window` empty — it refuses before anything starts.
+///
+/// `look` is the page's font and colours as it computed them, said to the
+/// window once before any frame, so the theme is written down in one place.
+#[tauri::command(async)]
+pub(crate) fn open_native_term(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    term: TermId,
+    look: serde_json::Value,
+) -> Result<(), String> {
+    let setting = crate::load_settings_for_boot(state.settings())
+        .document
+        .native_terminal_window;
+    let program = helper_to_launch(&setting)?;
+    if !state.terminals().contains_key(&term) {
+        return Err(format!("터미널 {term}이(가) 없습니다"));
+    }
+    let (mut child, to_window, from_window) = start(&program)?;
+    let label = next_label();
+    state
+        .watched_terms()
+        .declare(state.terminals(), &label, [term]);
+    let door = Commands {
+        app,
+        label: label.clone(),
+        term,
+    };
+    connect(
+        label,
+        term,
+        &look,
+        from_window,
+        to_window,
+        door,
+        move || {
+            // Reaped once its output has ended, so an ended window leaves no
+            // process behind.
+            let _ = child.wait();
+        },
+    );
+    Ok(())
+}
+
+/// The program the setting names, or why nothing starts: off when the setting
+/// is empty, refused unless it is an absolute path to a file that is there.
+/// Asked before anything starts, so a refusal starts nothing.
 fn helper_to_launch(setting: &str) -> Result<PathBuf, String> {
-    Ok(PathBuf::from(setting))
+    if setting.trim().is_empty() {
+        return Err(
+            "Rust 터미널 창이 꺼져 있습니다: 설정 native_terminal_window가 비어 있습니다"
+                .to_string(),
+        );
+    }
+    let program = Path::new(setting);
+    if !program.is_absolute() {
+        return Err(format!(
+            "Rust 터미널 창의 경로가 절대 경로가 아닙니다: {setting}"
+        ));
+    }
+    if !program.is_file() {
+        return Err(format!("Rust 터미널 창 파일이 없습니다: {setting}"));
+    }
+    Ok(program.to_path_buf())
 }
 
+/// The program, started with no argument: its standard input and output piped
+/// to this window and its errors dropped, through the door that closes every
+/// other descriptor in the child (`proc::SealedCommand`).
 fn start(
     program: &Path,
 ) -> Result<
@@ -35,33 +168,114 @@ fn start(
     ),
     String,
 > {
-    Err::<(_, _, std::io::Empty), _>(format!("{} is not started yet", program.display()))
+    let mut child = crate::proc::SealedCommand::from(crate::proc::quiet_command(program))
+        .stdin(crate::proc::Io::Piped)
+        .stdout(crate::proc::Io::Piped)
+        .stderr(crate::proc::Io::Null)
+        .spawn()
+        .map_err(|error| format!("Rust 터미널 창을 띄우지 못했습니다: {error}"))?;
+    match (child.stdin.take(), child.stdout.take()) {
+        (Some(to_window), Some(from_window)) => Ok((child, to_window, from_window)),
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err("Rust 터미널 창의 표준 입출력을 받지 못했습니다".to_string())
+        }
+    }
 }
 
+/// A label no screen had before: a window that ends and one opened after it
+/// never share one, so a frame owed to the first is never paid to the second.
 fn next_label() -> String {
     static OPENED: AtomicU64 = AtomicU64::new(0);
     format!("{LABEL_PREFIX}{}", OPENED.fetch_add(1, Ordering::Relaxed))
 }
 
+/// One window's channel, from its first line to its last: `from_window` is
+/// what it writes (its standard output), `to_window` what it reads (its
+/// standard input). The look goes first. Two threads, so neither side's full
+/// pipe stalls the other: the writer drains the window's queue; the reader
+/// answers the window's lines through `door` and, at the end of its output,
+/// lets it go, forgets its declaration and calls `ended`.
 fn connect(
-    _label: String,
-    _term: TermId,
-    _look: &serde_json::Value,
-    _from_window: impl Read + Send + 'static,
-    _to_window: impl Write + Send + 'static,
-    _door: impl Door + Send + 'static,
-    _ended: impl FnOnce() + Send + 'static,
+    label: String,
+    term: TermId,
+    look: &serde_json::Value,
+    from_window: impl Read + Send + 'static,
+    to_window: impl Write + Send + 'static,
+    door: impl Door + Send + 'static,
+    ended: impl FnOnce() + Send + 'static,
 ) {
+    let (queue, lines) = sync_channel(QUEUE_LINES);
+    let _ = queue.try_send(Cow::Owned(message_line(&ToWindow::Look { look })));
+    // Before the window can ask anything: an answer finds its queue here.
+    screens().push(Screen {
+        label: label.clone(),
+        term,
+        queue,
+    });
+    std::thread::spawn(move || write_lines(to_window, lines));
+    std::thread::spawn(move || {
+        read_lines(&label, from_window, &door);
+        screens().retain(|screen| screen.label != label);
+        door.closed();
+        ended();
+    });
 }
 
-/// What a window may say, one a line (`{"type":"key",…}`).
+/// The writer: each queued line, until the queue closes — the window was let
+/// go — or the window stops reading. Its standard input closes on return.
+fn write_lines(mut to_window: impl Write, lines: Receiver<Cow<'static, [u8]>>) {
+    for line in lines {
+        if to_window.write_all(&line).is_err() {
+            return;
+        }
+    }
+}
+
+/// The reader: each line the window writes, answered in order, until the end
+/// of its output. A line that is not a message is passed over.
+fn read_lines(label: &str, from_window: impl Read, door: &impl Door) {
+    for line in BufReader::new(from_window).split(b'\n') {
+        let Ok(line) = line else {
+            return;
+        };
+        let Ok(said) = serde_json::from_slice::<FromWindow>(&line) else {
+            continue;
+        };
+        if let Some(reply) = answer(said, door)
+            && let Some(queue) = queue_of(label)
+        {
+            // Waits for room: an answer the window asked for is never dropped.
+            let _ = queue.send(reply);
+        }
+    }
+}
+
+/// The queue of the window `label` while it is open — held for one answer
+/// only, so a terminal's end still closes it.
+fn queue_of(label: &str) -> Option<SyncSender<Cow<'static, [u8]>>> {
+    screens()
+        .iter()
+        .find(|screen| screen.label == label)
+        .map(|screen| screen.queue.clone())
+}
+
+/// What a window may say, one a line (`{"type":"key",…}`). None names a
+/// terminal: the one it was opened on is the only one it reaches.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum FromWindow {
+    /// The frames owed since its last pull, answered on a `frames` line;
+    /// `resync` after a pull it lost.
     Pull {
         #[serde(default)]
         resync: bool,
     },
+    /// A key, a committed text and a paste, in the page's own shapes, with
+    /// the hand that made them when the window says one (the values of
+    /// `zerocode-hand`). Which presses may say `person` is decided before the
+    /// window becomes the default.
     Key {
         press: KeyPress,
         hand: Option<String>,
@@ -83,17 +297,77 @@ enum FromWindow {
     Mouse {
         event: MouseEvent,
     },
+    /// The text between two points, answered on a `text` line.
     Lines {
         from: TermPoint,
         to: TermPoint,
     },
 }
 
-fn answer(_said: FromWindow, _door: &impl Door) -> Option<Cow<'static, [u8]>> {
-    None
+/// What one line from the window does, and the line that answers it.
+fn answer(said: FromWindow, door: &impl Door) -> Option<Cow<'static, [u8]>> {
+    match said {
+        FromWindow::Pull { resync } => Some(Cow::Owned(frames_line(&door.pull(resync)))),
+        FromWindow::Lines { from, to } => Some(Cow::Owned(message_line(&ToWindow::Text {
+            text: &door.lines(from, to),
+        }))),
+        FromWindow::Key { press, hand } => {
+            door.key(press, hand.as_deref());
+            None
+        }
+        FromWindow::Text { text, hand } => {
+            door.text(text, hand.as_deref());
+            None
+        }
+        FromWindow::Paste { text, hand } => {
+            door.paste(text, hand.as_deref());
+            None
+        }
+        FromWindow::Scroll { lines } => {
+            door.scroll(lines);
+            None
+        }
+        FromWindow::Focus { focused } => {
+            door.focus(focused);
+            None
+        }
+        FromWindow::Mouse { event } => {
+            door.mouse(event);
+            None
+        }
+    }
 }
 
-/// Where a window's lines go.
+/// A pull's answer: the page's own answer bytes (`term_pull`'s), as they are,
+/// inside the message — one line, as JSON escapes every newline in a string.
+fn frames_line(pulled: &[u8]) -> Vec<u8> {
+    const OPENS: &[u8] = b"{\"type\":\"frames\",\"pulled\":";
+    let mut line = Vec::with_capacity(OPENS.len() + pulled.len() + 2);
+    line.extend_from_slice(OPENS);
+    line.extend_from_slice(pulled);
+    line.extend_from_slice(b"}\n");
+    line
+}
+
+/// What the shell says to a window besides frames and notices, one a line,
+/// its `type` first.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum ToWindow<'a> {
+    /// The page's font and colours, before any frame.
+    Look { look: &'a serde_json::Value },
+    /// A selection's text, the answer to a `lines` line.
+    Text { text: &'a str },
+}
+
+fn message_line(message: &ToWindow<'_>) -> Vec<u8> {
+    let mut line = serde_json::to_vec(message).unwrap_or_default();
+    line.push(b'\n');
+    line
+}
+
+/// Where a window's lines go: the page's own commands for its one terminal
+/// ([`Commands`]), or a test's.
 trait Door {
     fn pull(&self, resync: bool) -> Vec<u8>;
     fn key(&self, press: KeyPress, hand: Option<&str>);
@@ -103,7 +377,84 @@ trait Door {
     fn focus(&self, focused: bool);
     fn mouse(&self, event: MouseEvent);
     fn lines(&self, from: TermPoint, to: TermPoint) -> String;
+    /// The window ended: its declaration goes.
     fn closed(&self);
+}
+
+/// The page's own commands, for the one terminal a window was opened on. A
+/// failure is let go as the page lets go of its own (`.catch(() => {})`).
+struct Commands {
+    app: AppHandle,
+    label: String,
+    term: TermId,
+}
+
+impl Door for Commands {
+    fn pull(&self, resync: bool) -> Vec<u8> {
+        let state = self.app.state::<AppState>();
+        crate::cmd::board::pulled_bytes(
+            state.watched_terms(),
+            state.terminals(),
+            &self.label,
+            Some(resync),
+        )
+    }
+
+    fn key(&self, press: KeyPress, hand: Option<&str>) {
+        let _ = crate::cmd::term_key(
+            self.app.clone(),
+            self.app.state(),
+            Hand(hand),
+            self.term,
+            press,
+            None,
+        );
+    }
+
+    fn text(&self, text: String, hand: Option<&str>) {
+        let _ = crate::cmd::term_text(
+            self.app.clone(),
+            self.app.state(),
+            Hand(hand),
+            self.term,
+            text,
+            Some(true),
+        );
+    }
+
+    fn paste(&self, text: String, hand: Option<&str>) {
+        let _ = crate::cmd::term_paste(
+            self.app.clone(),
+            self.app.state(),
+            Hand(hand),
+            self.term,
+            text,
+            None,
+        );
+    }
+
+    fn scroll(&self, lines: i32) {
+        let _ = crate::cmd::term_scroll(self.app.state(), self.term, lines);
+    }
+
+    fn focus(&self, focused: bool) {
+        let _ = crate::cmd::term_focus(self.app.state(), self.term, focused);
+    }
+
+    fn mouse(&self, event: MouseEvent) {
+        let _ = crate::cmd::term_mouse(self.app.state(), self.term, event);
+    }
+
+    fn lines(&self, from: TermPoint, to: TermPoint) -> String {
+        crate::cmd::term_lines(self.app.state(), self.term, from, to).unwrap_or_default()
+    }
+
+    fn closed(&self) {
+        self.app
+            .state::<AppState>()
+            .watched_terms()
+            .remove(&self.label);
+    }
 }
 
 #[cfg(test)]
