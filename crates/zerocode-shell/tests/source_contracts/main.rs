@@ -4350,7 +4350,7 @@ mod tests {
         // (2026-09-15, 「큰 카드 테두리는 줄이고 소속은 들여쓰기로」).
         let rail = block_after_css(styles, ".wt-agents::before {");
         assert!(
-            rail.contains("border-left: 1px solid var(--edge-rule)")
+            rail.contains("border-left: 1px solid var(--wt-guide)")
                 && rail.contains("left: calc(var(--nav-indent) / 2)"),
             "the worker list has no lineage rail under its workspace:\n{rail}"
         );
@@ -17932,16 +17932,24 @@ mod tests {
                 && !drawing.contains("row.depth === 0"),
             "a row under another lost the chevron's seat, so it stands on its parent's axis again:\n{drawing}"
         );
-        // The lineage line stands alone on the row's ground, so it is drawn in `--edge-mark`:
-        // `--edge-rule` is border-only and measured 1.02:1 on the light theme (t-141733).
+        // The lineage line stands alone on the row's ground, so it is drawn from `--edge-mark`:
+        // `--edge-rule` is border-only and measured 1.02:1 on the light theme (t-141733). One tone for
+        // the card's whole tree, two-thirds of the mark (t-144282), and the row's own edge stays
+        // transparent — worn by a rounded row the guide became a bracket beside every child.
+        let tree = block_after_css(&styles, ".wt-agents {");
+        assert!(
+            tree.contains("--wt-guide: color-mix(in srgb, var(--edge-mark) 67%, transparent);"),
+            "the card's tree has no one guide tone drawn from --edge-mark:\n{tree}"
+        );
         let lineage = &styles[styles
             .find(".wt-agent[style*=\"--card-depth\"] {")
             .expect("lineage rule")
             ..styles.find(".wt-agent-dot {").expect("rule after lineage")];
         assert!(
-            lineage.matches("var(--edge-mark)").count() == 3
+            lineage.contains("border-left: 1px solid transparent;")
+                && lineage.matches("var(--wt-guide)").count() == 2
                 && !lineage.contains("var(--edge-rule)"),
-            "the lineage guide, rail and elbow must all be drawn in --edge-mark:\n{lineage}"
+            "the lineage stem and elbow must be drawn in the tree's guide tone, the row's edge transparent:\n{lineage}"
         );
     }
 

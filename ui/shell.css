@@ -2307,6 +2307,11 @@ kbd {
    * patch aligned the text but still left the row visibly outside the bottom
    * and right edges of an inactive workspace card. */
   margin: var(--space-1);
+  /* The one tone of the card's tree — the rail below, and every stem and elbow under it (t-144282). Two-thirds of
+   * `--edge-mark`, measured on the card's grounds: about 2:1 in both themes, where `--edge-rule` was 1.02:1 on a light
+   * card (drawn and not seen) and the whole mark 3.1:1 on a dark one, louder than the card's own edge. The indent says
+   * who stands under whom; the line only follows it. */
+  --wt-guide: color-mix(in srgb, var(--edge-mark) 67%, transparent);
 }
 
 /* Belonging reads as lineage, not as a box: the rows step in under the
@@ -2319,7 +2324,7 @@ kbd {
   top: 0;
   bottom: 0;
   left: calc(var(--nav-indent) / 2);
-  border-left: 1px solid var(--edge-rule);
+  border-left: 1px solid var(--wt-guide);
   pointer-events: none;
 }
 
@@ -3115,12 +3120,13 @@ kbd {
 
 /* A child is drawn against a guide rule, which is how Orca says "this one was
  * opened by the one above" (`.worktree-agent-lineage-children` carries a 1px
- * `border-left`, I18nProvider-0D3bXbhN.css:25499). The line stands alone on the
- * row's ground, so it takes `--edge-mark`, not the divider's `--edge-rule`
- * (1.02:1 on light) — the design contract's pick for what must read alone. */
+ * `border-left`, I18nProvider-0D3bXbhN.css:25499) — ONE straight line along the
+ * children. Worn by each row, the rounded row turned it into a bracket beside
+ * every child (「미감이 떨어지는」, 12-02): the stem and elbow below already draw
+ * the line, so the row's own edge stays, transparent — no row moves a pixel. */
 .wt-agent[style*="--card-depth"] {
   position: relative;
-  border-left: 1px solid var(--edge-mark);
+  border-left: 1px solid transparent;
 }
 
 /* Keep the relationship visible when two deep generations share the capped
@@ -3133,7 +3139,7 @@ kbd {
   top: calc(-1 * var(--space-1));
   bottom: 0;
   left: calc(-1 * var(--nav-indent) / 2);
-  border-left: 1px solid var(--edge-mark);
+  border-left: 1px solid var(--wt-guide);
   pointer-events: none;
 }
 
@@ -3143,7 +3149,7 @@ kbd {
   top: 50%;
   left: calc(-1 * var(--nav-indent) / 2);
   width: calc(var(--nav-indent) / 2);
-  border-top: 1px solid var(--edge-mark);
+  border-top: 1px solid var(--wt-guide);
   pointer-events: none;
 }
 
