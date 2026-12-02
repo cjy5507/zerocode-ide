@@ -8,8 +8,7 @@
 //!   thinking, `✓ Done in 5s · …` where a turn ends and `⏵⏵` for the mode —
 //!   the grammar most people now read an agent's work in.
 //! - [`TuiStyle::Codex`], the look zo was first drawn from, byte for byte
-//!   codex's. The golden tests pin it, so it is what a process that never
-//!   chose draws: a test, the pipe front.
+//!   codex's, drawn only when a setting asks for it.
 //!
 //! The person picks with `tuiStyle` in zo's settings (`"marks"` or
 //! `"codex"`); `ZO_TUI_STYLE` overrides it for one run. Three switches ride
@@ -25,10 +24,11 @@ use crate::preferences::Preferences;
 /// Which grammar the transcript is drawn in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TuiStyle {
-    /// codex's bytes — what an undecided process draws.
-    #[default]
+    /// codex's bytes, when `tuiStyle` asks for them.
     Codex,
-    /// `⏺ Tool(target)` / `⎿ result` — the interactive front's default.
+    /// `⏺ Tool(target)` / `⎿ result` — zo's look, and what an undecided
+    /// process draws.
+    #[default]
     Marks,
 }
 
@@ -143,7 +143,7 @@ pub const DEFAULT_PROSE_WIDTH: usize = 100;
 /// Each switch is a setting of its own that a person turns alone, so they
 /// stay booleans: an enum of them would have to name every combination.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Look {
     pub style: TuiStyle,
     /// Code blocks start at column 0, so a mouse copy carries no indent.
@@ -171,6 +171,27 @@ pub struct Look {
     /// floor, so a turn reads from the person's words down while it runs.
     /// The marks look's; codex's whole bottom pane stands on the floor.
     pub work_under_transcript: bool,
+}
+
+/// What a process that never chose draws — a test, the pipe front: the marks
+/// look with every layout a setting turns off turned off (`conversationView:
+/// "full"`, `startScreen: "line"`, `maxProseWidth: 0`, `showThinking`), so it
+/// is a screen a person can have. The work in progress stands under the
+/// transcript, as it always does in this look.
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            style: TuiStyle::Marks,
+            flush_code: false,
+            hints_in_divider: false,
+            reduce_motion: false,
+            start_page: false,
+            view: ConversationView::Full,
+            prose_width: None,
+            thinking_line: false,
+            work_under_transcript: true,
+        }
+    }
 }
 
 impl Look {
@@ -230,7 +251,7 @@ pub fn init(preferences: &Preferences) {
     let _ = LOOK.set(Look::chosen(preferences, env_style.as_deref()));
 }
 
-/// This process's look — codex's until [`init`] ran.
+/// This process's look — [`Look::default`] until [`init`] ran.
 #[must_use]
 pub fn current() -> Look {
     LOOK.get().copied().unwrap_or_default()
@@ -304,8 +325,15 @@ mod tests {
     use crate::preferences::Preferences;
 
     #[test]
-    fn an_undecided_process_draws_codexs_look() {
-        assert_eq!(Look::default().style, TuiStyle::Codex);
+    fn an_undecided_process_draws_a_marks_screen_a_person_can_set() {
+        let set = Preferences {
+            start_screen: Some("line".into()),
+            conversation_view: Some("full".into()),
+            max_prose_width: Some(0),
+            show_thinking: Some(true),
+            ..Preferences::default()
+        };
+        assert_eq!(Look::default(), Look::chosen(&set, None));
     }
 
     #[test]
@@ -360,7 +388,6 @@ mod tests {
         assert_eq!(codex.view, ConversationView::Full);
         assert_eq!(codex.prose_width, None);
         assert!(!codex.thinking_line);
-        assert_eq!(Look::default(), Look { style: TuiStyle::Codex, ..Look::default() });
     }
 
     #[test]

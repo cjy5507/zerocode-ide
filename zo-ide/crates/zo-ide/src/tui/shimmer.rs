@@ -184,7 +184,7 @@ mod tests {
         let elapsed = Duration::from_secs_f32(2.0 * 10.0 / 21.0);
         let spans = shimmer_spans_for_palette("W", elapsed, Some(palette));
 
-        assert_eq!(spans[0].style.fg, Some(Color::Rgb(33, 33, 33)));
+        assert_eq!(spans[0].style.fg, Some(Color::Rgb(115, 115, 115)));
         assert!(spans[0].style.bold);
     }
 

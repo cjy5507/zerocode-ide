@@ -1091,23 +1091,6 @@ mod tests {
         assert!(bytes.contains("\x1b[27m") && writer.leaves_blank());
     }
 
-    /// The codex look writes codex's bytes: inline code in cyan, as codex
-    /// writes it, under every theme. The blue slot is the marks look's
-    /// ([`super::Role::terminal_ink`]). A test process draws the codex look.
-    #[test]
-    fn inline_code_keeps_codex_cyan_in_the_codex_look() {
-        use super::super::style::{current, TuiStyle};
-        assert_eq!(current().style, TuiStyle::Codex);
-        let mut out = String::new();
-        write_spans(
-            &Line::new(vec![Span::new("x", Style::new().fg(Color::Role(super::Role::Code)))]),
-            &mut out,
-        );
-        assert_eq!(out, "\u{1b}[36;49mx");
-        assert_eq!(super::Role::Code.terminal_ink(), Some(Color::CYAN));
-        assert_eq!(super::Role::Link.terminal_ink(), Some(Color::CYAN));
-    }
-
     #[test]
     fn plain_spans_emit_no_escapes() {
         let mut out = String::new();
@@ -1300,35 +1283,5 @@ mod background_tests {
         let mut out = String::new();
         write_spans_for_palette(&line, None, &mut out);
         assert_eq!(out, "\u{1b}[32;48;2;48;48;48mx");
-    }
-
-    #[test]
-    fn codex_look_keeps_sgr_dim_even_with_a_palette() {
-        use crate::tui::palette::{ColorLevel, TerminalPalette};
-
-        let horizon = TerminalPalette::new((224, 224, 224), (28, 30, 38), ColorLevel::TrueColor);
-        let line = Line::new(vec![Span::dim("12 lines")]);
-        let mut out = String::new();
-        write_spans_for_palette(&line, Some(horizon), &mut out);
-        assert_eq!(out, "\u{1b}[2m12 lines");
-    }
-
-    #[test]
-    fn codex_look_keeps_ansi_slot_bytes_even_with_sixteen_colours() {
-        use crate::tui::palette::{ColorLevel, TerminalPalette};
-
-        let mut slots = [None; 16];
-        slots[6] = Some((42, 161, 152));
-        let solarized = TerminalPalette::new((101, 123, 131), (253, 246, 227), ColorLevel::TrueColor)
-            .with_ansi16(slots);
-
-        for style in [Style::new().fg(Color::CYAN), Style::new().fg(Color::CYAN).dim()] {
-            let line = Line::new(vec![Span::new("x", style)]);
-            let mut with_palette = String::new();
-            let mut without_palette = String::new();
-            write_spans_for_palette(&line, Some(solarized), &mut with_palette);
-            write_spans_for_palette(&line, None, &mut without_palette);
-            assert_eq!(with_palette, without_palette);
-        }
     }
 }

@@ -1,13 +1,7 @@
-[2m╭──────────────────────────────────────────────────────────╮
-[2m│ >_ [22m[1mzo[22m[2m[2m (v{VERSION}) │
-[2m│                                                          │
-[2m│ model:     [22mclaude-opus-5 high[2m   [22m[38;5;6;49m/model[2m[39;49m to change         │
-[2m│ directory: <cwd>
-[2m╰──────────────────────────────────────────────────────────╯
 
-[1m[2m› [22m[22mPrint the deterministic table exactly
+[1m[2m> [22m[22mPrint the deterministic table exactly
 
-[1m[38;2;249;226;175;49m   Name     Count    Status
+[1m⏺  Name     Count    Status
   [2m━━━━━━━  ━━━━━━━  ━━━━━━━━━
    alpha    1        ok
   [2m───────  ───────  ─────────
@@ -16,6 +10,7 @@
    gamma    333      failed
   [2m───────  ───────  ─────────
    delta    4444     ok
-  [1m/find[22m[2m[2m search · [22m[1m/diff[22m[2m[2m changes · [22m[1m/rewind[22m[2m[2m restore
 
-[1m[2m› [22m[22m/exit
+[1m[38;5;2;49m✓ [22m[2m[2m[39;49mDone in {ELAPSED}[22m                                                                 [1m/find[22m[2m[2m · [22m[1m/diff[22m[2m[2m · [22m[1m/rewind
+
+[1m[2m> [22m[22m/exit

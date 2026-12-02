@@ -850,11 +850,12 @@ fn configure_command(
         )
         .env("ANTHROPIC_API_KEY", "test-dummy-key")
         .env("ZO_DISABLE_KEYCHAIN", "1")
-        // The goldens pin codex's bytes; the interactive front's own default
-        // is the marks look (`tui::style`). A theme the developer's pane
-        // exports is not the suite's either, nor the lightness its terminal
-        // says of its background: a test that wants one names it.
-        .env(zo_ide::tui::style::STYLE_ENV, "codex")
+        // The suite draws what a person with no settings sees, the marks
+        // look (`tui::style`), whatever look the developer's pane exports. A
+        // theme that pane exports is not the suite's either, nor the
+        // lightness its terminal says of its background: a test that wants
+        // one names it.
+        .env_remove(zo_ide::tui::style::STYLE_ENV)
         .env_remove(zo_ide::tui::theme::THEME_ENV)
         .env_remove(zo_ide::tui::ground::TERMINAL_BACKGROUND_ENV)
         .env_remove(zo_ide::tui::ground::COLORFGBG_ENV)
@@ -1243,6 +1244,18 @@ pub const SYNC_END: &[u8] = b"\x1b[?2026l";
 /// replayed conversation or the start page alike.
 #[allow(dead_code)] // the pane and hermetic suites read it; the other test binaries do not
 pub const READY: &str = zo_ide::tui::view::PLACEHOLDER;
+
+/// The footer starts immediately below the composer's bottom border. Its model,
+/// active hint and optional warning badge form one contiguous group.
+#[allow(dead_code)] // shared by the pane and hermetic test binaries
+pub fn footer_last_row(visible: &[String]) -> Option<usize> {
+    let border = visible.iter().rposition(|row| {
+        let row = row.trim();
+        row.starts_with('╰') && row.ends_with('╯')
+    })?;
+    let rows = visible[border + 1..].iter().take_while(|row| !row.trim().is_empty()).count();
+    (rows > 0).then_some(border + rows)
+}
 
 
 /// `ps -o time=` prints `[[DD-]HH:]MM:SS.cc`.  Parsed here rather than shelled

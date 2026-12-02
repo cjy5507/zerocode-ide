@@ -1,22 +1,14 @@
-[2m╭──────────────────────────────────────────────────────────╮
-[2m│ >_ [22m[1mzo[22m[2m[2m (v{VERSION}) │
-[2m│                                                          │
-[2m│ model:     [22mclaude-opus-5 high[2m   [22m[38;5;6;49m/model[2m[39;49m to change         │
-[2m│ directory: <cwd>
-[2m╰──────────────────────────────────────────────────────────╯
 
-[1m[2m› [22m[22mRun Bash once and Read fixture.txt once, then summarize
+[1m[2m> [22m[22mRun Bash once and Read fixture.txt once, then summarize
 
-[1m[38;5;2;49m✓[22m[39;49m [1mRun [22m[38;2;137;180;250;49mprintf[38;2;205;214;244;49m [38;2;166;227;161;49m'bash deterministic'[39;49m                                                                                 [2m1 line
-[2m  └ bash deterministic
-[1m[38;5;2;49m✓[22m[39;49m [1mRead [22mfixture.txt                                                                                                [2m1 line
+[2m  ⎿ [22m[1mRun[22m[2m[2m([22m[36;49mprintf[39;49m [32;49m'bash deterministic'[2m[39;49m)[22m  [38;5;2;49m✓[2m[39;49m  1 line
+[2m    [22m[1mRead[22m[2m[2m([22m[34;49mfixture.txt[2m[39;49m)  1 line
 
-  [1m[3mTool answer
+⏺ [1mTool answer
 
   • bash command completed
   • fixture read
-  [1m/find[22m[2m[2m search · [22m[1m/diff[22m[2m[2m changes · [22m[1m/rewind[22m[2m[2m restore
 
-[2m── {ELAPSED} · 2 steps ─
+[1m[38;5;2;49m✓ [22m[2m[2m[39;49mDone in {ELAPSED} · 2 steps[22m                                    [1mctrl+o[22m[2m[2m to expand · [22m[1m/find[22m[2m[2m · [22m[1m/diff[22m[2m[2m · [22m[1m/rewind
 
-[1m[2m› [22m[22m/exit
+[1m[2m> [22m[22m/exit

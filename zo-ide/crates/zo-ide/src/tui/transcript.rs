@@ -839,8 +839,8 @@ mod tests {
         transcript.key(key(KeyCode::Home));
         let shown = plain_text(&transcript.lines(60, 30));
         let joined = shown.join("\n");
-        assert!(joined.contains("› do the thing"), "{joined}");
-        assert!(joined.contains("• here is the answer"), "{joined}");
+        assert!(joined.contains(&format!("{}do the thing", crate::tui::style::glyphs().user)), "{joined}");
+        assert!(joined.contains(&format!("{}here is the answer", crate::tui::style::glyphs().answer)), "{joined}");
         assert!(joined.contains("• bash"), "{joined}");
         assert!(joined.contains("└ tool said this"), "{joined}");
     }
@@ -853,13 +853,13 @@ mod tests {
 
         let shown = plain_text(&transcript.lines(60, 20)).join("\n");
 
-        assert!(shown.contains("• Important conclusion"), "{shown}");
+        assert!(shown.contains(&format!("{}Important conclusion", crate::tui::style::glyphs().answer)), "{shown}");
         assert!(!shown.contains("**"), "{shown}");
         let body = transcript
             .lines
             .iter()
             .flat_map(|line| &line.spans)
-            .filter(|span| !span.text.trim().is_empty() && span.text != "• ")
+            .filter(|span| !span.text.trim().is_empty() && span.text != crate::tui::style::glyphs().answer)
             .collect::<Vec<_>>();
         assert!(!body.is_empty(), "reasoning body spans: {:?}", transcript.lines);
         assert!(body.iter().all(|span| span.style.dim && span.style.italic));
@@ -901,7 +901,7 @@ mod tests {
 
         let shown = plain_text(&transcript.lines(60, 30));
 
-        assert!(shown.iter().any(|line| line == &format!("• {text}")), "{shown:?}");
+        assert!(shown.iter().any(|line| line == &format!("{}{text}", crate::tui::style::glyphs().answer)), "{shown:?}");
     }
 
     /// Ctrl+T opens and closes; Alt+T is somebody else's chord.

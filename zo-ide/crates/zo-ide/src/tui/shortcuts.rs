@@ -216,11 +216,11 @@ mod tests {
         assert_eq!(rows[0], "  Keyboard shortcuts");
         assert_eq!(rows[1], "");
         assert_eq!(
-            rows[2],
+            rows[3],
             format!("  {:<25}{:<39}{}", "Compose", "Session", "Transcript (open first)")
         );
         assert_eq!(
-            rows[3],
+            rows[4],
             format!(
                 "  {:<25}{:<39}{}",
                 "/       Commands", "shift+tab  Cycle permissions", "ctrl+t       Open transcript"
@@ -236,10 +236,10 @@ mod tests {
     #[test]
     fn a_narrower_card_takes_two_columns_then_one() {
         let two = plain(&card(80, false));
-        assert_eq!(two[2], format!("  {:<25}{}", "Compose", "Session"));
+        assert_eq!(two[3], format!("  {:<25}{}", "Compose", "Session"));
         assert!(two.iter().any(|row| row.ends_with("Transcript (open first)")));
         let one = plain(&card(40, false));
-        assert_eq!(one[2], "  Compose");
+        assert_eq!(one[3], "  Compose");
         let session = one.iter().position(|row| row == "  Session").expect("Session group");
         assert_eq!(one[session - 1], "", "groups stand a blank row apart");
         assert!(one.iter().any(|row| row == "  Transcript (open first)"));
@@ -268,7 +268,7 @@ mod tests {
         let lines = card(130, false);
         assert!(lines[0].spans.iter().any(|span| span.text == "Keyboard shortcuts"
             && span.style == Style::new().bold()));
-        assert!(lines[3].spans.iter().any(|span| span.text == "/"
+        assert!(lines[4].spans.iter().any(|span| span.text == "/"
             && span.style == Style::new().fg(crate::tui::palette::COMMAND_TOKEN)));
     }
 

@@ -9133,12 +9133,12 @@ fn test_ui() -> Ui {
         sessions: None,
         start: None,
         view: super::style::ConversationView::Full,
-        work_under_transcript: false,
+        work_under_transcript: true,
         thinking_line: false,
-        thinking_tail: false,
+        thinking_tail: true,
         thinking_said: String::new(),
         thinking_row: thinking::HeldRow::default(),
-        unfinished_lines: false,
+        unfinished_lines: true,
         words_newest: None,
         reasoning_started: None,
         reasoning_about: None,
@@ -9909,6 +9909,7 @@ mod tests {
     fn an_in_turn_compaction_stands_on_the_working_line_until_it_ends() {
         use runtime::message_stream::types::StreamPhase;
         use runtime::message_stream::SystemLevel;
+        let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
 
         let (mut ui, captured) = hooked_ui();
         let ids = BlockIdGen::default();
@@ -9934,7 +9935,7 @@ mod tests {
         tick(&mut ui, 3_061);
         assert_eq!(
             working_line(&ui),
-            "• Compacting conversation (51m 01s • esc to interrupt) · waiting for the model 1m 01s",
+            format!("{working} Compacting conversation (51m 01s {dot} esc to interrupt) · waiting for the model 1m 01s"),
             "the summary's wait stands where the trim's word stood"
         );
         let card = published_card(&ui).expect("the compaction's activity card");
@@ -9946,7 +9947,7 @@ mod tests {
         tick(&mut ui, 3_075);
         assert_eq!(
             working_line(&ui),
-            "• Compacting conversation (51m 15s • esc to interrupt) · 4000 chars of summary so far"
+            format!("{working} Compacting conversation (51m 15s {dot} esc to interrupt) · 4000 chars of summary so far")
         );
         let card = published_card(&ui).expect("the compaction's activity card");
         assert_eq!(card.verb, "compacting");
@@ -9955,7 +9956,7 @@ mod tests {
         arrive(&mut ui, RenderBlock::StreamPhase(StreamPhase::Retrying { attempt: 2, delay_secs: 5 }));
         assert_eq!(
             working_line(&ui),
-            "• Compacting conversation (51m 15s • esc to interrupt) · reconnecting · attempt 2 in 5s",
+            format!("{working} Compacting conversation (51m 15s {dot} esc to interrupt) · reconnecting · attempt 2 in 5s"),
             "the provider's retry of the summary request is named"
         );
 
@@ -9971,7 +9972,7 @@ mod tests {
         );
         assert_eq!(
             working_line(&ui),
-            "• Working (51m 15s • esc to interrupt)",
+            format!("{working} Working (51m 15s {dot} esc to interrupt)"),
             "the end gives the line back to the turn"
         );
         assert!(
@@ -9990,6 +9991,7 @@ mod tests {
         use crate::autonomy::limits::DEFAULT_STREAM_PHASE_AFTER_SECS;
         use runtime::message_stream::types::StreamPhase;
         use runtime::message_stream::SystemLevel;
+        let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
 
         let trim = "Context trim · cleared 3 old tool result(s) (~12k tokens freed)";
         let (mut ui, _captured) = hooked_ui();
@@ -10007,14 +10009,14 @@ mod tests {
         tick(&mut ui, 12);
         assert_eq!(
             working_line(&ui),
-            format!("• Working (12s • esc to interrupt) · {trim}"),
+            format!("{working} Working (12s {dot} esc to interrupt) · {trim}"),
             "a request just out is no wait yet: the word stands"
         );
 
         arrive(&mut ui, RenderBlock::StreamPhase(StreamPhase::Retrying { attempt: 2, delay_secs: 8 }));
         assert_eq!(
             working_line(&ui),
-            "• Working (12s • esc to interrupt) · reconnecting · attempt 2 in 8s",
+            format!("{working} Working (12s {dot} esc to interrupt) · reconnecting · attempt 2 in 8s"),
             "the provider's retry is what the turn waits on now"
         );
 
@@ -10023,7 +10025,7 @@ mod tests {
         assert_eq!(
             working_line(&ui),
             format!(
-                "• Working ({}s • esc to interrupt) · waiting for the model {DEFAULT_STREAM_PHASE_AFTER_SECS}s",
+                "{working} Working ({}s {dot} esc to interrupt) · waiting for the model {DEFAULT_STREAM_PHASE_AFTER_SECS}s",
                 12 + DEFAULT_STREAM_PHASE_AFTER_SECS
             )
         );
@@ -10039,6 +10041,7 @@ mod tests {
     #[test]
     fn a_reconnect_inside_a_stream_stands_on_the_working_line_until_text_comes_again() {
         use runtime::message_stream::types::StreamPhase;
+        let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
 
         let (mut ui, captured) = hooked_ui();
         let ids = BlockIdGen::default();
@@ -10066,7 +10069,7 @@ mod tests {
         }
         assert_eq!(
             working_line(&ui),
-            "• Working (30s • esc to interrupt) · reconnecting · attempt 2 in 4s",
+            format!("{working} Working (30s {dot} esc to interrupt) · reconnecting · attempt 2 in 4s"),
             "the stream's reconnect is what the turn waits on now"
         );
         // The warning row and the Working line count the same request: the
@@ -10083,7 +10086,7 @@ mod tests {
         tick(&mut ui, 33);
         assert_eq!(
             working_line(&ui),
-            "• Working (33s • esc to interrupt) · reconnecting · attempt 2 in 1s"
+            format!("{working} Working (33s {dot} esc to interrupt) · reconnecting · attempt 2 in 1s")
         );
 
         arrive(
@@ -10096,7 +10099,7 @@ mod tests {
         );
         assert_eq!(
             working_line(&ui),
-            "• Working (33s • esc to interrupt)",
+            format!("{working} Working (33s {dot} esc to interrupt)"),
             "the text that came again ends the reconnect"
         );
         assert!(
@@ -10111,13 +10114,13 @@ mod tests {
         }
         assert_eq!(
             working_line(&ui),
-            "• Working (1m 40s • esc to interrupt) · reconnecting · attempt 3 in 8s"
+            format!("{working} Working (1m 40s {dot} esc to interrupt) · reconnecting · attempt 3 in 8s")
         );
         tick(&mut ui, 170);
         arrive(&mut ui, RenderBlock::StreamPhase(StreamPhase::QuietReasoning { since_secs: 61 }));
         assert_eq!(
             working_line(&ui),
-            "• Working (2m 50s • esc to interrupt) · model reasoning silently · 1m 01s",
+            format!("{working} Working (2m 50s {dot} esc to interrupt) · model reasoning silently · 1m 01s"),
             "a quiet stretch after a reconnect is a live stream, not a reconnect"
         );
         assert!(hook_events(&captured).is_empty(), "{:?}", hook_events(&captured));
@@ -10625,7 +10628,7 @@ mod tests {
         let rows: Vec<String> = ui.active_cell(80).0.iter().map(Line::plain).collect();
         drop(handle);
         assert!(
-            rows.iter().any(|row| row.contains("Run cargo test")),
+            rows.iter().any(|row| row.contains("Run(cargo test)")),
             "running command call row must remain visible on 18-row pane: {rows:#?}"
         );
         assert!(
@@ -10823,7 +10826,6 @@ mod tests {
 
         let ids = BlockIdGen::default();
         let mut ui = test_ui();
-        ui.thinking_tail = true;
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
         assert!(shown(&ui).is_empty());
 
@@ -10848,11 +10850,7 @@ mod tests {
         reason(&mut ui, ids.next(), "Now the emitter", false);
         assert!(shown(&ui).contains("Now the emitter"), "a thought after the answer has its own row at once: {}", shown(&ui));
 
-        let mut as_before = test_ui();
-        as_before.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
-        reason(&mut as_before, ids.next(), "I should read the parser", false);
-        assert!(shown(&as_before).is_empty(), "{}", shown(&as_before));
-        assert_eq!(header(&as_before), crate::tui::view::Status::DEFAULT_HEADER);
+
     }
 
     #[test]
@@ -10911,7 +10909,6 @@ mod tests {
         for width in [40u16, 80, 120] {
             let ids = BlockIdGen::default();
             let mut ui = test_ui();
-            ui.thinking_tail = true;
             ui.painter = super::super::painter::Painter::new(std::io::stdout(), width, 24, 1, false);
             ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
             let id = ids.next();
@@ -10959,8 +10956,10 @@ mod tests {
         // first until it has stood its dwell, then takes the newest.
         let ids = BlockIdGen::default();
         let mut ui = test_ui();
-        ui.thinking_tail = true;
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
+        // When the body is hidden, the status header carries the sentences
+        // and holds each one for the header dwell.
+        ui.flags.show_thinking = false;
         let id = ids.next();
         reason(&mut ui, id, "Reading the lexer first. ", false);
         let header = |ui: &super::Ui| ui.status.as_ref().map(|status| status.header.clone()).unwrap_or_default();
@@ -10990,7 +10989,6 @@ mod tests {
 
         let ids = BlockIdGen::default();
         let mut ui = test_ui();
-        ui.thinking_tail = true;
         let start = Duration::from_secs(3);
         ui.status = Some(crate::tui::view::Status::working(start));
         let id = ids.next();
@@ -11044,8 +11042,6 @@ mod tests {
             ui.block(RenderBlock::TextDelta { id, text: text.to_string(), done: false });
         };
         let mut ui = test_ui();
-        ui.unfinished_lines = true;
-        ui.work_under_transcript = true;
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
         let mut screen = TestScreen::new(80, 24);
         let ids = BlockIdGen::default();
@@ -11103,33 +11099,10 @@ mod tests {
         assert!(working(&shown), "a named wait brings it back: {shown:#?}");
     }
 
-    /// The codex look keeps its own rule: the working row stands aside only
-    /// while a stream tail owns the live slot — a table held until it ends —
-    /// and stands under a line that has gone into the transcript.
-    #[test]
-    fn the_codex_look_hides_the_working_row_only_while_a_tail_owns_the_slot() {
-        let working = |rows: &[String]| rows.iter().any(|row| row.contains("to interrupt"));
-        let mut ui = test_ui();
-        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
-        let mut screen = crate::tui::test_screen::TestScreen::new(80, 24);
-        let ids = BlockIdGen::default();
-        let id = ids.next();
-        ui.block(RenderBlock::TextDelta { id, text: "A line that lands whole.\n".to_string(), done: false });
-        let shown = painted(&mut ui, &mut screen);
-        assert!(!ui.active_cell(80).1, "a landed line leaves no tail");
-        assert!(working(&shown), "a landed line: the working row stands under it: {shown:#?}");
-        ui.block(RenderBlock::TextDelta { id, text: "\n| a | b |\n| --- | --- |\n| 1 | 2 |\n".to_string(), done: false });
-        let shown = painted(&mut ui, &mut screen);
-        assert!(ui.active_cell(80).1, "a table is held as the stream's tail");
-        assert!(!working(&shown), "no working row while the tail owns the slot: {shown:#?}");
-    }
-
     /// A turn at work in the marks look, its clock at one second: lines show
     /// as they are written and the work stands under the transcript.
     fn marks_turn() -> super::Ui {
         let mut ui = test_ui();
-        ui.unfinished_lines = true;
-        ui.work_under_transcript = true;
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
         ui
     }
@@ -11807,7 +11780,6 @@ mod tests {
 
         for words in [8usize, 200] {
             let mut ui = test_ui();
-            ui.unfinished_lines = true;
             ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
             let ids = BlockIdGen::default();
             let id = ids.next();
@@ -11933,6 +11905,7 @@ mod tests {
         use core_types::session::{ContentBlock, ConversationMessage};
 
         let mut ui = test_ui();
+        ui.painter.resize(120, 24);
         let text = |words: &str| ConversationMessage::assistant(vec![ContentBlock::Text { text: words.into() }]);
         let mut messages = vec![ConversationMessage::user_text("first"), text("one")];
         let first = ReplayCut::at_end(&messages).expect("a turn ended");
@@ -13044,9 +13017,9 @@ mod tests {
         ui.status = Some(crate::tui::view::Status::working(Duration::ZERO));
 
         ui.absorb_reasoning_heading(7, "Inspecting the tool", false);
-        assert_eq!(ui.status.as_ref().map(|status| status.header.as_str()), Some("Working"));
+        assert_eq!(ui.status.as_ref().map(|status| status.header.as_str()), Some(super::super::strings::THINKING));
         ui.absorb_reasoning_heading(7, " display for narrow panes", false);
-        assert_eq!(ui.status.as_ref().map(|status| status.header.as_str()), Some("Working"));
+        assert_eq!(ui.status.as_ref().map(|status| status.header.as_str()), Some(super::super::strings::THINKING));
 
         ui.absorb_reasoning_heading(7, "\n**Polishing tool display**", false);
         assert_eq!(
@@ -13116,10 +13089,11 @@ mod tests {
             vec![
                 String::new(),
                 format!(
-                    "✓ Run python3 <<'PY' print('detail') PY {}",
+                    "{} Run(python3 <<'PY' print('detail') PY {})",
+                    crate::tui::style::glyphs().tool_done,
                     super::super::strings::COMMAND_BACKGROUND
                 ),
-                "  └ (no output)".to_string(),
+                format!("{}(no output)", crate::tui::style::glyphs().result_first),
             ],
             "the completion is the foreground cell of its command"
         );
@@ -13158,7 +13132,7 @@ mod tests {
         let foreground: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
         let foreground_head = foreground
             .iter()
-            .position(|row| row.starts_with("✗ Run "))
+            .position(|row| row.starts_with(&format!("{} Run(", crate::tui::style::glyphs().tool_failed)))
             .unwrap_or_else(|| panic!("no foreground Run row: {foreground:?}"));
         // The completion on a screen of its own: right after the foreground
         // cell it would join that cell without its gap row (t-51389).
@@ -13213,7 +13187,7 @@ mod tests {
         assert_eq!(
             &background[foreground_head + 1..],
             &[
-                "  └ stderr line 1".to_string(),
+                format!("{}stderr line 1", crate::tui::style::glyphs().result_first),
                 "    stderr line 2".to_string(),
                 "    … +71 lines".to_string(),
                 "    stderr line 74".to_string(),
@@ -13232,6 +13206,7 @@ mod tests {
     #[test]
     fn a_housekeeping_notice_rides_the_status_row_and_never_the_transcript() {
         use runtime::message_stream::SystemLevel;
+        let crate::tui::style::Glyphs { working, dot, .. } = crate::tui::style::glyphs();
 
         let trim = "Context trim · cleared 3 old tool result(s) (~12k tokens freed)";
         let mut ui = test_ui();
@@ -13247,7 +13222,7 @@ mod tests {
         let status = ui.status.as_ref().expect("the turn is live").line(120).plain();
         assert_eq!(
             status,
-            format!("• Working (3s • esc to interrupt) · {trim}"),
+            format!("{working} Working (3s {dot} esc to interrupt) · {trim}"),
             "the notice takes the activity's place on the status row"
         );
 
@@ -13413,7 +13388,7 @@ mod tests {
         });
         let visible: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
         assert!(
-            visible.iter().any(|line| line.contains("ToolSearch select:missing"))
+            visible.iter().any(|line| line.contains("ToolSearch(select:missing)"))
                 && visible.iter().any(|line| line.contains("discovery denied")),
             "failed discovery was hidden: {visible:?}"
         );
@@ -13432,53 +13407,16 @@ mod tests {
         assert_eq!(FRAME_TICK, Duration::from_millis(32));
     }
 
+    /// A turn that ran agents says how many on the row it ends on; one that
+    /// ran none says nothing of them.
     #[test]
-    fn work_turn_separator_is_always_labelled_and_keeps_codex_width_grammar() {
-        use super::{turn_separator, TurnEndKind, TurnTally};
-
-        // Every turn is labelled — a bare rule reads as nothing. The row is
-        // drawn once, when the turn ends, so its count does not tick.
-        let quiet = TurnTally::default();
-        for (seconds, label) in [(0, "── 0s ─"), (23, "── 23s ─"), (59, "── 59s ─"), (60, "── 1m 00s ─")] {
-            let short = turn_separator(40, seconds, 0, TurnEndKind::Completed, &quiet, &[], Some(&[]));
-            assert!(short.plain().starts_with(label), "{:?}", short.plain());
-            assert_eq!(short.width(), 40);
-            assert!(short.style.dim);
-        }
-
-        let labelled = turn_separator(30, 125, 0, TurnEndKind::Completed, &quiet, &[], Some(&[]));
-        assert!(labelled.plain().starts_with("── 2m 05s ─"));
-        assert_eq!(labelled.width(), 30);
-        assert!(labelled.style.dim);
-
-        let clipped = turn_separator(8, 61, 0, TurnEndKind::Completed, &quiet, &[], Some(&[]));
-        assert_eq!(clipped.plain(), "── 1m 01");
-        assert_eq!(clipped.width(), 8);
-    }
-
-    #[test]
-    fn only_agent_turns_extend_the_separator_with_codex_dot_grammar() {
+    fn only_agent_turns_name_their_agents_on_the_row_they_end_on() {
         use super::{turn_separator, TurnEndKind, TurnTally};
 
         let quiet = TurnTally::default();
         assert!(!turn_separator(50, 30, 0, TurnEndKind::Completed, &quiet, &[], Some(&[])).plain().contains("agents"));
         let agent_turn = turn_separator(50, 30, 2, TurnEndKind::Completed, &quiet, &[], Some(&[]));
-        assert!(
-            agent_turn.plain().starts_with("── 30s · agents 2 ─"),
-            "separator was {:?}",
-            agent_turn.plain()
-        );
-        assert_eq!(agent_turn.width(), 50);
-    }
-
-    /// `turnHintsInDivider`: the conversation actions ride in a work turn's
-    /// rule, before its fill.
-    #[test]
-    fn the_actions_ride_in_the_divider_before_its_fill() {
-        use super::{turn_separator, TurnEndKind, TurnTally};
-        let tally = TurnTally { calls: 3, added: 1, removed: 1, ..TurnTally::default() };
-        let line = turn_separator(80, 5, 0, TurnEndKind::Completed, &tally, &["/find", "/diff", "/rewind"], Some(&[])).plain();
-        assert!(line.starts_with("── 5s · 3 steps · +1 -1 · /find · /diff · /rewind ─"), "{line}");
+        assert_eq!(agent_turn.plain(), "✓ Done in 30s · agents 2");
     }
 
     /// The marks look ends a work turn on a line, not a rule.
@@ -13635,24 +13573,6 @@ mod tests {
         assert_eq!(capped.open_len, 0);
         assert_eq!(capped.retried, MAX_OPEN_OUTCOMES);
         assert_eq!(capped.unresolved_failed(), 4, "overflow failures stay conservatively unresolved");
-    }
-
-    /// Codex look keeps its pinned `── ... ──` divider bytes untouched even
-    /// when tools failed or were skipped.
-    #[test]
-    fn codex_turn_separator_preserves_pinned_bytes_on_tool_failures() {
-        use super::{turn_separator, TurnEndKind, TurnTally};
-        use crate::tui::tools::{Outcome, RetryKey, ToolKind};
-
-        let mut tally = TurnTally::default();
-        let fail = Outcome { ok: false, declined: false, not_run: false, output: "err".into(), stderr: String::new(), change: None, exit_code: Some(1) };
-        let key = RetryKey::from_tool_kind(&ToolKind::Command { command: "cargo test".into(), background: false });
-        tally.note_outcome(key, &fail);
-        tally.added = 1;
-        tally.removed = 1;
-        let line = turn_separator(60, 5, 0, TurnEndKind::Completed, &tally, &[], Some(&[])).plain();
-        assert!(line.starts_with("── 5s · 1 step · +1 -1 ──"), "{line}");
-        assert_eq!(line.chars().count(), 60);
     }
 
     /// Honest marks terminal outcomes end-to-end through `Ui::block`, `turns`
@@ -14066,7 +13986,7 @@ mod tests {
             // row hangs the rest of its target above it first.
             let preview = history
                 .iter()
-                .position(|row| row.starts_with("  └ Completed - C69472 helper report"))
+                .position(|row| row.starts_with(&format!("{}Completed - C69472 helper report", crate::tui::style::glyphs().result_first)))
                 .unwrap_or_else(|| panic!("the answer's preview is not in the cell at {cols} columns: {history:#?}"));
             let body = &history[preview..];
             let said: String = body.iter().map(|row| row.trim()).collect();
@@ -14108,11 +14028,11 @@ mod tests {
         let rows: Vec<String> = cell.lines(120, Duration::ZERO).iter().map(Line::plain).collect();
         assert!(
             rows.iter().any(|row| row
-                == "  └ survey the parser · claude-opus-5-5 · 1m 35s · running in its own tab"),
+                == &format!("{}survey the parser · claude-opus-5-5 · 1m 35s · running in its own tab", crate::tui::style::glyphs().result_first)),
             "the ledger worker's row stands in its spawn cell: {rows:#?}"
         );
         assert!(
-            rows.iter().any(|row| row.starts_with("  └ read the lexer · 3 tool uses · 40s")),
+            rows.iter().any(|row| row.starts_with(&format!("{}read the lexer · 3 tool uses · 40s", crate::tui::style::glyphs().result_first))),
             "the helper of this process keeps its row: {rows:#?}"
         );
     }
@@ -14235,10 +14155,10 @@ mod tests {
         });
         let frame = plain_frame(&finish_tool_frame(&mut ui));
         assert!(!frame.contains("Failed to apply patch"), "{frame}");
-        assert!(!frame.contains('✗'), "{frame}");
-        assert_eq!(frame.matches("✓ Edit ").count(), 2, "{frame}");
-        let edited_at = frame.find("✓ Edit ").unwrap_or_else(|| panic!("{frame}"));
-        let ran_at = frame.find("✓ Run cargo test").unwrap_or_else(|| panic!("{frame}"));
+        assert!(!frame.contains(crate::tui::strings::TOOL_FAILED_RESULT), "{frame}");
+        assert_eq!(frame.matches(&format!("{} Edit(", crate::tui::style::glyphs().tool_done)).count(), 2, "{frame}");
+        let edited_at = frame.find(&format!("{} Edit(", crate::tui::style::glyphs().tool_done)).unwrap_or_else(|| panic!("{frame}"));
+        let ran_at = frame.find(&format!("{} Run(cargo test)", crate::tui::style::glyphs().tool_done)).unwrap_or_else(|| panic!("{frame}"));
         assert!(edited_at < ran_at, "the edits stand before the command that followed them: {frame}");
     }
 
@@ -14277,27 +14197,24 @@ mod tests {
             body: format_tool_result_from_raw("bash", r#"{"stdout": "ok", "stderr": "", "exit_code": 0}"#, false),
         });
         let frame = plain_frame(&finish_tool_frame(&mut ui));
-        assert!(!frame.contains('✗'), "{frame}");
+        assert!(!frame.contains(crate::tui::strings::TOOL_FAILED_RESULT), "{frame}");
         assert!(
-            frame.lines().any(|row| row.starts_with("✓ Edit src/a.rs") && row.trim_end().ends_with("+1 -1")),
+            frame.lines().any(|row| row.starts_with(&format!("{} Edit(src/a.rs)", crate::tui::style::glyphs().tool_done)) && row.trim_end().ends_with("+1 -1")),
             "{frame}"
         );
-        assert!(frame.contains("✓ Run cargo test"), "{frame}");
+        assert!(frame.contains(&format!("{} Run(cargo test)", crate::tui::style::glyphs().tool_done)), "{frame}");
     }
 
     /// Finished helpers no longer occupy the working detail, even while the
     /// parent turn continues. Their identities remain in the turn's history.
     #[test]
-    fn completed_helpers_leave_the_working_line_and_restore_its_tool_detail() {
+    fn completed_helpers_leave_the_working_line_when_their_wave_ends() {
         let mut ui = test_ui();
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1897)));
         ui.set_status_detail(Some("Run cargo test".to_string()));
         ui.set_subagent_progress(vec![running_helper("agent-a", "stage-art", "Read · src/a.rs", 3, 9)]);
         ui.set_subagent_progress(Vec::new());
-        assert_eq!(
-            ui.status.as_ref().expect("working status").details,
-            vec!["Run cargo test".to_string()]
-        );
+        assert!(ui.status.as_ref().expect("working status").details.is_empty());
         ui.set_status_detail(None);
         assert!(ui.status.as_ref().expect("working status").details.is_empty());
 
@@ -14550,24 +14467,22 @@ mod tests {
             is_error: false,
             body: format_tool_result_from_raw("bash", r#"{"stdout": "ok", "stderr": "", "exit_code": 0}"#, false),
         });
-        let label = "── 57s · 3 steps · +2 -2 ";
-        let rule = "─".repeat(ui.width() - label.chars().count());
-        assert_eq!(ui.turn_summary(57, super::TurnEndKind::Completed, &[]).plain(), format!("{label}{rule}"));
+        let expected = format!("{} {} 57s · 3 steps · +2 -2", crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN);
+        assert_eq!(ui.turn_summary(57, super::TurnEndKind::Completed, &[]).plain(), expected);
     }
 
     #[test]
     fn a_turn_without_calls_ends_on_its_time_alone() {
         let ui = test_ui();
         let line = ui.turn_summary(65, super::TurnEndKind::Completed, &[]).plain();
-        assert!(line.starts_with("── 1m 05s ──"), "{line}");
-        assert_eq!(line.chars().count(), ui.width(), "{line}");
+        assert_eq!(line, format!("{} {} 1m 05s", crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN));
     }
 
     /// A check the harness saw pass after the last edit is a row like the
     /// calls' rows (t-48216), `✓ Check <command>   passed after the last
     /// edit`, not a dim note carrying the runtime's sentence.
     #[test]
-    fn a_passed_check_is_a_check_row_not_a_note() {
+    fn a_passed_check_is_named_in_the_turn_end_row() {
         let mut ui = test_ui();
         let ids = BlockIdGen::default();
         ui.block(RenderBlock::System {
@@ -14575,18 +14490,10 @@ mod tests {
             level: runtime::message_stream::SystemLevel::Info,
             text: "Checks passed after the last edit: python3 -m py_compile src/app.py".to_string(),
         });
-        let history: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
-        let row = history
-            .iter()
-            .find(|row| row.starts_with("✓ Check "))
-            .unwrap_or_else(|| panic!("no check row: {history:#?}"));
-        assert!(row.starts_with("✓ Check python3 -m py_compile src/app.py "), "{row}");
-        assert!(row.ends_with(" passed after the last edit"), "{row}");
-        assert_eq!(row.chars().count(), ui.width(), "the result stands at the right edge: {row}");
-        assert!(
-            !history.iter().any(|row| row.contains("Checks passed after the last edit:")),
-            "the runtime's sentence is not on screen: {history:#?}"
-        );
+        assert!(ui.pending_history.is_empty(), "the receipt is held for the turn's end");
+        let row = ui.turn_summary(5, super::TurnEndKind::Completed, &[]).plain();
+        assert_eq!(row, format!("{} {} 5s · {} python3 -m py_compile src/app.py",
+            crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN, crate::tui::strings::VERIFIED_BY));
     }
 
     /// The card asks about the whole command, not its first sixty characters
@@ -14977,12 +14884,12 @@ mod tests {
         let rows: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
         let first = rows
             .iter()
-            .position(|row| row.starts_with(&format!("✓ {}", shown[0])))
+            .position(|row| row.starts_with(&format!("{} {}", crate::tui::style::glyphs().tool_done, shown[0])))
             .unwrap_or_else(|| panic!("no first call row: {rows:#?}"));
         assert!(first > 0 && rows[first - 1].is_empty(), "the run keeps its gap: {rows:#?}");
         for (offset, name) in shown.iter().enumerate().skip(1) {
             assert!(
-                rows[first + offset].starts_with(&format!("✓ {name}")),
+                rows[first + offset].starts_with(&format!("{} {name}", crate::tui::style::glyphs().tool_done)),
                 "no blank row between the calls: {rows:#?}"
             );
         }

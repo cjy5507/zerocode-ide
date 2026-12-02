@@ -644,7 +644,7 @@ pub(crate) fn highlight_code_to_lines_with_level(
 
 #[cfg(test)]
 mod tests {
-    use super::{foreground_style_for_scopes, highlight_code_to_lines, Color};
+    use super::{foreground_style_for_scopes_with_level, highlight_code_to_lines, production_color_level, Color};
 
     fn plain(lines: &[super::Line]) -> Vec<String> {
         lines.iter().map(super::Line::plain).collect()
@@ -664,15 +664,16 @@ mod tests {
 
     /// mocha 는 RGB 테마다 — 팔레트 번호가 아니라 트루컬러가 나가야 한다.
     #[test]
-    fn the_theme_is_true_colour() {
+    fn the_terminal_syntax_theme_draws_in_ansi_slots() {
         let lines = highlight_code_to_lines("fn main() {}\n", "rust");
+        assert!(lines[0].spans.iter().any(|span| span.style.fg.is_some()));
         assert!(
             lines[0]
                 .spans
                 .iter()
                 .filter_map(|span| span.style.fg)
-                .all(|color| matches!(color, Color::Rgb(..))),
-            "catppuccin-mocha is an RGB theme: {:?}",
+                .all(|color| matches!(color, Color::Base(0..=7) | Color::Indexed(0..=15))),
+            "the terminal theme uses terminal slots: {:?}",
             lines[0].spans
         );
     }
@@ -680,13 +681,21 @@ mod tests {
     #[test]
     fn the_active_theme_exposes_table_model_and_path_foregrounds() {
         assert_eq!(
-            foreground_style_for_scopes(&["entity.name.type", "support.type", "variable"])
-                .and_then(|style| style.fg),
+            foreground_style_for_scopes_with_level(
+                &["entity.name.type", "support.type", "variable"],
+                None,
+                production_color_level(None)
+            )
+            .and_then(|style| style.fg),
             Some(Color::Rgb(249, 226, 175))
         );
         assert_eq!(
-            foreground_style_for_scopes(&["string", "markup.underline.link"])
-                .and_then(|style| style.fg),
+            foreground_style_for_scopes_with_level(
+                &["string", "markup.underline.link"],
+                None,
+                production_color_level(None)
+            )
+            .and_then(|style| style.fg),
             Some(Color::Rgb(166, 227, 161))
         );
     }
@@ -716,12 +725,18 @@ mod tests {
     /// 별칭 표 — 원본이 손으로 기운 것들.
     #[test]
     fn patched_aliases_resolve() {
-        for lang in ["golang", "python3", "shell", "csharp", "c-sharp", "cu", "ixx"] {
-            let lines = highlight_code_to_lines("x\n", lang);
-            assert!(
-                lines[0].spans.iter().any(|span| span.style.fg.is_some()),
-                "{lang} should resolve to a syntax"
-            );
+        for (alias, canonical, source) in [
+            ("golang", "go", "package main"),
+            ("python3", "python", "def name():"),
+            ("shell", "bash", "if true; then echo ok; fi"),
+            ("csharp", "c#", "class Example {}"),
+            ("c-sharp", "c#", "class Example {}"),
+            ("cu", "cpp", "int value = 0;"),
+            ("ixx", "cpp", "int value = 0;"),
+        ] {
+            let expected = highlight_code_to_lines(source, canonical);
+            assert!(expected[0].spans.iter().any(|span| span.style.fg.is_some()), "{canonical}");
+            assert_eq!(highlight_code_to_lines(source, alias), expected, "{alias}");
         }
     }
 
@@ -761,36 +776,20 @@ mod tests {
 /// answers a scope list once.
 #[cfg(test)]
 mod scope_style_tests {
-    use super::{foreground_style_for_scopes, HIGHLIGHTERS_BUILT};
+    use super::{foreground_style_for_scopes_with_level, production_color_level, HIGHLIGHTERS_BUILT};
 
     #[test]
     fn a_scope_list_asks_the_theme_once() {
         let scopes = ["markup.heading.scope-style-test", "keyword"];
         let before = HIGHLIGHTERS_BUILT.with(std::cell::Cell::get);
-        let first = foreground_style_for_scopes(&scopes);
+        let level = production_color_level(None);
+        let first = foreground_style_for_scopes_with_level(&scopes, None, level);
         for _ in 0..8 {
-            assert_eq!(foreground_style_for_scopes(&scopes), first);
+            assert_eq!(foreground_style_for_scopes_with_level(&scopes, None, level), first);
         }
         let built = HIGHLIGHTERS_BUILT.with(std::cell::Cell::get) - before;
         assert!(built <= 1, "{built} highlighters were built for one scope list");
     }
 
-    #[test]
-    fn codex_look_leaves_light_theme_syntax_colours_unadjusted() {
-        use crate::tui::palette::{ColorLevel, TerminalPalette};
 
-        let light = TerminalPalette::new((46, 52, 52), (255, 255, 255), ColorLevel::TrueColor);
-        let with_palette = super::highlight_code_to_lines_for_palette(
-            "fn main() {\n    let x = \"hi\";\n}\n",
-            "rust",
-            Some(light),
-        );
-        let ansi16 = TerminalPalette::new((46, 52, 52), (255, 255, 255), ColorLevel::Ansi16);
-        let with_ansi16 = super::highlight_code_to_lines_for_palette(
-            "fn main() {\n    let x = \"hi\";\n}\n",
-            "rust",
-            Some(ansi16),
-        );
-        assert_eq!(with_palette, with_ansi16);
-    }
 }

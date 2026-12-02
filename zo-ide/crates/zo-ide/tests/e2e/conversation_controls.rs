@@ -32,7 +32,7 @@ async fn conversation_controls_reach_the_real_owner_and_survive_a_fork() {
     let (frames, watcher) = watch_frames(&address, &parent).await;
     run.send(b"keep original prompt\r").unwrap();
     run.wait_for("original answer kept", TEST_TIMEOUT);
-    run.wait_for_screen("/find search", 40, TEST_TIMEOUT);
+    run.wait_for_history_row(zo_ide::tui::strings::TURN_DONE_IN, TEST_TIMEOUT);
     let original_path = wait_for_transcript(&layout, "original answer kept", TEST_TIMEOUT);
     wait_for_turn_ends(&frames, 1).await;
     let original = core_types::Session::load_from_path(&original_path).unwrap();

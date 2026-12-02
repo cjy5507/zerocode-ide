@@ -1952,6 +1952,12 @@ fn is_list_item(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::tui::style::glyphs;
+
+    fn first_answer(text: &str) -> String {
+        format!("{}{text}", glyphs().answer)
+    }
+
     use super::super::markdown;
     use super::super::wrap::wrap_line;
     use super::prefixed;
@@ -2049,9 +2055,9 @@ mod tests {
         // A test runs with no terminal palette: the gap row and the message.
         let lines = user_cell("안녕!", 40);
         let plain: Vec<String> = lines.iter().map(Line::plain).collect();
-        assert_eq!(plain, vec![String::new(), "› 안녕!".to_string()]);
+        assert_eq!(plain, vec![String::new(), format!("{}안녕!", glyphs().user)]);
         let marker = &lines[1].spans[0];
-        assert_eq!(marker.text, "› ");
+        assert_eq!(marker.text, glyphs().user);
         assert!(marker.style.bold && marker.style.dim);
     }
 
@@ -2067,12 +2073,12 @@ mod tests {
         let plain = |lines: &[Line]| lines.iter().map(Line::plain).collect::<Vec<_>>();
         assert_eq!(
             plain(&user_cell_for_palette("안녕!", 40, None)),
-            vec![String::new(), "› 안녕!".to_string()]
+            vec![String::new(), format!("{}안녕!", glyphs().user)]
         );
         let terminal = TerminalPalette::new((255, 255, 255), (0, 0, 0), ColorLevel::TrueColor);
         assert_eq!(
             plain(&user_cell_for_palette("안녕!", 40, Some(terminal))),
-            vec![String::new(), String::new(), "› 안녕!".to_string(), String::new()]
+            vec![String::new(), format!("{}안녕!", glyphs().user), String::new()]
         );
     }
 
@@ -2080,7 +2086,7 @@ mod tests {
     fn a_long_user_line_wraps_under_the_two_space_indent() {
         let lines = user_cell("alpha beta gamma delta", 14);
         let plain: Vec<String> = lines.iter().map(Line::plain).collect();
-        assert_eq!(plain[1], "› alpha beta");
+        assert_eq!(plain[1], format!("{}alpha beta", glyphs().user));
         assert_eq!(plain[2], "  gamma delta");
     }
 
@@ -2132,17 +2138,10 @@ mod tests {
             (0, 0, 0),
             ColorLevel::TrueColor,
         );
-        let expected = Some(Color::Rgb(30, 30, 30));
+        let expected = Some(Color::Rgb(15, 15, 15));
         let user = user_cell_for_palette("hello", 40, Some(terminal));
-        // codex history_cell/messages.rs:265-270: the tinted band is ONE
-        // leading blank + body + ONE trailing blank, so the text sits in the
-        // band's vertical center. The first blank is the untinted breathing
-        // gap between cells and stays outside the band.
-        assert_eq!(user[0].style.bg, None, "inter-cell gap stays untinted");
-        assert!(
-            user[1..].iter().all(|line| line.style.bg == expected),
-            "band = blank + body + blank, all tinted"
-        );
+        assert_eq!(user.len(), 3, "one blank row on either side of the message");
+        assert!(user.iter().all(|line| line.style.bg == expected), "the whole band is tinted");
 
         let plan = proposed_plan_cell_for_palette("one step", None, 40, Some(terminal));
         assert_eq!(plan[1].style.bg, None, "plan header stays outside the panel");
@@ -2160,7 +2159,7 @@ mod tests {
             plain,
             vec![
                 "• Updated Plan".to_string(),
-                "  └ (no steps provided)".to_string()
+                format!("{}(no steps provided)", glyphs().result_first)
             ]
         );
     }
@@ -2205,7 +2204,7 @@ mod tests {
 
         stream.push("소개\n");
         let rows = drain(&mut stream, 4);
-        assert_eq!(rows, vec![String::new(), "  자기소개".to_string()]);
+        assert_eq!(rows, vec![String::new(), first_answer("자기소개")]);
         assert!(stream.tail().is_empty());
 
         stream.push("\n- 저는 개발자입니다\n");
@@ -2221,7 +2220,7 @@ mod tests {
         stream.push("alpha beta gamma delta\n");
         let start = Instant::now();
         let first: Vec<String> = stream.tick(start).iter().map(Line::plain).collect();
-        assert_eq!(first, vec![String::new(), "  alpha beta".to_string()]);
+        assert_eq!(first, vec![String::new(), first_answer("alpha beta")]);
         let second: Vec<String> = stream.tick(start).iter().map(Line::plain).collect();
         assert_eq!(second, vec!["  gamma".to_string()]);
         let third: Vec<String> = stream.tick(start).iter().map(Line::plain).collect();
@@ -2250,7 +2249,7 @@ mod tests {
             rows,
             vec![
                 String::new(),
-                "  alpha beta".to_string(),
+                first_answer("alpha beta"),
                 "  gamma".to_string(),
             ]
         );
@@ -2286,7 +2285,7 @@ mod tests {
         let prose = drain(&mut stream, 8);
         assert_eq!(
             prose,
-            vec![String::new(), "  여기 표가 있습니다".to_string()],
+            vec![String::new(), first_answer("여기 표가 있습니다")],
             "prose before the table still commits"
         );
 
@@ -2385,7 +2384,7 @@ mod tests {
         let mut stream = MarkdownStream::answer(40);
         stream.push("one two three");
         let rows: Vec<String> = stream.finish().iter().map(Line::plain).collect();
-        assert_eq!(rows, vec![String::new(), "  one two three".to_string()]);
+        assert_eq!(rows, vec![String::new(), first_answer("one two three")]);
         assert!(stream.finish().is_empty());
     }
 
@@ -2414,22 +2413,22 @@ mod tests {
         let mut stream = MarkdownStream::answer(12).showing_unfinished(true);
         let mut said = Vec::new();
         stream.push("alpha beta ");
-        assert_eq!(frame(&mut stream, &mut said), ["  alpha beta"]);
+        assert_eq!(frame(&mut stream, &mut said), [first_answer("alpha beta").as_str()]);
         stream.push("gamma");
-        assert_eq!(frame(&mut stream, &mut said), ["  alpha beta", "  gamma"]);
+        assert_eq!(frame(&mut stream, &mut said), [first_answer("alpha beta").as_str(), "  gamma"]);
         assert!(said.is_empty(), "nothing is in the scrollback before the newline");
         // A frame with nothing new draws the same rows.
-        assert_eq!(frame(&mut stream, &mut said), ["  alpha beta", "  gamma"]);
+        assert_eq!(frame(&mut stream, &mut said), [first_answer("alpha beta").as_str(), "  gamma"]);
 
         stream.push("\n");
-        assert_eq!(plain_tail(&stream), ["  alpha beta", "  gamma"], "the newline alone moves nothing");
-        assert_eq!(frame(&mut stream, &mut said), ["", "  alpha beta", "  gamma"]);
-        assert_eq!(said, ["", "  alpha beta", "  gamma"], "one frame hands the whole line over");
+        assert_eq!(plain_tail(&stream), [first_answer("alpha beta").as_str(), "  gamma"], "the newline alone moves nothing");
+        assert_eq!(frame(&mut stream, &mut said), ["", first_answer("alpha beta").as_str(), "  gamma"]);
+        assert_eq!(said, ["", first_answer("alpha beta").as_str(), "  gamma"], "one frame hands the whole line over");
         assert!(stream.tail().is_empty());
 
         // The next line stands under it from its first word.
         stream.push("delta");
-        assert_eq!(frame(&mut stream, &mut said), ["", "  alpha beta", "  gamma", "  delta"]);
+        assert_eq!(frame(&mut stream, &mut said), ["", first_answer("alpha beta").as_str(), "  gamma", "  delta"]);
     }
 
     /// An unfinished line stands as it will when its newline lands, whatever
@@ -2551,7 +2550,7 @@ mod tests {
             stream.push(piece);
             so_far.push_str(piece);
             let rows = frame(&mut stream, &mut said);
-            assert!(rows.iter().any(|row| row.trim() == so_far), "{so_far:?} stands as it came: {rows:#?}");
+            assert!(rows.iter().any(|row| row == &first_answer(&so_far)), "{so_far:?} stands as it came: {rows:#?}");
         }
         for (before, line) in [("intro\n\n", "42"), ("> quoted\n", "42"), ("intro\n\n", "    42")] {
             let mut stream = MarkdownStream::answer(40).showing_unfinished(true);
@@ -2851,7 +2850,7 @@ mod tests {
 
         let lines: Vec<String> = stream.finish().iter().map(Line::plain).collect();
 
-        assert_eq!(lines, vec![String::new(), "• They pass.".to_string()]);
+        assert_eq!(lines, vec![String::new(), first_answer("They pass.")]);
     }
 
     /// Anthropic thinking has no heading. It renders like a body — the
@@ -2863,7 +2862,7 @@ mod tests {
         stream.push("Detailed reasoning goes here.\n");
 
         let lines: Vec<String> = stream.finish().iter().map(Line::plain).collect();
-        assert_eq!(lines, vec![String::new(), "• Detailed reasoning goes here.".to_string()]);
+        assert_eq!(lines, vec![String::new(), first_answer("Detailed reasoning goes here.")]);
         assert!(stream.finished_headerless_thinking());
         assert_eq!(
             stream.take_reasoning_transcript().as_deref(),
@@ -2892,7 +2891,7 @@ mod tests {
             lines,
             vec![
                 String::new(),
-                "• Confirming backend JSONL source".to_string()
+                first_answer("Confirming backend JSONL source")
             ]
         );
     }
@@ -2932,7 +2931,7 @@ mod tests {
         let mut stream = MarkdownStream::answer(12);
         stream.push("alpha beta gamma delta\n\nnext one\n");
         let first: Vec<String> = stream.tick(Instant::now()).iter().map(Line::plain).collect();
-        assert_eq!(first, vec![String::new(), "  alpha beta".to_string()]);
+        assert_eq!(first, vec![String::new(), first_answer("alpha beta")]);
         stream.set_width(40);
         let rest = drain(&mut stream, 8);
         assert_eq!(rest, vec![String::new(), "  next one".to_string()]);
@@ -2946,34 +2945,10 @@ mod tests {
         stream.push("alpha beta\n");
         assert_eq!(
             drain(&mut stream, 8),
-            vec![String::new(), "  alpha beta".to_string()]
+            vec![String::new(), first_answer("alpha beta")]
         );
         stream.set_width(60);
         assert!(drain(&mut stream, 8).is_empty());
-    }
-
-    /// 캡처(`codex-tui-v0.149.1-boot-trust.bin`)의 히스토리 1행은 카드
-    /// 윗변이다 — 카드 **앞에 빈 줄이 없다**. 상자는 내용에 맞춰 줄어들고
-    /// (`with_border`), 여백까지 dim 이다.
-    #[test]
-    fn the_boot_card_is_a_rounded_box_sized_to_its_content() {
-        let lines = boot_card("zo", "0.1.0", "claude-opus-5", "high", "/tmp/x", 60);
-        let plain: Vec<String> = lines.iter().map(Line::plain).collect();
-        assert!(plain[0].starts_with('╭') && plain[0].ends_with('╮'));
-        assert!(plain[1].contains(">_ zo (v0.1.0)"));
-        assert!(plain[3].contains("model:     claude-opus-5 high"));
-        assert!(plain[3].contains("/model to change"));
-        assert!(plain[4].contains("directory: /tmp/x"));
-        assert!(plain[5].starts_with('╰') && plain[5].ends_with('╯'));
-        assert_eq!(lines.len(), 6);
-        // 윗변 = 가장 긴 줄 + 2 — 40칸 하한이 없다.
-        let inner = plain[1].chars().count() - 4;
-        assert_eq!(plain[0].chars().count(), inner + 4);
-        assert!(inner < 56, "the card shrank to its content: {inner}");
-        // 빈 행은 dim 한 덩어리다 — codex 처럼 SGR 이 한 번만 나간다.
-        let mut blank = String::new();
-        crate::tui::ansi::write_spans(&lines[2], &mut blank);
-        assert_eq!(blank, format!("\u{1b}[2m│ {} │", " ".repeat(inner)));
     }
 
     #[test]
@@ -2982,7 +2957,7 @@ mod tests {
         let effort = lines
             .iter()
             .flat_map(|line| &line.spans)
-            .find(|span| span.text == "high")
+            .find(|span| span.text.trim() == "high")
             .expect("effort span");
 
         assert_eq!(effort.style.fg, None);
@@ -3326,7 +3301,7 @@ mod tests {
         );
         let rows = prefixed(&lines, 14, &Prefix::bullet(), true);
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-        assert_eq!(plain, ["• • alpha beta", "    gamma", "    delta", "    epsilon"]);
+        assert_eq!(plain, [first_answer("• alpha beta").as_str(), "    gamma", "    delta", "    epsilon"]);
     }
 
     /// A quote keeps its bar on every row it wraps into.
@@ -3335,7 +3310,7 @@ mod tests {
         let lines = markdown::render_wrapped("> quoted words that wrap", None);
         let rows = prefixed(&lines, 14, &Prefix::bullet(), true);
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-        assert_eq!(plain, ["• > quoted", "  > words that", "  > wrap"]);
+        assert_eq!(plain, [first_answer("│ quoted").as_str(), "  │ words that", "  │ wrap"]);
         assert!(
             markdown::render_wrapped("plain words", None)[0].continuation.is_none(),
             "a paragraph has no hanging indent"
@@ -3413,7 +3388,7 @@ mod answer_cell_tests {
     }
 
     #[test]
-    fn an_answer_hangs_two_columns_in_without_a_bullet() {
+    fn only_the_first_answer_row_has_a_mark() {
         let mut stream = MarkdownStream::answer(40);
         stream.push("## 변경 요약\n\n- 하나\n");
         let rows = drain(&mut stream, 8);
@@ -3421,7 +3396,7 @@ mod answer_cell_tests {
             rows,
             vec![
                 String::new(),
-                "  변경 요약".to_string(),
+                format!("{}변경 요약", super::super::style::glyphs().answer),
                 String::new(),
                 "  • 하나".to_string(),
             ]

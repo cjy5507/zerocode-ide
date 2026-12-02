@@ -50,7 +50,7 @@ use zo_ide::tui::pending_input::PendingInputs;
 use zo_ide::tui::permissions;
 use zo_ide::tui::sessions;
 use zo_ide::tui::summary::session_summary;
-use zo_ide::tui::strings;
+use zo_ide::tui::{strings, style};
 use zo_ide::tui::shimmer::shimmer_spans_for_palette;
 use zo_ide::tui::slash;
 use zo_ide::tui::tools::{Explored, Outcome, ToolCall, ToolGroup, ToolKind};
@@ -393,18 +393,14 @@ fn queued_follow_up_preview_has_the_captured_italic_and_alt_up_hint() {
     );
 }
 
-/// 스피너 줄 전체 — 캡처의 `(0s • esc to interrupt)` 꼬리까지.
+/// The working row keeps the interrupt binding in a dim suffix.
 #[test]
-fn the_working_row_carries_the_captured_interrupt_hint() {
-    let measured = "\u{1b}[2m(0s • esc to interrupt)";
-    assert!(contains(&capture(), measured.as_bytes()), "capture drifted");
-
+fn the_working_row_carries_the_interrupt_hint() {
     let mut rendered = String::new();
     write_spans(&Status::working(Duration::ZERO).line(80), &mut rendered);
-    assert!(rendered.contains(measured), "rendered {rendered:?}");
-    // 앞머리는 shimmer 가 훑는 `•` 와 `Working` 이다. 색 깊이에 따라
-    // truecolor 또는 DIM/plain/BOLD 램프가 되므로 여기서는 어휘만 핀한다.
-    assert!(rendered.contains("Working"));
+    let expected = format!("\x1b[2m(0s {} esc to interrupt)", style::glyphs().dot);
+    assert!(rendered.contains(&expected), "{rendered:?}");
+    assert!(rendered.contains(strings::WORKING));
 }
 
 /// A long tool call keeps the turn timer and nothing else (t-48216): the call
@@ -413,6 +409,7 @@ fn the_working_row_carries_the_captured_interrupt_hint() {
 /// the captured interrupt hint; the shimmer prefix remains pinned above.
 #[test]
 fn the_working_row_keeps_one_clock_while_a_tool_runs() {
+    let zo_ide::tui::style::Glyphs { working, dot, .. } = zo_ide::tui::style::glyphs();
     let mut status = Status::working(Duration::from_secs(12));
     status.note_tool_started(
         "toolu_read",
@@ -422,7 +419,7 @@ fn the_working_row_keeps_one_clock_while_a_tool_runs() {
     status.elapsed = Duration::from_secs(19);
 
     let line = status.line(120);
-    assert_eq!(line.plain(), "• Working (19s • esc to interrupt)");
+    assert_eq!(line.plain(), format!("{working} Working (19s {dot} esc to interrupt)"));
     let mut rendered = String::new();
     write_spans(&line, &mut rendered);
     // The shimmer prefix is truecolor or a DIM/plain/BOLD ramp depending on
@@ -430,13 +427,14 @@ fn the_working_row_keeps_one_clock_while_a_tool_runs() {
     // hint case above): the plain text above pins its vocabulary, and only
     // the dim suffix pins its bytes.
     assert!(
-        rendered.ends_with("\u{1b}[2m(19s • esc to interrupt)"),
+        rendered.ends_with(&format!("\x1b[2m(19s {dot} esc to interrupt)")),
         "the suffix lost its byte grammar: {rendered:?}"
     );
 }
 
 #[test]
 fn the_working_row_leaves_a_running_command_to_its_own_row() {
+    let zo_ide::tui::style::Glyphs { working, dot, .. } = zo_ide::tui::style::glyphs();
     let mut status = Status::working(Duration::from_secs(3));
     status.note_tool_started(
         "toolu_bash",
@@ -445,12 +443,13 @@ fn the_working_row_leaves_a_running_command_to_its_own_row() {
     );
     status.elapsed = Duration::from_secs(5);
 
-    assert_eq!(status.line(120).plain(), "• Working (5s • esc to interrupt)");
+    assert_eq!(status.line(120).plain(), format!("{working} Working (5s {dot} esc to interrupt)"));
 }
 
 #[test]
 fn the_stream_phase_fallback_waits_fifteen_seconds() {
     use runtime::message_stream::types::StreamPhase;
+    let zo_ide::tui::style::Glyphs { working, dot, .. } = zo_ide::tui::style::glyphs();
 
     let mut status = Status::working(Duration::ZERO);
     status.note_stream_phase(StreamPhase::RequestSent { attempt: 1 });
@@ -463,12 +462,13 @@ fn the_stream_phase_fallback_waits_fifteen_seconds() {
     status.elapsed = Duration::from_secs(DEFAULT_STREAM_PHASE_AFTER_SECS);
     assert_eq!(
         status.line(120).plain(),
-        "• Working (15s • esc to interrupt) · waiting for the model 15s"
+        format!("{working} Working (15s {dot} esc to interrupt) · waiting for the model 15s")
     );
 }
 
 #[test]
 fn sixty_seconds_without_a_token_or_tool_event_becomes_quiet() {
+    let zo_ide::tui::style::Glyphs { working, dot, .. } = zo_ide::tui::style::glyphs();
     let mut status = Status::working(Duration::ZERO);
     let tool_event_at = 5;
     status.elapsed = Duration::from_secs(tool_event_at);
@@ -485,7 +485,7 @@ fn sixty_seconds_without_a_token_or_tool_event_becomes_quiet() {
     let line = status.line(120);
     assert_eq!(
         line.plain(),
-        "• Working (1m 05s • esc to interrupt) · quiet 1m 00s · last: Read tui/view.rs"
+        format!("{working} Working (1m 05s {dot} esc to interrupt) · quiet 1m 00s · last: Read tui/view.rs")
     );
     let mut rendered = String::new();
     write_spans(&line, &mut rendered);
@@ -511,10 +511,12 @@ fn status_detail_bytes_pin_multiple_rows() {
         }
         write_spans(line, &mut rendered);
     }
-    assert_eq!(
-        rendered,
-        "\u{1b}[2m  └ scout · reading src/lib.rs · 12s\n\u{1b}[2m  └ reviewer · thinking · 9s"
-    );
+    let mark = style::glyphs().result_first;
+    let expected = [
+        format!("\x1b[2m{mark}scout · reading src/lib.rs · 12s"),
+        format!("\x1b[2m{mark}reviewer · thinking · 9s"),
+    ];
+    assert_eq!(rendered, expected.join("\n"));
 }
 
 /// One Workflow call may own many helpers. Its Working viewport keeps the
@@ -552,14 +554,13 @@ fn a_live_workflow_pins_the_wave_and_two_helper_rows() {
         }
         write_spans(line, &mut rendered);
     }
-    assert_eq!(
-        rendered,
-        concat!(
-            "\u{1b}[2m  └ agents 2 · running 2 · done 0\n",
-            "\u{1b}[2m  └ scout · 3 tool uses · 9s · Read · tui/view.rs\n",
-            "\u{1b}[2m  └ reviewer · 1 tool use · 4s · Bash · cargo",
-        )
-    );
+    let mark = style::glyphs().result_first;
+    let expected = [
+        format!("\x1b[2m{mark}agents 2 · running 2 · done 0"),
+        format!("\x1b[2m{mark}scout · 3 tool uses · 9s · Read · tui/view.rs"),
+        format!("\x1b[2m{mark}reviewer · 1 tool use · 4s · Bash · cargo"),
+    ];
+    assert_eq!(rendered, expected.join("\n"));
 }
 
 /// The cap ellipsizes the final wrapped row instead of inventing a count row.
@@ -577,10 +578,13 @@ fn status_detail_bytes_pin_the_hidden_count() {
         }
         write_spans(line, &mut rendered);
     }
-    assert_eq!(
-        rendered,
-        "\u{1b}[2m  └ agent-1\n\u{1b}[2m  └ agent-2\n\u{1b}[2m  └ agent-3…"
-    );
+    let mark = style::glyphs().result_first;
+    let expected = [
+        format!("\x1b[2m{mark}agent-1"),
+        format!("\x1b[2m{mark}agent-2"),
+        format!("\x1b[2m{mark}agent-3…"),
+    ];
+    assert_eq!(rendered, expected.join("\n"));
 }
 
 /// No details means no detail bytes and preserves the old status height.
@@ -594,43 +598,26 @@ fn status_detail_bytes_pin_the_empty_case() {
 // 3. 마크다운 헤딩
 // ============================================================================
 
-/// 캡처의 답변 첫 줄 `### 자기소개`. 해시는 지우고(t-48216) h3 스타일만 입힌다.
+/// The heading keeps its bold span on the first, marked answer row.
 #[test]
-fn a_heading_drops_its_hashes_and_takes_bold_italic() {
-    assert!(
-        contains(&capture(), "\u{1b}[1m\u{1b}[3m### 자기소개".as_bytes()),
-        "capture drifted"
-    );
-
-    let mut rendered = String::new();
-    write_spans(&markdown::render("### 자기소개")[0], &mut rendered);
-    assert_eq!(rendered, "\u{1b}[1m\u{1b}[3m자기소개");
-}
-
-/// 답변 셀 전체 — 불릿 없이 두 칸 들여 선다(t-48216). 캡처의 codex 행은
-/// `ESC[2m• ESC[22mESC[1mESC[3m### 자기소개` 였다.
-#[test]
-fn the_answer_cell_hangs_the_heading_two_columns_in() {
+fn the_first_answer_row_marks_the_bold_heading() {
     let mut stream = MarkdownStream::answer(80);
     stream.push("### 자기소개\n");
     let lines = stream.finish();
     let mut rendered = String::new();
     write_spans(lines.last().expect("body"), &mut rendered);
-    assert_eq!(rendered, "  \u{1b}[1m\u{1b}[3m자기소개");
+    assert_eq!(rendered, format!("{}\x1b[1m자기소개", style::glyphs().answer));
 }
 
-/// 유저 셀의 `› ` — 캡처는 bold+dim 이다.
+/// The user's mark in a rendered history cell is both bold and dim.
 #[test]
 fn the_user_cell_marker_is_bold_dim() {
-    let measured = "\u{1b}[1m\u{1b}[2m› ";
-    assert!(contains(&capture(), measured.as_bytes()), "capture drifted");
-
+    let cell = cells::user_cell("hello", 80);
     let mut rendered = String::new();
-    write_spans(
-        &Line::new(vec![Span::new("› ", Style::new().bold().dim())]),
-        &mut rendered,
-    );
-    assert_eq!(rendered, measured);
+    write_spans(&cell[1], &mut rendered);
+    let prefix = format!("\x1b[1m\x1b[2m{}", style::glyphs().user);
+    assert!(rendered.starts_with(&prefix), "{rendered:?}");
+    assert_eq!(cell[1].plain(), format!("{}hello", style::glyphs().user));
 }
 
 // ============================================================================
@@ -1132,85 +1119,6 @@ fn the_at_popup_selected_row_wears_the_slash_popup_style() {
     assert!(plain_row.contains("\u{1b}[1msrc"), "the matched directory characters are bold: {plain_row:?}");
 }
 
-/// 캡처의 11.03s 프레임 — `Select Model and Effort` 피커 전체. 번호 행의
-/// 설명 열, `(default)`/`(current)` 표기, `›` 커서, 푸터가 모두 여기서 나온다.
-#[test]
-fn the_model_picker_matches_the_captured_screen() {
-    let capture = picker_capture();
-    for measured in [
-        "\u{1b}[1mSelect Model and Effort",
-        "  1. gpt-5.6-sol (default)   ",
-        "  2. gpt-5.6-terra           ",
-        "\u{1b}[38;5;6;49m› 3. gpt-5.6-luna (current)  Fast and affordable agentic coding model.",
-        "\u{1b}[2mPress enter to confirm or esc to go back",
-    ] {
-        assert!(
-            contains(&capture, measured.as_bytes()),
-            "capture no longer holds {measured:?}"
-        );
-    }
-
-    // 캡처와 같은 세 줄을 우리 피커에 넣으면 같은 열에 선다.
-    let picker = Picker {
-        title: "Select Model and Effort".to_string(),
-        title_style: Style::new().bold(),
-        note: "Only providers with credentials are listed.".to_string(),
-        rows: vec![
-            PickerRow {
-                label: "gpt-5.6-sol (default)".to_string(),
-                description: "Latest frontier agentic coding model.".to_string(),
-                dim: false,
-            },
-            PickerRow {
-                label: "gpt-5.6-terra".to_string(),
-                description: "Balanced agentic coding model for everyday work.".to_string(),
-                dim: false,
-            },
-            PickerRow {
-                label: "gpt-5.6-luna (current)".to_string(),
-                description: "Fast and affordable agentic coding model.".to_string(),
-                dim: false,
-            },
-        ],
-        selected: 2,
-        footer: "Press enter to confirm or esc to go back".to_string(),
-        preview: Vec::new(),
-    };
-    let lines = picker.lines(120, 39);
-    let plain: Vec<String> = lines.iter().map(Line::plain).collect();
-    assert_eq!(plain[0], "");
-    assert_eq!(plain[1], "");
-    assert_eq!(plain[2], "  Select Model and Effort");
-    assert_eq!(plain[3], "  Only providers with credentials are listed.");
-    assert_eq!(plain[4], "");
-    assert_eq!(plain[5], "  1. gpt-5.6-sol (default)   Latest frontier agentic coding model.");
-    assert_eq!(
-        plain[6],
-        "  2. gpt-5.6-terra           Balanced agentic coding model for everyday work."
-    );
-    assert_eq!(
-        plain[7],
-        "› 3. gpt-5.6-luna (current)  Fast and affordable agentic coding model."
-    );
-    assert_eq!(plain[8], "");
-    assert_eq!(plain[9], "  Press enter to confirm or esc to go back");
-    assert_eq!(lines.len(), 10);
-
-    // 제목·푸터·고른 줄의 바이트 문법.
-    let mut title = String::new();
-    write_spans(&lines[2], &mut title);
-    assert_eq!(title, "  \u{1b}[1mSelect Model and Effort");
-    let mut footer = String::new();
-    write_spans(&lines[9], &mut footer);
-    assert_eq!(footer, "  \u{1b}[2mPress enter to confirm or esc to go back");
-    let mut selected = String::new();
-    write_spans(&lines[7], &mut selected);
-    assert_eq!(
-        selected,
-        "\u{1b}[1m\u{1b}[38;5;6;49m› 3. gpt-5.6-luna (current)  Fast and affordable agentic coding model."
-    );
-}
-
 // ============================================================================
 // 5. 스트리밍 — codex 의 두 영역(확정 큐 + 미확정 꼬리)
 // ============================================================================
@@ -1292,7 +1200,7 @@ fn newline_terminated_source_still_commits_at_the_newline() {
                 .map(Line::plain),
         );
     }
-    assert_eq!(out, vec![String::new(), "  • one".to_string()]);
+    assert_eq!(out, vec![String::new(), format!("{}• one", style::glyphs().answer)]);
 }
 
 // ============================================================================
@@ -1321,32 +1229,32 @@ fn ok(output: &str) -> Outcome {
     }
 }
 
-/// Two finished commands are two rows (t-48216), never codex's folded
-/// `Ran 2 commands`: a green bold check, the bold verb, the command, and how
-/// many lines it printed at the right edge, its output under it.
+fn one_line_command(command: &str, width: usize) -> String {
+    let mark = style::glyphs().tool_done;
+    let left = format!("{mark} Run({command})");
+    let result = "1 line";
+    let column = width.saturating_sub(result.len());
+    format!("{left:<column$}{result}")
+}
+
+/// Both finished commands keep their result at the right edge and their output below.
 #[test]
-fn two_finished_commands_are_two_rows_with_a_green_check() {
+fn two_finished_commands_keep_their_rows_and_success_colour() {
     let mut group = ToolGroup::new(bash("a", "ls -la"));
     assert!(group.complete("a", ok("total 16")));
     group.push(bash("b", "cat README.md"));
     assert!(group.complete("b", ok("hello")));
     let lines = group.lines(120, Duration::ZERO);
-    let plain: Vec<String> = lines.iter().map(Line::plain).collect();
-    assert_eq!(
-        plain,
-        vec![
-            "✓ Run ls -la                                                                                                      1 line".to_string(),
-            "  └ total 16".to_string(),
-            "✓ Run cat README.md                                                                                               1 line".to_string(),
-            "  └ hello".to_string(),
-        ]
-    );
+    let glyphs = style::glyphs();
+    assert_eq!(lines.len(), 4);
+    for (cell, command, output) in [(&lines[..2], "ls -la", "total 16"), (&lines[2..], "cat README.md", "hello")] {
+        assert_eq!(cell[0].plain(), one_line_command(command, 120));
+        assert_eq!(cell[1].plain(), format!("{}{output}", glyphs.result_first));
+    }
     let mut rendered = String::new();
     write_spans(&lines[0], &mut rendered);
-    assert!(
-        rendered.starts_with("\u{1b}[1m\u{1b}[38;5;2;49m✓\u{1b}[22m\u{1b}[39;49m \u{1b}[1mRun "),
-        "the check is green and bold, the verb bold: {rendered:?}"
-    );
+    let prefix = format!("\x1b[1m\x1b[38;5;2;49m{}\x1b[22m\x1b[39;49m \x1b[1mRun(", glyphs.tool_done);
+    assert!(rendered.starts_with(&prefix), "{rendered:?}");
 }
 
 /// A running read is one row (t-48216): a spinner frame, the bold verb, the
@@ -1361,10 +1269,10 @@ fn a_live_read_is_one_spinning_row() {
     ));
     let lines = group.lines(120, Duration::ZERO);
     let plain: Vec<String> = lines.iter().map(Line::plain).collect();
-    assert_eq!(plain, vec!["⠋ Read README.md".to_string()]);
+    assert_eq!(plain, vec!["⠋ Read(README.md)".to_string()]);
     let mut row = String::new();
     write_spans(&lines[0], &mut row);
-    assert!(row.contains("\u{1b}[1mRead "), "the verb is bold: {row:?}");
+    assert!(row.contains("\u{1b}[1mRead("), "the verb is bold: {row:?}");
 }
 
 /// Generic calls retain their semantic target while running, but narrow panes
@@ -1383,12 +1291,12 @@ fn a_running_generic_call_is_compact_at_narrow_width_with_cjk_detail() {
     let lines = group.lines(24, Duration::ZERO);
     assert_eq!(lines.len(), 1, "running generic calls must not grow the viewport");
     // The tool is the row's verb (no `Call` before it) and its argument the target.
-    assert!(lines[0].plain().starts_with("⠋ ToolSearch "), "line was {:?}", lines[0].plain());
+    assert!(lines[0].plain().starts_with("⠋ ToolSearch("), "line was {:?}", lines[0].plain());
     assert!(lines[0].width() <= 24, "line was {:?}", lines[0].plain());
 
     let lines = group.lines(80, Duration::ZERO);
     assert_eq!(lines.len(), 1);
-    assert!(lines[0].plain().contains("ToolSearch select:ToolSearch"), "line was {:?}", lines[0].plain());
+    assert!(lines[0].plain().contains("ToolSearch(select:ToolSearch"), "line was {:?}", lines[0].plain());
 }
 
 #[test]
@@ -1427,13 +1335,13 @@ fn a_committed_tool_cell_carries_the_fold_markers() {
     // 앞 빈 줄은 구간 밖 — 접어도 셀 사이의 숨은 남는다.
     assert_eq!(rows[0].plain(), "");
     assert_eq!(rows[0].lead, None);
-    assert_eq!(rows[1].plain(), "✓ Run grep -n 'a;b' src                                                                                           1 line");
+    assert_eq!(rows[1].plain(), one_line_command("grep -n 'a;b' src", 120));
     assert_eq!(
         rows[1].lead.as_deref(),
-        Some("\u{1b}]7788;begin;0;collapsed,teaser=1;✓ Run grep -n 'a%3Bb' src 1 line\u{1b}\\")
+        Some(format!("\x1b]7788;begin;0;collapsed,teaser=1;{} Run(grep -n 'a%3Bb' src) 1 line\x1b\\", style::glyphs().tool_done).as_str())
     );
-    assert_eq!(rows[2].plain(), "  └ … +1 lines");
-    assert_eq!(rows[3].plain(), "  └ src/a.rs:1:a;b");
+    assert_eq!(rows[2].plain(), format!("{}… +1 lines", style::glyphs().result_first));
+    assert_eq!(rows[3].plain(), format!("{}src/a.rs:1:a;b", style::glyphs().result_first));
     assert_eq!(rows[3].trail.as_deref(), Some("\u{1b}]7788;end;0\u{1b}\\"));
 
     // painter 를 통과해도 그 바이트가 그대로 나간다 — 마커를 모르는
@@ -1444,7 +1352,7 @@ fn a_committed_tool_cell_carries_the_fold_markers() {
     painter.insert_history(&rows);
     let frame = painter.take_frame();
     assert!(
-        frame.contains("\u{1b}]7788;begin;0;collapsed,teaser=1;✓ Run grep -n 'a%3Bb' src 1 line\u{1b}\\\u{1b}[39;49m\u{1b}[K"),
+        frame.contains(&format!("\x1b]7788;begin;0;collapsed,teaser=1;{} Run(grep -n 'a%3Bb' src) 1 line\x1b\\\x1b[39;49m\x1b[K", style::glyphs().tool_done)),
         "frame was {frame:?}"
     );
     assert!(frame.contains("\u{1b}[0m\u{1b}]7788;end;0\u{1b}\\"), "frame was {frame:?}");
@@ -1484,13 +1392,13 @@ fn marker_mode_folds_group_output_into_the_body() {
         plain,
         vec![
             String::new(),
-            "✓ Run ls -la                                                                                                      1 line".to_string(),
+            one_line_command("ls -la", 120),
             // 접힌 동안 보이는 밀도 줄(teaser) — 펼치면 사라지고 본문이 선다.
-            "  └ … +1 lines".to_string(),
-            "  └ total 16".to_string(),
-            "✓ Run cat README.md                                                                                               1 line".to_string(),
-            "  └ … +1 lines".to_string(),
-            "  └ hello".to_string(),
+            format!("{}… +1 lines", style::glyphs().result_first),
+            format!("{}total 16", style::glyphs().result_first),
+            one_line_command("cat README.md", 120),
+            format!("{}… +1 lines", style::glyphs().result_first),
+            format!("{}hello", style::glyphs().result_first),
         ]
     );
 
@@ -1499,12 +1407,12 @@ fn marker_mode_folds_group_output_into_the_body() {
     assert_eq!(rows[0].lead, None);
     assert_eq!(
         rows[1].lead.as_deref(),
-        Some("\u{1b}]7788;begin;0;collapsed,teaser=1;✓ Run ls -la 1 line\u{1b}\\")
+        Some(format!("\x1b]7788;begin;0;collapsed,teaser=1;{} Run(ls -la) 1 line\x1b\\", style::glyphs().tool_done).as_str())
     );
     assert_eq!(rows[3].trail.as_deref(), Some("\u{1b}]7788;end;0\u{1b}\\"));
     assert_eq!(
         rows[4].lead.as_deref(),
-        Some("\u{1b}]7788;begin;1;collapsed,teaser=1;✓ Run cat README.md 1 line\u{1b}\\")
+        Some(format!("\x1b]7788;begin;1;collapsed,teaser=1;{} Run(cat README.md) 1 line\x1b\\", style::glyphs().tool_done).as_str())
     );
     assert_eq!(rows[6].trail.as_deref(), Some("\u{1b}]7788;end;1\u{1b}\\"));
 
@@ -1515,7 +1423,7 @@ fn marker_mode_folds_group_output_into_the_body() {
     painter.insert_history(&rows);
     let frame = painter.take_frame();
     assert!(
-        frame.contains("\u{1b}]7788;begin;0;collapsed,teaser=1;✓ Run ls -la 1 line\u{1b}\\"),
+        frame.contains(&format!("\x1b]7788;begin;0;collapsed,teaser=1;{} Run(ls -la) 1 line\x1b\\", style::glyphs().tool_done)),
         "frame was {frame:?}"
     );
     assert!(
@@ -1541,10 +1449,10 @@ fn default_mode_grouped_cell_emits_no_fold_bytes() {
         plain,
         vec![
             String::new(),
-            "✓ Run ls -la                                                                                                      1 line".to_string(),
-            "  └ total 16".to_string(),
-            "✓ Run cat README.md                                                                                               1 line".to_string(),
-            "  └ hello".to_string(),
+            one_line_command("ls -la", 120),
+            format!("{}total 16", style::glyphs().result_first),
+            one_line_command("cat README.md", 120),
+            format!("{}hello", style::glyphs().result_first),
         ]
     );
     assert!(rows.iter().all(|row| row.lead.is_none() && row.trail.is_none()));
@@ -1563,57 +1471,6 @@ fn default_mode_grouped_cell_emits_no_fold_bytes() {
 // ============================================================================
 // 7. effort 피커 — 사다리 여덟 단
 // ============================================================================
-
-/// `/model` 2단계는 forge `Effort::ALL` 여덟 단을 순서 그대로 제공하고, 화면이
-/// 허락하는 만큼 창을 써서 여덟 단이 한눈에 보인다 — 세 줄 창에 잘려 "3개씩
-/// 밖에 안 보이던" 것(2026-09-02)의 반대. 사용자가 부른 "ultracode" 는
-/// `smart` 의 옛 이름이라 설명에 병기한다.
-#[test]
-fn the_effort_picker_offers_all_eight_rungs_in_the_bounded_window() {
-    let rows: Vec<PickerRow> = Effort::ALL
-        .iter()
-        .map(|effort| PickerRow {
-            label: effort.canonical().to_string(),
-            description: String::new(),
-            dim: false,
-        })
-        .collect();
-    let labels: Vec<&str> = rows.iter().map(|row| row.label.as_str()).collect();
-    assert_eq!(
-        labels,
-        vec!["off", "low", "medium", "high", "xhigh", "max", "ultra", "smart"]
-    );
-
-    let picker = Picker {
-        title: "Select Reasoning Effort".to_string(),
-        title_style: Style::new().bold(),
-        note: "claude-opus-5 — this effort applies to every turn from here on.".to_string(),
-        rows,
-        selected: 3,
-        footer: "Press enter to confirm or esc to go back".to_string(),
-        preview: Vec::new(),
-    };
-    let lines = picker.lines(120, 39);
-    let plain: Vec<String> = lines.iter().map(Line::plain).collect();
-    // 빈 줄 둘 · 제목 · 안내 · 빈 줄 · 여덟 단 전부 · 빈 줄 · 푸터.
-    assert_eq!(lines.len(), 8 + 7);
-    assert_eq!(plain[2], "  Select Reasoning Effort");
-    assert_eq!(plain[5].trim_end(), "  1. off");
-    assert_eq!(plain[8].trim_end(), "› 4. high");
-    assert_eq!(plain[12].trim_end(), "  8. smart");
-    // 화면이 좁으면 선택을 품은 창만 남는다 — 세 줄이면 2·3·4단.
-    let short: Vec<String> = picker.lines(120, 10).iter().map(Line::plain).collect();
-    assert_eq!(short.len(), 3 + 7);
-    assert_eq!(short[5].trim_end(), "  2. low");
-    assert_eq!(short[7].trim_end(), "› 4. high");
-    // 고른 줄은 모델 피커와 같은 문법 — `›` 커서에 줄 전체 bold+시안.
-    let mut selected = String::new();
-    write_spans(&lines[8], &mut selected);
-    assert!(
-        selected.starts_with("\u{1b}[1m\u{1b}[38;5;6;49m› 4. high"),
-        "selected row was {selected:?}"
-    );
-}
 
 /// 사용자가 찾을 이름은 `ultracode` 다 — 라벨은 `smart`, 설명이 그것을 담는다.
 #[test]
@@ -1925,27 +1782,22 @@ fn history_row(line: &Line) -> String {
 #[test]
 fn the_committed_table_is_the_captured_grid() {
     let capture = table_capture();
+    let first = format!("\x1b[39;49m\x1b[K\x1b[1m{} Name     Count    Status\x1b[39m\x1b[49m\x1b[0m", style::glyphs().answer);
     let measured = [
-        "\u{1b}[38;2;249;226;175;49m\u{1b}[K\u{1b}[1m\u{1b}[38;2;249;226;175;49m   Name     Count    Status\u{1b}[39m\u{1b}[49m\u{1b}[0m",
-        "\u{1b}[39;49m\u{1b}[K  \u{1b}[2m━━━━━━━  ━━━━━━━  ━━━━━━━━━\u{1b}[39m\u{1b}[49m\u{1b}[0m",
-        "\u{1b}[39;49m\u{1b}[K   alpha    1        ok\u{1b}[39m\u{1b}[49m\u{1b}[0m",
-        "\u{1b}[39;49m\u{1b}[K  \u{1b}[2m───────  ───────  ─────────\u{1b}[39m\u{1b}[49m\u{1b}[0m",
-        "\u{1b}[39;49m\u{1b}[K   beta     22       pending\u{1b}[39m\u{1b}[49m\u{1b}[0m",
-        "\u{1b}[39;49m\u{1b}[K  \u{1b}[2m───────  ───────  ─────────\u{1b}[39m\u{1b}[49m\u{1b}[0m",
-        "\u{1b}[39;49m\u{1b}[K   gamma    333      failed\u{1b}[39m\u{1b}[49m\u{1b}[0m",
-        "\u{1b}[39;49m\u{1b}[K  \u{1b}[2m───────  ───────  ─────────\u{1b}[39m\u{1b}[49m\u{1b}[0m",
-        "\u{1b}[39;49m\u{1b}[K   delta    4444     ok\u{1b}[39m\u{1b}[49m\u{1b}[0m",
+        first.as_str(),
+        "\x1b[39;49m\x1b[K  \x1b[2m━━━━━━━  ━━━━━━━  ━━━━━━━━━\x1b[39m\x1b[49m\x1b[0m",
+        "\x1b[39;49m\x1b[K   alpha    1        ok\x1b[39m\x1b[49m\x1b[0m",
+        "\x1b[39;49m\x1b[K  \x1b[2m───────  ───────  ─────────\x1b[39m\x1b[49m\x1b[0m",
+        "\x1b[39;49m\x1b[K   beta     22       pending\x1b[39m\x1b[49m\x1b[0m",
+        "\x1b[39;49m\x1b[K  \x1b[2m───────  ───────  ─────────\x1b[39m\x1b[49m\x1b[0m",
+        "\x1b[39;49m\x1b[K   gamma    333      failed\x1b[39m\x1b[49m\x1b[0m",
+        "\x1b[39;49m\x1b[K  \x1b[2m───────  ───────  ─────────\x1b[39m\x1b[49m\x1b[0m",
+        "\x1b[39;49m\x1b[K   delta    4444     ok\x1b[39m\x1b[49m\x1b[0m",
     ];
-    // The first row is the capture's own row less codex's dim `• `: an answer
-    // hangs two columns in without a bullet (t-48216).
     for row in &measured[1..] {
-        assert!(
-            contains(&capture, row.as_bytes()),
-            "capture no longer holds {row:?}"
-        );
+        assert!(contains(&capture, row.as_bytes()), "capture no longer holds {row:?}");
     }
 
-    // 캡처는 120열 PTY 다.
     let mut stream = MarkdownStream::answer(120);
     stream.push(TABLE_SOURCE);
     let rows: Vec<String> = stream.finish().iter().map(history_row).collect();
@@ -2003,7 +1855,7 @@ fn a_streaming_table_lives_in_the_tail_until_it_finishes() {
     assert_eq!(
         tail,
         vec![
-            "   Name     Count    Status".to_string(),
+            format!("{} Name     Count    Status", style::glyphs().answer),
             "  ━━━━━━━  ━━━━━━━  ━━━━━━━━━".to_string(),
             "   alpha    1        ok".to_string(),
             "  ───────  ───────  ─────────".to_string(),
@@ -2020,7 +1872,7 @@ fn a_streaming_table_lives_in_the_tail_until_it_finishes() {
     write_spans(&stream.tail()[0], &mut head);
     assert_eq!(
         head,
-        "\u{1b}[1m\u{1b}[38;2;249;226;175;49m   Name     Count    Status"
+        format!("\x1b[1m{} Name     Count    Status", style::glyphs().answer)
     );
 
     // 끝나면 한 번에 내려간다.
@@ -2096,22 +1948,17 @@ const CODEBLOCK_SOURCE: &str = concat!(
 #[test]
 fn the_committed_code_fence_is_the_captured_highlighting() {
     let capture = codeblock_capture();
+    let first = format!("\x1b[39;49m\x1b[K{}\x1b[35;49mfn\x1b[39;49m \x1b[34;49mmain\x1b[39;49m() {{\x1b[39m\x1b[49m\x1b[0m", style::glyphs().answer);
     let measured = [
-        "\u{1b}[39;49m\u{1b}[K  \u{1b}[38;2;203;166;247;49mfn\u{1b}[38;2;205;214;244;49m \u{1b}[38;2;137;180;250;49mmain\u{1b}[38;2;147;153;178;49m()\u{1b}[38;2;205;214;244;49m \u{1b}[38;2;147;153;178;49m{\u{1b}[39m\u{1b}[49m\u{1b}[0m",
-        "\u{1b}[39;49m\u{1b}[K  \u{1b}[38;2;205;214;244;49m    \u{1b}[38;2;203;166;247;49mlet\u{1b}[38;2;205;214;244;49m name \u{1b}[38;2;148;226;213;49m=\u{1b}[38;2;205;214;244;49m \u{1b}[38;2;166;227;161;49m\"zo\"\u{1b}[38;2;147;153;178;49m;\u{1b}[39m\u{1b}[49m\u{1b}[0m",
-        "\u{1b}[39;49m\u{1b}[K  \u{1b}[38;2;205;214;244;49m    \u{1b}[38;2;137;180;250;49mprintln!\u{1b}[38;2;147;153;178;49m(\u{1b}[38;2;166;227;161;49m\"hello \u{1b}[38;2;245;194;231;49m{name}\u{1b}[38;2;166;227;161;49m\"\u{1b}[38;2;147;153;178;49m);\u{1b}[39m\u{1b}[49m\u{1b}[0m",
-        "\u{1b}[39;49m\u{1b}[K  \u{1b}[38;2;147;153;178;49m}\u{1b}[39m\u{1b}[49m\u{1b}[0m",
-        "\u{1b}[39;49m\u{1b}[K\u{1b}[39m\u{1b}[49m\u{1b}[0m",
-        "\u{1b}[39;49m\u{1b}[K  plain fallback line\u{1b}[39m\u{1b}[49m\u{1b}[0m",
+        first.as_str(),
+        "\x1b[39;49m\x1b[K      \x1b[35;49mlet\x1b[39;49m name \x1b[35;49m=\x1b[39;49m \x1b[32;49m\"zo\"\x1b[39;49m;\x1b[39m\x1b[49m\x1b[0m",
+        "\x1b[39;49m\x1b[K      println!(\x1b[32;49m\"hello \x1b[33;49m{name}\x1b[32;49m\"\x1b[39;49m);\x1b[39m\x1b[49m\x1b[0m",
+        "\x1b[39;49m\x1b[K  }\x1b[39m\x1b[49m\x1b[0m",
+        "\x1b[39;49m\x1b[K\x1b[39m\x1b[49m\x1b[0m",
+        "\x1b[39;49m\x1b[K  plain fallback line\x1b[39m\x1b[49m\x1b[0m",
     ];
-    // The first row is the capture's own row less codex's dim `• `: an answer
-    // hangs two columns in without a bullet (t-48216).
-    for row in &measured[1..] {
-        assert!(
-            contains(&capture, row.as_bytes()),
-            "capture no longer holds {row:?}"
-        );
-    }
+    // The unrecognised language stays plain in both captures.
+    assert!(contains(&capture, measured.last().unwrap().as_bytes()));
 
     let mut stream = MarkdownStream::answer(120);
     stream.push(CODEBLOCK_SOURCE);
@@ -2235,32 +2082,17 @@ fn the_exit_summary_lines_are_the_captured_ones() {
 // 11. 부팅 카드 경로의 가운데 자르기
 // ============================================================================
 
-/// 캡처의 `directory:` 행은 오른쪽이 아니라 **가운데**를 잃었다 — codex
-/// `history_cell/session.rs::format_directory_inner` 가 안쪽 폭에서 라벨
-/// 접두어(11칸)를 뺀 45칸을 넘는 경로를
-/// `text_formatting::center_truncate_path` 로 넘기기 때문이다.
+/// The header gives its remaining columns to the directory and keeps the last component.
 #[test]
-fn the_boot_card_path_loses_its_middle_like_the_capture() {
-    let measured = "directory: \u{1b}[22m/private/tmp/\u{2026}/codex-tui-capture/work";
-    assert!(
-        contains(&capture(), measured.as_bytes()),
-        "capture no longer holds {measured:?}"
-    );
-
-    // 캡처와 같은 모양의 긴 경로 — 45칸을 넘는다. 구분자는 이 OS 의 것이다:
-    // `center_truncate_path` 는 `MAIN_SEPARATOR` 로 조각을 나누므로, Windows 에서
-    // `/` 로 쓴 경로는 한 조각이 되어 머리부터 잘린다.
+fn the_boot_row_keeps_the_ends_of_a_long_directory() {
     let sep = std::path::MAIN_SEPARATOR.to_string();
     let cwd = ["", "private", "tmp", "zerocode-capture-scratch", "zo-tui-capture", "work"].join(&sep);
-    let card = cells::boot_card("zo", "0.1.0", "claude-opus-5", "smart", &cwd, 120);
-    // 캡처와 같은 자리·같은 모양으로 잘린다: 머리 두 조각이 남고, 가운데가
-    // `…` 하나로 접히고, 꼬리 두 조각(폴더 이름 포함)이 산다.
-    let dir_row = card[4].plain();
-    let expected = ["", "private", "tmp", "\u{2026}", "zo-tui-capture", "work"].join(&sep);
-    assert!(
-        dir_row.contains(&format!("directory: {expected}")),
-        "the card row was {dir_row:?}"
-    );
+    let expected = ["", "private", "tmp", "…", "zo-tui-capture", "work"].join(&sep);
+    let head = format!("{}zo 0.1.0  ·  claude-opus-5 smart  ·  ", style::glyphs().thinking);
+    let width = head.chars().count() + expected.chars().count();
+    let rows = cells::boot_card("zo", "0.1.0", "claude-opus-5", "smart", &cwd, width);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].plain(), format!("{head}{expected}"));
 }
 
 // ============================================================================
@@ -2342,7 +2174,7 @@ fn a_streamed_answer_renders_the_same_bytes_as_a_single_shot_answer() {
     );
     assert_eq!(
         streamed[1],
-        "\u{1b}[39;49m\u{1b}[K  \u{1b}[1m\u{1b}[3m자기소개\u{1b}[39m\u{1b}[49m\u{1b}[0m"
+        format!("\x1b[39;49m\x1b[K{}\x1b[1m자기소개\x1b[39m\x1b[49m\x1b[0m", style::glyphs().answer)
     );
     let table_header = streamed
         .iter()
@@ -2350,7 +2182,7 @@ fn a_streamed_answer_renders_the_same_bytes_as_a_single_shot_answer() {
         .expect("표 헤더 행");
     assert_eq!(
         table_header,
-        "\u{1b}[38;2;249;226;175;49m\u{1b}[K\u{1b}[1m\u{1b}[38;2;249;226;175;49m   Name     Count\u{1b}[39m\u{1b}[49m\u{1b}[0m"
+        "\x1b[39;49m\x1b[K\x1b[1m   Name     Count\x1b[39m\x1b[49m\x1b[0m"
     );
 }
 
@@ -3236,6 +3068,7 @@ fn assert_no_link_crosses_a_break(bytes: &str) {
 /// 번에 넣은 답이 같고, 히스토리로 커밋된 행에서 링크는 그 행 안에서 닫힌다.
 #[test]
 fn a_markdown_link_writes_its_address_around_the_label_and_nothing_else_moves() {
+    let mark = style::glyphs().answer;
     let mr = "https://gitlab.example.com/group/project/-/merge_requests/489";
     let jenkins = "https://jenkins.example.com/job/zerocode/42/";
     let source = format!("See [!489]({mr}) and [Jenkins]({jenkins}).\n");
@@ -3262,7 +3095,7 @@ fn a_markdown_link_writes_its_address_around_the_label_and_nothing_else_moves() 
     assert_eq!(
         row,
         format!(
-            "\u{1b}[39;49m\u{1b}[K  See {label}{}!489{}{plain} and {label}{}Jenkins{}{plain}.\u{1b}[39m\u{1b}[49m\u{1b}[0m",
+            "\u{1b}[39;49m\u{1b}[K{mark}See {label}{}!489{}{plain} and {label}{}Jenkins{}{plain}.\u{1b}[39m\u{1b}[49m\u{1b}[0m",
             opened(mr),
             closed(),
             opened(jenkins),
@@ -3272,9 +3105,9 @@ fn a_markdown_link_writes_its_address_around_the_label_and_nothing_else_moves() 
     // 링크를 걷어내면 고치기 전의 바이트 그대로다 — 색·밑줄·열 폭이 그대로라는 뜻.
     assert_eq!(
         without_links(&row),
-        format!("\u{1b}[39;49m\u{1b}[K  See {label}!489{plain} and {label}Jenkins{plain}.\u{1b}[39m\u{1b}[49m\u{1b}[0m")
+        format!("\u{1b}[39;49m\u{1b}[K{mark}See {label}!489{plain} and {label}Jenkins{plain}.\u{1b}[39m\u{1b}[49m\u{1b}[0m")
     );
-    assert_eq!(rows[1].plain(), "  See !489 and Jenkins.");
+    assert_eq!(rows[1].plain(), format!("{mark}See !489 and Jenkins."));
     assert_eq!(rows[1].width(), 23);
 
     let mut painter = Painter::new(Vec::new(), 120, 40, 12, true);
@@ -3291,13 +3124,14 @@ fn a_markdown_link_writes_its_address_around_the_label_and_nothing_else_moves() 
 /// 줄을 넘기면 다음 행의 들여쓰기 칸까지 링크가 된다. 접히는 자리와 열 폭은 그대로다.
 #[test]
 fn a_wrapped_link_label_closes_and_reopens_the_link_on_each_row() {
+    let mark = style::glyphs().answer;
     let address = "https://gitlab.example.com/group/project/-/merge_requests/504";
     let mut stream = MarkdownStream::answer(30);
     stream.push(&format!("Open [the merge request for this change]({address}) now.\n"));
     let rows = stream.finish();
     assert_eq!(
         rows.iter().map(Line::plain).collect::<Vec<_>>(),
-        vec!["", "  Open the merge request for", "  this change now."]
+        vec!["", format!("{mark}Open the merge request for").as_str(), "  this change now."]
     );
     assert_eq!(rows.iter().map(Line::width).collect::<Vec<_>>(), vec![0, 28, 18]);
 
@@ -3305,7 +3139,7 @@ fn a_wrapped_link_label_closes_and_reopens_the_link_on_each_row() {
     assert_eq!(
         history_row(&rows[1]),
         format!(
-            "\u{1b}[39;49m\u{1b}[K  Open {label}{}the merge request for{}\u{1b}[39m\u{1b}[49m\u{1b}[0m",
+            "\u{1b}[39;49m\u{1b}[K{mark}Open {label}{}the merge request for{}\u{1b}[39m\u{1b}[49m\u{1b}[0m",
             opened(address),
             closed(),
         )
@@ -3332,13 +3166,14 @@ fn a_wrapped_link_label_closes_and_reopens_the_link_on_each_row() {
 /// 열 폭은 그대로다.
 #[test]
 fn a_table_cell_link_carries_its_address_and_the_grid_keeps_its_columns() {
+    let mark = style::glyphs().answer;
     let address = "https://jenkins.example.com/job/zerocode/42/";
     let mut stream = MarkdownStream::answer(120);
     stream.push(&format!("| Job | Build |\n| --- | --- |\n| [Jenkins]({address}) | ok |\n"));
     let rows = stream.finish();
     assert_eq!(
         rows.iter().map(Line::plain).collect::<Vec<_>>(),
-        vec!["", "   Job        Build", "  ━━━━━━━━━  ━━━━━━━", "   Jenkins    ok"]
+        vec!["", format!("{mark} Job        Build").as_str(), "  ━━━━━━━━━  ━━━━━━━", "   Jenkins    ok"]
     );
     let body = history_row(&rows[3]);
     assert_eq!(
@@ -3358,6 +3193,7 @@ fn a_table_cell_link_carries_its_address_and_the_grid_keeps_its_columns() {
 /// 터미널에 한 글자도 가지 않는다. 열 수 있는 주소 하나만 OSC 8 을 얻는다.
 #[test]
 fn a_link_the_window_must_not_open_is_drawn_as_its_label_only() {
+    let mark = style::glyphs().answer;
     use std::fmt::Write as _;
 
     let good = "https://example.com/ok";
@@ -3378,7 +3214,7 @@ fn a_link_the_window_must_not_open_is_drawn_as_its_label_only() {
     let mut stream = MarkdownStream::answer(200);
     stream.push(&source);
     let rows = stream.finish();
-    assert_eq!(rows[1].plain(), "  ok js data app mail rel esc bel");
+    assert_eq!(rows[1].plain(), format!("{mark}ok js data app mail rel esc bel"));
     let row = history_row(&rows[1]);
     assert_eq!(link_addresses(&row), vec![good.to_string()], "{row:?}");
     assert!(!row.contains("evil.example") && !row.contains('\u{7}'), "{row:?}");

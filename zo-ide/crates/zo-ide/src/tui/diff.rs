@@ -643,11 +643,11 @@ mod tests {
         );
         let plain: Vec<String> = lines.iter().map(super::Line::plain).collect();
 
-        assert_eq!(plain[0], "100  200   kept");
-        assert_eq!(plain[1], "101      - gone");
-        assert_eq!(plain[2], "     201 + fresh");
+        assert_eq!(plain[0], "200   kept");
+        assert_eq!(plain[1], "101 - gone");
+        assert_eq!(plain[2], "201 + fresh");
         // Context advanced both cursors, so the next context line is 102/202.
-        assert_eq!(plain[3], "102  202   kept too");
+        assert_eq!(plain[3], "202   kept too");
     }
 
     /// The gutter is as wide as the widest number in the whole diff, so the
@@ -662,8 +662,8 @@ mod tests {
             80,
         );
         let plain: Vec<String> = lines.iter().map(super::Line::plain).collect();
-        assert_eq!(plain[0], "         1 + a");
-        assert_eq!(plain[2], "      9000 + b");
+        assert_eq!(plain[0], "   1 + a");
+        assert_eq!(plain[2], "9000 + b");
     }
 
     /// Added and removed lines carry the tinted background; context does not.
@@ -713,12 +713,11 @@ mod tests {
                 1,
                 vec![line(DiffLineKind::Added, "abcdefghij")],
             )]),
-            // two number columns (1 each) and three spaces, the sign and one
-            // space = 7, leaving 4 columns of content.
-            11,
+            // One column for the number, one for the sign and two spaces leave four for text.
+            8,
         );
         let plain: Vec<String> = lines.iter().map(super::Line::plain).collect();
-        assert_eq!(plain, vec!["   1 + abcd", "       efgh", "       ij"]);
+        assert_eq!(plain, vec!["1 + abcd", "    efgh", "    ij"]);
     }
 
     /// A row folds where its content is full even when a span starts there:
@@ -747,13 +746,13 @@ mod tests {
             Some(&syntax),
             None,
             // as above: 7 columns of numbers and sign, 4 of content.
-            11,
+            8,
             1,
             diff_styles(None),
         );
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-        assert_eq!(plain, vec!["   1 + abcd", "       efgh"]);
-        assert!(rows.iter().all(|row| row.width() <= 11), "a row ran past the pane: {plain:?}");
+        assert_eq!(plain, vec!["1 + abcd", "    efgh"]);
+        assert!(rows.iter().all(|row| row.width() <= 8), "a row ran past the pane: {plain:?}");
     }
 
     /// A huge diff is folded, and says how much it folded. Silently dropping
@@ -919,32 +918,6 @@ mod two_column_tests {
     }
 
     #[test]
-    fn old_and_new_numbers_stand_in_their_own_columns() {
-        let lines = hunk_lines(
-            &view(vec![hunk(
-                100,
-                200,
-                vec![
-                    line(DiffLineKind::Context, "kept"),
-                    line(DiffLineKind::Removed, "gone"),
-                    line(DiffLineKind::Added, "fresh"),
-                    line(DiffLineKind::Context, "kept too"),
-                ],
-            )]),
-            80,
-        );
-        assert_eq!(
-            plain(&lines),
-            vec![
-                "100  200   kept",
-                "101      - gone",
-                "     201 + fresh",
-                "102  202   kept too",
-            ]
-        );
-    }
-
-    #[test]
     fn a_gap_between_two_hunks_says_how_many_lines_it_skipped() {
         let lines = hunk_lines(
             &view(vec![
@@ -964,11 +937,11 @@ mod two_column_tests {
         assert_eq!(
             plain(&lines),
             vec![
-                "1  1   a",
-                "2  2   b",
-                "     ⋯ 4 unchanged lines",
-                "7  7   g",
-                "   8 + h",
+                "1   a",
+                "2   b",
+                "  ⋯ 4 unchanged lines",
+                "7   g",
+                "8 + h",
             ]
         );
     }
@@ -982,7 +955,7 @@ mod two_column_tests {
             ]),
             80,
         );
-        assert_eq!(plain(&lines)[1], "     ⋯ 1 unchanged line");
+        assert_eq!(plain(&lines)[1], "  ⋯ 1 unchanged line");
     }
 
     #[test]

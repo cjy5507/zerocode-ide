@@ -497,16 +497,16 @@ mod tests {
     fn a_finished_block_stands_as_one_row() {
         let rows = super::one_line(Some("Reading the parser"), None, Some(Duration::from_millis(2_400)), 80);
         assert_eq!(rows[0].plain(), "", "the gap every cell opens with");
-        assert_eq!(rows[1].plain(), "• Thought for 2s · Reading the parser");
+        assert_eq!(rows[1].plain(), format!("{}Thought for 2s · Reading the parser", super::super::style::glyphs().thinking));
         let quick = super::one_line(Some("Checking the test"), None, Some(Duration::from_millis(300)), 80);
-        assert_eq!(quick[1].plain(), "• Thought · Checking the test", "under a second says no seconds");
-        assert_eq!(super::one_line(None, None, None, 80)[1].plain(), "• Thought");
-        assert_eq!(super::one_line(Some("  "), None, None, 80)[1].plain(), "• Thought");
+        assert_eq!(quick[1].plain(), format!("{}Thought · Checking the test", super::super::style::glyphs().thinking), "under a second says no seconds");
+        assert_eq!(super::one_line(None, None, None, 80)[1].plain(), format!("{}Thought", super::super::style::glyphs().thinking));
+        assert_eq!(super::one_line(Some("  "), None, None, 80)[1].plain(), format!("{}Thought", super::super::style::glyphs().thinking));
         // A block the working row never had a word for is read whole, by the
         // rule the working row reads with; the word it did show stands.
         let whole = "**Reading the parser**\n\nThe loop ends early.";
-        assert_eq!(super::one_line(None, Some(whole), None, 80)[1].plain(), "• Thought · Reading the parser");
-        assert_eq!(super::one_line(Some("Shown"), Some(whole), None, 80)[1].plain(), "• Thought · Shown");
+        assert_eq!(super::one_line(None, Some(whole), None, 80)[1].plain(), format!("{}Thought · Reading the parser", super::super::style::glyphs().thinking));
+        assert_eq!(super::one_line(Some("Shown"), Some(whole), None, 80)[1].plain(), format!("{}Thought · Shown", super::super::style::glyphs().thinking));
     }
 
     #[test]
@@ -614,7 +614,7 @@ mod tests {
     fn body(rows: usize) -> Vec<Line> {
         let mut out = vec![Line::empty()];
         for index in 0..rows {
-            let prefix = if index == 0 { "• " } else { "  " };
+            let prefix = if index == 0 { super::super::style::glyphs().answer } else { "  " };
             out.push(Line::new(vec![
                 crate::tui::ansi::Span::raw(prefix),
                 crate::tui::ansi::Span::raw(format!("row {index}")),
@@ -633,7 +633,7 @@ mod tests {
             rows,
             vec![
                 String::new(),
-                "• Thinking".to_string(),
+                format!("{}Thinking", super::super::style::glyphs().thinking),
                 "  row 0".to_string(),
                 "  row 1".to_string(),
                 "  row 2".to_string(),
@@ -652,10 +652,10 @@ mod tests {
         let lines = cell(body(8), FoldMode::Markers, &mut ids);
         let plain: Vec<String> = lines.iter().map(Line::plain).collect();
         assert_eq!(plain.len(), 1 + 1 + 1 + 8);
-        assert_eq!(plain[1], "• Thinking");
+        assert_eq!(plain[1], format!("{}Thinking", super::super::style::glyphs().thinking));
         assert_eq!(plain[2], "  … +8 lines");
         assert_eq!(plain[10], "  row 7");
-        assert!(lines[1].lead.as_deref().is_some_and(|lead| lead.contains("begin;0;collapsed,teaser=1;• Thinking")));
+        assert!(lines[1].lead.as_deref().is_some_and(|lead| lead.contains(&format!("begin;0;collapsed,teaser=1;{}Thinking", super::super::style::glyphs().thinking))));
         assert!(lines[10].trail.as_deref().is_some_and(|trail| trail.contains("end;0")));
         assert_eq!(lines[0].lead, None, "the gap row stays outside the fold");
     }

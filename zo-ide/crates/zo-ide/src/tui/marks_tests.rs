@@ -1430,15 +1430,14 @@ fn a_named_theme_fits_by_lightness_on_a_light_ground_and_keeps_roles_apart() {
 }
 
 #[test]
-fn a_named_theme_is_off_in_the_codex_look_and_on_sixteen_colour_terminals() {
+fn a_named_theme_is_off_on_sixteen_colour_terminals() {
     use super::ansi::{write_spans_for_palette, Color, Role, Span, Style};
     use super::palette::{self, ColorLevel, TerminalPalette};
 
-    if !style::in_fresh_run(&path("a_named_theme_is_off_in_the_codex_look_and_on_sixteen_colour_terminals")) {
+    if !style::in_fresh_run(&path("a_named_theme_is_off_on_sixteen_colour_terminals")) {
         return;
     }
 
-    let dark = TerminalPalette::new((224, 224, 224), (28, 30, 38), ColorLevel::TrueColor);
     let ansi16 = TerminalPalette::new((224, 224, 224), (28, 30, 38), ColorLevel::Ansi16);
 
     let snapshot = |pal: Option<TerminalPalette>| {
@@ -1476,15 +1475,7 @@ fn a_named_theme_is_off_in_the_codex_look_and_on_sixteen_colour_terminals() {
         out
     };
 
-    // Before style::init, style::current().style is TuiStyle::Codex.
-    assert_eq!(style::current().style, style::TuiStyle::Codex);
-    let _ = super::theme::set(super::theme::Theme::terminal());
-    let codex_terminal = snapshot(Some(dark));
-    let _ = super::theme::set(super::theme::find("dracula").expect("dracula"));
-    let codex_dracula = snapshot(Some(dark));
-    assert_eq!(codex_dracula, codex_terminal, "codex look ignores named theme");
-
-    // Now fix marks look and check 16-colour terminals.
+    // Fix the look and check 16-colour terminals.
     style::init(&Preferences::default());
     let _ = super::theme::set(super::theme::Theme::terminal());
     let ansi16_terminal = snapshot(Some(ansi16));

@@ -1174,12 +1174,12 @@ mod tests {
 
         assert!(lines
             .iter()
-            .all(|line| line.style.bg == Some(Color::Rgb(48, 48, 48))));
+            .all(|line| line.style.bg == Some(Color::Rgb(34, 34, 34))));
         assert_eq!(lines[0].spans[0].style.fg, Some(Color::Rgb(128, 128, 128)));
         let mut rendered = String::new();
         write_spans_for_palette(&lines[0], Some(palette), &mut rendered);
         assert!(
-            rendered.starts_with("\u{1b}[38;2;128;128;128;48;2;48;48;48m"),
+            rendered.starts_with("\u{1b}[38;2;128;128;128;48;2;34;34;34m"),
             "border foreground and composer background must coexist: {rendered:?}"
         );
     }

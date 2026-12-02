@@ -973,7 +973,7 @@ mod palette_tests {
     use crate::tui::palette::{ColorLevel, TerminalPalette};
 
     #[test]
-    fn separator_blends_twenty_percent_foreground_when_colour_is_available() {
+    fn separator_uses_the_muted_foreground_on_a_measured_palette() {
         let palette = TerminalPalette::new(
             (240, 240, 240),
             (20, 20, 20),
@@ -981,7 +981,7 @@ mod palette_tests {
         );
         assert_eq!(
             separator_style_for_palette(Some(palette)),
-            Style::new().fg(Color::Rgb(64, 64, 64))
+            Style::new().fg(Color::Rgb(108, 108, 108))
         );
     }
 
