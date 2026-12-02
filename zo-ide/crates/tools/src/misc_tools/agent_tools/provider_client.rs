@@ -1017,8 +1017,6 @@ fn build_as(
     if auth.bearer_token().is_some() && !api::cloud_gateway_active() {
         client = client.with_beta("oauth-2025-04-20");
     }
-    // Server-side clear_tool_uses defaults on; the environment flag is an opt-out.
-    client = client.with_env_context_editing();
     if fail_fast_on_rate_limit {
         client = client.with_rate_limit_fail_fast();
     }

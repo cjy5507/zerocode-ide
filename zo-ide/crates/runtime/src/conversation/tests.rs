@@ -17990,8 +17990,8 @@ fn repeated_mode_denials_fold_within_a_turn() {
     assert!(fresh.contains("Permission audit:"), "{fresh}");
 }
 
-// ── CC 압축 최적화 (P2a `/context`, P4 요약 모델 라우팅, P5 캐시 보존 셰이프,
-//    P6a 서버사이드 트림) ─────────────────────────────────────────────────
+// ── CC 압축 최적화 (P2a `/context`, P4 요약 모델 라우팅, P5 캐시 보존 셰이프)
+// ─────────────────────────────────────────────────────────────────────────
 
 use super::compaction::compaction_model_override;
 
@@ -19048,65 +19048,6 @@ fn the_compaction_summary_request_leaves_an_answered_tool_use_alone() {
         "exactly the one real result:\n{}",
         request_shape(&request.messages),
     );
-}
-
-/// P6a: server-side context editing defaults off for Anthropic sessions, so the
-/// local microcompact tier runs there. Explicit opt-in makes the local tier
-/// stand down; a non-Anthropic model keeps local tool-result trimming active.
-#[test]
-fn anthropic_server_trim_gate_controls_local_microcompact() {
-    let _env = crate::test_env_lock();
-    std::env::remove_var("ZO_DISABLE_MICROCOMPACT");
-    let _ctx_edit = EnvVarGuard::unset("ZO_ANTHROPIC_CONTEXT_EDIT");
-    let seeded_runtime = |model: &str| {
-        let mut runtime = compaction_test_runtime();
-        runtime.set_context_model(model);
-        for i in 0..40 {
-            runtime
-                .session
-                .push_message(ConversationMessage::tool_result(
-                    format!("tool-{i}"),
-                    "Read",
-                    "z".repeat(20_000),
-                    false,
-                ))
-                .expect("message");
-        }
-        runtime
-    };
-
-    // This probe is about WHO owns the trim, not about its economics, so it
-    // drives context to the hard ceiling — the one tier that still bypasses the
-    // break-even bar — rather than depending on batch size.
-    let over_ceiling =
-        |runtime: &ConversationRuntime<_, _>| runtime.context_window() * 95 / 100 + 1;
-
-    let mut default_off = seeded_runtime("claude-opus-4-8");
-    let ceiling = over_ceiling(&default_off);
-    assert!(!default_off.anthropic_server_trim_active());
-    assert!(
-        default_off.maybe_microcompact_for_tokens(ceiling).is_some(),
-        "local trim remains the default Anthropic hygiene path"
-    );
-
-    {
-        let _opt_in = EnvVarGuard::set("ZO_ANTHROPIC_CONTEXT_EDIT", "1");
-        let mut opted_in = seeded_runtime("claude-opus-4-8");
-        let ceiling = over_ceiling(&opted_in);
-        assert!(opted_in.anthropic_server_trim_active());
-        assert!(
-            opted_in.maybe_microcompact_for_tokens(ceiling).is_none(),
-            "explicit opt-in hands trimming to the server executor"
-        );
-
-        let mut non_anthropic = seeded_runtime("gpt-5.6-sol");
-        let ceiling = over_ceiling(&non_anthropic);
-        assert!(!non_anthropic.anthropic_server_trim_active());
-        assert!(
-            non_anthropic.maybe_microcompact_for_tokens(ceiling).is_some(),
-            "GPT sessions keep the local trim under the Anthropic-only gate"
-        );
-    }
 }
 
 /// **Opus 분류기 거절 회귀 핀** — refusal 자동복구는 Fable→Opus 폴백뿐이라,

@@ -1282,8 +1282,6 @@ fn build_provider_client(
         if client.auth().bearer_token().is_some() && !api::cloud_gateway_active() {
             client = client.with_beta("oauth-2025-04-20");
         }
-        // Server-side clear_tool_uses defaults on; the environment flag is an opt-out.
-        client = client.with_env_context_editing();
         // OTLP export (CC monitoring parity): when enabled via env, HTTP
         // request events flow to the process-global exporter.
         if let Some(tracer) = api::otlp::session_tracer_from_env(session_id) {

@@ -1073,27 +1073,6 @@ fn claude_config_credentials_are_reported_as_a_managed_file() {
     assert_eq!(resolved.auth.bearer_token(), Some("managed-token"));
 }
 
-struct ContextEditTestGuard {
-    _env: EnvVarGuard,
-}
-
-impl ContextEditTestGuard {
-    fn new() -> Self {
-        super::CONTEXT_EDIT_SURFACE_UNSUPPORTED
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        Self {
-            _env: EnvVarGuard::set("ZO_ANTHROPIC_CONTEXT_EDIT", Some("1")),
-        }
-    }
-}
-
-impl Drop for ContextEditTestGuard {
-    fn drop(&mut self) {
-        super::CONTEXT_EDIT_SURFACE_UNSUPPORTED
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
     use tokio::io::AsyncReadExt;
 
@@ -1125,185 +1104,10 @@ async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
     }
 }
 
-async fn write_json_response(
-    stream: &mut tokio::net::TcpStream,
-    status: &str,
-    body: &str,
-) {
-    use tokio::io::AsyncWriteExt;
-
-    let head = format!(
-        "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(head.as_bytes()).await.expect("write response head");
-    stream.write_all(body.as_bytes()).await.expect("write response body");
-    stream.flush().await.expect("flush response");
-    stream.shutdown().await.expect("shutdown response");
-}
-
-fn request_context_edit_state(request: &str) -> (bool, bool) {
-    let (headers, body) = request
-        .split_once("\r\n\r\n")
-        .expect("complete HTTP request");
-    let beta_present = headers
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .any(|(name, value)| {
-            name.eq_ignore_ascii_case("anthropic-beta")
-                && value.contains("context-management-2025-06-27")
-        });
-    let body: serde_json::Value = serde_json::from_str(body).expect("request JSON body");
-    (beta_present, body.get("context_management").is_some())
-}
-
-const CONTEXT_EDIT_UNSUPPORTED_BODY: &str = concat!(
-    "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",",
-    "\"message\":\"unsupported anthropic-beta: context-management-2025-06-27\"}}"
-);
-const CONTEXT_EDIT_SUCCESS_BODY: &str = concat!(
-    "{\"id\":\"msg_context_edit\",\"type\":\"message\",\"role\":\"assistant\",",
-    "\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],",
-    "\"model\":\"claude-opus-4-8\",\"stop_reason\":\"end_turn\",",
-    "\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":1},",
-    "\"context_management\":{\"applied_edits\":[{\"type\":\"clear_tool_uses_20250919\",",
-    "\"cleared_tool_uses\":4,\"cleared_input_tokens\":22000}]}}"
-);
-
-/// A surface that rejects context editing must receive one immediate retry of
-/// the same request, with both the beta and body parameter removed on the wire.
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn context_edit_400_retries_without_beta_or_body() {
-    use std::sync::Arc;
-    use tokio::net::TcpListener;
-    use tokio::sync::Mutex;
-
-    let _env_guard = env_lock();
-    let _context_edit_guard = ContextEditTestGuard::new();
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("listener addr");
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let server_captured = Arc::clone(&captured);
-
-    let server = tokio::spawn(async move {
-        let (mut first, _) = listener.accept().await.expect("first request");
-        server_captured.lock().await.push(read_http_request(&mut first).await);
-        write_json_response(&mut first, "400 Bad Request", CONTEXT_EDIT_UNSUPPORTED_BODY).await;
-
-        let (mut second, _) = listener.accept().await.expect("fallback request");
-        server_captured.lock().await.push(read_http_request(&mut second).await);
-        write_json_response(&mut second, "200 OK", CONTEXT_EDIT_SUCCESS_BODY).await;
-    });
-
-    let client = AnthropicClient::new("token")
-        .with_base_url(format!("http://{addr}"))
-        .with_retry_policy(0, Duration::from_millis(1), Duration::from_millis(1))
-        .with_env_context_editing();
-    let response = client
-        .send_message(&streaming_request())
-        .await
-        .expect("fallback request succeeds");
-    assert_eq!(response.id, "msg_context_edit");
-    let context_management = response
-        .context_management
-        .as_ref()
-        .expect("applied edits are preserved");
-    assert_eq!(context_management.cleared_tool_uses(), 4);
-    assert_eq!(context_management.cleared_input_tokens(), 22_000);
-    let analytics = super::context_edit_analytics_event(
-        response.request_id.as_deref(),
-        response.context_management.as_ref(),
-    )
-    .expect("applied edits emit telemetry");
-    assert_eq!(analytics.namespace, "api");
-    assert_eq!(analytics.action, "context_edit_applied");
-    assert_eq!(analytics.properties["applied_edit_count"], serde_json::json!(1));
-    assert_eq!(analytics.properties["cleared_tool_uses"], serde_json::json!(4));
-    assert_eq!(
-        analytics.properties["cleared_input_tokens"],
-        serde_json::json!(22_000)
-    );
-    server.await.expect("server task");
-
-    let captured = captured.lock().await;
-    assert_eq!(captured.len(), 2);
-    assert_eq!(request_context_edit_state(&captured[0]), (true, true));
-    assert_eq!(request_context_edit_state(&captured[1]), (false, false));
-}
-
-/// Both in-flight requests carried the edit, so both context-edit 400s must
-/// retry even after the first response has already lowered the global latch.
-#[allow(clippy::await_holding_lock)]
-#[tokio::test]
-async fn concurrent_context_edit_400s_each_retry_without_edit() {
-    use std::sync::Arc;
-    use tokio::net::TcpListener;
-    use tokio::sync::Mutex;
-
-    let _env_guard = env_lock();
-    let _context_edit_guard = ContextEditTestGuard::new();
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("listener addr");
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let server_captured = Arc::clone(&captured);
-
-    let server = tokio::spawn(async move {
-        let (mut first, _) = listener.accept().await.expect("first initial request");
-        let first_request = read_http_request(&mut first).await;
-        let (mut second, _) = listener.accept().await.expect("second initial request");
-        let second_request = read_http_request(&mut second).await;
-        server_captured.lock().await.extend([first_request, second_request]);
-
-        write_json_response(&mut first, "400 Bad Request", CONTEXT_EDIT_UNSUPPORTED_BODY).await;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !super::CONTEXT_EDIT_SURFACE_UNSUPPORTED
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("first 400 did not lower context-edit latch");
-        write_json_response(&mut second, "400 Bad Request", CONTEXT_EDIT_UNSUPPORTED_BODY).await;
-
-        for _ in 0..2 {
-            let Ok(Ok((mut retry, _))) =
-                tokio::time::timeout(Duration::from_secs(1), listener.accept()).await
-            else {
-                break;
-            };
-            server_captured.lock().await.push(read_http_request(&mut retry).await);
-            write_json_response(&mut retry, "200 OK", CONTEXT_EDIT_SUCCESS_BODY).await;
-        }
-    });
-
-    let client = AnthropicClient::new("token")
-        .with_base_url(format!("http://{addr}"))
-        .with_retry_policy(0, Duration::from_millis(1), Duration::from_millis(1))
-        .with_env_context_editing();
-    let request = streaming_request();
-    let (first, second) = tokio::join!(client.send_message(&request), client.send_message(&request));
-    server.await.expect("server task");
-
-    assert!(first.is_ok(), "first request failed: {first:?}");
-    assert!(second.is_ok(), "second request failed: {second:?}");
-    let captured = captured.lock().await;
-    assert_eq!(captured.len(), 4, "both initial requests must retry");
-    assert!(captured[..2]
-        .iter()
-        .all(|request| request_context_edit_state(request) == (true, true)));
-    assert!(captured[2..]
-        .iter()
-        .all(|request| request_context_edit_state(request) == (false, false)));
-}
-
 /// An EOF-terminated final SSE frame must take the same observation path as a
-/// normally delimited frame so usage and context-edit telemetry are not lost.
+/// normally delimited frame so usage is not lost.
 #[tokio::test]
-async fn eof_buffered_message_delta_is_observed_and_traced() {
-    use std::sync::Arc;
-    use telemetry::{MemoryTelemetrySink, SessionTracer, TelemetryEvent};
+async fn eof_buffered_message_delta_is_observed() {
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
@@ -1330,11 +1134,7 @@ async fn eof_buffered_message_delta_is_observed_and_traced() {
         connection.shutdown().await.expect("close connection");
     });
 
-    let sink = Arc::new(MemoryTelemetrySink::default());
-    let tracer = SessionTracer::new("context-edit-eof", sink.clone());
-    let client = AnthropicClient::new("token")
-        .with_base_url(format!("http://{addr}"))
-        .with_session_tracer(tracer);
+    let client = AnthropicClient::new("token").with_base_url(format!("http://{addr}"));
     let request = streaming_request();
     let mut stream = client.stream_message(&request).await.expect("open stream");
 
@@ -1362,22 +1162,6 @@ async fn eof_buffered_message_delta_is_observed_and_traced() {
     );
     assert!(stream.next_event().await.expect("clean EOF").is_none());
     server.await.expect("server task");
-
-    let applied: Vec<_> = sink
-        .events()
-        .into_iter()
-        .filter_map(|event| match event {
-            TelemetryEvent::Analytics(event) if event.action == "context_edit_applied" => {
-                Some(event)
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(applied.len(), 1);
-    assert_eq!(
-        applied[0].properties["cleared_input_tokens"],
-        serde_json::json!(21_000)
-    );
 }
 
 /// End-to-end proof that a pre-commit stall recovers over a real socket: the
@@ -2020,117 +1804,6 @@ fn output_config_omits_effort_field_when_absent() {
     let request = req("claude-opus-4-5", None);
     let body = serde_json::to_value(&request).unwrap();
     assert!(body.get("output_config").is_none());
-}
-
-/// Context editing is **default OFF**: with no env override the builder is a
-/// no-op, non-opt-in values stay off, and a latched surface-unsupported flag
-/// forces it off regardless of env.
-#[test]
-fn context_editing_defaults_off_and_latch_forces_off() {
-    let _guard = env_lock();
-    let _context_edit_guard = ContextEditTestGuard::new();
-
-    // default (unset) → OFF, builder is a no-op
-    std::env::remove_var("ZO_ANTHROPIC_CONTEXT_EDIT");
-    assert!(!super::anthropic_context_editing_enabled());
-    let off = AnthropicClient::from_auth(AuthSource::None).with_env_context_editing();
-    assert!(!off
-        .request_profile
-        .betas
-        .iter()
-        .any(|beta| beta.starts_with("context-management")));
-    assert!(!off.request_profile.extra_body.contains_key("context_management"));
-
-    // only explicit opt-in values enable the gate
-    for value in ["", "0", "false", "off", "no", "unexpected"] {
-        std::env::set_var("ZO_ANTHROPIC_CONTEXT_EDIT", value);
-        assert!(!super::anthropic_context_editing_enabled(), "{value}");
-    }
-
-    // latch forces off even with an explicit opt-in
-    std::env::set_var("ZO_ANTHROPIC_CONTEXT_EDIT", "1");
-    super::CONTEXT_EDIT_SURFACE_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(!super::anthropic_context_editing_enabled());
-}
-
-#[test]
-fn context_editing_env_opt_in_attaches_beta_and_edit() {
-    let _guard = env_lock();
-    let _context_edit_guard = ContextEditTestGuard::new();
-
-    for value in ["1", "true", "on", "yes"] {
-        std::env::set_var("ZO_ANTHROPIC_CONTEXT_EDIT", value);
-        assert!(super::anthropic_context_editing_enabled(), "{value}");
-    }
-    let on = AnthropicClient::from_auth(AuthSource::None).with_env_context_editing();
-    assert!(on
-        .request_profile
-        .betas
-        .contains(&"context-management-2025-06-27".to_string()));
-    assert_eq!(
-        on.request_profile.extra_body["context_management"]["edits"][0]["type"],
-        "clear_tool_uses_20250919"
-    );
-    assert_eq!(
-        on.request_profile.extra_body["context_management"]["edits"][0]
-            ["clear_at_least"],
-        serde_json::json!({"type": "input_tokens", "value": 20_000})
-    );
-}
-
-/// A 400 rejecting the context-management beta is recognized (message OR body),
-/// while a non-400 or an unrelated 400 is not — this gates the retry fallback.
-#[test]
-fn context_edit_unsupported_detection() {
-    use crate::error::ApiError;
-    let make = |status: reqwest::StatusCode, message: Option<&str>, body: &str| ApiError::Api {
-        status,
-        error_type: None,
-        message: message.map(str::to_string),
-        body: body.to_string(),
-        retryable: false,
-        retry_after: None,
-    };
-    // 400 naming the beta in the message
-    assert!(super::is_context_edit_unsupported(&make(
-        reqwest::StatusCode::BAD_REQUEST,
-        Some("unsupported anthropic-beta: context-management-2025-06-27"),
-        "{}",
-    )));
-    // 400 naming the edit only in the raw body
-    assert!(super::is_context_edit_unsupported(&make(
-        reqwest::StatusCode::BAD_REQUEST,
-        None,
-        "{\"error\":{\"message\":\"clear_tool_uses not allowed\"}}",
-    )));
-    // right text, wrong status
-    assert!(!super::is_context_edit_unsupported(&make(
-        reqwest::StatusCode::TOO_MANY_REQUESTS,
-        Some("context-management"),
-        "context_management",
-    )));
-    // 400 but unrelated
-    assert!(!super::is_context_edit_unsupported(&make(
-        reqwest::StatusCode::BAD_REQUEST,
-        Some("thinking.budget_tokens invalid"),
-        "{}",
-    )));
-}
-
-/// The context-management beta is stripped from the joined `anthropic-beta`
-/// header value while the other betas keep their order; absent → unchanged.
-#[test]
-fn strip_context_management_beta_leaves_others_intact() {
-    assert_eq!(
-        super::strip_context_management_beta(
-            "interleaved-thinking-2025-05-14,context-management-2025-06-27,oauth-2025-04-20"
-        ),
-        "interleaved-thinking-2025-05-14,oauth-2025-04-20"
-    );
-    assert_eq!(
-        super::strip_context_management_beta("interleaved-thinking-2025-05-14,oauth-2025-04-20"),
-        "interleaved-thinking-2025-05-14,oauth-2025-04-20"
-    );
 }
 
 /// The byte-size preflight rejects an oversized body BEFORE upload, and does so
