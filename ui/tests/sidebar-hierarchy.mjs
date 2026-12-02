@@ -374,17 +374,30 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
           ].map(rgba);
           const here = groundOf(row);
           const away = groundOf(other);
+          // The ground a card stands on once it owns agent rows and is not the active one (t-144282) — the card most
+          // of the tree is drawn on. Read from the real rule: the idle card wears the class for one read, its
+          // 200ms ground transition off, so the read is the rule's value and not the transition's first frame.
+          const card = other.closest(".wt-node");
+          const wore = card.style.transition;
+          card.style.transition = "none";
+          card.classList.add("has-agents");
+          const grouped = groundOf(other);
+          card.classList.remove("has-agents");
+          card.style.transition = wore;
           read[theme] = lines.map((line) => (line === null ? null : {
             here: contrast(over(line, here), here),
             away: contrast(over(line, away), away),
+            grouped: contrast(over(line, grouped), grouped),
+            // Above 1 only if the class painted a ground: a read that fell back to the bare plane is not `grouped`.
+            step: contrast(grouped, away),
           }));
         }
         return read;
       }, { worker: WORKER });
       const reads = (theme) => Array.isArray(guide[theme]) && guide[theme].length === 3
-        && guide[theme].every((one) => one !== null && one.here >= 2 && one.away >= 2);
+        && guide[theme].every((one) => one !== null && one.here >= 2 && one.away >= 2 && one.grouped >= 2 && one.step > 1);
       ok(
-        "⑤ the guide that ties a row to the row above it reads at 2:1 or more — on its own card and on one not selected, dark and light",
+        "⑤ the guide that ties a row to the row above it reads at 2:1 or more — on its own card, on the ground a card takes once it owns agent rows, and on a bare one, dark and light",
         reads("dark") && reads("light"),
         JSON.stringify(guide),
       );
