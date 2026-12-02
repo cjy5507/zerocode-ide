@@ -172,16 +172,19 @@ fn start(command: Command, shared: &Path) -> Result<(), String> {
 
 /// [`start`], waiting until `holds` says the child took what it was started
 /// for — an act holds nothing, so it waits only for an end at once.
-fn start_until(mut command: Command, holds: impl Fn() -> bool) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0);
-    }
+///
+/// A build outlives the window, so it starts through the sealed door
+/// (t-141880): a pipe end it took from a spawn beside it would hold that pipe
+/// open until the build ended.
+fn start_until(command: Command, holds: impl Fn() -> bool) -> Result<(), String> {
+    use crate::proc::{Io, SealedCommand};
     let mut said = tempfile::tempfile().map_err(|error| error.to_string())?;
     let stderr = said.try_clone().map_err(|error| error.to_string())?;
-    let mut child = command
-        .stderr(stderr)
+    let mut child = SealedCommand::from(command)
+        .stdin(Io::Null)
+        .stdout(Io::Null)
+        .stderr(Io::File(stderr))
+        .lead_own_tree()
         .spawn()
         .map_err(|error| error.to_string())?;
     let until = Instant::now() + START_WAIT;

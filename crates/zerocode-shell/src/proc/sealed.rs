@@ -2,21 +2,26 @@
 
 /// 오래 사는 자식의 표준 입출력 하나 ([`SealedCommand`]). 정하지 않은 것은
 /// `Command::spawn` 의 기본처럼 [`Io::Inherit`] 다.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Io {
     Inherit,
     Null,
     Piped,
+    /// 열어 둔 파일 — `Stdio::from(File)` 과 같다. 빌드 버튼과 land check 는
+    /// 자식의 말을 파일에 받는다 (t-141880).
+    File(std::fs::File),
 }
 
 #[cfg(not(target_os = "macos"))]
 impl Io {
-    fn std(self) -> std::process::Stdio {
-        match self {
+    /// 파일은 복제해 넘긴다: 같은 문으로 두 번 띄워도 같은 파일이다.
+    fn std(&self) -> std::io::Result<std::process::Stdio> {
+        Ok(match self {
             Self::Inherit => std::process::Stdio::inherit(),
             Self::Null => std::process::Stdio::null(),
             Self::Piped => std::process::Stdio::piped(),
-        }
+            Self::File(file) => std::process::Stdio::from(file.try_clone()?),
+        })
     }
 }
 
@@ -55,7 +60,7 @@ impl From<std::process::Command> for SealedCommand {
     fn from(command: std::process::Command) -> Self {
         Self {
             command,
-            streams: [Io::Inherit; 3],
+            streams: [Io::Inherit, Io::Inherit, Io::Inherit],
             own_tree: false,
             env_cleared: false,
         }
@@ -97,11 +102,11 @@ impl SealedCommand {
 
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn spawn(&mut self) -> std::io::Result<SealedChild> {
-        let [stdin, stdout, stderr] = self.streams;
+        let [stdin, stdout, stderr] = &self.streams;
         self.command
-            .stdin(stdin.std())
-            .stdout(stdout.std())
-            .stderr(stderr.std());
+            .stdin(stdin.std()?)
+            .stdout(stdout.std()?)
+            .stderr(stderr.std()?);
         if self.own_tree {
             zerocode_core::process_tree::lead_own_tree(&mut self.command);
         }
@@ -110,7 +115,12 @@ impl SealedCommand {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn spawn(&mut self) -> std::io::Result<SealedChild> {
-        mac::spawn(&self.command, self.streams, self.own_tree, self.env_cleared)
+        mac::spawn(
+            &self.command,
+            &self.streams,
+            self.own_tree,
+            self.env_cleared,
+        )
     }
 }
 
@@ -189,7 +199,7 @@ mod mac {
 
     pub(super) fn spawn(
         command: &std::process::Command,
-        streams: [Io; 3],
+        streams: &[Io; 3],
         own_tree: bool,
         env_cleared: bool,
     ) -> io::Result<SealedChild> {
@@ -198,7 +208,7 @@ mod mac {
         let mut actions = FileActions::new()?;
         // The child's ends close here once it has started; ours are kept.
         let mut theirs = Vec::new();
-        let mut stream = |fd: libc::c_int, io: Io| -> io::Result<Option<OwnedFd>> {
+        let mut stream = |fd: libc::c_int, io: &Io| -> io::Result<Option<OwnedFd>> {
             match io {
                 Io::Inherit => actions.inherit(fd).map(|()| None),
                 Io::Null => {
@@ -220,6 +230,7 @@ mod mac {
                     theirs.push(child_end);
                     Ok(Some(ours))
                 }
+                Io::File(file) => actions.dup2(file.as_raw_fd(), fd).map(|()| None),
             }
         };
         let [stdin, stdout, stderr] = streams;
@@ -457,6 +468,46 @@ mod tests {
                 String::from_utf8_lossy(&door_ran.0)
             );
         }
+    }
+
+    /// A file on stdout and stderr both, as the build button and land check
+    /// give it (t-141880): the child sees a plain file on 1 and 2 — not a
+    /// pipe, so it buffers its words as it did under std — and what it says
+    /// lands in the order it said it, through the door as through std.
+    #[test]
+    fn a_file_takes_what_std_would_have_written_to_it() {
+        use std::io::{Seek as _, SeekFrom};
+
+        let script = r#"echo out; echo err >&2; [ -f /dev/fd/1 ] && echo "1 is a file"; [ -f /dev/fd/2 ] && echo "2 is a file" >&2; exit 3"#;
+        let ran = |through_door: bool| {
+            let mut log = tempfile::tempfile().expect("a log");
+            let end = || log.try_clone().expect("the log again");
+            let mut command = super::super::quiet_command("/bin/sh");
+            command.args(["-c", script]);
+            let status = if through_door {
+                let mut door = SealedCommand::from(command);
+                door.stdin(Io::Null)
+                    .stdout(Io::File(end()))
+                    .stderr(Io::File(end()));
+                door.spawn().expect("the door starts it").wait()
+            } else {
+                command.stdin(Stdio::null()).stdout(end()).stderr(end());
+                command.spawn().expect("std starts it").wait()
+            }
+            .expect("the child is collected");
+            let mut said = String::new();
+            log.seek(SeekFrom::Start(0))
+                .and_then(|_| log.read_to_string(&mut said))
+                .expect("the log reads back");
+            (said, status.code())
+        };
+        let std_ran = ran(false);
+        assert_eq!(
+            std_ran,
+            ("out\nerr\n1 is a file\n2 is a file\n".to_owned(), Some(3)),
+            "the child std started did not write what it was told"
+        );
+        assert_eq!(ran(true), std_ran, "the door's child wrote something else");
     }
 
     /// After `env_clear` the child's environment is the `Command`'s variables
