@@ -21,7 +21,6 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -30,6 +29,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use zerocode_core::ProviderSession;
 use zerocode_core::transcript::{TranscriptEdit, TranscriptTool, TranscriptTurn};
+
+use crate::proc::{Io, SealedChild, SealedCommand, SealedStdin};
 
 pub(crate) type WireId = u32;
 
@@ -1936,8 +1937,8 @@ pub(crate) struct WireSession {
     /// pane reporting the conversation is the hand-over itself, not a second
     /// process on it (152).
     from_pane: Option<crate::TermId>,
-    child: Mutex<Child>,
-    stdin: Mutex<ChildStdin>,
+    child: Mutex<SealedChild>,
+    stdin: Mutex<SealedStdin>,
     next_request: AtomicI64,
     pub(crate) state: Mutex<WireState>,
     replies: Mutex<HashMap<i64, mpsc::SyncSender<serde_json::Value>>>,
@@ -2523,7 +2524,7 @@ const WIRE_END_POLL: Duration = Duration::from_millis(25);
 /// collected its id may be another process's, and its children have their own
 /// way out (each one measured ends as the CLI's pipe closes). On Windows
 /// `taskkill /T` ends the tree.
-fn end_wire_child(child: &mut Child) {
+fn end_wire_child(child: &mut SealedChild) {
     #[cfg(unix)]
     if matches!(child.try_wait(), Ok(None)) {
         use crate::codex_queue::{process_group_exists, signal_process_group};
@@ -2745,14 +2746,7 @@ impl WireRuntime {
         command
             .args(wire_argv(agent, &road, resume)?)
             .args(tuning)
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        // The head of a tree of its own (152): its MCP servers and whatever
-        // else it starts end with it (`end_wire_child`), and a signal to its
-        // group never reaches the window, whose group it stood in before.
-        zerocode_core::process_tree::lead_own_tree(&mut command);
+            .current_dir(cwd);
         // A wire child is not a pane: the hook environment that names panes
         // must not name it, or its own hooks would report as somebody's pane.
         for (key, _) in std::env::vars_os() {
@@ -2768,7 +2762,16 @@ impl WireRuntime {
                 command.env(key, value);
             }
         }
-        let mut child = command
+        // Through the sealed door (t-136780): a wire lives for hours, and a
+        // pipe end it took from a spawn beside it would hold that pipe open
+        // as long.
+        let mut sealed = SealedCommand::from(command);
+        sealed.stdin(Io::Piped).stdout(Io::Piped).stderr(Io::Null);
+        // The head of a tree of its own (152): its MCP servers and whatever
+        // else it starts end with it (`end_wire_child`), and a signal to its
+        // group never reaches the window, whose group it stood in before.
+        sealed.lead_own_tree();
+        let mut child = sealed
             .spawn()
             .map_err(|error| format!("{}: {error}", binary.display()))?;
         let stdin = child.stdin.take().ok_or("no stdin on the wire")?;

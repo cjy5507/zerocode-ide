@@ -73,7 +73,7 @@ fn sim_phone(handle: &str, udid: &str, port: u16, plan: &str) -> Arc<Life> {
         command.env("TEST_RUNNER_USE_PORT", port.to_string());
         command.env(words::RUNNER_BIND_ENV, &bound);
         Ok(runner::Started {
-            child: command.spawn()?,
+            child: runner::sealed_runner(command).spawn()?,
             bound,
         })
     });

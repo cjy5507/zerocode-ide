@@ -513,7 +513,8 @@ fn phone(handle: &str) -> Result<Arc<Phone>, ProviderError> {
             .and_then(|dir| supply::xctestrun_in(&dir))
             .ok_or_else(|| std::io::Error::other("no build stands"))?;
         let address = read_phone(&dir_handle).ok().and_then(|facts| facts.address);
-        let child = runner_command(&plan, &udid, address.as_deref())?.spawn()?;
+        let child =
+            runner::sealed_runner(runner_command(&plan, &udid, address.as_deref())?).spawn()?;
         Ok(runner::Started {
             child,
             bound: address.unwrap_or_default(),
@@ -1214,9 +1215,9 @@ fn build_command(program: &str, args: &[String]) -> std::process::Command {
 }
 
 /// The pipes of the builds running now; dropping one ends its build.
-static BUILDS: Mutex<Vec<(u64, std::process::ChildStdin)>> = Mutex::new(Vec::new());
+static BUILDS: Mutex<Vec<(u64, crate::proc::SealedStdin)>> = Mutex::new(Vec::new());
 
-fn builds() -> std::sync::MutexGuard<'static, Vec<(u64, std::process::ChildStdin)>> {
+fn builds() -> std::sync::MutexGuard<'static, Vec<(u64, crate::proc::SealedStdin)>> {
     BUILDS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

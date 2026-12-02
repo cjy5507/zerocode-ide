@@ -206,7 +206,7 @@ struct ManagedEmulatorFile {
 struct ManagedEmulatorProcess {
     local_data_root: PathBuf,
     record: Mutex<ManagedEmulatorRecord>,
-    child: Mutex<Option<std::process::Child>>,
+    child: Mutex<Option<crate::proc::SealedChild>>,
     launching: AtomicBool,
 }
 
@@ -644,7 +644,7 @@ fn begin_managed_launch(
 
 fn attach_managed_child(
     process: &Arc<ManagedEmulatorProcess>,
-    mut child: std::process::Child,
+    mut child: crate::proc::SealedChild,
 ) -> Result<(), String> {
     let pid = child.id();
     let started = match crate::resource_usage::process_start_identity(pid) {
@@ -1912,10 +1912,15 @@ fn boot_android_device(
             "-no-boot-anim",
             "-prop",
             &marker,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-        let process = match boot.spawn() {
+        ]);
+        // Through the sealed door (t-136780): the emulator lives as long as
+        // its device stands, and a pipe end it took from a spawn beside it
+        // would hold that pipe open as long.
+        let process = match crate::proc::SealedCommand::from(boot)
+            .stdout(crate::proc::Io::Null)
+            .stderr(crate::proc::Io::Null)
+            .spawn()
+        {
             Ok(process) => process,
             Err(error) => {
                 forget_managed_process(&managed);
@@ -3459,14 +3464,16 @@ mod tests {
 
     #[test]
     fn a_managed_emulator_child_is_collected_after_it_exits() {
-        let mut exits = if cfg!(windows) {
+        let exits = if cfg!(windows) {
             let mut command = crate::proc::quiet_command("cmd");
             command.args(["/C", "exit", "0"]);
             command
         } else {
             crate::proc::quiet_command("true")
         };
-        let child = exits.spawn().expect("short-lived child");
+        let child = crate::proc::SealedCommand::from(exits)
+            .spawn()
+            .expect("short-lived child");
         let root = tempfile::tempdir().expect("local data root");
         let process = ManagedEmulatorProcess::new_launch(
             root.path().to_path_buf(),
@@ -3501,8 +3508,9 @@ mod tests {
     fn a_lent_avd_is_put_away_and_the_persons_keeps_running() {
         let root = tempfile::tempdir().expect("local data root");
         let running = |avd: &str, token: char| {
-            let child = crate::proc::quiet_command("sleep")
-                .arg("30")
+            let mut sleep = crate::proc::quiet_command("sleep");
+            sleep.arg("30");
+            let child = crate::proc::SealedCommand::from(sleep)
                 .spawn()
                 .expect("a stand-in emulator");
             let process = ManagedEmulatorProcess::new_launch(

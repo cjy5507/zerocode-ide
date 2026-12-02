@@ -72,6 +72,10 @@ unsafe extern "C" {
         actions: *mut libc::posix_spawn_file_actions_t,
         path: *const c_char,
     ) -> c_int;
+    fn posix_spawn_file_actions_addinherit_np(
+        actions: *mut libc::posix_spawn_file_actions_t,
+        fd: c_int,
+    ) -> c_int;
 }
 
 /// The signals a child starts with at their default action: the ones
@@ -678,27 +682,47 @@ fn checked(code: c_int) -> io::Result<()> {
     }
 }
 
-struct FileActions(libc::posix_spawn_file_actions_t);
+/// What a `posix_spawn` does to the child's descriptors before its program
+/// starts. Also the window's road for a non-pty child that must hold no
+/// descriptor it was not given (`zerocode-shell`'s `proc::SealedCommand`,
+/// t-136780).
+pub struct FileActions(libc::posix_spawn_file_actions_t);
 
 impl FileActions {
-    fn new() -> io::Result<Self> {
+    /// No actions yet.
+    pub fn new() -> io::Result<Self> {
         let mut actions = std::mem::MaybeUninit::uninit();
         checked(unsafe { libc::posix_spawn_file_actions_init(actions.as_mut_ptr()) })?;
         Ok(Self(unsafe { actions.assume_init() }))
     }
 
-    fn chdir(&mut self, dir: &CStr) -> io::Result<()> {
+    /// Start the program in `dir`.
+    pub fn chdir(&mut self, dir: &CStr) -> io::Result<()> {
         checked(unsafe { posix_spawn_file_actions_addchdir_np(&raw mut self.0, dir.as_ptr()) })
     }
 
-    fn open(&mut self, fd: c_int, path: &CStr, flags: c_int) -> io::Result<()> {
+    /// Open `path` with `flags` as descriptor `fd`.
+    pub fn open(&mut self, fd: c_int, path: &CStr, flags: c_int) -> io::Result<()> {
         checked(unsafe {
             libc::posix_spawn_file_actions_addopen(&raw mut self.0, fd, path.as_ptr(), flags, 0)
         })
     }
 
-    fn dup2(&mut self, from: c_int, to: c_int) -> io::Result<()> {
+    /// Make descriptor `to` a copy of `from`.
+    pub fn dup2(&mut self, from: c_int, to: c_int) -> io::Result<()> {
         checked(unsafe { libc::posix_spawn_file_actions_adddup2(&raw mut self.0, from, to) })
+    }
+
+    /// Keep descriptor `fd` as this process has it, under
+    /// `POSIX_SPAWN_CLOEXEC_DEFAULT`, which closes every descriptor no action
+    /// names.
+    pub fn inherit(&mut self, fd: c_int) -> io::Result<()> {
+        checked(unsafe { posix_spawn_file_actions_addinherit_np(&raw mut self.0, fd) })
+    }
+
+    /// For `posix_spawn`.
+    pub fn as_ptr(&self) -> *const libc::posix_spawn_file_actions_t {
+        &raw const self.0
     }
 }
 
@@ -708,10 +732,13 @@ impl Drop for FileActions {
     }
 }
 
-struct Attributes(libc::posix_spawnattr_t);
+/// How a `posix_spawn` starts the child: its flags, signals and group. Also
+/// the non-pty road of [`FileActions`].
+pub struct Attributes(libc::posix_spawnattr_t);
 
 impl Attributes {
-    fn new() -> io::Result<Self> {
+    /// No attributes yet.
+    pub fn new() -> io::Result<Self> {
         let mut attributes = std::mem::MaybeUninit::uninit();
         checked(unsafe { libc::posix_spawnattr_init(attributes.as_mut_ptr()) })?;
         Ok(Self(unsafe { attributes.assume_init() }))
@@ -732,10 +759,37 @@ impl Attributes {
         checked(unsafe { libc::posix_spawnattr_setsigmask(attributes, &raw const mask) })
     }
 
-    fn set_flags(&mut self, flags: c_int) -> io::Result<()> {
+    /// The `POSIX_SPAWN_*` flags the start takes.
+    pub fn set_flags(&mut self, flags: c_int) -> io::Result<()> {
         let flags = libc::c_short::try_from(flags)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "spawn flags"))?;
         checked(unsafe { libc::posix_spawnattr_setflags(&raw mut self.0, flags) })
+    }
+
+    /// The signals the child starts with at their default action, under
+    /// `POSIX_SPAWN_SETSIGDEF`; its signal mask is left as this thread's.
+    pub fn set_default_signals(&mut self, signals: &[c_int]) -> io::Result<()> {
+        let mut defaults: libc::sigset_t = 0;
+        unsafe {
+            libc::sigemptyset(&raw mut defaults);
+            for signal in signals {
+                libc::sigaddset(&raw mut defaults, *signal);
+            }
+        }
+        checked(unsafe {
+            libc::posix_spawnattr_setsigdefault(&raw mut self.0, &raw const defaults)
+        })
+    }
+
+    /// The process group the child joins under `POSIX_SPAWN_SETPGROUP`: `0`
+    /// makes it the leader of a group of its own.
+    pub fn set_group(&mut self, group: libc::pid_t) -> io::Result<()> {
+        checked(unsafe { libc::posix_spawnattr_setpgroup(&raw mut self.0, group) })
+    }
+
+    /// For `posix_spawn`.
+    pub fn as_ptr(&self) -> *const libc::posix_spawnattr_t {
+        &raw const self.0
     }
 }
 
@@ -844,23 +898,31 @@ impl SpawnedChild {
         if let Some(status) = &self.status {
             return Ok(Some(status.clone()));
         }
-        let mut raw = 0;
-        loop {
-            match unsafe { libc::waitpid(self.pid, &raw mut raw, options) } {
-                0 => return Ok(None),
-                -1 => {
-                    let error = io::Error::last_os_error();
-                    if error.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(error);
+        Ok(wait_for(self.pid, options)?.map(|ended| {
+            let status = ExitStatus::from(ended);
+            self.status = Some(status.clone());
+            status
+        }))
+    }
+}
+
+/// `waitpid(pid, options)`, asked again when a signal interrupts it: `None`
+/// while the child runs (under `WNOHANG`), its status once it has ended and
+/// is collected. The pty's children and the window's sealed ones are both
+/// collected here.
+pub fn wait_for(pid: libc::pid_t, options: c_int) -> io::Result<Option<std::process::ExitStatus>> {
+    let mut raw = 0;
+    loop {
+        match unsafe { libc::waitpid(pid, &raw mut raw, options) } {
+            0 => return Ok(None),
+            -1 => {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
                 }
-                _ => {
-                    let status = ExitStatus::from(std::process::ExitStatus::from_raw(raw));
-                    self.status = Some(status.clone());
-                    return Ok(Some(status));
-                }
+                return Err(error);
             }
+            _ => return Ok(Some(std::process::ExitStatus::from_raw(raw))),
         }
     }
 }

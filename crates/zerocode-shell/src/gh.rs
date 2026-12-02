@@ -2714,7 +2714,7 @@ const WEB_LOGIN_POLL: Duration = Duration::from_millis(250);
 /// The one login that is running, numbered — a second press ends the first
 /// rather than leaving two device flows polling GitHub, and the first one's
 /// waiter must not mistake the second for its own.
-static WEB_LOGIN: Mutex<Option<(u64, std::process::Child)>> = Mutex::new(None);
+static WEB_LOGIN: Mutex<Option<(u64, crate::proc::SealedChild)>> = Mutex::new(None);
 static WEB_LOGIN_TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Start the browser login and answer with the code and the page once gh has
@@ -2799,7 +2799,7 @@ pub fn web_login_start(
 /// earlier's gh out under the same lock and ends it — outside the lock —
 /// rather than dropping it alive and still waiting on GitHub. Answers how the
 /// displaced gh ended, when there was one.
-fn hold_web_login(turn: u64, child: std::process::Child) -> Option<std::process::ExitStatus> {
+fn hold_web_login(turn: u64, child: crate::proc::SealedChild) -> Option<std::process::ExitStatus> {
     let displaced = WEB_LOGIN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4257,7 +4257,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("a folder for the fake gh");
         let slow = crate::test_host::fake_program(dir.path(), "slow-gh", "sleep 30");
         let start = || {
-            crate::proc::quiet_command(&slow)
+            crate::proc::SealedCommand::from(crate::proc::quiet_command(&slow))
                 .spawn()
                 .expect("a waiting gh")
         };

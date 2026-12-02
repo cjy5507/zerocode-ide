@@ -608,7 +608,7 @@ fn the_cards_buttons_start_zo_build_and_write_no_record() {
     assert!(
         shipped.contains("zo_path_under(&home)")
             && shipped.contains(".arg(\"build\")")
-            && shipped.contains("command.process_group(0);"),
+            && shipped.contains(".lead_own_tree()"),
         "a press does not start the installed `zo build` as a group of its own"
     );
     assert!(

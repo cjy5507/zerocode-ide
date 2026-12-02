@@ -19,7 +19,7 @@ use zerocode_core::computer_use::EmulatorPlatform;
 use zerocode_core::computer_use_protocol::error_code;
 use zerocode_core::computer_use_protocol::marks::LOOK_ID_KEY;
 
-use super::runner::{Life, Phase, watched};
+use super::runner::{Life, Phase, sealed_runner, watched};
 use super::supply::{self, Tools};
 use super::*;
 use crate::credential_store::{MemorySecretStore, SecretStore};
@@ -309,7 +309,7 @@ impl Road for FakeRoad {
 
 /// A process standing in for a runner that was told to listen on `bound`.
 fn as_runner(
-    child: std::io::Result<std::process::Child>,
+    child: std::io::Result<crate::proc::SealedChild>,
     bound: &str,
 ) -> std::io::Result<runner::Started> {
     Ok(runner::Started {
@@ -323,10 +323,10 @@ fn says(line: &str, bound: &str) -> runner::Spawn {
     let (line, bound) = (line.to_string(), bound.to_string());
     Arc::new(move || {
         as_runner(
-            watched(
+            sealed_runner(watched(
                 "/bin/sh",
                 &["-c".to_string(), format!("echo '{line}'; exec sleep 600")],
-            )
+            ))
             .spawn(),
             &bound,
         )
@@ -1054,7 +1054,7 @@ fn unattended_keeps_it_up_brings_it_back_and_stops_at_a_ceiling() {
             "echo 'ServerURLHere->http://0.0.0.0:8100<-ServerURLHere'; exit 3"
         };
         as_runner(
-            watched("/bin/sh", &["-c".to_string(), line.to_string()]).spawn(),
+            sealed_runner(watched("/bin/sh", &["-c".to_string(), line.to_string()])).spawn(),
             "0.0.0.0",
         )
     });
@@ -1099,14 +1099,14 @@ fn wait_for(life: &Life, phase: Phase, cap: Duration) {
 fn a_runner_that_fails_on_a_locked_phone_is_told_as_the_lock() {
     let spawn: runner::Spawn = Arc::new(|| {
         as_runner(
-            watched(
+            sealed_runner(watched(
                 "/bin/sh",
                 &[
                     "-c".to_string(),
                     "echo 'Failed to initialize for UI testing: LocalAuthentication -4'; exit 65"
                         .to_string(),
                 ],
-            )
+            ))
             .spawn(),
             "fd00::1",
         )
@@ -1128,14 +1128,14 @@ fn a_runner_that_fails_on_a_locked_phone_is_told_as_the_lock() {
 fn a_lock_said_as_the_runner_ends_is_still_the_lock() {
     let spawn: runner::Spawn = Arc::new(|| {
         as_runner(
-            watched(
+            sealed_runner(watched(
                 "/bin/sh",
                 &[
                     "-c".to_string(),
                     "(sleep 0.3; echo 'Failed to initialize for UI testing: LocalAuthentication -4') & exit 65"
                         .to_string(),
                 ],
-            )
+            ))
             .spawn(),
             "fd00::1",
         )
@@ -1156,7 +1156,7 @@ fn the_runner_ends_when_its_pipe_ends_however_the_window_ended() {
     let marker = tempfile::tempdir().expect("a folder");
     let pid_file = marker.path().join("pid");
     let script = format!("echo $$ > '{}'; exec sleep 600", pid_file.display());
-    let mut child = watched("/bin/sh", &["-c".to_string(), script])
+    let mut child = sealed_runner(watched("/bin/sh", &["-c".to_string(), script]))
         .spawn()
         .expect("spawned");
     let began = Instant::now();
@@ -1564,7 +1564,12 @@ fn a_runner_listens_on_the_tunnel_alone_and_none_starts_without_one() {
     let handle = format!("phone-test{:04}", NEXT_PHONE.fetch_add(1, Ordering::SeqCst));
     let no_tunnel: runner::Spawn = Arc::new(|| {
         as_runner(
-            runner_command(Path::new("/x/Runner.xctestrun"), "UDID-SYNTH", None)?.spawn(),
+            sealed_runner(runner_command(
+                Path::new("/x/Runner.xctestrun"),
+                "UDID-SYNTH",
+                None,
+            )?)
+            .spawn(),
             "",
         )
     });
@@ -1761,7 +1766,7 @@ fn a_runner_on_another_address_is_not_used_and_one_more_start_reads_it_again() {
             "FD00:0::1"
         };
         as_runner(
-            watched(
+            sealed_runner(watched(
                 "/bin/sh",
                 &[
                     "-c".to_string(),
@@ -1769,7 +1774,7 @@ fn a_runner_on_another_address_is_not_used_and_one_more_start_reads_it_again() {
                         "echo 't ServerURLHere->http://{printed}:8100<-ServerURLHere'; exec sleep 600"
                     ),
                 ],
-            )
+            ))
             .spawn(),
             "fd00::1%utun4",
         )
@@ -2156,4 +2161,97 @@ fn a_lock_word_that_does_not_come_in_time_presses_nothing() {
         DEVICECTL_WAIT <= Duration::from_secs(5),
         "{DEVICECTL_WAIT:?}"
     );
+}
+
+/// The count below runs alone, by this name.
+#[cfg(target_os = "macos")]
+const KEEPS_NO_PIPE_ALONE: &str =
+    "emulator::wda::tests::a_runner_started_beside_an_open_pipe_keeps_none_of_it_alone";
+
+/// A runner lives as long as its phone session, so a pipe end it took from
+/// another start of the window would keep that pipe's reader waiting as long
+/// (t-136780). On macOS std makes a pipe with `pipe()` and marks it
+/// close-on-exec a moment later, and starts a child by `posix_spawnp` with no
+/// `POSIX_SPAWN_CLOEXEC_DEFAULT`: a runner started in that moment keeps the
+/// pipe's write end. The test holds that moment open and counts in a process
+/// of its own ([`KEEPS_NO_PIPE_ALONE`]), where no other test starts a child
+/// that could take the pipe too.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_runner_started_beside_an_open_pipe_keeps_none_of_it() {
+    let alone = crate::proc::quiet_command(std::env::current_exe().expect("this test binary"))
+        .args([
+            "--exact",
+            KEEPS_NO_PIPE_ALONE,
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .output()
+        .expect("the runner's pipe test ran in a process of its own");
+    let said = String::from_utf8_lossy(&alone.stdout);
+    assert!(
+        alone.status.success() && said.contains("test result: ok. 1 passed"),
+        "the runner's pipe test failed in its own process: {said}{}",
+        String::from_utf8_lossy(&alone.stderr)
+    );
+}
+
+/// The count itself, started by
+/// [`a_runner_started_beside_an_open_pipe_keeps_none_of_it`]; never part of a
+/// normal run.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "runs alone in its own process, started by the test that reads its answer"]
+fn a_runner_started_beside_an_open_pipe_keeps_none_of_it_alone() {
+    use std::os::fd::AsRawFd as _;
+
+    let set = |fd: i32, command: i32, value: i32| {
+        // SAFETY: `fcntl` sets a flag of a descriptor this test holds open.
+        let answer = unsafe { libc::fcntl(fd, command, value) };
+        assert_ne!(answer, -1, "fcntl: {}", std::io::Error::last_os_error());
+    };
+    // Another start's pipe, in the moment std leaves it to inheritance.
+    let (mut reader, writer) = std::io::pipe().expect("a pipe");
+    set(writer.as_raw_fd(), libc::F_SETFD, 0);
+    let mut runner = sealed_runner(watched("/bin/sleep", &["600".to_string()]))
+        .spawn()
+        .expect("the runner started");
+    set(writer.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+    // The pipe's own child writes and ends; the test's write end closes with
+    // the command that took it.
+    let wrote = crate::proc::quiet_command("/bin/echo")
+        .arg("done")
+        .stdout(writer)
+        .status()
+        .expect("echo ran");
+    assert!(wrote.success());
+
+    // Every write end this test made is closed: one still open is the
+    // runner's.
+    set(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+    let mut said = Vec::new();
+    let mut chunk = [0u8; 64];
+    let kept = loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break false,
+            Ok(read) => said.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break true,
+            Err(error) => panic!("the pipe's read end: {error}"),
+        }
+    };
+    drop(runner.stdin.take());
+    let _ = runner.wait();
+    // A kept end lets the reader see its end only once the runner and all it
+    // started have ended: the shell's KILL timer is the last of them.
+    let waited = kept.then(|| {
+        set(reader.as_raw_fd(), libc::F_SETFL, 0);
+        let began = Instant::now();
+        let _ = reader.read_to_end(&mut said);
+        began.elapsed()
+    });
+    assert!(
+        !kept,
+        "the runner kept the write end of a pipe it was never given: the pipe's reader saw no end while the runner lived, and waited {waited:?} more after the runner was stopped"
+    );
+    assert_eq!(said, b"done\n");
 }

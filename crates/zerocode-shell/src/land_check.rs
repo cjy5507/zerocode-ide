@@ -21,11 +21,11 @@ use super::*;
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::proc::{Io, SealedChild, SealedCommand};
 use crate::worktree_landing::resolve_landing_base;
 use serde_json::json;
 use zerocode_core::host::{Host, Within};
@@ -550,33 +550,37 @@ fn elapsed_ms(started: Instant) -> i64 {
 /// with `/C`, whose exit code is the script's last errorlevel: cmd reading its commands from stdin
 /// exits 0 at the end of the input whatever the last command's errorlevel, so a failing check was
 /// judged `passed` on Windows (draft PR #3's leg, t-42447).
+///
+/// A check runs for up to half an hour, so it starts through the sealed door (t-141880): a pipe
+/// end it took from a spawn beside it would hold that pipe open as long.
 fn spawn(
     policy: &Policy,
     command: &str,
     folder: &Path,
     log: File,
     script_at: &Path,
-) -> std::io::Result<Child> {
+) -> std::io::Result<SealedChild> {
     let stderr = log.try_clone()?;
     let mut process = crate::proc::quiet_command(&policy.shell);
-    process
-        .current_dir(folder)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(stderr));
+    process.current_dir(folder);
     #[cfg(unix)]
-    {
+    let stdin = {
         let _ = script_at;
         process.arg("-s");
-        crate::codex_queue::prepare_process_group(&mut process);
-    }
+        Io::Piped
+    };
     #[cfg(windows)]
-    {
+    let stdin = {
         fs::write(script_at, command)?;
         process.arg("/D").arg("/C").arg(script_at);
-        process.stdin(Stdio::null());
-    }
-    let mut child = process.spawn()?;
+        Io::Null
+    };
+    let mut child = SealedCommand::from(process)
+        .stdin(stdin)
+        .stdout(Io::File(log))
+        .stderr(Io::File(stderr))
+        .lead_own_tree()
+        .spawn()?;
     {
         use std::io::Write as _;
         if let Some(mut stdin) = child.stdin.take() {

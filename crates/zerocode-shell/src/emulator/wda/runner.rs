@@ -18,7 +18,7 @@
 //!   in the same breath as the start (검수 t-91811 P3-2).
 
 use std::io::{BufRead as _, BufReader};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,8 @@ use zerocode_core::agent_emulator::real_phone::{
     RESTART_FORGIVEN_SECS, RunnerFailure, SERVER_URL_BEGIN as READY_MARK, announced_base_on,
     runner_failure,
 };
+
+use crate::proc::{Io, SealedChild, SealedCommand, SealedStdin};
 
 /// How much of a run's output is kept to read why it ended. A run writes about
 /// 700 KB in its first minute (2026-11-03), nearly all of it each event's log.
@@ -54,7 +56,8 @@ kill "$watch" 2>/dev/null
 exit $code
 "#;
 
-/// `program args…` under [`WATCHED`], with the pipes [`Life`] takes.
+/// `program args…` under [`WATCHED`]: a build's step, or a runner once
+/// [`sealed_runner`] gives it its pipes.
 pub(super) fn watched(program: &str, args: &[String]) -> Command {
     let mut command = crate::proc::quiet_command("/bin/sh");
     command
@@ -62,16 +65,23 @@ pub(super) fn watched(program: &str, args: &[String]) -> Command {
         .arg(WATCHED)
         .arg("zerocode-phone-runner")
         .arg(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .args(args);
     command
+}
+
+/// A [`watched`] command started as a runner: with the pipes [`Life`] takes,
+/// and holding no other descriptor of the window's. A runner lives as long as
+/// its phone session, and a pipe end it took from another start would keep that
+/// pipe's reader waiting as long (t-136780).
+pub(super) fn sealed_runner(command: Command) -> SealedCommand {
+    let mut sealed = SealedCommand::from(command);
+    sealed.stdin(Io::Piped).stdout(Io::Piped).stderr(Io::Null);
+    sealed
 }
 
 /// A process that is to become a runner, and the address it was told to listen on.
 pub(super) struct Started {
-    pub(super) child: Child,
+    pub(super) child: SealedChild,
     pub(super) bound: String,
 }
 
@@ -111,7 +121,7 @@ impl Phase {
 struct State {
     phase: Phase,
     generation: u64,
-    stdin: Option<ChildStdin>,
+    stdin: Option<SealedStdin>,
     tail: String,
     /// The HTTP base this generation printed on its ready line: the only address
     /// a call goes to, so a call never reaches another runner on the same port.

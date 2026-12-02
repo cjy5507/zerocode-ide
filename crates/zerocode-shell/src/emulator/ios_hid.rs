@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::proc::{Io, SealedChild, SealedCommand, SealedStdin};
 
 const HELPER_BYTES: &[u8] = include_bytes!(env!("ZEROCODE_IOS_HID_HELPER"));
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
@@ -406,8 +408,8 @@ fn drain_frames(buffer: &mut Vec<u8>) -> Result<Vec<HelperFrame>, String> {
 }
 
 struct ProcessState {
-    child: Child,
-    stdin: ChildStdin,
+    child: SealedChild,
+    stdin: SealedStdin,
     replies: mpsc::Receiver<String>,
     next_id: u64,
 }
@@ -494,10 +496,13 @@ impl InputClient {
             let _ = std::fs::remove_file(&socket);
         }
         let started = Instant::now();
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+        // Through the sealed door (t-136780): the helper lives as long as the
+        // simulator's pane, and a pipe end it took from a spawn beside it
+        // would hold that pipe open as long.
+        let mut child = SealedCommand::from(command)
+            .stdin(Io::Piped)
+            .stdout(Io::Piped)
+            .stderr(Io::Piped)
             .spawn()
             .map_err(|error| format!("iOS 입력 헬퍼를 시작할 수 없습니다: {error}"))?;
         let pid = child.id();
@@ -1438,7 +1443,8 @@ fn copy_to_simulator_pasteboard(udid: &str, text: &str) -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(25));
             }
             _ => {
-                stop_process(&mut child);
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err("시뮬레이터 클립보드 입력이 시간을 초과했습니다".to_string());
             }
         }
@@ -1526,7 +1532,7 @@ fn materialize_helper() -> Result<PathBuf, String> {
 /// The kill is a no-op on a process that has already exited, and `wait` then
 /// answers with the status it really died with — which is how a helper that
 /// died of a signal of its own is told apart from one this window put down.
-fn stop_process(child: &mut Child) -> Option<std::process::ExitStatus> {
+fn stop_process(child: &mut SealedChild) -> Option<std::process::ExitStatus> {
     let _ = child.kill();
     child.wait().ok()
 }

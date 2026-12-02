@@ -1697,7 +1697,7 @@ fn run_login_with(
 /// Take a started CLI down and wait for it. On Windows a CLI installed by npm is a `.cmd` shim, so
 /// the child is `cmd.exe` and the real program runs under it: `kill` ends `cmd.exe` alone, and the
 /// program goes on holding its pipes and its browser. The whole tree goes there.
-fn take_down(child: &mut std::process::Child) {
+fn take_down(child: &mut impl crate::proc::Ends) {
     #[cfg(windows)]
     crate::land_check::kill_group(child.id());
     let _ = child.kill();
@@ -1718,11 +1718,18 @@ fn run_login_within(
     witness: Option<Witness<'_>>,
     timeout: Duration,
 ) -> Result<(), String> {
+    use crate::proc::{Io, SealedCommand};
     use std::io::Read;
     let program = command.get_program().to_string_lossy().into_owned();
     std::fs::create_dir_all(home).map_err(|error| error.to_string())?;
-    let mut child = command
-        .args(args)
+    command.args(args);
+    // A login waits on a person for minutes, so it starts through the sealed
+    // door (t-141880): a pipe end it took from a spawn beside it would hold
+    // that pipe open as long. The streams are `command`'s, said to the door.
+    let mut child = SealedCommand::from(command)
+        .stdin(Io::Null)
+        .stdout(Io::Piped)
+        .stderr(Io::Piped)
         .spawn()
         .map_err(|error| format!("{program}을(를) 실행할 수 없습니다: {error}"))?;
     let stdout = child.stdout.take();
