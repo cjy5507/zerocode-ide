@@ -1,4 +1,4 @@
-//! Detect tool calls written as prose and questions on autonomous surfaces.
+//! Detect tool calls written as prose. Strict mode also checks question endings.
 //! At a natural turn end, the runtime can request a correction up to the
 //! per-turn limit. Budget stops and empty replies have their own handling.
 
@@ -127,8 +127,8 @@ fn last_textual_tool_call_marker(text: &str) -> Option<(usize, &'static str)> {
 /// Maximum correction requests at a natural turn end.
 pub(super) const TURN_END_GATE_MAX_REPROMPTS: usize = 2;
 
-/// A level of zero disables the gate. Level one also checks questions on
-/// autonomous surfaces. Level two extends that check to interactive turns.
+/// Zero disables the gate. Level one checks textual tool calls. A person can
+/// opt into question checks with level two.
 pub(super) fn env_turn_end_gate_level() -> u8 {
     std::env::var("ZO_TURN_END_GATE")
         .ok()
@@ -148,9 +148,7 @@ fn last_paragraph(text: &str) -> &str {
         .trim()
 }
 
-/// Screen a naturally-ending reply's final paragraph. `lint_questions` is true
-/// when nobody can answer a mid-run question (autonomous surface, or gate
-/// level 2). Returns `None` when the ending is fine.
+/// Screen a naturally-ending reply. Main sessions can opt into question checks.
 pub(super) fn screen_turn_ending(
     final_text: &str,
     lint_questions: bool,
@@ -215,25 +213,6 @@ where
     C: super::ApiClient,
     T: super::ToolExecutor,
 {
-    /// Evaluate the gate against a naturally-ending assistant message. Returns
-    /// the issue to re-prompt on, bumping `reprompts`, or `None` when the turn
-    /// may end. Reads the env level per call so the knob works without a
-    /// rebuild. Each turn allows up to [`TURN_END_GATE_MAX_REPROMPTS`] corrections.
-    pub(super) fn take_turn_end_gate_issue(
-        &self,
-        final_text: &str,
-        reprompts: &mut usize,
-    ) -> Option<TurnEndingIssue> {
-        let level = env_turn_end_gate_level();
-        if level == 0 || *reprompts >= TURN_END_GATE_MAX_REPROMPTS {
-            return None;
-        }
-        let lint_questions = self.autonomous_surface || level >= 2;
-        let issue = screen_turn_ending(final_text, lint_questions)?;
-        *reprompts += 1;
-        Some(issue)
-    }
-
     /// The receipt line for a turn that edited and then ran a check green, or
     /// `None` when there is nothing to receipt (no edit, or no check after it).
     pub(super) fn completion_receipt_line(&self) -> Option<String> {
@@ -243,25 +222,20 @@ where
 
 }
 
-/// The malformed-reply half of the gate alone, for a surface that takes none
-/// of the discipline lints — a sub-agent on the sync loop, which carries its
-/// own completion contract and handles its own questions. A tool call written
-/// as text did not run, and a helper that ends on one hands its parent nothing (seen
-/// live: five Gemini helpers a day ended on `call:default_api:read_file{…}`).
-/// Same level knob, same cap. Needs no runtime, so it is a free function.
-pub(super) fn take_textual_tool_call_issue(
+/// Both loops recover a tool call written as text. Only main sessions use
+/// the optional question check. All corrections share a limit for the turn.
+pub(super) fn take_turn_end_gate_issue(
     final_text: &str,
     reprompts: &mut usize,
+    allow_question_check: bool,
 ) -> Option<TurnEndingIssue> {
     let level = env_turn_end_gate_level();
     if level == 0 || *reprompts >= TURN_END_GATE_MAX_REPROMPTS {
         return None;
     }
-    if !ends_on_textual_tool_call(final_text) {
-        return None;
-    }
+    let issue = screen_turn_ending(final_text, allow_question_check && level >= 2)?;
     *reprompts += 1;
-    Some(TurnEndingIssue::TextualToolCall)
+    Some(issue)
 }
 
 #[cfg(test)]

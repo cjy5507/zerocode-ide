@@ -186,14 +186,20 @@ fn a_promise_ending_does_not_repeat_the_answer() {
     assert_eq!(autonomous_turn(&[EVALUATION_THEN_PROMISE]), expected);
 }
 
-/// A repeated question still reaches the shared cap.
+/// An unattended main session can return a question without another request.
 #[test]
-fn a_repeated_question_stops_at_the_gate_limit() {
-    assert_eq!(
-        autonomous_turn(&[QUESTION_ENDING]),
-        Seen {
-            reprompts: vec![TurnEndingIssue::Question, TurnEndingIssue::Question],
-            replies: 3,
-        }
-    );
+fn a_default_autonomous_turn_can_end_on_a_question() {
+    assert_eq!(autonomous_turn(&[QUESTION_ENDING]), Seen { reprompts: Vec::new(), replies: 1 });
+}
+
+/// Textual tool calls still share the correction limit on both paths.
+#[test]
+fn a_repeated_textual_tool_call_stops_at_the_gate_limit() {
+    let expected = Seen {
+        reprompts: vec![TurnEndingIssue::TextualToolCall, TurnEndingIssue::TextualToolCall],
+        replies: 3,
+    };
+    let ending = ["call:default_api:read_file{path:fixture.txt}"];
+    assert_eq!(streaming_turn(&ending), expected);
+    assert_eq!(autonomous_turn(&ending), expected);
 }

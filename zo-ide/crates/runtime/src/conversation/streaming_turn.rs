@@ -2443,9 +2443,10 @@ where
                 );
                 if steers.is_empty() && !truncated {
                     // Only check a natural end, after steering and truncation.
-                    if let Some(issue) = self.take_turn_end_gate_issue(
+                    if let Some(issue) = super::turn_end_gate::take_turn_end_gate_issue(
                         &final_visible_text,
                         &mut turn_end_gate_reprompts,
+                        true,
                     ) {
                         let _ = render_tx
                             .send(RenderBlock::System {

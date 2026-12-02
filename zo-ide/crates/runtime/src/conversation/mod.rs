@@ -3117,25 +3117,11 @@ where
                     &mut truncation_continuations,
                 );
                 if steers.is_empty() && !truncated {
-                    // Turn-end gate, sync-loop mirror of the streaming seam.
-                    // An autonomous surface (a headless one-shot) takes the
-                    // whole gate; a sub-agent shares this loop but carries its
-                    // own completion contract, so it takes only the
-                    // malformed-reply half — a tool call written as text is
-                    // not a reply anywhere, and a helper that ends on one
-                    // hands its parent nothing.
-                    let issue = if self.autonomous_surface {
-                        self.take_turn_end_gate_issue(
-                            &final_visible_text,
-                            &mut turn_end_gate_reprompts,
-                        )
-                    } else {
-                        turn_end_gate::take_textual_tool_call_issue(
-                            &final_visible_text,
-                            &mut turn_end_gate_reprompts,
-                        )
-                    };
-                    if let Some(issue) = issue {
+                    if let Some(issue) = turn_end_gate::take_turn_end_gate_issue(
+                        &final_visible_text,
+                        &mut turn_end_gate_reprompts,
+                        self.autonomous_surface,
+                    ) {
                         eprintln!("[zo] {}", turn_end_gate::turn_end_gate_banner(issue));
                         self.session
                             .push_user_text(turn_end_gate::turn_end_gate_reminder(issue))

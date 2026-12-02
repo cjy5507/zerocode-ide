@@ -477,9 +477,7 @@ where
         self.max_stop_loops = max_stop_loops;
     }
 
-    /// Mark this runtime as an autonomous surface: nobody is present to answer
-    /// a mid-run question, so the turn-end gate also lints question endings.
-    /// Hosts set it for headless one-shots; interactive sessions leave it off.
+    /// Mark a main session's autonomous turn for the host and the sync loop.
     pub fn set_autonomous_surface(&mut self, autonomous: bool) {
         self.autonomous_surface = autonomous;
     }
