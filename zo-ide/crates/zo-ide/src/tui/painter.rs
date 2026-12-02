@@ -521,7 +521,7 @@ impl<W: Write> Painter<W> {
         self.open();
         // A popup up at this moment is closed on paper only — its rows are
         // repainted by the invalidation below.
-        let head_top = self.popup.take().map_or(self.top, |popup| popup.base_top);
+        let head_top = self.popup.map_or(self.top, |popup| popup.base_top);
         let old_rows = self.rows;
         let old_cols = self.cols;
         let old_top = self.top;
@@ -553,6 +553,9 @@ impl<W: Write> Painter<W> {
             self.invalidate();
             return;
         }
+        // A duplicate signal repaints the same popup above its original base.
+        // Only a geometry rebuild replaces the base and its history gap.
+        self.popup = None;
         // codex rebuilds the rows above the viewport from the transcript after
         // a resize; the ring is this painter's transcript. The screen is
         // cleared whole first — a terminal that grew either kept its rows at
@@ -2165,6 +2168,26 @@ mod tests {
         for n in 1..=4 {
             assert!(painter.frame.contains(&format!("h{n}")), "h{n} was not put back: {:?}", painter.frame);
         }
+    }
+
+    #[test]
+    fn duplicate_resize_with_a_popup_open_keeps_a_row_above_the_history_band() {
+        let mut painter = painter(40, 1);
+        painter.set_height(5);
+        painter.set_popup_height(39);
+        painter.resize(40, 41);
+        painter.set_popup_height(40);
+        // A size poll and SIGWINCH can report the same new size with the
+        // popup still drawn. Submitting the selected file then closes it.
+        painter.resize(40, 41);
+        painter.set_popup_height(40);
+        painter.set_height(5);
+        let _ = drain(&mut painter);
+        painter.insert_history(&[Line::from_text("selected file")]);
+        let frame = drain(&mut painter);
+        assert!(frame.contains("selected file"), "{frame:?}");
+        assert!(painter.top > painter.gap, "history needs a row above the band");
+        assert_eq!(painter.top + painter.height, 41);
     }
 
     /// The budget grows with what the ring can put back, never under the
