@@ -1,4 +1,6 @@
 // Two editable receivers. Only the ordinary field accepts AXValue writes.
+// The helper lists a field as a plain input only when it reports AXEnabled, which a bare
+// NSTextView does not: the ordinary field says so itself, and the Unicode field stays unlisted.
 import AppKit
 import Carbon
 
@@ -6,6 +8,11 @@ private func inputSourceID() -> String? {
     guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
           let value = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return nil }
     return Unmanaged<CFString>.fromOpaque(value).takeUnretainedValue() as String
+}
+
+@MainActor
+private final class WritableField: NSTextView {
+    override func isAccessibilityEnabled() -> Bool { true }
 }
 
 @MainActor
@@ -38,7 +45,7 @@ private final class SampleWindow: NSWindow {
 private final class Sample: NSObject, NSApplicationDelegate {
     let stateFile: URL
     private let initialPointer = NSEvent.mouseLocation
-    let writable = NSTextView(frame: NSRect(x: 0, y: 60, width: 360, height: 60))
+    let writable = WritableField(frame: NSRect(x: 0, y: 60, width: 360, height: 60))
     let unicode = UnicodeField(frame: NSRect(x: 0, y: 0, width: 360, height: 60))
     let window = SampleWindow(contentRect: NSRect(x: 100, y: 100, width: 360, height: 120),
                               styleMask: [.titled], backing: .buffered, defer: false)
