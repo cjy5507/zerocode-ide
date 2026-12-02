@@ -130,6 +130,44 @@ pub(crate) type SealedChild = std::process::Child;
 #[cfg(target_os = "macos")]
 pub(crate) use mac::SealedChild;
 
+/// std 의 `Child` 와 [`SealedChild`] 를 함께 끝내는 손잡이 (t-141880). 짧은
+/// 자식은 std 로, 오래 사는 자식은 문으로 띄우면서 끝내는 길 하나를 같이 쓰는
+/// 곳 — 에뮬레이터의 시간 제한 실행 — 이 쓴다.
+pub(crate) trait Ends {
+    fn kill(&mut self) -> std::io::Result<()>;
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus>;
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>>;
+}
+
+impl Ends for std::process::Child {
+    fn kill(&mut self) -> std::io::Result<()> {
+        std::process::Child::kill(self)
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        std::process::Child::wait(self)
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        std::process::Child::try_wait(self)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Ends for SealedChild {
+    fn kill(&mut self) -> std::io::Result<()> {
+        SealedChild::kill(self)
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        SealedChild::wait(self)
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        SealedChild::try_wait(self)
+    }
+}
+
 /// [`SealedChild`] 의 `stdin`.
 #[cfg(not(target_os = "macos"))]
 pub(crate) type SealedStdin = std::process::ChildStdin;

@@ -1215,9 +1215,9 @@ fn build_command(program: &str, args: &[String]) -> std::process::Command {
 }
 
 /// The pipes of the builds running now; dropping one ends its build.
-static BUILDS: Mutex<Vec<(u64, std::process::ChildStdin)>> = Mutex::new(Vec::new());
+static BUILDS: Mutex<Vec<(u64, crate::proc::SealedStdin)>> = Mutex::new(Vec::new());
 
-fn builds() -> std::sync::MutexGuard<'static, Vec<(u64, std::process::ChildStdin)>> {
+fn builds() -> std::sync::MutexGuard<'static, Vec<(u64, crate::proc::SealedStdin)>> {
     BUILDS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

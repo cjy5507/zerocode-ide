@@ -19,7 +19,7 @@ use std::ffi::OsStr;
 
 mod sealed;
 
-pub(crate) use sealed::{Io, SealedChild, SealedCommand, SealedStdin};
+pub(crate) use sealed::{Ends, Io, SealedChild, SealedCommand, SealedStdin};
 
 /// 콘솔 창 없이 자식을 시작한다 (`winbase.h` 의 `CREATE_NO_WINDOW`).
 ///

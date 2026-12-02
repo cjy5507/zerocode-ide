@@ -7,7 +7,9 @@
 
 use std::collections::VecDeque;
 use std::io::Read;
-use std::process::{ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+
+use crate::proc::{Ends, Io, SealedCommand, SealedStdin};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -77,11 +79,15 @@ pub(super) fn run_bounded(
 /// included. At the deadline `hold` is called with `None` and drops it before
 /// anything waits for the output (검수 t-93698 P2-1): what runs under the shell
 /// holds that output, and only the pipe ends it.
+///
+/// A build's step runs for up to twenty minutes, so it starts through the
+/// sealed door (t-141880): a pipe end it took from a spawn beside it would
+/// hold that pipe open as long.
 pub(super) fn run_bounded_leashed(
     command: Command,
     timeout: Duration,
     max_output_bytes: usize,
-    hold: &mut dyn FnMut(Option<ChildStdin>),
+    hold: &mut dyn FnMut(Option<SealedStdin>),
 ) -> Result<BoundedOutput, String> {
     run(command, timeout, max_output_bytes, Some(hold))
 }
@@ -90,35 +96,49 @@ fn run(
     mut command: Command,
     timeout: Duration,
     max_output_bytes: usize,
-    mut hold: Option<&mut dyn FnMut(Option<ChildStdin>)>,
+    hold: Option<&mut dyn FnMut(Option<SealedStdin>)>,
 ) -> Result<BoundedOutput, String> {
     let limit = max_output_bytes.max(1);
-    command
-        .stdin(if hold.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command
+    let not_started =
+        |error: std::io::Error| format!("에뮬레이터 명령을 시작하지 못했습니다: {error}");
+    let Some(hold) = hold else {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(not_started)?;
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        return collect(child, stdout, stderr, timeout, limit, &mut || {});
+    };
+    let mut child = SealedCommand::from(command)
+        .stdin(Io::Piped)
+        .stdout(Io::Piped)
+        .stderr(Io::Piped)
         .spawn()
-        .map_err(|error| format!("에뮬레이터 명령을 시작하지 못했습니다: {error}"))?;
-    if let (Some(hold), Some(leash)) = (hold.as_mut(), child.stdin.take()) {
+        .map_err(not_started)?;
+    if let Some(leash) = child.stdin.take() {
         hold(Some(leash));
     }
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     // A command that is not waited for any more lets go of its leash first.
-    let mut let_go = || {
-        if let Some(hold) = hold.as_mut() {
-            hold(None);
-        }
-    };
-    let Some(stdout) = child.stdout.take() else {
+    collect(child, stdout, stderr, timeout, limit, &mut || hold(None))
+}
+
+/// The rest of [`run`] once the child stands, whichever door started it.
+fn collect(
+    mut child: impl Ends,
+    stdout: Option<impl Read + Send + 'static>,
+    stderr: Option<impl Read + Send + 'static>,
+    timeout: Duration,
+    limit: usize,
+    let_go: &mut dyn FnMut(),
+) -> Result<BoundedOutput, String> {
+    let Some(stdout) = stdout else {
         let _ = child.kill();
         let _ = child.wait();
         return Err("에뮬레이터 명령의 표준 출력이 없습니다".to_string());
     };
-    let Some(stderr) = child.stderr.take() else {
+    let Some(stderr) = stderr else {
         let _ = child.kill();
         let _ = child.wait();
         return Err("에뮬레이터 명령의 진단 출력이 없습니다".to_string());
