@@ -421,6 +421,7 @@ fn tool_call(call: &str, status: ToolCallStatus) -> RenderBlock {
         name: "bash".to_string(),
         summary: "cargo build".to_string(),
         preview: ToolPreview::Bash {
+            description: None,
             command: "cargo build".to_string(),
         },
         input_print: None,

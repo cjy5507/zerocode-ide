@@ -200,7 +200,7 @@ fn clean(segment: &str) -> String {
 /// `text` within `max_columns` display columns, cut at the last word boundary
 /// that keeps at least half the room, with an ellipsis; unchanged when it
 /// already fits.
-fn fit(text: String, max_columns: usize) -> String {
+pub(super) fn fit(text: String, max_columns: usize) -> String {
     if text.width() <= max_columns {
         return text;
     }

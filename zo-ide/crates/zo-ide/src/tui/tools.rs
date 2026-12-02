@@ -163,7 +163,7 @@ impl ToolKind {
     #[must_use]
     pub fn from_preview(preview: &ToolPreview, summary: &str) -> Self {
         match preview {
-            ToolPreview::Bash { command } => Self::Command {
+            ToolPreview::Bash { command, .. } => Self::Command {
                 command: sanitize_lines(command, summary),
                 background: false,
             },

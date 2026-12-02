@@ -93,6 +93,7 @@ pub fn preview_tool_input(name: &str, input: &Value) -> ToolPreview {
     // output preserves the caller spelling.
     match CoreTool::of(name) {
         Some(CoreTool::Bash) => ToolPreview::Bash {
+            description: extract_str(input, "description"),
             command: extract_str(input, "command").unwrap_or_default(),
         },
         Some(CoreTool::Read) => ToolPreview::Read {
@@ -919,7 +920,7 @@ pub fn format_generic_result(name: &str, value: &Value) -> ToolResultBody {
 #[must_use]
 pub fn preview_summary(preview: &ToolPreview) -> String {
     match preview {
-        ToolPreview::Bash { command } => truncate_one_line(command, 80),
+        ToolPreview::Bash { command, .. } => truncate_one_line(command, 80),
         ToolPreview::Read { path, .. } => format!("read {path}"),
         ToolPreview::Write { path, byte_count } => format!("write {path} ({byte_count} bytes)"),
         ToolPreview::Edit { path, hunk_count, .. } => format!("edit {path} ({hunk_count} hunks)"),
@@ -1250,7 +1251,7 @@ mod tests {
             "a wrapped MCP tool keeps its own name"
         );
         let run = json!({ "command": "ls src" });
-        assert!(matches!(wrapped("Bash", run), ToolPreview::Bash { command } if command == "ls src"));
+        assert!(matches!(wrapped("Bash", run), ToolPreview::Bash { command, .. } if command == "ls src"));
         let read = json!({ "file_path": "src/b.rs" });
         assert!(matches!(wrapped("Read", read), ToolPreview::Read { path, .. } if path == "src/b.rs"));
         let grep = json!({ "pattern": "TODO", "path": "src" });

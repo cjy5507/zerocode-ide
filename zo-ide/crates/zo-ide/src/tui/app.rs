@@ -5709,11 +5709,11 @@ impl Ui {
                 // `command_lifecycle` does: the interrupt hint must stay visible.
                 self.set_status_detail(Some(status_detail_for(&kind)));
                 if let Some(status) = self.status.as_mut() {
-                    status.note_tool_started(
-                        &tool_call_id.0,
-                        &activity.tool,
-                        activity.full_target.as_deref(),
-                    );
+                    let description = match &preview {
+                        ToolPreview::Bash { description, .. } if self.work_under_transcript => description.as_deref(),
+                        _ => None,
+                    };
+                    status.note_described_tool(&tool_call_id.0, &activity.tool, activity.full_target.as_deref(), description);
                 }
                 // 도구가 시작하면 스트림을 먼저 접는다 — codex 도 exec 이
                 // 들어오면 활성 칸을 비우고(`flush_active_cell`) 그 자리에
@@ -10315,6 +10315,29 @@ mod tests {
                 let frames = three_calls_frames(&mut ui, preamble, width);
                 assert_call_rows_stand_still(&frames, preamble);
             }
+        }
+    }
+
+    #[test]
+    fn the_working_row_names_only_the_current_shell_call() {
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, name)| name);
+        if !super::super::style::in_fresh_run(&format!("{module}::the_working_row_names_only_the_current_shell_call")) { return; }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let mut ui = test_ui();
+        ui.work_under_transcript = true;
+        ui.status = Some(super::Status::working(Duration::ZERO));
+        let ids = BlockIdGen::default();
+        let row = |ui: &super::Ui, width| ui.status.as_ref().expect("running turn").line(width).plain();
+        let args = json!({"command": "true", "description": "Check calendar dates"});
+        ui.block(tool_call(&ids, "calendar", "Bash", &args));
+        assert!(row(&ui, 80).contains("Check calendar dates"));
+        assert!(row(&ui, 38).contains("esc to interrupt"));
+        ui.block(tool_call(&ids, "another", "Bash", &json!({"command":"false"})));
+        assert!(!row(&ui, 80).contains("Check calendar dates"));
+        for (id, visible) in [("another", true), ("calendar", false)] {
+            ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.into()), is_error: false,
+                body: runtime::message_stream::ToolResultBody::Text { content: String::new(), truncated: false } });
+            assert_eq!(row(&ui, 80).contains("Check calendar dates"), visible);
         }
     }
 

@@ -107,6 +107,7 @@ fn bash_call(call_id: &str, command: &str, status: ToolCallStatus) -> RenderBloc
         name: "bash".to_string(),
         summary: command.to_string(),
         preview: ToolPreview::Bash {
+            description: None,
             command: command.to_string(),
         },
         input_print: None,

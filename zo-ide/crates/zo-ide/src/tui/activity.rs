@@ -27,7 +27,7 @@ impl Activity {
     #[must_use]
     pub fn from_preview(announced_name: &str, preview: &ToolPreview) -> Self {
         match preview {
-            ToolPreview::Bash { command } => Self::new("Bash", Some(command)),
+            ToolPreview::Bash { command, .. } => Self::new("Bash", Some(command)),
             ToolPreview::Read { path, .. } => Self::new("Read", Some(path)),
             ToolPreview::Glob { pattern } => Self::new("Glob", Some(pattern)),
             ToolPreview::Grep { pattern, .. } => Self::new("Grep", Some(pattern)),

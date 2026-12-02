@@ -766,7 +766,7 @@ impl<W: Write> Renderer<W> {
         );
         self.close_segments();
         match preview {
-            ToolPreview::Bash { command } => {
+            ToolPreview::Bash { command, .. } => {
                 self.label(AGENT_FG_ITALIC, LABEL_EXEC, true);
                 let tail = if self.options.cwd.is_empty() {
                     String::new()
@@ -1025,7 +1025,7 @@ fn question_keys(option_count: usize, multi_select: bool) -> String {
 /// 준 `summary` 로 떨어진다.
 fn preview_summary(preview: &ToolPreview, fallback: &str) -> String {
     let detail = match preview {
-        ToolPreview::Bash { command } => command.clone(),
+        ToolPreview::Bash { command, .. } => command.clone(),
         ToolPreview::Read { path, range } => match range {
             Some((start, end)) => format!("{path}:{start}-{end}"),
             None => path.clone(),

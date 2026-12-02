@@ -129,6 +129,7 @@ pub struct Status {
 #[derive(Debug, Clone)]
 struct ActiveTool {
     id: String,
+    description: Option<String>,
     activity: Activity,
     started_at: Duration,
 }
@@ -382,6 +383,13 @@ impl Status {
     /// Remember a tool boundary using turn-relative time so the row can be
     /// redrawn from `elapsed` without consulting a wall clock.
     pub fn note_tool_started(&mut self, id: &str, tool: &str, target: Option<&str>) {
+        self.note_described_tool(id, tool, target, None);
+    }
+
+    pub(super) fn note_described_tool(&mut self, id: &str, tool: &str, target: Option<&str>, description: Option<&str>) {
+        let description = description.map(crate::util::ansi::sanitize_inline)
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| super::thinking::fit(text, super::thinking::LIVE_HEADING_MAX_COLUMNS));
         let activity = Activity::new(tool, target);
         self.last_tool = Some(activity.clone());
         self.housekeeping = None;
@@ -389,6 +397,7 @@ impl Status {
         self.active_tools.retain(|active| active.id != id);
         self.active_tools.push(ActiveTool {
             id: id.to_string(),
+            description,
             activity,
             started_at: self.elapsed,
         });
@@ -613,12 +622,24 @@ impl Status {
     #[must_use]
     pub fn line(&self, width: usize) -> Line {
         let mut spans = vec![activity_marker(self.elapsed), Span::raw(" ")];
-        spans.extend(shimmer_spans(&self.header, self.elapsed));
-        spans.push(Span::raw(" "));
         let mut elapsed = fmt_elapsed_compact(self.elapsed.as_secs());
         if self.steps > 0 {
             elapsed = format!("{elapsed} {} {}", super::style::glyphs().dot, super::turns::steps_word(self.steps));
         }
+        let activity = self.activity();
+        let label = self.active_tools.last().and_then(|tool| tool.description.as_deref())
+            .filter(|_| matches!(activity, Some(StatusActivity::Tool { .. })));
+        if let Some(label) = label {
+            // Leave room for the timer and interrupt key on narrow panes.
+            let suffix = if self.interruptible {
+                super::ansi::str_width(" ( ·  to interrupt)") + super::ansi::str_width(&self.interrupt_binding)
+            } else { " ()".len() };
+            let room = width.saturating_sub(2 + super::ansi::str_width(&elapsed) + suffix);
+            spans.push(Span::bold(super::thinking::fit(label.to_owned(), room)));
+        } else {
+            spans.extend(shimmer_spans(&self.header, self.elapsed));
+        }
+        spans.push(Span::raw(" "));
         if self.interruptible {
             spans.push(Span::dim(format!("({elapsed} {} ", super::style::glyphs().dot)));
             spans.push(Span::dim(self.interrupt_binding.clone()));
@@ -633,8 +654,7 @@ impl Status {
         // has not answered yet (t-3177), but it does not stand in front of a
         // wait that has one (t-68694: a trim's word stood for 51 minutes in
         // front of a compaction).
-        if let Some(word) = self
-            .activity()
+        if let Some(word) = activity
             .and_then(|activity| activity.wait_phrase())
             .or_else(|| self.housekeeping.clone())
         {

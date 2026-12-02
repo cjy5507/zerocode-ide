@@ -200,7 +200,7 @@ async fn mod_tool_use_accumulates_input_json_delta() {
     assert_eq!(calls[0].0, ToolCallStatus::Pending);
     assert_eq!(calls[1].0, ToolCallStatus::Running);
     match &calls[1].1 {
-        ToolPreview::Bash { command } => assert_eq!(command, "echo hi"),
+        ToolPreview::Bash { command, .. } => assert_eq!(command, "echo hi"),
         other => panic!("expected bash preview, got {other:?}"),
     }
 }

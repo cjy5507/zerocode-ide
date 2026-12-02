@@ -145,7 +145,7 @@ async fn bash_tool_use_promotes_to_typed_preview() {
     assert_eq!(name, "bash");
     assert_eq!(status, ToolCallStatus::Running);
     match preview {
-        ToolPreview::Bash { command } => assert_eq!(command, "ls -la"),
+        ToolPreview::Bash { command, .. } => assert_eq!(command, "ls -la"),
         other => panic!("expected ToolPreview::Bash, got {other:?}"),
     }
 }

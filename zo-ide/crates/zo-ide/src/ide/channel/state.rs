@@ -866,7 +866,7 @@ mod tests {
             tool_call_id: ToolCallId(id.to_string()),
             name: "bash".to_string(),
             summary: "cargo build".to_string(),
-            preview: ToolPreview::Bash { command: "cargo build".to_string() },
+            preview: ToolPreview::Bash { command: "cargo build".to_string(), description: None },
             input_print: None,
             status,
         }

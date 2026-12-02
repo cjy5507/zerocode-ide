@@ -17327,7 +17327,7 @@ fn tool_preview_builds_typed_previews_from_json_input() {
 
     let bash = tool_preview_from("bash", r#"{"command": "rg -n \"set_mouse_capture\" src"}"#);
     assert!(
-        matches!(&bash, ToolPreview::Bash { command } if command.contains("set_mouse_capture")),
+        matches!(&bash, ToolPreview::Bash { command, .. } if command.contains("set_mouse_capture")),
         "bash input must become a typed Bash preview, got {bash:?}"
     );
 
