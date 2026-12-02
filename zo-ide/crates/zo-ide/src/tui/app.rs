@@ -1516,6 +1516,9 @@ fn marks_turn_separator(
         spans = Line::new(spans).truncated(available).spans;
         spans.extend(outcome);
     }
+    // If every call was refused, the transcript can explain why, but this
+    // turn has no work to find, diff or rewind.
+    let actions = if not_run > 0 && not_run == tally.calls { &[] } else { actions };
     fit_end_actions(spans, width, actions, full_view_checks.is_none(), tally.calls)
 }
 
@@ -13658,6 +13661,10 @@ mod tests {
         let end = ui.turn_summary(2, TurnEndKind::Completed, &[]);
         assert_eq!(end.plain(), "⏺ Ended in 2s · 1 step · 1 not run");
         assert_eq!(end.spans[0].style.fg, Some(palette::NOTICE_WARN));
+        ui.view = super::super::style::ConversationView::Turns;
+        let end = ui.turn_summary(2, TurnEndKind::Completed, &["/find", "/diff", "/rewind"]).plain();
+        assert!(end.contains("1 not run") && end.contains("ctrl+o"), "{end}");
+        assert!(!end.contains("/find") && !end.contains("/diff") && !end.contains("/rewind"), "{end}");
         let mut tx = super::super::transcript::Transcript::from_entries(&ui.transcript_items, 120);
         let tx_text = tx.lines(120, 30).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
         assert!(tx_text.contains("└ not run ") && tx_text.contains("Permission audit:"), "{tx_text}");
