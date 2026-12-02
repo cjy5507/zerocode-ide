@@ -31,30 +31,64 @@ fn flat(text: &str) -> String {
         .replace(", )", ")")
 }
 
+/// One method of the door to the page's commands, cut from the others, on
+/// one line.
+fn door_method(method: &str) -> String {
+    let shipped = shipped_native();
+    let door = block_after(&shipped, "impl Door for Commands {");
+    flat(block_after(door, &format!("fn {method}(")))
+}
+
 /// Each line a window says reaches the page's own command for it, called as
 /// the page's input calls it — a committed text as the person's (`human`),
 /// no composer chip, the hand the line said — and the module spells no input
 /// of its own: the bytes a window's key writes are the bytes the page's key
-/// writes, because they are written by the same function.
+/// writes, because they are written by the same function. Each of the door's
+/// methods is held to its own command: a paste that went as committed text
+/// would pass by the paste's brackets as the person's typing.
 #[test]
 fn a_windows_line_reaches_the_pages_own_command() {
-    let shipped = shipped_native();
-    let door = flat(block_after(&shipped, "impl Door for Commands {"));
-    for call in [
-        "crate::cmd::term_key( self.app.clone(), self.app.state(), Hand(hand), self.term, press, None)",
-        "crate::cmd::term_text( self.app.clone(), self.app.state(), Hand(hand), self.term, text, Some(true))",
-        "crate::cmd::term_paste( self.app.clone(), self.app.state(), Hand(hand), self.term, text, None)",
-        "crate::cmd::term_scroll(self.app.state(), self.term, lines)",
-        "crate::cmd::term_focus(self.app.state(), self.term, focused)",
-        "crate::cmd::term_mouse(self.app.state(), self.term, event)",
-        "crate::cmd::term_lines(self.app.state(), self.term, from, to)",
-        "crate::cmd::board::pulled_bytes( state.watched_terms(), state.terminals(), &self.label, Some(resync))",
+    for (method, call) in [
+        (
+            "key",
+            "crate::cmd::term_key( self.app.clone(), self.app.state(), Hand(hand), self.term, press, None)",
+        ),
+        (
+            "text",
+            "crate::cmd::term_text( self.app.clone(), self.app.state(), Hand(hand), self.term, text, Some(true))",
+        ),
+        (
+            "paste",
+            "crate::cmd::term_paste( self.app.clone(), self.app.state(), Hand(hand), self.term, text, None)",
+        ),
+        (
+            "scroll",
+            "crate::cmd::term_scroll(self.app.state(), self.term, lines)",
+        ),
+        (
+            "focus",
+            "crate::cmd::term_focus(self.app.state(), self.term, focused)",
+        ),
+        (
+            "mouse",
+            "crate::cmd::term_mouse(self.app.state(), self.term, event)",
+        ),
+        (
+            "lines",
+            "crate::cmd::term_lines(self.app.state(), self.term, from, to)",
+        ),
+        (
+            "pull",
+            "crate::cmd::board::pulled_bytes( state.watched_terms(), state.terminals(), &self.label, Some(resync))",
+        ),
     ] {
+        let body = door_method(method);
         assert!(
-            door.contains(call),
-            "the window's door no longer calls `{call}`:\n{door}"
+            body.contains(call),
+            "the window's `{method}` no longer calls `{call}`:\n{body}"
         );
     }
+    let shipped = shipped_native();
     for spelled in [
         "encode_key(",
         "encode_paste(",
@@ -71,6 +105,27 @@ fn a_windows_line_reaches_the_pages_own_command() {
              from what the page's command writes"
         );
     }
+}
+
+/// A window that ends leaves nothing behind: the door forgets its own
+/// label's declaration, and the open reaps its process once its output has
+/// ended. The module's tests drive a door of their own and reap the program
+/// they start themselves, so these two are held here.
+#[test]
+fn an_ended_window_leaves_no_declaration_and_no_process() {
+    let closed = door_method("closed");
+    assert!(
+        closed.contains("self.app .state::<AppState>() .watched_terms() .remove(&self.label);"),
+        "an ended window's declaration stays:\n{closed}"
+    );
+    let open = flat(block_after(
+        &shipped_native(),
+        "pub(crate) fn open_native_term(",
+    ));
+    assert!(
+        open.contains("move || { let _ = child.wait(); }"),
+        "an ended window's process is never reaped:\n{open}"
+    );
 }
 
 /// The window is started by the person's own open alone: the command is on

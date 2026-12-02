@@ -49,6 +49,14 @@ const QUEUE_LINES: usize = 64;
 /// The notice itself, carrying nothing — the webviews' `term:dirty:<label>`.
 const DIRTY: &[u8] = b"{\"type\":\"dirty\"}\n";
 
+/// The longest line a window may write, its newline in. A paste is the
+/// longest thing it says, and the page sets no bound on a paste, so this is
+/// the bound the window puts on one thing it takes whole elsewhere — an
+/// image's payload (`IMAGE_PAYLOAD_CAP`) and a transcript's line
+/// (`LONG_LINE_CAP`): 32 MiB. A window that writes this much without ending
+/// its line is let go, so a runaway one holds no more of the shell than that.
+const LINE_BYTES: usize = 32 * 1024 * 1024;
+
 /// A Rust window open now: its label, the terminal it reads, and the queue its
 /// writer drains into the window's standard input.
 struct Screen {
@@ -471,8 +479,8 @@ mod tests {
     };
 
     use super::{
-        Door, FromWindow, LABEL_PREFIX, answer, connect, helper_to_launch, next_label, tell_dirty,
-        term_gone,
+        DIRTY, Door, FromWindow, LABEL_PREFIX, LINE_BYTES, QUEUE_LINES, answer, connect,
+        helper_to_launch, next_label, tell_dirty, term_gone,
     };
     use crate::cmd::board::pulled_bytes;
     use crate::terminal_registry::{TerminalRegistry, lock_pty};
@@ -732,6 +740,12 @@ mod tests {
             says.write_all(line.as_bytes())
                 .and_then(|()| says.write_all(b"\n"))
                 .expect("the shell reads");
+        }
+
+        /// Bytes as they are, no newline added.
+        fn write(&mut self, bytes: &[u8]) {
+            let says = self.says.as_mut().expect("the window still writes");
+            says.write_all(bytes).expect("the shell reads");
         }
 
         /// The window ends: its output closes.
@@ -1034,6 +1048,114 @@ mod tests {
             Some(true)
         );
         assert_eq!(*asked.lock().expect("what was asked"), vec![Asked::Closed]);
+    }
+
+    /// A window's longest line is read and the window kept; one that writes
+    /// that much and still no newline is let go as it writes — its input
+    /// closed, its declaration gone and `ended` called while its output is
+    /// still open — so a runaway window holds no more of the shell than its
+    /// longest line. The window beside it on the same terminal is still told.
+    #[test]
+    fn a_window_whose_line_never_ends_is_let_go_alone() {
+        const TERM: u32 = 9_104;
+        let beside = next_label();
+        let quiet = Listening {
+            asked: Arc::new(Mutex::new(Vec::new())),
+            pool: None,
+        };
+        let (beside_window, _) = opened(&beside, TERM, quiet);
+        let label = next_label();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let door = Listening {
+            asked: Arc::clone(&asked),
+            pool: None,
+        };
+        let (mut window, ended) = opened(&label, TERM, door);
+        let _look = window.line();
+
+        let mut longest = vec![b'x'; LINE_BYTES];
+        longest[LINE_BYTES - 1] = b'\n';
+        window.write(&longest);
+        window.say(r#"{"type":"lines","from":{"line":0,"col":0},"to":{"line":0,"col":3}}"#);
+        assert_eq!(window.line(), r#"{"type":"text","text":"0:0-0:3"}"#);
+
+        longest[LINE_BYTES - 1] = b'x';
+        window.write(&longest);
+        ended
+            .recv_timeout(DEADLINE)
+            .expect("a window whose line never ends is still read");
+        assert!(
+            window.ends(),
+            "a window whose line never ends still hears the shell"
+        );
+        assert_eq!(
+            *asked.lock().expect("what was asked"),
+            vec![
+                Asked::Lines(TermPoint { line: 0, col: 0 }, TermPoint { line: 0, col: 3 }),
+                Asked::Closed,
+            ]
+        );
+
+        let _look = beside_window.line();
+        assert!(
+            tell_dirty(&beside),
+            "a window's notice went to the webviews"
+        );
+        assert_eq!(
+            beside_window.line(),
+            r#"{"type":"dirty"}"#,
+            "the window beside it was let go too"
+        );
+    }
+
+    /// A pump notice never waits for a window: one that reads nothing has its
+    /// pipe and its queue fill, and each notice past them is dropped at once.
+    /// The pump tells every terminal's notices, and holds the windows' lock
+    /// while it tells one, so a notice that waited there would stop them all.
+    /// Told on a thread of its own, so a notice that waits fails the test
+    /// instead of hanging it; the window's input is closed either way, which
+    /// frees such a wait.
+    #[test]
+    fn a_pump_notice_never_waits_for_a_window_that_reads_nothing() {
+        const TERM: u32 = 9_105;
+        /// Past any pipe's buffer (64 KiB on Linux and macOS) and the queue.
+        const NOTICES: usize = (1 << 20) / DIRTY.len() + QUEUE_LINES;
+        let label = next_label();
+        let (from_window, window_says) = std::io::pipe().expect("a pipe");
+        let (window_hears, to_window) = std::io::pipe().expect("a pipe");
+        let (end, ended) = channel();
+        let door = Listening {
+            asked: Arc::new(Mutex::new(Vec::new())),
+            pool: None,
+        };
+        connect(
+            label.clone(),
+            TERM,
+            &serde_json::json!({}),
+            from_window,
+            to_window,
+            door,
+            move || {
+                let _ = end.send(());
+            },
+        );
+        let (told, all_told) = channel();
+        std::thread::spawn(move || {
+            for _ in 0..NOTICES {
+                tell_dirty(&label);
+            }
+            let _ = told.send(());
+        });
+        let waited = all_told.recv_timeout(DEADLINE);
+        drop(window_hears);
+        drop(window_says);
+        ended
+            .recv_timeout(DEADLINE)
+            .expect("the window's end was never seen");
+        assert!(
+            waited.is_ok(),
+            "a pump notice waited for a window that reads nothing"
+        );
     }
 
     /// Pieces of uneven size, as a pty read could cut them, never inside a
