@@ -1016,6 +1016,20 @@ impl ToolGroup {
         rows
     }
 
+    /// Compact edits have one cell each and retire as soon as the result
+    /// arrives. Render the preview here once as it enters terminal history.
+    pub(super) fn turns_committed_rows(&self, width: usize, hangs: bool) -> Vec<Line> {
+        let mut rows = self.turns_live_rows(width, Duration::ZERO, hangs);
+        let [call] = self.calls.as_slice() else { return rows };
+        if let Some(change) = call.done.as_ref().filter(|done| done.ok).and_then(|done| done.change.as_ref()) {
+            let inner = width.saturating_sub(DIFF_INDENT).max(1);
+            for line in super::diff::compact_preview(&change.view, inner) {
+                rows.push(line.prefixed(Span::raw(super::style::glyphs().result_rest)).truncated(width));
+            }
+        }
+        rows
+    }
+
     fn push_running_rows(&self, call: &ToolCall, width: usize, elapsed: Duration, rows: &mut Vec<Line>) {
         use super::turns::{cached_row, running_step_row, StepKind};
         let spinner = self.row_glyph(call, elapsed);

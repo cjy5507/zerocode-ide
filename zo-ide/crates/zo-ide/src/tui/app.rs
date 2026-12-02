@@ -2875,7 +2875,7 @@ impl Ui {
         let width = self.width();
         let compact = self.compact_turns() && group.uses_turns_live_rows();
         let mut lines = if compact {
-            group.turns_live_rows(width, Duration::ZERO, self.history_tail == HistoryTail::ToolCell)
+            group.turns_committed_rows(width, self.history_tail == HistoryTail::ToolCell)
         } else {
             group.committed(width, &mut self.folds, self.fold_mode)
         };
@@ -10489,6 +10489,28 @@ mod tests {
             head.contains("0 of 2") && head.contains("missing.rs") && head.contains("No such file"),
             "head must show failure inside live tool_cell while sibling is running: {head:?}"
         );
+    }
+
+    #[test]
+    fn the_turn_keeps_a_bounded_edit_preview_directly_under_its_file() {
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, name)| name);
+        if !super::super::style::in_fresh_run(&format!("{module}::the_turn_keeps_a_bounded_edit_preview_directly_under_its_file")) { return; }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        use runtime::message_stream::{DiffHunk, DiffLine, DiffLineKind, DiffView, ToolResultBody};
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        ui.work_under_transcript = true;
+        let ids = BlockIdGen::default();
+        ui.block(tool_call(&ids, "calendar", "Edit", &json!({"file_path":"dates.py"})));
+        let lines = (1..=12).map(|n| DiffLine { kind: DiffLineKind::Added, text: format!("calendar line {n}") }).collect();
+        ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId("calendar".into()), is_error: false,
+            body: ToolResultBody::Diff(DiffView { old_path: Some("dates.py".into()), new_path: Some("dates.py".into()),
+                language: None, hunks: vec![DiffHunk { old_start: 1, old_lines: 0, new_start: 1, new_lines: 12, lines }] }) });
+        let rows = history(&ui);
+        let edit = rows.iter().position(|row| row.contains("dates.py")).expect("edit header");
+        assert!(rows.get(edit + 1).is_some_and(|r| r.contains("+ calendar line 1")), "{rows:?}");
+        assert_eq!(rows[edit + 1..].len(), 8);
+        assert!(rows.last().unwrap().contains("ctrl+o"));
     }
 
     #[test]

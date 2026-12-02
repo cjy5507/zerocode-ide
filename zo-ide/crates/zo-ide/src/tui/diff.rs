@@ -139,6 +139,36 @@ pub fn hunk_lines(view: &DiffView, width: usize) -> Vec<Line> {
     hunk_lines_for_palette(view, width, palette::terminal_palette())
 }
 
+/// Up to eight terminal rows under a completed edit. Bound the input before
+/// syntax highlighting: a one-line generated file can be larger than the rest
+/// of a turn. The full hunks stay available to the expanded view.
+pub(super) fn compact_preview(view: &DiffView, width: usize) -> Vec<Line> {
+    const ROWS: usize = 8;
+    let mut prefix = DiffView { old_path: None, new_path: None, language: view.language.clone(), hunks: Vec::new() };
+    let mut available = ROWS + 1;
+    let mut clipped = false;
+    for hunk in view.hunks.iter().filter(|hunk| !hunk.lines.is_empty()) {
+        if available == 0 { break; }
+        let lines = hunk.lines.iter().take(available).map(|line| {
+            let limit = width.max(1).saturating_mul(ROWS + 1);
+            let end = line.text.char_indices().nth(limit).map_or(line.text.len(), |(end, _)| end);
+            clipped |= end < line.text.len();
+            runtime::message_stream::DiffLine { kind: line.kind, text: line.text[..end].to_owned() }
+        }).collect::<Vec<_>>();
+        available -= lines.len();
+        prefix.hunks.push(DiffHunk {
+            old_start: hunk.old_start, old_lines: hunk.old_lines,
+            new_start: hunk.new_start, new_lines: hunk.new_lines, lines,
+        });
+    }
+    let mut rows = hunk_lines(&prefix, width);
+    if clipped || rows.len() > ROWS {
+        rows.truncate(ROWS - 1);
+        rows.push(Line::new(vec![Span::dim("… "), Span::bold(super::strings::KEY_VIEW), Span::dim(super::strings::TO_EXPAND)]).truncated(width));
+    }
+    rows
+}
+
 /// 명시한 팔레트로 `hunks`를 화면 줄로 만든다.
 ///
 /// production과 골든이 같은 순수 정책을 쓰는 주입 이음매다. `None`이면 기존
