@@ -1360,7 +1360,31 @@ pub fn read_route_outcomes(cwd: &Path) -> io::Result<Vec<RouteOutcomeRecord>> {
     read_route_outcomes_from_path(&route_outcome_log_path(cwd))
 }
 
+/// Read outcomes stamped in or after `first_second`, in their original order.
+///
+/// Turn receipts only need recent rows. Read the timestamp before decoding
+/// the rest of a historical row so those rows need no owned record.
+pub fn read_route_outcomes_since(
+    cwd: &Path,
+    first_second: u64,
+) -> io::Result<Vec<RouteOutcomeRecord>> {
+    read_route_outcomes_at_or_after(&route_outcome_log_path(cwd), Some(first_second))
+}
+
 pub(super) fn read_route_outcomes_from_path(path: &Path) -> io::Result<Vec<RouteOutcomeRecord>> {
+    read_route_outcomes_at_or_after(path, None)
+}
+
+fn read_route_outcomes_at_or_after(
+    path: &Path,
+    first_second: Option<u64>,
+) -> io::Result<Vec<RouteOutcomeRecord>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OutcomeTimestamp {
+        recorded_at: u64,
+    }
+
     if !path.exists() {
         return Ok(Vec::new());
     }
@@ -1369,7 +1393,14 @@ pub(super) fn read_route_outcomes_from_path(path: &Path) -> io::Result<Vec<Route
         .lines()
         .map_while(Result::ok)
         .filter(|line| !line.trim().is_empty())
+        .filter(|line| {
+            !first_second.is_some_and(|second| {
+                serde_json::from_str::<OutcomeTimestamp>(line)
+                    .is_ok_and(|stamp| stamp.recorded_at < second)
+            })
+        })
         .filter_map(|line| serde_json::from_str::<RouteOutcomeRecord>(&line).ok())
+        .filter(|record| first_second.is_none_or(|second| record.recorded_at >= second))
         .collect())
 }
 
@@ -2011,6 +2042,41 @@ pub(crate) mod tests {
         // the newest `OUTCOME_BUCKET_RETENTION` survive in append order.
         assert_eq!(records[0].output_tokens, extra as u64);
         assert!(!serde_json::to_string(&records[0]).expect("json").contains("prompt"));
+    }
+
+    #[test]
+    fn recent_outcomes_match_filtering_the_full_ledger_in_append_order() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let path = root.path().join("route-outcomes.jsonl");
+        let record = |second| {
+            let mut row = RouteOutcomeRecord::new("turn", "work", "model-a", OUTCOME_COMPLETED)
+                .with_attempt_key("session-1@3");
+            row.recorded_at = second;
+            serde_json::to_string(&row).expect("serialize outcome")
+        };
+        let cutoff = 1_000;
+        // A row can arrive out of timestamp order. An old attempt key can
+        // also be reused by a row written in the second the turn began.
+        let rows = [
+            record(1_001),
+            record(999),
+            r#"{"recordedAt":1002,"status":false}"#.into(),
+            record(1_000),
+        ];
+        fs::write(&path, rows.join("\r\n")).expect("write outcomes");
+
+        let expected: Vec<_> = read_route_outcomes_from_path(&path)
+            .expect("read full ledger")
+            .into_iter()
+            .filter(|row| row.recorded_at >= cutoff)
+            .collect();
+        let recent =
+            read_route_outcomes_at_or_after(&path, Some(cutoff)).expect("read recent outcomes");
+        assert_eq!(recent, expected);
+        assert_eq!(
+            recent.iter().map(|row| row.recorded_at).collect::<Vec<_>>(),
+            [1_001, 1_000]
+        );
     }
 
     #[test]

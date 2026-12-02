@@ -63,7 +63,7 @@ pub use decision::{
 };
 pub use learned::{learned_rate, LearnedSpecialtyEntry, LearnedSpecialtyHint};
 pub use outcome::{
-    is_terminal_outcome_status, read_route_outcomes,
+    is_terminal_outcome_status, read_route_outcomes, read_route_outcomes_since,
     record_route_outcome, resolve_verdict_basis, route_outcome_log_path,
     summarize_decisions_by_kind, summarize_route_outcomes,
     summarize_route_outcomes_with_canonicalizer, verify_metrics, weakest_decision_kind,
