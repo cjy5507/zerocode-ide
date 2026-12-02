@@ -4359,7 +4359,8 @@ mod tests {
         // ground stops inside it, so two cards that stand together stay two.
         let occupied = block_after_css(styles, ".wt-node.has-agents {");
         assert!(
-            occupied.contains("background: color-mix(in srgb, var(--nav-plane-ink) 4%, transparent)")
+            occupied
+                .contains("background: color-mix(in srgb, var(--nav-plane-ink) 4%, transparent)")
                 && occupied.contains("background-clip: padding-box")
                 && !occupied.contains("border-color"),
             "an inactive worker-owning worktree is not a quiet ground inside a transparent edge:\n{occupied}"
