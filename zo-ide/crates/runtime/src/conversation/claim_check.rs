@@ -1,6 +1,5 @@
-//! Completion claims beside the tool results of the same turn. The existing
-//! r43 gate owns the turn-end seam; this reader only prepares a bounded,
-//! provenance-preserving question for the Jev seat.
+//! Read completion claims alongside tool results from the same turn for Jev.
+//! Replay and project rules can also reconstruct the retired completion check.
 //!
 //! What a claim is, what code settles before a question and what the one
 //! request carries live in the core since t-11349 (`zerocode_core::jev::claim`),

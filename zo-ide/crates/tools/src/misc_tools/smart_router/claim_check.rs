@@ -1,6 +1,5 @@
-//! Record-only completion claim seat beside r43's turn receipt. The same
-//! turn's result lines supply the citation; the person's next turn supplies
-//! the hindsight label.
+//! Record completion claims after the turn. Tool results supply the evidence,
+//! and the person's next turn can label the outcome.
 //!
 //! The question, the rows, what a reply comes to and what a label makes of
 //! the next turn live in the core since t-11349 (`zerocode_core::jev::claim`):
@@ -41,8 +40,7 @@ pub fn claim_check_path(cwd: &Path) -> PathBuf {
     shadow_ledger_path(cwd, CLAIM.ledger)
 }
 
-/// A completed turn is observed after r43 has made its original decision.
-/// The request runs in the background; no turn waits for the recording seat.
+/// Observe a completed turn and record eligible judgments in the background.
 pub fn note_claim_turn(cwd: &Path, session: &Path, attempt: &str, turn: &[ConversationMessage]) {
     label_previous(cwd, session, turn);
     let Some(mode) = jev_claim_mode_from(&runtime::ConfigLoader::default_for(cwd)) else {
