@@ -173,29 +173,31 @@ impl CliRunner for ProcessRunner {
 /// once a process has ended, so this hands back the live child with stderr
 /// piped and stdin closed (nobody types into it). It is spawned the one way
 /// every vendor CLI here is spawned, through [`ProcessRunner`]'s command: the
-/// login shell's `PATH`, no console window, no `fork`.
+/// login shell's `PATH`, no console window, no `fork`. It waits for minutes, so
+/// it starts through the sealed door (t-136780): a pipe end it took from a
+/// spawn beside it would hold that pipe open as long.
 pub(crate) fn spawn_streaming(
     cli: VendorCli,
     args: &[String],
-) -> Result<std::process::Child, CliError> {
+) -> Result<crate::proc::SealedChild, CliError> {
     let call = CliCall {
         cwd: None,
         args,
         stdin: None,
         budget: None,
     };
-    let mut command = ProcessRunner::command(cli, &call);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    command.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            CliError::Missing
-        } else {
-            CliError::Refused(error.to_string())
-        }
-    })
+    crate::proc::SealedCommand::from(ProcessRunner::command(cli, &call))
+        .stdin(crate::proc::Io::Null)
+        .stdout(crate::proc::Io::Null)
+        .stderr(crate::proc::Io::Piped)
+        .spawn()
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                CliError::Missing
+            } else {
+                CliError::Refused(error.to_string())
+            }
+        })
 }
 
 /// JSON helpers whose meaning is independent of a particular vendor.
