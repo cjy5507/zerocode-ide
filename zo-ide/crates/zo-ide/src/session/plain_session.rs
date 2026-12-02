@@ -1244,29 +1244,6 @@ impl PlainSession {
         pump
     }
 
-    /// How much of this session's background work is still out — its
-    /// running background agents and background shell tasks — for the
-    /// turn-end gate ([`runtime::BackgroundWorkProbe`]). `None` unless a pump
-    /// brings their results back as messages — an interactive session whose
-    /// front end took the completion receiver into one: without it, a turn
-    /// that ended on "when they land" would wait for something that never
-    /// lands.
-    fn background_work_probe(&self) -> Option<runtime::BackgroundWorkProbe> {
-        if !self.completions_come_back() {
-            return None;
-        }
-        let registry = Arc::clone(&self.registry);
-        let session_id = self.handle.id.clone();
-        let processes = self.tasks.live_background_process_count(Some(&session_id));
-        Some(Arc::new(move || {
-            let agents = super::subagent_progress::snapshot_for_session(&registry, &session_id)
-                .iter()
-                .filter(|agent| tools::is_background_agent(&agent.agent_id))
-                .count();
-            agents + processes.load()
-        }))
-    }
-
     /// Whether a pump brings this session's background results back as
     /// messages: an interactive session whose front end took the completion
     /// receiver into one.
@@ -1671,7 +1648,6 @@ impl PlainSession {
     /// budget), not because any of it is reused.
     fn arm_turn_limits(&mut self) {
     self.apply_invocation_context();
-    let background_work = self.background_work_probe();
     if let Some(inner) = self.runtime.try_runtime_mut() {
         // Who stops this turn if it does not stop itself. A person at the
         // keyboard has Esc — the one breaker Claude Code and Codex run
@@ -1739,12 +1715,6 @@ impl PlainSession {
         // 런타임은 모델·권한 전환에 다시 세워지고, 그때 심어둔 사본은
         // 함께 사라진다.
         inner.set_tool_cancel_signal(self.tool_cancel.clone());
-        // What of this session is still out in the background, read by the
-        // turn-end gate at a natural end: a person's turn whose remaining
-        // work is only those results may end, and the results come back as
-        // their own messages (t-11354). Re-armed every turn for the reason
-        // above; a host with no pump installs none, and the gate is as it was.
-        inner.set_background_work_probe(background_work);
     }    }
 
     /// Write the routing and recall seats' `agreed` marks for the turn that

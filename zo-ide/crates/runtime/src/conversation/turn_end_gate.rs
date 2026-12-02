@@ -1,31 +1,10 @@
-//! Turn-end gate: the harness-side "check your last paragraph" lint.
-//!
-//! The system prompt's turn discipline asks the model to do promised work
-//! before ending the turn; strong models comply, weaker ones end on
-//! "I'll do X next." and hand the promise back to the user. This module makes
-//! the contract enforceable at the only place it can be observed — the natural
-//! end of a streaming turn (no tool calls in the final assistant message):
-//! when the reply's last paragraph is a promise of future work, or (on an
-//! autonomous surface) a question nobody is present to answer, the loop
-//! re-prompts with a bounded reminder instead of ending the turn.
-//!
-//! One promise is not screened: a person's turn whose remaining work is out
-//! in the background (agents, background commands) may end on what those
-//! results will bring — they come back as their own messages, and holding the
-//! turn open for them only keeps the person from talking (t-11354).
-//!
-//! Deterministic and conservative by design: a missed promise costs the user
-//! one manual nudge, while a false positive costs a whole extra model
-//! iteration — so the marker lists are tight, and every "waiting on the user"
-//! phrasing is an explicit skip. Complements (never replaces) the budget
-//! breakers: the gate only ever runs at a natural end, so a turn stopped by
-//! deadline/token/treadmill closers is never re-prompted.
+//! Detect tool calls written as prose and questions on autonomous surfaces.
+//! At a natural turn end, the runtime can request a correction up to the
+//! per-turn limit. Budget stops and empty replies have their own handling.
 
 /// Why the gate wants one more iteration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TurnEndingIssue {
-    /// The final paragraph promises work the model has not done ("I'll …").
-    Promise,
     /// The final paragraph is a question, and nobody can answer mid-run.
     Question,
     /// The reply ends on a tool call written as text — Gemini's
@@ -145,126 +124,16 @@ fn last_textual_tool_call_marker(text: &str) -> Option<(usize, &'static str)> {
         .max_by_key(|(at, _)| *at)
 }
 
-/// Hard cap on gate re-prompts per turn, so a model that keeps promising
-/// (or genuinely needs the user) cannot be looped indefinitely.
+/// Maximum correction requests at a natural turn end.
 pub(super) const TURN_END_GATE_MAX_REPROMPTS: usize = 2;
 
-/// A promise is asked about once a turn (t-58176): a model that answers the
-/// reminder with the same ending has shown the reminder does not move it,
-/// and asking again only prints its answer once more. The callers keep one
-/// plain counter a turn for the whole gate, so the promise's "already asked"
-/// rides on that counter as its top bit — far above any count the cap lets
-/// it reach — and [`reprompts_taken`] reads the count beneath it.
-const PROMISE_ASKED: usize = 1 << (usize::BITS - 1);
-
-/// The gate's re-prompts this turn, whatever their issue.
-fn reprompts_taken(reprompts: usize) -> usize {
-    reprompts & !PROMISE_ASKED
-}
-
-/// Gate level from `ZO_TURN_END_GATE`: `0` disables, `1` (default) lints
-/// promise endings everywhere and question endings on autonomous surfaces,
-/// `2` also lints question endings in interactive sessions. Read per turn
-/// (not memoized) so an operator can retune without a rebuild — the
-/// escape-hatch idiom of `ZO_MAX_ITERATIONS`.
+/// A level of zero disables the gate. Level one also checks questions on
+/// autonomous surfaces. Level two extends that check to interactive turns.
 pub(super) fn env_turn_end_gate_level() -> u8 {
     std::env::var("ZO_TURN_END_GATE")
         .ok()
         .and_then(|raw| raw.trim().parse::<u8>().ok())
         .unwrap_or(1)
-}
-
-/// Promise markers: first-person future commitments. Matched against the last
-/// paragraph only — a promise earlier in the reply followed by a completed
-/// summary is fine.
-const PROMISE_MARKERS: [&str; 12] = [
-    "I'll ",
-    "I will ",
-    "I'm going to ",
-    "Let me now ",
-    "Next, I'll",
-    "Next I'll",
-    "하겠습니다",
-    "해보겠습니다",
-    "할게요",
-    "진행하겠",
-    "시작하겠",
-    "할 예정입니다",
-];
-
-/// Phrasings that mean the model is legitimately stopping or handing the
-/// decision to the user. Any of these in the last paragraph suppresses the
-/// promise lint — ending on "I'll wait for your decision" is the *correct*
-/// blocked-on-user ending, not a broken promise.
-const WAITING_ON_USER_MARKERS: [&str; 16] = [
-    "I'll wait",
-    "I'll stop",
-    "I'll hold",
-    "I'll leave",
-    "let me know",
-    "your call",
-    "if you want",
-    "if you'd like",
-    "once you confirm",
-    "알려주세요",
-    "알려 주세요",
-    "말씀해 주세요",
-    "말씀해주세요",
-    "확인해 주세요",
-    "기다리겠",
-    "중단하겠",
-];
-
-/// Conditions that hang what follows on the person's word: "if you tell me
-/// which one, I'll start there", 「정해 주시면 그 범위로 작업하겠습니다」.
-/// The work such a promise names starts when the person answers, so the
-/// ending waits on them — re-prompting it only makes the model write its
-/// answer again (t-58176). Matched in lower case, and only before the
-/// promise in the same sentence (see [`promises_unconditionally`]). "when
-/// you" / "after you" are left out: they usually tell what happened ("When
-/// you ran it the build broke, so I'll fix it").
-const USER_CONDITION_MARKERS: [&str; 10] = [
-    "if you ",
-    "once you ",
-    "주시면",
-    "주신다면",
-    "하시면",
-    "하신다면",
-    "원하시면",
-    "원하신다면",
-    "괜찮으시면",
-    "괜찮다면",
-];
-
-/// Where one sentence of a paragraph ends, for scoping a condition to the
-/// promise it governs.
-const SENTENCE_ENDS: [char; 5] = ['.', '!', '?', '。', '\n'];
-
-/// Whether `paragraph` promises work on its own word: some sentence carries a
-/// promise marker with no user condition before it. A promise that follows
-/// "if you …" / 「…해 주시면」 in its own sentence hands the choice back; a
-/// condition in another sentence leaves an unconditional promise one.
-fn promises_unconditionally(paragraph: &str) -> bool {
-    paragraph.split(SENTENCE_ENDS).any(|sentence| {
-        let Some(promise_at) = PROMISE_MARKERS
-            .iter()
-            .filter_map(|marker| sentence.find(marker))
-            .min()
-        else {
-            return false;
-        };
-        !names_a_user_condition(&sentence[..promise_at].to_lowercase())
-    })
-}
-
-/// Whether `text` holds a user condition. A Korean one that runs on into
-/// 「서」 is not one: 「확인하시면서」 is "while you check", and the promise
-/// after it does not wait on the person.
-fn names_a_user_condition(text: &str) -> bool {
-    USER_CONDITION_MARKERS.iter().any(|condition| {
-        text.match_indices(condition)
-            .any(|(at, _)| !text[at + condition.len()..].starts_with('서'))
-    })
 }
 
 /// The last paragraph of a reply: the text after the final blank line,
@@ -303,15 +172,6 @@ pub(super) fn screen_turn_ending(
     {
         return Some(TurnEndingIssue::Question);
     }
-    if WAITING_ON_USER_MARKERS
-        .iter()
-        .any(|marker| paragraph.contains(marker))
-    {
-        return None;
-    }
-    if promises_unconditionally(paragraph) {
-        return Some(TurnEndingIssue::Promise);
-    }
     None
 }
 
@@ -320,13 +180,6 @@ pub(super) fn screen_turn_ending(
 /// provider and reads as an explicit course correction.
 pub(super) fn turn_end_gate_reminder(issue: TurnEndingIssue) -> &'static str {
     match issue {
-        TurnEndingIssue::Promise => {
-            "[zo:turn-end-gate] <system-reminder>Your reply ended by promising work you have \
-             not done yet. Do not end the turn on a promise: do that work now with tool calls — \
-             including retrying after errors and gathering missing information yourself. If you \
-             are genuinely blocked on input only the user can provide, say exactly what you need \
-             and why instead. Then finish with a complete final answer.</system-reminder>"
-        }
         TurnEndingIssue::TextualToolCall => {
             "[zo:turn-end-gate] <system-reminder>Your reply ended with a tool call written as \
              text (for example `call:default_api:read_file{…}` or `print(default_api.…)`). Text \
@@ -348,9 +201,6 @@ pub(super) fn turn_end_gate_reminder(issue: TurnEndingIssue) -> &'static str {
 /// iteration is never a silent mystery.
 pub(super) fn turn_end_gate_banner(issue: TurnEndingIssue) -> &'static str {
     match issue {
-        TurnEndingIssue::Promise => {
-            "[turn-gate] reply ended on a promise — asking the model to do the work now"
-        }
         TurnEndingIssue::Question => {
             "[turn-gate] reply ended on a question nobody can answer — asking the model to proceed"
         }
@@ -368,25 +218,18 @@ where
     /// Evaluate the gate against a naturally-ending assistant message. Returns
     /// the issue to re-prompt on, bumping `reprompts`, or `None` when the turn
     /// may end. Reads the env level per call so the knob works without a
-    /// rebuild; bounded by [`TURN_END_GATE_MAX_REPROMPTS`] per turn, and a
-    /// promise by one of those ([`PROMISE_ASKED`]).
+    /// rebuild. Each turn allows up to [`TURN_END_GATE_MAX_REPROMPTS`] corrections.
     pub(super) fn take_turn_end_gate_issue(
         &self,
         final_text: &str,
         reprompts: &mut usize,
     ) -> Option<TurnEndingIssue> {
         let level = env_turn_end_gate_level();
-        if level == 0 || reprompts_taken(*reprompts) >= TURN_END_GATE_MAX_REPROMPTS {
+        if level == 0 || *reprompts >= TURN_END_GATE_MAX_REPROMPTS {
             return None;
         }
         let lint_questions = self.autonomous_surface || level >= 2;
         let issue = screen_turn_ending(final_text, lint_questions)?;
-        if issue == TurnEndingIssue::Promise {
-            if self.waits_on_background_work() || (*reprompts & PROMISE_ASKED) != 0 {
-                return None;
-            }
-            *reprompts |= PROMISE_ASKED;
-        }
         *reprompts += 1;
         Some(issue)
     }
@@ -402,9 +245,8 @@ where
 
 /// The malformed-reply half of the gate alone, for a surface that takes none
 /// of the discipline lints — a sub-agent on the sync loop, which carries its
-/// own completion contract and must not be re-prompted for a promise or a
-/// question. A tool call written as text is not a reply on any surface:
-/// nothing ran, and a helper that ends on one hands its parent nothing (seen
+/// own completion contract and handles its own questions. A tool call written
+/// as text did not run, and a helper that ends on one hands its parent nothing (seen
 /// live: five Gemini helpers a day ended on `call:default_api:read_file{…}`).
 /// Same level knob, same cap. Needs no runtime, so it is a free function.
 pub(super) fn take_textual_tool_call_issue(
@@ -412,7 +254,7 @@ pub(super) fn take_textual_tool_call_issue(
     reprompts: &mut usize,
 ) -> Option<TurnEndingIssue> {
     let level = env_turn_end_gate_level();
-    if level == 0 || reprompts_taken(*reprompts) >= TURN_END_GATE_MAX_REPROMPTS {
+    if level == 0 || *reprompts >= TURN_END_GATE_MAX_REPROMPTS {
         return None;
     }
     if !ends_on_textual_tool_call(final_text) {
@@ -425,24 +267,6 @@ pub(super) fn take_textual_tool_call_issue(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn promise_ending_is_flagged() {
-        let text = "Found the bug in the parser.\n\nNext, I'll fix the tokenizer and rerun the tests.";
-        assert_eq!(
-            screen_turn_ending(text, false),
-            Some(TurnEndingIssue::Promise)
-        );
-    }
-
-    #[test]
-    fn korean_promise_ending_is_flagged() {
-        let text = "원인을 찾았습니다.\n\n이제 수정을 진행하겠습니다.";
-        assert_eq!(
-            screen_turn_ending(text, false),
-            Some(TurnEndingIssue::Promise)
-        );
-    }
 
     /// The live case: Gemini wrote its next read as prose, glued to the last
     /// sentence, and the turn ended with nothing run.
@@ -522,86 +346,6 @@ mod tests {
     fn completed_report_is_not_flagged() {
         let text = "Fixed the tokenizer and reran the tests — all 42 pass.\n\nThe root cause was an off-by-one in the span math.";
         assert_eq!(screen_turn_ending(text, false), None);
-    }
-
-    #[test]
-    fn earlier_promise_with_completed_ending_is_not_flagged() {
-        let text = "I'll start with the parser.\n\nDone: parser fixed, tests green.";
-        assert_eq!(screen_turn_ending(text, false), None);
-    }
-
-    #[test]
-    fn waiting_on_user_is_not_flagged() {
-        let text = "Two viable designs exist.\n\nI'll wait for your decision — let me know which one.";
-        assert_eq!(screen_turn_ending(text, false), None);
-        let korean = "설계가 두 가지입니다.\n\n어느 쪽으로 갈지 알려주세요.";
-        assert_eq!(screen_turn_ending(korean, false), None);
-    }
-
-    /// The live case (t-58176): a long evaluation that ends by handing the
-    /// choice to the person — the work it names starts on their word, so the
-    /// ending waits on them, in Korean and in English alike.
-    #[test]
-    fn a_promise_that_hangs_on_the_users_choice_waits_on_the_user() {
-        let photo = "설계 문서를 평가했습니다.\n\n## 약점\n1. 롤백 절차가 빠져 있습니다.\n2. 성능 목표에 숫자가 없습니다.\n\n어느 항목부터 진행할지 정해 주시면 그 범위로 작업하겠습니다.";
-        assert_eq!(screen_turn_ending(photo, false), None);
-        assert_eq!(screen_turn_ending(photo, true), None);
-        let english = "Three gaps stand out.\n\nIf you tell me which one, I'll start there.";
-        assert_eq!(screen_turn_ending(english, false), None);
-    }
-
-    /// The condition counts only for the promise it governs: an unconditional
-    /// promise stays one, after a conditional paragraph above it or a
-    /// conditional sentence beside it.
-    #[test]
-    fn an_unconditional_promise_is_still_flagged_beside_a_condition() {
-        for text in [
-            "원인을 찾았습니다.\n\n다음으로 시험을 실행하겠습니다.",
-            "Found it.\n\nI'll run the tests next.",
-            "정해 주시면 그 범위로 작업하겠습니다.\n\n다음으로 시험을 실행하겠습니다.",
-            "If you tell me which one, I'll start there.\n\nI'll run the tests next.",
-            "When you ran it, the build broke. I'll fix the linker next.",
-        ] {
-            assert_eq!(
-                screen_turn_ending(text, false),
-                Some(TurnEndingIssue::Promise),
-                "{text}"
-            );
-        }
-    }
-
-    /// Words that only look like a condition (ZO review of t-58176): "when
-    /// you …" / "after you …" usually tell what happened, and 「…하시면서」
-    /// is "while you …" — the promise beside them is still the model's own.
-    #[test]
-    fn a_time_clause_before_a_promise_is_not_a_condition() {
-        for text in [
-            "When you ran it the build broke, so I'll fix it.",
-            "After you pushed, CI went red, so I'll look at the log.",
-            "로그를 확인하시면서 저는 다음 단계를 진행하겠습니다.",
-            "결과를 검토하시면서 저는 남은 시험을 실행하겠습니다.",
-        ] {
-            assert_eq!(
-                screen_turn_ending(text, false),
-                Some(TurnEndingIssue::Promise),
-                "{text}"
-            );
-        }
-    }
-
-    /// The promise reminder asks for the work, and still for a complete final
-    /// answer: a headless run's summary and the deep mode's plan and checks
-    /// read the last assistant message alone (ZO review of t-58176), so a
-    /// last message that only adds to an earlier one would lose the answer.
-    #[test]
-    fn the_promise_reminder_keeps_the_last_message_a_complete_answer() {
-        let reminder = turn_end_gate_reminder(TurnEndingIssue::Promise);
-        assert!(reminder.contains("tool calls"), "{reminder}");
-        assert!(
-            reminder.contains("Then finish with a complete final answer."),
-            "{reminder}"
-        );
-        assert!(!reminder.contains("Do not repeat"), "{reminder}");
     }
 
     #[test]

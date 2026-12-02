@@ -933,15 +933,8 @@ pub struct ConversationRuntime<C, T> {
     /// [`ConversationRuntime::agent_notification_inbox`] and re-queues
     /// whatever the turn never folded as follow-up turns.
     agent_notifications: AgentNotificationInbox,
-    /// How much of this session's background work is still out — see
-    /// [`BackgroundWorkProbe`]. `None` on every host that brings no result
-    /// back as a message.
-    background_work: Option<BackgroundWorkProbe>,
-    /// True when nobody can answer a mid-run question on this surface
-    /// (headless one-shots). Turns the turn-end gate's question lint on; the
-    /// promise lint runs regardless. Set by the host via
-    /// [`Self::set_autonomous_surface`]; sub-agents never run the gate (it
-    /// lives in the streaming loop only).
+    /// The host marks headless runs here. The sync loop uses this to decide
+    /// which question policy applies, and the host uses it to set attendance.
     autonomous_surface: bool,
     /// How many deep-lane sub-turns (PLAN/EXEC/VERIFY legs) are open on this
     /// runtime. Non-zero while a leg runs; the completion-receipt screen of
@@ -1799,14 +1792,6 @@ pub struct AgentNotification {
 /// the two drain points never run concurrently.
 pub type AgentNotificationInbox = Arc<Mutex<Vec<AgentNotification>>>;
 
-/// How many of this session's background jobs — agents, background shell
-/// tasks — are still out and will come back as a message when they finish.
-/// Installed by the one host that brings them back (the interactive session
-/// that owns the completion pump), read at a turn's natural end: a turn whose
-/// remaining work is only those results may end on "when they land, I'll …",
-/// the way a Claude Code turn ends while its agents run (t-11354).
-pub type BackgroundWorkProbe = Arc<dyn Fn() -> usize + Send + Sync>;
-
 impl<C, T> ConversationRuntime<C, T>
 where
     C: ApiClient,
@@ -1949,7 +1934,6 @@ where
             steering_observer: None,
             switch_observer: None,
             agent_notifications: Arc::new(Mutex::new(Vec::new())),
-            background_work: None,
             autonomous_surface: false,
             deep_subturn_depth: 0,
             long_running_tool_names: BTreeSet::new(),

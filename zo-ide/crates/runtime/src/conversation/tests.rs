@@ -10618,29 +10618,6 @@ fn records_denied_tool_results_when_prompt_rejects() {
     ));
 }
 
-/// Scripted client for the sync turn-end gate: a promise-ending first reply,
-/// then a completed report once the gate's reminder arrives as a user message.
-struct PromiseThenDoneClient;
-impl ApiClient for PromiseThenDoneClient {
-    fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-        let reprompted = request.messages.iter().any(|message| {
-            message.role == MessageRole::User
-                && message.blocks.iter().any(|block| {
-                    matches!(block, ContentBlock::Text { text } if text.contains("[zo:turn-end-gate]"))
-                })
-        });
-        let text = if reprompted {
-            "작업 완료: 수정과 검증까지 끝났습니다."
-        } else {
-            "원인을 찾았습니다. 이제 수정을 진행하겠습니다."
-        };
-        Ok(vec![
-            AssistantEvent::TextDelta(text.to_string()),
-            AssistantEvent::MessageStop,
-        ])
-    }
-}
-
 /// Scripted client that reads one file per message, four times, then answers.
 struct OneReadPerMessageClient {
     calls: usize,
@@ -10908,9 +10885,7 @@ impl ApiClient for TextualCallThenDoneClient {
     }
 }
 
-/// A sub-agent (sync loop, no autonomous flag) is not gated for promises —
-/// the test below pins that — but a tool call written as text is not a reply
-/// on any surface, so it is asked for a real call once and then answers.
+/// A sub-agent that wrote its tool call as prose gets a chance to issue the call.
 #[test]
 fn sync_loop_reprompts_a_tool_call_written_as_text_even_off_autonomous_surfaces() {
     let mut runtime = ConversationRuntime::new(
@@ -10942,54 +10917,6 @@ fn sync_loop_reprompts_a_tool_call_written_as_text_even_off_autonomous_surfaces(
             .count(),
         1,
         "asked for a real call exactly once"
-    );
-}
-
-#[test]
-fn sync_turn_end_gate_reprompts_promise_ending_on_autonomous_surface() {
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        PromiseThenDoneClient,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
-        vec!["system".to_string()],
-    );
-    runtime.set_autonomous_surface(true);
-
-    let summary = runtime
-        .run_turn("fix the bug", None)
-        .expect("gated turn should complete");
-
-    assert_eq!(
-        summary.assistant_messages.len(),
-        2,
-        "promise ending on an autonomous surface must be re-prompted once"
-    );
-    let final_text = crate::final_assistant_text(&summary);
-    assert!(
-        final_text.contains("작업 완료"),
-        "the turn must end on the completed report, not the promise: {final_text}"
-    );
-}
-
-#[test]
-fn sync_turn_end_gate_stays_off_for_non_autonomous_surfaces() {
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        PromiseThenDoneClient,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
-        vec!["system".to_string()],
-    );
-
-    let summary = runtime
-        .run_turn("fix the bug", None)
-        .expect("turn should complete");
-
-    assert_eq!(
-        summary.assistant_messages.len(),
-        1,
-        "sub-agent/sync surfaces without the autonomous flag must not be gated"
     );
 }
 
