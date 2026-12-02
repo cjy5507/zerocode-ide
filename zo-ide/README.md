@@ -46,7 +46,7 @@ zo decision-shadow eval --labels labels.jsonl   # probe·typed 판단을 사람�
 ```
 `zo commands --json`은 현재 폴더에서 호출할 수 있는 내장·사용자·활성 플러그인 명령과 출처를 보여 준다. 발견 중에는 명령이나 훅을 실행하지 않는다. 내장 명령이 같은 이름의 사용자·플러그인 명령보다 우선한다.
 
-기본 TUI에서 `/model`을 열고 모델명·별칭·공급자를 입력하면 연결된 후보만 좁혀진다. ↑↓로 모델, ←→로 추론 강도를 고르고 Enter로 적용한다. Ctrl+S는 이번 대화와 새 대화 기본값 사이의 저장 범위를 바꾼다. Tab으로 보조 모델을 지정하면 실제 위임 때만 사용한다. 자동 위임을 고르면 기존 라우터가 선택한다. Esc는 적용 전 변경을 취소한다. `/harness`는 주·보조 모델, 권한, 실제 도구 수, 고정 입력의 로컬 추정치와 모델 프로파일의 출처를 보여준다. `/result`는 최근 도구 실행의 원문을 열고, 같은 턴에 실패가 있으면 그 근거를 먼저 보여준다. `tuiStyle: "codex"`에서는 기존 두 단계 선택을 사용한다.
+기본 TUI에서 `/model`을 열고 모델명·별칭·공급자를 입력하면 연결된 후보만 좁혀진다. ↑↓로 모델, ←→로 추론 강도를 고르고 Enter로 적용한다. Ctrl+S는 이번 대화와 새 대화 기본값 사이의 저장 범위를 바꾼다. Tab으로 보조 모델을 지정하면 실제 위임 때만 사용한다. 자동 위임을 고르면 기존 라우터가 선택한다. Esc는 적용 전 변경을 취소한다. `/harness`는 주·보조 모델, 권한, 실제 도구 수, 고정 입력의 로컬 추정치와 모델 프로파일의 출처를 보여준다. `/result`는 최근 도구 실행의 원문을 열고, 같은 턴에 실패가 있으면 그 근거를 먼저 보여준다.
 
 내장 슬래시: `/model /harness /result /fast /thinking /theme /permissions /new /resume /fork /rename /export /compact /rewind /goal /loop /status /context /warnings /help /exit /clear`.
 추론 강도는 `/model`에서 고른다.

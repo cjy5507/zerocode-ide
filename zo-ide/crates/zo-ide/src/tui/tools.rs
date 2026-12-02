@@ -528,8 +528,8 @@ fn change_body(change: &Change, drawn: Vec<Line>) -> Vec<Line> {
     head
 }
 
-pub(super) fn change_count_spans(added: usize, removed: usize) -> Vec<Span> {
-    vec![
+pub(super) fn change_count_spans(added: usize, removed: usize) -> [Span; 3] {
+    [
         Span::new(format!("+{added}"), Style::new().fg(palette::CHANGE_ADDED)),
         Span::raw(" "),
         Span::new(format!("-{removed}"), Style::new().fg(palette::CHANGE_REMOVED)),
@@ -1533,11 +1533,9 @@ impl ToolGroup {
         whole: bool,
     ) -> Vec<Line> {
         let mut result = call.done.as_ref().map(command_result).unwrap_or_default();
-        // The marks look says how long a command took, once that is a second
-        // or more: `3.0s · 10 lines`.
-        if let Some(took) = call.took.filter(|took| {
-            took.as_secs() > 0 && super::style::current().style == super::style::TuiStyle::Marks
-        }) {
+        // How long a command took, once that is a second or more:
+        // `3.0s · 10 lines`.
+        if let Some(took) = call.took.filter(|took| took.as_secs() > 0) {
             let seconds = format!("{:.1}s", took.as_secs_f32());
             result.insert(0, Span::dim(if result.is_empty() { seconds } else { format!("{seconds} · ") }));
         }
@@ -1586,7 +1584,7 @@ impl ToolGroup {
         let target = file_name(path_span(target, path));
         let result = match (done, change) {
             (Some(done), _) if !done.ok => failure_result(done),
-            (_, Some(change)) => change_count_spans(change.added, change.removed),
+            (_, Some(change)) => change_count_spans(change.added, change.removed).into(),
             _ => Vec::new(),
         };
         let mut out = vec![tool_row(self.row_glyph(call, elapsed), verb, vec![target], result, width)];
@@ -1604,12 +1602,11 @@ impl ToolGroup {
                 &change.view,
                 width.saturating_sub(DIFF_INDENT).max(1),
             );
-            // The diff hangs under its row as every result does: the look's
-            // hung mark on its first row (the marks look's `  ⎿ `), blank
-            // columns of the same width on the rest.
-            let hung_first = super::style::current().style == super::style::TuiStyle::Marks;
+            // The diff hangs under its row as every result does: the hung
+            // mark (`  ⎿ `) on its first row, blank columns of the same width
+            // on the rest.
             out.extend(change_body(change, drawn).into_iter().enumerate().map(|(index, mut line)| {
-                let lead = if hung_first && index == 0 {
+                let lead = if index == 0 {
                     Span::dim(super::style::glyphs().result_first)
                 } else {
                     Span::raw(" ".repeat(DIFF_INDENT))
@@ -1624,7 +1621,7 @@ impl ToolGroup {
     /// A running call's spinner frame, or how its call ended.
     fn row_glyph(&self, call: &ToolCall, elapsed: Duration) -> Span {
         let look = super::style::current();
-        let glyphs = look.style.glyphs();
+        let glyphs = super::style::glyphs();
         match call.done.as_ref() {
             None => {
                 // A still working line (`reduceMotion`) shows the spinner's
@@ -1642,14 +1639,10 @@ impl ToolGroup {
                     Span::new(glyphs.tool_done, Style::new().fg(palette::TOOL_OK).bold())
                 }
                 ToolOutcomeKind::NotRun if done.declined => Span::dim(glyphs.tool_failed),
-                ToolOutcomeKind::NotRun | ToolOutcomeKind::Interrupted
-                    if look.style == super::style::TuiStyle::Marks =>
-                {
+                ToolOutcomeKind::NotRun | ToolOutcomeKind::Interrupted => {
                     Span::new(glyphs.tool_failed, Style::new().fg(palette::NOTICE_WARN).bold())
                 }
-                ToolOutcomeKind::NotRun | ToolOutcomeKind::Interrupted | ToolOutcomeKind::Failed => {
-                    Span::new(glyphs.tool_failed, Style::new().fg(palette::TOOL_FAIL).bold())
-                }
+                ToolOutcomeKind::Failed => Span::new(glyphs.tool_failed, Style::new().fg(palette::TOOL_FAIL).bold()),
             },
         }
     }
@@ -1901,14 +1894,12 @@ const SPINNER_FRAME_MILLIS: u128 = 80;
 const LIVE_TAIL_BYTES: usize = 4096;
 const LIVE_TAIL_ROWS: usize = 4;
 
-/// `<glyph> <Verb> <target>   <result>` — the target follows its verb after
-/// one space, the result ends on the last column, and the target gives way
-/// to it when the row is short. The marks look writes the call as a call,
-/// `<glyph> <Verb>(<target>)`, the result still on the last column.
+/// `<glyph> <Verb>(<target>)   <result>` — the call written as a call, the
+/// result on the last column, and the target giving way to it when the row
+/// is short.
 fn tool_row(glyph: Span, verb: &str, target: Vec<Span>, result: Vec<Span>, width: usize) -> Line {
     let look = super::style::current();
-    let marks = look.style == super::style::TuiStyle::Marks;
-    let closing = usize::from(marks);
+    let closing = CALL_CLOSE.len();
     // The result ends where prose ends, not at the far edge of a wide pane —
     // unless the target does not fit there: then the row takes what the pane
     // has, and gives up its column before it gives up its words.
@@ -1918,13 +1909,13 @@ fn tool_row(glyph: Span, verb: &str, target: Vec<Span>, result: Vec<Span>, width
     let width = width.min(column + short);
     // A call with nothing to say about its argument is its verb alone.
     let bare = wanted == 0;
-    let opened = if bare { verb.to_string() } else { call_opening(verb) };
+    let opened = if bare { verb.to_string() } else { format!("{verb}{CALL_OPEN}") };
     let mut spans = vec![glyph, Span::raw(" "), Span::bold(opened)];
     let result_width: usize = result.iter().map(Span::width).sum();
     let target = Line::new(target).truncated(target_budget(verb, &result, width).saturating_sub(closing));
     spans.extend(target.spans);
-    if marks && !bare {
-        spans.push(Span::bold(call_closing()));
+    if !bare {
+        spans.push(Span::bold(CALL_CLOSE));
     }
     let used: usize = spans.iter().map(Span::width).sum();
     if result_width > 0 {
@@ -2086,25 +2077,9 @@ fn plain_text(spans: &[Span]) -> String {
     spans.iter().map(|span| span.text.as_str()).collect()
 }
 
-/// How a call's name and argument stand together on a row: the marks look
-/// writes a call (`Search(…)`), the codex look a phrase (`Search …`). The
-/// running row ([`tool_row`]) and the finished step the `turns` view shows
-/// ([`super::turns`]) both take it from here, so one call reads the same
-/// while it runs and after.
-#[must_use]
-pub(super) fn call_opening(verb: &str) -> String {
-    if super::style::current().style == super::style::TuiStyle::Marks {
-        format!("{verb}(")
-    } else {
-        format!("{verb} ")
-    }
-}
-
-/// What closes a call written by [`call_opening`].
-#[must_use]
-pub(super) fn call_closing() -> &'static str {
-    if super::style::current().style == super::style::TuiStyle::Marks { ")" } else { "" }
-}
+/// Delimiters shared by the compact and full tool rows.
+pub(super) const CALL_OPEN: &str = "(";
+pub(super) const CALL_CLOSE: &str = ")";
 
 /// What a look around does, as the `turns` view counts it — running and done.
 fn explored_kind(item: &Explored) -> super::turns::StepKind {
@@ -2131,18 +2106,14 @@ fn explored_target(item: &Explored) -> (&'static str, Vec<Span>) {
     }
 }
 
-/// The file a row reads or changes, in the marks look in [`palette::FILE_NAME`]
-/// — as the `turns` view draws it; a path a search looks in stays as it is in
-/// both views.
+/// The file a row reads or changes, in [`palette::FILE_NAME`] — as the
+/// `turns` view draws it; a path a search looks in stays as it is in both
+/// views.
 fn file_name(span: Span) -> Span {
-    if super::style::current().style != super::style::TuiStyle::Marks {
-        return span;
-    }
     Span { style: span.style.fg(palette::FILE_NAME), ..span }
 }
 
-/// A file's name as its row shows it (`shown`), which in the marks look also
-/// opens the file — an OSC 8 `file://` address, so a terminal that knows
+/// A file's name as its row shows it (`shown`), which also opens the file — an OSC 8 `file://` address, so a terminal that knows
 /// links makes it clickable and one that does not draws the same text.
 /// `path` may carry a read's `:start-end`, which the address leaves off.
 ///
@@ -2155,9 +2126,6 @@ fn file_name(span: Span) -> Span {
 /// rules cannot spell is drawn as the same text with no link.
 fn path_span(shown: String, path: &str) -> Span {
     let span = Span::raw(shown);
-    if super::style::current().style != super::style::TuiStyle::Marks {
-        return span;
-    }
     let file = match path.rsplit_once(':') {
         Some((file, range)) if !range.is_empty() && range.chars().all(|ch| ch.is_ascii_digit() || ch == '-') => file,
         _ => path,
@@ -2215,27 +2183,22 @@ fn kept_lines(output: &str) -> String {
 }
 
 /// `declined`, `not run`, `interrupted`, `exit 101`, or `failed` when there
-/// is no exit code to name. The codex look keeps its pinned words unchanged.
+/// is no exit code to name.
 fn failure_result(done: &Outcome) -> Vec<Span> {
     if done.declined {
         return vec![Span::dim(super::strings::TOOL_DECLINED_RESULT)];
     }
-    if super::style::current().style == super::style::TuiStyle::Marks {
-        match done.kind() {
-            ToolOutcomeKind::NotRun => {
-                return vec![Span::new(
-                    super::strings::TOOL_NOT_RUN_RESULT,
-                    Style::new().fg(palette::NOTICE_WARN),
-                )];
-            }
-            ToolOutcomeKind::Interrupted => {
-                return vec![Span::new(
-                    super::strings::TOOL_INTERRUPTED_RESULT,
-                    Style::new().fg(palette::NOTICE_WARN),
-                )];
-            }
-            ToolOutcomeKind::Succeeded | ToolOutcomeKind::Failed => {}
+    match done.kind() {
+        ToolOutcomeKind::NotRun => {
+            return vec![Span::new(super::strings::TOOL_NOT_RUN_RESULT, Style::new().fg(palette::NOTICE_WARN))];
         }
+        ToolOutcomeKind::Interrupted => {
+            return vec![Span::new(
+                super::strings::TOOL_INTERRUPTED_RESULT,
+                Style::new().fg(palette::NOTICE_WARN),
+            )];
+        }
+        ToolOutcomeKind::Succeeded | ToolOutcomeKind::Failed => {}
     }
     let text = done
         .exit_code

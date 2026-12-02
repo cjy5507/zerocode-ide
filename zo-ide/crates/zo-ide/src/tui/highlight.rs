@@ -88,9 +88,7 @@ fn syntax_set() -> &'static SyntaxSet {
 }
 
 fn use_named_syntax_theme(color_level: super::palette::ColorLevel) -> bool {
-    !super::theme::is_terminal()
-        && super::style::current().style == super::style::TuiStyle::Marks
-        && color_level != super::palette::ColorLevel::Ansi16
+    !super::theme::is_terminal() && color_level != super::palette::ColorLevel::Ansi16
 }
 
 fn production_color_level(palette: Option<super::palette::TerminalPalette>) -> super::palette::ColorLevel {
@@ -110,10 +108,9 @@ fn test_seam_color_level(palette: Option<super::palette::TerminalPalette>) -> su
 
 /// Catppuccin Mocha, or Latte on a terminal whose ground is light — measured,
 /// or only said ([`Ground::Lightness`]) — or the active named theme's syntax
-/// theme when running in marks look at 256-colour or truecolour depth. The
-/// scope colours the footer and the table head borrow
-/// ([`foreground_style_for_scopes`]) are asked of it; code, of
-/// [`code_theme_for`].
+/// theme at 256-colour or truecolour depth. The
+/// scope colours the footer borrows ([`foreground_style_for_scopes_with_level`])
+/// are asked of it; code, of [`code_theme_for`].
 fn theme_for(ground: Ground, color_level: super::palette::ColorLevel) -> &'static Theme {
     let light = ground.is_light();
     let embedded = if use_named_syntax_theme(color_level) {
@@ -127,14 +124,13 @@ fn theme_for(ground: Ground, color_level: super::palette::ColorLevel) -> &'stati
 }
 
 /// The syntax theme code is drawn in. A named theme that shows draws it in
-/// its own ([`theme_for`]). In the marks look everything else — `terminal`,
-/// and a named theme a 16-colour terminal cannot draw — draws it in ANSI,
-/// whose inks are the terminal's own sixteen colour slots: the code follows
-/// the terminal's theme as the rest of the screen does, so changing the
-/// window's theme changes zo's code too (the person, 2026-11-18: 「창 테마를
-/// 기준으로」). The codex look keeps codex's Catppuccin.
+/// its own ([`theme_for`]). Everything else — `terminal`, and a named theme a
+/// 16-colour terminal cannot draw — draws it in ANSI, whose inks are the
+/// terminal's own sixteen colour slots: the code follows the terminal's theme
+/// as the rest of the screen does, so changing the window's theme changes
+/// zo's code too (the person, 2026-11-18: 「창 테마를 기준으로」).
 fn code_theme_for(ground: Ground, color_level: super::palette::ColorLevel) -> &'static Theme {
-    if super::style::current().style == super::style::TuiStyle::Marks && !use_named_syntax_theme(color_level) {
+    if !use_named_syntax_theme(color_level) {
         return ansi_theme();
     }
     theme_for(ground, color_level)
@@ -206,17 +202,12 @@ fn convert_style(
 }
 
 /// Query the active syntax theme for the first foreground supplied by these
-/// `TextMate` scopes. Table headers and footer accents share this resolver with
-/// syntax highlighting instead of freezing one theme's RGB values at call sites.
+/// `TextMate` scopes. Footer accents share this resolver with syntax
+/// highlighting instead of freezing one theme's RGB values at call sites.
 ///
 /// The footer asks on every paint, and a `Highlighter` is built from the whole
 /// theme, so each scope list's answer is kept for the theme revision it was
 /// asked under (t-48216); a miss drops the answers an earlier revision left.
-pub(crate) fn foreground_style_for_scopes(scope_names: &[&str]) -> Option<Style> {
-    let palette = super::palette::terminal_palette();
-    foreground_style_for_scopes_with_level(scope_names, palette, production_color_level(palette))
-}
-
 pub(crate) fn foreground_style_for_scopes_with_level(
     scope_names: &[&str],
     palette: Option<super::palette::TerminalPalette>,
@@ -271,7 +262,7 @@ pub(crate) fn cached_scope_answers() -> usize {
 
 #[cfg(test)]
 thread_local! {
-    /// How many highlighters [`foreground_style_for_scopes`] built on this thread.
+    /// How many highlighters [`foreground_style_for_scopes_with_level`] built on this thread.
     static HIGHLIGHTERS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -402,7 +393,7 @@ pub(crate) fn highlight_command_to_lines(command: &str) -> Option<Vec<Line>> {
         return None;
     }
     let ground = super::ground::current();
-    let key = (super::theme::revision(), ground, super::style::current().style);
+    let key = (super::theme::revision(), ground);
     let kept = COLOURED_COMMANDS.with(|kept| {
         let mut kept = kept.borrow_mut();
         let at = kept.iter().position(|(on, text, _)| *on == key && text == command)?;
@@ -444,9 +435,9 @@ pub(crate) fn kept_commands() -> usize {
 /// the runs its fold names, or the calls of the full view's one open cell.
 const COMMANDS_SHOWN: usize = super::tools::MAX_GROUPED_CALLS;
 
-/// What a command was parsed into, for the theme revision, the ground and the
-/// look it was parsed under.
-type ColouredCommand = ((u64, Ground, super::style::TuiStyle), String, Vec<Line>);
+/// What a command was parsed into, for the theme revision and the ground it
+/// was parsed under.
+type ColouredCommand = ((u64, Ground), String, Vec<Line>);
 
 thread_local! {
     /// The commands drawn last and what they were parsed into, the one drawn

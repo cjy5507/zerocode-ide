@@ -621,7 +621,7 @@ impl Status {
     /// 상태 줄 한 줄 — `<•> <Working> (0s • esc to interrupt)`.
     #[must_use]
     pub fn line(&self, width: usize) -> Line {
-        let mut spans = vec![activity_marker(self.elapsed), Span::raw(" ")];
+        let mut spans = vec![activity_marker(), Span::raw(" ")];
         let mut elapsed = fmt_elapsed_compact(self.elapsed.as_secs());
         if self.steps > 0 {
             elapsed = format!("{elapsed} {} {}", super::style::glyphs().dot, super::turns::steps_word(self.steps));
@@ -1880,9 +1880,8 @@ pub(crate) fn footer_theme_style_in(
     color_level: palette::ColorLevel,
     window: bool,
 ) -> Style {
-    let marks = super::style::current().style == super::style::TuiStyle::Marks;
-    let named_theme = !super::theme::is_terminal() && marks && color_level != palette::ColorLevel::Ansi16;
-    let window_roles = window && marks && super::theme::is_terminal();
+    let named_theme = !super::theme::is_terminal() && color_level != palette::ColorLevel::Ansi16;
+    let window_roles = window && super::theme::is_terminal();
     if named_theme || window_roles || matches!(ground, Ground::Lightness { .. }) {
         return Style::new().fg(fallback);
     }
@@ -2296,7 +2295,6 @@ fn custom_footer(custom: &str, permission: Option<&str>, width: usize) -> Line {
 
 /// 컴포저 아래의 줄들 — 빈 줄 하나, 그리고 팝업이나(없으면) 푸터.
 fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
-    let marks = super::style::current().style == super::style::TuiStyle::Marks;
     let mut under: Vec<Line> = vec![Line::empty()];
     // 팝업은 푸터 자리에 앉는다 — 캡처의 `/model` 프레임이 그 자리에서
     // 모델·cwd 줄을 밀어냈다. 둘째 줄도 함께 밀려난다.
@@ -2304,7 +2302,7 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
         under.extend(mention.lines(frame.width, focus));
     } else if let Some(popup) = frame.popup {
         under.extend(popup.lines_with_focus(frame.width, focus));
-    } else if marks {
+    } else {
         // One row under the field, right under it. A hint that says what a
         // key does right now — what Enter does to a draft while a turn runs,
         // how the open card closes, the second ctrl+c — takes the row for as
@@ -2326,15 +2324,6 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
             }
         } else {
             under.push(super::footer_hints::hint_row(frame.hints, frame.width));
-        }
-    } else {
-        if let Some(dream) = frame.dream {
-            under.push(dreamer_footer(dream, frame.width));
-        }
-        under.push(footer_row(frame));
-        under.push(super::footer_hints::hint_row(frame.hints, frame.width));
-        if frame.hints.transcript_keys {
-            under.push(super::footer_hints::transcript_row(frame.width));
         }
     }
     under
@@ -2690,7 +2679,6 @@ mod tests {
         drafting.insert_str("draft");
         let mut queued = frame(&drafting, Some(&status));
         queued.hints.mode = HintMode::Queue(EnterKey::AddToTurn);
-        queued.hints.transcript_keys = true;
         let rows = plain(&queued);
         assert!(rows[rows.len() - 1].contains("to add to this turn"), "{rows:#?}");
         assert!(rows[rows.len() - 2].starts_with('╰'), "the hint took the one row: {rows:#?}");

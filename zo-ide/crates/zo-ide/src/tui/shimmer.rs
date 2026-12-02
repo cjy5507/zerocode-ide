@@ -115,20 +115,11 @@ fn color_for_level(intensity: f32) -> Style {
     }
 }
 
-/// 활동 표시 점. codex 는 같은 shimmer 의 첫 글자를 쓴다. The marks look's
-/// `✻` holds still in its slot ([`palette::WORKING_MARK`]); the words beside
-/// it keep the shimmer.
+/// 활동 표시 점. `✻` holds still in its slot ([`palette::WORKING_MARK`]);
+/// the words beside it keep the shimmer.
 #[must_use]
-pub fn activity_marker(elapsed: Duration) -> Span {
-    let look = super::style::current();
-    let mark = look.style.glyphs().working;
-    if look.style == super::style::TuiStyle::Marks {
-        return Span::new(mark, Style::new().fg(palette::WORKING_MARK).bold());
-    }
-    shimmer_spans(mark, elapsed)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| Span::dim(mark))
+pub fn activity_marker() -> Span {
+    Span::new(super::style::glyphs().working, Style::new().fg(palette::WORKING_MARK).bold())
 }
 
 /// 경과 시간 표기 — codex `fmt_elapsed_compact`.

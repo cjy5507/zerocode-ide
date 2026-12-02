@@ -111,8 +111,6 @@ pub const CHANGE_ADDED: Color = Color::GREEN;
 pub const CHANGE_REMOVED: Color = Color::RED;
 /// Accent for marks headings (H1/H2) and table headers.
 pub const HEADING_ACCENT: Color = Color::Role(Role::Heading);
-/// 표 헤더 행의 전경색.
-pub const TABLE_HEADER: Color = HEADING_ACCENT;
 /// `/resume` 목록에서 고른 행 — 감사에서 확인된 어두운 배경 갈래
 /// (`Color::Yellow`). 행 배경 tint는 측정값에 적응하지만, 밝은 테마의 전경
 /// remap은 #19와 함께 유예되어 이 토큰은 보존한다.
@@ -199,12 +197,7 @@ impl TerminalPalette {
     /// foreground, which reversed that polarity.
     #[must_use]
     pub fn shimmer_colors(self) -> ((u8, u8, u8), (u8, u8, u8)) {
-        let peak = if super::style::current().style == super::style::TuiStyle::Marks {
-            self.muted_foreground_for_contrast(MIN_MUTED_CONTRAST)
-        } else {
-            self.background
-        };
-        (self.foreground, peak)
+        (self.foreground, self.muted_foreground_for_contrast(MIN_MUTED_CONTRAST))
     }
 
     /// Lightest blend of `foreground` over `background` (starting at 20 % in
@@ -366,30 +359,26 @@ const STATUS_LINE_COLOR_BRIGHTNESS_PERCENT: u16 = 100;
 
 /// How far the band stands from the terminal's ground, as the share of white
 /// (on a dark ground) or of black (on a light one) laid over it: Geist's
-/// `gray-alpha-100` for the marks look, codex's own steps for codex's.
+/// `gray-alpha-100`.
 const BAND_SHARE_GEIST_DARK: f32 = 0.06;
 const BAND_SHARE_GEIST_LIGHT: f32 = 0.05;
-const BAND_SHARE_CODEX_DARK: f32 = 0.12;
-const BAND_SHARE_CODEX_LIGHT: f32 = 0.04;
 
 /// The band the person's words and the composer stand on, in a terminal
 /// whose colours are known: its background moved a step toward its opposite.
 ///
-/// The marks look takes the step a surface takes over its ground in Geist,
-/// the design system the window is drawn in — `gray-alpha-100`: 6 % of white
-/// on a dark ground, 5 % of black on a light one. The band then reads as the
-/// pane's own colour raised a little. Codex's 12 % made it a block of another
-/// grey beside the window's surfaces, and any cell a terminal draws a shade
-/// off — dim text whose ground it dims with the ink — stood out of it ("회색
-/// 바탕이 이상해 색이 안맞아", 2026-11-11). Codex's look keeps codex's steps.
+/// It takes the step a surface takes over its ground in Geist, the design
+/// system the window is drawn in — `gray-alpha-100`: 6 % of white on a dark
+/// ground, 5 % of black on a light one. The band then reads as the pane's own
+/// colour raised a little. Codex's 12 % made it a block of another grey
+/// beside the window's surfaces, and any cell a terminal draws a shade off —
+/// dim text whose ground it dims with the ink — stood out of it ("회색 바탕이
+/// 이상해 색이 안맞아", 2026-11-11).
 #[must_use]
-pub(crate) fn band_background(terminal_palette: TerminalPalette, style: super::style::TuiStyle) -> Color {
-    let marks = style == super::style::TuiStyle::Marks;
-    let (overlay, alpha) = match (terminal_palette.has_light_background(), marks) {
-        (true, true) => ((0, 0, 0), BAND_SHARE_GEIST_LIGHT),
-        (true, false) => ((0, 0, 0), BAND_SHARE_CODEX_LIGHT),
-        (false, true) => ((255, 255, 255), BAND_SHARE_GEIST_DARK),
-        (false, false) => ((255, 255, 255), BAND_SHARE_CODEX_DARK),
+pub(crate) fn band_background(terminal_palette: TerminalPalette) -> Color {
+    let (overlay, alpha) = if terminal_palette.has_light_background() {
+        ((0, 0, 0), BAND_SHARE_GEIST_LIGHT)
+    } else {
+        ((255, 255, 255), BAND_SHARE_GEIST_DARK)
     };
     let (red, green, blue) = blend_rgb(overlay, terminal_palette.background(), alpha);
     Color::Rgb(red, green, blue)
@@ -626,17 +615,14 @@ pub(crate) fn ensure_text_contrast_cached(
 }
 
 /// Adjusts an RGB foreground `color` to meet the marks text contrast floor
-/// against `background_of(palette)` when running in marks style on a
-/// non-ANSI-16 palette; leaves all other cases untouched.
+/// against `background_of(palette)` on a non-ANSI-16 palette; leaves all
+/// other cases untouched.
 #[must_use]
 pub(crate) fn ensure_marks_fg_contrast(
     palette: Option<TerminalPalette>,
     color: Color,
     background_of: impl FnOnce(TerminalPalette) -> (u8, u8, u8),
 ) -> Color {
-    if super::style::current().style != super::style::TuiStyle::Marks {
-        return color;
-    }
     let (Some(palette), Color::Rgb(red, green, blue)) = (palette, color) else {
         return color;
     };
@@ -911,8 +897,6 @@ fn color_level_for(
 }
 
 #[cfg(unix)]
-const CODEX_OSC_QUERY: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
-#[cfg(unix)]
 const MARKS_OSC_QUERY: &[u8] = concat!(
     "\x1b]10;?\x1b\\\x1b]11;?\x1b\\",
     "\x1b]4;0;?\x1b\\\x1b]4;1;?\x1b\\\x1b]4;2;?\x1b\\\x1b]4;3;?\x1b\\",
@@ -936,13 +920,7 @@ fn query_default_colors() -> Option<ParsedOscPalette> {
         .custom_flags(nix::libc::O_NONBLOCK)
         .open("/dev/tty")
         .ok()?;
-    let query_ansi16 = super::style::current().style == super::style::TuiStyle::Marks;
-    let query = if query_ansi16 {
-        MARKS_OSC_QUERY
-    } else {
-        CODEX_OSC_QUERY
-    };
-    tty.write_all(query).ok()?;
+    tty.write_all(MARKS_OSC_QUERY).ok()?;
     tty.flush().ok()?;
 
     // The reply may still be in flight when the budget runs out — a tmux relay,
@@ -952,14 +930,14 @@ fn query_default_colors() -> Option<ParsedOscPalette> {
     // `]10;rgb:…` sitting in the prompt, one Enter away from being sent.
     PROBE_SENT.store(true, std::sync::atomic::Ordering::Release);
     let deadline = Instant::now() + PROBE_TIMEOUT;
-    let mut response = Vec::with_capacity(if query_ansi16 { 512 } else { 128 });
+    let mut response = Vec::with_capacity(512);
     let mut chunk = [0u8; 256];
     while Instant::now() < deadline {
         match tty.read(&mut chunk) {
             Ok(0) => std::thread::sleep(std::time::Duration::from_millis(1)),
             Ok(read) => {
                 response.extend_from_slice(&chunk[..read]);
-                let status = parse_osc_palette_response(&response, query_ansi16);
+                let status = parse_osc_palette_response(&response);
                 if status.complete {
                     PROBE_ANSWERED.store(true, std::sync::atomic::Ordering::Release);
                     return status.palette;
@@ -974,7 +952,7 @@ fn query_default_colors() -> Option<ParsedOscPalette> {
             Err(_) => return None,
         }
     }
-    parse_osc_palette_response(&response, query_ansi16).palette
+    parse_osc_palette_response(&response).palette
 }
 
 #[cfg(not(unix))]
@@ -983,10 +961,7 @@ const fn query_default_colors() -> Option<ParsedOscPalette> {
 }
 
 #[cfg(any(unix, test))]
-fn parse_osc_palette_response(
-    response: &[u8],
-    expect_ansi16_sentinel: bool,
-) -> OscPaletteRead {
+fn parse_osc_palette_response(response: &[u8]) -> OscPaletteRead {
     let mut foreground = None;
     let mut background = None;
     let mut ansi16 = [None; 16];
@@ -1046,9 +1021,10 @@ fn parse_osc_palette_response(
         }),
         _ => None,
     };
-    let required_osc10 = if expect_ansi16_sentinel { 2 } else { 1 };
+    // The query asks for `10` again after the sixteen slots: its second
+    // answer says every slot has come.
     OscPaletteRead {
-        complete: palette.is_some() && osc10_count >= required_osc10,
+        complete: palette.is_some() && osc10_count >= 2,
         palette,
     }
 }
@@ -1146,8 +1122,6 @@ mod tests {
     use super::{Color, ColorLevel, TerminalPalette, parse_osc_color, soften_status_line_style};
     use crate::tui::ansi::Style;
 
-    /// The band under the person's words takes Geist's surface step in the
-    /// marks look and codex's in codex's, on a dark ground and on a light one.
     #[test]
     fn model_focus_meets_the_text_floor_on_light_dark_and_indexed_terminals() {
         use crate::tui::ansi::Color;
@@ -1175,24 +1149,17 @@ mod tests {
     }
 
     #[test]
-    fn the_band_takes_geists_step_in_the_marks_look_and_codexs_in_codexs() {
-        use crate::tui::style::TuiStyle;
+    fn the_band_uses_geists_step_on_measured_dark_and_light_backgrounds() {
         let on = |background| TerminalPalette::new((128, 128, 128), background, ColorLevel::TrueColor);
         let (black, white) = (on((0, 0, 0)), on((255, 255, 255)));
-        assert_eq!(super::band_background(black, TuiStyle::Marks), Color::Rgb(15, 15, 15), "6 % of white");
-        assert_eq!(super::band_background(black, TuiStyle::Codex), Color::Rgb(30, 30, 30), "12 % of white");
-        assert_eq!(super::band_background(white, TuiStyle::Marks), Color::Rgb(242, 242, 242), "5 % of black");
-        assert_eq!(super::band_background(white, TuiStyle::Codex), Color::Rgb(244, 244, 244), "4 % of black");
-        // The pane the complaint was about: the band stands between its
-        // ground and the block codex's step made of it.
+        assert_eq!(super::band_background(black), Color::Rgb(15, 15, 15), "6 % of white");
+        assert_eq!(super::band_background(white), Color::Rgb(242, 242, 242), "5 % of black");
+        // The pane the complaint was about: the band stands above its ground.
         let pane = on((29, 30, 37));
-        let (Color::Rgb(red, green, blue), Color::Rgb(was_red, was_green, was_blue)) =
-            (super::band_background(pane, TuiStyle::Marks), super::band_background(pane, TuiStyle::Codex))
-        else {
+        let Color::Rgb(red, green, blue) = super::band_background(pane) else {
             panic!("a band is an RGB colour");
         };
-        assert_eq!((was_red, was_green, was_blue), (56, 57, 63), "the block the window drew");
-        assert!(29 < red && red < was_red && 30 < green && green < was_green && 37 < blue && blue < was_blue);
+        assert!(29 < red && 30 < green && 37 < blue);
     }
 
     #[test]
@@ -1291,7 +1258,7 @@ mod tests {
         }
         response.extend_from_slice(b"\x1b]10;rgb:6565/7b7b/8383\x1b\\");
 
-        let read = super::parse_osc_palette_response(&response, true);
+        let read = super::parse_osc_palette_response(&response);
         assert!(read.complete, "complete 19-reply response should finish");
         let parsed = read.palette.expect("palette should be present");
         assert_eq!(parsed.foreground, (0x65, 0x7b, 0x83));
@@ -1307,7 +1274,7 @@ mod tests {
     #[test]
     fn completes_at_end_sentinel_when_terminal_ignores_osc_4() {
         let response = b"\x1b]10;rgb:e0e0/e0e0/e0e0\x1b\\\x1b]11;rgb:1c1c/1e1e/2626\x1b\\\x1b]10;rgb:e0e0/e0e0/e0e0\x1b\\";
-        let read = super::parse_osc_palette_response(response, true);
+        let read = super::parse_osc_palette_response(response);
         assert!(read.complete, "end sentinel should finish even without OSC 4 replies");
         let parsed = read.palette.expect("palette should be present");
         assert_eq!(parsed.foreground, (0xe0, 0xe0, 0xe0));
@@ -1321,7 +1288,7 @@ mod tests {
         for slot in 0..5 {
             response.extend_from_slice(format!("\x1b]4;{slot};rgb:1111/2222/3333\x1b\\").as_bytes());
         }
-        let read = super::parse_osc_palette_response(&response, true);
+        let read = super::parse_osc_palette_response(&response);
         assert!(!read.complete, "without end sentinel, probe is not complete");
         let parsed = read
             .palette
@@ -1339,7 +1306,7 @@ mod tests {
     #[test]
     fn returns_no_palette_when_only_osc_4_replies_arrived() {
         let response = b"\x1b]4;0;rgb:1111/2222/3333\x1b\\\x1b]4;1;rgb:4444/5555/6666\x1b\\\x1b]4;2;rgb:7777/8888/9999\x1b\\";
-        let read = super::parse_osc_palette_response(response, true);
+        let read = super::parse_osc_palette_response(response);
         assert!(!read.complete);
         assert_eq!(read.palette, None);
     }
@@ -1347,7 +1314,7 @@ mod tests {
     #[test]
     fn parses_osc_4_replies_with_bel_and_8_or_16_bit_components() {
         let response = b"\x1b]10;rgb:65/7b/83\x07\x1b]11;rgb:fdfd/f6f6/e3e3\x07\x1b]4;1;rgb:dc/32/2f\x07\x1b]4;6;rgb:2a2a/a1a1/9898\x07\x1b]10;rgb:65/7b/83\x07";
-        let read = super::parse_osc_palette_response(response, true);
+        let read = super::parse_osc_palette_response(response);
         assert!(read.complete, "BEL-terminated replies should finish at second OSC 10");
         let parsed = read.palette.expect("palette should be present");
         assert_eq!(parsed.foreground, (0x65, 0x7b, 0x83));

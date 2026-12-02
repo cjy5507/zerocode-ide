@@ -850,12 +850,10 @@ fn configure_command(
         )
         .env("ANTHROPIC_API_KEY", "test-dummy-key")
         .env("ZO_DISABLE_KEYCHAIN", "1")
-        // The suite draws what a person with no settings sees, the marks
-        // look (`tui::style`), whatever look the developer's pane exports. A
-        // theme that pane exports is not the suite's either, nor the
+        // A theme the developer's pane exports is not the suite's, nor the
         // lightness its terminal says of its background: a test that wants
         // one names it.
-        .env_remove(zo_ide::tui::style::STYLE_ENV)
+        .env_remove("ZO_TUI_STYLE")
         .env_remove(zo_ide::tui::theme::THEME_ENV)
         .env_remove(zo_ide::tui::ground::TERMINAL_BACKGROUND_ENV)
         .env_remove(zo_ide::tui::ground::COLORFGBG_ENV)

@@ -195,7 +195,6 @@ fn opening_a_session_keeps_the_current_owner_and_draft_until_commit() {
 #[test]
 fn a_pending_harness_panel_leaves_the_conversation_in_place() {
     let mut ui = test_ui();
-    ui.work_under_transcript = true;
     ui.status = Some(super::Status::working(std::time::Duration::ZERO));
     ui.show_slash_input("/harness all", "harness all");
     ui.turn_slash("harness all");

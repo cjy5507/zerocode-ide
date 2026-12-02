@@ -115,9 +115,7 @@ fn groups(running: bool) -> [Group; 3] {
 pub fn card(width: usize, running: bool) -> Vec<Line> {
     let inner = width.saturating_sub(INDENT.len()).max(1);
     let mut lines = vec![Line::new(vec![Span::bold(TITLE)]), Line::empty()];
-    if super::style::current().style == super::style::TuiStyle::Marks {
-        lines.push(Line::from_text("/ to search commands · /result tool evidence · /harness session setup · Esc close"));
-    }
+    lines.push(Line::from_text("/ to search commands · /result tool evidence · /harness session setup · Esc close"));
     lines.extend(group_lines(groups(running), inner));
     lines.push(Line::empty());
     lines.extend(

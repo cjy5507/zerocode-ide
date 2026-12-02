@@ -39,8 +39,8 @@ pub enum Role {
 }
 
 impl Role {
-    /// This role's concrete colour in the default `terminal` theme, as the
-    /// codex look writes it. The marks look writes [`Self::terminal_ink`].
+    /// This role's fixed colour in the default `terminal` theme. The screen
+    /// writes [`Self::terminal_ink`], which keeps it outside the window.
     #[must_use]
     pub const fn terminal_color(self) -> Color {
         match self {
@@ -53,21 +53,17 @@ impl Role {
         }
     }
 
-    /// This role's colour in the default `terminal` theme in the look this
-    /// process draws — every road from a role to a terminal colour takes it
-    /// ([`Self::terminal_ink_in`]). `None` is the terminal's own ink (`39`).
+    /// This role's colour in the default `terminal` theme — every road from a
+    /// role to a terminal colour takes it ([`Self::terminal_ink_in`]). `None`
+    /// is the terminal's own ink (`39`).
     #[must_use]
     pub fn terminal_ink(self) -> Option<Color> {
-        self.terminal_ink_in(
-            super::style::current().style == super::style::TuiStyle::Marks,
-            super::palette::window_lifts_slot_colours(),
-        )
+        self.terminal_ink_in(super::palette::window_lifts_slot_colours())
     }
 
-    /// This role's colour under `terminal` in the marks look (`marks`) or the
-    /// codex look, in the ZeroCode window (`window`) or another terminal;
-    /// `None` is the terminal's own ink. Inline code is the blue slot in the
-    /// marks look: a theme's own inline-code colour, else its blue, which is
+    /// This role's colour under `terminal`, in the ZeroCode window (`window`)
+    /// or another terminal; `None` is the terminal's own ink. Inline code is
+    /// the blue slot: a theme's own inline-code colour, else its blue, which is
     /// also where the window puts Claude Code's inline code — a slot, so a
     /// change of the terminal's theme recolours it in place, and not the cyan
     /// of links. In the window the heading, the caret, the model's name and
@@ -77,14 +73,13 @@ impl Role {
     /// footer's mode marks (`Full Access`, `Plan mode`, a goal, a loop) are
     /// the only colour beside the model and the folder, and the heading and
     /// the caret are told by their weight, never by the colour of a caution.
-    /// Another terminal keeps their fixed colours; the codex look keeps
-    /// codex's, whose bytes it writes.
+    /// Another terminal keeps their fixed colours.
     #[must_use]
-    pub const fn terminal_ink_in(self, marks: bool, window: bool) -> Option<Color> {
+    pub const fn terminal_ink_in(self, window: bool) -> Option<Color> {
         match self {
-            Self::Code if marks => Some(Color::BLUE),
-            Self::Heading | Self::Caret | Self::Model | Self::Cwd if marks && window => None,
-            Self::Warning if marks && window => Some(super::palette::NOTICE_WARN),
+            Self::Code => Some(Color::BLUE),
+            Self::Heading | Self::Caret | Self::Model | Self::Cwd if window => None,
+            Self::Warning if window => Some(super::palette::NOTICE_WARN),
             other => Some(other.terminal_color()),
         }
     }
@@ -264,9 +259,7 @@ impl Style {
     fn resolved_for_level(mut self, ground: Ground, color_level: ColorLevel) -> Self {
         let keep_sgr_dim = self.sgr_dim;
         self.sgr_dim = false;
-        let use_named_theme = !super::theme::is_terminal()
-            && super::style::current().style == super::style::TuiStyle::Marks
-            && color_level != ColorLevel::Ansi16;
+        let use_named_theme = !super::theme::is_terminal() && color_level != ColorLevel::Ansi16;
         if !use_named_theme {
             self.fg = self.fg.and_then(lower_role_to_terminal);
             self.bg = self.bg.and_then(lower_role_to_terminal);
@@ -299,9 +292,7 @@ impl Style {
 
     fn resolve_terminal_fg(&mut self, palette: TerminalPalette, keep_sgr_dim: bool) {
         let explicit_bg = explicit_rgb(self.bg);
-        let marks_truecolor = !keep_sgr_dim
-            && palette.color_level() != ColorLevel::Ansi16
-            && super::style::current().style == super::style::TuiStyle::Marks;
+        let marks_truecolor = !keep_sgr_dim && palette.color_level() != ColorLevel::Ansi16;
         if marks_truecolor {
             if self.dim && self.fg.is_none() {
                 let ink = match explicit_bg {

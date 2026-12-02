@@ -15,10 +15,10 @@
 //!   against a stand-in ground: the hardest ground of that lightness among the
 //!   window's thirty terminal themes, so they keep it on any of them;
 //! - the scope colours the footer borrows are Catppuccin Latte's on a light
-//!   ground and Mocha's on a dark one under `terminal`, and so is code in the
-//!   codex look (in the marks look `terminal` draws code in the terminal's own
-//!   sixteen colours whatever the ground, and a named theme in its own, or in
-//!   its own colour slots, which keep the floor above);
+//!   ground and Mocha's on a dark one under `terminal` (code under
+//!   `terminal` is drawn in the terminal's own sixteen colours whatever the
+//!   ground, and under a named theme in its own, or in its own colour slots,
+//!   which keep the floor above);
 //! - the `terminal` theme's roles take their light-ground colours on a light
 //!   ground.
 //!
@@ -26,7 +26,7 @@
 //! words, a code block and a list row, the inks measured against the body
 //! text, and lowering colours to the terminal's depth. So the hint never
 //! becomes a [`TerminalPalette`] — a palette turns all of those on at once.
-//! The codex look and a sixteen-colour terminal draw what they drew.
+//! A sixteen-colour terminal draws what it drew.
 //!
 //! The person's word outranks a measured ground that disagrees with it: the
 //! measured palette is then set aside and only the lightness is drawn with,
@@ -39,7 +39,6 @@ use std::sync::OnceLock;
 use crate::preferences::Preferences;
 
 use super::palette::{ColorLevel, TerminalPalette, MIN_SECONDARY_CONTRAST};
-use super::style::TuiStyle;
 
 /// `ZO_TERMINAL_BACKGROUND`: overrides `"terminalBackground"` from
 /// `settings.json` for one run.
@@ -200,17 +199,12 @@ pub struct Hint {
 /// - `auto` takes the measured palette, else what `COLORFGBG` says, else
 ///   nothing.
 ///
-/// The codex look draws codex's bytes and a sixteen-colour terminal draws
-/// what it drew, whatever was said — and so does a process that read no hint
-/// (the pipe front, a test): each has the measured palette or nothing.
+/// A sixteen-colour terminal draws what it drew, whatever was said — and so
+/// does a process that read no hint (the pipe front, a test): each has the
+/// measured palette or nothing.
 #[must_use]
-pub fn resolve(
-    look: TuiStyle,
-    level: ColorLevel,
-    hint: Option<Hint>,
-    measured: Option<TerminalPalette>,
-) -> Ground {
-    let Some(hint) = hint.filter(|_| look == TuiStyle::Marks && level != ColorLevel::Ansi16) else {
+pub fn resolve(level: ColorLevel, hint: Option<Hint>, measured: Option<TerminalPalette>) -> Ground {
+    let Some(hint) = hint.filter(|_| level != ColorLevel::Ansi16) else {
         return Ground::from(measured);
     };
     let said = hint.word.light();
@@ -263,7 +257,7 @@ pub(crate) fn current() -> Ground {
         super::palette::color_level_from_env,
         TerminalPalette::color_level,
     );
-    resolve(super::style::current().style, level, Some(hint), measured)
+    resolve(level, Some(hint), measured)
 }
 
 /// The ground a named theme's colours keep their contrast against when only
@@ -345,7 +339,6 @@ mod tests {
     };
     use crate::preferences::Preferences;
     use crate::tui::palette::{contrast_ratio, is_light_background, ColorLevel, TerminalPalette};
-    use crate::tui::style::TuiStyle;
     use crate::tui::theme;
 
     fn setting(word: &str) -> Preferences {
@@ -406,15 +399,15 @@ mod tests {
     /// The picture's branches: the person's `light` or `dark` keeps a
     /// measured ground of that lightness and sets aside one of the other; with
     /// no answer only the lightness is known; `auto` takes the answer as it
-    /// was. The codex look, a sixteen-colour terminal and a process that read
-    /// no hint draw what they drew, whatever was said.
+    /// was. A sixteen-colour terminal and a process that read no hint draw
+    /// what they drew, whatever was said.
     #[test]
     fn the_persons_word_beats_a_measured_ground_that_disagrees_and_keeps_one_that_agrees() {
         use TerminalBackground::{Auto, Dark, Light};
         let dark = palette_on((28, 30, 38));
         let light = palette_on((253, 246, 227));
         let said = |word| Some(Hint { word, colorfgbg: None });
-        let marks = |word, measured| resolve(TuiStyle::Marks, ColorLevel::TrueColor, said(word), measured);
+        let marks = |word, measured| resolve(ColorLevel::TrueColor, said(word), measured);
         // Agreeing: the measured ground, whole.
         assert_eq!(marks(Light, Some(light)), Ground::Measured(light));
         assert_eq!(marks(Dark, Some(dark)), Ground::Measured(dark));
@@ -430,7 +423,7 @@ mod tests {
         assert_eq!(marks(Auto, None), Ground::Unknown);
         // 256 colours draw as truecolour does.
         assert_eq!(
-            resolve(TuiStyle::Marks, ColorLevel::Ansi256, said(Light), Some(dark)),
+            resolve(ColorLevel::Ansi256, said(Light), Some(dark)),
             Ground::Lightness { light: true }
         );
 
@@ -440,11 +433,10 @@ mod tests {
                 for measured in [None, Some(dark), Some(light)] {
                     let as_today = Ground::from(measured);
                     for level in [ColorLevel::TrueColor, ColorLevel::Ansi256, ColorLevel::Ansi16] {
-                        assert_eq!(resolve(TuiStyle::Codex, level, hint, measured), as_today, "codex look");
-                        assert_eq!(resolve(TuiStyle::Marks, level, None, measured), as_today, "no hint read");
+                        assert_eq!(resolve(level, None, measured), as_today, "no hint read");
                     }
                     assert_eq!(
-                        resolve(TuiStyle::Marks, ColorLevel::Ansi16, hint, measured),
+                        resolve(ColorLevel::Ansi16, hint, measured),
                         as_today,
                         "16 colours, {word:?}, COLORFGBG {colorfgbg:?}"
                     );
@@ -485,7 +477,7 @@ mod tests {
 
         let dark = palette_on((28, 30, 38));
         let read = |word, colorfgbg, measured| {
-            resolve(TuiStyle::Marks, ColorLevel::TrueColor, Some(Hint { word, colorfgbg }), measured)
+            resolve(ColorLevel::TrueColor, Some(Hint { word, colorfgbg }), measured)
         };
         // Nothing else says: COLORFGBG does.
         assert_eq!(read(Auto, Some(true), None), Ground::Lightness { light: true });

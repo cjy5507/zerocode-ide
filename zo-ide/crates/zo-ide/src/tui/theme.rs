@@ -616,29 +616,10 @@ pub fn shown_name(theme: &Theme) -> &str {
     }
 }
 
-/// What keeps a named theme off the screen (it is saved all the same): the
-/// codex look draws codex's bytes under every theme, and a 16-colour
-/// terminal cannot draw a theme's colours.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unseen {
-    CodexLook,
-    SixteenColours,
-}
-
-/// Whether a named theme shows in `look` at colour depth `level` — `None`
-/// when it does. The rule the drawing side follows where it resolves a role.
+/// Whether the terminal's colour depth can display a named theme.
 #[must_use]
-pub fn unseen(
-    look: super::style::TuiStyle,
-    level: super::palette::ColorLevel,
-) -> Option<Unseen> {
-    if look != super::style::TuiStyle::Marks {
-        Some(Unseen::CodexLook)
-    } else if level == super::palette::ColorLevel::Ansi16 {
-        Some(Unseen::SixteenColours)
-    } else {
-        None
-    }
+pub const fn named_theme_visible(level: super::palette::ColorLevel) -> bool {
+    !matches!(level, super::palette::ColorLevel::Ansi16)
 }
 
 /// Every theme's slug on one line, `terminal` first — what an unknown name
@@ -937,16 +918,12 @@ mod tests {
     }
 
     #[test]
-    fn a_named_theme_is_unseen_in_the_codex_look_and_on_sixteen_colours() {
-        use super::{unseen, Unseen};
-        use crate::tui::style::TuiStyle;
+    fn a_named_theme_needs_more_than_sixteen_colours() {
+        use super::named_theme_visible;
         for level in [ColorLevel::TrueColor, ColorLevel::Ansi256] {
-            assert_eq!(unseen(TuiStyle::Marks, level), None, "{level:?}");
-            assert_eq!(unseen(TuiStyle::Codex, level), Some(Unseen::CodexLook), "{level:?}");
+            assert!(named_theme_visible(level), "{level:?}");
         }
-        assert_eq!(unseen(TuiStyle::Marks, ColorLevel::Ansi16), Some(Unseen::SixteenColours));
-        // The look is said first: it is the one the person can change from here.
-        assert_eq!(unseen(TuiStyle::Codex, ColorLevel::Ansi16), Some(Unseen::CodexLook));
+        assert!(!named_theme_visible(ColorLevel::Ansi16));
     }
 
     #[test]

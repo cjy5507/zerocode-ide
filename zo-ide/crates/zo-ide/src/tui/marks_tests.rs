@@ -2338,7 +2338,7 @@ fn slot_of(color: Option<super::ansi::Color>) -> Option<u8> {
 /// Access`. So none of the four shares a slot with a mode mark the footer
 /// carries — `Full Access` (yellow) or `Plan mode`, a goal, a loop (magenta)
 /// — and inline code keeps its blue and links their cyan. Another terminal
-/// keeps their fixed colours, and the codex look codex's own.
+/// keeps their fixed colours.
 #[test]
 fn in_the_window_the_terminal_themes_roles_follow_the_window() {
     use super::ansi::{Color, Role};
@@ -2353,15 +2353,14 @@ fn in_the_window_the_terminal_themes_roles_follow_the_window() {
         (Role::Cwd, None),
         (Role::Warning, Some(super::palette::NOTICE_WARN)),
     ] {
-        let ink = role.terminal_ink_in(true, true);
+        let ink = role.terminal_ink_in(true);
         assert_eq!(ink, in_window, "{role:?} in the window");
         if role != Role::Warning {
             assert_ne!(slot_of(ink), full_access, "{role:?} in the window takes Full Access's slot");
         }
         assert_ne!(slot_of(ink), mode, "{role:?} in the window takes the mode marks' slot");
         let elsewhere = if role == Role::Code { Color::BLUE } else { role.terminal_color() };
-        assert_eq!(role.terminal_ink_in(true, false), Some(elsewhere), "{role:?} in another terminal");
-        assert_eq!(role.terminal_ink_in(false, true), Some(role.terminal_color()), "{role:?} in the codex look");
+        assert_eq!(role.terminal_ink_in(false), Some(elsewhere), "{role:?} in another terminal");
     }
 }
 

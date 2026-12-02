@@ -1,9 +1,8 @@
 //! 히스토리 셀 조립 — `RenderBlock` 과 부팅 정보를 codex 문법의 줄로.
 //!
-//! 접두어 규칙은 codex `tui/src/history_cell/messages.rs` 실측이다:
-//! 답변은 `• `(dim) / 이어지는 줄 `  `, reasoning 은 같은 접두어에 본문 전체
-//! dim+italic, 유저는 `› `(bold+dim) / `  ` 에 뒤 빈 줄 하나. 도구 셀은
-//! [`super::tools`] 가 따로 조립한다(codex `exec_cell/`).
+//! 접두어는 [`super::style::glyphs`] 의 것이다: 답변의 첫 행은 `⏺ ` / 이어지는
+//! 줄 `  `, 유저는 `> ` / `  `. 도구 셀은 [`super::tools`] 가 따로 조립한다
+//! (codex `exec_cell/`).
 //!
 //! 스트리밍은 [`MarkdownStream`] 이 codex 의 두 영역 모델 그대로 돌린다 —
 //! 확정 영역은 애니메이션 큐를 타고 스크롤백으로, 미확정 꼬리는 뷰포트의
@@ -48,17 +47,11 @@ impl Prefix {
         )
     }
 
-    /// 답변 셀의 첫 행. codex 의 모습은 불릿 없이 두 칸 들여 선다(t-48216);
-    /// marks 는 답 하나의 첫 행에 `⏺ ` 를 단다 — 칸이 표식을 한 번만 내므로
-    /// 조각으로 흘러도 답마다 하나다.
+    /// 답변 셀의 첫 행 — 답 하나의 첫 행에 `⏺ ` 를 단다. 칸이 표식을 한 번만
+    /// 내므로 조각으로 흘러도 답마다 하나다.
     #[must_use]
     pub fn hang() -> Self {
-        match super::style::current().style {
-            super::style::TuiStyle::Codex => Self::new(Span::raw("  "), Span::raw("  ")),
-            super::style::TuiStyle::Marks => {
-                Self::new(Span::raw(super::style::glyphs().answer), Span::raw("  "))
-            }
-        }
+        Self::new(Span::raw(super::style::glyphs().answer), Span::raw("  "))
     }
 
     /// 유저 셀의 `› ` / `  ` — the look's mark for the person's words.
@@ -99,7 +92,7 @@ const PROSE_GUTTER_FROM: usize = 40;
 #[must_use]
 pub fn prefixed_prose(lines: &[Line], width: usize, prefix: &Prefix, first: bool) -> Vec<Line> {
     let look = super::style::current();
-    let measure = if look.style == super::style::TuiStyle::Marks && width >= PROSE_GUTTER_FROM {
+    let measure = if width >= PROSE_GUTTER_FROM {
         let safe_width = width.saturating_sub(PROSE_RIGHT_GUTTER);
         Some(look.prose_width.map_or(safe_width, |cap| cap.min(safe_width)))
     } else {
@@ -128,12 +121,10 @@ fn prefixed_marking(
     let prose_content = measure.map_or(pane_content, |measure| measure.saturating_sub(prefix.width()).max(1));
     let look = super::style::current();
     let flush_code = look.flush_code;
-    // The marks look stands a code block on a band of its own — a tint, never
-    // a border's characters, so a mouse copy still carries the code alone.
-    let code_band = (look.style == super::style::TuiStyle::Marks)
-        .then(palette::terminal_palette)
-        .flatten()
-        .map(|terminal_palette| Style::new().bg(palette::code_background(terminal_palette)));
+    // A code block stands on a band of its own — a tint, never a border's
+    // characters, so a mouse copy still carries the code alone.
+    let code_band =
+        palette::terminal_palette().map(|terminal_palette| Style::new().bg(palette::code_background(terminal_palette)));
     let mut out = Vec::new();
     // 셀 안의 빈 줄(문단 사이)에는 접두어를 붙이지 않는다 — 캡처의 답변 셀도
     // 그 자리가 진짜 빈 줄이다. 마커는 **내용이 있는 첫 줄**이 가져간다.
@@ -338,7 +329,7 @@ fn user_message_style_for_palette(
     terminal_palette: Option<palette::TerminalPalette>,
 ) -> Style {
     terminal_palette.map_or_else(Style::new, |terminal_palette| {
-        Style::new().bg(palette::band_background(terminal_palette, super::style::current().style))
+        Style::new().bg(palette::band_background(terminal_palette))
     })
 }
 
@@ -372,29 +363,23 @@ fn user_cell_for_palette(
     } else {
         body
     };
-    // The first blank is the untinted breathing gap between cells; the tinted
-    // band below it is codex's shape exactly — one leading blank + body + one
-    // trailing blank (history_cell/messages.rs:265-270) — so the text sits in
-    // the band's vertical center instead of hugging its top edge. A terminal
-    // that answered no palette query draws no tint, and there the band's
-    // blank rows are only more gap: the message stands under its gap alone
-    // (t-51389).
-    let mut out = vec![Line::empty()];
+    // The tinted band is one leading blank + body + one trailing blank
+    // (codex history_cell/messages.rs:265-270), so the text sits in the
+    // band's vertical center instead of hugging its top edge, and the band's
+    // own blank rows are the cell's gap (the app drops the one after it). A
+    // terminal that answered no palette query draws no tint, and there the
+    // band's blank rows are only more gap: the message stands under one
+    // untinted gap alone (t-51389).
     if terminal_palette.is_none() {
+        let mut out = vec![Line::empty()];
         out.extend(prefixed_prose(&body, width, &Prefix::user(), true));
         return out;
     }
-    // The marks look lets the band's own blank rows be the cell's gap: no
-    // untinted row before it (and the app drops the one after it).
-    if super::style::current().style == super::style::TuiStyle::Marks {
-        out.clear();
-    }
-    let band_start = out.len();
-    out.push(Line::empty());
+    let mut out = vec![Line::empty()];
     out.extend(prefixed_prose(&body, width, &Prefix::user(), true));
     out.push(Line::empty());
     // The band's blank rows, and a blank line inside the message.
-    for line in &mut out[band_start..] {
+    for line in &mut out {
         line.style = band;
     }
     out
@@ -732,81 +717,15 @@ pub fn quiet_loop_cell(loop_id: &str, count: u32, last: &str, width: usize) -> V
     .truncated(width)]
 }
 
-/// 부팅 카드 안쪽 폭의 상한 — codex
-/// `history_cell/session.rs::SESSION_HEADER_MAX_INNER_WIDTH` 그대로다
-/// ("Just an eyeballed value"). 하한은 **없다**: codex `with_border` 는
-/// `content_width = max_line_width` 로 상자를 내용에 맞춰 줄인다.
-const CARD_MAX_INNER: usize = 56;
-
-/// 부팅 카드 — 캡처의 둥근 모서리 상자. The marks look says the same in one
-/// row (`boot_line`).
+/// The session's head, one row (`boot_line`).
 #[must_use]
 pub fn boot_card(product: &str, version: &str, model: &str, effort: &str, cwd: &str, width: usize) -> Vec<Line> {
-    if super::style::current().style == super::style::TuiStyle::Marks {
-        return vec![boot_line(product, version, model, effort, cwd, width)];
-    }
-    boot_card_with_product_style(
-        product,
-        version,
-        model,
-        effort,
-        cwd,
-        width,
-        Style::new().bold(),
-    )
+    vec![boot_line(product, version, model, effort, cwd, width)]
 }
 
-fn boot_card_with_product_style(
-    product: &str,
-    version: &str,
-    model: &str,
-    effort: &str,
-    cwd: &str,
-    width: usize,
-    product_style: Style,
-) -> Vec<Line> {
-    let title = vec![
-        Span::dim(">_ "),
-        Span::new(product.to_string(), product_style),
-        Span::dim(format!(" (v{version})")),
-    ];
-    let mut model_row = vec![
-        Span::dim("model:     "),
-        Span::raw(model.to_string()),
-    ];
-    if !effort.is_empty() {
-        model_row.push(Span::raw(" "));
-        model_row.push(Span::raw(effort.to_string()));
-    }
-    model_row.push(Span::dim("   "));
-    model_row.push(Span::new("/model", Style::new().fg(palette::COMMAND_TOKEN)));
-    model_row.push(Span::dim(" to change"));
-    // codex `card_inner_width(width, 56)` — 화면에서 테두리 넷을 뺀 만큼이
-    // 천장이다. 그 다음 `with_border` 가 상자를 **가장 긴 줄**에 맞춘다.
-    let ceiling = CARD_MAX_INNER.min(width.max(4).saturating_sub(4));
-    // 경로는 오른쪽이 아니라 **가운데**를 버린다 — codex
-    // `history_cell/session.rs::format_directory_inner` 는 폭이 넘칠 때
-    // `text_formatting::center_truncate_path` 를 부르고, 그 폭은 안쪽 폭에서
-    // 라벨 접두어(`directory: `, 11칸)를 뺀 만큼이다. 꼬리(폴더 이름)가 남는
-    // 쪽이 사람에게 쓸모 있다.
-    let dir_prefix = "directory: ";
-    let dir = center_truncate_path(cwd, ceiling.saturating_sub(dir_prefix.len()));
-    let dir_row = vec![Span::dim(dir_prefix), Span::raw(dir)];
-
-    card(
-        vec![
-            Line::new(title),
-            Line::empty(),
-            Line::new(model_row),
-            Line::new(dir_row),
-        ],
-        ceiling,
-    )
-}
-
-/// The marks look's head: `✻ zo 1.1.133 · <model> <effort> · ~/<folder>` — the
-/// codex card's three facts on one row, the folder cut in the middle when the
-/// row is short, as the card cuts it.
+/// The head: `✻ zo 1.1.133 · <model> <effort> · ~/<folder>` — the session's
+/// three facts on one row, the folder cut in the middle when the row is
+/// short.
 fn boot_line(product: &str, version: &str, model: &str, effort: &str, cwd: &str, width: usize) -> Line {
     let separator = "  ·  ";
     let mut spans = vec![

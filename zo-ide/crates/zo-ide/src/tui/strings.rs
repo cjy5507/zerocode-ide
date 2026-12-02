@@ -157,9 +157,7 @@ pub fn theme_file_problems(count: usize) -> String {
 pub fn theme_past_cap(name: &str, cap: usize) -> String {
     format!("theme {name:?} was not read: it is past the first {cap} theme files by name")
 }
-/// What `/thinking` says it did, one word each way.
-pub const THINKING_SHOWN: &str = "thinking shown · /thinking hides it";
-/// The marks look's three steps of `/thinking`: one row, the whole block, none.
+/// The three steps of `/thinking`: one row, the whole block, none.
 pub const THINKING_ONE_LINE: &str = "thinking on one row · /thinking shows it whole";
 pub const THINKING_WHOLE: &str = "thinking shown whole · /thinking hides it";
 /// A finished thinking block's row: `✻ Thought for 4s · <what about>`.
@@ -619,9 +617,6 @@ pub fn size_shown(bytes: usize) -> String {
     let kb = bytes as f64 / KB;
     if kb < KB { format!("{kb:.1} KB") } else { format!("{:.1} MB", kb / KB) }
 }
-
-/// The footer's mark before a permission that lets everything run.
-pub const PERMISSION_MARK: &str = "▲";
 
 /* ---- `/plan` (t-95970) ---- */
 

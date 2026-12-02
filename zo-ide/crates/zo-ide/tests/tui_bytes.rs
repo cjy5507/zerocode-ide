@@ -892,7 +892,6 @@ fn the_second_footer_row_writes_bold_keys_dim_words_and_an_amber_count() {
         FooterHints {
             mode: HintMode::Empty,
             warnings: 3,
-            ..FooterHints::default()
         },
         80,
     );
@@ -920,7 +919,6 @@ fn the_second_footer_row_writes_bold_keys_dim_words_and_an_amber_count() {
         FooterHints {
             mode: HintMode::Overlay,
             warnings: 3,
-            ..FooterHints::default()
         },
         80,
     );
@@ -3193,8 +3191,9 @@ fn a_table_cell_link_carries_its_address_and_the_grid_keeps_its_columns() {
 /// 터미널에 한 글자도 가지 않는다. 열 수 있는 주소 하나만 OSC 8 을 얻는다.
 #[test]
 fn a_link_the_window_must_not_open_is_drawn_as_its_label_only() {
-    let mark = style::glyphs().answer;
     use std::fmt::Write as _;
+
+    let mark = style::glyphs().answer;
 
     let good = "https://example.com/ok";
     let refused = [

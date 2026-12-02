@@ -194,13 +194,11 @@ impl RoleInks {
 
     /// The RGB the active theme draws `role` in on this terminal, its contrast
     /// fitted on the terminal's ground as the writer fits it. `None` where the
-    /// writer draws the role as `terminal` does — the `terminal` theme, the
-    /// codex look, a sixteen-colour terminal — or the theme has no colour for
-    /// it; the fade then leaves the role as it was.
+    /// writer draws the role as `terminal` does — the `terminal` theme, a
+    /// sixteen-colour terminal — or the theme has no colour for it; the fade
+    /// then leaves the role as it was.
     fn ink(self, role: Role) -> Option<(u8, u8, u8)> {
-        let draws_the_theme = !super::theme::is_terminal()
-            && super::style::current().style == super::style::TuiStyle::Marks
-            && self.color_level != ColorLevel::Ansi16;
+        let draws_the_theme = !super::theme::is_terminal() && self.color_level != ColorLevel::Ansi16;
         if !draws_the_theme {
             return None;
         }

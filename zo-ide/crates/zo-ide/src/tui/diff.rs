@@ -233,15 +233,10 @@ pub fn hunk_lines_for_palette(
     out
 }
 
-/// Both number columns and the space after them: `old  new `. The marks
-/// look draws one column — a row's new number, or the old one of a row that
-/// was removed.
-fn numbers_width(gutter: usize) -> usize {
-    if one_number_column() { gutter + 1 } else { gutter * 2 + 3 }
-}
-
-fn one_number_column() -> bool {
-    super::style::current().style == super::style::TuiStyle::Marks
+/// The number column and the space after it: one column — a row's new
+/// number, or the old one of a row that was removed.
+const fn numbers_width(gutter: usize) -> usize {
+    gutter + 1
 }
 
 /// The first old and new line numbers after a hunk.
@@ -494,15 +489,10 @@ fn rendered_line(
             spans = emphasize(spans, range, word_bg);
         }
     }
-    let one_column = one_number_column();
     for (index, chunk) in wrapped_spans(&spans, content_width).into_iter().enumerate() {
         let mut row = if index == 0 {
             let column = |number: Option<usize>| number.map_or_else(String::new, |number| number.to_string());
-            let numbers = if one_column {
-                format!("{:>gutter$} ", column(new.or(old)))
-            } else {
-                format!("{:>gutter$}  {:>gutter$} ", column(old), column(new))
-            };
+            let numbers = format!("{:>gutter$} ", column(new.or(old)));
             vec![
                 Span::new(numbers, Style::new().dim()),
                 Span::new(format!("{sign} "), sign_style),
@@ -513,10 +503,10 @@ fn rendered_line(
             vec![Span::new(format!("{:cell$}", "", cell = numbers_width(gutter) + 2), Style::new().dim())]
         };
         row.extend(chunk);
-        // The marks look runs a changed row's band to the pane's edge — the
-        // row's own style, so no cell is written to carry it.
+        // A changed row's band runs to the pane's edge — the row's own
+        // style, so no cell is written to carry it.
         let line = Line::new(row);
-        out.push(match background.filter(|_| one_column) {
+        out.push(match background {
             Some(background) => line.styled(Style::new().bg(background)),
             None => line,
         });

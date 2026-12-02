@@ -917,7 +917,7 @@ fn append_history(history: &HistoryFile, text: &str) -> std::io::Result<()> {
 fn composer_style_for_palette(terminal_palette: Option<palette::TerminalPalette>) -> Style {
     // The same band the person's words stand on once they are said.
     terminal_palette.map_or_else(Style::new, |terminal_palette| {
-        Style::new().bg(palette::band_background(terminal_palette, super::style::current().style))
+        Style::new().bg(palette::band_background(terminal_palette))
     })
 }
 

@@ -8441,6 +8441,32 @@ async fn e2e_marks_a_turn_that_only_answers_ends_on_its_done_row_and_korean_emph
     let _ = run.finish();
 }
 
+/// A retired setting must not discard other settings in the same file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_legacy_codex_settings_open_the_marks_header() {
+    let layout = Layout::new();
+    layout.set_preference("tuiStyle", serde_json::json!("codex"));
+    layout.set_preference("turnHintsInDivider", serde_json::json!(true));
+    layout.set_preference("startScreen", serde_json::json!("line"));
+    let head = format!("{}zo {PACKAGE_VERSION}", style::glyphs().thinking);
+    assert_legacy_marks_turn(&layout, &[], &head).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_legacy_codex_environment_opens_the_marks_start_page() {
+    assert_legacy_marks_turn(&Layout::new(), &[("ZO_TUI_STYLE", "codex")], strings::START_HEADING).await;
+}
+
+async fn assert_legacy_marks_turn(layout: &Layout, env: &[(&str, &str)], opening: &str) {
+    let service = ScriptedAnthropicService::text("the one look").await.expect("start text script");
+    let mut run = pty_with_env(layout, service.base_url(), &interactive_args(), env);
+    run.wait_for_screen(opening, 40, TEST_TIMEOUT);
+    run.send(b"say it\r").expect("send the prompt");
+    run.wait_for_screen(&format!("{}the one look", style::glyphs().answer), 40, TEST_TIMEOUT);
+    let _ = run.finish();
+    assert_eq!(service.request_bodies().await.len(), 1);
+}
+
 /// The same pane closed while zo idles. An idle zo's loop wakes for nothing
 /// but its tend, `IDLE_TEND` (thirty seconds) after the last, so the terminal
 /// stream has to look on its own: zo ends inside the same bound as mid-turn.

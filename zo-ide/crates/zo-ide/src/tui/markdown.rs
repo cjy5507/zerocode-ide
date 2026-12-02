@@ -103,15 +103,6 @@ pub(crate) fn heading_style_with_level(
         | HeadingLevel::H5
         | HeadingLevel::H6 => Style::new().bold(),
     };
-    if super::style::current().style != super::style::TuiStyle::Marks {
-        return match level {
-            HeadingLevel::H1 | HeadingLevel::H2 => base,
-            HeadingLevel::H3
-            | HeadingLevel::H4
-            | HeadingLevel::H5
-            | HeadingLevel::H6 => base.italic(),
-        };
-    }
     let named_theme_active =
         !super::theme::is_terminal() && color_level != super::palette::ColorLevel::Ansi16;
     match (level, terminal_palette.is_some() || named_theme_active) {
@@ -139,29 +130,6 @@ const LINK_STYLE: Style = Style {
     sgr_dim: false,
     italic: false,
     underline: true,
-    strike: false,
-    reverse: false,
-};
-const BLOCKQUOTE_STYLE: Style = Style {
-    fg: Some(Color::GREEN),
-    bg: None,
-    bold: false,
-    dim: false,
-    sgr_dim: false,
-    italic: false,
-    underline: false,
-    strike: false,
-    reverse: false,
-};
-/// 번호 마커 색 — codex의 `.light_blue()`와 같은 SGR 94.
-const ORDERED_MARKER_STYLE: Style = Style {
-    fg: Some(Color::LIGHT_BLUE),
-    bg: None,
-    bold: false,
-    dim: false,
-    sgr_dim: false,
-    italic: false,
-    underline: false,
     strike: false,
     reverse: false,
 };
@@ -679,12 +647,7 @@ impl Writer<'_> {
                     self.push_blank();
                     self.needs_newline = false;
                 }
-                let marks = super::style::current().style == super::style::TuiStyle::Marks;
-                let (bar_text, bar_style, body_style) = if marks {
-                    ("│ ", Style::new().dim(), Style::new())
-                } else {
-                    ("> ", BLOCKQUOTE_STYLE, BLOCKQUOTE_STYLE)
-                };
+                let (bar_text, bar_style, body_style) = ("│ ", Style::new().dim(), Style::new());
                 self.indent.push(Indent {
                     prefix: vec![Span::new(bar_text, bar_style)],
                     marker: None,
@@ -791,19 +754,11 @@ impl Writer<'_> {
         let depth = self.list_indices.len();
         let width = depth.saturating_mul(4).saturating_sub(3).max(1);
         let ordered = self.list_indices.last().copied().flatten().is_some();
-        let ordered_style = if super::style::current().style == super::style::TuiStyle::Marks {
-            Style::new()
-        } else {
-            ORDERED_MARKER_STYLE
-        };
         let marker = match self.list_indices.last_mut() {
             Some(Some(index)) => {
                 let shown = *index;
                 *index += 1;
-                Some(vec![Span::new(
-                    format!("{shown:width$}. "),
-                    ordered_style,
-                )])
+                Some(vec![Span::raw(format!("{shown:width$}. "))])
             }
             Some(None) => Some(vec![Span::raw(format!(
                 "{}• ",

@@ -44,10 +44,6 @@ pub const SHORTCUTS_CHAR: char = '?';
 pub const KEY_SHORTCUTS: &str = "?";
 pub const KEY_QUEUE: &str = "tab";
 pub const KEY_ENTER: &str = "enter";
-/// The transcript's keys: Ctrl+T opens it, `[` / `]` move a turn inside it
-/// (the transcript view's own key handling).
-pub const KEY_TRANSCRIPT: &str = "ctrl + t";
-pub const KEY_TURNS: &str = "[ / ]";
 /// Codex's `app.open_warnings` default, F2, and how the row writes it.
 pub const WARNINGS_FUNCTION_KEY: u8 = 2;
 pub const KEY_WARNINGS: &str = "f2";
@@ -60,11 +56,6 @@ const TO_ADD_TO_THIS_TURN: &str = " to add to this turn";
 const TO_ADD: &str = " to add";
 const TO_RUN: &str = " to run";
 const OR: &str = " or ";
-const TRANSCRIPT: &str = " transcript";
-const PREVIOUS_NEXT_TURN: &str = " previous / next turn";
-/// The terminal's own selection, copy and scrollback keep working: the
-/// conversation is written into the terminal's history, not a screen of zo's.
-const NATIVE_COPY_SCROLL: &str = "native copy & scroll";
 const CLOSE_JOIN: &str = " / ";
 const CLOSE: &str = " close";
 pub const AGAIN_TO_QUIT: &str = " again to quit";
@@ -117,9 +108,6 @@ pub struct FooterHints {
     pub mode: HintMode,
     /// Distinct warnings this conversation has shown; `0` draws no badge.
     pub warnings: usize,
-    /// A turn runs: a quiet third row names the transcript keys
-    /// ([`transcript_row`]).
-    pub transcript_keys: bool,
 }
 
 /// The second footer row at `width` columns.
@@ -202,31 +190,6 @@ fn left_line(mode: HintMode, short: bool) -> Line {
     Line::new(spans)
 }
 
-/// The quiet row under the hints while a turn runs: the transcript's keys,
-/// then that the terminal's own copy and scroll still work. All of it dim; a
-/// narrow row drops the last clause before it cuts.
-#[must_use]
-pub fn transcript_row(width: usize) -> Line {
-    let room = width.saturating_sub(INDENT.len());
-    let keys = vec![
-        Span::dim(KEY_TRANSCRIPT),
-        Span::dim(TRANSCRIPT),
-        Span::dim(SEPARATOR),
-        Span::dim(KEY_TURNS),
-        Span::dim(PREVIOUS_NEXT_TURN),
-    ];
-    let mut full = keys.clone();
-    full.push(Span::dim(SEPARATOR));
-    full.push(Span::dim(NATIVE_COPY_SCROLL));
-    let full = Line::new(full);
-    let left = if full.width() <= room {
-        full
-    } else {
-        Line::new(keys).truncated(room)
-    };
-    left.prefixed(Span::raw(INDENT))
-}
-
 /// Codex `warning_notice.rs::warning_notice`: the longest of
 /// `⚠ N warnings · f2 to view`, `⚠ N · f2` and `⚠ N` that fits the badge's
 /// budget — half the row less its clear cell, at least
@@ -261,12 +224,12 @@ pub fn warning_badge(count: usize, width: usize) -> Option<Line> {
 
 #[cfg(test)]
 mod tests {
-    use super::{hint_row, transcript_row, warning_badge, EnterKey, FooterHints, HintMode};
+    use super::{hint_row, warning_badge, EnterKey, FooterHints, HintMode};
     use crate::tui::ansi::{Color, Style};
     use crate::tui::palette;
 
     fn row(mode: HintMode, warnings: usize, width: usize) -> String {
-        hint_row(FooterHints { mode, warnings, transcript_keys: false }, width).plain()
+        hint_row(FooterHints { mode, warnings }, width).plain()
     }
 
     #[test]
@@ -325,7 +288,6 @@ mod tests {
             FooterHints {
                 mode: HintMode::Empty,
                 warnings: 3,
-                transcript_keys: false,
             },
             80,
         );
@@ -347,20 +309,5 @@ mod tests {
             crate::tui::ansi::Role::Warning.terminal_color(),
             Color::Rgb(196, 167, 103)
         );
-    }
-
-    /// The design's quiet row: the transcript keys, then that the terminal's
-    /// own copy and scroll still work. Every span is dim; a narrow row drops
-    /// the last clause first.
-    #[test]
-    fn the_transcript_row_is_quiet_and_drops_its_last_clause_when_narrow() {
-        let full = "  ctrl + t transcript · [ / ] previous / next turn · native copy & scroll";
-        assert_eq!(transcript_row(80).plain(), full);
-        assert_eq!(transcript_row(full.chars().count()).plain(), full);
-        assert_eq!(
-            transcript_row(full.chars().count() - 1).plain(),
-            "  ctrl + t transcript · [ / ] previous / next turn"
-        );
-        assert!(transcript_row(80).spans.iter().skip(1).all(|span| span.style == Style::new().dim()));
     }
 }
