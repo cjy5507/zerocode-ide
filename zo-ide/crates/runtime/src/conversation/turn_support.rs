@@ -767,7 +767,7 @@ where
     }
 
     /// Settle one tool result: fold its verified-state facts into the session
-    /// ledger, retire a now-stale standing observation, and trace it.
+    /// ledger, and trace it.
     ///
     /// `tool_input` is the EFFECTIVE input the executor ran (post-`PreToolUse`
     /// hook), which is where a bash command's text comes from — the tool RESULT
@@ -781,23 +781,10 @@ where
         result_message: &ConversationMessage,
         tool_input: &str,
     ) {
-        // Record BEFORE retiring: the retirement below is a reaction to the very
-        // mutation this call just put on record, and a reader between the two
-        // must never see the retirement without the fact that caused it.
         self.record_verified_state_from_tool(result_message, tool_input);
         // The step governor reads the same settled result: the batch it is
         // deciding the next request's effort from.
         self.note_step_tool_result(result_message, tool_input);
-        // A turn-start verified-state observation is only true until this turn
-        // mutates something, and the reminder absorber deliberately RE-ANCHORS
-        // an unchanged set near the tail once it drifts past its dedupe window
-        // — so a block left standing would eventually re-assert "nothing edited
-        // since" BELOW the very edits that falsified it. Retire it at the first
-        // successful mutation instead. The copy already persisted at turn-start
-        // position stays (it is true where it sits); only the re-assertion
-        // stops. `&mut self` exists for this — both turn loops settle every
-        // tool result through here.
-        self.retire_verified_state_observation_on_mutation(result_message);
         let Some(session_tracer) = &self.session_tracer else {
             return;
         };

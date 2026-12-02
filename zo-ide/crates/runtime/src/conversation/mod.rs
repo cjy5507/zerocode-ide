@@ -717,14 +717,11 @@ pub struct ConversationRuntime<C, T> {
     /// request, not one per turn. First-party models never land here.
     recall_withheld_gateways: HashSet<String>,
     /// Session-lifetime record of the check-shaped bash commands this session
-    /// observed exiting 0 and the files edited after each of them, rendered
-    /// into a turn-start observation by
-    /// [`Self::inject_verified_state_reminder`] (see
+    /// observed exiting 0 and the files edited after each of them (see
     /// `conversation::verified_state`).
     ///
-    /// Owned by the runtime rather than the tool context because the seam that
-    /// CONSUMES it is a turn-start reminder, and because both recording seams
-    /// (`record_turn_completed`) already sit here. Bound to a session sidecar
+    /// Owned by the runtime rather than the tool context because both
+    /// recording seams (`record_turn_completed`) already sit here. Bound to a session sidecar
     /// by [`Self::reset_verified_state_session`], which the hosts call from the
     /// same places they bind the file-read registry — including inside
     /// `build_runtime`, since headless rebuilds a runtime every turn and an
@@ -2322,10 +2319,6 @@ where
                 self.inject_team_inbox_digest_reminder();
                 self.inject_recall_hint_reminder(user_input);
                 self.inject_goal_clarify_reminder(user_input);
-                // Every streaming entry point — TUI and all three headless
-                // output formats — funnels through here, so this one call
-                // covers the whole streaming dispatcher.
-                self.inject_verified_state_reminder();
                 self.install_turn_budget_continuation_reminder();
                 self.ask_file_pick(user_input);
                 self.ask_skill_suggestion(user_input);
@@ -2484,13 +2477,6 @@ where
         self.inject_team_inbox_digest_reminder();
         self.inject_recall_hint_reminder(&user_input);
         self.inject_goal_clarify_reminder(&user_input);
-        // The sync loop gets the observation too. It is the deep-gate-less
-        // path, so it was eligible to be deferred — but the injection is one
-        // call on a seam that already exists here, and a session that mixes
-        // both loops (a sub-agent turn, `zo -p` with `--output-format text`
-        // on the sync fallback) would otherwise record facts it can never
-        // report.
-        self.inject_verified_state_reminder();
         self.install_turn_budget_continuation_reminder();
         if !is_continuation {
             self.inject_skill_suggestion(&user_input);

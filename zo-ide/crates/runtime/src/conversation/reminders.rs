@@ -7,7 +7,6 @@
 
 use crate::team_inbox_digest::TEAM_INBOX_REMINDER_PREFIX;
 use crate::todo_progress::PLAN_WRITING_TOOLS;
-use crate::verified_state::VERIFIED_STATE_REMINDER_PREFIX;
 
 use super::verify_treadmill::VERIFY_TREADMILL_REMINDER_PREFIX;
 use super::{ApiClient, ConversationRuntime, ToolExecutor, EMPTY_STREAM_RETRY_REMINDER_PREFIX};
@@ -490,11 +489,6 @@ where
             super::budget_wrap_up::BUDGET_WRAP_UP_REMINDER_PREFIX,
             None,
         );
-        // The verified-state observation is rebuilt from the session ledger on
-        // every turn entry, so a stale render (one whose "nothing edited since"
-        // the turn just falsified) must never survive into the next turn. See
-        // [`ConversationRuntime::inject_verified_state_reminder`].
-        self.replace_transient_system_reminder_by_prefix(VERIFIED_STATE_REMINDER_PREFIX, None);
         // The verification-treadmill advisory is turn-scoped like the others: the
         // counter resets each turn, so a stale advisory from a prior turn must not
         // linger into one that never treadmills.
