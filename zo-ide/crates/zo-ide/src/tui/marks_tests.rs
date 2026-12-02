@@ -611,7 +611,7 @@ fn a_failed_bare_tool_shows_the_cause_on_its_result_row() {
     let rows = plain(&completed_rows(&steps, 98));
     assert_eq!(rows.len(), 2);
     assert!(rows[0].starts_with("  ⎿ session_recall  failed  provide `query`"));
-    assert!(rows[1].starts_with("    Run(psql -c 'select 1')  exit 1  ERROR:"));
+    assert!(rows[1].starts_with("    Run(psql -c 'select 1')  ✗ exit 1  ERROR:"));
 
 }
 
@@ -737,7 +737,7 @@ fn failed_bash_prefers_stderr_and_error_lines_over_leading_stdout_headers() {
     ]);
     let cell = plain(&completed_rows(&steps, 78));
     assert!(
-        cell.iter().any(|row| row.contains(")  exit 1") && row.contains("Run(docker exec")),
+        cell.iter().any(|row| row.contains(")  ✗ exit 1") && row.contains("Run(docker exec")),
         "failed command row must keep closing paren and exit 1 on 78-col pane: {cell:#?}"
     );
     assert!(
@@ -779,7 +779,7 @@ fn completed_failed_commands_remain_in_order() {
     let cell = plain(&completed_rows(&steps, 98));
     assert_eq!(cell.len(), 10);
     for (n, row) in cell.iter().enumerate() {
-        assert!(row.contains(&format!("Run(probe_{n})  exit 1  ERROR: probe {n} failed")), "{row}");
+        assert!(row.contains(&format!("Run(probe_{n})  ✗ exit 1  ERROR: probe {n} failed")), "{row}");
     }
 }
 
@@ -2489,6 +2489,7 @@ fn colour_step(kind: super::turns::StepKind, verb: &str, target: &str) -> super:
         verb: verb.to_string(),
         target: target.to_string(),
         change: None,
+        exit_code: None,
         ok: true,
         retried: false,
         declined: false,
@@ -2497,6 +2498,19 @@ fn colour_step(kind: super::turns::StepKind, verb: &str, target: &str) -> super:
         error: None,
         result: None,
         took: None,
+    }
+}
+
+#[test]
+fn completed_commands_show_the_process_verdict_without_colour() {
+    if !style::in_fresh_run(&path("completed_commands_show_the_process_verdict_without_colour")) { return; }
+    style::init(&Preferences::default());
+    for (exit, expected) in [(0, "✓"), (2, "✗ exit 2")] {
+        let mut group = ToolGroup::new(ToolCall::new("call".into(),
+            ToolKind::Command { command: "check".into(), background: false }));
+        assert!(group.complete("call", Outcome { ok: exit == 0, exit_code: Some(exit), ..finished("") }));
+        let rows = plain(&group.turns_live_rows(50, Duration::ZERO, false));
+        assert!(rows[0].contains(expected), "{rows:?}");
     }
 }
 

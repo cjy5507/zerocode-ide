@@ -1125,6 +1125,7 @@ impl ToolGroup {
             verb: verb.to_string(),
             target,
             change: None,
+            exit_code: done.exit_code,
             ok: done.ok,
             declined: done.declined,
             outcome: Some(outcome_kind),

@@ -1766,6 +1766,7 @@ mod tests {
             verb: verb.to_string(),
             target: target.to_string(),
             change,
+            exit_code: None,
             ok: true,
             retried: false,
             declined: false,
