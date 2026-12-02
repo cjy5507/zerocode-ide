@@ -9,7 +9,7 @@ use std::collections::HashMap;
 #[cfg(unix)]
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 #[cfg(unix)]
@@ -286,7 +286,7 @@ struct SidecarOwner {
 }
 
 struct CodexSidecar {
-    child: Child,
+    child: crate::proc::SealedChild,
     started: String,
     creator_started: String,
     process_group: u32,
@@ -1115,17 +1115,25 @@ fn start_sidecar(
     endpoint: &str,
     budget: LaunchBudget,
 ) -> Result<CodexSidecar, CodexQueueError> {
+    use crate::proc::{Io, SealedCommand};
+
     let creator_started = crate::resource_usage::process_start_identity(std::process::id())
         .map_err(|_| CodexQueueError::SidecarIdentity)?;
     let mut command = command_under(program, Some(env));
     command
         .args(["app-server", "--listen", endpoint])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    prepare_process_group(&mut command);
-    let mut child = match command.spawn() {
+        .current_dir(cwd);
+    // Through the sealed door (t-136780): the sidecar lives as long as the
+    // queue, and a pipe end it took from a spawn beside it would hold that
+    // pipe open as long. `command_under` cleared the environment.
+    let mut child = match SealedCommand::from(command)
+        .stdin(Io::Null)
+        .stdout(Io::Null)
+        .stderr(Io::Null)
+        .lead_own_tree()
+        .env_cleared()
+        .spawn()
+    {
         Ok(child) => child,
         Err(_) => {
             cleanup_runtime_dir(&runtime_dir, &socket);
@@ -1638,7 +1646,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn spawn_fake_app_server(endpoint: &str) -> Child {
+    fn spawn_fake_app_server(endpoint: &str) -> std::process::Child {
         crate::proc::quiet_command("/bin/sh")
             .args([
                 "-c",
@@ -2378,20 +2386,21 @@ mod tests {
             create_runtime_dir_in(base.path()).expect("a runtime directory");
         let child_pid_path = base.path().join("child.pid");
         let mut command = crate::proc::quiet_command("/bin/sh");
-        command
-            .args([
-                "-c",
-                "/usr/bin/tail -f /dev/null & echo $! > \"$1\"; wait",
-                "sidecar-wrapper",
-                child_pid_path
-                    .to_str()
-                    .expect("the temporary pid path is UTF-8"),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        prepare_process_group(&mut command);
-        let child = command.spawn().expect("a fake wrapper");
+        command.args([
+            "-c",
+            "/usr/bin/tail -f /dev/null & echo $! > \"$1\"; wait",
+            "sidecar-wrapper",
+            child_pid_path
+                .to_str()
+                .expect("the temporary pid path is UTF-8"),
+        ]);
+        let child = crate::proc::SealedCommand::from(command)
+            .stdin(crate::proc::Io::Null)
+            .stdout(crate::proc::Io::Null)
+            .stderr(crate::proc::Io::Null)
+            .lead_own_tree()
+            .spawn()
+            .expect("a fake wrapper");
         let wrapper_pid = child.id();
         let wrapper_started = crate::resource_usage::process_start_identity(wrapper_pid)
             .expect("the wrapper identity");

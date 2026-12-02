@@ -32,10 +32,11 @@ impl Io {
 /// `Attributes`)로 띄운다. `POSIX_SPAWN_CLOEXEC_DEFAULT` 가 세 표준 입출력 말고
 /// 모든 descriptor 를 닫으므로, 어느 크레이트가 언제 만든 fd 도 물려받지 않는다.
 /// 프로그램 · 인자 · 환경 · 작업 폴더는 넘겨받은 `Command`([`super::quiet_command`] 가
-/// 만든 것)에서 읽고, std 가 읽게 해 주지 않는 둘 — 표준 입출력과 프로세스
-/// 묶음 — 은 이 문에 적는다. 그 `Command` 에 걸어 둔 표준 입출력 ·
-/// `process_group` · `env_clear` 는 읽히지 않는다. 신호는 std 와 같다: `SIGPIPE`
-/// 만 기본 동작으로 돌리고, 마스크는 물려받는다.
+/// 만든 것)에서 읽고, std 가 읽게 해 주지 않는 셋 — 표준 입출력, 프로세스
+/// 묶음, `env_clear` — 은 이 문에 적는다. 그 `Command` 에 걸어 둔 표준 입출력 ·
+/// `process_group` 은 읽히지 않고, `env_clear` 는 [`Self::env_cleared`] 로 따로
+/// 말해야 한다. 신호는 std 와 같다: `SIGPIPE` 만 기본 동작으로 돌리고, 마스크는
+/// 물려받는다.
 ///
 /// Windows · Linux 에서는 같은 `Command` 에 이 문의 표준 입출력과 묶음을 얹어
 /// std 로 띄운다 — 지금까지와 같은 띄우기이고, 자식도 std 의 `Child` 다. Linux
@@ -45,6 +46,9 @@ pub(crate) struct SealedCommand {
     command: std::process::Command,
     streams: [Io; 3],
     own_tree: bool,
+    // Read on macOS only: std reads the Command's own `env_clear` elsewhere.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    env_cleared: bool,
 }
 
 impl From<std::process::Command> for SealedCommand {
@@ -53,6 +57,7 @@ impl From<std::process::Command> for SealedCommand {
             command,
             streams: [Io::Inherit; 3],
             own_tree: false,
+            env_cleared: false,
         }
     }
 }
@@ -80,6 +85,16 @@ impl SealedCommand {
         self
     }
 
+    /// 넘겨받은 `Command` 가 `env_clear` 를 불렀다([`super::quiet_command_in_env`]):
+    /// 자식의 환경은 그 `Command` 에 적힌 변수뿐이다. Windows · Linux 의 std 는
+    /// 그것을 `Command` 에서 바로 읽는다.
+    // Its one caller, the Codex sidecar, is unix only.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn env_cleared(&mut self) -> &mut Self {
+        self.env_cleared = true;
+        self
+    }
+
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn spawn(&mut self) -> std::io::Result<SealedChild> {
         let [stdin, stdout, stderr] = self.streams;
@@ -95,7 +110,7 @@ impl SealedCommand {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn spawn(&mut self) -> std::io::Result<SealedChild> {
-        mac::spawn(&self.command, self.streams, self.own_tree)
+        mac::spawn(&self.command, self.streams, self.own_tree, self.env_cleared)
     }
 }
 
@@ -176,9 +191,10 @@ mod mac {
         command: &std::process::Command,
         streams: [Io; 3],
         own_tree: bool,
+        env_cleared: bool,
     ) -> io::Result<SealedChild> {
         let program = command.get_program();
-        refuse_what_std_would_not_spawn_so(command)?;
+        refuse_what_std_would_not_spawn_so(command, env_cleared)?;
         let mut actions = FileActions::new()?;
         // The child's ends close here once it has started; ours are kept.
         let mut theirs = Vec::new();
@@ -227,7 +243,7 @@ mod mac {
             .chain(command.get_args())
             .map(c_string)
             .collect::<io::Result<Vec<_>>>()?;
-        let envp = environment(command)
+        let envp = environment(command, env_cleared)
             .into_iter()
             .map(|(name, value)| {
                 let mut pair = name.into_vec();
@@ -268,16 +284,21 @@ mod mac {
     /// Two shapes std starts by `fork`, never by `posix_spawn`, and so neither
     /// does this door: a relative path (`../x`) with a working directory, which
     /// macOS starts and still answers `ENOENT` for, and a bare name given a
-    /// `PATH` of its own, which `execvp` looks up on that `PATH` and
-    /// `posix_spawnp` on the window's. [`crate::proc::quiet_command_on_path`] already
-    /// names such a program by its full path.
-    fn refuse_what_std_would_not_spawn_so(command: &std::process::Command) -> io::Result<()> {
+    /// `PATH` of its own (or none, after `env_clear`), which `execvp` looks up
+    /// on that `PATH` and `posix_spawnp` on the window's.
+    /// [`crate::proc::quiet_command_on_path`] already names such a program by its
+    /// full path.
+    fn refuse_what_std_would_not_spawn_so(
+        command: &std::process::Command,
+        env_cleared: bool,
+    ) -> io::Result<()> {
         let program = command.get_program().as_bytes();
         let relative = program.contains(&b'/') && !program.starts_with(b"/");
         let named_on_its_path = !program.contains(&b'/')
-            && command
-                .get_envs()
-                .any(|(name, _)| name == OsStr::new("PATH"));
+            && (env_cleared
+                || command
+                    .get_envs()
+                    .any(|(name, _)| name == OsStr::new("PATH")));
         if (relative && command.get_current_dir().is_some()) || named_on_its_path {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -288,9 +309,14 @@ mod mac {
     }
 
     /// The child's environment as std builds it for a command that changed
-    /// some: the window's, with the command's sets and removals over it.
-    fn environment(command: &std::process::Command) -> BTreeMap<OsString, OsString> {
-        let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    /// some: the window's — or none, after `env_clear` — with the command's
+    /// sets and removals over it.
+    fn environment(command: &std::process::Command, cleared: bool) -> BTreeMap<OsString, OsString> {
+        let mut env: BTreeMap<OsString, OsString> = if cleared {
+            BTreeMap::new()
+        } else {
+            std::env::vars_os().collect()
+        };
         for (name, value) in command.get_envs() {
             match value {
                 Some(value) => env.insert(name.to_os_string(), value.to_os_string()),
