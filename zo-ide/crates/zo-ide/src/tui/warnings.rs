@@ -112,21 +112,39 @@ pub enum Outcome {
     Close,
 }
 
-/// The F2 page: one warning at a time, its details wrapped and scrolled.
+/// A scrollable footer page for F2 or a local diagnostic.
 #[derive(Debug)]
 pub struct Viewer {
-    entries: Vec<Entry>,
+    pages: Pages,
+    drawn: Vec<Line>,
+    drawn_for: Option<(usize, usize, usize, usize)>,
     current: usize,
     offset: usize,
     page: usize,
     max_offset: usize,
 }
 
+#[derive(Debug)]
+enum Pages {
+    Warnings(Vec<Entry>),
+    Report { title: &'static str, text: String },
+}
+
 impl Viewer {
     #[must_use]
     pub fn new(entries: Vec<Entry>) -> Self {
+        Self::with_pages(Pages::Warnings(entries))
+    }
+
+    pub(super) fn report(title: &'static str, text: String) -> Self {
+        Self::with_pages(Pages::Report { title, text })
+    }
+
+    fn with_pages(pages: Pages) -> Self {
         Self {
-            entries,
+            pages,
+            drawn: Vec::new(),
+            drawn_for: None,
             current: 0,
             offset: 0,
             page: 1,
@@ -142,11 +160,12 @@ impl Viewer {
             KeyCode::Esc | KeyCode::F(2) => return Outcome::Close,
             KeyCode::Char('c') if control => return Outcome::Close,
             KeyCode::Left | KeyCode::Right => {
+                let Pages::Warnings(entries) = &self.pages else { return Outcome::Handled };
                 let previous = self.current;
                 self.current = if key.code == KeyCode::Left {
                     self.current.saturating_sub(1)
                 } else {
-                    (self.current + 1).min(self.entries.len().saturating_sub(1))
+                    (self.current + 1).min(entries.len().saturating_sub(1))
                 };
                 if self.current != previous {
                     self.offset = 0;
@@ -165,24 +184,18 @@ impl Viewer {
         Outcome::Handled
     }
 
-    /// The page at `width` × at most `max_rows`, recording the page size the
-    /// scroll keys move by.
-    pub fn lines(&mut self, width: usize, max_rows: usize) -> Vec<Line> {
+    /// Rewrap only after a resize or a move. A steady footer borrows these rows.
+    pub(super) fn layout(&mut self, width: usize, max_rows: usize) {
         let rows = VIEWER_ROWS.min(max_rows);
+        if self.drawn_for == Some((width, rows, self.current, self.offset)) { return; }
         let inner = width.saturating_sub(2 * INDENT.len()).max(1);
-        let entry = self.entries.get(self.current);
-        let title = entry.map_or_else(
-            || TITLE.to_string(),
-            |entry| {
-                format!(
-                    "{TITLE}{SEPARATOR}{} of {}{SEPARATOR}{}",
-                    self.current + 1,
-                    self.entries.len(),
-                    entry.source.label()
-                )
-            },
-        );
-        let details = entry.map_or(EMPTY, |entry| entry.details.as_str());
+        let (title, details) = match &self.pages {
+            Pages::Report { title, text } => ((*title).to_string(), text.as_str()),
+            Pages::Warnings(entries) => entries.get(self.current).map_or_else(
+                || (TITLE.to_string(), EMPTY),
+                |entry| (format!("{TITLE}{SEPARATOR}{} of {}{SEPARATOR}{}", self.current + 1, entries.len(), entry.source.label()), entry.details.as_str()),
+            ),
+        };
         let body: Vec<Line> = details
             .lines()
             .flat_map(|line| wrap_line(&Line::from_text(line), inner, &Span::raw("")))
@@ -199,9 +212,23 @@ impl Viewer {
                 .map(indented),
         );
         lines.resize(rows.saturating_sub(1), Line::empty());
-        lines.push(indented(Self::footer(inner)));
+        let footer = match &self.pages {
+            Pages::Warnings(_) => Self::footer(inner),
+            Pages::Report { .. } if self.max_offset > 0 => hint_items(&[(KEY_ESC, "close"), (KEY_DOWN, SCROLL)]),
+            Pages::Report { .. } => hint_items(&[(KEY_ESC, "close")]),
+        };
+        lines.push(indented(footer));
         lines.truncate(rows);
-        lines.into_iter().map(|line| line.truncated(width)).collect()
+        self.drawn = lines.into_iter().map(|line| line.truncated(width)).collect();
+        self.drawn_for = Some((width, rows, self.current, self.offset));
+    }
+
+    pub(super) fn rows(&self) -> &[Line] { &self.drawn }
+
+    #[cfg(test)]
+    pub(super) fn lines(&mut self, width: usize, max_rows: usize) -> &[Line] {
+        self.layout(width, max_rows);
+        self.rows()
     }
 
     /// Codex `warnings_view_render.rs`: `esc back · ←/→ warning · ↓ scroll`,
@@ -261,9 +288,8 @@ mod tests {
         kept.record(SystemLevel::Error, "'/new' is disabled");
         kept.record(SystemLevel::Warn, "   ");
         assert_eq!(kept.count(), 2);
-        let viewer = kept.viewer();
         assert_eq!(
-            viewer.entries,
+            kept.entries,
             vec![
                 Entry {
                     source: Source::Startup,
@@ -279,7 +305,7 @@ mod tests {
         assert_eq!(kept.count(), 0);
         kept.record(SystemLevel::Warn, "quota low");
         assert_eq!(kept.count(), 1, "a cleared conversation counts afresh");
-        assert_eq!(kept.viewer().entries[0].source, Source::Warning);
+        assert_eq!(kept.entries[0].source, Source::Warning);
     }
 
     /// Codex `warnings_view_tests.rs::warnings_narrow`, on zo's rows.

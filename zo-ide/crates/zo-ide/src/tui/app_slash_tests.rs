@@ -173,7 +173,7 @@ fn a_prompt_command_named_like_one_of_zos_never_runs_in_its_place() {
     let mut ui = test_ui();
     ui.session_cwd = folder.path().to_path_buf();
     ui.turn_slash("warnings");
-    assert!(matches!(ui.footer_view, Some(FooterView::Warnings(_))), "zo's /warnings did not open");
+    assert!(matches!(ui.footer_view, Some(FooterView::Page(_))), "zo's /warnings did not open");
     assert!(ui.pending_input.pop_next_turn().is_none(), "the command file ran in zo's place");
 }
 
@@ -190,4 +190,16 @@ fn opening_a_session_keeps_the_current_owner_and_draft_until_commit() {
     assert!(matches!(ui.idle_event(&Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))), KeyOutcome::CancelOpening));
     assert_eq!(ui.session_id, "current-session");
     assert_eq!(ui.composer.text(), "keep this draft");
+}
+
+#[test]
+fn a_pending_harness_panel_leaves_the_conversation_in_place() {
+    let mut ui = test_ui();
+    ui.work_under_transcript = true;
+    ui.status = Some(super::Status::working(std::time::Duration::ZERO));
+    ui.show_slash_input("/harness all", "harness all");
+    ui.turn_slash("harness all");
+    assert!(ui.pending_history.is_empty());
+    assert!(ui.deferred.iter().any(|action| matches!(action, Deferred::Slash(text) if text == "harness all")));
+    assert!(ui.status.as_ref().unwrap().line(100).plain().contains("runs when this turn ends"));
 }

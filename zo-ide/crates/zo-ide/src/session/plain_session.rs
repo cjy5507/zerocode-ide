@@ -825,6 +825,13 @@ fn read_in_steps(path: &std::path::Path, progress: &mut impl FnMut(u64, u64) -> 
     String::from_utf8(bytes).map_err(|_| "stream did not contain valid UTF-8".to_string())
 }
 
+/// Detail shown by the local setup command.
+#[derive(Clone, Copy)]
+pub(crate) enum HarnessDisplay {
+    Text,
+    Panel { all: bool },
+}
+
 impl PlainSession {
     /// 세션을 열고(새로 또는 `--resume`) 런타임을 빌드한다.
     pub fn open(options: OpenOptions) -> Result<Self, Box<dyn std::error::Error>> {
@@ -2819,7 +2826,7 @@ impl PlainSession {
 
     /// A local diagnostic. The input estimate uses the current session's actual
     /// tools and system text; reading it never asks a provider for a count.
-    pub(crate) fn harness_summary(&self) -> String {
+    pub(crate) fn harness_summary(&self, display: HarnessDisplay) -> String {
         let input = self.prompt_input();
         let profile = input.harness;
         let helper = if self.helpers_available() {
@@ -2834,13 +2841,20 @@ impl PlainSession {
         let next_helper = saved.helper_model.as_ref().map_or_else(|| "automatic".to_owned(), |choice| {
             format!("{} {}", choice.model, choice.effort.as_deref().unwrap_or("auto"))
         });
+        let save = match display {
+            HarnessDisplay::Text => format!("Picker save {scope}\nNew chats   Lead {next_lead} {next_effort} · Sidekick {next_helper}"),
+            HarnessDisplay::Panel { .. } => format!("Saves to    {scope} · New chats: {next_lead} {next_effort} / {next_helper}"),
+        };
+        let catalog = match display {
+            HarnessDisplay::Panel { all: false } => "/harness all — catalog details".to_string(),
+            _ => format!("Catalog     prompt {} ({}) · tools {} ({})\n            edit {} ({}) · finish {} ({})",
+                profile.prompt_set.key(), profile.prompt_set_source.key(), profile.tool_set.key(), profile.tool_set_source.key(),
+                profile.edit_tool.key(), profile.edit_tool_source.key(), profile.finish_rule.key(), profile.finish_rule_source.key()),
+        };
         format!(
-            "Lead        {} {}\nSidekick    {helper}\nPicker save {scope}\nNew chats   Lead {next_lead} {next_effort} · Sidekick {next_helper}\nPermission  {}\nCurrent     {} wire tools · ~{} fixed input tokens (chars/4)\nCatalog     prompt {} ({}) · tools {} ({})\n            edit {} ({}) · finish {} ({})",
-            self.model, self.effort.unwrap_or(DEFAULT_EFFORT).canonical(),
-            permission_label(self.permission_mode),
+            "Lead        {} {}\nSidekick    {helper}\n{save}\nPermission  {}\nCurrent     {} wire tools · ~{} fixed input tokens (chars/4)\n{catalog}",
+            self.model, self.effort.unwrap_or(DEFAULT_EFFORT).canonical(), permission_label(self.permission_mode),
             input.wire_tools, input.fixed_harness_tokens(),
-            profile.prompt_set.key(), profile.prompt_set_source.key(), profile.tool_set.key(), profile.tool_set_source.key(),
-            profile.edit_tool.key(), profile.edit_tool_source.key(), profile.finish_rule.key(), profile.finish_rule_source.key(),
         )
     }
 

@@ -85,7 +85,7 @@ use crate::ide::events::{self, PromptKind};
 use crate::ide::prompt::PendingPrompt;
 use crate::ide::reporter::HookReporter;
 use crate::ide::run_loop::ExitReason;
-use crate::session::plain_session::{LaunchFlags, OpenOptions, PlainSession, ReplayCut, ReplayItem};
+use crate::session::plain_session::{HarnessDisplay, LaunchFlags, OpenOptions, PlainSession, ReplayCut, ReplayItem};
 use crate::session::route_fact::{RouteFact, RouteFactReceiver};
 use crate::session::file_search::{FileSearchManager, FileSearchResult};
 use tools::{MentionAnswer, MentionAsk, MentionCandidate, MentionRerank, MentionSurface};
@@ -587,7 +587,7 @@ enum KeyOutcome {
 /// the composer's place. One at a time.
 enum FooterView {
     Shortcuts,
-    Warnings(warnings::Viewer),
+    Page(warnings::Viewer),
 }
 
 /// 화면 쪽 상태 전부.
@@ -2618,10 +2618,9 @@ impl Ui {
         let pager = self.pager_lines(pager_width, pager_rows);
         let shortcuts = matches!(self.footer_view, Some(FooterView::Shortcuts))
             .then(|| shortcuts::card(pager_width, self.turn_running()));
-        let warnings_page = match self.footer_view.as_mut() {
-            Some(FooterView::Warnings(viewer)) => Some(viewer.lines(pager_width, pager_rows)),
-            _ => None,
-        };
+        if let Some(FooterView::Page(viewer)) = &mut self.footer_view {
+            viewer.layout(pager_width, usize::from(self.painter.popup_budget()));
+        }
         let dialog = self.parked_dialog();
         let question = self
             .parked_question()
@@ -2702,7 +2701,10 @@ impl Ui {
             popup: popup.as_ref(),
             mention: self.mentions.popup(),
             shortcuts: shortcuts.as_deref(),
-            warnings: warnings_page.as_deref(),
+            warnings: match &self.footer_view {
+                Some(FooterView::Page(viewer)) => Some(viewer.rows()),
+                _ => None,
+            },
             hints: self.footer_hints(),
             model: footer_model,
             effort: &display_effort,
@@ -3002,6 +3004,18 @@ impl Ui {
         self.start_notes.extend(cells::system_cell(level, text, width));
     }
 
+    fn show_slash_input(&mut self, line: &str, command: &str) {
+        let (name, arg) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
+        let opens_panel = match Slash::from_word(name) {
+            Some(Slash::Model) => arg.trim().is_empty(),
+            Some(Slash::Harness) => true,
+            _ => false,
+        };
+        if !self.work_under_transcript || !opens_panel {
+            self.user_cell(line);
+        }
+    }
+
     fn user_cell(&mut self, text: &str) {
         let width = self.width();
         self.record_transcript(ReplayItem::User(text.to_string()));
@@ -3163,7 +3177,7 @@ impl Ui {
             || self.parked.is_some()
             || self.agents.is_some()
             || self.mentions.is_open()
-            || self.warnings_open()
+            || self.footer_page_open()
         {
             return None;
         }
@@ -3293,8 +3307,8 @@ impl Ui {
                     self.parked_key(*key);
                     return KeyOutcome::Nothing;
                 }
-                if self.warnings_open() {
-                    self.warnings_key(*key);
+                if self.footer_page_open() {
+                    self.footer_page_key(*key);
                     return KeyOutcome::Nothing;
                 }
                 let outcome = self.idle_key(*key);
@@ -3325,7 +3339,7 @@ impl Ui {
             || self.parked.is_some()
             || self.agents.is_some()
             || self.transcript.is_some()
-            || self.warnings_open()
+            || self.footer_page_open()
         {
             self.mentions.close();
             self.file_search.on_user_query("");
@@ -3698,7 +3712,7 @@ impl Ui {
             || self.permissions.is_some()
             || self.theme_picker.is_some()
             || self.parked.is_some()
-            || self.warnings_open()
+            || self.footer_page_open()
         {
             return;
         }
@@ -3854,7 +3868,7 @@ impl Ui {
         {
             return;
         }
-        self.footer_view = Some(FooterView::Warnings(self.warnings.viewer()));
+        self.footer_view = Some(FooterView::Page(self.warnings.viewer()));
     }
 
     /// `/help`: the `?` card, printed into the transcript whole.
@@ -3868,8 +3882,8 @@ impl Ui {
         self.history(&card);
     }
 
-    fn warnings_key(&mut self, key: KeyEvent) {
-        let Some(FooterView::Warnings(viewer)) = self.footer_view.as_mut() else {
+    fn footer_page_key(&mut self, key: KeyEvent) {
+        let Some(FooterView::Page(viewer)) = self.footer_view.as_mut() else {
             return;
         };
         if viewer.key(key) == warnings::Outcome::Close {
@@ -3877,8 +3891,8 @@ impl Ui {
         }
     }
 
-    fn warnings_open(&self) -> bool {
-        matches!(self.footer_view, Some(FooterView::Warnings(_)))
+    fn footer_page_open(&self) -> bool {
+        matches!(self.footer_view, Some(FooterView::Page(_)))
     }
 
     // ------------------------------------------------------------------
@@ -5251,8 +5265,8 @@ impl Ui {
             self.parked_key(*key);
             return true;
         }
-        if self.warnings_open() {
-            self.warnings_key(*key);
+        if self.footer_page_open() {
+            self.footer_page_key(*key);
             return true;
         }
         // The card closes on any key, and esc closing it is not an interrupt.
@@ -5350,7 +5364,7 @@ impl Ui {
         if let slash::Line::Command(command) =
             slash::classify(&trimmed, |path| std::path::Path::new(path).exists())
         {
-            self.user_cell(&trimmed);
+            self.show_slash_input(&trimmed, command);
             self.turn_slash(command);
             return;
         }
@@ -5455,7 +5469,12 @@ impl Ui {
             // session — so it is answered the moment the turn ends.
             Some(Slash::Context | Slash::Harness) => {
                 self.deferred.push(Deferred::Slash(command.to_string()));
-                self.note(SystemLevel::Info, &format!("↳ {command} runs when this turn ends"));
+                let pending = format!("↳ {command} runs when this turn ends");
+                if self.work_under_transcript && Slash::from_word(name) == Some(Slash::Harness) {
+                    if let Some(status) = &mut self.status { status.note_housekeeping(&pending); }
+                } else {
+                    self.note(SystemLevel::Info, &pending);
+                }
             }
             Some(Slash::Goal) if arg.is_empty() || matches!(arg, "status" | "show") => {
                 self.note(
@@ -7411,7 +7430,7 @@ impl App {
                 }));
             }
             slash::Line::Command(command) => {
-                self.ui.user_cell(trimmed);
+                self.ui.show_slash_input(trimmed, command);
                 self.asked = None;
                 self.slash(command);
                 return self.asked.take();
@@ -7467,11 +7486,15 @@ impl App {
                 self.ui.history(&rows);
             }
             Some(Slash::Harness) => {
-                let report = self.session().harness_summary();
-                if super::style::current().start_page {
-                    self.ui.history(&[Line::from_text(concat!("Harness · zo ", env!("CARGO_PKG_VERSION")))]);
+                if self.ui.work_under_transcript {
+                    let report = self.session().harness_summary(HarnessDisplay::Panel { all: arg.eq_ignore_ascii_case("all") });
+                    self.ui.footer_view = Some(FooterView::Page(warnings::Viewer::report(
+                        concat!("Harness · zo ", env!("CARGO_PKG_VERSION")), report,
+                    )));
+                } else {
+                    let report = self.session().harness_summary(HarnessDisplay::Text);
+                    self.ui.history(&report.lines().map(Line::from_text).collect::<Vec<_>>());
                 }
-                self.ui.history(&report.lines().map(Line::from_text).collect::<Vec<_>>());
             }
             Some(Slash::Context) => {
                 let report = self.session().runtime.context_breakdown_report();
@@ -14795,7 +14818,7 @@ mod footer_key_tests {
     }
 
     fn viewer_open(ui: &super::Ui) -> bool {
-        matches!(ui.footer_view, Some(FooterView::Warnings(_)))
+        matches!(ui.footer_view, Some(FooterView::Page(_)))
     }
 
     /// Codex `handle_empty_prompt_shortcut`: a plain ← on a prompt with
@@ -15014,7 +15037,7 @@ mod footer_key_tests {
         let _ = ui.idle_key(press(KeyCode::F(2)));
         assert!(viewer_open(&ui));
         ui.note(SystemLevel::Warn, "second");
-        let Some(FooterView::Warnings(viewer)) = ui.footer_view.as_mut() else {
+        let Some(FooterView::Page(viewer)) = ui.footer_view.as_mut() else {
             panic!("the viewer is up");
         };
         assert_eq!(viewer.lines(80, 12)[0].plain(), "  Warnings · 1 of 1 · Warning");

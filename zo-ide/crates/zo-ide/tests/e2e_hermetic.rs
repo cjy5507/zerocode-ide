@@ -12038,6 +12038,13 @@ async fn marks_new_chat_reads_saved_roles_independently() {
     let sonnet = api::resolve_catalog_alias("sonnet");
     run.wait_for_screen(&format!("Lead        {sonnet} high"), 40, TEST_TIMEOUT);
 
+    run.wait_for_screen("/harness all", 40, TEST_TIMEOUT);
+    run.send(b"\x1b").expect("close the setup panel");
+    run.wait_for_screen("Ask zo to do anything", 40, TEST_TIMEOUT);
+    run.send(b"/harness all\r").unwrap();
+    run.wait_for_screen("Catalog     prompt", 40, TEST_TIMEOUT);
+    run.send(b"\x1b").expect("close the detailed panel");
+    run.wait_for_screen("Ask zo to do anything", 40, TEST_TIMEOUT);
     let picker_at = run.output_len();
     run.send(b"/model\r").unwrap();
     run.wait_for_after("type to search", picker_at, TEST_TIMEOUT);
@@ -12049,10 +12056,13 @@ async fn marks_new_chat_reads_saved_roles_independently() {
     let persisted: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(persisted["model"], "opus");
     assert_eq!(persisted["helperModel"]["model"], haiku);
-    let at = run.output_len();
-    run.send(b"/new\r/harness\r").unwrap();
+    run.send(b"\x1b").expect("close the setup panel");
+    run.wait_for_screen("Ask zo to do anything", 40, TEST_TIMEOUT);
+    run.send(b"/new\r").unwrap();
+    run.wait_for_screen("What should we do?", 40, TEST_TIMEOUT);
+    run.send(b"/harness\r").unwrap();
     let opus = api::resolve_catalog_alias("opus");
-    run.wait_for_after(&format!("Lead        {opus} high"), at, TEST_TIMEOUT);
+    run.wait_for_screen(&format!("Lead        {opus} high"), 40, TEST_TIMEOUT);
     run.wait_for_screen(&format!("{haiku} auto (when delegated)"), 40, TEST_TIMEOUT);
     let _ = run.finish();
     assert!(service.request_bodies().await.is_empty());

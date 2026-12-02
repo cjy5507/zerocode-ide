@@ -645,7 +645,7 @@ fn handle_slash<W: Write>(
             SlashOutcome::Continue
         }
         Some(Slash::Harness) => {
-            notice(renderer, &session.harness_summary());
+            notice(renderer, &session.harness_summary(crate::session::plain_session::HarnessDisplay::Text));
             SlashOutcome::Continue
         }
         Some(Slash::Context) => {
