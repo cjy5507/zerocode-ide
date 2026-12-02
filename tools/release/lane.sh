@@ -1233,7 +1233,7 @@ sign_updater_asset() { # FILE PASSWORD LOG -> FILE.sig beside it; WHY on failure
   [ -f "$1.sig" ] || { WHY="tauri signer left no $1.sig"; return 1; }
 }
 seal_updater_bundle() { # TARGET PASSWORD LOG -> rc; WHY on failure
-  local target=$1 password=$2 log=$3 app archive dmg staging rc
+  local target=$1 password=$2 log=$3 app archive dmg staging rc first=0
   app="$target/release/bundle/macos/$APP_NAME"
   [ -d "$app" ] || { WHY="no $APP_NAME under $target/release/bundle/macos"; return 1; }
   if [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
@@ -1246,10 +1246,26 @@ seal_updater_bundle() { # TARGET PASSWORD LOG -> rc; WHY on failure
     mkdir -p "$target/release/bundle/dmg" && rm -f "$target/release/bundle/dmg/"*.dmg
     dmg="$target/release/bundle/dmg/$(asset_base).dmg"
     staging=$(mktemp -d "${TMPDIR:-/tmp}/zerocode-dmg.XXXXXX") || { WHY="no staging folder for the DMG"; return 1; }
-    cp -R "$app" "$staging/" && ln -s /Applications "$staging/Applications" \
-      && hdiutil create -quiet -volname "${APP_NAME%.app}" -srcfolder "$staging" -ov -format UDZO "$dmg" >> "$log" 2>&1
-    rc=$?; rm -rf "$staging"
-    [ "$rc" = 0 ] || { WHY="hdiutil create $dmg rc=$rc ($log)"; return 1; }
+    # No -quiet: hdiutil's own words are the only reason a failed create ever gives (1.1.185,
+    # 12-01: rc=1 with nothing in the log). One failure is retried once after a pause; a pass
+    # on the second try is green and the log keeps the first try's words.
+    # The staging copy is not retried and never stands in for hdiutil's failure: a DMG made from a
+    # half-copied app would pass the second try and ship.
+    cp -R "$app" "$staging/" >> "$log" 2>&1 && ln -s /Applications "$staging/Applications" >> "$log" 2>&1 \
+      || { rm -rf "$staging"; WHY="stage $APP_NAME for the DMG ($log)"; return 1; }
+    hdiutil create -volname "${APP_NAME%.app}" -srcfolder "$staging" -ov -format UDZO "$dmg" >> "$log" 2>&1
+    rc=$?
+    if [ "$rc" != 0 ]; then
+      first=$rc
+      printf 'bundle-updater: hdiutil create rc=%s on the first try; retrying once in %ss\n' "$first" "${DMG_RETRY_SECS:-5}" >> "$log"
+      sleep "${DMG_RETRY_SECS:-5}"
+      hdiutil create -volname "${APP_NAME%.app}" -srcfolder "$staging" -ov -format UDZO "$dmg" >> "$log" 2>&1
+      rc=$?
+      [ "$rc" = 0 ] && printf 'bundle-updater: hdiutil create passed on the second try (the first try failed rc=%s, its words are above)\n' "$first" >> "$log"
+      [ "$rc" = 0 ] || WHY="hdiutil create $dmg rc=$first then rc=$rc on the retry ($log): $(tail -n 4 "$log" | tr '\n' ' ')"
+    fi
+    rm -rf "$staging"
+    [ "$rc" = 0 ] || return 1
     log "bundle-updater: archive and DMG packed from build-app's sealed $APP_NAME, the installed one"
   fi
   codesign --verify --deep --strict "$app" >> "$log" 2>&1 || { WHY="the DMG's app does not verify (codesign --deep --strict, $log)"; return 1; }
