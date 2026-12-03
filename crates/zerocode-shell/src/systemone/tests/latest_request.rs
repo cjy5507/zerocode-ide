@@ -6,7 +6,7 @@
 
 use judgment_provider::{Protocol, Provider, ProviderKind};
 use zerocode_core::jev::summary::CLIENT_ROUTE;
-use zerocode_core::jev::{JevMode, JevUse, MAIL_TRIAGE, ROUTE_USE_APPLIED, STALL};
+use zerocode_core::jev::{JevMode, JevUse, NOTIFY, ROUTE_USE_APPLIED, STALL};
 
 use super::*;
 use crate::systemone::latest::{self, Coverage, LastRequest, LatestRequest, Reason, Scope, State};
@@ -72,7 +72,7 @@ fn the_newest_request_this_client_sent_is_read_with_what_its_feature_wrote() {
     let foreign = sent(500, Some(&other.route_fingerprint()), "answered");
     file(
         &wire,
-        &MAIL_TRIAGE,
+        &NOTIFY,
         &[
             failed,
             cached,
@@ -93,7 +93,7 @@ fn the_newest_request_this_client_sent_is_read_with_what_its_feature_wrote() {
             reason: None,
             unattributed_newer: false,
             last_request: Some(LastRequest {
-                feature: MAIL_TRIAGE.id,
+                feature: NOTIFY.id,
                 at_ms: Some(200),
                 outcome: "http_503".to_string(),
                 elapsed_ms: Some(9),
@@ -149,10 +149,10 @@ fn a_request_that_names_no_client_is_never_read_as_this_clients() {
     assert_eq!(reading.coverage, Coverage::WindowRequests);
     let mut uncounted = sent(150, Some(&route), "answered");
     uncounted.as_object_mut().expect("a row").remove("requests");
-    file(&wire, &MAIL_TRIAGE, &[uncounted]);
+    file(&wire, &NOTIFY, &[uncounted]);
     assert_eq!(latest::read(&wire, 0).state, State::Unknown);
 
-    file(&wire, &MAIL_TRIAGE, &[sent(200, Some(&route), "answered")]);
+    file(&wire, &NOTIFY, &[sent(200, Some(&route), "answered")]);
     let reading = latest::read(&wire, 0);
     assert_eq!(
         (reading.state, reading.unattributed_newer),
@@ -167,7 +167,7 @@ fn a_request_that_names_no_client_is_never_read_as_this_clients() {
     );
     assert_eq!(
         reading.last_request.map(|last| (last.feature, last.at_ms)),
-        Some((MAIL_TRIAGE.id, Some(200)))
+        Some((NOTIFY.id, Some(200)))
     );
 }
 
@@ -220,7 +220,7 @@ fn a_record_that_does_not_read_says_unknown() {
     let (_home, wire) = selecting(&local("http://127.0.0.1:9"));
     let route = route_of(&wire).expect("a route");
     file(&wire, &STALL, &[sent(1, Some(&route), "answered")]);
-    std::fs::create_dir_all(ledger_of(&wire, &MAIL_TRIAGE).expect("a record"))
+    std::fs::create_dir_all(ledger_of(&wire, &NOTIFY).expect("a record"))
         .expect("a folder where a record belongs");
     let reading = latest::read(&wire, 0);
     assert_eq!(

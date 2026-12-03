@@ -18,8 +18,8 @@
 //!   coordinator can establish the project from its own placed pane. A pane
 //!   with no known project cannot enter a run whose project is known.
 //!
-//! The window's own reads — the sidebar, the board, the mail triage seat —
-//! are not a pane's verb and are not held here.
+//! The window's own reads — the sidebar, the board — are not a pane's verb
+//! and are not held here.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};

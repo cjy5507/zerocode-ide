@@ -723,24 +723,6 @@ fn expiration_before_sending_is_not_recorded_as_real_model_use() {
     assert_eq!(latest::read(&wire, 2).state, latest::State::NoneObserved);
 }
 
-/// A row riding a request names the client that request went to (t-53792).
-#[test]
-fn a_rider_names_its_requests_client() {
-    let sent = Spent {
-        decision_rubric: None,
-        requests: 1,
-        input_tokens: Some(10),
-        output_tokens: Some(0),
-        route: Some("route-a".to_string()),
-        ..Spent::default()
-    };
-    let riding = sent.rider();
-    assert_eq!(
-        (riding.requests, riding.route.as_deref()),
-        (0, Some("route-a"))
-    );
-}
-
 #[test]
 fn shared_and_cached_answers_add_no_new_usage() {
     let sent = Spent {
@@ -1088,176 +1070,6 @@ fn executed_marks_count_toward_a_seat_and_do_not_rise_it_alone() {
     assert_eq!(stand_from(&rows), Stand::Recording);
 }
 
-/// A request that judged several letters leaves one account, written on the
-/// one row that carries it: the rows riding it are charged nothing, so the
-/// sums a ledger is read by — requests sent, tokens billed — count the
-/// request once however many rows it answered (t-32796).
-#[test]
-fn a_row_riding_another_rows_request_is_charged_nothing_and_a_batch_is_counted_once() {
-    use zerocode_core::jev::summary::MODEL;
-
-    let paid = Spent {
-        decision_rubric: None,
-        requests: 1,
-        redacted_lines: 2,
-        input_tokens: Some(1_200),
-        output_tokens: Some(0),
-        model: Some(ANSWERING_VERSION.to_string()),
-        version: Some("HTTP/2.0".to_string()),
-        route: None,
-        server_error_code: None,
-    };
-    let riding = paid.rider();
-    assert_eq!(riding.requests, 0);
-    assert_eq!(riding.redacted_lines, 0);
-    assert_eq!(
-        riding.model.as_deref(),
-        Some(ANSWERING_VERSION),
-        "the version that answered it is still the one it was answered by"
-    );
-    assert_eq!(riding.version.as_deref(), Some("HTTP/2.0"));
-
-    let mut carrier = json!({});
-    paid.stamp(&mut carrier);
-    let mut rider = json!({});
-    riding.stamp(&mut rider);
-    assert_eq!(carrier[REQUESTS_KEY], json!(1));
-    assert_eq!(carrier["inputTokens"], json!(1_200));
-    assert_eq!(rider[REQUESTS_KEY], json!(0));
-    assert_eq!(rider[REDACTED_LINES_KEY], json!(0));
-    assert_eq!(rider["inputTokens"], json!(0));
-    assert_eq!(rider["outputTokens"], json!(0));
-    assert_eq!(rider[MODEL.canonical], json!(ANSWERING_VERSION));
-
-    // Three rows, one request: the sums say so.
-    let rows = [carrier, rider.clone(), rider];
-    let sum = |key: &str| -> u64 { rows.iter().map(|row| row[key].as_u64().unwrap_or(0)).sum() };
-    assert_eq!(sum(REQUESTS_KEY), 1);
-    assert_eq!(sum("inputTokens"), 1_200);
-}
-
-/// A wire on `endpoint` whose person consented to the checkout that goes
-/// with it: both stay alive as long as the case holds them.
-fn a_wire_that_consents(endpoint: &Endpoint) -> (tempfile::TempDir, tempfile::TempDir, Wire) {
-    let home = tempfile::tempdir().expect("a zo home");
-    let work = tempfile::tempdir().expect("a checkout");
-    let settings = home.path().join("settings.json");
-    std::fs::write(
-        &settings,
-        json!({ "smart": { "jev": { "workspaces": [work.path().display().to_string()] } } })
-            .to_string(),
-    )
-    .expect("zo's settings");
-    let wire = Wire::at(&endpoint.base(), "test-key", Some(settings));
-    (home, work, wire)
-}
-
-/// `count` requests for the checkout `work`, each carrying its own number in
-/// its state for the endpoint to echo.
-fn numbered_asks(work: &Path, count: usize) -> Vec<(Option<&Path>, Value)> {
-    (0..count)
-        .map(|n| (Some(work), json!({ "state": { "n": n }, "questions": {} })))
-        .collect()
-}
-
-/// What an endpoint answers: the state it was asked, echoed back.
-fn echo_of(request: &str) -> String {
-    let body = request.split_once("\r\n\r\n").map_or("", |(_, body)| body);
-    let asked: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    json!({ "answers": {}, "echo": asked["state"] }).to_string()
-}
-
-/// Every answer in `asked` is the echo of the request of the same place.
-fn assert_echoes_in_order(asked: &[Asked]) {
-    for (n, one) in asked.iter().enumerate() {
-        let body = one.answer.as_ref().expect("an answer");
-        assert!(
-            body.contains(&format!("\"echo\":{{\"n\":{n}}}")),
-            "answer {n} is not its request's: {body}"
-        );
-        assert_eq!(one.spent.requests, 1);
-    }
-}
-
-/// Several requests leave side by side — the wait is the slowest one's, not
-/// their sum — and the answers come back in the order they were handed in,
-/// each to the request it answered.
-#[test]
-fn requests_asked_together_leave_side_by_side_and_come_back_in_order() {
-    use zerocode_core::jev::MAIL_TRIAGE;
-
-    const HOLD_MS: u64 = 300;
-    let endpoint = Endpoint::answering_each("HTTP/1.1 200 OK", echo_of, HOLD_MS);
-    let (_home, work, wire) = a_wire_that_consents(&endpoint);
-
-    let began = Instant::now();
-    let asked: Vec<Asked> = wire
-        .ask_in_waves(
-            &MAIL_TRIAGE,
-            numbered_asks(work.path(), 3),
-            Duration::from_secs(5),
-        )
-        .flatten()
-        .collect();
-    let took = began.elapsed();
-    assert!(
-        took < Duration::from_millis(HOLD_MS * 2),
-        "three requests held {HOLD_MS} ms each came back after {took:?}: they were asked one after another"
-    );
-    assert_eq!(asked.len(), 3);
-    assert_echoes_in_order(&asked);
-    assert_eq!(endpoint.count(), 3);
-}
-
-/// However many requests are asked together, no more than the lanes are in
-/// flight at once — a burst of a thousand letters must not put sixty-three
-/// requests on the vendor in one breath — and the answers still come back in
-/// the order the requests were handed in.
-#[test]
-fn requests_asked_together_never_have_more_than_the_lanes_in_flight() {
-    use std::sync::atomic::AtomicUsize;
-    use zerocode_core::jev::MAIL_TRIAGE;
-
-    /// Held inside the answer, so the requests that overlap are the ones counted.
-    const HOLD_MS: u64 = 100;
-    let in_flight = Arc::new(AtomicUsize::new(0));
-    let highest = Arc::new(AtomicUsize::new(0));
-    let (flying, peak) = (Arc::clone(&in_flight), Arc::clone(&highest));
-    let endpoint = Endpoint::answering_each(
-        "HTTP/1.1 200 OK",
-        move |request: &str| {
-            let now = flying.fetch_add(1, Ordering::SeqCst) + 1;
-            peak.fetch_max(now, Ordering::SeqCst);
-            thread::sleep(Duration::from_millis(HOLD_MS));
-            flying.fetch_sub(1, Ordering::SeqCst);
-            echo_of(request)
-        },
-        0,
-    );
-    let (_home, work, wire) = a_wire_that_consents(&endpoint);
-
-    let count = TOGETHER_LANES * 3 + 1;
-    let asked: Vec<Asked> = wire
-        .ask_in_waves(
-            &MAIL_TRIAGE,
-            numbered_asks(work.path(), count),
-            Duration::from_secs(10),
-        )
-        .flatten()
-        .collect();
-    assert_eq!(asked.len(), count);
-    assert_echoes_in_order(&asked);
-    let most = highest.load(Ordering::SeqCst);
-    assert!(
-        most <= TOGETHER_LANES,
-        "{most} requests were in flight at once; the lanes are {TOGETHER_LANES}"
-    );
-    assert!(
-        most >= 2,
-        "the requests were asked one after another: {most} in flight at most"
-    );
-}
-
 /// zo's client keeps its own copy of the codes a managed server refuses with,
 /// because it does not depend on local-judgment; the copy is held to the
 /// window's, word for word and in order, so a renamed code cannot be lost on
@@ -1311,6 +1123,6 @@ fn a_builtin_edit_with_the_same_mode_invalidates_the_windows_pending_response() 
         ..Spent::default()
     };
     let mut row = serde_json::json!({});
-    spent.rider().stamp(&mut row);
+    spent.stamp(&mut row);
     assert_eq!(row[builtin::RUBRIC_KEY], 1_u32 << 31);
 }

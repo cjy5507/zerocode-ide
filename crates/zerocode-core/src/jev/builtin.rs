@@ -304,7 +304,6 @@ pub fn default_words(id: &str) -> Option<String> {
         (super::STEP_EFFORT.id, crate::step_effort::rubric_words),
         (super::NOTIFY.id, crate::notify_call::rubric_words),
         (super::BRANCHING.id, crate::branching::rubric_words),
-        (super::MAIL_TRIAGE.id, crate::mail_triage::rubric_words),
         (super::CHALLENGER.id, super::challenger::rubric_words),
         (super::CLAIM.id, super::claim::rubric_words),
         (
@@ -536,7 +535,6 @@ mod tests {
             "notify",
             "mention_rerank",
             "branching",
-            "mail_triage",
             "challenger",
             "patch_review",
             "claim",
@@ -552,6 +550,7 @@ mod tests {
         let retired = [
             ("browser_read", "jevBrowserRead"),
             ("judgment_cache", "jevJudgmentCache"),
+            ("mail_triage", "jevMailTriage"),
         ];
         let deleted: serde_json::Map<String, Value> = ids
             .iter()

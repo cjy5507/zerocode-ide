@@ -546,8 +546,8 @@ pub struct Spent {
     pub version: Option<String>,
     /// The judgment client the request this ask sent was put to
     /// ([`Provider::route_fingerprint`], t-53792), read with the provider
-    /// before it left — on a row riding that request, the same one; `None`
-    /// when nothing was sent: a refusal at the door, the memo's answer.
+    /// before it left; `None` when nothing was sent: a refusal at the door,
+    /// the memo's answer.
     pub route: Option<String>,
     /// The code a managed server named its 503 with ([`SERVER_ERROR_CODE`],
     /// t-55423), read from at most [`MAX_REFUSAL_BYTES`] of the body within
@@ -599,30 +599,6 @@ impl Spent {
         }
         stamp_route(row, self.route.as_deref());
     }
-
-    /// What a row that rides a request another row paid for is charged: no
-    /// request, no withheld lines and no tokens, beside the version that
-    /// answered it and the HTTP version it came over (t-32796).
-    ///
-    /// A request that judged several letters leaves ONE account, written on
-    /// the one row that carries it ([`Spent::stamp`]); the rows of the other
-    /// letters it asked about carry this, so a ledger's sums still say how
-    /// many requests left and what they billed — a row per letter must not
-    /// make one request count as many.
-    #[must_use]
-    pub fn rider(&self) -> Self {
-        Self {
-            decision_rubric: self.decision_rubric,
-            requests: 0,
-            redacted_lines: 0,
-            input_tokens: Some(0),
-            output_tokens: Some(0),
-            model: self.model.clone(),
-            version: self.version.clone(),
-            route: self.route.clone(),
-            server_error_code: self.server_error_code,
-        }
-    }
 }
 
 /// Preserve the evaluation wording identity on every ledger writer.
@@ -660,9 +636,7 @@ pub struct Asked {
     /// before the memo was reached. When `memo.answered`, `answer` is the
     /// memo's and `spent.requests` is `0`: nothing left the machine.
     pub memo: Option<Memoed>,
-    /// How long this call took, from the door to the answer: its own wait,
-    /// whatever the requests asked beside it took — which a clock around
-    /// [`Wire::ask_in_waves`] cannot say.
+    /// How long this call took, from the door to the answer.
     pub waited: Duration,
 }
 
@@ -728,17 +702,6 @@ fn trimmed(key: Option<String>) -> Option<String> {
     key.map(|key| key.trim().to_string())
         .filter(|key| !key.is_empty())
 }
-
-/// The most requests of one [`Wire::ask_in_waves`] in flight at once; the rest
-/// leave behind them, in waves.
-///
-/// Four. The vendor takes 250,000 input
-/// tokens a second (docs.typesafe.ai/models, read 2026-09-25): four of the
-/// heaviest request any seat makes — a full skills shard, some 13,000 tokens
-/// (38,600 for three, the reference build's own search) — in a 300 ms round
-/// trip are some 170,000 a second, under it; the sixty-three mail requests of
-/// a thousand letters at once, some 280,000 tokens, are over it.
-pub const TOGETHER_LANES: usize = 4;
 
 impl Wire {
     /// Carry a local session/task name to opted-in review evidence only.
@@ -1091,69 +1054,6 @@ impl Wire {
         deadline: Duration,
     ) -> Asked {
         self.ask_remembering(row, workspace, body, deadline, None)
-    }
-
-    /// Several requests of `row`'s, each with the workspace its words come
-    /// from, under one `deadline` each: at most [`TOGETHER_LANES`] in flight at
-    /// once, side by side, and the rest in waves behind them (t-32796). Blocks
-    /// like [`Self::ask`].
-    ///
-    /// One wave at a time: each item is the next wave's
-    /// answers, in the order its requests were handed in, and the wave leaves
-    /// when its item is asked for. A caller with something to do with a wave's
-    /// answers — write them down — does it before the next wave leaves, so a
-    /// window closed in between has lost the work of one wave and not of the
-    /// whole.
-    pub fn ask_in_waves<'a>(
-        &'a self,
-        row: &'a JevUse,
-        mut asks: Vec<(Option<&'a Path>, Value)>,
-        deadline: Duration,
-    ) -> impl Iterator<Item = Vec<Asked>> + 'a {
-        std::iter::from_fn(move || {
-            if asks.is_empty() {
-                return None;
-            }
-            let wave: Vec<_> = asks.drain(..asks.len().min(TOGETHER_LANES)).collect();
-            Some(self.ask_in_one_wave(row, wave, deadline))
-        })
-    }
-
-    /// One wave of [`Self::ask_in_waves`]: its requests all in flight at once.
-    fn ask_in_one_wave(
-        &self,
-        row: &JevUse,
-        mut wave: Vec<(Option<&Path>, Value)>,
-        deadline: Duration,
-    ) -> Vec<Asked> {
-        // One request has nothing to leave beside: no thread for it.
-        if wave.len() == 1 {
-            return wave
-                .pop()
-                .map(|(workspace, body)| self.ask(row, workspace, body, deadline))
-                .into_iter()
-                .collect();
-        }
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = wave
-                .into_iter()
-                .map(|(workspace, body)| {
-                    scope.spawn(move || self.ask(row, workspace, body, deadline))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle.join().unwrap_or_else(|_| Asked {
-                        answer: Err(TRANSPORT.to_string()),
-                        spent: Spent::default(),
-                        request_bytes: 0,
-                        memo: None,
-                        waited: Duration::ZERO,
-                    })
-                })
-                .collect()
-        })
     }
 
     /// [`Self::ask`], with a memo between the door and the socket

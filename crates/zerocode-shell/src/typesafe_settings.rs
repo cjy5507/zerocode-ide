@@ -3505,10 +3505,6 @@ mod tests {
                 product(include_str!("orchestration/stall_cause.rs")),
             ),
             (
-                "window mail triage",
-                product(include_str!("orchestration/mail_triage.rs")),
-            ),
-            (
                 "window walk",
                 product(include_str!("computer_use/errand/walk.rs")),
             ),
