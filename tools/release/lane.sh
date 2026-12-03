@@ -1696,13 +1696,14 @@ local_signer() { # -> the identity build-app signs the app with on this machine 
   if is_dry; then fp=$(stub SIGNER local); else fp=$(bash "$SCRATCH/tools/signing/ensure-local-identity.sh" 2> /dev/null); fi
   printf '%s' "${fp:-adhoc}"
 }
-record_built() { # KIND SECS — KIND's build passed in this run
+record_built() { # KIND SECS — KIND's build passed in this run; always 0: a record only spares the sha's next run a build
   local sum signer=-
   sum=$(built_sum "$1") && [ -n "$sum" ] || return 0
   [ "$1" = app ] && signer=$(local_signer)
-  mkdir -p "$PASSED" || return 0
-  printf '%s %s %s %s %s\n' "$2" "$(now_iso)" "$sum" "$(build_how)" "$signer" > "$PASSED/$SHA-build-$1.tmp" \
-    && mv -f "$PASSED/$SHA-build-$1.tmp" "$PASSED/$SHA-build-$1"
+  { mkdir -p "$PASSED" && printf '%s %s %s %s %s\n' "$2" "$(now_iso)" "$sum" "$(build_how)" "$signer" > "$PASSED/$SHA-build-$1.tmp" \
+      && mv -f "$PASSED/$SHA-build-$1.tmp" "$PASSED/$SHA-build-$1"; } \
+    || log "build-$1: its record could not be written under $PASSED — the sha's next run builds it again"
+  return 0
 }
 built_before() { # KIND — 0 when an earlier run of this sha made KIND's build and it is still that build (SKIP says so)
   local kind=$1 rec="$PASSED/$SHA-build-$1" secs= ended= sum= how= signer= why= secret
