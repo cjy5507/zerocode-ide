@@ -13130,6 +13130,30 @@ mod tests {
         assert!(shown.iter().any(|row| row.contains("Two.")), "{shown:#?}");
     }
 
+    /// The turn's end row shrunk past what its padding gives keeps its
+    /// verdict and stays one row (12-03 review): at 40 columns it folded in
+    /// two, at 44 the verdict was cut to `…` and the actions kept.
+    #[test]
+    fn a_turns_end_shrunk_past_its_padding_keeps_its_verdict_on_one_row() {
+        use super::{turn_separator, TurnEndKind, TurnTally};
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
+        if !super::super::style::in_fresh_run(&format!(
+            "{module}::a_turns_end_shrunk_past_its_padding_keeps_its_verdict_on_one_row"
+        )) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let tally = TurnTally { calls: 3, added: 1, removed: 1, ..TurnTally::default() };
+        let end = turn_separator(214, 5, 0, TurnEndKind::Completed, &tally, &["/find", "/diff", "/rewind"], None);
+        for narrow in [44_u16, 40] {
+            let shown = shrunk(std::slice::from_ref(&end), 214, narrow);
+            let rows: Vec<&String> = shown.iter().filter(|row| !row.trim().is_empty()).collect();
+            assert_eq!(rows.len(), 1, "{narrow} columns: {shown:#?}");
+            assert!(rows[0].starts_with("✓ Done in 5s · 3 steps · +1 -1 ctrl+o"), "{narrow} columns: {shown:#?}");
+            assert!(rows[0].chars().count() <= usize::from(narrow), "{narrow} columns: {shown:#?}");
+        }
+    }
+
     #[test]
     fn the_turn_end_counts_singular_and_plural_steps() {
         use super::{turn_separator, TurnEndKind, TurnTally};
