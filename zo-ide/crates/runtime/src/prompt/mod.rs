@@ -469,6 +469,13 @@ pub struct PromptToolReach {
     /// is sent the full rubric either way. The default reaches it: the prompt
     /// every session was sent before this was read.
     ledger_unreached: bool,
+    /// The helper model the session's delegation tools run on, as the person
+    /// chose it (`helperModel`: model, then effort when one is set). Read only
+    /// by the delegation rubric's first line
+    /// (`sections::delegation_first_line`); `None` — the default, and every
+    /// session whose person chose none — sends the line every session was sent
+    /// before a helper could be chosen.
+    helper: Option<String>,
 }
 
 impl PromptToolReach {
@@ -481,13 +488,20 @@ impl PromptToolReach {
         )
             .filter(|&tool| !reaches(tool))
             .collect();
-        Self { unreached, ledger_unreached: false }
+        Self { unreached, ledger_unreached: false, helper: None }
     }
 
     /// Say whether the session reaches the ZeroCode ledger.
     #[must_use]
     pub fn with_ledger(mut self, reached: bool) -> Self {
         self.ledger_unreached = !reached;
+        self
+    }
+
+    /// Say which helper model the session's delegation tools run on.
+    #[must_use]
+    pub fn with_helper(mut self, helper: Option<String>) -> Self {
+        self.helper = helper;
         self
     }
 
@@ -632,9 +646,9 @@ impl SystemPromptBuilder {
         if self.tool_reach.reaches_any(core_types::tool_names::delegation_tools()) {
             sections.push(
                 if self.mode == PromptMode::Autonomous && self.tool_reach.ledger_unreached {
-                    get_solo_delegation_section()
+                    get_solo_delegation_section(self.tool_reach.helper.as_deref())
                 } else {
-                    get_delegation_section()
+                    get_delegation_section(self.tool_reach.helper.as_deref())
                 },
             );
         }

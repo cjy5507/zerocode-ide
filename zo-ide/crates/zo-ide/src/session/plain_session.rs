@@ -1014,6 +1014,7 @@ impl PlainSession {
                     },
                     &model,
                     offer,
+                    helper.as_ref(),
                 )
             })?,
         };
@@ -3897,6 +3898,7 @@ mod prompt_mode_tests {
                 mode,
                 "claude-opus-5",
                 tools::ToolOffer::default(),
+                None,
             )
             .expect("prompt builds")
             .join("\n")
