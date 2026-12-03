@@ -1,0 +1,51 @@
+[package]
+name = "zerocode-terminal-window"
+version = "0.1.0"
+edition = "2024"
+publish = false
+rust-version = "1.98.1"
+license = "MIT"
+description = "A read-only terminal screen in a Rust (GPUI) window, fed by the shell over a line protocol on its standard input and output."
+
+# A workspace of its own: not a member of the root or `zo-ide/` workspaces, so
+# its toolchain, lockfile and build folder stay here. Removing this folder
+# removes it whole.
+[workspace]
+
+[lib]
+name = "terminal_window"
+path = "src/lib.rs"
+
+# What the shell starts (`native_screen.rs`): no arguments, the line protocol
+# on standard input and output.
+[[bin]]
+name = "zerocode-terminal-window"
+path = "src/main.rs"
+
+# The measurement passes (capture and timing), as stage 0 ran them.
+[[bin]]
+name = "terminal-window-measure"
+path = "src/bin/measure/main.rs"
+required-features = ["capture", "timing"]
+
+[dependencies]
+futures = "0.3"
+gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", default-features = false, features = ["font-kit", "runtime_shaders"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zerocode-pty = { path = "../../crates/zerocode-pty" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# One message: the activation policy GPUI does not offer (`.prohibited`).
+objc2 = "0.6"
+
+[features]
+# Offscreen frame capture (GPUI's test support).
+capture = ["gpui/test-support", "gpui_platform/test-support"]
+# GPUI's own frame journal: when a frame became dirty, drew and was submitted.
+timing = ["gpui/profiler"]
+
+[profile.dev]
+debug = 0
+incremental = false
