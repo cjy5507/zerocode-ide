@@ -1267,6 +1267,21 @@ async function testBoardNowAnyProject(browser, origin, ok) {
       headHere.name === "zerocode" && headHere.above && headHere.size === headHere.summary && headAway.name === "shop",
       JSON.stringify({ headHere, headAway }));
 
+    /* ---- 안 G: 목표를 쓰지 않는 판(12-03 사람의 화면)에서는 모든 과업이 목표 없는 한 묶음이다 — 그 이름은 머리 문장이
+     * 같은 것을 부르는 말 「워커 과업」. 목표가 있는 묶음 곁에서는 「목표 없이 적은 일」 그대로 ---- */
+    const noGoalName = (unGoaled) => page.evaluate(async (unGoaled) => {
+      const desk = window.__DESK__;
+      desk.tasks = desk.tasks.map((task) => (unGoaled === "all" || unGoaled.includes(task.id)
+        ? { ...task, parent: null, parent_title: null } : task));
+      desk.revision += 1;
+      for (const listener of window.__LISTENERS__["ledger:changed"] ?? []) listener({ payload: Date.now() });
+    }, unGoaled).then(() => boardAnyProjectSettle(page)).then(() => page.evaluate(() =>
+      document.querySelector('#board-view [data-desk-block="running"] .board-goal[data-goal="none"] .board-goal-name')?.textContent ?? null));
+    const besideGoals = await noGoalName(["t-66912"]);
+    const alone = await noGoalName("all");
+    ok("when the goal-less group is the only one, it is named as the head's sentence names it — 「워커 과업」 — and beside goals it keeps 「목표 없이 적은 일」",
+      besideGoals === "목표 없이 적은 일" && alone === "워커 과업", JSON.stringify({ besideGoals, alone }));
+
     ok("the any-project board raises no browser errors", faults.length === 0, faults.join("\n"));
   } finally {
     await page.close();
