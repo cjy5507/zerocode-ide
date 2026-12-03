@@ -114,9 +114,118 @@ struct Open {
     shared: Shared,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenChange {
+    Opened,
+    Updated { resized: bool },
+}
+
+#[derive(Debug, Default)]
+struct LineEffect {
+    pull: Option<bool>,
+    theme: Option<Theme>,
+    screen_changed: Option<ScreenChange>,
+    quit: bool,
+}
+
+#[derive(Default)]
+struct ChannelCore {
+    session: Session,
+    has_theme: bool,
+    screen: Option<Rc<RefCell<Screen>>>,
+    unread: usize,
+}
+
+impl ChannelCore {
+    fn start(&mut self) -> bool {
+        self.session.start()
+    }
+
+    fn step(&mut self, line: &str) -> LineEffect {
+        let mut effect = LineEffect::default();
+        match protocol::parse(line) {
+            Ok(FromShell::Look { look }) => match Theme::from_look(&look) {
+                Ok(theme) => {
+                    self.has_theme = true;
+                    effect.theme = Some(theme);
+                }
+                Err(why) => {
+                    eprintln!("terminal-window: the look: {why}");
+                    effect.quit = true;
+                }
+            },
+            Ok(FromShell::Dirty) => {
+                effect.pull = self.session.dirty();
+            }
+            Ok(FromShell::Frames { pulled }) => {
+                let (drawn, change) = self.apply_frames(pulled);
+                effect.screen_changed = change;
+                effect.pull = self.session.frames(drawn);
+            }
+            Ok(FromShell::Text { .. }) => {}
+            Err(_) => {
+                self.unread += 1;
+            }
+        }
+        effect
+    }
+
+    fn apply_frames(&mut self, pulled: protocol::Pulled) -> (bool, Option<ScreenChange>) {
+        let frames: Vec<_> = pulled
+            .screens
+            .into_iter()
+            .flat_map(|screen| screen.frames)
+            .collect();
+        if frames.is_empty() {
+            return (true, None);
+        }
+        let (screen, opened) = match &self.screen {
+            Some(screen) => (Rc::clone(screen), false),
+            None => {
+                if !self.has_theme {
+                    // No look yet: the shell says it first, so this is not its line.
+                    return (false, None);
+                }
+                let (rows, cols) = frames[0].size;
+                if let Err(why) = crate::model::validate_size(rows, cols) {
+                    eprintln!("terminal-window: a frame was not drawn: {}", why.0);
+                    return (false, None);
+                }
+                (Rc::new(RefCell::new(Screen::new(rows, cols))), true)
+            }
+        };
+        let mut drawn = true;
+        let before = {
+            let screen = screen.borrow();
+            (screen.rows, screen.cols)
+        };
+        for frame in &frames {
+            if let Err(why) = screen.borrow_mut().apply(frame) {
+                eprintln!("terminal-window: a frame was not drawn: {}", why.0);
+                drawn = false;
+            }
+        }
+        let after = {
+            let screen = screen.borrow();
+            (screen.rows, screen.cols)
+        };
+        if opened {
+            self.screen = Some(screen);
+            (drawn, Some(ScreenChange::Opened))
+        } else {
+            (
+                drawn,
+                Some(ScreenChange::Updated {
+                    resized: after != before,
+                }),
+            )
+        }
+    }
+}
+
 struct Live {
     options: Options,
-    session: Session,
+    core: ChannelCore,
     theme: Option<Theme>,
     family: String,
     open: Option<Open>,
@@ -124,120 +233,85 @@ struct Live {
     draws: usize,
     /// `Painter::rows_ever` at the last trace line.
     rows_seen: usize,
-    /// Lines that were not a message this window knows.
-    unread: usize,
 }
 
 impl Live {
     /// One line from the shell; false when the window should end.
     fn line(&mut self, line: &str, cx: &mut App) -> bool {
-        match protocol::parse(line) {
-            Ok(FromShell::Look { look }) => match Theme::from_look(&look) {
-                Ok(theme) => {
-                    let (family, _) = fonts::choose(cx, &theme.families, &[]);
-                    self.family = family;
-                    self.theme = Some(theme);
-                }
-                Err(why) => {
-                    eprintln!("terminal-window: the look: {why}");
-                    return false;
-                }
-            },
-            Ok(FromShell::Dirty) => {
-                if let Some(resync) = self.session.dirty() {
-                    return say(protocol::pull_line(resync));
-                }
-            }
-            Ok(FromShell::Frames { pulled }) => {
-                let drawn = self.frames(pulled, cx);
-                if let Some(resync) = self.session.frames(drawn) {
-                    return say(protocol::pull_line(resync));
-                }
-            }
-            Ok(FromShell::Text { .. }) => {}
-            Err(_) => self.unread += 1,
+        let effect = self.core.step(line);
+        if effect.quit {
+            return false;
+        }
+        if let Some(theme) = effect.theme {
+            let (family, _) = fonts::choose(cx, &theme.families, &[]);
+            self.family = family;
+            self.theme = Some(theme);
+        }
+        if let Some(change) = effect.screen_changed
+            && !self.sync_window(change, cx)
+        {
+            return false;
+        }
+        if let Some(resync) = effect.pull {
+            return say(protocol::pull_line(resync));
         }
         true
     }
 
-    /// Applies an answer's frames; false when one could not be drawn.
-    fn frames(&mut self, pulled: protocol::Pulled, cx: &mut App) -> bool {
-        let frames: Vec<_> = pulled
-            .screens
-            .into_iter()
-            .flat_map(|screen| screen.frames)
-            .collect();
-        if frames.is_empty() {
-            return true;
-        }
-        let shared = match &self.open {
-            Some(open) => open.shared.clone(),
-            None => {
-                let Some(theme) = self.theme.clone() else {
-                    // No look yet: the shell says it first, so this is not its line.
+    fn sync_window(&mut self, change: ScreenChange, cx: &mut App) -> bool {
+        let (handle, shared) = match change {
+            ScreenChange::Opened => {
+                let (Some(theme), Some(screen)) = (self.theme.clone(), self.core.screen.clone())
+                else {
                     return false;
                 };
-                let (rows, cols) = frames[0].size;
-                if let Err(why) = crate::model::validate_size(rows, cols) {
-                    eprintln!("terminal-window: a frame was not drawn: {}", why.0);
-                    return false;
-                }
-                self.shared(theme, rows, cols)
-            }
-        };
-        let mut drawn = true;
-        let before = {
-            let screen = shared.screen.borrow();
-            (screen.rows, screen.cols)
-        };
-        for frame in &frames {
-            if let Err(why) = shared.screen.borrow_mut().apply(frame) {
-                eprintln!("terminal-window: a frame was not drawn: {}", why.0);
-                drawn = false;
-            }
-        }
-        let after = {
-            let screen = shared.screen.borrow();
-            (screen.rows, screen.cols)
-        };
-        let handle = match self.open.as_ref().map(|open| open.handle) {
-            Some(handle) => {
-                if after != before {
-                    let (cw, ch) = shared.painter.borrow().cell_size();
-                    let _ = handle.update(cx, |_, window, _| {
-                        window.resize(size(px(after.1 as f32 * cw), px(after.0 as f32 * ch)));
-                    });
-                }
-                handle
-            }
-            None => {
+                let shared = self.shared(theme, screen);
                 // GPUI draws a window once as it opens (`App::open_window`).
                 // Opened on the first answer's screen, that draw paints it, and
                 // nothing is painted again for what the answer changed.
                 shared.screen.borrow_mut().take_changed();
                 let Some(open) = self.open_window(&shared, cx) else {
+                    self.core.screen = None;
                     return false;
                 };
                 let handle = open.handle;
                 self.open = Some(open);
-                handle
+                (handle, shared)
+            }
+            ScreenChange::Updated { resized } => {
+                let Some(open) = self.open.as_ref() else {
+                    return false;
+                };
+                let handle = open.handle;
+                let shared = open.shared.clone();
+                if resized {
+                    let (rows, cols) = {
+                        let screen = shared.screen.borrow();
+                        (screen.rows, screen.cols)
+                    };
+                    let (cw, ch) = shared.painter.borrow().cell_size();
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.resize(size(px(cols as f32 * cw), px(rows as f32 * ch)));
+                    });
+                }
+                (handle, shared)
             }
         };
         let _ = handle.update(cx, |view, _, cx| view.take_changes(cx));
         if self.options.trace.is_some() {
             self.draw_by_hand(handle.into(), &shared, cx);
         }
-        drawn
+        true
     }
 
     /// The screen and its painter, made before the window that draws them.
-    fn shared(&self, theme: Theme, rows: usize, cols: usize) -> Shared {
+    fn shared(&self, theme: Theme, screen: Rc<RefCell<Screen>>) -> Shared {
         let mut painter = Painter::new(theme, self.family.clone(), true);
         if self.options.trace.is_some() {
             painter.record = Some(Record::default());
         }
         Shared {
-            screen: Rc::new(RefCell::new(Screen::new(rows, cols))),
+            screen,
             painter: Rc::new(RefCell::new(painter)),
         }
     }
@@ -304,7 +378,7 @@ impl Live {
             "size": [screen.rows, screen.cols],
             "cursor": [screen.cursor.0, screen.cursor.1],
             "rows": painter.record.as_ref().map(Record::row_texts).unwrap_or_default(),
-            "unread": self.unread,
+            "unread": self.core.unread,
             "activationPolicy": policy::current(),
         });
         let _ = writeln!(trace, "{line}");
@@ -341,16 +415,15 @@ pub fn run(options: Options) {
     app.run(move |cx: &mut App| {
         let live = Rc::new(RefCell::new(Live {
             options,
-            session: Session::default(),
+            core: ChannelCore::default(),
             theme: None,
             family: String::new(),
             open: None,
             trace,
             draws: 0,
             rows_seen: 0,
-            unread: 0,
         }));
-        let resync = live.borrow_mut().session.start();
+        let resync = live.borrow_mut().core.start();
         if !say(protocol::pull_line(resync)) {
             cx.quit();
             return;
@@ -450,5 +523,126 @@ mod tests {
             produced <= 16,
             "unconsumed queue allowed {produced} of 500 lines to be buffered"
         );
+    }
+
+    fn look_line() -> String {
+        let theme: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/dom-theme.json")).unwrap();
+        json!({ "type": "look", "look": theme }).to_string()
+    }
+
+    fn frames_line(screens: Vec<(zerocode_pty::TermId, Vec<zerocode_pty::GridDelta>)>) -> String {
+        let pulled = zerocode_pty::PulledScreens {
+            screens: screens
+                .into_iter()
+                .map(|(term, frames)| zerocode_pty::PulledScreen { term, frames })
+                .collect(),
+            missing: Vec::new(),
+        };
+        let pulled = serde_json::to_string(&pulled).unwrap();
+        format!(r#"{{"type":"frames","pulled":{pulled}}}"#)
+    }
+
+    fn row_text(core: &ChannelCore, row: usize) -> String {
+        let screen = core.screen.as_ref().expect("screen initialized").borrow();
+        screen.cells[row]
+            .iter()
+            .map(|cell| cell.ch)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn truncated_answer_while_flying_triggers_resync_pull() {
+        let mut core = ChannelCore::default();
+        assert!(core.start());
+        let _ = core.step(&look_line());
+        let effect = core.step(r#"{"type":"frames","pulled":{"screens":[{"term":1,"frames":[{"#);
+        assert_eq!(core.unread, 1);
+        assert_eq!(
+            effect.pull,
+            Some(true),
+            "truncated answer while flying must immediately request resync"
+        );
+    }
+
+    #[test]
+    fn failed_frame_triggers_resync_immediately_even_when_shell_is_quiet() {
+        let mut core = ChannelCore::default();
+        assert!(core.start());
+        let _ = core.step(&look_line());
+        let mut term = zerocode_pty::Terminal::new(4, 10);
+        term.feed(b"first");
+        let _ = core.step(&frames_line(vec![(1, vec![term.grid().snapshot()])]));
+
+        assert_eq!(core.step(r#"{"type":"dirty"}"#).pull, Some(false));
+        let mut bad = zerocode_pty::Terminal::new(5, 10).grid().snapshot();
+        bad.full = false;
+        let effect = core.step(&frames_line(vec![(1, vec![bad])]));
+        assert_eq!(
+            effect.pull,
+            Some(true),
+            "a frame apply failure must request resync immediately without waiting for dirty"
+        );
+    }
+
+    #[test]
+    fn partial_first_frame_is_refused_and_requests_resync() {
+        let mut core = ChannelCore::default();
+        assert!(core.start());
+        let _ = core.step(&look_line());
+        let mut term = zerocode_pty::Terminal::new(4, 10);
+        term.feed(b"partial");
+        let mut partial = term.grid().snapshot();
+        partial.full = false;
+        let effect = core.step(&frames_line(vec![(1, vec![partial])]));
+        assert!(
+            core.screen.is_none(),
+            "first frame before initialization must be full"
+        );
+        assert_eq!(effect.pull, Some(true));
+    }
+
+    #[test]
+    fn unsolicited_frames_while_idle_are_ignored() {
+        let mut core = ChannelCore::default();
+        assert!(core.start());
+        let _ = core.step(&look_line());
+        let mut term = zerocode_pty::Terminal::new(4, 10);
+        term.feed(b"first");
+        let _ = core.step(&frames_line(vec![(1, vec![term.grid().snapshot()])]));
+
+        let mut other = zerocode_pty::Terminal::new(4, 10);
+        other.feed(b"stray");
+        let effect = core.step(&frames_line(vec![(1, vec![other.grid().snapshot()])]));
+        assert_eq!(core.unread, 1);
+        assert!(effect.screen_changed.is_none());
+        assert_eq!(row_text(&core, 0), "first");
+    }
+
+    #[test]
+    fn frames_from_different_terminals_are_refused_and_request_resync() {
+        let mut mixed = ChannelCore::default();
+        assert!(mixed.start());
+        let _ = mixed.step(&look_line());
+        let snap1 = zerocode_pty::Terminal::new(4, 10).grid().snapshot();
+        let snap2 = zerocode_pty::Terminal::new(4, 10).grid().snapshot();
+        let effect = mixed.step(&frames_line(vec![(1, vec![snap1]), (2, vec![snap2])]));
+        assert!(mixed.screen.is_none());
+        assert_eq!(effect.pull, Some(true));
+
+        let mut core = ChannelCore::default();
+        assert!(core.start());
+        let _ = core.step(&look_line());
+        let mut t1 = zerocode_pty::Terminal::new(4, 10);
+        t1.feed(b"term1");
+        let _ = core.step(&frames_line(vec![(1, vec![t1.grid().snapshot()])]));
+        assert_eq!(core.step(r#"{"type":"dirty"}"#).pull, Some(false));
+        let mut t2 = zerocode_pty::Terminal::new(4, 10);
+        t2.feed(b"term2");
+        let effect = core.step(&frames_line(vec![(2, vec![t2.grid().snapshot()])]));
+        assert_eq!(row_text(&core, 0), "term1");
+        assert_eq!(effect.pull, Some(true));
     }
 }
