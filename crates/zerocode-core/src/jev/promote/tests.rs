@@ -1585,10 +1585,15 @@ fn a_seat_must_beat_its_baseline_not_only_its_floor() {
 /// Decision 4(a) of t-26584: a seat with no baseline has no current judgment
 /// to pair its marks with, so the paired line does not read it, and its own
 /// floors raise it as they did before that line. The browser walk's marks
-/// grade only its own presses; its writer stamps no baseline mark.
+/// grade only its own presses; its writer stamps no baseline mark. No seat
+/// left in the table both lacks a baseline and starts recording, so the walk
+/// stands here as it does after a fall: recording, judged on everything.
 #[test]
 fn a_seat_with_no_baseline_rises_on_its_floors_without_pairs() {
-    let own = &crate::jev::BROWSER;
+    let own = &JevUse {
+        auto_starts: Stand::Recording,
+        ..crate::jev::BROWSER
+    };
     assert!(!own.baseline.binds());
     let unpaired = window_then(own, |own, at| {
         marks_that_rise(own, at)
