@@ -735,6 +735,27 @@ fn opening_selection(sources: &SelectionSources<'_>) -> OpeningSelection {
     }
 }
 
+/// The helper and advisor models a conversation opens on. A reopened one has
+/// its own, like its model — none where its record names none, so advice
+/// turned off for this chat only stays off, and a default saved since is not
+/// this conversation's. A new one takes the saved defaults. A `child` — a
+/// teammate or a helper session — runs on what its parent gave it, so it
+/// takes neither.
+fn opening_roles(
+    child: bool,
+    resumed: bool,
+    recorded: Option<&crate::resume::SessionSelection>,
+    preferences: &crate::preferences::Preferences,
+) -> (Option<tools::HelperModel>, Option<tools::HelperModel>) {
+    if child {
+        (None, None)
+    } else if resumed {
+        recorded.map_or((None, None), |record| (record.helper.clone(), record.advisor.clone()))
+    } else {
+        (preferences.helper_model.clone(), preferences.advisor_model.clone())
+    }
+}
+
 /// A conversation's preferences record of what it runs on: its model when one
 /// is pinned (a router-chosen session records none), and its effort.
 fn selection_record(
@@ -938,26 +959,15 @@ impl PlainSession {
         } else {
             SelectionScope::NewSessions
         };
-        // The helper model a reopened conversation had is its own, like its
-        // model; a new one opens on the saved default. A teammate or a helper
-        // session runs on what its parent gave it, so it takes none.
-        let helper = if options.parent_registry.is_some() || options.teammate_harness.is_some() {
-            None
-        } else if resumed {
-            recorded_selection.as_ref().and_then(|record| record.helper.clone())
-        } else {
-            persisted_preferences.helper_model.clone()
-        };
-        // The advisor model is the person's setting, read as it stands now —
-        // a reopened conversation is told of a change, never re-prompted. A
-        // teammate or a helper session takes none (v2 PR 4).
-        let advisor = if options.parent_registry.is_some() || options.teammate_harness.is_some() {
-            None
-        } else {
-            persisted_preferences.advisor_model.clone()
-        };
+        let (helper, advisor) = opening_roles(
+            options.parent_registry.is_some() || options.teammate_harness.is_some(),
+            resumed,
+            recorded_selection.as_ref(),
+            &persisted_preferences,
+        );
         let mut record = selection_record(opening.model_selection, &opening.model, Some(opening.effort));
         record.helper.clone_from(&helper);
+        record.advisor.clone_from(&advisor);
         record.session_only = scope == SelectionScope::Session;
         let _ = crate::resume::write_session_selection(&handle.path, &record);
         let person_chose_the_model = opening.person_chose_the_model();
@@ -2065,6 +2075,9 @@ impl PlainSession {
             context.set_advisor_model(advisor.cloned());
             sync_advisor_notice(inner, on);
         }
+        // The conversation's own record first, as for its model: a reopen
+        // asks the advisor this chat has, whatever the scope.
+        self.persist_selection(false, false)?;
         if self.selection_scope == SelectionScope::NewSessions {
             crate::preferences::save_model_setup(
                 None,
@@ -2607,6 +2620,7 @@ impl PlainSession {
         // written does not also cost this conversation its own choice.
         let mut record = selection_record(self.model_selection, &self.model, Some(effort));
         record.helper = self.helper_model();
+        record.advisor = self.advisor_model();
         record.session_only = self.selection_scope == SelectionScope::Session;
         crate::resume::write_session_selection(&self.handle.path, &record)?;
         if !record.session_only && (save_lead || save_helper) {
