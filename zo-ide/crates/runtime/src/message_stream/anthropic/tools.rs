@@ -1747,6 +1747,29 @@ mod tests {
         ));
     }
 
+    /// Who implemented and who advised read back from the text a result is
+    /// formatted to — for a reader that has only that text, the window —
+    /// and a helper started in the background names its sidekick at once
+    /// (review t-147804, 11).
+    #[test]
+    fn the_roles_a_result_names_read_back_from_its_text() {
+        let text = |name: &str, raw: &str| match format_tool_result_from_raw(name, raw, false) {
+            ToolResultBody::Generic { content, .. } => content,
+            other => panic!("{other:?}"),
+        };
+        let done = text("Agent", r#"{"status":"completed","subagentType":"worker","result":"Done.","sidekick":{"model":"sample/helper","effort":"low"}}"#);
+        assert_eq!(sidekick_named_in(&done), Some(("sample/helper", Some("low"))));
+        let started = text("Agent", r#"{"status":"running","subagentType":"worker","sidekick":{"model":"sample/helper"}}"#);
+        assert_eq!(sidekick_named_in(&started), Some(("sample/helper", None)), "{started}");
+        let elsewhere = text("Agent", r#"{"status":"running","subagentType":"worker"}"#);
+        assert_eq!(sidekick_named_in(&elsewhere), None);
+        assert!(elsewhere.ends_with(DETACHED_SPAWN_RECEIPT), "a session without one reads as before: {elsewhere}");
+
+        let advised = text("Advisor", r#"{"advisor":{"model":"sample/top","effort":"max"},"inputTokens":10,"outputTokens":2,"advice":"Fine."}"#);
+        assert_eq!(advisor_named_in(&advised), Some("sample/top max"));
+        assert_eq!(advisor_named_in("The advisor model is not among the models connected now."), None);
+    }
+
     #[test]
     fn todowrite_result_parses_into_typed_todos_body() {
         let raw = r#"{"oldTodos":[],"newTodos":[

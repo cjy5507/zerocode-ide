@@ -13637,6 +13637,95 @@ mod tests {
         assert_eq!(ui.turn_tally.roles, vec!["advisor sample/top high".to_string()]);
     }
 
+    /// The advisor a row and the turn's line name is the one that answered,
+    /// as its result says — `auto` turned into a model — and a call made
+    /// while an advisor chosen mid-turn waits for the turn to end names none
+    /// until it answers (review t-147804, 11).
+    #[test]
+    fn the_advisor_named_is_the_one_that_answered() {
+        let mut ui = test_ui();
+        ui.advisor_model = Some(tools::HelperModel { model: "auto".to_string(), effort: Some("max".to_string()) });
+        let ids = BlockIdGen::default();
+        let announce = |ui: &mut super::Ui, call_id: &str| {
+            let preview = preview_tool_input("Advisor", &json!({}));
+            let summary = preview_summary(&preview);
+            ui.block(RenderBlock::ToolCall {
+                id: ids.next(),
+                tool_call_id: ToolCallId(call_id.to_string()),
+                name: "Advisor".to_string(),
+                summary,
+                preview,
+                input_print: None,
+                status: ToolCallStatus::Running,
+            });
+        };
+        announce(&mut ui, "advice");
+        let raw = r#"{"advisor":{"model":"sample/top","effort":"max"},"advice":"Looks right."}"#;
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("advice".to_string()),
+            is_error: false,
+            body: format_tool_result_from_raw("Advisor", raw, false),
+        });
+        assert_eq!(ui.turn_tally.roles, vec!["advisor sample/top max".to_string()]);
+        ui.flush_tool_cell();
+        let history: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
+        assert!(history.iter().any(|row| row.contains("Advisor(sample/top max)")), "{history:#?}");
+
+        ui.deferred.push(super::Deferred::Choice(crate::session::model_setup::ModelSetup {
+            chose_lead: false,
+            chose_helper: false,
+            model: ui.model.clone(),
+            effort: crate::session::plain_session::DEFAULT_EFFORT,
+            helper: None,
+            scope: ui.selection_scope,
+            chose_advisor: true,
+            advisor: Some(tools::HelperModel { model: "sample/other".to_string(), effort: None }),
+        }));
+        ui.advisor_model = Some(tools::HelperModel { model: "sample/other".to_string(), effort: None });
+        announce(&mut ui, "advice-2");
+        assert!(
+            matches!(ui.tools.get("advice-2").map(|pending| &pending.kind), Some(super::ToolKind::Advisor { model: None })),
+            "the call runs on the advisor the turn began with"
+        );
+    }
+
+    /// The sidekick is what the helper's own record says, not a model name
+    /// that matches: with the lead and the helper on one model, a reviewer on
+    /// that model is no sidekick; and a helper that finished before any row
+    /// of it came is named from its result (review t-147804, 11).
+    #[test]
+    fn the_sidekick_is_the_helpers_own_record_not_a_matching_model() {
+        let mut ui = test_ui();
+        ui.helper_model = Some(tools::HelperModel { model: "sample/one".to_string(), effort: None });
+        let ids = BlockIdGen::default();
+        announce_agent(&mut ui, &ids, "toolu_review", "review the change");
+        let mut reviewer = running_helper("agent-review", "review the change", "Read · src/lib.rs", 1, 3);
+        reviewer.tool_call_id = Some("toolu_review".to_string());
+        reviewer.model = Some("sample/one".to_string());
+        ui.set_subagent_progress(vec![reviewer]);
+        assert!(
+            ui.tool_cell.as_ref().and_then(|cell| cell.spawn_sidekick("toolu_review")).is_none(),
+            "the same model, on a road of its own"
+        );
+
+        announce_agent(&mut ui, &ids, "toolu_quick", "implement the rule");
+        let finished = json!({
+            "status": "completed",
+            "subagentType": "general-purpose",
+            "result": "Done.",
+            "sidekick": {"model": "sample/one", "effort": "low"},
+        })
+        .to_string();
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("toolu_quick".to_string()),
+            is_error: false,
+            body: format_tool_result_from_raw("Agent", &finished, false),
+        });
+        assert_eq!(ui.turn_tally.roles, vec!["sidekick sample/one".to_string()]);
+    }
+
     /// A read and a delegation announced in one batch must both survive: the
     /// viewport has one live slot, and whichever took it used to close the
     /// other as failed. The delegation keeps the slot because its helper runs

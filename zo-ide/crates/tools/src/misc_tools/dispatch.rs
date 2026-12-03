@@ -1263,6 +1263,14 @@ mod tests {
         routed.route_source = Some("auto".to_string());
         routed.route_reason = Some("role=implementation".to_string());
         assert_eq!(super::super::agent_tools::sidekick_ran_on(&routed), None);
+        // A helper started in the background says so at once, on its receipt
+        // (review t-147804, 11).
+        let receipt = |manifest| -> serde_json::Value {
+            serde_json::from_str(&super::super::running_background_agent_result(manifest, None).expect("receipt"))
+                .expect("a receipt is JSON")
+        };
+        assert_eq!(receipt(&manifest)["sidekick"], json!({"model": "gemini-3-flash", "effort": "high"}));
+        assert!(receipt(&routed).get("sidekick").is_none());
     }
 
     #[test]

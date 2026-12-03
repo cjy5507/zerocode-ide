@@ -3516,6 +3516,17 @@ mod tests {
         assert_eq!(step.target, "robie · sidekick sample/helper low");
     }
 
+    /// A detached spawn on the sidekick names it on its receipt's last line,
+    /// and the receipt is still no answer of the helper's (review t-147804,
+    /// 11).
+    #[test]
+    fn a_detached_spawns_receipt_names_the_sidekick_and_is_no_answer() {
+        let raw = r#"{"status":"running","subagentType":"worker","sidekick":{"model":"sample/helper","effort":"low"}}"#;
+        let text = super::body_text(&format_tool_result_from_raw("Agent", raw, false));
+        assert!(text.ends_with("\nsidekick sample/helper low"), "{text}");
+        assert!(super::completed_preview(&text).is_none(), "{text}");
+    }
+
     /// An `Advisor` call says the role and the advisor model, and while it
     /// runs that it reads the conversation; once done, its advice hangs
     /// under it, not the envelope it came in (v2 PR 5).
