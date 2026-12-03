@@ -1251,6 +1251,15 @@ impl<W: Write> Painter<W> {
                 // Prose keeps the reading width it was wrapped to, however
                 // wide the screen became.
                 let width = line.measure.map_or(screen, |measure| screen.min(usize::from(measure)));
+                // A row laid out to fill a wider screen gives up its filler,
+                // not a row (12-03: a rule and a turn's end folded in two).
+                let fitted;
+                let line = if line.fill && line.width() > width {
+                    fitted = fit_to(line, width);
+                    &fitted
+                } else {
+                    line
+                };
                 if line.width() <= width {
                     vec![line.clone()]
                 } else {
@@ -1629,6 +1638,47 @@ fn probe_paint(index: usize, skipped: bool, payload: &str) {
 pub(super) fn cup(out: &mut String, col: u16, row: u16) {
     use std::fmt::Write as _;
     let _ = write!(out, "\u{1b}[{};{}H", row + 1, col + 1);
+}
+
+/// A row laid out to fill a wider screen ([`Line::fill`]), fitted to `width`
+/// on one row. Its filler — its widest span of one character repeated, a
+/// space or a rule's `─`, two columns or more — gives up the columns the row
+/// is over by, down to one; if that is not enough, the longer side of the
+/// filler gives up the rest (a long target before a result, the actions
+/// after a turn's verdict), and what is still over is cut at the edge. A
+/// row with no filler is cut at the edge, as its producer cuts it.
+fn fit_to(line: &Line, width: usize) -> Line {
+    let filler = line
+        .spans
+        .iter()
+        .enumerate()
+        .filter_map(|(index, span)| {
+            let glyph = span.text.chars().next()?;
+            let repeated = matches!(glyph, ' ' | '─') && span.text.chars().all(|ch| ch == glyph);
+            (repeated && span.width() >= 2).then_some((index, glyph, span.width()))
+        })
+        .max_by_key(|&(_, _, columns)| columns);
+    let Some((index, glyph, columns)) = filler else {
+        return line.clone().truncated(width);
+    };
+    let mut fitted = line.clone();
+    let keep = columns.saturating_sub(line.width().saturating_sub(width)).max(1);
+    fitted.spans[index].text = glyph.to_string().repeat(keep);
+    let over = fitted.width().saturating_sub(width);
+    if over > 0 {
+        let after = Line::new(fitted.spans.split_off(index + 1));
+        let filler = fitted.spans.split_off(index);
+        let before = Line::new(std::mem::take(&mut fitted.spans));
+        let (before, after) = if before.width() >= after.width() {
+            let keep = before.width().saturating_sub(over);
+            (before.truncated(keep), after)
+        } else {
+            let keep = after.width().saturating_sub(over);
+            (before, after.truncated(keep))
+        };
+        fitted.spans = before.spans.into_iter().chain(filler).chain(after.spans).collect();
+    }
+    fitted.truncated(width)
 }
 
 /// Whether `bytes` take the terminal's cursor anywhere other than along the
@@ -2307,6 +2357,30 @@ mod tests {
         assert_eq!(painter.known_above, 3, "and to three rows at twenty");
         assert!(frame.contains(&"a".repeat(20)), "{frame:?}");
         assert!(!frame.contains(&"a".repeat(21)), "a row wider than the screen:\n{frame:?}");
+    }
+
+    /// A row laid out to fill a wider screen that its padding cannot bring
+    /// down to the new width cuts its longer side — the target before a
+    /// result, the actions after a verdict — and keeps the shorter whole; a
+    /// row with no padding is cut at the edge. None takes a second row (12-03).
+    #[test]
+    fn a_fill_row_the_padding_cannot_fit_is_cut_not_folded() {
+        use crate::tui::ansi::{Line, Span};
+        let mut row = Line::new(vec![Span::raw("Run(a very long command line)"), Span::raw("   "), Span::raw("3 lines")]);
+        row.fill = true;
+        let fitted = super::fit_to(&row, 20);
+        assert_eq!(fitted.plain(), "Run(a very … 3 lines");
+        assert_eq!(fitted.width(), 20);
+        // The actions after a verdict are the longer side: they give up the
+        // columns, and the verdict stays whole.
+        let mut end = Line::new(vec![Span::raw("✓ Done in 5s"), Span::raw("      "), Span::raw("ctrl+o to expand · /find")]);
+        end.fill = true;
+        assert_eq!(super::fit_to(&end, 30).plain(), "✓ Done in 5s ctrl+o to expand…");
+        // Too narrow even for the shorter side: cut at the edge.
+        assert_eq!(super::fit_to(&end, 8).plain(), "✓ Done …");
+        let mut done = Line::new(vec![Span::raw("Done in 5s · verified by a long check")]);
+        done.fill = true;
+        assert_eq!(super::fit_to(&done, 20).plain(), "Done in 5s · verifi…");
     }
 
     /// The head is on the floor from its first frame, so the DSR/size

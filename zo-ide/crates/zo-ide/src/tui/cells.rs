@@ -118,7 +118,7 @@ fn prefixed_marking(
     let pane_content = width.saturating_sub(prefix.width()).max(1);
     // Prose is no wider than the reading width; `None` is the pane's width.
     let measure = measure.filter(|measure| *measure < width);
-    let prose_content = measure.map_or(pane_content, |measure| measure.saturating_sub(prefix.width()).max(1));
+    let prose_content = prose_columns(width, measure, prefix);
     let look = super::style::current();
     let flush_code = look.flush_code;
     // A code block stands on a band of its own — a tint, never a border's
@@ -175,6 +175,7 @@ fn prefixed_marking(
             };
             let origin = origin.get_or_insert_with(|| {
                 let mut origin = origin_line(line, &marker, &prefix.subsequent, &hanging);
+                origin.fill = line.fill;
                 if !wraps_at_the_pane {
                     origin.measure = measure.and_then(|measure| u16::try_from(measure).ok());
                 }
@@ -186,6 +187,13 @@ fn prefixed_marking(
         }
     }
     (out, first && !marker_pending)
+}
+
+/// The columns a prose line's text gets in a cell `width` wide under
+/// `prefix`: the reading width `measure` when it is narrower than the pane,
+/// else the pane — the prefix taken off.
+fn prose_columns(width: usize, measure: Option<usize>, prefix: &Prefix) -> usize {
+    measure.filter(|measure| *measure < width).unwrap_or(width).saturating_sub(prefix.width()).max(1)
 }
 
 /// The logical line a cell's rows were wrapped from, as the ring keeps it:
@@ -507,7 +515,10 @@ fn proposed_plan_cell_for_palette(
     for line in body {
         let mut spans = vec![Span::raw("  ")];
         spans.extend(line.spans);
-        out.push(Line::new(spans));
+        // A rule laid out to fill the plan's width keeps saying so.
+        let mut row = Line::new(spans);
+        row.fill = line.fill;
+        out.push(row);
     }
 
     out.push(Line::empty());
@@ -1519,7 +1530,9 @@ impl MarkdownStream {
     /// 원문 **조각** 하나를 표시 행으로. `first` 는 `• ` 마커가 아직 안 나갔다는
     /// 뜻이다.
     fn segment(&self, source: &str, first: bool) -> Segment {
-        let mut md = markdown::render_segment(source, Some(self.content_width()));
+        let measure = super::style::current().prose_width;
+        let prose = prose_columns(self.width, measure, &self.prefix());
+        let mut md = markdown::render_segment(source, Some(self.content_width()), Some(prose));
         if let Some(style) = self.style {
             md = md.into_iter().map(|line| line.patched(style)).collect();
         }
@@ -1531,7 +1544,6 @@ impl MarkdownStream {
             .rposition(|line| !line.plain().trim().is_empty())
             .map_or(0, |at| at + 1);
         let trailing = md.split_off(keep);
-        let measure = super::style::current().prose_width;
         let (lines, marker) = prefixed_marking(&md, self.width, measure, &self.prefix(), first);
         let (pad, _) =
             prefixed_marking(&trailing, self.width, measure, &self.prefix(), first && !marker);
@@ -1845,9 +1857,10 @@ fn close_unfinished_inline_spans(pending: &str) -> std::borrow::Cow<'_, str> {
 
 /// Whether `text` (after trimming outer whitespace) consists solely of raw
 /// markdown opener/rule marks (`` ` ``, `~`, or `-*_=` with whitespace) so an
-/// unfinished line should wait for real content before drawing.
+/// unfinished line should wait for real content before drawing. A quote's
+/// `>` marks are no content either: `> ---` waits as `---` does.
 fn is_bare_markup(text: &str) -> bool {
-    let trimmed = text.trim();
+    let trimmed = text.trim().trim_start_matches(|ch: char| ch == '>' || ch.is_whitespace());
     if trimmed.is_empty() {
         return false;
     }
@@ -1896,9 +1909,9 @@ mod tests {
     /// code token is wider than a narrow split pane stood as one row, twenty
     /// blank rows, then the token. The bullet's rows must be contiguous.
     /// The marks look: the person's words stand on their band with no
-    /// untinted row before it, prose wraps at the reading width and says so
-    /// to a later rewrap, and a code row keeps the pane's width on a band of
-    /// its own.
+    /// untinted row before it, prose wraps at the reading width set in
+    /// `maxProseWidth` and says so to a later rewrap, and a code row keeps the
+    /// pane's width on a band of its own.
     #[test]
     fn the_marks_look_bands_the_persons_words_and_measures_prose() {
         use crate::tui::palette::{ColorLevel, TerminalPalette};
@@ -1908,7 +1921,10 @@ mod tests {
         )) {
             return;
         }
-        crate::tui::style::init(&crate::preferences::Preferences::default());
+        crate::tui::style::init(&crate::preferences::Preferences {
+            max_prose_width: Some(100),
+            ..crate::preferences::Preferences::default()
+        });
         let dark = TerminalPalette::new((255, 255, 255), (10, 10, 10), ColorLevel::TrueColor);
 
         let cell = super::user_cell_for_palette("fix the parser", 201, Some(dark));
@@ -2320,6 +2336,21 @@ mod tests {
 
     fn plain_tail(stream: &MarkdownStream) -> Vec<String> {
         stream.tail().iter().map(Line::plain).collect()
+    }
+
+    /// An unfinished `> ---` waits for its newline, as a bare `---` does: the
+    /// line may yet become words, and as a rule it now runs across the prose
+    /// column instead of twelve columns (12-03 review).
+    #[test]
+    fn an_unfinished_quoted_rule_waits_for_its_newline() {
+        for unfinished in ["> ---", "> > ---", ">---"] {
+            let mut stream = MarkdownStream::answer(80).showing_unfinished(true);
+            stream.push("Before the quote.\n\n");
+            stream.push(unfinished);
+            stream.refresh_unfinished();
+            let tail = plain_tail(&stream);
+            assert!(tail.iter().all(|row| !row.contains('─')), "{unfinished:?}: {tail:#?}");
+        }
     }
 
     /// A stream asked to shows its line from the first word, wrapped as the
@@ -3339,6 +3370,50 @@ mod answer_cell_tests {
             "{} rendered rows are still held for an answer whose rows all went out",
             stream.rendered.len()
         );
+    }
+
+    /// The rows of a finished answer of `source` in a pane `width` wide.
+    fn answer_rows(source: &str, width: usize) -> Vec<Line> {
+        let mut stream = MarkdownStream::answer(width);
+        stream.push(source);
+        let start = Instant::now();
+        let mut rows = Vec::new();
+        for step in 0..64 {
+            rows.extend(stream.tick(start + Duration::from_millis(step)));
+        }
+        rows.extend(stream.finish());
+        rows
+    }
+
+    fn rule_row(rows: &[Line]) -> &Line {
+        rows.iter().find(|row| row.plain().contains('─')).expect("the rule's row")
+    }
+
+    /// A markdown rule (`---`) runs across the column the answer's prose
+    /// wraps to — here the pane, with no reading width — on one row (안 2,
+    /// 12-03); it was twelve columns wherever the prose ended.
+    #[test]
+    fn a_rule_runs_across_the_answers_prose_column() {
+        let rows = answer_rows("Before.\n\n---\n\nAfter.\n", 120);
+        let rule = rule_row(&rows);
+        assert_eq!(rule.plain(), format!("  {}", "─".repeat(118)), "{rows:#?}");
+        assert_eq!(rows.iter().filter(|row| row.plain().contains('─')).count(), 1, "one row: {rows:#?}");
+    }
+
+    /// Under a reading width set in `maxProseWidth` the rule ends where the
+    /// prose does, not at the pane's edge.
+    #[test]
+    fn a_rule_ends_at_the_reading_width_set_in_max_prose_width() {
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
+        if !crate::tui::style::in_fresh_run(&format!("{module}::a_rule_ends_at_the_reading_width_set_in_max_prose_width")) {
+            return;
+        }
+        crate::tui::style::init(&crate::preferences::Preferences {
+            max_prose_width: Some(60),
+            ..crate::preferences::Preferences::default()
+        });
+        let rows = answer_rows("Before.\n\n---\n\nAfter.\n", 200);
+        assert_eq!(rule_row(&rows).plain(), format!("  {}", "─".repeat(58)), "{rows:#?}");
     }
 }
 

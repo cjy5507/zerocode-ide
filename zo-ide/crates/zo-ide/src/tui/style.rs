@@ -62,8 +62,10 @@ impl ConversationView {
     }
 }
 
-/// The widest prose and tool rows are drawn when `maxProseWidth` says nothing.
-pub const DEFAULT_PROSE_WIDTH: usize = 100;
+/// The start page's column when `maxProseWidth` says nothing: the window's
+/// new-conversation page stands in a centred column (2026-11-10), however
+/// wide the conversation's prose runs.
+pub const START_COLUMN: usize = 100;
 
 /// The layouts and switches, fixed for the process.
 ///
@@ -88,8 +90,13 @@ pub struct Look {
     /// How a finished turn stands when the session opens; `ctrl+o` turns it.
     pub view: ConversationView,
     /// The widest prose and tool rows are drawn, or `None` for the pane's
-    /// width. Tables, code and command output keep the pane's width.
+    /// width — what they take unless `maxProseWidth` names a width. Tables,
+    /// code and command output keep the pane's width.
     pub prose_width: Option<usize>,
+    /// The start page's column, centred where the field may stand in:
+    /// `maxProseWidth` when it names a width, else [`START_COLUMN`]; `None`
+    /// (`maxProseWidth: 0`) for the pane's width.
+    pub start_column: Option<usize>,
     /// A finished thinking block stands as one row — how long it took and
     /// what it was about — until `/thinking` asks for it whole, when
     /// `showThinking` says nothing.
@@ -110,7 +117,7 @@ impl Look {
     /// The interactive front's look, as zo's settings set it.
     #[must_use]
     pub fn chosen(preferences: &Preferences) -> Self {
-        let prose_width = preferences.max_prose_width.unwrap_or(DEFAULT_PROSE_WIDTH);
+        let start_column = preferences.max_prose_width.unwrap_or(START_COLUMN);
         Self {
             flush_code: preferences.code_blocks_flush.unwrap_or(false),
             reduce_motion: preferences.reduce_motion.unwrap_or(false),
@@ -120,7 +127,8 @@ impl Look {
                 .as_deref()
                 .and_then(ConversationView::parse)
                 .unwrap_or(ConversationView::Turns),
-            prose_width: (prose_width > 0).then_some(prose_width),
+            prose_width: preferences.max_prose_width.filter(|width| *width > 0),
+            start_column: (start_column > 0).then_some(start_column),
             thinking_line: preferences.show_thinking.is_none(),
         }
     }
@@ -242,9 +250,14 @@ mod tests {
         let marks = Look::chosen(&Preferences::default());
         assert!(marks.start_page);
         assert_eq!(marks.view, ConversationView::Turns);
-        assert_eq!(marks.prose_width, Some(super::DEFAULT_PROSE_WIDTH));
-        assert_eq!(marks.reading_width(201), 100);
-        assert_eq!(marks.reading_width(80), 80);
+        assert_eq!(marks.prose_width, None, "prose takes the pane unless maxProseWidth names a width");
+        assert_eq!(marks.reading_width(201), 201);
+        let capped = Look::chosen(&Preferences { max_prose_width: Some(100), ..Preferences::default() });
+        assert_eq!(capped.prose_width, Some(100), "a width set in maxProseWidth is the reading width");
+        assert_eq!(capped.reading_width(201), 100);
+        assert_eq!(capped.reading_width(80), 80);
+        assert_eq!(marks.start_column, Some(super::START_COLUMN), "the start page keeps its centred column");
+        assert_eq!(capped.start_column, Some(100));
         assert!(marks.thinking_line);
         let asked = Preferences { show_thinking: Some(true), ..Preferences::default() };
         assert!(!Look::chosen(&asked).thinking_line, "an explicit showThinking keeps the whole block");
@@ -260,6 +273,7 @@ mod tests {
         assert_eq!(look.view, ConversationView::Full);
         assert_eq!(look.prose_width, None);
         assert_eq!(look.reading_width(201), 201);
+        assert_eq!(look.start_column, None, "maxProseWidth 0 gives the start page the pane");
     }
 
     #[test]

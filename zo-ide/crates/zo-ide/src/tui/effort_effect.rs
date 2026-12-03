@@ -403,6 +403,7 @@ fn clip_line(line: Line, width: usize) -> Line {
         code: false,
         wide: false,
         measure: None,
+        fill: false,
     }
 }
 

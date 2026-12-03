@@ -1922,7 +1922,10 @@ fn tool_row(glyph: Span, verb: &str, target: Vec<Span>, result: Vec<Span>, width
         spans.push(Span::raw(" ".repeat(width.saturating_sub(used + result_width).max(1))));
         spans.extend(result);
     }
-    Line::new(spans).truncated(width)
+    // Laid out for `width`: a narrower screen takes its padding, not a row.
+    let mut row = Line::new(spans).truncated(width);
+    row.fill = true;
+    row
 }
 
 /// The columns a row leaves its target: the width less the glyph, the verb

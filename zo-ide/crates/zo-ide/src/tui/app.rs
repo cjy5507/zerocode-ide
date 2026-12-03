@@ -1445,7 +1445,10 @@ fn turn_outcome_line(
     // If every call was refused, the transcript can explain why, but this
     // turn has no work to find, diff or rewind.
     let actions = if not_run > 0 && not_run == tally.calls { &[] } else { actions };
-    fit_end_actions(spans, width, actions, full_view_checks.is_none(), tally.calls)
+    let mut row = fit_end_actions(spans, width, actions, full_view_checks.is_none(), tally.calls);
+    // Laid out for `width`: a narrower screen takes its padding, not a row.
+    row.fill = true;
+    row
 }
 
 /// Reserve the left-hand verdict before fitting the view hint and shortcuts.
@@ -10034,11 +10037,11 @@ mod tests {
         assert!(history(&failed).iter().any(|s| s.contains("failed")) && failed.turn_tally.calls == 1, "{:#?}", failed.active_cell(80).0);
     }
 
-    /// Under the marks look prose keeps to the reading width — 100 columns.
-    /// A finished step's row in the viewport is cut, not wrapped, and it is
-    /// cut at the pane's edge: on a pane of 200 a command of 150 columns is
-    /// shown whole. It was cut at 100 with half the pane empty ("글이
-    /// 짤리는 현상", 2026-11-12).
+    /// With a reading width of 100 columns set (`maxProseWidth: 100`) prose
+    /// keeps to it. A finished step's row in the viewport is cut, not wrapped,
+    /// and it is cut at the pane's edge: on a pane of 200 a command of 150
+    /// columns is shown whole. It was cut at 100 with half the pane empty
+    /// ("글이 짤리는 현상", 2026-11-12).
     #[test]
     fn the_marks_look_cuts_a_live_steps_row_at_the_panes_edge() {
         use runtime::message_stream::types::ToolResultBody;
@@ -10048,8 +10051,11 @@ mod tests {
         )) {
             return;
         }
-        super::super::style::init(&crate::preferences::Preferences::default());
-        assert_eq!(super::super::style::current().reading_width(200), super::super::style::DEFAULT_PROSE_WIDTH);
+        super::super::style::init(&crate::preferences::Preferences {
+            max_prose_width: Some(100),
+            ..crate::preferences::Preferences::default()
+        });
+        assert_eq!(super::super::style::current().reading_width(200), 100);
         let mut ui = test_ui();
         ui.view = super::super::style::ConversationView::Turns;
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
@@ -13011,7 +13017,8 @@ mod tests {
             assert!(codes.iter().any(|code| code == slot) && !codes.iter().any(|code| code == "38"), "{count}: {codes:?}");
         }
         // The checks that passed ride on the left, the conversation actions on
-        // the right, and the row is no wider than the reading width.
+        // the right, and the row runs to the pane's edge: there is no reading
+        // width unless `maxProseWidth` names one.
         let actions = ["/find", "/diff", "/rewind"];
         let checks = ["cargo test parser".to_string()];
         let compact = |width| turn_separator(width, 5, 0, TurnEndKind::Completed, &tally, &actions, None).plain();
@@ -13020,7 +13027,7 @@ mod tests {
         let short = compact(44);
         assert!(short.starts_with("✓ Done in 5s · 3 steps · +1 -1") && short.ends_with("ctrl+o"), "{short}");
         let row = turn_separator(201, 5, 0, TurnEndKind::Completed, &tally, &actions, Some(&checks));
-        assert_eq!(row.width(), super::super::style::DEFAULT_PROSE_WIDTH);
+        assert_eq!(row.width(), 201);
         let plain = row.plain();
         assert!(
             plain.starts_with("✓ Done in 5s · 3 steps · +1 -1 · verified by cargo test parser  "),
@@ -13032,6 +13039,119 @@ mod tests {
             turn_separator(44, 5, 0, TurnEndKind::Completed, &tally, &actions, Some(&[])).plain(),
             "✓ Done in 5s · 3 steps · +1 -1"
         );
+    }
+
+    /// A turn finished on a pane of 214 columns, then the pane shrinks to 120
+    /// (12-03, `reports/zo-width-1203/cap/shrink.py`). The rule, a tool row as
+    /// the full view draws it and the turn's end row were laid out to fill 214
+    /// columns; rebuilt at 120 each stands on one row, as a turn drawn at 120
+    /// lays it out — the rule as long as the row, the padding before a result
+    /// or the actions given up. They folded onto a second row each, so a turn
+    /// grew by a row for each of them. Prose still wraps again at 120.
+    #[test]
+    fn rows_laid_out_to_fill_the_pane_keep_one_row_when_it_shrinks() {
+        use super::super::tools::{Explored, Outcome, ToolCall, ToolGroup, ToolKind};
+        use super::{turn_separator, TurnEndKind, TurnTally};
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
+        if !super::super::style::in_fresh_run(&format!(
+            "{module}::rows_laid_out_to_fill_the_pane_keep_one_row_when_it_shrinks"
+        )) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let prose = "word ".repeat(30);
+        let mut stream = super::super::cells::MarkdownStream::answer(214);
+        stream.push(&format!("{}\n\n---\n\nAfter the rule.\n", prose.trim_end()));
+        let start = std::time::Instant::now();
+        let mut rows = Vec::new();
+        for step in 0..64 {
+            rows.extend(stream.tick(start + Duration::from_millis(step)));
+        }
+        rows.extend(stream.finish());
+        let mut read = ToolGroup::new(ToolCall::new(
+            "a".to_string(),
+            ToolKind::Explore(vec![Explored::Read { name: "src/app.py".to_string() }]),
+        ));
+        let finished = Outcome { ok: true, declined: false, not_run: false, output: "line\n".repeat(12), stderr: String::new(), change: None, exit_code: None };
+        assert!(read.complete("a", finished));
+        rows.extend(read.lines(214, Duration::ZERO));
+        let tally = TurnTally { calls: 3, added: 1, removed: 1, ..TurnTally::default() };
+        rows.push(Line::empty());
+        rows.push(turn_separator(214, 5, 0, TurnEndKind::Completed, &tally, &["/find", "/diff", "/rewind"], None));
+
+        let shown = shrunk(&rows, 214, 120);
+        let rules: Vec<&String> = shown.iter().filter(|row| !row.trim().is_empty() && row.trim().chars().all(|ch| ch == '─')).collect();
+        assert_eq!(rules.len(), 1, "the rule stands on one row: {shown:#?}");
+        assert_eq!(rules[0].chars().count(), 120, "{shown:#?}");
+        let read_row = shown.iter().find(|row| row.contains("Read(src/app.py)")).expect("the tool row");
+        assert!(read_row.ends_with("12 lines") && read_row.chars().count() == 120, "its result at the new edge: {shown:#?}");
+        let end = shown.iter().find(|row| row.contains("Done in 5s")).expect("the end row");
+        assert!(end.ends_with("/rewind") && end.chars().count() == 120, "the actions on the row: {shown:#?}");
+        assert_eq!(shown.iter().filter(|row| row.contains("word")).count(), 2, "prose wraps again at 120: {shown:#?}");
+    }
+
+    /// `rows` laid out on a pane `from` columns wide, then the pane shrunk to
+    /// `to`: the rows a terminal `to` columns wide then shows, each trimmed.
+    fn shrunk(rows: &[Line], from: u16, to: u16) -> Vec<String> {
+        use crate::tui::test_screen::{Glyph, TestScreen};
+        let mut painter = super::super::painter::Painter::new(Vec::new(), from, 40, 1, false);
+        painter.set_height(1);
+        painter.insert_history(rows);
+        let _ = painter.take_frame();
+        painter.resize(to, 40);
+        let mut screen = TestScreen::new(to, 40);
+        screen.feed(&painter.take_frame());
+        (0..screen.rows())
+            .map(|row| {
+                let text: String = screen
+                    .looks(row)
+                    .iter()
+                    .filter_map(|(glyph, _)| match glyph {
+                        Glyph::Blank => Some(' '),
+                        Glyph::Narrow(ch) | Glyph::WideHead(ch) => Some(*ch),
+                        Glyph::WideTail => None,
+                    })
+                    .collect();
+                text.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    /// A proposed plan's rule keeps one row too when the pane shrinks
+    /// (12-03 review): the plan cell builds its rows anew from the
+    /// markdown's, and a row laid out to fill its width must stay marked so.
+    #[test]
+    fn a_proposed_plans_rule_keeps_one_row_when_the_pane_shrinks() {
+        let rows = super::super::cells::proposed_plan_cell("One.\n\n---\n\nTwo.", None, 214);
+        let shown = shrunk(&rows, 214, 120);
+        let rules: Vec<&String> = shown.iter().filter(|row| row.contains('─')).collect();
+        assert_eq!(rules.len(), 1, "the rule stands on one row: {shown:#?}");
+        assert!(rules[0].chars().count() <= 120, "{shown:#?}");
+        assert!(shown.iter().any(|row| row.contains("Two.")), "{shown:#?}");
+    }
+
+    /// The turn's end row shrunk past what its padding gives keeps its
+    /// verdict and stays one row (12-03 review): at 40 columns it folded in
+    /// two, at 44 the verdict was cut to `…` and the actions kept.
+    #[test]
+    fn a_turns_end_shrunk_past_its_padding_keeps_its_verdict_on_one_row() {
+        use super::{turn_separator, TurnEndKind, TurnTally};
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
+        if !super::super::style::in_fresh_run(&format!(
+            "{module}::a_turns_end_shrunk_past_its_padding_keeps_its_verdict_on_one_row"
+        )) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let tally = TurnTally { calls: 3, added: 1, removed: 1, ..TurnTally::default() };
+        let end = turn_separator(214, 5, 0, TurnEndKind::Completed, &tally, &["/find", "/diff", "/rewind"], None);
+        for narrow in [44_u16, 40] {
+            let shown = shrunk(std::slice::from_ref(&end), 214, narrow);
+            let rows: Vec<&String> = shown.iter().filter(|row| !row.trim().is_empty()).collect();
+            assert_eq!(rows.len(), 1, "{narrow} columns: {shown:#?}");
+            assert!(rows[0].starts_with("✓ Done in 5s · 3 steps · +1 -1 ctrl+o"), "{narrow} columns: {shown:#?}");
+            assert!(rows[0].chars().count() <= usize::from(narrow), "{narrow} columns: {shown:#?}");
+        }
     }
 
     #[test]

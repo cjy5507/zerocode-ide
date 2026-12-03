@@ -11,6 +11,6 @@
   [2m───────  ───────  ─────────
    delta    4444     ok
 
-[1m[38;5;2;49m✓ [22m[2m[2m[39;49mDone in {ELAPSED}[22m                                                                 [1m/find[22m[2m[2m · [22m[1m/diff[22m[2m[2m · [22m[1m/rewind
+[1m[38;5;2;49m✓ [22m[2m[2m[39;49mDone in {ELAPSED}[22m                                                                                     [1m/find[22m[2m[2m · [22m[1m/diff[22m[2m[2m · [22m[1m/rewind
 
 [1m[2m> [22m[22m/exit

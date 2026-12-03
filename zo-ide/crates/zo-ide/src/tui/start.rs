@@ -129,7 +129,7 @@ impl StartPage {
     }
 
     /// The page's column in a pane `width` wide: where it starts and how wide
-    /// it is. An inset column is the reading width, centred; otherwise the
+    /// it is. An inset column is the look's start column, centred; otherwise the
     /// field keeps the pane's left edge and whole width, as the window reads
     /// it there.
     #[must_use]
@@ -137,7 +137,7 @@ impl StartPage {
         if !self.inset {
             return (0, width);
         }
-        let column = super::style::current().reading_width(width);
+        let column = super::style::current().start_column.map_or(width, |cap| width.min(cap));
         ((width - column) / 2, column)
     }
 }
