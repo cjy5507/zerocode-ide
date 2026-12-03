@@ -1981,22 +1981,6 @@ fn the_judgment_cache_sends_nothing_and_rises_on_the_memos_own_comparison() {
             .mode_of(Some(&json!("auto")))
             .applies_with(true)
     );
-    // The door asks the memo after its own four questions and before it
-    // counts — held as a statement order in the door's source.
-    let door = include_str!("door.rs");
-    let passing = &door[door
-        .find("pub fn pass_remembering(")
-        .expect("the memo road")..];
-    let asked = passing
-        .find("let cleared = ask(&asking)?;")
-        .expect("the four questions");
-    let looked = passing
-        .find("memo::recall(memo.path, &key)")
-        .expect("the lookup");
-    let counted = passing
-        .find("take_a_place(settings, requests)")
-        .expect("the count");
-    assert!(asked < looked && looked < counted, "{passing}");
 }
 
 /// The patch review seat (t-6203) asks four Noul questions of a patch an edit

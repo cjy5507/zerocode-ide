@@ -1649,6 +1649,28 @@ fn a_memo_hit_passes_the_door_and_takes_no_place_only_when_it_may_answer() {
     );
 }
 
+/// The door asks the memo after its own four questions and before it counts
+/// — held as a statement order in the door's source. The pane guards' memo
+/// still passes this road; the order was held under the judgment cache seat's
+/// test until that seat left the table (t-146298).
+#[test]
+fn the_memo_road_asks_the_four_questions_then_the_memo_then_counts() {
+    let door = include_str!("../door.rs");
+    let passing = &door[door
+        .find("pub fn pass_remembering(")
+        .expect("the memo road")..];
+    let asked = passing
+        .find("let cleared = ask(&asking)?;")
+        .expect("the four questions");
+    let looked = passing
+        .find("memo::recall(memo.path, &key)")
+        .expect("the lookup");
+    let counted = passing
+        .find("take_a_place(settings, requests)")
+        .expect("the count");
+    assert!(asked < looked && looked < counted, "{passing}");
+}
+
 /// A refusal the door gives again until something outside the asker changes
 /// says how long at the longest (t-106308): a full day until the day ends,
 /// a full hour, a missing key, a folder not consented and the switch off
