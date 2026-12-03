@@ -1359,7 +1359,8 @@ mod tests {
         let today = lineup(&[easy, hard, other]);
         // Every agent whose command line takes an effort (review P3-2): a
         // row of any of them that nobody wrote carries no effort — and with
-        // no lineup read there is no such row at all (t-125871).
+        // no lineup read there is no such row at all (t-125871), but where
+        // the agent's catalog row names its own default model (t-148144).
         let agents: Vec<&str> = crate::agent::AGENT_SPECS
             .iter()
             .map(|spec| spec.id)
@@ -1368,13 +1369,13 @@ mod tests {
         assert!(agents.len() > 1, "{agents:?}");
         for agent in agents {
             let bare = rows(&Value::Null, agent, Some(&today), None, NOW).unwrap();
-            assert!(
-                rows(&Value::Null, agent, None, None, NOW)
-                    .unwrap()
-                    .is_empty(),
-                "{agent}"
+            let unread = rows(&Value::Null, agent, None, None, NOW).unwrap();
+            assert_eq!(
+                unread.is_empty(),
+                crate::orchestration::default_model(agent).is_none(),
+                "{agent}: {unread:?}"
             );
-            for at in &bare {
+            for at in bare.iter().chain(&unread) {
                 assert_eq!(
                     (
                         at.effort.as_deref(),
@@ -1623,7 +1624,9 @@ mod tests {
     /// with no row at all — its CLI runs its own default — and with a list
     /// read, every row names a model of that list: a name typed into the
     /// code or a table beside it would show up here as one the list never
-    /// gave.
+    /// gave. The one name the code gives is the person's: antigravity's own
+    /// default in its catalog row (2026-12-04, t-148144), on rows that say
+    /// it is the agent's.
     #[test]
     fn no_row_names_a_model_the_list_or_the_person_did_not() {
         let today = lineup(&[
@@ -1631,6 +1634,15 @@ mod tests {
             m("example-hard-1", "second", &["hard"]),
             m("example-top-1", "top", &[]),
         ]);
+        let owners: Vec<&str> = crate::agent::AGENT_SPECS
+            .iter()
+            .map(|spec| spec.id)
+            .filter(|agent| crate::orchestration::default_model(agent).is_some())
+            .collect();
+        assert!(
+            owners.iter().all(|agent| *agent == "antigravity"),
+            "a model name typed into the catalog: {owners:?}"
+        );
         let agents: Vec<&str> = crate::agent::AGENT_SPECS
             .iter()
             .map(|spec| spec.id)
@@ -1638,16 +1650,21 @@ mod tests {
             .collect();
         assert!(agents.len() > 1, "{agents:?}");
         for agent in agents {
+            let own = crate::orchestration::default_model(agent);
+            let its_own =
+                |at: &Row| at.from == Source::Agent && own.is_some() && at.model.as_deref() == own;
             let bare = rows(&Value::Null, agent, None, None, NOW).unwrap();
             assert!(
-                bare.is_empty(),
+                bare.iter().all(its_own),
                 "{agent} names a model nobody listed: {bare:?}"
             );
             for at in rows(&Value::Null, agent, Some(&today), None, NOW).unwrap() {
                 assert!(
-                    at.model
-                        .as_deref()
-                        .is_some_and(|model| today.find(model).is_some()),
+                    its_own(&at)
+                        || at
+                            .model
+                            .as_deref()
+                            .is_some_and(|model| today.find(model).is_some()),
                     "{agent} {} runs {}, which the list does not hold",
                     at.difficulty,
                     at.model.as_deref().unwrap_or_default()
