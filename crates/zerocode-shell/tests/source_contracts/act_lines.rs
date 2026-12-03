@@ -28,7 +28,6 @@ const STALL: &str = include_str!("../../src/orchestration/stall_cause.rs");
 const SUMMON: &str = include_str!("../../src/orchestration/summon_choice.rs");
 const SUMMON_DIFFICULTY: &str = include_str!("../../src/orchestration/summon_difficulty.rs");
 const SUMMON_MODEL: &str = include_str!("../../src/orchestration/summon_model.rs");
-const BROWSER_READ: &str = include_str!("../../src/browser_read.rs");
 const WALKS: &str = include_str!("../../src/agent_tools_runtime.rs");
 const ERRAND: &str = include_str!("../../src/computer_use/errand.rs");
 const BRANCH: &str = include_str!("../../src/computer_use/errand/branch.rs");
@@ -126,13 +125,6 @@ const READS: &[(&str, &[(&str, &str)])] = &[
             ),
             (SUMMON_MODEL, "SUMMON_MODEL.acts_on("),
         ],
-    ),
-    (
-        "browser_read",
-        &[(
-            BROWSER_READ,
-            "crate::systemone::act_line(wire, &BROWSER_READ)",
-        )],
     ),
     (
         "notify",

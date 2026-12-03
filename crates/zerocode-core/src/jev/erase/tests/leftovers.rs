@@ -1,5 +1,5 @@
 //! What a deleted seat left outside its own ledger: its review cases, its memo
-//! rows and the judgment cache's rows that name it (t-88024).
+//! rows and the rows that name it in an old judgment cache file (t-88024).
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -15,9 +15,7 @@ use super::{
 use crate::jev::erase::shared_ledger_lock;
 use crate::jev::learning::Case;
 use crate::jev::learning::store::{MAX_CASES, Recorded, Store};
-use crate::jev::{
-    AGENT_TOOL, COMMAND_GUARD, JUDGMENT_CACHE, JevUse, NOTIFY, RECALL, STALL, builtin, door, memo,
-};
+use crate::jev::{AGENT_TOOL, COMMAND_GUARD, JevUse, NOTIFY, RECALL, STALL, builtin, door, memo};
 
 /// The word the sweep's mark is stored under, pinned as written.
 const LEFTOVERS_KEY: &str = "deletedLeftoversSwept";
@@ -31,8 +29,9 @@ fn memo_of(folder: &Path) -> PathBuf {
     folder.join(memo::MEMO_FILE)
 }
 
+/// The file the judgment cache seat kept, by the name it had (t-146298).
 fn cache_of(folder: &Path) -> PathBuf {
-    folder.join(JUDGMENT_CACHE.ledger)
+    folder.join("judgment-cache.jsonl")
 }
 
 /// A case file as the store names it, holding only what a sweep reads.
@@ -226,8 +225,8 @@ fn a_home_that_never_kept_them_gains_no_folder_and_no_lock() {
     assert!(names.is_empty(), "{names:?}");
 }
 
-/// The cache's own seat keeps a file of its own, and that goes. The memo does
-/// not go with it: the pane guards read it whatever the cache's seat says.
+/// The cache's old seat kept a file of its own, and that still goes. The memo
+/// does not go with it: the pane guards read it.
 #[test]
 fn deleting_the_cache_seat_leaves_the_memo_rows_of_the_other_seats() {
     let home = home();
@@ -237,7 +236,7 @@ fn deleting_the_cache_seat_leaves_the_memo_rows_of_the_other_seats() {
     plant_rows(&memo_of(&folder), row);
     plant_rows(&cache_of(&folder), row);
 
-    forget_seat(&settings, JUDGMENT_CACHE.id).expect("the records go");
+    forget_seat(&settings, "judgment_cache").expect("the records go");
 
     assert_eq!(fs::read(memo_of(&folder)).unwrap(), row);
     assert!(!cache_of(&folder).exists());

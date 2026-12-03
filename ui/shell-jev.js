@@ -388,8 +388,7 @@ function jevLineWords(line) {
  * seat's `away`, the summons' and the mention ranking's `not_offered`, the
  * summons' `pinned`, recall's `no_note_touched`, routing's `unanswered`, the
  * file pick's `no_file_edited`, the claim check's `not_model_comparison`,
- * the mail triage's `superseded` and `unhandled`, t-9471, the tool text
- * guard's `ignored`) — and why a feature's record draws no confidence bar to
+ * the tool text guard's `ignored`) — and why a feature's record draws no confidence bar to
  * act from
  * (`calibration.reason`, the core's `threshold::NoLine::token`). What each
  * means to a person is said once here (t-9935); `jevReasonWords` reads it. */
@@ -413,8 +412,6 @@ const JEV_REASONS = Object.freeze({
   one_colour: { key: "jev.reason.oneColour", word: "확신도로 답이 나뉘지 않음" },
   non_monotone: { key: "jev.reason.nonMonotone", word: "확신도가 높은 답이 더 자주 틀림" },
   no_lift: { key: "jev.reason.noLift", word: "기준을 그어도 정확도가 거의 같음" },
-  superseded: { key: "jev.reason.superseded", word: "새 편지가 대신함" },
-  unhandled: { key: "jev.reason.unhandled", word: "코디네이터 행동이 모자람" },
 });
 
 /* A reason in words: this table's, else — a record that drew no bar because
@@ -5051,7 +5048,7 @@ function buildJevBuiltinQuestions() {
     return group;
   }));
   const legacy = el("jev-builtin-legacy");
-  legacy.hidden = !definition.canEditPrompt || (!definition.dynamic && !el("jev-builtin-question").value && !el("jev-builtin-criteria").value);
+  legacy.hidden = !definition.dynamic && !el("jev-builtin-question").value && !el("jev-builtin-criteria").value;
   legacy.open = !legacy.hidden;
   const form = el("jev-builtin-form");
   const preview = jevInputPreview(form, () => {
@@ -5134,7 +5131,7 @@ function paintJevBuiltinEditor() {
     button.tabIndex = checked ? 0 : -1;
   }
   for (const id of ["name", "question", "criteria"]) {
-    el(`jev-builtin-${id}`).disabled = !ready || editor.busy || (id !== "name" && !editor.definition.canEditPrompt);
+    el(`jev-builtin-${id}`).disabled = !ready || editor.busy;
   }
   for (const control of el("jev-builtin-questions").querySelectorAll("textarea, select")) control.disabled = !ready || editor.busy;
   el("jev-builtin-form").setAttribute("aria-busy", String(!ready || editor.busy));
@@ -5181,11 +5178,9 @@ async function openJevBuiltinEditor(id, opener) {
       input.maxLength = cap;
     }
     buildJevBuiltinQuestions();
-    el("jev-builtin-help").textContent = !definition.canEditPrompt
-      ? t("jev.builtin.noQuestion", "받은 답을 재사용하는 기능으로, 모델에 보내는 판단 질문은 없습니다. 이름과 사용 방식을 바꾸거나 삭제할 수 있습니다.")
-      : definition.dynamic
-        ? t("jev.builtin.dynamic", "작업마다 전달되는 질문을 사용합니다. 여기에 적은 질문·기준을 공통 판단 지침으로 적용하며, 비워 두면 작업의 질문을 따릅니다.")
-        : t("jev.question.help", "실제로 보내는 문항과 유형별 보기입니다. 바꾼 내용은 해당 문항에만 적용되며, 기본값 불러오기로 원래 질문과 보기를 복원할 수 있습니다.");
+    el("jev-builtin-help").textContent = definition.dynamic
+      ? t("jev.builtin.dynamic", "작업마다 전달되는 질문을 사용합니다. 여기에 적은 질문·기준을 공통 판단 지침으로 적용하며, 비워 두면 작업의 질문을 따릅니다.")
+      : t("jev.question.help", "실제로 보내는 문항과 유형별 보기입니다. 바꾼 내용은 해당 문항에만 적용되며, 기본값 불러오기로 원래 질문과 보기를 복원할 수 있습니다.");
     el("jev-builtin-mode").replaceChildren(...definition.modes.map((choice) => {
       const button = document.createElement("button");
       button.type = "button";

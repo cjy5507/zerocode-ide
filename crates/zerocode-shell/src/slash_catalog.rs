@@ -97,9 +97,7 @@ const MODELS_TTL: Duration = Duration::from_secs(60);
 /// the catalog it last read (t-45961: it had no limit, and a judgment
 /// service that never answered held the model menu and the lineup read with
 /// it). Past zo's own walls with room to spare — it asks its six model
-/// sources in turn, each under a 6-second timeout, then the tier seat's
-/// lineups together under one wall
-/// ([`zerocode_core::jev::MODEL_TIERS_DEADLINE_MS`]) — so only a zo that is
+/// sources in turn, each under a 6-second timeout — so only a zo that is
 /// stuck meets it, never one that is slow.
 const MODELS_WAIT: Duration = Duration::from_secs(60);
 /// How long the Claude Code announcement may take before the probe gives up.

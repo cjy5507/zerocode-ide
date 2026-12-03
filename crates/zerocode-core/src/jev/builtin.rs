@@ -195,9 +195,6 @@ pub fn validate(id: &str, draft: &Decision) -> Result<(), &'static str> {
             return Err("builtin_decision_mode");
         }
     }
-    if row.id == super::JUDGMENT_CACHE.id && draft.edited() {
-        return Err("builtin_decision_no_question");
-    }
     Ok(())
 }
 
@@ -305,10 +302,8 @@ pub fn default_words(id: &str) -> Option<String> {
         ),
         (super::SUMMON_MODEL.id, crate::summon_model::rubric_words),
         (super::STEP_EFFORT.id, crate::step_effort::rubric_words),
-        (super::BROWSER_READ.id, crate::browser_read::rubric_words),
         (super::NOTIFY.id, crate::notify_call::rubric_words),
         (super::BRANCHING.id, crate::branching::rubric_words),
-        (super::MAIL_TRIAGE.id, crate::mail_triage::rubric_words),
         (super::CHALLENGER.id, super::challenger::rubric_words),
         (super::CLAIM.id, super::claim::rubric_words),
         (
@@ -332,13 +327,9 @@ pub fn default_words(id: &str) -> Option<String> {
     if let Some((_, words)) = words.iter().find(|(seat, _)| *seat == id) {
         return Some(words());
     }
-    [
-        super::AGENT_TOOL.id,
-        super::PROJECT_RULES.id,
-        super::JUDGMENT_CACHE.id,
-    ]
-    .contains(&id)
-    .then(String::new)
+    [super::AGENT_TOOL.id, super::PROJECT_RULES.id]
+        .contains(&id)
+        .then(String::new)
 }
 
 #[cfg(test)]
@@ -519,7 +510,8 @@ mod tests {
     #[test]
     fn shipped_builtin_ids_remain_valid_keys_for_saved_deletions() {
         // These are persisted keys, not the current table generated again.
-        // Adding a seat is fine; renaming one requires a settings migration.
+        // Adding a seat is fine; renaming one requires a settings migration,
+        // and a seat taken out of the table moves to `retired` below.
         let ids = [
             "routing",
             "recall",
@@ -534,18 +526,14 @@ mod tests {
             "summon",
             "summon_difficulty",
             "summon_model",
-            "model_tiers",
             "effort",
             "step_effort",
             "compaction",
             "agent_tool",
             "project_rules",
-            "browser_read",
             "notify",
             "mention_rerank",
             "branching",
-            "judgment_cache",
-            "mail_triage",
             "challenger",
             "patch_review",
             "claim",
@@ -555,8 +543,18 @@ mod tests {
             "tool_text_guard",
             "reflex_decide",
         ];
+        // Seats taken out of the table (t-146298), by id and settings word: a
+        // mark and a mode word the person saved on one stay in the settings,
+        // read as nothing, and move no other seat.
+        let retired = [
+            ("browser_read", "jevBrowserRead"),
+            ("judgment_cache", "jevJudgmentCache"),
+            ("mail_triage", "jevMailTriage"),
+            ("model_tiers", "jevModelTiers"),
+        ];
         let deleted: serde_json::Map<String, Value> = ids
             .iter()
+            .chain(retired.iter().map(|(id, _)| id))
             .map(|id| ((*id).to_string(), json!({"deleted": true})))
             .collect();
         let mut root = json!({"smart":{(SETTING):deleted}});
@@ -566,6 +564,21 @@ mod tests {
                 seat(id).unwrap_or_else(|| panic!("saved decision id {id} needs a migration"));
             assert!(in_root(&root, id).unwrap().deleted);
             assert_eq!(row.mode_in(&root), JevMode::Off, "{id}");
+        }
+        let mut without = root.clone();
+        for (id, word) in retired {
+            assert!(seat(id).is_none(), "{id} still has a row");
+            assert!(in_root(&root, id).is_none(), "{id}");
+            root["smart"][word] = json!("on");
+            without["smart"][SETTING]
+                .as_object_mut()
+                .unwrap()
+                .remove(id);
+        }
+        let settings = door::JevSettings::from_root(&root);
+        assert_eq!(settings.decisions.len(), ids.len());
+        for row in &JEV_USES {
+            assert_eq!(row.mode_in(&root), row.mode_in(&without), "{}", row.id);
         }
     }
 

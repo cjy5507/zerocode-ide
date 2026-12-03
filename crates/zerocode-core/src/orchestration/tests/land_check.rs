@@ -3,7 +3,6 @@
 //! check id as the ledger's own letter to the coordinator, with the task named.
 
 use super::*;
-use crate::mail_triage::{Triage, kind_rule};
 use crate::orchestration::land_check::{
     CHECK_PREFIX, LAND_CHECK_VERB, LandCheckAsk, LandCheckReceipt, LandCheckSeen, is_check_id,
     newest_land_check,
@@ -416,17 +415,15 @@ fn a_check_letter_says_its_state_and_names_a_check_id() {
     }
 }
 
-/// The letter is the ledger's own voice: a worker or a coordinator cannot type one, and the triage
-/// reads it as news the coordinator can wait for.
+/// The letter is the ledger's own voice: a worker or a coordinator cannot type one.
 #[test]
-fn a_check_letter_is_the_ledgers_own_kind_and_news_to_wait_for() {
+fn a_check_letter_is_the_ledgers_own_kind() {
     assert_eq!(
         "land_check".parse::<MessageKind>(),
         Ok(MessageKind::LandCheck)
     );
     assert_eq!(MessageKind::LandCheck.as_str(), "land_check");
     assert!(MessageKind::LandCheck.is_the_ledgers_own());
-    assert_eq!(kind_rule(MessageKind::LandCheck), Triage::CanWait);
 }
 
 /// The verb is in the table as a mutation: it files a receipt and needs `--retry-request`.

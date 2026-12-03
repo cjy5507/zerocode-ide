@@ -42,9 +42,6 @@ pub(super) struct FakeJudge {
     /// Every question's heads as the wire would carry them, asked in turn
     /// or begun ahead, in the order they were asked (t-6720).
     pub(super) questions: Vec<Value>,
-    /// Whether it answers from the judgment memo ([`ActionJudge::cached`]),
-    /// in turn or ahead — a test's stand-in for the cache seat's hit.
-    pub(super) cached: bool,
     /// Whether it asks ahead at all — a judge that cannot answers `None`.
     overlaps: bool,
     /// How long one answer takes, in turn or ahead.
@@ -67,7 +64,6 @@ impl FakeJudge {
             begun: Vec::new(),
             begun_state: Vec::new(),
             questions: Vec::new(),
-            cached: false,
             overlaps: true,
             latency: Duration::ZERO,
             finished: 0,
@@ -128,15 +124,12 @@ impl ActionJudge for FakeJudge {
         self.questions.push(ask.questions.clone());
         let judged = self.next_answer();
         let latency = self.latency;
-        let cached = self.cached;
         let (done, waited) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             std::thread::sleep(latency);
             let _ = done.send(Done {
                 judged,
                 spent: None,
-                cached,
-                rows: Vec::new(),
             });
         });
         Some(Pending::new(ask.clone(), waited))
@@ -145,10 +138,6 @@ impl ActionJudge for FakeJudge {
     fn finish(&mut self, done: Done) -> Judged {
         self.finished += 1;
         done.judged
-    }
-
-    fn cached(&self) -> bool {
-        self.cached
     }
 
     fn compare(&mut self, ask: &zerocode_core::branching::BranchAsk) -> Compared {
@@ -2188,8 +2177,6 @@ fn an_expired_pending_judgment_does_not_wait_for_a_sender_that_stays_open() {
         Judged::Refused(crate::systemone::TIMEOUT.into())
     );
     assert!(done.spent.is_none());
-    assert!(!done.cached);
-    assert!(done.rows.is_empty());
 }
 
 #[test]
@@ -2199,8 +2186,6 @@ fn a_pending_judgment_preserves_a_ready_answer_and_a_disconnected_sender() {
     let expected = Done {
         judged: pick(2),
         spent: None,
-        cached: true,
-        rows: vec![json!({"outcome": "answered"})],
     };
     answer.send(expected.clone()).expect("the receiver is open");
     assert_eq!(pending.wait(), expected);

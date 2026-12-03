@@ -20,7 +20,6 @@ mod policy;
 mod probe;
 mod selector;
 mod target;
-mod tier_judgment;
 mod tiering;
 
 #[cfg(test)]
@@ -35,10 +34,6 @@ pub use assignment::{
 };
 pub use inventory::{
     ListPrice, ModelDescriptor, ModelInventory, ModelSource, UsableModelInventory, MICRO_USD_PER_USD, RELEASE_RANKS_PER_MAJOR,
-};
-pub use tier_judgment::{
-    TIER_INSTRUCTIONS,
-    classify_model_tiers_judged, tier_lineups_of, tier_outcomes_of, read_tier_answers, tier_fingerprint, tier_levels, tier_question_id, tier_questions, tier_rubric_words, tier_state, TierOutcomes, TierRefusal, JudgedPlace, TierJudgment, TierSource,
 };
 pub use tiering::{classify_model_tiers, ImplRung, ModelBand, ModelTierAssignment};
 pub use plan::{
@@ -85,7 +80,6 @@ pub use policy::{
     RouteVerificationNeed, SmartPolicy, TiersProvenance, REPOSITORY_PIN_NOT_APPLIED,
 };
 pub use calibration::{
-    read_route_outcomes_across_projects, route_outcome_log_paths_across_projects,
     ComplexityCalibration, CALIBRATION_FAILURE_SHARE, CALIBRATION_MIN_SAMPLES,
 };
 pub use probe::{

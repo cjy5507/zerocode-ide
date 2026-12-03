@@ -670,4 +670,83 @@ fn a_rewrite_keeps_bytes_it_cannot_read_as_they_stood() {
     assert_eq!(fs::read(&ledger).unwrap(), kept);
 }
 
+/// Seats taken out of the table (t-146298), by the id and ledger the table
+/// named them: a person's mark on one outlives its row.
+const RETIRED: [(&str, &str); 4] = [
+    ("model_tiers", "model-tiers.jsonl"),
+    ("judgment_cache", "judgment-cache.jsonl"),
+    ("browser_read", "browser-read.jsonl"),
+    ("mail_triage", "mail-triage.jsonl"),
+];
+
+/// A home where `ledger` stands in every folder, with the settings `smart`
+/// names and, when `owed` says so, the note of a failed delete of `id`.
+fn retired_home(id: &str, ledger: &str, smart: &Value, owed: bool) -> (tempfile::TempDir, PathBuf) {
+    let home = home();
+    let settings = settings_with(home.path(), smart);
+    for folder in evidence_folders(home.path()) {
+        write(&folder.join(ledger), "{\"at\":1}\n");
+    }
+    if owed {
+        let note = json!({ "seats": [id] });
+        write(&home.path().join(PENDING_FILE), &note.to_string());
+    }
+    (home, settings)
+}
+
+/// Whether `ledger` stands in every folder (`Some(true)`) or in none
+/// (`Some(false)`); `None` when it stands in some.
+fn ledger_everywhere(home: &Path, ledger: &str) -> Option<bool> {
+    let stands: Vec<bool> = evidence_folders(home)
+        .iter()
+        .map(|folder| folder.join(ledger).exists())
+        .collect();
+    let all = stands.iter().all(|one| *one);
+    (all || stands.iter().all(|one| !*one)).then_some(all)
+}
+
+/// Both roads that erase again — the note a failed delete left, and the first
+/// start — take a retired seat's ledger from every folder where the person's
+/// mark on it stands, as they did while it had a row.
+#[test]
+fn a_retired_seat_the_person_deleted_still_has_its_ledger_erased() {
+    for (id, ledger) in RETIRED {
+        let mark = json!({ id: { "deleted": true } });
+        let past_the_first = json!({
+            SWEPT_KEY: true,
+            super::LEFTOVERS_KEY: true,
+            builtin::SETTING: mark.clone(),
+        });
+        let (home, settings) = retired_home(id, ledger, &past_the_first, true);
+        tidy_at_start(&settings, true);
+        let left = ledger_everywhere(home.path(), ledger);
+        assert_eq!(left, Some(false), "the note's {id} kept its ledger");
+        assert!(!home.path().join(PENDING_FILE).exists(), "{id}");
+
+        let first = json!({ builtin::SETTING: mark });
+        let (home, settings) = retired_home(id, ledger, &first, false);
+        tidy_at_start(&settings, true);
+        let left = ledger_everywhere(home.path(), ledger);
+        assert_eq!(left, Some(false), "the first start kept {id}'s ledger");
+    }
+}
+
+/// Where the person never deleted a retired seat, neither road touches its
+/// ledger: the mark is read from the settings, never assumed.
+#[test]
+fn a_retired_seat_the_person_never_deleted_keeps_its_ledger() {
+    for (id, ledger) in RETIRED {
+        let past_the_first = json!({ SWEPT_KEY: true, super::LEFTOVERS_KEY: true });
+        let (home, settings) = retired_home(id, ledger, &past_the_first, true);
+        tidy_at_start(&settings, true);
+        let left = ledger_everywhere(home.path(), ledger);
+        assert_eq!(left, Some(true), "the note's {id} lost its ledger");
+
+        let (home, settings) = retired_home(id, ledger, &json!({}), false);
+        tidy_at_start(&settings, true);
+        let left = ledger_everywhere(home.path(), ledger);
+        assert_eq!(left, Some(true), "the first start took {id}'s ledger");
+    }
+}
+
 mod leftovers;

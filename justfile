@@ -102,11 +102,9 @@ tools-test:
     t tools/tests/test_summon_difficulty_replay_seed.py; \
     t tools/tests/test_compaction_replay_seed.py; \
     t tools/tests/test_agent_tool_replay_seed.py; \
-    t tools/tests/test_browser_read_replay_seed.py; \
     t tools/tests/test_notify_replay_seed.py; \
     t tools/tests/test_mention_rerank_replay_seed.py; \
     t tools/tests/test_branching_replay_seed.py; \
-    t tools/tests/test_judgment_cache_replay_seed.py; \
     t tools/tests/test_patch_review_replay_seed.py; \
     t tools/tests/test_routing_replay_seed.py; \
     t tools/tests/test_label_audit_seed.py; \
@@ -115,7 +113,6 @@ tools-test:
     t tools/tests/test_vault_pairs_replay_seed.py; \
     t tools/tests/test_command_guard_replay_seed.py; \
     t tools/tests/test_ask_wait_replay_seed.py; \
-    t tools/tests/test_mail_triage_replay_seed.py; \
     t tools/tests/test_question_discovery.py; \
     t tools/tests/test_jev_review_study.py; \
     t tools/tests/test_challenger_replay_seed.py; \

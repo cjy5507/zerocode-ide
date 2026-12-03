@@ -723,7 +723,6 @@ pub fn stamp_label(row: &mut Value, source: LabelSource, author: &str) {
 pub const SEAT_LABEL_SOURCE: &[(&str, LabelSource)] = &[
     ("branching", LabelSource::Proxy),
     ("browser", LabelSource::Proxy),
-    ("browser_read", LabelSource::Proxy),
     ("challenger", LabelSource::Executed),
     ("claim", LabelSource::Executed),
     ("command_guard", LabelSource::Executed),
@@ -733,12 +732,7 @@ pub const SEAT_LABEL_SOURCE: &[(&str, LabelSource)] = &[
     ("effort", LabelSource::Proxy),
     ("emulator", LabelSource::Proxy),
     ("file_pick", LabelSource::Proxy),
-    ("judgment_cache", LabelSource::Proxy),
     ("mention_rerank", LabelSource::Proxy),
-    // Records only and never rises (t-26584, decision 6): nothing writes its
-    // labels yet, and one would grade a tier against the work later seen on
-    // that model — an outcome watched afterwards, not the placement's own run.
-    ("model_tiers", LabelSource::Proxy),
     ("notify", LabelSource::Proxy),
     ("patch_review", LabelSource::Proxy),
     ("placement", LabelSource::Proxy),

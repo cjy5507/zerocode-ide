@@ -35,7 +35,6 @@ mod gate_snapshot;
 pub(crate) mod hand_in_keep;
 pub(crate) mod inbox;
 mod line_ends;
-mod mail_triage;
 pub(crate) mod peer_room;
 mod project_scope;
 pub(crate) mod release_reap;
@@ -252,10 +251,6 @@ struct RuntimeSeat {
     /// The between-turn effort moves this window has judged, typed and not
     /// yet graded (t-5637) — shared with the question asked off the beat.
     moves: Arc<Mutex<step_effort::MoveBook>>,
-    /// The coordinators' letters this window put to Jev and the answers still
-    /// waiting for what the coordinator did next (t-9471) — shared with the
-    /// questions asked off the beat.
-    mail: Arc<Mutex<mail_triage::MailBook>>,
 }
 
 type LiveRuntime = Arc<RuntimeSeat>;
@@ -3573,7 +3568,6 @@ fn install_runtime(actor: RuntimeActor, overrides: LiveOverrides, usage: UsageSo
         usage,
         stalls: Arc::default(),
         moves: Arc::default(),
-        mail: Arc::default(),
     }));
     // Boot seeds the first answer before any webview can restore worker seats.
     refresh_board_ledger();
@@ -9100,10 +9094,6 @@ pub(crate) fn tick(host: &dyn Host, overrides: &[(String, LaunchOverride)], now_
     // them.
     notify_stalled_workers(host, now_ms);
     notify_idle_workers(now_ms);
-    // The letters the coordinators this window seats can still be handed are
-    // put to the mail triage, and what they did next is written as its
-    // labels — recorded only, on a ledger that moved (t-9471).
-    mail_triage::sweep(host, now_ms);
     // A decline whose pause dialog stands behind a stale `working` hook, which
     // the sweep cannot see, is told on its own two witnesses (t-6747).
     note_paused_declines(host, now_ms);

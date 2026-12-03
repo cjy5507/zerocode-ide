@@ -56,7 +56,7 @@ use zerocode_core::computer_use::{WALK_WAIT_LIMIT, walk_words};
 use zerocode_core::guarded::{ControlKind, kind_of};
 use zerocode_core::jev::promote::SEAT_RECORDING;
 use zerocode_core::jev::summary::{
-    AGREED, AT, CACHED, CANDIDATES_SEEN, CANDIDATES_SIGNAL, ELAPSED_MS, MODEL,
+    AGREED, AT, CANDIDATES_SEEN, CANDIDATES_SIGNAL, ELAPSED_MS, MODEL,
 };
 use zerocode_core::jev::{BROWSER, DESKTOP, EMULATOR, JevMode, JevUse, SCREEN_APPLY_DEADLINE_MS};
 use zerocode_core::screen_action::{
@@ -198,11 +198,6 @@ pub struct Options {
 pub struct Done {
     pub judged: Judged,
     pub spent: Option<Spent>,
-    pub cached: bool,
-    /// Rows of the judge's own seats (the judgment cache's, t-6132 S1) the
-    /// question wrote on the way, handed back to the judge that will write
-    /// them.
-    pub rows: Vec<Value>,
 }
 
 /// A judgment in flight — begun before the walk needed it, waited for only
@@ -256,8 +251,6 @@ impl Pending {
                     .to_string(),
                 ),
                 spent: None,
-                cached: false,
-                rows: Vec::new(),
             })
     }
 }
@@ -295,9 +288,8 @@ pub trait ActionJudge {
         None
     }
 
-    /// Take back what a judgment begun ahead came to, so [`Self::spent`] and
-    /// [`Self::cached`] say of it what they would have said of a question
-    /// asked in turn.
+    /// Take back what a judgment begun ahead came to, so [`Self::spent`] says
+    /// of it what it would have said of a question asked in turn.
     fn finish(&mut self, done: Done) -> Judged {
         done.judged
     }
@@ -314,13 +306,6 @@ pub trait ActionJudge {
     /// nothing to say.
     fn spent(&self) -> Option<Spent> {
         None
-    }
-
-    /// Whether the last [`Self::choose`] was answered by the judgment memo
-    /// rather than the wire ([`zerocode_core::jev::memo`], t-6132) — the
-    /// row's [`CACHED`], so a counter reads it as an answer and not a call.
-    fn cached(&self) -> bool {
-        false
     }
 }
 
@@ -1499,11 +1484,6 @@ fn walk(
                 Chosen::MoreControls => NextStep::Unknown,
             };
             branch::settle(&mut walked, fork.take(), next);
-        }
-        // A memo hit is an answer that sent nothing: the row says so in the
-        // one word every Jev ledger's counter reads it by.
-        if judge.cached() {
-            note(&mut said, CACHED.canonical, json!(true));
         }
         // What the two guards asked beside the choice said, per thousand,
         // on every answered row — recording or acting (t-6187).

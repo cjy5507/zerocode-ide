@@ -9,8 +9,8 @@
 //! (so the verbs' own `ios_control` answers) and driven through this build's
 //! helper. Before every walk Settings is relaunched and looked at until two
 //! looks agree, then walked toward the goal. The judgment is the real one —
-//! the key comes from `ZEROCODE_JEV_BENCH_KEY` — and every Jev row, the
-//! memo included, lands in a zo home of the bench's own
+//! the key comes from `ZEROCODE_JEV_BENCH_KEY` — and every Jev row lands in
+//! a zo home of the bench's own
 //! (`ZEROCODE_WALK_BENCH_HOME`, else a temporary folder), never `~/.zo`.
 //! One JSON line per walk is appended to `ZEROCODE_WALK_BENCH_OUT`: the
 //! walk's rows as the window would write them, and every verb it drove with
@@ -235,7 +235,6 @@ fn a_phone_walk_timed_on_a_simulator_of_our_own() {
     } else {
         zerocode_core::jev::Run::Fresh
     };
-    let cache = knob("ZEROCODE_WALK_BENCH_CACHE").unwrap_or_else(|| "off".to_string());
     let label = knob("ZEROCODE_WALK_BENCH_LABEL").unwrap_or_default();
     let base = knob("ZO_SYSTEMONE_BASE_URL").unwrap_or_else(|| "https://api.typesafe.ai".into());
 
@@ -253,7 +252,6 @@ fn a_phone_walk_timed_on_a_simulator_of_our_own() {
             "enabled": true,
             "jev": { "workspaces": [work.display().to_string()] },
             (EMULATOR.setting): "on",
-            (zerocode_core::jev::JUDGMENT_CACHE.setting): cache,
         } })
         .to_string(),
     )
@@ -321,7 +319,6 @@ fn a_phone_walk_timed_on_a_simulator_of_our_own() {
         all_measured &= a_speed_sample(looks, &walked);
         let now = crate::project_runtime::now_epoch_ms();
         errand::write_rows(&EMULATOR, judge.wire(), None, &walked.rows, now);
-        judge.write_memo_rows(None, now);
         let row = json!({
             "label": label,
             "walk": walk,
@@ -329,7 +326,6 @@ fn a_phone_walk_timed_on_a_simulator_of_our_own() {
             "load": load(),
             "helper": knob("ZEROCODE_WALK_BENCH_HELPER"),
             "overlap": overlap,
-            "cache": cache,
             "run": run.key(),
             "until": until,
             "walkMs": walk_ms.round(),

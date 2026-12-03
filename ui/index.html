@@ -5217,11 +5217,6 @@
             <span data-jev-summary data-i18n="settings.typesafe.summon_modelSummary">모델을 정하지 않고 부른 워커가 그 일에 맞는 모델로 뜨게, 오늘 쓸 수 있는 모델 가운데서 고릅니다. 새 모델도 알아서 후보에 들어갑니다.</span>
             <p data-jev-hint data-i18n="settings.typesafe.summon_modelHint">워커를 모델 없이 부를 때, 그 에이전트가 오늘 받는 모델 목록(zo가 공급자에게서 받아 온 목록)에서 이 일에 맞는 모델을 고릅니다. 사고 깊이는 난이도 판단이 정하고, 고른 모델이 받는 범위 안으로 맞춥니다. 보내는 것은 과업 제목과 사양 앞 400자, 모델마다 등급·사고 깊이·새로 나왔는지·사용 한도·이 기계에서 끝낸 일의 성적입니다. 판단할 근거가 없으면 기권하고 난이도별 기본 모델이 뜹니다. 기록이 적은 새 모델은 쉬운 일과 보통 일의 네 번에 한 번 먼저 써 보고, 그 결과가 다음 판단의 근거가 됩니다. 명시한 모델과 설정에 직접 적은 모델은 바꾸지 않습니다. 정확도는 고른 모델로 실제 실행한 일이 첫 시도에 끝났는지로 잽니다.</p>
           </div>
-          <div data-jev-feature="model_tiers">
-            <span data-jev-name data-i18n="settings.typesafe.model_tiers">모델 등급 판정</span>
-            <span data-jev-summary data-i18n="settings.typesafe.model_tiersSummary">공급자마다 각 모델이 어떤 일을 맡을 수 있는지 사실과 실행 결과로 판정합니다. 새 모델이 나와도 코드를 고치지 않고 맞는 등급에 들어갑니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.model_tiersHint">zo가 공급자의 모델 목록을 읽을 때, 각 모델이 쉬운 일, 보통 일, 어려운 일, 계획과 검증 가운데 어디까지 맡을 수 있는지 판정합니다. 보내는 것은 공급자 이름과 모델 id, 그리고 모델마다 공급자가 밝힌 등급, 정가, 문맥 길이, 출시 순서, 사고 깊이 상한, 이 기계에서 끝낸 실행 수뿐입니다. 사람이 직접 추가한 공급자의 이름과 모델 id 말고는 사람이 쓴 글을 보내지 않습니다. 목록의 사실이나 실행 기록이 바뀔 때만 공급자마다 한 번 묻고, 답은 모델 목록 캐시 옆에 둡니다. 답이 없거나 {{seconds}}초 안에 오지 않으면 사실 규칙으로 등급을 정합니다. 규칙은 공급자가 밝힌 등급, 정가, 문맥 길이, 출시 순서, 사고 깊이 상한의 순서로 봅니다. 판정 뒤에 들어온 새 모델은 다음 판정 때까지 사실 규칙에 따른 임시 등급에 둡니다.</p>
-          </div>
           <div data-jev-feature="effort">
             <span data-jev-name data-i18n="settings.typesafe.effort">워커 사고 깊이 조절</span>
             <span data-jev-summary data-i18n="settings.typesafe.effortSummary">워커의 턴이 막혔는지 판단해 다음 턴의 사고 깊이를 올릴지·내릴지·둘지 정합니다. 켜면 다음 턴 전에 한 단계씩 바꿉니다.</span>
@@ -5252,11 +5247,6 @@
             <span data-jev-summary data-i18n="settings.typesafe.customSummary">직접 적은 질문을 zo의 네 지점(요청을 받은 직후, 턴이 끝난 뒤, 셸 명령 직전, 에이전트가 이름으로 물을 때) 중 고른 곳에서 Jev에 묻습니다. 켜면 답을 그 지점에 한 줄로 전하거나, 묻는 에이전트에게 돌려줍니다.</span>
             <p data-jev-hint data-i18n="settings.typesafe.customHint">결정마다 고른 지점의 입력만 보냅니다. 요청을 받은 직후에는 요청 앞 2,000자, 턴이 끝난 뒤에는 요청(2,000자)과 에이전트의 마지막 답(4,000자)·도구 결과 16 KiB·고친 파일 경로 32개까지, 셸 명령 직전에는 명령 1,000자·실행 폴더·요청 첫 줄 400자, 에이전트가 물을 때는 넘긴 맥락과 항목(각 2,000자, 50개까지)입니다. 질문과 각 답의 뜻도 함께 보냅니다. 비밀처럼 보이는 줄은 저장할 때 그 줄을 짚어 거절하고, 보낼 때 한 번 더 지웁니다. 결정 하나는 한 시간에 20회(1~120회로 바꿀 수 있음), 모든 결정을 합쳐 한 시간에 60회까지 묻고, 하루 한도도 그대로 걸립니다. 답을 견줄 기준이 없어 자동으로 적용되지 않고, 켠 결정만 답을 씁니다. 결정은 이 컴퓨터의 zo 홈에만 두며, 저장소 안의 파일로는 만들 수 없습니다.</p>
           </div>
-          <div data-jev-feature="browser_read">
-            <span data-jev-name data-i18n="settings.typesafe.browser_read">웹페이지 잡음 제거</span>
-            <span data-jev-summary data-i18n="settings.typesafe.browser_readSummary">에이전트가 웹페이지를 읽을 때 메뉴·푸터·배너 같은 블록이 본문인지 판단합니다. 켜면 본문이 아닌 블록을 접어서 넘깁니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.browser_readHint">에이전트가 zerocode-browser read로 페이지를 읽을 때, 본문을 페이지의 구역(main·nav·header·footer·aside·form 등)으로 나눠 블록마다 페이지의 내용인지 둘레의 장식인지 판단합니다. 켜면 장식으로 본 블록을 「N개 블록 생략」 한 줄로 접고, 에이전트는 read --full로 언제든 전체를 읽을 수 있습니다. 보내는 것은 페이지 제목과 블록마다 태그 경로·글 앞 240자뿐이고 블록의 본문은 보내지 않습니다. 응답이 늦거나 형식이 어긋나면 지금처럼 페이지 전체를 줍니다. 정확도는 에이전트가 다음에 누르거나 입력한 곳이 접힌 블록 안이었는지, 같은 페이지를 read --full로 다시 읽었는지로 잽니다.</p>
-          </div>
           <div data-jev-feature="notify">
             <span data-jev-name data-i18n="settings.typesafe.notify">알림 보낼지 판단</span>
             <span data-jev-summary data-i18n="settings.typesafe.notifySummary">작업이 멈추거나 끝나 알림을 울리려 할 때, 지금 알릴지·다음에 모아서 알릴지·알리지 않을지 판단합니다. 컴퓨터 앞에 있을 때의 알림만 판단합니다 — 떠나 있으면 지금처럼 울립니다. 켜면 그 판단대로 알림을 조절합니다.</span>
@@ -5271,16 +5261,6 @@
             <span data-jev-name data-i18n="settings.typesafe.branching">휴대폰 조작 후보 비교</span>
             <span data-jev-summary data-i18n="settings.typesafe.branchingSummary">휴대폰 자동 조작에서 누를 후보가 둘 이상일 때, 후보마다 눌러 본 결과 화면 중 목표에 가장 가까운 것을 판단합니다. 켜면 그 후보로 진행합니다.</span>
             <p data-jev-hint data-i18n="settings.typesafe.branchingHint">휴대폰 자동 조작은 번호가 붙은 컨트롤 하나를 골라 누릅니다. 그 판단이 둘 이상의 후보에 무게를 두면, 이 기능은 Android 에뮬레이터 스냅샷으로 기기 상태를 저장하고, 상위 후보 두 개를 차례로 눌러 각각 어떤 화면으로 이어지는지 읽은 뒤 기기를 되돌리고, 어느 결과가 목표에 가장 가까운지 판단을 요청합니다. 켜면 실제로 저장·시도·되돌리기를 하고 판단한 후보를 누릅니다. 「기록만」은 직접 시도하지 않고 후보의 동작만으로 무엇을 골랐을지 기록합니다. 보내는 것은 목표, 기기의 플랫폼과 이름, 누르기 전 화면의 컨트롤 목록, 후보마다 누른 컨트롤 한 줄과 이어진 화면의 컨트롤 목록(최대 12줄)·화면이 바뀌었는지이며, 화면 그림은 보내지 않습니다. 시간이 모자라거나, iOS처럼 스냅샷이 없거나, 응답이 늦거나 확신이 낮으면 지금처럼 첫 후보를 한 번 누르고, 사람의 확인이 필요한 단계에서는 비교하지 않습니다. 정확도는 고른 후보로 다음 화면까지 나아갔는지로 잽니다.</p>
-          </div>
-          <div data-jev-feature="judgment_cache">
-            <span data-jev-name data-i18n="settings.typesafe.judgment_cache">화면 판단 재사용</span>
-            <span data-jev-summary data-i18n="settings.typesafe.judgment_cacheSummary">같은 화면에 같은 지시로 하는 단계는 이미 받은 판단을 다시 씁니다. 켜면 Flow를 다시 돌릴 때 판단 요청이 0건이 됩니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.judgment_cacheHint">브라우저·데스크톱·휴대폰 자동 조작이 화면 판단을 보내기 직전, 보낼 내용(가릴 줄을 가리고 자른 뒤) 그대로를 기준으로 전에 받은 판단을 찾습니다. 찾으면 아무것도 보내지 않아 하루 요청 수도 늘지 않고, 판단 기록에 재사용 표시가 붙습니다. 보내기 전 네 가지 확인(키·켜짐·동의·하루 한도)은 찾기 전에 그대로 합니다. 「기록만」은 지금처럼 새 판단을 받으면서 저장한 판단이 같은 번호를 골랐는지만 기록하고, 「항상 적용」은 저장한 판단으로 바로 진행하며(사람이 직접 고른 선택), 「자동」은 그 일치율의 신뢰 하한이 기준(열에 아홉)을 넘은 뒤에만 저장한 판단으로 진행합니다. 저장한 판단을 더는 읽을 수 없으면 바로 새로 요청합니다. 저장은 zo 설정 폴더의 파일 하나(judgment-memo.jsonl)에 하고 화면의 글은 담지 않습니다.</p>
-          </div>
-          <div data-jev-feature="mail_triage">
-            <span data-jev-name data-i18n="settings.typesafe.mail_triage">코디네이터 우편 분류</span>
-            <span data-jev-summary data-i18n="settings.typesafe.mail_triageSummary">코디네이터에게 온 편지마다 지금 답할지·기다려도 될지·볼 필요 없는지와 급한지를 판단해 기록합니다. 지금은 기록만 하고 우편 목록 순서는 바꾸지 않습니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.mail_triageHint">코디네이터가 맡은 실행에 편지(질문·작업 완료 보고·상태·작업자가 멈췄다는 알림 등)가 오면, 이 앱이 그 코디네이터의 터미널을 띄우고 있을 때만 판단을 요청합니다. 한꺼번에 온 편지는 한 번에 묶어 요청하고, 답은 편지마다 따로 받습니다. 보내는 것은 편지의 종류, 보낸 쪽의 종류(작업자·앱이 쓴 알림 등), 작업자와 작업의 번호와 작업의 진행 상태, 우선순위, 답을 기다리는지, 대화 깊이, 기다린 시간, 코디네이터에게 이미 넘어갔는지, 같은 내용이 그날 몇 번째인지, 코디네이터가 작업 중인지, 답을 기다리는 질문 수뿐이며 편지의 글은 한 글자도 보내지 않습니다. 판단은 기록만 하고 목록 순서는 바꾸지 않습니다. 정확도는 코디네이터가 그 뒤 실제로 한 일의 순서로 잽니다 — 세 번째 행동 안에 그 편지를 가리키는 일(답장, 그 작업·작업자를 가리키는 명령)을 했으면 「지금 답함」, 그 뒤에 했으면 「기다려도 됨」, 서른 번의 행동 동안 하지 않았으면 「볼 필요 없음」이고, 받은편지함 확인은 행동으로 세지 않습니다.</p>
           </div>
           <div data-jev-feature="challenger">
             <span data-jev-name data-i18n="settings.typesafe.challenger">새 모델 시험</span>

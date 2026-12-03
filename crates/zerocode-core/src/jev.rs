@@ -6,10 +6,8 @@
 //! which control a walk should press next — on a
 //! page or on the desktop — about a worker whose pane went quiet, about where
 //! a worker's window belongs, about which agent a summons should start,
-//! about which blocks of a page an agent's browser read should fold away
-//! about whether a ring is worth interrupting the person for, about
-//! which of the screens a forked phone step led to is the one to keep, and
-//! about when a coordinator should deal with a letter in its inbox.
+//! about whether a ring is worth interrupting the person for, and about
+//! which of the screens a forked phone step led to is the one to keep.
 //! Each keeps its own wire — the two Cargo workspaces carry different `reqwest` majors
 //! (docs/design/jev-browser-action-20260917.md §1.4) — so what must not fork
 //! lives here, in the one crate both already read:
@@ -28,7 +26,6 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub mod batch;
 pub mod builtin;
 pub mod challenger;
 pub mod choice;
@@ -429,8 +426,7 @@ pub struct JevUse {
     /// rising seat with no floor is a promotion with nothing to pass.
     pub answer_floor_permille: Option<u16>,
     /// Minimum confidence for the seat to act on ONE answer alone — a screen
-    /// press, or a block the browser read folds away — distinct from the
-    /// answer-rate promotion floor. None means this seat acts on no single
+    /// press — distinct from the answer-rate promotion floor. None means this seat acts on no single
     /// answer's confidence: it has no authority to press, or it applies
     /// whatever it answers.
     pub press_floor_permille: Option<u16>,
@@ -1044,36 +1040,6 @@ pub const SCREEN_AGREEMENT_FLOOR_PERMILLE: u16 = 800;
 /// the measurement table; this one is the wall past which an answer is slower
 /// than the fallback it would replace.
 pub const SCREEN_APPLY_DEADLINE_MS: u64 = 1_500;
-
-/// The share of memo answers that must name what a fresh answer named, per
-/// thousand, before the judgment cache's `auto` answers a walk from the memo
-/// alone ([`JUDGMENT_CACHE`]): nine in ten.
-///
-/// The label is a comparison the seat makes itself under `shadow`: the memo
-/// held an answer for these exact bytes, the wire was asked anyway, and the
-/// two chose the same number or did not. A cache whose answers disagree with
-/// a fresh judgment more than one time in ten is a stale cache, and the walk
-/// it would be answering is a real pointer on a real screen. Held above the
-/// screen seats' own line ([`SCREEN_AGREEMENT_FLOOR_PERMILLE`]) because what
-/// is compared here is the same reader against itself — the notify seat's
-/// replay put Jev's repeatability on identical inputs at 96.5% (t-6043), so
-/// nine in ten is a line a working memo clears with room.
-pub const JUDGMENT_CACHE_AGREEMENT_FLOOR_PERMILLE: u16 = 900;
-
-/// The share of memo lookups that must answer, per thousand, before the
-/// judgment cache's `auto` rises — the screen seats' own line, because a memo
-/// hit stands in for a screen question and is held to what that question is
-/// held to. A hit that no longer reads (a remembered body the question's own
-/// rules refuse) is the miss this floor counts.
-pub const JUDGMENT_CACHE_ANSWER_FLOOR_PERMILLE: u16 = SCREEN_ANSWER_FLOOR_PERMILLE;
-
-/// The wall one memo lookup may hold a walk, in milliseconds — the latency
-/// line the judge holds the cache seat to. A memo is one local file of at
-/// most [`memo::MEMO_ROWS_CAP`] rows read whole (measured 2026-09-22: 2,000
-/// rows of ~400 bytes read and scanned in under 5 ms on this machine); a
-/// lookup past this wall is a memo that has stopped being cheaper than the
-/// question it answers for.
-pub const JUDGMENT_MEMO_DEADLINE_MS: u64 = 50;
 
 /// zo's routing judgment: a task's complexity, risk and intent beside the
 /// chat probe's (docs/design/jev-decision-shadow-20260917.md).
@@ -2002,90 +1968,13 @@ pub const SUMMON_DIFFICULTY: JevUse = JevUse {
     ),
 };
 
-/// How long a lineup's question may take before its classification goes on
-/// without it (t-45961). A lineup is judged once when its facts change, on
-/// the `zo models` call that reads it — a background read the window
-/// repeats hourly, never a summons — so the wall is the routing seat's own
-/// order of patience rather than a step's. Not the row's apply wall: the
-/// seat never rises, so it names none (`apply_deadline_ms`), like the
-/// agent's own tool, whose wall is its own constant too.
-pub const MODEL_TIERS_DEADLINE_MS: u64 = 4_000;
-
 /// The wall a seat's own words name (`{{seconds}}` in its settings
 /// paragraph), read from the constant it is held to rather than written into
-/// five languages: the seat's apply wall, or — for the model tier seat, which
-/// never rises and so names none — the wall its question is held to
-/// ([`MODEL_TIERS_DEADLINE_MS`]).
+/// five languages: the seat's apply wall.
 #[must_use]
 pub fn worded_wall_ms(row: &JevUse) -> Option<u64> {
     row.apply_deadline_ms
-        .or_else(|| (row.id == MODEL_TIERS.id).then_some(MODEL_TIERS_DEADLINE_MS))
 }
-
-/// zo's model tier seat (t-45961): where each model of one provider's lineup
-/// stands — which work it can be trusted with, read off the catalog facts
-/// (declared class, list price, context window, release order, effort
-/// ceiling) and the outcomes recorded for it — so the classifier's bands and
-/// rungs come from a judgment and not from a table, and a model shipped
-/// tomorrow takes its place without an edit.
-///
-/// Asked once per provider when the lineup's facts change (a model arrives,
-/// a price or a class moves, the recorded outcomes cross a step) and kept in
-/// zo's catalog cache until then; under `off`, without an answer or past the
-/// wall, the fact rule places every model, and a model that arrived after
-/// the judgment stands provisionally by the facts. What is sent is catalog
-/// facts and counts — the provider, ids, classes, prices, windows, release
-/// order, effort ceilings and run counts. The provider and the ids are
-/// declared: a custom provider's name and its model ids are words a person
-/// wrote, cleared at the door like any other.
-///
-/// It records until a person turns it `on` (t-45961, the person and ZO,
-/// 10-11): no real request had been answered when it was built — this
-/// machine's account was refused with HTTP 402 — so applying by default would
-/// have applied an answer nobody had read.
-pub const MODEL_TIERS: JevUse = JevUse {
-    id: "model_tiers",
-    setting: "jevModelTiers",
-    modes: &[JevMode::Off, JevMode::Shadow, JevMode::On],
-    recommended: JevMode::Shadow,
-    repeat: None,
-    sends: &[
-        Sent {
-            at: "/state/provider",
-            cap: Cap::Uncut,
-        },
-        Sent {
-            at: "/state/models/*/id",
-            cap: Cap::Uncut,
-        },
-    ],
-    ledger: "model-tiers.jsonl",
-    promotes: false,
-    answer_floor_permille: None,
-    press_floor_permille: None,
-    agreement_floor_permille: None,
-    apply_deadline_ms: None,
-    window_forgives: None,
-    agreement_rows_wanted: None,
-    agreement_kind: AgreementKind::Comparison,
-    // What places a model without the seat is the fact rule, but a seat that
-    // never rises compares against no baseline.
-    baseline: Baseline::None,
-    current_side: CurrentSide::Rule,
-    negatives_wanted: None,
-    confidence_bands: None,
-    reads_act_line: false,
-    rubric_version: questions::MODEL_TIERS_RUBRIC_VERSION,
-    request_name: &[],
-    names: Naming::Request,
-    label_part: &[],
-    follows: None,
-    regrade: Regrade::AsWritten,
-    auto_starts: promote::Stand::Recording,
-    abstain: Abstain::Lacks(
-        "a score offers none; an unanswered model stands by the fact rule, provisionally",
-    ),
-};
 
 /// Which model a summons runs on when nobody named one: a closed choice over
 /// the agent's lineup today, with `abstain` (t-14437). Graded like the
@@ -3050,198 +2939,6 @@ pub const CUSTOM_DECISIONS: JevUse = JevUse {
     abstain: Abstain::Offered,
 };
 
-/// Characters of a page's title one browser-read question carries — the head
-/// of what the tab says the page is, which is what bands a block's words:
-/// "Sign in" under a title that is a product page is a chrome block, and the
-/// same two words under "Sign in" are the page.
-pub const BROWSER_READ_TITLE_CHAR_CAP: usize = 200;
-
-/// Blocks one browser read asks about ([`Sent`] `Items` cap on
-/// `/state/blocks`). A page past it keeps its remaining blocks unjudged and
-/// unfolded: a block nobody asked about is content, because the fallback of
-/// this seat is the whole page ([`BROWSER_READ`]).
-///
-/// Forty-eight is four requests of [`BROWSER_READ_SHARD_TARGET`], which is
-/// the most the read's one wall ([`BROWSER_READ_APPLY_DEADLINE_MS`]) is asked
-/// to carry side by side; a page that cuts into more blocks than that is a
-/// page whose tail is already past the read's own text cap.
-pub const BROWSER_READ_BLOCK_CAP: usize = 48;
-
-/// Characters of one block's text head a browser-read question carries. The
-/// head is what names a block — "Accept all cookies", "Related articles",
-/// "Skip to content" — and the body under it is never sent: it is read from
-/// the page this machine already holds and handed to the agent or folded.
-pub const BROWSER_READ_HEAD_CHAR_CAP: usize = 240;
-
-/// Characters of one block's tag path a browser-read question carries —
-/// `body>main>article>aside[role=complementary]` — the structural address
-/// that says what the page's author called the block.
-pub const BROWSER_READ_PATH_CHAR_CAP: usize = 160;
-
-/// Blocks one browser-read request asks about ([`shard::even_shards`]'s
-/// target): twelve choice questions over one state, the same width a screen
-/// question offers controls ([`SCREEN_CANDIDATE_CAP`]) and for the same
-/// reason — past it a request is longer than the answer it decides. Written
-/// as its own number because the two are two policies.
-pub const BROWSER_READ_SHARD_TARGET: usize = 12;
-
-/// The structural selectors a page is cut into blocks at, in the browser
-/// door's read: HTML's own landmarks and sectioning elements, and the ARIA
-/// roles that name the same things on a page built of `div`s. One list, here
-/// and nowhere else: the page script that cuts blocks reads it from the
-/// request, and the click and type scripts that name the block a press
-/// landed in read the same list, so a fold and a label cannot disagree about
-/// where a block begins.
-pub const BROWSER_READ_BLOCK_ROOTS: [&str; 20] = [
-    "main",
-    "article",
-    "section",
-    "nav",
-    "header",
-    "footer",
-    "aside",
-    "form",
-    "dialog",
-    "[role=main]",
-    "[role=navigation]",
-    "[role=banner]",
-    "[role=contentinfo]",
-    "[role=complementary]",
-    "[role=dialog]",
-    "[role=alertdialog]",
-    "[role=search]",
-    "[role=region]",
-    "[role=form]",
-    "[role=article]",
-];
-
-/// The two answers a block can be: the page's own substance, or the
-/// furniture around it. Spelled once, because the question offers exactly
-/// these and the fold acts on exactly one of them.
-pub const BROWSER_READ_OPTIONS: [&str; 2] = ["content", "chrome"];
-
-/// [`BROWSER_READ_OPTIONS`]'s word for a block the fold may drop.
-pub const BROWSER_READ_CHROME: &str = BROWSER_READ_OPTIONS[1];
-
-/// [`BROWSER_READ_OPTIONS`]'s word for a block the read keeps.
-pub const BROWSER_READ_CONTENT: &str = BROWSER_READ_OPTIONS[0];
-
-/// The wall one browser read waits for its blocks' judgments, in
-/// milliseconds — every shard side by side, one clock. A read is a tool
-/// result the agent is waiting on, so the wall is a screen question's
-/// ([`SCREEN_APPLY_DEADLINE_MS`], 280 ms at the median on this wire) and
-/// not a summons' ten seconds; past it the read hands back the whole page,
-/// which is what it handed back before the seat existed. Its own number, for
-/// the reason every other coinciding wall in this table is.
-pub const BROWSER_READ_APPLY_DEADLINE_MS: u64 = 1_500;
-
-/// What a browser-read seat's answers must bound above before `auto` rises
-/// to folding (§4): nine in ten — the screen seats' line, arrived at from
-/// the read's own side: a judgment that does not come back costs the agent
-/// nothing but the wall, because the whole page is what it reads then.
-pub const BROWSER_READ_ANSWER_FLOOR_PERMILLE: u16 = 900;
-
-/// The browser-read seat's route-change budget (§4): nine folds in ten must
-/// be ones the agent never reached back into.
-///
-/// Stricter than the screen seats' four in five, because this seat's wrong
-/// answer is not one press but a page the agent has to read twice — the
-/// fold, then `read --full` — and the label that says so is the agent's own
-/// next move ([`AgreementKind::Comparison`]: the block a `click` or `type`
-/// then landed in was one the judgment called chrome, or it was not).
-pub const BROWSER_READ_AGREEMENT_FLOOR_PERMILLE: u16 = 900;
-
-/// The least confidence a block's `chrome` answer must carry before the
-/// fold drops it, per thousand — read through [`JevUse::permits_press`], the
-/// same gate a screen press passes, because it is the same question: is
-/// this one answer sure enough to act on alone.
-///
-/// A policy line, not a calibrated accuracy claim, like
-/// [`SCREEN_PRESS_FLOOR_PERMILLE`], and above it: a press the walk can undo
-/// costs one more press, a block the fold dropped costs the agent the page.
-/// The measurement this seat is held to says the line has to sit where no
-/// content block of the golden pages falls under it (t-6041).
-pub const BROWSER_READ_FOLD_FLOOR_PERMILLE: u16 = 700;
-
-/// The window's browser read: which blocks of a page's text an agent's
-/// `zerocode-browser read` should hand over, and which it should fold away
-/// (t-6041).
-///
-/// The read gives the agent the page's visible text whole, and most of a
-/// page is not what the agent came for — the site's navigation, its header
-/// and footer, a cookie banner, the sponsored rail, the related-links
-/// column. The page script cuts the body into blocks at
-/// [`BROWSER_READ_BLOCK_ROOTS`], and one question per block asks whether the
-/// block is the page ([`BROWSER_READ_CONTENT`]) or its furniture
-/// ([`BROWSER_READ_CHROME`]). What is sent is each block's tag path and the
-/// head of its text, and the page's title; a block's body never leaves.
-///
-/// `on`, and an `auto` its own evidence raised, fold the chrome blocks into
-/// one line that says how many were left out and what kinds, and how to
-/// read them anyway (`read --full`). `shadow` records the same judgment and
-/// hands over the whole page. A judgment that does not come back inside
-/// [`BROWSER_READ_APPLY_DEADLINE_MS`], or that breaks the closed choice's
-/// rules on any block, hands over the whole page too: the seat's fallback is
-/// exactly the read that existed before it.
-///
-/// The `agreed` rule: the judgment agreed when the agent's next `click` or
-/// `type` on that pane, on that same page, landed outside every block the
-/// judgment called chrome, and disagreed when it landed inside one — under
-/// `shadow` as much as under `on`, since what is compared is the judgment
-/// and not the fold. One label per read, written by the window at the press;
-/// a read the agent never pressed after leaves no label, and a read on a page
-/// the pane had left by the press leaves none either.
-pub const BROWSER_READ: JevUse = JevUse {
-    id: "browser_read",
-    setting: "jevBrowserRead",
-    modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
-    repeat: None,
-    sends: &[
-        Sent {
-            at: "/state/title",
-            cap: Cap::Chars(BROWSER_READ_TITLE_CHAR_CAP),
-        },
-        Sent {
-            at: "/state/blocks",
-            cap: Cap::Items(BROWSER_READ_BLOCK_CAP),
-        },
-        Sent {
-            at: "/state/blocks/*/path",
-            cap: Cap::Chars(BROWSER_READ_PATH_CHAR_CAP),
-        },
-        Sent {
-            at: "/state/blocks/*/head",
-            cap: Cap::Chars(BROWSER_READ_HEAD_CHAR_CAP),
-        },
-    ],
-    ledger: "browser-read.jsonl",
-    promotes: true,
-    answer_floor_permille: Some(BROWSER_READ_ANSWER_FLOOR_PERMILLE),
-    press_floor_permille: Some(BROWSER_READ_FOLD_FLOOR_PERMILLE),
-    agreement_floor_permille: Some(BROWSER_READ_AGREEMENT_FLOOR_PERMILLE),
-    apply_deadline_ms: Some(BROWSER_READ_APPLY_DEADLINE_MS),
-    window_forgives: Some(FORGIVES_A_BAD_MINUTE),
-    agreement_rows_wanted: Some(A_WINDOW_OF_COMPARISONS),
-    agreement_kind: AgreementKind::Comparison,
-    // A fold is graded by the press that lands in it; no fold, no mark.
-    baseline: Baseline::None,
-    current_side: CurrentSide::Rule,
-    negatives_wanted: Some(NEGATIVES_WANTED),
-    confidence_bands: Some(ConfidenceBands::pressing(BROWSER_READ_FOLD_FLOOR_PERMILLE)),
-    reads_act_line: true,
-    rubric_version: crate::browser_read::BROWSER_READ_RUBRIC_VERSION,
-    request_name: &["read"],
-    names: Naming::Request,
-    label_part: &[],
-    follows: None,
-    regrade: Regrade::AsWritten,
-    auto_starts: promote::Stand::Recording,
-    abstain: Abstain::Lacks(
-        "content and chrome offer none; the wording of content takes a block that cannot be told apart",
-    ),
-};
-
 /// The closed answer every notify question offers, spelled once: ring now,
 /// hold it for the next moment the person turns to the window, or say
 /// nothing. A fourth word would be an answer nothing could act on.
@@ -3752,217 +3449,6 @@ pub const BRANCHING: JevUse = JevUse {
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Lacks(
         "the best-candidate choice offers none; no reason was found in the code",
-    ),
-};
-
-/// The judgment cache: a memo in front of the wire that answers a screen
-/// question the door already cleared once with the very same bytes
-/// (docs/design/stagehand-v4-jev-review-20260922.md, t-6132).
-///
-/// It is a seat with no question of its own. What it sends is nothing — a
-/// hit leaves the machine no bytes and takes no place in the day's count —
-/// and what it decides is whether the walk may take the memo's answer
-/// instead of the wire's. Its rows are lookups: one per hit under `shadow`
-/// and `auto`, carrying the memo's own `agreed` — the remembered choice
-/// against the fresh one the wire gave for the same bytes — and one row per
-/// hit answered under a risen `auto`, carrying `routeUse: applied`. A miss
-/// is written beside them without an `outcome`, so a reader can count the
-/// hit rate and the judge counts only what the memo answered.
-///
-/// `off` is today's walk to the byte: no lookup, no memo file, no row.
-/// `shadow` asks the wire as today and records whether the memo would have
-/// agreed. `on` is the person's own word: a hit answers with no evidence
-/// asked for. `auto` answers from the memo only once its own comparisons
-/// bound above [`JUDGMENT_CACHE_AGREEMENT_FLOOR_PERMILLE`] over a window
-/// ([`promote`]), and either falls back to the wire the moment a remembered
-/// body stops reading (the seat contract's third rule, second correction:
-/// a labeled seat offers all four words).
-///
-/// The memo's key is the seat the question belongs to and the bytes the door
-/// let through — after every withheld line and every cap — so two questions
-/// share an answer exactly when the wire would have seen the same request
-/// ([`memo::key_of`]). The rubric's words are inside those bytes, so a word
-/// changed without a version bump is a different key rather than a stale hit.
-pub const JUDGMENT_CACHE: JevUse = JevUse {
-    id: "judgment_cache",
-    setting: "jevJudgmentCache",
-    modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
-    // In a repeated run the questions are the ones asked before, to the byte
-    // (20 of 20 steps of a repeated Settings walk hit, t-6350), so a hit
-    // answers: recording it only spends a wire request on an answer already
-    // in hand. Outside a repeat `auto` keeps comparing, and those
-    // comparisons are what raise it.
-    repeat: Some(JevMode::On),
-    sends: &[],
-    ledger: "judgment-cache.jsonl",
-    promotes: true,
-    answer_floor_permille: Some(JUDGMENT_CACHE_ANSWER_FLOOR_PERMILLE),
-    press_floor_permille: None,
-    agreement_floor_permille: Some(JUDGMENT_CACHE_AGREEMENT_FLOOR_PERMILLE),
-    apply_deadline_ms: Some(JUDGMENT_MEMO_DEADLINE_MS),
-    window_forgives: Some(FORGIVES_NOTHING),
-    agreement_rows_wanted: Some(A_WINDOW_OF_COMPARISONS),
-    agreement_kind: AgreementKind::Comparison,
-    // The fresh answer it is compared with IS the reader it replaces.
-    baseline: Baseline::None,
-    current_side: CurrentSide::Model,
-    negatives_wanted: Some(NEGATIVES_WANTED),
-    // The screen seats' line: the answer it hands back is pressed under theirs.
-    confidence_bands: Some(ConfidenceBands::pressing(SCREEN_PRESS_FLOOR_PERMILLE)),
-    reads_act_line: false,
-    rubric_version: questions::UNVERSIONED_RUBRIC,
-    request_name: &[],
-    names: Naming::Request,
-    label_part: &[],
-    follows: None,
-    regrade: Regrade::AsWritten,
-    auto_starts: promote::Stand::Recording,
-    abstain: Abstain::NotAChoice,
-};
-
-/// The wall one mail triage request waits for its answer, in milliseconds —
-/// the wire's own, since the seat never rises and names no apply wall.
-///
-/// A record-only request asked off the beat holds nothing but its own thread,
-/// so its wall is set by the answers it would lose — and a request is a batch
-/// now: one that does not come back leaves up to [`MAIL_TRIAGE_BATCH_CAP`]
-/// rows `timeout` at once. What the model takes was measured on the real wire
-/// with one synthetic day's letters asked in requests of 1, 2, 4, 8, 16 and 32
-/// letters in the words the seat asks in (2026-10-04,
-/// `measure_agreement_on_the_real_wire`; four requests side by side, the
-/// slowest of them timed): 221, 228, 227 and 257, 254 and 240, 281 and 450 ms
-/// at the median and 322, 384, 291 and 314, 326 and 336, 354 and 450 ms at
-/// most — thirty-two letters asking sixty-four questions in 80 KB took two
-/// round trips, and the rest hardly more than one, as the model's time is its
-/// round trip and hardly its answers; the per-letter road, asked beside them,
-/// 208 and 224 at the median and 336 and 513 at most. Five seconds is nine
-/// times the slowest of those. The window's three seats that ask
-/// about orchestration facts got every one of their 967 answers on this machine
-/// inside 2,517 ms (2026-09-26: the notify seat's 558 at p99 895 ms, the
-/// summons' 247 at p99 1,464 ms, the stall seat's 162 — with a screen's 8 KB in
-/// each — at p99 2,003 ms), and five seconds is twice the slowest of those
-/// too. An answer later than that is the row's `timeout`, which says the
-/// service was slow as plainly.
-pub const MAIL_TRIAGE_DEADLINE_MS: u64 = 5_000;
-
-/// The most letters one mail triage request asks about ([`batch::Judgment::cap`]):
-/// a run's fresh letters above it are cut evenly ([`shard::even_shards`]) into
-/// requests that leave side by side — four at a time — so a burst waits for a
-/// request or a few and not for its letters one after another.
-///
-/// Eight, for what a request weighs and for what was measured. Every
-/// letter's question carries the words of the judgment (`crate::mail_triage`:
-/// a question is judged on its own words), so a letter adds about 2.8 KB to a
-/// request (2,810 B: its entry and its two questions, at rubric version 2)
-/// beside the few dozen bytes of the coordinator's situation: a full request is
-/// some 22 KB — about 7,600 tokens of the 64,000 one request may carry
-/// (docs.typesafe.ai/models, read 2026-09-25) — and asks sixteen questions,
-/// under the fifty the skill and compaction seats put in one
-/// ([`SKILL_SHARD_TARGET`]). It bounds what one request that does not come back
-/// costs: the seat only records, and the letters of that request are the ones
-/// left unrecorded. What size does to agreement with the coordinator's later
-/// acts was measured on the real wire (`measure_agreement_on_the_real_wire`,
-/// 2026-10-04): the same 172 letters under three seeds, 406 comparisons, asked
-/// in the words the seat asks in, in requests of 1, 2, 4, 8, 16 and 32 — 221,
-/// 216, 218 and 217, 218 and 219, 211 and 212 agreed, where the per-letter
-/// road, asked beside them, agreed in 223 and 217. Up to eight the sizes do not
-/// order, and the same letters asked twice at one size differ by up to seven;
-/// sixteen and thirty-two are about seven lower, so the cap sits at eight. That
-/// the product's own words agree as the per-letter road's did at this cap is
-/// what
-/// `the_batch_road_agrees_with_what_the_coordinator_did_next_as_the_per_letter_road_does`
-/// asks of the real model.
-pub const MAIL_TRIAGE_BATCH_CAP: usize = 8;
-
-/// The window's mail triage (t-9471, `crate::mail_triage`): for every letter
-/// a run's coordinator is handed while this window holds its seat, whether
-/// the coordinator should deal with it now, later, or not at all — and
-/// whether it should be the very next thing it does. A run's fresh letters
-/// are asked in one request ([`batch`], t-32796), not one request each.
-///
-/// Record-only: `shadow` is the most it offers and it never rises. Its rows
-/// are the evidence the desk's order will be judged on before it may move a
-/// letter (the harness design's §H6, a later round). What it sends is a
-/// letter's structure — kinds, the ledger's own ids, counts, a priority word
-/// — and never a word of the letter; the table declares every text of a
-/// letter's entry, each a word or an id the product wrote, and the state holds
-/// no other text: the words of the judgment stand in the questions, which the
-/// product wrote.
-///
-/// The label is what the coordinator did next, read off the ledger alone
-/// (`crate::mail_triage::Mailroom::label`): its acts after the hand-over, the
-/// inbox's own bookkeeping aside, and which of them first named what the
-/// letter was about. The kind rule — a question and a finished task now, a
-/// status later, a silence never (`crate::mail_triage::kind_rule`) — is
-/// marked beside it on every label row as `baselineAgreed`, as the notify
-/// seat marks today's rule; nothing binds it, since nothing rises.
-pub const MAIL_TRIAGE: JevUse = JevUse {
-    id: "mail_triage",
-    setting: "jevMailTriage",
-    modes: &[JevMode::Off, JevMode::Shadow],
-    recommended: JevMode::Shadow,
-    repeat: None,
-    // The list of letters, cut to the batch cap — the road never builds a
-    // request over it, so the door's cut is a belt beside its braces — and
-    // every text a letter's entry carries: its kind, its sender's address
-    // head, the ledger's ids of the worker and the task, the task's stage
-    // word and the priority word. The rest are numbers and flags.
-    sends: &[
-        Sent {
-            at: "/state/letters",
-            cap: Cap::Items(MAIL_TRIAGE_BATCH_CAP),
-        },
-        Sent {
-            at: "/state/letters/*/kind",
-            cap: Cap::Uncut,
-        },
-        Sent {
-            at: "/state/letters/*/from",
-            cap: Cap::Uncut,
-        },
-        Sent {
-            at: "/state/letters/*/worker",
-            cap: Cap::Uncut,
-        },
-        Sent {
-            at: "/state/letters/*/task",
-            cap: Cap::Uncut,
-        },
-        Sent {
-            at: "/state/letters/*/taskStatus",
-            cap: Cap::Uncut,
-        },
-        Sent {
-            at: "/state/letters/*/priority",
-            cap: Cap::Uncut,
-        },
-    ],
-    ledger: "mail-triage.jsonl",
-    promotes: false,
-    answer_floor_permille: None,
-    press_floor_permille: None,
-    agreement_floor_permille: None,
-    // A seat that never rises names no apply wall; its wire waits
-    // `MAIL_TRIAGE_DEADLINE_MS`.
-    apply_deadline_ms: None,
-    window_forgives: None,
-    agreement_rows_wanted: None,
-    agreement_kind: AgreementKind::Comparison,
-    baseline: Baseline::None,
-    current_side: CurrentSide::Rule,
-    negatives_wanted: None,
-    confidence_bands: None,
-    reads_act_line: false,
-    rubric_version: crate::mail_triage::MAIL_TRIAGE_RUBRIC_VERSION,
-    request_name: &["mail"],
-    names: Naming::Request,
-    label_part: &[],
-    follows: None,
-    regrade: Regrade::AsWritten,
-    auto_starts: promote::Stand::Recording,
-    abstain: Abstain::Lacks(
-        "answer_now, can_wait and no_need offer none — no_need is an answer, not unknown; no reason was found in the code",
     ),
 };
 
@@ -4859,7 +4345,7 @@ pub const REFLEX_DECIDE: JevUse = JevUse {
 };
 
 /// Every place this product asks Jev something.
-pub static JEV_USES: [JevUse; 34] = [
+pub static JEV_USES: [JevUse; 30] = [
     ROUTING,
     RECALL,
     SKILLS,
@@ -4873,19 +4359,15 @@ pub static JEV_USES: [JevUse; 34] = [
     SUMMON,
     SUMMON_DIFFICULTY,
     SUMMON_MODEL,
-    MODEL_TIERS,
     STEP_EFFORT,
     ZO_STEP_EFFORT,
     COMPACTION,
     AGENT_TOOL,
     PROJECT_RULES,
     CUSTOM_DECISIONS,
-    BROWSER_READ,
     NOTIFY,
     MENTION_RERANK,
     BRANCHING,
-    JUDGMENT_CACHE,
-    MAIL_TRIAGE,
     CHALLENGER,
     PATCH_REVIEW,
     CLAIM,

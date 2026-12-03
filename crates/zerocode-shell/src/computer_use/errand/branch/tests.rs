@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use zerocode_core::branching::{BranchChoice, NextStep};
 use zerocode_core::computer_recipe::RecipeStop;
-use zerocode_core::jev::summary::{AGREED, CACHED};
+use zerocode_core::jev::summary::AGREED;
 use zerocode_core::screen_action::{ActionChoice, ActionRead, Chosen, option_of};
 
 use super::super::tests::{FakeJudge, FakeWorld, goal, pick, stopped};
@@ -1567,17 +1567,15 @@ fn a_rescued_step_forks_on_the_second_readers_ranking() {
 }
 
 /// On the next look both seats write: the fork's row learns what the pick
-/// led to, and the screen seat's row says the judgment begun ahead was used
-/// and came from the memo.
+/// led to, and the screen seat's row says the judgment begun ahead was used.
 #[test]
-fn the_next_look_settles_the_fork_and_says_the_memo_answered_ahead() {
+fn the_next_look_settles_the_fork_and_says_the_answer_begun_ahead_was_used() {
     let mut world = phone();
     let mut judge = judging();
     // The comparison keeps today's 2, which leads nowhere: the screen stays,
     // and the question begun ahead is the one the next look asks.
     judge.compares = vec![compared(2, 0.8)];
     judge.answers.push(pick(1));
-    judge.cached = true;
 
     let walked = run_with(
         Mode::On,
@@ -1609,7 +1607,6 @@ fn the_next_look_settles_the_fork_and_says_the_memo_answered_ahead() {
     let row = &walked.rows[1];
     assert_eq!(row[OVERLAP], json!(OVERLAP_USED));
     assert!(row["hiddenMs"].is_u64());
-    assert_eq!(row[CACHED.canonical], true);
     assert_eq!(row["chosen"], "mark:1");
     assert!(row.get("forked").is_none(), "one candidate: no fork");
 }

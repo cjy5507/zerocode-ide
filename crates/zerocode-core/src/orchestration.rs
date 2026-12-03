@@ -7295,19 +7295,6 @@ struct Served {
     expired: bool,
 }
 
-/// One receipt as [`Ledger::receipt_views`] hands it to the rest of this
-/// crate.
-#[derive(Clone, Copy)]
-pub(crate) struct ReceiptView<'a> {
-    pub(crate) caller: Option<&'a str>,
-    pub(crate) verb: Option<&'a str>,
-    pub(crate) filed_ms: Option<i64>,
-    /// What the verb printed, while the ledger keeps it; `None` for a `check`.
-    pub(crate) printed: Option<&'a str>,
-    /// What a `check` answered about.
-    pub(crate) check: Option<&'a CheckV1>,
-}
-
 impl Served {
     /// Give up the answer and keep the key.
     ///
@@ -9541,28 +9528,6 @@ impl Ledger {
         let oldest_kept = newest.saturating_sub(VERB_TALLY_DAYS.saturating_mul(DAY_MS));
         self.verb_tallies
             .retain(|row| row.day_start_ms > oldest_kept);
-    }
-
-    /// Every receipt, as the rest of this crate may read it (t-9471,
-    /// `crate::mail_triage::Filed::of_ledger`): who filed it, which verb,
-    /// when, and what it answered with — the printed answer while the ledger
-    /// keeps it, or the question a `check` answered. Never the retry name or
-    /// the fingerprint, and nothing outside this crate: a receipt's answer is
-    /// prose as often as ids.
-    pub(crate) fn receipt_views(&self) -> impl Iterator<Item = ReceiptView<'_>> {
-        self.served.iter().map(|held| {
-            let (printed, check) = match &held.answer {
-                ServedAnswer::Inline(text) => (Some(text.as_str()), None),
-                ServedAnswer::Check(about) => (None, Some(about)),
-            };
-            ReceiptView {
-                caller: held.caller.as_deref(),
-                verb: held.verb.as_deref(),
-                filed_ms: held.filed_ms,
-                printed,
-                check,
-            }
-        })
     }
 
     /// The verb tallies as they stand, in the order they were opened.
@@ -22991,10 +22956,7 @@ fn question_closer(ledger: &Ledger, run: &Run, question: &Message, seat: &str) -
 }
 
 /// The key a look that hands nothing over names its kind under, in the page
-/// it prints — a peek ([`PEEK_MODE`]) or a history ([`HISTORY_MODE`]). Named
-/// once because a reader leans on it: a receipt an older window filed with
-/// no verb says it was the inbox's only by this page (t-9471,
-/// `crate::mail_triage::Filed::reads_the_inbox`).
+/// it prints — a peek ([`PEEK_MODE`]) or a history ([`HISTORY_MODE`]).
 pub const LOOK_MODE_KEY: &str = "mode";
 
 /// The page `check --peek` prints ([`LOOK_MODE_KEY`]).

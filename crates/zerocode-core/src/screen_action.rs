@@ -535,8 +535,7 @@ pub const OBSERVED_CHAR_CAP: usize = SHOWS_CHAR_CAP / MAX_ACTION_CANDIDATES;
 /// as every question before it was cut. Either way the question offers the
 /// kept controls in the order the look numbered them, so a look that holds
 /// no more than the cap — or whose controls the goal's words name none of —
-/// asks exactly what it asked before, to the byte, and the judgment cache
-/// that keys on those bytes still finds it.
+/// asks exactly what it asked before, to the byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pick {
     /// The first [`MAX_ACTION_CANDIDATES`] the look numbered.

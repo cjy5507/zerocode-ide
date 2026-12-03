@@ -351,24 +351,20 @@ export function jevDashboardFixture(real = null) {
     model: { model: provider.model, alias: "jev-latest", pinned: false },
     // Every seat's comparison sample floor, the use table's
     // (`JevUse::agreement_rows_wanted`, a judgment window's worth).
-    // And the wall the model tier feature's paragraph names
-    // (`JevUse` → `worded_wall_ms`, t-45961), a number of this fixture's
-    // own so the page can only have read it from here.
     switches: seats.map((id) => ({ id, setting: id, mode: builtin.saved[id]?.deleted ? "off" : (builtin.saved[id]?.mode ?? modeOf[id]),
-      decision: builtin.saved[id], modes, written: true, agreementRowsWanted: 20,
-      wallMs: id === "model_tiers" ? 2_500 : null })),
+      decision: builtin.saved[id], modes, written: true, agreementRowsWanted: 20 })),
     classifier: { setting: "autoClassifier", mode: "probed", probes: true, gates: seats[0],
       modes: [{ mode: "probed", runs: true, markers: false, probes: true }] },
   });
   window.__ANSWER__.typesafe_settings = settings;
   window.__ANSWER__.builtin_decision_definition = ({ id }) => ({
-    id, saved: structuredClone(builtin.saved[id] ?? {}), questions: id === "judgment_cache" ? [] : id === "command_guard" ? [
+    id, saved: structuredClone(builtin.saved[id] ?? {}), questions: id === "command_guard" ? [
       { id: "irreversible", type: "noul", instructions: "원래 데이터를 되돌릴 수 없나요?", criteria: { true: "원본을 잃는다", false: "원본을 유지한다" } },
       { id: "outside", type: "noul", instructions: "프로젝트 밖을 바꾸나요?", criteria: { true: "밖을 바꾼다", false: "안에서만 바꾼다" } },
     ] : id === "placement" ? [
       { id: "placement", type: "choice", instructions: "어디서 작업하나요?", criteria: { tab: { what: "새 탭", examples: ["검토"] }, split: "옆에서 작업" }, dynamicOptions: true },
     ] : [{ id: "n*", type: "score", instructions: "기본 판단 질문", criteria: ["낮음", "보통", "높음", "매우 높음"], contextual: true }],
-    canEditPrompt: id !== "judgment_cache", dynamic: false, mode: builtin.saved[id]?.mode ?? modeOf[id],
+    dynamic: false, mode: builtin.saved[id]?.mode ?? modeOf[id],
     defaultMode: modeOf[id], modes, nameMax: 80, questionMax: 4_000, legacyQuestionMax: 2_000, criteriaMax: 8_000,
   });
   window.__ANSWER__.update_builtin_decision = ({ id, action, expected, draft }) => {
@@ -1803,22 +1799,6 @@ export async function testJevDashboard(browser, origin, ok) {
         && [...edges.row, ...edges.partial].every((gap) => Math.abs(gap) <= 1)
         && Math.abs(edges.word) <= 1 && Math.abs(edges.button) <= 1,
       JSON.stringify(edges));
-
-    // A feature's paragraph names its wall from the backend's row for it
-    // (`wallMs`, t-45961) — no catalog writes the number down — and a row
-    // that names none fills nothing in.
-    const wall = await page.evaluate(() => {
-      const hint = jevFeature("model_tiers").hint;
-      return {
-        said: t(hint.key, hint.source, jevHintVars(jevSeat(typesafeState ?? {}, "model_tiers"))),
-        source: hint.source,
-        none: jevHintVars(jevSeat(typesafeState ?? {}, "routing")),
-      };
-    });
-    ok("a feature's paragraph says the wall its backend row names, from no number written in the catalogs",
-      wall.source.includes("{{seconds}}초") && wall.said.includes("2.5초") && !wall.said.includes("{{")
-        && Object.keys(wall.none).length === 0,
-      JSON.stringify(wall));
 
     // The strip is read for its figures (t-6277 D10): each figure larger and
     // heavier than its label, and where the features stand set apart from

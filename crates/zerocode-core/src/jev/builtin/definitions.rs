@@ -28,16 +28,8 @@ pub fn default_questions(id: &str) -> Option<Vec<QuestionDefinition>> {
             jev::STEP_EFFORT.id,
             crate::step_effort::question_definitions,
         ),
-        (
-            jev::BROWSER_READ.id,
-            crate::browser_read::question_definitions,
-        ),
         (jev::NOTIFY.id, crate::notify_call::question_definitions),
         (jev::BRANCHING.id, crate::branching::question_definitions),
-        (
-            jev::MAIL_TRIAGE.id,
-            crate::mail_triage::question_definitions,
-        ),
         (jev::CHALLENGER.id, jev::challenger::question_definitions),
         (jev::CLAIM.id, jev::claim::question_definitions),
         (jev::FILE_PICK.id, jev::file_pick::question_definitions),
@@ -110,11 +102,7 @@ pub fn default_questions(id: &str) -> Option<Vec<QuestionDefinition>> {
             ),
         ]);
     }
-    [
-        jev::AGENT_TOOL.id,
-        jev::PROJECT_RULES.id,
-        jev::JUDGMENT_CACHE.id,
-    ]
-    .contains(&id)
-    .then(Vec::new)
+    [jev::AGENT_TOOL.id, jev::PROJECT_RULES.id]
+        .contains(&id)
+        .then(Vec::new)
 }

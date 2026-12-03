@@ -894,8 +894,7 @@ pub fn page_press(chord: &KeyChord, platform: Platform) -> Option<PagePress> {
     })
 }
 
-/// The flag that asks for a page whole, with no block folded away — the
-/// agent's own word over the read seat's ([`crate::jev::BROWSER_READ`]).
+/// The flag that asks for a page whole.
 pub const READ_FULL_FLAG: &str = "--full";
 
 /// `read <label> [css]` or `read <label> --full`.
@@ -904,7 +903,7 @@ pub struct ReadCommand {
     pub label: String,
     /// The selector to read, or the whole document.
     pub selector: Option<String>,
-    /// Whether the agent asked for the page whole — no judgment, no fold.
+    /// Whether the agent asked for the page whole.
     pub full: bool,
 }
 
@@ -1770,8 +1769,8 @@ pub fn usage() -> String {
         "  zerocode-browser eval <label> <expr>  게스트 페이지의 동기 식과 JSON 값",
         "  zerocode-browser eval <label> --value-stdin",
         "                                             식은 stdin에서 — 식 안의 zerocode.fields()·zerocode.fill({손잡이: 값})로 한 스크립트에 읽기·채우기·확인",
-        "  zerocode-browser read <label> [css]   보이는 텍스트와 고른 DOM (본문 소음 판정이 켜져 있으면 nav·footer 같은 블록은 한 줄로 접음)",
-        "  zerocode-browser read <label> --full  판정 없이 페이지 전체 텍스트",
+        "  zerocode-browser read <label> [css]   보이는 텍스트와 고른 DOM",
+        "  zerocode-browser read <label> --full  페이지 전체 텍스트",
         "  zerocode-browser click <label> <css>  보이는 첫 요소를 클릭",
         "  zerocode-browser click <label> --mark <n> [--settle-later]",
         "                                             마지막 marks의 번호 n을 누름 (움직였거나 바뀌었으면 거절; --settle-later: 누름이 범례를 바꿨으면 즉시 그 자리의 marks --json으로 답하고 정착은 판의 다음 marks가 끝냄, 범례가 그대로면 정착까지 마치고 답함)",

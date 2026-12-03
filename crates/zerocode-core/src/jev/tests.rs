@@ -192,13 +192,8 @@ fn every_use_is_off_until_a_person_says_otherwise() {
 /// use offers it, and the agent's own tool, which has nothing to rise on,
 /// answers the agent.
 ///
-/// `shadow` for the seats that only ever record — the vault pair review,
-/// whose proposals a person reads at the weekly review and which never rises,
-/// the mail triage, whose answers nothing carries out yet, and zo's model
-/// tier seat, which records until a person has seen one of its judgments
-/// (t-45961, the person and ZO, 10-11: no real request had been answered —
-/// this machine's account was refused with HTTP 402 — so `on` would have
-/// applied an answer nobody had read).
+/// `shadow` for the seat that only ever records — the vault pair review,
+/// whose proposals a person reads at the weekly review and which never rises.
 /// `off` only for a seat stopped on its own evidence until it is redesigned
 /// (docs/design/jev-engineering-review-20260923.md §7, t-6342): the patch
 /// review and the window's worker effort. Anywhere else a switch turned on
@@ -206,7 +201,7 @@ fn every_use_is_off_until_a_person_says_otherwise() {
 #[test]
 fn every_use_recommends_one_of_its_own_modes_and_off_only_where_stopped() {
     let stopped = [PATCH_REVIEW.id, STEP_EFFORT.id];
-    let recording = [VAULT_PAIRS.id, MAIL_TRIAGE.id, MODEL_TIERS.id];
+    let recording = [VAULT_PAIRS.id];
     for row in &JEV_USES {
         assert!(
             row.modes.contains(&row.recommended),
@@ -281,11 +276,9 @@ fn only_a_seat_that_fills_what_its_caller_left_open_starts_acting() {
     }
 }
 
-/// A repeated run moves only the rows that say so (t-6385): the judgment
-/// cache, left `auto` by word or by the switch, stands `on` when the run
-/// walks what was walked before; any other word its person wrote stands; an
-/// unwritten use is off in every run while Jev is switched off; and every
-/// other use reads as it always did.
+/// A repeated run moves only the rows that say so (t-6385). None says so
+/// since the judgment cache left the table (t-146298): every use reads in a
+/// repeated run as it always did.
 #[test]
 fn a_repeated_run_moves_only_the_rows_that_say_so() {
     for row in &JEV_USES {
@@ -299,43 +292,10 @@ fn a_repeated_run_moves_only_the_rows_that_say_so() {
         }
     }
     assert_eq!(
-        JEV_USES
-            .iter()
-            .filter(|row| row.repeat.is_some())
-            .map(|row| row.id)
-            .collect::<Vec<_>>(),
-        [JUDGMENT_CACHE.id]
+        JEV_USES.iter().filter(|row| row.repeat.is_some()).count(),
+        0
     );
     let on = json!({ door::ENABLED_SETTING: true });
-    let off = json!({ door::ENABLED_SETTING: false });
-    let root = |jev: &Value, word: Option<&str>| {
-        let mut root = json!({ SMART_SETTINGS_KEY: { door::JEV_SETTINGS_KEY: jev } });
-        if let Some(word) = word {
-            root[SMART_SETTINGS_KEY][JUDGMENT_CACHE.setting] = json!(word);
-        }
-        root
-    };
-    for (jev, word, fresh, repeated) in [
-        (&on, None, JevMode::Auto, JevMode::On),
-        (&on, Some("auto"), JevMode::Auto, JevMode::On),
-        (&off, Some("auto"), JevMode::Auto, JevMode::On),
-        (&on, Some("shadow"), JevMode::Shadow, JevMode::Shadow),
-        (&on, Some("off"), JevMode::Off, JevMode::Off),
-        (&on, Some("on"), JevMode::On, JevMode::On),
-        (&off, None, JevMode::Off, JevMode::Off),
-    ] {
-        let root = root(jev, word);
-        assert_eq!(
-            JUDGMENT_CACHE.mode_in_run(&root, Run::Fresh),
-            fresh,
-            "{root}"
-        );
-        assert_eq!(
-            JUDGMENT_CACHE.mode_in_run(&root, Run::Repeated),
-            repeated,
-            "{root}"
-        );
-    }
     let switched = json!({ SMART_SETTINGS_KEY: { door::JEV_SETTINGS_KEY: on } });
     for row in &JEV_USES {
         if row.repeat.is_none() {
@@ -777,18 +737,10 @@ fn a_use_that_promotes_has_somewhere_to_rise_from_and_to() {
 /// every row, so a new seat cannot pick a third set: the notify and
 /// branching seats had (t-6155 F7), and so had the reflex decision until the
 /// autopilot carried its answers out (t-10223).
-///
-/// A named exception, for the same reason turned the other way: a seat whose
-/// answer nothing in the product carries out yet — the mail triage, whose
-/// desk order is a later version's (t-9471) — offers `off | shadow`, because
-/// an `on` it cannot carry out would be `shadow` under a name that promises
-/// otherwise.
 #[test]
 fn a_seats_mode_set_is_read_off_whether_anything_labels_it() {
     let labeled: &[JevMode] = &JevMode::ALL;
     let unlabeled: &[JevMode] = &[JevMode::Off, JevMode::Shadow, JevMode::On];
-    let recorded: &[JevMode] = &[JevMode::Off, JevMode::Shadow];
-    let nothing_applies = [MAIL_TRIAGE.id];
     for row in JEV_USES.iter() {
         assert_eq!(
             row.promotes,
@@ -796,13 +748,7 @@ fn a_seats_mode_set_is_read_off_whether_anything_labels_it() {
             "{}: a labeled seat names its label sample floor",
             row.id
         );
-        let expected = if row.promotes {
-            labeled
-        } else if nothing_applies.contains(&row.id) {
-            recorded
-        } else {
-            unlabeled
-        };
+        let expected = if row.promotes { labeled } else { unlabeled };
         assert_eq!(row.modes, expected, "{}", row.id);
     }
     assert!(
@@ -864,84 +810,6 @@ fn the_builders_cut_at_the_tables_caps() {
     assert!(caps(&SKILLS).contains(&Cap::Items(SKILL_SUGGESTION_SHORTLIST)));
     assert!(caps(&SKILLS).contains(&Cap::Chars(SKILL_DESCRIPTION_CHAR_CAP)));
     assert!(caps(&ZO_STEP_EFFORT).contains(&Cap::Chars(ROUTING_TASK_CHAR_CAP)));
-    assert!(caps(&BROWSER_READ).contains(&Cap::Chars(BROWSER_READ_TITLE_CHAR_CAP)));
-    assert!(caps(&BROWSER_READ).contains(&Cap::Items(BROWSER_READ_BLOCK_CAP)));
-    assert!(caps(&BROWSER_READ).contains(&Cap::Chars(BROWSER_READ_PATH_CHAR_CAP)));
-    assert!(caps(&BROWSER_READ).contains(&Cap::Chars(BROWSER_READ_HEAD_CHAR_CAP)));
-}
-
-/// The browser-read seat folds only on an answer over its own line, sends a
-/// page's title and each block's path and head and never a block's body,
-/// waits one wall for every shard, and rises on the screen seats' answer
-/// line with a stricter route-change budget than theirs — a fold the agent
-/// reached back into costs a whole page, not one press.
-#[test]
-fn the_browser_read_seat_folds_on_its_own_line_and_sends_no_body() {
-    assert_eq!(BROWSER_READ.id, "browser_read");
-    assert_eq!(BROWSER_READ.setting, "jevBrowserRead");
-    assert_eq!(BROWSER_READ.ledger, "browser-read.jsonl");
-    assert_eq!(BROWSER_READ.modes, &JevMode::ALL[..]);
-    const {
-        assert!(BROWSER_READ.promotes);
-        assert!(
-            BROWSER_READ_FOLD_FLOOR_PERMILLE > SCREEN_PRESS_FLOOR_PERMILLE,
-            "a dropped block costs more than a press"
-        );
-        assert!(BROWSER_READ_AGREEMENT_FLOOR_PERMILLE > SCREEN_AGREEMENT_FLOOR_PERMILLE);
-        assert!(BROWSER_READ_SHARD_TARGET * 4 == BROWSER_READ_BLOCK_CAP);
-    }
-    assert_eq!(
-        BROWSER_READ.press_floor_permille,
-        Some(BROWSER_READ_FOLD_FLOOR_PERMILLE)
-    );
-    assert!(
-        BROWSER_READ.permits_press(0.7, crate::guarded::ControlKind::Plain)
-            && !BROWSER_READ.permits_press(0.69, crate::guarded::ControlKind::Plain)
-    );
-    assert_eq!(
-        BROWSER_READ.answer_floor_permille,
-        Some(BROWSER_READ_ANSWER_FLOOR_PERMILLE)
-    );
-    assert_eq!(
-        BROWSER_READ.agreement_floor_permille,
-        Some(BROWSER_READ_AGREEMENT_FLOOR_PERMILLE)
-    );
-    assert_eq!(
-        BROWSER_READ.apply_deadline_ms,
-        Some(BROWSER_READ_APPLY_DEADLINE_MS)
-    );
-    assert_eq!(BROWSER_READ.agreement_kind, AgreementKind::Comparison);
-    let sent: Vec<&str> = BROWSER_READ.sends.iter().map(|sent| sent.at).collect();
-    assert_eq!(
-        sent,
-        vec![
-            "/state/title",
-            "/state/blocks",
-            "/state/blocks/*/path",
-            "/state/blocks/*/head"
-        ]
-    );
-    assert!(
-        !sent.iter().any(|at| at.ends_with("/text")),
-        "a block's body never leaves"
-    );
-    assert_eq!(BROWSER_READ_OPTIONS, ["content", "chrome"]);
-    assert_eq!(BROWSER_READ_CHROME, "chrome");
-    // The block roots are selectors, each spelled once.
-    let mut roots = BROWSER_READ_BLOCK_ROOTS.to_vec();
-    roots.sort_unstable();
-    roots.dedup();
-    assert_eq!(roots.len(), BROWSER_READ_BLOCK_ROOTS.len());
-    for root in BROWSER_READ_BLOCK_ROOTS {
-        assert!(!root.contains(',') && !root.contains(' '), "{root}");
-    }
-    // The card and the harness read the whole table: the seat is on it.
-    assert!(JEV_USES.contains(&BROWSER_READ));
-    assert_eq!(
-        BROWSER_READ.mode_in(&json!({"smart": {"browserAction": "on"}})),
-        JevMode::Off,
-        "the walk's consent is not the read's"
-    );
 }
 
 /// The second pass sends a bounded instruction excerpt for three candidates.
@@ -1735,7 +1603,7 @@ fn the_agent_tool_seat_names_the_wires_bounds_and_never_rises() {
     );
     assert_eq!(AGENT_TOOL_DEADLINE_MS, SKILL_SEARCH_APPLY_DEADLINE_MS);
     assert_eq!(AGENT_TOOL_ASK_OPTIONS, ["yes", "no"]);
-    assert_eq!(JEV_USES.len(), 34);
+    assert_eq!(JEV_USES.len(), 30);
 }
 
 /// A person's decisions are one row of the table (t-62170), and the row
@@ -1929,76 +1797,6 @@ fn the_branching_seat_forks_a_phone_step_and_rises_on_the_walks_next_step() {
     assert_eq!(BRANCHING_APPLY_DEADLINE_MS, 1_500);
 }
 
-/// The judgment cache (t-6132) is a seat with no question of its own: it
-/// sends nothing, presses nothing, and rises on the memo's own comparison —
-/// the remembered choice against the fresh one the wire gave for the same
-/// bytes. A labeled seat: all four words, `on` the person's own.
-#[test]
-fn the_judgment_cache_sends_nothing_and_rises_on_the_memos_own_comparison() {
-    assert_eq!(jev_use("judgment_cache"), Some(&JUDGMENT_CACHE));
-    assert_eq!(JUDGMENT_CACHE.setting, "jevJudgmentCache");
-    assert_eq!(
-        JUDGMENT_CACHE.modes,
-        &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto]
-    );
-    assert_eq!(JUDGMENT_CACHE.offered("on"), Some(JevMode::On));
-    assert!(JUDGMENT_CACHE.mode_of(Some(&json!("on"))).applies());
-    assert!(
-        JUDGMENT_CACHE.sends.is_empty(),
-        "a memo hit leaves the machine no bytes; there is nothing to cap"
-    );
-    assert_eq!(JUDGMENT_CACHE.ledger, "judgment-cache.jsonl");
-    const { assert!(JUDGMENT_CACHE.promotes) };
-    assert_eq!(JUDGMENT_CACHE.agreement_kind, AgreementKind::Comparison);
-    assert_eq!(
-        JUDGMENT_CACHE.answer_floor_permille,
-        Some(JUDGMENT_CACHE_ANSWER_FLOOR_PERMILLE)
-    );
-    assert_eq!(
-        JUDGMENT_CACHE.agreement_floor_permille,
-        Some(JUDGMENT_CACHE_AGREEMENT_FLOOR_PERMILLE)
-    );
-    // Held above the screen seats' line: the same reader against itself.
-    const { assert!(JUDGMENT_CACHE_AGREEMENT_FLOOR_PERMILLE > SCREEN_AGREEMENT_FLOOR_PERMILLE) };
-    assert_eq!(
-        JUDGMENT_CACHE.apply_deadline_ms,
-        Some(JUDGMENT_MEMO_DEADLINE_MS)
-    );
-    const { assert!(JUDGMENT_MEMO_DEADLINE_MS < SCREEN_APPLY_DEADLINE_MS) };
-    assert_eq!(JUDGMENT_CACHE.window_forgives, Some(FORGIVES_NOTHING));
-    assert!(
-        !JUDGMENT_CACHE.permits_press(1.0, crate::guarded::ControlKind::Plain),
-        "the memo presses nothing; the screen seat's own rule reads the remembered confidence"
-    );
-    assert!(JUDGMENT_CACHE.mode_of(Some(&json!("on"))).asks());
-    assert!(
-        !JUDGMENT_CACHE
-            .mode_of(Some(&json!("auto")))
-            .applies_with(false)
-    );
-    assert!(
-        JUDGMENT_CACHE
-            .mode_of(Some(&json!("auto")))
-            .applies_with(true)
-    );
-    // The door asks the memo after its own four questions and before it
-    // counts — held as a statement order in the door's source.
-    let door = include_str!("door.rs");
-    let passing = &door[door
-        .find("pub fn pass_remembering(")
-        .expect("the memo road")..];
-    let asked = passing
-        .find("let cleared = ask(&asking)?;")
-        .expect("the four questions");
-    let looked = passing
-        .find("memo::recall(memo.path, &key)")
-        .expect("the lookup");
-    let counted = passing
-        .find("take_a_place(settings, requests)")
-        .expect("the count");
-    assert!(asked < looked && looked < counted, "{passing}");
-}
-
 /// The patch review seat (t-6203) asks four Noul questions of a patch an edit
 /// has just written — its hunks, the person's words and the evidence the edit
 /// followed, never the file around them — and rises on hindsight: whether the
@@ -2140,7 +1938,7 @@ fn the_file_pick_seat_rises_only_by_the_judge_and_compares_with_recent_edits() {
     assert_eq!(FILE_PICK.sends[2].cap, Cap::Uncut);
     assert_eq!(FILE_PICK.sends[3].at, "/state/files/*/about");
     assert_eq!(FILE_PICK.sends[3].cap, Cap::Bytes(200));
-    assert_eq!(JEV_USES.len(), 34);
+    assert_eq!(JEV_USES.len(), 30);
     assert_eq!(JEV_USES.get(JEV_USES.len() - 4), Some(&FILE_PICK));
 }
 
@@ -2545,87 +2343,6 @@ fn reflex_decide_sends_no_pixels_text_or_app_names() {
     );
 }
 
-/// The mail triage (t-9471): every letter a coordinator is handed, put to one
-/// closed choice and one Noul beside it — a run's fresh letters together, in
-/// one request (t-32796) — recorded and never acted on: `shadow` is the most
-/// it offers, it never rises, names no floor, wall or band, and its wire waits
-/// its own five seconds. It stands right before the challenger, so every seat
-/// the table pins by its distance from the end stands where it stood; it
-/// stamps the task a letter concerns, so a task's cost counts its requests;
-/// its letters stand in a list the table cuts to the batch cap; and every
-/// text a letter's entry carries is declared, each a word or an id the product
-/// wrote — never a letter's words.
-#[test]
-fn the_mail_triage_records_every_letter_and_never_rises() {
-    use crate::mail_triage::{LETTER_KEYS, MAIL_TRIAGE_RUBRIC_VERSION};
-    use crate::orchestration::task_cost::TASK_STAMPED;
-
-    assert_eq!(jev_use("mail_triage"), Some(&MAIL_TRIAGE));
-    assert_eq!(MAIL_TRIAGE.setting, "jevMailTriage");
-    assert_eq!(MAIL_TRIAGE.ledger, "mail-triage.jsonl");
-    assert_eq!(MAIL_TRIAGE.modes, &[JevMode::Off, JevMode::Shadow]);
-    assert_eq!(MAIL_TRIAGE.recommended, JevMode::Shadow);
-    assert_eq!(MAIL_TRIAGE.repeat, None);
-    const { assert!(!MAIL_TRIAGE.promotes) };
-    assert!(
-        MAIL_TRIAGE
-            .modes
-            .iter()
-            .all(|mode| !mode.applies_with(true)),
-        "no mode it offers acts"
-    );
-    assert_eq!(MAIL_TRIAGE.apply_deadline_ms, None);
-    assert_eq!(MAIL_TRIAGE.confidence_bands, None);
-    assert_eq!(MAIL_TRIAGE.baseline, Baseline::None);
-    const { assert!(!MAIL_TRIAGE.reads_act_line) };
-    assert_eq!(MAIL_TRIAGE.rubric_version, MAIL_TRIAGE_RUBRIC_VERSION);
-    assert_eq!(MAIL_TRIAGE.request_name, &["mail"]);
-    assert_eq!(MAIL_TRIAGE.names, Naming::Request);
-    assert_eq!(MAIL_TRIAGE_DEADLINE_MS, 5_000);
-    let at = JEV_USES
-        .iter()
-        .position(|row| row.id == MAIL_TRIAGE.id)
-        .expect("the table names it");
-    assert_eq!(JEV_USES[at - 1], JUDGMENT_CACHE);
-    assert_eq!(JEV_USES[at + 1], CHALLENGER);
-
-    let pointers: Vec<&str> = MAIL_TRIAGE.sends.iter().map(|sent| sent.at).collect();
-    assert_eq!(
-        pointers,
-        [
-            "/state/letters",
-            "/state/letters/*/kind",
-            "/state/letters/*/from",
-            "/state/letters/*/worker",
-            "/state/letters/*/task",
-            "/state/letters/*/taskStatus",
-            "/state/letters/*/priority",
-        ]
-    );
-    assert_eq!(
-        MAIL_TRIAGE.sends[0].cap,
-        Cap::Items(MAIL_TRIAGE_BATCH_CAP),
-        "the table cuts the list of letters to the batch cap"
-    );
-    for sent in &MAIL_TRIAGE.sends[1..] {
-        assert_eq!(sent.cap, Cap::Uncut, "{}", sent.at);
-        let key = sent.at.trim_start_matches("/state/letters/*/");
-        assert!(
-            LETTER_KEYS.contains(&key),
-            "{key} is not a key a letter's entry carries"
-        );
-        for word in [
-            "body", "subject", "payload", "words", "text", "title", "summary",
-        ] {
-            assert!(!sent.at.contains(word), "{} names {word}", sent.at);
-        }
-    }
-    assert!(
-        TASK_STAMPED.iter().any(|seat| seat.id == MAIL_TRIAGE.id),
-        "a task's cost counts the letters it was triaged in"
-    );
-}
-
 /// A request's receipt is the whole SHA-256 of the seat, the rubric version,
 /// the model asked for and the cleared bytes — each part framed by its
 /// length, so no two different requests share one digest by sliding bytes
@@ -2737,13 +2454,7 @@ fn every_promoting_row_names_a_baseline_and_an_abstain_band() {
         Baseline::AlwaysSame(reflex_decide::CONTINUE)
     );
     // A seat whose marks grade only its own act has no cheaper reader.
-    for seat in [
-        &BROWSER,
-        &DESKTOP,
-        &EMULATOR,
-        &BROWSER_READ,
-        &JUDGMENT_CACHE,
-    ] {
+    for seat in [&BROWSER, &DESKTOP, &EMULATOR] {
         assert_eq!(seat.baseline, Baseline::None, "{}", seat.id);
     }
     assert_eq!(Baseline::TodaysRule.kind(), "todays_rule");
@@ -3089,8 +2800,6 @@ enum Asked {
     Spelled(Vec<&'static str>),
     /// zo builds them from words of its own, and zo's tests hold their shape.
     InZo,
-    /// The seat asks no question of its own (the memo's).
-    Nothing,
 }
 
 /// One fixture request of each shape the seats this crate builds ask.
@@ -3254,17 +2963,6 @@ fn asked_here(row: &JevUse) -> Option<Vec<Value>> {
                 .questions,
             ]
         }
-        id if id == BROWSER_READ.id => {
-            use crate::browser_read::{ReadBlock, ask};
-            let blocks = [
-                ReadBlock::new("body>main>article", "The article."),
-                ReadBlock::new("body>footer", "Terms · Privacy"),
-            ];
-            ask("A page", &blocks)
-                .into_iter()
-                .map(|asked| asked.questions)
-                .collect()
-        }
         id if id == NOTIFY.id => {
             use crate::notify::Ring;
             use crate::notify_call::{Attendance, NotifyLook, ask};
@@ -3314,32 +3012,6 @@ fn asked_here(row: &JevUse) -> Option<Vec<Value>> {
                 .expect("two candidates are a question")
                 .questions,
             ]
-        }
-        id if id == MAIL_TRIAGE.id => {
-            use crate::jev::batch::requests;
-            use crate::mail_triage::{MailLook, MailTriage, Situation};
-            use crate::orchestration::MessageKind;
-            let look = MailLook {
-                kind: MessageKind::Question,
-                from: "worker",
-                worker: Some("w-7"),
-                task: Some("t-3"),
-                task_status: Some("dispatched"),
-                priority: "normal",
-                awaits_answer: true,
-                thread_depth: 0,
-                age_ms: 42_500,
-                delivered: false,
-                repeats: 0,
-            };
-            let situation = Situation {
-                coordinator_busy: None,
-                open_questions: 1,
-            };
-            requests(&MailTriage::new(situation), vec![look.facts()])
-                .into_iter()
-                .map(|request| request.questions)
-                .collect()
         }
         id if id == CHALLENGER.id => vec![
             challenger::ask(
@@ -3495,7 +3167,6 @@ fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
                     PATCH_REVIEW.id,
                     CLAIM.id,
                     FILE_PICK.id,
-                    MODEL_TIERS.id,
                 ]
                 .contains(&id) =>
                 {
@@ -3507,7 +3178,6 @@ fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
                         .map(|(_, meaning)| *meaning)
                         .collect(),
                 ),
-                id if id == JUDGMENT_CACHE.id => Asked::Nothing,
                 id => panic!("{id}: a seat the audit places nowhere"),
             },
         };
@@ -3529,7 +3199,7 @@ fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
                     assert!(!means.trim().is_empty(), "{}: an empty criterion", row.id);
                 }
             }
-            Asked::InZo | Asked::Nothing => {}
+            Asked::InZo => {}
         }
     }
     // The checker itself: an option without words is caught, a Noul's two
@@ -3684,49 +3354,6 @@ fn every_use_says_what_its_choices_offer_for_none_of_these() {
             );
         }
     }
-}
-
-/// zo's model tier seat (t-45961) sends catalog facts and counts, and the two
-/// strings in them a person may have written — a custom provider's name and
-/// its models' ids — are declared, so the door clears them like any other
-/// person's words. It records by default and applies only under `on`; under
-/// `off`, without an answer or past its wall, the fact rule places the
-/// lineup, so the seat neither promotes nor holds a baseline of its own. The
-/// wall its words name is its question's.
-#[test]
-fn the_model_tier_seat_sends_facts_and_applies_under_on() {
-    assert_eq!(jev_use("model_tiers"), Some(&MODEL_TIERS));
-    assert_eq!(MODEL_TIERS.setting, "jevModelTiers");
-    assert_eq!(MODEL_TIERS.recommended, JevMode::Shadow);
-    assert!(!MODEL_TIERS.modes.contains(&JevMode::Auto));
-    const { assert!(!MODEL_TIERS.promotes) };
-    assert_eq!(MODEL_TIERS.baseline, Baseline::None);
-    assert_eq!(
-        MODEL_TIERS.apply_deadline_ms, None,
-        "a seat that never rises names no apply wall"
-    );
-    const { assert!(MODEL_TIERS_DEADLINE_MS > 0) };
-    assert_eq!(worded_wall_ms(&MODEL_TIERS), Some(MODEL_TIERS_DEADLINE_MS));
-    for row in JEV_USES.iter().filter(|row| **row != MODEL_TIERS) {
-        assert_eq!(worded_wall_ms(row), row.apply_deadline_ms, "{}", row.id);
-    }
-    assert_eq!(
-        MODEL_TIERS.rubric_version,
-        questions::MODEL_TIERS_RUBRIC_VERSION
-    );
-    let sent: Vec<&str> = MODEL_TIERS.sends.iter().map(|sent| sent.at).collect();
-    assert_eq!(sent, ["/state/provider", "/state/models/*/id"]);
-    assert!(MODEL_TIERS.mode_of(Some(&json!("on"))).applies());
-    assert!(!MODEL_TIERS.mode_of(Some(&json!("shadow"))).applies());
-    let summons = JEV_USES
-        .iter()
-        .position(|row| *row == SUMMON_MODEL)
-        .unwrap();
-    assert_eq!(
-        JEV_USES[summons + 1],
-        MODEL_TIERS,
-        "beside the summons seats it serves"
-    );
 }
 
 /// The seats whose job is keeping something from going wrong (t-88166): what
