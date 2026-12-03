@@ -121,8 +121,10 @@ verb = args[0]
 kind = config['kind']
 def message(event):
     body = {'ok':config['ok'],'summary':'ledger final answer','workerId':'w-2'}
+    # The notice the window's ledger writes when a worker's tab closes under its work (announce_a_death).
+    if kind == 'terminal_exited': body = {'workerId':'w-2','agent':'codex','pane':'%2','taskId':'t-4','dispatchId':'dp-3','reason':'the terminal holding this worker exited','taskStatus':'blocked','attemptsLeft':2,'archived':True,'takenOver':False,'checkout':None,'heldByGate':'g-5'}
     return {'messageId':'m-' + base.name + '-' + event, 'from':'worker:w-2' if event == 'worker_done' else 'ledger', 'dispatchId':'dp-3','type':event,'source':'agent' if event == 'worker_done' else 'ledger','body':json.dumps(body)}
-event = {'observed_death':'worker_died','observed_quota':'quota_walled','observed_done':'worker_done','ack_failure':'worker_done','cut_once':'worker_done','slow_start':'worker_done'}.get(kind,kind)
+event = {'observed_death':'worker_died','terminal_exited':'worker_died','observed_quota':'quota_walled','observed_done':'worker_done','ack_failure':'worker_done','cut_once':'worker_done','slow_start':'worker_done'}.get(kind,kind)
 events = [message(event)] if event in ('worker_done','worker_died','quota_walled') else []
 if kind == 'quota_then_done': events = [message('quota_walled'),message('worker_done')]
 if verb == 'run-current': out = {'runId':'run-1', 'seated':False}
@@ -626,6 +628,46 @@ fn a_refused_worker_start_comes_back_through_the_completion_channel() {
     let stored = stored_manifest(&manifest);
     assert_eq!(stored["status"], "failed", "{stored}");
     assert!(stored.get("ledgerStart").is_none(), "a failed start left its starting receipt behind: {stored}");
+}
+
+/// t-146897: seven of the fourteen workers zo's `Agent` calls opened in tabs after 1.1.184 ended
+/// as `worker_died` "the terminal holding this worker exited" — each because the window closed the
+/// worker's tab while it ran (its close record names the same second; its log names a person's click
+/// on the close button for the one it still holds). The manifest takes the shape those seven left:
+/// lane.started → lane.blocked → lane.failed, class infra. The failure is what the main model reads,
+/// and the ledger's notice alone named no next step: after two of the seven the main model delegated
+/// the same work again within half a minute, and the person closed that tab too.
+#[cfg(unix)]
+#[test]
+fn a_worker_whose_tab_closed_tells_the_main_model_what_to_do_before_delegating_again() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir().unwrap();
+    let client = fake_door(root.path(), "terminal_exited", false);
+    let mut input: AgentInput = serde_json::from_value(json!({"description":"survey fixture","prompt":"report the fixture","agent":"codex","model":"exact-model","effort":"low","worktree":true})).unwrap();
+    input.launch.selected = true;
+    input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-terminal-exited", &root.path().join("store")));
+    let launch = input.launch.clone();
+    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
+        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None, None)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    let failure = settled_failure(&manifest);
+    let stored = stored_manifest(&manifest);
+    let events: Vec<&str> = stored["laneEvents"].as_array().unwrap().iter().map(|event| event["event"].as_str().unwrap()).collect();
+    assert_eq!(events, ["lane.started", "lane.blocked", "lane.failed"], "{stored}");
+    assert_eq!(stored["laneEvents"][1]["failureClass"], "infra", "{stored}");
+    assert!(failure.contains("`zerocode-orc worker-read --worker w-2 --run run-1`"), "{failure}");
+    assert!(failure.contains("A person closing the worker's tab ends it this same way; if they did, ask them"), "{failure}");
+    assert!(failure.contains(r#""heldByGate":"g-5""#), "the ledger's notice keeps its ids: {failure}");
+}
+
+/// A worker the restart could not bring back left no tab anybody closed: its failure says no such thing.
+#[test]
+fn a_worker_the_restart_lost_names_no_closed_tab() {
+    let notice = json!({"workerId":"w-2","reason":zerocode_core::orchestration::NOT_RESUMED,"archived":false});
+    let message = json!({"type":"worker_died","source":"ledger","dispatchId":"dp-3","body":notice});
+    let failure = message_result(&message, &seat()).unwrap().failure.unwrap();
+    assert!(failure.contains(zerocode_core::orchestration::NOT_RESUMED), "{failure}");
+    assert!(!failure.contains("worker-read") && !failure.contains("closing the worker's tab"), "{failure}");
 }
 
 /// A launch that has no ledger start in flight writes no key for one: the
