@@ -139,9 +139,12 @@ pub struct PtyRun {
     reader: Option<JoinHandle<()>>,
     /// Tells the reader to let go of its copy of the master.
     hung_up: Arc<AtomicBool>,
+    /// Tells the reader to take nothing for now ([`Self::pause_reading`]).
+    paused: Arc<AtomicBool>,
     child: Child,
     /// The slave device, so a test can resize the terminal the way a window
-    /// does (`stty -f <slave> rows R cols C` → `TIOCSWINSZ` → `SIGWINCH`).
+    /// does (`stty -f <slave> rows R cols C` → `TIOCSWINSZ` → `SIGWINCH`), or
+    /// slow its line ([`Self::pause_reading`]).
     /// Read by the pane suite (`e2e_pane_resize_and_wide_table.rs`), not by
     /// this binary — the harness is shared and each binary uses a part of it.
     #[allow(dead_code)]
@@ -329,10 +332,16 @@ impl PtyRun {
         let reader_file = master.try_clone()?;
         let hung_up = Arc::new(AtomicBool::new(false));
         let reader_hung_up = Arc::clone(&hung_up);
+        let paused = Arc::new(AtomicBool::new(false));
+        let reader_paused = Arc::clone(&paused);
         let reader = thread::spawn(move || {
             let mut reader = reader_file;
             let mut chunk = [0_u8; 16 * 1024];
             while !reader_hung_up.load(Ordering::Relaxed) {
+                if reader_paused.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
                 let ready = poll(
                     &mut [PollFd::new(reader.as_fd(), PollFlags::POLLIN)],
                     READ_WAIT_MS,
@@ -363,9 +372,29 @@ impl PtyRun {
             output,
             reader: Some(reader),
             hung_up,
+            paused,
             child,
             slave_path,
         })
+    }
+
+    /// A terminal that stops taking zo's output: nothing is read until
+    /// [`Self::resume_reading`], and the pty holds what a slow line holds
+    /// (`ospeed 300`: 145 bytes on macOS, where the default 9600 holds 1024),
+    /// so zo's next frames fill it at once and its next write to the terminal
+    /// waits — a screen that does not keep up — while the turn behind it
+    /// reads on.
+    #[allow(dead_code)] // e2e_hermetic only; the harness is shared
+    pub fn pause_reading(&self) -> io::Result<()> {
+        self.stty(&["ospeed", "300"])?;
+        self.paused.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Take what zo writes again ([`Self::pause_reading`]).
+    #[allow(dead_code)] // e2e_hermetic only; the harness is shared
+    pub fn resume_reading(&self) {
+        self.paused.store(false, Ordering::Relaxed);
     }
 
     /// Resize the PTY the way a window does when its pane is dragged. Done
@@ -387,14 +416,13 @@ impl PtyRun {
     /// is told nothing — the shape of a host whose `SIGWINCH` never arrives.
     #[allow(dead_code)] // pane suite only; see `slave_path`
     pub fn resize_silently(&mut self, rows: u16, cols: u16) -> io::Result<()> {
-        let status = Command::new("stty")
-            .arg("-f")
-            .arg(&self.slave_path)
-            .arg("rows")
-            .arg(rows.to_string())
-            .arg("cols")
-            .arg(cols.to_string())
-            .status()?;
+        self.stty(&["rows", &rows.to_string(), "cols", &cols.to_string()])
+    }
+
+    /// `stty` on the slave device: this crate forbids `unsafe`, and `stty`
+    /// makes the `ioctl` instead.
+    fn stty(&self, settings: &[&str]) -> io::Result<()> {
+        let status = Command::new("stty").arg("-f").arg(&self.slave_path).args(settings).status()?;
         if !status.success() {
             return Err(io::Error::other(format!("stty exited with {status}")));
         }

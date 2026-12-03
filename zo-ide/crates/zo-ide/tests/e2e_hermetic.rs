@@ -351,12 +351,18 @@ fn the_turn_clock_mask_keeps_the_tally_and_alignment() {
     }
 }
 
+/// Whether a command took a second, and so shows its seconds after its
+/// result, is the machine's pace: its row reads the same with them or without
+/// (I-t146897-5 — a context hook's `printf` crossed the second under load,
+/// and its row no longer matched the golden's).
 #[test]
 fn only_the_measured_seconds_on_a_command_row_are_masked() {
+    let layout = Layout::new();
     let lead = format!("\x1b[2m{}\x1b[22m\x1b[1mRun\x1b[22m(sleep 3)  1 line", style::glyphs().result_first);
-    let expected = format!("{lead}  {ELAPSED_TOKEN}").into_bytes();
-    assert_eq!(mask_run_elapsed(&format!("{lead}  3.1s")), Some(expected.clone()));
-    assert_eq!(mask_run_elapsed(&format!("{lead}  12.0s")), Some(expected));
+    let quick = mask_history_row(lead.as_bytes(), &layout);
+    assert_eq!(quick, lead.as_bytes());
+    assert_eq!(mask_history_row(format!("{lead}  3.1s").as_bytes(), &layout), quick);
+    assert_eq!(mask_history_row(format!("{lead}  12.0s").as_bytes(), &layout), quick);
     assert_eq!(mask_run_elapsed(&format!("{lead}  3.11s")), None);
     assert_eq!(mask_run_elapsed("the answer took  3.1s"), None);
 }
@@ -3111,18 +3117,9 @@ async fn e2e_headerless_thinking_names_the_status_row_and_commits_a_titled_cell(
     layout.set_preference("showThinking", serde_json::json!(true));
     layout.set_preference("conversationView", serde_json::json!("full"));
     let thinking_title = format!("{}{}", style::glyphs().thinking, strings::THINKING);
-    let sentences = [
-        "The person wants the fixture summarised. ",
-        "Let me read the fixture before answering. ",
-        "It is three lines long, so one sentence will do.",
-    ];
-    let words = [
-        "The person wants the fixture summarised",
-        "Let me read the fixture before answering",
-        "It is three lines long, so one sentence will do",
-    ];
+    let words = THINKING_WORDS;
     let gap = Duration::from_millis(400);
-    let service = ScriptedAnthropicService::thinking(&sentences, gap, "### Summary\n\n- three lines\n")
+    let service = ScriptedAnthropicService::thinking(&THINKING_SENTENCES, gap, THINKING_ANSWER)
         .await
         .expect("start thinking script");
     let mut run = pty(&layout, service.base_url(), &interactive_args());
@@ -3133,10 +3130,6 @@ async fn e2e_headerless_thinking_names_the_status_row_and_commits_a_titled_cell(
 
     // While thinking is shown, the status names the phase and the row below
     // it carries the sentence. Measure its latency on the rendered screen.
-    let detail_under_thinking = |visible: &[String]| {
-        visible.iter().position(|row| row.contains(strings::THINKING) && row.contains("esc to interrupt"))
-            .and_then(|header| (header + 1 < visible.len()).then_some(header + 1))
-    };
     let mut latencies_ms = Vec::new();
     for (index, word) in words.iter().enumerate().take(1) {
         let deadline = Instant::now() + timeout;
@@ -3144,7 +3137,7 @@ async fn e2e_headerless_thinking_names_the_status_row_and_commits_a_titled_cell(
             let mut screen = Screen::new(40);
             screen.feed(&run.snapshot_output());
             let visible = screen.visible();
-            if detail_under_thinking(&visible).is_some_and(|at| visible[at].contains(word)) {
+            if row_under_thinking(&visible).is_some_and(|at| visible[at].contains(word)) {
                 break Instant::now();
             }
             assert!(
@@ -3177,23 +3170,10 @@ async fn e2e_headerless_thinking_names_the_status_row_and_commits_a_titled_cell(
     let first_sent = service.event_marks().into_iter()
         .find(|mark| mark.request_index == 0 && mark.event_index == 2)
         .expect("the first thinking delta").at;
-    let deadline = Instant::now() + timeout;
-    loop {
-        let mut screen = Screen::new(40);
-        screen.feed(&run.snapshot_output());
-        let visible = screen.visible();
-        if let Some(at) = detail_under_thinking(&visible).filter(|_| first_sent.elapsed() < zo_ide::tui::thinking::ROW_DWELL) {
-            let row = &visible[at];
-            for later in &words[1..] {
-                assert!(!row.contains(later), "a sentence took the row inside the first one's dwell: {row}");
-            }
-        }
-        if screen.transcript().iter().any(|row| row.contains("three lines")) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the answer never came");
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    assert!(
+        first_sentence_holds_the_row(&run, first_sent, timeout),
+        "the first sentence never stood on the row"
+    );
 
     // The block ends: a titled thinking cell with the sentences under it,
     // then the answer.
@@ -3246,6 +3226,105 @@ async fn e2e_headerless_thinking_names_the_status_row_and_commits_a_titled_cell(
     screen.feed(&run.snapshot_output());
     let cells_after = screen.transcript().iter().filter(|row| row.trim() == thinking_title).count();
     assert_eq!(cells_after, cells_before, "a hidden block commits no thinking cell");
+    let _ = run.finish();
+}
+
+/// The thinking the two row cases stream, a sentence an event, and the answer
+/// after it; [`THINKING_WORDS`] is each sentence as the row says it.
+const THINKING_SENTENCES: [&str; 3] = [
+    "The person wants the fixture summarised. ",
+    "Let me read the fixture before answering. ",
+    "It is three lines long, so one sentence will do.",
+];
+const THINKING_WORDS: [&str; 3] = [
+    "The person wants the fixture summarised",
+    "Let me read the fixture before answering",
+    "It is three lines long, so one sentence will do",
+];
+const THINKING_ANSWER: &str = "### Summary\n\n- three lines\n";
+
+/// The row under the status row while thinking is shown: the status row
+/// names the phase and the interrupt, the row under it the sentence.
+fn row_under_thinking(visible: &[String]) -> Option<usize> {
+    visible
+        .iter()
+        .position(|row| row.contains(strings::THINKING) && row.contains("esc to interrupt"))
+        .and_then(|header| (header + 1 < visible.len()).then_some(header + 1))
+}
+
+/// Watch the screen until `three lines` — the last sentence or the answer —
+/// stands on it, and refuse a later sentence on the row under the status row
+/// while the first is inside its dwell ([`zo_ide::tui::thinking::ROW_DWELL`]),
+/// counted from `first_sent`: the server's write of it, before any screen
+/// could have taken it. Whether the first sentence stood on that row then.
+fn first_sentence_holds_the_row(run: &PtyRun, first_sent: Instant, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut stood = false;
+    loop {
+        let mut screen = Screen::new(40);
+        screen.feed(&run.snapshot_output());
+        let visible = screen.visible();
+        if let Some(at) = row_under_thinking(&visible).filter(|_| first_sent.elapsed() < zo_ide::tui::thinking::ROW_DWELL) {
+            let row = &visible[at];
+            for later in &THINKING_WORDS[1..] {
+                assert!(!row.contains(later), "a sentence took the row inside the first one's dwell: {row}");
+            }
+            stood |= row.contains(THINKING_WORDS[0]);
+        }
+        if screen.transcript().iter().any(|row| row.contains("three lines")) {
+            return stood;
+        }
+        assert!(Instant::now() < deadline, "the answer never came");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// A sentence the screen takes late still stands its whole dwell. The
+/// terminal here stops taking zo's output, as a busy one does: once the pty is
+/// full, zo's next write waits, and its turn loop with it, while the stream
+/// reads on and the first sentence waits in the queue. The row dated a
+/// sentence by the turn's clock as the last frame had set it — before the
+/// stall here, and up to a frame early on any machine — so the next sentence
+/// took the row that much inside the first one's dwell, which the case above
+/// lost to now and then (I-t146897-5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_sentence_the_screen_takes_late_stands_its_dwell_from_then() {
+    let layout = Layout::new();
+    layout.set_preference("showThinking", serde_json::json!(true));
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    // A second between events: the first sentence comes two seconds after
+    // the terminal stops, when the status row's frames have long filled the
+    // pty, and the next one a second into its dwell.
+    let service = ScriptedAnthropicService::thinking(&THINKING_SENTENCES, Duration::from_secs(1), THINKING_ANSWER)
+        .await
+        .expect("start thinking script");
+    let mut run = pty(&layout, service.base_url(), &interactive_args());
+    let timeout = Duration::from_secs(20);
+    let sent = |event: usize| {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let mark = service.event_marks().into_iter().find(|mark| mark.request_index == 0 && mark.event_index == event);
+            if let Some(mark) = mark {
+                break mark.at;
+            }
+            assert!(Instant::now() < deadline, "event {event} was never sent");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Summarise the fixture\r").expect("send prompt");
+    // The answer has begun, so the turn reads it on whatever the screen does.
+    sent(0);
+    run.pause_reading().expect("stop the terminal");
+    let first_sent = sent(2);
+    std::thread::sleep(Duration::from_millis(300));
+    run.resume_reading();
+    assert!(
+        first_sentence_holds_the_row(&run, first_sent, timeout),
+        "the first sentence never stood on the row"
+    );
+    run.wait_for_history_row(strings::TURN_DONE_IN, timeout);
     let _ = run.finish();
 }
 
