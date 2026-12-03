@@ -682,6 +682,40 @@ fn a_worker_the_restart_lost_names_no_closed_tab() {
     assert!(!failure.contains("worker-read") && !failure.contains("closing the worker's tab"), "{failure}");
 }
 
+/// t-146950: the letters that say this attempt's worker stopped before it reported are the
+/// stall notice, a failed turn and the last automatic continuation. A quiet turn the window
+/// did not deliver, a continuation that is not the last, a worker's own word and another
+/// attempt's letter say nothing of it.
+#[test]
+fn only_a_stall_a_failed_turn_and_the_last_continuation_say_a_worker_stopped() {
+    let letter = |kind: &str, body: Value| json!({"type":kind,"source":"ledger","dispatchId":"dp-3","body":body.to_string()});
+    for (kind, body, said) in [
+        ("went_quiet", json!({"workerId":"w-2","notification":true}), Some("went_quiet")),
+        ("turn_failed", json!({"workerId":"w-2","error":"overloaded"}), Some("turn_failed")),
+        ("resumed", json!({"workerId":"w-2","attempt":3,"ceilingReached":true}), Some("resume_ceiling")),
+        ("went_quiet", json!({"workerId":"w-2","notification":false}), None),
+        ("resumed", json!({"workerId":"w-2","attempt":1}), None),
+        ("went_quiet", json!({"workerId":"w-9","notification":true}), None),
+    ] {
+        assert_eq!(stop_news(&letter(kind, body.clone()), &seat()).map(|(kind, _)| kind), said, "{kind} {body}");
+    }
+    let mut another = letter("turn_failed", json!({"workerId":"w-2"}));
+    another["dispatchId"] = json!("dp-9");
+    assert_eq!(stop_news(&another, &seat()), None);
+    let mut own_word = letter("turn_failed", json!({"workerId":"w-2"}));
+    own_word["source"] = json!("agent");
+    assert_eq!(stop_news(&own_word, &seat()), None);
+}
+
+/// A running manifest of a launch this process holds, for a stop to be written on.
+#[cfg(unix)]
+fn running_manifest(root: &std::path::Path) -> AgentOutput {
+    let mut input: AgentInput = serde_json::from_value(json!({"description":"survey fixture","prompt":"report the fixture","subagent_type":"general-purpose"})).unwrap();
+    input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-stalled", &root.join("store")));
+    super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, |_job| Ok(()), None, None, None)
+        .unwrap_or_else(|failure| panic!("{failure}"))
+}
+
 /// The stalled notices the channel holds for `agent_id`, in the order they were told: status
 /// `stalled` under the `#stalled` suffix, the wire the main's pump reads.
 #[cfg(unix)]
@@ -690,6 +724,61 @@ fn stalled_told(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentCompletion>, 
         .filter(|told| told.status == "stalled" && told.agent_id == format!("{agent_id}#stalled"))
         .map(|told| told.error.unwrap_or_default())
         .collect()
+}
+
+/// t-146950: each stop the window told the run of reaches the main model once, however many
+/// looks see its letter, with what to do next; the manifest keeps the last stop and stays
+/// `running`; and the letters are only peeked.
+#[cfg(unix)]
+#[test]
+fn each_stop_of_a_background_worker_is_told_to_the_main_model_once() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir().unwrap();
+    let client = fake_door(root.path(), "stalled", true);
+    let manifest = running_manifest(root.path());
+    let mut rx = super::super::register_agent_completion_channel();
+    super::super::mark_background_agent(manifest.agent_id.clone());
+    let (mut seen, mut told) = (HashSet::new(), HashSet::new());
+    for _ in 0..2 { heed_stops(&client, &seat(), &manifest, &mut seen, &mut told); }
+    let said = stalled_told(&mut rx, &manifest.agent_id);
+    super::super::clear_agent_completion_channel_for_tests();
+    super::super::clear_background_agent(&manifest.agent_id);
+    assert_eq!(said.len(), 3, "{said:#?}");
+    for (notice, what) in said.iter().zip(["went quiet without reporting", "ended a turn on an error its CLI named", "the window has typed its last automatic continuation"]) {
+        assert!(notice.contains(what), "{notice}");
+        assert!(notice.contains("Read its screen before you decide: `zerocode-orc worker-read --worker w-2 --run run-1`"), "{notice}");
+        assert!(notice.contains("SendMessage") && notice.contains("StopAgent") && notice.contains("ask the person"), "{notice}");
+    }
+    let stored = stored_manifest(&manifest);
+    assert_eq!(stored["status"], "running", "{stored}");
+    assert_eq!(stored["ledgerStop"], json!({"kind":"resume_ceiling","atMs":1004}), "{stored}");
+    let calls = std::fs::read_to_string(root.path().join("argv.jsonl")).unwrap();
+    assert!(calls.lines().all(|call| !call.contains("--ack")), "a stop letter was acknowledged: {calls}");
+}
+
+/// t-146950: a main model blocked on the `Agent` call cannot read a notice, so none is told
+/// while it waits; the manifest has the stop for the screen at once, and each stop is told
+/// once the call is in the background.
+#[cfg(unix)]
+#[test]
+fn a_stop_waits_for_the_main_model_to_stop_waiting_on_the_call() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir().unwrap();
+    let client = fake_door(root.path(), "stalled", true);
+    let manifest = running_manifest(root.path());
+    let mut rx = super::super::register_agent_completion_channel();
+    let (mut seen, mut told) = (HashSet::new(), HashSet::new());
+    heed_stops(&client, &seat(), &manifest, &mut seen, &mut told);
+    let while_blocked = stalled_told(&mut rx, &manifest.agent_id);
+    let stored = stored_manifest(&manifest);
+    super::super::mark_background_agent(manifest.agent_id.clone());
+    heed_stops(&client, &seat(), &manifest, &mut seen, &mut told);
+    let in_background = stalled_told(&mut rx, &manifest.agent_id);
+    super::super::clear_agent_completion_channel_for_tests();
+    super::super::clear_background_agent(&manifest.agent_id);
+    assert!(while_blocked.is_empty(), "{while_blocked:#?}");
+    assert_eq!(stored["ledgerStop"]["kind"], "resume_ceiling", "{stored}");
+    assert_eq!(in_background.len(), 3, "{in_background:#?}");
 }
 
 /// t-146950: the watch tells the main model of a stop while the worker runs, and the worker's

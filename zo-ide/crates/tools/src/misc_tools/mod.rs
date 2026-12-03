@@ -132,7 +132,7 @@ pub use agent_tools::{
     stop_agent_for_session, stop_running_agents_since,
     stop_running_agents_since_for_session, stop_running_agents_since_for_strict_session,
     wait_for_agent_completions, AgentCompletion, AgentStopOutcome, StopReason, AGENT_MESSAGE_STATUS,
-    AGENT_STARVED_STATUS,
+    AGENT_STALLED_STATUS, AGENT_STARVED_STATUS,
 };
 pub(crate) use audit::run_audit;
 pub(crate) use config_tools::write_plan_artifact;

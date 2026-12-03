@@ -128,7 +128,7 @@ pub use self::completion::{
     register_agent_completion_channel, wait_for_agent_completions,
     wait_for_agent_completions_cancellable,
     wait_for_agent_completions_until_done, AgentCompletion, AGENT_MESSAGE_STATUS,
-    AGENT_STARVED_STATUS,
+    AGENT_STALLED_STATUS, AGENT_STARVED_STATUS,
     provider_error_class_from_completion, provider_error_class_metadata,
 };
 pub(crate) use self::completion::{BackgroundTaskSession, background_task_session_id, wait_for_next_agent_completions};
@@ -671,6 +671,10 @@ pub(crate) struct AgentLifecycle {
     /// and the worker-start's request name — until `ledger` takes its place.
     #[serde(rename = "ledgerStart", default, skip_serializing_if = "Option::is_none")]
     pub(crate) ledger_start: Option<ledger::Start>,
+    /// The last stop the window told a ledger worker's run of while the worker had not
+    /// reported (t-146950), for the screen's row. The status stays `running`.
+    #[serde(rename = "ledgerStop", default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ledger_stop: Option<ledger::Stop>,
     /// `inline` (a thread of the spawning process) or `pane` (a zo of its
     /// own beside it). Absent on a manifest written before the stamp existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]

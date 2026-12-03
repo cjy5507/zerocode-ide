@@ -273,7 +273,7 @@ fn build_background_notification(
     // 건너뛰고, 뒤에 올 결과가 쓸 배경 표식도 가져가지 않는다(t-11459).
     match completion.status.as_str() {
         tools::AGENT_MESSAGE_STATUS => return Some(agent_message_notification(completion)),
-        tools::AGENT_STARVED_STATUS => return starvation_notification(completion),
+        tools::AGENT_STARVED_STATUS | tools::AGENT_STALLED_STATUS => return starvation_notification(completion),
         _ => {}
     }
     if !matches!(completion.status.as_str(), "completed" | "failed" | "stopped")
@@ -433,12 +433,18 @@ fn starvation_notification(completion: &AgentCompletion) -> Option<AgentNotifica
         .map(|detail| detail.trim().trim_end_matches('.'))
         .filter(|detail| !detail.is_empty())
         .unwrap_or("its model is not answering");
+    // A ledger worker that stopped (t-146950): its watch wrote what happened and what to do.
+    let text = if completion.status == tools::AGENT_STALLED_STATUS {
+        format!("{HOST_NOTICE_LEAD}background agent `{label}` (id: {agent_id}) {detail}. This is not a user message.]")
+    } else {
+        format!(
+            "{HOST_NOTICE_LEAD}background agent `{label}` (id: {agent_id}) has trouble reaching its model: {detail}. It has not finished; its result, or its failure, still comes back to you when it ends. Nothing is needed now: tell the person if it matters to them, ask the agent where it stands with SendMessage, or end it with StopAgent if the wait is no longer worth it. This is not a user message.]"
+        )
+    };
     Some(AgentNotification {
         label: label.to_string(),
         status: AgentResultStatus::Running,
-        text: format!(
-            "{HOST_NOTICE_LEAD}background agent `{label}` (id: {agent_id}) has trouble reaching its model: {detail}. It has not finished; its result, or its failure, still comes back to you when it ends. Nothing is needed now: tell the person if it matters to them, ask the agent where it stands with SendMessage, or end it with StopAgent if the wait is no longer worth it. This is not a user message.]"
-        ),
+        text,
         kind: AgentNotificationKind::Message {
             agent_id: agent_id.to_string(),
         },

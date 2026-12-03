@@ -362,6 +362,22 @@ pub(super) fn starvation_notice(agent_id: &str, name: &str, message: String) -> 
     }
 }
 
+/// `status` marker for a ledger worker that stopped without reporting (t-146950): the window
+/// told its run the worker went quiet, ended a turn on an error, or got its last automatic
+/// continuation. Not terminal either: it rides the starvation notice's road, under its own
+/// suffix, and the message in `error` is the whole of what the main model is told.
+pub const AGENT_STALLED_STATUS: &str = "stalled";
+
+const AGENT_STALLED_ID_SUFFIX: &str = "#stalled";
+
+pub(super) fn stalled_notice(agent_id: &str, name: &str, message: String) -> AgentCompletion {
+    AgentCompletion {
+        agent_id: format!("{agent_id}{AGENT_STALLED_ID_SUFFIX}"),
+        status: AGENT_STALLED_STATUS.to_string(),
+        ..starvation_notice(agent_id, name, message)
+    }
+}
+
 /// W9-3: deliver a starvation notice to the parent transcript. Channel-only
 /// by design — the polling store stays clean (this is not a terminal
 /// completion; the agent keeps retrying), so the workflow engine's
@@ -411,6 +427,7 @@ pub fn agent_message_source_id(agent_id: &str) -> &str {
     agent_id
         .strip_suffix(AGENT_MESSAGE_ID_SUFFIX)
         .or_else(|| agent_id.strip_suffix(AGENT_STARVED_ID_SUFFIX))
+        .or_else(|| agent_id.strip_suffix(AGENT_STALLED_ID_SUFFIX))
         .unwrap_or(agent_id)
 }
 

@@ -219,7 +219,7 @@ pub use misc_tools::{
     stop_running_agents_since_for_strict_session, wait_for_agent_completions, AgentCompletion,
     AgentStopOutcome, StopReason,
     ConfigInput, ConfigOutput, ConfigValue, EnterPlanModeInput, ExitPlanModeInput, PlanModeOutput,
-    AGENT_MESSAGE_STATUS, AGENT_STARVED_STATUS, provider_error_class_from_completion,
+    AGENT_MESSAGE_STATUS, AGENT_STALLED_STATUS, AGENT_STARVED_STATUS, provider_error_class_from_completion,
     provider_error_class_metadata,
 };
 pub use misc_tools::push_notification::{

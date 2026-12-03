@@ -66,6 +66,16 @@ pub(crate) struct Seat {
     pub task: String,
 }
 
+/// What stopped a ledger worker that has not reported, as the window told its run
+/// (t-146950): `went_quiet`, `turn_failed` or `resume_ceiling`, and when the ledger wrote it
+/// (epoch ms). Only the last one is kept; a continuation after it does not clear it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Stop {
+    pub kind: String,
+    pub at_ms: i64,
+}
+
 /// A ledger worker's start while it is in flight — [`spawn`] runs the
 /// worker-start in the background: the run and the task the work was written
 /// down as, and the worker-start's request name. The manifest holds it until
@@ -556,6 +566,45 @@ fn death(notice: &Value, seat: &Seat) -> String {
     said
 }
 
+/// What a letter from the window says stopped this attempt's worker before it reported, by
+/// its kind and in words for the main model: the stall notice the window sends once a silence,
+/// a turn the worker's CLI ended on an error, and the window's last automatic continuation
+/// after transient API errors. Every other letter, and every per-turn quiet row, is `None`.
+fn stop_news(message: &Value, seat: &Seat) -> Option<(&'static str, &'static str)> {
+    let body = message["body"].as_str().and_then(|text| serde_json::from_str::<Value>(text).ok()).unwrap_or_else(|| message["body"].clone());
+    if message["source"] != "ledger" || message["dispatchId"] != seat.dispatch || body["workerId"] != seat.worker { return None; }
+    match message["type"].as_str()? {
+        "went_quiet" if body["notification"] == true => Some(("went_quiet", "went quiet without reporting: its turn ended and nothing has come from it since")),
+        "turn_failed" => Some(("turn_failed", "ended a turn on an error its CLI named, without reporting")),
+        "resumed" if body["ceilingReached"] == true => Some(("resume_ceiling",
+            "stopped on transient API errors, and the window has typed its last automatic continuation; if it stops again, nothing continues it")),
+        _ => None,
+    }
+}
+
+/// The stops the window told this attempt's run of (t-146950): the last one goes on the
+/// manifest, and each one is told to the main model once. Six of the seven workers people
+/// closed between 2026-12-01 and 12-03 had stopped this way first, and the main model heard
+/// nothing of it. The letters are only peeked: they stay the run's to read. A main model
+/// blocked on this `Agent` call cannot read a notice, so it is told once the call is in the
+/// background.
+fn heed_stops(client: &Client, seat: &Seat, manifest: &AgentOutput, seen: &mut HashSet<String>, told: &mut HashSet<String>) {
+    let Ok(batch) = client.read(&["check", "--peek", "--types", "went_quiet,turn_failed,resumed"]) else { return; };
+    for message in batch["messages"].as_array().into_iter().flatten() {
+        let (Some(id), Some((kind, what))) = (message["messageId"].as_str(), stop_news(message, seat)) else { continue; };
+        if seen.insert(id.to_owned()) {
+            let stop = Stop { kind: kind.to_owned(), at_ms: message["createdMs"].as_i64().unwrap_or_default() };
+            super::manifest::stamp_agent_lifecycle(manifest, |lifecycle| lifecycle.ledger_stop = Some(stop));
+        }
+        if super::completion::is_background_agent(&manifest.agent_id) && told.insert(id.to_owned()) {
+            let said = format!("{what} (ledger worker {w}, task {t}). It has not finished; its report, or its failure, still comes back to you. \
+                Read its screen before you decide: `zerocode-orc worker-read --worker {w} --run {r}`. \
+                Then ask it where it stands with SendMessage, end it with StopAgent, or ask the person.", w = seat.worker, t = seat.task, r = seat.run);
+            super::completion::notify_agent_starvation(super::completion::stalled_notice(&manifest.agent_id, &manifest.name, said));
+        }
+    }
+}
+
 fn prepare_completion(job: &AgentJob, report: Report) -> Result<AgentCompletion, ToolError> {
     super::manifest::persist_agent_terminal_state(&job.manifest, report.status, report.result.as_deref(), report.failure.clone())?;
     let held = super::manifest::load_agent_manifest_from_scanned_path(std::path::Path::new(&job.manifest.manifest_file))?;
@@ -644,6 +693,7 @@ fn watch(client: &Client, seat: &Seat, job: &AgentJob) {
     static ACTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let began = Instant::now();
     let mut next_probe = began;
+    let (mut seen, mut told) = (HashSet::new(), HashSet::new());
     loop {
         let ended = if job.cancel_signal.is_aborted() { Some(("stopped", "parent cancelled the ledger worker")) }
             else if job.time_budget.is_some_and(|budget| began.elapsed() >= budget) { Some(("failed", "ledger worker timed out")) } else { None };
@@ -663,7 +713,10 @@ fn watch(client: &Client, seat: &Seat, job: &AgentJob) {
                 fail(job, "failed", &format!("{e}; worker-stop: {stopped:?}"));
                 return;
             }
-            Ok(None) => std::thread::sleep(Duration::from_secs(1)),
+            Ok(None) => {
+                heed_stops(client, seat, &job.manifest, &mut seen, &mut told);
+                std::thread::sleep(Duration::from_secs(1));
+            }
         }
     }
 }
