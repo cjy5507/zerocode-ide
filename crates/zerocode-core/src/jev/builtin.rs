@@ -519,7 +519,8 @@ mod tests {
     #[test]
     fn shipped_builtin_ids_remain_valid_keys_for_saved_deletions() {
         // These are persisted keys, not the current table generated again.
-        // Adding a seat is fine; renaming one requires a settings migration.
+        // Adding a seat is fine; renaming one requires a settings migration,
+        // and a seat taken out of the table moves to `retired` below.
         let ids = [
             "routing",
             "recall",
@@ -555,8 +556,13 @@ mod tests {
             "tool_text_guard",
             "reflex_decide",
         ];
+        // Seats taken out of the table (t-146298), by id and settings word: a
+        // mark and a mode word the person saved on one stay in the settings,
+        // read as nothing, and move no other seat.
+        let retired: [(&str, &str); 0] = [];
         let deleted: serde_json::Map<String, Value> = ids
             .iter()
+            .chain(retired.iter().map(|(id, _)| id))
             .map(|id| ((*id).to_string(), json!({"deleted": true})))
             .collect();
         let mut root = json!({"smart":{(SETTING):deleted}});
@@ -566,6 +572,21 @@ mod tests {
                 seat(id).unwrap_or_else(|| panic!("saved decision id {id} needs a migration"));
             assert!(in_root(&root, id).unwrap().deleted);
             assert_eq!(row.mode_in(&root), JevMode::Off, "{id}");
+        }
+        let mut without = root.clone();
+        for (id, word) in retired {
+            assert!(seat(id).is_none(), "{id} still has a row");
+            assert!(in_root(&root, id).is_none(), "{id}");
+            root["smart"][word] = json!("on");
+            without["smart"][SETTING]
+                .as_object_mut()
+                .unwrap()
+                .remove(id);
+        }
+        let settings = door::JevSettings::from_root(&root);
+        assert_eq!(settings.decisions.len(), ids.len());
+        for row in &JEV_USES {
+            assert_eq!(row.mode_in(&root), row.mode_in(&without), "{}", row.id);
         }
     }
 
