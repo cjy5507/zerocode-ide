@@ -5089,7 +5089,7 @@ pub const SEAT_CONTINUES: &str = "seat-continues:";
 /// that reports it. Written twice they would drift, and a coordinator reading
 /// a notice that disagrees with the task it names has to decide which of its
 /// own ledger's two accounts to believe.
-const TERMINAL_EXITED: &str = "the terminal holding this worker exited";
+pub const TERMINAL_EXITED: &str = "the terminal holding this worker exited";
 
 /// Why a sleeper the restart could not bring back is written down as it is
 /// (t-3058) — the same sentence in the task's record and in the notice, for

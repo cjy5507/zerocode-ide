@@ -529,10 +529,31 @@ fn message_result(message: &Value, seat: &Seat) -> Option<Report> {
                 structured: body.get("structured").cloned(),
                 failure: (!ok).then(|| summary.unwrap_or_else(|| "worker reported ok:false or omitted ok".into())) })
         }
-        "worker_died" | "quota_walled" if message["source"] == "ledger" && body["workerId"] == seat.worker =>
-            Some(Report { status: "failed", result: None, structured: None, failure: Some(format!("{}: {body}", message["type"].as_str()?)) }),
+        "worker_died" | "quota_walled" if message["source"] == "ledger" && body["workerId"] == seat.worker => {
+            let kind = message["type"].as_str()?;
+            let failure = if kind == "worker_died" { death(&body, seat) } else { format!("{kind}: {body}") };
+            Some(Report { status: "failed", result: None, structured: None, failure: Some(failure) })
+        }
         _ => None,
     }
+}
+
+/// What the main model reads when its worker died before it reported. The ledger's notice is
+/// written for a coordinator, and alone it named no next step: when a person closed a worker's
+/// tab, the main model delegated the same work again within half a minute, twice on 2026-12-01
+/// (t-146897). So it says first what happened and what to do before asking for that work again,
+/// then keeps the notice for its ids.
+fn death(notice: &Value, seat: &Seat) -> String {
+    let reason = notice["reason"].as_str().unwrap_or("the ledger gave no reason");
+    let mut said = format!("worker_died: ledger worker {} (task {}) ended before it reported: {reason}.", seat.worker, seat.task);
+    if notice["archived"] == true {
+        let _ = write!(said, " Read its last screen before delegating this work again: `zerocode-orc worker-read --worker {} --run {}`.", seat.worker, seat.run);
+    }
+    if reason == zerocode_core::orchestration::TERMINAL_EXITED {
+        said.push_str(" A person closing the worker's tab ends it this same way; if they did, ask them before starting it again.");
+    }
+    let _ = write!(said, " Ledger notice: {notice}");
+    said
 }
 
 fn prepare_completion(job: &AgentJob, report: Report) -> Result<AgentCompletion, ToolError> {
