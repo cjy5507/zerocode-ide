@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use core_types::session::{ContentBlock, ConversationMessage, MessageRole, Session};
-use core_types::tool_names::ADVISOR;
+use core_types::tool_names::{is_advisor_call, ADVISOR};
 use serde_json::json;
 
 use crate::context::ToolContext;
@@ -232,17 +232,6 @@ fn calls_this_turn(messages: &[ConversationMessage]) -> usize {
         .flat_map(|message| &message.blocks)
         .filter(|block| matches!(block, ContentBlock::ToolUse { name, input, .. } if is_advisor_call(name, input)))
         .count()
-}
-
-/// Whether a call asks the advisor: by its own name, or carried by
-/// `CapabilityInvoke`, the way a deferred tool is called.
-fn is_advisor_call(name: &str, input: &str) -> bool {
-    name == ADVISOR
-        || (name == core_types::tool_names::CAPABILITY_INVOKE
-            && core_types::tool_input::parse_tool_arguments(input)
-                .ok()
-                .and_then(|value| core_types::tool_names::carried_call(&value).ok())
-                .is_some_and(|(carried, _)| carried == ADVISOR))
 }
 
 /// Answer each call the conversation has not — the caller's own advisor call

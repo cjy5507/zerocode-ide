@@ -720,14 +720,28 @@ where
         // piece of advice from the next is the work done between them — how
         // many other calls of this agent have finished. Advice after progress
         // is a new call; advice asked again with nothing done in between is
-        // the repeat the guard counts (v2 PR 4).
+        // the repeat the guard counts (v2 PR 4). Advice's own results are no
+        // progress, whether it was called by name or carried by
+        // `CapabilityInvoke`, whose name its result is kept under (review
+        // t-147804, 6).
         if tool_name == core_types::tool_names::ADVISOR {
+            let asks: std::collections::BTreeSet<&str> = self
+                .session
+                .messages
+                .iter()
+                .flat_map(|message| &message.blocks)
+                .filter_map(|block| match block {
+                    ContentBlock::ToolUse { id, name, input }
+                        if core_types::tool_names::is_advisor_call(name, input) => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
             let finished = self
                 .session
                 .messages
                 .iter()
                 .flat_map(|message| &message.blocks)
-                .filter(|block| matches!(block, ContentBlock::ToolResult { tool_name, .. } if tool_name != core_types::tool_names::ADVISOR))
+                .filter(|block| matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if !asks.contains(tool_use_id.as_str())))
                 .count();
             return fingerprint_tool_call(tool_name, &finished.to_string());
         }

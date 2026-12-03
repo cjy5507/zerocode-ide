@@ -123,6 +123,18 @@ pub fn carried_call(input: &Value) -> Result<(String, Value), NoCarriedCall> {
     Ok((name.to_string(), arguments))
 }
 
+/// Whether a call asks the advisor: by its own name, or carried by
+/// [`CAPABILITY_INVOKE`], the way the prompt has a deferred tool called.
+#[must_use]
+pub fn is_advisor_call(name: &str, input: &str) -> bool {
+    name == ADVISOR
+        || (name == CAPABILITY_INVOKE
+            && crate::tool_input::parse_tool_arguments(input)
+                .ok()
+                .and_then(|value| carried_call(&value).ok())
+                .is_some_and(|(carried, _)| carried == ADVISOR))
+}
+
 /// The [`CAPABILITY_INVOKE`] input that carries a call of `name` with
 /// `arguments`: what [`carried_call`] reads back. Written beside its reading,
 /// so a call taken out of the wrapper and put back is the same wrapper.
