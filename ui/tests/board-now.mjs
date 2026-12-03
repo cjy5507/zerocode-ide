@@ -1147,6 +1147,75 @@ export async function testBoardNow(browser, origin, ok) {
   }
   await testBoardNowClarity(browser, origin, ok);
   await testBoardNowMinute(browser, origin, ok);
+  await testBoardNowAnyProject(browser, origin, ok);
+}
+
+/* ---- 어느 프로젝트에서나 맞는 판 (t-147113, 1단계 t-146810의 안) ----
+ *
+ * 12-03 사람의 화면: 턴을 마친 워커를 「지금」은 「도는 중 · 이번 실행이 끝났어요. 응답과 변경 내용을 확인해 주세요.」라
+ * 하고, 「워커」 탭은 같은 워커를 「쉬는 중」이라 했다 — 사람에게 확인할 것이 없는데 확인하라고. 두 탭이 같은 함수로
+ * 워커를 읽는다(안 ①). */
+async function boardAnyProjectSettle(page) {
+  await page.evaluate(async () => {
+    await askBoardBuilds();
+    await askBoardBuilds();
+    await paintBoardView();
+    paintCoordinatorDesk(document.querySelector("#board-view"));
+  });
+  await fullBoard(page);
+}
+
+async function testBoardNowAnyProject(browser, origin, ok) {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    await installBoardWaits(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(coordinatorDeskFixture, { tasks: 0, workers: 1, mail: 0 });
+    await draftScene(page, { build: "passed" });
+
+    /* ---- 안 ①: 턴을 마친 워커 둘 — 하나는 제 과업의 빌드 줄 일감을 기다린다 ---- */
+    await page.evaluate(() => {
+      const now = Date.now();
+      const minute = 60_000;
+      const ended = new Set(["term:241", "term:236"]);
+      const cards = window.__COLUMNS__.flatMap((column) => column.cards);
+      const moved = cards.filter((card) => ended.has(card.pane)).map((card) => ({ ...card, state: "done", changed_at: now - 6 * minute }));
+      window.__COLUMNS__ = window.__COLUMNS__.map((column) => ({ ...column,
+        cards: column.bucket === "done" ? [...column.cards, ...moved] : column.cards.filter((card) => !ended.has(card.pane)) }));
+      window.__BUILDS_LINE__ = {
+        jobs: [{ id: "j-66788", project: "/repos/zerocode/.git", checkout: "/repos/zerocode/workspaces/t-66788", owner: "t-66788",
+          what: "반복 관측 줄이기: 고친 곳의 시험", cap_secs: 3600, command: ["just", "pre-handin"], state: "running",
+          queued_ms: now - 7 * minute, started_ms: now - 6 * minute, slot: 0 }],
+        places: {},
+      };
+    });
+    await boardAnyProjectSettle(page);
+    const readWork = () => page.evaluate(() => {
+      const view = document.querySelector("#board-view");
+      const now = (id) => view.querySelector(`.board-run[data-task="run-desk/${id}"] .board-run-work`)?.textContent ?? null;
+      return { "t-67561": now("t-67561"), "t-66788": now("t-66788") };
+    });
+    const nowWork = await readWork();
+    await page.evaluate(() => chooseBoardTab(document.querySelector("#board-view"), "workers", false));
+    await boardAnyProjectSettle(page);
+    const workersWork = await page.evaluate(() => {
+      const work = (worker) => document.querySelector(`#board-view .board-desk-worker[data-worker="run-desk/${worker}"] .board-desk-worker-work`)
+        ?.textContent ?? null;
+      return { "t-67561": work("w-67562"), "t-66788": work("w-66789") };
+    });
+    await page.evaluate(() => chooseBoardTab(document.querySelector("#board-view"), "now", false));
+    await boardAnyProjectSettle(page);
+    ok("a worker whose turn ended reads in the Now row as the Workers tab reads it — when it was last heard, or the build-line job of its task it waits on — and never asks the person to check",
+      nowWork["t-67561"] === workersWork["t-67561"] && nowWork["t-66788"] === workersWork["t-66788"]
+        && /^마지막 활동 · \d+분 전$/.test(nowWork["t-67561"] ?? "")
+        && /^빌드 줄 일감을 기다립니다 · \d+분째 도는 중$/.test(nowWork["t-66788"] ?? "")
+        && !Object.values(nowWork).some((words) => words?.includes("확인해 주세요")),
+      JSON.stringify({ nowWork, workersWork }));
+
+    ok("the any-project board raises no browser errors", faults.length === 0, faults.join("\n"));
+  } finally {
+    await page.close();
+  }
 }
 
 /* ---- 한눈에 읽히는 상황판 (11-10) ---------------------------------------------
