@@ -59,10 +59,17 @@ pub(crate) fn build_system_prompt_for_mode(
         sections.push(tools::deferred_tool_manifest_section_for(
             tools::ToolReach::here(),
             denied_by.as_ref(),
-            advisor,
+            advisor_told(advisor, offer),
         ));
     }
     Ok(sections)
+}
+
+/// Whether an advisor set for a session is told to its model: only where its
+/// tool list reaches `Advisor` — a list that names `CapabilityInvoke` alone
+/// does not, and the call would be refused (review t-147804, 13).
+pub(crate) fn advisor_told(set: bool, offer: tools::ToolOffer<'_>) -> bool {
+    set && offer.reaches(core_types::tool_names::ADVISOR)
 }
 
 /// A helper as the rubric names it, the way the delegation tools run it: its

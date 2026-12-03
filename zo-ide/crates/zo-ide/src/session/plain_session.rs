@@ -1148,7 +1148,7 @@ impl PlainSession {
             context.set_helper_model(helper);
             context.set_advisor_offered(advisor.is_some());
             context.set_advisor_max_calls_per_turn(persisted_preferences.advisor_max_calls_per_turn);
-            let on = advisor.is_some();
+            let on = crate::conversation_support::advisor_told(advisor.is_some(), offer);
             context.set_advisor_model(advisor);
             // A reopened conversation keeps the prompt it was built with; a
             // setting changed since is told once, after the next message.
@@ -1819,7 +1819,7 @@ impl PlainSession {
     /// since the model last heard is told once, and a notice it has heard
     /// stops riding the requests after (review t-147804, 8).
     fn sync_role_notices(&mut self) {
-        let advisor_on = self.advisor_model().is_some();
+        let advisor_on = self.advisor_told();
         let helper = self.helper_model();
         if let Some(inner) = self.runtime.try_runtime_mut() {
             sync_advisor_notice(inner, advisor_on);
@@ -2107,6 +2107,14 @@ impl PlainSession {
         self.runtime.tool_executor().tool_registry().context().advisor_model()
     }
 
+    /// The advisor set, where this session's tool list reaches it
+    /// (`conversation_support::advisor_told`).
+    fn advisor_told(&self) -> bool {
+        let denied = self.runtime.tool_executor().tool_registry().disabled_tool_names();
+        let offer = tools::ToolOffer::new(self.allowed_tools.as_ref(), Some(&denied));
+        crate::conversation_support::advisor_told(self.advisor_model().is_some(), offer)
+    }
+
     pub(crate) fn helpers_available(&self) -> bool {
         if self.disable_spawn_family { return false; }
         let denied = self.runtime.tool_executor().tool_registry().disabled_tool_names();
@@ -2132,7 +2140,10 @@ impl PlainSession {
             let context = inner.tool_executor().tool_registry().context();
             context.set_advisor_offered(on);
             context.set_advisor_model(advisor.cloned());
-            sync_advisor_notice(inner, on);
+        }
+        let told = self.advisor_told();
+        if let Some(inner) = self.runtime.try_runtime_mut() {
+            sync_advisor_notice(inner, told);
         }
         // The conversation's own record first, as for its model: a reopen
         // asks the advisor this chat has, whatever the scope.

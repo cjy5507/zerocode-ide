@@ -447,7 +447,26 @@ impl ModelMenu {
                 self.refresh();
             }
             KeyCode::Tab | KeyCode::BackTab => {
-                if !self.helpers_available {
+                if !self.query.is_empty() {
+                    if let Err(reason) = self.take_row() {
+                        return Action::Note(reason);
+                    }
+                }
+                // Tab walks the three roles forward, Shift+Tab back. Where
+                // delegation is off it passes over the helper's, saying why,
+                // and the advisor's stays in reach (review t-147804, 13).
+                let back = key.code == KeyCode::BackTab;
+                let next = |role| match (role, back) {
+                    (Role::Lead, false) | (Role::Advisor, true) => Role::Helper,
+                    (Role::Helper, false) | (Role::Lead, true) => Role::Advisor,
+                    (Role::Advisor, false) | (Role::Helper, true) => Role::Lead,
+                };
+                let passed_over = next(self.role) == Role::Helper && !self.helpers_available;
+                self.role = if passed_over { next(Role::Helper) } else { next(self.role) };
+                self.query.clear();
+                self.input_mode = InputMode::Shortcuts;
+                self.filter();
+                if passed_over {
                     return Action::Note(
                         self.tr(
                             "Delegation is disabled for this session.",
@@ -456,20 +475,6 @@ impl ModelMenu {
                         .into(),
                     );
                 }
-                if !self.query.is_empty() {
-                    if let Err(reason) = self.take_row() {
-                        return Action::Note(reason);
-                    }
-                }
-                // Tab walks the three roles forward, Shift+Tab back.
-                self.role = match (self.role, key.code == KeyCode::BackTab) {
-                    (Role::Lead, false) | (Role::Advisor, true) => Role::Helper,
-                    (Role::Helper, false) | (Role::Lead, true) => Role::Advisor,
-                    (Role::Advisor, false) | (Role::Helper, true) => Role::Lead,
-                };
-                self.query.clear();
-                self.input_mode = InputMode::Shortcuts;
-                self.filter();
             }
             KeyCode::Char('?') => {
                 self.details = !self.details;
