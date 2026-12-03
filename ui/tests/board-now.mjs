@@ -1353,11 +1353,15 @@ async function testBoardNowAnyProject(browser, origin, ok) {
       window.__LEDGER__ = [];
       window.__BUILDS__ = [{ id: "shop", name: "상품 빌드", state: "passed", started_ms: now - 2 * minute,
         updated_ms: now - minute, steps: [] }];
-      window.__BUILDS_LINE__ = null;
+      const endings = ["stopped", "capped"].map((state) => ({ id: state, what: state, owner: "checks", state, rc: 143,
+        queued_ms: now - 4 * minute, started_ms: now - 3 * minute, ended_ms: now - minute }));
+      window.__BUILDS_LINE__ = { jobs: endings, places: {} };
       window.__ANSWER__.schedule_timeline = () => ({
         revision: 91, read_ms: now, line: { found: true, runner_lanes: [1] },
         builds: window.__BUILDS__, jobs: [{ name: "shop-check", who: "checks", state: "running", lane: 1,
-          what: "상품 검사", start_ms: now - minute, queued_ms: now - 2 * minute, cap_secs: 600 }],
+          what: "상품 검사", start_ms: now - minute, queued_ms: now - 2 * minute, cap_secs: 600 },
+        ...endings.map((job) => ({ name: job.id, who: job.owner, state: job.state, rc: job.rc, lane: 1,
+          start_ms: job.started_ms, end_ms: job.ended_ms, secs: 120 }))],
       });
       window.__DESK__ = { revision: 90, runs: [], mail: [], news: [], counts: { mail: 0, news: 0, folded: 0 }, folded_batches: [],
         land_batches: [], tasks: [], stages: [] };
@@ -1374,6 +1378,7 @@ async function testBoardNowAnyProject(browser, origin, ok) {
         project: visibleText(".board-now-project"), title: visibleText(".board-now-title"),
         ask: visibleText(".board-ask-title"), door: visibleText(".board-ask-acts button:not([hidden])"),
         talk: visibleText(".board-run.is-talk .board-run-door"), builds: visibleText('[data-desk-block="builds"]'),
+        stopped: visibleText('[data-job="stopped"] .board-line-state'), lineSum: visibleText(".board-line-sum"),
         list: view.querySelector(".task-board-sections").checkVisibility(),
       };
     });
@@ -1407,6 +1412,18 @@ async function testBoardNowAnyProject(browser, origin, ok) {
         sum: host.querySelector(".board-schedule-board-sum")?.textContent, empty: visible(".board-schedule-empty")[0]?.textContent };
     });
     const busySchedule = await schedule();
+    const endings = await page.evaluate(() => {
+      const block = (id) => document.querySelector(`#board-view .board-schedule-block[data-key="job:${id}"]`);
+      const stopped = block("stopped"), capped = block("capped");
+      const ink = (node, role) => node && getComputedStyle(node).getPropertyValue(role).trim();
+      return { shown: stopped?.checkVisibility() && capped?.checkVisibility(), word: stopped?.querySelector(".board-schedule-label")?.dataset.sub?.split(" · ")[0],
+        neutral: ink(stopped, "--schedule-rail") === ink(stopped, "--edge-mark"),
+        failures: [...document.querySelectorAll('#board-view .board-schedule-block[data-bar-state="failed"]')].map((row) => row.dataset.key),
+        cappedRed: ink(capped, "--schedule-rail") === ink(capped, "--signal-halt") };
+    });
+    ok("Now and Schedule call the same stopped job 멈춤 in grey, while the capped job remains a failure",
+      bare.stopped === "멈춤" && bare.lineSum.startsWith("실패 1 ·") && endings.shown && endings.word === bare.stopped
+        && endings.neutral && endings.cappedRed && endings.failures.join() === "job:capped", JSON.stringify({ bare, endings }));
     ok("a runless schedule shows the project's build and the machine's line with no coordinator placeholders",
       busySchedule.shown && busySchedule.groups.join() === "builds,line" && busySchedule.lines.join() === "build"
         && busySchedule.keys.some((key) => key.startsWith("build:shop:")) && busySchedule.keys.includes("job:shop-check")

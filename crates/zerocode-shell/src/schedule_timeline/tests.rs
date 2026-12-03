@@ -1550,6 +1550,19 @@ fn the_caps_are_read_off_the_runners_script_and_fall_back_without_one() {
     assert_eq!(capped(&roots), [600], "the script's default");
 }
 
+#[test]
+fn machine_jobs_keep_intentional_stops_separate_from_failures() {
+    for state in ["stopped", "failed", "capped", "lost"] {
+        let job = serde_json::from_value(serde_json::json!({
+            "id": "check", "project": "/repos/shop/.git", "checkout": "/repos/shop",
+            "owner": "checks", "cap_secs": 60, "command": ["just", "test"],
+            "queued_ms": 10, "ended_ms": 20, "state": state,
+        }))
+        .expect("a recorded job on the machine line");
+        assert_eq!(machine_job(&job, 0).expect("an ended job").state, state);
+    }
+}
+
 /// A project with no coordinator queue shows its jobs on the machine's line
 /// (`zo line`, 11-08): this project's, in the schedule's words — a slot is a
 /// lane counted from 1, a job taken out before it ran is not drawn — and
