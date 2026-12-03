@@ -3566,6 +3566,28 @@ mod tests {
         assert!(super::completed_preview(&text).is_none(), "{text}");
     }
 
+    /// On a narrow pane the new role facts keep their row: an advisor's model
+    /// gives way after the words that say it reads, and a helper's live row
+    /// is one row, cut at the edge, however long it grew (review t-147804,
+    /// 15).
+    #[test]
+    fn a_narrow_pane_keeps_the_advisors_model_and_one_row_a_helper() {
+        let advice = ToolGroup::new(ToolCall::new("a".to_string(), ToolKind::Advisor { model: Some("auto max".to_string()) }));
+        let rows = plain(&advice.lines(42, Duration::ZERO));
+        assert!(rows[0].contains("Advisor(auto max)"), "{rows:#?}");
+        assert!(rows[0].contains("reading"), "what it does, as far as it fits: {rows:#?}");
+        let compact = plain(&advice.turns_live_rows(42, Duration::ZERO, false));
+        assert!(compact[0].contains("Advisor(auto max)") && compact[0].contains("reading"), "{compact:#?}");
+
+        let preview = preview_tool_input("Agent", &json!({"name": "robie", "description": "Survey the parser"}));
+        let mut group = ToolGroup::new(ToolCall::new("s".to_string(), ToolKind::from_preview(&preview, &preview_summary(&preview))));
+        let long = "survey the parser · went quiet 3m 00s ago · claude-opus-5-5 · 1m 35s · running in its own tab";
+        assert!(group.set_spawn_progress(&[("s".to_string(), long.to_string())]));
+        let rows = plain(&group.lines(42, Duration::ZERO));
+        assert_eq!(rows.len(), 2, "the call and one live row: {rows:#?}");
+        assert!(rows[1].contains("went quiet"), "{rows:#?}");
+    }
+
     /// An `Advisor` call says the role and the advisor model, and while it
     /// runs that it reads the conversation; once done, its advice hangs
     /// under it, not the envelope it came in (v2 PR 5).

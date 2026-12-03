@@ -13952,7 +13952,7 @@ mod tests {
         assert!(
             details
                 .iter()
-                .any(|row| row == "survey the parser · claude-opus-5-5 · 1m 35s · went quiet 3m 00s ago · running in its own tab"),
+                .any(|row| row == "survey the parser · went quiet 3m 00s ago · claude-opus-5-5 · 1m 35s · running in its own tab"),
             "{details:#?}"
         );
     }
