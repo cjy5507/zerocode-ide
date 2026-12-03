@@ -1182,11 +1182,17 @@ async function testBoardNowAnyProject(browser, origin, ok) {
       const moved = cards.filter((card) => ended.has(card.pane)).map((card) => ({ ...card, state: "done", changed_at: now - 6 * minute }));
       window.__COLUMNS__ = window.__COLUMNS__.map((column) => ({ ...column,
         cards: column.bucket === "done" ? [...column.cards, ...moved] : column.cards.filter((card) => !ended.has(card.pane)) }));
+      // The line as `zo line add` writes it (zo-ide line_cli.rs `job_of`): the task's id rides `task`, and the owner is
+      // `--owner` or else the worker that put the job in. A job of another task may wear an owner of the same letters as
+      // a task here, and a job put in with `--owner <task id>` and no `--task` is still that task's.
+      const job = (id, owner, task, state, extra) => ({ id, project: "/repos/zerocode/.git",
+        checkout: `/repos/zerocode/workspaces/${task ?? owner}`, owner, ...(task ? { task } : {}), what: `${id} 시험`, cap_secs: 3600,
+        command: ["just", "pre-handin"], state, queued_ms: now - 7 * minute, ...extra });
       window.__BUILDS_LINE__ = {
-        jobs: [{ id: "j-66788", project: "/repos/zerocode/.git", checkout: "/repos/zerocode/workspaces/t-66788", owner: "t-66788",
-          what: "반복 관측 줄이기: 고친 곳의 시험", cap_secs: 3600, command: ["just", "pre-handin"], state: "running",
-          queued_ms: now - 7 * minute, started_ms: now - 6 * minute, slot: 0 }],
-        places: {},
+        jobs: [job("j-66788", "w-66789", "t-66788", "running", { started_ms: now - 6 * minute, slot: 0 }),
+          job("j-99001", "t-67561", "t-99001", "waiting", {}),
+          job("j-66912", "t-66912", null, "waiting", {})],
+        places: { "j-99001": 1, "j-66912": 2 },
       };
     });
     await boardAnyProjectSettle(page);
@@ -1201,7 +1207,7 @@ async function testBoardNowAnyProject(browser, origin, ok) {
     const workersWork = await page.evaluate(() => {
       const work = (worker) => document.querySelector(`#board-view .board-desk-worker[data-worker="run-desk/${worker}"] .board-desk-worker-work`)
         ?.textContent ?? null;
-      return { "t-67561": work("w-67562"), "t-66788": work("w-66789") };
+      return { "t-67561": work("w-67562"), "t-66788": work("w-66789"), "t-66912": work("w-66913") };
     });
     await page.evaluate(() => chooseBoardTab(document.querySelector("#board-view"), "now", false));
     await boardAnyProjectSettle(page);
@@ -1211,6 +1217,11 @@ async function testBoardNowAnyProject(browser, origin, ok) {
         && /^빌드 줄 일감을 기다립니다 · \d+분째 도는 중$/.test(nowWork["t-66788"] ?? "")
         && !Object.values(nowWork).some((words) => words?.includes("확인해 주세요")),
       JSON.stringify({ nowWork, workersWork }));
+    ok("a build-line job is a task's by the task id the line keeps (`task`) — not by an owner of the same letters on another task's job — and by its owner only when it names no task",
+      /^빌드 줄 일감을 기다립니다 · \d+분째 도는 중$/.test(workersWork["t-66788"] ?? "")
+        && /^마지막 활동 · \d+분 전$/.test(workersWork["t-67561"] ?? "")
+        && workersWork["t-66912"] === "빌드 줄 일감을 기다립니다 · 2번째 차례",
+      JSON.stringify(workersWork));
 
     /* ---- 안 ②-라: 빌드 줄은 기계 하나의 것 — 일감의 자리 칸은 주인을 한 번 말하고, 다른 프로젝트의 일감이면 그 이름이
      * 앞에 선다(12-03 사람의 화면: 「t-146298-jev · t-146298」, shop을 보는 동안 zerocode의 일감에 이름이 없었다) ---- */
