@@ -3536,7 +3536,7 @@ const LINE_STATES = Object.freeze({
   passed: { dot: "done", key: "board.line.passed", word: "통과", acts: ["forget"] },
   failed: { dot: "halt", key: "board.line.failed", word: "실패", acts: ["retry", "forget"] },
   capped: { dot: "halt", key: "board.line.capped", word: "상한 넘어 끝남", acts: ["retry", "forget"] },
-  stopped: { dot: "halt", key: "board.line.stopped", word: "멈춤", acts: ["retry", "forget"] },
+  stopped: { dot: "queue", key: "board.line.stopped", word: "멈춤", acts: ["retry", "forget"] },
   withdrawn: { dot: "queue", key: "board.line.withdrawn", word: "뺌", acts: ["forget"] },
   lost: { dot: "halt", key: "board.line.lost", word: "끝 모름", acts: ["retry", "forget"] },
 });
@@ -3586,9 +3586,8 @@ function lineJobOpen(job) {
   return job.state === "running" || job.state === "waiting";
 }
 
-/* 사람이 다시 볼 일감 — 실패로 끝난 것(상한·멈춤·끝 모름 포함). 통과·뺌은 조용한 끝이다
- * (11-23 시안, Buildkite의 「상태별 묶음 — 기다림·실패가 위로」와 같은 차례). */
-const LINE_FAILED = Object.freeze(["failed", "capped", "stopped", "lost"]);
+/* 상한 초과와 끝 모름도 다시 볼 실패다. 사람이 멈춘 일감은 끝난 일감에 둔다. */
+const LINE_FAILED = Object.freeze(["failed", "capped", "lost"]);
 
 function lineJobFailed(job) {
   return LINE_FAILED.includes(job.state);
@@ -3618,7 +3617,7 @@ function lineJobWhen(job, places, now) {
     return Number.isInteger(place) ? t("board.line.place", "{{place}}번째", { place }) : "";
   }
   const at = Number(job.ended_ms) > 0 ? boardClock(Number(job.ended_ms), now) : "";
-  if (!lineJobFailed(job)) return at;
+  if (!lineJobFailed(job) && job.state !== "stopped") return at;
   const why = Number.isInteger(job.rc) ? t("board.line.exitCode", "종료코드 {{rc}}", { rc: job.rc })
     : job.ended_by ? t("board.line.endedBy", "{{who}}이(가) 멈춤", { who: job.ended_by }) : "";
   return [at, why].filter(Boolean).join(" · ");
