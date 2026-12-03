@@ -127,6 +127,17 @@ def message(event):
 event = {'observed_death':'worker_died','terminal_exited':'worker_died','observed_quota':'quota_walled','observed_done':'worker_done','ack_failure':'worker_done','cut_once':'worker_done','slow_start':'worker_done'}.get(kind,kind)
 events = [message(event)] if event in ('worker_done','worker_died','quota_walled') else []
 if kind == 'quota_then_done': events = [message('quota_walled'),message('worker_done')]
+def stop(name, event, at, extra, dispatch='dp-3'):
+    body = dict({'workerId':'w-2','dispatchId':dispatch}, **extra)
+    return {'messageId':'m-' + base.name + '-' + name, 'from':'ledger', 'dispatchId':dispatch, 'type':event, 'source':'ledger', 'body':json.dumps(body), 'createdMs':at}
+# What the window's ledger tells a run of a worker that stops without reporting, in the order it writes
+# them (t-146950): per-turn quiet rows it does not deliver, the stall notice, a failed turn, its continuations.
+if kind == 'stalled':
+    events = [stop('quiet-turn','went_quiet',1000,{'notification':False}), stop('stall','went_quiet',1001,{'reason':'stalled','notification':True}),
+        stop('failed-turn','turn_failed',1002,{'error':'fixture error'}), stop('resume-1','resumed',1003,{'attempt':1,'attemptsMax':3,'status':'submitted'}),
+        stop('resume-3','resumed',1004,{'attempt':3,'attemptsMax':3,'status':'submitted','ceilingReached':True}),
+        stop('other-attempt','turn_failed',1005,{'error':'fixture error'},dispatch='dp-9')]
+    if (base/'release').exists(): events.append(message('worker_done'))
 if verb == 'run-current': out = {'runId':'run-1', 'seated':False}
 elif verb == 'agent-list': out = {'agents':[{'id':'codex','takesModel':True,'takesEffort':True,'installed':'yes'}]}
 elif verb == 'task-create': out = {'taskId':'t-4'}
@@ -158,7 +169,8 @@ elif verb == 'check':
         out = {'messages':[]}
     else:
         (base/'peeked').write_text('yes')
-        out = {'messages':[] if kind.startswith('observed_') or kind == 'timeout' else events, 'deliveryId':'delivery-' + base.name}
+        listed = [e for e in events if '--types' not in args or e['type'] in args[args.index('--types') + 1].split(',')]
+        out = {'messages':[] if kind.startswith('observed_') or kind == 'timeout' else listed, 'deliveryId':'delivery-' + base.name}
 elif verb == 'worker-stop':
     assert args[args.index('--dispatch')+1] == 'dp-3'
     (base / 'stopped').write_text('yes')
@@ -668,6 +680,53 @@ fn a_worker_the_restart_lost_names_no_closed_tab() {
     let failure = message_result(&message, &seat()).unwrap().failure.unwrap();
     assert!(failure.contains(zerocode_core::orchestration::NOT_RESUMED), "{failure}");
     assert!(!failure.contains("worker-read") && !failure.contains("closing the worker's tab"), "{failure}");
+}
+
+/// The stalled notices the channel holds for `agent_id`, in the order they were told: status
+/// `stalled` under the `#stalled` suffix, the wire the main's pump reads.
+#[cfg(unix)]
+fn stalled_told(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentCompletion>, agent_id: &str) -> Vec<String> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|told| told.status == "stalled" && told.agent_id == format!("{agent_id}#stalled"))
+        .map(|told| told.error.unwrap_or_default())
+        .collect()
+}
+
+/// t-146950: the watch tells the main model of a stop while the worker runs, and the worker's
+/// report still settles the call afterwards; no stop letter is acknowledged on the way.
+#[cfg(unix)]
+#[test]
+fn a_worker_that_stopped_and_then_reported_is_told_once_and_still_completes() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir().unwrap();
+    let client = fake_door(root.path(), "stalled", true);
+    let mut input: AgentInput = serde_json::from_value(json!({"description":"survey fixture","prompt":"report the fixture","agent":"codex","model":"exact-model","effort":"low","worktree":true})).unwrap();
+    input.launch.selected = true;
+    input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-stalled-watch", &root.path().join("store")));
+    let launch = input.launch.clone();
+    let mut rx = super::super::register_agent_completion_channel();
+    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
+        move |job| { super::super::mark_background_agent(job.manifest.agent_id.clone()); spawn(&client, &launch, Some("exact-model".into()), job) }, None, None, None)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut said = Vec::new();
+    while said.len() < 3 && Instant::now() < until {
+        said.extend(stalled_told(&mut rx, &manifest.agent_id));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Another look of the watch, which must tell nothing again.
+    std::thread::sleep(Duration::from_millis(1_500));
+    said.extend(stalled_told(&mut rx, &manifest.agent_id));
+    std::fs::write(root.path().join("release"), "yes").unwrap();
+    let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10));
+    super::super::clear_agent_completion_channel_for_tests();
+    super::super::clear_background_agent(&manifest.agent_id);
+    assert_eq!(said.len(), 3, "{said:#?}");
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].status, "completed", "{results:?}");
+    let calls: Vec<Vec<String>> = std::fs::read_to_string(root.path().join("argv.jsonl")).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(calls.iter().any(|call| call.join(" ").contains("--peek --types went_quiet,turn_failed,resumed")), "{calls:?}");
+    assert!(calls.iter().filter(|call| call.contains(&"--ack".to_owned())).all(|call| !call.join(" ").contains("went_quiet")), "{calls:?}");
 }
 
 /// A launch that has no ledger start in flight writes no key for one: the
