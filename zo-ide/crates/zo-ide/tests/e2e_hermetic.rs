@@ -254,7 +254,8 @@ fn mask_history_row(row: &[u8], layout: &Layout) -> Vec<u8> {
     mask_run_elapsed(text).unwrap_or_else(|| mask_turn_elapsed(text))
 }
 
-/// A completed command can also report its wall time after the result.
+/// A completed command can also report its wall time after the result, once
+/// it took a second: the machine's pace, so the row reads as it would without.
 fn mask_run_elapsed(text: &str) -> Option<Vec<u8>> {
     let (body, duration) = text.rsplit_once("  ")?;
     let (seconds, tenth) = duration.strip_suffix('s')?.split_once('.')?;
@@ -267,7 +268,7 @@ fn mask_run_elapsed(text: &str) -> Option<Vec<u8>> {
     let first = &body[sgr_prefix_len(body)..];
     let call = first.strip_prefix(glyphs.result_first).or_else(|| first.strip_prefix(glyphs.result_rest))?;
     let rest = call[sgr_prefix_len(call)..].strip_prefix(strings::TOOL_RUN)?;
-    rest[sgr_prefix_len(rest)..].starts_with('(').then(|| format!("{body}  {ELAPSED_TOKEN}").into_bytes())
+    rest[sgr_prefix_len(rest)..].starts_with('(').then(|| body.as_bytes().to_vec())
 }
 
 /// Normalize the turn timer and its contribution to the padding before the

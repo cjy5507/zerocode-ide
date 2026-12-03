@@ -8019,6 +8019,11 @@ impl App {
                     let is_question = matches!(&block, RenderBlock::UserQuestionPrompt(_));
                     ui.observe(&block, &session_id, &mut last_assistant);
                     let published = turn_scaffold.publish(&block);
+                    // The turn's clock as the block arrives, not as the last
+                    // frame set it: a sentence that came between frames, or
+                    // waited behind a write to a slow terminal, stands its
+                    // dwell from when the screen took it (I-t146897-5).
+                    ui.tick_status(started.elapsed());
                     ui.block(block);
                     ui.tag_parked(published);
                     ui.publish_working_activity(turn_scaffold.ide);
