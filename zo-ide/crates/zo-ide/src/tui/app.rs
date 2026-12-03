@@ -1539,7 +1539,8 @@ fn ledger_helper_line(progress: &SubagentProgress) -> String {
         .model
         .as_deref()
         .map(crate::util::ansi::sanitize_inline);
-    super::strings::ledger_helper(&label, model.as_deref(), progress.elapsed)
+    let stop = progress.ledger_stop.as_ref().map(|(kind, ago)| super::strings::ledger_stop(kind, *ago));
+    super::strings::ledger_helper(&label, model.as_deref(), progress.elapsed, stop.as_deref())
 }
 
 /// One helper's line under `Working`: `label · activity · elapsed`, then the
@@ -8966,6 +8967,7 @@ mod tests {
             in_tool: false,
             report: None,
             ledger: false,
+            ledger_stop: None,
         }
     }
 
@@ -11858,6 +11860,7 @@ mod tests {
                 in_tool: false,
                 report: None,
                 ledger: false,
+                ledger_stop: None,
             }]})
             .expect("roster change");
 
@@ -13827,6 +13830,30 @@ mod tests {
         assert!(
             details.iter().any(|row| row.starts_with("read the lexer · 3 tool uses · 40s")),
             "the helper of this process keeps its row: {details:#?}"
+        );
+    }
+
+    /// A ledger worker that stopped — went quiet, a failed turn, its window's
+    /// last automatic resume — looked like one at work (t-146919: six of
+    /// seven lost workers had stopped before their tabs closed). Its row
+    /// says the last stop the ledger recorded and how long ago, beside the
+    /// rest, in the same words and colour.
+    #[test]
+    fn a_stopped_ledger_workers_row_says_how_and_since_when() {
+        let mut ui = test_ui();
+        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(95)));
+        let mut ledger = running_helper("agent-ledger", "survey the parser", "working", 0, 95);
+        ledger.model = Some("claude-opus-5-5".to_string());
+        ledger.ledger = true;
+        ledger.ledger_stop = Some(("went_quiet".to_string(), Duration::from_secs(180)));
+        ui.set_subagent_progress(vec![ledger]);
+
+        let details = &ui.status.as_ref().expect("working status").details;
+        assert!(
+            details
+                .iter()
+                .any(|row| row == "survey the parser · claude-opus-5-5 · 1m 35s · went quiet 3m 00s ago · running in its own tab"),
+            "{details:#?}"
         );
     }
 

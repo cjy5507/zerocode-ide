@@ -87,6 +87,11 @@ pub(crate) struct SubagentProgress {
     /// work its parent does not see (t-11962). Only the turn's own watcher
     /// lists one (t-69472).
     pub(crate) ledger: bool,
+    /// A ledger worker's last stop, as the ledger's letter had it recorded
+    /// (the manifest's `ledgerStop`: `went_quiet`, `turn_failed` or
+    /// `resume_ceiling`), and how long ago it was. It stays after the worker
+    /// moves again, so its row says when (t-146919).
+    pub(crate) ledger_stop: Option<(String, Duration)>,
 }
 
 impl SubagentProgress {
@@ -377,6 +382,17 @@ struct AgentManifest {
     output_file: Option<PathBuf>,
     #[serde(default)]
     activity: ManifestActivity,
+    #[serde(rename = "ledgerStop", default)]
+    ledger_stop: Option<LedgerStop>,
+}
+
+/// The manifest's `ledgerStop` — `{kind, atMs}`, the epoch milliseconds the
+/// ledger wrote its letter at.
+#[derive(Deserialize)]
+struct LedgerStop {
+    kind: String,
+    #[serde(rename = "atMs")]
+    at_ms: u64,
 }
 
 /// The one key of the manifest's `activity` object a live row shows.
@@ -711,6 +727,9 @@ fn scan_rows(
             },
             report: manifest.output_file.clone().filter(|report| report.is_file()),
             ledger,
+            ledger_stop: manifest.ledger_stop.as_ref().filter(|_| ledger).map(|stop| {
+                (stop.kind.clone(), Duration::from_secs(now_epoch_seconds.saturating_sub(stop.at_ms / 1000)))
+            }),
         });
     }
     ManifestFiles::keep_only(files, &seen, &stores);
@@ -1826,6 +1845,7 @@ mod tests {
             if let Some(execution) = execution {
                 manifest["execution"] = json!(execution);
                 manifest["pane"] = json!("%9");
+                manifest["ledgerStop"] = json!({"kind": "went_quiet", "atMs": (started - 5) * 1000});
             }
             fs::write(
                 store.path().join(format!("{id}.json")),
@@ -1856,6 +1876,11 @@ mod tests {
         assert!(ledger.ledger, "the ledger worker's row is marked: {ledger:?}");
         assert_eq!(ledger.tool_call_id.as_deref(), Some("toolu_agent-ledger"));
         assert_eq!(ledger.no_new_output_for, None, "its parent cannot see its output: {ledger:?}");
+        assert_eq!(
+            ledger.ledger_stop.as_ref().map(|(kind, _)| kind.as_str()),
+            Some("went_quiet"),
+            "its last stop, as the ledger had it recorded: {ledger:?}"
+        );
 
         let mut session = SubagentProgressWatcher::start_for_session(
             std::sync::Arc::clone(&registry),

@@ -672,6 +672,7 @@ mod tests {
             in_tool: false,
             report: None,
             ledger: false,
+            ledger_stop: None,
         }
     }
 
