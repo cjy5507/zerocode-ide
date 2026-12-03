@@ -3982,6 +3982,30 @@ fn the_decision_mode_is_off_unless_a_person_writes_a_known_mode() {
     }
 }
 
+/// zo asks no completion-claim seat (t-146106); a person's
+/// `smart.jevClaimCheck` stays where they wrote it, because a window pane
+/// still asks by it. zo loads the word like any other and moves nothing by
+/// it: every other seat reads the same mode beside it as without it.
+#[test]
+fn a_leftover_claim_check_word_loads_and_moves_no_other_seat() {
+    use zerocode_core::jev::{CLAIM, JEV_USES};
+    let cwd = tempfile::tempdir().expect("cwd");
+    let root = |smart: Value| {
+        let home = tempfile::tempdir().expect("config home");
+        write_settings(home.path(), &json!({ "smart": smart }));
+        super::settings::merged_settings_root_from(&runtime::ConfigLoader::new(cwd.path(), home.path()))
+            .expect("the settings load with the word")
+    };
+    let switched_on = json!({ "jev": { "enabled": true } });
+    let mut leftover = switched_on.clone();
+    leftover[CLAIM.setting] = json!("on");
+    let (with, without) = (root(leftover), root(switched_on));
+    assert_eq!(with["smart"][CLAIM.setting], "on", "the word stays the person's");
+    for seat in JEV_USES.iter().filter(|seat| seat.id != CLAIM.id) {
+        assert_eq!(seat.mode_in(&with), seat.mode_in(&without), "{}", seat.id);
+    }
+}
+
 /// The cache settings: the lifetime is planned unless `cache.anchorTtl`
 /// names one, refreshes are on unless `cache.refresh` is `false`, and an
 /// unknown word keeps the default rather than guesses.
