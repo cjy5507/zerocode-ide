@@ -49,17 +49,31 @@ fn a_finished_read_is_drawn_as_a_call_with_its_result_at_the_edge() {
     assert_eq!(rows[0], format!("{head}{}{result}", " ".repeat(gap)));
 }
 
-/// The result ends where prose ends — the reading width, 100 columns — on a
-/// pane wider than that. A target that does not fit there is not cut there:
-/// the row takes what the pane has, and is cut only at the pane's edge
-/// ("글이 짤리는 현상", 2026-11-12 — a row cut at 100 on a pane of 200).
+/// With no reading width set the result stands at the pane's edge, however
+/// wide the pane: where every other row of the screen ends.
+#[test]
+fn a_tool_rows_result_stands_at_the_panes_edge_unless_a_reading_width_is_set() {
+    if !style::in_fresh_run(&path("a_tool_rows_result_stands_at_the_panes_edge_unless_a_reading_width_is_set")) {
+        return;
+    }
+    style::init(&Preferences::default());
+    let rows = plain(&read_row("src/app.py").lines(200, Duration::ZERO));
+    assert!(rows[0].starts_with("⏺ Read(src/app.py)") && rows[0].ends_with("12 lines"), "{rows:?}");
+    assert_eq!(rows[0].chars().count(), 200, "{rows:?}");
+}
+
+/// The result ends where prose ends — a reading width of 100 columns set in
+/// `maxProseWidth` — on a pane wider than that. A target that does not fit
+/// there is not cut there: the row takes what the pane has, and is cut only
+/// at the pane's edge ("글이 짤리는 현상", 2026-11-12 — a row cut at 100 on a
+/// pane of 200).
 #[test]
 fn a_tool_row_gives_up_its_column_before_it_cuts_its_target() {
     if !style::in_fresh_run(&path("a_tool_row_gives_up_its_column_before_it_cuts_its_target")) {
         return;
     }
-    style::init(&Preferences::default());
-    let column = style::DEFAULT_PROSE_WIDTH;
+    style::init(&Preferences { max_prose_width: Some(100), ..Preferences::default() });
+    let column = 100;
     // A short target: the result stands on the prose column, as before.
     let short = plain(&read_row("src/app.py").lines(200, Duration::ZERO));
     assert!(short[0].ends_with("12 lines") && short[0].chars().count() == column, "{short:?}");

@@ -242,9 +242,12 @@ mod tests {
         let marks = Look::chosen(&Preferences::default());
         assert!(marks.start_page);
         assert_eq!(marks.view, ConversationView::Turns);
-        assert_eq!(marks.prose_width, Some(super::DEFAULT_PROSE_WIDTH));
-        assert_eq!(marks.reading_width(201), 100);
-        assert_eq!(marks.reading_width(80), 80);
+        assert_eq!(marks.prose_width, None, "prose takes the pane unless maxProseWidth names a width");
+        assert_eq!(marks.reading_width(201), 201);
+        let capped = Look::chosen(&Preferences { max_prose_width: Some(100), ..Preferences::default() });
+        assert_eq!(capped.prose_width, Some(100), "a width set in maxProseWidth is the reading width");
+        assert_eq!(capped.reading_width(201), 100);
+        assert_eq!(capped.reading_width(80), 80);
         assert!(marks.thinking_line);
         let asked = Preferences { show_thinking: Some(true), ..Preferences::default() };
         assert!(!Look::chosen(&asked).thinking_line, "an explicit showThinking keeps the whole block");

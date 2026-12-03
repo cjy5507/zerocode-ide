@@ -1896,9 +1896,9 @@ mod tests {
     /// code token is wider than a narrow split pane stood as one row, twenty
     /// blank rows, then the token. The bullet's rows must be contiguous.
     /// The marks look: the person's words stand on their band with no
-    /// untinted row before it, prose wraps at the reading width and says so
-    /// to a later rewrap, and a code row keeps the pane's width on a band of
-    /// its own.
+    /// untinted row before it, prose wraps at the reading width set in
+    /// `maxProseWidth` and says so to a later rewrap, and a code row keeps the
+    /// pane's width on a band of its own.
     #[test]
     fn the_marks_look_bands_the_persons_words_and_measures_prose() {
         use crate::tui::palette::{ColorLevel, TerminalPalette};
@@ -1908,7 +1908,10 @@ mod tests {
         )) {
             return;
         }
-        crate::tui::style::init(&crate::preferences::Preferences::default());
+        crate::tui::style::init(&crate::preferences::Preferences {
+            max_prose_width: Some(100),
+            ..crate::preferences::Preferences::default()
+        });
         let dark = TerminalPalette::new((255, 255, 255), (10, 10, 10), ColorLevel::TrueColor);
 
         let cell = super::user_cell_for_palette("fix the parser", 201, Some(dark));

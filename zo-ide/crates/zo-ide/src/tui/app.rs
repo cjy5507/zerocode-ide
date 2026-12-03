@@ -10034,11 +10034,11 @@ mod tests {
         assert!(history(&failed).iter().any(|s| s.contains("failed")) && failed.turn_tally.calls == 1, "{:#?}", failed.active_cell(80).0);
     }
 
-    /// Under the marks look prose keeps to the reading width — 100 columns.
-    /// A finished step's row in the viewport is cut, not wrapped, and it is
-    /// cut at the pane's edge: on a pane of 200 a command of 150 columns is
-    /// shown whole. It was cut at 100 with half the pane empty ("글이
-    /// 짤리는 현상", 2026-11-12).
+    /// With a reading width of 100 columns set (`maxProseWidth: 100`) prose
+    /// keeps to it. A finished step's row in the viewport is cut, not wrapped,
+    /// and it is cut at the pane's edge: on a pane of 200 a command of 150
+    /// columns is shown whole. It was cut at 100 with half the pane empty
+    /// ("글이 짤리는 현상", 2026-11-12).
     #[test]
     fn the_marks_look_cuts_a_live_steps_row_at_the_panes_edge() {
         use runtime::message_stream::types::ToolResultBody;
@@ -10048,8 +10048,11 @@ mod tests {
         )) {
             return;
         }
-        super::super::style::init(&crate::preferences::Preferences::default());
-        assert_eq!(super::super::style::current().reading_width(200), super::super::style::DEFAULT_PROSE_WIDTH);
+        super::super::style::init(&crate::preferences::Preferences {
+            max_prose_width: Some(100),
+            ..crate::preferences::Preferences::default()
+        });
+        assert_eq!(super::super::style::current().reading_width(200), 100);
         let mut ui = test_ui();
         ui.view = super::super::style::ConversationView::Turns;
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
@@ -13011,7 +13014,8 @@ mod tests {
             assert!(codes.iter().any(|code| code == slot) && !codes.iter().any(|code| code == "38"), "{count}: {codes:?}");
         }
         // The checks that passed ride on the left, the conversation actions on
-        // the right, and the row is no wider than the reading width.
+        // the right, and the row runs to the pane's edge: there is no reading
+        // width unless `maxProseWidth` names one.
         let actions = ["/find", "/diff", "/rewind"];
         let checks = ["cargo test parser".to_string()];
         let compact = |width| turn_separator(width, 5, 0, TurnEndKind::Completed, &tally, &actions, None).plain();
@@ -13020,7 +13024,7 @@ mod tests {
         let short = compact(44);
         assert!(short.starts_with("✓ Done in 5s · 3 steps · +1 -1") && short.ends_with("ctrl+o"), "{short}");
         let row = turn_separator(201, 5, 0, TurnEndKind::Completed, &tally, &actions, Some(&checks));
-        assert_eq!(row.width(), super::super::style::DEFAULT_PROSE_WIDTH);
+        assert_eq!(row.width(), 201);
         let plain = row.plain();
         assert!(
             plain.starts_with("✓ Done in 5s · 3 steps · +1 -1 · verified by cargo test parser  "),
