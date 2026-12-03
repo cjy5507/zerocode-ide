@@ -3759,17 +3759,23 @@ fn the_question_tools_array_bounds_reach_gemini_as_words_not_keywords() {
 
 /// zo's one tool list reaches Gemini with nothing its protobuf `Schema` would
 /// refuse and nothing lost: every portable keyword passes the rewrite as
-/// written (t-96186).
+/// written (t-96186), save an array's length bounds, which reach it as words in
+/// the array's description (t-148314).
 #[test]
-fn a_tool_reaches_gemini_with_every_portable_keyword_as_written() {
+fn a_tool_reaches_gemini_with_every_portable_keyword_kept() {
     let tool = ToolDefinition {
         name: "Read".to_string(),
         description: Some("Read a file.".to_string()),
         input_schema: crate::tool_schema::every_portable_keyword(),
     };
     let declaration = function_declaration(&tool);
+    let mut kept = crate::tool_schema::every_portable_keyword();
+    let edits = kept["properties"]["edits"].as_object_mut().expect("the fixture's array");
+    edits.remove("minItems");
+    edits.remove("maxItems");
+    edits.insert("description".to_string(), json!("minItems 1, maxItems 4"));
     assert_eq!(declaration["name"], "Read");
-    assert_eq!(declaration["parameters"], crate::tool_schema::every_portable_keyword());
+    assert_eq!(declaration["parameters"], kept);
 }
 
 /// A `{client:?}` in a panic or a log names no Google login.

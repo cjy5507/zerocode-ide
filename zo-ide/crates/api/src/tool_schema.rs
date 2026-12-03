@@ -1,16 +1,20 @@
 //! The JSON Schema words a tool's input schema may use and still reach every
-//! provider zo talks to unchanged (t-96186).
+//! provider zo talks to unchanged in meaning (t-96186).
 //!
 //! zo shows every model one tool list. Each provider carries a tool's schema
 //! its own way — Anthropic's `input_schema` and the two OpenAI shapes'
 //! `parameters` as written, Gemini Code Assist's through
 //! `gemini_parameter_schema`'s rewrite into its protobuf `Schema`, which takes
 //! these words as they are (ai.google.dev structured-output and
-//! function-calling docs). Each provider's tests carry
-//! [`every_portable_keyword`] through its serializer and find it unchanged; the
+//! function-calling docs) — save an array's `minItems`/`maxItems`, which a
+//! Gemini model takes or refuses by a rule of its own (`gemini-4-neon` refused
+//! one on 2026-12-04), so the rewrite says them in the array's description
+//! (t-148314). Each provider's tests carry [`every_portable_keyword`] through
+//! its serializer and find it unchanged, Gemini's array bounds aside; the
 //! tools crate holds zo's wire schemas to these words.
 
-/// Schema keywords every provider's serializer passes through as written.
+/// Schema keywords every provider's serializer passes through as written;
+/// Gemini's says `minItems`/`maxItems` in the array's description instead.
 pub const PORTABLE_SCHEMA_KEYWORDS: &[&str] = &[
     "type",
     "description",
