@@ -1271,7 +1271,7 @@ pub(crate) fn term_pull(
 /// the label, which only the webview knows. A declared shell that is not in
 /// the pool is named in `missing` — for a board card, that is "no live
 /// terminal".
-fn pulled_bytes(
+pub(crate) fn pulled_bytes(
     watched: &zerocode_pty::WatchedTerms,
     terminals: &TerminalRegistry,
     label: &str,

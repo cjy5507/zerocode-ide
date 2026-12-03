@@ -3112,6 +3112,8 @@ pub(super) fn forget_term_state(state: &AppState, term: TermId, settlement: Term
     // A mirror pane leaves the mirrors close_mirror_term may end, whichever
     // road ended it — close_term, the session manager, its own exit (R8).
     crate::cmd::terminal::forget_mirror_term(term);
+    // So does a Rust window reading this terminal (t-124579).
+    crate::native_screen::term_gone(term);
     state.zo_worker_deliveries().remove(&term);
     state.agent_terms().remove(&term);
     state.pane_accounts().remove(&term);

@@ -159,6 +159,7 @@ mod low_memory;
 mod model_connection_checks;
 #[path = "model_connections.rs"]
 mod model_connection_store;
+mod native_screen;
 mod native_tray;
 mod notify_call;
 mod opencode_home;
@@ -3581,6 +3582,7 @@ fn main() -> ExitCode {
             lane_lines,
             term_view_to_line,
             term_focus,
+            native_screen::open_native_term,
             terminal_prefs,
             terminal_windows_status,
             preview_warp_terminal_themes,

@@ -69,7 +69,8 @@ fn backend_sources() -> Vec<(String, String)> {
 
 /// Every command the backend declares, by name, with the arguments the window
 /// sends it. The values the runtime hands a command itself (its state, the
-/// app, the webview and window, the raw request) are not the window's to send.
+/// app, the webview and window, the raw request, the hand its call's headers
+/// name) are not the window's to send.
 fn backend_commands() -> HashMap<String, Vec<Vec<Argument>>> {
     // Assembled rather than written: `nothing_reachable_ships_after_the_tests_begin`
     // counts the spelled attribute, and a literal here would read as a command
@@ -81,6 +82,7 @@ fn backend_commands() -> HashMap<String, Vec<Vec<Argument>>> {
         "Webview",
         "tauri::Window",
         "ipc::Request",
+        "Hand<",
     ];
     let mut commands: HashMap<String, Vec<Vec<Argument>>> = HashMap::new();
     for (file, code) in backend_sources() {

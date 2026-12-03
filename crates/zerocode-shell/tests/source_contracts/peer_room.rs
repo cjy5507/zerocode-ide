@@ -7,6 +7,7 @@ use super::support::block_after;
 const ORCHESTRATION: &str = include_str!("../../src/orchestration.rs");
 const TERMINAL: &str = include_str!("../../src/cmd/terminal.rs");
 const TRANSACTION: &str = include_str!("../../src/prompt_transaction.rs");
+const SELF_SURFACE: &str = include_str!("../../src/computer_use/self_surface.rs");
 
 /// The mail pass asks the room's budget before any road points at a pane —
 /// the channel notice, the hook's shelf, and the composer below them.
@@ -28,9 +29,10 @@ fn the_mail_pass_asks_the_rooms_budget_before_any_road_points() {
 }
 
 /// Each command the person's typing, committed text and paste arrive by
-/// renews the room's budget through the one door, with the call's own
-/// headers; that door reads whose hand made the call before it renews — so
-/// an agent's press of a window button renews nothing.
+/// renews the room's budget through the one door, with the hand its own call
+/// says made it — read off the page's headers by Tauri, or said by the Rust
+/// terminal window's line (t-124579); that door asks whose hand it was before
+/// it renews — so an agent's press of a window button renews nothing.
 #[test]
 fn the_persons_input_commands_renew_the_room_only_for_the_persons_hand() {
     for command in [
@@ -39,23 +41,33 @@ fn the_persons_input_commands_renew_the_room_only_for_the_persons_hand() {
         "pub(crate) fn term_paste(",
     ] {
         let body = block_after(TERMINAL, command);
+        let signature = &body[..body.find(") -> Result<").expect("the command answers")];
         assert!(
-            body.contains("renew_the_room(request.headers(), term,"),
-            "`{command}` no longer renews the room through its own headers"
+            signature.contains("hand: Hand<'_>,"),
+            "`{command}` no longer takes the hand its own call says made it"
+        );
+        assert!(
+            body.contains("renew_the_room(hand, term,"),
+            "`{command}` no longer renews the room with its own call's hand"
         );
     }
+    let read = block_after(
+        SELF_SURFACE,
+        "impl<'a, R: tauri::Runtime> tauri::ipc::CommandArg<'a, R> for Hand<'a> {",
+    );
+    assert!(
+        read.contains("Ok(Self(hand_said(command.message.headers())))"),
+        "a page's call no longer says its hand by its own headers"
+    );
     let door = block_after(TRANSACTION, "pub(crate) fn renew_the_room(");
-    let read = door
-        .find("hand_said(headers)")
-        .expect("the door no longer reads whose hand made the call");
     let judged = door
-        .find("renews_the_room(hand,")
+        .find("renews_the_room(hand.0, bytes)")
         .expect("the door no longer asks renews_the_room");
     let renewed = door
         .find("peer_room::person_at(term)")
         .expect("the door never renews the room's budget");
     assert!(
-        read < judged && judged < renewed,
+        judged < renewed,
         "the door renews before it asks whose hand"
     );
 }

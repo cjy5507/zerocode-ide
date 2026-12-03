@@ -224,6 +224,9 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     // it reads the common store's (「저장소 것으로 맞추기」, 2026-11-13): a
     // copy a person may have edited, so the person's alone.
     "library_skill_align",
+    // A program the settings name, started on a terminal as a window of its
+    // own (t-124579): the person's open, never an agent's press.
+    "open_native_term",
 ];
 
 /// Commands whose names touch a key, a secret, a token, a password, a
@@ -354,6 +357,21 @@ pub(crate) fn person_only_gate<R: tauri::Runtime>(
 /// The hand a call's headers say made it, if they say one.
 pub(crate) fn hand_said(headers: &tauri::http::HeaderMap) -> Option<&str> {
     headers.get(HAND_HEADER)?.to_str().ok()
+}
+
+/// The hand a call says made it, as a command's argument (t-124579): Tauri
+/// reads it off the page's call with [`hand_said`], from the same headers
+/// `tauri::ipc::Request` hands a command; the Rust terminal window has no
+/// headers and says it in its own line (`crate::native_screen`).
+#[derive(Clone, Copy)]
+pub(crate) struct Hand<'a>(pub(crate) Option<&'a str>);
+
+impl<'a, R: tauri::Runtime> tauri::ipc::CommandArg<'a, R> for Hand<'a> {
+    fn from_command(
+        command: tauri::ipc::CommandItem<'a, R>,
+    ) -> Result<Self, tauri::ipc::InvokeError> {
+        Ok(Self(hand_said(command.message.headers())))
+    }
 }
 
 /// Whether person-only `command` may run for a call `hand` made: the

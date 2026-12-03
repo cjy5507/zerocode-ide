@@ -2423,6 +2423,12 @@ pub(super) struct SettingsDocument {
     pub(super) terminal_prefs: TerminalPrefs,
     #[serde(default)]
     pub(super) terminal_command: String,
+    /// The Rust terminal window a pane's terminal may be opened in
+    /// (t-124579): the absolute path of the program the build line built.
+    /// Empty is off, the default — and on, only the person's own open starts
+    /// it (`native_screen::open_native_term`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) native_terminal_window: String,
     #[serde(default)]
     pub(super) setup_script_launch_mode: SetupScriptLaunchMode,
     #[serde(default)]
@@ -2756,6 +2762,7 @@ impl Default for SettingsDocument {
             update: UpdatePrefs::default(),
             terminal_prefs: TerminalPrefs::default(),
             terminal_command: String::new(),
+            native_terminal_window: String::new(),
             setup_script_launch_mode: SetupScriptLaunchMode::NewTab,
             terminal_shortcut_policy: TerminalShortcutPolicy::OrcaFirst,
             hidden_shortcuts: Vec::new(),

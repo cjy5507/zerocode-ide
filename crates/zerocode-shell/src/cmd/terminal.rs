@@ -1,5 +1,6 @@
 //! Terminal commands.
 
+use crate::computer_use::self_surface::Hand;
 use crate::*;
 use zerocode_core::agent::{Injected, prompt_injection};
 use zerocode_core::capabilities::SpawnRoad;
@@ -2481,7 +2482,7 @@ pub(crate) fn launch_agent_tab(
 pub(crate) fn term_text(
     app: AppHandle,
     state: State<'_, AppState>,
-    request: tauri::ipc::Request<'_>,
+    hand: Hand<'_>,
     term: TermId,
     text: String,
     human: Option<bool>,
@@ -2495,7 +2496,7 @@ pub(crate) fn term_text(
         })?;
         // Committed text the person's hand made renews what a room may wake
         // this pane for; an agent's press does not (review t-105562, 2).
-        crate::prompt_transaction::renew_the_room(request.headers(), term, text.as_bytes());
+        crate::prompt_transaction::renew_the_room(hand, term, text.as_bytes());
         if theirs {
             let seat = orchestration::pane_taken_over(term, "ime", now_epoch_ms());
             tell_window_taken(&app, term, seat.as_deref());
@@ -2511,7 +2512,7 @@ pub(crate) fn term_text(
 pub(crate) fn term_key(
     app: AppHandle,
     state: State<'_, AppState>,
-    request: tauri::ipc::Request<'_>,
+    hand: Hand<'_>,
     term: TermId,
     press: KeyPress,
     road: Option<ChipRoad>,
@@ -2532,7 +2533,7 @@ pub(crate) fn term_key(
     // The person's own words or Enter renew what a room may wake this pane
     // for; an agent's press and a chip's key do not (review t-105562, 2).
     if road.is_none() {
-        crate::prompt_transaction::renew_the_room(request.headers(), term, &bytes);
+        crate::prompt_transaction::renew_the_room(hand, term, &bytes);
     }
     // A DELIVERED key from this road is a person's hand — paste delivery and
     // every programmatic write take other roads — and a hand that puts the
@@ -2855,7 +2856,7 @@ pub(crate) fn term_mouse(
 pub(crate) fn term_paste(
     app: AppHandle,
     state: State<'_, AppState>,
-    request: tauri::ipc::Request<'_>,
+    hand: Hand<'_>,
     term: TermId,
     text: String,
     road: Option<ChipRoad>,
@@ -2874,7 +2875,7 @@ pub(crate) fn term_paste(
     // for; one an agent pressed from a window button does not (review
     // t-105562, 2).
     if road.is_none() {
-        crate::prompt_transaction::renew_the_room(request.headers(), term, text.as_bytes());
+        crate::prompt_transaction::renew_the_room(hand, term, text.as_bytes());
     }
     // A person's paste is their words as much as a typed key is, and takes a
     // worker's pane over the same way (t-57712).
