@@ -4941,6 +4941,7 @@ registerI18nCatalog("es", {
     "board.schedule.tipLineEnded": "Tareas que terminaron en este rango — pulsa para abrir la pestaña Historial",
     "board.now.nextRunning": "{{count}} en marcha ahora.",
     "board.now.noGoal": "Escrito sin objetivo",
+    "board.now.noGoalOnly": "Tareas de trabajadores",
     "board.now.raw": "Ver original",
     "board.now.reportEmpty": "La entrega no dejó notas",
     "board.now.reportFold": "Ocultar informe",

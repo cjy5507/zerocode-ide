@@ -4941,6 +4941,7 @@ registerI18nCatalog("ja", {
     "board.schedule.tipLineEnded": "この時間帯に終わったタスク — 押すと記録タブへ移動します",
     "board.now.nextRunning": "いま{{count}}件が回っています。",
     "board.now.noGoal": "目標なしで書いた仕事",
+    "board.now.noGoalOnly": "ワーカーのタスク",
     "board.now.raw": "原文を見る",
     "board.now.reportEmpty": "引き渡しの文にメモはありません",
     "board.now.reportFold": "報告を閉じる",

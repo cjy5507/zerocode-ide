@@ -1506,8 +1506,9 @@ function paintDeskRunning(block, now, view) {
     const fold = goalHead.querySelector(".board-goal-fold");
     writeAttribute(fold, "aria-expanded", String(!folded));
     fold.querySelector(".icon")?.classList.toggle("is-open", !folded);
-    writeTextContent(goalHead.querySelector(".board-goal-name"),
-      goal.name || t("board.now.noGoal", "목표 없이 적은 일"));
+    // 목표 없는 묶음이 판의 하나뿐이면 머리 문장이 같은 것을 부르는 말로(t-147113 G): 「워커 과업」.
+    writeTextContent(goalHead.querySelector(".board-goal-name"), goal.name || (goals.length === 1
+      ? t("board.now.noGoalOnly", "워커 과업") : t("board.now.noGoal", "목표 없이 적은 일")));
     writeTextContent(goalHead.querySelector(".board-goal-note"), goal.parent ?? "");
     if (folded) continue;
     const all = boardNowChoice.goalsAll.has(goal.key);

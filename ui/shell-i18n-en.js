@@ -4952,6 +4952,7 @@ registerI18nCatalog("en", {
     "board.schedule.tipLineEnded": "Tasks that ended in this range — press to open the History tab",
     "board.now.nextRunning": "{{count}} running right now.",
     "board.now.noGoal": "Written without a goal",
+    "board.now.noGoalOnly": "Worker tasks",
     "board.now.raw": "Show original",
     "board.now.reportEmpty": "The hand-in left no notes",
     "board.now.reportFold": "Hide report",

@@ -4941,6 +4941,7 @@ registerI18nCatalog("zh", {
     "board.schedule.tipLineEnded": "此时间段内结束的任务 — 点击前往记录标签页",
     "board.now.nextRunning": "现在有 {{count}} 项在运行。",
     "board.now.noGoal": "未归入目标的事",
+    "board.now.noGoalOnly": "工作者任务",
     "board.now.raw": "查看原文",
     "board.now.reportEmpty": "交付说明里没有留下备注",
     "board.now.reportFold": "收起报告",
