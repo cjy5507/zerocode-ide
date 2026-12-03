@@ -3677,6 +3677,21 @@ mod tests {
         assert_eq!(advisor(true, None), None, "a teammate or a helper session takes none");
     }
 
+    /// Advice turned on, off and on again is told from what the model last
+    /// heard — the newest notice it was sent, else its prompt — so the last
+    /// change always reaches it, and an unchanged one sends nothing (review
+    /// t-147804, 8).
+    #[test]
+    fn advice_turned_back_is_told_from_what_the_model_last_heard() {
+        use super::{advisor_notice, ADVISOR_AVAILABLE_NOW as ON, ADVISOR_OFF_NOW as OFF};
+        assert_eq!(advisor_notice(true, None, true), None, "built with advice: nothing to tell");
+        assert_eq!(advisor_notice(false, None, false), None, "never on: nothing, not a byte");
+        assert_eq!(advisor_notice(true, None, false), Some(ON), "turned on in a chat built without it");
+        assert_eq!(advisor_notice(false, Some(ON), false), Some(OFF), "off again, after the model heard on");
+        assert_eq!(advisor_notice(true, Some(OFF), true), Some(ON), "on again, after the model heard off");
+        assert_eq!(advisor_notice(false, Some(OFF), true), None, "off, as it last heard");
+    }
+
     /// A runtime rebuilt for another model keeps advice as it was, the
     /// person's limit per turn with it (review t-147804, 7).
     #[test]

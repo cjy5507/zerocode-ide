@@ -10004,6 +10004,32 @@ fn reminder_until_persisted_teaches_once_and_rearms_after_compaction() {
         .all(|reminder| !reminder.starts_with(PREFIX)));
 }
 
+/// What the model heard last on a subject is the newest persisted reminder
+/// block that opens with one of its notices (review t-147804, 8).
+#[test]
+fn the_last_persisted_notice_is_the_newest_of_them() {
+    const ON: &str = "[zo:test-on] on now";
+    const OFF: &str = "[zo:test-off] off now";
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        vec!["base prompt".to_string()],
+    );
+    runtime.session.push_user_text("hello").expect("seed message");
+    assert_eq!(runtime.last_persisted_notice(&[ON, OFF]), None, "nothing told yet");
+    for notice in [ON, OFF] {
+        let other = if notice == ON { OFF } else { ON };
+        runtime.replace_transient_system_reminder_by_prefix(other, None);
+        runtime.replace_transient_system_reminder_by_prefix(notice, Some(notice));
+        let reminders = runtime.request_wire_reminders();
+        runtime.absorb_wire_reminders_into_session(&reminders);
+        runtime.session.push_user_text("next").expect("next turn");
+        assert_eq!(runtime.last_persisted_notice(&[ON, OFF]), Some(notice), "told {notice} last");
+    }
+}
+
 /// Newest persisted reminder message, flattened — shared by the recall
 /// session-lifecycle tests below.
 fn last_system_reminder_text(session: &Session) -> String {
