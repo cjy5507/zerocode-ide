@@ -997,7 +997,7 @@ fn start_timing(
             json!({
                 "kind": args.window_kind,
                 "title": TIMING_TITLE,
-                "activationPolicy": policy::current(),
+                "activationPolicy": policy::current(cx),
                 "visibleAtOpen": visible,
                 "scale": window.scale_factor(),
                 "viewport": [window.viewport_size().width.as_f32(), window.viewport_size().height.as_f32()],
@@ -1320,7 +1320,7 @@ fn run_capture(cx: &mut App, args: &Args, recordings: &[Recording], theme: Theme
     }
     let _ = fs::write(
         args.out.join("gpui-capture-index.json"),
-        json!({ "engine": "gpui-pre 0.3.12 (Zed d2a4fb6), Metal, rustc 1.98.1", "view": view_name(args.cache_rows), "activationPolicy": policy::current(), "font": args.font_facts, "grid": fit.to_json(&theme), "index": index }).to_string(),
+        json!({ "engine": "gpui-pre 0.3.12 (Zed d2a4fb6), Metal, rustc 1.98.1", "view": view_name(args.cache_rows), "activationPolicy": policy::current(cx), "font": args.font_facts, "grid": fit.to_json(&theme), "index": index }).to_string(),
     );
     cx.quit();
 }
@@ -1373,7 +1373,14 @@ fn main() {
     } else {
         0.0
     };
-    policy::out_of_the_way().run(move |cx: &mut App| {
+    let app = match policy::out_of_the_way() {
+        Ok(app) => app,
+        Err(why) => fail(&args.out, &args.mode, &format!("activation policy: {why}")),
+    };
+    app.run(move |cx: &mut App| {
+        if let Err(why) = policy::verify_prohibited(cx) {
+            fail(&args.out, &args.mode, &format!("activation policy: {why}"));
+        }
         let mut args = args;
         let (family, facts) = choose_font(cx, &args);
         args.font = family;

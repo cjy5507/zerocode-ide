@@ -405,7 +405,7 @@ impl Live {
             "cursor": [screen.cursor.0, screen.cursor.1],
             "rows": painter.record.as_ref().map(Record::row_texts).unwrap_or_default(),
             "unread": self.core.unread,
-            "activationPolicy": policy::current(),
+            "activationPolicy": policy::current(cx),
         });
         let _ = writeln!(trace, "{line}");
         let _ = trace.flush();
@@ -430,7 +430,13 @@ pub fn run(options: Options) {
     };
     let input = read_input();
     let app = if hidden {
-        policy::out_of_the_way()
+        match policy::out_of_the_way() {
+            Ok(app) => app,
+            Err(why) => {
+                eprintln!("terminal-window: activation policy: {why}");
+                std::process::exit(2);
+            }
+        }
     } else {
         gpui_platform::application()
     };
@@ -439,6 +445,11 @@ pub fn run(options: Options) {
     // one sees. Before the first frame there is no window, and nothing ends.
     let app = app.with_quit_mode(QuitMode::LastWindowClosed);
     app.run(move |cx: &mut App| {
+        if hidden && let Err(why) = policy::verify_prohibited(cx) {
+            eprintln!("terminal-window: activation policy: {why}");
+            cx.quit();
+            std::process::exit(2);
+        }
         let live = Rc::new(RefCell::new(Live {
             options,
             core: ChannelCore::default(),
