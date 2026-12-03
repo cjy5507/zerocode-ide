@@ -19,7 +19,6 @@ pub use mention_rerank::question_definitions as mention_rerank_question_definiti
 mod mention_rerank;
 mod metadata;
 mod patch_review;
-mod claim_check;
 mod project_rules;
 mod vault_pairs;
 pub mod jev_summary;
@@ -113,7 +112,6 @@ pub use patch_review::{
     note_patch_review_turn, patch_review_path, PatchReviewJudge, PatchReviewLabelRow, PatchReviewRow,
     PATCH_REVIEW_DEADLINE, PATCH_REVIEW_FILE, PATCH_REVIEW_OUTCOME_ANSWERED,
 };
-pub use claim_check::{claim_check_path, note_claim_turn, ClaimCheckRow, ClaimLabelRow};
 pub use project_rules::{note_project_rule_turn, pending_project_rule_advice, project_rule_advice_delivered};
 pub use vault_pairs::{
     judge_vault_pairs, mark_vault_pair, recorded_vault_pair_proposals,
@@ -154,7 +152,7 @@ pub use plan_usage::{measure_plan_usage, PlanUsage};
 pub(crate) use settings::live_agent_model_policy;
 pub use settings::{
     agent_tool_mode_from, decision_shadow_mode_from, jev_challenger_mode_from, jev_compaction_mode_from,
-    jev_claim_mode_from, jev_command_guard_mode_from, jev_file_pick_mode_from, jev_tool_text_guard_mode_from,
+    jev_command_guard_mode_from, jev_file_pick_mode_from, jev_tool_text_guard_mode_from,
     jev_mention_rerank_mode_from, jev_patch_review_mode_from, rerank_shadow_mode_from,
     skill_search_mode_from, DecisionShadowMode, DECISION_SHADOW_SETTING,
     JEV_COMPACTION_SETTING,

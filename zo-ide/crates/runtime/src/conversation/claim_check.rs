@@ -11,12 +11,11 @@ use std::collections::HashMap;
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
-use zerocode_core::jev::claim::Evidence;
-pub use zerocode_core::jev::claim::{
-    instructions, rubric_words, state, ClaimCandidate, CodeVerdict, CLAIM_RUBRIC_VERSION,
-};
+use zerocode_core::jev::claim::{ClaimCandidate, Evidence};
 #[cfg(test)]
-use zerocode_core::jev::claim::{claim_id, CLAIM_KEYS, CLAIM_STATE_KEYS};
+use zerocode_core::jev::claim::{
+    claim_id, instructions, rubric_words, state, CodeVerdict, CLAIM_KEYS, CLAIM_RUBRIC_VERSION, CLAIM_STATE_KEYS,
+};
 #[cfg(test)]
 use zerocode_core::jev::CLAIM_EVIDENCE_BYTE_CAP;
 

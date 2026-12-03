@@ -356,13 +356,6 @@ pub fn jev_patch_review_mode_from(loader: &runtime::ConfigLoader) -> Option<Deci
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::PATCH_REVIEW.mode_in(&root))
 }
 
-/// Mode of the completion-claim seat, read from the same merged settings as
-/// every other zo Jev seat.
-#[must_use]
-pub fn jev_claim_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
-    merged_settings_root_from(loader).map(|root| zerocode_core::jev::CLAIM.mode_in(&root))
-}
-
 /// `smart.jevFilePick` from the same merged settings root as the other Jev
 /// seats. The table's `recommended` word keeps a new seat in record-only mode.
 #[must_use]

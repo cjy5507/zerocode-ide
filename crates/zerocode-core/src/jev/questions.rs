@@ -55,11 +55,11 @@ pub const MENTION_RERANK_RUBRIC_VERSION: u32 = 2;
 /// The patch review seat's rubric, whose words are zo's
 /// `runtime::patch_review` and are pinned there.
 pub const PATCH_REVIEW_RUBRIC_VERSION: u32 = 1;
-/// The claim seat's rubric, whose words are zo's
-/// `runtime::claim_check::rubric_words` — the question, spelled beside the
-/// state it reads and asked by the tools crate, the three options of
-/// [`crate::jev::CLAIM_CRITERIA`] and the state's keys — and are pinned there
-/// (`the_version_is_pinned_to_the_words`, t-9469).
+/// The claim seat's rubric, whose words are [`crate::jev::claim::rubric_words`]
+/// — the question, spelled beside the state it reads and asked of the
+/// window's panes, the three options of [`crate::jev::CLAIM_CRITERIA`] and
+/// the state's keys — and are pinned there
+/// (`the_version_is_pinned_to_the_same_words`, t-9469).
 pub const CLAIM_RUBRIC_VERSION: u32 = 1;
 /// Source-bound project rules; each compiled definition also carries its own content identity.
 pub const PROJECT_RULES_RUBRIC_VERSION: u32 = 1;
