@@ -196,8 +196,8 @@ fn the_schedule_reads_the_workspace_setting_from_memory_and_locks_nothing() {
 /// The schedule is the board's second tab (t-67482 over t-67607's draft B):
 /// its block stands on the 「일정」 tab, the tab is the board's one choice
 /// (`boardNowTab`, `chooseBoardTab`), and the view draws and asks only while
-/// the surface the tabs just wrote stands on that tab with the ledger's runs
-/// behind it. The 「지금 | 일정」 switch that came before the tabs is gone.
+/// the surface the tabs just wrote stands on that tab. The 「지금 | 일정」
+/// switch that came before the tabs is gone.
 #[test]
 fn the_schedule_is_the_boards_second_tab_and_opens_only_on_it() {
     let markup = include_str!("../../../../ui/index.html");
@@ -227,8 +227,7 @@ fn the_schedule_is_the_boards_second_tab_and_opens_only_on_it() {
     }
     let open = block_after(window, "function paintBoardSchedule(");
     assert!(
-        open.contains("surface.dataset.boardTab === \"schedule\"")
-            && open.contains("surface.dataset.boardLedger === \"on\""),
+        open.contains("surface.dataset.boardTab === \"schedule\""),
         "the schedule opens on something other than its tab:\n{open}"
     );
     let desk = block_after(window, "function paintCoordinatorDesk(");

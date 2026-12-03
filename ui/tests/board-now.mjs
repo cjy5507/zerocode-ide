@@ -4,8 +4,8 @@
  * 창의 데스크 답으로 세우고(`draftBoardOverlay`), 시안이 스스로 잰 넷을 같은 셈으로
  * 잰다: 1440×900 첫 화면의 숫자(개수·시각·분) ≤ 8, 묶음(카드) 3, 글자 크기 단계 4,
  * 원장의 영어 진단 노출 0. 그리고 네 탭(일정은 t-67482), 당신 차례의 단추가 원장의
- * 문(`desk_reply`·`desk_hold_resolve`·`desk_review_pass`)으로만 가는지, 원장이 없는 창에서 예전
- * 작업 목록이 그대로 서는지, 30과업·7워커의 그림이 저사양(CPU 4배 감속)에서 3 ms·
+ * 문(`desk_reply`·`desk_hold_resolve`·`desk_review_pass`)으로만 가는지, 런이 없는 창도 같은 탭에서
+ * 대화와 빌드를 보여 주는지, 30과업·7워커의 그림이 저사양(CPU 4배 감속)에서 3 ms·
  * 요소 400 안인지를 잰다.
  *
  * 사람 10-22(t-70028, 2000px 창의 사진): 「화면 크기에 맞추고 프로그레스도 멈춰 있음」·「시안대로
@@ -517,14 +517,14 @@ export async function testBoardNow(browser, origin, ok) {
     const head = await page.evaluate(() => {
       const surface = document.querySelector("#board-view .task-board-surface");
       return {
-        tab: surface.dataset.boardTab, ledger: surface.dataset.boardLedger,
+        tab: surface.dataset.boardTab, runs: deskLedger?.runs?.length,
         tabs: [...surface.querySelectorAll(".board-now-tab")].map((one) => [one.dataset.boardTabButton, one.getAttribute("aria-selected"), one.tabIndex]),
         title: surface.querySelector(".board-now-title").textContent,
         sub: surface.querySelector(".task-board-summary").textContent,
       };
     });
     ok("the board opens on the Now tab of four, the chosen one alone in the Tab order",
-      head.tab === "now" && head.ledger === "on" && JSON.stringify(head.tabs)
+      head.tab === "now" && head.runs > 0 && JSON.stringify(head.tabs)
         === JSON.stringify([["now", "true", 0], ["schedule", "false", -1], ["workers", "false", -1], ["history", "false", -1]]),
       JSON.stringify(head));
     // A report is the coordinator's to review (t-119569, the person 11-20: 「이건 cu 사라지지않음」): it is no figure here.
@@ -1081,15 +1081,17 @@ export async function testBoardNow(browser, origin, ok) {
         && /^\d+시간 \d+분 걸림$/.test(ended.build.meta.at(-1)),
       JSON.stringify(ended.build));
 
-    /* ---- 원장이 없는 창: 탭도 문장도 없이 예전 목록 ---- */
+    /* ---- 조율 런 없이도 같은 네 탭과 머리 문장. 전체 대화 목록은 기록에 있다. ---- */
     await page.evaluate(draftBoardOverlay, { ledger: false });
     await fullBoard(page);
     const bare = await page.evaluate(() => {
       const surface = document.querySelector("#board-view .task-board-surface");
-      return { ledger: surface.dataset.boardLedger, tabs: surface.querySelector(".board-now-tabs").checkVisibility(),
+      return { runs: deskLedger?.runs?.length, tabs: [...surface.querySelectorAll(".board-now-tab")].filter((tab) => tab.checkVisibility()).length,
+        intro: surface.querySelector(".board-now-title").checkVisibility(),
         list: surface.querySelector(".task-board-sections").checkVisibility() };
     });
-    ok("a window with no ledger run keeps the agents' list whole, without tabs", bare.ledger === "none" && !bare.tabs && bare.list,
+    ok("a window with no ledger run opens the same four tabs and headline with the full conversation list in History",
+      bare.runs === 0 && bare.tabs === 4 && bare.intro && !bare.list,
       JSON.stringify(bare));
 
     /* ---- 30과업·7워커, CPU 4배 감속: 그림 ≤ 3 ms · 요소 ≤ 400 ----
@@ -1332,9 +1334,7 @@ async function testBoardNowAnyProject(browser, origin, ok) {
     ok("when the goal-less group is the only one, it is named as the head's sentence names it — 「워커 과업」 — and beside goals it keeps 「목표 없이 적은 일」",
       besideGoals === "목표 없이 적은 일" && alone === "워커 과업", JSON.stringify({ besideGoals, alone }));
 
-    /* ---- 안 C1: 조율 런이 없는 프로젝트(12-03에 찾은 F3 · F11) — 예전 목록의 판은 빈 「당신 차례」 줄을 세우지 않는다.
-     * 그 줄은 「지금 당신을 기다리는 결정은 없습니다」라 하고 바로 아래 목록이 「내 확인 필요 1」을 세웠다; 빌드 칸은 그 곁의
-     * 오른쪽 열에 서서 왼쪽이 비었다. 사람을 기다리는 대화는 목록이 말한다 ---- */
+    /* ---- C2: 런 없이 묻는 대화와 일하는 대화가 있는 프로젝트. ---- */
     await page.evaluate(() => {
       const now = Date.now();
       const minute = 60_000;
@@ -1351,7 +1351,14 @@ async function testBoardNowAnyProject(browser, origin, ok) {
         { bucket: "done", cards: [] }, { bucket: "idle", cards: [] },
       ];
       window.__LEDGER__ = [];
+      window.__BUILDS__ = [{ id: "shop", name: "상품 빌드", state: "passed", started_ms: now - 2 * minute,
+        updated_ms: now - minute, steps: [] }];
       window.__BUILDS_LINE__ = null;
+      window.__ANSWER__.schedule_timeline = () => ({
+        revision: 91, read_ms: now, line: { found: true, runner_lanes: [1] },
+        builds: window.__BUILDS__, jobs: [{ name: "shop-check", who: "checks", state: "running", lane: 1,
+          what: "상품 검사", start_ms: now - minute, queued_ms: now - 2 * minute, cap_secs: 600 }],
+      });
       window.__DESK__ = { revision: 90, runs: [], mail: [], news: [], counts: { mail: 0, news: 0, folded: 0 }, folded_batches: [],
         land_batches: [], tasks: [], stages: [] };
       for (const listener of window.__LISTENERS__["ledger:changed"] ?? []) listener({ payload: now });
@@ -1359,18 +1366,71 @@ async function testBoardNowAnyProject(browser, origin, ok) {
     await boardAnyProjectSettle(page);
     const bare = await page.evaluate(() => {
       const view = document.querySelector("#board-view");
-      const width = (selector) => Math.round(view.querySelector(selector)?.getBoundingClientRect().width ?? 0);
+      const visibleText = (selector) => {
+        const node = view.querySelector(selector);
+        return node?.checkVisibility() ? node.textContent : "";
+      };
       return {
-        ledger: view.querySelector(".task-board-surface").dataset.boardLedger,
-        asks: view.querySelector('[data-desk-block="asks"]')?.checkVisibility() ?? false,
-        desk: width(".task-board-desk"), builds: width('[data-desk-block="builds"]'),
-        list: view.querySelector(".task-board-sections").checkVisibility()
-          && view.querySelector(".task-board-sections").textContent.includes("배포 스크립트 점검"),
+        project: visibleText(".board-now-project"), title: visibleText(".board-now-title"),
+        ask: visibleText(".board-ask-title"), door: visibleText(".board-ask-acts button:not([hidden])"),
+        talk: visibleText(".board-run.is-talk .board-run-door"), builds: visibleText('[data-desk-block="builds"]'),
+        list: view.querySelector(".task-board-sections").checkVisibility(),
       };
     });
-    ok("a board with no coordinator run stands no empty 「당신 차례」 line over the list — the builds take its row, and the list says who waits on you",
-      bare.ledger === "none" && bare.asks === false && bare.builds > 0 && Math.abs(bare.builds - bare.desk) <= 1 && bare.list,
+    ok("without a coordinator run Now names the project, counts the real question, opens its conversation and shows the local running talk and build",
+      bare.project === "shop" && bare.title.includes("답할 일 1개") && bare.ask.includes("npm run deploy")
+        && bare.door === "대화 열기" && bare.talk === "결제 화면 고치기" && bare.builds.includes("상품 빌드") && !bare.list,
       JSON.stringify(bare));
+
+    const tab = (id) => page.evaluate((id) => chooseBoardTab(document.querySelector("#board-view"), id, false), id);
+    await tab("history");
+    const history = await page.evaluate(() => {
+      const view = document.querySelector("#board-view");
+      const fold = view.querySelector(".task-board-agents-fold");
+      const sections = view.querySelector(".task-board-sections");
+      const before = fold.checkVisibility() && fold.textContent === "에이전트 대화 2" && !sections.checkVisibility();
+      fold.click();
+      const after = sections.checkVisibility() && sections.textContent.includes("배포 스크립트 점검")
+        && view.querySelector(".task-board-tally").checkVisibility();
+      fold.click();
+      return { before, after };
+    });
+    ok("without a run the History fold opens both conversations and the original tally", history.before && history.after, JSON.stringify(history));
+    await tab("schedule");
+    await fullBoard(page);
+    const schedule = () => page.evaluate(() => {
+      const host = document.querySelector("#board-view .task-board-schedule");
+      const visible = (sel) => [...host.querySelectorAll(sel)].filter((node) => node.checkVisibility());
+      return { shown: host.checkVisibility(), groups: visible(".board-schedule-group").map((node) => node.dataset.group),
+        keys: visible(".board-schedule-block").map((node) => node.dataset.key),
+        lines: visible(".board-schedule-line").map((node) => node.dataset.line),
+        sum: host.querySelector(".board-schedule-board-sum")?.textContent, empty: visible(".board-schedule-empty")[0]?.textContent };
+    });
+    const busySchedule = await schedule();
+    ok("a runless schedule shows the project's build and the machine's line with no coordinator placeholders",
+      busySchedule.shown && busySchedule.groups.join() === "builds,line" && busySchedule.lines.join() === "build"
+        && busySchedule.keys.some((key) => key.startsWith("build:shop:")) && busySchedule.keys.includes("job:shop-check")
+        && !busySchedule.sum?.includes("착지 대기"), JSON.stringify(busySchedule));
+    await page.evaluate(() => {
+      window.__ANSWER__.schedule_timeline = () => ({ revision: 92, read_ms: Date.now(), line: { found: false }, builds: [], jobs: [] });
+      refreshBoardSchedule({ fresh: true });
+    });
+    await fullBoard(page);
+    const emptySchedule = await schedule();
+    ok("a runless schedule with no builds or line says that the range is empty and shows no zero-count rows",
+      emptySchedule.shown && emptySchedule.empty === "이 범위에 일정이 없어요" && !emptySchedule.groups.length
+        && !emptySchedule.lines.length && !emptySchedule.sum, JSON.stringify(emptySchedule));
+    await tab("now");
+    await page.evaluate(() => { window.__COLUMNS__.find((column) => column.bucket === "attention").cards = []; });
+    await boardAnyProjectSettle(page);
+    const clear = await page.evaluate(() => {
+      const view = document.querySelector("#board-view");
+      const width = (selector) => view.querySelector(selector).getBoundingClientRect().width;
+      return { asks: view.querySelector('[data-desk-block="asks"]').checkVisibility(),
+        desk: width(".task-board-desk"), builds: width('[data-desk-block="builds"]') };
+    });
+    ok("without a coordinator run or a question the empty Your turn row stays hidden and builds use its width",
+      !clear.asks && clear.builds > 0 && Math.abs(clear.desk - clear.builds) <= 1, JSON.stringify(clear));
 
     ok("the any-project board raises no browser errors", faults.length === 0, faults.join("\n"));
   } finally {
