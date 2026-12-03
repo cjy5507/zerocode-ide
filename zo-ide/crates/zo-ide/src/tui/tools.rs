@@ -1835,11 +1835,11 @@ impl ToolGroup {
             // "failed" here looked for a fault that was not there
             // (2026-09-15, "이것도 오류인거같은데"). The row says that why in
             // its own first words, cut to half the row, not a line of ours
-            // (v2 PR 3, H6); the whole of it hangs below.
+            // (v2 PR 3, H6); the whole of it hangs below. Cleaned as every
+            // word a row takes from outside (review t-147804, 12).
             Some(done) if done.declined => {
-                let why = done.output.lines().next().map(str::trim).filter(|line| !line.is_empty());
-                let why = why.unwrap_or(super::strings::TOOL_DECLINED_RESULT);
-                Line::new(vec![Span::dim(why.to_string())]).truncated(width / 2).spans
+                let why = sanitize(done.output.lines().next().unwrap_or_default(), super::strings::TOOL_DECLINED_RESULT);
+                Line::new(vec![Span::dim(why)]).truncated(width / 2).spans
             }
             Some(done) if !done.ok => failure_result(done),
             _ => Vec::new(),
