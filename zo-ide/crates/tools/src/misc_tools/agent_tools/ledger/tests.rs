@@ -130,13 +130,24 @@ if kind == 'quota_then_done': events = [message('quota_walled'),message('worker_
 def stop(name, event, at, extra, dispatch='dp-3'):
     body = dict({'workerId':'w-2','dispatchId':dispatch}, **extra)
     return {'messageId':'m-' + base.name + '-' + name, 'from':'ledger', 'dispatchId':dispatch, 'type':event, 'source':'ledger', 'body':json.dumps(body), 'createdMs':at}
-# What the window's ledger tells a run of a worker that stops without reporting, in the order it writes
-# them (t-146950): per-turn quiet rows it does not deliver, the stall notice, a failed turn, its continuations.
-if kind == 'stalled':
-    events = [stop('quiet-turn','went_quiet',1000,{'notification':False}), stop('stall','went_quiet',1001,{'reason':'stalled','notification':True}),
-        stop('failed-turn','turn_failed',1002,{'error':'fixture error'}), stop('resume-1','resumed',1003,{'attempt':1,'attemptsMax':3,'status':'submitted'}),
-        stop('resume-3','resumed',1004,{'attempt':3,'attemptsMax':3,'status':'submitted','ceilingReached':True}),
-        stop('other-attempt','turn_failed',1005,{'error':'fixture error'},dispatch='dp-9')]
+def judged(cause): return {'reason':'judged','stalledSinceMs':1000,'cause':cause,'confidence':0.9,'notification':True}
+# What the window's ledger delivers to a run about a worker that stops without reporting, in the order it writes
+# it (t-146950): notices that come to healthy workers too, a failed turn, the stall seat's readings, continuations,
+# a closed silence's summary, and another attempt's letter. Per-turn rows are not delivered and are not here.
+if kind in ('stalled', 'resumed_in'):
+    events = [stop('stall','went_quiet',1001,{'reason':'stalled','stalledSinceMs':1000,'notification':True}),
+        stop('waiting','went_quiet',1002,{'reason':'waiting_on_mail','idleSinceMs':1000,'notification':True}),
+        stop('failed-turn','turn_failed',1003,{'turnEndedMs':1000,'error':'fixture error'}),
+        stop('resume-1','resumed',1004,{'attempt':1,'attemptsMax':3,'status':'submitted','typed':True,'settledMs':1004}),
+        stop('long-tool','went_quiet',1005,judged('long_running_tool')),
+        stop('resume-3','resumed',1006,{'attempt':3,'attemptsMax':3,'status':'not_submitted','typed':True,'settledMs':1006,'ceilingReached':True}),
+        stop('finished','went_quiet',1007,judged('finished_without_report')),
+        stop('closed','went_quiet',1008,{'episodeClosedBy':'status','quietTurns':2,'notification':True}),
+        stop('other-attempt','turn_failed',1009,{'error':'fixture error'},dispatch='dp-9')]
+    # The last continuation went in: the worker runs again, and only a rest after it is a stop.
+    if kind == 'resumed_in': events = [stop('resume-3','resumed',1500,{'attempt':3,'attemptsMax':3,'status':'submitted','typed':True,'settledMs':1500,'ceilingReached':True})]
+    if (base/'more').exists(): events.append(stop('failed-again','turn_failed',3001,{'turnEndedMs':3000,'error':'fixture error'}))
+    if (base/'again').exists(): events.append(stop('failed-third','turn_failed',4001,{'turnEndedMs':4000,'error':'fixture error'}))
     if (base/'release').exists(): events.append(message('worker_done'))
 if verb == 'run-current': out = {'runId':'run-1', 'seated':False}
 elif verb == 'agent-list': out = {'agents':[{'id':'codex','takesModel':True,'takesEffort':True,'installed':'yes'}]}
@@ -171,6 +182,14 @@ elif verb == 'check':
         (base/'peeked').write_text('yes')
         listed = [e for e in events if '--types' not in args or e['type'] in args[args.index('--types') + 1].split(',')]
         out = {'messages':[] if kind.startswith('observed_') or kind == 'timeout' else listed, 'deliveryId':'delivery-' + base.name}
+elif verb == 'inbox':
+    # The run's mail history from a moment on, newest first, read or not.
+    assert args[args.index('--address')+1] == 'run:run-1' and int(args[args.index('--since')+1]) > 0, args
+    out = {'messages':list(reversed(events)),'count':len(events),'nextCursor':None}
+elif verb == 'worker-show':
+    # The window's rest of the worker's lead: since when it is at rest, or none while it works.
+    rest = (base/'rest').read_text().strip() if (base/'rest').exists() else '2000'
+    out = {'workerId':'w-2','state':'active','idleSinceMs':None if rest == 'none' else int(rest)}
 elif verb == 'worker-stop':
     assert args[args.index('--dispatch')+1] == 'dp-3'
     (base / 'stopped').write_text('yes')
@@ -682,40 +701,6 @@ fn a_worker_the_restart_lost_names_no_closed_tab() {
     assert!(!failure.contains("worker-read") && !failure.contains("closing the worker's tab"), "{failure}");
 }
 
-/// t-146950: the letters that say this attempt's worker stopped before it reported are the
-/// stall notice, a failed turn and the last automatic continuation. A quiet turn the window
-/// did not deliver, a continuation that is not the last, a worker's own word and another
-/// attempt's letter say nothing of it.
-#[test]
-fn only_a_stall_a_failed_turn_and_the_last_continuation_say_a_worker_stopped() {
-    let letter = |kind: &str, body: Value| json!({"type":kind,"source":"ledger","dispatchId":"dp-3","body":body.to_string()});
-    for (kind, body, said) in [
-        ("went_quiet", json!({"workerId":"w-2","notification":true}), Some("went_quiet")),
-        ("turn_failed", json!({"workerId":"w-2","error":"overloaded"}), Some("turn_failed")),
-        ("resumed", json!({"workerId":"w-2","attempt":3,"ceilingReached":true}), Some("resume_ceiling")),
-        ("went_quiet", json!({"workerId":"w-2","notification":false}), None),
-        ("resumed", json!({"workerId":"w-2","attempt":1}), None),
-        ("went_quiet", json!({"workerId":"w-9","notification":true}), None),
-    ] {
-        assert_eq!(stop_news(&letter(kind, body.clone()), &seat()).map(|(kind, _)| kind), said, "{kind} {body}");
-    }
-    let mut another = letter("turn_failed", json!({"workerId":"w-2"}));
-    another["dispatchId"] = json!("dp-9");
-    assert_eq!(stop_news(&another, &seat()), None);
-    let mut own_word = letter("turn_failed", json!({"workerId":"w-2"}));
-    own_word["source"] = json!("agent");
-    assert_eq!(stop_news(&own_word, &seat()), None);
-}
-
-/// A running manifest of a launch this process holds, for a stop to be written on.
-#[cfg(unix)]
-fn running_manifest(root: &std::path::Path) -> AgentOutput {
-    let mut input: AgentInput = serde_json::from_value(json!({"description":"survey fixture","prompt":"report the fixture","subagent_type":"general-purpose"})).unwrap();
-    input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-stalled", &root.join("store")));
-    super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, |_job| Ok(()), None, None, None)
-        .unwrap_or_else(|failure| panic!("{failure}"))
-}
-
 /// The stalled notices the channel holds for `agent_id`, in the order they were told: status
 /// `stalled` under the `#stalled` suffix, the wire the main's pump reads.
 #[cfg(unix)]
@@ -726,63 +711,9 @@ fn stalled_told(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentCompletion>, 
         .collect()
 }
 
-/// t-146950: each stop the window told the run of reaches the main model once, however many
-/// looks see its letter, with what to do next; the manifest keeps the last stop and stays
-/// `running`; and the letters are only peeked.
-#[cfg(unix)]
-#[test]
-fn each_stop_of_a_background_worker_is_told_to_the_main_model_once() {
-    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = tempfile::tempdir().unwrap();
-    let client = fake_door(root.path(), "stalled", true);
-    let manifest = running_manifest(root.path());
-    let mut rx = super::super::register_agent_completion_channel();
-    super::super::mark_background_agent(manifest.agent_id.clone());
-    let (mut seen, mut told) = (HashSet::new(), HashSet::new());
-    for _ in 0..2 { heed_stops(&client, &seat(), &manifest, &mut seen, &mut told); }
-    let said = stalled_told(&mut rx, &manifest.agent_id);
-    super::super::clear_agent_completion_channel_for_tests();
-    super::super::clear_background_agent(&manifest.agent_id);
-    assert_eq!(said.len(), 3, "{said:#?}");
-    for (notice, what) in said.iter().zip(["went quiet without reporting", "ended a turn on an error its CLI named", "the window has typed its last automatic continuation"]) {
-        assert!(notice.contains(what), "{notice}");
-        assert!(notice.contains("Read its screen before you decide: `zerocode-orc worker-read --worker w-2 --run run-1`"), "{notice}");
-        assert!(notice.contains("SendMessage") && notice.contains("StopAgent") && notice.contains("ask the person"), "{notice}");
-    }
-    let stored = stored_manifest(&manifest);
-    assert_eq!(stored["status"], "running", "{stored}");
-    assert_eq!(stored["ledgerStop"], json!({"kind":"resume_ceiling","atMs":1004}), "{stored}");
-    let calls = std::fs::read_to_string(root.path().join("argv.jsonl")).unwrap();
-    assert!(calls.lines().all(|call| !call.contains("--ack")), "a stop letter was acknowledged: {calls}");
-}
-
-/// t-146950: a main model blocked on the `Agent` call cannot read a notice, so none is told
-/// while it waits; the manifest has the stop for the screen at once, and each stop is told
-/// once the call is in the background.
-#[cfg(unix)]
-#[test]
-fn a_stop_waits_for_the_main_model_to_stop_waiting_on_the_call() {
-    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = tempfile::tempdir().unwrap();
-    let client = fake_door(root.path(), "stalled", true);
-    let manifest = running_manifest(root.path());
-    let mut rx = super::super::register_agent_completion_channel();
-    let (mut seen, mut told) = (HashSet::new(), HashSet::new());
-    heed_stops(&client, &seat(), &manifest, &mut seen, &mut told);
-    let while_blocked = stalled_told(&mut rx, &manifest.agent_id);
-    let stored = stored_manifest(&manifest);
-    super::super::mark_background_agent(manifest.agent_id.clone());
-    heed_stops(&client, &seat(), &manifest, &mut seen, &mut told);
-    let in_background = stalled_told(&mut rx, &manifest.agent_id);
-    super::super::clear_agent_completion_channel_for_tests();
-    super::super::clear_background_agent(&manifest.agent_id);
-    assert!(while_blocked.is_empty(), "{while_blocked:#?}");
-    assert_eq!(stored["ledgerStop"]["kind"], "resume_ceiling", "{stored}");
-    assert_eq!(in_background.len(), 3, "{in_background:#?}");
-}
-
-/// t-146950: the watch tells the main model of a stop while the worker runs, and the worker's
-/// report still settles the call afterwards; no stop letter is acknowledged on the way.
+/// t-146950: the watch tells the main model of a stopped worker once while it runs, reading its
+/// run's mail history from its own start, and the worker's report still settles the call
+/// afterwards; no stop letter is acknowledged on the way.
 #[cfg(unix)]
 #[test]
 fn a_worker_that_stopped_and_then_reported_is_told_once_and_still_completes() {
@@ -799,23 +730,65 @@ fn a_worker_that_stopped_and_then_reported_is_told_once_and_still_completes() {
         .unwrap_or_else(|failure| panic!("{failure}"));
     let until = Instant::now() + Duration::from_secs(10);
     let mut said = Vec::new();
-    while said.len() < 3 && Instant::now() < until {
+    while said.is_empty() && Instant::now() < until {
         said.extend(stalled_told(&mut rx, &manifest.agent_id));
         std::thread::sleep(Duration::from_millis(20));
     }
-    // Another look of the watch, which must tell nothing again.
-    std::thread::sleep(Duration::from_millis(1_500));
+    // More looks of the watch, which must tell nothing again.
+    std::thread::sleep(Duration::from_millis(2_500));
     said.extend(stalled_told(&mut rx, &manifest.agent_id));
     std::fs::write(root.path().join("release"), "yes").unwrap();
     let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10));
     super::super::clear_agent_completion_channel_for_tests();
     super::super::clear_background_agent(&manifest.agent_id);
-    assert_eq!(said.len(), 3, "{said:#?}");
+    assert_eq!(said.len(), 1, "{said:#?}");
     assert_eq!(results.len(), 1, "{results:?}");
     assert_eq!(results[0].status, "completed", "{results:?}");
     let calls: Vec<Vec<String>> = std::fs::read_to_string(root.path().join("argv.jsonl")).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert!(calls.iter().any(|call| call.join(" ").contains("--peek --types went_quiet,turn_failed,resumed")), "{calls:?}");
+    assert!(calls.iter().any(|call| call[0] == "inbox" && call.join(" ").contains("--address run:run-1 --limit 100")), "{calls:?}");
     assert!(calls.iter().filter(|call| call.contains(&"--ack".to_owned())).all(|call| !call.join(" ").contains("went_quiet")), "{calls:?}");
+}
+
+/// t-146950 review 5: a last continuation that went in tells nothing while the worker runs on
+/// it, nor in the rest it was typed into; once the worker rests after it, the watch tells the
+/// main model that it stopped again, and not that nothing was ever continued.
+#[cfg(unix)]
+#[test]
+fn a_watch_tells_a_last_continuation_that_went_in_only_once_the_worker_rests_after_it() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("rest"), "none").unwrap();
+    let client = fake_door(root.path(), "resumed_in", true);
+    let mut input: AgentInput = serde_json::from_value(json!({"description":"survey fixture","prompt":"report the fixture","agent":"codex","model":"exact-model","effort":"low","worktree":true})).unwrap();
+    input.launch.selected = true;
+    input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-resumed-watch", &root.path().join("store")));
+    let launch = input.launch.clone();
+    let mut rx = super::super::register_agent_completion_channel();
+    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
+        move |job| { super::super::mark_background_agent(job.manifest.agent_id.clone()); spawn(&client, &launch, Some("exact-model".into()), job) }, None, None, None)
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    let mut said = Vec::new();
+    for rest in ["none", "1400"] {
+        std::fs::write(root.path().join("rest"), rest).unwrap();
+        std::thread::sleep(Duration::from_millis(2_500));
+        said.push(stalled_told(&mut rx, &manifest.agent_id));
+    }
+    std::fs::write(root.path().join("rest"), "1600").unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut rested = Vec::new();
+    while rested.is_empty() && Instant::now() < until {
+        rested.extend(stalled_told(&mut rx, &manifest.agent_id));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::write(root.path().join("release"), "yes").unwrap();
+    let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10));
+    super::super::clear_agent_completion_channel_for_tests();
+    super::super::clear_background_agent(&manifest.agent_id);
+    assert!(said.iter().all(Vec::is_empty), "told before the worker rested after the continuation: {said:#?}");
+    assert_eq!(rested.len(), 1, "{rested:#?}");
+    assert!(rested[0].starts_with("stopped again after the window typed its last automatic continuation"), "{rested:#?}");
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].status, "completed", "{results:?}");
 }
 
 /// A launch that has no ledger start in flight writes no key for one: the
