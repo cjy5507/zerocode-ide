@@ -45,10 +45,29 @@ impl Changed {
     }
 }
 
+/// Upper bounds on a grid this window will allocate: comfortably above the
+/// page's own clamp (`gridFor`, 200×400 in `ui/shell-term.js`) while capping
+/// memory against a malformed frame.
+pub const MAX_ROWS: usize = 512;
+pub const MAX_COLS: usize = 1024;
+
 /// A frame field this window does not draw, named so a run can say so rather
 /// than draw something else and call it equal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsupported(pub String);
+
+/// Checks that `(rows, cols)` is non-empty and within the window's allocation cap.
+pub fn validate_size(rows: usize, cols: usize) -> Result<(), Unsupported> {
+    if rows == 0 || cols == 0 {
+        return Err(Unsupported(format!("empty grid size {rows}×{cols}")));
+    }
+    if rows > MAX_ROWS || cols > MAX_COLS {
+        return Err(Unsupported(format!(
+            "grid size {rows}×{cols} exceeds the {MAX_ROWS}×{MAX_COLS} cap"
+        )));
+    }
+    Ok(())
+}
 
 impl Screen {
     pub fn new(rows: usize, cols: usize) -> Self {
@@ -61,6 +80,11 @@ impl Screen {
             frames: 0,
             changed: Changed::All,
         }
+    }
+
+    pub fn try_new(rows: usize, cols: usize) -> Result<Self, Unsupported> {
+        validate_size(rows, cols)?;
+        Ok(Self::new(rows, cols))
     }
 
     /// One frame, in the contract's order: a full frame replaces everything;
@@ -76,6 +100,7 @@ impl Screen {
         }
         let (rows, cols) = delta.size;
         if delta.full {
+            validate_size(rows, cols)?;
             self.rows = rows;
             self.cols = cols;
             self.cells = vec![vec![Cell::default(); cols]; rows];

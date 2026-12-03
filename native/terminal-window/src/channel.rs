@@ -13,12 +13,12 @@
 
 use std::cell::RefCell;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use futures::StreamExt;
 use futures::channel::mpsc;
+use futures::{SinkExt, StreamExt};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, QuitMode, TitlebarOptions, WindowBounds,
     WindowHandle, WindowOptions, px, size,
@@ -48,30 +48,51 @@ pub struct Options {
 }
 
 /// Reads the shell's lines on a thread of its own, into the app's loop. The
-/// stream ends when the input does.
-fn read_input() -> mpsc::UnboundedReceiver<String> {
+/// stream ends when the input does or a line exceeds [`MAX_LINE_BYTES`].
+fn read_input() -> mpsc::Receiver<String> {
     spawn_reader(std::io::stdin(), MAX_LINE_BYTES, QUEUE_LINES)
 }
 
-fn spawn_reader<R: std::io::Read + Send + 'static>(
+/// Reads one newline-delimited line up to `max_bytes` (including its newline).
+/// Returns `Ok(None)` at EOF and `Err(())` when a line exceeds `max_bytes`.
+fn read_bounded_line(
+    input: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Option<String>, ()> {
+    buf.clear();
+    let limit = max_bytes.saturating_add(1) as u64;
+    match input.by_ref().take(limit).read_until(b'\n', buf) {
+        Ok(0) => Ok(None),
+        Ok(_) if buf.len() > max_bytes => Err(()),
+        Ok(_) => {
+            let text = String::from_utf8_lossy(buf);
+            Ok(Some(text.trim_end_matches(['\r', '\n']).to_string()))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+fn spawn_reader<R: Read + Send + 'static>(
     reader: R,
-    _max_line_bytes: usize,
-    _queue_cap: usize,
-) -> mpsc::UnboundedReceiver<String> {
-    let (lines, received) = mpsc::unbounded();
+    max_line_bytes: usize,
+    queue_cap: usize,
+) -> mpsc::Receiver<String> {
+    let (mut lines, received) = mpsc::channel(queue_cap);
     std::thread::spawn(move || {
         let mut input = BufReader::new(reader);
         let mut line = Vec::new();
         loop {
-            line.clear();
-            match input.read_until(b'\n', &mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let text = String::from_utf8_lossy(&line);
-                    let text = text.trim_end_matches(['\r', '\n']).to_string();
-                    if lines.unbounded_send(text).is_err() {
+            match read_bounded_line(&mut input, &mut line, max_line_bytes) {
+                Ok(Some(text)) => {
+                    if futures::executor::block_on(lines.send(text)).is_err() {
                         break;
                     }
+                }
+                Ok(None) => break,
+                Err(()) => {
+                    eprintln!("terminal-window: input line exceeded {max_line_bytes} bytes");
+                    break;
                 }
             }
         }
@@ -157,6 +178,10 @@ impl Live {
                     return false;
                 };
                 let (rows, cols) = frames[0].size;
+                if let Err(why) = crate::model::validate_size(rows, cols) {
+                    eprintln!("terminal-window: a frame was not drawn: {}", why.0);
+                    return false;
+                }
                 self.shared(theme, rows, cols)
             }
         };
@@ -347,7 +372,6 @@ pub fn run(options: Options) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
