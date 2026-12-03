@@ -116,7 +116,10 @@ function asked(fgSpec, fgFall) {
 }
 
 const indexed = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 18, 52, 88, 124, 232, 233, 236, 240, 244, 250, 255];
-const literal = [[10, 10, 10], [20, 20, 60], [40, 0, 0], [0, 0, 255], [0, 60, 0], [90, 90, 90], [128, 128, 128], [200, 30, 30], [250, 250, 250], [255, 255, 255]];
+/* The last three inks are lifted, against grounds below, to a colour the
+ * search reaches only at its twelfth halving: a port that halves once less
+ * paints another colour for them. */
+const literal = [[10, 10, 10], [20, 20, 60], [40, 0, 0], [0, 0, 255], [0, 60, 0], [90, 90, 90], [128, 128, 128], [200, 30, 30], [250, 250, 250], [255, 255, 255], [0, 22, 22], [0, 94, 94], [0, 0, 154]];
 const colours = [undefined, ...indexed.map((n) => ({ indexed: n })), ...literal.map((rgb) => ({ rgb }))];
 const grounds = [undefined, ...[0, 1, 4, 7, 8, 15, 18, 232, 236, 244, 250, 255].map((n) => ({ indexed: n })), ...[[10, 10, 10], [30, 30, 200], [128, 128, 128], [200, 200, 200], [255, 255, 255]].map((rgb) => ({ rgb }))];
 
