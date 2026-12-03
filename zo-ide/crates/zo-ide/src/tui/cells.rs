@@ -118,7 +118,7 @@ fn prefixed_marking(
     let pane_content = width.saturating_sub(prefix.width()).max(1);
     // Prose is no wider than the reading width; `None` is the pane's width.
     let measure = measure.filter(|measure| *measure < width);
-    let prose_content = measure.map_or(pane_content, |measure| measure.saturating_sub(prefix.width()).max(1));
+    let prose_content = prose_columns(width, measure, prefix);
     let look = super::style::current();
     let flush_code = look.flush_code;
     // A code block stands on a band of its own — a tint, never a border's
@@ -186,6 +186,13 @@ fn prefixed_marking(
         }
     }
     (out, first && !marker_pending)
+}
+
+/// The columns a prose line's text gets in a cell `width` wide under
+/// `prefix`: the reading width `measure` when it is narrower than the pane,
+/// else the pane — the prefix taken off.
+fn prose_columns(width: usize, measure: Option<usize>, prefix: &Prefix) -> usize {
+    measure.filter(|measure| *measure < width).unwrap_or(width).saturating_sub(prefix.width()).max(1)
 }
 
 /// The logical line a cell's rows were wrapped from, as the ring keeps it:
@@ -1519,7 +1526,9 @@ impl MarkdownStream {
     /// 원문 **조각** 하나를 표시 행으로. `first` 는 `• ` 마커가 아직 안 나갔다는
     /// 뜻이다.
     fn segment(&self, source: &str, first: bool) -> Segment {
-        let mut md = markdown::render_segment(source, Some(self.content_width()));
+        let measure = super::style::current().prose_width;
+        let prose = prose_columns(self.width, measure, &self.prefix());
+        let mut md = markdown::render_segment(source, Some(self.content_width()), Some(prose));
         if let Some(style) = self.style {
             md = md.into_iter().map(|line| line.patched(style)).collect();
         }
@@ -1531,7 +1540,6 @@ impl MarkdownStream {
             .rposition(|line| !line.plain().trim().is_empty())
             .map_or(0, |at| at + 1);
         let trailing = md.split_off(keep);
-        let measure = super::style::current().prose_width;
         let (lines, marker) = prefixed_marking(&md, self.width, measure, &self.prefix(), first);
         let (pad, _) =
             prefixed_marking(&trailing, self.width, measure, &self.prefix(), first && !marker);

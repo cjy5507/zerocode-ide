@@ -188,10 +188,11 @@ pub fn render(source: &str) -> Vec<Line> {
 /// 이 값이 필요한 것은 **표**뿐이다: 열 폭 배분과 칸 접기가 폭을 봐야 한다
 /// (codex `available_table_width`). 그래서 표가 낸 줄은 이미 접힌 줄이고
 /// [`super::cells::prefixed`] 의 접기를 다시 타도 그대로 통과한다. `None` 이면
-/// 열은 자연 폭을 쓴다(원본의 `render_markdown_text` 와 같다).
+/// 열은 자연 폭을 쓴다(원본의 `render_markdown_text` 와 같다). A rule spans
+/// `width` too; with `None` it is twelve columns.
 #[must_use]
 pub fn render_wrapped(source: &str, width: Option<usize>) -> Vec<Line> {
-    write_lines(source, width, true)
+    write_lines(source, width, width, true)
 }
 
 /// [`render_wrapped`] 과 같은 렌더이되 **꼬리 빈 줄을 남긴다**.
@@ -200,9 +201,12 @@ pub fn render_wrapped(source: &str, width: Option<usize>) -> Vec<Line> {
 /// (`Writer::finish` 의 마지막 `while`)는 문서 **전체의 끝**에서 한 번만
 /// 일어나야 하므로, 뒤에 조각이 더 붙는 앞 조각은 자기 끝을 다듬으면 안 된다.
 /// 경계는 [`Restarts`] 가 고른다.
+///
+/// `prose` is the column the cell wraps prose to, its prefix taken off — the
+/// reading width when it is narrower than the pane: a rule spans it.
 #[must_use]
-pub fn render_segment(source: &str, width: Option<usize>) -> Vec<Line> {
-    write_lines(source, width, false)
+pub fn render_segment(source: &str, width: Option<usize>, prose: Option<usize>) -> Vec<Line> {
+    write_lines(source, width, prose, false)
 }
 
 /// A conservative fast path for one open, top-level, language-tagged fence.
@@ -353,7 +357,7 @@ fn has_possible_closing_line(source: &str, marker: u8, marker_len: usize) -> boo
     })
 }
 
-fn write_lines(source: &str, width: Option<usize>, trim_tail: bool) -> Vec<Line> {
+fn write_lines(source: &str, width: Option<usize>, prose: Option<usize>, trim_tail: bool) -> Vec<Line> {
     #[cfg(test)]
     probe::parsed(source.len());
     // codex `markdown_render.rs` 가 켜는 것 그대로다(`ENABLE_STRIKETHROUGH` +
@@ -369,6 +373,7 @@ fn write_lines(source: &str, width: Option<usize>, trim_tail: bool) -> Vec<Line>
     let mut writer = Writer {
         source,
         wrap_width: width,
+        prose_width: prose,
         ..Writer::default()
     };
     // 표 본문 행이 파이프 문법으로 왔는지는 **원문 범위**로만 알 수 있다
@@ -548,6 +553,9 @@ struct Writer<'a> {
     source: &'a str,
     /// 내용 폭. 표의 열 배분만 쓴다(`None` 이면 자연 폭).
     wrap_width: Option<usize>,
+    /// The column prose wraps to, the cell's prefix taken off: a rule spans
+    /// it. `None` draws a rule of twelve columns.
+    prose_width: Option<usize>,
     lines: Vec<Line>,
     current: Option<Vec<Span>>,
     /// The hanging indent of `current` — the indent stack's continuation
@@ -594,7 +602,12 @@ impl Writer<'_> {
                 if self.needs_newline {
                     self.push_blank();
                 }
-                self.push_line(vec![Span::dim("─".repeat(12))]);
+                // The rule runs across the prose column, less the quote or
+                // list it stands in (안 2, 12-03): twelve columns ended
+                // wherever the prose around them did not.
+                let nested = Self::spans_width(&self.prefix(self.pending_marker));
+                let columns = self.prose_width.map_or(12, |prose| prose.saturating_sub(nested).max(1));
+                self.push_line(vec![Span::dim("─".repeat(columns))]);
                 self.needs_newline = true;
             }
             Event::Html(html) | Event::InlineHtml(html) => {
@@ -1271,7 +1284,7 @@ mod tests {
     fn a_segment_render_keeps_the_trailing_blank_a_full_render_trims() {
         let source = "```text\n코드\n\n```\n";
         assert_eq!(render_wrapped(source, Some(40)).len(), 1);
-        assert_eq!(render_segment(source, Some(40)).len(), 2);
+        assert_eq!(render_segment(source, Some(40), Some(40)).len(), 2);
     }
 
     fn plain(source: &str) -> Vec<String> {
