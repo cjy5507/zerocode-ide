@@ -131,9 +131,7 @@ def stop(name, event, at, extra, dispatch='dp-3'):
     body = dict({'workerId':'w-2','dispatchId':dispatch}, **extra)
     return {'messageId':'m-' + base.name + '-' + name, 'from':'ledger', 'dispatchId':dispatch, 'type':event, 'source':'ledger', 'body':json.dumps(body), 'createdMs':at}
 def judged(cause): return {'reason':'judged','stalledSinceMs':1000,'cause':cause,'confidence':0.9,'notification':True}
-# What the window's ledger delivers to a run about a worker that stops without reporting, in the order it writes
-# it (t-146950): notices that come to healthy workers too, a failed turn, the stall seat's readings, continuations,
-# a closed silence's summary, and another attempt's letter. Per-turn rows are not delivered and are not here.
+# What the window's ledger delivers to a run about a worker that stops without reporting, in its order (t-146950).
 if kind in ('stalled', 'resumed_in'):
     events = [stop('stall','went_quiet',1001,{'reason':'stalled','stalledSinceMs':1000,'notification':True}),
         stop('waiting','went_quiet',1002,{'reason':'waiting_on_mail','idleSinceMs':1000,'notification':True}),
@@ -144,7 +142,6 @@ if kind in ('stalled', 'resumed_in'):
         stop('finished','went_quiet',1007,judged('finished_without_report')),
         stop('closed','went_quiet',1008,{'episodeClosedBy':'status','quietTurns':2,'notification':True}),
         stop('other-attempt','turn_failed',1009,{'error':'fixture error'},dispatch='dp-9')]
-    # The last continuation went in: the worker runs again, and only a rest after it is a stop.
     if kind == 'resumed_in': events = [stop('resume-3','resumed',1500,{'attempt':3,'attemptsMax':3,'status':'submitted','typed':True,'settledMs':1500,'ceilingReached':True})]
     if (base/'more').exists(): events.append(stop('failed-again','turn_failed',3001,{'turnEndedMs':3000,'error':'fixture error'}))
     if (base/'again').exists(): events.append(stop('failed-third','turn_failed',4001,{'turnEndedMs':4000,'error':'fixture error'}))
@@ -182,12 +179,10 @@ elif verb == 'check':
         (base/'peeked').write_text('yes')
         listed = [e for e in events if '--types' not in args or e['type'] in args[args.index('--types') + 1].split(',')]
         out = {'messages':[] if kind.startswith('observed_') or kind == 'timeout' else listed, 'deliveryId':'delivery-' + base.name}
-elif verb == 'inbox':
-    # The run's mail history from a moment on, newest first, read or not.
+elif verb == 'inbox':  # the run's mail history from a moment on, newest first, read or not
     assert args[args.index('--address')+1] == 'run:run-1' and int(args[args.index('--since')+1]) > 0, args
     out = {'messages':list(reversed(events)),'count':len(events),'nextCursor':None}
-elif verb == 'worker-show':
-    # The window's rest of the worker's lead: since when it is at rest, or none while it works.
+elif verb == 'worker-show':  # the window's rest of the worker's lead: since when, or none while it works
     rest = (base/'rest').read_text().strip() if (base/'rest').exists() else '2000'
     out = {'workerId':'w-2','state':'active','idleSinceMs':None if rest == 'none' else int(rest)}
 elif verb == 'worker-stop':
