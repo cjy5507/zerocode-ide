@@ -150,6 +150,10 @@ APP_ZO=Resources/bin/zo                           # the zo the app carries, unde
 GOOGLE_OAUTH_SECRET_ENV=ZEROCODE_GOOGLE_OAUTH_CLIENT_SECRET
 GOOGLE_OAUTH_SECRET_ITEM=dev.zerocode.release.google-oauth-client-secret
 SECURITY_BIN=/usr/bin/security
+# What the environment hands the release builds' tools, by name (an extended regex over exported names): a build an
+# earlier run of the sha made is built again when any of these is not what it was then (build_how). Tools updated in
+# place under the same names are not read (tools/release/README.md says why).
+BUILD_ENV='^(PATH|HOME|CI|NODE_PATH|SOURCE_DATE_EPOCH|ZO_BUILD_ID|(ZO|CEF)_STAGE_[A-Z_]+|RUSTFLAGS|RUSTDOCFLAGS|RUSTC[A-Z_]*|RUSTUP_[A-Z_]+|CARGO_[A-Z0-9_]+|CC|CXX|AR|SDKROOT|DEVELOPER_DIR|MACOSX_DEPLOYMENT_TARGET|WIN_LLVM_BIN|ZEROCODE_SIGNING_KEYCHAIN)$'
 
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 RELEASE_REPO=${RELEASE_REPO:-$(cd "$SELF_DIR/../.." && pwd)}
@@ -1692,9 +1696,15 @@ built_sum() { # KIND -> one sha-256 over every file under those paths, its name,
   done < <(built_paths "$1")
   printf '%s' "$all" | shasum -a 256 | cut -d' ' -f1
 }
-build_how() { # -> the sha-256 of what shapes a release build besides the sha: the profile, the settings, the build functions
+build_how() { # -> the sha-256 of what shapes a release build besides the sha: the profile and settings, what the environment
+  # hands the build tools (BUILD_ENV), the files they read outside the sha (a zo to stage, cargo's own config, the node
+  # modules' lock) and this lane's own bytes (the build functions, their helpers, the table)
+  local name f cargo_home=${CARGO_HOME:-$HOME/.cargo}
   { printf '%s\n' "$ZO_PROFILE" "$BUILD_APP_CONFIG" "$RELEASE_LEGACY_MANIFEST" "$ZO_BUILD_TARGETS" "$WIN_TRIPLE" "${APPLE_SIGNING_IDENTITY:-}"
-    declare -f $(compgen -A function | grep -E '^(run_build|do_build_win|build_(app|zo|win)_)'); } | shasum -a 256 | cut -d' ' -f1
+    for name in $(compgen -e | LC_ALL=C sort | grep -E "$BUILD_ENV"); do printf '%s=%s\n' "$name" "${!name}"; done
+    for f in "$SELF_DIR/lane.sh" "${ZO_STAGE_BIN:-}" "$cargo_home/config" "$cargo_home/config.toml" "$RELEASE_NODE_MODULES/.package-lock.json"; do
+      printf '%s %s\n' "$f" "$(file_sum "$f")"
+    done; } | shasum -a 256 | cut -d' ' -f1
 }
 local_signer() { # -> the identity build-app would sign the app with now (sign-app-bundle.sh asks this script), adhoc for none
   # Found, never made: with CI set the script only looks (no lock wait, no new key, no trust prompt); build-app alone may make one.

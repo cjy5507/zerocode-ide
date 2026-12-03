@@ -222,7 +222,13 @@ folder, zo, the installer under `out/<sha8>/`: each file's name, mode and
 bytes, and where each link points; a read that fails is no hash), the sha-256
 of how it is built
 (`ZO_PROFILE`, `BUILD_APP_CONFIG`, the legacy manifest's targets, the Windows
-triple, `APPLE_SIGNING_IDENTITY` and the build functions' own text) and, for
+triple, `APPLE_SIGNING_IDENTITY`, each exported variable `BUILD_ENV` names with
+its value — `PATH`, `HOME`, `CI`, `NODE_PATH`, `SOURCE_DATE_EPOCH`,
+`ZO_BUILD_ID`, `ZO_STAGE_*`, `CEF_STAGE_*`, `RUST*`, `CARGO_*`, `CC`, `CXX`,
+`AR`, `SDKROOT`, `DEVELOPER_DIR`, `MACOSX_DEPLOYMENT_TARGET`, `WIN_LLVM_BIN`,
+`ZEROCODE_SIGNING_KEYCHAIN` — the bytes of `ZO_STAGE_BIN`'s file, of cargo's
+own config under `CARGO_HOME` and of `node_modules/.package-lock.json`, and
+lane.sh's own bytes: its build functions, their helpers, its table) and, for
 the app, the identity its own signature names (the leaf certificate
 sign-app-bundle.sh pins in it, or ad hoc). The next run compares it with the
 identity a build would sign with now, which it only looks up and never makes
@@ -236,6 +242,17 @@ them, whose secret check then stands for it. Anything else builds again and
 says why. The phases and their order stay: the swaps, bundle-updater and
 publish run as ever. The records go with the gates' records.
 `tests/test_lane.py BuildResume` pins the rule.
+
+Not in the hash, on purpose: the tools themselves when they are updated in
+place under the same paths — rustup's toolchains, node and npm, zig,
+cargo-xwin, LLVM, makensis, Xcode and its SDKs, Swift — and the keychain's
+certificates and trust settings. Reading them means running each tool on
+every run (rustup can start installing the pinned toolchain, xcrun can ask to
+install the command line tools), and a person updates them between days, not
+between a red run and its retry. After such an update, remove the sha's
+`passed/<sha>-build-*` before queueing it again; a record lives only until its
+sha ends green or superseded, and another sha's build changes the bytes it
+checks.
 
 ## A coordinator's gate receipt (2026-10-22, t-47516; on `zo line` since 2026-11-20, t-119757)
 
