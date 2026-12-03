@@ -77,6 +77,14 @@ const COLLAB_AGENT_RESPONSE_PREVIEW_GRAPHEMES: usize = 240;
 /// delegated prompt a spawn cell keeps under `└`.
 const COLLAB_PROMPT_PREVIEW_GRAPHEMES: usize = 160;
 
+/// The session's helper model a spawn runs on, with the effort its requests
+/// carry when one was chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sidekick {
+    pub model: String,
+    pub effort: Option<String>,
+}
+
 /// 도구 하나가 무엇을 하는지 — codex 의 `ParsedCommand`/셀 종류에 대응한다.
 #[derive(Debug, Clone)]
 pub enum ToolKind {
@@ -117,6 +125,11 @@ pub enum ToolKind {
         /// first named it, kept after the helper leaves the live rows: the
         /// finished cell names the file when there is one (t-69472).
         reports: Vec<String>,
+        /// The helper model the call's helper runs on, when it is the one the
+        /// person chose for the session's delegated work (`helperModel`). Kept
+        /// from its live row, so the row says who implements while the helper
+        /// works and after it is done (v2 PR 3).
+        sidekick: Option<Sidekick>,
     },
     /// A re-injected sub-agent report. `Completed` / `Failed`, with a larger
     /// body budget, and what the run cost when the helper reported it.
@@ -314,6 +327,7 @@ fn spawn_kind(summary: &str) -> ToolKind {
         prompt: sanitize(prompt, ""),
         progress: Vec::new(),
         reports: Vec::new(),
+        sidekick: None,
     }
 }
 
@@ -326,6 +340,7 @@ struct SpawnCell<'a> {
     progress: &'a [String],
     /// The one report file the call's helper wrote, when it is one helper's.
     report: Option<&'a str>,
+    sidekick: Option<&'a Sidekick>,
 }
 
 /// `Exploring`/`Explored` 목록의 한 항목 — codex `ParsedCommand` 의 세 갈래.
@@ -1194,7 +1209,17 @@ impl ToolGroup {
                 let target = super::strings::address_shown(url).to_string();
                 vec![with_result(step(StepKind::Fetch, TOOL_FETCH, target), web_result(done))]
             }
-            ToolKind::Spawn { label, .. } => vec![step(StepKind::Other, TOOL_SPAWN, label.clone())],
+            ToolKind::Spawn { label, sidekick, .. } => {
+                let target = match sidekick {
+                    Some(sidekick) => format!(
+                        "{label}{}{}",
+                        core_types::helper_run::FACT_SEPARATOR,
+                        super::strings::sidekick(&sidekick.model, sidekick.effort.as_deref()),
+                    ),
+                    None => label.clone(),
+                };
+                vec![step(StepKind::Other, TOOL_SPAWN, target)]
+            }
             ToolKind::AgentResult { label, .. } => {
                 vec![step(StepKind::Other, super::strings::STEP_AGENT, label.clone())]
             }
@@ -1291,6 +1316,32 @@ impl ToolGroup {
                 }
             }
         }
+    }
+
+    /// Keep the helper model each running call's helper runs on, when it is
+    /// the session's (`rows`: the `tool_use` id, then the model and effort).
+    pub(super) fn set_spawn_sidekicks(&mut self, rows: &[(String, Sidekick)]) {
+        for call in &mut self.calls {
+            if call.done.is_some() {
+                continue;
+            }
+            let ToolKind::Spawn { sidekick, .. } = &mut call.kind else {
+                continue;
+            };
+            if let Some((_, found)) = rows.iter().find(|(id, _)| *id == call.id) {
+                if sidekick.as_ref() != Some(found) {
+                    *sidekick = Some(found.clone());
+                }
+            }
+        }
+    }
+
+    /// The session's helper model the call `id` ran on, when it did.
+    pub(super) fn spawn_sidekick(&self, id: &str) -> Option<&Sidekick> {
+        self.calls.iter().find(|call| call.id == id).and_then(|call| match &call.kind {
+            ToolKind::Spawn { sidekick, .. } => sidekick.as_ref(),
+            _ => None,
+        })
     }
 
     /// Install the newest live rows, keyed by the `tool_use` id each helper
@@ -1477,6 +1528,7 @@ impl ToolGroup {
                 prompt,
                 progress,
                 reports,
+                sidekick,
             } => self.spawn_lines(
                 call,
                 &SpawnCell {
@@ -1489,6 +1541,7 @@ impl ToolGroup {
                         [report] => Some(report.as_str()),
                         _ => None,
                     },
+                    sidekick: sidekick.as_ref(),
                 },
                 width,
                 elapsed,
@@ -1722,6 +1775,13 @@ impl ToolGroup {
                 Style::new().fg(Color::MAGENTA),
             ));
         }
+        // Who implements, in words and place only, right behind the call: the
+        // role quiet, the model in the text's own color (v2 PR 3, PLAN 4).
+        let mut after = Vec::new();
+        if let Some(sidekick) = spawn.sidekick {
+            after.push(Span::dim(format!("{}{} ", core_types::helper_run::FACT_SEPARATOR, super::strings::ROLE_SIDEKICK)));
+            after.push(Span::raw(super::strings::model_with_effort(&sidekick.model, sidekick.effort.as_deref())));
+        }
         let result = match call.done.as_ref() {
             // A policy verdict is not a failure: the dispatch kept the work
             // inline and said so (`ToolResultBody::Declined`), and a person
@@ -1733,7 +1793,7 @@ impl ToolGroup {
         };
 
         let mut out =
-            self.uncut_row(call, super::strings::TOOL_SPAWN, target, result, width, elapsed);
+            self.uncut_row_after(call, super::strings::TOOL_SPAWN, (target, after), result, width, elapsed);
         // While it runs, the live row owns the `└` slot; the prompt is what
         // the finished cell keeps, and the two never both need saying.
         if call.done.is_none() {
@@ -1808,12 +1868,27 @@ impl ToolGroup {
         width: usize,
         elapsed: Duration,
     ) -> Vec<Line> {
+        self.uncut_row_after(call, verb, (target, Vec::new()), result, width, elapsed)
+    }
+
+    /// [`Self::uncut_row`] with the second half of `target` drawn right behind
+    /// the call's closing parenthesis.
+    fn uncut_row_after(
+        &self,
+        call: &ToolCall,
+        verb: &str,
+        (target, after): (Vec<Span>, Vec<Span>),
+        result: Vec<Span>,
+        width: usize,
+        elapsed: Duration,
+    ) -> Vec<Line> {
+        let reserved: Vec<Span> = after.iter().chain(&result).cloned().collect();
         let (target, rest) = if call.done.is_some() {
-            split_target(vec![Line::new(target)], target_budget(verb, &result, width))
+            split_target(vec![Line::new(target)], target_budget(verb, &reserved, width))
         } else {
             (target, Vec::new())
         };
-        let mut out = vec![tool_row(self.row_glyph(call, elapsed), verb, target, result, width)];
+        let mut out = vec![tool_row_after(self.row_glyph(call, elapsed), verb, target, after, result, width)];
         out.extend(hung(&rest, width));
         out
     }
@@ -1898,25 +1973,33 @@ const LIVE_TAIL_ROWS: usize = 4;
 /// result on the last column, and the target giving way to it when the row
 /// is short.
 fn tool_row(glyph: Span, verb: &str, target: Vec<Span>, result: Vec<Span>, width: usize) -> Line {
+    tool_row_after(glyph, verb, target, Vec::new(), result, width)
+}
+
+/// [`tool_row`] with `after` right behind the closing parenthesis, kept whole
+/// while the target gives up its columns (the sidekick, v2 PR 3).
+fn tool_row_after(glyph: Span, verb: &str, target: Vec<Span>, after: Vec<Span>, result: Vec<Span>, width: usize) -> Line {
     let look = super::style::current();
     let closing = CALL_CLOSE.len();
+    let reserved: Vec<Span> = after.iter().chain(&result).cloned().collect();
     // The result ends where prose ends, not at the far edge of a wide pane —
     // unless the target does not fit there: then the row takes what the pane
     // has, and gives up its column before it gives up its words.
     let column = look.reading_width(width);
     let wanted: usize = target.iter().map(Span::width).sum();
-    let short = wanted.saturating_sub(target_budget(verb, &result, column).saturating_sub(closing));
+    let short = wanted.saturating_sub(target_budget(verb, &reserved, column).saturating_sub(closing));
     let width = width.min(column + short);
     // A call with nothing to say about its argument is its verb alone.
     let bare = wanted == 0;
     let opened = if bare { verb.to_string() } else { format!("{verb}{CALL_OPEN}") };
     let mut spans = vec![glyph, Span::raw(" "), Span::bold(opened)];
     let result_width: usize = result.iter().map(Span::width).sum();
-    let target = Line::new(target).truncated(target_budget(verb, &result, width).saturating_sub(closing));
+    let target = Line::new(target).truncated(target_budget(verb, &reserved, width).saturating_sub(closing));
     spans.extend(target.spans);
     if !bare {
         spans.push(Span::bold(CALL_CLOSE));
     }
+    spans.extend(after);
     let used: usize = spans.iter().map(Span::width).sum();
     if result_width > 0 {
         spans.push(Span::raw(" ".repeat(width.saturating_sub(used + result_width).max(1))));
@@ -2757,7 +2840,7 @@ mod tests {
     use runtime::message_stream::{BashResult, ToolResultBody};
     use serde_json::json;
 
-    use super::{persisted_agent_result, Explored, Outcome, ToolCall, ToolGroup, ToolKind};
+    use super::{persisted_agent_result, Explored, Outcome, Sidekick, ToolCall, ToolGroup, ToolKind};
     use runtime::message_stream::AgentResultStatus;
     use crate::tui::ansi::Line;
 
@@ -3365,6 +3448,36 @@ mod tests {
                 result("Investigate the flaky orchestration test"),
             ]
         );
+    }
+
+    /// A spawn that runs on the helper model the person chose says so — the
+    /// role, the model and its effort — while its helper works and after it
+    /// is done, and its fold step says it too (v2 PR 3). A spawn on any other
+    /// model draws the row it drew before.
+    #[test]
+    fn a_spawn_on_the_sidekick_names_role_model_and_effort_while_running_and_after() {
+        let preview = preview_tool_input(
+            "Agent",
+            &json!({"name": "robie", "subagent_type": "worker", "description": "Implement the leap year rule"}),
+        );
+        let kind = ToolKind::from_preview(&preview, &preview_summary(&preview));
+        let mut group = ToolGroup::new(ToolCall::new("a".to_string(), kind.clone()));
+        let mut other = ToolGroup::new(ToolCall::new("b".to_string(), kind));
+        let sidekick = Sidekick { model: "sample/helper".to_string(), effort: Some("low".to_string()) };
+        group.set_spawn_sidekicks(&[("a".to_string(), sidekick.clone())]);
+        other.set_spawn_sidekicks(&[("a".to_string(), sidekick)]);
+        assert_eq!(
+            plain(&group.lines(100, Duration::ZERO)),
+            vec!["⠋ Spawn(robie [worker]) · sidekick sample/helper low".to_string()]
+        );
+        assert_eq!(plain(&other.lines(100, Duration::ZERO)), vec!["⠋ Spawn(robie [worker])".to_string()]);
+
+        let body = format_tool_result_from_raw("Agent", r#"{"status":"running","subagentType":"worker"}"#, false);
+        assert!(group.complete("a", Outcome::from_result(false, &body, "")));
+        assert_eq!(plain(&group.lines(100, Duration::ZERO))[0], done("Spawn(robie [worker]) · sidekick sample/helper low"));
+        assert_eq!(group.spawn_sidekick("a").map(|sidekick| sidekick.model.as_str()), Some("sample/helper"));
+        let step = group.steps().into_iter().next().expect("one step");
+        assert_eq!(step.target, "robie · sidekick sample/helper low");
     }
 
     /// A message that delegates three times announces three spawns before any

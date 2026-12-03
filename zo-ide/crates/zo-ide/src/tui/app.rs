@@ -1226,6 +1226,10 @@ struct TurnTally {
     overflow_interrupted: usize,
     open_len: usize,
     open: [Option<OpenOutcome>; MAX_OPEN_OUTCOMES],
+    /// The roles other than the session's model that worked this turn, each
+    /// with its model (`sidekick claude-sonnet-5`), in the order they first
+    /// finished (v2 PR 3).
+    roles: Vec<String>,
 }
 
 impl TurnTally {
@@ -1338,6 +1342,7 @@ fn turn_separator(
     if agent_count > 0 {
         parts.push(format!("agents {agent_count}"));
     }
+    parts.extend(tally.roles.iter().cloned());
     let width = super::style::current().reading_width(width);
     turn_outcome_line(width, end_kind, tally, parts, actions, full_view_checks)
 }
@@ -2240,9 +2245,27 @@ impl Ui {
                 Some((row.tool_call_id.clone()?, row.report.as_ref()?.display().to_string()))
             })
             .collect();
+        // The helpers that run on the helper model the person chose: their
+        // calls say `sidekick` with that model and effort (v2 PR 3).
+        let sidekicks: Vec<(String, super::tools::Sidekick)> = self
+            .helper_model
+            .as_ref()
+            .map(|helper| {
+                helpers()
+                    .filter(|row| row.model.as_deref() == Some(helper.model.as_str()))
+                    .filter_map(|row| {
+                        Some((row.tool_call_id.clone()?, super::tools::Sidekick {
+                            model: helper.model.clone(),
+                            effort: row.effort.clone(),
+                        }))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Some(cell) = self.tool_cell.as_mut() {
             cell.set_spawn_progress(&rows);
             cell.set_spawn_reports(&reports);
+            cell.set_spawn_sidekicks(&sidekicks);
         }
     }
 
@@ -5462,6 +5485,17 @@ impl Ui {
                         .is_some_and(|pending| matches!(&pending.kind, ToolKind::Spawn { .. }))
                 {
                     self.turn_agent_count = self.turn_agent_count.saturating_add(1);
+                    // Who implemented, for the line the turn ends on.
+                    if let Some(sidekick) = self
+                        .tool_cell
+                        .as_ref()
+                        .and_then(|cell| cell.spawn_sidekick(&tool_call_id.0))
+                    {
+                        let role = format!("{} {}", super::strings::ROLE_SIDEKICK, sidekick.model);
+                        if !self.turn_tally.roles.contains(&role) {
+                            self.turn_tally.roles.push(role);
+                        }
+                    }
                 }
                 let body = match announced.as_ref() {
                     Some(pending) => format_indirected_tool_result(
@@ -8895,6 +8929,7 @@ mod tests {
             tool_call_id: Some("workflow-1".to_string()),
             label: label.to_string(),
             model: None,
+            effort: None,
             activity: activity.to_string(),
             recent_tools: vec![activity.to_string()],
             tool_calls,
@@ -11786,6 +11821,7 @@ mod tests {
                 tool_call_id: None,
                 label: "verify TUI channel".to_string(),
                 model: Some("gpt-5.6-sol".to_string()),
+                effort: None,
                 activity: "working".to_string(),
                 recent_tools: Vec::new(),
                 tool_calls: 0,
@@ -12978,6 +13014,17 @@ mod tests {
         assert!(!turn_separator(50, 30, 0, TurnEndKind::Completed, &quiet, &[], Some(&[])).plain().contains("agents"));
         let agent_turn = turn_separator(50, 30, 2, TurnEndKind::Completed, &quiet, &[], Some(&[]));
         assert_eq!(agent_turn.plain(), "✓ Done in 30s · agents 2");
+    }
+
+    /// A turn whose delegated work ran on the helper model the person chose
+    /// ends on a row that names the role and its model (v2 PR 3).
+    #[test]
+    fn a_turn_the_sidekick_worked_in_names_it_on_the_row_it_ends_on() {
+        use super::{turn_separator, TurnEndKind, TurnTally};
+
+        let tally = TurnTally { roles: vec!["sidekick sample/helper".to_string()], ..TurnTally::default() };
+        let row = turn_separator(80, 18, 1, TurnEndKind::Completed, &tally, &[], Some(&[]));
+        assert_eq!(row.plain(), "✓ Done in 18s · agents 1 · sidekick sample/helper");
     }
 
     /// The marks look ends a work turn on a line, not a rule.

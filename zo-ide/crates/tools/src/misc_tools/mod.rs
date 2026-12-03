@@ -922,8 +922,10 @@ fn finish_blocking_agent_call(
         };
         return running_background_agent_result(manifest, Some(handoff));
     }
+    let sidekick = agent_tools::sidekick_ran_on(manifest);
     to_pretty_json(match completion {
-        Some(completion) => json!({
+        Some(completion) => {
+            let mut result = json!({
             "agentId": manifest.agent_id,
             "name": manifest.name,
             "subagentType": manifest.subagent_type,
@@ -943,7 +945,14 @@ fn finish_blocking_agent_call(
             // to learn two grammars for one fact.
             "summary": completion.run.summary(),
             "outputFile": manifest.output_file,
-        }),
+            });
+            // Only a helper on the session's helper model says so: a session
+            // without one is sent the result it was sent before.
+            if let (Some(sidekick), Some(object)) = (sidekick, result.as_object_mut()) {
+                object.insert("sidekick".to_string(), sidekick);
+            }
+            result
+        }
         // Defensive fallback for a backend that returns no completion at all:
         // hand back the output-file path and a live brief.
         None => json!({

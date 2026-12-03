@@ -1438,6 +1438,7 @@ mod tests {
             tool_call_id: None,
             label: label.to_string(),
             model: model.map(str::to_string),
+            effort: None,
             activity: "Read · src/tui/view.rs".to_string(),
             recent_tools: Vec::new(),
             tool_calls: 4,

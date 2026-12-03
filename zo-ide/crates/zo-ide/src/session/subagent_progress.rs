@@ -43,6 +43,11 @@ pub(crate) struct SubagentProgress {
     pub(crate) tool_call_id: Option<String>,
     pub(crate) label: String,
     pub(crate) model: Option<String>,
+    /// The reasoning effort the helper's requests carry when one was chosen
+    /// for it (the manifest's `activity.effectiveEffort`: the person's helper
+    /// effort or the router's, clamped to the model). `None` when the helper
+    /// runs on its model's default.
+    pub(crate) effort: Option<String>,
     pub(crate) activity: String,
     pub(crate) recent_tools: Vec<String>,
     /// How many tools the helper has started so far — Claude Code's
@@ -370,6 +375,15 @@ struct AgentManifest {
     /// The file the helper writes its whole report to (t-69472).
     #[serde(rename = "outputFile", default)]
     output_file: Option<PathBuf>,
+    #[serde(default)]
+    activity: ManifestActivity,
+}
+
+/// The one key of the manifest's `activity` object a live row shows.
+#[derive(Debug, Default, Deserialize)]
+struct ManifestActivity {
+    #[serde(rename = "effectiveEffort", default)]
+    effective_effort: Option<String>,
 }
 
 /// What this process last read of each manifest file, whichever watcher
@@ -677,6 +691,7 @@ fn scan_rows(
             tool_call_id: manifest.tool_call_id.clone(),
             label,
             model: manifest.resolved_model.clone().or_else(|| manifest.model.clone()),
+            effort: manifest.activity.effective_effort.clone(),
             activity,
             recent_tools: manifest.recent_tools.clone(),
             tool_calls: tally.as_ref().map_or(manifest.tool_calls, |tally| tally.tool_calls),
@@ -1100,6 +1115,24 @@ mod tests {
             Some(temp.path().join("agent-live.session.jsonl").as_path()),
             "the row names the helper's own transcript"
         );
+    }
+
+    /// A row carries the effort the helper's requests carry, read from the
+    /// manifest's activity, so the row that names its model can name that
+    /// too; a manifest without one reads as none (v2 PR 3).
+    #[test]
+    fn a_row_carries_the_effort_its_helper_runs_at() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for (id, activity) in [("with", json!({"effectiveEffort": "low"})), ("without", json!({}))] {
+            fs::write(temp.path().join(format!("{id}.json")), serde_json::to_vec(&json!({
+                "agentId": id, "parentSessionId": "parent", "name": id, "resolvedModel": "sample/helper",
+                "status": "running", "startedAt": "100", "activity": activity,
+            })).expect("json")).expect("manifest");
+        }
+        let rows = scan_store(temp.path(), "parent", 200, None);
+        let effort = |id: &str| rows.iter().find(|row| row.agent_id == id).and_then(|row| row.effort.clone());
+        assert_eq!(effort("with").as_deref(), Some("low"));
+        assert_eq!(effort("without"), None);
     }
 
     /// A helper that got a pane of its own carries its pane id, and one that

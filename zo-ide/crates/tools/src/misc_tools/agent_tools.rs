@@ -761,9 +761,29 @@ pub(crate) fn resolved_helper_effort(
 /// Human-readable manifest `routeReason` for a session-default helper model.
 pub(crate) fn helper_model_route_reason(effort: Option<api::EffortLevel>) -> String {
     match effort {
-        Some(level) => format!("session helper model (effort={})", level.label()),
-        None => "session helper model".to_string(),
+        Some(level) => format!("{HELPER_ROUTE_REASON} (effort={})", level.label()),
+        None => HELPER_ROUTE_REASON.to_string(),
     }
+}
+
+/// The route reason a helper the session's helper model runs carries
+/// ([`helper_model_route_reason`]).
+const HELPER_ROUTE_REASON: &str = "session helper model";
+
+/// The session's helper model a helper was sent to run on (`helperModel`),
+/// with the effort its requests carry — what a finished call's result says,
+/// so the model that delegated and a headless stream know who implemented
+/// (v2 PR 3). `None` for a helper on any other model.
+pub(crate) fn sidekick_ran_on(manifest: &AgentOutput) -> Option<serde_json::Value> {
+    let pinned = manifest.route_source.as_deref()
+        == Some(super::smart_router::route_source_label(runtime::RouteDecisionSource::Pinned));
+    let helper = manifest.route_reason.as_deref().is_some_and(|reason| reason.starts_with(HELPER_ROUTE_REASON));
+    (pinned && helper).then(|| {
+        serde_json::json!({
+            "model": manifest.resolved_model.as_deref().or(manifest.model.as_deref()),
+            "effort": manifest.activity.effective_effort,
+        })
+    })
 }
 
 /// Whether `explicit_subagent_type` resolves to a file-based custom agent

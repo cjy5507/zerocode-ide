@@ -389,9 +389,19 @@ fn format_delegation_result(name: &str, value: &Value) -> Option<ToolResultBody>
             })
         })
         .unwrap_or_else(|| format!("{kind} {status}"));
+    // Who implemented, where the call ran on the person's helper model
+    // (`sidekick`, v2 PR 3): its last line, for a reader with no row that
+    // names it — the headless stream.
+    let sidekick = value.get("sidekick").and_then(|sidekick| {
+        let model = extract_str(sidekick, "model")?;
+        Some(match extract_str(sidekick, "effort") {
+            Some(effort) => format!("\nsidekick {model} {effort}"),
+            None => format!("\nsidekick {model}"),
+        })
+    });
     Some(ToolResultBody::Generic {
         name: name.to_string(),
-        content: report,
+        content: format!("{report}{}", sidekick.unwrap_or_default()),
         truncated: false,
     })
 }
@@ -1693,6 +1703,20 @@ mod tests {
                 ref content,
                 truncated: false
             } if content == "plain failure"
+        ));
+    }
+
+    #[test]
+    fn a_delegation_on_the_helper_model_ends_with_who_implemented() {
+        let on_helper = r#"{"status":"completed","subagentType":"general-purpose","result":"Done.","sidekick":{"model":"sample/helper","effort":"low"}}"#;
+        assert!(matches!(
+            format_tool_result_from_raw("Agent", on_helper, false),
+            ToolResultBody::Generic { ref content, .. } if content == "Done.\nsidekick sample/helper low"
+        ));
+        let elsewhere = r#"{"status":"completed","subagentType":"general-purpose","result":"Done."}"#;
+        assert!(matches!(
+            format_tool_result_from_raw("Agent", elsewhere, false),
+            ToolResultBody::Generic { ref content, .. } if content == "Done."
         ));
     }
 

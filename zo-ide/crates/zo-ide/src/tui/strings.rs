@@ -514,6 +514,25 @@ pub const MCP_RESOURCE_ITEM: &str = "[resource]";
 /// A spawn row's result when the dispatch kept the work inline: a policy
 /// verdict, not a failure.
 pub const SPAWN_DECLINED_RESULT: &str = "declined — kept inline";
+/// The role word of a delegation that runs on the helper model the person
+/// chose for the session (`helperModel`, the `/model` menu's Sidekick).
+pub const ROLE_SIDEKICK: &str = "sidekick";
+
+/// A model as a role row names it: the model, then the effort its requests
+/// carry when one was chosen (`claude-sonnet-5 low`).
+#[must_use]
+pub fn model_with_effort(model: &str, effort: Option<&str>) -> String {
+    match effort.map(str::trim).filter(|effort| !effort.is_empty()) {
+        Some(effort) => format!("{model} {effort}"),
+        None => model.to_string(),
+    }
+}
+
+/// `sidekick claude-sonnet-5 low` — who implemented, as a step names it.
+#[must_use]
+pub fn sidekick(model: &str, effort: Option<&str>) -> String {
+    format!("{ROLE_SIDEKICK} {}", model_with_effort(model, effort))
+}
 /// A check row's result: the command exited 0 after the turn's last edit.
 pub const CHECK_PASSED: &str = "passed after the last edit";
 /// How a finished tool row's call ended.

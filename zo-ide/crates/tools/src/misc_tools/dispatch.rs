@@ -118,7 +118,9 @@ fn clear_inferred_spawn_types(input: &mut SpawnMultiAgentInput, auto_types: &[Op
 }
 
 fn annotate_auto_type_reason(reason: Option<String>, auto_type: Option<&str>) -> Option<String> {
-    let auto_type = auto_type?;
+    let Some(auto_type) = auto_type else {
+        return reason;
+    };
     Some(reason.map_or_else(
         || format!("type={auto_type} (auto)"),
         |reason| format!("{reason} · type={auto_type} (auto)"),
@@ -1098,6 +1100,15 @@ mod tests {
     }
 
     #[test]
+    fn a_call_that_names_its_type_keeps_the_reason_it_was_routed_for() {
+        // The helper route's reason is what says a finished call ran on the
+        // helper (`sidekick_ran_on`); a call naming its own type has no
+        // inferred type to add, and keeps it.
+        let reason = Some(super::super::agent_tools::helper_model_route_reason(None));
+        assert_eq!(annotate_auto_type_reason(reason.clone(), None), reason);
+    }
+
+    #[test]
     fn spawn_members_stamp_only_missing_types() {
         let mut input: SpawnMultiAgentInput = serde_json::from_value(json!({
             "agents": [
@@ -1240,6 +1251,16 @@ mod tests {
             job.route_fallback_models.is_empty(),
             "pinned helper model must not silently substitute fallback models"
         );
+        // The finished call's result names the helper model and its effort
+        // (v2 PR 3); a helper the router chose names none.
+        assert_eq!(
+            super::super::agent_tools::sidekick_ran_on(&manifest),
+            Some(json!({"model": "gemini-3-flash", "effort": "high"}))
+        );
+        let mut routed = manifest.clone();
+        routed.route_source = Some("auto".to_string());
+        routed.route_reason = Some("role=implementation".to_string());
+        assert_eq!(super::super::agent_tools::sidekick_ran_on(&routed), None);
     }
 
     #[test]
