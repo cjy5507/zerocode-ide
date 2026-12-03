@@ -573,6 +573,11 @@ pub struct Line {
     /// The widest this line is drawn when it is wrapped again: the reading
     /// width it was first wrapped to. `None` wraps to the screen.
     pub measure: Option<u16>,
+    /// A row laid out to fill the width it was drawn at — a rule, a row with
+    /// words at both ends — and to stand on one row: a narrower screen takes
+    /// the columns from its filler, never a second row (the painter's
+    /// rebuild, `fit_to`).
+    pub fill: bool,
 }
 
 impl Line {
@@ -588,6 +593,7 @@ impl Line {
             code: false,
             wide: false,
             measure: None,
+            fill: false,
         }
     }
 
@@ -720,6 +726,7 @@ impl Line {
             code: self.code,
             wide: self.wide,
             measure: self.measure,
+            fill: self.fill,
         }
     }
 }

@@ -608,6 +608,10 @@ impl Writer<'_> {
                 let nested = Self::spans_width(&self.prefix(self.pending_marker));
                 let columns = self.prose_width.map_or(12, |prose| prose.saturating_sub(nested).max(1));
                 self.push_line(vec![Span::dim("─".repeat(columns))]);
+                self.flush();
+                if let Some(rule) = self.lines.last_mut() {
+                    rule.fill = true;
+                }
                 self.needs_newline = true;
             }
             Event::Html(html) | Event::InlineHtml(html) => {

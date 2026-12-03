@@ -1445,7 +1445,10 @@ fn turn_outcome_line(
     // If every call was refused, the transcript can explain why, but this
     // turn has no work to find, diff or rewind.
     let actions = if not_run > 0 && not_run == tally.calls { &[] } else { actions };
-    fit_end_actions(spans, width, actions, full_view_checks.is_none(), tally.calls)
+    let mut row = fit_end_actions(spans, width, actions, full_view_checks.is_none(), tally.calls);
+    // Laid out for `width`: a narrower screen takes its padding, not a row.
+    row.fill = true;
+    row
 }
 
 /// Reserve the left-hand verdict before fitting the view hint and shortcuts.
