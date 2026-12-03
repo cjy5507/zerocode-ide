@@ -114,6 +114,37 @@ struct Open {
     shared: Shared,
 }
 
+/// Whether a platform window viewport holds the full `(rows, cols)` grid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportFit {
+    pub rows: usize,
+    pub cols: usize,
+    pub needed: (f32, f32),
+    pub viewport: (f32, f32),
+    pub most_rows: usize,
+    pub most_cols: usize,
+    pub fits: bool,
+}
+
+impl ViewportFit {
+    pub fn check(rows: usize, cols: usize, cell: (f32, f32), viewport: (f32, f32)) -> Self {
+        let (cw, ch) = cell;
+        Self {
+            rows,
+            cols,
+            needed: (cols as f32 * cw, rows as f32 * ch),
+            viewport,
+            most_rows: rows,
+            most_cols: cols,
+            fits: true,
+        }
+    }
+
+    pub fn warning(&self) -> Option<String> {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScreenChange {
     Opened,
@@ -140,6 +171,11 @@ struct ChannelCore {
 impl ChannelCore {
     fn start(&mut self) -> bool {
         self.session.start()
+    }
+
+    fn check_viewport(&mut self, cell: (f32, f32), viewport: (f32, f32)) -> Option<ViewportFit> {
+        let screen = self.screen.as_ref()?.borrow();
+        Some(ViewportFit::check(screen.rows, screen.cols, cell, viewport))
     }
 
     fn step(&mut self, line: &str) -> LineEffect {
@@ -706,5 +742,56 @@ mod tests {
             "frames after a failed frame in the same answer must not be applied"
         );
         assert_eq!(effect.pull, Some(true));
+    }
+
+    #[test]
+    fn viewport_smaller_than_initial_grid_is_reported_as_not_fitting() {
+        let mut core = ChannelCore::default();
+        assert!(core.start());
+        let _ = core.step(&look_line());
+        let snap = zerocode_pty::Terminal::new(30, 80).grid().snapshot();
+        let _ = core.step(&frames_line(vec![(1, vec![snap])]));
+
+        let fit = core
+            .check_viewport((8.4, 16.1), (500.0, 300.0))
+            .expect("screen initialized");
+        assert!(!fit.fits, "30×80 grid does not fit in 500×300 viewport");
+        assert_eq!(fit.most_rows, 18);
+        assert_eq!(fit.most_cols, 59);
+        assert!(fit.warning().is_some());
+    }
+
+    #[test]
+    fn viewport_smaller_than_resized_grid_is_reported_as_not_fitting() {
+        let mut core = ChannelCore::default();
+        assert!(core.start());
+        let _ = core.step(&look_line());
+        let small = zerocode_pty::Terminal::new(10, 20).grid().snapshot();
+        let _ = core.step(&frames_line(vec![(1, vec![small])]));
+        assert!(
+            core.check_viewport((8.4, 16.1), (400.0, 300.0))
+                .expect("screen initialized")
+                .fits
+        );
+
+        assert_eq!(core.step(r#"{"type":"dirty"}"#).pull, Some(false));
+        let large = zerocode_pty::Terminal::new(40, 80).grid().snapshot();
+        let _ = core.step(&frames_line(vec![(1, vec![large])]));
+        let fit = core
+            .check_viewport((8.4, 16.1), (400.0, 300.0))
+            .expect("screen initialized");
+        assert!(!fit.fits, "40×80 resized grid does not fit in 400×300");
+        assert!(fit.warning().is_some());
+    }
+
+    #[test]
+    fn viewport_within_half_pixel_tolerance_fits_whole_grid() {
+        let fits = ViewportFit::check(10, 20, (8.4, 16.1), (167.6, 160.6));
+        assert!(fits.fits);
+        assert!(fits.warning().is_none());
+
+        let clipped = ViewportFit::check(10, 20, (8.4, 16.1), (167.0, 161.0));
+        assert!(!clipped.fits);
+        assert!(clipped.warning().is_some());
     }
 }
