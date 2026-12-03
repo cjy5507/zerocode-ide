@@ -395,8 +395,8 @@ struct AgentManifest {
     route_reason: Option<String>,
 }
 
-/// The manifest's `ledgerStop` — `{kind, atMs}`, the epoch milliseconds the
-/// ledger wrote its letter at.
+/// The manifest's `ledgerStop` — `{kind, atMs}`, the epoch milliseconds of the
+/// stop (`tools`' ledger `Stop`).
 #[derive(Deserialize)]
 struct LedgerStop {
     kind: String,

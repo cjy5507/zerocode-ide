@@ -68,8 +68,10 @@ pub(crate) struct Seat {
 }
 
 /// What stopped a ledger worker that has not reported, as the window told its run
-/// (t-146950): `went_quiet`, `turn_failed` or `resume_ceiling`, and when the ledger wrote it
-/// (epoch ms). Only the latest one is kept; a continuation after it does not clear it.
+/// (t-146950): `went_quiet`, `turn_failed` or `resume_ceiling`, and when (epoch ms): when the
+/// ledger wrote it, or — for a stop after the last continuation, whose letter came before it —
+/// when the worker rested. One a silence, the one the main model is told; a continuation after
+/// it does not clear it (review t-147804, 14).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Stop {
@@ -636,12 +638,15 @@ fn heed_stops(client: &Client, seat: &Seat, manifest: &AgentOutput, heard: &mut 
             continue;
         };
         let at_ms = message["createdMs"].as_i64().unwrap_or_default();
-        if at_ms > heard.stamped_at {
+        let background = super::completion::is_background_agent(&manifest.agent_id);
+        // One stop a silence, on the screen as to the main model: a later letter of a silence it
+        // was told of changes neither (review t-147804, 14).
+        if at_ms > heard.stamped_at && !(background && heard.told_rest == Some(rest)) {
             heard.stamped_at = at_ms;
-            let stop = Stop { kind: kind.to_owned(), at_ms };
+            let stop = Stop { kind: kind.to_owned(), at_ms: if after.is_some() { rest } else { at_ms } };
             super::manifest::stamp_agent_lifecycle(manifest, |lifecycle| lifecycle.ledger_stop = Some(stop));
         }
-        if !super::completion::is_background_agent(&manifest.agent_id) { continue; }
+        if !background { continue; }
         heard.done.insert(id);
         if heard.told_rest == Some(rest) { continue; }
         heard.told_rest = Some(rest);
