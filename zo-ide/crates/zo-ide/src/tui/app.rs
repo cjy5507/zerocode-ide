@@ -13038,6 +13038,76 @@ mod tests {
         );
     }
 
+    /// A turn finished on a pane of 214 columns, then the pane shrinks to 120
+    /// (12-03, `reports/zo-width-1203/cap/shrink.py`). The rule, a tool row as
+    /// the full view draws it and the turn's end row were laid out to fill 214
+    /// columns; rebuilt at 120 each stands on one row, as a turn drawn at 120
+    /// lays it out — the rule as long as the row, the padding before a result
+    /// or the actions given up. They folded onto a second row each, so a turn
+    /// grew by a row for each of them. Prose still wraps again at 120.
+    #[test]
+    fn rows_laid_out_to_fill_the_pane_keep_one_row_when_it_shrinks() {
+        use super::super::tools::{Explored, Outcome, ToolCall, ToolGroup, ToolKind};
+        use super::{turn_separator, TurnEndKind, TurnTally};
+        use crate::tui::test_screen::{Glyph, TestScreen};
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
+        if !super::super::style::in_fresh_run(&format!(
+            "{module}::rows_laid_out_to_fill_the_pane_keep_one_row_when_it_shrinks"
+        )) {
+            return;
+        }
+        super::super::style::init(&crate::preferences::Preferences::default());
+        let prose = "word ".repeat(30);
+        let mut stream = super::super::cells::MarkdownStream::answer(214);
+        stream.push(&format!("{}\n\n---\n\nAfter the rule.\n", prose.trim_end()));
+        let start = std::time::Instant::now();
+        let mut rows = Vec::new();
+        for step in 0..64 {
+            rows.extend(stream.tick(start + Duration::from_millis(step)));
+        }
+        rows.extend(stream.finish());
+        let mut read = ToolGroup::new(ToolCall::new(
+            "a".to_string(),
+            ToolKind::Explore(vec![Explored::Read { name: "src/app.py".to_string() }]),
+        ));
+        let finished = Outcome { ok: true, declined: false, not_run: false, output: "line\n".repeat(12), stderr: String::new(), change: None, exit_code: None };
+        assert!(read.complete("a", finished));
+        rows.extend(read.lines(214, Duration::ZERO));
+        let tally = TurnTally { calls: 3, added: 1, removed: 1, ..TurnTally::default() };
+        rows.push(Line::empty());
+        rows.push(turn_separator(214, 5, 0, TurnEndKind::Completed, &tally, &["/find", "/diff", "/rewind"], None));
+
+        let mut painter = super::super::painter::Painter::new(Vec::new(), 214, 40, 1, false);
+        painter.set_height(1);
+        painter.insert_history(&rows);
+        let _ = painter.take_frame();
+        painter.resize(120, 40);
+        let mut screen = TestScreen::new(120, 40);
+        screen.feed(&painter.take_frame());
+        let shown: Vec<String> = (0..screen.rows())
+            .map(|row| {
+                let text: String = screen
+                    .looks(row)
+                    .iter()
+                    .filter_map(|(glyph, _)| match glyph {
+                        Glyph::Blank => Some(' '),
+                        Glyph::Narrow(ch) | Glyph::WideHead(ch) => Some(*ch),
+                        Glyph::WideTail => None,
+                    })
+                    .collect();
+                text.trim_end().to_string()
+            })
+            .collect();
+        let rules: Vec<&String> = shown.iter().filter(|row| !row.trim().is_empty() && row.trim().chars().all(|ch| ch == '─')).collect();
+        assert_eq!(rules.len(), 1, "the rule stands on one row: {shown:#?}");
+        assert_eq!(rules[0].chars().count(), 120, "{shown:#?}");
+        let read_row = shown.iter().find(|row| row.contains("Read(src/app.py)")).expect("the tool row");
+        assert!(read_row.ends_with("12 lines") && read_row.chars().count() == 120, "its result at the new edge: {shown:#?}");
+        let end = shown.iter().find(|row| row.contains("Done in 5s")).expect("the end row");
+        assert!(end.ends_with("/rewind") && end.chars().count() == 120, "the actions on the row: {shown:#?}");
+        assert_eq!(shown.iter().filter(|row| row.contains("word")).count(), 2, "prose wraps again at 120: {shown:#?}");
+    }
+
     #[test]
     fn the_turn_end_counts_singular_and_plural_steps() {
         use super::{turn_separator, TurnEndKind, TurnTally};
