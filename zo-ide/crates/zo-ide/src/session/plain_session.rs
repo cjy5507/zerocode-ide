@@ -1392,6 +1392,7 @@ impl PlainSession {
             return self.run_scheduled_workflow(input, payload, block_tx, hook_abort_signal, user_cancel_requested).await;
         }
         self.sync_project_rule_advice();
+        self.sync_role_notices();
         self.refresh_credentials_for_turn(&block_tx).await.inspect_err(|_| self.clear_notice_mark())?;
         let origin = self.begin_task_continuity(input, &block_tx).await;
         self.runtime
@@ -1812,6 +1813,16 @@ impl PlainSession {
         // whether the next step carried out a guarded text (t-6348).
         let _ = tools::note_tool_guard_turn(&self.cwd, &inner.session().session_id, Some(&messages[from..]));
         tools::note_project_rule_turn(&self.cwd, &self.handle.id, &attempt, &messages[from..]);
+    }
+
+    /// The role notices, kept in step with the settings at each turn: a change
+    /// since the model last heard is told once, and a notice it has heard
+    /// stops riding the requests after (review t-147804, 8).
+    fn sync_role_notices(&mut self) {
+        let advisor_on = self.advisor_model().is_some();
+        if let Some(inner) = self.runtime.try_runtime_mut() {
+            sync_advisor_notice(inner, advisor_on);
+        }
     }
 
     fn sync_project_rule_advice(&mut self) {
@@ -3512,10 +3523,24 @@ fn sync_advisor_notice(
     runtime: &mut ConversationRuntime<crate::AnthropicRuntimeClient, crate::CliToolExecutor>,
     on: bool,
 ) {
-    let named = tools::prompt_names_advisor(runtime.system_prompt());
-    for (notice, wanted) in [(ADVISOR_AVAILABLE_NOW, on && !named), (ADVISOR_OFF_NOW, !on && named)] {
-        runtime.install_reminder_until_persisted(notice, wanted.then_some(notice));
+    let wanted = advisor_notice(
+        on,
+        runtime.last_persisted_notice(&[ADVISOR_AVAILABLE_NOW, ADVISOR_OFF_NOW]),
+        tools::prompt_names_advisor(runtime.system_prompt()),
+    );
+    for notice in [ADVISOR_AVAILABLE_NOW, ADVISOR_OFF_NOW] {
+        runtime.replace_transient_system_reminder_by_prefix(notice, wanted.filter(|wanted| *wanted == notice));
     }
+}
+
+/// The advisor notice to send now, if any: the one for `on`, where the model
+/// last heard otherwise — from the newest notice it was sent (`last`), else
+/// from the prompt it was built with (`prompt_on`). Checking the prompt alone
+/// sent nothing for a change back: on, off and on again left it on `off`
+/// (review t-147804, 8).
+fn advisor_notice(on: bool, last: Option<&str>, prompt_on: bool) -> Option<&'static str> {
+    let told_on = last.map_or(prompt_on, |notice| notice == ADVISOR_AVAILABLE_NOW);
+    (on != told_on).then_some(if on { ADVISOR_AVAILABLE_NOW } else { ADVISOR_OFF_NOW })
 }
 
 /// Publish the conversation a `fork` sub-agent inherits (t-2875): this
