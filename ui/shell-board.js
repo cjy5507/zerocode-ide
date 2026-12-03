@@ -3674,7 +3674,10 @@ function paintBuildLine(node, line, now, live = false) {
     const command = Array.isArray(job.command) ? job.command.join(" ") : "";
     writeTextContent(what, job.what || command);
     writeAttribute(what, "data-tip", command);
-    writeTextContent(where, lineJobWhere(job));
+    // 자리 칸은 말줄임으로 끝날 수 있다 — 온 자리는 도움말에.
+    const place = lineJobWhere(job);
+    writeTextContent(where, place);
+    writeAttribute(where, "data-tip", place);
     writeTextContent(when, lineJobWhen(job, line?.places, now));
     const buttons = new Map([...acts.children].map((button) => [button.dataset.verb, button]));
     reconcileElementOrder(acts, state.acts.map((verb) => {
