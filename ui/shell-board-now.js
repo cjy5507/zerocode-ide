@@ -384,16 +384,16 @@ const BOARD_HALTS = Object.freeze({
   failed: { key: "board.now.haltFailed", word: "실패했습니다 · 원인을 보고 다시 띄울지 정하세요" },
 });
 
-/* 도는 행의 「하는 일」: 그 워커의 판이 말한 지금의 일(작업 목록과 같은 말,
- * `taskBoardActivity`), 판이 없으면 단계의 낱말. */
-function boardRunWork(task, state, carrier, health, entry) {
+/* 도는 행의 「하는 일」: 워커가 있으면 「워커」 탭과 같은 말(`deskWorkerWork` — 턴 중이면 그 판이 말한 지금의 일,
+ * 턴을 마쳤으면 마지막 활동이나 기다리는 빌드 줄 일감, t-147113), 워커가 없으면 단계의 낱말. */
+function boardRunWork(task, state, carrier, health, entry, now) {
   if (state === "halt") {
     const halt = health && BOARD_HALTS[health.id] ? BOARD_HALTS[health.id]
       : task.stage === "blocked" && task.blocked_by?.length ? BOARD_HALTS.blocked
         : BOARD_HALTS[task.stage] ?? BOARD_HALTS.held;
     return t(halt.key, halt.word, { tasks: (task.blocked_by ?? []).join(", ") });
   }
-  if (state === "run" && entry) return taskBoardActivity(entry);
+  if (state === "run" && health) return deskWorkerWork(carrier, entry, health, now);
   if (state === "run") return t("board.now.workRun", "워커가 일하는 중");
   if (state === "queue") {
     if (task.stage === "pending") return t("board.now.workPending", "앞선 과업이 끝나기를 기다립니다");
@@ -1146,10 +1146,11 @@ function boardRunRows(ledger, now, view) {
     const state = BOARD_RUN_OF_STAGE[task.stage];
     if (!state || task.left) continue;
     const carrier = deskTaskCarrier(task);
-    const health = carrier && (state === "run" || state === "halt") ? deskWorkerHealth(carrier, null, now) : null;
-    const halted = state === "run" && health && (health.id === "gone" || health.id === "walled") ? "halt" : state;
-    // The pane's own words for what it is doing, read the way the agent list reads them.
+    // The pane's own words for what it is doing, read the way the agent list reads them — and its health read with
+    // that pane, as the Workers tab reads it (t-147113).
     const seen = carrier?.term != null ? entries.get(`term:${carrier.term}`) : null;
+    const health = carrier && (state === "run" || state === "halt") ? deskWorkerHealth(carrier, seen?.card ?? null, now) : null;
+    const halted = state === "run" && health && (health.id === "gone" || health.id === "walled") ? "halt" : state;
     const entry = seen ? { card: seen.card, facts: agentCardFacts(seen.card, seen.bucket, now) } : null;
     rows.push({ task, state: halted, carrier, health, entry });
   }
@@ -1252,7 +1253,7 @@ function paintBoardRunRow(node, row, now) {
   writeTextContent(node.querySelector(".board-run-state"), state !== "done" ? t(said.key, said.word)
     : done ? t(done.key, done.word) : deskStageWord(task.stage));
   // A stopped row's ledger record stands behind 「원문 보기」 beside its words (the draft's link).
-  paintBoardRunWork(node, row, boardRunWork(task, state, carrier, health, entry));
+  paintBoardRunWork(node, row, boardRunWork(task, state, carrier, health, entry, now));
   writeTextContent(node.querySelector(".board-run-who"), carrier ? boardModelWords(carrier) : "");
   const branch = boardRunBranch(carrier);
   const branchCell = node.querySelector(".board-run-branch");

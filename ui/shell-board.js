@@ -1210,6 +1210,18 @@ const DESK_WORKER_WORK = Object.freeze({
 
 function deskWorkerWork(row, entry, health, now) {
   if (entry && health.id === "turn") return taskBoardActivity(entry);
+  // 턴을 마친 워커가 제 과업의 빌드 줄 일감을 기다리면 그것을 말한다(t-147113): 멈춘 워커로 읽히지 않게.
+  if (health.id === "idle" || health.id === "asleep") {
+    const line = buildsAnswerHere()?.line;
+    const job = (line?.jobs ?? []).find((one) => one.owner === row.task_id && lineJobOpen(one));
+    if (job) {
+      const when = lineJobWhen(job, line.places, now);
+      if (when === "") return t("board.workers.workLine", "빌드 줄 일감을 기다립니다");
+      return job.state === "running"
+        ? t("board.workers.workLineRun", "빌드 줄 일감을 기다립니다 · {{when}} 도는 중", { when })
+        : t("board.workers.workLineWait", "빌드 줄 일감을 기다립니다 · {{when}} 차례", { when });
+    }
+  }
   // A gone or walled worker is said as the Now table says it (`BOARD_HALTS`, shell-board-now.js — read when painting,
   // since that file loads after this one).
   const said = health.id === "gone" || health.id === "walled" ? BOARD_HALTS[health.id] : DESK_WORKER_WORK[health.id];
