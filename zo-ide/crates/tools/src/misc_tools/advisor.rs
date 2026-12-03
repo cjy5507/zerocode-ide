@@ -84,7 +84,12 @@ pub(crate) fn run_advisor(ctx: &ToolContext) -> Result<String, ToolError> {
     let caller = ctx
         .active_model()
         .ok_or_else(|| "Advice needs the calling agent's model, and none is known.".to_string())?;
-    let model = advisor_for(&choice.model, &caller, &runtime::connected_model_inventory(&caller))?;
+    let model = advisor_for(
+        &choice.model,
+        &caller,
+        &runtime::connected_model_inventory(&caller),
+        &|model: &str| super::goes_the_sessions_way(model, &caller),
+    )?;
     answer_pending_calls(&mut messages);
     let tools: Vec<api::ToolDefinition> =
         source.tools.into_iter().filter(|tool| tool.name != ADVISOR).collect();
@@ -148,10 +153,14 @@ fn advisor_for(
     chosen: &str,
     caller: &str,
     inventory: &runtime::ModelInventory,
+    on_the_callers_road: &dyn Fn(&str) -> bool,
 ) -> Result<String, ToolError> {
     let model = if chosen.trim().eq_ignore_ascii_case(AUTO) {
-        auto_advisor(caller, inventory).ok_or_else(|| {
-            format!("No advisor model resolves for `{caller}`: its provider has no top model connected.")
+        auto_advisor(caller, inventory, on_the_callers_road).ok_or_else(|| {
+            format!(
+                "No advisor model resolves for `{caller}`: its provider has no top model connected on \
+                 the login it runs on."
+            )
         })?
     } else {
         api::resolve_model_alias(chosen.trim())
@@ -189,17 +198,25 @@ fn connected<'a>(inventory: &'a runtime::ModelInventory, model: &str) -> Option<
 /// `auto`: the first model of the connected top tier that runs at the
 /// caller's provider — computed from the catalog every call, so no model is
 /// named here — or, where that provider has one model only (a person's own
-/// endpoint), that model. `auto` never crosses to another provider.
-fn auto_advisor(caller: &str, inventory: &runtime::ModelInventory) -> Option<String> {
+/// endpoint), that model. `auto` never crosses to another provider, nor to
+/// another login or endpoint of the caller's: `on_the_callers_road` says
+/// which models a client would send where the caller's goes, on its login.
+fn auto_advisor(
+    caller: &str,
+    inventory: &runtime::ModelInventory,
+    on_the_callers_road: &dyn Fn(&str) -> bool,
+) -> Option<String> {
     let provider = inventory.find(caller)?.provider().to_string();
-    let at_provider = |id: &str| inventory.find(id).is_some_and(|model| model.provider() == provider);
+    let at_provider = |id: &str| {
+        inventory.find(id).is_some_and(|model| model.provider() == provider) && on_the_callers_road(id)
+    };
     runtime::dynamic_deep_tier_models(inventory)
         .into_iter()
         .find(|id| at_provider(id))
         .or_else(|| {
             let mut own = inventory.models().iter().filter(|model| model.provider() == provider);
             match (own.next(), own.next()) {
-                (Some(only), None) => Some(only.id().to_string()),
+                (Some(only), None) if on_the_callers_road(only.id()) => Some(only.id().to_string()),
                 _ => None,
             }
         })
@@ -322,22 +339,22 @@ mod tests {
 
     #[test]
     fn auto_is_the_top_model_of_the_callers_own_provider() {
-        assert_eq!(advisor_for(AUTO, "alpha-mid", &inventory("alpha-mid")).ok().as_deref(), Some("alpha-top"),
+        assert_eq!(advisor_for(AUTO, "alpha-mid", &inventory("alpha-mid"), &|_: &str| true).ok().as_deref(), Some("alpha-top"),
             "never the other provider's, though it leads the top tier");
-        assert_eq!(advisor_for(AUTO, "alpha-top", &inventory("alpha-top")).ok().as_deref(), Some("alpha-top"),
+        assert_eq!(advisor_for(AUTO, "alpha-top", &inventory("alpha-top"), &|_: &str| true).ok().as_deref(), Some("alpha-top"),
             "a caller already on the top model is advised by itself");
-        assert_eq!(advisor_for(AUTO, "solo-own", &inventory("solo-own")).ok().as_deref(), Some("solo-own"),
+        assert_eq!(advisor_for(AUTO, "solo-own", &inventory("solo-own"), &|_: &str| true).ok().as_deref(), Some("solo-own"),
             "a provider with one model: that model");
     }
 
     #[test]
     fn an_advisor_below_the_caller_is_refused_and_another_providers_is_allowed() {
         assert!(matches!(
-            advisor_for("alpha-mid", "alpha-top", &inventory("alpha-top")),
+            advisor_for("alpha-mid", "alpha-top", &inventory("alpha-top"), &|_: &str| true),
             Err(ToolError::Declined(text)) if text.contains("ranks below")
         ));
         assert_eq!(
-            advisor_for("beta-top", "alpha-mid", &inventory("alpha-mid")).ok().as_deref(),
+            advisor_for("beta-top", "alpha-mid", &inventory("alpha-mid"), &|_: &str| true).ok().as_deref(),
             Some("beta-top"),
             "a model the person names at another provider is theirs to choose"
         );
@@ -355,7 +372,7 @@ mod tests {
             "the provider's top model on another login is not taken"
         );
         assert_eq!(
-            advisor_for(AUTO, "alpha-mid", &inventory("alpha-mid"), &|_| true).ok().as_deref(),
+            advisor_for(AUTO, "alpha-mid", &inventory("alpha-mid"), &|_: &str| true).ok().as_deref(),
             Some("alpha-top")
         );
         assert_eq!(
@@ -373,20 +390,20 @@ mod tests {
     fn an_advisor_no_connected_provider_lists_is_refused() {
         let refused = |chosen: &str| {
             matches!(
-                advisor_for(chosen, "alpha-mid", &inventory("alpha-mid")),
+                advisor_for(chosen, "alpha-mid", &inventory("alpha-mid"), &|_: &str| true),
                 Err(ToolError::Declined(text)) if text.contains("not among the models connected")
             )
         };
         assert!(refused("gone/alpha-top"), "the provider it was chosen at is gone");
         assert!(refused("nowhere-model"), "no provider lists it");
         assert_eq!(
-            advisor_for("solo/solo-own", "solo-own", &inventory("solo-own")).ok().as_deref(),
+            advisor_for("solo/solo-own", "solo-own", &inventory("solo-own"), &|_: &str| true).ok().as_deref(),
             Some("solo/solo-own"),
             "a provider of the person's that lists it now serves it by its `<provider>/<model>` name"
         );
         assert!(
             matches!(
-                advisor_for("alpha/alpha-mid", "alpha-top", &inventory("alpha-top")),
+                advisor_for("alpha/alpha-mid", "alpha-top", &inventory("alpha-top"), &|_: &str| true),
                 Err(ToolError::Declined(text)) if text.contains("ranks below")
             ),
             "the band is read for a `<provider>/<model>` name too"
