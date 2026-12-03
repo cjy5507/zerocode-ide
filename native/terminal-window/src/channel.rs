@@ -129,19 +129,49 @@ pub struct ViewportFit {
 impl ViewportFit {
     pub fn check(rows: usize, cols: usize, cell: (f32, f32), viewport: (f32, f32)) -> Self {
         let (cw, ch) = cell;
+        let needed = (cols as f32 * cw, rows as f32 * ch);
+        let fits = viewport.0.is_finite()
+            && viewport.1.is_finite()
+            && needed.0.is_finite()
+            && needed.1.is_finite()
+            && needed.0 <= viewport.0 + 0.5
+            && needed.1 <= viewport.1 + 0.5;
+        let most_rows = if ch > 0.0 && viewport.1.is_finite() {
+            ((viewport.1 + 0.5) / ch).floor().max(0.0) as usize
+        } else {
+            0
+        };
+        let most_cols = if cw > 0.0 && viewport.0.is_finite() {
+            ((viewport.0 + 0.5) / cw).floor().max(0.0) as usize
+        } else {
+            0
+        };
         Self {
             rows,
             cols,
-            needed: (cols as f32 * cw, rows as f32 * ch),
+            needed,
             viewport,
-            most_rows: rows,
-            most_cols: cols,
-            fits: true,
+            most_rows,
+            most_cols,
+            fits,
         }
     }
 
     pub fn warning(&self) -> Option<String> {
-        None
+        if self.fits {
+            return None;
+        }
+        Some(format!(
+            "viewport {:.0}×{:.0} is smaller than grid {}×{} ({:.0}×{:.0}); at most {}×{} fits",
+            self.viewport.0,
+            self.viewport.1,
+            self.rows,
+            self.cols,
+            self.needed.0,
+            self.needed.1,
+            self.most_rows,
+            self.most_cols,
+        ))
     }
 }
 
@@ -166,6 +196,7 @@ struct ChannelCore {
     bound_term: Option<zerocode_pty::TermId>,
     screen: Option<Rc<RefCell<Screen>>>,
     unread: usize,
+    warned_clip: Option<(usize, usize, i32, i32)>,
 }
 
 impl ChannelCore {
@@ -174,8 +205,25 @@ impl ChannelCore {
     }
 
     fn check_viewport(&mut self, cell: (f32, f32), viewport: (f32, f32)) -> Option<ViewportFit> {
-        let screen = self.screen.as_ref()?.borrow();
-        Some(ViewportFit::check(screen.rows, screen.cols, cell, viewport))
+        let fit = {
+            let screen = self.screen.as_ref()?.borrow();
+            ViewportFit::check(screen.rows, screen.cols, cell, viewport)
+        };
+        if let Some(warning) = fit.warning() {
+            let key = (
+                fit.rows,
+                fit.cols,
+                fit.viewport.0.round() as i32,
+                fit.viewport.1.round() as i32,
+            );
+            if self.warned_clip != Some(key) {
+                eprintln!("terminal-window: {warning}");
+                self.warned_clip = Some(key);
+            }
+        } else {
+            self.warned_clip = None;
+        }
+        Some(fit)
     }
 
     fn step(&mut self, line: &str) -> LineEffect {
@@ -338,6 +386,9 @@ impl Live {
                 };
                 let handle = open.handle;
                 self.open = Some(open);
+                if !self.verify_window_viewport(handle, &shared, cx) {
+                    return false;
+                }
                 (handle, shared)
             }
             ScreenChange::Updated { resized } => {
@@ -352,18 +403,47 @@ impl Live {
                         (screen.rows, screen.cols)
                     };
                     let (cw, ch) = shared.painter.borrow().cell_size();
-                    let _ = handle.update(cx, |_, window, _| {
+                    let resized_vp = handle.update(cx, |_, window, _| {
                         window.resize(size(px(cols as f32 * cw), px(rows as f32 * ch)));
+                        window.viewport_size()
                     });
+                    match resized_vp {
+                        Ok(vp) => {
+                            let _ = self
+                                .core
+                                .check_viewport((cw, ch), (vp.width.as_f32(), vp.height.as_f32()));
+                        }
+                        Err(_) => return false,
+                    }
                 }
                 (handle, shared)
             }
         };
-        let _ = handle.update(cx, |view, _, cx| view.take_changes(cx));
+        if handle.update(cx, |view, _, cx| view.take_changes(cx)).is_err() {
+            return false;
+        }
         if self.options.trace.is_some() {
             self.draw_by_hand(handle.into(), &shared, cx);
         }
         true
+    }
+
+    fn verify_window_viewport(
+        &mut self,
+        handle: WindowHandle<TerminalView>,
+        shared: &Shared,
+        cx: &mut App,
+    ) -> bool {
+        let cell = shared.painter.borrow().cell_size();
+        match handle.update(cx, |_, window, _| window.viewport_size()) {
+            Ok(vp) => {
+                let _ = self
+                    .core
+                    .check_viewport(cell, (vp.width.as_f32(), vp.height.as_f32()));
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     /// The screen and its painter, made before the window that draws them.
@@ -421,10 +501,15 @@ impl Live {
         let drawn = cx.update_window(window, |_, window, cx| {
             let clear = window.draw(cx);
             clear.clear(cx);
+            window.viewport_size()
         });
-        if drawn.is_err() {
+        let Ok(viewport) = drawn else {
             return;
-        }
+        };
+        let cell = shared.painter.borrow().cell_size();
+        let fit = self
+            .core
+            .check_viewport(cell, (viewport.width.as_f32(), viewport.height.as_f32()));
         self.draws += 1;
         let Some(trace) = &mut self.trace else {
             return;
@@ -442,6 +527,9 @@ impl Live {
             "rows": painter.record.as_ref().map(Record::row_texts).unwrap_or_default(),
             "unread": self.core.unread,
             "activationPolicy": policy::current(cx),
+            "viewportFits": fit.map(|f| f.fits),
+            "viewport": [viewport.width.as_f32(), viewport.height.as_f32()],
+            "mostFit": fit.map(|f| [f.most_rows, f.most_cols]),
         });
         let _ = writeln!(trace, "{line}");
         let _ = trace.flush();
