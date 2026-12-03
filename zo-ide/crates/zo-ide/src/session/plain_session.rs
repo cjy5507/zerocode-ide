@@ -4404,7 +4404,7 @@ mod opening_tool_list_tests {
     fn a_list_a_core_run_stored_with_its_profile_still_opens() {
         let folder = tempfile::tempdir().expect("a session folder");
         let session = folder.path().join("session-1.jsonl");
-        std::fs::write(session_system_prompt_path(&session), br#"["# Zo","fixed"]"#).expect("the stored prompt");
+        std::fs::write(session_system_prompt_path(&session), br##"["# Zo","fixed"]"##).expect("the stored prompt");
         std::fs::write(
             session_tool_list_path(&session),
             br#"{"tools":["TaskOutput","TaskStop","apply_patch","bash","read_file","write_file"],"profile":"core"}"#,
