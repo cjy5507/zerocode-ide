@@ -514,6 +514,11 @@ pub const MCP_RESOURCE_ITEM: &str = "[resource]";
 /// The role word of a delegation that runs on the helper model the person
 /// chose for the session (`helperModel`, the `/model` menu's Sidekick).
 pub const ROLE_SIDEKICK: &str = "sidekick";
+/// The role word of the advisor model (`advisorModel`, the `/model` menu's
+/// Advisor) on the line a turn ends on.
+pub const ROLE_ADVISOR: &str = "advisor";
+/// What an `Advisor` call's row says while the advisor model reads.
+pub const ADVISOR_READING: &str = "reading the conversation";
 
 /// A model as a role row names it: the model, then the effort its requests
 /// carry when one was chosen (`claude-sonnet-5 low`).

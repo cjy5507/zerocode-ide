@@ -1100,9 +1100,7 @@ impl PlainSession {
             context.set_advisor_model(advisor);
             // A reopened conversation keeps the prompt it was built with; a
             // setting changed since is told once, after the next message.
-            if let Some(notice) = advisor_change_notice(tools::prompt_names_advisor(inner.system_prompt()), on) {
-                inner.install_reminder_until_persisted(notice, Some(notice));
-            }
+            sync_advisor_notice(inner, on);
         }
         let session = Self {
             selection_scope: scope,
@@ -2047,7 +2045,34 @@ impl PlainSession {
     }
 
     pub(crate) fn apply_model_setup(&mut self, choice: &ModelSetup) -> Result<(), Box<dyn std::error::Error>> {
-        self.change_selection(&choice.model, Some(choice.effort), choice.helper.clone(), choice.scope, choice.chose_lead, choice.chose_helper)
+        self.change_selection(&choice.model, Some(choice.effort), choice.helper.clone(), choice.scope, choice.chose_lead, choice.chose_helper)?;
+        if choice.chose_advisor {
+            self.set_advisor_model(choice.advisor.as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// Turn advice on or off, or move it to another model, under a running
+    /// conversation (v2 PR 5): the call reads the setting when it runs, the
+    /// prompt stays as built — a changed tool list would re-bill the whole
+    /// conversation — and the model is told once, after the next message.
+    /// Saved for new chats unless the choice is for this chat only.
+    fn set_advisor_model(&mut self, advisor: Option<&tools::HelperModel>) -> Result<(), Box<dyn std::error::Error>> {
+        let on = advisor.is_some();
+        if let Some(inner) = self.runtime.try_runtime_mut() {
+            let context = inner.tool_executor().tool_registry().context();
+            context.set_advisor_offered(on);
+            context.set_advisor_model(advisor.cloned());
+            sync_advisor_notice(inner, on);
+        }
+        if self.selection_scope == SelectionScope::NewSessions {
+            crate::preferences::save_model_setup(
+                None,
+                crate::preferences::HelperPreference::Preserve,
+                crate::preferences::HelperPreference::Set(advisor),
+            )?;
+        }
+        Ok(())
     }
 
     fn change_selection(
@@ -2587,7 +2612,9 @@ impl PlainSession {
         if !record.session_only && (save_lead || save_helper) {
             let helper = if save_helper { crate::preferences::HelperPreference::Set(record.helper.as_ref()) }
                 else { crate::preferences::HelperPreference::Preserve };
-            crate::preferences::save_model_setup(save_lead.then_some((self.model.as_str(), effort)), helper)?;
+            crate::preferences::save_model_setup(
+                save_lead.then_some((self.model.as_str(), effort)), helper, crate::preferences::HelperPreference::Preserve,
+            )?;
         }
         Ok(())
     }
@@ -3421,12 +3448,19 @@ fn install_agent_registry(runtime: &BuiltRuntime, registry: &Arc<tools::AgentReg
 
 /// The line a session is told when its advisor setting is not the one its
 /// prompt was built with (v2 PR 4): the prompt stays — a changed tool list
-/// would re-bill the whole conversation — and `Advisor` runs by name.
-fn advisor_change_notice(prompt_names_it: bool, on: bool) -> Option<&'static str> {
-    match (prompt_names_it, on) {
-        (false, true) => Some("Advisor is available now: call it before committing, when stuck, before done."),
-        (true, false) => Some("Advisor is off now."),
-        _ => None,
+/// would re-bill the whole conversation — and `Advisor` runs by name. Told
+/// once, after the next message; a setting back where the prompt has it
+/// takes the other line back off.
+const ADVISOR_AVAILABLE_NOW: &str = "The person set an advisor model: before you report work done, and when stuck, run CapabilityInvoke({name:\"Advisor\",input:{}}).";
+const ADVISOR_OFF_NOW: &str = "Advisor is off now.";
+
+fn sync_advisor_notice(
+    runtime: &mut ConversationRuntime<crate::AnthropicRuntimeClient, crate::CliToolExecutor>,
+    on: bool,
+) {
+    let named = tools::prompt_names_advisor(runtime.system_prompt());
+    for (notice, wanted) in [(ADVISOR_AVAILABLE_NOW, on && !named), (ADVISOR_OFF_NOW, !on && named)] {
+        runtime.install_reminder_until_persisted(notice, wanted.then_some(notice));
     }
 }
 

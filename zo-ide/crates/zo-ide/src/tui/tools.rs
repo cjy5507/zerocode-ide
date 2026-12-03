@@ -139,6 +139,10 @@ pub enum ToolKind {
     },
     /// 그 밖의 도구 — `Call` 줄에 이름과 인자를 쓴다.
     Call { name: String, detail: String },
+    /// An `Advisor` call (v2 PR 5): the role by its word, the advisor model
+    /// the session asks in the text's own color, and — while it runs — what
+    /// it is doing.
+    Advisor { model: Option<String> },
 }
 
 impl ToolKind {
@@ -209,6 +213,7 @@ impl ToolKind {
                 name,
                 input_summary,
             } if is_spawn_tool(name) => spawn_kind(input_summary),
+            ToolPreview::Generic { name, .. } if name == core_types::tool_names::ADVISOR => Self::Advisor { model: None },
             ToolPreview::Generic {
                 name,
                 input_summary,
@@ -270,6 +275,7 @@ impl ToolKind {
             Self::WebFetch { .. } => "WebFetch",
             Self::Spawn { .. } => "Agent",
             Self::Call { name, .. } => name,
+            Self::Advisor { .. } => core_types::tool_names::ADVISOR,
             Self::Plan(_) | Self::AgentResult { .. } => announced_name,
         }
     }
@@ -681,6 +687,8 @@ impl RetryKey {
                 }
                 Some(Self::hash_parts(12, &[shown.trim(), detail.trim()]))
             }
+            // No input: two pieces of advice are never the same call.
+            ToolKind::Advisor { .. } => None,
         }
     }
 
@@ -1074,6 +1082,7 @@ impl ToolGroup {
                     ToolKind::WebSearch { detail } => (super::strings::TOOL_SEARCH, plain_text(&web_search_target(detail)), StepKind::Search, None),
                     ToolKind::WebFetch { url } => (super::strings::TOOL_FETCH, super::strings::address_shown(url).to_string(), StepKind::Fetch, None),
                     ToolKind::Call { name, detail } => return running_step_row(spinner.clone(), &super::strings::mcp_name_shown(name), detail, StepKind::Other, None, width),
+                    ToolKind::Advisor { model } => return running_step_row(spinner.clone(), core_types::tool_names::ADVISOR, model.as_deref().unwrap_or_default(), StepKind::Other, Some(super::strings::ADVISOR_READING), width),
                     ToolKind::Spawn { .. } | ToolKind::Plan(_) | ToolKind::AgentResult { .. } => unreachable!("specialized cell"),
                 };
                 running_step_row(spinner.clone(), verb, &target, kind, note.as_deref(), width)
@@ -1225,6 +1234,9 @@ impl ToolGroup {
             }
             ToolKind::Call { name, detail } => {
                 vec![step(StepKind::Other, &super::strings::mcp_name_shown(name), detail.clone())]
+            }
+            ToolKind::Advisor { model } => {
+                vec![step(StepKind::Other, core_types::tool_names::ADVISOR, model.clone().unwrap_or_default())]
             }
         }
     }
@@ -1552,6 +1564,7 @@ impl ToolGroup {
             ToolKind::Call { name, detail } => {
                 self.mcp_lines(call, name, detail, width, elapsed)
             }
+            ToolKind::Advisor { model } => self.advisor_lines(call, model.as_deref(), width, elapsed),
         }
     }
 
@@ -1722,6 +1735,23 @@ impl ToolGroup {
             if !output.is_empty() {
                 out.extend(output_block(output, width));
             }
+        }
+        out
+    }
+
+    /// `Advisor(<model> <effort>)`: the advisor model in the text's own color;
+    /// while it runs, quiet, that it is reading the conversation; once done,
+    /// its advice under it (v2 PR 5).
+    fn advisor_lines(&self, call: &ToolCall, model: Option<&str>, width: usize, elapsed: Duration) -> Vec<Line> {
+        let target = model.map(|model| vec![Span::raw(model.to_string())]).unwrap_or_default();
+        let result = match call.done.as_ref() {
+            None => vec![Span::dim(super::strings::ADVISOR_READING)],
+            Some(done) if !done.ok => failure_result(done),
+            Some(_) => Vec::new(),
+        };
+        let mut out = self.uncut_row(call, core_types::tool_names::ADVISOR, target, result, width, elapsed);
+        if let Some(done) = call.done.as_ref().filter(|done| !done.output.is_empty()) {
+            out.extend(output_block(&done.output, width));
         }
         out
     }
@@ -3484,6 +3514,39 @@ mod tests {
         assert_eq!(group.spawn_sidekick("a").map(|sidekick| sidekick.model.as_str()), Some("sample/helper"));
         let step = group.steps().into_iter().next().expect("one step");
         assert_eq!(step.target, "robie · sidekick sample/helper low");
+    }
+
+    /// An `Advisor` call says the role and the advisor model, and while it
+    /// runs that it reads the conversation; once done, its advice hangs
+    /// under it, not the envelope it came in (v2 PR 5).
+    #[test]
+    fn an_advisor_call_names_its_model_while_it_reads_and_shows_the_advice_after() {
+        let preview = preview_tool_input("Advisor", &json!({}));
+        let ToolKind::Advisor { .. } = ToolKind::from_preview(&preview, &preview_summary(&preview)) else {
+            panic!("an Advisor call is the advisor's row")
+        };
+        let kind = ToolKind::Advisor { model: Some("sample/top high".to_string()) };
+        let mut group = ToolGroup::new(ToolCall::new("a".to_string(), kind));
+        let running = plain(&group.lines(100, Duration::ZERO));
+        assert_eq!(running.len(), 1, "{running:?}");
+        assert!(running[0].starts_with("⠋ Advisor(sample/top high)"), "{running:?}");
+        assert!(running[0].trim_end().ends_with(crate::tui::strings::ADVISOR_READING), "{running:?}");
+        let live = plain(&group.turns_live_rows(100, Duration::ZERO, false));
+        assert!(
+            live[0].contains("Advisor") && live[0].contains("sample/top high") && live[0].contains(crate::tui::strings::ADVISOR_READING),
+            "the compact view says the same: {live:?}"
+        );
+
+        let raw = r#"{"advisor":{"model":"sample/top","effort":"high"},"inputTokens":10,"outputTokens":2,"advice":"Check the leap year rule first."}"#;
+        let body = format_tool_result_from_raw("Advisor", raw, false);
+        assert!(group.complete("a", Outcome::from_result(false, &body, "")));
+        let after = plain(&group.lines(100, Duration::ZERO));
+        assert_eq!(after[0].trim_end(), done("Advisor(sample/top high)"), "{after:?}");
+        assert!(after.iter().any(|line| line.contains("Check the leap year rule first.")), "{after:?}");
+        assert!(after.iter().any(|line| line.contains("advisor sample/top high · 10 in · 2 out")), "who advised, at what cost: {after:?}");
+        assert!(!after.iter().any(|line| line.contains("inputTokens")), "{after:?}");
+        let step = group.steps().into_iter().next().expect("one step");
+        assert_eq!(step.target, "sample/top high");
     }
 
     /// A message that delegates three times announces three spawns before any

@@ -434,13 +434,16 @@ fn remove_member(text: &str, key: &str) -> Option<String> {
 /// alias follows the family when the provider ships the next release, while
 /// a release id would freeze the choice on the day it was made.
 pub fn save_to_path(path: &Path, model: &str, effort: Effort) -> io::Result<()> {
-    save_model_settings(path, Some((model, effort)), HelperPreference::LegacyLeadOnly)
+    save_model_settings(path, Some((model, effort)), HelperPreference::LegacyLeadOnly, HelperPreference::Preserve)
 }
 
-/// Save both roles in one locked settings update. An ordinary model-only
-/// writer leaves the saved delegation preference alone.
-pub(crate) fn save_model_setup(lead: Option<(&str, Effort)>, helper: HelperPreference<'_>) -> io::Result<()> {
-    save_model_settings(&preferences_path(), lead, helper)
+/// Save the roles in one locked settings update. An ordinary model-only
+/// writer leaves the saved delegation and advice preferences alone;
+/// `advisor` set to `None` takes `advisorModel` out — advice off.
+pub(crate) fn save_model_setup(
+    lead: Option<(&str, Effort)>, helper: HelperPreference<'_>, advisor: HelperPreference<'_>,
+) -> io::Result<()> {
+    save_model_settings(&preferences_path(), lead, helper, advisor)
 }
 
 #[derive(Clone, Copy)]
@@ -452,7 +455,7 @@ pub(crate) enum HelperPreference<'a> {
 }
 
 fn save_model_settings(
-    path: &Path, lead: Option<(&str, Effort)>, helper_update: HelperPreference<'_>,
+    path: &Path, lead: Option<(&str, Effort)>, helper_update: HelperPreference<'_>, advisor_update: HelperPreference<'_>,
 ) -> io::Result<()> {
     let _guard = runtime::file_ops::SettingsFileLock::acquire(path)?;
     let mut object: Map<String, Value> = match helper_update {
@@ -468,6 +471,15 @@ fn save_model_settings(
         let next = serde_json::to_value(helper).map_err(io::Error::other)?;
         helper_changed = object.get(HELPER_MODEL_KEY).unwrap_or(&Value::Null) != &next;
         if helper_changed { object.insert(HELPER_MODEL_KEY.to_owned(), next); }
+    }
+    if let HelperPreference::Set(advisor) = advisor_update {
+        let before = object.get(ADVISOR_MODEL_KEY).cloned();
+        match advisor {
+            Some(choice) => { object.insert(ADVISOR_MODEL_KEY.to_owned(), serde_json::to_value(choice).map_err(io::Error::other)?); }
+            None => { object.remove(ADVISOR_MODEL_KEY); }
+        }
+        // One flag for "the roles changed": the write below happens for either.
+        helper_changed |= object.get(ADVISOR_MODEL_KEY) != before.as_ref();
     }
     if let Some((model, effort)) = lead {
         let model = pinned_model_id(&persistable_model_id(model));
@@ -628,15 +640,35 @@ mod tests {
         let path = path("helper-only");
         fs::write(&path, r#"{"model":"kept","reasoningEffort":"low","unrelated":17}"#).unwrap();
         let helper = tools::HelperModel { model: "sample/model".into(), effort: Some("high".into()) };
-        super::save_model_settings(&path, None, super::HelperPreference::Set(Some(&helper))).unwrap();
+        super::save_model_settings(&path, None, super::HelperPreference::Set(Some(&helper)), super::HelperPreference::Preserve).unwrap();
         let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(stored["model"], "kept");
         assert_eq!(stored["reasoningEffort"], "low");
         assert_eq!(stored["unrelated"], 17);
         assert_eq!(load_from_path(&path).helper_model, Some(helper));
         fs::write(&path, "{unfinished").unwrap();
-        assert!(super::save_model_settings(&path, None, super::HelperPreference::Set(None)).is_err());
+        assert!(super::save_model_settings(&path, None, super::HelperPreference::Set(None), super::HelperPreference::Preserve).is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), "{unfinished");
+    }
+
+    /// The `/model` menu's third role saves `advisorModel` and leaves every
+    /// other key; off takes the key out, so a person who turns advice off is
+    /// back to the settings of one who never turned it on (v2 PR 5).
+    #[test]
+    fn saving_an_advisor_sets_or_takes_out_only_its_key() {
+        let path = path("advisor-only");
+        let before = r#"{"model":"kept","helperModel":{"model":"sample/helper","effort":null},"unrelated":17}"#;
+        fs::write(&path, before).unwrap();
+        let advisor = tools::HelperModel { model: "auto".into(), effort: Some("high".into()) };
+        super::save_model_settings(&path, None, super::HelperPreference::Preserve, super::HelperPreference::Set(Some(&advisor))).unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!((stored["model"].clone(), stored["unrelated"].clone()), (serde_json::json!("kept"), serde_json::json!(17)));
+        assert_eq!(stored["helperModel"]["model"], "sample/helper");
+        assert_eq!(load_from_path(&path).advisor_model, Some(advisor));
+        super::save_model_settings(&path, None, super::HelperPreference::Preserve, super::HelperPreference::Set(None)).unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored, serde_json::from_str::<serde_json::Value>(before).unwrap());
+        assert_eq!(load_from_path(&path).advisor_model, None);
     }
 
     #[test]

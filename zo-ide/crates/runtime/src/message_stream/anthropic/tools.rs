@@ -315,6 +315,8 @@ pub fn format_tool_result(name: &str, output: &Value, is_error: bool) -> ToolRes
             format_delegation_result(name, output)
                 .unwrap_or_else(|| format_generic_result(name, output))
         }
+        "Advisor" => advisor_text(output)
+            .map_or_else(|| format_generic_result(name, output), |text| format_generic_text_result(name, &text)),
         _ => format_generic_result(name, output),
     }
 }
@@ -536,6 +538,21 @@ fn format_error_text_result(name: &str, text: &str) -> ToolResultBody {
     } else {
         ToolResultBody::Text { content, truncated }
     }
+}
+
+/// An `Advisor` result (`{advisor, inputTokens, outputTokens, advice}`) as a
+/// reader wants it (v2 PR 5): who advised and what it read and wrote on one
+/// line — the model an `auto` choice became included, which a headless
+/// stream carries too — then the advice, not the envelope cut at its cap.
+fn advisor_text(output: &Value) -> Option<String> {
+    let advice = output.get("advice")?.as_str()?;
+    let advisor = |key: &str| output.get("advisor").and_then(|advisor| advisor.get(key)).and_then(Value::as_str);
+    let who = ["advisor"].into_iter().chain(advisor("model")).chain(advisor("effort")).collect::<Vec<_>>().join(" ");
+    let tokens = match (output.get("inputTokens").and_then(Value::as_u64), output.get("outputTokens").and_then(Value::as_u64)) {
+        (Some(read), Some(wrote)) => format!(" · {read} in · {wrote} out"),
+        _ => String::new(),
+    };
+    Some(format!("{who}{tokens}\n\n{advice}"))
 }
 
 fn format_generic_text_result(name: &str, raw: &str) -> ToolResultBody {
@@ -1691,6 +1708,16 @@ mod tests {
         assert!(matches!(
             format_tool_result_from_raw("Edit", raw, false),
             ToolResultBody::Diff(_)
+        ));
+    }
+
+    #[test]
+    fn an_advisor_result_reads_as_its_advice() {
+        let raw = r#"{"advisor":{"model":"sample/top","effort":"high"},"inputTokens":10,"outputTokens":2,"advice":"Check the leap year rule first."}"#;
+        assert!(matches!(
+            format_tool_result_from_raw("Advisor", raw, false),
+            ToolResultBody::Generic { ref content, .. }
+                if content == "advisor sample/top high · 10 in · 2 out\n\nCheck the leap year rule first."
         ));
     }
 

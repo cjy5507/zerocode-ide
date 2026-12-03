@@ -714,6 +714,9 @@ struct Ui {
     picker: Option<Box<ModelMenu>>,
     recent_models: Vec<String>,
     helper_model: Option<tools::HelperModel>,
+    /// The session's advisor model (`advisorModel`), kept here because the
+    /// session is away while a turn runs and an `Advisor` row names it then.
+    advisor_model: Option<tools::HelperModel>,
     selection_scope: SelectionScope,
     helpers_available: bool,
     /// 떠 있는 `/resume` 화면 — codex `resume_picker.rs` 를 옮긴 것
@@ -3804,6 +3807,8 @@ impl Ui {
             effort: Effort::from_token(&self.effort).unwrap_or(crate::session::plain_session::DEFAULT_EFFORT),
             helper: self.helper_model.clone(),
             scope: self.selection_scope,
+            chose_advisor: false,
+            advisor: self.advisor_model.clone(),
         };
         self.picker = Some(Box::new(ModelMenu::new(models, setup, &self.recent_models, self.helpers_available, self.width())));
     }
@@ -4919,6 +4924,7 @@ impl Ui {
         if let KeyOutcome::Chosen(setup) = self.picker_key(key) {
             self.show_choice(&setup.model, setup.effort);
             self.helper_model.clone_from(&setup.helper);
+            self.advisor_model.clone_from(&setup.advisor);
             self.selection_scope = setup.scope;
             self.deferred.push(Deferred::Choice(setup));
         }
@@ -5410,7 +5416,12 @@ impl Ui {
                     // Its result belongs to this occurrence, in its original queue position.
                     self.committed_tool_calls.remove(&tool_call_id.0);
                 }
-                let kind = ToolKind::from_preview(&preview, &summary);
+                let mut kind = ToolKind::from_preview(&preview, &summary);
+                // The advisor by its word and its model while it reads (v2 PR 5).
+                if let ToolKind::Advisor { model } = &mut kind {
+                    *model = self.advisor_model.as_ref()
+                        .map(|choice| super::strings::model_with_effort(&choice.model, choice.effort.as_deref()));
+                }
                 let presentation = preview.presentation();
                 let activity = super::activity::Activity::from_preview(&name, &preview);
                 let result_name = kind.result_formatter_name(&name).to_string();
@@ -5495,6 +5506,15 @@ impl Ui {
                         if !self.turn_tally.roles.contains(&role) {
                             self.turn_tally.roles.push(role);
                         }
+                    }
+                }
+                // Who advised, for the same line.
+                if let Some(ToolKind::Advisor { model: Some(model) }) =
+                    announced.as_ref().filter(|_| !is_error).map(|pending| &pending.kind)
+                {
+                    let role = format!("{} {model}", super::strings::ROLE_ADVISOR);
+                    if !self.turn_tally.roles.contains(&role) {
+                        self.turn_tally.roles.push(role);
                     }
                 }
                 let body = match announced.as_ref() {
@@ -6311,6 +6331,7 @@ impl App {
                 picker: None,
                 recent_models: Vec::new(),
                 helper_model: session.helper_model(),
+                advisor_model: session.advisor_model(),
                 selection_scope: session.selection_scope,
                 helpers_available: session.helpers_available(),
                 sessions: None,
@@ -7806,6 +7827,7 @@ impl App {
         }
         self.ui.permission_mode = self.session().permission_mode;
         self.ui.helper_model = self.session().helper_model();
+        self.ui.advisor_model = self.session().advisor_model();
         self.ui.selection_scope = self.session().selection_scope;
         self.ui.helpers_available = self.session().helpers_available();
     }
@@ -8761,6 +8783,7 @@ fn test_ui() -> Ui {
         picker: None,
         recent_models: Vec::new(),
         helper_model: None,
+        advisor_model: None,
         selection_scope: SelectionScope::NewSessions,
         helpers_available: true,
         sessions: None,
@@ -13577,6 +13600,38 @@ mod tests {
         }
 
         assert_eq!(ui.turn_agent_count, 1);
+    }
+
+    /// An `Advisor` call carries the session's advisor model from the moment
+    /// it starts, and a turn it advised in ends on a row that says who
+    /// advised (v2 PR 5); a refused call names no one.
+    #[test]
+    fn a_turn_the_advisor_answered_in_names_it_on_the_row_it_ends_on() {
+        let mut ui = test_ui();
+        ui.advisor_model = Some(tools::HelperModel { model: "sample/top".to_string(), effort: Some("high".to_string()) });
+        let ids = BlockIdGen::default();
+        for (call_id, is_error) in [("advice-refused", true), ("advice", false)] {
+            let preview = preview_tool_input("Advisor", &json!({}));
+            let summary = preview_summary(&preview);
+            ui.block(RenderBlock::ToolCall {
+                id: ids.next(),
+                tool_call_id: ToolCallId(call_id.to_string()),
+                name: "Advisor".to_string(),
+                summary,
+                preview,
+                input_print: None,
+                status: ToolCallStatus::Running,
+            });
+            let raw = r#"{"advisor":{"model":"sample/top","effort":"high"},"advice":"Looks right."}"#;
+            ui.block(RenderBlock::ToolResult {
+                id: ids.next(),
+                tool_call_id: ToolCallId(call_id.to_string()),
+                is_error,
+                body: format_tool_result_from_raw("Advisor", if is_error { "advice refused" } else { raw }, is_error),
+            });
+        }
+
+        assert_eq!(ui.turn_tally.roles, vec!["advisor sample/top high".to_string()]);
     }
 
     /// A read and a delegation announced in one batch must both survive: the

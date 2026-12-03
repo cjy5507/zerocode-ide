@@ -25,7 +25,7 @@ use crate::ToolError;
 
 /// The `advisorModel` word that has the session's provider pick its own top
 /// model ([`auto_advisor`]).
-pub(crate) const AUTO: &str = "auto";
+const AUTO: &str = core_types::tool_names::ADVISOR_AUTO;
 
 /// What a call meets when the person has set no advisor model.
 pub(crate) const ADVICE_OFF: &str =

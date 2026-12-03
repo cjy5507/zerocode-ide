@@ -68,6 +68,9 @@ pub const CAPABILITY_INVOKE: &str = "CapabilityInvoke";
 /// (`advisorModel`) read the calling agent's whole conversation once and
 /// answer with advice (v2 PR 4). Offered only to a session that has one.
 pub const ADVISOR: &str = "Advisor";
+/// The `advisorModel` word that has the caller's own provider pick its top
+/// model when advice is asked, in place of a model id.
+pub const ADVISOR_AUTO: &str = "auto";
 
 /// The field of a [`CAPABILITY_INVOKE`] input that names the tool it carries.
 const CARRIED_NAME: &str = "name";
