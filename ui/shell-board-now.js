@@ -114,7 +114,7 @@ function paintBoardTabs(view) {
  * 「에이전트 대화 N」 목록과 같은 묶음, 같은 칸(`bucket`), 같은 말(`activity`). 원장의 워커가 든 판은 뺀다:
  * 그 일은 제 과업의 행과 질문 편지로 이미 서 있다. 사람이 제목줄의 「당신 차례」에서 답했거나 미룬 대화는
  * 여기서도 서지 않는다 — 두 곳이 같은 기억을 읽는다(`yourTurnAnswered`·`yourTurnPassed`·`yourTurnLater`). */
-const BOARD_TALKS_NONE = Object.freeze({ live: Object.freeze([]), asks: Object.freeze([]) });
+const BOARD_TALKS_NONE = Object.freeze({ live: Object.freeze([]), asks: Object.freeze([]), away: Object.freeze([]) });
 
 /* 이번 그림이 읽을 대화 — `paintCoordinatorDesk`가 그림마다 한 번 세우고, 블록들이 같이 읽는다. */
 let boardTalksNow = BOARD_TALKS_NONE;
@@ -136,9 +136,16 @@ function boardTalks(view, now) {
   };
   const live = [];
   const asks = [];
+  const away = new Map();
   for (const group of groups) {
     if (group.members.some((entry) => workers.has(entry.card.pane))) continue;
-    if (group.members.every(elsewhere)) continue;
+    if (group.members.every(elsewhere)) {
+      if (group.bucket === "working") {
+        const path = group.lead.project.path;
+        away.set(path, (away.get(path) ?? 0) + 1);
+      }
+      continue;
+    }
     if (group.bucket === "working") live.push(group);
     else if (group.bucket === "attention" && boardTalkWaits(group.lead.card, now)) asks.push(group);
   }
@@ -146,7 +153,7 @@ function boardTalks(view, now) {
   const oldestFirst = (a, b) => boardTalkSince(a) - boardTalkSince(b) || a.key.localeCompare(b.key);
   live.sort(oldestFirst);
   asks.sort(oldestFirst);
-  return { live, asks };
+  return { live, asks, away: [...away] };
 }
 
 /* 대화 하나가 이 상태에 들어선 때(`changed_at`) — 도는 대화의 「N분째」, 기다리는 대화의 「N분 전」. */
@@ -1433,6 +1440,44 @@ function paintDeskTalks(block, now, view) {
   return true;
 }
 
+/* 다른 프로젝트의 대화는 이 판의 행과 머리 수에서 빠지고, 프로젝트마다 누를 이름 하나가 남는다. */
+function paintBoardTalkProjects(body, away) {
+  let foot = body.querySelector(":scope > .board-runs-away");
+  if (away.length === 0) {
+    foot?.remove();
+    return;
+  }
+  if (!foot) {
+    foot = deskElement("p", "board-runs-foot board-runs-away");
+    foot.append(deskElement("span", ""), document.createTextNode(" — "), deskElement("span", ""));
+    body.append(foot);
+  }
+  writeTextContent(foot.firstElementChild, t("board.now.otherTalks", "다른 프로젝트에서 도는 대화"));
+  const links = foot.lastElementChild;
+  const held = new Map([...links.children].map((button) => [button.dataset.project, button]));
+  reconcileElementOrder(links, away.map(([path, count]) => {
+    let button = held.get(path);
+    if (!button) {
+      button = deskElement("button", "board-link");
+      button.type = "button";
+      button.dataset.project = path;
+      button.append(deskElement("span", ""), document.createTextNode(" "), deskElement("span", ""));
+      button.onclick = () => void openProjectAt(path).then((opened) => {
+        if (!opened || activeProjectPath !== path) return;
+        refreshDeskLedger();
+        openBoard();
+      }).catch(showError);
+    }
+    const project = projectNameAt(path);
+    const label = t("board.now.openTalkProject", "{{project}} 프로젝트 열기 · 도는 대화 {{count}}개", { project, count });
+    writeTextContent(button.firstElementChild, project);
+    writeTextContent(button.lastElementChild, String(count));
+    writeAttribute(button, "data-tip", label);
+    writeAttribute(button, "aria-label", label);
+    return button;
+  }));
+}
+
 function paintDeskRunning(block, now, view) {
   const ledger = deskLedger;
   const rows = boardRunRows(ledger, now, view);
@@ -1608,6 +1653,7 @@ function paintDeskRunning(block, now, view) {
     ? t("board.now.runsToday", "오늘 끝난 일")
     : t("board.now.runsTodayNone", "오늘 끝난 일은 아직 없습니다"));
   writeTextContent(foot.lastElementChild, t("board.now.toHistory", "기록에서 보기"));
+  paintBoardTalkProjects(body, boardTalksNow.away);
   return true;
 }
 

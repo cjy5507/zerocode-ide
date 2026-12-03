@@ -4921,6 +4921,8 @@ registerI18nCatalog("es", {
     "board.now.runningHintTalks": "Primero lo que empezó antes",
     "board.now.runningNone": "Ahora no hay nada en marcha · lo que encargues a un agente o una compilación que lances aparecerá aquí",
     "board.now.talks": "Conversaciones de agentes",
+    "board.now.otherTalks": "Conversaciones en curso en otros proyectos",
+    "board.now.openTalkProject": "Abrir {{project}} · conversaciones en curso: {{count}}",
     "board.workers.talksFoot": "Conversaciones terminadas y en reposo",
     "board.workers.none": "Ahora no hay ningún trabajador convocado",
     "board.workers.noneNote": "Cuando un coordinador lanza un trabajador, aparece aquí con su modelo, lo que hace, su coste y las líneas que cambió.",

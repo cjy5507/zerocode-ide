@@ -43726,6 +43726,20 @@ details.task-board-section > summary {
   display: block;
 }
 
+.board-runs-away .board-link {
+  display: inline-flex;
+  max-width: 100%;
+  gap: var(--space-1);
+  vertical-align: bottom;
+}
+
+.board-runs-away .board-link + .board-link { margin-inline-start: var(--space-2); }
+.board-runs-away .board-link > :first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* 발의 체크 원 — 시안의 회색 16px 아이콘(gray-700). 끝남의 색이 아니라 「더 없음」의 표시다. */
 .board-asks-foot > .icon {
   flex: none;

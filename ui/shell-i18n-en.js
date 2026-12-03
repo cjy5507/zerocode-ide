@@ -4932,6 +4932,8 @@ registerI18nCatalog("en", {
     "board.now.runningHintTalks": "Earliest started first",
     "board.now.runningNone": "Nothing is running right now · work you hand to an agent, or a build you run, stands here",
     "board.now.talks": "Agent conversations",
+    "board.now.otherTalks": "Conversations running in other projects",
+    "board.now.openTalkProject": "Open {{project}} · running conversations: {{count}}",
     "board.workers.talksFoot": "Finished and idle conversations",
     "board.workers.none": "No worker is summoned right now",
     "board.workers.noneNote": "When a coordinator starts a worker, it stands here with its model, what it is doing, its cost and the lines it changed.",
