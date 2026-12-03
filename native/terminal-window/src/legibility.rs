@@ -182,21 +182,25 @@ impl Legibility {
     /// `finiteColorClass(color, fallback, "fg", ground)`, as the colour it
     /// paints: a literal keeps the exact lift; a palette colour or a default
     /// that needed one becomes the nearest palette entry that reads. `resolve`
-    /// gives a colour as asked; the flag says whether it was lifted.
+    /// gives a colour as asked; the flag says whether the ink painted is not
+    /// the one asked, as the page tells a lifted run. A lift can end on the
+    /// asked colour: white on a ground that white does not read on is still
+    /// white.
     pub fn ink(
         &mut self,
         asked: Asked,
         ground: Option<Asked>,
         resolve: impl Fn(Asked) -> Rgb,
     ) -> (Rgb, bool) {
-        match (asked, self.readable(asked, ground)) {
-            (_, None) => (resolve(asked), false),
-            (Asked::Rgb(_), Some(best)) => (best, true),
+        let painted = match (asked, self.readable(asked, ground)) {
+            (_, None) => return (resolve(asked), false),
+            (Asked::Rgb(_), Some(best)) => best,
             (_, Some(best)) => {
                 let index = self.nearest_readable_index(best, ground);
-                (resolve(Asked::Palette(index)), true)
+                resolve(Asked::Palette(index))
             }
-        }
+        };
+        (painted, painted != resolve(asked))
     }
 }
 
