@@ -29281,6 +29281,118 @@ fn dispatch_show_exposes_lifecycle_without_delivering_coordinator_mail() {
     assert_eq!(ended["lifecycle"][0]["from"], worker_address(&worker));
 }
 
+/// t-147295: a worker that summoned another reads that one's stops in `dispatch-show` — a turn
+/// its CLI failed, a continuation the window typed, the stall seat's reading of its silence — as
+/// it reads its report there. They stay the run chair's mail: the summoner is handed none of
+/// them, the chair is handed the same three and acknowledges them as before, and the row a
+/// silence keeps for a quiet turn is no news of the attempt.
+#[test]
+fn dispatch_show_tells_the_summoner_the_stops_that_stay_the_chairs_mail() {
+    const STOPS: &str = "went_quiet,turn_failed,resumed";
+    let mut bench = Bench::new();
+    let run = bench.json("run-create --name stops")["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let parent_task = bench.json("task-create --spec supervise")["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, parent_pane) = bench.seat(&format!(
+        "worker-start --agent claude --task {parent_task} --prompt supervise"
+    ));
+    let task = bench.json_at(&parent_pane, "task-create --spec child")["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (worker, child_pane) = bench.seat_at(
+        &parent_pane,
+        &format!("worker-start --agent codex --task {task} --prompt child"),
+    );
+    let seat = ("team-1", child_pane.as_str());
+    let at = bench.clock;
+    assert!(
+        bench
+            .ledger
+            .worker_fell_silent(seat, at + 100, false, at + 101)
+            .is_some()
+    );
+    assert!(
+        bench
+            .ledger
+            .worker_turn_failed(seat, at + 200, "overloaded", at + 201)
+            .is_some()
+    );
+    bench.json("handover-policy --on-transient-error resume");
+    let plan = resume_plan(
+        &bench.ledger.runs()[0],
+        &worker,
+        &a_transient_marker("k1"),
+        at + 300,
+    )
+    .expect("a continuation");
+    let typed = bench
+        .ledger
+        .resume_begin(&plan, at + 300)
+        .expect("reserved");
+    let went_in = ResumeOutcome {
+        submitted: true,
+        typed: true,
+        detail: Text::from("typed and entered"),
+    };
+    bench
+        .ledger
+        .resume_settled(&run, &typed, &went_in, at + 301)
+        .expect("settled");
+    let reading = StallJudged {
+        worker: worker.clone(),
+        stalled_since_ms: at + 400,
+        cause: "finished_without_report".to_string(),
+        confidence: 0.9,
+    };
+    assert_eq!(bench.ledger.stall_causes_judged(&[reading], at + 500), 1);
+
+    let shown = bench.json_at(&parent_pane, &format!("dispatch-show --task {task}"));
+    let news: Vec<(String, serde_json::Value)> = shown["lifecycle"]
+        .as_array()
+        .expect("a lifecycle")
+        .iter()
+        .map(|letter| {
+            assert_eq!(letter["source"], "ledger", "{letter}");
+            assert_eq!(letter["dispatchId"], shown["dispatchId"], "{letter}");
+            let body: serde_json::Value =
+                serde_json::from_str(letter["body"].as_str().expect("a body")).expect("JSON");
+            assert_eq!(body["workerId"], worker, "{letter}");
+            (letter["type"].as_str().expect("a type").to_string(), body)
+        })
+        .collect();
+    let kinds: Vec<&str> = news.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(kinds, ["turn_failed", "resumed", "went_quiet"], "{shown}");
+    assert_eq!(news[1].1["status"], RESUME_SUBMITTED);
+    assert_eq!(news[2].1["reason"], STALL_JUDGED_REASON);
+    assert_eq!(
+        bench.json_at(&parent_pane, &format!("check --peek --types {STOPS}"))["count"],
+        0,
+        "the summoner was handed the chair's mail"
+    );
+    assert_eq!(
+        bench.json(&format!("check --peek --types {STOPS}"))["count"],
+        3
+    );
+    let mail = bench.json(&format!("check --types {STOPS}"));
+    let delivery = mail["deliveryId"].as_str().expect("a delivery").to_string();
+    bench.json(&format!("check --ack {delivery}"));
+    assert_eq!(
+        bench.json(&format!("check --peek --types {STOPS}"))["count"],
+        0
+    );
+    let kept = bench.json_at(&parent_pane, &format!("dispatch-show --task {task}"));
+    assert_eq!(
+        kept["lifecycle"], shown["lifecycle"],
+        "a stop the chair acknowledged is still the attempt's news"
+    );
+}
+
 #[test]
 fn conditional_worker_stop_does_not_end_a_reassigned_attempt() {
     let mut bench = Bench::new();
