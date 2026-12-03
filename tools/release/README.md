@@ -210,6 +210,28 @@ only what passed is kept. The records go when the sha ends green or
 superseded, as its receipt does, and a red or refused sha keeps them for its
 next turn. `tests/test_lane.py Resume` pins the rule.
 
+## A build the same sha already made (2026-12-03, t-146719)
+
+v1.1.185's first run went red in bundle-updater (hdiutil) after its builds
+had passed, and the next run of that sha built the app, zo and the Windows
+installer again: 50.9 min where bundle-updater and publish took 2.5.
+
+A build that passes now leaves `passed/<sha>-build-<app|zo|win>`: its seconds,
+when it ended, the sha-256 of what later phases take from it (the app's
+folder, zo, the installer under `out/<sha8>/`), the sha-256 of how it is built
+(`ZO_PROFILE`, `BUILD_APP_CONFIG`, the legacy manifest's targets, the Windows
+triple, `APPLE_SIGNING_IDENTITY` and the build functions' own text) and, for
+the app, the identity it is signed with (what sign-app-bundle.sh signs with).
+The next run of that very sha keeps the build — `build-app rc=0 0s … skipped:
+built in an earlier run of <sha8>, ended <time> in <secs>s — kept, its sha-256
+checked` — while all three are still those and the app and zo still carry the
+Google client's secret of now. App and zo are kept together or built together
+(build-app stages zo into zo's own target); the installer is kept only beside
+them, whose secret check then stands for it. Anything else builds again and
+says why. The phases and their order stay: the swaps, bundle-updater and
+publish run as ever. The records go with the gates' records.
+`tests/test_lane.py BuildResume` pins the rule.
+
 ## A coordinator's gate receipt (2026-10-22, t-47516; on `zo line` since 2026-11-20, t-119757)
 
 The coordinator gates each landing on the build line before it cuts a release

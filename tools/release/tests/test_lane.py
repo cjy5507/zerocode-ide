@@ -2004,6 +2004,116 @@ class Resume(LaneCase):
         self.assertEqual(self.passed(SHA_A), [])
 
 
+class BuildResume(LaneCase):
+    """A run that went red after its builds passed leaves them to the sha's next run: v1.1.185's
+    first run went red in bundle-updater, and the next one built the app, zo and the Windows
+    installer again, 50.9 min for 2.5 of packing and publishing. A build that passes leaves
+    passed/<sha>-build-<app|zo|win> with the sha-256 of what it left, of how it is built and of the
+    identity the app is signed with. The next run keeps app and zo together, and the installer only
+    beside them, while those hold and the app and zo carry the secret of now; the phases and their
+    order stay, and the swaps, bundle-updater and publish run as ever."""
+
+    def setUp(self):
+        super().setUp()
+        self.pub = self.lane.write_key(keyid=bytes.fromhex("0102030405060708"))
+        self.lane.extra_env["RELEASE_PUBLISH"] = "1"
+
+    def records(self, sha=SHA_A):
+        return sorted(p.name for p in (self.lane.home / "passed").glob(sha + "-build-*"))
+
+    def events(self, since):
+        return [line.split(" ", 1)[1] for line in self.lane.stub_lines()[since:]]
+
+    def builds(self, since):
+        return sorted(e.split()[0] for e in self.events(since) if re.match(r"build-(app|zo|win) target=", e))
+
+    def lane_log(self):
+        return (self.lane.home / "out" / f"lane-{SHA_A[:8]}.log").read_text()
+
+    def red_in_bundle_updater(self, **stubs):
+        """v1.1.185's first run: every build green, then bundle-updater red."""
+        self.lane.enqueue(SHA_A)
+        r = self.lane.run(PLUGIN_PUBKEY=self.pub, CDHASH_INSTALLED="aa11", CDHASH_SEALED="bb22", **stubs)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("bundle-updater", self.lane.status()["reason"])
+        return len(self.lane.stub_lines())
+
+    def again(self, **stubs):
+        self.lane.enqueue(SHA_A)
+        r = self.lane.run(PLUGIN_PUBKEY=self.pub, **stubs)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        st = self.lane.status()
+        self.assertEqual(st["outcome"], "green")
+        self.assertEqual(self.phases(st), PHASES, "the phases and their order stay")
+
+    def test_the_next_run_of_the_sha_keeps_its_builds_and_still_swaps_packs_and_publishes(self):
+        mark = self.red_in_bundle_updater()
+        self.assertEqual(self.records(), [f"{SHA_A}-build-{kind}" for kind in ("app", "win", "zo")])
+        self.again()
+        self.assertEqual(self.builds(mark), [], "nothing is built again")
+        for name in ("build-app", "build-zo", "build-win"):
+            ph = self.lane.phase(name)
+            self.assertEqual((ph["rc"], ph["secs"]), (0, 0), name)
+            self.assertTrue(ph["skipped"].startswith(f"built in an earlier run of {SHA_A[:8]}, ended "), ph)
+        events = self.events(mark)
+        for step in ("swap-app", "swap-zo"):
+            self.assertIn(step, events)
+        self.assertEqual(len([e for e in events if e.startswith("bundle-updater seal ")]), 1, events)
+        publish = [e for e in events if e.startswith("publish ")]
+        self.assertEqual(len(publish), 1, events)
+        self.assertIn(f"ZeroCode_{VERSION}_x64-setup.exe", publish[0].split("assets=")[1].split()[0].split(","))
+        self.assertEqual(self.lane.installed()["app"]["sha"], SHA_A)
+        self.assertEqual(self.lane.installed()["zo"]["sha"], SHA_A)
+        self.assertEqual(self.records(), [], "a green sha takes its records away")
+
+    def test_a_build_whose_bytes_changed_is_built_again_with_its_partner_and_the_installer(self):
+        mark = self.red_in_bundle_updater()
+        zo = self.lane.target("zo-release") / "release" / "zo"
+        zo.write_text(zo.read_text() + "written after the build\n")
+        self.again()
+        self.assertEqual(self.builds(mark), ["build-app", "build-win", "build-zo"])
+        self.assertIn(f"build-zo: the build an earlier run of {SHA_A[:8]} made is not kept (what it left is missing or not those bytes)",
+                      self.lane_log())
+
+    def test_a_build_made_another_way_now_is_built_again(self):
+        mark = self.red_in_bundle_updater()
+        self.lane.extra_env["APPLE_SIGNING_IDENTITY"] = "Developer ID Application: Fixture"
+        self.again()
+        self.assertEqual(self.builds(mark), ["build-app", "build-win", "build-zo"])
+        self.assertIn("is not kept (the build is made another way now)", self.lane_log())
+
+    def test_an_app_another_identity_would_sign_now_is_built_again(self):
+        mark = self.red_in_bundle_updater(SIGNER="fixture-identity-1")
+        self.again(SIGNER="fixture-identity-2")
+        self.assertEqual(self.builds(mark), ["build-app", "build-win", "build-zo"])
+        self.assertIn("is not kept (the app is signed by another identity now)", self.lane_log())
+
+    def test_builds_without_the_secret_of_now_are_built_again(self):
+        mark = self.red_in_bundle_updater(OAUTH_SECRET="fixture-secret-1")
+        self.again(OAUTH_SECRET="fixture-secret-2")
+        self.assertEqual(self.builds(mark), ["build-app", "build-win", "build-zo"])
+        self.assertIn("carries no built-in Google sign-in client", self.lane_log())
+        self.assertNotIn("fixture-secret", self.lane_log())
+
+    def test_another_shas_builds_in_between_build_the_sha_again(self):
+        self.red_in_bundle_updater()
+        self.lane.enqueue(SHA_B)
+        r = self.lane.run(PLUGIN_PUBKEY=self.pub)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        mark = len(self.lane.stub_lines())
+        self.again()
+        self.assertEqual(self.builds(mark), ["build-app", "build-win", "build-zo"])
+
+    def test_a_red_build_is_never_kept_and_app_and_zo_are_built_together(self):
+        self.lane.enqueue(SHA_A)
+        r = self.lane.run(PLUGIN_PUBKEY=self.pub, BUILD_ZO_RC=1)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.records(), [f"{SHA_A}-build-app"], "only the green build leaves a record")
+        mark = len(self.lane.stub_lines())
+        self.again()
+        self.assertEqual(self.builds(mark), ["build-app", "build-win", "build-zo"])
+
+
 class Supersede(LaneCase):
     """A queued sha that is an ancestor of another queued sha is never gated
     (t-4123): the descendant carries everything it has. 09-14: v1.3.64, 65 and
