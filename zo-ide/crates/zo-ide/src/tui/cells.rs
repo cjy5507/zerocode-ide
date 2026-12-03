@@ -3343,6 +3343,50 @@ mod answer_cell_tests {
             stream.rendered.len()
         );
     }
+
+    /// The rows of a finished answer of `source` in a pane `width` wide.
+    fn answer_rows(source: &str, width: usize) -> Vec<Line> {
+        let mut stream = MarkdownStream::answer(width);
+        stream.push(source);
+        let start = Instant::now();
+        let mut rows = Vec::new();
+        for step in 0..64 {
+            rows.extend(stream.tick(start + Duration::from_millis(step)));
+        }
+        rows.extend(stream.finish());
+        rows
+    }
+
+    fn rule_row(rows: &[Line]) -> &Line {
+        rows.iter().find(|row| row.plain().contains('─')).expect("the rule's row")
+    }
+
+    /// A markdown rule (`---`) runs across the column the answer's prose
+    /// wraps to — here the pane, with no reading width — on one row (안 2,
+    /// 12-03); it was twelve columns wherever the prose ended.
+    #[test]
+    fn a_rule_runs_across_the_answers_prose_column() {
+        let rows = answer_rows("Before.\n\n---\n\nAfter.\n", 120);
+        let rule = rule_row(&rows);
+        assert_eq!(rule.plain(), format!("  {}", "─".repeat(118)), "{rows:#?}");
+        assert_eq!(rows.iter().filter(|row| row.plain().contains('─')).count(), 1, "one row: {rows:#?}");
+    }
+
+    /// Under a reading width set in `maxProseWidth` the rule ends where the
+    /// prose does, not at the pane's edge.
+    #[test]
+    fn a_rule_ends_at_the_reading_width_set_in_max_prose_width() {
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
+        if !crate::tui::style::in_fresh_run(&format!("{module}::a_rule_ends_at_the_reading_width_set_in_max_prose_width")) {
+            return;
+        }
+        crate::tui::style::init(&crate::preferences::Preferences {
+            max_prose_width: Some(60),
+            ..crate::preferences::Preferences::default()
+        });
+        let rows = answer_rows("Before.\n\n---\n\nAfter.\n", 200);
+        assert_eq!(rule_row(&rows).plain(), format!("  {}", "─".repeat(58)), "{rows:#?}");
+    }
 }
 
 /// A question with line breaks in it (t-95970 C5): every line is a row of

@@ -1602,3 +1602,26 @@ mod title_tests {
         assert_eq!(plain("- one\n  - nested"), vec!["• one", "    • nested"]);
     }
 }
+
+/// A rule (`---`) spans the width it is given, less the quote or list it
+/// stands in; with no width it is twelve columns (안 2, 12-03).
+#[cfg(test)]
+mod rule_tests {
+    use super::{render, render_wrapped};
+    use crate::tui::ansi::Line;
+
+    fn rule(lines: &[Line]) -> &Line {
+        lines.iter().find(|line| line.plain().contains('─')).expect("the rule")
+    }
+
+    #[test]
+    fn a_rule_spans_the_width_it_is_given() {
+        let lines = render_wrapped("Before.\n\n---\n\nAfter.", Some(60));
+        assert_eq!(rule(&lines).plain(), "─".repeat(60), "{lines:?}");
+        let quoted = render_wrapped("> Before.\n>\n> ---", Some(60));
+        assert_eq!(rule(&quoted).width(), 60, "{quoted:?}");
+        let listed = render_wrapped("- one\n\n  ---\n", Some(60));
+        assert_eq!(rule(&listed).width(), 60, "{listed:?}");
+        assert_eq!(rule(&render("Before.\n\n---")).plain(), "─".repeat(12));
+    }
+}
