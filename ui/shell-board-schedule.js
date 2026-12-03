@@ -115,6 +115,7 @@ const BOARD_SCHEDULE_LINE_TIPS = Object.freeze({
 const BOARD_SCHEDULE_JOB_STATES = Object.freeze({
   passed: "done",
   failed: "failed",
+  stopped: "stopped",
   capped: "failed",
   refused: "failed",
   lost: "idle",
@@ -128,7 +129,7 @@ const BOARD_SCHEDULE_CLASS_RANK = Object.freeze({ first: 0, plain: 1, last: 2 })
 
 /* 끝난 막대의 상태: 묶음마다 최근 몇만 행이 되고 나머지는 접힌다(`boardScheduleEndedKept`). 끝 기록이
  * 없는 것(`idle`)은 도는 것처럼 늘 선다 — 볼 일이다. */
-const BOARD_SCHEDULE_ENDED_STATES = Object.freeze(["done", "failed"]);
+const BOARD_SCHEDULE_ENDED_STATES = Object.freeze(["done", "failed", "stopped"]);
 
 /* 워커 과업의 단계(데스크의 `DESK_STAGES` 낱말)마다 막대의 상태. */
 const BOARD_SCHEDULE_TASK_STATES = Object.freeze({
@@ -416,6 +417,7 @@ function boardScheduleJobSaid(job, place, now, stall) {
   const took = boardScheduleSpan((Number(job.secs) || 0) * 1_000);
   switch (job.state) {
     case "passed": return t("board.schedule.passed", "통과 · {{time}}", { time: took });
+    case "stopped": return t("board.schedule.took", "{{time}} 걸림", { time: took });
     case "failed": return Number.isInteger(job.rc)
       ? t("board.schedule.failedRc", "실패 rc {{rc}} · {{time}}", { rc: job.rc, time: took })
       : t("board.schedule.failed", "실패 · {{time}}", { time: took });
@@ -454,7 +456,7 @@ const BOARD_SCHEDULE_RUN_STATE = Object.freeze({
 });
 
 function boardScheduleSub(state, ...details) {
-  const word = BOARD_RUN_STATES[BOARD_SCHEDULE_RUN_STATE[state] ?? "queue"];
+  const word = state === "stopped" ? LINE_STATES.stopped : BOARD_RUN_STATES[BOARD_SCHEDULE_RUN_STATE[state] ?? "queue"];
   return [t(word.key, word.word), ...details].filter(Boolean).join(" · ");
 }
 
@@ -462,6 +464,7 @@ function boardScheduleSub(state, ...details) {
  * 시작을 모르면 「—」, 끝난 것은 「끝」, 멈춘 것은 「멈춤」이다. */
 function boardScheduleEndWord(state, end, now, unknown) {
   if (state === "done") return t("board.schedule.ended", "끝");
+  if (state === "stopped") return t(LINE_STATES.stopped.key, LINE_STATES.stopped.word);
   if (state === "failed" || state === "idle") return t(BOARD_RUN_STATES.halt.key, BOARD_RUN_STATES.halt.word);
   return unknown ? "—" : boardScheduleClock(end, now);
 }
@@ -982,7 +985,7 @@ function boardScheduleTimeline(zoomId) {
 
 /* 달력이 칸에 세우는 차례는 상태가 먼저다(검수 r1 P2-1): 도는 것, 실패한 것, 기다리는 것, 끝 기록이 없는 것, 끝난 것. 같은 상태
  * 안에서는 레인, 게이트, 과업, 줄의 일감 차례다 — 칸이 넘치면 먼저 접히는 것은 뒤의 것이다. */
-const BOARD_SCHEDULE_WEEK_STATES = Object.freeze({ running: 0, failed: 1, waiting: 2, held: 2, idle: 3, done: 4 });
+const BOARD_SCHEDULE_WEEK_STATES = Object.freeze({ running: 0, failed: 1, waiting: 2, held: 2, idle: 3, done: 4, stopped: 4 });
 const BOARD_SCHEDULE_WEEK_GROUPS = Object.freeze(["builds", "gates", "workers", "line"]);
 
 /* 시각 한 마디, 어느 날의 것이든 시:분. `boardClock`은 하루 밖이면 날짜를 말하는데, 칸이 이미 그 날이다. */
