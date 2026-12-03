@@ -124,8 +124,8 @@ pub(crate) fn run_advisor(ctx: &ToolContext) -> Result<String, ToolError> {
 }
 
 /// The model advice runs on for an agent on `caller`: the person's choice,
-/// `auto` resolved ([`auto_advisor`]) — refused when it ranks below the
-/// caller, by the classifier's band.
+/// `auto` resolved ([`auto_advisor`]) — refused when no connected provider
+/// lists it, or when it ranks below the caller, by the classifier's band.
 fn advisor_for(
     chosen: &str,
     caller: &str,
@@ -138,9 +138,17 @@ fn advisor_for(
     } else {
         api::resolve_model_alias(chosen.trim())
     };
-    let band = |id: &str| inventory.find(id).map(runtime::ModelDescriptor::band);
-    if let (Some(advisor), Some(own)) = (band(&model), band(caller)) {
-        if advisor > own {
+    // Only a model listed now: a `<provider>/<model>` name whose provider is
+    // gone would be sent wherever its bare name lands, on whichever login
+    // the machine holds — as a reopen refuses for the session's own model.
+    let advisor = connected(inventory, &model).ok_or_else(|| {
+        ToolError::Declined(format!(
+            "The advisor model `{model}` is not among the models connected now (its provider may be \
+             gone from your settings): choose another in /model. Go on without advice."
+        ))
+    })?;
+    if let Some(own) = connected(inventory, caller) {
+        if advisor.band() > own.band() {
             return Err(ToolError::Declined(format!(
                 "The advisor model `{model}` ranks below `{caller}`, the model asking: an advisor \
                  ranks at or above it. Go on without advice."
@@ -148,6 +156,16 @@ fn advisor_for(
         }
     }
     Ok(model)
+}
+
+/// The connected model `model` names: a listed id, or `<provider>/<id>` — the
+/// name the picker gives a model of a provider of the person's — while that
+/// provider lists it.
+fn connected<'a>(inventory: &'a runtime::ModelInventory, model: &str) -> Option<&'a runtime::ModelDescriptor> {
+    inventory.find(model).or_else(|| {
+        let (provider, id) = model.split_once('/')?;
+        inventory.models().iter().find(|listed| listed.provider() == provider && listed.id() == id)
+    })
 }
 
 /// `auto`: the first model of the connected top tier that runs at the
