@@ -925,7 +925,9 @@ function paintDeskAsks(block, now, view) {
   for (const key of boardNowChoice.answers.keys()) if (!standing.has(key)) boardNowChoice.answers.delete(key);
   const letters = new Set(asks.filter((ask) => ask.letter).map((ask) => ask.letter.id));
   for (const id of deskDrafts.keys()) if (!letters.has(id)) deskDrafts.delete(id);
-  return true;
+  // 조율 런이 없는 예전 판(t-147113 C1)에는 빈 줄이 서지 않는다: 「기다리는 결정은 없습니다」 바로 아래의 목록이
+  // 사람을 기다리는 대화를 「내 확인 필요」로 세운다(12-03 F3). 런이 있는 판의 빈 한 줄(11-10)은 그대로다.
+  return asks.length > 0 || (ledger.runs?.length ?? 0) > 0;
 }
 
 /* ---- 코디가 검증할 보고 (t-119569) ------------------------------------------
