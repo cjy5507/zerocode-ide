@@ -1,0 +1,7 @@
+# GPUI (gpui-pre 0.3.12) needs a newer compiler than the product's two
+# workspaces (1.94.0). This folder is its own workspace, so the toolchain is
+# picked here alone and the product keeps its own.
+[toolchain]
+channel = "1.98.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

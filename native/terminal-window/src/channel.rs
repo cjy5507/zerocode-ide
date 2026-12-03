@@ -1,0 +1,298 @@
+//! The window the shell opens (`native_screen.rs`, `open_native_term`): the
+//! line protocol on standard input and output, one terminal's screen drawn.
+//!
+//! It pulls at once, applies each answer's frames, and pulls again when the
+//! shell says the screen is dirty — one pull in flight (`session.rs`). Its
+//! window opens on the first frame, sized to the grid. When the shell closes
+//! its input (the terminal ended), it ends.
+//!
+//! `--trace PATH` is for tests: no window on screen, each answer drawn at once
+//! by hand, and what was painted written to PATH, one line a draw.
+
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use futures::StreamExt;
+use futures::channel::mpsc;
+use gpui::{
+    AnyWindowHandle, App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowHandle,
+    WindowOptions, px, size,
+};
+use serde_json::json;
+
+use crate::model::Screen;
+use crate::paint::{Painter, Record};
+use crate::protocol::{self, FromShell};
+use crate::session::Session;
+use crate::theme::Theme;
+use crate::view::{Shared, TerminalView};
+use crate::{fonts, policy};
+
+pub const TITLE: &str = "ZeroCode terminal (read only)";
+
+#[derive(Debug, Default)]
+pub struct Options {
+    /// Draw by hand in a window never shown, and write what was painted here.
+    pub trace: Option<PathBuf>,
+}
+
+/// Reads the shell's lines on a thread of its own, into the app's loop. The
+/// stream ends when the input does.
+fn read_input() -> mpsc::UnboundedReceiver<String> {
+    let (lines, received) = mpsc::unbounded();
+    std::thread::spawn(move || {
+        let mut input = BufReader::new(std::io::stdin().lock());
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match input.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let text = String::from_utf8_lossy(&line);
+                    let text = text.trim_end_matches(['\r', '\n']).to_string();
+                    if lines.unbounded_send(text).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    received
+}
+
+/// One line to the shell. False when the shell no longer reads.
+fn say(line: &str) -> bool {
+    let mut out = std::io::stdout().lock();
+    out.write_all(line.as_bytes())
+        .and_then(|()| out.write_all(b"\n"))
+        .and_then(|()| out.flush())
+        .is_ok()
+}
+
+struct Open {
+    handle: WindowHandle<TerminalView>,
+    shared: Shared,
+}
+
+struct Live {
+    options: Options,
+    session: Session,
+    theme: Option<Theme>,
+    family: String,
+    open: Option<Open>,
+    trace: Option<File>,
+    draws: usize,
+    /// `Painter::rows_ever` at the last trace line.
+    rows_seen: usize,
+    /// Lines that were not a message this window knows.
+    unread: usize,
+}
+
+impl Live {
+    /// One line from the shell; false when the window should end.
+    fn line(&mut self, line: &str, cx: &mut App) -> bool {
+        match protocol::parse(line) {
+            Ok(FromShell::Look { look }) => match Theme::from_look(&look) {
+                Ok(theme) => {
+                    let (family, _) = fonts::choose(cx, &theme.families, &[]);
+                    self.family = family;
+                    self.theme = Some(theme);
+                }
+                Err(why) => {
+                    eprintln!("terminal-window: the look: {why}");
+                    return false;
+                }
+            },
+            Ok(FromShell::Dirty) => {
+                if let Some(resync) = self.session.dirty() {
+                    return say(protocol::pull_line(resync));
+                }
+            }
+            Ok(FromShell::Frames { pulled }) => {
+                let drawn = self.frames(pulled, cx);
+                if let Some(resync) = self.session.frames(drawn) {
+                    return say(protocol::pull_line(resync));
+                }
+            }
+            Ok(FromShell::Text { .. }) => {}
+            Err(_) => self.unread += 1,
+        }
+        true
+    }
+
+    /// Applies an answer's frames; false when one could not be drawn.
+    fn frames(&mut self, pulled: protocol::Pulled, cx: &mut App) -> bool {
+        let frames: Vec<_> = pulled
+            .screens
+            .into_iter()
+            .flat_map(|screen| screen.frames)
+            .collect();
+        if frames.is_empty() {
+            return true;
+        }
+        if self.open.is_none() {
+            let Some(theme) = self.theme.clone() else {
+                // No look yet: the shell says it first, so this is not its line.
+                return false;
+            };
+            let (rows, cols) = frames[0].size;
+            self.open = self.open_window(theme, rows, cols, cx);
+        }
+        let Some(open) = &self.open else {
+            return false;
+        };
+        let mut drawn = true;
+        let before = {
+            let screen = open.shared.screen.borrow();
+            (screen.rows, screen.cols)
+        };
+        for frame in &frames {
+            if let Err(why) = open.shared.screen.borrow_mut().apply(frame) {
+                eprintln!("terminal-window: a frame was not drawn: {}", why.0);
+                drawn = false;
+            }
+        }
+        let after = {
+            let screen = open.shared.screen.borrow();
+            (screen.rows, screen.cols)
+        };
+        let handle = open.handle;
+        let shared = open.shared.clone();
+        if after != before {
+            let (cw, ch) = shared.painter.borrow().cell_size();
+            let _ = handle.update(cx, |_, window, _| {
+                window.resize(size(px(after.1 as f32 * cw), px(after.0 as f32 * ch)));
+            });
+        }
+        let _ = handle.update(cx, |view, _, cx| view.take_changes(cx));
+        if self.options.trace.is_some() {
+            self.draw_by_hand(handle.into(), &shared, cx);
+        }
+        drawn
+    }
+
+    fn open_window(&self, theme: Theme, rows: usize, cols: usize, cx: &mut App) -> Option<Open> {
+        let grid = size(
+            px(cols as f32 * theme.cell_width),
+            px(rows as f32 * theme.cell_height),
+        );
+        let hidden = self.options.trace.is_some();
+        let mut painter = Painter::new(theme, self.family.clone(), true);
+        if hidden {
+            painter.record = Some(Record::default());
+        }
+        let shared = Shared {
+            screen: Rc::new(RefCell::new(Screen::new(rows, cols))),
+            painter: Rc::new(RefCell::new(painter)),
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, grid, cx))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(TITLE.into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            show: !hidden,
+            // Read only: it takes no keys yet, so it takes no keyboard.
+            focus: false,
+            is_resizable: false,
+            ..Default::default()
+        };
+        let view_shared = shared.clone();
+        match cx.open_window(options, |_, cx| {
+            cx.new(|_| TerminalView::new(view_shared, true))
+        }) {
+            Ok(handle) => Some(Open { handle, shared }),
+            Err(error) => {
+                eprintln!("terminal-window: open the window: {error}");
+                None
+            }
+        }
+    }
+
+    /// Draws the hidden window now and writes what each row holds.
+    fn draw_by_hand(&mut self, window: AnyWindowHandle, shared: &Shared, cx: &mut App) {
+        // Through the window, not the view: drawing renders the root view,
+        // which must not be borrowed while it does.
+        let drawn = cx.update_window(window, |_, window, cx| {
+            let clear = window.draw(cx);
+            clear.clear(cx);
+        });
+        if drawn.is_err() {
+            return;
+        }
+        self.draws += 1;
+        let Some(trace) = &mut self.trace else {
+            return;
+        };
+        let painter = shared.painter.borrow();
+        let screen = shared.screen.borrow();
+        let rows_painted = painter.rows_ever - self.rows_seen;
+        self.rows_seen = painter.rows_ever;
+        let line = json!({
+            "draw": self.draws,
+            "rowsPainted": rows_painted,
+            "glyphs": painter.count.glyphs,
+            "size": [screen.rows, screen.cols],
+            "cursor": [screen.cursor.0, screen.cursor.1],
+            "rows": painter.record.as_ref().map(Record::row_texts).unwrap_or_default(),
+            "unread": self.unread,
+            "activationPolicy": policy::current(),
+        });
+        let _ = writeln!(trace, "{line}");
+        let _ = trace.flush();
+    }
+}
+
+/// Runs the window until the shell closes its input.
+pub fn run(options: Options) {
+    let hidden = options.trace.is_some();
+    let trace = match &options.trace {
+        Some(path) => match File::create(path) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                eprintln!("terminal-window: {}: {error}", path.display());
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
+    let input = read_input();
+    let app = if hidden {
+        policy::out_of_the_way()
+    } else {
+        gpui_platform::application()
+    };
+    app.run(move |cx: &mut App| {
+        let live = Rc::new(RefCell::new(Live {
+            options,
+            session: Session::default(),
+            theme: None,
+            family: String::new(),
+            open: None,
+            trace,
+            draws: 0,
+            rows_seen: 0,
+            unread: 0,
+        }));
+        let resync = live.borrow_mut().session.start();
+        if !say(protocol::pull_line(resync)) {
+            cx.quit();
+            return;
+        }
+        cx.spawn(async move |cx| {
+            let mut input = input;
+            while let Some(line) = input.next().await {
+                let keep = cx.update(|cx| live.borrow_mut().line(&line, cx));
+                if !keep {
+                    break;
+                }
+            }
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}
