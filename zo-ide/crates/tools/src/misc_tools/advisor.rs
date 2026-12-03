@@ -307,6 +307,34 @@ mod tests {
         );
     }
 
+    /// Advice goes only to a model the connected models list now: one whose
+    /// provider of the person's is gone — or that no list ever had — is
+    /// refused, never sent wherever its bare name would land (review
+    /// t-147804, 2).
+    #[test]
+    fn an_advisor_no_connected_provider_lists_is_refused() {
+        let refused = |chosen: &str| {
+            matches!(
+                advisor_for(chosen, "alpha-mid", &inventory("alpha-mid")),
+                Err(ToolError::Declined(text)) if text.contains("not among the models connected")
+            )
+        };
+        assert!(refused("gone/alpha-top"), "the provider it was chosen at is gone");
+        assert!(refused("nowhere-model"), "no provider lists it");
+        assert_eq!(
+            advisor_for("solo/solo-own", "solo-own", &inventory("solo-own")).ok().as_deref(),
+            Some("solo/solo-own"),
+            "a provider of the person's that lists it now serves it by its `<provider>/<model>` name"
+        );
+        assert!(
+            matches!(
+                advisor_for("alpha/alpha-mid", "alpha-top", &inventory("alpha-top")),
+                Err(ToolError::Declined(text)) if text.contains("ranks below")
+            ),
+            "the band is read for a `<provider>/<model>` name too"
+        );
+    }
+
     #[test]
     fn a_turn_counts_its_own_advice_since_the_persons_last_message() {
         let messages = vec![
