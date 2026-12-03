@@ -339,6 +339,27 @@ mod system_prompt_tests {
         fs::remove_dir_all(root).ok();
     }
 
+    /// A tool list that names `CapabilityInvoke` alone does not reach
+    /// `Advisor` — the call would be refused — and is not told of it: it is
+    /// sent the prompt a session without an advisor is (review t-147804, 13).
+    #[test]
+    fn a_list_that_does_not_reach_advisor_is_not_told_of_it() {
+        let _lock = crate::test_env_lock();
+        let root = crate::support::temp_dir("advisor-unreached");
+        let only = std::collections::BTreeSet::from([tools::capability::CAPABILITY_INVOKE.to_string()]);
+        let offer = tools::ToolOffer::new(Some(&only), None);
+        let build = |advisor| {
+            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-opus-5", offer, None, advisor)
+                .expect("system prompt should load")
+                .join("\n\n")
+        };
+        assert_eq!(build(true), build(false));
+        assert!(!super::advisor_told(true, offer));
+        assert!(super::advisor_told(true, tools::ToolOffer::default()));
+        assert!(!super::advisor_told(false, tools::ToolOffer::default()));
+        fs::remove_dir_all(root).ok();
+    }
+
     /// The main-loop prompt reports the SESSION's model back to it. Before this
     /// the `Model family:` line was a hardcoded release name, so every session
     /// — and every sub-agent — was told it was that model no matter what it

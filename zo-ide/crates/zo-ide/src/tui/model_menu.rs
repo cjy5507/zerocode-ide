@@ -756,6 +756,22 @@ mod tests {
         assert!(m.view.rows.is_empty());
     }
 
+    /// Where delegation is off, Tab passes over the helper's role — saying
+    /// why, as it did — and the advisor's stays in reach, so an advisor set
+    /// for every session can be turned off here too (review t-147804, 13).
+    #[test]
+    fn without_delegation_tab_passes_over_the_helper_to_the_advisor() {
+        let mut m = menu(false);
+        assert!(matches!(press(&mut m, KeyCode::Tab), Action::Note(_)));
+        assert!(m.role == super::Role::Advisor, "Lead → Advisor");
+        assert!(matches!(press(&mut m, KeyCode::Tab), Action::Stay));
+        assert!(m.role == super::Role::Lead, "Advisor → Lead");
+        assert!(matches!(press(&mut m, KeyCode::BackTab), Action::Stay));
+        assert!(m.role == super::Role::Advisor, "back: Lead → Advisor");
+        assert!(matches!(press(&mut m, KeyCode::BackTab), Action::Note(_)));
+        assert!(m.role == super::Role::Lead, "back: Advisor → Lead, past the helper");
+    }
+
     #[test]
     fn unavailable_empty_and_cancelled_selections_never_apply() {
         let mut m = menu(false);
