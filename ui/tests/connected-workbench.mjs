@@ -93,6 +93,9 @@ export async function testConnectedWorkbench(browser, origin, ok) {
       await accessibleCard.getAttribute("aria-selected") === "true");
     await page.fill("#workspace-board-query", "query-performance");
     await page.click('#workspace-board .workbench-nav-link[data-workbench-view="tasks"]');
+    const closeInspector = page.locator("#board-view .agent-inspector-close");
+    if (await closeInspector.isVisible()) await closeInspector.click();
+    await page.click('#board-view [data-board-tab-button="now"]');
     await page.click('#board-view .workbench-nav-link[data-workbench-view="workspaces"]');
     ok("workspace query survives a cross-surface round trip",
       await page.locator("#workspace-board-query").inputValue() === "query-performance");
@@ -101,7 +104,10 @@ export async function testConnectedWorkbench(browser, origin, ok) {
     await page.waitForSelector("#board-view .workbench-context:not([hidden])");
     const context = await page.evaluate(() => ({ path: workbenchScopes.tasks?.path,
       rows: document.querySelectorAll("#board-view .task-board-row").length,
+      listOpen: document.querySelector("#board-view .task-board-agents-fold").getAttribute("aria-expanded") === "true"
+        && document.querySelector("#board-view .task-board-filters").checkVisibility(),
       title: document.querySelector("#board-view .workbench-context-label").dataset.tip }));
+    ok("the workspace's task-list link opens the scoped conversation list from Now", context.listOpen, JSON.stringify(context));
     ok("workspace task link scopes even an empty checkout without borrowing same-name agents",
       context.path === "/projects/zerocode/1" && context.title === context.path && context.rows === 0, JSON.stringify(context));
     await page.click("#board-view .workbench-context-clear");
