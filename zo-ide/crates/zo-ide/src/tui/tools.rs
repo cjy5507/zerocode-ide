@@ -3428,6 +3428,22 @@ mod tests {
         assert_eq!(lines[0].spans[0].style.fg, Some(super::palette::TOOL_OK));
     }
 
+    /// A refusal's own first words stand in the row without the control
+    /// characters they may carry — a model name that holds one — as every
+    /// other word a row takes from outside (review t-147804, 12).
+    #[test]
+    fn a_refusals_first_line_reaches_the_row_without_control_characters() {
+        let preview = preview_tool_input("Agent", &json!({"description":"look up remote", "prompt":"delegated prompt"}));
+        let kind = ToolKind::from_preview(&preview, &preview_summary(&preview));
+        let mut group = ToolGroup::new(ToolCall::new("a".to_string(), kind));
+        let reason = "Model `sample/\u{1b}[2J\u{7}x` is reserved for orchestration.\nDo not retry this spawn.";
+        let body = ToolResultBody::Declined { reason: reason.to_owned() };
+        group.complete("a", Outcome::from_result(true, &body, reason));
+        let row = plain(&group.lines(200, Duration::ZERO)).remove(0);
+        assert!(!row.chars().any(char::is_control), "{row:?}");
+        assert!(row.contains("is reserved for orchestration."), "{row}");
+    }
+
     #[test]
     fn failed_spawn_shows_the_refusal_instead_of_the_delegated_prompt() {
         let preview = preview_tool_input("Agent", &json!({"description":"look up remote", "prompt":"delegated prompt"}));
