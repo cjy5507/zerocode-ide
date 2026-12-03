@@ -1212,6 +1212,40 @@ async function testBoardNowAnyProject(browser, origin, ok) {
         && !Object.values(nowWork).some((words) => words?.includes("확인해 주세요")),
       JSON.stringify({ nowWork, workersWork }));
 
+    /* ---- 안 ②-라: 빌드 줄은 기계 하나의 것 — 일감의 자리 칸은 주인을 한 번 말하고, 다른 프로젝트의 일감이면 그 이름이
+     * 앞에 선다(12-03 사람의 화면: 「t-146298-jev · t-146298」, shop을 보는 동안 zerocode의 일감에 이름이 없었다) ---- */
+    const standProject = (active) => page.evaluate((active) => {
+      const now = Date.now();
+      const minute = 60_000;
+      const shape = projects[0] ?? {};
+      const make = (path, name) => ({ ...shape, path, name, worktrees: (shape.worktrees ?? []).map((one) => ({ ...one })) });
+      projects = [make("/repos/zerocode", "zerocode"), make("/repos/shop", "shop")];
+      activeProjectPath = active;
+      const job = (id, repo, checkout, owner) => ({ id, project: `${repo}/.git`, checkout, owner, what: `${id} 일`, cap_secs: 600,
+        command: ["just", "test"], state: "waiting", queued_ms: now - 5 * minute });
+      window.__BUILDS_LINE__ = {
+        jobs: [job("j-own", "/repos/zerocode", "/repos/zerocode/workspaces/t-146298-jev", "t-146298"),
+          job("j-lane", "/repos/zerocode", "/repos/zerocode/workspaces/lane", "run-1/w-2"),
+          job("j-main", "/repos/zerocode", "/repos/zerocode", "release"),
+          job("j-shop", "/repos/shop", "/repos/shop", "shop-check")],
+        places: { "j-own": 1, "j-lane": 2, "j-main": 3, "j-shop": 4 },
+      };
+    }, active);
+    const readWhere = () => page.evaluate(() => Object.fromEntries([...document.querySelectorAll("#board-view .board-line-job")]
+      .map((item) => [item.dataset.job, item.querySelector(".board-line-where").textContent])));
+    await standProject("/repos/zerocode");
+    await boardAnyProjectSettle(page);
+    const whereHere = await readWhere();
+    await standProject("/repos/shop");
+    await boardAnyProjectSettle(page);
+    const whereAway = await readWhere();
+    ok("a build-line job's place names its owner once — the folder only when it does not start with the owner — and, seen from another project, the project it belongs to first",
+      JSON.stringify(whereHere) === JSON.stringify({ "j-own": "t-146298", "j-lane": "lane · run-1/w-2",
+        "j-main": "zerocode · release", "j-shop": "shop · shop-check" })
+        && JSON.stringify(whereAway) === JSON.stringify({ "j-own": "zerocode · t-146298", "j-lane": "zerocode · lane · run-1/w-2",
+          "j-main": "zerocode · release", "j-shop": "shop · shop-check" }),
+      JSON.stringify({ whereHere, whereAway }));
+
     ok("the any-project board raises no browser errors", faults.length === 0, faults.join("\n"));
   } finally {
     await page.close();
