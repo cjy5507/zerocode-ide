@@ -229,4 +229,20 @@ mod tests {
         }
         assert_eq!(screen.take_changed(), Changed::All);
     }
+
+    #[test]
+    fn grid_allocation_rejects_empty_and_oversized_frames() {
+        let mut screen = Screen::new(4, 10);
+        let base = Terminal::new(1, 1).grid().snapshot();
+        for bad_size in [(0, 10), (4, 0), (600, 10), (4, 1200)] {
+            let mut delta = base.clone();
+            delta.size = bad_size;
+            delta.rows.clear();
+            assert!(
+                screen.apply(&delta).is_err(),
+                "grid size {bad_size:?} must be refused"
+            );
+        }
+        assert_eq!((screen.rows, screen.cols), (4, 10));
+    }
 }

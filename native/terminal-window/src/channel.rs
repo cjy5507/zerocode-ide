@@ -34,6 +34,10 @@ use crate::view::{Shared, TerminalView};
 use crate::{fonts, policy};
 
 pub const TITLE: &str = "ZeroCode terminal (read only)";
+/// Longest line accepted from the shell, matching `native_screen.rs`.
+pub const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum queued lines waiting for the app loop, matching `native_screen.rs`.
+pub const QUEUE_LINES: usize = 64;
 
 #[derive(Debug, Default)]
 pub struct Options {
@@ -46,9 +50,17 @@ pub struct Options {
 /// Reads the shell's lines on a thread of its own, into the app's loop. The
 /// stream ends when the input does.
 fn read_input() -> mpsc::UnboundedReceiver<String> {
+    spawn_reader(std::io::stdin(), MAX_LINE_BYTES, QUEUE_LINES)
+}
+
+fn spawn_reader<R: std::io::Read + Send + 'static>(
+    reader: R,
+    _max_line_bytes: usize,
+    _queue_cap: usize,
+) -> mpsc::UnboundedReceiver<String> {
     let (lines, received) = mpsc::unbounded();
     std::thread::spawn(move || {
-        let mut input = BufReader::new(std::io::stdin().lock());
+        let mut input = BufReader::new(reader);
         let mut line = Vec::new();
         loop {
             line.clear();
@@ -330,4 +342,89 @@ pub fn run(options: Options) {
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct CountingRunaway {
+        remaining: usize,
+        read: Arc<AtomicUsize>,
+    }
+
+    impl Read for CountingRunaway {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                return Ok(0);
+            }
+            let take = buf.len().min(self.remaining);
+            buf[..take].fill(b'a');
+            self.remaining -= take;
+            if self.remaining == 0 && take > 0 {
+                buf[take - 1] = b'\n';
+            }
+            self.read.fetch_add(take, Ordering::Relaxed);
+            Ok(take)
+        }
+    }
+
+    struct LineByLine {
+        left: usize,
+        fed: Arc<AtomicUsize>,
+    }
+
+    impl Read for LineByLine {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.left == 0 || buf.len() < 2 {
+                return Ok(0);
+            }
+            buf[0] = b'x';
+            buf[1] = b'\n';
+            self.left -= 1;
+            self.fed.fetch_add(1, Ordering::Relaxed);
+            Ok(2)
+        }
+    }
+
+    #[test]
+    fn overlong_input_line_is_rejected_without_reading_unbounded_stream() {
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let reader = CountingRunaway {
+            remaining: 1024 * 1024,
+            read: Arc::clone(&bytes_read),
+        };
+        let mut rx = spawn_reader(reader, 64, 4);
+        let first = futures::executor::block_on(rx.next());
+        assert!(
+            first.is_none(),
+            "an overlong line must end the reader rather than allocate unbounded bytes"
+        );
+        assert!(
+            bytes_read.load(Ordering::Relaxed) < 64 * 1024,
+            "reader consumed {} bytes past the 64-byte line cap",
+            bytes_read.load(Ordering::Relaxed)
+        );
+    }
+
+    #[test]
+    fn input_queue_applies_backpressure_instead_of_growing_unbounded() {
+        let fed = Arc::new(AtomicUsize::new(0));
+        let reader = LineByLine {
+            left: 500,
+            fed: Arc::clone(&fed),
+        };
+        let rx = spawn_reader(reader, 1024, 4);
+        std::thread::sleep(Duration::from_millis(50));
+        let produced = fed.load(Ordering::Relaxed);
+        drop(rx);
+        assert!(
+            produced <= 16,
+            "unconsumed queue allowed {produced} of 500 lines to be buffered"
+        );
+    }
 }

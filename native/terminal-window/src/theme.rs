@@ -251,4 +251,37 @@ mod tests {
             ["SF Mono", "SFMono-Regular", "ui-monospace", "Cascadia Code"]
         );
     }
+
+    #[test]
+    fn theme_rejects_non_positive_non_finite_and_oversized_metrics() {
+        let valid: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/dom-theme.json")).unwrap();
+        assert!(Theme::from_look(&valid).is_ok());
+
+        let cases: &[(&str, fn(&mut Value))] = &[
+            ("zero cell width", |v| v["cell"]["width"] = 0.0.into()),
+            ("negative cell height", |v| {
+                v["cell"]["height"] = (-4.0).into()
+            }),
+            ("oversized cell width", |v| {
+                v["cell"]["width"] = 1000.0.into()
+            }),
+            ("oversized cell height", |v| {
+                v["cell"]["height"] = 1000.0.into()
+            }),
+            ("zero font size", |v| v["font"]["size"] = "0px".into()),
+            ("negative font size", |v| v["font"]["size"] = "-14px".into()),
+            ("NaN font size", |v| v["font"]["size"] = "NaNpx".into()),
+            ("infinite font size", |v| v["font"]["size"] = "infpx".into()),
+            ("oversized font size", |v| {
+                v["font"]["size"] = "9999px".into()
+            }),
+            ("NaN colour channel", |v| v["fg"] = "rgb(NaN, 0, 0)".into()),
+        ];
+        for (label, mutate) in cases {
+            let mut look = valid.clone();
+            mutate(&mut look);
+            assert!(Theme::from_look(&look).is_err(), "{label} must be rejected");
+        }
+    }
 }
