@@ -137,40 +137,55 @@ impl Live {
         if frames.is_empty() {
             return true;
         }
-        if self.open.is_none() {
-            let Some(theme) = self.theme.clone() else {
-                // No look yet: the shell says it first, so this is not its line.
-                return false;
-            };
-            let (rows, cols) = frames[0].size;
-            self.open = self.open_window(theme, rows, cols, cx);
-        }
-        let Some(open) = &self.open else {
-            return false;
+        let shared = match &self.open {
+            Some(open) => open.shared.clone(),
+            None => {
+                let Some(theme) = self.theme.clone() else {
+                    // No look yet: the shell says it first, so this is not its line.
+                    return false;
+                };
+                let (rows, cols) = frames[0].size;
+                self.shared(theme, rows, cols)
+            }
         };
         let mut drawn = true;
         let before = {
-            let screen = open.shared.screen.borrow();
+            let screen = shared.screen.borrow();
             (screen.rows, screen.cols)
         };
         for frame in &frames {
-            if let Err(why) = open.shared.screen.borrow_mut().apply(frame) {
+            if let Err(why) = shared.screen.borrow_mut().apply(frame) {
                 eprintln!("terminal-window: a frame was not drawn: {}", why.0);
                 drawn = false;
             }
         }
         let after = {
-            let screen = open.shared.screen.borrow();
+            let screen = shared.screen.borrow();
             (screen.rows, screen.cols)
         };
-        let handle = open.handle;
-        let shared = open.shared.clone();
-        if after != before {
-            let (cw, ch) = shared.painter.borrow().cell_size();
-            let _ = handle.update(cx, |_, window, _| {
-                window.resize(size(px(after.1 as f32 * cw), px(after.0 as f32 * ch)));
-            });
-        }
+        let handle = match self.open.as_ref().map(|open| open.handle) {
+            Some(handle) => {
+                if after != before {
+                    let (cw, ch) = shared.painter.borrow().cell_size();
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.resize(size(px(after.1 as f32 * cw), px(after.0 as f32 * ch)));
+                    });
+                }
+                handle
+            }
+            None => {
+                // GPUI draws a window once as it opens (`App::open_window`).
+                // Opened on the first answer's screen, that draw paints it, and
+                // nothing is painted again for what the answer changed.
+                shared.screen.borrow_mut().take_changed();
+                let Some(open) = self.open_window(&shared, cx) else {
+                    return false;
+                };
+                let handle = open.handle;
+                self.open = Some(open);
+                handle
+            }
+        };
         let _ = handle.update(cx, |view, _, cx| view.take_changes(cx));
         if self.options.trace.is_some() {
             self.draw_by_hand(handle.into(), &shared, cx);
@@ -178,20 +193,26 @@ impl Live {
         drawn
     }
 
-    fn open_window(&self, theme: Theme, rows: usize, cols: usize, cx: &mut App) -> Option<Open> {
-        let grid = size(
-            px(cols as f32 * theme.cell_width),
-            px(rows as f32 * theme.cell_height),
-        );
-        let hidden = self.options.trace.is_some();
+    /// The screen and its painter, made before the window that draws them.
+    fn shared(&self, theme: Theme, rows: usize, cols: usize) -> Shared {
         let mut painter = Painter::new(theme, self.family.clone(), true);
-        if hidden {
+        if self.options.trace.is_some() {
             painter.record = Some(Record::default());
         }
-        let shared = Shared {
+        Shared {
             screen: Rc::new(RefCell::new(Screen::new(rows, cols))),
             painter: Rc::new(RefCell::new(painter)),
+        }
+    }
+
+    fn open_window(&self, shared: &Shared, cx: &mut App) -> Option<Open> {
+        let (rows, cols) = {
+            let screen = shared.screen.borrow();
+            (screen.rows, screen.cols)
         };
+        let (cw, ch) = shared.painter.borrow().cell_size();
+        let grid = size(px(cols as f32 * cw), px(rows as f32 * ch));
+        let hidden = self.options.trace.is_some();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, grid, cx))),
             titlebar: Some(TitlebarOptions {
@@ -209,7 +230,10 @@ impl Live {
         match cx.open_window(options, |_, cx| {
             cx.new(|_| TerminalView::new(view_shared, true))
         }) {
-            Ok(handle) => Some(Open { handle, shared }),
+            Ok(handle) => Some(Open {
+                handle,
+                shared: shared.clone(),
+            }),
             Err(error) => {
                 eprintln!("terminal-window: open the window: {error}");
                 None
