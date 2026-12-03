@@ -221,7 +221,10 @@ when it ended, the sha-256 of what later phases take from it (the app's
 folder, zo, the installer under `out/<sha8>/`), the sha-256 of how it is built
 (`ZO_PROFILE`, `BUILD_APP_CONFIG`, the legacy manifest's targets, the Windows
 triple, `APPLE_SIGNING_IDENTITY` and the build functions' own text) and, for
-the app, the identity it is signed with (what sign-app-bundle.sh signs with).
+the app, the identity its own signature names (the leaf certificate
+sign-app-bundle.sh pins in it, or ad hoc). The next run compares it with the
+identity a build would sign with now, which it only looks up and never makes
+(ensure-local-identity.sh under `CI`).
 The next run of that very sha keeps the build — `build-app rc=0 0s … skipped:
 built in an earlier run of <sha8>, ended <time> in <secs>s — kept, its sha-256
 checked` — while all three are still those and the app and zo still carry the

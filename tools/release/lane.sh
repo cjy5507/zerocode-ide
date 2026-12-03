@@ -1661,7 +1661,8 @@ gate_passed() { # LANE — 0 when an earlier run of this sha passed LANE's gate 
 # the next run of that sha built the app, zo and the Windows installer again: 50.9 min where
 # bundle-updater and publish took 2.5. A build that passes now leaves $PASSED/<sha>-build-<kind>:
 # its seconds, when it ended, and the sha-256 of what later phases take from it (built_sum), of
-# how it is built (build_how) and, for the app, the identity it is signed with (local_signer).
+# how it is built (build_how) and, for the app, the identity its own signature names (app_signer).
+# The identity a build would sign with now is only looked up, never made (local_signer).
 # The next run of that very sha keeps the build, aloud, while all three are still those and the
 # app and zo still carry the Google client's secret of now; anything else builds again. App and
 # zo are kept together or built together (build-app stages zo into zo's own target), and the
@@ -1691,15 +1692,22 @@ build_how() { # -> the sha-256 of what shapes a release build besides the sha: t
   { printf '%s\n' "$ZO_PROFILE" "$BUILD_APP_CONFIG" "$RELEASE_LEGACY_MANIFEST" "$ZO_BUILD_TARGETS" "$WIN_TRIPLE" "${APPLE_SIGNING_IDENTITY:-}"
     declare -f $(compgen -A function | grep -E '^(run_build|do_build_win|build_(app|zo|win)_)'); } | shasum -a 256 | cut -d' ' -f1
 }
-local_signer() { # -> the identity build-app signs the app with on this machine (sign-app-bundle.sh asks this script), adhoc for none
+local_signer() { # -> the identity build-app would sign the app with now (sign-app-bundle.sh asks this script), adhoc for none
+  # Found, never made: with CI set the script only looks (no lock wait, no new key, no trust prompt); build-app alone may make one.
   local fp
-  if is_dry; then fp=$(stub SIGNER local); else fp=$(bash "$SCRATCH/tools/signing/ensure-local-identity.sh" 2> /dev/null); fi
+  if is_dry; then fp=$(stub SIGNER local); else fp=$(CI=1 bash "$SCRATCH/tools/signing/ensure-local-identity.sh" 2> /dev/null | tr a-f A-F); fi
+  printf '%s' "${fp:-adhoc}"
+}
+app_signer() { # APP -> the identity the app's own signature names: the leaf sign-app-bundle.sh pins in its designated requirement, adhoc for none
+  local fp
+  if is_dry; then fp=$(cat "$1/signed-with" 2> /dev/null)
+  else fp=$(codesign -d -r- "$1" 2>&1 | sed -n 's/.*certificate leaf = H"\([0-9A-Fa-f]\{40\}\)".*/\1/p' | head -1 | tr a-f A-F); fi
   printf '%s' "${fp:-adhoc}"
 }
 record_built() { # KIND SECS — KIND's build passed in this run; always 0: a record only spares the sha's next run a build
   local sum signer=-
   sum=$(built_sum "$1") && [ -n "$sum" ] || return 0
-  [ "$1" = app ] && signer=$(local_signer)
+  [ "$1" = app ] && signer=$(app_signer "$(built_paths app)")
   { mkdir -p "$PASSED" && printf '%s %s %s %s %s\n' "$2" "$(now_iso)" "$sum" "$(build_how)" "$signer" > "$PASSED/$SHA-build-$1.tmp" \
       && mv -f "$PASSED/$SHA-build-$1.tmp" "$PASSED/$SHA-build-$1"; } \
     || log "build-$1: its record could not be written under $PASSED — the sha's next run builds it again"
