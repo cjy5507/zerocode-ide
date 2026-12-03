@@ -1845,7 +1845,9 @@ judge_sha() {
   if [ -n "$zo_kept" ]; then
     KEPT=1; echo "0 0" > "$WORK/build-app.result"; echo "0 0" > "$WORK/build-zo.result"
   else
-    app_kept=
+    # A run that builds app and zo forgets every build record of the sha first: an installer an earlier
+    # run made is never kept beside the app and zo this one makes; only what this run builds green is recorded.
+    app_kept=; rm -f "$PASSED/$SHA-build-"*
     run_build app & app_pid=$!
     run_build zo & zo_build_pid=$!
   fi
