@@ -1596,3 +1596,41 @@ fn review_one_host_chosen_app_window_bounds_new_input_spellings() {
     assert_eq!(executor.observations(), 3,
         "one host-chosen window must bind the app before a new input spelling gets a fourth observation");
 }
+
+/// Advice carried by `CapabilityInvoke`, the way the prompt has the model
+/// call it, counts as advice called by name does: its own result is no
+/// progress, so asking again with nothing else done in between repeats
+/// (review t-147804, 6).
+#[test]
+fn carried_advice_with_nothing_done_in_between_repeats() {
+    let (mut runtime, _) = runtime_for(Vec::new());
+    let invoke = core_types::tool_names::CAPABILITY_INVOKE;
+    let carried = json!({"name": core_types::tool_names::ADVISOR, "input": {}}).to_string();
+    let answered = |runtime: &mut ConversationRuntime<ScriptApi, ScriptExecutor>, id: &str| {
+        runtime
+            .session
+            .push_message(crate::ConversationMessage::assistant(vec![crate::ContentBlock::ToolUse {
+                id: id.to_string(),
+                name: invoke.to_string(),
+                input: carried.clone(),
+            }]))
+            .expect("call");
+        runtime
+            .session
+            .push_message(crate::ConversationMessage::tool_result(id, invoke, "advice", false))
+            .expect("result");
+    };
+    runtime.session.push_user_text("do it").expect("ask");
+    for index in 1..=2 {
+        assert!(
+            matches!(runtime.note_tool_repetition(invoke, &carried, false), super::ToolRepetition::Ok),
+            "carried advice {index}"
+        );
+        answered(&mut runtime, &format!("advice-{index}"));
+        runtime.arm_tool_repetition_hard_stops();
+    }
+    assert!(
+        matches!(runtime.note_tool_repetition(invoke, &carried, false), super::ToolRepetition::Advise(_)),
+        "the third carried advice with nothing else done in between is told"
+    );
+}
