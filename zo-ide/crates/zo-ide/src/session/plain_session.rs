@@ -3629,12 +3629,36 @@ mod tests {
         let mut on = off.clone();
         on.advisor = Some(own.clone());
         let advisor = |child: bool, recorded: Option<&crate::resume::SessionSelection>| {
-            super::opening_roles(child, recorded.is_some(), recorded, &preferences).1
+            super::opening_roles(child, recorded.is_some(), recorded, &preferences, &super::LaunchAdvice::default()).1
         };
         assert_eq!(advisor(false, Some(&off)), None, "turned off for this chat only, it stays off");
         assert_eq!(advisor(false, Some(&on)), Some(own), "its own advisor, not the saved one");
         assert_eq!(advisor(false, None), Some(saved), "a new conversation takes the saved default");
         assert_eq!(advisor(true, None), None, "a teammate or a helper session takes none");
+    }
+
+    /// A new conversation nobody attends — a headless run, or a ledger
+    /// worker — takes no saved advisor default: nobody chose it for that run.
+    /// Its own `--settings` file's `advisorModel` turns advice on for that
+    /// run alone (review t-147804, 3).
+    #[test]
+    fn a_run_nobody_attends_asks_only_the_advisor_its_own_settings_name() {
+        let saved = tools::HelperModel { model: "sample/saved".into(), effort: None };
+        let preferences = crate::preferences::Preferences { advisor_model: Some(saved.clone()), ..Default::default() };
+        let dir = tempfile::tempdir().expect("temp dir");
+        let settings = dir.path().join("run-settings.json");
+        std::fs::write(&settings, r#"{"advisorModel":{"model":"auto","effort":"max"},"model":"sample/other"}"#)
+            .expect("write settings");
+        let advisor = |launch: super::LaunchAdvice| super::opening_roles(false, false, None, &preferences, &launch).1;
+
+        assert_eq!(advisor(super::LaunchAdvice::read(true, None, false)), None, "headless with the saved default only");
+        assert_eq!(advisor(super::LaunchAdvice::read(false, None, true)), None, "a ledger worker with the saved default only");
+        assert_eq!(
+            advisor(super::LaunchAdvice::read(true, Some(&settings), false)),
+            Some(tools::HelperModel { model: "auto".into(), effort: Some("max".into()) }),
+            "headless with its own --settings advisorModel"
+        );
+        assert_eq!(advisor(super::LaunchAdvice::read(false, None, false)), Some(saved), "a conversation the person opens");
     }
 }
 
