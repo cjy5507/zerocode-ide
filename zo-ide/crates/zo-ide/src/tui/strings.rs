@@ -324,15 +324,16 @@ pub const LEDGER_HELPER_WHERE: &str = "running in its own tab";
 /// A ledger worker's row (t-69472): what its parent can know of it — the
 /// helper, its model, how long it has run, and where its work is. Its tool
 /// calls and its words are in its own tab, so the row counts and quotes none.
-/// A last stop the ledger recorded ([`ledger_stop`]) stands before where.
+/// A last stop the ledger recorded ([`ledger_stop`]) stands right after the
+/// helper: a row cut at a narrow pane's edge keeps it (review t-147804, 15).
 #[must_use]
 pub fn ledger_helper(label: &str, model: Option<&str>, elapsed: Duration, stop: Option<&str>) -> String {
     let mut parts: Vec<String> = vec![label.to_string()];
+    parts.extend(stop.map(str::to_string));
     if let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) {
         parts.push(model.to_string());
     }
     parts.push(fmt_elapsed_compact(elapsed.as_secs()));
-    parts.extend(stop.map(str::to_string));
     parts.push(LEDGER_HELPER_WHERE.to_string());
     parts.join(core_types::helper_run::FACT_SEPARATOR)
 }

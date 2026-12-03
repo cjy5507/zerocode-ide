@@ -1099,7 +1099,14 @@ impl ToolGroup {
                     ToolKind::WebSearch { detail } => (super::strings::TOOL_SEARCH, plain_text(&web_search_target(detail)), StepKind::Search, None),
                     ToolKind::WebFetch { url } => (super::strings::TOOL_FETCH, super::strings::address_shown(url).to_string(), StepKind::Fetch, None),
                     ToolKind::Call { name, detail } => return running_step_row(spinner.clone(), &super::strings::mcp_name_shown(name), detail, StepKind::Other, None, width),
-                    ToolKind::Advisor { model } => return running_step_row(spinner.clone(), core_types::tool_names::ADVISOR, model.as_deref().unwrap_or_default(), StepKind::Other, Some(super::strings::ADVISOR_READING), width),
+                    ToolKind::Advisor { model } => {
+                        // The model first, as on the full row (review t-147804, 15).
+                        let model = model.as_deref().unwrap_or_default();
+                        let called = running_step_row(spinner.clone(), core_types::tool_names::ADVISOR, model, StepKind::Other, None, width);
+                        let room = width.saturating_sub(called.width() + super::turns::RESULT_GAP.len());
+                        let note = Line::from_text(super::strings::ADVISOR_READING.to_string()).truncated(room).plain();
+                        return running_step_row(spinner.clone(), core_types::tool_names::ADVISOR, model, StepKind::Other, Some(&note).filter(|note| !note.is_empty()).map(String::as_str), width);
+                    }
                     ToolKind::Spawn { .. } | ToolKind::Plan(_) | ToolKind::AgentResult { .. } => unreachable!("specialized cell"),
                 };
                 running_step_row(spinner.clone(), verb, &target, kind, note.as_deref(), width)
@@ -1762,7 +1769,13 @@ impl ToolGroup {
     fn advisor_lines(&self, call: &ToolCall, model: Option<&str>, width: usize, elapsed: Duration) -> Vec<Line> {
         let target = model.map(|model| vec![Span::raw(model.to_string())]).unwrap_or_default();
         let result = match call.done.as_ref() {
-            None => vec![Span::dim(super::strings::ADVISOR_READING)],
+            // The model first: on a narrow pane the words that say it reads
+            // give way before it does (review t-147804, 15).
+            None => {
+                let called = model.map_or(0, |model| super::ansi::str_width(model) + CALL_CLOSE.len());
+                let room = target_budget(core_types::tool_names::ADVISOR, &[], width).saturating_sub(called + 1);
+                Line::new(vec![Span::dim(super::strings::ADVISOR_READING)]).truncated(room).spans
+            }
             Some(done) if !done.ok => failure_result(done),
             Some(_) => Vec::new(),
         };
@@ -1857,7 +1870,10 @@ impl ToolGroup {
                     .rev()
                     .take(OUTPUT_MAX_ROWS)
                     .rev()
-                    .map(|row| Line::from_text(row.clone()))
+                    // One row each, cut at the edge: a row grown by a
+                    // ledger worker's stop does not fold the cell taller
+                    // (review t-147804, 15).
+                    .map(|row| Line::from_text(row.clone()).truncated(width.saturating_sub(live_row_indent())))
                     .collect();
                 out.extend(prefixed(&rows, width, &Prefix::tool_output(), true));
             }
@@ -2031,6 +2047,12 @@ fn tool_row(glyph: Span, verb: &str, target: Vec<Span>, result: Vec<Span>, width
 
 /// [`tool_row`] with `after` right behind the closing parenthesis, kept whole
 /// while the target gives up its columns (the sidekick, v2 PR 3).
+/// The columns the prefix of a call's output rows takes.
+fn live_row_indent() -> usize {
+    let prefix = Prefix::tool_output();
+    prefix.initial.width().max(prefix.subsequent.width())
+}
+
 fn tool_row_after(glyph: Span, verb: &str, target: Vec<Span>, after: Vec<Span>, result: Vec<Span>, width: usize) -> Line {
     let look = super::style::current();
     let closing = CALL_CLOSE.len();

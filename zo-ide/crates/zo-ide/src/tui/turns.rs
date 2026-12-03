@@ -152,7 +152,7 @@ pub(super) fn running_step_row(spinner: Span, verb: &str, target: &str, kind: St
 
 /// What stands between a call and what it came to, on every row that says
 /// both — a step that names a target and one that does not alike.
-const RESULT_GAP: &str = "  ";
+pub(super) const RESULT_GAP: &str = "  ";
 
 /// A call's row: `lead`, the call — `Verb(target)`, or the verb alone — and
 /// `tail`. The tail is kept before the target is: a target that does not fit
