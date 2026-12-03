@@ -1108,9 +1108,11 @@ build_zo_cross() { # TARGET_DIR LOG SECRET — each triple's zo carries the Goog
       with_oauth_secret "$3" build_zo_release "$1" "$t" >> "$2" 2>&1; crc=$?
       # A triple whose zo lacks the client is a missing triple: publish refuses the manifest whole.
       [ "$crc" = 0 ] && ! carries_oauth_secret "$3" "$1/$t/$ZO_PROFILE/zo" \
-        && { printf 'build-zo cross %s: %s\n' "$t" "$WHY" >> "$2"; rm -f "$1/$t/$ZO_PROFILE/zo"; crc=1; }
+        && { printf 'build-zo cross %s: %s\n' "$t" "$WHY" >> "$2"; crc=1; }
       log "build-zo cross $t rc=$crc"
     fi
+    # A triple that failed leaves no zo: neither publish nor the sha's next run (built_before) takes one an earlier build left.
+    [ "$crc" = 0 ] || rm -f "$1/$t/$ZO_PROFILE/zo"
   done
   return 0
 }
