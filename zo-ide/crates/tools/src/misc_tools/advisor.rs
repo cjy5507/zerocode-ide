@@ -457,6 +457,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two calls of one batch under a limit of one: both read the same
+    /// conversation, and the first is asked while the second is told — each
+    /// counts the calls before it, not its sibling (review t-147804, 7).
+    #[test]
+    fn two_calls_of_one_batch_count_in_the_order_they_run() {
+        let dir = std::env::temp_dir().join(format!("zo-advisor-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let transcript = dir.join("batch.session.jsonl");
+        let mut session = Session::new();
+        let both = ConversationMessage::assistant(
+            ["a1", "a2"]
+                .into_iter()
+                .map(|id| ContentBlock::ToolUse { id: id.to_string(), name: ADVISOR.to_string(), input: "{}".to_string() })
+                .collect(),
+        );
+        for message in [ConversationMessage::user_text("do it"), both] {
+            session.push_message(message).expect("push");
+        }
+        session.save_to_path(&transcript).expect("save");
+        // No model asking: a call that passes the limit stops right after it.
+        let ctx = ToolContext::new();
+        ctx.set_advisor_model(Some(crate::HelperModel { model: "sample/advisor".into(), effort: None }));
+        ctx.set_advisor_max_calls_per_turn(Some(1));
+        ctx.install_fork_source(crate::ForkSource { transcript, system_prompt: vec!["system".into()], tools: Vec::new() });
+        let capped = |result: Result<String, ToolError>| matches!(result, Err(ToolError::Declined(text)) if text == CAP_REACHED);
+        assert!(!capped(run_advisor(&ctx)), "the first of the batch is within the limit");
+        assert!(capped(run_advisor(&ctx)), "the second is past it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_call_carried_by_capability_invoke_is_asked_and_counted() {
         let carried = ConversationMessage::assistant(vec![ContentBlock::ToolUse {

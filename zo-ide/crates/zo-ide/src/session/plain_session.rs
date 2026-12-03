@@ -3669,6 +3669,22 @@ mod tests {
         assert_eq!(advisor(true, None), None, "a teammate or a helper session takes none");
     }
 
+    /// A runtime rebuilt for another model keeps advice as it was, the
+    /// person's limit per turn with it (review t-147804, 7).
+    #[test]
+    fn a_rebuilt_runtime_keeps_the_advice_limit() {
+        let from = tools::ToolContext::new();
+        from.set_helper_model(Some(tools::HelperModel { model: "sample/helper".into(), effort: None }));
+        from.set_advisor_model(Some(tools::HelperModel { model: "sample/advisor".into(), effort: None }));
+        from.set_advisor_offered(true);
+        from.set_advisor_max_calls_per_turn(Some(1));
+        let to = tools::ToolContext::new();
+        super::carry_roles(&from, &to);
+        assert_eq!(to.advisor_max_calls_per_turn(), Some(1), "the limit");
+        assert_eq!((to.helper_model(), to.advisor_model()), (from.helper_model(), from.advisor_model()));
+        assert!(to.advisor_offered());
+    }
+
     /// A new conversation nobody attends — a headless run, or a ledger
     /// worker — takes no saved advisor default: nobody chose it for that run.
     /// Its own `--settings` file's `advisorModel` turns advice on for that
