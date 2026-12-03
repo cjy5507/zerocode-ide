@@ -179,9 +179,6 @@ elif verb == 'check':
         (base/'peeked').write_text('yes')
         listed = [e for e in events if '--types' not in args or e['type'] in args[args.index('--types') + 1].split(',')]
         out = {'messages':[] if kind.startswith('observed_') or kind == 'timeout' else listed, 'deliveryId':'delivery-' + base.name}
-elif verb == 'inbox':  # the run's mail history from a moment on, newest first, read or not
-    assert args[args.index('--address')+1] == 'run:run-1' and int(args[args.index('--since')+1]) > 0, args
-    out = {'messages':list(reversed(events)),'count':len(events),'nextCursor':None}
 elif verb == 'worker-show':  # the window's rest of the worker's lead: since when, or none while it works
     rest = (base/'rest').read_text().strip() if (base/'rest').exists() else '2000'
     out = {'workerId':'w-2','state':'active','idleSinceMs':None if rest == 'none' else int(rest)}
@@ -763,7 +760,7 @@ fn stalled_told(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentCompletion>, 
 /// A watch's memory of stops, as `watch` begins it.
 #[cfg(unix)]
 fn fresh_heard() -> Heard {
-    Heard { since_ms: 1, ..Heard::default() }
+    Heard::default()
 }
 
 /// t-146950 review 3: one silence is told once, whichever letters speak of it (a failed turn,
