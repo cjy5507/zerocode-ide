@@ -761,6 +761,16 @@ fn opening_roles(
     }
 }
 
+/// The roles a runtime rebuilt for another model keeps from the one it
+/// replaces: the helper, and advice — its model, whether the prompt offered
+/// it, and the person's limit per turn (review t-147804, 7).
+fn carry_roles(from: &tools::ToolContext, to: &tools::ToolContext) {
+    to.set_helper_model(from.helper_model());
+    to.set_advisor_model(from.advisor_model());
+    to.set_advisor_offered(from.advisor_offered());
+    to.set_advisor_max_calls_per_turn(from.advisor_max_calls_per_turn());
+}
+
 /// What a launch says of advice for a new conversation (review t-147804, 3):
 /// the `advisorModel` of the run's own `--settings` file — that key alone, for
 /// that run alone — and whether nobody chose the saved default for this run:
@@ -3007,9 +3017,7 @@ impl PlainSession {
             let context = runtime.tool_executor_mut().tool_registry_mut().context();
             context.copy_workspace_checkpoint_state_from(previous_context);
             context.set_inspection_shell(previous_context.inspection_shell());
-            context.set_helper_model(previous_context.helper_model());
-            context.set_advisor_model(previous_context.advisor_model());
-            context.set_advisor_offered(previous_context.advisor_offered());
+            carry_roles(previous_context, context);
             context.set_person_model_pin(previous_context.person_model_pin().as_deref());
         }
         // A gateway that refused zo's recalled memory refuses it under the next

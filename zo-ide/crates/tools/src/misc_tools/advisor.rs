@@ -77,7 +77,11 @@ pub(crate) fn run_advisor(ctx: &ToolContext) -> Result<String, ToolError> {
         .map_err(|error| format!("Cannot read the conversation to advise on: {error}"))?;
     let mut messages: Vec<ConversationMessage> = session.messages.iter().cloned().collect();
     if let Some(cap) = ctx.advisor_max_calls_per_turn() {
-        if calls_this_turn(&messages) > cap as usize {
+        // The calls of one batch read the same conversation, every one of
+        // them still unanswered in it: each counts those before it.
+        let unanswered = unanswered_calls(&messages);
+        let this_one = ctx.next_advisor_call_on(messages.len());
+        if calls_this_turn(&messages).saturating_sub(unanswered) + this_one > cap as usize {
             return Err(ToolError::Declined(CAP_REACHED.to_string()));
         }
     }
@@ -234,17 +238,32 @@ fn calls_this_turn(messages: &[ConversationMessage]) -> usize {
         .count()
 }
 
-/// Answer each call the conversation has not — the caller's own advisor call
-/// with [`ASKED`], any other with [`STILL_RUNNING`] — and then ask.
-fn answer_pending_calls(messages: &mut Vec<ConversationMessage>) {
-    let asks: BTreeSet<String> = messages
+/// The `Advisor` calls the conversation has not answered yet: this one and
+/// any of the same batch.
+fn unanswered_calls(messages: &[ConversationMessage]) -> usize {
+    let asks = advisor_call_ids(messages);
+    super::agent_tools::pending_tool_uses(messages)
+        .into_iter()
+        .filter(|(id, _)| asks.contains(id))
+        .count()
+}
+
+/// The ids of the conversation's `Advisor` calls, by name or carried.
+fn advisor_call_ids(messages: &[ConversationMessage]) -> BTreeSet<String> {
+    messages
         .iter()
         .flat_map(|message| &message.blocks)
         .filter_map(|block| match block {
             ContentBlock::ToolUse { id, name, input } if is_advisor_call(name, input) => Some(id.clone()),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+/// Answer each call the conversation has not — the caller's own advisor call
+/// with [`ASKED`], any other with [`STILL_RUNNING`] — and then ask.
+fn answer_pending_calls(messages: &mut Vec<ConversationMessage>) {
+    let asks = advisor_call_ids(messages);
     for (id, name) in super::agent_tools::pending_tool_uses(messages) {
         let answer = if asks.contains(&id) { ASKED } else { STILL_RUNNING };
         messages.push(ConversationMessage::tool_result(id, name, answer, false));

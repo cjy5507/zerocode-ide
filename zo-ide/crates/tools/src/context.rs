@@ -379,6 +379,10 @@ pub struct ToolContext {
     /// The person's `advisorMaxCallsPerTurn`: past it an `Advisor` call is
     /// told so and the turn goes on. `None` (the default): no limit.
     advisor_max_calls_per_turn: Arc<Mutex<Option<u32>>>,
+    /// The `Advisor` calls run on the conversation as one batch read it: its
+    /// length in messages, and how many have run on it
+    /// ([`Self::next_advisor_call_on`]).
+    advisor_batch: Arc<Mutex<(usize, usize)>>,
     /// Whether this session was built with an advisor model, so its prompt
     /// names `Advisor` and its registry offers it (`ToolSearch`, the tools a
     /// request lists). Decided once when the session is built, like the prompt
@@ -811,6 +815,7 @@ impl ToolContext {
             helper_model: Arc::new(Mutex::new(None)),
             advisor_model: Arc::new(Mutex::new(None)),
             advisor_max_calls_per_turn: Arc::new(Mutex::new(None)),
+            advisor_batch: Arc::default(),
             advisor_offered: Arc::default(),
             active_model_home: Arc::new(Mutex::new(None)),
             active_model_pinned: Arc::new(Mutex::new(false)),
@@ -1267,6 +1272,19 @@ impl ToolContext {
             .advisor_max_calls_per_turn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Count one more `Advisor` call on the conversation as it stood at
+    /// `snapshot` messages, and say which this one is, from 1. The calls of
+    /// one batch all read the conversation as the batch began, so they are
+    /// told apart by the order they run in (review t-147804, 7).
+    pub fn next_advisor_call_on(&self, snapshot: usize) -> usize {
+        let mut batch = self.advisor_batch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if batch.0 != snapshot {
+            *batch = (snapshot, 0);
+        }
+        batch.1 += 1;
+        batch.1
     }
 
     /// Say whether this session was built with an advisor model
