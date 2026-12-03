@@ -225,8 +225,7 @@ function paintCoordinatorDesk(view) {
   const now = Date.now();
   if (now - deskAmbientAt >= DESK.ambientEveryMs) refreshDeskAmbient();
   // 이번 그림이 읽을 에이전트 대화(11-10, shell-board-now.js): 탭 곁의 수와 「지금」의 블록들이 같은 한 벌을 읽는다.
-  // 원장의 런이 없는 창에서는 읽지 않는다 — 그 창의 판은 에이전트 작업 목록 그 자체라 같은 대화가 두 번 선다.
-  boardTalksNow = (deskLedger?.runs?.length ?? 0) > 0 ? boardTalks(view, now) : BOARD_TALKS_NONE;
+  boardTalksNow = boardTalks(view, now);
   paintBoardTabs(view);
   // The schedule tab's one block mounts here, once the tab is written — its one hook
   // (t-67482, shell-board-schedule.js).
@@ -2832,7 +2831,7 @@ function deskHistoryControls(note, view) {
 
 function paintDeskToday(block, now, view) {
   const ledger = deskLedger;
-  if (!ledger || !Array.isArray(ledger.tasks)) return false;
+  if (!Array.isArray(ledger?.tasks) || (ledger.runs?.length === 0 && ledger.tasks.length === 0)) return false;
   writeTextContent(block.firstElementChild, t("board.history.today", "끝난 일"));
   const table = deskTableBlock(block, "board-today", DESK_TODAY_COLUMNS);
   const card = table.parentElement;

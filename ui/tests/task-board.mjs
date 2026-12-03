@@ -61,6 +61,9 @@ export function taskBoardFixture() {
   paneActivities.set("term:103", [{ at: now - 15_000, activity: { verb: "bash", target: "npm run test:window", phase: "started" } }]);
   paneModels.set(102, "gpt-6-astra");
   agentBoardMode = "tasks";
+  // Exercise the complete conversation list, which opens from History in every project.
+  boardNowTab = "history";
+  boardNowChoice.agentsOpen = true;
   taskBoardFilter = "all";
   agentGraphSelectedKey = null;
   boardQuery = "";

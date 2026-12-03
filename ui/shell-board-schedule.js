@@ -89,14 +89,13 @@ const BOARD_SCHEDULE = Object.freeze({
   namedStageSecs: 60,
 });
 
-/* 묶음 넷, 읽는 차례대로. 묶음은 그것을 채울 것이 이 프로젝트에 있을 때만 선다(`needs`): 빌드는 빌드 기록이
- * 하나라도 있을 때, 게이트와 빌드 줄은 이 프로젝트의 작업 폴더에 빌드 줄이 있을 때(`line.found`). */
+/* 묶음 넷, 읽는 차례대로. boardScheduleModel이 이 프로젝트에서 쓸 묶음을 고른다. */
 const BOARD_SCHEDULE_GROUPS = Object.freeze([
-  { id: "builds", key: "board.build.head", word: "빌드", needs: "builds",
+  { id: "builds", key: "board.build.head", word: "빌드",
     tip: { key: "board.schedule.tipBuilds", word: "이 프로젝트의 빌드 기록 — 빌드마다 한 줄" } },
-  { id: "gates", key: "board.schedule.groupGates", word: "게이트", needs: "line",
+  { id: "gates", key: "board.schedule.groupGates", word: "게이트",
     tip: { key: "board.schedule.tipGates", word: "착지 전에 과업들을 묶어 한 번에 도는 결합 시험" } },
-  { id: "line", key: "board.schedule.groupLine", word: "빌드 줄", needs: "line",
+  { id: "line", key: "board.schedule.groupLine", word: "빌드 줄",
     tip: { key: "board.schedule.tipLine", word: "이 컴퓨터에서 무거운 빌드와 시험이 차례로 도는 줄 — 칸마다 한 줄" } },
   { id: "workers", key: "board.schedule.groupWorkers", word: "워커 과업",
     tip: { key: "board.schedule.tipWorkers", word: "워커가 맡은 과업 — 시작부터 넘김·착지까지" } },
@@ -227,14 +226,13 @@ function noteBoardScheduleChoice() {
 }
 
 /* 「일정」 탭의 블록. 데스크의 그림(`paintCoordinatorDesk`)이 탭을 쓴 뒤에 부른다 — 그릇은
- * 표면이 지금 든 탭(`data-board-tab`)이 「일정」이고 원장의 런이 있어 탭이 설 때만
- * 보이고(`data-board-ledger`, `paintBoardTabs`), 그때만 묻고 박자를 돌린다. 탭을 바꾸는
+ * 표면이 지금 든 탭(`data-board-tab`)이 「일정」일 때만 보이고 그때만 묻고 박자를 돌린다. 탭을 바꾸는
  * 손은 상황판의 것이다(`chooseBoardTab`). */
 function paintBoardSchedule(view) {
   const surface = view.querySelector(".task-board-surface");
   const host = surface?.querySelector(".task-board-schedule");
   if (!host) return;
-  const chosen = surface.dataset.boardTab === "schedule" && surface.dataset.boardLedger === "on";
+  const chosen = surface.dataset.boardTab === "schedule";
   // A tab that opens asks at once, with no revision: the range it shows starts now.
   const opening = chosen && host.hidden;
   writeHidden(host, !chosen);
@@ -1281,7 +1279,7 @@ function boardScheduleBoardLines(groups, now, outsideBuild = null) {
         // 빌드 줄에서 도는 일감(11-10): 「도는 빌드 없음」 곁에서 줄의 일감이 도는 것을 말하지 않으면 아무것도 안 도는
         // 판으로 읽혔다.
         lineRunning.length > 0 ? t("board.schedule.boardLine", "빌드 줄 {{count}}개 도는 중", { count: lineRunning.length }) : "",
-        t("board.schedule.boardWaiting", "착지 대기 {{count}}", { count: waiting.length }),
+        stands("workers") ? t("board.schedule.boardWaiting", "착지 대기 {{count}}", { count: waiting.length }) : "",
       ].filter(Boolean).join(" · "),
     },
     lines: [
@@ -1321,7 +1319,11 @@ function boardScheduleModel(answer, tasks, now, choice, loud = false, metrics = 
   const facts = answer?.line ?? {};
   // What this project has to fill a group with: a build run kept, a build line in its workspace folder.
   const outside = boardScheduleOutsideBuild(answer, builds, now);
-  const has = { builds: builds.length > 0 || outside !== null, line: facts.found === true };
+  // A run can have an empty task list. A project without a run has no coordinator rows to report.
+  const hasRun = Array.isArray(tasks);
+  const has = { builds: builds.length > 0 || outside !== null,
+    line: facts.found === true && (hasRun || jobs.length > 0 || facts.paused === true),
+    gates: facts.found === true && hasRun, workers: hasRun };
   const runnerLanes = Array.isArray(facts.runner_lanes) ? facts.runner_lanes : [];
   const stall = boardScheduleStall(facts, runnerLanes);
   const plan = boardScheduleQueuePlan(jobs, runnerLanes, now);
@@ -1408,7 +1410,7 @@ function boardScheduleModel(answer, tasks, now, choice, loud = false, metrics = 
     return {
       id: group.id,
       label: t(group.key, group.word),
-      standing: !group.needs || has[group.needs],
+      standing: has[group.id],
       folded: choice.folded.has(group.id),
       count: heads.length,
       waiting: heads.filter((row) => ["waiting", "held"].includes(row.state)).length,
@@ -2143,7 +2145,8 @@ function paintBoardScheduleHost(host, view, now) {
   boardSchedulePainted.set(host, said);
   // The tick's room is read only when the schedule is drawn again — a look that changes nothing asks no style.
   const metrics = timeline ? { trackPx, tickRoomPx: boardScheduleTickRoom(parts.track) } : null;
-  const model = boardScheduleModel(answer, desk?.tasks, minute, boardScheduleChoice, machine?.load?.loud === true, metrics);
+  const tasks = desk?.runs?.length === 0 ? null : desk?.tasks;
+  const model = boardScheduleModel(answer, tasks, minute, boardScheduleChoice, machine?.load?.loud === true, metrics);
   paintBoardScheduleHead(parts.head, model);
   writeAttribute(host, "data-schedule-zoom", boardScheduleChoice.zoom);
   writeHidden(parts.day, !timeline);

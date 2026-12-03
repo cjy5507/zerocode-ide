@@ -66,9 +66,6 @@ function paintBoardTabs(view) {
   const strip = surface?.querySelector(".board-now-tabs");
   if (!strip) return;
   writeAttribute(surface, "data-board-tab", boardNowTab);
-  // 원장의 런이 하나도 없는 창(코디네이터 없이 에이전트만 쓰는 사람)에는 탭이 나눌 것이
-  // 없다: 탭과 맨 위 문장은 접히고, 에이전트 작업 목록이 예전처럼 판 전체에 선다.
-  writeAttribute(surface, "data-board-ledger", (deskLedger?.runs?.length ?? 0) > 0 ? "on" : "none");
   if (!strip.__wired) {
     strip.__wired = true;
     strip.addEventListener("click", (event) => {
@@ -169,8 +166,7 @@ function boardOwed() {
   return deskOwed(deskLedger) + boardTalksNow.asks.length;
 }
 
-/* 기록 탭의 「에이전트 대화 N」 — 원장 밖 대화의 옛 목록을 그 밑에 접는다(11-08 시안 v3). 원장이 없는 창에서는 CSS가 이
- * 줄을 접고 목록이 판 전체에 선다. */
+/* 기록 탭의 「에이전트 대화 N」 — 전체 대화 목록을 그 밑에 접는다. */
 function paintBoardAgentsFold(view, surface) {
   const fold = surface.querySelector(".task-board-agents-fold");
   if (!fold) return;
@@ -861,7 +857,7 @@ function paintBoardAskFold(row, key, view) {
 
 function paintDeskAsks(block, now, view) {
   const ledger = deskLedger;
-  if (!ledger) return false;
+  if (!ledger && !boardTalksNow.asks.length) return false;
   const head = block.firstElementChild;
   if (!head.firstElementChild) {
     head.append(deskElement("span", "board-desk-head-word"), deskElement("span", "board-desk-head-note"));
@@ -925,9 +921,8 @@ function paintDeskAsks(block, now, view) {
   for (const key of boardNowChoice.answers.keys()) if (!standing.has(key)) boardNowChoice.answers.delete(key);
   const letters = new Set(asks.filter((ask) => ask.letter).map((ask) => ask.letter.id));
   for (const id of deskDrafts.keys()) if (!letters.has(id)) deskDrafts.delete(id);
-  // 조율 런이 없는 예전 판(t-147113 C1)에는 빈 줄이 서지 않는다: 「기다리는 결정은 없습니다」 바로 아래의 목록이
-  // 사람을 기다리는 대화를 「내 확인 필요」로 세운다(12-03 F3). 런이 있는 판의 빈 한 줄(11-10)은 그대로다.
-  return asks.length > 0 || (ledger.runs?.length ?? 0) > 0;
+  // 조율 런 없이 묻는 대화도 없으면 빈 줄은 접고 빌드가 폭을 다 쓴다.
+  return asks.length > 0 || (ledger?.runs?.length ?? 0) > 0;
 }
 
 /* ---- 코디가 검증할 보고 (t-119569) ------------------------------------------
@@ -1338,7 +1333,7 @@ function boardFinishedAt(task) {
 function boardFinishedTodayTasks(ledger, now) {
   const midnight = new Date(now);
   midnight.setHours(0, 0, 0, 0);
-  return (ledger.tasks ?? []).filter((task) => (boardFinishedAt(task) ?? -Infinity) >= midnight.getTime())
+  return (ledger?.tasks ?? []).filter((task) => (boardFinishedAt(task) ?? -Infinity) >= midnight.getTime())
     .sort((a, b) => boardFinishedAt(b) - boardFinishedAt(a));
 }
 
@@ -1440,13 +1435,9 @@ function paintDeskTalks(block, now, view) {
 
 function paintDeskRunning(block, now, view) {
   const ledger = deskLedger;
-  if (!ledger || !Array.isArray(ledger.tasks)) return false;
   const rows = boardRunRows(ledger, now, view);
   const talks = boardTalksNow.live;
   const live = rows.some((row) => row.state !== "done");
-  // 원장의 런이 없는 창에는 이 표가 설 까닭이 없다 — 그 창의 판은 에이전트 작업 목록이다(그 창에서는 대화도 읽지
-  // 않는다, `paintCoordinatorDesk`).
-  if (!live && talks.length === 0 && (ledger.runs?.length ?? 0) === 0) return false;
   const head = block.firstElementChild;
   if (!head.firstElementChild) {
     const legend = deskElement("ul", "board-legend");
