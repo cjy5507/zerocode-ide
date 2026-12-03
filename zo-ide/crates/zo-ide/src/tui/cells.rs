@@ -515,7 +515,10 @@ fn proposed_plan_cell_for_palette(
     for line in body {
         let mut spans = vec![Span::raw("  ")];
         spans.extend(line.spans);
-        out.push(Line::new(spans));
+        // A rule laid out to fill the plan's width keeps saying so.
+        let mut row = Line::new(spans);
+        row.fill = line.fill;
+        out.push(row);
     }
 
     out.push(Line::empty());
