@@ -323,7 +323,12 @@ impl ChannelCore {
             self.screen = Some(screen);
             (drawn, Some(ScreenChange::Opened))
         } else {
-            (drawn, Some(ScreenChange::Updated { resized: after != before }))
+            (
+                drawn,
+                Some(ScreenChange::Updated {
+                    resized: after != before,
+                }),
+            )
         }
     }
 }

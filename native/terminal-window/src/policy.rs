@@ -79,6 +79,20 @@ pub fn verify_no_front_switch(observed_pids: &[u32], setfront_log: &str) -> Resu
     Ok(())
 }
 
+/// The run's check: the window pids come from the `terminal-window pid N` lines
+/// the test and capture runs print; they are held against the `SETFRONT` log.
+pub fn verify_front_logs(run_logs: &str, setfront_log: &str) -> Result<(), String> {
+    let pids: Vec<u32> = run_logs
+        .lines()
+        .filter_map(|line| {
+            let rest = line.split("terminal-window pid ").nth(1)?;
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        })
+        .collect();
+    verify_no_front_switch(&pids, setfront_log)
+}
+
 fn contains_pid_token(line: &str, pid: u32) -> bool {
     let needle = pid.to_string();
     let bytes = line.as_bytes();
@@ -229,6 +243,14 @@ mod tests {
         assert!(check_prohibited_state(true, false, Some(0)).is_err());
         assert!(check_prohibited_state(true, false, Some(1)).is_err());
         assert!(check_prohibited_state(true, false, None).is_err());
+    }
+
+    #[test]
+    fn front_log_check_reads_pids_from_run_logs_and_fails_on_none() {
+        assert!(verify_front_logs("no pid line here\n", "").is_err());
+        assert!(verify_front_logs("terminal-window pid 42\n", "").is_ok());
+        assert!(verify_front_logs("terminal-window pid 42\n", "x SETFRONT pid=42 y\n").is_err());
+        assert!(verify_front_logs("terminal-window pid 42\n", "x SETFRONT pid=420 y\n").is_ok());
     }
 
     #[test]

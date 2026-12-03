@@ -293,7 +293,8 @@ mod tests {
             serde_json::from_str(include_str!("../tests/fixtures/dom-theme.json")).unwrap();
         assert!(Theme::from_look(&valid).is_ok());
 
-        let cases: &[(&str, fn(&mut Value))] = &[
+        type Mutate = fn(&mut Value);
+        let cases: &[(&str, Mutate)] = &[
             ("zero cell width", |v| v["cell"]["width"] = 0.0.into()),
             ("negative cell height", |v| v["cell"]["height"] = (-4.0).into()),
             ("oversized cell width", |v| v["cell"]["width"] = 1000.0.into()),
