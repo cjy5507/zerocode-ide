@@ -1857,9 +1857,10 @@ fn close_unfinished_inline_spans(pending: &str) -> std::borrow::Cow<'_, str> {
 
 /// Whether `text` (after trimming outer whitespace) consists solely of raw
 /// markdown opener/rule marks (`` ` ``, `~`, or `-*_=` with whitespace) so an
-/// unfinished line should wait for real content before drawing.
+/// unfinished line should wait for real content before drawing. A quote's
+/// `>` marks are no content either: `> ---` waits as `---` does.
 fn is_bare_markup(text: &str) -> bool {
-    let trimmed = text.trim();
+    let trimmed = text.trim().trim_start_matches(|ch: char| ch == '>' || ch.is_whitespace());
     if trimmed.is_empty() {
         return false;
     }
