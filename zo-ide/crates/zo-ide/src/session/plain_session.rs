@@ -738,21 +738,47 @@ fn opening_selection(sources: &SelectionSources<'_>) -> OpeningSelection {
 /// The helper and advisor models a conversation opens on. A reopened one has
 /// its own, like its model — none where its record names none, so advice
 /// turned off for this chat only stays off, and a default saved since is not
-/// this conversation's. A new one takes the saved defaults. A `child` — a
-/// teammate or a helper session — runs on what its parent gave it, so it
-/// takes neither.
+/// this conversation's. A new one takes the saved defaults — the advisor as
+/// its launch says ([`LaunchAdvice`]). A `child` — a teammate or a helper
+/// session — runs on what its parent gave it, so it takes neither.
 fn opening_roles(
     child: bool,
     resumed: bool,
     recorded: Option<&crate::resume::SessionSelection>,
     preferences: &crate::preferences::Preferences,
+    launch: &LaunchAdvice,
 ) -> (Option<tools::HelperModel>, Option<tools::HelperModel>) {
     if child {
         (None, None)
     } else if resumed {
         recorded.map_or((None, None), |record| (record.helper.clone(), record.advisor.clone()))
     } else {
-        (preferences.helper_model.clone(), preferences.advisor_model.clone())
+        let advisor = launch
+            .settings
+            .clone()
+            .or_else(|| if launch.unattended { None } else { preferences.advisor_model.clone() });
+        (preferences.helper_model.clone(), advisor)
+    }
+}
+
+/// What a launch says of advice for a new conversation (review t-147804, 3):
+/// the `advisorModel` of the run's own `--settings` file — that key alone, for
+/// that run alone — and whether nobody chose the saved default for this run:
+/// one nobody attends (`headless`), or a ledger worker
+/// ([`crate::line_cli::WORKER_VAR`]). Advice there costs and sends the
+/// conversation to another model with nobody watching.
+#[derive(Debug, Default)]
+struct LaunchAdvice {
+    settings: Option<tools::HelperModel>,
+    unattended: bool,
+}
+
+impl LaunchAdvice {
+    fn read(headless: bool, settings_file: Option<&Path>, ledger_worker: bool) -> Self {
+        Self {
+            settings: settings_file.and_then(|file| crate::preferences::load_from_path(file).advisor_model),
+            unattended: headless || ledger_worker,
+        }
     }
 }
 
@@ -959,11 +985,17 @@ impl PlainSession {
         } else {
             SelectionScope::NewSessions
         };
+        let launch_advice = LaunchAdvice::read(
+            options.headless,
+            runtime::ConfigLoader::cli_settings_file().as_deref(),
+            std::env::var(crate::line_cli::WORKER_VAR).is_ok_and(|worker| !worker.trim().is_empty()),
+        );
         let (helper, advisor) = opening_roles(
             options.parent_registry.is_some() || options.teammate_harness.is_some(),
             resumed,
             recorded_selection.as_ref(),
             &persisted_preferences,
+            &launch_advice,
         );
         let mut record = selection_record(opening.model_selection, &opening.model, Some(opening.effort));
         record.helper.clone_from(&helper);

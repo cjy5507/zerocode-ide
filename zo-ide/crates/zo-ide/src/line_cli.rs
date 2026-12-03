@@ -353,10 +353,13 @@ fn salt(now: i64) -> u32 {
     std::process::id() ^ u32::try_from(now & 0xffff).unwrap_or(0) ^ MADE.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The variable the ledger names its worker in, in the worker's process.
+pub(crate) const WORKER_VAR: &str = "ZEROCODE_WORKER";
+
 /// Who acts: the worker or run the ledger named in this process's
 /// environment, else the person.
 fn who_asks() -> String {
-    ["ZEROCODE_WORKER", "ZEROCODE_RUN"]
+    [WORKER_VAR, "ZEROCODE_RUN"]
         .iter()
         .find_map(|name| std::env::var(name).ok().filter(|value| !value.trim().is_empty()))
         .unwrap_or_else(|| "person".to_owned())
