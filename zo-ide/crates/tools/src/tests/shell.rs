@@ -701,7 +701,6 @@ fn bash_tool_ignores_model_sandbox_override_arguments() {
     let _guard = env_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    crate::show_headless_core_tools(None);
 
     let bash_spec = crate::mvp_tool_specs()
         .iter()

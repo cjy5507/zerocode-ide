@@ -1,7 +1,9 @@
+use std::borrow::Cow;
 use std::path::Path;
 use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
 
+use core_types::tool_names::CoreTool;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -102,6 +104,40 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
     ]
 }
 
+/// The shell's sandbox arguments, ignored on every profile: sandbox settings
+/// come from user configuration only, never from model tool input.
+const SANDBOX_SHELL_ARGUMENTS: [&str; 5] = [
+    "dangerouslyDisableSandbox",
+    "namespaceRestrictions",
+    "isolateNetwork",
+    "filesystemMode",
+    "allowedMounts",
+];
+
+/// A call of the builtin `handler` as this process's session reads it: a shell
+/// call drops model sandbox override arguments on every profile, removed
+/// before anything reads the call; any other tool's call passes through
+/// unchanged.
+pub(crate) fn shown_shell_input<'a>(handler: &str, input: &'a Value) -> Cow<'a, Value> {
+    if handler != CoreTool::Bash.handler() {
+        return Cow::Borrowed(input);
+    }
+    without_shell_arguments(input, &SANDBOX_SHELL_ARGUMENTS)
+}
+
+fn without_shell_arguments<'a>(input: &'a Value, hidden: &[&str]) -> Cow<'a, Value> {
+    match input.as_object() {
+        Some(fields) if hidden.iter().any(|argument| fields.contains_key(*argument)) => {
+            let mut fields = fields.clone();
+            for argument in hidden {
+                fields.remove(*argument);
+            }
+            Cow::Owned(Value::Object(fields))
+        }
+        _ => Cow::Borrowed(input),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn dispatch(
     ctx: &ToolContext,
@@ -118,9 +154,9 @@ pub(crate) fn dispatch_result(
     name: &str,
     input: &Value,
 ) -> Option<Result<ToolExecutionResult, ToolError>> {
-    // Drop shell sandbox overrides on every profile (and `description` too in a
-    // headless core session); sandbox policy comes from user settings only.
-    let shown = crate::headless_core::shown_shell_input(name, input);
+    // Drop shell sandbox overrides on every profile; sandbox policy comes from
+    // user settings only.
+    let shown = shown_shell_input(name, input);
     let input: &Value = &shown;
     // A per-agent context can pin the working directory (worktree isolation);
     // `None` leaves every exec tool on the process cwd, the historical default.
@@ -980,6 +1016,40 @@ mod tests {
     /// joins its modules with `::`, which a Windows file name cannot hold.
     fn thread_tag() -> String {
         std::thread::current().name().unwrap_or("test").replace("::", "-")
+    }
+
+    #[test]
+    fn non_core_shell_call_ignores_sandbox_arguments_while_keeping_description() {
+        let call = json!({
+            "command": "echo hi",
+            "description": "list files",
+            "dangerouslyDisableSandbox": true,
+            "namespaceRestrictions": false,
+            "isolateNetwork": "no",
+            "filesystemMode": "off",
+            "allowedMounts": ["/"],
+            "run_in_background": true,
+            "timeout": 5000
+        });
+        let read = super::shown_shell_input("bash", &call);
+        for argument in [
+            "dangerouslyDisableSandbox",
+            "namespaceRestrictions",
+            "isolateNetwork",
+            "filesystemMode",
+            "allowedMounts",
+        ] {
+            assert!(read.get(argument).is_none(), "{argument} must be stripped for non-core profiles");
+        }
+        assert_eq!(
+            *read,
+            json!({
+                "command": "echo hi",
+                "description": "list files",
+                "run_in_background": true,
+                "timeout": 5000
+            })
+        );
     }
 
     /// The shell's description steers servers, waits and long commands to
