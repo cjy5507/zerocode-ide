@@ -92,12 +92,12 @@ impl Screen {
     /// positive, down when negative) with blanks over what they exposed; then
     /// the named rows are overwritten. A frame refused leaves the screen as it
     /// was.
+    ///
+    /// Frames carrying OSC 7788 fold metadata (`delta.folds` / `row.fold`) are
+    /// applied as sent by `zerocode-pty` rather than refused: refusing them
+    /// leaves stale rows on screen and blocks resync snapshots while the fold
+    /// table is non-empty.
     pub fn apply(&mut self, delta: &GridDelta) -> Result<(), Unsupported> {
-        if !delta.folds.is_empty() || delta.rows.iter().any(|row| row.fold.is_some()) {
-            return Err(Unsupported(
-                "folds (OSC 7788 regions): the page hides and shows rows for them; this window does not yet".into(),
-            ));
-        }
         let (rows, cols) = delta.size;
         if delta.full {
             validate_size(rows, cols)?;

@@ -228,6 +228,7 @@ impl ChannelCore {
             if let Err(why) = screen.borrow_mut().apply(frame) {
                 eprintln!("terminal-window: a frame was not drawn: {}", why.0);
                 drawn = false;
+                break;
             }
         }
         let after = {
