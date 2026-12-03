@@ -280,4 +280,36 @@ mod tests {
             "{ink:?} is not the nearest"
         );
     }
+
+    #[test]
+    fn readable_and_nearest_caches_stay_bounded_under_varying_rgb_output() {
+        let mut lift = Legibility::new(grey_palette(), Some([10.0; 3]));
+        for i in 0..10_000usize {
+            let r = (i & 0xff) as u8;
+            let g = ((i >> 8) & 0xff) as u8;
+            let b = ((i * 7) & 0xff) as u8;
+            let _ = lift.readable(Asked::Rgb([r, g, b]), None);
+            let _ = lift.nearest_readable_index([f64::from(r), f64::from(g), f64::from(b)], None);
+        }
+        assert!(
+            lift.readable.len() <= 4096,
+            "readable cache grew unbounded: {}",
+            lift.readable.len()
+        );
+        assert!(
+            lift.nearest.len() <= 4096,
+            "nearest cache grew unbounded: {}",
+            lift.nearest.len()
+        );
+
+        let mut fresh = Legibility::new(grey_palette(), Some([10.0; 3]));
+        assert_eq!(
+            lift.readable(Asked::Rgb([20, 20, 60]), None),
+            fresh.readable(Asked::Rgb([20, 20, 60]), None)
+        );
+        assert_eq!(
+            lift.nearest_readable_index([120.0, 120.0, 120.0], None),
+            fresh.nearest_readable_index([120.0, 120.0, 120.0], None)
+        );
+    }
 }
