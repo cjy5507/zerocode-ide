@@ -701,6 +701,60 @@ fn a_worker_the_restart_lost_names_no_closed_tab() {
     assert!(!failure.contains("worker-read") && !failure.contains("closing the worker's tab"), "{failure}");
 }
 
+/// t-146950 (and its review): which of the window's letters say this attempt's worker stopped
+/// before it reported, a line each. The stall seat's readings are told only for a silence the
+/// worker does not leave by itself; the notices that also come to healthy workers (a pane gone
+/// still, a worker waiting on mail, a quota lifted) and a closed silence's summary are not.
+#[test]
+fn only_a_stop_the_worker_does_not_leave_by_itself_says_it_stopped() {
+    let letter = |kind: &str, mut body: Value| { body["workerId"] = json!("w-2"); json!({"type":kind,"source":"ledger","dispatchId":"dp-3","body":body.to_string()}) };
+    let judged = |cause: &str| letter("went_quiet", json!({"reason":"judged","cause":cause,"stalledSinceMs":1000,"notification":true}));
+    for (cause, told) in [("finished_without_report", true), ("auth_failure", true), ("quota_wall", true), ("classifier_decline", true),
+        ("waiting_on_own_cli_question", true), ("long_running_tool", false), ("human_took_over", false), ("transient_api_error", false), ("unknown", false)] {
+        let said = stop_news(&judged(cause), &seat());
+        assert_eq!(said.is_some(), told, "{cause}: {said:?}");
+        if let Some((kind, words, after)) = said { assert_eq!((kind, after), ("went_quiet", None)); assert!(words.contains(cause), "{words}"); }
+    }
+    for (body, why) in [
+        (json!({"reason":"stalled","stalledSinceMs":1000,"notification":true}), "a pane gone still, as a worker waiting on its build job is"),
+        (json!({"reason":"waiting_on_mail","notification":true}), "a worker waiting on mail"),
+        (json!({"reason":"unread_mail","notification":true}), "a worker with unread mail"),
+        (json!({"reason":"quota_lifted","notification":true}), "a quota lifted"),
+        (json!({"episodeClosedBy":"status","notification":true}), "a closed silence's summary"),
+        (json!({"turnEndedMs":1000,"notification":false}), "a per-turn row"),
+        (json!({"reason":"never_spoke"}), "a worker that never spoke"),
+    ] {
+        assert_eq!(stop_news(&letter("went_quiet", body), &seat()), None, "{why}");
+    }
+    assert_eq!(stop_news(&letter("turn_failed", json!({"error":"overloaded"})), &seat()).map(|(kind, _, after)| (kind, after)), Some(("turn_failed", None)));
+    assert_eq!(stop_news(&letter("resumed", json!({"attempt":1,"status":"submitted"})), &seat()), None, "a continuation before the last");
+    let went_in = stop_news(&letter("resumed", json!({"attempt":3,"status":"submitted","typed":true,"settledMs":1500,"ceilingReached":true})), &seat()).unwrap();
+    assert_eq!((went_in.0, went_in.2), ("resume_ceiling", Some(1500)), "a last continuation that went in stands only after a rest past it");
+    assert!(went_in.1.contains("stopped again after the window typed its last automatic continuation"), "{}", went_in.1);
+    for (typed, clause) in [(true, true), (false, false)] {
+        let lost = stop_news(&letter("resumed", json!({"attempt":3,"status":"not_submitted","typed":typed,"ceilingReached":true})), &seat()).unwrap();
+        assert_eq!((lost.0, lost.2), ("resume_ceiling", None));
+        assert!(lost.1.contains("last automatic continuation did not go in"), "{}", lost.1);
+        assert_eq!(lost.1.contains("may sit in the worker's composer"), clause, "{}", lost.1);
+    }
+    let mut another = letter("turn_failed", json!({}));
+    another["dispatchId"] = json!("dp-9");
+    assert_eq!(stop_news(&another, &seat()), None, "another attempt");
+    let mut own_word = letter("turn_failed", json!({}));
+    own_word["source"] = json!("agent");
+    assert_eq!(stop_news(&own_word, &seat()), None, "a letter not the ledger's");
+    assert_eq!(stop_news(&json!({"type":"turn_failed","source":"ledger","dispatchId":"dp-3","body":json!({"workerId":"w-9"}).to_string()}), &seat()), None, "another worker");
+}
+
+/// A running manifest of a launch this process holds, for a stop to be written on.
+#[cfg(unix)]
+fn running_manifest(root: &std::path::Path) -> AgentOutput {
+    let mut input: AgentInput = serde_json::from_value(json!({"description":"survey fixture","prompt":"report the fixture","subagent_type":"general-purpose"})).unwrap();
+    input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-stalled", &root.join("store")));
+    super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, |_job| Ok(()), None, None, None)
+        .unwrap_or_else(|failure| panic!("{failure}"))
+}
+
 /// The stalled notices the channel holds for `agent_id`, in the order they were told: status
 /// `stalled` under the `#stalled` suffix, the wire the main's pump reads.
 #[cfg(unix)]
@@ -709,6 +763,80 @@ fn stalled_told(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentCompletion>, 
         .filter(|told| told.status == "stalled" && told.agent_id == format!("{agent_id}#stalled"))
         .map(|told| told.error.unwrap_or_default())
         .collect()
+}
+
+/// A watch's memory of stops, as `watch` begins it.
+#[cfg(unix)]
+fn fresh_heard() -> Heard {
+    Heard { since_ms: 1, ..Heard::default() }
+}
+
+/// t-146950 review 3: one silence is told once, whichever letters speak of it (a failed turn,
+/// a lost last continuation, the stall seat's reading), and the newest of them is the one told;
+/// a stop the worker has already left is not told, and a new stop in a new silence is. The
+/// manifest keeps the latest stop, and no letter is acknowledged.
+#[cfg(unix)]
+#[test]
+fn a_silence_is_told_once_and_a_new_one_after_the_worker_worked_again() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir().unwrap();
+    let client = fake_door(root.path(), "stalled", true);
+    let manifest = running_manifest(root.path());
+    let mut rx = super::super::register_agent_completion_channel();
+    super::super::mark_background_agent(manifest.agent_id.clone());
+    let mut heard = fresh_heard();
+    let mut look = |rest: &str, more: Option<&str>| {
+        std::fs::write(root.path().join("rest"), rest).unwrap();
+        if let Some(more) = more { std::fs::write(root.path().join(more), "yes").unwrap(); }
+        for _ in 0..2 { heed_stops(&client, &seat(), &manifest, &mut heard); }
+        stalled_told(&mut rx, &manifest.agent_id)
+    };
+    let first = look("2000", None);
+    let stored = stored_manifest(&manifest);
+    // It works again, and the letter of a failed turn it has already left behind comes: nothing to tell, then or later.
+    let while_working = look("none", Some("more"));
+    let left_behind = look("3000", None);
+    // A new failed turn in a new silence is told.
+    let new_rest = look("4000", Some("again"));
+    super::super::clear_agent_completion_channel_for_tests();
+    super::super::clear_background_agent(&manifest.agent_id);
+    assert_eq!(first.len(), 1, "{first:#?}");
+    assert!(first[0].starts_with("went quiet without reporting, and the window read its silence as finished_without_report"), "{first:#?}");
+    assert!(first[0].contains("Read its screen before you decide: `zerocode-orc worker-read --worker w-2 --run run-1`"), "{}", first[0]);
+    assert!(first[0].contains("SendMessage") && first[0].contains("StopAgent") && first[0].contains("ask the person"), "{}", first[0]);
+    assert_eq!(stored["status"], "running", "{stored}");
+    assert_eq!(stored["ledgerStop"], json!({"kind":"went_quiet","atMs":1007}), "{stored}");
+    assert!(while_working.is_empty(), "{while_working:#?}");
+    assert!(left_behind.is_empty(), "{left_behind:#?}");
+    assert_eq!(new_rest.len(), 1, "{new_rest:#?}");
+    assert!(new_rest[0].starts_with("ended a turn on an error its CLI named"), "{new_rest:#?}");
+    let calls = std::fs::read_to_string(root.path().join("argv.jsonl")).unwrap();
+    assert!(calls.lines().all(|call| !call.contains("--ack")), "a stop letter was acknowledged: {calls}");
+}
+
+/// t-146950: a main model blocked on the `Agent` call cannot read a notice, so none is told
+/// while it waits; the manifest has the stop for the screen at once, and the stop is told
+/// once the call is in the background.
+#[cfg(unix)]
+#[test]
+fn a_stop_waits_for_the_main_model_to_stop_waiting_on_the_call() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir().unwrap();
+    let client = fake_door(root.path(), "stalled", true);
+    let manifest = running_manifest(root.path());
+    let mut rx = super::super::register_agent_completion_channel();
+    let mut heard = fresh_heard();
+    heed_stops(&client, &seat(), &manifest, &mut heard);
+    let while_blocked = stalled_told(&mut rx, &manifest.agent_id);
+    let stored = stored_manifest(&manifest);
+    super::super::mark_background_agent(manifest.agent_id.clone());
+    heed_stops(&client, &seat(), &manifest, &mut heard);
+    let in_background = stalled_told(&mut rx, &manifest.agent_id);
+    super::super::clear_agent_completion_channel_for_tests();
+    super::super::clear_background_agent(&manifest.agent_id);
+    assert!(while_blocked.is_empty(), "{while_blocked:#?}");
+    assert_eq!(stored["ledgerStop"]["kind"], "went_quiet", "{stored}");
+    assert_eq!(in_background.len(), 1, "{in_background:#?}");
 }
 
 /// t-146950: the watch tells the main model of a stopped worker once while it runs, reading its
