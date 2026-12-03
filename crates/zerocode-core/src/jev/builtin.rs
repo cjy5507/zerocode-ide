@@ -526,7 +526,6 @@ mod tests {
             "summon",
             "summon_difficulty",
             "summon_model",
-            "model_tiers",
             "effort",
             "step_effort",
             "compaction",
@@ -551,6 +550,7 @@ mod tests {
             ("browser_read", "jevBrowserRead"),
             ("judgment_cache", "jevJudgmentCache"),
             ("mail_triage", "jevMailTriage"),
+            ("model_tiers", "jevModelTiers"),
         ];
         let deleted: serde_json::Map<String, Value> = ids
             .iter()

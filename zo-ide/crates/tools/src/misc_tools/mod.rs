@@ -49,7 +49,6 @@ pub use smart_router::{
     PatchReviewLabelRow, PatchReviewRow, JEV_PATCH_REVIEW_SETTING, PATCH_REVIEW_DEADLINE,
     PATCH_REVIEW_FILE, PATCH_REVIEW_OUTCOME_ANSWERED,
 };
-pub use smart_router::{tier_judgment_for, tier_judgment_path, tier_seat_mode, TierRow, TIER_JUDGMENT_FILE};
 pub use smart_router::{
     file_pick_path, jev_file_pick_mode_from, note_file_pick_turn, FilePickJudge,
     FilePickLabelRow, FilePickRow, FILE_PICK_FILE,

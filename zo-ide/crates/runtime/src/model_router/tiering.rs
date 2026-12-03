@@ -7,12 +7,10 @@
 //! easy work, easy work on the least capable model that is still current. A
 //! provider with one current implementer below its top leaves the hard work
 //! to the top, so no provider's hard work lands on its only light model.
-//! Nothing here names a model. A model's place comes from one of two
-//! sources: the Jev seat's judgment of the provider's lineup, read off the
-//! catalog facts and the recorded outcomes ([`super::tier_judgment`]), or —
-//! where no judgment stands — one rule over the catalog's own facts
-//! ([`FactRule`]): the provider's declared class, then the list price,
-//! then the context window, then the release order, then the effort ceiling.
+//! Nothing here names a model. A model's place comes from one rule over the
+//! catalog's own facts ([`FactRule`]): the provider's declared class, then
+//! the list price, then the context window, then the release order, then the
+//! effort ceiling.
 //! A model shipped tomorrow lands in its band without an edit, and two
 //! providers' second-best models are peers because they are each second, not
 //! because a list says so (t-45961: the rule read a marketing label before,
@@ -23,7 +21,6 @@ use std::collections::BTreeSet;
 
 use super::inventory::{ModelDescriptor, RELEASE_RANKS_PER_MAJOR};
 use super::policy::{ModelCapability, ModelStatus, ModelTier};
-use super::tier_judgment::{judged_order, TierJudgment, TierSource};
 
 #[cfg(test)]
 mod tests;
@@ -94,12 +91,6 @@ pub struct ModelTierAssignment {
     pub rank: usize,
     pub band: ModelBand,
     pub rungs: BTreeSet<ImplRung>,
-    /// Who placed it: the Jev seat's judgment, the fact rule, or the facts
-    /// for a model that arrived after its provider's judgment.
-    pub source: TierSource,
-    /// How sure the judgment was, in thousandths; `None` when no judgment
-    /// placed it.
-    pub confidence_permille: Option<u16>,
     /// For a [`ModelBand::Superseded`] release, the newer release of its own
     /// line that stands in its place (`claude-fable-5` → `claude-fable-5-1`)
     /// — what a session still running the older one is moved to (t-46882).
@@ -124,16 +115,6 @@ const CLASS_UNDECLARED: u8 = 1;
 /// A provider's fast, affordable model.
 const CLASS_FAST: u8 = 0;
 
-/// The word the tier seat's state names a class by ([`class_rank`]).
-pub(super) fn class_word(model: &ModelDescriptor) -> &'static str {
-    match class_rank(model) {
-        CLASS_FRONTIER => "frontier",
-        CLASS_BALANCED => "balanced",
-        CLASS_FAST => "fast",
-        _ => "undeclared",
-    }
-}
-
 fn class_rank(model: &ModelDescriptor) -> u8 {
     if model.has_tier(ModelTier::Deep) {
         CLASS_FRONTIER
@@ -146,8 +127,8 @@ fn class_rank(model: &ModelDescriptor) -> u8 {
     }
 }
 
-/// The fact rule: the capability order within one provider's lineup when no
-/// judgment stands, compared most capable first. Each term is a catalog
+/// The fact rule: the capability order within one provider's lineup,
+/// compared most capable first. Each term is a catalog
 /// fact, and an earlier term always outweighs every later one:
 ///
 /// 1. the declared class ([`class_rank`]);
@@ -225,17 +206,6 @@ pub(super) fn same_line(left: &ModelDescriptor, right: &ModelDescriptor) -> bool
 /// descriptors.
 #[must_use]
 pub fn classify_model_tiers(models: &[ModelDescriptor]) -> Vec<ModelTierAssignment> {
-    classify_model_tiers_with(models, None)
-}
-
-/// [`classify_model_tiers`] with a judgment applied to every provider it
-/// covers ([`super::tier_judgment::judged_order`]); `None` is the fact rule
-/// throughout.
-#[must_use]
-pub(super) fn classify_model_tiers_with(
-    models: &[ModelDescriptor],
-    judgment: Option<&TierJudgment>,
-) -> Vec<ModelTierAssignment> {
     let mut providers: Vec<&str> = Vec::new();
     for model in models.iter().filter(|model| usable(model)) {
         if !providers.contains(&model.provider()) {
@@ -266,8 +236,6 @@ pub(super) fn classify_model_tiers_with(
             }
         }
         ordered.sort_by_key(|model| std::cmp::Reverse(rule.key(model)));
-        let placed = judged_order(ordered, &rule, judgment);
-        let ordered: Vec<&ModelDescriptor> = placed.iter().map(|place| place.model).collect();
         let top_is_deep = ordered.first().is_some_and(|best| best.has_tier(ModelTier::Deep));
         let bands: Vec<ModelBand> = ordered
             .iter()
@@ -279,15 +247,13 @@ pub(super) fn classify_model_tiers_with(
             })
             .collect();
         let rungs = implementation_rungs(&ordered, &bands);
-        for ((rank, place), (band, rungs)) in placed.iter().enumerate().zip(bands.into_iter().zip(rungs)) {
+        for ((rank, model), (band, rungs)) in ordered.iter().enumerate().zip(bands.into_iter().zip(rungs)) {
             assignments.push(ModelTierAssignment {
-                id: place.model.id().to_string(),
+                id: model.id().to_string(),
                 provider: provider.to_string(),
                 rank: rank + 1,
                 band,
                 rungs,
-                source: place.source,
-                confidence_permille: place.confidence_permille,
                 successor: None,
             });
         }
@@ -306,8 +272,6 @@ pub(super) fn classify_model_tiers_with(
                 rank: ordered.len() + 1,
                 band: ModelBand::Superseded,
                 rungs: BTreeSet::new(),
-                source: TierSource::FactRule,
-                confidence_permille: None,
                 successor,
             });
         }

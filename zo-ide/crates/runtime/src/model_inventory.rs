@@ -57,9 +57,7 @@ pub fn tier_assignments_of(
     crate::model_router::classify_model_tiers(&tier_descriptors_of(models))
 }
 
-/// The descriptors [`tier_assignments_of`] classifies, one per listed id —
-/// what the tier seat (t-45961) reads the facts of before the classifier
-/// applies its judgment.
+/// The descriptors [`tier_assignments_of`] classifies, one per listed id.
 #[must_use]
 pub fn tier_descriptors_of(models: &[(ProviderKind, &str)]) -> Vec<ModelDescriptor> {
     let mut named = std::collections::HashSet::new();

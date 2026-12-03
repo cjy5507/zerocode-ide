@@ -7,7 +7,6 @@
 
 use super::*;
 use crate::model_router::policy::{EffortCeiling, ModelCapability, ModelTier, TiersProvenance};
-use crate::model_router::tier_judgment::{classify_model_tiers_judged, JudgedPlace, TierJudgment};
 use crate::model_router::{ModelInventory, ModelSource};
 
 const FRONTIER: [ModelTier; 2] = [ModelTier::Deep, ModelTier::Strong];
@@ -84,7 +83,7 @@ fn a_point_release_ages_nobody_and_a_new_generation_does() {
     assert!(rungs(&tiers, "c").is_empty(), "a past generation serves no rung: {tiers:?}");
 }
 
-/// The one rule that stands when no judgment does: declared class, then the
+/// The one rule that places a lineup: declared class, then the
 /// list price, then the context window, then the release order, then the
 /// effort ceiling. Each provider below is a pair that differs in one fact
 /// and loses in every later one, and the weaker model is listed first so a
@@ -167,78 +166,6 @@ fn the_inventory_stamps_the_fact_order() {
     assert_eq!(inventory.find("b").map(ModelDescriptor::band), Some(ModelBand::Second));
     assert!(inventory.find("c").is_some_and(|model| model.serves_rung(ImplRung::Easy)));
     assert!(!inventory.find("c").is_some_and(|model| model.serves_rung(ImplRung::Hard)));
-}
-
-fn judged(places: &[(&str, u16, u16)]) -> TierJudgment {
-    TierJudgment {
-        places: places
-            .iter()
-            .map(|(id, score_permille, confidence_permille)| {
-                ((*id).to_string(), JudgedPlace { score_permille: *score_permille, confidence_permille: *confidence_permille })
-            })
-            .collect(),
-    }
-}
-
-/// A judgment orders the implementers it covers, whatever the fact rule
-/// says — here the facts put the dearer `b` first and the judgment, having
-/// read the recorded outcomes, puts `c` first — and each place says who
-/// gave it and how sure it was.
-#[test]
-fn a_judgment_orders_the_models_it_covers_and_says_how_sure_it_was() {
-    let models = [
-        row("a", "p", FRONTIER, 1).list_price_micro_usd(10_000_000, 50_000_000),
-        row("b", "p", BALANCED, 1).list_price_micro_usd(5_000_000, 25_000_000),
-        row("c", "p", BALANCED, 1).list_price_micro_usd(3_000_000, 15_000_000),
-    ];
-    let judgment = judged(&[("a", 950, 900), ("b", 400, 800), ("c", 700, 850)]);
-    let tiers = classify_model_tiers_judged(&models, Some(&judgment));
-    assert_eq!(placed(&tiers, "a").band, ModelBand::Top, "{tiers:?}");
-    assert_eq!(rungs(&tiers, "c"), vec![ImplRung::Hard], "{tiers:?}");
-    assert_eq!(rungs(&tiers, "b"), vec![ImplRung::Easy, ImplRung::Medium], "{tiers:?}");
-    assert_eq!(placed(&tiers, "c").source, TierSource::Judged, "{tiers:?}");
-    assert_eq!(placed(&tiers, "c").confidence_permille, Some(850), "{tiers:?}");
-}
-
-/// A model discovered after the judgment stands where the facts put it,
-/// marked provisional and without a confidence; once a judgment covers it
-/// (the next one, its outcomes behind it), it moves to the judged place.
-#[test]
-fn a_new_model_stands_provisionally_by_the_facts_and_moves_once_judged() {
-    let lineup = |with_new: bool| {
-        let mut models = vec![
-            row("a", "p", FRONTIER, 1).list_price_micro_usd(10_000_000, 50_000_000),
-            row("b", "p", BALANCED, 1).list_price_micro_usd(5_000_000, 25_000_000),
-            row("c", "p", BALANCED, 1).list_price_micro_usd(1_000_000, 5_000_000),
-        ];
-        if with_new {
-            models.push(row("d", "p", BALANCED, 1).list_price_micro_usd(3_000_000, 15_000_000));
-        }
-        models
-    };
-    let first = judged(&[("a", 950, 900), ("b", 700, 800), ("c", 400, 800)]);
-    let tiers = classify_model_tiers_judged(&lineup(true), Some(&first));
-    let new = placed(&tiers, "d");
-    assert_eq!(new.source, TierSource::Provisional, "{tiers:?}");
-    assert_eq!(new.confidence_permille, None, "{tiers:?}");
-    assert!(placed(&tiers, "b").rank < new.rank && new.rank < placed(&tiers, "c").rank, "{tiers:?}");
-    assert_eq!(placed(&tiers, "b").source, TierSource::Judged, "{tiers:?}");
-
-    let second = judged(&[("a", 950, 900), ("b", 700, 800), ("c", 400, 800), ("d", 800, 600)]);
-    let tiers = classify_model_tiers_judged(&lineup(true), Some(&second));
-    assert_eq!(placed(&tiers, "d").source, TierSource::Judged, "{tiers:?}");
-    assert_eq!(rungs(&tiers, "d"), vec![ImplRung::Hard], "{tiers:?}");
-    assert_eq!(rungs(&tiers, "b"), vec![ImplRung::Medium], "{tiers:?}");
-}
-
-/// Without a judgment every place is the fact rule's, and says so.
-#[test]
-fn without_a_judgment_every_place_is_the_fact_rules() {
-    let models = [row("a", "p", FRONTIER, 1), row("b", "p", BALANCED, 1), row("c", "p", FAST, 2)];
-    for entry in classify_model_tiers_judged(&models, None) {
-        assert_eq!(entry.source, TierSource::FactRule, "{entry:?}");
-        assert_eq!(entry.confidence_permille, None, "{entry:?}");
-    }
 }
 
 /// A provider whose rungs would all fall onto one implementer leaves the
