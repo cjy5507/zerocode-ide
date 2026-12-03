@@ -511,9 +511,6 @@ pub const THE_WEB: &str = "the web";
 pub const MCP_IMAGE_ITEM: &str = "[image]";
 /// What any other item that is not text stands as there — a resource, a link.
 pub const MCP_RESOURCE_ITEM: &str = "[resource]";
-/// A spawn row's result when the dispatch kept the work inline: a policy
-/// verdict, not a failure.
-pub const SPAWN_DECLINED_RESULT: &str = "declined — kept inline";
 /// The role word of a delegation that runs on the helper model the person
 /// chose for the session (`helperModel`, the `/model` menu's Sidekick).
 pub const ROLE_SIDEKICK: &str = "sidekick";

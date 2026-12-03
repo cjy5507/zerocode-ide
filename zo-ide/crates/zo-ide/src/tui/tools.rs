@@ -1783,11 +1783,17 @@ impl ToolGroup {
             after.push(Span::raw(super::strings::model_with_effort(&sidekick.model, sidekick.effort.as_deref())));
         }
         let result = match call.done.as_ref() {
-            // A policy verdict is not a failure: the dispatch kept the work
-            // inline and said so (`ToolResultBody::Declined`), and a person
-            // reading "failed" here looked for a fault that was not there
-            // (2026-09-15, "이것도 오류인거같은데").
-            Some(done) if done.declined => vec![Span::dim(super::strings::SPAWN_DECLINED_RESULT)],
+            // A policy verdict is not a failure: the dispatch said why it did
+            // not run (`ToolResultBody::Declined`), and a person reading
+            // "failed" here looked for a fault that was not there
+            // (2026-09-15, "이것도 오류인거같은데"). The row says that why in
+            // its own first words, cut to half the row, not a line of ours
+            // (v2 PR 3, H6); the whole of it hangs below.
+            Some(done) if done.declined => {
+                let why = done.output.lines().next().map(str::trim).filter(|line| !line.is_empty());
+                let why = why.unwrap_or(super::strings::TOOL_DECLINED_RESULT);
+                Line::new(vec![Span::dim(why.to_string())]).truncated(width / 2).spans
+            }
             Some(done) if !done.ok => failure_result(done),
             _ => Vec::new(),
         };
@@ -3381,7 +3387,7 @@ mod tests {
         let rows = plain(&lines);
         let text = rows.join("\n");
         assert!(rows[0].starts_with(&failed_call("Spawn(")), "{text}");
-        assert!(rows[0].ends_with("declined — kept inline") && text.contains(reason), "{text}");
+        assert!(rows[0].contains("Small delegated task: do it inline.") && text.contains(reason), "{text}");
         // A policy verdict is not a failure: it does not say so, and its ✗ is
         // dimmed rather than red.
         assert!(!text.contains("failed"), "a verdict is not a failure:\n{text}");
