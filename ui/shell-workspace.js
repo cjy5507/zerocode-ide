@@ -2094,6 +2094,8 @@ function openWorkbenchTasks(worktree) {
   boardQuery = "";
   taskBoardFilter = "all";
   agentBoardMode = "tasks";
+  boardNowTab = "history";
+  boardNowChoice.agentsOpen = true;
   agentGraphSelectedKey = null;
   openWorkbenchView("tasks");
 }
