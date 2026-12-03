@@ -1284,6 +1284,39 @@ async function testBoardNowAnyProject(browser, origin, ok) {
       headHere.name === "zerocode" && headHere.above && headHere.size === headHere.summary && headAway.name === "shop",
       JSON.stringify({ headHere, headAway }));
 
+    /* ---- 긴 프로젝트 이름(검수 5): 좁은 판에서 머리의 이름은 한 줄에서 말줄임으로 끝나고 판이 가로로 흐르지 않는다 —
+     * 온 이름은 도움말에. 말줄임으로 끝나는 빌드 줄의 자리 칸도 온 자리를 도움말에 든다 ---- */
+    const longName = `example_${"workspace_project_".repeat(5)}name`;
+    await page.setViewportSize({ width: 560, height: 900 });
+    await page.evaluate((longName) => {
+      const now = Date.now();
+      const shape = projects[0] ?? {};
+      projects = [...projects, { ...shape, path: "/repos/long", name: longName, worktrees: [] }];
+      activeProjectPath = "/repos/zerocode";
+      window.__BUILDS_LINE__ = { jobs: [{ id: "j-long", project: "/repos/long/.git", checkout: "/repos/long-wt/t-8-fix", owner: "t-8",
+        what: "긴 이름 시험", cap_secs: 600, command: ["just", "test"], state: "waiting", queued_ms: now - 60_000 }], places: { "j-long": 1 } };
+    }, longName);
+    await boardAnyProjectSettle(page);
+    const longPlace = await page.evaluate(() => {
+      const where = document.querySelector('#board-view .board-line-job[data-job="j-long"] .board-line-where');
+      return { said: where?.textContent ?? null, tip: where?.dataset.tip ?? null };
+    });
+    const longHead = await page.evaluate(() => {
+      activeProjectPath = "/repos/long";
+      paintCoordinatorDesk(document.querySelector("#board-view"));
+      const surface = document.querySelector("#board-view .task-board-surface");
+      const name = surface.querySelector(".board-now-project");
+      return { tip: name?.dataset.tip ?? null, cut: name ? name.scrollWidth > name.clientWidth : null,
+        inside: Boolean(name) && name.getBoundingClientRect().right <= surface.getBoundingClientRect().right + 1,
+        sideways: surface.scrollWidth > surface.clientWidth + 1 };
+    });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await fullBoard(page);
+    ok("on a narrow board a long project name ends in an ellipsis on its one line, the board does not run sideways, and the whole name — like a job's whole place — stands in a tip",
+      longHead.tip === longName && longHead.cut === true && longHead.inside && !longHead.sideways
+        && longPlace.said === `${longName} · t-8` && longPlace.tip === longPlace.said,
+      JSON.stringify({ longHead, longPlace }));
+
     /* ---- 안 G: 목표를 쓰지 않는 판(12-03 사람의 화면)에서는 모든 과업이 목표 없는 한 묶음이다 — 그 이름은 머리 문장이
      * 같은 것을 부르는 말 「워커 과업」. 목표가 있는 묶음 곁에서는 「목표 없이 적은 일」 그대로 ---- */
     const noGoalName = (unGoaled) => page.evaluate(async (unGoaled) => {
