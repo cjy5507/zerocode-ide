@@ -1215,7 +1215,7 @@ function deskWorkerWork(row, entry, health, now) {
   // 이름일 수 있어 다른 과업의 일감이 같은 글자를 쓸 수 있다.
   if (health.id === "idle" || health.id === "asleep") {
     const line = buildsAnswerHere()?.line;
-    const job = (line?.jobs ?? []).find((one) => (one.task ? one.task : one.owner) === row.task_id && lineJobOpen(one));
+    const job = (line?.jobs ?? []).find((one) => lineJobOwner(one) === row.task_id && lineJobOpen(one));
     if (job) {
       const when = lineJobWhen(job, line.places, now);
       if (when === "") return t("board.workers.workLine", "빌드 줄 일감을 기다립니다");
@@ -3555,8 +3555,8 @@ function buildLineNode() {
   const retry = deskElement("button", "board-build-aux board-line-retry");
   retry.type = "button";
   retry.onclick = () => {
-    const jobs = (buildsAnswerHere()?.line?.jobs ?? []).filter(lineJobFailed);
-    if (jobs.length > 0) void pressLineRetryAll(jobs);
+    const { failed } = lineJobGroups(buildsAnswerHere()?.line?.jobs ?? []);
+    if (failed.length > 0) void pressLineRetryAll(failed);
   };
   const pause = deskElement("button", "board-build-aux board-line-pause");
   pause.type = "button";
@@ -3593,6 +3593,37 @@ function lineJobFailed(job) {
   return LINE_FAILED.includes(job.state);
 }
 
+function lineJobOwner(job) {
+  return job.task || job.owner;
+}
+
+/* 줄은 상태별로 정렬돼 올 수 있다. 같은 주인의 가장 늦은 제출 시각을 끝난 시각과 비교한다. */
+function lineJobGroups(jobs) {
+  const latest = new Map();
+  for (const job of jobs) {
+    const owner = lineJobOwner(job);
+    if (owner && Number(job.queued_ms) > Number(latest.get(owner)?.queued_ms ?? 0)) latest.set(owner, job);
+  }
+  const failed = [], open = [], ended = [];
+  const replaced = new Set();
+  for (const job of jobs) {
+    if (lineJobOpen(job)) {
+      open.push(job);
+      continue;
+    }
+    if (lineJobFailed(job)) {
+      const next = latest.get(lineJobOwner(job));
+      if (!(next && next.id !== job.id && job.ended_ms > 0 && Number(next.queued_ms) > Number(job.ended_ms))) {
+        failed.push(job);
+        continue;
+      }
+      replaced.add(job);
+    }
+    ended.push(job);
+  }
+  return { failed, open, ended, replaced };
+}
+
 /* 일감의 자리(t-147113): 주인은 한 번 — 체크아웃 폴더가 주인의 이름으로 시작하면 폴더는 말하지 않는다. 줄은 기계의
  * 것이라 화면의 프로젝트가 아닌 저장소의 일감이면 그 프로젝트의 이름이 앞에 서고(창에 없는 프로젝트면 저장소 폴더의
  * 이름), 그 이름과 같은 폴더는 다시 말하지 않는다. 줄은 저장소를 공용 git 폴더로 적는다 — Windows에서는 `…\.git`. */
@@ -3626,20 +3657,15 @@ function lineJobWhen(job, places, now) {
 function paintBuildLine(node, line, now, live = false) {
   const [head, paused, list, ended] = node.children;
   const [title, sum, retry, pause] = head.children;
-  const jobs = line?.jobs ?? [];
-  // 상태별 묶음(11-23 시안): 실패가 먼저 — 통과 열댓 개 사이에 묻히지 않게. 그다음 도는 것과 기다리는
-  // 것, 맨 뒤가 조용히 끝난 것(통과·뺌)으로 「끝난 일감 N개」 뒤에 접힌다. 접히는 것은 조용한 끝뿐이다:
-  // 실패는 줄이 카드 위에 서든 아래에 서든 언제나 보인다. 묶음 안의 차례는 줄의 차례 그대로다.
-  const failedJobs = jobs.filter(lineJobFailed);
-  const open = jobs.filter(lineJobOpen);
-  const quiet = jobs.filter((job) => !lineJobOpen(job) && !lineJobFailed(job));
-  // 접히는 것은 줄이 카드 위에 서서 첫 화면을 다툴 때뿐 — 카드 아래에 서면 끝난 일감도 다 선다.
-  const folded = live && quiet.length > 0 && !deskChoice.lineEnded;
-  const shown = [...failedJobs, ...open, ...(folded ? [] : quiet)];
-  writeHidden(ended, !live || quiet.length === 0);
-  writeTextContent(ended.lastElementChild, quiet.length > 0 ? t("board.line.ended", "끝난 일감 {{count}}개", { count: quiet.length }) : "");
+  const { failed: failedJobs, open, ended: quiet, replaced } = lineJobGroups(line?.jobs ?? []);
+  // 카드 위에서는 끝난 일감 전체를, 카드 아래에서는 후속 일감이 생긴 실패만 접는다.
+  const foldCount = live ? quiet.length : replaced.size;
+  const folded = foldCount > 0 && !deskChoice.lineEnded;
+  const shown = [...failedJobs, ...open, ...quiet.filter((job) => !folded || (!live && !replaced.has(job)))];
+  writeHidden(ended, foldCount === 0);
+  writeTextContent(ended.lastElementChild, foldCount > 0 ? t("board.line.ended", "끝난 일감 {{count}}개", { count: foldCount }) : "");
   writeAttribute(ended, "aria-expanded", String(!folded));
-  ended.querySelector(".icon")?.classList.toggle("is-open", quiet.length > 0 && !folded);
+  ended.querySelector(".icon")?.classList.toggle("is-open", foldCount > 0 && !folded);
   writeTextContent(title, t("board.line.title", "빌드 줄 · 이 기계"));
   const running = open.filter((job) => job.state === "running").length;
   const waiting = open.length - running;
@@ -3668,7 +3694,7 @@ function paintBuildLine(node, line, now, live = false) {
     writeAttribute(item, "data-job", job.id);
     writeAttribute(item, "data-state", job.state);
     const [dot, what, where, when, acts] = item.children;
-    writeAttribute(dot, "data-dot", state.dot);
+    writeAttribute(dot, "data-dot", replaced.has(job) ? "queue" : state.dot);
     writeTextContent(dot, t(state.key, state.word));
     const command = Array.isArray(job.command) ? job.command.join(" ") : "";
     writeTextContent(what, job.what || command);
@@ -3679,7 +3705,8 @@ function paintBuildLine(node, line, now, live = false) {
     writeAttribute(where, "data-tip", place);
     writeTextContent(when, lineJobWhen(job, line?.places, now));
     const buttons = new Map([...acts.children].map((button) => [button.dataset.verb, button]));
-    reconcileElementOrder(acts, state.acts.map((verb) => {
+    const verbs = replaced.has(job) ? LINE_STATES.passed.acts : state.acts;
+    reconcileElementOrder(acts, verbs.map((verb) => {
       let button = buttons.get(verb);
       if (!button) {
         button = deskElement("button", "board-build-aux board-line-act");
