@@ -1703,14 +1703,18 @@ record_built() { # KIND SECS — KIND's build passed in this run
     && mv -f "$PASSED/$SHA-build-$1.tmp" "$PASSED/$SHA-build-$1"
 }
 built_before() { # KIND — 0 when an earlier run of this sha made KIND's build and it is still that build (SKIP says so)
-  local kind=$1 rec="$PASSED/$SHA-build-$1" secs= ended= sum= how= signer= why=
+  local kind=$1 rec="$PASSED/$SHA-build-$1" secs= ended= sum= how= signer= why= secret
   [ -f "$rec" ] || return 1
   read -r secs ended sum how signer < "$rec"
   if [ -z "$sum" ] || [ "$(built_sum "$kind")" != "$sum" ]; then why="what it left is missing or not those bytes"
   elif [ "$(build_how)" != "$how" ]; then why="the build is made another way now"
   elif [ "$kind" = app ] && [ "$(local_signer)" != "$signer" ]; then why="the app is signed by another identity now"
-  elif [ "$kind" = app ]; then app_carries_oauth_secret "$(oauth_secret)" "$(target_dir root-release)" || why=$WHY
-  elif [ "$kind" = zo ]; then carries_oauth_secret "$(oauth_secret)" "$(target_dir zo-release)/$ZO_PROFILE/zo" || why=$WHY
+  elif [ "$kind" != win ]; then
+    # Judged usable first, as run_build judges it: an empty value is a pattern every line matches.
+    secret=$(oauth_secret)
+    if ! oauth_secret_usable "$secret"; then why=$WHY
+    elif [ "$kind" = app ]; then app_carries_oauth_secret "$secret" "$(target_dir root-release)" || why=$WHY
+    else carries_oauth_secret "$secret" "$(target_dir zo-release)/$ZO_PROFILE/zo" || why=$WHY; fi
   fi
   if [ -n "$why" ]; then
     log "build-$kind: the build an earlier run of $SHA8 made is not kept ($why) — it builds"
