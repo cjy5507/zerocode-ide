@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 // Rust의 .cmd 실행은 줄바꿈 인자를 거절한다. Windows에서는 기존 문과 같은 프로세스 정책으로 .ps1을 직접 부른다 — 줄도 같은 한 벌(t-119309).
 use zerocode_core::agent_shims::orchestration_command;
+use zerocode_core::stall_cause::Cause;
 
 use super::{AgentInput, AgentJob, AgentOutput, completion::AgentCompletion};
 use crate::ToolError;
@@ -64,6 +65,16 @@ pub(crate) struct Seat {
     pub worker: String,
     pub dispatch: String,
     pub task: String,
+}
+
+/// What stopped a ledger worker that has not reported, as the window told its run
+/// (t-146950): `went_quiet`, `turn_failed` or `resume_ceiling`, and when the ledger wrote it
+/// (epoch ms). Only the latest one is kept; a continuation after it does not clear it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Stop {
+    pub kind: String,
+    pub at_ms: i64,
 }
 
 /// A ledger worker's start while it is in flight — [`spawn`] runs the
@@ -529,9 +540,115 @@ fn message_result(message: &Value, seat: &Seat) -> Option<Report> {
                 structured: body.get("structured").cloned(),
                 failure: (!ok).then(|| summary.unwrap_or_else(|| "worker reported ok:false or omitted ok".into())) })
         }
-        "worker_died" | "quota_walled" if message["source"] == "ledger" && body["workerId"] == seat.worker =>
-            Some(Report { status: "failed", result: None, structured: None, failure: Some(format!("{}: {body}", message["type"].as_str()?)) }),
+        "worker_died" | "quota_walled" if message["source"] == "ledger" && body["workerId"] == seat.worker => {
+            let kind = message["type"].as_str()?;
+            let failure = if kind == "worker_died" { death(&body, seat) } else { format!("{kind}: {body}") };
+            Some(Report { status: "failed", result: None, structured: None, failure: Some(failure) })
+        }
         _ => None,
+    }
+}
+
+/// What the main model reads when its worker died before it reported. The ledger's notice is
+/// written for a coordinator, and alone it named no next step: when a person closed a worker's
+/// tab, the main model delegated the same work again within half a minute, twice on 2026-12-01
+/// (t-146897). So it says first what happened and what to do before asking for that work again,
+/// then keeps the notice for its ids.
+fn death(notice: &Value, seat: &Seat) -> String {
+    let reason = notice["reason"].as_str().unwrap_or("the ledger gave no reason");
+    let mut said = format!("worker_died: ledger worker {} (task {}) ended before it reported: {reason}.", seat.worker, seat.task);
+    if notice["archived"] == true {
+        let _ = write!(said, " Read its last screen before delegating this work again: `zerocode-orc worker-read --worker {} --run {}`.", seat.worker, seat.run);
+    }
+    if reason == zerocode_core::orchestration::TERMINAL_EXITED {
+        said.push_str(" A person closing the worker's tab ends it this same way; if they did, ask them before starting it again.");
+    }
+    let _ = write!(said, " Ledger notice: {notice}");
+    said
+}
+
+/// The stall seat's causes for a silence the worker does not leave by itself: the main model is
+/// told of these. Its other readings — a long tool, the person at the keys, a transient error
+/// the window types a continuation for, or no reading — are not stops (t-146950 review).
+const STOPPING_CAUSES: [&str; 5] = [Cause::FinishedWithoutReport.word(), Cause::AuthFailure.word(), Cause::QuotaWall.word(), Cause::ClassifierDecline.word(), Cause::WaitingOnOwnCliQuestion.word()];
+
+/// What a letter from the window says stopped this attempt's worker before it reported, as the
+/// manifest's `kind`, the words for the main model, and — for a continuation that went in — the
+/// moment the worker must have rested after for the stop to stand. `None` for everything else:
+/// the window's `stalled`, idle-mail and quota-lifted notices and a closed silence's summary
+/// come to workers that are fine (one waiting on its build job draws them hourly), and so do
+/// per-turn rows, continuations before the last and other attempts' letters.
+fn stop_news(message: &Value, seat: &Seat) -> Option<(&'static str, String, Option<i64>)> {
+    let body = message["body"].as_str().and_then(|text| serde_json::from_str::<Value>(text).ok()).unwrap_or_else(|| message["body"].clone());
+    if message["source"] != "ledger" || message["dispatchId"] != seat.dispatch || body["workerId"] != seat.worker { return None; }
+    match message["type"].as_str()? {
+        "went_quiet" if body["reason"] == zerocode_core::orchestration::STALL_JUDGED_REASON => {
+            let cause = body["cause"].as_str().filter(|cause| STOPPING_CAUSES.contains(cause))?;
+            Some(("went_quiet", format!("went quiet without reporting, and the window read its silence as {cause}: it does not go on by itself"), None))
+        }
+        "turn_failed" => Some(("turn_failed", "ended a turn on an error its CLI named, without reporting".into(), None)),
+        "resumed" if body["ceilingReached"] == true => Some(if body["status"] == "submitted" {
+            ("resume_ceiling", "stopped again after the window typed its last automatic continuation for transient API errors; nothing continues it".into(),
+                body["settledMs"].as_i64())
+        } else {
+            let typed = if body["typed"] == true { ", though its words may sit in the worker's composer" } else { "" };
+            ("resume_ceiling", format!("stopped on transient API errors, and the window's last automatic continuation did not go in{typed}; nothing continues it"), None)
+        }),
+        _ => None,
+    }
+}
+
+/// What a watch keeps of the stops it heard (t-146950): when it began (epoch ms; no letter about
+/// its worker is older), the letters it is done with, the time of the latest one on the manifest,
+/// and the silence it last told the main model of (the window's `idleSinceMs` for the worker,
+/// which a new turn moves).
+#[derive(Default)]
+struct Heard {
+    since_ms: i64,
+    done: HashSet<String>,
+    stamped_at: i64,
+    told_rest: Option<i64>,
+}
+
+/// The stops the window told this attempt's run of (t-146950): each goes on the manifest, and
+/// the main model is told once a silence. Six of the seven workers people closed between
+/// 2026-12-01 and 12-03 had stopped first, and the main model heard nothing of it.
+/// - A stop the worker has already left (it works again) is not told.
+/// - The letters are read from the run's mail history, newest first, from the watch's start: they
+///   stay the run's to read, a letter its coordinator acknowledged is still seen, and the oldest
+///   unread letters a peek answers (100 at most) cannot hide a new one.
+/// - A main model blocked on this `Agent` call cannot read a notice, so it is told once the call
+///   is in the background.
+fn heed_stops(client: &Client, seat: &Seat, manifest: &AgentOutput, heard: &mut Heard) {
+    let (since, address) = (heard.since_ms.to_string(), format!("run:{}", seat.run));
+    let Ok(batch) = client.read(&["inbox", "--since", &since, "--address", &address, "--limit", "100"]) else { return; };
+    let news: Vec<_> = batch["messages"].as_array().into_iter().flatten()
+        .filter_map(|message| Some((message["messageId"].as_str()?.to_owned(), message, stop_news(message, seat)?)))
+        .filter(|(id, _, _)| !heard.done.contains(id))
+        .collect();
+    if news.is_empty() { return; }
+    let Ok(worker) = client.read(&["worker-show", "--worker", &seat.worker]) else { return; };
+    let rest = worker["idleSinceMs"].as_i64();
+    for (id, message, (kind, what, after)) in news {
+        let Some(rest) = rest.filter(|rest| after.is_none_or(|after| *rest >= after)) else {
+            // At work again: a stop it left behind is old news. The last continuation waits for its next rest.
+            if after.is_none() { heard.done.insert(id); }
+            continue;
+        };
+        let at_ms = message["createdMs"].as_i64().unwrap_or_default();
+        if at_ms > heard.stamped_at {
+            heard.stamped_at = at_ms;
+            let stop = Stop { kind: kind.to_owned(), at_ms };
+            super::manifest::stamp_agent_lifecycle(manifest, |lifecycle| lifecycle.ledger_stop = Some(stop));
+        }
+        if !super::completion::is_background_agent(&manifest.agent_id) { continue; }
+        heard.done.insert(id);
+        if heard.told_rest == Some(rest) { continue; }
+        heard.told_rest = Some(rest);
+        let said = format!("{what} (ledger worker {w}, task {t}). It has not finished; its report, or its failure, still comes back to you. \
+            Read its screen before you decide: `zerocode-orc worker-read --worker {w} --run {r}`. \
+            Then ask it where it stands with SendMessage, end it with StopAgent, or ask the person.", w = seat.worker, t = seat.task, r = seat.run);
+        super::completion::notify_agent_starvation(super::completion::stalled_notice(&manifest.agent_id, &manifest.name, said));
     }
 }
 
@@ -623,6 +740,8 @@ fn watch(client: &Client, seat: &Seat, job: &AgentJob) {
     static ACTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let began = Instant::now();
     let mut next_probe = began;
+    let since_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX));
+    let mut heard = Heard { since_ms, ..Heard::default() };
     loop {
         let ended = if job.cancel_signal.is_aborted() { Some(("stopped", "parent cancelled the ledger worker")) }
             else if job.time_budget.is_some_and(|budget| began.elapsed() >= budget) { Some(("failed", "ledger worker timed out")) } else { None };
@@ -642,7 +761,10 @@ fn watch(client: &Client, seat: &Seat, job: &AgentJob) {
                 fail(job, "failed", &format!("{e}; worker-stop: {stopped:?}"));
                 return;
             }
-            Ok(None) => std::thread::sleep(Duration::from_secs(1)),
+            Ok(None) => {
+                heed_stops(client, seat, &job.manifest, &mut heard);
+                std::thread::sleep(Duration::from_secs(1));
+            }
         }
     }
 }

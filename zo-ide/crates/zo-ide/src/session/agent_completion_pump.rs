@@ -273,7 +273,7 @@ fn build_background_notification(
     // 건너뛰고, 뒤에 올 결과가 쓸 배경 표식도 가져가지 않는다(t-11459).
     match completion.status.as_str() {
         tools::AGENT_MESSAGE_STATUS => return Some(agent_message_notification(completion)),
-        tools::AGENT_STARVED_STATUS => return starvation_notification(completion),
+        tools::AGENT_STARVED_STATUS | tools::AGENT_STALLED_STATUS => return starvation_notification(completion),
         _ => {}
     }
     if !matches!(completion.status.as_str(), "completed" | "failed" | "stopped")
@@ -433,12 +433,18 @@ fn starvation_notification(completion: &AgentCompletion) -> Option<AgentNotifica
         .map(|detail| detail.trim().trim_end_matches('.'))
         .filter(|detail| !detail.is_empty())
         .unwrap_or("its model is not answering");
+    // A ledger worker that stopped (t-146950): its watch wrote what happened and what to do.
+    let text = if completion.status == tools::AGENT_STALLED_STATUS {
+        format!("{HOST_NOTICE_LEAD}background agent `{label}` (id: {agent_id}) {detail}. This is not a user message.]")
+    } else {
+        format!(
+            "{HOST_NOTICE_LEAD}background agent `{label}` (id: {agent_id}) has trouble reaching its model: {detail}. It has not finished; its result, or its failure, still comes back to you when it ends. Nothing is needed now: tell the person if it matters to them, ask the agent where it stands with SendMessage, or end it with StopAgent if the wait is no longer worth it. This is not a user message.]"
+        )
+    };
     Some(AgentNotification {
         label: label.to_string(),
         status: AgentResultStatus::Running,
-        text: format!(
-            "{HOST_NOTICE_LEAD}background agent `{label}` (id: {agent_id}) has trouble reaching its model: {detail}. It has not finished; its result, or its failure, still comes back to you when it ends. Nothing is needed now: tell the person if it matters to them, ask the agent where it stands with SendMessage, or end it with StopAgent if the wait is no longer worth it. This is not a user message.]"
-        ),
+        text,
         kind: AgentNotificationKind::Message {
             agent_id: agent_id.to_string(),
         },
@@ -764,6 +770,44 @@ mod tests {
             "the same notice was told twice"
         );
         assert!(tools::is_background_agent(agent_id), "the notice took the helper's mark");
+    }
+
+    /// t-146950: a background ledger worker that stopped without reporting
+    /// is told to the main once, as the host's word, in the words its watch
+    /// wrote — not as a helper that cannot reach its model.
+    #[tokio::test]
+    async fn a_stalled_ledger_worker_is_told_to_the_main_once_in_its_watchs_words() {
+        let agent_id = "zo-pump-stalled";
+        let _mark = BackgroundMark::new(agent_id);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut pump = AgentCompletionPump::spawn(rx, "session-a".to_string());
+        let detail = "ended a turn on an error its CLI named, without reporting (ledger worker w-2, task t-4). Read its screen before you decide: `zerocode-orc worker-read --worker w-2 --run run-1`.";
+
+        tx.send(AgentCompletion {
+            agent_id: format!("{agent_id}#stalled"),
+            status: "stalled".to_string(),
+            ..starved(agent_id, detail)
+        })
+        .expect("stalled send");
+        let followup = timeout(Duration::from_millis(250), pump.recv_followup())
+            .await
+            .expect("the stalled notice never reached the main")
+            .expect("pump closed");
+
+        assert_eq!(followup.status, AgentResultStatus::Running);
+        assert!(
+            followup.text.starts_with("[host notice — background agent `runtime-scout` (id: zo-pump-stalled) ended a turn on an error"),
+            "{}",
+            followup.text
+        );
+        assert!(followup.text.contains("`zerocode-orc worker-read --worker w-2 --run run-1`. This is not a user message.]"), "{}", followup.text);
+        assert!(!followup.text.contains("trouble reaching its model"), "{}", followup.text);
+        assert!(
+            timeout(Duration::from_millis(20), pump.recv_followup())
+                .await
+                .is_err(),
+            "the same notice was told twice"
+        );
     }
 
     /// A helper the main is blocked on (no background mark) is left to its
