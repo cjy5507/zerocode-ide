@@ -33,9 +33,11 @@ const SEED_ENV: &str = "ZEROCODE_LABEL_AUDIT_SEED";
 /// Where the audit's numbers go as JSON, beside the table it prints.
 const OUT_ENV: &str = "ZEROCODE_LABEL_AUDIT_OUT";
 
-/// The seats zo's tools file under a project's state (`shadow_ledger_path`,
-/// each writer's `*_FILE` is its seat's `ledger`); every other seat's ledger
-/// is the window's, under the zo home's `jev/`. A name alone is not a seat:
+/// The seats filed under a project's state (`shadow_ledger_path`, each
+/// writer's `*_FILE` is its seat's `ledger`): zo's tools write them there, and
+/// the window writes its panes' completion claims and file picks beside them
+/// (zo itself asks no completion claim since t-146106); every other seat's
+/// ledger is the window's, under the zo home's `jev/`. A name alone is not a seat:
 /// zo's step governor wrote the window effort seat's file name before it had
 /// a ledger of its own.
 const ZO_WRITES: [&JevUse; 15] = [
