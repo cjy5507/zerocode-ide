@@ -1913,6 +1913,23 @@ async function testBoardNowClarity(browser, origin, ok) {
       await line.locator('[data-job="after"]').isVisible() && await line.locator('[data-job="old-task"]').count() === 0
         && await line.locator(".board-line-ended").isVisible() && await line.locator(".board-line-ended").textContent() === "끝난 일감 1개");
 
+    // A job withdrawn before it ever ran is no "next submission": the failure stays a failure and keeps its retry.
+    await page.evaluate(() => {
+      const at = Date.now() - 60_000;
+      window.__BUILDS_LINE__ = { jobs: [
+        { id: "lost-run", what: "lost-run", task: "t-9", owner: "w-9", state: "failed", queued_ms: at - 8000, ended_ms: at, rc: 1 },
+        { id: "pulled", what: "pulled", task: "t-9", owner: "w-9", state: "withdrawn", queued_ms: at + 1000 },
+      ], places: {} };
+    });
+    await boardAnyProjectSettle(page);
+    const pulled = await page.locator("#board-view .board-line").evaluate((node) => ({
+      halt: [...node.querySelectorAll('[data-dot="halt"]')].map((dot) => dot.parentElement.dataset.job),
+      acts: node.querySelector('[data-job="lost-run"] .board-line-acts')?.textContent ?? "",
+      sum: node.querySelector(".board-line-sum")?.textContent ?? "",
+    }));
+    ok("a job withdrawn before it ran does not fold the failure before it: it still counts and still offers a retry",
+      pulled.halt.join() === "lost-run" && pulled.acts.includes("다시") && pulled.sum.startsWith("실패 1"), JSON.stringify(pulled));
+
     /* ---- 사람을 기다리는 대화는 당신 차례의 행이다 ---- */
     await quietScene(page, { waiting: true });
     const waiting = await readQuiet();
