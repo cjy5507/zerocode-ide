@@ -1230,16 +1230,20 @@ async function testBoardNowAnyProject(browser, origin, ok) {
       const minute = 60_000;
       const shape = projects[0] ?? {};
       const make = (path, name) => ({ ...shape, path, name, worktrees: (shape.worktrees ?? []).map((one) => ({ ...one })) });
-      projects = [make("/repos/zerocode", "zerocode"), make("/repos/shop", "shop")];
+      // A Windows project too: there the line keeps the shared git folder with backslashes (zerocode-core git_dir.rs).
+      projects = [make("/repos/zerocode", "zerocode"), make("/repos/shop", "shop"), make("C:\\repos\\win", "win-app")];
       activeProjectPath = active;
-      const job = (id, repo, checkout, owner) => ({ id, project: `${repo}/.git`, checkout, owner, what: `${id} 일`, cap_secs: 600,
-        command: ["just", "test"], state: "waiting", queued_ms: now - 5 * minute });
+      const job = (id, repo, checkout, owner) => ({ id, project: `${repo}${repo.includes("\\") ? "\\" : "/"}.git`, checkout, owner,
+        what: `${id} 일`, cap_secs: 600, command: ["just", "test"], state: "waiting", queued_ms: now - 5 * minute });
       window.__BUILDS_LINE__ = {
         jobs: [job("j-own", "/repos/zerocode", "/repos/zerocode/workspaces/t-146298-jev", "t-146298"),
           job("j-lane", "/repos/zerocode", "/repos/zerocode/workspaces/lane", "run-1/w-2"),
           job("j-main", "/repos/zerocode", "/repos/zerocode", "release"),
-          job("j-shop", "/repos/shop", "/repos/shop", "shop-check")],
-        places: { "j-own": 1, "j-lane": 2, "j-main": 3, "j-shop": 4 },
+          job("j-shop", "/repos/shop", "/repos/shop", "shop-check"),
+          // a repository this window lists no project for, its job from a linked worktree of its own name
+          job("j-tools", "/repos/tools", "/repos/tools-wt/t-5-fix", "t-5"),
+          job("j-win", "C:\\repos\\win", "C:\\repos\\win\\wt\\t-7-ui", "t-7")],
+        places: { "j-own": 1, "j-lane": 2, "j-main": 3, "j-shop": 4, "j-tools": 5, "j-win": 6 },
       };
     }, active);
     const readWhere = () => page.evaluate(() => Object.fromEntries([...document.querySelectorAll("#board-view .board-line-job")]
@@ -1252,10 +1256,12 @@ async function testBoardNowAnyProject(browser, origin, ok) {
     const whereAway = await readWhere();
     ok("a build-line job's place names its owner once — the folder only when it does not start with the owner — and, seen from another project, the project it belongs to first",
       JSON.stringify(whereHere) === JSON.stringify({ "j-own": "t-146298", "j-lane": "lane · run-1/w-2",
-        "j-main": "zerocode · release", "j-shop": "shop · shop-check" })
+        "j-main": "zerocode · release", "j-shop": "shop · shop-check", "j-tools": "tools · t-5", "j-win": "win-app · t-7" })
         && JSON.stringify(whereAway) === JSON.stringify({ "j-own": "zerocode · t-146298", "j-lane": "zerocode · lane · run-1/w-2",
-          "j-main": "zerocode · release", "j-shop": "shop · shop-check" }),
+          "j-main": "zerocode · release", "j-shop": "shop · shop-check", "j-tools": "tools · t-5", "j-win": "win-app · t-7" }),
       JSON.stringify({ whereHere, whereAway }));
+    ok("another project's job is named even when the window lists no project for its repository (by the repository's folder), and a Windows shared git folder finds its project's name",
+      whereHere["j-tools"] === "tools · t-5" && whereHere["j-win"] === "win-app · t-7", JSON.stringify(whereHere));
 
     /* ---- 안 D1: 판 머리 위에 어느 프로젝트의 판인지 한 줄 — 요약 문장과 같은 글자 크기(글자 단계 넷 그대로) ---- */
     const readHead = (active) => page.evaluate(async (active) => {
