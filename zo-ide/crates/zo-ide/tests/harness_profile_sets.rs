@@ -72,17 +72,6 @@ const PERSON_ONLY_TEXT: &str = "# Clarifying questions";
 const SKILL_LINE_WORDS: &str = "read artifact-design with Skill";
 /// The line a background command starts with while the task tools reach it.
 const TASK_TOOLS_LINE: &str = "Poll output with TaskOutput(task_id), stop with TaskStop.";
-/// The experiment switch of the headless core profile: `core` is its one value.
-const CORE_SWITCH: &str = "ZO_EXPERIMENT_HEADLESS_PROFILE";
-/// The model the core profile's written bytes name: a model the catalog does
-/// not list, at a person's own endpoint — it edits with `apply_patch` and its
-/// identity names no maker, as the measured model's does.
-const CORE_MODEL: &str = "acme-coder-1";
-/// The core profile as its design wrote it, byte for byte: the system text
-/// before its `# Environment` section (with this model's name where the
-/// measured one stood) and the six tools.
-const CORE_PROMPT_STATIC: &str = include_str!("fixtures/headless-core/prompt-static.txt");
-const CORE_TOOLS: &str = include_str!("fixtures/headless-core/tools-apply-patch.json");
 
 /// A catalog overlay that declares `harness` for the measured model.
 fn overlay(harness: Value) -> String {
@@ -200,15 +189,6 @@ impl ChatServer {
     /// is answered with one `Bash` call of `arguments`.
     fn calling_bash(arguments: &Value) -> Self {
         Self::answering(vec![("Bash".to_string(), arguments.to_string())], false)
-    }
-
-    /// The endpoint, but a turn request that offers tools and holds `k` tool
-    /// results is answered with the `k`-th of `calls` (a tool's name and its
-    /// arguments), and once they are spent with the short reply. With
-    /// `reasoned`, every answer streams a line of reasoning first, so the
-    /// requests after it carry that reasoning back.
-    fn calling(calls: &[(&str, Value)], reasoned: bool) -> Self {
-        Self::answering(calls.iter().map(|(name, arguments)| ((*name).to_string(), arguments.to_string())).collect(), reasoned)
     }
 
     fn answering(calls: Vec<(String, String)>, reasoned: bool) -> Self {
@@ -369,25 +349,6 @@ impl Scene {
             .expect("settings");
     }
 
-    /// Put the scene back as new, at the same paths: what one run left
-    /// (sessions, state, files) is gone before the next.
-    fn reset(&self) {
-        for path in [&self.cwd, &self.home, &self.store] {
-            std::fs::remove_dir_all(path).expect("a scene folder is removed");
-        }
-        Self::lay_out(&self.cwd, &self.home, &self.store);
-    }
-
-    /// Merge `settings` into the scene's settings file.
-    fn add_settings(&self, settings: &Value) {
-        let path = self.home.join("settings.json");
-        let mut merged: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("settings")).expect("settings json");
-        for (key, value) in settings.as_object().expect("settings object") {
-            merged[key] = value.clone();
-        }
-        std::fs::write(&path, merged.to_string()).expect("settings");
-    }
-
     fn command(&self, binary: &Path) -> Command {
         let mut command = Command::new(binary);
         command.env_clear();
@@ -486,17 +447,6 @@ impl Run {
     /// The run's stdout and stderr, for a failure message.
     fn told(&self) -> String {
         format!("{}\n{}", self.stdout, self.stderr)
-    }
-
-    /// The system messages and the tools of the run's first turn request.
-    fn turn(&self) -> (Vec<Value>, Value) {
-        turn_of(ChatServer::parsed(&self.bodies))
-            .unwrap_or_else(|| panic!("no turn request reached the endpoint:\n{}", self.told()))
-    }
-
-    /// The lines the run printed to stderr that name `words`.
-    fn stderr_naming(&self, words: &str) -> Vec<&str> {
-        self.stderr.lines().filter(|line| line.contains(words)).collect()
     }
 }
 
@@ -907,241 +857,4 @@ fn every_shipped_row_alias_and_unlisted_name_keeps_the_baseline_digest() {
     println!("{}", lines.join("\n"));
     println!("compared {compared} of {} names, {moved} moved ({why})", names.len());
     assert!(compared * 4 >= names.len() * 3, "too few names opened to compare: {compared} of {}", names.len());
-}
-
-/// A run of this build in `scene`: `--permission-mode workspace-write`, then
-/// `args`.
-fn core_scene_run(scene: &Scene, server: &ChatServer, env: &[(&str, &str)], args: &[&str]) -> Run {
-    let args = [&["--permission-mode", "workspace-write"][..], args].concat();
-    scene.run(Path::new(env!("CARGO_BIN_EXE_zo")), server, CORE_MODEL, env, &args)
-}
-
-/// The value of the environment bullet `label` (`Working directory: `) as the
-/// full text writes it (` - Working directory: /w`).
-fn environment_value<'a>(text: &'a str, label: &str) -> &'a str {
-    text.lines()
-        .find_map(|line| line.strip_prefix(" - ").and_then(|rest| rest.strip_prefix(label)))
-        .unwrap_or_else(|| panic!("no `{label}` bullet in:\n{text}"))
-}
-
-/// The fixed head of `run`'s first turn request: its first system message —
-/// the prompt the session built or stored — and its tools, as the wire
-/// carries them. A reopened run's later system messages are its transcript's.
-fn prefix_of(run: &Run) -> String {
-    let (system, tools) = run.turn();
-    let first = system.first().map(|message| content_text(&message["content"]));
-    serde_json::to_string(&(first, tools)).expect("a prefix")
-}
-
-/// The text of the first tool result among `run`'s requests.
-fn first_tool_result(run: &Run) -> String {
-    ChatServer::parsed(&run.bodies)
-        .iter()
-        .filter_map(|body| body["messages"].as_array())
-        .flatten()
-        .find(|message| message["role"] == "tool")
-        .map_or_else(|| panic!("no tool result reached the endpoint:\n{}", run.told()), |message| content_text(&message["content"]))
-}
-
-/// E2 of the headless core profile: a run nobody attends and no window holds,
-/// given `ZO_EXPERIMENT_HEADLESS_PROFILE=core`, sends the profile its design
-/// wrote — the short system text byte for byte, then one `# Environment`
-/// section with the working directory, the date, the platform and the sandbox
-/// line the full text carries (less its model line), and six tools: the shell,
-/// `Read`, `Write`, the model's edit shape and the two that reach a background
-/// task. It says so once on stderr; a run without the switch says nothing.
-#[test]
-fn the_core_switch_sends_the_written_core_text_and_six_tools() {
-    let server = ChatServer::new();
-    let scene = Scene::new();
-    let full = core_scene_run(&scene, &server, &[], &[]);
-    let core = core_scene_run(&scene, &server, &[(CORE_SWITCH, "core")], &[]);
-
-    let (core_system, core_tools) = core.turn();
-    assert_eq!(
-        tool_order(&core_tools),
-        ["Bash", "Read", "Write", "apply_patch", "TaskStop", "TaskOutput"],
-        "the core run's six tools, in the registry's order:\n{}",
-        core.told()
-    );
-    let written: Value = serde_json::from_str(CORE_TOOLS).expect("the written tools");
-    assert_eq!(core_tools, written, "the six tools as the design wrote them");
-
-    let text = system_text(&core_system);
-    let full_text = system_text(&full.turn().0);
-    let environment = text
-        .strip_prefix(CORE_PROMPT_STATIC)
-        .unwrap_or_else(|| panic!("the core text opens with the written text, byte for byte:\n{text}"));
-    let expected = ["Working directory: ", "Date: ", "Platform: ", "Sandbox: "]
-        .iter()
-        .fold("# Environment".to_string(), |section, label| {
-            format!("{section}\n- {label}{}", environment_value(&full_text, label))
-        });
-    assert_eq!(environment, expected, "one environment section: the full text's lines, less its model line");
-    assert_eq!(core.stderr_naming(CORE_SWITCH).len(), 1, "the arm says so once:\n{}", core.stderr);
-    assert!(full.stderr_naming(CORE_SWITCH).is_empty(), "a run without the switch says nothing of it:\n{}", full.stderr);
-}
-
-/// E4 of the headless core profile: a value the switch does not know leaves
-/// every request as it was, byte for byte, and is named once on stderr.
-#[test]
-fn a_core_switch_value_zo_does_not_know_leaves_every_request_as_it_was() {
-    let server = ChatServer::new();
-    let scene = Scene::new();
-    let off = core_scene_run(&scene, &server, &[], &[]);
-    assert!(!off.bodies.is_empty(), "the run reached the endpoint:\n{}", off.told());
-    for value in ["foo", "all"] {
-        scene.reset();
-        let unknown = core_scene_run(&scene, &server, &[(CORE_SWITCH, value)], &[]);
-        assert_eq!(unknown.bodies, off.bodies, "{CORE_SWITCH}={value} leaves every request as it was");
-        let said = unknown.stderr_naming(CORE_SWITCH);
-        assert!(said.len() == 1 && said[0].contains(value), "{CORE_SWITCH}={value} is named once:\n{}", unknown.stderr);
-    }
-}
-
-/// One run of E5 as a scene stages it: what the person or the window brings,
-/// how the scene gets it, and the run's environment and arguments.
-struct Staged<'a> {
-    what: &'a str,
-    stage: &'a dyn Fn(&Scene),
-    env: Vec<(&'a str, &'a str)>,
-    args: &'a [&'a str],
-}
-
-/// E5 of the headless core profile, the part a scene can stage: a run given the
-/// switch that a person or a window may be part of — a launch tool list, an MCP
-/// server or a skill the person attached, a hook, an output style, a pane, an
-/// event channel's address file, a second brain — sends what it sends without
-/// the switch, byte for byte, and says once on stderr why the switch was not
-/// read. (An attached MCP server's discovery runs behind the turn, so that run
-/// is held to its turn request's text and tools.)
-#[test]
-fn the_core_switch_leaves_a_run_a_person_or_a_window_may_be_part_of_as_it_was() {
-    let server = ChatServer::new();
-    let outside = tempfile::tempdir().expect("a folder outside the scene");
-    let vault = outside.path().display().to_string();
-    let addr_file = outside.path().join("events.addr").display().to_string();
-    let hook = |scene: &Scene| scene.add_settings(&json!({"hooks": {"PreToolUse": ["true"]}}));
-    let style = |scene: &Scene| scene.add_settings(&json!({"outputStyle": "Explanatory"}));
-    let nothing = |_: &Scene| {};
-    let cases = [
-        Staged { what: "a launch tool list", stage: &nothing, env: vec![], args: &["--allowed-tools", "bash,read_file"] },
-        Staged { what: "an MCP server", stage: &Scene::attach_mcp_server, env: vec![], args: &[] },
-        Staged { what: "a skill", stage: &Scene::install_skill, env: vec![], args: &[] },
-        Staged { what: "a settings hook", stage: &hook, env: vec![], args: &[] },
-        Staged { what: "an output style", stage: &style, env: vec![], args: &[] },
-        Staged { what: "a pane", stage: &nothing, env: vec![("ZEROCODE_PANE_KEY", "e5")], args: &[] },
-        Staged { what: "an event channel's address file", stage: &nothing, env: vec![("ZO_EVENTS_ADDR_FILE", addr_file.as_str())], args: &[] },
-        Staged { what: "a second brain", stage: &nothing, env: vec![("ZEROCODE_SECOND_BRAIN", vault.as_str())], args: &[] },
-    ];
-    for Staged { what, stage, env, args } in cases {
-        let scene = Scene::new();
-        stage(&scene);
-        let off = core_scene_run(&scene, &server, &env, args);
-        scene.reset();
-        stage(&scene);
-        let switched: Vec<(&str, &str)> = env.iter().copied().chain([(CORE_SWITCH, "core")]).collect();
-        let on = core_scene_run(&scene, &server, &switched, args);
-        assert_eq!(
-            serde_json::to_string(&on.turn()).expect("turn"),
-            serde_json::to_string(&off.turn()).expect("turn"),
-            "{what}: the switch leaves the turn request's text and tools as they were"
-        );
-        if what != "an MCP server" {
-            assert_eq!(on.bodies, off.bodies, "{what}: the switch leaves every request as it was");
-        }
-        assert_eq!(on.stderr_naming(CORE_SWITCH).len(), 1, "{what}: one line says why the switch was not read:\n{}", on.stderr);
-        assert!(off.stderr_naming(CORE_SWITCH).is_empty(), "{what}: a run without the switch says nothing of it:\n{}", off.stderr);
-    }
-}
-
-/// The reopen side of the core profile. A core run reopened by a run nobody
-/// attends, without the switch, sends the text and the six tools it opened on,
-/// byte for byte (E5-R2). A run opened without the switch and reopened with it
-/// sends what that reopen sends without it, and says once that the switch was
-/// not read (E5-12): a reopened run keeps what it stored.
-#[test]
-fn a_core_run_reopens_on_what_it_opened_on_and_a_reopen_reads_no_switch() {
-    let server = ChatServer::new();
-    let scene = Scene::new();
-    let opened = core_scene_run(&scene, &server, &[(CORE_SWITCH, "core")], &[]);
-    let reopened = core_scene_run(&scene, &server, &[], &["--continue"]);
-    assert_eq!(tool_order(&opened.turn().1).len(), 6, "the run opened on the core profile:\n{}", opened.told());
-    assert_eq!(
-        prefix_of(&reopened),
-        prefix_of(&opened),
-        "a reopened core run sends the text and the tools it opened on"
-    );
-    assert!(reopened.stderr_naming(CORE_SWITCH).is_empty(), "nothing to say without the switch:\n{}", reopened.stderr);
-
-    let scene = Scene::new();
-    core_scene_run(&scene, &server, &[], &[]);
-    let plain = core_scene_run(&scene, &server, &[], &["--continue"]);
-    let switched = core_scene_run(&scene, &server, &[(CORE_SWITCH, "core")], &["--continue"]);
-    assert_eq!(prefix_of(&switched), prefix_of(&plain), "the switch leaves a reopened run as it was");
-    assert_eq!(switched.stderr_naming(CORE_SWITCH).len(), 1, "one line says why:\n{}", switched.stderr);
-}
-
-/// E6 of the headless core profile: a background command started in a core run
-/// is told to read and stop it with the two task tools the run is given.
-#[test]
-fn a_core_run_reaches_a_background_command_through_the_task_tools() {
-    let server = ChatServer::calling_bash(&json!({"command": "sleep 3", "run_in_background": true}));
-    let scene = Scene::new();
-    let run = scene.run(
-        Path::new(env!("CARGO_BIN_EXE_zo")),
-        &server,
-        CORE_MODEL,
-        &[(CORE_SWITCH, "core")],
-        &["--permission-mode", "danger-full-access"],
-    );
-    let result = first_tool_result(&run);
-    assert!(result.contains("Started background task") && result.contains(TASK_TOOLS_LINE), "{result}");
-}
-
-/// E7 of the headless core profile, the shell's half: the arguments the core
-/// shell does not show are not read — a call that carries one, even of a type
-/// the full shell refuses, runs as its shown arguments say.
-#[test]
-fn a_core_run_reads_no_shell_argument_it_does_not_show() {
-    let hidden = json!({"command": "echo shown-only", "description": 7, "dangerouslyDisableSandbox": "yes"});
-    let args = ["--permission-mode", "danger-full-access"];
-    let zo = Path::new(env!("CARGO_BIN_EXE_zo"));
-    let core = Scene::new().run(zo, &ChatServer::calling_bash(&hidden), CORE_MODEL, &[(CORE_SWITCH, "core")], &args);
-    let full = Scene::new().run(zo, &ChatServer::calling_bash(&hidden), CORE_MODEL, &[], &args);
-    let (core_result, full_result) = (first_tool_result(&core), first_tool_result(&full));
-    assert!(core_result.lines().any(|line| line.trim() == "shown-only"), "the core shell ran the command:\n{core_result}");
-    assert!(!full_result.lines().any(|line| line.trim() == "shown-only"), "the full shell reads what it shows:\n{full_result}");
-}
-
-/// E1 of the headless core profile: without the switch, this build sends what
-/// the baseline build sends, byte for byte — a run's first request, and every
-/// request of a five-step run (four shell calls and an answer, each streamed
-/// after a line of reasoning, so the later requests carry that reasoning
-/// back). `ZO_BASELINE_BIN` names a `zo` built from the commit before the
-/// change (1.1.174 for the change that brought the switch); each build runs in
-/// the scene as new, at the same paths.
-#[test]
-#[ignore = "needs ZO_BASELINE_BIN: a zo built from the commit before the change"]
-fn without_the_core_switch_a_run_sends_what_the_baseline_build_sends() {
-    let baseline = PathBuf::from(std::env::var_os("ZO_BASELINE_BIN").expect("ZO_BASELINE_BIN names the baseline zo"));
-    let this_build = Path::new(env!("CARGO_BIN_EXE_zo"));
-    let steps: Vec<(&str, Value)> = ["pwd", "ls", "echo three", "printf 'four\\n'"]
-        .into_iter()
-        .map(|command| ("Bash", json!({"command": command, "description": "step"})))
-        .collect();
-    let args = ["--permission-mode", "danger-full-access"];
-    for (what, calls) in [("the first request", &steps[..0]), ("a five-step run", &steps[..])] {
-        let server = ChatServer::calling(calls, true);
-        let scene = Scene::new();
-        let before = scene.run(&baseline, &server, CORE_MODEL, &[], &args);
-        scene.reset();
-        let after = scene.run(this_build, &server, CORE_MODEL, &[], &args);
-        let turns = ChatServer::parsed(&after.bodies).iter().filter(|body| body.get("tools").is_some()).count();
-        assert_eq!(turns, calls.len() + 1, "{what}: every step reached the endpoint:\n{}", after.told());
-        assert_eq!(before.bodies.len(), after.bodies.len(), "{what}: as many requests:\n{}\n{}", before.told(), after.told());
-        for (index, (was, is)) in before.bodies.iter().zip(&after.bodies).enumerate() {
-            assert_eq!(was, is, "{what}: request {index} differs from the baseline's");
-        }
-    }
 }

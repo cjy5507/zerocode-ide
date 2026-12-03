@@ -79,19 +79,14 @@ impl ToolSpec {
     /// fields (`core_types::tool_names`), every other tool as written. The one
     /// door every advertisement goes through — the wire list, a `ToolSearch`
     /// answer and a sub-agent's list — so no road shows a handler's own name.
-    /// A process that runs a headless core session shows three of them in
-    /// that profile's text (`headless_core`).
     #[must_use]
     pub fn wire_definition(&self) -> api::ToolDefinition {
-        crate::headless_core::shown_definition(
-            self.name,
-            api::ToolDefinition {
-                name: core_types::tool_names::wire_tool_name(self.name).to_string(),
-                description: Some(self.description.to_string()),
-                input_schema: core_types::tool_names::schema_to_wire(self.name, &self.input_schema)
-                    .unwrap_or_else(|| self.input_schema.clone()),
-            },
-        )
+        api::ToolDefinition {
+            name: core_types::tool_names::wire_tool_name(self.name).to_string(),
+            description: Some(self.description.to_string()),
+            input_schema: core_types::tool_names::schema_to_wire(self.name, &self.input_schema)
+                .unwrap_or_else(|| self.input_schema.clone()),
+        }
     }
 }
 
