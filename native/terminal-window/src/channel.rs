@@ -20,8 +20,8 @@ use std::rc::Rc;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowHandle,
-    WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, QuitMode, TitlebarOptions, WindowBounds,
+    WindowHandle, WindowOptions, px, size,
 };
 use serde_json::json;
 
@@ -273,6 +273,10 @@ pub fn run(options: Options) {
     } else {
         gpui_platform::application()
     };
+    // Closing the window ends it, on macOS too, where GPUI's default keeps an
+    // app with no window running: no process is left reading a terminal no
+    // one sees. Before the first frame there is no window, and nothing ends.
+    let app = app.with_quit_mode(QuitMode::LastWindowClosed);
     app.run(move |cx: &mut App| {
         let live = Rc::new(RefCell::new(Live {
             options,

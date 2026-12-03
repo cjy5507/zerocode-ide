@@ -12,15 +12,27 @@
 //! and never takes the keyboard. The window the shell opens for the person is
 //! not touched: only `out_of_the_way` does this.
 
-use gpui::{Application, WindowingRequest};
+use gpui::Application;
 
 /// An app whose activation policy is `.prohibited` from its first setting.
 /// Its windows still open; asked to be shown, they are shown.
 pub fn out_of_the_way() -> Application {
     hold_prohibited();
-    // On macOS this request sets nothing but the policy, and it sets it before
-    // the run loop starts — which is when it is made `.prohibited`.
-    gpui_platform::application().with_windowing(WindowingRequest::Headless)
+    windowing(gpui_platform::application())
+}
+
+/// On macOS the headless request sets nothing but the policy, and it sets it
+/// before the run loop starts — which is when it is made `.prohibited`.
+#[cfg(target_os = "macos")]
+fn windowing(app: Application) -> Application {
+    app.with_windowing(gpui::WindowingRequest::Headless)
+}
+
+/// Elsewhere headless means no windows at all (on Windows no DirectX, and
+/// opening a window fails): the app stays windowed, its windows never shown.
+#[cfg(not(target_os = "macos"))]
+fn windowing(app: Application) -> Application {
+    app
 }
 
 /// The app's activation policy as AppKit holds it now

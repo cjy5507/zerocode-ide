@@ -97,6 +97,7 @@ unsafe extern "C" {
     fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     /// POSIX `kill`; signal 0 only asks whether the process exists.
     fn kill(pid: i32, signal: i32) -> i32;
@@ -127,9 +128,17 @@ fn input_after(since_ms: f64) -> Option<f64> {
     (last > since_ms).then_some(last - since_ms)
 }
 
+#[cfg(unix)]
 fn process_alive(pid: i32) -> bool {
     // SAFETY: signal 0 delivers nothing; it only checks that `pid` exists.
     unsafe { kill(pid, 0) == 0 }
+}
+
+/// Timing runs on macOS only (`seconds_since_input`); elsewhere the runner
+/// is taken to be there.
+#[cfg(not(unix))]
+fn process_alive(_pid: i32) -> bool {
+    true
 }
 
 #[derive(Clone)]
