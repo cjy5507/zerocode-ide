@@ -299,7 +299,7 @@ pub use model_router::{
     RoutingReading,
     AxisMetrics, AxisReading, AxisSample, DecisionAnswer, DecisionRejection, DecisionVerdict,
     CALIBRATION_BINS, PROBABILITY_SUM_TOLERANCE,
-    read_route_outcomes, read_route_outcomes_across_projects,
+    read_route_outcomes,
     SEAT_SAMPLE_SOURCE,
     recommend_auto_assignments,
     recommend_auto_assignments_with_feedback,

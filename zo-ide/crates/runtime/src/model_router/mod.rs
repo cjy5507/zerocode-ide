@@ -80,7 +80,6 @@ pub use policy::{
     RouteVerificationNeed, SmartPolicy, TiersProvenance, REPOSITORY_PIN_NOT_APPLIED,
 };
 pub use calibration::{
-    read_route_outcomes_across_projects, route_outcome_log_paths_across_projects,
     ComplexityCalibration, CALIBRATION_FAILURE_SHARE, CALIBRATION_MIN_SAMPLES,
 };
 pub use probe::{

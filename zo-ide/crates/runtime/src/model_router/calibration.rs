@@ -12,8 +12,6 @@
 //! enough decisive samples that the signal is not noise.
 
 use std::collections::BTreeMap;
-use std::io;
-use std::path::PathBuf;
 
 use super::outcome::{decisive_outcome, is_terminal_outcome_status, learning_samples, RouteOutcomeRecord};
 use super::policy::RouteTaskComplexity;
@@ -149,55 +147,6 @@ fn failure_share(outcome: ClassOutcome) -> f32 {
     {
         outcome.failed as f32 / decisive as f32
     }
-}
-
-/// Enumerate every project's route-outcome log under the active config home
-/// (`projects/<slug>/state/smart-router/route-outcomes.jsonl`) — the
-/// cross-project merge (`JacobianLens.merge()` analog) used by `/smart
-/// doctor`, where one project's thin history can borrow its siblings'
-/// evidence. Deliberately NOT used on the per-spawn routing path: routing
-/// reads exactly one file per batch, and cross-project reads there would
-/// multiply IO per fan-out.
-pub fn route_outcome_log_paths_across_projects() -> io::Result<Vec<PathBuf>> {
-    // Mirror `zo_project_state_dir`'s root resolution exactly: an active
-    // `ZO_STATE_DIR` override relocates every project's state, so the
-    // cross-project walk must follow it or it would enumerate a root no
-    // recorder writes to.
-    let root = std::env::var_os(core_types::paths::ZO_STATE_DIR_ENV)
-        .filter(|dir| !dir.is_empty())
-        .map_or_else(crate::default_config_home, PathBuf::from);
-    let projects = root.join("projects");
-    let mut paths = Vec::new();
-    for entry in std::fs::read_dir(&projects)? {
-        let entry = entry?;
-        let candidate = entry
-            .path()
-            .join("state")
-            .join("smart-router")
-            .join("route-outcomes.jsonl");
-        if candidate.is_file() {
-            paths.push(candidate);
-        }
-    }
-    paths.sort();
-    Ok(paths)
-}
-
-/// Read and concatenate route outcomes across every project under the config
-/// home. Unreadable files are skipped (best-effort — one corrupt sibling
-/// project must not break the merge). Each file is parsed by the same reader
-/// the per-project routing path uses, so the two aggregates can never drift
-/// on corrupt-line/schema handling.
-#[must_use]
-pub fn read_route_outcomes_across_projects() -> Vec<RouteOutcomeRecord> {
-    let Ok(paths) = route_outcome_log_paths_across_projects() else {
-        return Vec::new();
-    };
-    paths
-        .iter()
-        .filter_map(|path| super::outcome::read_route_outcomes_from_path(path).ok())
-        .flatten()
-        .collect()
 }
 
 #[cfg(test)]
