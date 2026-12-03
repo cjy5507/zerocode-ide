@@ -2427,14 +2427,13 @@ fn gemini_parameter_schema_inner(schema: &Value, properties_map: bool) -> Value 
                         out.entry("maximum".to_string())
                             .or_insert_with(|| Value::Number(bound.clone()));
                     }
-                    ("exclusiveMinimum" | "exclusiveMaximum", _) => {}
-                    // An array's length bounds reach Gemini as words in its
-                    // description (`say_array_bounds`), never as keywords: a
-                    // Gemini model takes or refuses them by a rule of its own
-                    // that moves. zo's question tool, unchanged, passed
+                    // Dropped too: an array's length bounds, which reach Gemini
+                    // as words in its description (`say_array_bounds`), never as
+                    // keywords: a Gemini model takes or refuses them by a rule of
+                    // its own that moves. zo's question tool, unchanged, passed
                     // `gemini-4-neon` on 11-26 and was refused on 12-04 with
                     // `400 … options.maxItems': invalid value` (t-148314).
-                    ("minItems" | "maxItems", _) => {}
+                    ("exclusiveMinimum" | "exclusiveMaximum" | "minItems" | "maxItems", _) => {}
                     _ => {
                         out.insert(
                             key.clone(),
