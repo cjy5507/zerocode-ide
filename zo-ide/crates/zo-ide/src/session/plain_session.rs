@@ -3717,6 +3717,30 @@ mod tests {
         assert_eq!(advisor_notice(false, Some(OFF), true), None, "off, as it last heard");
     }
 
+    /// A helper set, changed or taken out mid-conversation is told once, as
+    /// the rubric's first line for it: the prompt keeps the line it was built
+    /// with (review t-147804, 10).
+    #[test]
+    fn a_helper_changed_mid_conversation_is_told_its_rubric_line_once() {
+        use super::helper_notice;
+        let solo = runtime::delegation_first_line(None);
+        let with = runtime::delegation_first_line(Some("sample/helper low"));
+        let built_on = |line: &str| vec![format!("{}\n- {line}", runtime::DELEGATION_HEADING)];
+        assert_eq!(helper_notice(&solo, None, &built_on(&solo)), None, "as built: nothing, not a byte");
+        let told = helper_notice(&with, None, &built_on(&solo)).expect("a helper set mid-conversation is told");
+        assert!(told.ends_with(&with), "{told}");
+        assert_eq!(helper_notice(&with, Some(&told), &built_on(&solo)), None, "once");
+        assert!(
+            helper_notice(&solo, Some(&told), &built_on(&solo)).is_some_and(|notice| notice.ends_with(&solo)),
+            "taken out again: back to working alone"
+        );
+        assert!(
+            helper_notice(&solo, None, &built_on(&with)).is_some_and(|notice| notice.ends_with(&solo)),
+            "taken out of a chat built with one"
+        );
+        assert_eq!(helper_notice(&with, None, &["no rubric here".to_string()]), None, "no rubric: no delegation to tell of");
+    }
+
     /// A runtime rebuilt for another model keeps advice as it was, the
     /// person's limit per turn with it (review t-147804, 7).
     #[test]
