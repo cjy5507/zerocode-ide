@@ -12594,6 +12594,8 @@ fn carried(
                 .prepared_worker_start
                 .as_ref()
                 .map(|prepared| crate::agent_teams::WorkerHostSpec {
+                    run: prepared.run.clone(),
+                    worker: prepared.worker.clone(),
                     // An inherited checkout is the reseat's placement — the
                     // exact existing tree — for a pane that is not a reseat:
                     // the ended attempt's tree under a new pair of hands
@@ -12621,6 +12623,8 @@ fn carried(
                     reseating
                         .as_ref()
                         .map(|prepared| crate::agent_teams::WorkerHostSpec {
+                            run: prepared.run.clone(),
+                            worker: prepared.worker.clone(),
                             placement: crate::agent_teams::WorkerHostPlacement::Existing(
                                 prepared.checkout.clone(),
                             ),

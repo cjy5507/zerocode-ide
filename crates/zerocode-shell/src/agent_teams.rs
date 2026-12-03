@@ -256,6 +256,9 @@ impl WorkerSeatWords {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkerHostSpec {
+    /// The ledger ids this pane acts under, put in its environment.
+    pub(crate) run: String,
+    pub(crate) worker: String,
     pub(crate) placement: WorkerHostPlacement,
     /// The launch base already resolved by the summons, for Inherited and New.
     pub(crate) leader_checkout: Option<std::path::PathBuf>,
@@ -310,8 +313,11 @@ fn worker_host_failures() -> MutexGuard<'static, HashMap<String, HostStartFailur
 /// The two variables a ledger worker's pane carries so `zo` and `zo line` can
 /// tell who is acting: the worker's id and the id of the run it belongs to.
 /// Only a ledger worker's pane gets them; a person's pane never does.
-pub(crate) fn worker_identity_env(_run: &str, _worker: &str) -> Vec<(String, String)> {
-    Vec::new()
+pub(crate) fn worker_identity_env(run: &str, worker: &str) -> Vec<(String, String)> {
+    vec![
+        ("ZEROCODE_WORKER".to_string(), worker.to_string()),
+        ("ZEROCODE_RUN".to_string(), run.to_string()),
+    ]
 }
 
 pub(crate) struct WorkerHostAsk {

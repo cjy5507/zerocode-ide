@@ -1823,6 +1823,7 @@ impl agent_teams::Host for TeamWindow {
             pty_path_in(&env),
         ));
         if let Some(ask) = worker_host.as_ref() {
+            env.extend(agent_teams::worker_identity_env(&ask.run, &ask.worker));
             hooks::mark_selection_seeded(&mut env, &ask.prompt);
         }
         // And its own team shims back on the FRONT of that — last, because
