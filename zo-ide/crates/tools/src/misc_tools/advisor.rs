@@ -343,6 +343,28 @@ mod tests {
         );
     }
 
+    /// `auto` takes only a model whose client goes where the caller's goes,
+    /// on its login: the caller's provider on another key or endpoint is
+    /// another road, and the person did not choose it (review t-147804, 5).
+    #[test]
+    fn auto_takes_only_a_model_on_the_callers_own_road() {
+        let not_the_top = |id: &str| id != "alpha-top";
+        assert_eq!(
+            advisor_for(AUTO, "alpha-mid", &inventory("alpha-mid"), &not_the_top).ok(),
+            None,
+            "the provider's top model on another login is not taken"
+        );
+        assert_eq!(
+            advisor_for(AUTO, "alpha-mid", &inventory("alpha-mid"), &|_| true).ok().as_deref(),
+            Some("alpha-top")
+        );
+        assert_eq!(
+            advisor_for("beta-top", "alpha-mid", &inventory("alpha-mid"), &not_the_top).ok().as_deref(),
+            Some("beta-top"),
+            "a model the person names is theirs, wherever it runs"
+        );
+    }
+
     /// Advice goes only to a model the connected models list now: one whose
     /// provider of the person's is gone — or that no list ever had — is
     /// refused, never sent wherever its bare name would land (review
