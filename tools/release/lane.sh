@@ -1679,12 +1679,16 @@ built_paths() { # KIND -> what later phases take from KIND's build: the app's fo
     win) printf '%s\n' "$(out_dir)/$(win_asset)" ;;
   esac
 }
-built_sum() { # KIND -> one sha-256 over every file under those paths, its name and bytes, and where each link points; nothing when one is missing
-  local path all=
+built_sum() { # KIND -> one sha-256 over every file under those paths, its name, mode and bytes, and where each link points;
+  # nothing (rc 1) when one is missing or any read fails (pipefail: find, stat or shasum on any file)
+  local path all= one
   while IFS= read -r path; do
     [ -e "$path" ] || return 1
-    all="$all$(cd "$(dirname "$path")" && find "$(basename "$path")" -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 \
-                 && find "$(basename "$path")" -type l -exec stat -f 'link %N %Y' {} + | LC_ALL=C sort)"
+    one=$(set -o pipefail; cd "$(dirname "$path")" || exit 1; top=$(basename "$path")
+          find "$top" -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 || exit 1
+          find "$top" -type f -print0 | LC_ALL=C sort -z | xargs -0 stat -f 'mode %Lp %N' || exit 1
+          find "$top" -type l -exec stat -f 'link %N %Y' {} + | LC_ALL=C sort) || return 1
+    all="$all$one"
   done < <(built_paths "$1")
   printf '%s' "$all" | shasum -a 256 | cut -d' ' -f1
 }

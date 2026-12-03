@@ -218,7 +218,9 @@ installer again: 50.9 min where bundle-updater and publish took 2.5.
 
 A build that passes now leaves `passed/<sha>-build-<app|zo|win>`: its seconds,
 when it ended, the sha-256 of what later phases take from it (the app's
-folder, zo, the installer under `out/<sha8>/`), the sha-256 of how it is built
+folder, zo, the installer under `out/<sha8>/`: each file's name, mode and
+bytes, and where each link points; a read that fails is no hash), the sha-256
+of how it is built
 (`ZO_PROFILE`, `BUILD_APP_CONFIG`, the legacy manifest's targets, the Windows
 triple, `APPLE_SIGNING_IDENTITY` and the build functions' own text) and, for
 the app, the identity its own signature names (the leaf certificate
