@@ -2337,6 +2337,21 @@ mod tests {
         stream.tail().iter().map(Line::plain).collect()
     }
 
+    /// An unfinished `> ---` waits for its newline, as a bare `---` does: the
+    /// line may yet become words, and as a rule it now runs across the prose
+    /// column instead of twelve columns (12-03 review).
+    #[test]
+    fn an_unfinished_quoted_rule_waits_for_its_newline() {
+        for unfinished in ["> ---", "> > ---", ">---"] {
+            let mut stream = MarkdownStream::answer(80).showing_unfinished(true);
+            stream.push("Before the quote.\n\n");
+            stream.push(unfinished);
+            stream.refresh_unfinished();
+            let tail = plain_tail(&stream);
+            assert!(tail.iter().all(|row| !row.contains('─')), "{unfinished:?}: {tail:#?}");
+        }
+    }
+
     /// A stream asked to shows its line from the first word, wrapped as the
     /// finished line will be. The newline takes nothing off the screen — the
     /// rows stay in the tail until the frame that hands them over — and that
