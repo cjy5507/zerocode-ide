@@ -1246,6 +1246,27 @@ async function testBoardNowAnyProject(browser, origin, ok) {
           "j-main": "zerocode · release", "j-shop": "shop · shop-check" }),
       JSON.stringify({ whereHere, whereAway }));
 
+    /* ---- 안 D1: 판 머리 위에 어느 프로젝트의 판인지 한 줄 — 요약 문장과 같은 글자 크기(글자 단계 넷 그대로) ---- */
+    const readHead = (active) => page.evaluate(async (active) => {
+      activeProjectPath = active;
+      paintCoordinatorDesk(document.querySelector("#board-view"));
+      const intro = document.querySelector("#board-view .task-board-intro");
+      const name = intro.querySelector(".board-now-project");
+      const title = intro.querySelector(".board-now-title");
+      const summary = intro.querySelector(".task-board-summary");
+      return {
+        name: name?.checkVisibility() ? name.textContent : null,
+        above: Boolean(name) && name.getBoundingClientRect().bottom <= title.getBoundingClientRect().top + 1,
+        size: name ? getComputedStyle(name).fontSize : null, summary: getComputedStyle(summary).fontSize,
+      };
+    }, active);
+    await fullBoard(page);
+    const headHere = await readHead("/repos/zerocode");
+    const headAway = await readHead("/repos/shop");
+    ok("the board's head names, over its sentence, the project it is the board of — in the summary's size",
+      headHere.name === "zerocode" && headHere.above && headHere.size === headHere.summary && headAway.name === "shop",
+      JSON.stringify({ headHere, headAway }));
+
     ok("the any-project board raises no browser errors", faults.length === 0, faults.join("\n"));
   } finally {
     await page.close();
