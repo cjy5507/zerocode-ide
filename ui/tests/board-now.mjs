@@ -1648,8 +1648,8 @@ async function testBoardNowClarity(browser, origin, ok) {
           jobs: [
             ...count(running, (at) => job(`j-run-${at}`, "running", { started_ms: now - 3 * minute, slot: at })),
             ...count(waiting, (at) => job(`j-wait-${at}`, "waiting")),
-            ...count(ended, (at) => job(`j-end-${at}`, at % 4 === 0 ? "failed" : "passed",
-              { started_ms: now - (80 + at) * minute, ended_ms: now - (60 + at) * minute, rc: at % 4 === 0 ? 1 : 0 })),
+            ...count(ended, (at) => job(`j-end-${at}`, at === 1 ? "stopped" : at % 4 === 0 ? "failed" : "passed",
+              { started_ms: now - (80 + at) * minute, ended_ms: now - (60 + at) * minute, rc: at === 1 ? 143 : at % 4 === 0 ? 1 : 0 })),
           ],
           places: Object.fromEntries(count(waiting, (at) => [`j-wait-${at}`, at + 1])),
           ...(paused ? { pause: { by: "person", since_ms: now - 60 * minute, why: "발행이 도는 동안" } } : {}),
@@ -1682,6 +1682,7 @@ async function testBoardNowClarity(browser, origin, ok) {
         fold: shown(fold) ? [fold.textContent, fold.getAttribute("aria-expanded")] : null,
         paused: shown(line.querySelector(".board-line-paused")) ? line.querySelector(".board-line-paused").textContent : "",
         retry: shown(line.querySelector(".board-line-retry")),
+        stopped: line.querySelector('[data-state="stopped"] .board-line-state')?.dataset.dot ?? null,
         whens: [...line.querySelectorAll(".board-line-job")].map((row) => row.querySelector(".board-line-when")?.textContent ?? ""),
         sum: line.querySelector(".board-line-sum").textContent,
         release: [Math.round(release.top), Math.round(release.bottom)],
@@ -1692,15 +1693,14 @@ async function testBoardNowClarity(browser, origin, ok) {
     const tally = (rows) => rows.reduce((counts, state) => ({ ...counts, [state]: (counts[state] ?? 0) + 1 }), {});
     /* ---- 빌드 줄의 묶음 (11-23 시안): 실패가 먼저, 조용한 끝만 접힌다 ----
      *
-     * 실패한 일감이 통과 열댓 개 사이에 묻히는 것이 옛 모양이었다. 지금은 실패(상한·멈춤·끝 모름 포함)가
-     * 늘 맨 앞에 서고 — 카드 아래에 선 줄에서도 — 종료코드가 그 옆에 선다. 접히는 것은 통과·뺌의 조용한
-     * 끝뿐이고, 실패가 둘 이상이면 「실패 전부 다시」가 머리에 선다. */
+     * 실패·상한·끝 모름을 먼저 세운다. 사람이 멈춘 일감은 회색으로 끝난 일감에 남는다.
+     * 실패가 둘 이상이면 「실패 전부 다시」가 머리에 선다. */
     await standLine({ running: 0, waiting: 5, ended: 12, paused: true });
     const stalled = await readLinePlace();
     ok("a paused line with five jobs waiting and twelve ended stands whole under the cards — the running release's card stands first, on the first screen",
       stalled.order[0] === "card:release" && stalled.order.at(-1) === "line" && stalled.release[0] < stalled.line[0]
         && stalled.release[1] <= stalled.screen && stalled.rows.length === 17 && stalled.fold === null
-        && stalled.rows.slice(0, 3).every((state) => state === "failed")
+        && stalled.rows.slice(0, 3).every((state) => state === "failed") && stalled.stopped === "queue"
         && stalled.whens.slice(0, 3).every((words) => words.includes("종료코드 1"))
         && stalled.sum === "실패 3 · 도는 0 · 기다림 5" && stalled.paused === "줄 멈춤 · 발행이 도는 동안",
       JSON.stringify(stalled));
@@ -1724,6 +1724,13 @@ async function testBoardNowClarity(browser, origin, ok) {
         && gathered.rows.length === 9 && JSON.stringify(gathered.fold) === JSON.stringify(["끝난 일감 9개", "false"])
         && gathered.line[1] === moving.line[1],
       JSON.stringify({ spread, gathered }));
+
+    await standLine({ running: 1, waiting: 0, ended: 2, paused: false });
+    const oneFailure = await readLinePlace();
+    ok("one failed job and one stopped job count as one failure and offer no bulk retry",
+      oneFailure.sum === "실패 1 · 도는 1 · 기다림 0" && !oneFailure.retry
+        && oneFailure.rows.join() === "failed,running" && oneFailure.fold?.[0] === "끝난 일감 1개",
+      JSON.stringify(oneFailure));
 
     /* ---- 사람을 기다리는 대화는 당신 차례의 행이다 ---- */
     await quietScene(page, { waiting: true });
