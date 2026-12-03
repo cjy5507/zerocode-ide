@@ -3592,6 +3592,17 @@ function lineJobFailed(job) {
   return LINE_FAILED.includes(job.state);
 }
 
+/* 일감의 자리(t-147113): 주인은 한 번 — 체크아웃 폴더가 주인의 이름으로 시작하면 폴더는 말하지 않는다. 줄은 기계의
+ * 것이라 화면의 프로젝트가 아닌 저장소의 일감이면 그 프로젝트의 이름이 앞에 서고, 그 이름과 같은 폴더는 다시 말하지 않는다. */
+function lineJobWhere(job) {
+  const owner = String(job.owner ?? "");
+  const repo = String(job.project ?? "").replace(/\/\.git\/?$/, "");
+  const project = repo !== "" && repo !== activeProjectPath ? projects.find((one) => one.path === repo)?.name ?? "" : "";
+  const folder = basename(String(job.checkout ?? ""));
+  const saidFolder = (owner !== "" && folder.startsWith(owner)) || folder === project ? "" : folder;
+  return [project, saidFolder, owner].filter(Boolean).join(" · ");
+}
+
 /* 한 일감의 「언제」: 도는 것은 걸린 시간, 기다리는 것은 차례, 끝난 것은 상태와 끝난 시각.
  * 실패로 끝난 일감은 그 곁에 까닭이 선다 — 종료코드(`rc`), 누가 멈췄는지(`ended_by`). */
 function lineJobWhen(job, places, now) {
@@ -3659,7 +3670,7 @@ function paintBuildLine(node, line, now, live = false) {
     const command = Array.isArray(job.command) ? job.command.join(" ") : "";
     writeTextContent(what, job.what || command);
     writeAttribute(what, "data-tip", command);
-    writeTextContent(where, [basename(String(job.checkout ?? "")), job.owner].filter(Boolean).join(" · "));
+    writeTextContent(where, lineJobWhere(job));
     writeTextContent(when, lineJobWhen(job, line?.places, now));
     const buttons = new Map([...acts.children].map((button) => [button.dataset.verb, button]));
     reconcileElementOrder(acts, state.acts.map((verb) => {
