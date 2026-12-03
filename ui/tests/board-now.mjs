@@ -1432,6 +1432,61 @@ async function testBoardNowAnyProject(browser, origin, ok) {
     ok("without a coordinator run or a question the empty Your turn row stays hidden and builds use its width",
       !clear.asks && clear.builds > 0 && Math.abs(clear.desk - clear.builds) <= 1, JSON.stringify(clear));
 
+    // D2 counts groups in their own project. A helper is part of its parent's conversation.
+    await page.evaluate(() => {
+      const local = window.__COLUMNS__.find((column) => column.bucket === "working");
+      const card = local.cards[0];
+      const project = (name) => ({ ...projects[0], name, path: `/repos/${name}`,
+        worktrees: projects[0].worktrees.slice(0, 1).map((tree) => ({ ...tree, path: `/repos/${name}`, active: false })) });
+      projects = [projects[0], project("work"), project("docs")];
+      const talk = (id, name, heading, extra = {}) =>
+        ({ ...card, pane: `term:${id}`, project: `/repos/${name}`, heading, ...extra });
+      local.cards.push(talk(501, "work", "보고서 초안"), talk(502, "work", "초안 보조", { parent: "term:501" }),
+        talk(503, "docs", "가이드 고치기"), talk(504, "docs", "설명 확인"));
+      window.__COLUMNS__.find((c) => c.bucket === "attention").cards.push(talk(505, "work", "대답을 기다림", { state: "needs-attention", ask: "계속할까요?" }));
+      window.__COLUMNS__.find((c) => c.bucket === "done").cards.push(talk(506, "docs", "끝난 대화", { state: "done" }));
+      window.__ANSWER__.open_project = ({ path }) => {
+        window.__BOARD_OPENED_PROJECT__ = path;
+        for (const p of projects) for (const tree of p.worktrees) tree.active = p.path === path;
+        return path;
+      };
+      window.__ANSWER__.project_catalog = () => projects;
+    });
+    await boardAnyProjectSettle(page);
+    const elsewhere = await page.evaluate(() => {
+      const view = document.querySelector("#board-view");
+      const running = view.querySelector('[data-desk-block="running"]');
+      const foot = running.querySelector(".board-runs-away");
+      const doors = [...foot?.querySelectorAll("button") ?? []];
+      const work = doors.find((one) => one.textContent === "work 1");
+      work?.focus();
+      paintCoordinatorDesk(view);
+      return { visible: foot?.checkVisibility(), text: foot?.textContent,
+        buttons: doors.map((one) => one.textContent).sort(), stable: Boolean(work) && document.activeElement === work,
+        local: [...running.querySelectorAll(".board-run.is-talk .board-run-door")].map((one) => one.textContent),
+        title: view.querySelector(".board-now-title").textContent };
+    });
+    ok("the running footer names each other project once, counts only working conversations and preserves keyboard focus",
+      elsewhere.visible && elsewhere.text.startsWith("다른 프로젝트에서 도는 대화") && elsewhere.buttons.join() === "docs 2,work 1"
+        && elsewhere.local.join() === "결제 화면 고치기" && elsewhere.stable && elsewhere.title === "지금 답할 일이 없습니다",
+      JSON.stringify(elsewhere));
+    const destination = await page.evaluate(async () => {
+      const door = [...document.querySelectorAll("#board-view .board-runs-away button")].find((one) => one.textContent === "work 1");
+      door?.click();
+      if (door) {
+        await switchingProject;
+        await window.__BOARD_SETTLED__();
+      }
+      const tab = boardTab();
+      const view = tab && docHost(tab.pane, "board");
+      return { opened: window.__BOARD_OPENED_PROJECT__, active: activeProjectPath, shown: view?.checkVisibility(),
+        head: view?.querySelector(".board-now-project")?.textContent,
+        talks: [...view.querySelectorAll(".board-run.is-talk .board-run-door")].map((one) => one.textContent) };
+    });
+    ok("pressing work opens the project by its path and shows its own board",
+      destination.opened === "/repos/work" && destination.active === "/repos/work" && destination.shown
+        && destination.head === "work" && destination.talks.join() === "보고서 초안", JSON.stringify(destination));
+
     ok("the any-project board raises no browser errors", faults.length === 0, faults.join("\n"));
   } finally {
     await page.close();
