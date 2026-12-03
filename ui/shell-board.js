@@ -1210,6 +1210,20 @@ const DESK_WORKER_WORK = Object.freeze({
 
 function deskWorkerWork(row, entry, health, now) {
   if (entry && health.id === "turn") return taskBoardActivity(entry);
+  // 턴을 마친 워커가 제 과업의 빌드 줄 일감을 기다리면 그것을 말한다(t-147113): 멈춘 워커로 읽히지 않게. 일감의 과업은
+  // 줄이 적은 과업 id(`task`, `zo line add --task`)이고, 그것이 없을 때만 주인(`--owner`)이다 — 주인은 넣은 워커나 런의
+  // 이름일 수 있어 다른 과업의 일감이 같은 글자를 쓸 수 있다.
+  if (health.id === "idle" || health.id === "asleep") {
+    const line = buildsAnswerHere()?.line;
+    const job = (line?.jobs ?? []).find((one) => (one.task ? one.task : one.owner) === row.task_id && lineJobOpen(one));
+    if (job) {
+      const when = lineJobWhen(job, line.places, now);
+      if (when === "") return t("board.workers.workLine", "빌드 줄 일감을 기다립니다");
+      return job.state === "running"
+        ? t("board.workers.workLineRun", "빌드 줄 일감을 기다립니다 · {{when}} 도는 중", { when })
+        : t("board.workers.workLineWait", "빌드 줄 일감을 기다립니다 · {{when}} 차례", { when });
+    }
+  }
   // A gone or walled worker is said as the Now table says it (`BOARD_HALTS`, shell-board-now.js — read when painting,
   // since that file loads after this one).
   const said = health.id === "gone" || health.id === "walled" ? BOARD_HALTS[health.id] : DESK_WORKER_WORK[health.id];
@@ -3580,6 +3594,19 @@ function lineJobFailed(job) {
   return LINE_FAILED.includes(job.state);
 }
 
+/* 일감의 자리(t-147113): 주인은 한 번 — 체크아웃 폴더가 주인의 이름으로 시작하면 폴더는 말하지 않는다. 줄은 기계의
+ * 것이라 화면의 프로젝트가 아닌 저장소의 일감이면 그 프로젝트의 이름이 앞에 서고(창에 없는 프로젝트면 저장소 폴더의
+ * 이름), 그 이름과 같은 폴더는 다시 말하지 않는다. 줄은 저장소를 공용 git 폴더로 적는다 — Windows에서는 `…\.git`. */
+function lineJobWhere(job) {
+  const owner = String(job.owner ?? "");
+  const repo = String(job.project ?? "").replace(/[\\/]\.git[\\/]?$/, "");
+  const project = repo !== "" && repo !== activeProjectPath
+    ? projects.find((one) => one.path === repo)?.name ?? basename(repo) : "";
+  const folder = basename(String(job.checkout ?? ""));
+  const saidFolder = (owner !== "" && folder.startsWith(owner)) || folder === project ? "" : folder;
+  return [project, saidFolder, owner].filter(Boolean).join(" · ");
+}
+
 /* 한 일감의 「언제」: 도는 것은 걸린 시간, 기다리는 것은 차례, 끝난 것은 상태와 끝난 시각.
  * 실패로 끝난 일감은 그 곁에 까닭이 선다 — 종료코드(`rc`), 누가 멈췄는지(`ended_by`). */
 function lineJobWhen(job, places, now) {
@@ -3647,7 +3674,10 @@ function paintBuildLine(node, line, now, live = false) {
     const command = Array.isArray(job.command) ? job.command.join(" ") : "";
     writeTextContent(what, job.what || command);
     writeAttribute(what, "data-tip", command);
-    writeTextContent(where, [basename(String(job.checkout ?? "")), job.owner].filter(Boolean).join(" · "));
+    // 자리 칸은 말줄임으로 끝날 수 있다 — 온 자리는 도움말에.
+    const place = lineJobWhere(job);
+    writeTextContent(where, place);
+    writeAttribute(where, "data-tip", place);
     writeTextContent(when, lineJobWhen(job, line?.places, now));
     const buttons = new Map([...acts.children].map((button) => [button.dataset.verb, button]));
     reconcileElementOrder(acts, state.acts.map((verb) => {

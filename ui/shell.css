@@ -43290,6 +43290,22 @@ details.task-board-section > summary {
   letter-spacing: var(--tracking-heading-24);
 }
 
+/* 머리 위 프로젝트 이름(t-147113 D1): 요약 문장과 같은 글자 크기와 색 — 글자 단계는 넷 그대로. 이름이 서면 머리의 위
+ * 여백을 이 줄이 받는다. 판보다 긴 이름은 한 줄에서 말줄임으로 끝난다(온 이름은 도움말, `paintBoardHead`). */
+.task-board-intro .board-now-project {
+  margin: 0;
+  padding-top: var(--space-5);
+  overflow: hidden;
+  color: var(--ink-mist);
+  font: var(--type-label-14);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-board-intro .board-now-project:not([hidden]) + .board-now-title {
+  padding-top: var(--space-1);
+}
+
 .task-board-intro .task-board-summary {
   margin: var(--space-1) 0 0;
   color: var(--ink-mist);

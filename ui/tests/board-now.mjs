@@ -1147,6 +1147,235 @@ export async function testBoardNow(browser, origin, ok) {
   }
   await testBoardNowClarity(browser, origin, ok);
   await testBoardNowMinute(browser, origin, ok);
+  await testBoardNowAnyProject(browser, origin, ok);
+}
+
+/* ---- 어느 프로젝트에서나 맞는 판 (t-147113, 1단계 t-146810의 안) ----
+ *
+ * 12-03 사람의 화면: 턴을 마친 워커를 「지금」은 「도는 중 · 이번 실행이 끝났어요. 응답과 변경 내용을 확인해 주세요.」라
+ * 하고, 「워커」 탭은 같은 워커를 「쉬는 중」이라 했다 — 사람에게 확인할 것이 없는데 확인하라고. 두 탭이 같은 함수로
+ * 워커를 읽는다(안 ①). */
+async function boardAnyProjectSettle(page) {
+  await page.evaluate(async () => {
+    await askBoardBuilds();
+    await askBoardBuilds();
+    await paintBoardView();
+    paintCoordinatorDesk(document.querySelector("#board-view"));
+  });
+  await fullBoard(page);
+}
+
+async function testBoardNowAnyProject(browser, origin, ok) {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    await installBoardWaits(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(coordinatorDeskFixture, { tasks: 0, workers: 1, mail: 0 });
+    await draftScene(page, { build: "passed" });
+
+    /* ---- 안 ①: 턴을 마친 워커 둘 — 하나는 제 과업의 빌드 줄 일감을 기다린다 ---- */
+    await page.evaluate(() => {
+      const now = Date.now();
+      const minute = 60_000;
+      const ended = new Set(["term:241", "term:236"]);
+      const cards = window.__COLUMNS__.flatMap((column) => column.cards);
+      const moved = cards.filter((card) => ended.has(card.pane)).map((card) => ({ ...card, state: "done", changed_at: now - 6 * minute }));
+      window.__COLUMNS__ = window.__COLUMNS__.map((column) => ({ ...column,
+        cards: column.bucket === "done" ? [...column.cards, ...moved] : column.cards.filter((card) => !ended.has(card.pane)) }));
+      // The line as `zo line add` writes it (zo-ide line_cli.rs `job_of`): the task's id rides `task`, and the owner is
+      // `--owner` or else the worker that put the job in. A job of another task may wear an owner of the same letters as
+      // a task here, and a job put in with `--owner <task id>` and no `--task` is still that task's.
+      const job = (id, owner, task, state, extra) => ({ id, project: "/repos/zerocode/.git",
+        checkout: `/repos/zerocode/workspaces/${task ?? owner}`, owner, ...(task ? { task } : {}), what: `${id} 시험`, cap_secs: 3600,
+        command: ["just", "pre-handin"], state, queued_ms: now - 7 * minute, ...extra });
+      window.__BUILDS_LINE__ = {
+        jobs: [job("j-66788", "w-66789", "t-66788", "running", { started_ms: now - 6 * minute, slot: 0 }),
+          job("j-99001", "t-67561", "t-99001", "waiting", {}),
+          job("j-66912", "t-66912", null, "waiting", {})],
+        places: { "j-99001": 1, "j-66912": 2 },
+      };
+    });
+    await boardAnyProjectSettle(page);
+    const readWork = () => page.evaluate(() => {
+      const view = document.querySelector("#board-view");
+      const now = (id) => view.querySelector(`.board-run[data-task="run-desk/${id}"] .board-run-work`)?.textContent ?? null;
+      return { "t-67561": now("t-67561"), "t-66788": now("t-66788") };
+    });
+    const nowWork = await readWork();
+    await page.evaluate(() => chooseBoardTab(document.querySelector("#board-view"), "workers", false));
+    await boardAnyProjectSettle(page);
+    const workersWork = await page.evaluate(() => {
+      const work = (worker) => document.querySelector(`#board-view .board-desk-worker[data-worker="run-desk/${worker}"] .board-desk-worker-work`)
+        ?.textContent ?? null;
+      return { "t-67561": work("w-67562"), "t-66788": work("w-66789"), "t-66912": work("w-66913") };
+    });
+    await page.evaluate(() => chooseBoardTab(document.querySelector("#board-view"), "now", false));
+    await boardAnyProjectSettle(page);
+    ok("a worker whose turn ended reads in the Now row as the Workers tab reads it — when it was last heard, or the build-line job of its task it waits on — and never asks the person to check",
+      nowWork["t-67561"] === workersWork["t-67561"] && nowWork["t-66788"] === workersWork["t-66788"]
+        && /^마지막 활동 · \d+분 전$/.test(nowWork["t-67561"] ?? "")
+        && /^빌드 줄 일감을 기다립니다 · \d+분째 도는 중$/.test(nowWork["t-66788"] ?? "")
+        && !Object.values(nowWork).some((words) => words?.includes("확인해 주세요")),
+      JSON.stringify({ nowWork, workersWork }));
+    ok("a build-line job is a task's by the task id the line keeps (`task`) — not by an owner of the same letters on another task's job — and by its owner only when it names no task",
+      /^빌드 줄 일감을 기다립니다 · \d+분째 도는 중$/.test(workersWork["t-66788"] ?? "")
+        && /^마지막 활동 · \d+분 전$/.test(workersWork["t-67561"] ?? "")
+        && workersWork["t-66912"] === "빌드 줄 일감을 기다립니다 · 2번째 차례",
+      JSON.stringify(workersWork));
+
+    /* ---- 안 ②-라: 빌드 줄은 기계 하나의 것 — 일감의 자리 칸은 주인을 한 번 말하고, 다른 프로젝트의 일감이면 그 이름이
+     * 앞에 선다(12-03 사람의 화면: 「t-146298-jev · t-146298」, shop을 보는 동안 zerocode의 일감에 이름이 없었다) ---- */
+    const standProject = (active) => page.evaluate((active) => {
+      const now = Date.now();
+      const minute = 60_000;
+      const shape = projects[0] ?? {};
+      const make = (path, name) => ({ ...shape, path, name, worktrees: (shape.worktrees ?? []).map((one) => ({ ...one })) });
+      // A Windows project too: there the line keeps the shared git folder with backslashes (zerocode-core git_dir.rs).
+      projects = [make("/repos/zerocode", "zerocode"), make("/repos/shop", "shop"), make("C:\\repos\\win", "win-app")];
+      activeProjectPath = active;
+      const job = (id, repo, checkout, owner) => ({ id, project: `${repo}${repo.includes("\\") ? "\\" : "/"}.git`, checkout, owner,
+        what: `${id} 일`, cap_secs: 600, command: ["just", "test"], state: "waiting", queued_ms: now - 5 * minute });
+      window.__BUILDS_LINE__ = {
+        jobs: [job("j-own", "/repos/zerocode", "/repos/zerocode/workspaces/t-146298-jev", "t-146298"),
+          job("j-lane", "/repos/zerocode", "/repos/zerocode/workspaces/lane", "run-1/w-2"),
+          job("j-main", "/repos/zerocode", "/repos/zerocode", "release"),
+          job("j-shop", "/repos/shop", "/repos/shop", "shop-check"),
+          // a repository this window lists no project for, its job from a linked worktree of its own name
+          job("j-tools", "/repos/tools", "/repos/tools-wt/t-5-fix", "t-5"),
+          job("j-win", "C:\\repos\\win", "C:\\repos\\win\\wt\\t-7-ui", "t-7")],
+        places: { "j-own": 1, "j-lane": 2, "j-main": 3, "j-shop": 4, "j-tools": 5, "j-win": 6 },
+      };
+    }, active);
+    const readWhere = () => page.evaluate(() => Object.fromEntries([...document.querySelectorAll("#board-view .board-line-job")]
+      .map((item) => [item.dataset.job, item.querySelector(".board-line-where").textContent])));
+    await standProject("/repos/zerocode");
+    await boardAnyProjectSettle(page);
+    const whereHere = await readWhere();
+    await standProject("/repos/shop");
+    await boardAnyProjectSettle(page);
+    const whereAway = await readWhere();
+    ok("a build-line job's place names its owner once — the folder only when it does not start with the owner — and, seen from another project, the project it belongs to first",
+      JSON.stringify(whereHere) === JSON.stringify({ "j-own": "t-146298", "j-lane": "lane · run-1/w-2",
+        "j-main": "zerocode · release", "j-shop": "shop · shop-check", "j-tools": "tools · t-5", "j-win": "win-app · t-7" })
+        && JSON.stringify(whereAway) === JSON.stringify({ "j-own": "zerocode · t-146298", "j-lane": "zerocode · lane · run-1/w-2",
+          "j-main": "zerocode · release", "j-shop": "shop · shop-check", "j-tools": "tools · t-5", "j-win": "win-app · t-7" }),
+      JSON.stringify({ whereHere, whereAway }));
+    ok("another project's job is named even when the window lists no project for its repository (by the repository's folder), and a Windows shared git folder finds its project's name",
+      whereHere["j-tools"] === "tools · t-5" && whereHere["j-win"] === "win-app · t-7", JSON.stringify(whereHere));
+
+    /* ---- 안 D1: 판 머리 위에 어느 프로젝트의 판인지 한 줄 — 요약 문장과 같은 글자 크기(글자 단계 넷 그대로) ---- */
+    const readHead = (active) => page.evaluate(async (active) => {
+      activeProjectPath = active;
+      paintCoordinatorDesk(document.querySelector("#board-view"));
+      const intro = document.querySelector("#board-view .task-board-intro");
+      const name = intro.querySelector(".board-now-project");
+      const title = intro.querySelector(".board-now-title");
+      const summary = intro.querySelector(".task-board-summary");
+      return {
+        name: name?.checkVisibility() ? name.textContent : null,
+        above: Boolean(name) && name.getBoundingClientRect().bottom <= title.getBoundingClientRect().top + 1,
+        size: name ? getComputedStyle(name).fontSize : null, summary: getComputedStyle(summary).fontSize,
+      };
+    }, active);
+    await fullBoard(page);
+    const headHere = await readHead("/repos/zerocode");
+    const headAway = await readHead("/repos/shop");
+    ok("the board's head names, over its sentence, the project it is the board of — in the summary's size",
+      headHere.name === "zerocode" && headHere.above && headHere.size === headHere.summary && headAway.name === "shop",
+      JSON.stringify({ headHere, headAway }));
+
+    /* ---- 긴 프로젝트 이름(검수 5): 좁은 판에서 머리의 이름은 한 줄에서 말줄임으로 끝나고 판이 가로로 흐르지 않는다 —
+     * 온 이름은 도움말에. 말줄임으로 끝나는 빌드 줄의 자리 칸도 온 자리를 도움말에 든다 ---- */
+    const longName = `example_${"workspace_project_".repeat(5)}name`;
+    await page.setViewportSize({ width: 560, height: 900 });
+    await page.evaluate((longName) => {
+      const now = Date.now();
+      const shape = projects[0] ?? {};
+      projects = [...projects, { ...shape, path: "/repos/long", name: longName, worktrees: [] }];
+      activeProjectPath = "/repos/zerocode";
+      window.__BUILDS_LINE__ = { jobs: [{ id: "j-long", project: "/repos/long/.git", checkout: "/repos/long-wt/t-8-fix", owner: "t-8",
+        what: "긴 이름 시험", cap_secs: 600, command: ["just", "test"], state: "waiting", queued_ms: now - 60_000 }], places: { "j-long": 1 } };
+    }, longName);
+    await boardAnyProjectSettle(page);
+    const longPlace = await page.evaluate(() => {
+      const where = document.querySelector('#board-view .board-line-job[data-job="j-long"] .board-line-where');
+      return { said: where?.textContent ?? null, tip: where?.dataset.tip ?? null };
+    });
+    const longHead = await page.evaluate(() => {
+      activeProjectPath = "/repos/long";
+      paintCoordinatorDesk(document.querySelector("#board-view"));
+      const surface = document.querySelector("#board-view .task-board-surface");
+      const name = surface.querySelector(".board-now-project");
+      return { tip: name?.dataset.tip ?? null, cut: name ? name.scrollWidth > name.clientWidth : null,
+        inside: Boolean(name) && name.getBoundingClientRect().right <= surface.getBoundingClientRect().right + 1,
+        sideways: surface.scrollWidth > surface.clientWidth + 1 };
+    });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await fullBoard(page);
+    ok("on a narrow board a long project name ends in an ellipsis on its one line, the board does not run sideways, and the whole name — like a job's whole place — stands in a tip",
+      longHead.tip === longName && longHead.cut === true && longHead.inside && !longHead.sideways
+        && longPlace.said === `${longName} · t-8` && longPlace.tip === longPlace.said,
+      JSON.stringify({ longHead, longPlace }));
+
+    /* ---- 안 G: 목표를 쓰지 않는 판(12-03 사람의 화면)에서는 모든 과업이 목표 없는 한 묶음이다 — 그 이름은 머리 문장이
+     * 같은 것을 부르는 말 「워커 과업」. 목표가 있는 묶음 곁에서는 「목표 없이 적은 일」 그대로 ---- */
+    const noGoalName = (unGoaled) => page.evaluate(async (unGoaled) => {
+      const desk = window.__DESK__;
+      desk.tasks = desk.tasks.map((task) => (unGoaled === "all" || unGoaled.includes(task.id)
+        ? { ...task, parent: null, parent_title: null } : task));
+      desk.revision += 1;
+      for (const listener of window.__LISTENERS__["ledger:changed"] ?? []) listener({ payload: Date.now() });
+    }, unGoaled).then(() => boardAnyProjectSettle(page)).then(() => page.evaluate(() =>
+      document.querySelector('#board-view [data-desk-block="running"] .board-goal[data-goal="none"] .board-goal-name')?.textContent ?? null));
+    const besideGoals = await noGoalName(["t-66912"]);
+    const alone = await noGoalName("all");
+    ok("when the goal-less group is the only one, it is named as the head's sentence names it — 「워커 과업」 — and beside goals it keeps 「목표 없이 적은 일」",
+      besideGoals === "목표 없이 적은 일" && alone === "워커 과업", JSON.stringify({ besideGoals, alone }));
+
+    /* ---- 안 C1: 조율 런이 없는 프로젝트(12-03에 찾은 F3 · F11) — 예전 목록의 판은 빈 「당신 차례」 줄을 세우지 않는다.
+     * 그 줄은 「지금 당신을 기다리는 결정은 없습니다」라 하고 바로 아래 목록이 「내 확인 필요 1」을 세웠다; 빌드 칸은 그 곁의
+     * 오른쪽 열에 서서 왼쪽이 비었다. 사람을 기다리는 대화는 목록이 말한다 ---- */
+    await page.evaluate(() => {
+      const now = Date.now();
+      const minute = 60_000;
+      const shape = projects[0] ?? {};
+      projects = [{ ...shape, path: "/repos/shop", name: "shop", worktrees: (shape.worktrees ?? []).map((one) => ({ ...one })) }];
+      activeProjectPath = "/repos/shop";
+      const card = (term, heading, state, extra = {}) => ({
+        pane: `term:${term}`, heading, state, agent: "claude", project: "/repos/shop", worktree: "main", task: "", task_id: null,
+        ask: "", said: "", you: "", parent: "", ledger: "none", at: now - minute, changed_at: now - 4 * minute, unseen: false, ...extra,
+      });
+      window.__COLUMNS__ = [
+        { bucket: "attention", cards: [card(403, "배포 스크립트 점검", "needs-attention", { ask: "이 명령을 실행해도 될까요? npm run deploy" })] },
+        { bucket: "working", cards: [card(401, "결제 화면 고치기", "working")] },
+        { bucket: "done", cards: [] }, { bucket: "idle", cards: [] },
+      ];
+      window.__LEDGER__ = [];
+      window.__BUILDS_LINE__ = null;
+      window.__DESK__ = { revision: 90, runs: [], mail: [], news: [], counts: { mail: 0, news: 0, folded: 0 }, folded_batches: [],
+        land_batches: [], tasks: [], stages: [] };
+      for (const listener of window.__LISTENERS__["ledger:changed"] ?? []) listener({ payload: now });
+    });
+    await boardAnyProjectSettle(page);
+    const bare = await page.evaluate(() => {
+      const view = document.querySelector("#board-view");
+      const width = (selector) => Math.round(view.querySelector(selector)?.getBoundingClientRect().width ?? 0);
+      return {
+        ledger: view.querySelector(".task-board-surface").dataset.boardLedger,
+        asks: view.querySelector('[data-desk-block="asks"]')?.checkVisibility() ?? false,
+        desk: width(".task-board-desk"), builds: width('[data-desk-block="builds"]'),
+        list: view.querySelector(".task-board-sections").checkVisibility()
+          && view.querySelector(".task-board-sections").textContent.includes("배포 스크립트 점검"),
+      };
+    });
+    ok("a board with no coordinator run stands no empty 「당신 차례」 line over the list — the builds take its row, and the list says who waits on you",
+      bare.ledger === "none" && bare.asks === false && bare.builds > 0 && Math.abs(bare.builds - bare.desk) <= 1 && bare.list,
+      JSON.stringify(bare));
+
+    ok("the any-project board raises no browser errors", faults.length === 0, faults.join("\n"));
+  } finally {
+    await page.close();
+  }
 }
 
 /* ---- 한눈에 읽히는 상황판 (11-10) ---------------------------------------------

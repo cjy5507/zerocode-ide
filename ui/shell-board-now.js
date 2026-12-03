@@ -384,16 +384,16 @@ const BOARD_HALTS = Object.freeze({
   failed: { key: "board.now.haltFailed", word: "실패했습니다 · 원인을 보고 다시 띄울지 정하세요" },
 });
 
-/* 도는 행의 「하는 일」: 그 워커의 판이 말한 지금의 일(작업 목록과 같은 말,
- * `taskBoardActivity`), 판이 없으면 단계의 낱말. */
-function boardRunWork(task, state, carrier, health, entry) {
+/* 도는 행의 「하는 일」: 워커가 있으면 「워커」 탭과 같은 말(`deskWorkerWork` — 턴 중이면 그 판이 말한 지금의 일,
+ * 턴을 마쳤으면 마지막 활동이나 기다리는 빌드 줄 일감, t-147113), 워커가 없으면 단계의 낱말. */
+function boardRunWork(task, state, carrier, health, entry, now) {
   if (state === "halt") {
     const halt = health && BOARD_HALTS[health.id] ? BOARD_HALTS[health.id]
       : task.stage === "blocked" && task.blocked_by?.length ? BOARD_HALTS.blocked
         : BOARD_HALTS[task.stage] ?? BOARD_HALTS.held;
     return t(halt.key, halt.word, { tasks: (task.blocked_by ?? []).join(", ") });
   }
-  if (state === "run" && entry) return taskBoardActivity(entry);
+  if (state === "run" && health) return deskWorkerWork(carrier, entry, health, now);
   if (state === "run") return t("board.now.workRun", "워커가 일하는 중");
   if (state === "queue") {
     if (task.stage === "pending") return t("board.now.workPending", "앞선 과업이 끝나기를 기다립니다");
@@ -925,7 +925,9 @@ function paintDeskAsks(block, now, view) {
   for (const key of boardNowChoice.answers.keys()) if (!standing.has(key)) boardNowChoice.answers.delete(key);
   const letters = new Set(asks.filter((ask) => ask.letter).map((ask) => ask.letter.id));
   for (const id of deskDrafts.keys()) if (!letters.has(id)) deskDrafts.delete(id);
-  return true;
+  // 조율 런이 없는 예전 판(t-147113 C1)에는 빈 줄이 서지 않는다: 「기다리는 결정은 없습니다」 바로 아래의 목록이
+  // 사람을 기다리는 대화를 「내 확인 필요」로 세운다(12-03 F3). 런이 있는 판의 빈 한 줄(11-10)은 그대로다.
+  return asks.length > 0 || (ledger.runs?.length ?? 0) > 0;
 }
 
 /* ---- 코디가 검증할 보고 (t-119569) ------------------------------------------
@@ -1146,10 +1148,11 @@ function boardRunRows(ledger, now, view) {
     const state = BOARD_RUN_OF_STAGE[task.stage];
     if (!state || task.left) continue;
     const carrier = deskTaskCarrier(task);
-    const health = carrier && (state === "run" || state === "halt") ? deskWorkerHealth(carrier, null, now) : null;
-    const halted = state === "run" && health && (health.id === "gone" || health.id === "walled") ? "halt" : state;
-    // The pane's own words for what it is doing, read the way the agent list reads them.
+    // The pane's own words for what it is doing, read the way the agent list reads them — and its health read with
+    // that pane, as the Workers tab reads it (t-147113).
     const seen = carrier?.term != null ? entries.get(`term:${carrier.term}`) : null;
+    const health = carrier && (state === "run" || state === "halt") ? deskWorkerHealth(carrier, seen?.card ?? null, now) : null;
+    const halted = state === "run" && health && (health.id === "gone" || health.id === "walled") ? "halt" : state;
     const entry = seen ? { card: seen.card, facts: agentCardFacts(seen.card, seen.bucket, now) } : null;
     rows.push({ task, state: halted, carrier, health, entry });
   }
@@ -1252,7 +1255,7 @@ function paintBoardRunRow(node, row, now) {
   writeTextContent(node.querySelector(".board-run-state"), state !== "done" ? t(said.key, said.word)
     : done ? t(done.key, done.word) : deskStageWord(task.stage));
   // A stopped row's ledger record stands behind 「원문 보기」 beside its words (the draft's link).
-  paintBoardRunWork(node, row, boardRunWork(task, state, carrier, health, entry));
+  paintBoardRunWork(node, row, boardRunWork(task, state, carrier, health, entry, now));
   writeTextContent(node.querySelector(".board-run-who"), carrier ? boardModelWords(carrier) : "");
   const branch = boardRunBranch(carrier);
   const branchCell = node.querySelector(".board-run-branch");
@@ -1505,8 +1508,9 @@ function paintDeskRunning(block, now, view) {
     const fold = goalHead.querySelector(".board-goal-fold");
     writeAttribute(fold, "aria-expanded", String(!folded));
     fold.querySelector(".icon")?.classList.toggle("is-open", !folded);
-    writeTextContent(goalHead.querySelector(".board-goal-name"),
-      goal.name || t("board.now.noGoal", "목표 없이 적은 일"));
+    // 목표 없는 묶음이 판의 하나뿐이면 머리 문장이 같은 것을 부르는 말로(t-147113 G): 「워커 과업」.
+    writeTextContent(goalHead.querySelector(".board-goal-name"), goal.name || (goals.length === 1
+      ? t("board.now.noGoalOnly", "워커 과업") : t("board.now.noGoal", "목표 없이 적은 일")));
     writeTextContent(goalHead.querySelector(".board-goal-note"), goal.parent ?? "");
     if (folded) continue;
     const all = boardNowChoice.goalsAll.has(goal.key);
@@ -1832,6 +1836,12 @@ function boardRunningParts(census) {
 function paintBoardHead(view, owed, now) {
   const intro = view.querySelector(".task-board-intro");
   if (!intro) return;
+  // 긴 이름은 한 줄에서 말줄임으로 끝나고(shell.css), 온 이름은 도움말에 선다.
+  const project = activeProjectPath ? projectNameAt(activeProjectPath) : "";
+  const name = intro.querySelector(".board-now-project");
+  writeTextContent(name, project);
+  writeAttribute(name, "data-tip", project);
+  writeHidden(name, project === "");
   writeTextContent(intro.querySelector(".board-now-title"), owed > 0
     ? t("board.now.headOwed", "답할 일 {{count}}개 — 나머지는 저절로 돕니다", { count: owed })
     : t("board.now.headClear", "지금 답할 일이 없습니다"));
