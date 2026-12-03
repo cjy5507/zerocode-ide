@@ -4445,6 +4445,36 @@ mod opening_tool_list_tests {
         assert!(read().is_none(), "a list without a prompt is no stored prompt");
     }
 
+    /// A run the headless core switch opened (zo 1.1.178 to 1.1.188) stored
+    /// its profile beside its list (`"profile":"core"`). That list still reads
+    /// as this store's, with its six tools, and a reopen nobody attends is
+    /// given them with the prompt stored beside it.
+    #[test]
+    fn a_list_a_core_run_stored_with_its_profile_still_opens() {
+        let folder = tempfile::tempdir().expect("a session folder");
+        let session = folder.path().join("session-1.jsonl");
+        std::fs::write(session_system_prompt_path(&session), br#"["# Zo","fixed"]"#).expect("the stored prompt");
+        std::fs::write(
+            session_tool_list_path(&session),
+            br#"{"tools":["TaskOutput","TaskStop","apply_patch","bash","read_file","write_file"],"profile":"core"}"#,
+        )
+        .expect("the stored list");
+        let six: AllowedToolSet =
+            ["TaskOutput", "TaskStop", "apply_patch", "bash", "read_file", "write_file"].map(String::from).into();
+
+        let stored = load_stored_prompt(&session).expect("the stored prompt opens");
+        assert_eq!(stored.sections, ["# Zo", "fixed"]);
+        assert_eq!(stored.tools.as_ref(), Some(&six), "the list reads with its six tools");
+        assert_eq!(
+            opening_tool_list(None, true, Some(&stored), true, "acme-coder-1", || false),
+            Some(six),
+            "a reopen nobody attends is given them"
+        );
+
+        store_system_prompt(&session, &stored.sections, None, None);
+        assert!(!session_tool_list_path(&session).exists(), "it reads as a list of this store's");
+    }
+
     /// The person's file of the list's name is not written over (t-112277):
     /// beside a transcript reopened by its path, `<stem>.tools` may be theirs.
     /// It keeps its bytes and its mode, and no prompt is stored beside it — a
