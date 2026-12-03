@@ -1340,6 +1340,8 @@ fn choose_font(cx: &mut App, args: &Args) -> (String, Value) {
 }
 
 fn main() {
+    // For the run's check that no window became the front process.
+    eprintln!("terminal-window pid {}", std::process::id());
     let args = match parse() {
         Ok(args) => args,
         Err(why) => {
