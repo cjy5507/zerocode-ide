@@ -347,7 +347,7 @@ pre-handin suites='':
     #!/usr/bin/env bash
     set -u
     # The gate runs under `env -i` (tools/release/lane-env.sh); a pane of the window plants
-    # TERM_PROGRAM=ZeroCode, which zo-ide's palette reads outside cfg(test), so its integration
+    # TERM_PROGRAM=ZeroCode, which the palette code reads outside cfg(test), so integration
     # tests (render_golden, tui_bytes) were red here and green in the gate (t-147506).
     unset TERM_PROGRAM
     suites={{quote(suites)}}
