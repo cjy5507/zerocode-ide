@@ -353,6 +353,20 @@ mod tests {
         );
     }
 
+    /// An advisor that holds the connection open with no answer does not
+    /// hold the calling turn: past the deadline the call fails and the turn
+    /// goes on (review t-147804, 4).
+    #[test]
+    fn an_advisor_that_never_answers_gives_up_at_the_deadline() {
+        let started = std::time::Instant::now();
+        let answer = within(
+            std::time::Duration::from_millis(50),
+            std::future::pending::<Result<(), String>>(),
+        );
+        assert!(matches!(&answer, Err(text) if text.contains("no answer within")), "{answer:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "it gave up near the deadline");
+    }
+
     #[test]
     fn a_turn_counts_its_own_advice_since_the_persons_last_message() {
         let messages = vec![
