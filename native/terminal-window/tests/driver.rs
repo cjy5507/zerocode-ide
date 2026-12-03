@@ -30,6 +30,10 @@ struct Window {
 
 impl Window {
     fn start(name: &str) -> Self {
+        Self::start_with(name, &[])
+    }
+
+    fn start_with(name: &str, args: &[&str]) -> Self {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|at| at.as_nanos())
@@ -41,6 +45,7 @@ impl Window {
         let mut child = Command::new(WINDOW)
             .arg("--trace")
             .arg(&trace)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -131,15 +136,17 @@ impl Window {
     /// and waits for it to end by itself.
     fn end(&mut self) -> ExitStatus {
         drop(self.to.take());
+        self.ended("the window did not end when its input did")
+    }
+
+    /// Waits for the window to end by itself.
+    fn ended(&mut self, otherwise: &str) -> ExitStatus {
         let started = Instant::now();
         loop {
             if let Some(status) = self.child.try_wait().expect("the window is ours") {
                 return status;
             }
-            assert!(
-                started.elapsed() < PATIENCE,
-                "the window did not end when its input did"
-            );
+            assert!(started.elapsed() < PATIENCE, "{otherwise}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -262,4 +269,21 @@ fn the_window_ends_by_itself_when_its_input_ends() {
     assert_eq!(window.line(), PULL_RESYNC);
     let status = window.end();
     assert!(status.success(), "{status}");
+}
+
+/// Closed while the terminal still runs, the window ends: on macOS too,
+/// where an app with no window left keeps running unless told otherwise. A
+/// closed window leaves no process reading a terminal no one sees.
+#[test]
+fn closing_the_window_ends_it_while_its_input_is_still_open() {
+    let mut terminal = Terminal::new(4, 20);
+    let mut window = Window::start_with("closed", &["--close-after-draw", "1"]);
+    assert_eq!(window.line(), PULL_RESYNC);
+    window.look();
+    terminal.feed(b"one");
+    window.answer(&pull(&mut terminal));
+    assert_eq!(row(&window.draw(1), 0), "one");
+    let status = window.ended("the window was closed and did not end");
+    assert!(status.success(), "{status}");
+    assert!(window.to.is_some(), "its input stayed open");
 }

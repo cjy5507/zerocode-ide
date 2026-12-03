@@ -7,7 +7,9 @@
 //! its input (the terminal ended), it ends.
 //!
 //! `--trace PATH` is for tests: no window on screen, each answer drawn at once
-//! by hand, and what was painted written to PATH, one line a draw.
+//! by hand, and what was painted written to PATH, one line a draw. With it,
+//! `--close-after-draw N` closes the window after its Nth draw, the way its
+//! close button does.
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -37,6 +39,8 @@ pub const TITLE: &str = "ZeroCode terminal (read only)";
 pub struct Options {
     /// Draw by hand in a window never shown, and write what was painted here.
     pub trace: Option<PathBuf>,
+    /// With `trace`: close the window after this draw.
+    pub close_after_draw: Option<usize>,
 }
 
 /// Reads the shell's lines on a thread of its own, into the app's loop. The
@@ -244,6 +248,9 @@ impl Live {
         });
         let _ = writeln!(trace, "{line}");
         let _ = trace.flush();
+        if self.options.close_after_draw == Some(self.draws) {
+            let _ = cx.update_window(window, |_, window, _| window.remove_window());
+        }
     }
 }
 

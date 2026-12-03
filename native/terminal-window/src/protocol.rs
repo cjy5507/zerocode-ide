@@ -8,8 +8,8 @@
 //! closing message. This window only reads, so of what a window may say it
 //! says `pull` alone (keys, text and the rest are the next handover's).
 //!
-//! The text of every line below is the shell's own, copied from its tests;
-//! `tests/wire.rs` checks each copy is still in that file.
+//! `tests/wire.rs` reads the lines below with the shell's own types, copied
+//! from its code and checked against it there.
 
 use serde::Deserialize;
 use serde::de::IgnoredAny;
