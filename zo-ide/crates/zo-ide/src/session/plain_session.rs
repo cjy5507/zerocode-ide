@@ -1773,9 +1773,6 @@ impl PlainSession {
         // And the tool guards': what became of each guarded command, and
         // whether the next step carried out a guarded text (t-6348).
         let _ = tools::note_tool_guard_turn(&self.cwd, &inner.session().session_id, Some(&messages[from..]));
-        // The same turn's completion claims and tool lines meet beside r43;
-        // the next person's turn labels the preceding answer.
-        tools::note_claim_turn(&self.cwd, &self.handle.path, &attempt, &messages[from..]);
         tools::note_project_rule_turn(&self.cwd, &self.handle.id, &attempt, &messages[from..]);
     }
 

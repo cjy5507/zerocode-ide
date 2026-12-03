@@ -134,7 +134,6 @@ pub use misc_tools::{
     MENTION_RUBRIC_VERSION,
 };
 pub use misc_tools::{
-    claim_check_path, jev_claim_mode_from, note_claim_turn, ClaimCheckRow, ClaimLabelRow,
     note_project_rule_turn, pending_project_rule_advice, project_rule_advice_delivered,
     judge_vault_pairs, mark_vault_pair, recorded_vault_pair_proposals,
     PairJudgment, PairLabel, PairRun,
