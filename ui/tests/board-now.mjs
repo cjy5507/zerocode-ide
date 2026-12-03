@@ -1282,6 +1282,46 @@ async function testBoardNowAnyProject(browser, origin, ok) {
     ok("when the goal-less group is the only one, it is named as the head's sentence names it — 「워커 과업」 — and beside goals it keeps 「목표 없이 적은 일」",
       besideGoals === "목표 없이 적은 일" && alone === "워커 과업", JSON.stringify({ besideGoals, alone }));
 
+    /* ---- 안 C1: 조율 런이 없는 프로젝트(12-03에 찾은 F3 · F11) — 예전 목록의 판은 빈 「당신 차례」 줄을 세우지 않는다.
+     * 그 줄은 「지금 당신을 기다리는 결정은 없습니다」라 하고 바로 아래 목록이 「내 확인 필요 1」을 세웠다; 빌드 칸은 그 곁의
+     * 오른쪽 열에 서서 왼쪽이 비었다. 사람을 기다리는 대화는 목록이 말한다 ---- */
+    await page.evaluate(() => {
+      const now = Date.now();
+      const minute = 60_000;
+      const shape = projects[0] ?? {};
+      projects = [{ ...shape, path: "/repos/shop", name: "shop", worktrees: (shape.worktrees ?? []).map((one) => ({ ...one })) }];
+      activeProjectPath = "/repos/shop";
+      const card = (term, heading, state, extra = {}) => ({
+        pane: `term:${term}`, heading, state, agent: "claude", project: "/repos/shop", worktree: "main", task: "", task_id: null,
+        ask: "", said: "", you: "", parent: "", ledger: "none", at: now - minute, changed_at: now - 4 * minute, unseen: false, ...extra,
+      });
+      window.__COLUMNS__ = [
+        { bucket: "attention", cards: [card(403, "배포 스크립트 점검", "needs-attention", { ask: "이 명령을 실행해도 될까요? npm run deploy" })] },
+        { bucket: "working", cards: [card(401, "결제 화면 고치기", "working")] },
+        { bucket: "done", cards: [] }, { bucket: "idle", cards: [] },
+      ];
+      window.__LEDGER__ = [];
+      window.__BUILDS_LINE__ = null;
+      window.__DESK__ = { revision: 90, runs: [], mail: [], news: [], counts: { mail: 0, news: 0, folded: 0 }, folded_batches: [],
+        land_batches: [], tasks: [], stages: [] };
+      for (const listener of window.__LISTENERS__["ledger:changed"] ?? []) listener({ payload: now });
+    });
+    await boardAnyProjectSettle(page);
+    const bare = await page.evaluate(() => {
+      const view = document.querySelector("#board-view");
+      const width = (selector) => Math.round(view.querySelector(selector)?.getBoundingClientRect().width ?? 0);
+      return {
+        ledger: view.querySelector(".task-board-surface").dataset.boardLedger,
+        asks: view.querySelector('[data-desk-block="asks"]')?.checkVisibility() ?? false,
+        desk: width(".task-board-desk"), builds: width('[data-desk-block="builds"]'),
+        list: view.querySelector(".task-board-sections").checkVisibility()
+          && view.querySelector(".task-board-sections").textContent.includes("배포 스크립트 점검"),
+      };
+    });
+    ok("a board with no coordinator run stands no empty 「당신 차례」 line over the list — the builds take its row, and the list says who waits on you",
+      bare.ledger === "none" && bare.asks === false && bare.builds > 0 && Math.abs(bare.builds - bare.desk) <= 1 && bare.list,
+      JSON.stringify(bare));
+
     ok("the any-project board raises no browser errors", faults.length === 0, faults.join("\n"));
   } finally {
     await page.close();
