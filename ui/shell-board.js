@@ -3596,12 +3596,12 @@ function lineJobOwner(job) {
   return job.task || job.owner;
 }
 
-/* 줄은 상태별로 정렬돼 올 수 있다. 같은 주인의 가장 늦은 제출 시각을 끝난 시각과 비교한다. */
+/* 줄은 상태별로 정렬돼 올 수 있다. 같은 주인의 가장 늦은 제출 시각을 끝난 시각과 비교한다. 돌기 전에 뺀 일감은 제출로 치지 않는다. */
 function lineJobGroups(jobs) {
   const latest = new Map();
   for (const job of jobs) {
     const owner = lineJobOwner(job);
-    if (owner && Number(job.queued_ms) > Number(latest.get(owner)?.queued_ms ?? 0)) latest.set(owner, job);
+    if (owner && job.state !== "withdrawn" && Number(job.queued_ms) > Number(latest.get(owner)?.queued_ms ?? 0)) latest.set(owner, job);
   }
   const failed = [], open = [], ended = [];
   const replaced = new Set();
