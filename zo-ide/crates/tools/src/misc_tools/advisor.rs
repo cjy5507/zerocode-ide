@@ -418,6 +418,22 @@ mod tests {
         );
     }
 
+    /// What the advisor's provider sends back — its advice, or its error —
+    /// is kept with credential values masked: it lands in the conversation,
+    /// on the screen and in the headless stream (review t-147804, 9).
+    #[test]
+    fn a_credential_in_the_advisors_answer_is_masked() {
+        let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+        let kept = kept_from_the_advisor(&format!(
+            "Your approach holds.\nANTHROPIC_API_KEY={secret}\nNext: run the tests."
+        ));
+        assert!(!kept.contains(secret), "{kept}");
+        assert!(
+            kept.contains("Your approach holds.") && kept.contains("Next: run the tests."),
+            "the advice itself stays: {kept}"
+        );
+    }
+
     /// An advisor that holds the connection open with no answer does not
     /// hold the calling turn: past the deadline the call fails and the turn
     /// goes on (review t-147804, 4).
