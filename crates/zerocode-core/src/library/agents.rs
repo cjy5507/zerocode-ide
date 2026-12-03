@@ -200,7 +200,7 @@ pub const AGENTS: [LibraryAgent; 10] = [
         follows_links: false,
         mcp: McpPlace::Home(".gemini/config/mcp_config.json"),
         format: Format::Antigravity,
-        team: None,
+        team: Some(super::team::ANTIGRAVITY),
     },
     LibraryAgent {
         id: "opencode",
