@@ -53,6 +53,13 @@ const ASKED: &str = "Advice was asked for; the ask follows.";
 /// was still running when it asked.
 const STILL_RUNNING: &str = "Still running when advice was asked; no result yet.";
 
+/// How long a call waits for the advisor's whole answer. The shared client
+/// bounds the connection only, and a call holds the turn that made it.
+/// Measured: 2.4 s to 12.7 s over 13 advisor requests of 10k to 17k input
+/// tokens at `max` (`reports/helper-advisor-1203/v2-rest/real-run`); 300 s
+/// is the bound Gemini Code Assist's own generation request keeps.
+const ADVICE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Run one `Advisor` call for the agent `ctx` belongs to.
 ///
 /// # Errors
@@ -99,7 +106,7 @@ pub(crate) fn run_advisor(ctx: &ToolContext) -> Result<String, ToolError> {
     // runs at the session's provider (named for the fast model, its first
     // caller; nothing in it is about speed).
     let client = super::build_provider_client_for_the_sessions_fast_model(&model, &caller)?;
-    let response = api::sync_bridge::run_blocking(client.send_message(&request))
+    let response = within(ADVICE_DEADLINE, client.send_message(&request))
         .map_err(|error| format!("The advisor `{model}` could not answer: {error}"))?;
     let usage = response.usage.token_usage();
     let advice = response
@@ -121,6 +128,17 @@ pub(crate) fn run_advisor(ctx: &ToolContext) -> Result<String, ToolError> {
         result["estimatedCostUsd"] = json!(cost.total_cost_usd());
     }
     Ok(serde_json::to_string_pretty(&result).map_err(|error| error.to_string())?)
+}
+
+/// `answer`, waited for at most `deadline`. Past it the request is dropped,
+/// which closes its connection, and the call fails with why.
+fn within<T, E: std::fmt::Display>(
+    deadline: std::time::Duration,
+    answer: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    api::sync_bridge::run_blocking(async { tokio::time::timeout(deadline, answer).await })
+        .map_err(|_| format!("no answer within {}s", deadline.as_secs()))?
+        .map_err(|error| error.to_string())
 }
 
 /// The model advice runs on for an agent on `caller`: the person's choice,
