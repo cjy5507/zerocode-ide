@@ -1833,6 +1833,9 @@ function boardRunningParts(census) {
 function paintBoardHead(view, owed, now) {
   const intro = view.querySelector(".task-board-intro");
   if (!intro) return;
+  const project = activeProjectPath ? projectNameAt(activeProjectPath) : "";
+  writeTextContent(intro.querySelector(".board-now-project"), project);
+  writeHidden(intro.querySelector(".board-now-project"), project === "");
   writeTextContent(intro.querySelector(".board-now-title"), owed > 0
     ? t("board.now.headOwed", "답할 일 {{count}}개 — 나머지는 저절로 돕니다", { count: owed })
     : t("board.now.headClear", "지금 답할 일이 없습니다"));
