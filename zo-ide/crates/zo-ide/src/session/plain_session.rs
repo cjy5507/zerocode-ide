@@ -3601,6 +3601,27 @@ mod tests {
             "the host must use the runtime's once-per-session persisted-reminder seam"
         );
     }
+
+    /// A reopened conversation asks the advisor its own record names — none
+    /// where it names none — whatever the saved default says by then; a new
+    /// one takes the saved default; a teammate or a helper session takes none
+    /// (review t-147804, 1).
+    #[test]
+    fn a_reopened_conversation_keeps_its_own_advisor_and_a_new_one_takes_the_default() {
+        let saved = tools::HelperModel { model: "sample/saved".into(), effort: None };
+        let own = tools::HelperModel { model: "sample/own".into(), effort: Some("max".into()) };
+        let preferences = crate::preferences::Preferences { advisor_model: Some(saved.clone()), ..Default::default() };
+        let off = crate::resume::SessionSelection::of(Some("sample/main"), None);
+        let mut on = off.clone();
+        on.advisor = Some(own.clone());
+        let advisor = |child: bool, recorded: Option<&crate::resume::SessionSelection>| {
+            super::opening_roles(child, recorded.is_some(), recorded, &preferences).1
+        };
+        assert_eq!(advisor(false, Some(&off)), None, "turned off for this chat only, it stays off");
+        assert_eq!(advisor(false, Some(&on)), Some(own), "its own advisor, not the saved one");
+        assert_eq!(advisor(false, None), Some(saved), "a new conversation takes the saved default");
+        assert_eq!(advisor(true, None), None, "a teammate or a helper session takes none");
+    }
 }
 
 #[cfg(test)]
