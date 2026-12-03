@@ -5664,6 +5664,7 @@ mod tests {
             "no false maker attribution: {out}"
         );
         assert!(out.contains("do not claim to be another assistant"));
+        assert!(out.contains("Follow the operating manual below"), "{out}");
     }
 
     #[test]

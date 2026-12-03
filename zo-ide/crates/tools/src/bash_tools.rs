@@ -1052,6 +1052,34 @@ mod tests {
         );
     }
 
+    /// The permission check reads a shell call only after `dispatch_result`
+    /// drops the sandbox arguments. A call without `command` is judged on its
+    /// whole JSON, so a deny rule that names one of the five meets the word in
+    /// an argument the shell keeps, and never meets one of the five arguments.
+    #[test]
+    fn the_permission_check_reads_a_shell_call_without_the_sandbox_arguments() {
+        let five = ["dangerouslyDisableSandbox", "namespaceRestrictions", "isolateNetwork", "filesystemMode", "allowedMounts"];
+        let rules = runtime::RuntimePermissionRuleConfig::new(
+            Vec::new(),
+            five.iter().map(|argument| format!("bash(*{argument}*)")).collect(),
+            Vec::new(),
+        );
+        let enforcer = PermissionEnforcer::new(
+            runtime::PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(&rules),
+        );
+        let denied = |call: &Value| {
+            matches!(
+                dispatch(&ToolContext::new(), Some(&enforcer), "bash", call),
+                Some(Err(ToolError::PermissionDenied { .. }))
+            )
+        };
+        for argument in five {
+            assert!(denied(&json!({ "description": argument })), "the rule on {argument} meets a kept argument");
+            let sent = Value::Object([(argument.to_string(), json!(true))].into_iter().collect());
+            assert!(!denied(&sent), "{argument} reached the permission check");
+        }
+    }
+
     /// The shell's description steers servers, waits and long commands to
     /// `run_in_background`, and says nothing of stopping a `&` process: a run
     /// keeps one that still holds its output after the shell exits (t-125701),
