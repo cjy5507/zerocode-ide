@@ -1642,7 +1642,7 @@ async function testBoardNowClarity(browser, origin, ok) {
         const now = Date.now();
         const minute = 60_000;
         const job = (id, state, extra = {}) => ({ id, project: "/repos/zerocode/.git", checkout: "/repos/zerocode-wt/checks",
-          owner: "checks", what: `${id} 검사`, cap_secs: 3600, command: ["just", "test"], state, queued_ms: now - 50 * minute, ...extra });
+          owner: "checks", what: `${id} 검사`, cap_secs: 3600, command: ["just", "test"], state, queued_ms: now - 100 * minute, ...extra });
         const count = (n, make) => Array.from({ length: n }, (_, at) => make(at));
         window.__BUILDS_LINE__ = {
           jobs: [
@@ -1731,6 +1731,55 @@ async function testBoardNowClarity(browser, origin, ok) {
       oneFailure.sum === "실패 1 · 도는 1 · 기다림 0" && !oneFailure.retry
         && oneFailure.rows.join() === "failed,running" && oneFailure.fold?.[0] === "끝난 일감 1개",
       JSON.stringify(oneFailure));
+
+    // Task identity takes precedence over a shared worker. Only a *later submission* can replace a failure.
+    await page.evaluate(() => {
+      const at = Date.now() - 60_000;
+      const ended = (id, task, owner, state = "failed") =>
+        ({ id, what: id, task, owner, state, queued_ms: at - 8000, ended_ms: at, rc: 1 });
+      const queued = (id, task, owner, offset) =>
+        ({ id, what: id, task, owner, state: "waiting", queued_ms: at + offset });
+      window.__BUILDS_LINE__ = { jobs: [
+        queued("after", "t-1", "w-new", 1), ended("old-task", "t-1", "w-old"),
+        ended("old-owner", null, "checks", "capped"), queued("legacy", "", "checks", 1),
+        ended("parallel", "t-2", "w-old"), queued("together", "t-2", "w-new", -1),
+        ended("boundary", "t-3", "w-old"), queued("at-end", "t-3", "w-new", 0),
+        { ...ended("unknown-end", "t-1", "w-new", "lost"), ended_ms: null },
+        ended("stopped", null, "other", "stopped"),
+        { ...queued("running", null, "runner", 2), state: "running", started_ms: at + 10 },
+      ], places: {} };
+      window.__LINE_RETRIES__ = [];
+      window.__ANSWER__.line_act = (args) => { window.__LINE_RETRIES__.push(args); return null; };
+    });
+    await boardAnyProjectSettle(page);
+    const line = page.locator("#board-view .board-line");
+    const failed = await line.locator('[data-dot="halt"]').evaluateAll((dots) => dots.map((dot) => dot.parentElement.dataset.job));
+    ok("a fresh submission folds the earlier failure by task or legacy owner, keeping parallel, simultaneous and undated endings actionable",
+      failed.join() === "parallel,boundary,unknown-end"
+        && await line.locator(".board-line-ended").textContent() === "끝난 일감 3개",
+      JSON.stringify(failed));
+    await line.locator(".board-line-retry").click();
+    await page.waitForFunction(() => !linePressing);
+    const retried = await page.evaluate(() => window.__LINE_RETRIES__.map(({ job, verb }) => [job, verb]));
+    ok("bulk retry sends only the failures that still need attention",
+      JSON.stringify(retried) === JSON.stringify(failed.map((id) => [id, "retry"])) && retried.length === 3, JSON.stringify(retried));
+    await line.locator(".board-line-ended").click();
+    await fullBoard(page);
+    const past = await line.locator('[data-job^="old-"]').evaluateAll((rows) => rows.map((row) => [
+      row.querySelector(".board-line-state").dataset.dot, row.querySelector(".board-line-acts").textContent,
+    ]));
+    ok("opening a replaced failure keeps its record in grey with only the forget action",
+      JSON.stringify(past) === JSON.stringify([["queue", "지우기"], ["queue", "지우기"]]), JSON.stringify(past));
+    await line.locator(".board-line-ended").click();
+    await fullBoard(page);
+    await page.evaluate(() => {
+      window.__BUILDS_LINE__.jobs = window.__BUILDS_LINE__.jobs.filter((job) => job.id === "old-task" || job.id === "after");
+      Object.assign(window.__BUILDS_LINE__.jobs[0], { state: "passed", ended_ms: Date.now(), rc: 0 });
+    });
+    await boardAnyProjectSettle(page);
+    ok("a replacement that already passed still folds the earlier failure on an idle line",
+      await line.locator('[data-job="after"]').isVisible() && await line.locator('[data-job="old-task"]').count() === 0
+        && await line.locator(".board-line-ended").isVisible() && await line.locator(".board-line-ended").textContent() === "끝난 일감 1개");
 
     /* ---- 사람을 기다리는 대화는 당신 차례의 행이다 ---- */
     await quietScene(page, { waiting: true });
