@@ -16,8 +16,9 @@
 //!   agent's own list through that agent's own command ([`agents::LibraryAgent::binary`]).
 //!
 //! What this module is: the shapes (`mcp`), the agent table (`agents`), the
-//! record the window keeps of what it did (`ledger`) and the pure planner that
-//! turns what it sees on disk into what to do (`plan`). Nothing here touches
+//! record the window keeps of what it did (`ledger`), the pure planner that
+//! turns what it sees on disk into what to do (`plan`) and the subagents an
+//! agent is given (`team`). Nothing here touches
 //! the disk; `library_runtime` in the shell reads, runs the plan and writes.
 
 use std::path::{Path, PathBuf};
@@ -26,6 +27,7 @@ pub mod agents;
 pub mod ledger;
 pub mod mcp;
 pub mod plan;
+pub mod team;
 
 /// The folder under the person's home the store lives in.
 pub const STORE_DIR: &str = ".agents";

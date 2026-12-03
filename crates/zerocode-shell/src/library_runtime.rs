@@ -13,7 +13,8 @@
 //! reads skills and nothing stands yet, once for each place, as the Skills
 //! page's button does ([`seed_bundled_skills`], t-113689) — the one write
 //! into an agent's own skills folder, the person's `~/.claude/skills` among
-//! them, that no press asks for.
+//! them, that no press asks for — and, by the same rule, the team an agent is
+//! given where it reads subagents machine-wide ([`seed_team`], t-148144).
 //!
 //! What it never does: write the person's own Claude home (`~/.claude`,
 //! `~/.claude.json` — read only, `accounts`) but for that seed; write a list
@@ -48,6 +49,9 @@ pub(crate) const CHANGED_EVENT: &str = "library:changed";
 const FOLDER: &str = "library";
 const LEDGER_FILE: &str = "ledger.json";
 const LOG_FILE: &str = "log.json";
+/// In the window's `library` folder: every place a team file was looked at
+/// for ([`seed_team`]), so one the person took out stays out.
+const TEAM_SEEDED: &str = "team-seeded.json";
 const BACKUPS: &str = "backups";
 const HELD: &str = "held";
 /// Beside the window's Claude `skills`, where the link to the store is made
@@ -2162,9 +2166,10 @@ fn inputs_stamp(ctx: &Context) -> Option<u64> {
 /// Put the skills this build carries where an installed agent reads skills
 /// and nothing stands yet ([`skills_runtime::seed_bundled`], t-113689), so a
 /// fresh install has them without a press, before the look that follows
-/// takes them where it keeps skills. Under the look's own lock, so it never
-/// runs beside a look a page action started, and not while the person has
-/// paused the keeper. Whether it wrote anything.
+/// takes them where it keeps skills — and each present agent's team
+/// ([`seed_team`]). Under the look's own lock, so it never runs beside a look
+/// a page action started, and not while the person has paused the keeper.
+/// Whether it wrote anything.
 fn seed_bundled_skills(ctx: &Context, state: &AppState) -> bool {
     let launched = skills_runtime::window_agent_homes(state.config_root(), state.local_data_root());
     let agents = skills_runtime::installed_agents();
@@ -2172,7 +2177,60 @@ fn seed_bundled_skills(ctx: &Context, state: &AppState) -> bool {
     if read_ledger(ctx).paused {
         return false;
     }
-    skills_runtime::seed_bundled(&ctx.home, &ctx.data, &launched, &agents)
+    let skills = skills_runtime::seed_bundled(&ctx.home, &ctx.data, &launched, &agents);
+    seed_team(ctx) || skills
+}
+
+/// Give each present agent its team ([`library::team`], t-148144): each file
+/// once for each place, where nothing stands — a file of the same name the
+/// person keeps is never written over, and one they took out stays out
+/// ([`TEAM_SEEDED`]). Whether any file was written.
+fn seed_team(ctx: &Context) -> bool {
+    let record = ctx.folder().join(TEAM_SEEDED);
+    let mut seeded: BTreeSet<PathBuf> = std::fs::read(&record)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let before = seeded.clone();
+    let mut wrote = false;
+    for team in ctx.present.iter().filter_map(|agent| agent.team) {
+        let stands = |place: &Path| std::fs::symlink_metadata(place).is_ok();
+        for (place, text) in library::team::to_seed(&team, &ctx.home, &seeded, stands) {
+            match write_new(&place, text.as_bytes()) {
+                Ok(()) => wrote = true,
+                Err(error) => eprintln!("library team: {error}"),
+            }
+        }
+        seeded.extend(library::team::places(&team, &ctx.home));
+    }
+    if seeded != before
+        && let Err(error) = serde_json::to_vec(&seeded)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| write_private(&record, &bytes))
+    {
+        eprintln!("library team: {error}");
+    }
+    wrote
+}
+
+/// Write a file that does not stand yet, and only then: one made meanwhile
+/// is left as it is, and a write cut short takes its own start with it.
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| error.to_string())?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| {
+            let _ = std::fs::remove_file(path);
+            error.to_string()
+        })
 }
 
 fn one_round(app: &AppHandle) {
@@ -3398,6 +3456,43 @@ mod tests {
             stand_in: None,
             claude_lock_wait: claude_config_lock::LOCK_WAIT,
         }
+    }
+
+    /// t-148144: Antigravity's team lands where agy reads subagents for all
+    /// projects, on a fake home: beside a file of the person's own under one
+    /// of its names, which stays as it stands; once, so a file the person
+    /// took out stays out; and for an agent that is installed only.
+    #[test]
+    fn antigravity_is_given_its_team_once_and_a_persons_file_is_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let folder = home.path().join(".gemini/config/agents");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("zerocode-verifier.md"), "the person's own\n").unwrap();
+        let ctx = context_of(home.path(), data.path(), &["antigravity"]);
+        assert!(seed_team(&ctx));
+        let planner = std::fs::read_to_string(folder.join("zerocode-planner.md")).unwrap();
+        assert!(
+            planner.starts_with("---\nname: zerocode-planner\n"),
+            "{planner}"
+        );
+        assert!(folder.join("zerocode-implementer.md").is_file());
+        assert_eq!(
+            std::fs::read_to_string(folder.join("zerocode-verifier.md")).unwrap(),
+            "the person's own\n"
+        );
+        std::fs::remove_file(folder.join("zerocode-planner.md")).unwrap();
+        assert!(
+            !seed_team(&ctx),
+            "a place looked at before is not written again"
+        );
+        assert!(!folder.join("zerocode-planner.md").exists());
+
+        let bare = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let ctx = context_of(bare.path(), elsewhere.path(), &["kiro"]);
+        assert!(!seed_team(&ctx));
+        assert!(!bare.path().join(".gemini").exists());
     }
 
     /// The person's example on a fake home, through the two agents whose

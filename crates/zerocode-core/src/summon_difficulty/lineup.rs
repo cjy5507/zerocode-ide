@@ -601,6 +601,10 @@ pub enum Source {
     Lineup,
     /// The CLI selects its own model when the row only supplies an effort.
     CliDefault,
+    /// The agent's own default: nobody wrote this row, and the agent's
+    /// catalog row names the model a summons that names nothing runs
+    /// ([`crate::orchestration::default_model`], t-148144).
+    Agent,
 }
 
 /// Who set a row's effort — the line a person reads beside it. Never a rule
@@ -663,8 +667,9 @@ pub struct Row {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort_clamped: Option<Clamp>,
     pub candidates: Vec<Candidate>,
-    /// What runs here once the person's row is cleared — the lineup's pair;
-    /// `None` when it has no model for it (or no lineup was read).
+    /// What runs here once the person's row is cleared — the agent's own
+    /// default ([`Source::Agent`]), else the lineup's pair; `None` when there
+    /// is neither.
     pub auto_model: Option<String>,
     pub auto_effort: Option<String>,
     /// The fields the person wrote; `None` where the lineup fills it.
@@ -744,8 +749,8 @@ fn effort_on(model: Option<&LiveModel>, wanted: String) -> (String, Option<Clamp
 }
 
 /// Every difficulty `agent` has a row at, read against today's lineup — and
-/// with no lineup read, only the rows the person wrote: no model of ours
-/// stands in for the list (t-125871).
+/// with no lineup read, only the rows the person wrote and the agent's own
+/// default: no model of ours stands in for the list (t-125871).
 ///
 /// # Errors
 /// A person's row that cannot launch ([`super::written_launchable`]).
@@ -811,10 +816,9 @@ fn build(
             continue;
         }
         let person = read_written(difficulty)?.filter(|row| !row.is_empty());
-        // What runs here when nobody wrote a row: the lineup's model for the
-        // rung, else what it offers at this difficulty — and nothing with no
-        // lineup read, for the agent's CLI to default.
-        let auto = lineup
+        // The lineup's model for the rung, else what it offers at this
+        // difficulty — and nothing with no lineup read.
+        let lineup_pick = lineup
             .and_then(|held| {
                 let rung = Rung::of(difficulty)?;
                 held.models
@@ -831,10 +835,25 @@ fn build(
                 effort_clamped: None,
                 written_superseded: None,
             });
+        // What runs here when nobody wrote a row: the agent's own default
+        // where its catalog row names one (t-148144), else the lineup's pick,
+        // else nothing, for the agent's CLI to default.
+        let auto = crate::orchestration::default_model(agent)
+            .map(|model| Picked {
+                model: Some(model.to_string()),
+                effort: None,
+                from: Source::Agent,
+                effort_rule: EffortRule::CliDefault,
+                effort_clamped: None,
+                written_superseded: None,
+            })
+            .or_else(|| lineup_pick.clone());
         let picked = match person.as_ref() {
             Some(person) => {
                 super::written_launchable(agent, person)?;
-                written_pick(person, auto.as_ref(), lineup)
+                // An effort written alone rides the lineup's model, as
+                // before: the agent's default may not take one.
+                written_pick(person, lineup_pick.as_ref(), lineup)
             }
             None => match auto.clone() {
                 Some(auto) => auto,
@@ -1157,6 +1176,54 @@ mod tests {
 
     fn read(root: &Value, lineup: Option<&Lineup>, seen: Option<&Seen>) -> Vec<Row> {
         rows(root, "claude", lineup, seen, NOW).unwrap()
+    }
+
+    /// t-148144: an agent whose catalog row names a default runs it where
+    /// nobody wrote a row, with a lineup read or none; a model the person
+    /// wrote stands, and an effort written alone rides the lineup's model,
+    /// since the default may not take one.
+    #[test]
+    fn an_agents_own_default_stands_where_nobody_wrote_a_row() {
+        let default = "Orchestrator (Neon)";
+        let google = Lineup::from_catalog(
+            &json!({"models": [{"provider": "google", "id": "model-g", "band": "second",
+                                "rungs": ["easy", "medium", "hard"]}]}),
+            "google",
+        )
+        .expect("a lineup");
+        for lineup in [Some(&google), None] {
+            let open = rows(&Value::Null, "antigravity", lineup, None, NOW).unwrap();
+            assert_eq!(open.len(), LADDER.len(), "{open:?}");
+            for row in &open {
+                assert_eq!(
+                    (row.model.as_deref(), row.effort.as_deref(), row.from),
+                    (Some(default), None, Source::Agent)
+                );
+                assert_eq!(row.auto_model.as_deref(), Some(default));
+                assert_eq!(row.launch, ["--model", default]);
+            }
+        }
+        let written = settings(json!({"antigravity": {
+            LOW: {"model": "model-g"},
+            MID: {"effort": "low"},
+        }}));
+        let held = rows(&written, "antigravity", Some(&google), None, NOW).unwrap();
+        let low = row(&held, LOW);
+        assert_eq!(
+            (low.model.as_deref(), low.from),
+            (Some("model-g"), Source::Person)
+        );
+        let mid = row(&held, MID);
+        assert_eq!(
+            (mid.model.as_deref(), mid.effort.as_deref(), mid.from),
+            (Some("model-g"), Some("low"), Source::Lineup)
+        );
+        assert_eq!(row(&held, HIGH).from, Source::Agent);
+        assert_eq!(
+            crate::orchestration::default_model("antigravity"),
+            Some(default)
+        );
+        assert!(crate::orchestration::default_model("claude").is_none());
     }
 
     #[test]

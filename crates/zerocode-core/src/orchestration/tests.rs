@@ -28879,6 +28879,116 @@ fn a_row_the_settings_screen_wrote_is_what_the_summons_launches() {
     }
 }
 
+/// Antigravity's Orchestrator, the Neon team, as its docs spell it for
+/// `--model` (antigravity.google/docs/models, t-148144 FINDINGS ①).
+const NEON_TEAM: &str = "Orchestrator (Neon)";
+
+/// The person, 2026-12-04 (t-148144): 「agy를 어디서 부르든 Neon 팀으로」. A
+/// summons of antigravity that names neither a model nor an effort runs at
+/// the row's own default in the lineup's place, and says so; one that names
+/// a model runs that model; one that names an effort alone runs it as
+/// written on the CLI's own model, since the default takes no effort; and a
+/// model the person wrote for the difficulty stands.
+#[test]
+fn an_antigravity_summons_that_names_nothing_runs_its_own_default() {
+    let default = NEON_TEAM;
+    let low = crate::summon_difficulty::LADDER[0].0;
+    let written = serde_json::json!({"smart": {"summonProfiles": {
+        "antigravity": {low: {"model": "example-fast"}}
+    }}});
+    for (root, flags, model, effort, from) in [
+        (serde_json::Value::Null, "", Some(default), None, "agent"),
+        (
+            serde_json::Value::Null,
+            "--model example-fast",
+            Some("example-fast"),
+            None,
+            DIALS_FROM_REQUEST,
+        ),
+        (
+            serde_json::Value::Null,
+            "--effort low",
+            None,
+            Some("low"),
+            DIALS_FROM_CLI_DEFAULT,
+        ),
+        (written, "", Some("example-fast"), None, DIALS_FROM_PERSON),
+    ] {
+        let launcher = RowsOf {
+            root,
+            lineup: crate::summon_difficulty::lineup::Lineup::from_catalog(
+                &serde_json::json!({"models": [
+                    {"provider": "google", "id": "example-fast", "band": "second",
+                     "rungs": ["easy", "medium", "hard"]},
+                ]}),
+                "google",
+            ),
+            chosen: low,
+            tuning: std::sync::Mutex::default(),
+        };
+        let mut bench = Bench::new();
+        bench.json("run-create --name neon-team");
+        let planned = planned_on(
+            &mut bench.ledger,
+            &mut bench.team,
+            &launcher,
+            &format!("worker-start --agent antigravity --prompt translate {flags}"),
+            bench.clock + 1,
+        );
+        assert_eq!(planned.reply.exit_code, 0, "{}", planned.reply.stderr);
+        let reply: serde_json::Value = serde_json::from_str(&planned.reply.stdout).unwrap();
+        assert_eq!(
+            (reply["model"].as_str(), reply["effort"].as_str()),
+            (model, effort),
+            "{flags}: {reply}"
+        );
+        assert_eq!(reply["dials"]["modelFrom"], from, "{flags}: {reply}");
+        let tuning = launcher.tuning.lock().unwrap().clone();
+        let mut launched = Vec::new();
+        if let Some(model) = model {
+            launched.extend(["--model".to_string(), model.to_string()]);
+        }
+        if let Some(effort) = effort {
+            launched.extend(["--effort".to_string(), effort.to_string()]);
+        }
+        assert_eq!(tuning, launched, "{flags}");
+        if effort.is_some() {
+            assert_eq!(
+                reply["dials"]["cliDefault"]["why"],
+                CLI_DEFAULT_EFFORT_ALONE
+            );
+        }
+    }
+}
+
+/// A pane the window opens naming neither a model nor an effort runs the
+/// agent's own default (t-148144); a model or an effort picked, or a model
+/// the launch line already names, is theirs; and an agent whose row names
+/// no default gets no words.
+#[test]
+fn a_pane_the_window_opens_naming_nothing_runs_the_agents_default() {
+    let default = NEON_TEAM;
+    let words = |model, effort, args: &[&str]| {
+        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+        opening_words("antigravity", model, effort, &args).unwrap()
+    };
+    assert_eq!(words(None, None, &["agy"]), ["--model", default]);
+    assert_eq!(
+        words(Some("example-fast"), None, &[]),
+        ["--model", "example-fast"]
+    );
+    assert_eq!(words(None, Some("low"), &[]), ["--effort", "low"]);
+    assert!(words(None, None, &["agy", "--model", "example-fast"]).is_empty());
+    assert!(words(None, None, &["agy", "--model=example-fast"]).is_empty());
+    assert_eq!(
+        words(None, None, &["agy", "--models"]),
+        ["--model", default]
+    );
+    assert_eq!(default_model("antigravity"), Some(NEON_TEAM));
+    assert!(default_model("claude").is_none());
+    assert!(opening_words("claude", None, None, &[]).unwrap().is_empty());
+}
+
 /// A launcher whose rows are `lineup::row_at` over the settings `root` and
 /// `lineup` it holds, whose difficulty answer is always `chosen`, and which
 /// keeps the launch words of the last command it built.
@@ -28892,7 +29002,7 @@ struct RowsOf {
 impl Launcher for RowsOf {
     fn command_for(&self, agent: &str, prompt: &str, tuning: &[String]) -> Result<String, String> {
         *self.tuning.lock().unwrap() = tuning.to_vec();
-        Catalog(&["codex", "claude"]).command_for(agent, prompt, tuning)
+        Catalog(&["codex", "claude", "antigravity"]).command_for(agent, prompt, tuning)
     }
     fn difficulty_profile(
         &self,

@@ -639,6 +639,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: Some(EffortRide::Flag("--effort")),
                 efforts: crate::capabilities::ZO_EFFORT_LEVELS,
+                default_model: None,
             }),
             models: ModelSource::ZoCatalogAll,
             quota: QuotaGauge::ModelFamily,
@@ -771,6 +772,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: Some(EffortRide::Flag("--effort")),
                 efforts: CLAUDE_EFFORT_LADDER,
+                default_model: None,
             }),
             models: ModelSource::ZoCatalog("claude"),
             quota: QuotaGauge::Own("claude"),
@@ -856,6 +858,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: Some(EffortRide::ConfigKv("model_reasoning_effort")),
                 efforts: CODEX_EFFORT_LADDER,
+                default_model: None,
             }),
             models: ModelSource::ZoCatalog("openai"),
             quota: QuotaGauge::Own("codex"),
@@ -923,6 +926,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: None,
                 efforts: &[],
+                default_model: None,
             }),
             models: ModelSource::OwnList(ListRoad {
                 words: &["models", "list", "--format", "json"],
@@ -1208,6 +1212,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: Some(EffortRide::Flag("--effort")),
                 efforts: crate::capabilities::ANTIGRAVITY_EFFORT_LADDER,
+                default_model: None,
             }),
             models: ModelSource::ZoCatalog("google"),
             ..Harness::PLAIN
@@ -1337,6 +1342,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: None,
                 efforts: &[],
+                default_model: None,
             }),
             models: ModelSource::OwnList(ListRoad {
                 words: &["chat", "--list-models", "--format", "json"],
@@ -1529,6 +1535,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: None,
                 efforts: &[],
+                default_model: None,
             }),
             ..Harness::PLAIN
         },
@@ -1641,6 +1648,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: None,
                 efforts: &[],
+                default_model: None,
             }),
             ..Harness::PLAIN
         },
@@ -1793,6 +1801,7 @@ pub static AGENT_SPECS: [AgentSpec; 35] = [
                 model_flag: "--model",
                 effort: None,
                 efforts: &[],
+                default_model: None,
             }),
             models: ModelSource::ZoOtherLogin("xai"),
             quota: QuotaGauge::Own("grok"),
