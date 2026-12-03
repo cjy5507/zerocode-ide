@@ -305,16 +305,10 @@ mod tests {
             let _ = lift.readable(Asked::Rgb([r, g, b]), None);
             let _ = lift.nearest_readable_index([f64::from(r), f64::from(g), f64::from(b)], None);
         }
-        assert!(
-            lift.readable.len() <= 4096,
-            "readable cache grew unbounded: {}",
-            lift.readable.len()
-        );
-        assert!(
-            lift.nearest.len() <= 4096,
-            "nearest cache grew unbounded: {}",
-            lift.nearest.len()
-        );
+        let rlen = lift.readable.len();
+        let nlen = lift.nearest.len();
+        assert!(rlen <= 4096, "readable cache grew unbounded: {rlen}");
+        assert!(nlen <= 4096, "nearest cache grew unbounded: {nlen}");
 
         let mut fresh = Legibility::new(grey_palette(), Some([10.0; 3]));
         assert_eq!(

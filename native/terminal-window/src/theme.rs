@@ -67,9 +67,7 @@ fn css_channels(text: &str) -> Result<[f64; 4], String> {
         .split([',', ' ', '/'])
         .filter(|part| !part.is_empty())
         .map(|part| {
-            let parsed = part
-                .parse::<f64>()
-                .map_err(|error| format!("{text}: {error}"))?;
+            let parsed = part.parse::<f64>().map_err(|error| format!("{text}: {error}"))?;
             if !parsed.is_finite() {
                 return Err(format!("{text}: non-finite colour channel"));
             }
@@ -297,22 +295,14 @@ mod tests {
 
         let cases: &[(&str, fn(&mut Value))] = &[
             ("zero cell width", |v| v["cell"]["width"] = 0.0.into()),
-            ("negative cell height", |v| {
-                v["cell"]["height"] = (-4.0).into()
-            }),
-            ("oversized cell width", |v| {
-                v["cell"]["width"] = 1000.0.into()
-            }),
-            ("oversized cell height", |v| {
-                v["cell"]["height"] = 1000.0.into()
-            }),
+            ("negative cell height", |v| v["cell"]["height"] = (-4.0).into()),
+            ("oversized cell width", |v| v["cell"]["width"] = 1000.0.into()),
+            ("oversized cell height", |v| v["cell"]["height"] = 1000.0.into()),
             ("zero font size", |v| v["font"]["size"] = "0px".into()),
             ("negative font size", |v| v["font"]["size"] = "-14px".into()),
             ("NaN font size", |v| v["font"]["size"] = "NaNpx".into()),
             ("infinite font size", |v| v["font"]["size"] = "infpx".into()),
-            ("oversized font size", |v| {
-                v["font"]["size"] = "9999px".into()
-            }),
+            ("oversized font size", |v| v["font"]["size"] = "9999px".into()),
             ("NaN colour channel", |v| v["fg"] = "rgb(NaN, 0, 0)".into()),
         ];
         for (label, mutate) in cases {
