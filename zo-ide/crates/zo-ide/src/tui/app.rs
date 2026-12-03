@@ -13052,7 +13052,6 @@ mod tests {
     fn rows_laid_out_to_fill_the_pane_keep_one_row_when_it_shrinks() {
         use super::super::tools::{Explored, Outcome, ToolCall, ToolGroup, ToolKind};
         use super::{turn_separator, TurnEndKind, TurnTally};
-        use crate::tui::test_screen::{Glyph, TestScreen};
         let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
         if !super::super::style::in_fresh_run(&format!(
             "{module}::rows_laid_out_to_fill_the_pane_keep_one_row_when_it_shrinks"
@@ -13080,14 +13079,29 @@ mod tests {
         rows.push(Line::empty());
         rows.push(turn_separator(214, 5, 0, TurnEndKind::Completed, &tally, &["/find", "/diff", "/rewind"], None));
 
-        let mut painter = super::super::painter::Painter::new(Vec::new(), 214, 40, 1, false);
+        let shown = shrunk(&rows, 214, 120);
+        let rules: Vec<&String> = shown.iter().filter(|row| !row.trim().is_empty() && row.trim().chars().all(|ch| ch == '─')).collect();
+        assert_eq!(rules.len(), 1, "the rule stands on one row: {shown:#?}");
+        assert_eq!(rules[0].chars().count(), 120, "{shown:#?}");
+        let read_row = shown.iter().find(|row| row.contains("Read(src/app.py)")).expect("the tool row");
+        assert!(read_row.ends_with("12 lines") && read_row.chars().count() == 120, "its result at the new edge: {shown:#?}");
+        let end = shown.iter().find(|row| row.contains("Done in 5s")).expect("the end row");
+        assert!(end.ends_with("/rewind") && end.chars().count() == 120, "the actions on the row: {shown:#?}");
+        assert_eq!(shown.iter().filter(|row| row.contains("word")).count(), 2, "prose wraps again at 120: {shown:#?}");
+    }
+
+    /// `rows` laid out on a pane `from` columns wide, then the pane shrunk to
+    /// `to`: the rows a terminal `to` columns wide then shows, each trimmed.
+    fn shrunk(rows: &[Line], from: u16, to: u16) -> Vec<String> {
+        use crate::tui::test_screen::{Glyph, TestScreen};
+        let mut painter = super::super::painter::Painter::new(Vec::new(), from, 40, 1, false);
         painter.set_height(1);
-        painter.insert_history(&rows);
+        painter.insert_history(rows);
         let _ = painter.take_frame();
-        painter.resize(120, 40);
-        let mut screen = TestScreen::new(120, 40);
+        painter.resize(to, 40);
+        let mut screen = TestScreen::new(to, 40);
         screen.feed(&painter.take_frame());
-        let shown: Vec<String> = (0..screen.rows())
+        (0..screen.rows())
             .map(|row| {
                 let text: String = screen
                     .looks(row)
@@ -13100,15 +13114,20 @@ mod tests {
                     .collect();
                 text.trim_end().to_string()
             })
-            .collect();
-        let rules: Vec<&String> = shown.iter().filter(|row| !row.trim().is_empty() && row.trim().chars().all(|ch| ch == '─')).collect();
+            .collect()
+    }
+
+    /// A proposed plan's rule keeps one row too when the pane shrinks
+    /// (12-03 review): the plan cell builds its rows anew from the
+    /// markdown's, and a row laid out to fill its width must stay marked so.
+    #[test]
+    fn a_proposed_plans_rule_keeps_one_row_when_the_pane_shrinks() {
+        let rows = super::super::cells::proposed_plan_cell("One.\n\n---\n\nTwo.", None, 214);
+        let shown = shrunk(&rows, 214, 120);
+        let rules: Vec<&String> = shown.iter().filter(|row| row.contains('─')).collect();
         assert_eq!(rules.len(), 1, "the rule stands on one row: {shown:#?}");
-        assert_eq!(rules[0].chars().count(), 120, "{shown:#?}");
-        let read_row = shown.iter().find(|row| row.contains("Read(src/app.py)")).expect("the tool row");
-        assert!(read_row.ends_with("12 lines") && read_row.chars().count() == 120, "its result at the new edge: {shown:#?}");
-        let end = shown.iter().find(|row| row.contains("Done in 5s")).expect("the end row");
-        assert!(end.ends_with("/rewind") && end.chars().count() == 120, "the actions on the row: {shown:#?}");
-        assert_eq!(shown.iter().filter(|row| row.contains("word")).count(), 2, "prose wraps again at 120: {shown:#?}");
+        assert!(rules[0].chars().count() <= 120, "{shown:#?}");
+        assert!(shown.iter().any(|row| row.contains("Two.")), "{shown:#?}");
     }
 
     #[test]
