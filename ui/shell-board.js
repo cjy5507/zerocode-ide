@@ -3595,11 +3595,13 @@ function lineJobFailed(job) {
 }
 
 /* 일감의 자리(t-147113): 주인은 한 번 — 체크아웃 폴더가 주인의 이름으로 시작하면 폴더는 말하지 않는다. 줄은 기계의
- * 것이라 화면의 프로젝트가 아닌 저장소의 일감이면 그 프로젝트의 이름이 앞에 서고, 그 이름과 같은 폴더는 다시 말하지 않는다. */
+ * 것이라 화면의 프로젝트가 아닌 저장소의 일감이면 그 프로젝트의 이름이 앞에 서고(창에 없는 프로젝트면 저장소 폴더의
+ * 이름), 그 이름과 같은 폴더는 다시 말하지 않는다. 줄은 저장소를 공용 git 폴더로 적는다 — Windows에서는 `…\.git`. */
 function lineJobWhere(job) {
   const owner = String(job.owner ?? "");
-  const repo = String(job.project ?? "").replace(/\/\.git\/?$/, "");
-  const project = repo !== "" && repo !== activeProjectPath ? projects.find((one) => one.path === repo)?.name ?? "" : "";
+  const repo = String(job.project ?? "").replace(/[\\/]\.git[\\/]?$/, "");
+  const project = repo !== "" && repo !== activeProjectPath
+    ? projects.find((one) => one.path === repo)?.name ?? basename(repo) : "";
   const folder = basename(String(job.checkout ?? ""));
   const saidFolder = (owner !== "" && folder.startsWith(owner)) || folder === project ? "" : folder;
   return [project, saidFolder, owner].filter(Boolean).join(" · ");
