@@ -670,4 +670,29 @@ mod tests {
         assert_eq!(row_text(&core, 0), "term1");
         assert_eq!(effect.pull, Some(true));
     }
+
+    #[test]
+    fn a_failed_frame_stops_applying_remaining_frames_in_the_same_answer() {
+        let mut core = ChannelCore::default();
+        assert!(core.start());
+        let _ = core.step(&look_line());
+        let mut term = zerocode_pty::Terminal::new(4, 10);
+        term.feed(b"aaaa");
+        let _ = core.step(&frames_line(vec![(1, vec![term.grid().snapshot()])]));
+
+        assert_eq!(core.step(r#"{"type":"dirty"}"#).pull, Some(false));
+        let mut bad = zerocode_pty::Terminal::new(5, 10).grid().snapshot();
+        bad.full = false;
+        let mut later_term = zerocode_pty::Terminal::new(4, 10);
+        later_term.feed(b"bbbb");
+        let mut later = later_term.grid().snapshot();
+        later.full = false;
+        let effect = core.step(&frames_line(vec![(1, vec![bad, later])]));
+        assert_eq!(
+            row_text(&core, 0),
+            "aaaa",
+            "frames after a failed frame in the same answer must not be applied"
+        );
+        assert_eq!(effect.pull, Some(true));
+    }
 }

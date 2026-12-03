@@ -270,4 +270,36 @@ mod tests {
         }
         assert_eq!((screen.rows, screen.cols), (4, 10));
     }
+
+    #[test]
+    fn frames_with_fold_metadata_and_resync_snapshots_apply_without_leaving_stale_rows() {
+        let mut terminal = Terminal::new(6, 20);
+        let mut screen = Screen::new(6, 20);
+        terminal.feed(b"old 0\r\nold 1\r\nold 2");
+        for frame in &pull(&mut terminal) {
+            screen.apply(frame).unwrap();
+        }
+
+        terminal.feed(
+            b"\x1b[2J\x1b[1;1H\x1b]7788;begin;7;;summary\x1b\\head\r\nbody1\r\n\x1b]7788;end;7\x1b\\after",
+        );
+        let deltas = pull(&mut terminal);
+        let has_fold = deltas
+            .iter()
+            .any(|d| !d.folds.is_empty() || d.rows.iter().any(|r| r.fold.is_some()));
+        assert!(has_fold, "terminal must emit fold metadata");
+        for frame in &deltas {
+            screen
+                .apply(frame)
+                .expect("normal fold-carrying frame must apply");
+        }
+        let truth = terminal.grid().snapshot();
+        assert!(!truth.folds.is_empty(), "resync snapshot keeps fold table");
+        for row in &truth.rows {
+            assert_eq!(screen.cells[row.index], row.cells, "row {}", row.index);
+        }
+        screen
+            .apply(&truth)
+            .expect("resync snapshot with folds must apply");
+    }
 }
