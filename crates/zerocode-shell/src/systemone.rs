@@ -623,57 +623,6 @@ impl Spent {
             server_error_code: self.server_error_code,
         }
     }
-
-    /// What several asks of one judgment came to together — a sharded
-    /// question's requests side by side: their requests and withheld lines
-    /// added, and the versions the first answer among them named and came
-    /// over. The client is named only when every ask that sent a request
-    /// sent it to the same one (t-53792): a judgment asked of two clients,
-    /// or of one this cannot name, names none.
-    #[must_use]
-    pub fn together<'spent>(asks: impl IntoIterator<Item = &'spent Self>) -> Self {
-        let empty = Self {
-            input_tokens: Some(0),
-            output_tokens: Some(0),
-            ..Self::default()
-        };
-        let mut rubric: Option<Option<u32>> = None;
-        let mut route: Option<Option<&str>> = None;
-        let mut all = asks.into_iter().fold(empty, |mut all, one| {
-            let current = one.decision_rubric;
-            rubric = Some(rubric.map_or(current, |prior| {
-                if prior == current {
-                    prior
-                } else {
-                    Some(u32::MAX)
-                }
-            }));
-            if one.requests > 0 {
-                all.input_tokens = all
-                    .input_tokens
-                    .zip(one.input_tokens)
-                    .map(|(held, added)| held + added);
-                all.output_tokens = all
-                    .output_tokens
-                    .zip(one.output_tokens)
-                    .map(|(held, added)| held + added);
-                let named = one.route.as_deref();
-                route = Some(route.map_or(named, |held| held.filter(|_| held == named)));
-            }
-            all.requests += one.requests;
-            all.redacted_lines += one.redacted_lines;
-            if all.model.is_none() {
-                all.model.clone_from(&one.model);
-            }
-            if all.version.is_none() {
-                all.version.clone_from(&one.version);
-            }
-            all
-        });
-        all.decision_rubric = rubric.flatten();
-        all.route = route.flatten().map(str::to_string);
-        all
-    }
 }
 
 /// Preserve the evaluation wording identity on every ledger writer.
@@ -713,7 +662,7 @@ pub struct Asked {
     pub memo: Option<Memoed>,
     /// How long this call took, from the door to the answer: its own wait,
     /// whatever the requests asked beside it took — which a clock around
-    /// [`Wire::ask_together`] cannot say.
+    /// [`Wire::ask_in_waves`] cannot say.
     pub waited: Duration,
 }
 
@@ -780,11 +729,10 @@ fn trimmed(key: Option<String>) -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
-/// The most requests of one [`Wire::ask_together`] in flight at once; the rest
+/// The most requests of one [`Wire::ask_in_waves`] in flight at once; the rest
 /// leave behind them, in waves.
 ///
-/// Four. The most any seat asks side by side today is the browser read's four
-/// shards, which this leaves as they were. The vendor takes 250,000 input
+/// Four. The vendor takes 250,000 input
 /// tokens a second (docs.typesafe.ai/models, read 2026-09-25): four of the
 /// heaviest request any seat makes — a full skills shard, some 13,000 tokens
 /// (38,600 for three, the reference build's own search) — in a 300 ms round
@@ -1147,21 +1095,10 @@ impl Wire {
 
     /// Several requests of `row`'s, each with the workspace its words come
     /// from, under one `deadline` each: at most [`TOGETHER_LANES`] in flight at
-    /// once, side by side, and the rest in waves behind them. The answers come
-    /// back in the order the requests were handed in, and a wave's wait is its
-    /// slowest request's — the road every seat that asks in shards takes
-    /// (t-32796). Blocks like [`Self::ask`].
-    #[must_use]
-    pub fn ask_together(
-        &self,
-        row: &JevUse,
-        asks: Vec<(Option<&Path>, Value)>,
-        deadline: Duration,
-    ) -> Vec<Asked> {
-        self.ask_in_waves(row, asks, deadline).flatten().collect()
-    }
-
-    /// [`Self::ask_together`], one wave at a time: each item is the next wave's
+    /// once, side by side, and the rest in waves behind them (t-32796). Blocks
+    /// like [`Self::ask`].
+    ///
+    /// One wave at a time: each item is the next wave's
     /// answers, in the order its requests were handed in, and the wave leaves
     /// when its item is asked for. A caller with something to do with a wave's
     /// answers — write them down — does it before the next wave leaves, so a

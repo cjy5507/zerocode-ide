@@ -829,84 +829,6 @@ fn the_builders_cut_at_the_tables_caps() {
     assert!(caps(&SKILLS).contains(&Cap::Items(SKILL_SUGGESTION_SHORTLIST)));
     assert!(caps(&SKILLS).contains(&Cap::Chars(SKILL_DESCRIPTION_CHAR_CAP)));
     assert!(caps(&ZO_STEP_EFFORT).contains(&Cap::Chars(ROUTING_TASK_CHAR_CAP)));
-    assert!(caps(&BROWSER_READ).contains(&Cap::Chars(BROWSER_READ_TITLE_CHAR_CAP)));
-    assert!(caps(&BROWSER_READ).contains(&Cap::Items(BROWSER_READ_BLOCK_CAP)));
-    assert!(caps(&BROWSER_READ).contains(&Cap::Chars(BROWSER_READ_PATH_CHAR_CAP)));
-    assert!(caps(&BROWSER_READ).contains(&Cap::Chars(BROWSER_READ_HEAD_CHAR_CAP)));
-}
-
-/// The browser-read seat folds only on an answer over its own line, sends a
-/// page's title and each block's path and head and never a block's body,
-/// waits one wall for every shard, and rises on the screen seats' answer
-/// line with a stricter route-change budget than theirs — a fold the agent
-/// reached back into costs a whole page, not one press.
-#[test]
-fn the_browser_read_seat_folds_on_its_own_line_and_sends_no_body() {
-    assert_eq!(BROWSER_READ.id, "browser_read");
-    assert_eq!(BROWSER_READ.setting, "jevBrowserRead");
-    assert_eq!(BROWSER_READ.ledger, "browser-read.jsonl");
-    assert_eq!(BROWSER_READ.modes, &JevMode::ALL[..]);
-    const {
-        assert!(BROWSER_READ.promotes);
-        assert!(
-            BROWSER_READ_FOLD_FLOOR_PERMILLE > SCREEN_PRESS_FLOOR_PERMILLE,
-            "a dropped block costs more than a press"
-        );
-        assert!(BROWSER_READ_AGREEMENT_FLOOR_PERMILLE > SCREEN_AGREEMENT_FLOOR_PERMILLE);
-        assert!(BROWSER_READ_SHARD_TARGET * 4 == BROWSER_READ_BLOCK_CAP);
-    }
-    assert_eq!(
-        BROWSER_READ.press_floor_permille,
-        Some(BROWSER_READ_FOLD_FLOOR_PERMILLE)
-    );
-    assert!(
-        BROWSER_READ.permits_press(0.7, crate::guarded::ControlKind::Plain)
-            && !BROWSER_READ.permits_press(0.69, crate::guarded::ControlKind::Plain)
-    );
-    assert_eq!(
-        BROWSER_READ.answer_floor_permille,
-        Some(BROWSER_READ_ANSWER_FLOOR_PERMILLE)
-    );
-    assert_eq!(
-        BROWSER_READ.agreement_floor_permille,
-        Some(BROWSER_READ_AGREEMENT_FLOOR_PERMILLE)
-    );
-    assert_eq!(
-        BROWSER_READ.apply_deadline_ms,
-        Some(BROWSER_READ_APPLY_DEADLINE_MS)
-    );
-    assert_eq!(BROWSER_READ.agreement_kind, AgreementKind::Comparison);
-    let sent: Vec<&str> = BROWSER_READ.sends.iter().map(|sent| sent.at).collect();
-    assert_eq!(
-        sent,
-        vec![
-            "/state/title",
-            "/state/blocks",
-            "/state/blocks/*/path",
-            "/state/blocks/*/head"
-        ]
-    );
-    assert!(
-        !sent.iter().any(|at| at.ends_with("/text")),
-        "a block's body never leaves"
-    );
-    assert_eq!(BROWSER_READ_OPTIONS, ["content", "chrome"]);
-    assert_eq!(BROWSER_READ_CHROME, "chrome");
-    // The block roots are selectors, each spelled once.
-    let mut roots = BROWSER_READ_BLOCK_ROOTS.to_vec();
-    roots.sort_unstable();
-    roots.dedup();
-    assert_eq!(roots.len(), BROWSER_READ_BLOCK_ROOTS.len());
-    for root in BROWSER_READ_BLOCK_ROOTS {
-        assert!(!root.contains(',') && !root.contains(' '), "{root}");
-    }
-    // The card and the harness read the whole table: the seat is on it.
-    assert!(JEV_USES.contains(&BROWSER_READ));
-    assert_eq!(
-        BROWSER_READ.mode_in(&json!({"smart": {"browserAction": "on"}})),
-        JevMode::Off,
-        "the walk's consent is not the read's"
-    );
 }
 
 /// The second pass sends a bounded instruction excerpt for three candidates.
@@ -1700,7 +1622,7 @@ fn the_agent_tool_seat_names_the_wires_bounds_and_never_rises() {
     );
     assert_eq!(AGENT_TOOL_DEADLINE_MS, SKILL_SEARCH_APPLY_DEADLINE_MS);
     assert_eq!(AGENT_TOOL_ASK_OPTIONS, ["yes", "no"]);
-    assert_eq!(JEV_USES.len(), 33);
+    assert_eq!(JEV_USES.len(), 32);
 }
 
 /// A person's decisions are one row of the table (t-62170), and the row
@@ -2035,7 +1957,7 @@ fn the_file_pick_seat_rises_only_by_the_judge_and_compares_with_recent_edits() {
     assert_eq!(FILE_PICK.sends[2].cap, Cap::Uncut);
     assert_eq!(FILE_PICK.sends[3].at, "/state/files/*/about");
     assert_eq!(FILE_PICK.sends[3].cap, Cap::Bytes(200));
-    assert_eq!(JEV_USES.len(), 33);
+    assert_eq!(JEV_USES.len(), 32);
     assert_eq!(JEV_USES.get(JEV_USES.len() - 4), Some(&FILE_PICK));
 }
 
@@ -2632,7 +2554,7 @@ fn every_promoting_row_names_a_baseline_and_an_abstain_band() {
         Baseline::AlwaysSame(reflex_decide::CONTINUE)
     );
     // A seat whose marks grade only its own act has no cheaper reader.
-    for seat in [&BROWSER, &DESKTOP, &EMULATOR, &BROWSER_READ] {
+    for seat in [&BROWSER, &DESKTOP, &EMULATOR] {
         assert_eq!(seat.baseline, Baseline::None, "{}", seat.id);
     }
     assert_eq!(Baseline::TodaysRule.kind(), "todays_rule");
@@ -3140,17 +3062,6 @@ fn asked_here(row: &JevUse) -> Option<Vec<Value>> {
                 })
                 .questions,
             ]
-        }
-        id if id == BROWSER_READ.id => {
-            use crate::browser_read::{ReadBlock, ask};
-            let blocks = [
-                ReadBlock::new("body>main>article", "The article."),
-                ReadBlock::new("body>footer", "Terms · Privacy"),
-            ];
-            ask("A page", &blocks)
-                .into_iter()
-                .map(|asked| asked.questions)
-                .collect()
         }
         id if id == NOTIFY.id => {
             use crate::notify::Ring;

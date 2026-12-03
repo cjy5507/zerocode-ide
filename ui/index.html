@@ -5252,11 +5252,6 @@
             <span data-jev-summary data-i18n="settings.typesafe.customSummary">직접 적은 질문을 zo의 네 지점(요청을 받은 직후, 턴이 끝난 뒤, 셸 명령 직전, 에이전트가 이름으로 물을 때) 중 고른 곳에서 Jev에 묻습니다. 켜면 답을 그 지점에 한 줄로 전하거나, 묻는 에이전트에게 돌려줍니다.</span>
             <p data-jev-hint data-i18n="settings.typesafe.customHint">결정마다 고른 지점의 입력만 보냅니다. 요청을 받은 직후에는 요청 앞 2,000자, 턴이 끝난 뒤에는 요청(2,000자)과 에이전트의 마지막 답(4,000자)·도구 결과 16 KiB·고친 파일 경로 32개까지, 셸 명령 직전에는 명령 1,000자·실행 폴더·요청 첫 줄 400자, 에이전트가 물을 때는 넘긴 맥락과 항목(각 2,000자, 50개까지)입니다. 질문과 각 답의 뜻도 함께 보냅니다. 비밀처럼 보이는 줄은 저장할 때 그 줄을 짚어 거절하고, 보낼 때 한 번 더 지웁니다. 결정 하나는 한 시간에 20회(1~120회로 바꿀 수 있음), 모든 결정을 합쳐 한 시간에 60회까지 묻고, 하루 한도도 그대로 걸립니다. 답을 견줄 기준이 없어 자동으로 적용되지 않고, 켠 결정만 답을 씁니다. 결정은 이 컴퓨터의 zo 홈에만 두며, 저장소 안의 파일로는 만들 수 없습니다.</p>
           </div>
-          <div data-jev-feature="browser_read">
-            <span data-jev-name data-i18n="settings.typesafe.browser_read">웹페이지 잡음 제거</span>
-            <span data-jev-summary data-i18n="settings.typesafe.browser_readSummary">에이전트가 웹페이지를 읽을 때 메뉴·푸터·배너 같은 블록이 본문인지 판단합니다. 켜면 본문이 아닌 블록을 접어서 넘깁니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.browser_readHint">에이전트가 zerocode-browser read로 페이지를 읽을 때, 본문을 페이지의 구역(main·nav·header·footer·aside·form 등)으로 나눠 블록마다 페이지의 내용인지 둘레의 장식인지 판단합니다. 켜면 장식으로 본 블록을 「N개 블록 생략」 한 줄로 접고, 에이전트는 read --full로 언제든 전체를 읽을 수 있습니다. 보내는 것은 페이지 제목과 블록마다 태그 경로·글 앞 240자뿐이고 블록의 본문은 보내지 않습니다. 응답이 늦거나 형식이 어긋나면 지금처럼 페이지 전체를 줍니다. 정확도는 에이전트가 다음에 누르거나 입력한 곳이 접힌 블록 안이었는지, 같은 페이지를 read --full로 다시 읽었는지로 잽니다.</p>
-          </div>
           <div data-jev-feature="notify">
             <span data-jev-name data-i18n="settings.typesafe.notify">알림 보낼지 판단</span>
             <span data-jev-summary data-i18n="settings.typesafe.notifySummary">작업이 멈추거나 끝나 알림을 울리려 할 때, 지금 알릴지·다음에 모아서 알릴지·알리지 않을지 판단합니다. 컴퓨터 앞에 있을 때의 알림만 판단합니다 — 떠나 있으면 지금처럼 울립니다. 켜면 그 판단대로 알림을 조절합니다.</span>

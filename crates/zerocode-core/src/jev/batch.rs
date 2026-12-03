@@ -12,8 +12,7 @@
 //! state; what each item is stands once, as an entry of a list under the
 //! seat's [`Judgment::items_key`]; and each item is asked its own closed
 //! questions by its place in that list (`letters[3]`), the way every seat
-//! that asks about a list does ([`crate::browser_read`],
-//! [`crate::jev::claim`]).
+//! that asks about a list does ([`crate::jev::claim`]).
 //!
 //! **The words of the judgment do not stand in the state.** A question is
 //! judged on its own words — its instructions and the descriptions of its

@@ -383,7 +383,7 @@ pub(crate) async fn observing_browser<T>(
         .await
 }
 
-/// Called on the typed engine result before presentation or noise removal.
+/// Called on the typed engine result before presentation.
 /// No page text is interpreted as evidence and no content is retained here.
 pub(crate) fn record_browser_read(label: &str, report: &crate::cmd::browser::BrowserReadReport) {
     let _ = BROWSER_OBSERVATION.try_with(|held| {

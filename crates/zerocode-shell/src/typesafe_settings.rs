@@ -3509,10 +3509,6 @@ mod tests {
                 product(include_str!("orchestration/mail_triage.rs")),
             ),
             (
-                "window browser read",
-                product(include_str!("browser_read.rs")),
-            ),
-            (
                 "window walk",
                 product(include_str!("computer_use/errand/walk.rs")),
             ),

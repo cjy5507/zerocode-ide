@@ -723,46 +723,22 @@ fn expiration_before_sending_is_not_recorded_as_real_model_use() {
     assert_eq!(latest::read(&wire, 2).state, latest::State::NoneObserved);
 }
 
-/// A row riding a request names the client that request went to, and a
-/// judgment asked in shards names one client only when every shard that sent
-/// a request sent it there (t-53792): a shard on another client, or one that
-/// names none, leaves the judgment naming no client, and its sums stay what
-/// they were; a shard that sent nothing asked no client and has no say.
+/// A row riding a request names the client that request went to (t-53792).
 #[test]
-fn a_rider_names_its_requests_client_and_shards_on_two_clients_name_none() {
-    let on = |route: Option<&str>, requests: u32| Spent {
+fn a_rider_names_its_requests_client() {
+    let sent = Spent {
         decision_rubric: None,
-        requests,
+        requests: 1,
         input_tokens: Some(10),
         output_tokens: Some(0),
-        route: route.map(str::to_string),
+        route: Some("route-a".to_string()),
         ..Spent::default()
     };
-    let sent = on(Some("route-a"), 1);
     let riding = sent.rider();
     assert_eq!(
         (riding.requests, riding.route.as_deref()),
         (0, Some("route-a"))
     );
-    let same = Spent::together([&sent, &on(Some("route-a"), 1)]);
-    assert_eq!((same.requests, same.route.as_deref()), (2, Some("route-a")));
-    let beside_an_unsent_shard = Spent::together([&sent, &Spent::default()]);
-    assert_eq!(
-        (
-            beside_an_unsent_shard.requests,
-            beside_an_unsent_shard.route.as_deref()
-        ),
-        (1, Some("route-a"))
-    );
-    for other in [on(Some("route-b"), 1), on(None, 1)] {
-        let mixed = Spent::together([&sent, &other]);
-        assert_eq!((mixed.requests, mixed.input_tokens), (2, Some(20)));
-        assert_eq!(mixed.route, None, "{other:?}");
-        let mixed = Spent::together([&other, &sent]);
-        assert_eq!(mixed.route, None, "{other:?} first");
-    }
-    assert_eq!(Spent::together(std::iter::empty()).route, None);
-    assert_eq!(Spent::together([&Spent::default()]).route, None);
 }
 
 #[test]
@@ -779,8 +755,6 @@ fn shared_and_cached_answers_add_no_new_usage() {
         requests: 0,
         ..sent.clone()
     };
-    let total = Spent::together([&sent, &shared]);
-    assert_eq!((total.requests, total.input_tokens), (1, Some(212)));
     let mut row = json!({});
     shared.stamp(&mut row);
     assert_eq!(row["inputTokens"], json!(0));
@@ -919,22 +893,14 @@ fn a_late_window_answer_rechecks_settings_without_losing_its_actual_bill() {
 }
 
 #[test]
-fn a_request_without_usage_keeps_a_combined_bill_unknown() {
-    let known = Spent {
-        decision_rubric: None,
-        requests: 1,
-        input_tokens: Some(100),
-        ..Spent::default()
-    };
+fn a_request_without_usage_leaves_its_bill_unknown() {
     let unknown = Spent {
         decision_rubric: None,
         requests: 1,
         ..Spent::default()
     };
-    let total = Spent::together([&known, &unknown]);
-    assert_eq!((total.requests, total.input_tokens), (2, None));
     let mut row = json!({});
-    total.stamp(&mut row);
+    unknown.stamp(&mut row);
     assert_eq!(row["inputTokens"], Value::Null);
 }
 
@@ -1225,11 +1191,14 @@ fn requests_asked_together_leave_side_by_side_and_come_back_in_order() {
     let (_home, work, wire) = a_wire_that_consents(&endpoint);
 
     let began = Instant::now();
-    let asked = wire.ask_together(
-        &MAIL_TRIAGE,
-        numbered_asks(work.path(), 3),
-        Duration::from_secs(5),
-    );
+    let asked: Vec<Asked> = wire
+        .ask_in_waves(
+            &MAIL_TRIAGE,
+            numbered_asks(work.path(), 3),
+            Duration::from_secs(5),
+        )
+        .flatten()
+        .collect();
     let took = began.elapsed();
     assert!(
         took < Duration::from_millis(HOLD_MS * 2),
@@ -1268,11 +1237,14 @@ fn requests_asked_together_never_have_more_than_the_lanes_in_flight() {
     let (_home, work, wire) = a_wire_that_consents(&endpoint);
 
     let count = TOGETHER_LANES * 3 + 1;
-    let asked = wire.ask_together(
-        &MAIL_TRIAGE,
-        numbered_asks(work.path(), count),
-        Duration::from_secs(10),
-    );
+    let asked: Vec<Asked> = wire
+        .ask_in_waves(
+            &MAIL_TRIAGE,
+            numbered_asks(work.path(), count),
+            Duration::from_secs(10),
+        )
+        .flatten()
+        .collect();
     assert_eq!(asked.len(), count);
     assert_echoes_in_order(&asked);
     let most = highest.load(Ordering::SeqCst);

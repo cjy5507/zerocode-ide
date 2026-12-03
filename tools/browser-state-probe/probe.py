@@ -144,7 +144,7 @@ class Scripts:
         return self.assembled(self.request, body)
 
     def press(self, selector, expect=None):
-        request = {"selector": selector, "blockRoots": "main"}
+        request = {"selector": selector}
         body = self.click_body
         if expect is not None:
             request["expect"] = expect

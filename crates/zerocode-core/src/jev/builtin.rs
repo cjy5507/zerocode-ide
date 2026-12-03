@@ -302,7 +302,6 @@ pub fn default_words(id: &str) -> Option<String> {
         ),
         (super::SUMMON_MODEL.id, crate::summon_model::rubric_words),
         (super::STEP_EFFORT.id, crate::step_effort::rubric_words),
-        (super::BROWSER_READ.id, crate::browser_read::rubric_words),
         (super::NOTIFY.id, crate::notify_call::rubric_words),
         (super::BRANCHING.id, crate::branching::rubric_words),
         (super::MAIL_TRIAGE.id, crate::mail_triage::rubric_words),
@@ -534,7 +533,6 @@ mod tests {
             "compaction",
             "agent_tool",
             "project_rules",
-            "browser_read",
             "notify",
             "mention_rerank",
             "branching",
@@ -551,7 +549,10 @@ mod tests {
         // Seats taken out of the table (t-146298), by id and settings word: a
         // mark and a mode word the person saved on one stay in the settings,
         // read as nothing, and move no other seat.
-        let retired = [("judgment_cache", "jevJudgmentCache")];
+        let retired = [
+            ("browser_read", "jevBrowserRead"),
+            ("judgment_cache", "jevJudgmentCache"),
+        ];
         let deleted: serde_json::Map<String, Value> = ids
             .iter()
             .chain(retired.iter().map(|(id, _)| id))

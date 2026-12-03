@@ -723,7 +723,6 @@ pub fn stamp_label(row: &mut Value, source: LabelSource, author: &str) {
 pub const SEAT_LABEL_SOURCE: &[(&str, LabelSource)] = &[
     ("branching", LabelSource::Proxy),
     ("browser", LabelSource::Proxy),
-    ("browser_read", LabelSource::Proxy),
     ("challenger", LabelSource::Executed),
     ("claim", LabelSource::Executed),
     ("command_guard", LabelSource::Executed),

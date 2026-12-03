@@ -89,7 +89,6 @@ mod browser_guest_runtime;
 mod browser_native_nav;
 mod browser_nav_state;
 mod browser_profile_data;
-mod browser_read;
 mod browser_runtime;
 mod browser_user_agent;
 mod browser_workspace;

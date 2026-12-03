@@ -9468,16 +9468,11 @@ fn read_words(report: cmd::browser::BrowserReadReport) -> String {
     )
 }
 
-/// A typing's answer, on either road — and the label it leaves on the
-/// pane's last judged read.
+/// A typing's answer, on either road.
 fn typed_answer(
-    label: &str,
     typed: Result<cmd::browser::BrowserInputReport, cmd::browser::BrowserRefusal>,
     dispatched: &mut crate::browser_workspace::Dispatch,
 ) -> zerocode_hookd::TeamAnswer {
-    if let Ok(report) = &typed {
-        crate::browser_read::label_press(label, "type", report);
-    }
     match typed {
         Ok(report) => browser_said(format!(
             "{}\n",
@@ -10009,39 +10004,20 @@ async fn dispatch_browser_command(
             }
         }
         // `read <label> [css]` reads the page or a selector; `read <label>
-        // --full` reads the page whole, whatever the read seat would fold.
-        // The judged road and the plain road print through ONE formatter
-        // (`read_answer`), so a read the seat hands back whole is the plain
-        // read's bytes.
+        // --full` reads the page whole.
         ("read", 2) | ("read", 3) => {
             let read = match zerocode_core::agent_browser::parse_read(argv) {
                 Ok(read) => read,
                 Err(why) => return browser_refused(format!("zerocode-browser: {why}\n")),
             };
-            let mode = zerocode_core::jev::BROWSER_READ
-                .mode_in(&crate::systemone::Wire::of_this_machine().settings_root());
-            let answered = if read.selector.is_none() && !read.full && mode.asks() {
-                // The words' workspace is the checkout the asking pane runs
-                // in — what the door asks the person's consent for.
-                let workspace = pane
-                    .and_then(hooks::term_of_pane_key)
-                    .and_then(|term| state.pane_cwds().get(&term).cloned())
-                    .map(std::path::PathBuf::from);
-                crate::browser_read::read_judged(app, &state, &read.label, workspace, mode).await
-            } else {
+            let answered =
                 cmd::browser::automate_read(app, &state, &read.label, read.selector.as_deref())
                     .await
                     .inspect(|report| {
                         computer_use::surface_execution::record_browser_read(&read.label, report);
-                    })
-            };
+                    });
             match answered {
                 Ok(report) => {
-                    // A whole read after a fold is the fold's own label
-                    // (t-6155 F6): written after the page really was read.
-                    if read.full && read.selector.is_none() && mode.asks() {
-                        crate::browser_read::label_full_read(&read.label, &report.url);
-                    }
                     // A page read whole is the raw inbox's input (t-43992):
                     // handed over before its words are answered, written off
                     // this road.
@@ -10078,7 +10054,6 @@ async fn dispatch_browser_command(
                         cmd::browser::automate_click_mark_later(app, &state, &argv[1], mark);
                     return match later.await {
                         Ok((report, look)) => {
-                            crate::browser_read::label_press(&argv[1], "click", &report);
                             let answer = cmd::browser::settle_later_json(&report, look.as_ref());
                             browser_said(format!("{answer}\n"))
                         }
@@ -10091,7 +10066,6 @@ async fn dispatch_browser_command(
             };
             match pressed {
                 Ok(report) => {
-                    crate::browser_read::label_press(&argv[1], "click", &report);
                     let sentence = cmd::browser::input_said(cmd::browser::CLICK_SAID, &report);
                     // A press in a form the agent had read says, below its own sentence and in
                     // the page's words inside the fence, what the form is now (t-41592).
@@ -10117,7 +10091,6 @@ async fn dispatch_browser_command(
             let (label, css, text) = (&argv[1], &argv[2], &argv[3]);
             let road = cmd::browser::TypeRoad::Keys;
             typed_answer(
-                label,
                 cmd::browser::automate_type(app, &state, label, css, text, road).await,
                 dispatched,
             )
@@ -10126,7 +10099,6 @@ async fn dispatch_browser_command(
             let (label, css, text) = (&argv[1], &argv[2], &argv[4]);
             let road = cmd::browser::TypeRoad::Setter;
             typed_answer(
-                label,
                 cmd::browser::automate_type(app, &state, label, css, text, road).await,
                 dispatched,
             )
@@ -10159,13 +10131,10 @@ async fn dispatch_browser_command(
                 }
             };
             match cmd::browser::automate_press(app, &state, &argv[1], &press).await {
-                Ok(report) => {
-                    crate::browser_read::label_press(&argv[1], "press", &report);
-                    browser_said(format!(
-                        "{}\n",
-                        cmd::browser::input_said(cmd::browser::PRESSED_SAID, &report)
-                    ))
-                }
+                Ok(report) => browser_said(format!(
+                    "{}\n",
+                    cmd::browser::input_said(cmd::browser::PRESSED_SAID, &report)
+                )),
                 Err(refusal) => executor_refused(dispatched, refusal),
             }
         }
