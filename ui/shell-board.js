@@ -1210,10 +1210,12 @@ const DESK_WORKER_WORK = Object.freeze({
 
 function deskWorkerWork(row, entry, health, now) {
   if (entry && health.id === "turn") return taskBoardActivity(entry);
-  // 턴을 마친 워커가 제 과업의 빌드 줄 일감을 기다리면 그것을 말한다(t-147113): 멈춘 워커로 읽히지 않게.
+  // 턴을 마친 워커가 제 과업의 빌드 줄 일감을 기다리면 그것을 말한다(t-147113): 멈춘 워커로 읽히지 않게. 일감의 과업은
+  // 줄이 적은 과업 id(`task`, `zo line add --task`)이고, 그것이 없을 때만 주인(`--owner`)이다 — 주인은 넣은 워커나 런의
+  // 이름일 수 있어 다른 과업의 일감이 같은 글자를 쓸 수 있다.
   if (health.id === "idle" || health.id === "asleep") {
     const line = buildsAnswerHere()?.line;
-    const job = (line?.jobs ?? []).find((one) => one.owner === row.task_id && lineJobOpen(one));
+    const job = (line?.jobs ?? []).find((one) => (one.task ? one.task : one.owner) === row.task_id && lineJobOpen(one));
     if (job) {
       const when = lineJobWhen(job, line.places, now);
       if (when === "") return t("board.workers.workLine", "빌드 줄 일감을 기다립니다");
