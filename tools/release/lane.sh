@@ -1055,6 +1055,8 @@ run_build() {
       if is_dry; then
         stub_log "build-app target=$target"; sleep "$(stub BUILD_APP_SLEEP 0)"; rc=$(stub BUILD_APP_RC 0)
         [ "$rc" = 0 ] && { mkdir -p "$target/release/bundle/macos/$APP_NAME" && printf '%s\n' "$SHA" > "$target/release/bundle/macos/$APP_NAME/sha"; }
+        # The app's own signature: the identity the build signed it with (RELEASE_STUB_SIGNED_WITH), the one found now by default.
+        [ "$rc" = 0 ] && { printf '%s\n' "$(stub SIGNED_WITH "$(stub SIGNER local)")" > "$target/release/bundle/macos/$APP_NAME/signed-with" || rc=1; }
         [ "$rc" = 0 ] && { with_oauth_secret "$secret" stub_binary "$target/release/bundle/macos/$APP_NAME/Contents/MacOS/$APP_BIN" \
                              "$target/release/bundle/macos/$APP_NAME/Contents/$APP_ZO" || rc=1; }
       else
@@ -1299,6 +1301,8 @@ do_bundle_updater() {
   if is_dry; then
     if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
       stub_log "bundle-updater target=$target key=$UPDATER_KEY"; rc=$(stub BUNDLE_UPDATER_RC 0)
+      # Tauri builds the app again into build-app's target, its own seal on it (build_updater_bundle), and may fail after.
+      mkdir -p "$target/release/bundle/macos/$APP_NAME" && printf 'sealed by %s\n' "$APPLE_SIGNING_IDENTITY" > "$target/release/bundle/macos/$APP_NAME/sealed"
       [ "$rc" = 0 ] || { WHY="build rc=$rc"; return 1; }
     fi
     stub_log "bundle-updater seal target=$target key=$UPDATER_KEY"

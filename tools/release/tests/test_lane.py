@@ -2053,8 +2053,10 @@ class BuildResume(LaneCase):
         self.assertEqual(self.builds(mark), [], "nothing is built again")
         for name in ("build-app", "build-zo", "build-win"):
             ph = self.lane.phase(name)
-            self.assertEqual((ph["rc"], ph["secs"]), (0, 0), name)
+            self.assertEqual(ph["rc"], 0, name)
             self.assertTrue(ph["skipped"].startswith(f"built in an earlier run of {SHA_A[:8]}, ended "), ph)
+        # build-app and build-zo say 0 s; build-win's seconds are the wall clock's, and a second may turn meanwhile.
+        self.assertEqual((self.lane.phase("build-app")["secs"], self.lane.phase("build-zo")["secs"]), (0, 0))
         events = self.events(mark)
         for step in ("swap-app", "swap-zo"):
             self.assertIn(step, events)
@@ -2112,6 +2114,140 @@ class BuildResume(LaneCase):
         mark = len(self.lane.stub_lines())
         self.again()
         self.assertEqual(self.builds(mark), ["build-app", "build-win", "build-zo"])
+
+    def test_an_app_one_byte_of_which_changed_is_built_again_with_zo_and_the_installer(self):
+        mark = self.red_in_bundle_updater()
+        exe = self.lane.target("root-release") / "release/bundle/macos/ZeroCode.app/Contents/MacOS/zerocode-shell"
+        body = bytearray(exe.read_bytes())
+        body[0] ^= 1
+        exe.write_bytes(bytes(body))
+        self.again()
+        self.assertEqual(self.builds(mark), ["build-app", "build-win", "build-zo"])
+        self.assertIn(f"build-app: the build an earlier run of {SHA_A[:8]} made is not kept (what it left is missing or not those bytes)",
+                      self.lane_log())
+
+    def test_an_app_the_identity_build_wrote_over_is_built_again(self):
+        # With a distribution identity bundle-updater builds the app again where build-app left it: a run that
+        # went red after that leaves an app its record does not know, and the next run builds it again.
+        self.lane.extra_env["APPLE_SIGNING_IDENTITY"] = "Developer ID Application: Fixture"
+        mark = self.red_in_bundle_updater(BUNDLE_UPDATER_RC=1)
+        self.again()
+        self.assertEqual(self.builds(mark), ["build-app", "build-win", "build-zo"])
+        self.assertIn("build-app: the build an earlier run", self.lane_log())
+
+    def test_an_empty_secret_keeps_nothing_and_the_builds_are_red_as_new_ones_are(self):
+        # An empty value is a pattern every line matches (grep -f): it is judged usable first, as a new build judges it.
+        self.red_in_bundle_updater()
+        self.lane.enqueue(SHA_A)
+        r = self.lane.run(PLUGIN_PUBKEY=self.pub, OAUTH_SECRET="empty")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        for name in ("build-app", "build-zo"):
+            ph = self.lane.phase(name)
+            self.assertEqual(ph["rc"], 1, ph)
+            self.assertNotIn("skipped", ph)
+        self.assertIn("is missing, empty or unreadable", self.lane_log())
+
+    def test_an_installer_is_kept_only_beside_the_app_and_zo_of_its_own_run(self):
+        # Run 1 builds all three and goes red in bundle-updater. Run 2, under another secret, builds app and zo
+        # again and its installer goes red before it is copied, so run 1's installer still lies under out/.
+        # Run 3 keeps run 2's app and zo, and builds the installer again rather than ship run 1's.
+        self.red_in_bundle_updater(OAUTH_SECRET="fixture-secret-1")
+        self.lane.extra_env["WIN_BLOCKS_PUBLISH"] = "1"
+        self.lane.enqueue(SHA_A)
+        r = self.lane.run(PLUGIN_PUBKEY=self.pub, OAUTH_SECRET="fixture-secret-2", BUILD_WIN_RC=1)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("build-win", self.lane.status()["reason"])
+        mark = len(self.lane.stub_lines())
+        self.again(OAUTH_SECRET="fixture-secret-2")
+        self.assertEqual(self.builds(mark), ["build-win"])
+
+    def test_a_cross_zo_that_failed_leaves_no_file_to_keep_or_publish(self):
+        # An earlier build's zo for a triple is never taken for this run's: the sha's next run builds zo again.
+        self.lane.extra_env["RELEASE_LEGACY_MANIFEST"] = "1"
+        linux = self.lane.target("zo-release") / "x86_64-unknown-linux-gnu" / "release" / "zo"
+        self.red_in_bundle_updater(OAUTH_SECRET="fixture-secret-1")
+        self.assertTrue(linux.exists())
+        self.red_in_bundle_updater(OAUTH_SECRET="fixture-secret-2", ZO_CROSS_MISSING="x86_64-unknown-linux-gnu")
+        self.assertFalse(linux.exists(), "an earlier build's zo stands where the failed triple's would")
+        self.assertNotIn(f"{SHA_A}-build-zo", self.records())
+        mark = len(self.lane.stub_lines())
+        self.again(OAUTH_SECRET="fixture-secret-2")
+        self.assertIn("build-zo", self.builds(mark))
+        self.assertIn("build-zo cross=x86_64-unknown-linux-gnu rc=0", self.events(mark))
+
+    def test_a_record_that_cannot_be_written_leaves_the_build_green(self):
+        # The record only spares the sha's next run a build: one that cannot be written is said in the lane
+        # log, and the installer this run built ships with no red build-win on the release.
+        (self.lane.home / "passed" / f"{SHA_A}-build-win.tmp").mkdir(parents=True)
+        self.lane.enqueue(SHA_A)
+        r = self.lane.run(PLUGIN_PUBKEY=self.pub)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.lane.phase("build-win")["rc"], 0)
+        self.assertEqual(self.lane.status()["reason"], "")
+        self.assertIn("build-win: its record could not be written", self.lane_log())
+
+    def test_an_app_signed_by_another_identity_than_the_one_found_after_is_built_again(self):
+        # The build signed with one identity and another stood by the time the run recorded it: the record says
+        # what signed the app, read from the app, and the next run, finding the other, builds again.
+        mark = self.red_in_bundle_updater(SIGNED_WITH="fixture-identity-1", SIGNER="fixture-identity-2")
+        self.again(SIGNER="fixture-identity-2")
+        self.assertEqual(self.builds(mark), ["build-app", "build-win", "build-zo"])
+        self.assertIn("is not kept (the app is signed by another identity now)", self.lane_log())
+
+    def signing_function(self, call, *args, bin_dir=None):
+        """One of lane.sh's signing functions alone, outside the dry run (RELEASE_DRY_RUN=0), with no CI in its
+        environment; bin_dir goes first on PATH (a fake codesign)."""
+        env = {k: v for k, v in self.lane.env().items() if k != "CI"}
+        if bin_dir is not None:
+            env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+        name = call.split()[0]
+        script = (f'eval "$(sed -n -e \'/^is_dry()/p\' -e \'/^{name}()/,/^}}/p\' "$0")"; '
+                  f'RELEASE_DRY_RUN=0; SCRATCH=$1; shift; {call} "$@"')
+        return subprocess.run([BASH, "-c", script, posix(LANE), *args], env=env, capture_output=True, text=True)
+
+    def test_judging_a_kept_app_finds_the_local_identity_and_never_makes_one(self):
+        # ensure-local-identity.sh makes an identity when it finds none: it may wait 30 s for its lock and a
+        # trust setting may ask for a password. A judgment only looks, the road CI takes (find, never make).
+        scratch = self.lane.tmp / "signer-scratch"
+        made = self.lane.tmp / "made.txt"
+        script = scratch / "tools" / "signing" / "ensure-local-identity.sh"
+        script.parent.mkdir(parents=True)
+        script.write_text(f'#!/bin/bash\n[ -z "${{CI:-}}" ] || exit 1\necho made >> "{posix(made)}"\n'
+                          'echo 0123456789ABCDEF0123456789ABCDEF01234567\n')
+        run = self.signing_function("local_signer", posix(scratch))
+        self.assertFalse(made.exists(), "judging the kept app made an identity")
+        self.assertEqual(run.stdout, "adhoc", run.stderr)
+
+    def test_the_record_reads_the_identity_from_the_apps_own_signature(self):
+        # sign-app-bundle.sh pins the leaf certificate in the designated requirement; an ad hoc app pins a cdhash.
+        bin_dir = self.lane.tmp / "codesign-bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "codesign"
+        fp = "0123456789abcdef0123456789abcdef01234567"
+        for said, want in [(f'designated => identifier "dev.zerocode.app" and certificate leaf = H"{fp}"', fp.upper()),
+                           (f'designated => cdhash H"{fp}"', "adhoc")]:
+            with self.subTest(said=said):
+                fake.write_text(f"#!/bin/sh\necho 'Executable=/x' >&2\necho '{said}'\n")
+                fake.chmod(0o755)
+                run = self.signing_function("app_signer", posix(self.lane.tmp), posix(self.lane.tmp / "ZeroCode.app"),
+                                            bin_dir=posix(bin_dir))
+                self.assertEqual(run.stdout, want, run.stderr)
+
+    def test_a_build_one_file_of_which_lost_its_execute_bit_is_built_again(self):
+        mark = self.red_in_bundle_updater()
+        zo = self.lane.target("zo-release") / "release" / "zo"
+        zo.chmod(zo.stat().st_mode ^ 0o111)
+        self.again()
+        self.assertEqual(self.builds(mark), ["build-app", "build-win", "build-zo"])
+        self.assertIn("build-zo: the build an earlier run", self.lane_log())
+
+    def test_a_build_the_environment_would_shape_another_way_is_built_again(self):
+        # What the build tools read from the environment shapes the build as the settings do (RUSTFLAGS: a linker, a cpu).
+        mark = self.red_in_bundle_updater()
+        self.lane.extra_env["RUSTFLAGS"] = "-C target-cpu=native"
+        self.again()
+        self.assertEqual(self.builds(mark), ["build-app", "build-win", "build-zo"])
+        self.assertIn("is not kept (the build is made another way now)", self.lane_log())
 
 
 class Supersede(LaneCase):
