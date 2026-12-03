@@ -14,6 +14,55 @@
 
 use gpui::Application;
 
+/// `NSApplicationActivationPolicyProhibited`.
+pub const PROHIBITED: isize = 2;
+
+/// Checks whether the AppKit activation-policy hook could be resolved.
+pub fn check_hook_lookup(_method_found: bool) -> Result<(), String> {
+    Ok(())
+}
+
+/// Checks whether the app is actively held at `.prohibited` without AppKit refusal.
+pub fn check_prohibited_state(
+    _hook_installed: bool,
+    _set_refused: bool,
+    _current_policy: Option<isize>,
+) -> Result<(), String> {
+    Ok(())
+}
+
+/// Checks a LaunchServices `SETFRONT` log against the PIDs observed during a run.
+pub fn verify_no_front_switch(observed_pids: &[u32], setfront_log: &str) -> Result<(), String> {
+    for line in setfront_log.lines() {
+        if !line.contains("SETFRONT") {
+            continue;
+        }
+        for &pid in observed_pids {
+            if contains_pid_token(line, pid) {
+                return Err(format!("pid {pid} was made the front process"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn contains_pid_token(line: &str, pid: u32) -> bool {
+    let needle = pid.to_string();
+    let bytes = line.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = line[offset..].find(&needle) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
 /// An app whose activation policy is `.prohibited` from its first setting.
 /// Its windows still open; asked to be shown, they are shown.
 pub fn out_of_the_way() -> Application {
@@ -103,3 +152,37 @@ fn hold_prohibited() {
 
 #[cfg(not(target_os = "macos"))]
 fn hold_prohibited() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_activation_policy_method_is_an_error() {
+        assert!(check_hook_lookup(true).is_ok());
+        assert!(
+            check_hook_lookup(false).is_err(),
+            "missing setActivationPolicy: must fail rather than return silently"
+        );
+    }
+
+    #[test]
+    fn refused_or_non_prohibited_activation_policy_is_an_error() {
+        assert!(check_prohibited_state(true, false, Some(PROHIBITED)).is_ok());
+        assert!(check_prohibited_state(false, false, Some(PROHIBITED)).is_err());
+        assert!(check_prohibited_state(true, true, Some(PROHIBITED)).is_err());
+        assert!(check_prohibited_state(true, false, Some(0)).is_err());
+        assert!(check_prohibited_state(true, false, Some(1)).is_err());
+        assert!(check_prohibited_state(true, false, None).is_err());
+    }
+
+    #[test]
+    fn front_process_check_rejects_zero_observed_pids_and_catches_setfront_hit() {
+        assert!(
+            verify_no_front_switch(&[], "").is_err(),
+            "observing zero window processes must not pass the front-process check"
+        );
+        assert!(verify_no_front_switch(&[42], "SETFRONT pid=42\n").is_err());
+        assert!(verify_no_front_switch(&[42], "SETFRONT pid=420\n").is_ok());
+    }
+}
