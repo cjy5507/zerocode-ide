@@ -2249,23 +2249,18 @@ impl Ui {
                 Some((row.tool_call_id.clone()?, row.report.as_ref()?.display().to_string()))
             })
             .collect();
-        // The helpers that run on the helper model the person chose: their
-        // calls say `sidekick` with that model and effort (v2 PR 3).
-        let sidekicks: Vec<(String, super::tools::Sidekick)> = self
-            .helper_model
-            .as_ref()
-            .map(|helper| {
-                helpers()
-                    .filter(|row| row.model.as_deref() == Some(helper.model.as_str()))
-                    .filter_map(|row| {
-                        Some((row.tool_call_id.clone()?, super::tools::Sidekick {
-                            model: helper.model.clone(),
-                            effort: row.effort.clone(),
-                        }))
-                    })
-                    .collect()
+        // The helpers that run on the helper model the person chose, as each
+        // one's own record says: their calls say `sidekick` with that model
+        // and effort (v2 PR 3; review t-147804, 11).
+        let sidekicks: Vec<(String, super::tools::Sidekick)> = helpers()
+            .filter(|row| row.sidekick)
+            .filter_map(|row| {
+                Some((row.tool_call_id.clone()?, super::tools::Sidekick {
+                    model: row.model.clone()?,
+                    effort: row.effort.clone(),
+                }))
             })
-            .unwrap_or_default();
+            .collect();
         if let Some(cell) = self.tool_cell.as_mut() {
             cell.set_spawn_progress(&rows);
             cell.set_spawn_reports(&reports);
@@ -5419,8 +5414,12 @@ impl Ui {
                 }
                 let mut kind = ToolKind::from_preview(&preview, &summary);
                 // The advisor by its word and its model while it reads (v2 PR 5).
+                // One chosen mid-turn applies after the turn: until then the
+                // call runs on another, and names the one that answered when
+                // it does (review t-147804, 11).
                 if let ToolKind::Advisor { model } = &mut kind {
-                    *model = self.advisor_model.as_ref()
+                    let changing = self.deferred.iter().any(|work| matches!(work, Deferred::Choice(setup) if setup.chose_advisor));
+                    *model = self.advisor_model.as_ref().filter(|_| !changing)
                         .map(|choice| super::strings::model_with_effort(&choice.model, choice.effort.as_deref()));
                 }
                 let presentation = preview.presentation();
@@ -5491,33 +5490,6 @@ impl Ui {
                     return;
                 }
                 self.words_newest = None;
-                if !is_error
-                    && announced
-                        .as_ref()
-                        .is_some_and(|pending| matches!(&pending.kind, ToolKind::Spawn { .. }))
-                {
-                    self.turn_agent_count = self.turn_agent_count.saturating_add(1);
-                    // Who implemented, for the line the turn ends on.
-                    if let Some(sidekick) = self
-                        .tool_cell
-                        .as_ref()
-                        .and_then(|cell| cell.spawn_sidekick(&tool_call_id.0))
-                    {
-                        let role = format!("{} {}", super::strings::ROLE_SIDEKICK, sidekick.model);
-                        if !self.turn_tally.roles.contains(&role) {
-                            self.turn_tally.roles.push(role);
-                        }
-                    }
-                }
-                // Who advised, for the same line.
-                if let Some(ToolKind::Advisor { model: Some(model) }) =
-                    announced.as_ref().filter(|_| !is_error).map(|pending| &pending.kind)
-                {
-                    let role = format!("{} {model}", super::strings::ROLE_ADVISOR);
-                    if !self.turn_tally.roles.contains(&role) {
-                        self.turn_tally.roles.push(role);
-                    }
-                }
                 let body = match announced.as_ref() {
                     Some(pending) => format_indirected_tool_result(
                         &pending.name,
@@ -5531,6 +5503,43 @@ impl Ui {
                 // 살아 있으므로 여기 없어도 사람이 못 보는 것이 아니다 —
                 // 반대로 접혀서 못 보게 되는 것이 바로 이 `body` 다.
                 let raw = super::tools::body_text(&body);
+                if !is_error
+                    && announced
+                        .as_ref()
+                        .is_some_and(|pending| matches!(&pending.kind, ToolKind::Spawn { .. }))
+                {
+                    self.turn_agent_count = self.turn_agent_count.saturating_add(1);
+                    // Who implemented, for the line the turn ends on: as the
+                    // result names it, else as the helper's live row did — a
+                    // helper done before its first row has only the result
+                    // (review t-147804, 11).
+                    let named = runtime::message_stream::anthropic::tools::sidekick_named_in(&raw)
+                        .map(|(model, _)| model.to_string())
+                        .or_else(|| {
+                            self.tool_cell
+                                .as_ref()
+                                .and_then(|cell| cell.spawn_sidekick(&tool_call_id.0))
+                                .map(|sidekick| sidekick.model.clone())
+                        });
+                    if let Some(model) = named {
+                        let role = format!("{} {model}", super::strings::ROLE_SIDEKICK);
+                        if !self.turn_tally.roles.contains(&role) {
+                            self.turn_tally.roles.push(role);
+                        }
+                    }
+                }
+                // Who advised, for the same line: the one that answered, as
+                // its result names it (review t-147804, 11).
+                if let Some(model) = announced
+                    .as_ref()
+                    .filter(|pending| !is_error && matches!(&pending.kind, ToolKind::Advisor { .. }))
+                    .and_then(|_| runtime::message_stream::anthropic::tools::advisor_named_in(&raw))
+                {
+                    let role = format!("{} {model}", super::strings::ROLE_ADVISOR);
+                    if !self.turn_tally.roles.contains(&role) {
+                        self.turn_tally.roles.push(role);
+                    }
+                }
                 let verdict = ToolOutcomeKind::from_body(is_error, &body, &raw);
                 self.record_transcript(ReplayItem::ToolCall {
                     name: announced
@@ -8968,6 +8977,7 @@ mod tests {
             report: None,
             ledger: false,
             ledger_stop: None,
+            sidekick: false,
         }
     }
 
@@ -11861,6 +11871,7 @@ mod tests {
                 report: None,
                 ledger: false,
                 ledger_stop: None,
+                sidekick: false,
             }]})
             .expect("roster change");
 

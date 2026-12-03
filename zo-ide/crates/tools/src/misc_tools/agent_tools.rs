@@ -775,15 +775,24 @@ const HELPER_ROUTE_REASON: &str = "session helper model";
 /// so the model that delegated and a headless stream know who implemented
 /// (v2 PR 3). `None` for a helper on any other model.
 pub(crate) fn sidekick_ran_on(manifest: &AgentOutput) -> Option<serde_json::Value> {
-    let pinned = manifest.route_source.as_deref()
-        == Some(super::smart_router::route_source_label(runtime::RouteDecisionSource::Pinned));
-    let helper = manifest.route_reason.as_deref().is_some_and(|reason| reason.starts_with(HELPER_ROUTE_REASON));
-    (pinned && helper).then(|| {
+    runs_on_the_helper_model(manifest.route_source.as_deref(), manifest.route_reason.as_deref()).then(|| {
         serde_json::json!({
             "model": manifest.resolved_model.as_deref().or(manifest.model.as_deref()),
             "effort": manifest.activity.effective_effort,
         })
     })
+}
+
+/// Whether a helper whose manifest records this route (`routeSource`,
+/// `routeReason`) runs on the session's helper model: pinned there, for the
+/// reason the helper model writes ([`helper_model_route_reason`]). The one
+/// judgment the call's result and the window's live row both read — a model
+/// name that matches says nothing where the lead runs on the same model
+/// (review t-147804, 11).
+#[must_use]
+pub fn runs_on_the_helper_model(route_source: Option<&str>, route_reason: Option<&str>) -> bool {
+    route_source == Some(super::smart_router::route_source_label(runtime::RouteDecisionSource::Pinned))
+        && route_reason.is_some_and(|reason| reason.starts_with(HELPER_ROUTE_REASON))
 }
 
 /// Whether `explicit_subagent_type` resolves to a file-based custom agent

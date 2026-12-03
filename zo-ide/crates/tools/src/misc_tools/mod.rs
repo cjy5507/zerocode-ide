@@ -123,7 +123,7 @@ pub use agent_tools::{
     agent_store_dir, agent_worker_is_live, mark_session_process, registry_locator_for,
     store_root_for, AgentRegistry, RegistryRecord, background_completion_matches_session,
     background_agent_ids_snapshot, clear_background_agent, is_background_agent,
-    mark_background_agent,
+    mark_background_agent, runs_on_the_helper_model,
     reconcile_dead_agent_worker,
     background_task_completion, notify_background_task_completion,
     loaded_custom_agents, LoadedCustomAgent,
@@ -899,6 +899,11 @@ fn running_background_agent_result(
     // worker-start's request; the binding or the failure arrives as its completion.
     if let Some(start) = &manifest.lifecycle.ledger_start {
         result["ledgerStart"] = json!(start);
+    }
+    // A helper on the session's helper model says so at once, as a finished
+    // call does (review t-147804, 11).
+    if let Some(sidekick) = agent_tools::sidekick_ran_on(manifest) {
+        result["sidekick"] = sidekick;
     }
     to_pretty_json(result)
 }

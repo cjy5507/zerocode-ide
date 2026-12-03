@@ -371,7 +371,7 @@ fn format_delegation_result(name: &str, value: &Value) -> Option<ToolResultBody>
             .unwrap_or_default();
         return Some(ToolResultBody::Generic {
             name: name.to_string(),
-            content: format!("{kind} started{on} · {DETACHED_SPAWN_RECEIPT}"),
+            content: format!("{kind} started{on} · {DETACHED_SPAWN_RECEIPT}{}", sidekick_line(value).unwrap_or_default()),
             truncated: false,
         });
     }
@@ -391,21 +391,52 @@ fn format_delegation_result(name: &str, value: &Value) -> Option<ToolResultBody>
             })
         })
         .unwrap_or_else(|| format!("{kind} {status}"));
-    // Who implemented, where the call ran on the person's helper model
-    // (`sidekick`, v2 PR 3): its last line, for a reader with no row that
-    // names it — the headless stream.
-    let sidekick = value.get("sidekick").and_then(|sidekick| {
-        let model = extract_str(sidekick, "model")?;
-        Some(match extract_str(sidekick, "effort") {
-            Some(effort) => format!("\nsidekick {model} {effort}"),
-            None => format!("\nsidekick {model}"),
-        })
-    });
     Some(ToolResultBody::Generic {
         name: name.to_string(),
-        content: format!("{report}{}", sidekick.unwrap_or_default()),
+        content: format!("{report}{}", sidekick_line(value).unwrap_or_default()),
         truncated: false,
     })
+}
+
+/// What opens the line a delegation result ends on where its helper ran on
+/// the person's helper model.
+const SIDEKICK_LINE: &str = "\nsidekick ";
+
+/// Who implemented, where the call ran on the person's helper model
+/// (`sidekick`, v2 PR 3): the last line of its result, started or finished,
+/// for a reader with no row that names it — the headless stream.
+fn sidekick_line(value: &Value) -> Option<String> {
+    let sidekick = value.get("sidekick")?;
+    let model = extract_str(sidekick, "model")?;
+    Some(match extract_str(sidekick, "effort") {
+        Some(effort) => format!("{SIDEKICK_LINE}{model} {effort}"),
+        None => format!("{SIDEKICK_LINE}{model}"),
+    })
+}
+
+/// The helper model and effort a delegation result's text names on its last
+/// line (`format_delegation_result`), for a reader that has only that text —
+/// the window, whose live row of the helper may never have come (review
+/// t-147804, 11).
+#[must_use]
+pub fn sidekick_named_in(text: &str) -> Option<(&str, Option<&str>)> {
+    let (_, named) = text.rsplit_once(SIDEKICK_LINE)?;
+    if named.contains('\n') {
+        return None;
+    }
+    Some(match named.split_once(' ') {
+        Some((model, effort)) => (model, Some(effort)),
+        None => (named, None),
+    })
+}
+
+/// The model and effort that answered, as an `Advisor` result's first line
+/// names it (`advisor_text`) — what `auto` became — for a reader that has
+/// only the text (review t-147804, 11).
+#[must_use]
+pub fn advisor_named_in(text: &str) -> Option<&str> {
+    let first = text.lines().next()?;
+    first.split_once(" · ").map_or(first, |(who, _)| who).strip_prefix("advisor ")
 }
 
 /// Parse a `TodoWrite` result into a typed checklist body so the TUI renders

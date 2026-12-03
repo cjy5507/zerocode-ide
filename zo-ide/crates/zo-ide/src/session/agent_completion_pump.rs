@@ -586,6 +586,7 @@ mod tests {
             report: None,
             ledger: false,
             ledger_stop: None,
+            sidekick: false,
         }
     }
 

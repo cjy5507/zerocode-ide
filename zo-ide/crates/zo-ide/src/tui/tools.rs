@@ -886,6 +886,23 @@ impl ToolCall {
     pub(super) fn complete(&mut self, outcome: Outcome, kind: Option<ToolKind>, retried: bool) {
         self.retried = retried;
         if let Some(kind) = kind { self.kind = kind; }
+        // Who advised and who implemented, as the result names them: the
+        // advisor `auto` became, a helper done before its first live row
+        // (review t-147804, 11).
+        let text = &outcome.output;
+        match &mut self.kind {
+            ToolKind::Advisor { model } => {
+                if let Some(named) = runtime::message_stream::anthropic::tools::advisor_named_in(text) {
+                    *model = Some(named.to_string());
+                }
+            }
+            ToolKind::Spawn { sidekick, .. } => {
+                if let Some((model, effort)) = runtime::message_stream::anthropic::tools::sidekick_named_in(text) {
+                    *sidekick = Some(Sidekick { model: model.to_string(), effort: effort.map(str::to_string) });
+                }
+            }
+            _ => {}
+        }
         self.took = Some(self.started.elapsed());
         self.done = Some(outcome);
         *self.kept.get_mut() = KeptCall::default();
@@ -2449,6 +2466,12 @@ pub(crate) fn strip_agent_result_harness(mut output: &str) -> &str {
 /// report lands later as its own `AgentResult` cell.
 fn completed_preview(output: &str) -> Option<Line> {
     let output = strip_agent_result_harness(output);
+    // The sidekick line a result ends on is the row's, not the helper's words
+    // (review t-147804, 11).
+    let output = match runtime::message_stream::anthropic::tools::sidekick_named_in(output) {
+        Some(_) => output.rsplit_once('\n').map_or(output, |(words, _)| words),
+        None => output,
+    };
     let trimmed = output.trim();
     if trimmed.is_empty()
         || trimmed.ends_with(

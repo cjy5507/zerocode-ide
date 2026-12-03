@@ -92,6 +92,11 @@ pub(crate) struct SubagentProgress {
     /// `resume_ceiling`), and how long ago it was. It stays after the worker
     /// moves again, so its row says when (t-146919).
     pub(crate) ledger_stop: Option<(String, Duration)>,
+    /// The helper runs on the session's helper model, as its own manifest
+    /// records the route (`tools::runs_on_the_helper_model`): the sidekick.
+    /// Not a model name that matches — the lead may run on the same model
+    /// (review t-147804, 11).
+    pub(crate) sidekick: bool,
 }
 
 impl SubagentProgress {
@@ -384,6 +389,10 @@ struct AgentManifest {
     activity: ManifestActivity,
     #[serde(rename = "ledgerStop", default)]
     ledger_stop: Option<LedgerStop>,
+    #[serde(rename = "routeSource", default)]
+    route_source: Option<String>,
+    #[serde(rename = "routeReason", default)]
+    route_reason: Option<String>,
 }
 
 /// The manifest's `ledgerStop` — `{kind, atMs}`, the epoch milliseconds the
@@ -730,6 +739,7 @@ fn scan_rows(
             ledger_stop: manifest.ledger_stop.as_ref().filter(|_| ledger).map(|stop| {
                 (stop.kind.clone(), Duration::from_secs(now_epoch_seconds.saturating_sub(stop.at_ms / 1000)))
             }),
+            sidekick: tools::runs_on_the_helper_model(manifest.route_source.as_deref(), manifest.route_reason.as_deref()),
         });
     }
     ManifestFiles::keep_only(files, &seen, &stores);
