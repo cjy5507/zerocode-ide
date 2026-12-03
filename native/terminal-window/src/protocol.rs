@@ -13,7 +13,7 @@
 
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use zerocode_pty::GridDelta;
+use zerocode_pty::{GridDelta, TermId};
 
 /// The first pull: everything again, as after a lost pull.
 pub const PULL_RESYNC: &str = r#"{"type":"pull","resync":true}"#;
@@ -48,8 +48,7 @@ pub struct Pulled {
 
 #[derive(Debug, Deserialize)]
 pub struct PulledScreen {
-    #[allow(dead_code)]
-    term: IgnoredAny,
+    pub term: TermId,
     /// Oldest first.
     pub frames: Vec<GridDelta>,
 }

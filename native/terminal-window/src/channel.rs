@@ -132,6 +132,7 @@ struct LineEffect {
 struct ChannelCore {
     session: Session,
     has_theme: bool,
+    bound_term: Option<zerocode_pty::TermId>,
     screen: Option<Rc<RefCell<Screen>>>,
     unread: usize,
 }
@@ -158,6 +159,10 @@ impl ChannelCore {
                 effect.pull = self.session.dirty();
             }
             Ok(FromShell::Frames { pulled }) => {
+                if !self.session.is_flying() {
+                    self.unread += 1;
+                    return effect;
+                }
                 let (drawn, change) = self.apply_frames(pulled);
                 effect.screen_changed = change;
                 effect.pull = self.session.frames(drawn);
@@ -165,12 +170,27 @@ impl ChannelCore {
             Ok(FromShell::Text { .. }) => {}
             Err(_) => {
                 self.unread += 1;
+                effect.pull = self.session.parse_error();
             }
         }
         effect
     }
 
     fn apply_frames(&mut self, pulled: protocol::Pulled) -> (bool, Option<ScreenChange>) {
+        let mut answer_term = self.bound_term;
+        for screen in &pulled.screens {
+            match answer_term {
+                Some(expected) if expected != screen.term => {
+                    eprintln!(
+                        "terminal-window: refused frames for terminal {} (bound to {expected})",
+                        screen.term
+                    );
+                    return (false, None);
+                }
+                None => answer_term = Some(screen.term),
+                Some(_) => {}
+            }
+        }
         let frames: Vec<_> = pulled
             .screens
             .into_iter()
@@ -186,6 +206,10 @@ impl ChannelCore {
                     // No look yet: the shell says it first, so this is not its line.
                     return (false, None);
                 }
+                if !frames[0].full {
+                    eprintln!("terminal-window: first frame before open was not full");
+                    return (false, None);
+                }
                 let (rows, cols) = frames[0].size;
                 if let Err(why) = crate::model::validate_size(rows, cols) {
                     eprintln!("terminal-window: a frame was not drawn: {}", why.0);
@@ -194,6 +218,7 @@ impl ChannelCore {
                 (Rc::new(RefCell::new(Screen::new(rows, cols))), true)
             }
         };
+        self.bound_term = answer_term;
         let mut drawn = true;
         let before = {
             let screen = screen.borrow();
