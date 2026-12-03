@@ -116,17 +116,19 @@ pub(crate) fn run_advisor(ctx: &ToolContext) -> Result<String, ToolError> {
     // caller; nothing in it is about speed).
     let client = super::build_provider_client_for_the_sessions_fast_model(&model, &caller)?;
     let response = within(ADVICE_DEADLINE, client.send_message(&request))
-        .map_err(|error| format!("The advisor `{model}` could not answer: {error}"))?;
+        .map_err(|error| kept_from_the_advisor(&format!("The advisor `{model}` could not answer: {error}")))?;
     let usage = response.usage.token_usage();
-    let advice = response
-        .content
-        .into_iter()
-        .filter_map(|block| match block {
-            api::OutputContentBlock::Text { text } => Some(text),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let advice = kept_from_the_advisor(
+        &response
+            .content
+            .into_iter()
+            .filter_map(|block| match block {
+                api::OutputContentBlock::Text { text } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
     let mut result = json!({
         "advisor": { "model": &model, "effort": &choice.effort },
         "inputTokens": usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens,
@@ -137,6 +139,14 @@ pub(crate) fn run_advisor(ctx: &ToolContext) -> Result<String, ToolError> {
         result["estimatedCostUsd"] = json!(cost.total_cost_usd());
     }
     Ok(serde_json::to_string_pretty(&result).map_err(|error| error.to_string())?)
+}
+
+/// What is kept of the advisor's answer or error: the text with credential
+/// values masked, the prose whole — a value the conversation carried, or one
+/// a provider's error echoes, would otherwise reach the transcript, the
+/// screen and the headless stream (review t-147804, 9).
+fn kept_from_the_advisor(text: &str) -> String {
+    zerocode_core::credential::mask_values(text)
 }
 
 /// `answer`, waited for at most `deadline`. Past it the request is dropped,
