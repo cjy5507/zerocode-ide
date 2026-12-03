@@ -1820,8 +1820,14 @@ impl PlainSession {
     /// stops riding the requests after (review t-147804, 8).
     fn sync_role_notices(&mut self) {
         let advisor_on = self.advisor_model().is_some();
+        let helper = self.helper_model();
         if let Some(inner) = self.runtime.try_runtime_mut() {
             sync_advisor_notice(inner, advisor_on);
+            let line = runtime::delegation_first_line(helper.as_ref().map(crate::conversation_support::helper_spelling).as_deref());
+            let wanted = format!("{HELPER_NOTICE}{line}");
+            let last = inner.last_persisted_notice(&[wanted.as_str(), HELPER_NOTICE]).map(str::to_string);
+            let notice = helper_notice(&line, last.as_deref(), inner.system_prompt());
+            inner.replace_transient_system_reminder_by_prefix(HELPER_NOTICE, notice.as_deref());
         }
     }
 
@@ -3531,6 +3537,25 @@ fn sync_advisor_notice(
     for notice in [ADVISOR_AVAILABLE_NOW, ADVISOR_OFF_NOW] {
         runtime.replace_transient_system_reminder_by_prefix(notice, wanted.filter(|wanted| *wanted == notice));
     }
+}
+
+/// What opens the notice of a helper set, changed or taken out under a
+/// running conversation: its prompt keeps the rubric line it was built with,
+/// since a changed prompt would re-bill the whole conversation (review
+/// t-147804, 10).
+const HELPER_NOTICE: &str = "The person changed the helper model; the delegation rubric's first line is now: ";
+
+/// The helper notice to send now, if any: the rubric's first line for the
+/// helper set now (`line`), where the model last heard another — from the
+/// newest helper notice it was sent (`last`), else from its prompt. A prompt
+/// with no rubric teaches no delegation, so it is told nothing.
+fn helper_notice(line: &str, last: Option<&str>, prompt: &[String]) -> Option<String> {
+    if !prompt.iter().any(|section| section.contains(runtime::DELEGATION_HEADING)) {
+        return None;
+    }
+    let notice = format!("{HELPER_NOTICE}{line}");
+    let told = last.map_or_else(|| prompt.iter().any(|section| section.contains(line)), |last| last == notice);
+    (!told).then_some(notice)
 }
 
 /// The advisor notice to send now, if any: the one for `on`, where the model

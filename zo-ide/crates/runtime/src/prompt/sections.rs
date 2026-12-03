@@ -366,7 +366,8 @@ const DELEGATION_SOLO_FIRST: &str = "Classify the task. Work SOLO for common ren
 /// that choice asks for: the session's model plans and verifies, the helper
 /// implements. `helper` is the helper as the delegation tools run it (model,
 /// then effort when one is set).
-fn delegation_first_line(helper: Option<&str>) -> String {
+#[must_use]
+pub fn delegation_first_line(helper: Option<&str>) -> String {
     helper.map_or_else(
         || DELEGATION_SOLO_FIRST.to_string(),
         |helper| format!("The person chose a helper model ({helper}) for implementation: plan each change yourself, hand its implementation to `Agent` (it runs on that model) with the plan and the files it touches, then review the result and run the checks yourself; make only typo-sized edits directly."),
@@ -374,7 +375,8 @@ fn delegation_first_line(helper: Option<&str>) -> String {
 }
 /// What one `Agent` is for — kept by both the full section and the solo one.
 const DELEGATION_ONE_AGENT: &str = "Use `Agent` for one bounded specialist investigation or edit, or a broad search whose conclusion should preserve your context. Set `subagent_type` when a specialist fits.";
-const DELEGATION_HEADING: &str = "# Delegation and workflow routing";
+/// The heading the delegation rubric opens with, in a prompt that has one.
+pub const DELEGATION_HEADING: &str = "# Delegation and workflow routing";
 
 pub(super) fn get_delegation_section(helper: Option<&str>) -> String {
     let items = prepend_bullets(vec![

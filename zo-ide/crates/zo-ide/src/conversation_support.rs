@@ -43,10 +43,7 @@ pub(crate) fn build_system_prompt_for_mode(
         mode,
         runtime::PromptToolReach::from_fn(|tool| offer.reaches(tool))
             .with_ledger(offer.reaches_ledger())
-            .with_helper(helper.map(|helper| match &helper.effort {
-                Some(effort) => format!("{} {effort}", helper.model),
-                None => helper.model.clone(),
-            })),
+            .with_helper(helper.map(helper_spelling)),
     )?;
     // Deferred-tool manifest: the model cannot ToolSearch for names it has
     // never seen. Session-stable, so it never disturbs the prompt cache — the
@@ -66,6 +63,15 @@ pub(crate) fn build_system_prompt_for_mode(
         ));
     }
     Ok(sections)
+}
+
+/// A helper as the rubric names it, the way the delegation tools run it: its
+/// model, then its effort when one is set.
+pub(crate) fn helper_spelling(helper: &tools::HelperModel) -> String {
+    match &helper.effort {
+        Some(effort) => format!("{} {effort}", helper.model),
+        None => helper.model.clone(),
+    }
 }
 
 /// The tool the deferred-tool manifest sends a model to for MCP and plugin

@@ -17,6 +17,7 @@ pub mod output_style;
 mod ablation;
 mod sections;
 
+pub use sections::{delegation_first_line, DELEGATION_HEADING};
 use sections::{
     get_actions_section, get_clarification_section, get_context_trust_label_section,
     get_default_coding_harness_section, get_delegation_section, get_grounding_in_code_section,
