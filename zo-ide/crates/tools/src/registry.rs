@@ -478,7 +478,23 @@ fn deferred_tool_names() -> &'static BTreeSet<&'static str> {
 /// `ToolSearch` on demand). Deferral hides the schema from the model; it never
 /// blocks execution, which resolves by name.
 pub(crate) fn is_deferred_tool(name: &str) -> bool {
-    deferred_tool_names().contains(name) && !forced_onto_wire(name)
+    (deferred_tool_names().contains(name) || name == core_types::tool_names::ADVISOR) && !forced_onto_wire(name)
+}
+
+/// The sentence that tells a session built with an advisor model when and how
+/// to call `Advisor` — the only text it is shown before it calls the tool, so
+/// it carries when to ask and the call itself, not only what the tool is. A
+/// sentence of its own after the deferred line, not one more name at the end
+/// of it: named there, last of some sixty, three real-model runs never called
+/// it (t-146919 `v2-rest/real-run/`). Only such a session is sent it.
+pub(crate) const ADVISOR_HOOK: &str = "The person set an advisor model: before you report work done, and when stuck, \
+     run CapabilityInvoke({name:\"Advisor\",input:{}}) — a stronger model reads this whole conversation and advises.";
+
+/// Whether a session's prompt names `Advisor` in its deferred-tool line —
+/// what a reopened conversation was built with, set against the setting now.
+#[must_use]
+pub fn prompt_names_advisor(prompt: &[String]) -> bool {
+    prompt.iter().any(|section| section.contains(ADVISOR_HOOK))
 }
 
 /// The edit shape a builtin tool realizes, if it is an edit tool at all.
@@ -783,15 +799,19 @@ fn offered(reach: ToolReach, denied_by: Option<&PermissionPolicy>, name: &str) -
 /// offers ([`ToolReach`]).
 #[must_use]
 pub fn deferred_tool_manifest_section(reach: ToolReach) -> String {
-    deferred_tool_manifest_section_for(reach, None)
+    deferred_tool_manifest_section_for(reach, None, false)
 }
 
 /// The deferred-tool section of the system prompt, naming what `reach`
 /// offers less the tools `denied_by` refuses every call of — the session's
 /// permission rules, read once when the prompt is built (a rule changed under
 /// a session reaches the line in the next one; its calls are judged live).
+/// `advisor`: the session was built with an advisor model, and the line is
+/// followed by when and how to call `Advisor` ([`ADVISOR_HOOK`]); a session
+/// without one is sent the line it was sent before.
 #[must_use]
-pub fn deferred_tool_manifest_section_for(reach: ToolReach, denied_by: Option<&PermissionPolicy>) -> String {
+pub fn deferred_tool_manifest_section_for(reach: ToolReach, denied_by: Option<&PermissionPolicy>, advisor: bool) -> String {
+    let advisor = advisor && offered(reach, denied_by, core_types::tool_names::ADVISOR);
     let names = deferred_tool_names()
         .iter()
         .map(|name| core_types::tool_names::wire_tool_name(name))
@@ -804,11 +824,12 @@ pub fn deferred_tool_manifest_section_for(reach: ToolReach, denied_by: Option<&P
         })
         .collect::<Vec<_>>()
         .join(", ");
-    format!(
+    let line = format!(
         "# Deferred tools\nHidden but callable: {names}. Run one: \
          CapabilityInvoke({{name,input}}); wrong input returns its shape. ToolSearch finds \
          MCP/plugin tools."
-    )
+    );
+    if advisor { format!("{line}\n{ADVISOR_HOOK}") } else { line }
 }
 
 // ── Why nothing preloads any more ────────────────────────────────────────────
@@ -1692,6 +1713,9 @@ impl GlobalToolRegistry {
             .filter(|spec| !is_agent_only_tool(spec.name))
             .filter(|spec| !self.is_tool_disabled(spec.name))
             .filter(|spec| !plan_selected || !is_plan_reentry_tool(spec.name))
+            // Only a session built with an advisor model offers `Advisor`; a
+            // call by name still runs, and answers that advice is off.
+            .filter(|spec| spec.name != core_types::tool_names::ADVISOR || self.context.advisor_offered())
             .cloned()
             .collect()
     }
@@ -1835,8 +1859,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        deferred_tool_manifest_section, deferred_tool_names, GlobalToolRegistry, ToolReach,
-        DEFERRED_TOOL_HOOKS,
+        deferred_tool_manifest_section, deferred_tool_manifest_section_for, deferred_tool_names,
+        prompt_names_advisor, GlobalToolRegistry, ToolReach, ADVISOR_HOOK, DEFERRED_TOOL_HOOKS,
     };
     use crate::ToolPolicyDecision;
     use core_types::tool_names::CoreTool;
@@ -2156,6 +2180,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A session built without an advisor model is sent the deferred line it
+    /// was sent before, byte for byte; one built with it is sent that line and
+    /// then when and how to call `Advisor` — and nothing else changes (v2 PR 4).
+    #[test]
+    fn only_a_session_with_an_advisor_model_is_told_of_advisor() {
+        let reach = ToolReach::everywhere();
+        let off = deferred_tool_manifest_section_for(reach, None, false);
+        let on = deferred_tool_manifest_section_for(reach, None, true);
+        assert_eq!(off, deferred_tool_manifest_section(reach), "off: the line as before");
+        assert!(!off.contains("Advisor"), "{off}");
+        assert_eq!(on, format!("{off}\n{ADVISOR_HOOK}"), "on: the advisor's sentence after the line, and only that");
+        assert!(prompt_names_advisor(&[on]) && !prompt_names_advisor(&[off]));
+    }
+
+    /// `Advisor` is found and listed only where the session offers it, stays
+    /// off the wire as a deferred tool, and runs by name anywhere — where
+    /// advice is off it says so instead of "no such tool" (v2 PR 4).
+    #[test]
+    fn advisor_is_offered_only_where_the_session_has_an_advisor_and_runs_by_name_anywhere() {
+        let registry = GlobalToolRegistry::builtin();
+        assert!(!registry.resolvable_tool_names().contains("Advisor"), "not found by ToolSearch");
+        assert!(!registry.definitions(None).iter().any(|definition| definition.name == "Advisor"));
+        assert!(
+            matches!(registry.execute("Advisor", &json!({})), Err(crate::ToolError::Declined(_))),
+            "a call by name is told advice is off"
+        );
+
+        registry.context().set_advisor_offered(true);
+        assert!(registry.resolvable_tool_names().contains("Advisor"), "found by ToolSearch");
+        assert!(
+            !registry.definitions(None).iter().any(|definition| definition.name == "Advisor"),
+            "deferred: off the wire unless a list names it"
+        );
+        let named: BTreeSet<String> = ["Advisor".to_string()].into();
+        let listed = registry.definitions(Some(&named));
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].input_schema,
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            "no input to fill"
+        );
     }
 
     #[test]

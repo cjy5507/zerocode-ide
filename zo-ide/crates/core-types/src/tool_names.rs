@@ -64,6 +64,10 @@ pub const APPLY_PATCH: &str = "apply_patch";
 /// grants nothing: whatever judges a call — an executor's gates, the
 /// permission policy — judges the call it carries ([`carried_call`]).
 pub const CAPABILITY_INVOKE: &str = "CapabilityInvoke";
+/// The argument-less tool that has the advisor model the person chose
+/// (`advisorModel`) read the calling agent's whole conversation once and
+/// answer with advice (v2 PR 4). Offered only to a session that has one.
+pub const ADVISOR: &str = "Advisor";
 
 /// The field of a [`CAPABILITY_INVOKE`] input that names the tool it carries.
 const CARRIED_NAME: &str = "name";

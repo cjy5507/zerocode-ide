@@ -1959,6 +1959,7 @@ fn a_fork_job_resumes_a_copy_of_the_parent_transcript_under_the_parents_prompt_a
         fork_agent_input(Some(crate::ForkSource {
             transcript: parent_transcript,
             system_prompt: vec!["PARENT_PROMPT_CANARY".to_string()],
+            tools: Vec::new(),
         })),
         move |job| {
             *captured_for_spawn

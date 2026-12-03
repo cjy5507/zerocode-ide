@@ -1,4 +1,5 @@
 pub(crate) mod agent_tools;
+mod advisor;
 mod audit;
 mod config_tools;
 pub(crate) mod council;

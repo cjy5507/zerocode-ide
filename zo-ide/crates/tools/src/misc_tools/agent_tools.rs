@@ -22,7 +22,7 @@ mod usage;
 pub(crate) use self::usage::{agent_usage_cost_for_attempt, AgentUsageCost};
 
 pub(crate) use self::topology::{prompt_with_seen_context, resolve_seen_outputs};
-pub(crate) use self::fork::is_fork_type;
+pub(crate) use self::fork::{is_fork_type, pending_tool_uses};
 
 use core_types::helper_run::HelperRun;
 use self::agent_runtime::allowed_tools_for_resolved;

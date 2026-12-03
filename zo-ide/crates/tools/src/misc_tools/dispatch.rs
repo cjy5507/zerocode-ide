@@ -478,6 +478,8 @@ pub(crate) fn dispatch(
             from_value::<PushNotificationInput>(input)
                 .and_then(|inp| run_push_notification(&inp, ctx)),
         ),
+        // No input to read: the call's whole request is what it sends.
+        core_types::tool_names::ADVISOR => Some(super::advisor::run_advisor(ctx)),
         "Jev" => Some(from_value::<JevInput>(input).and_then(|inp| run_jev(&inp, ctx))),
         "SyntheticOutput" => Some(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {

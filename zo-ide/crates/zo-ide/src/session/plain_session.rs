@@ -948,6 +948,14 @@ impl PlainSession {
         } else {
             persisted_preferences.helper_model.clone()
         };
+        // The advisor model is the person's setting, read as it stands now —
+        // a reopened conversation is told of a change, never re-prompted. A
+        // teammate or a helper session takes none (v2 PR 4).
+        let advisor = if options.parent_registry.is_some() || options.teammate_harness.is_some() {
+            None
+        } else {
+            persisted_preferences.advisor_model.clone()
+        };
         let mut record = selection_record(opening.model_selection, &opening.model, Some(opening.effort));
         record.helper.clone_from(&helper);
         record.session_only = scope == SelectionScope::Session;
@@ -1015,6 +1023,7 @@ impl PlainSession {
                     &model,
                     offer,
                     helper.as_ref(),
+                    advisor.is_some(),
                 )
             })?,
         };
@@ -1068,7 +1077,7 @@ impl PlainSession {
         // The keep-selected rule: a refresh that no longer lists this model
         // keeps its row instead of erasing the session's choice (t-3054).
         runtime::model_discovery::note_selected(&model);
-        install_fork_source(&runtime);
+        install_fork_source(&runtime, allowed_tools.as_ref());
         let autonomy = Autonomy::load(&handle.path, persisted_goal.as_deref(), resumed);
         sync_goal_reminder(
             &mut runtime,
@@ -1082,8 +1091,18 @@ impl PlainSession {
             runtime::memory::dreamer::automatic_dream_enabled(&cwd), now_unix_ms(),
             autonomy.limits.idle_dream_delay_secs.saturating_mul(1000),
         );
-        if let Some(inner) = runtime.try_runtime() {
-            inner.tool_executor().tool_registry().context().set_helper_model(helper);
+        if let Some(inner) = runtime.try_runtime_mut() {
+            let context = inner.tool_executor().tool_registry().context();
+            context.set_helper_model(helper);
+            context.set_advisor_offered(advisor.is_some());
+            context.set_advisor_max_calls_per_turn(persisted_preferences.advisor_max_calls_per_turn);
+            let on = advisor.is_some();
+            context.set_advisor_model(advisor);
+            // A reopened conversation keeps the prompt it was built with; a
+            // setting changed since is told once, after the next message.
+            if let Some(notice) = advisor_change_notice(tools::prompt_names_advisor(inner.system_prompt()), on) {
+                inner.install_reminder_until_persisted(notice, Some(notice));
+            }
         }
         let session = Self {
             selection_scope: scope,
@@ -2016,6 +2035,11 @@ impl PlainSession {
         self.runtime.tool_executor().tool_registry().context().helper_model()
     }
 
+    /// The advisor model an `Advisor` call asks (`advisorModel`), if one is set.
+    pub(crate) fn advisor_model(&self) -> Option<tools::HelperModel> {
+        self.runtime.tool_executor().tool_registry().context().advisor_model()
+    }
+
     pub(crate) fn helpers_available(&self) -> bool {
         if self.disable_spawn_family { return false; }
         let denied = self.runtime.tool_executor().tool_registry().disabled_tool_names();
@@ -2085,7 +2109,7 @@ impl PlainSession {
         install_agent_registry(&new_runtime, &self.registry);
         new_runtime.set_autonomous_surface(false);
         apply_active_model(&mut new_runtime, &model);
-        install_fork_source(&new_runtime);
+        install_fork_source(&new_runtime, self.allowed_tools.as_ref());
         sync_goal_reminder(
             &mut new_runtime,
             self.autonomy.goal.reminder_state(),
@@ -2800,6 +2824,9 @@ impl PlainSession {
                 format!("{} {} (when delegated)", choice.model, choice.effort.as_deref().unwrap_or("auto"))
             })
         } else { "disabled by session tool limits".into() };
+        let advisor = self.advisor_model().map_or_else(|| "off".into(), |choice| {
+            format!("{} {} (when asked)", choice.model, choice.effort.as_deref().unwrap_or("auto"))
+        });
         let scope = if self.selection_scope == SelectionScope::Session { "this chat only" } else { "this chat and new chats" };
         let saved = crate::preferences::load();
         let next_lead = saved.model.as_deref().unwrap_or("automatic");
@@ -2818,7 +2845,7 @@ impl PlainSession {
                 profile.edit_tool.key(), profile.edit_tool_source.key(), profile.finish_rule.key(), profile.finish_rule_source.key()),
         };
         format!(
-            "Lead        {} {}\nSidekick    {helper}\n{save}\nPermission  {}\nCurrent     {} wire tools · ~{} fixed input tokens (chars/4)\n{catalog}",
+            "Lead        {} {}\nSidekick    {helper}\nAdvisor     {advisor}\n{save}\nPermission  {}\nCurrent     {} wire tools · ~{} fixed input tokens (chars/4)\n{catalog}",
             self.model, self.effort.unwrap_or(DEFAULT_EFFORT).canonical(), permission_label(self.permission_mode),
             input.wire_tools, input.fixed_harness_tokens(),
         )
@@ -2908,6 +2935,8 @@ impl PlainSession {
             context.copy_workspace_checkpoint_state_from(previous_context);
             context.set_inspection_shell(previous_context.inspection_shell());
             context.set_helper_model(previous_context.helper_model());
+            context.set_advisor_model(previous_context.advisor_model());
+            context.set_advisor_offered(previous_context.advisor_offered());
             context.set_person_model_pin(previous_context.person_model_pin().as_deref());
         }
         // A gateway that refused zo's recalled memory refuses it under the next
@@ -3390,13 +3419,24 @@ fn install_agent_registry(runtime: &BuiltRuntime, registry: &Arc<tools::AgentReg
     }
 }
 
+/// The line a session is told when its advisor setting is not the one its
+/// prompt was built with (v2 PR 4): the prompt stays — a changed tool list
+/// would re-bill the whole conversation — and `Advisor` runs by name.
+fn advisor_change_notice(prompt_names_it: bool, on: bool) -> Option<&'static str> {
+    match (prompt_names_it, on) {
+        (false, true) => Some("Advisor is available now: call it before committing, when stuck, before done."),
+        (true, false) => Some("Advisor is off now."),
+        _ => None,
+    }
+}
+
 /// Publish the conversation a `fork` sub-agent inherits (t-2875): this
 /// session's transcript — appended before every tool of a batch runs, so it
 /// is current at the boundary a fork is taken on — and the system prompt as
 /// the runtime holds it (CLI overrides and a `/model` retarget included,
 /// which the stored sidecar does not carry). After every build and rebuild,
 /// like the registry, since a rebuilt runtime is a fresh context.
-fn install_fork_source(runtime: &BuiltRuntime) {
+fn install_fork_source(runtime: &BuiltRuntime, allowed_tools: Option<&AllowedToolSet>) {
     let Some(inner) = runtime.runtime.as_ref() else {
         return;
     };
@@ -3410,6 +3450,7 @@ fn install_fork_source(runtime: &BuiltRuntime) {
         .install_fork_source(tools::ForkSource {
             transcript: transcript.to_path_buf(),
             system_prompt: inner.system_prompt().to_vec(),
+            tools: crate::filter_tool_specs(inner.tool_executor().tool_registry(), allowed_tools),
         });
 }
 
@@ -3899,6 +3940,7 @@ mod prompt_mode_tests {
                 "claude-opus-5",
                 tools::ToolOffer::default(),
                 None,
+                false,
             )
             .expect("prompt builds")
             .join("\n")

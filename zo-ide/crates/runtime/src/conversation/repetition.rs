@@ -716,6 +716,21 @@ where
     }
 
     fn repetition_fingerprint(&self, tool_name: &str, input: &str) -> u64 {
+        // `Advisor` takes no input, so its input names no call: what tells one
+        // piece of advice from the next is the work done between them — how
+        // many other calls of this agent have finished. Advice after progress
+        // is a new call; advice asked again with nothing done in between is
+        // the repeat the guard counts (v2 PR 4).
+        if tool_name == core_types::tool_names::ADVISOR {
+            let finished = self
+                .session
+                .messages
+                .iter()
+                .flat_map(|message| &message.blocks)
+                .filter(|block| matches!(block, ContentBlock::ToolResult { tool_name, .. } if tool_name != core_types::tool_names::ADVISOR))
+                .count();
+            return fingerprint_tool_call(tool_name, &finished.to_string());
+        }
         let raw = fingerprint_tool_call(tool_name, input);
         self.surface_repetition_state.identity(tool_name, input, raw)
             .and_then(|identity| surface_observation_fingerprint(tool_name, input, identity))

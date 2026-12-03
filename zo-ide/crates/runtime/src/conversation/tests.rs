@@ -12397,6 +12397,63 @@ fn tool_repetition_escalates_soft_then_hard_stop() {
     );
 }
 
+fn finish_call(session: &mut Session, id: &str, name: &str) {
+    session
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
+            id: id.to_string(),
+            name: name.to_string(),
+            input: "{}".to_string(),
+        }]))
+        .expect("tool use");
+    session
+        .push_message(ConversationMessage::tool_result(id, name, "done", false))
+        .expect("tool result");
+}
+
+/// `Advisor` takes no input, so every call of it reads the same. Advice asked
+/// after other calls finished is a new call; only advice asked again with
+/// nothing done in between counts toward the guard — told at the third,
+/// stopped at the fourth (v2 PR 4).
+#[test]
+fn advice_repeats_only_when_nothing_finished_since_the_last() {
+    struct SimpleApi;
+    impl ApiClient for SimpleApi {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            Ok(vec![AssistantEvent::MessageStop])
+        }
+    }
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        SimpleApi,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    let advisor = core_types::tool_names::ADVISOR;
+    finish_call(&mut runtime.session, "advice-0", advisor);
+    for index in 1..=super::TOOL_REPETITION_HARD_STOP {
+        finish_call(&mut runtime.session, &format!("read-{index}"), "read_file");
+        runtime.arm_tool_repetition_hard_stops();
+        assert!(
+            matches!(runtime.note_tool_repetition(advisor, "{}", false), super::ToolRepetition::Ok),
+            "advice {index}, asked after a read finished, is a new call"
+        );
+    }
+    assert!(matches!(runtime.note_tool_repetition(advisor, "{}", false), super::ToolRepetition::Ok));
+    assert!(
+        matches!(runtime.note_tool_repetition(advisor, "{}", false), super::ToolRepetition::Advise(_)),
+        "the third with nothing done in between is told"
+    );
+    runtime.arm_tool_repetition_hard_stops();
+    assert!(
+        matches!(
+            runtime.note_tool_repetition(advisor, "{}", false),
+            super::ToolRepetition::HardStop { .. }
+        ),
+        "the fourth with nothing done in between stops"
+    );
+}
+
 /// A successful edit forgives re-reads of the file it wrote — that confirm-read is
 /// real work. It must not forgive re-reads of every *other* file: a long editing
 /// session is a stream of successful edits, and the unscoped clear meant the

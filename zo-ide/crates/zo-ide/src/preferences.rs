@@ -19,6 +19,8 @@ pub const PREFERENCES_FILE_NAME: &str = "settings.json";
 const MODEL_KEY: &str = "model";
 const EFFORT_KEY: &str = "reasoningEffort";
 const HELPER_MODEL_KEY: &str = "helperModel";
+const ADVISOR_MODEL_KEY: &str = "advisorModel";
+const ADVISOR_MAX_CALLS_PER_TURN_KEY: &str = "advisorMaxCallsPerTurn";
 const WORKSPACE_TRUST_KEY: &str = "workspaceTrust";
 const TOOL_DIGEST_KEY: &str = "toolDigest";
 /// Whether the interactive front shows thinking cells (t-5872). Absent means
@@ -61,6 +63,13 @@ pub struct Preferences {
     /// `helperModel`: the model (and effort) delegated work runs on. Absent
     /// leaves delegation to the existing router.
     pub helper_model: Option<tools::HelperModel>,
+    /// `advisorModel`: the model (a model id, or `auto`) and effort an
+    /// `Advisor` call asks. Absent: advice is off, and no session is offered
+    /// the tool.
+    pub advisor_model: Option<tools::HelperModel>,
+    /// `advisorMaxCallsPerTurn`: past it an `Advisor` call is told so and the
+    /// turn goes on. Absent: no limit.
+    pub advisor_max_calls_per_turn: Option<u32>,
     pub effort: Option<Effort>,
     /// Raw `workspaceTrust` value; only [`ALWAYS_FULL_WORKSPACE_TRUST`] has
     /// meaning today. Kept as the raw string so an unrecognized value keeps
@@ -131,17 +140,12 @@ pub fn load_from_path(path: &Path) -> Preferences {
     };
 
     Preferences {
-        helper_model: object.get(HELPER_MODEL_KEY)
-            .and_then(|value| serde_json::from_value::<tools::HelperModel>(value.clone()).ok())
-            .filter(|choice| !choice.model.trim().is_empty())
-            .map(|mut choice| {
-                // zo's own effort words (`none`, `med`, any case) read as they
-                // do in `reasoningEffort`; a word zo does not know passes on.
-                choice.effort = choice.effort.map(|word| {
-                    Effort::from_token(word.trim()).map_or(word, |level| level.canonical().to_owned())
-                });
-                choice
-            }),
+        helper_model: model_choice(object.get(HELPER_MODEL_KEY)),
+        advisor_model: model_choice(object.get(ADVISOR_MODEL_KEY)),
+        advisor_max_calls_per_turn: object
+            .get(ADVISOR_MAX_CALLS_PER_TURN_KEY)
+            .and_then(Value::as_u64)
+            .and_then(|limit| u32::try_from(limit).ok()),
         model: object
             .get(MODEL_KEY)
             .and_then(Value::as_str)
@@ -487,6 +491,22 @@ fn save_model_settings(
         fs::create_dir_all(parent)?;
     }
     crate::write_atomic(path, &payload)
+}
+
+/// A role's `{model, effort}` choice (`helperModel`, `advisorModel`); a
+/// blank model is no choice.
+fn model_choice(value: Option<&Value>) -> Option<tools::HelperModel> {
+    value
+        .and_then(|value| serde_json::from_value::<tools::HelperModel>(value.clone()).ok())
+        .filter(|choice| !choice.model.trim().is_empty())
+        .map(|mut choice| {
+            // zo's own effort words (`none`, `med`, any case) read as they
+            // do in `reasoningEffort`; a word zo does not know passes on.
+            choice.effort = choice.effort.map(|word| {
+                Effort::from_token(word.trim()).map_or(word, |level| level.canonical().to_owned())
+            });
+            choice
+        })
 }
 
 fn read_object(path: &Path) -> Map<String, Value> {

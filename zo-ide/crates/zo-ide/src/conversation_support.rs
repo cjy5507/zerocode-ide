@@ -16,13 +16,15 @@ use crate::default_prompt_date;
 /// about to be bound to, after preference resolution — because it is what the
 /// prompt's `Model family:` line reports back to the model itself. `helper` is
 /// the helper model the person chose for the session's delegated work, which
-/// the delegation rubric's first line names.
+/// the delegation rubric's first line names. `advisor`: the person chose an
+/// advisor model, and the deferred-tool line names `Advisor`.
 pub(crate) fn build_system_prompt_for_mode(
     cwd: &Path,
     mode: runtime::PromptMode,
     model: &str,
     offer: tools::ToolOffer<'_>,
     helper: Option<&tools::HelperModel>,
+    advisor: bool,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     // Main-loop prompt: the only surface that carries the configured
     // `outputStyle` (sub-agents and status views stay on the stock prompt).
@@ -60,6 +62,7 @@ pub(crate) fn build_system_prompt_for_mode(
         sections.push(tools::deferred_tool_manifest_section_for(
             tools::ToolReach::here(),
             denied_by.as_ref(),
+            advisor,
         ));
     }
     Ok(sections)
@@ -251,7 +254,7 @@ mod system_prompt_tests {
         fs::write(root.join("context.md"), "SUPPLIED_CWD_RULE").expect("write instructions");
 
         let prompt =
-            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-opus-5", tools::ToolOffer::default(), None)
+            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-opus-5", tools::ToolOffer::default(), None, false)
                 .expect("system prompt should load")
                 .join("\n\n");
 
@@ -279,7 +282,7 @@ mod system_prompt_tests {
         .expect("write settings");
 
         let prompt =
-            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-opus-5", tools::ToolOffer::default(), None)
+            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-opus-5", tools::ToolOffer::default(), None, false)
                 .expect("system prompt should load")
                 .join("\n\n");
         let line = prompt
@@ -307,6 +310,29 @@ mod system_prompt_tests {
         fs::remove_dir_all(root).ok();
     }
 
+    /// A session with no advisor model is sent the prompt it was sent before;
+    /// one with an advisor model differs only by `Advisor`'s entry in the
+    /// deferred line (v2 PR 4).
+    #[test]
+    fn an_advisor_model_adds_only_its_deferred_entry_to_the_prompt() {
+        // The settings come from the config home the env names: no other test
+        // may move it, or delete the folder it names, while this one reads it.
+        let _lock = crate::test_env_lock();
+        let root = crate::support::temp_dir("advisor-entry");
+        let build = |advisor| {
+            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-opus-5", tools::ToolOffer::default(), None, advisor)
+                .expect("system prompt should load")
+                .join("\n\n")
+        };
+        let (off, on) = (build(false), build(true));
+        assert!(!off.contains("Advisor"), "off: nothing new");
+        assert!(tools::prompt_names_advisor(std::slice::from_ref(&on)));
+        let start = on.find("\nThe person set an advisor model").expect("the advisor's sentence");
+        let end = on[start + 1..].find('\n').map_or(on.len(), |at| start + 1 + at);
+        assert_eq!(format!("{}{}", &on[..start], &on[end..]), off, "on: that sentence, and only it");
+        fs::remove_dir_all(root).ok();
+    }
+
     /// The main-loop prompt reports the SESSION's model back to it. Before this
     /// the `Model family:` line was a hardcoded release name, so every session
     /// — and every sub-agent — was told it was that model no matter what it
@@ -319,14 +345,14 @@ mod system_prompt_tests {
         let root = crate::support::temp_dir("bound-model");
 
         let fable =
-            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-fable-5", tools::ToolOffer::default(), None)
+            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-fable-5", tools::ToolOffer::default(), None, false)
                 .expect("system prompt should load")
                 .join("\n\n");
         assert!(fable.contains("Model family: Claude Fable 5"), "{fable}");
         assert!(!fable.contains("Opus"), "fable session must not claim Opus");
 
         let opus =
-            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-opus-5", tools::ToolOffer::default(), None)
+            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-opus-5", tools::ToolOffer::default(), None, false)
                 .expect("system prompt should load")
                 .join("\n\n");
         assert!(opus.contains("Model family: Claude Opus 5"), "{opus}");

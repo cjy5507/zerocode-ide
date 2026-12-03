@@ -389,7 +389,7 @@ impl ToolFamily {
             | "SendUserMessage" | "Brief" | "SyntheticOutput" | "SpawnMultiAgent" | "Council"
             | "Config" | "StructuredOutput" | "AskUserQuestion" | "MemoryWrite"
             | "RemoteTrigger" | "Monitor" | "SendMessage" | "ListAgents" | "PushNotification"
-            | "ScheduleWakeup" | "session_recall" | "Audit" | "StopAgent" => Self::Misc,
+            | "ScheduleWakeup" | "session_recall" | "Audit" | "StopAgent" | "Advisor" => Self::Misc,
             _ if tool_name.starts_with("mcp__") => Self::Mcp,
             _ => Self::Unknown,
         }
