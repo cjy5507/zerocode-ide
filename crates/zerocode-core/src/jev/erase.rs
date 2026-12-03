@@ -6,9 +6,10 @@
 //! since those decisions share one ledger.
 //!
 //! A seat also leaves records outside its ledger (t-88024): review cases, memo
-//! rows and the judgment cache's rows that name it. They go with the ledger, and
-//! each writer reads the mark again under the lock a delete takes, so an answer
-//! on its way when the person deletes cannot write them back.
+//! rows and the rows that name it in a judgment cache file an older version
+//! kept. They go with the ledger, and each writer reads the mark again under the
+//! lock a delete takes, so an answer on its way when the person deletes cannot
+//! write them back.
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions, TryLockError};
@@ -24,8 +25,8 @@ use super::custom::store;
 use super::learning::store::Store;
 use super::threshold::{SEAT_KEY, THRESHOLDS_FILE};
 use super::{
-    CUSTOM_DECISIONS, JEV_USES, JUDGMENT_CACHE, JevMode, JevUse, ROUTING, SMART_SETTINGS_KEY,
-    STALL, builtin, count, memo,
+    CUSTOM_DECISIONS, JEV_USES, JevMode, JevUse, ROUTING, SMART_SETTINGS_KEY, STALL, builtin,
+    count, memo,
 };
 use crate::held_file_lock::HeldFileLock;
 use crate::settings_file_lock::SettingsFileLock;
@@ -74,6 +75,22 @@ pub const PENDING_FILE: &str = "jev-forget-pending.json";
 /// one append or one rewrite.
 const SHARED_LEDGER_WAIT: Duration = Duration::from_secs(2);
 const SHARED_LEDGER_POLL: Duration = Duration::from_millis(1);
+/// The file the judgment cache seat kept: nothing writes it now, and a delete
+/// still takes from one an older version left the rows that name the seat.
+const CACHE_LEDGER: &str = "judgment-cache.jsonl";
+/// Seats taken out of the table (t-146298), by the id and ledger the table
+/// named them. A person's mark on one outlives its row, so the note a failed
+/// delete left and the first start still erase its ledger where the mark
+/// stands, as they did while it had a row.
+const RETIRED_SEATS: [(&str, &str); 1] = [("judgment_cache", CACHE_LEDGER)];
+
+/// Every seat a mark can name, by id and ledger: the table's, then the retired.
+fn seats() -> impl Iterator<Item = (&'static str, &'static str)> {
+    JEV_USES
+        .iter()
+        .map(|seat| (seat.id, seat.ledger))
+        .chain(RETIRED_SEATS)
+}
 
 /// Remove the records of built-in decision `id` from the zo home holding
 /// `settings`: its ledger in every evidence folder, its line in the act lines
@@ -83,7 +100,10 @@ const SHARED_LEDGER_POLL: Duration = Duration::from_millis(1);
 /// # Errors
 /// Whatever keeps a file from being removed. The folders are all tried first.
 pub fn forget_seat(settings: &Path, id: &str) -> io::Result<usize> {
-    let Some(seat) = builtin::seat(id) else {
+    let Some((id, ledger)) = builtin::seat(id)
+        .map(|seat| (seat.id, seat.ledger))
+        .or_else(|| RETIRED_SEATS.into_iter().find(|(seat, _)| *seat == id))
+    else {
         return Ok(0);
     };
     if KEPT_SEATS.iter().any(|(kept, _)| kept.id == id) {
@@ -93,19 +113,19 @@ pub fn forget_seat(settings: &Path, id: &str) -> io::Result<usize> {
         return Ok(0);
     };
     let (folders, unread) = evidence_folders(home);
-    let removed = forget_in(&folders, seat);
-    let leftovers = forget_leftovers(home, &folders, &|row| row == seat.id);
+    let removed = forget_in(&folders, id, ledger);
+    let leftovers = forget_leftovers(home, &folders, &|row| row == id);
     let removed = removed?;
     leftovers?;
     unread.map_or(Ok(removed), Err)
 }
 
 /// Remove what the seats `goes` names left outside their own ledgers: review
-/// cases with their labels, memo rows, and the judgment cache's rows. The rows
-/// left stay to the byte.
+/// cases with their labels, memo rows, and the rows of an old judgment cache
+/// file ([`CACHE_LEDGER`]). The rows left stay to the byte.
 ///
-/// The memo holds more than the cache seat's own: the pane guards read it
-/// whatever that seat says, so deleting that seat takes no other seat's rows.
+/// The memo was never the cache seat's own: the pane guards read it, so
+/// deleting that seat takes no other seat's rows.
 ///
 /// # Errors
 /// Whatever keeps a case or a file from going. Everything is tried first.
@@ -116,7 +136,7 @@ fn forget_leftovers(
 ) -> io::Result<()> {
     let mut failed = Store::at(home).forget(goes).err();
     for folder in folders {
-        for file in [memo::MEMO_FILE, JUDGMENT_CACHE.ledger] {
+        for file in [memo::MEMO_FILE, CACHE_LEDGER] {
             if let Err(error) = drop_rows(&folder.join(file), memo::SEAT, goes) {
                 failed = Some(error);
             }
@@ -125,16 +145,16 @@ fn forget_leftovers(
     failed.map_or(Ok(()), Err)
 }
 
-fn forget_in(folders: &[PathBuf], seat: &JevUse) -> io::Result<usize> {
+fn forget_in(folders: &[PathBuf], id: &str, ledger: &str) -> io::Result<usize> {
     let mut removed = 0;
     let mut failed = None;
     for folder in folders {
-        match fs::remove_file(folder.join(seat.ledger)) {
+        match fs::remove_file(folder.join(ledger)) {
             Ok(()) => removed += 1,
             Err(error) if is_absent(&error) => {}
             Err(error) => failed = Some(error),
         }
-        if let Err(error) = drop_threshold_line(&folder.join(THRESHOLDS_FILE), seat.id) {
+        if let Err(error) = drop_threshold_line(&folder.join(THRESHOLDS_FILE), id) {
             failed = Some(error);
         }
     }
@@ -217,9 +237,9 @@ pub fn tidy_at_start(settings: &Path, lifted: bool) {
     }
     if first_tidy {
         let mut finished = saw_every_folder;
-        for seat in JEV_USES.iter().filter(|seat| is_marked(&root, seat.id)) {
-            if let Err(error) = forget_in(&folders, seat) {
-                finished &= owe(home, Owed::Seat(seat.id), &error);
+        for (id, ledger) in seats().filter(|(id, _)| is_marked(&root, id)) {
+            if let Err(error) = forget_in(&folders, id, ledger) {
+                finished &= owe(home, Owed::Seat(id), &error);
             }
         }
         finished &= sweep_decision_rows(home, &folders);
@@ -237,9 +257,8 @@ pub fn tidy_at_start(settings: &Path, lifted: bool) {
 /// would not go is owed by every marked seat, since a file that cannot be read
 /// cannot say whose rows it holds.
 fn sweep_leftovers(home: &Path, folders: &[PathBuf], root: &Value) -> bool {
-    let marked: BTreeSet<&str> = JEV_USES
-        .iter()
-        .map(|seat| seat.id)
+    let marked: BTreeSet<&str> = seats()
+        .map(|(id, _)| id)
         .filter(|id| is_marked(root, id))
         .collect();
     if marked.is_empty() {
@@ -479,10 +498,10 @@ fn settle_owed(settings: &Path, home: &Path) -> bool {
 }
 
 /// Hold while appending to or rewriting a file whose rows a delete takes one by
-/// one: the ledger every person's decision shares, the memo and the judgment
-/// cache. A rewrite replaces the file whole, and a row appended between its read
-/// and its rename would go with the old file. `None` for any other ledger, each
-/// of which only ever goes whole.
+/// one: the ledger every person's decision shares, the memo and an old judgment
+/// cache file. A rewrite replaces the file whole, and a row appended between its
+/// read and its rename would go with the old file. `None` for any other ledger,
+/// each of which only ever goes whole.
 ///
 /// A writer that gets `WouldBlock` drops its row and goes on: a holder keeps the
 /// lock for one append or one rewrite, so this is a stuck writer, and a record is
@@ -495,14 +514,7 @@ pub fn shared_ledger_lock(ledger: &Path) -> io::Result<Option<HeldFileLock>> {
     let Some(name) = ledger
         .file_name()
         .and_then(|name| name.to_str())
-        .filter(|name| {
-            [
-                CUSTOM_DECISIONS.ledger,
-                memo::MEMO_FILE,
-                JUDGMENT_CACHE.ledger,
-            ]
-            .contains(name)
-        })
+        .filter(|name| [CUSTOM_DECISIONS.ledger, memo::MEMO_FILE, CACHE_LEDGER].contains(name))
     else {
         return Ok(None);
     };
@@ -571,29 +583,6 @@ fn is_written_off(root: &Value, id: &str) -> bool {
 /// written as asked, as [`may_write`] writes a ledger there.
 pub(crate) fn may_remember(memo: &Path, id: &str) -> bool {
     home_of(memo).is_none_or(|home| !seat_written_off(&home, id))
-}
-
-/// The rows of `rows` that may go into `ledger`: all of them, except that the
-/// judgment cache takes no row naming a deleted screen seat. A walk holds its rows
-/// until it ends, so that seat can be deleted before they are written. Ask while
-/// holding [`shared_ledger_lock`].
-#[must_use]
-pub fn rows_may_write<'rows>(ledger: &Path, rows: &'rows [Value]) -> Vec<&'rows Value> {
-    let root = ledger
-        .file_name()
-        .filter(|name| *name == JUDGMENT_CACHE.ledger)
-        .and_then(|_| home_of(ledger))
-        .and_then(|home| settings_root_of(&home));
-    let Some(root) = root else {
-        return rows.iter().collect();
-    };
-    rows.iter()
-        .filter(|row| {
-            row.get(memo::SEAT)
-                .and_then(Value::as_str)
-                .is_none_or(|id| !is_written_off(&root, id))
-        })
-        .collect()
 }
 
 /// Whether the lift is on record, read with no lock: every start and every

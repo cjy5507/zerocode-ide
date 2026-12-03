@@ -733,7 +733,6 @@ pub const SEAT_LABEL_SOURCE: &[(&str, LabelSource)] = &[
     ("effort", LabelSource::Proxy),
     ("emulator", LabelSource::Proxy),
     ("file_pick", LabelSource::Proxy),
-    ("judgment_cache", LabelSource::Proxy),
     ("mention_rerank", LabelSource::Proxy),
     // Records only and never rises (t-26584, decision 6): nothing writes its
     // labels yet, and one would grade a tier against the work later seen on

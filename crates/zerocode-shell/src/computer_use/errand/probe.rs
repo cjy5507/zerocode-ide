@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use zerocode_core::agent_browser::{BROWSER_SETTLE_BUSY, TYPE_VALUE_FLAG, TYPE_VALUE_STDIN_FLAG};
 use zerocode_core::branching::BranchAsk;
 use zerocode_core::computer_recipe::RecipeTool;
-use zerocode_core::jev::{BROWSER, JUDGMENT_CACHE, JevMode, Run};
+use zerocode_core::jev::{BROWSER, JevMode, Run};
 use zerocode_core::screen_action::ActionAsk;
 use zerocode_hookd::TeamAnswer;
 
@@ -382,9 +382,6 @@ impl ActionJudge for Counting<'_> {
     fn spent(&self) -> Option<Spent> {
         self.judge.spent()
     }
-    fn cached(&self) -> bool {
-        self.judge.cached()
-    }
 }
 
 // after-only {
@@ -422,7 +419,6 @@ fn a_goal_walk_timed_on_a_page_of_our_own() {
     let script = knob("ZEROCODE_WALK_PROBE_SNAPSHOT_JS")
         .map(|path| std::fs::read_to_string(path).expect("the stand-in script"));
     let repeated = knob("ZEROCODE_WALK_PROBE_REPLAY").is_some_and(|flag| flag == "1");
-    let cache = knob("ZEROCODE_WALK_PROBE_CACHE").unwrap_or_else(|| JevMode::Off.key().to_string());
     let base = knob("ZO_SYSTEMONE_BASE_URL")
         .unwrap_or_else(|| crate::systemone::SYSTEMONE_BASE_URL.to_string());
     // `walk --overlap`: the walk asks ahead, and a page's world hands back
@@ -442,7 +438,6 @@ fn a_goal_walk_timed_on_a_page_of_our_own() {
             "enabled": true,
             "jev": { "workspaces": [work.display().to_string()] },
             (BROWSER.setting): JevMode::On.key(),
-            (JUDGMENT_CACHE.setting): cache,
         } })
         .to_string(),
     )
@@ -544,7 +539,6 @@ fn a_goal_walk_timed_on_a_page_of_our_own() {
         let (asked, begun) = (counting.asked, counting.begun);
         let now = crate::project_runtime::now_epoch_ms();
         super::write_rows(&BROWSER, judge.wire(), None, &walked.rows, now);
-        judge.write_memo_rows(None, now);
 
         let (oracle, _) = drive(&[
             "eval".to_string(),

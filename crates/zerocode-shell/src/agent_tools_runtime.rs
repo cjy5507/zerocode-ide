@@ -4765,7 +4765,6 @@ pub(super) fn run_recipe(
                     &recovered.rows,
                     crate::project_runtime::now_epoch_ms(),
                 );
-                judge.write_memo_rows(dir, crate::project_runtime::now_epoch_ms());
                 if let Some(walked) = recovered.report {
                     report = walked;
                 }
@@ -5013,7 +5012,6 @@ pub(super) fn run_goal(
         &walked.forks,
         crate::project_runtime::now_epoch_ms(),
     );
-    judge.write_memo_rows(dir, crate::project_runtime::now_epoch_ms());
     let mut answer = serde_json::json!({
         "goal": goal,
         (words::MODE): mode.key(),

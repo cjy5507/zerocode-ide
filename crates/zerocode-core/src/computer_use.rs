@@ -2269,8 +2269,7 @@ pub fn walk_rescues(params: &Value) -> bool {
 
 /// `walk --replay`: this walk repeats one walked before — a QA run, a Flow
 /// walked again (t-6385) — so the uses the Jev table moves in a repeated run
-/// stand where it says (`jev::JevUse::repeat`): the judgment cache answers a
-/// question it has answered before rather than only recording it.
+/// stand where it says (`jev::JevUse::repeat`).
 pub const WALK_REPLAY_FLAG: &str = "replay";
 pub const WALK_REPLAY_PARAM: &str = "replay";
 
@@ -6032,7 +6031,7 @@ pub fn usage() -> String {
         "       somebody wrote straight into its saved file from one it was asked for)",
         "  zerocode-computer recipe-run --name <name> [--params '{\"name\":\"value\"}'] [--tab <browser-label>] [--start N] [--end N] [--confirm <txn>] [--repeat [--until <HH:MM|N>]] [--arena <evidence dir>] [--rescue] [--json]",
         "  zerocode-computer walk --goal <what to reach> (--app <app> | --pane <browser pane> | --platform <ios|android> --device <id>) [--until <text on screen when it worked>] [--steps N] [--overlap] [--rescue] [--replay] [--json]",
-        "      (--replay: this walk repeats one walked before, so a question it asked then is answered from the judgment memo)",
+        "      (--replay: still accepted; it changes nothing now)",
         "      (walks the steps in one call, filling {{name}} from --params; stops at the person's turn or last step,",
         "       a step naming the saved screen's element or window, a check the screen fails, or an act that changed",
         "       nothing — and answers the step to resume from; a guarded Flow's",

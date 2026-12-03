@@ -281,11 +281,9 @@ fn only_a_seat_that_fills_what_its_caller_left_open_starts_acting() {
     }
 }
 
-/// A repeated run moves only the rows that say so (t-6385): the judgment
-/// cache, left `auto` by word or by the switch, stands `on` when the run
-/// walks what was walked before; any other word its person wrote stands; an
-/// unwritten use is off in every run while Jev is switched off; and every
-/// other use reads as it always did.
+/// A repeated run moves only the rows that say so (t-6385). None says so
+/// since the judgment cache left the table (t-146298): every use reads in a
+/// repeated run as it always did.
 #[test]
 fn a_repeated_run_moves_only_the_rows_that_say_so() {
     for row in &JEV_USES {
@@ -299,43 +297,10 @@ fn a_repeated_run_moves_only_the_rows_that_say_so() {
         }
     }
     assert_eq!(
-        JEV_USES
-            .iter()
-            .filter(|row| row.repeat.is_some())
-            .map(|row| row.id)
-            .collect::<Vec<_>>(),
-        [JUDGMENT_CACHE.id]
+        JEV_USES.iter().filter(|row| row.repeat.is_some()).count(),
+        0
     );
     let on = json!({ door::ENABLED_SETTING: true });
-    let off = json!({ door::ENABLED_SETTING: false });
-    let root = |jev: &Value, word: Option<&str>| {
-        let mut root = json!({ SMART_SETTINGS_KEY: { door::JEV_SETTINGS_KEY: jev } });
-        if let Some(word) = word {
-            root[SMART_SETTINGS_KEY][JUDGMENT_CACHE.setting] = json!(word);
-        }
-        root
-    };
-    for (jev, word, fresh, repeated) in [
-        (&on, None, JevMode::Auto, JevMode::On),
-        (&on, Some("auto"), JevMode::Auto, JevMode::On),
-        (&off, Some("auto"), JevMode::Auto, JevMode::On),
-        (&on, Some("shadow"), JevMode::Shadow, JevMode::Shadow),
-        (&on, Some("off"), JevMode::Off, JevMode::Off),
-        (&on, Some("on"), JevMode::On, JevMode::On),
-        (&off, None, JevMode::Off, JevMode::Off),
-    ] {
-        let root = root(jev, word);
-        assert_eq!(
-            JUDGMENT_CACHE.mode_in_run(&root, Run::Fresh),
-            fresh,
-            "{root}"
-        );
-        assert_eq!(
-            JUDGMENT_CACHE.mode_in_run(&root, Run::Repeated),
-            repeated,
-            "{root}"
-        );
-    }
     let switched = json!({ SMART_SETTINGS_KEY: { door::JEV_SETTINGS_KEY: on } });
     for row in &JEV_USES {
         if row.repeat.is_none() {
@@ -1735,7 +1700,7 @@ fn the_agent_tool_seat_names_the_wires_bounds_and_never_rises() {
     );
     assert_eq!(AGENT_TOOL_DEADLINE_MS, SKILL_SEARCH_APPLY_DEADLINE_MS);
     assert_eq!(AGENT_TOOL_ASK_OPTIONS, ["yes", "no"]);
-    assert_eq!(JEV_USES.len(), 34);
+    assert_eq!(JEV_USES.len(), 33);
 }
 
 /// A person's decisions are one row of the table (t-62170), and the row
@@ -1929,60 +1894,6 @@ fn the_branching_seat_forks_a_phone_step_and_rises_on_the_walks_next_step() {
     assert_eq!(BRANCHING_APPLY_DEADLINE_MS, 1_500);
 }
 
-/// The judgment cache (t-6132) is a seat with no question of its own: it
-/// sends nothing, presses nothing, and rises on the memo's own comparison —
-/// the remembered choice against the fresh one the wire gave for the same
-/// bytes. A labeled seat: all four words, `on` the person's own.
-#[test]
-fn the_judgment_cache_sends_nothing_and_rises_on_the_memos_own_comparison() {
-    assert_eq!(jev_use("judgment_cache"), Some(&JUDGMENT_CACHE));
-    assert_eq!(JUDGMENT_CACHE.setting, "jevJudgmentCache");
-    assert_eq!(
-        JUDGMENT_CACHE.modes,
-        &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto]
-    );
-    assert_eq!(JUDGMENT_CACHE.offered("on"), Some(JevMode::On));
-    assert!(JUDGMENT_CACHE.mode_of(Some(&json!("on"))).applies());
-    assert!(
-        JUDGMENT_CACHE.sends.is_empty(),
-        "a memo hit leaves the machine no bytes; there is nothing to cap"
-    );
-    assert_eq!(JUDGMENT_CACHE.ledger, "judgment-cache.jsonl");
-    const { assert!(JUDGMENT_CACHE.promotes) };
-    assert_eq!(JUDGMENT_CACHE.agreement_kind, AgreementKind::Comparison);
-    assert_eq!(
-        JUDGMENT_CACHE.answer_floor_permille,
-        Some(JUDGMENT_CACHE_ANSWER_FLOOR_PERMILLE)
-    );
-    assert_eq!(
-        JUDGMENT_CACHE.agreement_floor_permille,
-        Some(JUDGMENT_CACHE_AGREEMENT_FLOOR_PERMILLE)
-    );
-    // Held above the screen seats' line: the same reader against itself.
-    const { assert!(JUDGMENT_CACHE_AGREEMENT_FLOOR_PERMILLE > SCREEN_AGREEMENT_FLOOR_PERMILLE) };
-    assert_eq!(
-        JUDGMENT_CACHE.apply_deadline_ms,
-        Some(JUDGMENT_MEMO_DEADLINE_MS)
-    );
-    const { assert!(JUDGMENT_MEMO_DEADLINE_MS < SCREEN_APPLY_DEADLINE_MS) };
-    assert_eq!(JUDGMENT_CACHE.window_forgives, Some(FORGIVES_NOTHING));
-    assert!(
-        !JUDGMENT_CACHE.permits_press(1.0, crate::guarded::ControlKind::Plain),
-        "the memo presses nothing; the screen seat's own rule reads the remembered confidence"
-    );
-    assert!(JUDGMENT_CACHE.mode_of(Some(&json!("on"))).asks());
-    assert!(
-        !JUDGMENT_CACHE
-            .mode_of(Some(&json!("auto")))
-            .applies_with(false)
-    );
-    assert!(
-        JUDGMENT_CACHE
-            .mode_of(Some(&json!("auto")))
-            .applies_with(true)
-    );
-}
-
 /// The patch review seat (t-6203) asks four Noul questions of a patch an edit
 /// has just written — its hunks, the person's words and the evidence the edit
 /// followed, never the file around them — and rises on hindsight: whether the
@@ -2124,7 +2035,7 @@ fn the_file_pick_seat_rises_only_by_the_judge_and_compares_with_recent_edits() {
     assert_eq!(FILE_PICK.sends[2].cap, Cap::Uncut);
     assert_eq!(FILE_PICK.sends[3].at, "/state/files/*/about");
     assert_eq!(FILE_PICK.sends[3].cap, Cap::Bytes(200));
-    assert_eq!(JEV_USES.len(), 34);
+    assert_eq!(JEV_USES.len(), 33);
     assert_eq!(JEV_USES.get(JEV_USES.len() - 4), Some(&FILE_PICK));
 }
 
@@ -2570,7 +2481,7 @@ fn the_mail_triage_records_every_letter_and_never_rises() {
         .iter()
         .position(|row| row.id == MAIL_TRIAGE.id)
         .expect("the table names it");
-    assert_eq!(JEV_USES[at - 1], JUDGMENT_CACHE);
+    assert_eq!(JEV_USES[at - 1], BRANCHING);
     assert_eq!(JEV_USES[at + 1], CHALLENGER);
 
     let pointers: Vec<&str> = MAIL_TRIAGE.sends.iter().map(|sent| sent.at).collect();
@@ -2721,13 +2632,7 @@ fn every_promoting_row_names_a_baseline_and_an_abstain_band() {
         Baseline::AlwaysSame(reflex_decide::CONTINUE)
     );
     // A seat whose marks grade only its own act has no cheaper reader.
-    for seat in [
-        &BROWSER,
-        &DESKTOP,
-        &EMULATOR,
-        &BROWSER_READ,
-        &JUDGMENT_CACHE,
-    ] {
+    for seat in [&BROWSER, &DESKTOP, &EMULATOR, &BROWSER_READ] {
         assert_eq!(seat.baseline, Baseline::None, "{}", seat.id);
     }
     assert_eq!(Baseline::TodaysRule.kind(), "todays_rule");
@@ -3073,8 +2978,6 @@ enum Asked {
     Spelled(Vec<&'static str>),
     /// zo builds them from words of its own, and zo's tests hold their shape.
     InZo,
-    /// The seat asks no question of its own (the memo's).
-    Nothing,
 }
 
 /// One fixture request of each shape the seats this crate builds ask.
@@ -3491,7 +3394,6 @@ fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
                         .map(|(_, meaning)| *meaning)
                         .collect(),
                 ),
-                id if id == JUDGMENT_CACHE.id => Asked::Nothing,
                 id => panic!("{id}: a seat the audit places nowhere"),
             },
         };
@@ -3513,7 +3415,7 @@ fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
                     assert!(!means.trim().is_empty(), "{}: an empty criterion", row.id);
                 }
             }
-            Asked::InZo | Asked::Nothing => {}
+            Asked::InZo => {}
         }
     }
     // The checker itself: an option without words is caught, a Noul's two

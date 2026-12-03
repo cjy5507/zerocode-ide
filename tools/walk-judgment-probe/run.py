@@ -21,7 +21,7 @@ table is the second — the walk a long-lived window takes.
 Scenarios (on `page.html` beside this file, `steps` and `later` on `steps.html`):
 
 - press   — "press Advance once", until the page says so
-- repeat  — the same, asked as a replay with the judgment cache on
+- repeat  — the same, asked as a replay
 - type    — "search for London": an entry, then a press
 - observe — which container, image and row the goal is about (one step)
 - steps   — "press Next until Step 4 of 4": three presses, each changing the
@@ -88,7 +88,6 @@ SCENARIOS = {
         "steps": 2,
         "stand_in": False,
         "replay": True,
-        "cache": "on",
     },
     "type": {
         "goal": "Search for London: enter London as the destination, then press Search.",
@@ -240,7 +239,7 @@ def summarize(rows: list[dict], first: bool = False) -> dict:
             continue
         key = (row["scenario"], row["label"])
         cell = table.setdefault(key, {"walks": [], "press": [], "type": [], "ok": 0, "n": 0,
-                                      "requests": 0, "judged": 0, "cached": 0, "written": 0,
+                                      "requests": 0, "judged": 0, "written": 0,
                                       "reused": 0, "large": 0, "standIn": [], "loads": [],
                                       "gaps": [], "settles": [], "previews": [], "asks": [],
                                       "overlapped": 0, "discarded": 0, "cancelled": 0,
@@ -274,7 +273,6 @@ def summarize(rows: list[dict], first: bool = False) -> dict:
             if judged.get("outcome") == "answered" or judged.get("requests") is not None:
                 cell["judged"] += 1
             cell["requests"] += int(judged.get("requests") or 0)
-            cell["cached"] += bool(judged.get("cached"))
             model = judged.get("model")
             if model and not str(model).startswith("jev"):
                 cell["large"] += 1
@@ -294,7 +292,6 @@ def summarize(rows: list[dict], first: bool = False) -> dict:
             "type_p95": percentile(cell["type"], 0.95),
             "jev_requests": cell["requests"],
             "judged_steps": cell["judged"],
-            "memo_answers": cell["cached"],
             "large_model_calls": cell["large"],
             "values_written": cell["written"],
             "values_reused": cell["reused"],
@@ -330,9 +327,9 @@ def table_md(summary: dict, command: str, out: pathlib.Path) -> str:
         "",
         "| scenario/arm | n | ok | walk p50/p95 | press step p50/p95 | press gap p50/p95 (n) | type step p50/p95 "
         "| settle p50/p95 (ready/all) | settled in the press | preview p50 | ahead used/dropped/cancelled "
-        "| asked+begun per walk | Jev requests / judged steps | memo | large model | values written/reused "
+        "| asked+begun per walk | Jev requests / judged steps | large model | values written/reused "
         "| stand-in p50 | load |",
-        "|---|---:|---:|---|---|---|---|---|---:|---:|---|---:|---|---:|---:|---|---:|---|",
+        "|---|---:|---:|---|---|---|---|---|---:|---:|---|---:|---|---:|---|---:|---|",
     ]
     for name, cell in summary.items():
         lines.append(
@@ -345,7 +342,7 @@ def table_md(summary: dict, command: str, out: pathlib.Path) -> str:
             f"| {ms(cell.get('preview_p50'))} "
             f"| {cell.get('overlapped', 0)}/{cell.get('discarded', 0)}/{cell.get('cancelled', 0)} "
             f"| {mean(cell.get('asks_per_walk'))} "
-            f"| {cell['jev_requests']} / {cell['judged_steps']} | {cell['memo_answers']} | {cell['large_model_calls']} "
+            f"| {cell['jev_requests']} / {cell['judged_steps']} | {cell['large_model_calls']} "
             f"| {cell['values_written']}/{cell['values_reused']} | {ms(cell['stand_in_p50'])} "
             f"| {cell['load_min']}–{cell['load_max']} |"
         )
@@ -432,7 +429,6 @@ def walk_once(binary: pathlib.Path, label: str, scenario: str, pane: str, url: s
         "ZEROCODE_WALK_PROBE_LABEL": label,
         "ZEROCODE_WALK_PROBE_SCENARIO": scenario,
         "ZEROCODE_WALK_PROBE_REPLAY": "1" if spec.get("replay") else "0",
-        "ZEROCODE_WALK_PROBE_CACHE": spec.get("cache", "off"),
         "ZO_CONFIG_HOME": str(home),
     })
     env.pop("TYPESAFE_API_KEY", None)

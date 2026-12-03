@@ -5051,7 +5051,7 @@ function buildJevBuiltinQuestions() {
     return group;
   }));
   const legacy = el("jev-builtin-legacy");
-  legacy.hidden = !definition.canEditPrompt || (!definition.dynamic && !el("jev-builtin-question").value && !el("jev-builtin-criteria").value);
+  legacy.hidden = !definition.dynamic && !el("jev-builtin-question").value && !el("jev-builtin-criteria").value;
   legacy.open = !legacy.hidden;
   const form = el("jev-builtin-form");
   const preview = jevInputPreview(form, () => {
@@ -5134,7 +5134,7 @@ function paintJevBuiltinEditor() {
     button.tabIndex = checked ? 0 : -1;
   }
   for (const id of ["name", "question", "criteria"]) {
-    el(`jev-builtin-${id}`).disabled = !ready || editor.busy || (id !== "name" && !editor.definition.canEditPrompt);
+    el(`jev-builtin-${id}`).disabled = !ready || editor.busy;
   }
   for (const control of el("jev-builtin-questions").querySelectorAll("textarea, select")) control.disabled = !ready || editor.busy;
   el("jev-builtin-form").setAttribute("aria-busy", String(!ready || editor.busy));
@@ -5181,11 +5181,9 @@ async function openJevBuiltinEditor(id, opener) {
       input.maxLength = cap;
     }
     buildJevBuiltinQuestions();
-    el("jev-builtin-help").textContent = !definition.canEditPrompt
-      ? t("jev.builtin.noQuestion", "받은 답을 재사용하는 기능으로, 모델에 보내는 판단 질문은 없습니다. 이름과 사용 방식을 바꾸거나 삭제할 수 있습니다.")
-      : definition.dynamic
-        ? t("jev.builtin.dynamic", "작업마다 전달되는 질문을 사용합니다. 여기에 적은 질문·기준을 공통 판단 지침으로 적용하며, 비워 두면 작업의 질문을 따릅니다.")
-        : t("jev.question.help", "실제로 보내는 문항과 유형별 보기입니다. 바꾼 내용은 해당 문항에만 적용되며, 기본값 불러오기로 원래 질문과 보기를 복원할 수 있습니다.");
+    el("jev-builtin-help").textContent = definition.dynamic
+      ? t("jev.builtin.dynamic", "작업마다 전달되는 질문을 사용합니다. 여기에 적은 질문·기준을 공통 판단 지침으로 적용하며, 비워 두면 작업의 질문을 따릅니다.")
+      : t("jev.question.help", "실제로 보내는 문항과 유형별 보기입니다. 바꾼 내용은 해당 문항에만 적용되며, 기본값 불러오기로 원래 질문과 보기를 복원할 수 있습니다.");
     el("jev-builtin-mode").replaceChildren(...definition.modes.map((choice) => {
       const button = document.createElement("button");
       button.type = "button";

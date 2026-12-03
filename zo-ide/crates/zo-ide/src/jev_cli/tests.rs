@@ -1024,7 +1024,7 @@ fn every_builtin_editor_exports_typed_questions_and_criteria() {
         let report = super::run(&args, std::path::Path::new("."), 0, 0).unwrap();
         let value: serde_json::Value = serde_json::from_str(&report.text).unwrap();
         let questions: Vec<builtin::QuestionDefinition> = serde_json::from_value(value["questions"].clone()).unwrap();
-        assert_eq!(questions.is_empty(), [jev::AGENT_TOOL.id, jev::PROJECT_RULES.id, jev::JUDGMENT_CACHE.id].contains(&seat.id), "{}", seat.id);
+        assert_eq!(questions.is_empty(), [jev::AGENT_TOOL.id, jev::PROJECT_RULES.id].contains(&seat.id), "{}", seat.id);
         let edits = questions.iter().map(|question| (question.id.clone(), question.question.clone())).collect();
         builtin::validate_against(&edits, &questions).unwrap_or_else(|error| panic!("{}: {error}", seat.id));
     }

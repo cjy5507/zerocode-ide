@@ -195,9 +195,6 @@ pub fn validate(id: &str, draft: &Decision) -> Result<(), &'static str> {
             return Err("builtin_decision_mode");
         }
     }
-    if row.id == super::JUDGMENT_CACHE.id && draft.edited() {
-        return Err("builtin_decision_no_question");
-    }
     Ok(())
 }
 
@@ -332,13 +329,9 @@ pub fn default_words(id: &str) -> Option<String> {
     if let Some((_, words)) = words.iter().find(|(seat, _)| *seat == id) {
         return Some(words());
     }
-    [
-        super::AGENT_TOOL.id,
-        super::PROJECT_RULES.id,
-        super::JUDGMENT_CACHE.id,
-    ]
-    .contains(&id)
-    .then(String::new)
+    [super::AGENT_TOOL.id, super::PROJECT_RULES.id]
+        .contains(&id)
+        .then(String::new)
 }
 
 #[cfg(test)]
@@ -545,7 +538,6 @@ mod tests {
             "notify",
             "mention_rerank",
             "branching",
-            "judgment_cache",
             "mail_triage",
             "challenger",
             "patch_review",
@@ -559,7 +551,7 @@ mod tests {
         // Seats taken out of the table (t-146298), by id and settings word: a
         // mark and a mode word the person saved on one stay in the settings,
         // read as nothing, and move no other seat.
-        let retired: [(&str, &str); 0] = [];
+        let retired = [("judgment_cache", "jevJudgmentCache")];
         let deleted: serde_json::Map<String, Value> = ids
             .iter()
             .chain(retired.iter().map(|(id, _)| id))

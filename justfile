@@ -106,7 +106,6 @@ tools-test:
     t tools/tests/test_notify_replay_seed.py; \
     t tools/tests/test_mention_rerank_replay_seed.py; \
     t tools/tests/test_branching_replay_seed.py; \
-    t tools/tests/test_judgment_cache_replay_seed.py; \
     t tools/tests/test_patch_review_replay_seed.py; \
     t tools/tests/test_routing_replay_seed.py; \
     t tools/tests/test_label_audit_seed.py; \

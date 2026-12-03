@@ -11,29 +11,15 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use zerocode_core::branching::BranchAsk;
-use zerocode_core::jev::door::{JevSettings, Memo, Memoed};
-use zerocode_core::jev::summary::{AGREED, AT, ELAPSED_MS};
-use zerocode_core::jev::{
-    BRANCHING, BRANCHING_APPLY_DEADLINE_MS, JUDGMENT_CACHE, JevMode, JevUse, Run, memo,
-};
+use zerocode_core::jev::door::JevSettings;
+use zerocode_core::jev::{BRANCHING, BRANCHING_APPLY_DEADLINE_MS, JevUse, Run};
 use zerocode_core::screen_action::ActionAsk;
 
 use super::{ACTION_DEADLINE, ActionJudge, Compared, Done, Judged, Pending, Spent};
 use crate::api_routers::RouterKeys;
-use crate::systemone::{SCHEMA, Wire, memo_path, request_body};
-
-/// The key the judgment cache's rows keep the screen seat they answered for
-/// under, and the memo key the lookup was made with.
-const FOR_SEAT_KEY: &str = memo::SEAT;
-const MEMO_KEY: &str = "key";
-/// The key a lookup that found nothing is written under — a row with no
-/// `outcome`, which the judge does not count and a hit-rate reader does.
-const MISS_KEY: &str = "miss";
-/// The key a lookup made in a repeated run says so under (t-6385): the
-/// cache's `on` there is the row's repeat mode, not a person's word.
-const RUN_KEY: &str = "run";
+use crate::systemone::{SCHEMA, Wire, request_body};
 
 /// What a successful body says about the question, or why it says nothing.
 /// Every shape rule is `browser_action`'s: this reads the envelope and hands
@@ -112,25 +98,11 @@ pub struct LiveJudge {
     /// the door checks, and whose ledger the row lands in.
     seat: &'static JevUse,
     spent: Option<Spent>,
-    /// Whether the last question was answered by the memo.
-    cached: bool,
-    /// The judgment cache's own rows — one per lookup the memo was asked —
-    /// written to its ledger by the walk's caller ([`Self::write_memo_rows`])
-    /// through the same road every seat's rows take.
-    memo_rows: Vec<Value>,
     /// Whether the walk repeats one walked before (t-6385): what the Jev
     /// table says a use stands at then ([`zerocode_core::jev::JevUse::repeat`]).
     run: Run,
     /// A walk never carries a choice across a change of the person's model pin.
     model: String,
-}
-
-/// How the judgment cache stands for one question: the seat's mode as the
-/// person set it, and whether a risen `auto` may answer from the memo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CacheStand {
-    mode: JevMode,
-    applying: bool,
 }
 
 impl LiveJudge {
@@ -156,8 +128,6 @@ impl LiveJudge {
             workspace: workspace.map(Path::to_path_buf),
             seat,
             spent: None,
-            cached: false,
-            memo_rows: Vec::new(),
             run: Run::Fresh,
             model,
         }
@@ -186,8 +156,6 @@ impl LiveJudge {
             workspace: doorway.workspace,
             seat: doorway.seat,
             spent: None,
-            cached: false,
-            memo_rows: Vec::new(),
             run: Run::Fresh,
             model,
         }
@@ -212,171 +180,7 @@ impl LiveJudge {
         &self.wire
     }
 
-    /// Where the judgment cache stands right now, read from the same settings
-    /// file and the same ledger root the questions go through. `None` when
-    /// the cache is off — and then no memo is asked, no file is touched and
-    /// no row is written: today's walk to the byte.
-    fn cache_stand(&self) -> Option<CacheStand> {
-        let mode = JUDGMENT_CACHE.mode_in_run(&self.wire.settings_root(), self.run);
-        mode.asks().then(|| CacheStand {
-            mode,
-            applying: crate::systemone::applies_in(&self.wire, &JUDGMENT_CACHE, self.run),
-        })
-    }
-
-    /// The judgment cache's rows this walk produced, taken — the caller
-    /// writes them beside the walk's own through [`super::write_rows`].
-    pub fn write_memo_rows(&mut self, dir: Option<&Path>, now_ms: i64) {
-        let rows = std::mem::take(&mut self.memo_rows);
-        super::write_rows(&JUDGMENT_CACHE, &self.wire, dir, &rows, now_ms);
-    }
-
-    /// One question down the wire, with the memo in front of it when the
-    /// cache asks (t-6132). What the memo said becomes one row of the cache
-    /// seat's own: a miss (no `outcome`), a hit compared against the fresh
-    /// answer under `shadow` and an unraised `auto` (`agreed`), or a hit that
-    /// answered under a risen `auto` (`routeUse: applied`). A remembered body
-    /// the question's own rules refuse is a hit that no longer reads: the
-    /// wire is asked after all, and the row says `schema`.
-    fn choose_remembering(
-        &mut self,
-        ask: &ActionAsk,
-        stand: CacheStand,
-        deadline: Instant,
-    ) -> Judged {
-        let Some(path) = memo_path(&self.wire) else {
-            return self.choose_plain(ask, deadline);
-        };
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Judged::Refused(crate::systemone::TIMEOUT.to_string());
-        }
-        let asked = self.wire.ask_remembering(
-            self.seat,
-            self.workspace.as_deref(),
-            request_of(ask),
-            left,
-            Some(Memo {
-                path: &path,
-                seat: self.seat,
-                applying: stand.applying,
-            }),
-        );
-        let Some(memoed) = asked.memo.clone() else {
-            // Refused at the door before the memo was reached: no lookup, no
-            // row of the cache's own.
-            self.spent = Some(asked.spent);
-            return match asked.answer {
-                Ok(body) => read_body(ask, &body),
-                Err(token) => Judged::Refused(token),
-            };
-        };
-        let now_ms = crate::project_runtime::now_epoch_ms();
-        let mut row = json!({
-            AT.canonical: now_ms,
-            FOR_SEAT_KEY: self.seat.id,
-            MEMO_KEY: memoed.key,
-            "mode": stand.mode.key(),
-        });
-        if self.run == Run::Repeated {
-            row[RUN_KEY] = json!(self.run.key());
-        }
-        let Some(recalled) = memoed.recalled.as_ref() else {
-            // A miss: the wire answers as ever, and what it answered is
-            // remembered for the next walk that asks these bytes.
-            row[MISS_KEY] = json!(true);
-            self.memo_rows.push(row);
-            return self.answer_and_remember(ask, &asked.answer, asked.spent, &path, &memoed);
-        };
-        row[ELAPSED_MS.canonical] = json!(memoed.lookup_ms);
-        // A hit sends nothing, and the version on its row is the one that
-        // gave the answer the memo kept (t-6187).
-        Spent {
-            requests: 0,
-            redacted_lines: 0,
-            model: crate::systemone::answered_by(&recalled.answer),
-            version: None,
-            ..Spent::default()
-        }
-        .stamp(&mut row);
-        if memoed.answered {
-            // The memo's answer stands in for the wire's — if it still reads.
-            match read_body(ask, &recalled.answer) {
-                Judged::Chose(choice) => {
-                    row["outcome"] = json!("answered");
-                    row["routeUse"] = json!(zerocode_core::jev::ROUTE_USE_APPLIED);
-                    self.memo_rows.push(row);
-                    self.spent = Some(asked.spent);
-                    self.cached = true;
-                    return Judged::Chose(choice);
-                }
-                Judged::Refused(token) => {
-                    row["outcome"] = json!(token);
-                    row["routeUse"] = json!(zerocode_core::jev::ROUTE_USE_FALLBACK);
-                    self.memo_rows.push(row);
-                    // The wire after all, counted as any request.
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        self.spent = Some(asked.spent);
-                        return Judged::Refused(crate::systemone::TIMEOUT.to_string());
-                    }
-                    let fresh =
-                        self.wire
-                            .ask(self.seat, self.workspace.as_deref(), request_of(ask), left);
-                    return self.answer_and_remember(
-                        ask,
-                        &fresh.answer,
-                        fresh.spent,
-                        &path,
-                        &memoed,
-                    );
-                }
-            }
-        }
-        // A hit under a seat that only compares: the wire was asked, and the
-        // memo is labeled by whether it named the same number.
-        row["outcome"] = json!("answered");
-        row["routeUse"] = json!(JevMode::Shadow.key());
-        let fresh = self.answer_and_remember(ask, &asked.answer, asked.spent, &path, &memoed);
-        if let (Judged::Chose(fresh), Judged::Chose(remembered)) =
-            (&fresh, read_body(ask, &recalled.answer))
-        {
-            row[AGREED.canonical] = json!(fresh.choice.chosen == remembered.choice.chosen);
-        }
-        self.memo_rows.push(row);
-        fresh
-    }
-
-    /// The wire's answer read through the question, and — a choice that
-    /// passed its checks — remembered under the memo's key.
-    fn answer_and_remember(
-        &mut self,
-        ask: &ActionAsk,
-        answer: &Result<String, String>,
-        spent: Spent,
-        path: &Path,
-        memoed: &Memoed,
-    ) -> Judged {
-        self.spent = Some(spent);
-        let judged = match answer {
-            Ok(body) => read_body(ask, body),
-            Err(token) => Judged::Refused(token.clone()),
-        };
-        if let (Judged::Chose(_), Ok(body)) = (&judged, answer)
-            && let Err(why) = memo::remember(
-                path,
-                self.seat,
-                &memoed.key,
-                body,
-                crate::project_runtime::now_epoch_ms(),
-            )
-        {
-            eprintln!("judgment memo: the answer was not remembered: {why}");
-        }
-        judged
-    }
-
-    /// The question as it was asked before the memo existed: the wire alone.
+    /// The question, down the wire.
     fn choose_plain(&mut self, ask: &ActionAsk, deadline: Instant) -> Judged {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -403,8 +207,6 @@ impl LiveJudge {
             workspace: self.workspace.clone(),
             seat: self.seat,
             spent: None,
-            cached: false,
-            memo_rows: Vec::new(),
             run: self.run,
             model: self.model.clone(),
         }
@@ -440,17 +242,12 @@ impl ActionJudge for LiveJudge {
     }
 
     fn choose_within(&mut self, ask: &ActionAsk, left: Duration) -> Judged {
-        self.cached = false;
         self.spent = None;
         let left = left.min(ACTION_DEADLINE);
         if left.is_zero() {
             return Judged::Refused(crate::systemone::TIMEOUT.to_string());
         }
-        let deadline = Instant::now() + left;
-        match self.cache_stand() {
-            Some(stand) => self.choose_remembering(ask, stand, deadline),
-            None => self.choose_plain(ask, deadline),
-        }
+        self.choose_plain(ask, Instant::now() + left)
     }
 
     fn begin(&mut self, ask: &ActionAsk) -> Option<Pending> {
@@ -464,8 +261,6 @@ impl ActionJudge for LiveJudge {
                 let _ = done.send(Done {
                     judged,
                     spent: twin.spent,
-                    cached: twin.cached,
-                    rows: std::mem::take(&mut twin.memo_rows),
                 });
             })
             .ok()?;
@@ -474,8 +269,6 @@ impl ActionJudge for LiveJudge {
 
     fn finish(&mut self, done: Done) -> Judged {
         self.spent = done.spent;
-        self.cached = done.cached;
-        self.memo_rows.extend(done.rows);
         done.judged
     }
 
@@ -497,10 +290,6 @@ impl ActionJudge for LiveJudge {
 
     fn spent(&self) -> Option<Spent> {
         self.spent.clone()
-    }
-
-    fn cached(&self) -> bool {
-        self.cached
     }
 }
 

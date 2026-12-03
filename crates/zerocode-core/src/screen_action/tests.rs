@@ -1042,7 +1042,7 @@ fn a_goal_of<'a>(goal: &'a str, items: &'a [Value]) -> ActionLook<'a> {
     }
 }
 
-/// The request's bytes: what the door sends and the judgment cache keys on.
+/// The request's bytes: what the door sends.
 fn wire(asked: &ActionAsk) -> String {
     format!("{}{}", asked.state, asked.questions)
 }

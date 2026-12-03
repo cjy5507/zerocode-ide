@@ -494,10 +494,6 @@ fn append_rows_inner(
         std::fs::create_dir_all(folder)?;
     }
     let _shared = zerocode_core::jev::erase::shared_ledger_lock(ledger)?;
-    let rows = zerocode_core::jev::erase::rows_may_write(ledger, rows);
-    if rows.is_empty() {
-        return Ok(());
-    }
     if let Some(bound) = bound {
         zerocode_core::jev::journal::keep_within(ledger, bound)?;
     }

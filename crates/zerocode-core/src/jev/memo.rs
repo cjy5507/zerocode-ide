@@ -1,6 +1,6 @@
 //! The memo in front of the wire: an answer the door already let a question
 //! out for, kept under the exact bytes that went, so the same bytes need not
-//! go again (t-6132, [`super::JUDGMENT_CACHE`]).
+//! go again (t-6132).
 //!
 //! It is one file beside the seats' ledgers and the day's count
 //! ([`super::count::REQUESTS_DIR`]), so a run of the same Flow tomorrow finds
@@ -20,7 +20,7 @@
 //! The file is bounded ([`MEMO_ROWS_CAP`]): past the cap the oldest half is
 //! dropped on the next write, the way zo's probe memo starts over rather than
 //! grow. Reading it whole on every lookup is the point — a lookup must stay
-//! cheaper than the question it answers for ([`super::JUDGMENT_MEMO_DEADLINE_MS`]).
+//! cheaper than the question it answers for.
 //!
 //! A deleted seat's rows go by a rewrite ([`super::erase`]), so every write holds
 //! the lock that rewrite takes. A lookup takes none.

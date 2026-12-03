@@ -110,11 +110,7 @@ pub fn default_questions(id: &str) -> Option<Vec<QuestionDefinition>> {
             ),
         ]);
     }
-    [
-        jev::AGENT_TOOL.id,
-        jev::PROJECT_RULES.id,
-        jev::JUDGMENT_CACHE.id,
-    ]
-    .contains(&id)
-    .then(Vec::new)
+    [jev::AGENT_TOOL.id, jev::PROJECT_RULES.id]
+        .contains(&id)
+        .then(Vec::new)
 }
