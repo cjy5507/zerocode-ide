@@ -92,9 +92,10 @@ impl TurnHarness {
         thinking: Option<api::ThinkingConfig>,
         named_effort: Option<api::EffortLevel>,
         effort_band_ceiling: Option<api::EffortLevel>,
+        active_effort: Option<tokio::sync::watch::Sender<Option<api::EffortLevel>>>,
     ) -> Arc<LiveAsyncApiClient> {
         let api_client = runtime.api_client();
-        Arc::new(LiveAsyncApiClient::new(
+        let mut client = LiveAsyncApiClient::new(
             api_client.client(),
             api_client.model().to_string(),
             api_client.auth_route(),
@@ -104,7 +105,11 @@ impl TurnHarness {
             thinking,
             named_effort,
             effort_band_ceiling,
-        ))
+        );
+        if let Some(tx) = active_effort {
+            client = client.with_active_effort_tx(tx);
+        }
+        Arc::new(client)
     }
 
     /// 코드 변경 턴에 reactive 자동검증(구현→검증→재시도) 게이트 설치.
