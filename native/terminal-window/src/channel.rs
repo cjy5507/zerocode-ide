@@ -418,7 +418,10 @@ impl Live {
                 (handle, shared)
             }
         };
-        if handle.update(cx, |view, _, cx| view.take_changes(cx)).is_err() {
+        if handle
+            .update(cx, |view, _, cx| view.take_changes(cx))
+            .is_err()
+        {
             return false;
         }
         if self.options.trace.is_some() {
@@ -752,7 +755,10 @@ mod tests {
         let mut partial = term.grid().snapshot();
         partial.full = false;
         let effect = core.step(&frames_line(vec![(1, vec![partial])]));
-        assert!(core.screen.is_none(), "first frame before initialization must be full");
+        assert!(
+            core.screen.is_none(),
+            "first frame before initialization must be full"
+        );
         assert_eq!(effect.pull, Some(true));
     }
 
@@ -831,7 +837,9 @@ mod tests {
         let snap = zerocode_pty::Terminal::new(30, 80).grid().snapshot();
         let _ = core.step(&frames_line(vec![(1, vec![snap])]));
 
-        let fit = core.check_viewport((8.4, 16.1), (500.0, 300.0)).expect("screen initialized");
+        let fit = core
+            .check_viewport((8.4, 16.1), (500.0, 300.0))
+            .expect("screen initialized");
         assert!(!fit.fits, "30×80 grid does not fit in 500×300 viewport");
         assert_eq!(fit.most_rows, 18);
         assert_eq!(fit.most_cols, 59);
@@ -845,13 +853,17 @@ mod tests {
         let _ = core.step(&look_line());
         let small = zerocode_pty::Terminal::new(10, 20).grid().snapshot();
         let _ = core.step(&frames_line(vec![(1, vec![small])]));
-        let init = core.check_viewport((8.4, 16.1), (400.0, 300.0)).expect("screen initialized");
+        let init = core
+            .check_viewport((8.4, 16.1), (400.0, 300.0))
+            .expect("screen initialized");
         assert!(init.fits);
 
         assert_eq!(core.step(r#"{"type":"dirty"}"#).pull, Some(false));
         let large = zerocode_pty::Terminal::new(40, 80).grid().snapshot();
         let _ = core.step(&frames_line(vec![(1, vec![large])]));
-        let fit = core.check_viewport((8.4, 16.1), (400.0, 300.0)).expect("screen initialized");
+        let fit = core
+            .check_viewport((8.4, 16.1), (400.0, 300.0))
+            .expect("screen initialized");
         assert!(!fit.fits, "40×80 resized grid does not fit in 400×300");
         assert!(fit.warning().is_some());
     }

@@ -11,9 +11,7 @@ fn main() -> ExitCode {
         eprintln!("usage: terminal-window-front-check <setfront-log> <run-log>...");
         return ExitCode::from(2);
     };
-    let read = |path: &str| {
-        fs::read_to_string(path).map_err(|error| eprintln!("{path}: {error}"))
-    };
+    let read = |path: &str| fs::read_to_string(path).map_err(|error| eprintln!("{path}: {error}"));
     let Ok(setfront) = read(&setfront) else {
         return ExitCode::from(2);
     };

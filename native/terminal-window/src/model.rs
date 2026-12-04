@@ -263,7 +263,10 @@ mod tests {
             let mut delta = base.clone();
             delta.size = bad_size;
             delta.rows.clear();
-            assert!(screen.apply(&delta).is_err(), "grid size {bad_size:?} must be refused");
+            assert!(
+                screen.apply(&delta).is_err(),
+                "grid size {bad_size:?} must be refused"
+            );
         }
         assert_eq!((screen.rows, screen.cols), (4, 10));
     }
@@ -286,13 +289,17 @@ mod tests {
             .any(|d| !d.folds.is_empty() || d.rows.iter().any(|r| r.fold.is_some()));
         assert!(has_fold, "terminal must emit fold metadata");
         for frame in &deltas {
-            screen.apply(frame).expect("normal fold-carrying frame must apply");
+            screen
+                .apply(frame)
+                .expect("normal fold-carrying frame must apply");
         }
         let truth = terminal.grid().snapshot();
         assert!(!truth.folds.is_empty(), "resync snapshot keeps fold table");
         for row in &truth.rows {
             assert_eq!(screen.cells[row.index], row.cells, "row {}", row.index);
         }
-        screen.apply(&truth).expect("resync snapshot with folds must apply");
+        screen
+            .apply(&truth)
+            .expect("resync snapshot with folds must apply");
     }
 }
