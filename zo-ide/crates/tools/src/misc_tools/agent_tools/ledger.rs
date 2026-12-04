@@ -402,7 +402,7 @@ fn execute_with_client(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn spawn(client: &Client, launch: &Launch, model: Option<String>, job: AgentJob) -> Result<(), ToolError> {
     spawn_with_worktree_policy(client, launch, model, job, launch.worktree.is_some())
 }
