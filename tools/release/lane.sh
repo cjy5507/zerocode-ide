@@ -150,6 +150,10 @@ APP_ZO=Resources/bin/zo                           # the zo the app carries, unde
 GOOGLE_OAUTH_SECRET_ENV=ZEROCODE_GOOGLE_OAUTH_CLIENT_SECRET
 GOOGLE_OAUTH_SECRET_ITEM=dev.zerocode.release.google-oauth-client-secret
 SECURITY_BIN=/usr/bin/security
+# What the environment hands the release builds' tools, by name (an extended regex over exported names): a build an
+# earlier run of the sha made is built again when any of these is not what it was then (build_how). Tools updated in
+# place under the same names are not read (tools/release/README.md says why).
+BUILD_ENV='^(PATH|HOME|CI|NODE_PATH|SOURCE_DATE_EPOCH|ZO_BUILD_ID|(ZO|CEF)_STAGE_[A-Z_]+|RUSTFLAGS|RUSTDOCFLAGS|RUSTC[A-Z_]*|RUSTUP_[A-Z_]+|CARGO_[A-Z0-9_]+|CC|CXX|AR|SDKROOT|DEVELOPER_DIR|MACOSX_DEPLOYMENT_TARGET|WIN_LLVM_BIN|ZEROCODE_SIGNING_KEYCHAIN)$'
 
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 RELEASE_REPO=${RELEASE_REPO:-$(cd "$SELF_DIR/../.." && pwd)}
@@ -1055,6 +1059,8 @@ run_build() {
       if is_dry; then
         stub_log "build-app target=$target"; sleep "$(stub BUILD_APP_SLEEP 0)"; rc=$(stub BUILD_APP_RC 0)
         [ "$rc" = 0 ] && { mkdir -p "$target/release/bundle/macos/$APP_NAME" && printf '%s\n' "$SHA" > "$target/release/bundle/macos/$APP_NAME/sha"; }
+        # The app's own signature: the identity the build signed it with (RELEASE_STUB_SIGNED_WITH), the one found now by default.
+        [ "$rc" = 0 ] && { printf '%s\n' "$(stub SIGNED_WITH "$(stub SIGNER local)")" > "$target/release/bundle/macos/$APP_NAME/signed-with" || rc=1; }
         [ "$rc" = 0 ] && { with_oauth_secret "$secret" stub_binary "$target/release/bundle/macos/$APP_NAME/Contents/MacOS/$APP_BIN" \
                              "$target/release/bundle/macos/$APP_NAME/Contents/$APP_ZO" || rc=1; }
       else
@@ -1106,9 +1112,11 @@ build_zo_cross() { # TARGET_DIR LOG SECRET — each triple's zo carries the Goog
       with_oauth_secret "$3" build_zo_release "$1" "$t" >> "$2" 2>&1; crc=$?
       # A triple whose zo lacks the client is a missing triple: publish refuses the manifest whole.
       [ "$crc" = 0 ] && ! carries_oauth_secret "$3" "$1/$t/$ZO_PROFILE/zo" \
-        && { printf 'build-zo cross %s: %s\n' "$t" "$WHY" >> "$2"; rm -f "$1/$t/$ZO_PROFILE/zo"; crc=1; }
+        && { printf 'build-zo cross %s: %s\n' "$t" "$WHY" >> "$2"; crc=1; }
       log "build-zo cross $t rc=$crc"
     fi
+    # A triple that failed leaves no zo: neither publish nor the sha's next run (built_before) takes one an earlier build left.
+    [ "$crc" = 0 ] || rm -f "$1/$t/$ZO_PROFILE/zo"
   done
   return 0
 }
@@ -1160,6 +1168,7 @@ do_build_win() {
   [ "$RELEASE_WINDOWS" = 1 ] || { SKIP="RELEASE_WINDOWS=0 (this publish ships macOS alone)"; return 0; }
   if is_dry; then in_tree=$(stub WIN_INSTALLER_IN_TREE 1); else [ -f "$SCRATCH/$WIN_INSTALLER_SH" ] && in_tree=1; fi
   [ "$in_tree" = 1 ] || { SKIP="$SHA8's tree has no $WIN_INSTALLER_SH (a sha from before the Windows installer)"; return 0; }
+  if [ "$KEPT" = 1 ] && built_before win; then WIN_INSTALLER="$(out_dir)/$(win_asset)"; return 0; fi
   measure_disk
   if [ "$DISK_FREE_GB" -lt "$needed" ]; then
     reclaim_finished_targets "$needed"
@@ -1190,6 +1199,7 @@ do_build_win() {
   # Out of the target at once: on a tight disk the target goes right after this phase (judge_sha).
   mkdir -p "$(out_dir)" && cp "$built" "$(out_dir)/$(win_asset)" || { WHY="copy $(win_asset) to $(out_dir)"; return 1; }
   WIN_INSTALLER="$(out_dir)/$(win_asset)"
+  record_built win $(( $(now_s) - PHASE_T0 ))
 }
 
 # ------------------------------------------------------- bundle-updater --
@@ -1297,6 +1307,8 @@ do_bundle_updater() {
   if is_dry; then
     if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
       stub_log "bundle-updater target=$target key=$UPDATER_KEY"; rc=$(stub BUNDLE_UPDATER_RC 0)
+      # Tauri builds the app again into build-app's target, its own seal on it (build_updater_bundle), and may fail after.
+      mkdir -p "$target/release/bundle/macos/$APP_NAME" && printf 'sealed by %s\n' "$APPLE_SIGNING_IDENTITY" > "$target/release/bundle/macos/$APP_NAME/sealed"
       [ "$rc" = 0 ] || { WHY="build rc=$rc"; return 1; }
     fi
     stub_log "bundle-updater seal target=$target key=$UPDATER_KEY"
@@ -1648,6 +1660,95 @@ gate_passed() { # LANE — 0 when an earlier run of this sha passed LANE's gate 
   return 0
 }
 
+# ----------------------------------------------- a build this sha already made --
+# v1.1.185's first run went red in bundle-updater (hdiutil) after its builds had passed, and
+# the next run of that sha built the app, zo and the Windows installer again: 50.9 min where
+# bundle-updater and publish took 2.5. A build that passes now leaves $PASSED/<sha>-build-<kind>:
+# its seconds, when it ended, and the sha-256 of what later phases take from it (built_sum), of
+# how it is built (build_how) and, for the app, the identity its own signature names (app_signer).
+# The identity a build would sign with now is only looked up, never made (local_signer).
+# The next run of that very sha keeps the build, aloud, while all three are still those and the
+# app and zo still carry the Google client's secret of now; anything else builds again. App and
+# zo are kept together or built together (build-app stages zo into zo's own target), and the
+# Windows installer only beside them: their secret check stands for it, all three read one item.
+# The phases and their order stay; the swaps, bundle-updater and publish run as ever.
+built_paths() { # KIND -> what later phases take from KIND's build: the app's folder, or files
+  local t
+  case $1 in
+    app) printf '%s\n' "$(target_dir root-release)/release/bundle/macos/$APP_NAME" ;;
+    zo) printf '%s\n' "$(target_dir zo-release)/$ZO_PROFILE/zo"
+        if [ "$RELEASE_LEGACY_MANIFEST" = 1 ]; then
+          for t in ${ZO_BUILD_TARGETS#* }; do printf '%s\n' "$(target_dir zo-release)/$t/$ZO_PROFILE/zo"; done
+        fi ;;
+    win) printf '%s\n' "$(out_dir)/$(win_asset)" ;;
+  esac
+}
+built_sum() { # KIND -> one sha-256 over every file under those paths, its name, mode and bytes, and where each link points;
+  # nothing (rc 1) when one is missing or any read fails (pipefail: find, stat or shasum on any file)
+  local path all= one
+  while IFS= read -r path; do
+    [ -e "$path" ] || return 1
+    one=$(set -o pipefail; cd "$(dirname "$path")" || exit 1; top=$(basename "$path")
+          find "$top" -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 || exit 1
+          find "$top" -type f -print0 | LC_ALL=C sort -z | xargs -0 stat -f 'mode %Lp %N' || exit 1
+          find "$top" -type l -exec stat -f 'link %N %Y' {} + | LC_ALL=C sort) || return 1
+    all="$all$one"
+  done < <(built_paths "$1")
+  printf '%s' "$all" | shasum -a 256 | cut -d' ' -f1
+}
+build_how() { # -> the sha-256 of what shapes a release build besides the sha: the profile and settings, what the environment
+  # hands the build tools (BUILD_ENV), the files they read outside the sha (a zo to stage, cargo's own config, the node
+  # modules' lock) and this lane's own bytes (the build functions, their helpers, the table)
+  local name f cargo_home=${CARGO_HOME:-$HOME/.cargo}
+  { printf '%s\n' "$ZO_PROFILE" "$BUILD_APP_CONFIG" "$RELEASE_LEGACY_MANIFEST" "$ZO_BUILD_TARGETS" "$WIN_TRIPLE" "${APPLE_SIGNING_IDENTITY:-}"
+    for name in $(compgen -e | LC_ALL=C sort | grep -E "$BUILD_ENV"); do printf '%s=%s\n' "$name" "${!name}"; done
+    for f in "$SELF_DIR/lane.sh" "${ZO_STAGE_BIN:-}" "$cargo_home/config" "$cargo_home/config.toml" "$RELEASE_NODE_MODULES/.package-lock.json"; do
+      printf '%s %s\n' "$f" "$(file_sum "$f")"
+    done; } | shasum -a 256 | cut -d' ' -f1
+}
+local_signer() { # -> the identity build-app would sign the app with now (sign-app-bundle.sh asks this script), adhoc for none
+  # Found, never made: with CI set the script only looks (no lock wait, no new key, no trust prompt); build-app alone may make one.
+  local fp
+  if is_dry; then fp=$(stub SIGNER local); else fp=$(CI=1 bash "$SCRATCH/tools/signing/ensure-local-identity.sh" 2> /dev/null | tr a-f A-F); fi
+  printf '%s' "${fp:-adhoc}"
+}
+app_signer() { # APP -> the identity the app's own signature names: the leaf sign-app-bundle.sh pins in its designated requirement, adhoc for none
+  local fp
+  if is_dry; then fp=$(cat "$1/signed-with" 2> /dev/null)
+  else fp=$(codesign -d -r- "$1" 2>&1 | sed -n 's/.*certificate leaf = H"\([0-9A-Fa-f]\{40\}\)".*/\1/p' | head -1 | tr a-f A-F); fi
+  printf '%s' "${fp:-adhoc}"
+}
+record_built() { # KIND SECS — KIND's build passed in this run; always 0: a record only spares the sha's next run a build
+  local sum signer=-
+  sum=$(built_sum "$1") && [ -n "$sum" ] || return 0
+  [ "$1" = app ] && signer=$(app_signer "$(built_paths app)")
+  { mkdir -p "$PASSED" && printf '%s %s %s %s %s\n' "$2" "$(now_iso)" "$sum" "$(build_how)" "$signer" > "$PASSED/$SHA-build-$1.tmp" \
+      && mv -f "$PASSED/$SHA-build-$1.tmp" "$PASSED/$SHA-build-$1"; } \
+    || log "build-$1: its record could not be written under $PASSED — the sha's next run builds it again"
+  return 0
+}
+built_before() { # KIND — 0 when an earlier run of this sha made KIND's build and it is still that build (SKIP says so)
+  local kind=$1 rec="$PASSED/$SHA-build-$1" secs= ended= sum= how= signer= why= secret
+  [ -f "$rec" ] || return 1
+  read -r secs ended sum how signer < "$rec"
+  if [ -z "$sum" ] || [ "$(built_sum "$kind")" != "$sum" ]; then why="what it left is missing or not those bytes"
+  elif [ "$(build_how)" != "$how" ]; then why="the build is made another way now"
+  elif [ "$kind" = app ] && [ "$(local_signer)" != "$signer" ]; then why="the app is signed by another identity now"
+  elif [ "$kind" != win ]; then
+    # Judged usable first, as run_build judges it: an empty value is a pattern every line matches.
+    secret=$(oauth_secret)
+    if ! oauth_secret_usable "$secret"; then why=$WHY
+    elif [ "$kind" = app ]; then app_carries_oauth_secret "$secret" "$(target_dir root-release)" || why=$WHY
+    else carries_oauth_secret "$secret" "$(target_dir zo-release)/$ZO_PROFILE/zo" || why=$WHY; fi
+  fi
+  if [ -n "$why" ]; then
+    log "build-$kind: the build an earlier run of $SHA8 made is not kept ($why) — it builds"
+    rm -f "$rec"; return 1
+  fi
+  SKIP="built in an earlier run of $SHA8, ended $ended in ${secs}s — kept, its sha-256 checked"
+  return 0
+}
+
 read_result() { # FILE -> sets RES_RC RES_SECS
   RES_RC=1; RES_SECS=0
   [ -f "$1" ] && read -r RES_RC RES_SECS < "$1"
@@ -1762,18 +1863,33 @@ judge_sha() {
   fi
   step_done push "$rc" || return $?
 
-  run_build app & local app_pid=$!
-  run_build zo & local zo_build_pid=$!
+  # What an earlier run of this sha built, still as it was, is kept (built_before): app and zo together.
+  local app_pid= zo_build_pid= app_kept= zo_kept=
+  built_before app && app_kept=$SKIP && SKIP= && built_before zo && zo_kept=$SKIP
+  SKIP=
+  if [ -n "$zo_kept" ]; then
+    KEPT=1; echo "0 0" > "$WORK/build-app.result"; echo "0 0" > "$WORK/build-zo.result"
+  else
+    # A run that builds app and zo forgets every build record of the sha first: an installer an earlier
+    # run made is never kept beside the app and zo this one makes; only what this run builds green is recorded.
+    app_kept=; rm -f "$PASSED/$SHA-build-"*
+    run_build app & app_pid=$!
+    run_build zo & zo_build_pid=$!
+  fi
   phase_begin build-app
-  wait "$app_pid"
-  read_result "$WORK/build-app.result"; step_done build-app "$RES_RC" "$RES_SECS" || return $?
+  [ -z "$app_pid" ] || wait "$app_pid"
+  read_result "$WORK/build-app.result"
+  [ "$RES_RC" = 0 ] && [ -z "$app_kept" ] && record_built app "$RES_SECS"
+  SKIP=$app_kept; step_done build-app "$RES_RC" "$RES_SECS" || return $?
   if [ "$RES_RC" = 0 ]; then
     phase_begin swap-app; heavy swap_app; rc=$?; step_done swap-app "$rc" || return $?
     [ "$rc" = 0 ] || reds="$reds swap-app"
   else reds="$reds build-app"; fi
   phase_begin build-zo
-  wait "$zo_build_pid"
-  read_result "$WORK/build-zo.result"; step_done build-zo "$RES_RC" "$RES_SECS" || return $?
+  [ -z "$zo_build_pid" ] || wait "$zo_build_pid"
+  read_result "$WORK/build-zo.result"
+  [ "$RES_RC" = 0 ] && [ -z "$zo_kept" ] && record_built zo "$RES_SECS"
+  SKIP=$zo_kept; step_done build-zo "$RES_RC" "$RES_SECS" || return $?
   if [ "$RES_RC" = 0 ]; then
     phase_begin swap-zo; heavy swap_zo; rc=$?; step_done swap-zo "$rc" || return $?
     [ "$rc" = 0 ] || reds="$reds swap-zo"
@@ -1825,8 +1941,8 @@ sweep_sha() {
     cp -f "$RECEIPTS/$SHA.json" "$OUT/receipt-$SHA8.json"
     case $OUTCOME in green|superseded) rm -f "$RECEIPTS/$SHA.json" ;; esac
   fi
-  # So is what its gates passed (gate_passed): kept while the sha may run again.
-  case $OUTCOME in green|superseded) rm -f "$PASSED/$SHA-root" "$PASSED/$SHA-zo" ;; esac
+  # So is what its gates passed (gate_passed) and its builds made (built_before): kept while the sha may run again.
+  case $OUTCOME in green|superseded) rm -f "$PASSED/$SHA"-* ;; esac
   rm -rf "$SCRATCH" "$WORK"
   is_dry || git -C "$RELEASE_REPO" worktree prune > /dev/null 2>&1
   stub_log "sweep"
@@ -1838,7 +1954,7 @@ run_sha() { # SHA [QUEUE_FILE]
   SHA=$1; SHA8=$(printf '%s' "$1" | cut -c1-8); QUEUE_FILE=${2:-}
   SCRATCH=$RELEASE_SCRATCH_ROOT/gate-$SHA8; LOG=$OUT/lane-$SHA8.log
   STARTED_AT=$(now_iso); PHASES_JSON=; OUTCOME=null; REASON=; SWEPT=0
-  VERSION=; UPDATER_PUBKEY=; SKIP=; WHY=; ONLY=; RECEIPT=; RECEIPT_JUDGED=; STALLED=null; WIN_INSTALLER=; WIN_SHIPPED=0; WIN_RED=
+  VERSION=; UPDATER_PUBKEY=; SKIP=; WHY=; ONLY=; RECEIPT=; RECEIPT_JUDGED=; STALLED=null; WIN_INSTALLER=; WIN_SHIPPED=0; WIN_RED=; KEPT=
   rm -rf "$WORK"; mkdir -p "$WORK"
   log "== lane $SHA8 start (dry=$RELEASE_DRY_RUN)"
   report_begin
