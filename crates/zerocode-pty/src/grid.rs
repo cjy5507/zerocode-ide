@@ -1383,6 +1383,10 @@ pub struct TerminalGrid {
     /// The rows scrolling is confined to, as `CSI r` set them. `None` is the
     /// whole screen.
     scroll_region: Option<(usize, usize)>,
+    /// Whether auto-wrap mode (`DECSET ?7`) is active.
+    auto_wrap: bool,
+    /// The last graphic character printed, repeated by `CSI Ps b` (`REP`).
+    last_printed: Option<char>,
     /// Whether the caret should be drawn — `CSI ?25h`/`l`.
     cursor_visible: bool,
     /// Times the caret has been *shown*, cumulatively — the edge behind the
@@ -1576,6 +1580,8 @@ impl TerminalGrid {
             osc52_clipboard_write: None,
             saved_cursor: None,
             scroll_region: None,
+            auto_wrap: true,
+            last_printed: None,
             cursor_visible: true,
             cursor_shows: 0,
             watched_glyph: None,
@@ -1764,6 +1770,7 @@ impl TerminalGrid {
         let known = |on: bool| if on { 1 } else { 2 };
         let state = if private {
             match mode {
+                7 => known(self.auto_wrap),
                 25 => known(self.cursor_visible),
                 1000 => known(self.mouse_tracking == MouseTracking::Click),
                 1002 => known(self.mouse_tracking == MouseTracking::Drag),
@@ -4279,7 +4286,11 @@ impl TerminalGrid {
                 *cell = Cell::default();
             }
         }
-        self.cursor_col = col + want;
+        self.cursor_col = if self.auto_wrap {
+            col + want
+        } else {
+            (col + want).min(self.cols - 1)
+        };
         self.mark_row(row);
     }
 
@@ -4334,7 +4345,12 @@ impl TerminalGrid {
                 self.note_glyph_drawn(ch);
                 self.mark_row(row);
                 self.claim_fold_row(row);
-                self.cursor_col += 1;
+                self.cursor_col = if self.auto_wrap {
+                    col + 1
+                } else {
+                    (col + 1).min(self.cols - 1)
+                };
+                self.last_printed = Some(ch);
                 self.begin_grapheme(ch, row, col, 1);
                 return;
             }
@@ -4382,7 +4398,12 @@ impl TerminalGrid {
         self.note_glyph_drawn(ch);
         self.mark_row(row);
         self.claim_fold_row(row);
-        self.cursor_col += width;
+        self.cursor_col = if self.auto_wrap {
+            col + width
+        } else {
+            (col + width).min(self.cols - 1)
+        };
+        self.last_printed = Some(ch);
         self.begin_grapheme(ch, row, col, width);
     }
 
@@ -4492,6 +4513,13 @@ impl TerminalGrid {
     /// of whatever wide glyph or cluster held them, its head, and for a wide
     /// glyph the continuation in the pen.
     fn print_lone_run(&mut self, run: &str) {
+        if !self.auto_wrap {
+            for ch in run.chars() {
+                self.write_char(ch);
+            }
+            self.dirty = true;
+            return;
+        }
         let mut rest = run;
         if let Some(first) = rest.chars().next()
             && !self
@@ -4556,6 +4584,7 @@ impl TerminalGrid {
             self.mark_row(row);
             self.claim_fold_row(row);
             self.cursor_col = col;
+            self.last_printed = Some(last.0);
             self.begin_grapheme(last.0, row, last.1, last.2);
             rest = &rest[read..];
         }
@@ -4578,6 +4607,13 @@ impl TerminalGrid {
     /// and that is the general road's question. Every later one follows an
     /// ASCII glyph, which it never joins.
     fn print_ascii_run(&mut self, run: &[u8]) {
+        if !self.auto_wrap {
+            for &byte in run {
+                self.write_char(char::from(byte));
+            }
+            self.dirty = true;
+            return;
+        }
         let mut rest = run;
         if let Some((&first, tail)) = rest.split_first()
             && !self
@@ -4619,6 +4655,7 @@ impl TerminalGrid {
             self.mark_row(row);
             self.claim_fold_row(row);
             self.cursor_col = col + take;
+            self.last_printed = Some(char::from(stretch[take - 1]));
             self.begin_grapheme(char::from(stretch[take - 1]), row, col + take - 1, 1);
             rest = later;
         }
@@ -4628,6 +4665,10 @@ impl TerminalGrid {
     /// The child wraps a pair rather than splitting it across the edge.
     fn wrap_before(&mut self, width: usize) {
         if self.cursor_col + width > self.cols {
+            if !self.auto_wrap {
+                self.cursor_col = self.cols.saturating_sub(width);
+                return;
+            }
             // The columns the row actually carried before the edge — `cols`
             // normally, one less when this pair is what pushed us over. The
             // one moment that distinction exists is now.
@@ -4850,31 +4891,32 @@ impl TerminalGrid {
                 }
                 self.erase_in_line(1);
             }
-            // Whole screen. `2` keeps the cursor, `3` also drops scrollback.
-            2 | 3 => {
+            // Whole screen (`2`) keeps the cursor and scrollback.
+            2 => {
                 self.blank_rows(0..self.rows, blank);
                 self.wrap.fill(None);
                 self.folds.fill(None);
                 self.mark_all_rows();
-                if mode == 3 {
-                    self.scrollback_trimmed = self
-                        .scrollback_trimmed
-                        .saturating_add(self.scrollback.len());
-                    self.scrollback.clear();
-                    self.scroll_wrap.clear();
-                    self.scroll_folds.clear();
-                    self.scroll_cols.clear();
-                    // The whole history went at once: what it alone named goes
-                    // with it.
-                    self.prune_tables();
-                }
+            }
+            // `3` drops scrollback only, keeping the live screen intact (xterm).
+            3 => {
+                self.scrollback_trimmed = self
+                    .scrollback_trimmed
+                    .saturating_add(self.scrollback.len());
+                self.scrollback.clear();
+                self.scroll_wrap.clear();
+                self.scroll_folds.clear();
+                self.scroll_cols.clear();
+                // The whole history went at once: what it alone named goes
+                // with it.
+                self.prune_tables();
             }
             _ => {}
         }
     }
 
     fn erase_in_line(&mut self, mode: u16) {
-        let (row, col) = (self.cursor_row, self.cursor_col);
+        let (row, col) = (self.cursor_row, self.cursor_col.min(self.cols - 1));
         // Only the modes the match below actually clears; an unknown mode
         // leaves the row alone and must not be reported as changed.
         if matches!(mode, 0..=2) {
@@ -4899,6 +4941,10 @@ impl TerminalGrid {
 
     fn set_private_mode(&mut self, mode: u16, enabled: bool) {
         match mode {
+            // Auto-wrap (`DECAWM`, `?7h`/`?7l`). Programs painting wide-glyph
+            // rows (e.g. BubbleTea / ultraviolet) wrap each row repaint in
+            // `?7l ... ?7h` so a glyph cannot wrap and advance `cursor_row`.
+            7 => self.auto_wrap = enabled,
             // Measured on a real agent TUI: `claude` sets 25, 2004, 1004,
             // 2031 and 2026 before it draws anything.
             25 => {
@@ -5222,7 +5268,7 @@ impl Perform for TerminalGrid {
 
     fn execute(&mut self, byte: u8) {
         match byte {
-            b'\n' => {
+            b'\n' | 0x0b | 0x0c => {
                 self.end_grapheme();
                 self.newline();
                 self.dirty = true;
@@ -5234,12 +5280,13 @@ impl Perform for TerminalGrid {
             }
             0x08 => {
                 self.end_grapheme();
-                self.cursor_col = self.cursor_col.saturating_sub(1);
+                self.cursor_col = self.cursor_col.min(self.cols - 1).saturating_sub(1);
                 self.dirty = true;
             }
             b'\t' => {
                 self.end_grapheme();
-                let next = ((self.cursor_col / 8) + 1) * 8;
+                let col = self.cursor_col.min(self.cols - 1);
+                let next = ((col / 8) + 1) * 8;
                 self.cursor_col = next.min(self.cols - 1);
                 self.dirty = true;
             }
@@ -5325,7 +5372,7 @@ impl Perform for TerminalGrid {
                     .max(floor);
                 self.cursor_col = self.cursor_col.min(self.cols - 1);
             }
-            (false, 'B') => {
+            (false, 'B' | 'e') => {
                 self.end_grapheme();
                 let (_, bottom) = self.region();
                 let ceiling = if self.cursor_row <= bottom {
@@ -5337,7 +5384,7 @@ impl Perform for TerminalGrid {
                 self.cursor_row = (self.cursor_row + step).min(ceiling);
                 self.cursor_col = self.cursor_col.min(self.cols - 1);
             }
-            (false, 'C') => {
+            (false, 'C' | 'a') => {
                 self.end_grapheme();
                 let step = first_param(params, 1) as usize;
                 self.cursor_col = (self.cursor_col + step).min(self.cols - 1);
@@ -5346,7 +5393,38 @@ impl Perform for TerminalGrid {
                 self.end_grapheme();
                 self.cursor_col = self
                     .cursor_col
+                    .min(self.cols - 1)
                     .saturating_sub(first_param(params, 1) as usize);
+            }
+            // `CSI Ps I` (`CHT`): forward `Ps` 8-column tab stops.
+            (false, 'I') => {
+                self.end_grapheme();
+                let col = self.cursor_col.min(self.cols - 1);
+                let steps = first_param(params, 1) as usize;
+                self.cursor_col = ((col / 8).saturating_add(steps).saturating_mul(8))
+                    .min(self.cols - 1);
+            }
+            // `CSI Ps Z` (`CBT`): backward `Ps` 8-column tab stops.
+            (false, 'Z') => {
+                self.end_grapheme();
+                let mut col = self.cursor_col.min(self.cols - 1);
+                for _ in 0..first_param(params, 1) as usize {
+                    if col == 0 {
+                        break;
+                    }
+                    col = ((col - 1) / 8) * 8;
+                }
+                self.cursor_col = col;
+            }
+            // `CSI Ps b` (`REP`): repeat the preceding graphic character.
+            (false, 'b') => {
+                if let Some(ch) = self.last_printed {
+                    let max_repeat = self.cols.saturating_mul(2).min(usize::from(u16::MAX));
+                    let count = (first_param(params, 1) as usize).min(max_repeat);
+                    for _ in 0..count {
+                        self.write_char(ch);
+                    }
+                }
             }
             (false, 'H' | 'f') => {
                 self.end_grapheme();
@@ -5447,7 +5525,11 @@ impl Perform for TerminalGrid {
             (false, 'n') => match first_param(params, 0) {
                 5 => self.replies.extend_from_slice(b"\x1b[0n"),
                 6 => {
-                    let report = format!("\x1b[{};{}R", self.cursor_row + 1, self.cursor_col + 1);
+                    let report = format!(
+                        "\x1b[{};{}R",
+                        self.cursor_row + 1,
+                        self.cursor_col.min(self.cols - 1) + 1
+                    );
                     self.replies.extend_from_slice(report.as_bytes());
                 }
                 _ => {}
@@ -5457,7 +5539,11 @@ impl Perform for TerminalGrid {
             // asks the one thing about the palette a program can act on.
             (true, 'n') => match first_param(params, 0) {
                 6 => {
-                    let report = format!("\x1b[?{};{}R", self.cursor_row + 1, self.cursor_col + 1);
+                    let report = format!(
+                        "\x1b[?{};{}R",
+                        self.cursor_row + 1,
+                        self.cursor_col.min(self.cols - 1) + 1
+                    );
                     self.replies.extend_from_slice(report.as_bytes());
                 }
                 996 => {
@@ -5498,6 +5584,19 @@ impl Perform for TerminalGrid {
             // put it and everything after landed in the wrong place.
             b'7' => self.saved_cursor = Some((self.cursor_row, self.cursor_col)),
             b'8' => self.restore_cursor(),
+            // `ESC D` (`IND`): down a row, scrolling at the region bottom.
+            b'D' => {
+                self.end_grapheme();
+                self.newline();
+                self.dirty = true;
+            }
+            // `ESC E` (`NEL`): column 0 of the next row, scrolling if needed.
+            b'E' => {
+                self.end_grapheme();
+                self.cursor_col = 0;
+                self.newline();
+                self.dirty = true;
+            }
             // `ESC M`: up a row, scrolling the region backwards at its top.
             b'M' => {
                 self.end_grapheme();
@@ -8145,6 +8244,108 @@ mod tests {
         let ids: Vec<u32> = term.grid().fold_table.iter().map(|meta| meta.id).collect();
         assert_eq!(ids, vec![2], "the open region left with the history");
     }
+
+    #[test]
+    fn cbt_and_cht_move_across_eight_column_tab_stops() {
+        let mut term = Terminal::new(3, 30);
+        term.feed(b"\x1b[1;20H"); // 0-based col 19
+        term.feed(b"\x1b[Z"); // -> col 16
+        assert_eq!(term.grid().cursor(), (0, 16));
+        term.feed(b"\x1b[2Z"); // -> col 8 -> col 0
+        assert_eq!(term.grid().cursor(), (0, 0));
+        term.feed(b"\x1b[Z"); // stays at col 0
+        assert_eq!(term.grid().cursor(), (0, 0));
+
+        term.feed(b"\x1b[2I"); // col 0 -> 16
+        assert_eq!(term.grid().cursor(), (0, 16));
+        term.feed(b"\x1b[10I"); // clamped to cols - 1 (29)
+        assert_eq!(term.grid().cursor(), (0, 29));
+
+        // Pending wrap at cols (30) still steps back to 24 on CBT 1.
+        term.feed(b"\x1b[1;30HX");
+        assert_eq!(term.grid().cursor(), (0, 30));
+        term.feed(b"\x1b[Z");
+        assert_eq!(term.grid().cursor(), (0, 24));
+    }
+
+    #[test]
+    fn decawm_off_prevents_wrapping_on_ascii_and_korean_and_reports_via_decrqm() {
+        let mut term = Terminal::new(3, 6);
+        term.feed(b"\x1b[?7$p");
+        assert_eq!(term.grid_mut().take_replies(), b"\x1b[?7;1$y");
+
+        term.feed(b"\x1b[?7l");
+        term.feed(b"\x1b[?7$p");
+        assert_eq!(term.grid_mut().take_replies(), b"\x1b[?7;2$y");
+
+        term.feed(b"abcdefgh");
+        assert_eq!(term.grid().cursor(), (0, 5));
+        assert_eq!(term.grid().line(0), "abcdeh");
+        assert_eq!(term.grid().line(1), "");
+
+        // Wide Korean glyph must not wrap row 0 when DECAWM is off.
+        term.feed(b"\x1b[1;1H\x1b[2K\xea\xb0\x80\xeb\x82\x98\xeb\x8b\xa4\xeb\x9d\xbc");
+        assert_eq!(term.grid().cursor().0, 0);
+        assert_eq!(term.grid().line(1), "");
+
+        term.feed(b"\x1b[?7h\r\nnext");
+        assert_eq!(term.grid().line(1), "next");
+    }
+
+    #[test]
+    fn rep_repeats_last_printed_character() {
+        let mut term = Terminal::new(2, 10);
+        term.feed(b"a\x1b[4b");
+        assert_eq!(term.grid().line(0), "aaaaa");
+    }
+
+    #[test]
+    fn csi_3j_clears_scrollback_without_erasing_live_screen() {
+        let mut term = Terminal::new(2, 10);
+        term.feed(b"old\r\nlive1\r\nlive2");
+        assert_eq!(term.grid().scrollback_len(), 1);
+        term.feed(b"\x1b[3J");
+        assert_eq!(term.grid().scrollback_len(), 0);
+        assert_eq!(term.grid().line(0), "live1");
+        assert_eq!(term.grid().line(1), "live2");
+    }
+
+    #[test]
+    fn xenl_pending_wrap_clamps_backspace_cub_el_and_cpr() {
+        let mut term = Terminal::new(2, 5);
+        term.feed(b"abcde");
+        assert_eq!(term.grid().cursor(), (0, 5));
+        term.feed(b"\x1b[6n");
+        assert_eq!(term.grid_mut().take_replies(), b"\x1b[1;5R");
+        term.feed(b"\x1b[K");
+        assert_eq!(term.grid().line(0), "abcd");
+        term.feed(b"\x1b[1;5He\x08Z");
+        assert_eq!(term.grid().line(0), "abcZe");
+        term.feed(b"\x1b[1;5He\x1b[DW");
+        assert_eq!(term.grid().line(0), "abcWe");
+    }
+
+    #[test]
+    fn bubbletea_korean_repaint_and_cbt_footer_do_not_duplicate_scrollback() {
+        let mut term = Terminal::new(6, 40);
+        // Simulate an initial inline frame: 1 Korean line + 3-row footer.
+        term.feed(
+            "\x1b[?7l한글 답변\x1b[?7h\r\nfooter1\r\nfooter2                1 subagent\x1b[2Zupdated"
+                .as_bytes(),
+        );
+        // If CBT (`\x1b[2Z`) were swallowed, `updated` would wrap past col 40 and push row 0 into scrollback.
+        assert_eq!(term.grid().scrollback_len(), 0);
+        assert_eq!(term.grid().cursor().0, 2);
+
+        // Now move back up 2 rows (as writePrepend does) and repaint Korean line.
+        term.feed(
+            "\r\x1b[2A\x1b[?7l한글 답변\x1b[?7h\x1b[K\r\n"
+                .as_bytes(),
+        );
+        assert_eq!(term.grid().scrollback_len(), 0);
+        assert!(term.grid().line(0).contains("한글 답변"));
+        assert!(!term.grid().line(1).contains("한글 답변"));
+    }
 }
 
 #[cfg(test)]
@@ -8298,6 +8499,11 @@ mod run_reader_tests {
         b"\x1b[2B",
         b"\x1b[5C",
         b"\x1b[D",
+        b"\x1b[Z",
+        b"\x1b[2I",
+        b"\x1b[3b",
+        b"\x1b[?7l",
+        b"\x1b[?7h",
         b"\x1b[2;3r",
         b"\x1b[r",
         b"\x1b[3@",
