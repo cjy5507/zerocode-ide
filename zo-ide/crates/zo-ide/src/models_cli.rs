@@ -307,8 +307,12 @@ impl Report<'_> {
 
     /// When the provider's list stopped naming the row — a discovered row a
     /// session had selected, or a shipped row the provider withdrew (t-6248)
-    /// — the row stays, and says so.
+    /// — the row stays, and says so. Not under `pinned`: the shipped rows are
+    /// the list, whatever an earlier list withdrew (t-149288).
     fn unlisted_since(&self, row: &CatalogRow) -> Option<u64> {
+        if self.policy == UpdatePolicy::Pinned {
+            return None;
+        }
         if row.builtin {
             return model_discovery::withdrawn_since_in(self.catalog, &row.id);
         }
@@ -364,12 +368,13 @@ impl Report<'_> {
     }
 
     /// Discovered rows of a provider this catalog screen does not carry —
-    /// the models another login lists (xAI, Kimi Code).
+    /// the models another login lists (xAI, Kimi Code) today: not one its
+    /// list left out, kept for a session that selected it (t-149288).
     fn other_logins(&self) -> Vec<&model_discovery::DiscoveredModel> {
         self.catalog
             .models
             .iter()
-            .filter(|model| CatalogProvider::from_key(&model.provider).is_none())
+            .filter(|model| CatalogProvider::from_key(&model.provider).is_none() && model.unlisted_since.is_none())
             .collect()
     }
 

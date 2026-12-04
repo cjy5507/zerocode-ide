@@ -1345,10 +1345,16 @@ pub fn provider_answered(catalog: &DiscoveredCatalog, kind: api::ProviderKind) -
     )
 }
 
-/// Every source of `provider` reported it had no credential to ask with.
+/// Every source of `provider` reported it had no credential to ask with —
+/// by its kind, or, from an older zo that cached no kind, by its `skipped:`
+/// words (t-149288).
 fn no_source_can_ask(catalog: &DiscoveredCatalog, provider: &str) -> bool {
     let mut reports = catalog.reports.iter().filter(|report| report.provider == provider).peekable();
-    reports.peek().is_some() && reports.all(|report| report.failure_kind == FailureKind::NoCredentials.key())
+    reports.peek().is_some()
+        && reports.all(|report| {
+            report.failure_kind == FailureKind::NoCredentials.key()
+                || (report.failure_kind.is_empty() && report.skipped())
+        })
 }
 
 /// Whether a credential reaches `kind`'s provider when none of its sources
