@@ -2147,11 +2147,7 @@ fn transcript_tool(part: &serde_json::Value, result: bool, detail: Detail) -> Tr
         } else {
             edits_in(name, args)
         },
-        file: if result {
-            None
-        } else {
-            file_in(name, args)
-        },
+        file: if result { None } else { file_in(name, args) },
         is_error: part
             .get("is_error")
             .and_then(serde_json::Value::as_bool)
@@ -2277,10 +2273,16 @@ fn tool_target(name: &str, input: &serde_json::Map<String, serde_json::Value>) -
             .or_else(|| text("query"))
             .or_else(|| text("Query"))
     {
-        return Some(match text("path").or_else(|| text("file_path")).or_else(|| text("SearchDirectory")).or_else(|| text("Path")) {
-            Some(path) => format!("{pattern} in {path}"),
-            None => pattern.to_string(),
-        });
+        return Some(
+            match text("path")
+                .or_else(|| text("file_path"))
+                .or_else(|| text("SearchDirectory"))
+                .or_else(|| text("Path"))
+            {
+                Some(path) => format!("{pattern} in {path}"),
+                None => pattern.to_string(),
+            },
+        );
     }
     TARGET_KEYS
         .iter()
@@ -2457,7 +2459,10 @@ fn call_result<'a>(
     {
         return Some(found);
     }
-    if step_calls(step).len() == 1 && results.len() == 1 && results[0].get("source_call_id").is_none() {
+    if step_calls(step).len() == 1
+        && results.len() == 1
+        && results[0].get("source_call_id").is_none()
+    {
         return results.get(call_index);
     }
     None
@@ -2590,7 +2595,11 @@ fn model_of(row: &serde_json::Value) -> Option<String> {
         // Codex writes it once per turn, on the turn's own context record.
         .or_else(|| turn_context(row)?.get("model"))
         // Antigravity stamps `model` at the top level of PLANNER_RESPONSE records.
-        .or_else(|| is_antigravity_planner(row).then(|| row.get("model")).flatten())?
+        .or_else(|| {
+            is_antigravity_planner(row)
+                .then(|| row.get("model"))
+                .flatten()
+        })?
         .as_str()?
         .trim();
     (!model.is_empty() && !model.starts_with('<')).then(|| model.to_string())
@@ -2913,7 +2922,12 @@ fn antigravity_tool_result_turn(
     turn
 }
 
-fn pty_block_call_id(command: &str, output: &str, exit_code: Option<i32>, at_ms: Option<i64>) -> String {
+fn pty_block_call_id(
+    command: &str,
+    output: &str,
+    exit_code: Option<i32>,
+    at_ms: Option<i64>,
+) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
         for &b in bytes {
@@ -5923,7 +5937,10 @@ mod tests {
 
         let turns = turns_in(&lines);
         let roles: Vec<&str> = turns.iter().map(|t| t.role.as_str()).collect();
-        assert_eq!(roles, ["user", "thinking", "assistant", "tool", "tool_result"]);
+        assert_eq!(
+            roles,
+            ["user", "thinking", "assistant", "tool", "tool_result"]
+        );
         assert_eq!(turns[0].text, "fix the parser");
         assert_eq!(
             turns[0].at_ms,
@@ -5931,7 +5948,10 @@ mod tests {
         );
         assert_eq!(turns[1].text, "Let me read the file first.");
         assert_eq!(turns[2].text, "Checking the parser now.");
-        assert_eq!(turns[3].text, "read_file · /Users/dev/repo/src/lib.rs:10-30");
+        assert_eq!(
+            turns[3].text,
+            "read_file · /Users/dev/repo/src/lib.rs:10-30"
+        );
         let tool = turns[3].tool.as_ref().expect("tool");
         assert_eq!(tool.kind, "read");
         assert_eq!(
@@ -5987,7 +6007,13 @@ mod tests {
         let roles: Vec<&str> = read.steps[0].iter().map(|t| t.role.as_str()).collect();
         assert_eq!(
             roles,
-            ["thinking", "assistant", "tool", "tool_result", "tool_result"]
+            [
+                "thinking",
+                "assistant",
+                "tool",
+                "tool_result",
+                "tool_result"
+            ]
         );
         assert!(read.steps[0][3].tool.as_ref().unwrap().is_error);
         assert_eq!(read.steps[0][4].text, "extra output");

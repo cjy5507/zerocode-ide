@@ -2642,9 +2642,7 @@ pub fn agent_presence(path_var: Option<&std::ffi::OsStr>, os: &str) -> Vec<Agent
                 permission_road: voice.permission_road,
                 permission_modes: voice.permission_modes,
                 wire: voice.wire.map(|road| road.protocol),
-                wire_resumes: voice
-                    .wire
-                    .is_some_and(|road| road.resume.is_some())
+                wire_resumes: voice.wire.is_some_and(|road| road.resume.is_some())
                     && voice.exit_command.is_some(),
                 compact_command: voice.compact_command,
                 rewind_command: voice.rewind_command,
