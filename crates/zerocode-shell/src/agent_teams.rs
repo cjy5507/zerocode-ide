@@ -256,6 +256,9 @@ impl WorkerSeatWords {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkerHostSpec {
+    /// The ledger ids this pane acts under, put in its environment.
+    pub(crate) run: String,
+    pub(crate) worker: String,
     pub(crate) placement: WorkerHostPlacement,
     /// The launch base already resolved by the summons, for Inherited and New.
     pub(crate) leader_checkout: Option<std::path::PathBuf>,
@@ -305,6 +308,16 @@ fn worker_host_failures() -> MutexGuard<'static, HashMap<String, HostStartFailur
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|held| held.into_inner())
+}
+
+/// The two variables a ledger worker's pane carries so `zo` and `zo line` can
+/// tell who is acting: the worker's id and the id of the run it belongs to.
+/// Only a ledger worker's pane gets them; a person's pane never does.
+pub(crate) fn worker_identity_env(run: &str, worker: &str) -> Vec<(String, String)> {
+    vec![
+        ("ZEROCODE_WORKER".to_string(), worker.to_string()),
+        ("ZEROCODE_RUN".to_string(), run.to_string()),
+    ]
 }
 
 pub(crate) struct WorkerHostAsk {
@@ -1883,6 +1896,17 @@ pub fn teammate_env(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_ledger_workers_pane_carries_its_worker_and_run_ids() {
+        assert_eq!(
+            worker_identity_env("run-1", "w-9"),
+            vec![
+                ("ZEROCODE_WORKER".to_string(), "w-9".to_string()),
+                ("ZEROCODE_RUN".to_string(), "run-1".to_string()),
+            ]
+        );
+    }
+
     use super::*;
     use std::cell::RefCell;
 
