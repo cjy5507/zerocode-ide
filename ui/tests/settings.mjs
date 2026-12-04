@@ -4027,7 +4027,8 @@ class StatefulBackend {
         ...this.zoSettings.providers.map((provider) => ({
           name: provider.name,
           models: (provider.models ?? []).map((model) => `${provider.name}/${typeof model === "string" ? model : model.id}`),
-          usable: true,
+          // `custom_provider_is_usable`: a router that needs a key is usable once zo can read it.
+          usable: !provider.requires_auth || this.keychain.has(`dev.zerocode.router.${provider.auth_env}`),
           credentialEnvVars: provider.auth_env ? [provider.auth_env] : [],
         })),
         ...this.zoEnvRouters,
@@ -17189,6 +17190,22 @@ await test("모델 목록: 코딩 목록의 행은 zo의 목록이 오늘 이름
   assertEqual(rows.filter((row) => row.old || row.disabled), [], "a row stands marked older or that cannot be picked");
   await modelScenePictures("coding-list");
   return `${rows.length} rows = ${listed.models.filter(liveZoRow).length} live login + ${listed.customProviders.flatMap((row) => row.models).length} router models · ${listed.models.length - listed.models.filter(liveZoRow).length} not offered`;
+}));
+
+await test("모델 목록: 키가 없어 zo가 쓸 수 없는 라우터의 모델은 코딩 목록에 서지 않는다 (t-149288)", async () => withModelScene(() => {
+  backend.zoSettings.providers = [
+    { name: "Gateway", base_url: "https://gateway.example.test/v1", models: ["vendor/coding-model"], requires_auth: false, connection: { id: "gateway", generation: 1 } },
+    { name: "Locked", base_url: "https://locked.example.test/v1", models: ["locked-model"], requires_auth: true, auth_env: "ZEROCODE_ROUTER_LOCKED_KEY", connection: { id: "locked", generation: 1 } },
+  ];
+  backend.zoEnvRouters = [{ name: "Elsewhere", models: ["Elsewhere/env-only-model"], usable: false, credentialEnvVars: ["ELSEWHERE_FIXTURE_KEY"] }];
+}, async () => {
+  const listed = backend.zoModelList();
+  assertEqual(listed.customProviders.map((row) => [row.name, row.usable]), [["Gateway", true], ["Locked", false], ["Elsewhere", false]], "zo's list does not say which routers lack their key");
+  await pageA.click('[data-model-change="coding"]');
+  const values = (await chooserRows("coding")).map((row) => row.value);
+  assert(values.includes("Gateway/vendor/coding-model"), "a router zo can use is not offered", values);
+  for (const id of ["Locked/locked-model", "Elsewhere/env-only-model"]) assert(!values.includes(id), `${id}: a router without its key is offered`, values);
+  return `${values.length} coding rows · 2 keyless routers left out`;
 }));
 
 /* `MODEL_REAL_ZO=<a copy of this machine's zo models --json>`: the coding
