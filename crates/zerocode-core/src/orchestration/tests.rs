@@ -28984,6 +28984,14 @@ fn a_pane_the_window_opens_naming_nothing_runs_the_agents_default() {
         words(None, None, &["agy", "--models"]),
         ["--model", default]
     );
+    // A launch line that already names an effort is theirs too: the default
+    // model takes none, so adding it would drop that effort (t-148144).
+    assert!(words(None, None, &["agy", "--effort", "high"]).is_empty());
+    assert!(words(None, None, &["agy", "--effort=high"]).is_empty());
+    assert_eq!(
+        words(None, None, &["agy", "--efforts"]),
+        ["--model", default]
+    );
     assert_eq!(default_model("antigravity"), Some(NEON_TEAM));
     assert!(default_model("claude").is_none());
     assert!(opening_words("claude", None, None, &[]).unwrap().is_empty());
@@ -31055,4 +31063,24 @@ fn a_sweep_that_expires_a_receipt_counts_it_once_and_moves_the_stamp() {
     assert_eq!(swept.receipts_expired, filed);
     assert!(bench.ledger.served.iter().all(Served::is_tombstone));
     assert_ne!(bench.ledger.served.edit(), before);
+}
+
+/// The ledger's road asks the same question as the window's: launch words
+/// the agent's own default would add are left off where the saved launch
+/// line already names a model or an effort, and stand where it names
+/// neither; words a summons wrote are never taken off (t-148144).
+#[test]
+fn the_agents_default_is_left_off_where_the_saved_line_chose() {
+    let line = |words: &[&str]| words.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let default = line(&["--model", NEON_TEAM]);
+    let kept = |saved: &[&str], tuning: &[String]| {
+        tuning_after_saved_args("antigravity", &line(saved), tuning)
+    };
+    assert_eq!(kept(&["--yolo"], &default), default);
+    assert!(kept(&["--model", "example-fast"], &default).is_empty());
+    assert!(kept(&["--model=example-fast"], &default).is_empty());
+    assert!(kept(&["--effort", "high"], &default).is_empty());
+    let written = line(&["--model", "example-fast"]);
+    assert_eq!(kept(&["--model", "other"], &written), written);
+    assert!(kept(&["--model", "other"], &[]).is_empty());
 }

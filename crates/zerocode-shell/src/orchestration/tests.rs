@@ -7567,6 +7567,39 @@ fn a_summoned_worker_launches_on_the_terms_its_owner_set() {
     );
 }
 
+/// A summons that left the model open runs the agent's own default — but not
+/// on a line whose saved arguments already chose a model or an effort
+/// (t-148144): no second `--model` after the person's, and no model that
+/// takes no effort over an effort they wrote.
+#[test]
+fn the_ledgers_default_model_is_not_added_over_saved_arguments() {
+    use zerocode_core::orchestration::default_model;
+    let default = default_model("antigravity").expect("antigravity names a default");
+    let tuning = vec!["--model".to_string(), default.to_string()];
+    let line_with = |saved: Option<&str>| {
+        let held = saved
+            .map(|args| {
+                vec![(
+                    "antigravity".to_string(),
+                    LaunchOverride {
+                        args: Some(args.to_string()),
+                        env: None,
+                    },
+                )]
+            })
+            .unwrap_or_default();
+        let line = Catalog::new(held)
+            .command_for("antigravity", "", &tuning)
+            .expect("antigravity is in the catalog");
+        split_command_line(&line).expect("a well-formed line")
+    };
+    let models = |words: &[String]| words.iter().filter(|word| *word == "--model").count();
+    assert_eq!(models(&line_with(None)), 1, "nothing saved: the default");
+    assert_eq!(models(&line_with(Some("--model example-fast"))), 1);
+    assert!(!line_with(Some("--model example-fast")).contains(&default.to_string()));
+    assert_eq!(models(&line_with(Some("--effort high"))), 0);
+}
+
 /// The four CLIs that were summoned before t-124593 launch on exactly the
 /// lines they did: the measured launch words, the tuning the table spells,
 /// nothing added. Pinned letter for letter, so teaching the other installed

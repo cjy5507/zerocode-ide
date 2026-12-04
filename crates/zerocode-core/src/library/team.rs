@@ -151,10 +151,14 @@ mod tests {
         };
         let verifier = keys("zerocode-verifier.md");
         assert_eq!(verifier["model"], "pro");
-        assert!(
-            !verifier["tools"].contains("edit_file") && !verifier["tools"].contains("write_file"),
-            "{verifier:?}"
-        );
+        // Every tool it holds is on the read-only list: a shell command can
+        // change a file as well as an edit tool can (t-148144).
+        for tool in verifier["tools"].split(',') {
+            assert!(
+                ["read_file", "search_web", "manage_task"].contains(&tool),
+                "the verifier holds {tool}: {verifier:?}"
+            );
+        }
         let planner = keys("zerocode-planner.md");
         assert_eq!(planner["model"], "inherit");
         assert!(

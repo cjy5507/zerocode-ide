@@ -20792,10 +20792,51 @@ pub fn default_model(agent: &str) -> Option<&'static str> {
     tuning_of(agent)?.default_model
 }
 
+/// Whether `args`, a launch line somebody saved, already names a model or an
+/// effort for `agent` in the row's own spelling — a choice the agent's own
+/// default must not be added over (t-148144): the default model takes no
+/// effort, and a second `--model` is a second answer to one question.
+fn saved_args_choose(agent: &str, args: &[String]) -> bool {
+    let Some(tuning) = tuning_of(agent) else {
+        return false;
+    };
+    let names = |flag: &str| {
+        args.iter().any(|word| {
+            word.strip_prefix(flag)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+        })
+    };
+    names(tuning.model_flag)
+        || match tuning.effort {
+            Some(crate::capabilities::EffortRide::Flag(flag)) => names(flag),
+            Some(crate::capabilities::EffortRide::ConfigKv(key)) => args
+                .iter()
+                .any(|word| word.strip_prefix(key).is_some_and(|r| r.starts_with('='))),
+            None => false,
+        }
+}
+
+/// `tuning`, the words a summons puts on the line, as they stand on a line
+/// whose saved launch words are `saved`: where the words are no more than
+/// the agent's own default model and `saved` already chose a model or an
+/// effort, none. Words a summons wrote itself stay (t-148144). The window's
+/// road decides the same through [`opening_words`].
+#[must_use]
+pub fn tuning_after_saved_args(agent: &str, saved: &[String], tuning: &[String]) -> Vec<String> {
+    let is_default = default_model(agent)
+        .and_then(|model| model_words(agent, model).ok())
+        .is_some_and(|words| words == tuning);
+    if is_default && saved_args_choose(agent, saved) {
+        Vec::new()
+    } else {
+        tuning.to_vec()
+    }
+}
+
 /// [`tuning_words`] for a pane the window opens: a person who picked neither
 /// a model nor an effort gets the agent's own [`default_model`] — unless
-/// `args`, the launch line the person or a recipe wrote, names a model
-/// already, which is theirs (t-148144).
+/// `args`, the launch line the person or a recipe wrote, names a model or
+/// an effort already, which is theirs (t-148144).
 ///
 /// # Errors
 /// As [`tuning_words`].
@@ -20807,12 +20848,7 @@ pub fn opening_words(
 ) -> Result<Vec<String>, String> {
     let default = tuning_of(agent)
         .filter(|_| model.is_none() && effort.is_none())
-        .filter(|tuning| {
-            !args.iter().any(|word| {
-                word.strip_prefix(tuning.model_flag)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
-            })
-        })
+        .filter(|_| !saved_args_choose(agent, args))
         .and_then(|tuning| tuning.default_model);
     launch_tuning(agent, model.or(default), effort)
 }
