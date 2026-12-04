@@ -3684,19 +3684,98 @@ async fn fetch_available_models_resolves_and_heals_the_account_project() {
     assert_eq!(fake.seen("loadCodeAssist").len(), 1);
 }
 
+/// 12-04, zo 1.1.190: `gemini-4-neon` answered zo's first turn `400 Invalid
+/// parameter 'tools[0].functionDeclarations[11].parameters.properties.questions
+/// .items.properties.options.maxItems': invalid value` — the question tool's
+/// options, an array inside the questions array. The same declaration had
+/// passed that model on 11-26: whether a Gemini model takes an array's length
+/// bounds is its own rule, and it moves. So no bound reaches Gemini as a
+/// keyword; each reaches it as words in the array's description (t-148314).
+#[test]
+fn the_question_tools_array_bounds_reach_gemini_as_words_not_keywords() {
+    let request = MessageRequest {
+        model: "gemini-4-neon".to_string(),
+        max_tokens: 128,
+        messages: vec![InputMessage::user_text("hello")],
+        system: None,
+        tools: Some(vec![ToolDefinition {
+            name: "AskUserQuestion".to_string(),
+            description: Some("Ask the person 1-4 questions.".to_string()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "description": "Asked in this order.",
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": { "type": "string" },
+                                "options": {
+                                    "type": "array",
+                                    "description": "In display order.",
+                                    "minItems": 2,
+                                    "maxItems": 4,
+                                    "items": {
+                                        "type": "object",
+                                        "properties": { "label": { "type": "string" } },
+                                        "required": ["label"],
+                                        "additionalProperties": false
+                                    }
+                                }
+                            },
+                            "required": ["question", "options"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["questions"],
+                "additionalProperties": false
+            }),
+        }]),
+        tool_choice: None,
+        stream: true,
+        thinking: None,
+        output_config: None,
+        effort: None,
+        effort_band_ceiling: None,
+    };
+    let body = build_generate_content_request(&request, None);
+    let parameters = &body["request"]["tools"][0]["functionDeclarations"][0]["parameters"];
+    let questions = &parameters["properties"]["questions"];
+    let options = &questions["items"]["properties"]["options"];
+    for array in [questions, options] {
+        assert!(
+            array.get("minItems").is_none() && array.get("maxItems").is_none(),
+            "an array bound reached Gemini as a keyword: {parameters}"
+        );
+    }
+    assert_eq!(questions["description"], "Asked in this order. (minItems 1, maxItems 4)");
+    assert_eq!(options["description"], "In display order. (minItems 2, maxItems 4)");
+    assert_eq!(options["items"]["required"], json!(["label"]), "the rest is as written");
+}
+
 /// zo's one tool list reaches Gemini with nothing its protobuf `Schema` would
 /// refuse and nothing lost: every portable keyword passes the rewrite as
-/// written (t-96186).
+/// written (t-96186), save an array's length bounds, which reach it as words in
+/// the array's description (t-148314).
 #[test]
-fn a_tool_reaches_gemini_with_every_portable_keyword_as_written() {
+fn a_tool_reaches_gemini_with_every_portable_keyword_kept() {
     let tool = ToolDefinition {
         name: "Read".to_string(),
         description: Some("Read a file.".to_string()),
         input_schema: crate::tool_schema::every_portable_keyword(),
     };
     let declaration = function_declaration(&tool);
+    let mut kept = crate::tool_schema::every_portable_keyword();
+    let edits = kept["properties"]["edits"].as_object_mut().expect("the fixture's array");
+    edits.remove("minItems");
+    edits.remove("maxItems");
+    edits.insert("description".to_string(), json!("minItems 1, maxItems 4"));
     assert_eq!(declaration["name"], "Read");
-    assert_eq!(declaration["parameters"], crate::tool_schema::every_portable_keyword());
+    assert_eq!(declaration["parameters"], kept);
 }
 
 /// A `{client:?}` in a panic or a log names no Google login.

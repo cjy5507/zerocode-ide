@@ -2342,7 +2342,8 @@ fn is_object_without_properties(schema: &Value) -> bool {
 ///
 /// JSON Schema metadata keywords such as `$schema` are also stripped because
 /// Gemini's protobuf `Schema` rejects unknown fields before it can consider the
-/// tool declaration.
+/// tool declaration. An array's `minItems`/`maxItems` are said in its
+/// description instead of sent (t-148314).
 fn gemini_parameter_schema(schema: &Value) -> Value {
     gemini_parameter_schema_inner(schema, false)
 }
@@ -2426,7 +2427,13 @@ fn gemini_parameter_schema_inner(schema: &Value, properties_map: bool) -> Value 
                         out.entry("maximum".to_string())
                             .or_insert_with(|| Value::Number(bound.clone()));
                     }
-                    ("exclusiveMinimum" | "exclusiveMaximum", _) => {}
+                    // Dropped too: an array's length bounds, which reach Gemini
+                    // as words in its description (`say_array_bounds`), never as
+                    // keywords: a Gemini model takes or refuses them by a rule of
+                    // its own that moves. zo's question tool, unchanged, passed
+                    // `gemini-4-neon` on 11-26 and was refused on 12-04 with
+                    // `400 … options.maxItems': invalid value` (t-148314).
+                    ("exclusiveMinimum" | "exclusiveMaximum" | "minItems" | "maxItems", _) => {}
                     _ => {
                         out.insert(
                             key.clone(),
@@ -2434,6 +2441,9 @@ fn gemini_parameter_schema_inner(schema: &Value, properties_map: bool) -> Value 
                         );
                     }
                 }
+            }
+            if !properties_map {
+                say_array_bounds(fields, &mut out);
             }
             Value::Object(out)
         }
@@ -2445,6 +2455,28 @@ fn gemini_parameter_schema_inner(schema: &Value, properties_map: bool) -> Value 
         ),
         scalar => scalar.clone(),
     }
+}
+
+/// Say an array's `minItems`/`maxItems` in its description, the words Gemini is
+/// sent in their place (`gemini_parameter_schema_inner`): `"In display order."`
+/// becomes `"In display order. (minItems 2, maxItems 4)"`.
+fn say_array_bounds(
+    fields: &serde_json::Map<String, Value>,
+    out: &mut serde_json::Map<String, Value>,
+) {
+    let bounds: Vec<String> = ["minItems", "maxItems"]
+        .into_iter()
+        .filter_map(|key| fields.get(key).map(|bound| format!("{key} {bound}")))
+        .collect();
+    if bounds.is_empty() {
+        return;
+    }
+    let bounds = bounds.join(", ");
+    let text = match out.get("description").and_then(Value::as_str) {
+        Some(description) => format!("{description} ({bounds})"),
+        None => bounds,
+    };
+    out.insert("description".to_string(), Value::String(text));
 }
 
 /// JSON Schema keywords Gemini Code Assist's protobuf `Schema` has no field for
