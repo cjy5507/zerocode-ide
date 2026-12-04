@@ -452,10 +452,12 @@ mod tests {
     fn plain_advice_keeps_command_names_and_token_counts() {
         let plain = "Run `zerocode-orc task-list`, then `disk-guard` and `ask-wait`.\nUsed tokens: 1234 so far.";
         assert_eq!(kept_from_the_advisor(plain), plain);
-        let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+        // Built at run time, of a body the release table does not forgive (a fixture spelled
+        // `abcdef…0123456789` is forgiven there, so the mask rightly leaves it).
+        let secret = format!("sk-ant-api03-{}", "Q7".repeat(20));
         for said in [format!("Set ANTHROPIC_API_KEY={secret} now"), format!("The key {secret} leaked")] {
             let kept = kept_from_the_advisor(&said);
-            assert!(!kept.contains(secret), "{kept}");
+            assert!(!kept.contains(&secret), "{kept}");
         }
     }
 
