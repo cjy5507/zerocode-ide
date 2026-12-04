@@ -6213,6 +6213,67 @@ async fn e2e_model_picker_leaves_out_the_selected_model_its_source_stopped_listi
     assert_eq!(service.request_bodies().await.len(), 0);
 }
 
+/// t-149288: under `modelUpdatePolicy: pinned` the shipped rows are the
+/// list — a shipped row a list withdrew before the person pinned is offered
+/// in `/model`, though the cache still holds that list's mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_model_picker_under_pinned_offers_a_shipped_row_an_earlier_list_withdrew() {
+    let layout = Layout::new();
+    layout.set_preference("modelUpdatePolicy", serde_json::json!("pinned"));
+    let service = ScriptedAnthropicService::text("unused\n")
+        .await
+        .expect("start picker provider");
+    let since = 1_788_791_108_u64;
+    let cache_dir = layout.home.join("cache").join("model-catalog");
+    fs::create_dir_all(&cache_dir).expect("discovery cache dir");
+    fs::write(
+        cache_dir.join("discovered.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "fetched_at": since,
+            "reports": [{
+                "provider": "openai",
+                "source": "chatgpt-backend",
+                "ok": true,
+                "detail": "1 model(s)",
+                "count": 1,
+                "fetched_at": since,
+                "origin": "live"
+            }],
+            "models": [{
+                "provider": "openai",
+                "id": "gpt-5.6-sol",
+                "display_name": "GPT-5.6-Sol",
+                "prominence": 1,
+                "source": "chatgpt-backend"
+            }],
+            "withdrawn": [{"provider": "openai", "id": "gpt-6-astra", "source": "chatgpt-backend", "since": since}]
+        }))
+        .expect("serialize the discovery cache"),
+    )
+    .expect("write the discovery cache");
+    let args = ["--permission-mode", "danger-full-access", "--model", "gpt-6-astra"];
+    let mut run = PtyRun::spawn_with_env(
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[("OPENAI_API_KEY", "openai-picker-test-key"), ENGLISH_MENU],
+    )
+    .expect("spawn zo in PTY");
+
+    run.wait_for(READY, TEST_TIMEOUT);
+    let picker_at = run.output_len();
+    run.send(b"/model\r").expect("open model picker");
+    run.wait_for_screen_after(MODEL_MENU_TITLE, 40, picker_at, TEST_TIMEOUT);
+    run.wait_for_screen_after("gpt-6-astra (current)", 40, picker_at, TEST_TIMEOUT);
+    run.send(b"\x1b").expect("close model picker");
+    run.wait_for_after("Ask zo to do anything", picker_at, TEST_TIMEOUT);
+    let _ = run.finish();
+    assert_eq!(service.request_bodies().await.len(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_model_picker_does_not_leave_a_vertical_void_after_it_closes() {
     let layout = Layout::new();
