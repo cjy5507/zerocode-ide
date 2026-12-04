@@ -16150,7 +16150,8 @@ function paneLogReadDeferred(held) {
   return held.id === PANE_LOG_ID && windowAway();
 }
 
-async function pollHelperPages({ fromClock = false } = {}) {
+async function pollHelperPages() {
+  const fromClock = arguments[0]?.fromClock === true;
   const tab = activeHelperPage();
   if (!tab) return;
   const held = tab.worker.helper;
