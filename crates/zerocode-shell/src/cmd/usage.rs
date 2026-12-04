@@ -579,7 +579,9 @@ pub(crate) fn antigravity_usage(state: State<'_, AppState>, force: bool) -> Usag
     antigravity_usage_report(&state, force)
 }
 
-fn current_antigravity_report(state: &State<'_, AppState>) -> antigravity_accounts::AntigravityAccountsReport {
+fn current_antigravity_report(
+    state: &State<'_, AppState>,
+) -> antigravity_accounts::AntigravityAccountsReport {
     let settings = load_settings_resilient(state.settings()).document;
     let can_add = agent_program("antigravity").is_some();
     antigravity_accounts::report(

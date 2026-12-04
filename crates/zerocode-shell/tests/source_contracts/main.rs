@@ -29030,8 +29030,7 @@ mod tests {
         );
         let moved = block_after(window, "function googleLoginMoved(");
         assert!(
-            moved.contains("paintGoogleAccount();")
-                && !moved.contains("antigravity"),
+            moved.contains("paintGoogleAccount();") && !moved.contains("antigravity"),
             "a Google login change for zo should repaint the Google card without polling Antigravity:\n{moved}"
         );
         // Google's desktop OAuth refuses embedded user agents, so the consent

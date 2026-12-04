@@ -2786,7 +2786,8 @@ pub(super) fn antigravity_account_usage_report(
     let config_root = state.config_root();
     let local_data_root = state.local_data_root();
     let now_ms = epoch_ms_now();
-    let (mut plan, mut accounts) = compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
+    let (mut plan, mut accounts) =
+        compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
 
     if usage_enabled
         && mode == zerocode_core::account_autoswitch::AutoSwitchMode::Auto
@@ -2834,7 +2835,10 @@ pub(super) fn apply_antigravity_account_switch(
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((now_ms, to));
     remember_antigravity_pick(local_data_root, None);
     clear_antigravity_usage_cache(local_data_root);
-    Ok(antigravity_account_usage_report(state, settings.antigravity_usage_enabled))
+    Ok(antigravity_account_usage_report(
+        state,
+        settings.antigravity_usage_enabled,
+    ))
 }
 
 /* ---- CI checks --------------------------------------------------------------

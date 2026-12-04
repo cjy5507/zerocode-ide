@@ -298,7 +298,11 @@ pub fn encode_keychain_value(contents: &str) -> Result<String, &'static str> {
 #[must_use]
 pub fn read_google_identity_claims(claims: &serde_json::Value) -> Option<GoogleIdentityClaims> {
     let subject = tidy(claims.get("sub").and_then(serde_json::Value::as_str))?;
-    let email = if claims.get("email_verified").and_then(serde_json::Value::as_bool) == Some(true) {
+    let email = if claims
+        .get("email_verified")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
         tidy(claims.get("email").and_then(serde_json::Value::as_str))
     } else {
         None
@@ -306,7 +310,9 @@ pub fn read_google_identity_claims(claims: &serde_json::Value) -> Option<GoogleI
     Some(GoogleIdentityClaims { subject, email })
 }
 
-fn read_identity_from_id_token(id_token: Option<&serde_json::Value>) -> Option<GoogleIdentityClaims> {
+fn read_identity_from_id_token(
+    id_token: Option<&serde_json::Value>,
+) -> Option<GoogleIdentityClaims> {
     let token = id_token?.as_str()?;
     let mut parts = token.split('.');
     let _header = parts.next()?;
@@ -333,17 +339,24 @@ fn read_expiry_ms(expiry: Option<&serde_json::Value>) -> Option<i64> {
 }
 
 /// Parse `agy`'s stored credential JSON (both wrapped `StoredToken` and legacy flat shapes).
-pub fn parse_native_credential(contents: &str) -> Result<ParsedAntigravityCredential, &'static str> {
+pub fn parse_native_credential(
+    contents: &str,
+) -> Result<ParsedAntigravityCredential, &'static str> {
     if contents.len() > MAX_CREDENTIAL_BYTES {
         return Err("Antigravity credentials exceed the size limit.");
     }
-    let value: serde_json::Value =
-        serde_json::from_str(contents).map_err(|_| "Antigravity credentials could not be parsed.")?;
+    let value: serde_json::Value = serde_json::from_str(contents)
+        .map_err(|_| "Antigravity credentials could not be parsed.")?;
     let Some(obj) = value.as_object() else {
         return Err("Antigravity credentials could not be parsed.");
     };
     let legacy = !obj.contains_key("token") && !obj.contains_key("auth_method");
-    let token_val = if legacy { &value } else { obj.get("token").ok_or("Antigravity credentials could not be parsed.")? };
+    let token_val = if legacy {
+        &value
+    } else {
+        obj.get("token")
+            .ok_or("Antigravity credentials could not be parsed.")?
+    };
     let auth_method = match obj.get("auth_method") {
         None => String::new(),
         Some(v) => v
@@ -351,8 +364,12 @@ pub fn parse_native_credential(contents: &str) -> Result<ParsedAntigravityCreden
             .ok_or("Antigravity credentials could not be parsed.")?
             .to_string(),
     };
-    let access_token = tidy(token_val.get("access_token").and_then(serde_json::Value::as_str))
-        .ok_or("Antigravity credentials do not include an access token.")?;
+    let access_token = tidy(
+        token_val
+            .get("access_token")
+            .and_then(serde_json::Value::as_str),
+    )
+    .ok_or("Antigravity credentials do not include an access token.")?;
     let refresh_token = tidy(
         token_val
             .get("refresh_token")
@@ -375,7 +392,10 @@ pub fn parse_native_credential(contents: &str) -> Result<ParsedAntigravityCreden
 
 /// Parse `/usr/bin/security find-generic-password` attribute output (without `-w`).
 #[must_use]
-pub fn parse_macos_keychain_attributes(stdout: &str, started_at_ms: i64) -> Option<KeychainRevision> {
+pub fn parse_macos_keychain_attributes(
+    stdout: &str,
+    started_at_ms: i64,
+) -> Option<KeychainRevision> {
     if stdout.trim().is_empty() {
         return None;
     }
@@ -385,7 +405,9 @@ pub fn parse_macos_keychain_attributes(stdout: &str, started_at_ms: i64) -> Opti
     let settled = started_at_ms >= stable_from_ms;
     let keychain_path = stdout.lines().find_map(|line| {
         let rest = line.trim().strip_prefix("keychain:")?.trim();
-        rest.strip_prefix('"')?.strip_suffix('"').map(str::to_string)
+        rest.strip_prefix('"')?
+            .strip_suffix('"')
+            .map(str::to_string)
     });
     let fingerprint = format!("{:x}", Sha256::digest(stdout.as_bytes()));
     Some(KeychainRevision {
@@ -688,7 +710,8 @@ pub fn stderr_shows_interactive_sign_in(stderr: &str) -> bool {
 #[must_use]
 pub fn extract_agy_login_url(line: &str) -> Option<String> {
     for token in line.split_whitespace() {
-        let candidate = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ','));
+        let candidate =
+            token.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ','));
         if candidate.starts_with("https://accounts.google.com/")
             && let Ok(parsed) = url::Url::parse(candidate)
             && parsed.host_str() == Some("accounts.google.com")
@@ -754,7 +777,12 @@ mod tests {
 
     #[test]
     fn native_credential_parser_handles_wrapped_legacy_and_zero_expiry() {
-        let jwt = sample_jwt("https://accounts.google.com", "sub-1", "user@example.com", true);
+        let jwt = sample_jwt(
+            "https://accounts.google.com",
+            "sub-1",
+            "user@example.com",
+            true,
+        );
         let wrapped = serde_json::json!({
             "auth_method": "oauth-personal",
             "token": {
@@ -821,7 +849,10 @@ debug noise line
 
     #[test]
     fn version_and_turn_evidence_guards_work() {
-        assert_eq!(parse_cli_version("agy version 1.5.23"), Some("1.5.23".to_string()));
+        assert_eq!(
+            parse_cli_version("agy version 1.5.23"),
+            Some("1.5.23".to_string())
+        );
         assert!(version_at_least("1.5.23", MIN_USAGE_VERSION));
         assert!(version_at_least("1.5.22", USAGE_SUBCOMMAND_VERSION));
         assert!(!version_at_least("1.5.21", USAGE_SUBCOMMAND_VERSION));
@@ -833,13 +864,20 @@ debug noise line
 
     #[test]
     fn login_url_and_answer_extractors_accept_url_or_code() {
-        let url = extract_agy_login_url("Open https://accounts.google.com/o/oauth2/v2/auth?client_id=abc to sign in").unwrap();
+        let url = extract_agy_login_url(
+            "Open https://accounts.google.com/o/oauth2/v2/auth?client_id=abc to sign in",
+        )
+        .unwrap();
         assert!(url.starts_with("https://accounts.google.com/o/oauth2/v2/auth"));
         assert_eq!(
-            extract_agy_login_answer("http://localhost:51121/oauth-callback?code=4/abc&state=xyz").as_deref(),
+            extract_agy_login_answer("http://localhost:51121/oauth-callback?code=4/abc&state=xyz")
+                .as_deref(),
             Some("http://localhost:51121/oauth-callback?code=4/abc&state=xyz")
         );
-        assert_eq!(extract_agy_login_answer("  4/raw-code  ").as_deref(), Some("4/raw-code"));
+        assert_eq!(
+            extract_agy_login_answer("  4/raw-code  ").as_deref(),
+            Some("4/raw-code")
+        );
         assert_eq!(extract_agy_login_answer("   "), None);
     }
 }

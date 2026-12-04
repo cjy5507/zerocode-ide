@@ -66,10 +66,7 @@ mod tests {
     fn short_profile_id_truncates_and_disambiguates_against_peers() {
         assert_eq!(short_profile_id("short", &[]), "short");
         assert_eq!(short_profile_id("ag-12345678", &[]), "a…5678");
-        assert_eq!(
-            short_profile_id("ag-12345678", &["ag-99995678"]),
-            "a…45678"
-        );
+        assert_eq!(short_profile_id("ag-12345678", &["ag-99995678"]), "a…45678");
     }
 
     #[test]

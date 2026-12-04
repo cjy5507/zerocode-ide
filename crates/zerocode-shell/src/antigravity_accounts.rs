@@ -16,23 +16,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use zeroize::Zeroizing;
+#[cfg(all(any(target_os = "macos", target_os = "linux", windows), not(test)))]
+use zerocode_core::antigravity_account::encode_keychain_value;
 use zerocode_core::antigravity_account::{
     AntigravityAccount, AntigravityAccountStore, KeychainRevision, ParsedAntigravityCredential,
     VerifiedAntigravityLogin, decode_keychain_value, duplicate_of, extract_agy_login_answer,
     extract_agy_login_url, parse_native_credential, read_google_identity_claims,
 };
 #[cfg(all(target_os = "macos", not(test)))]
-use zerocode_core::antigravity_account::{
-    MAX_CREDENTIAL_BYTES, parse_macos_keychain_attributes,
-};
-#[cfg(all(
-    any(target_os = "macos", target_os = "linux", windows),
-    not(test)
-))]
-use zerocode_core::antigravity_account::encode_keychain_value;
+use zerocode_core::antigravity_account::{MAX_CREDENTIAL_BYTES, parse_macos_keychain_attributes};
 use zerocode_core::held_file_lock::HeldFileLock;
 use zerocode_core::provider_profile::{ProfileIsolation, ProfileSummary};
+use zeroize::Zeroizing;
 
 use crate::credential_store::VerifiedSecretStore;
 use crate::{durable_file, hooks, shell_path, usage_http};
@@ -289,10 +284,18 @@ mod macos_slot {
             if crate::credential_store_policy::disabled() {
                 return token_file_path()
                     .and_then(|p| read_token_file(&p).ok().flatten())
-                    .map_or(AgyCredentialPresence::Absent, |_| AgyCredentialPresence::Present);
+                    .map_or(AgyCredentialPresence::Absent, |_| {
+                        AgyCredentialPresence::Present
+                    });
             }
             let Ok(run) = run_security(
-                &["find-generic-password", "-s", NATIVE_SERVICE, "-a", NATIVE_ACCOUNT],
+                &[
+                    "find-generic-password",
+                    "-s",
+                    NATIVE_SERVICE,
+                    "-a",
+                    NATIVE_ACCOUNT,
+                ],
                 None,
                 ATTRIBUTE_READ_TIMEOUT,
             ) else {
@@ -304,13 +307,15 @@ mod macos_slot {
             if run.code == Some(44) {
                 return token_file_path()
                     .and_then(|p| read_token_file(&p).ok().flatten())
-                    .map_or(AgyCredentialPresence::Absent, |_| AgyCredentialPresence::Present);
+                    .map_or(AgyCredentialPresence::Absent, |_| {
+                        AgyCredentialPresence::Present
+                    });
             }
             if run.code != Some(0) || run.stdout.trim().is_empty() {
                 return AgyCredentialPresence::Locked;
             }
-            let path = parse_macos_keychain_attributes(&run.stdout, 0)
-                .and_then(|rev| rev.keychain_path);
+            let path =
+                parse_macos_keychain_attributes(&run.stdout, 0).and_then(|rev| rev.keychain_path);
             if keychain_unlocked(path.as_deref()) {
                 AgyCredentialPresence::Present
             } else {
@@ -328,7 +333,13 @@ mod macos_slot {
         {
             let started_at_ms = crate::usage_runtime::epoch_ms_now();
             let run = run_security(
-                &["find-generic-password", "-s", NATIVE_SERVICE, "-a", NATIVE_ACCOUNT],
+                &[
+                    "find-generic-password",
+                    "-s",
+                    NATIVE_SERVICE,
+                    "-a",
+                    NATIVE_ACCOUNT,
+                ],
                 None,
                 ATTRIBUTE_READ_TIMEOUT,
             )?;
@@ -390,7 +401,9 @@ mod macos_slot {
                 "add-generic-password -U -s \"{NATIVE_SERVICE}\" -a \"{NATIVE_ACCOUNT}\" -w {encoded}\n"
             );
             if line.len() > 4096 {
-                return Err("Antigravity 자격 증명이 macOS security 명령 제한을 넘었습니다.".to_string());
+                return Err(
+                    "Antigravity 자격 증명이 macOS security 명령 제한을 넘었습니다.".to_string(),
+                );
             }
             let run = run_security(&["-i"], Some(&line), SECRET_PROMPT_TIMEOUT)?;
             if run.code != Some(0) || run.timed_out {
@@ -411,9 +424,15 @@ mod linux_slot {
 
     #[cfg(not(test))]
     fn uses_file_store() -> bool {
-        ["SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION", "WSL_DISTRO_NAME", "WSL_INTEROP"]
-            .iter()
-            .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+        [
+            "SSH_TTY",
+            "SSH_CLIENT",
+            "SSH_CONNECTION",
+            "WSL_DISTRO_NAME",
+            "WSL_INTEROP",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
             || std::env::var("DBUS_SESSION_BUS_ADDRESS")
                 .map(|v| v.is_empty() || v == "none:" || v == "disabled:")
                 .unwrap_or(true)
@@ -426,10 +445,18 @@ mod linux_slot {
             if uses_file_store() {
                 return token_file_path()
                     .and_then(|p| read_token_file(&p).ok().flatten())
-                    .map_or(AgyCredentialPresence::Absent, |_| AgyCredentialPresence::Present);
+                    .map_or(AgyCredentialPresence::Absent, |_| {
+                        AgyCredentialPresence::Present
+                    });
             }
             let out = crate::proc::quiet_command("secret-tool")
-                .args(["lookup", "service", NATIVE_SERVICE, "account", NATIVE_ACCOUNT])
+                .args([
+                    "lookup",
+                    "service",
+                    NATIVE_SERVICE,
+                    "account",
+                    NATIVE_ACCOUNT,
+                ])
                 .output();
             match out {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => token_file_path()
@@ -442,7 +469,9 @@ mod linux_slot {
                 }
                 _ => token_file_path()
                     .and_then(|p| read_token_file(&p).ok().flatten())
-                    .map_or(AgyCredentialPresence::Absent, |_| AgyCredentialPresence::Present),
+                    .map_or(AgyCredentialPresence::Absent, |_| {
+                        AgyCredentialPresence::Present
+                    }),
             }
         }
         #[cfg(test)]
@@ -459,7 +488,13 @@ mod linux_slot {
                 };
             }
             let out = crate::proc::quiet_command("secret-tool")
-                .args(["lookup", "service", NATIVE_SERVICE, "account", NATIVE_ACCOUNT])
+                .args([
+                    "lookup",
+                    "service",
+                    NATIVE_SERVICE,
+                    "account",
+                    NATIVE_ACCOUNT,
+                ])
                 .output();
             if let Ok(out) = out
                 && out.status.success()
@@ -485,8 +520,8 @@ mod linux_slot {
         #[cfg(not(test))]
         {
             if uses_file_store() {
-                let path = token_file_path()
-                    .ok_or_else(|| "홈 폴더를 찾지 못했습니다".to_string())?;
+                let path =
+                    token_file_path().ok_or_else(|| "홈 폴더를 찾지 못했습니다".to_string())?;
                 return write_token_file(&path, contents);
             }
             use std::process::Stdio;
@@ -532,8 +567,8 @@ mod windows_slot {
     #[cfg(not(test))]
     fn cred_entry() -> Result<keyring_core::Entry, String> {
         use keyring_core::api::CredentialStoreApi as _;
-        let store = windows_native_keyring_store::Store::new()
-            .map_err(|error| error.to_string())?;
+        let store =
+            windows_native_keyring_store::Store::new().map_err(|error| error.to_string())?;
         let target = format!("{NATIVE_SERVICE}:{NATIVE_ACCOUNT}");
         let modifiers = std::collections::HashMap::from([("target", target.as_str())]);
         store
@@ -551,7 +586,9 @@ mod windows_slot {
             }
             token_file_path()
                 .and_then(|p| read_token_file(&p).ok().flatten())
-                .map_or(AgyCredentialPresence::Absent, |_| AgyCredentialPresence::Present)
+                .map_or(AgyCredentialPresence::Absent, |_| {
+                    AgyCredentialPresence::Present
+                })
         }
         #[cfg(test)]
         AgyCredentialPresence::Absent
@@ -732,7 +769,10 @@ fn matching_saved_account(
         .map(|account| account.id.clone())
 }
 
-fn fetch_userinfo_email(access_token: &str, now_ms: i64) -> Result<(Option<String>, Option<String>), String> {
+fn fetch_userinfo_email(
+    access_token: &str,
+    now_ms: i64,
+) -> Result<(Option<String>, Option<String>), String> {
     let bearer = format!("Bearer {access_token}");
     let body = usage_http::get_json(USERINFO_URL, &[("Authorization", &bearer)], now_ms)
         .map_err(|failure| format!("Google 사용자 정보를 읽지 못했습니다 ({})", failure.message))?;
@@ -778,8 +818,7 @@ fn verified_login_matches(
     verified: &VerifiedAntigravityLogin,
     revision: &KeychainRevision,
 ) -> bool {
-    verified.fingerprint == revision.fingerprint
-        && verified.created_at == revision.created_at
+    verified.fingerprint == revision.fingerprint && verified.created_at == revision.created_at
 }
 
 pub(crate) fn active_account(store: &AntigravityAccountStore) -> Option<&AntigravityAccount> {
@@ -969,11 +1008,18 @@ pub(crate) fn save_current_with(
         .map(|account| account.id.clone());
         let account_id = existing_id.unwrap_or_else(new_account_id);
         vault
-            .write(&account_id, Zeroizing::new(resolved.parsed.contents.clone()))
-            .map_err(|error| format!("보안 저장소에 Antigravity 계정을 저장하지 못했습니다 ({error:?})."))?;
+            .write(
+                &account_id,
+                Zeroizing::new(resolved.parsed.contents.clone()),
+            )
+            .map_err(|error| {
+                format!("보안 저장소에 Antigravity 계정을 저장하지 못했습니다 ({error:?}).")
+            })?;
 
-        let saved_account = if let Some(account) =
-            store.accounts.iter_mut().find(|account| account.id == account_id)
+        let saved_account = if let Some(account) = store
+            .accounts
+            .iter_mut()
+            .find(|account| account.id == account_id)
         {
             if resolved.email.is_some() {
                 account.email = resolved.email.clone();
@@ -1050,9 +1096,9 @@ pub(crate) fn select_account_with(
         .find(|account| account.id == id)
         .cloned()
         .ok_or_else(|| format!("저장된 Antigravity 계정 `{id}`를 찾을 수 없습니다."))?;
-    let secret = vault
-        .read(id)
-        .map_err(|error| format!("보안 저장소에서 `{id}` 자격 증명을 읽지 못했습니다 ({error:?})."))?;
+    let secret = vault.read(id).map_err(|error| {
+        format!("보안 저장소에서 `{id}` 자격 증명을 읽지 못했습니다 ({error:?}).")
+    })?;
     let parsed = parse_native_credential(&secret).map_err(str::to_string)?;
     slot.write_secret(&secret)?;
     let revision = settled_revision(slot);
@@ -1089,7 +1135,9 @@ pub(crate) fn remove_account_with(
         let before = store.accounts.len();
         store.accounts.retain(|account| account.id != id);
         if store.accounts.len() == before {
-            return Err(format!("저장된 Antigravity 계정 `{id}`를 찾을 수 없습니다."));
+            return Err(format!(
+                "저장된 Antigravity 계정 `{id}`를 찾을 수 없습니다."
+            ));
         }
         if store.selection.selected_account_id.as_deref() == Some(id) {
             store.selection.selected_account_id = None;
@@ -1360,7 +1408,10 @@ pub(crate) fn start_login(
     Ok(login_status())
 }
 
-pub(crate) fn complete_login(flow_id: &str, pasted: &str) -> Result<AntigravityLoginStatus, String> {
+pub(crate) fn complete_login(
+    flow_id: &str,
+    pasted: &str,
+) -> Result<AntigravityLoginStatus, String> {
     let answer = extract_agy_login_answer(pasted).ok_or_else(|| {
         "Google 로그인 후 받은 인증 코드 또는 리다이렉트 URL을 붙여넣으세요.".to_string()
     })?;
@@ -1421,7 +1472,11 @@ mod tests {
     }
 
     struct FakeNativeSlot {
-        state: Mutex<(AgyCredentialPresence, Option<String>, Option<KeychainRevision>)>,
+        state: Mutex<(
+            AgyCredentialPresence,
+            Option<String>,
+            Option<KeychainRevision>,
+        )>,
         /// A write leaves the entry unsettled until it has been read once (macOS `mdat` is 1 s).
         lagging: bool,
     }
@@ -1527,11 +1582,7 @@ mod tests {
 
         // Select A back -> native slot receives A's payload.
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
-        assert!(slot
-            .read_secret()
-            .unwrap()
-            .unwrap()
-            .contains("tok-a"));
+        assert!(slot.read_secret().unwrap().unwrap().contains("tok-a"));
 
         let report = build_report_with(dir.path(), &slot, true, false, "ask");
         assert_eq!(report.accounts.len(), 2);
@@ -1565,10 +1616,12 @@ mod tests {
         let mem = Arc::new(MemorySecretStore::default());
         let vault = vault_with_store(mem);
         let slot = FakeNativeSlot::new(Some(&credential_json("tok-1", "ref-1")));
-        let lookup = |_: &str, _: i64| Ok((Some("sub-same".into()), Some("same@example.com".into())));
+        let lookup =
+            |_: &str, _: i64| Ok((Some("sub-same".into()), Some("same@example.com".into())));
 
         let first = save_current_with(dir.path(), &slot, &vault, 1000, &lookup).unwrap();
-        slot.write_secret(&credential_json("tok-2", "ref-2")).unwrap();
+        slot.write_secret(&credential_json("tok-2", "ref-2"))
+            .unwrap();
         let second = save_current_with(dir.path(), &slot, &vault, 2000, &lookup).unwrap();
 
         assert_eq!(first.id, second.id);
@@ -1584,7 +1637,10 @@ mod tests {
         let payload = credential_json("tok-file", "ref-file");
         write_token_file(&path, &payload).unwrap();
         assert_eq!(
-            read_token_file(&path).unwrap().as_deref().map(String::as_str),
+            read_token_file(&path)
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
             Some(payload.as_str())
         );
     }

@@ -2810,7 +2810,8 @@ impl Default for SettingsDocument {
             claude_remote_control: zerocode_core::remote_control::ClaudeRemoteControl::default(),
             claude_autoswitch_mode: zerocode_core::account_autoswitch::AutoSwitchMode::default(),
             antigravity_usage_enabled: false,
-            antigravity_autoswitch_mode: zerocode_core::account_autoswitch::AutoSwitchMode::default(),
+            antigravity_autoswitch_mode: zerocode_core::account_autoswitch::AutoSwitchMode::default(
+            ),
             harness: crate::harness_settings::HarnessSettings::default(),
             worktree_prefs: WorktreePrefs::default(),
             notifications: NotificationPrefs::default(),

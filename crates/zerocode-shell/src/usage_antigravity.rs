@@ -289,8 +289,7 @@ pub(crate) fn scan_with(
             return answer(
                 "error",
                 Some(
-                    "시스템 키체인이 잠겨 있어 Antigravity 사용량을 읽을 수 없습니다."
-                        .to_string(),
+                    "시스템 키체인이 잠겨 있어 Antigravity 사용량을 읽을 수 없습니다.".to_string(),
                 ),
                 Some(FailureKind::KeychainUnavailable),
                 None,
@@ -301,9 +300,7 @@ pub(crate) fn scan_with(
         AgyCredentialPresence::KeyringToolMissing => {
             return answer(
                 "unavailable",
-                Some(
-                    "secret-tool이 없어 Antigravity 자격 증명을 확인할 수 없습니다.".to_string(),
-                ),
+                Some("secret-tool이 없어 Antigravity 자격 증명을 확인할 수 없습니다.".to_string()),
                 Some(FailureKind::KeychainUnavailable),
                 None,
                 now,

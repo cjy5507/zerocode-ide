@@ -722,13 +722,14 @@ pub fn has_room_for(
     gauges: &[AccountGauge],
     now_ms: i64,
 ) -> bool {
-    gauges.iter().find(|gauge| gauge.id == landing).is_some_and(
-        |gauge| {
+    gauges
+        .iter()
+        .find(|gauge| gauge.id == landing)
+        .is_some_and(|gauge| {
             fitness_with(&CLAUDE_ACCOUNT_AUTOSWITCH, gauge, pane_model, now_ms)
                 .unfit
                 .is_none()
-        },
-    )
+        })
 }
 
 /// Every account's fitness under `policy` for the default (every window).
@@ -1606,21 +1607,9 @@ mod tests {
     #[test]
     fn antigravity_policy_switches_by_room_without_org_preference() {
         let gauges = [
-            gauge(
-                "agy-a",
-                "",
-                &[("session", 95, HOUR), ("weekly", 50, DAYS6)],
-            ),
-            gauge(
-                "agy-b",
-                "",
-                &[("session", 35, HOUR), ("weekly", 45, DAYS6)],
-            ),
-            gauge(
-                "agy-c",
-                "",
-                &[("session", 10, HOUR), ("weekly", 20, DAYS6)],
-            ),
+            gauge("agy-a", "", &[("session", 95, HOUR), ("weekly", 50, DAYS6)]),
+            gauge("agy-b", "", &[("session", 35, HOUR), ("weekly", 45, DAYS6)]),
+            gauge("agy-c", "", &[("session", 10, HOUR), ("weekly", 20, DAYS6)]),
         ];
         assert_eq!(
             decide_with(&ANTIGRAVITY_ACCOUNT_AUTOSWITCH, &ask("agy-a", &gauges)),
