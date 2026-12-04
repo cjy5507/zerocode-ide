@@ -355,8 +355,8 @@ export async function testPaneConversation(browser, origin, ok) {
       return {
         floats: style?.position === "absolute",
         inset: style ? [style.bottom, style.left, style.right].join(",") : "",
-        // Its left inset starts past the turn rail (t-22100).
-        wantInset: [read("--chat-dock-inset"), `${parseFloat(read("--chat-turn-rail-w")) + parseFloat(read("--chat-dock-inset"))}px`, read("--chat-dock-inset")].join(","),
+        // Its right inset clears the turn rail on the right (t-22100).
+        wantInset: [read("--chat-dock-inset"), read("--chat-dock-inset"), `${parseFloat(read("--chat-turn-rail-w")) + parseFloat(read("--chat-dock-inset"))}px`].join(","),
         measure: style?.maxWidth ?? "",
         wantMeasure: read("--chat-dock-max"),
         // The composer is the dock's last child: the state line stands joined over it (t-81525 C1).
@@ -768,6 +768,177 @@ export async function testPaneRewind(browser, origin, ok) {
   }
 }
 
+/* Option B regressions: universal terminal toggle (plain zsh/bash + hookless
+ * CLIs), helperPageFollowed + adaptive cadence + visibility pause, PaneChatState
+ * FSM transitions, liveTurnsEqual diffing, and 420x800 narrow layout. */
+export async function testUniversalChatAndNarrow(browser, origin, ok) {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const shellToggle = await page.evaluate(async () => {
+      const turns = [
+        { role: "user", text: "git status" },
+        { role: "assistant", text: "On branch main\nnothing to commit" },
+      ];
+      let polls = 0;
+      window.__ANSWER__.pane_log = (args) => {
+        polls += 1;
+        return { found: true, next: args.after ? args.after : 1, turns: args.after ? [] : turns, live_turns: [] };
+      };
+      const term = await openTermTab({ placement: "tab" });
+      await window.__PAINTED__();
+      const tab = tabOfTerm(term);
+      const toggle = el("view-toggle");
+      const before = {
+        toggleHidden: toggle.hidden,
+        inTitlebar: document.querySelector("#view-toggle-home")?.contains(toggle) === true,
+        paneHeadHidden: !document.querySelector(`.pane-slot[data-term="${term}"]`)?.closest(".panes")?.querySelector(":scope > .pane-head:not([hidden])"),
+        activeTermMatch: activeTerm() === term,
+        activeAgentMatch: activeAgentTerm() === null,
+      };
+      el("view-toggle-chat").click();
+      await window.__PAINTED__();
+      await new Promise((r) => setTimeout(r, 80));
+      const chat = document.querySelector(`.pane-slot[data-term="${term}"] .pane-chat`);
+      const mark = chat?.querySelector(".chat-head .worker-mark");
+      const inChat = {
+        on: paneChatOn(term),
+        chatShown: Boolean(chat) && !chat.hidden,
+        toggleInChatHead: Boolean(chat?.querySelector(".chat-head-pane")?.contains(toggle)),
+        markAria: mark?.getAttribute("aria-label") ?? "",
+        rows: chat?.querySelectorAll(".helper-turn").length ?? 0,
+        followedVisible: helperPageFollowed(activeHelperPage()),
+        pollsCount: polls,
+      };
+      // Hookless agent (e.g. antigravity) without hookStates also stays followed when visible,
+      // pauses when hidden, and backs off after 4 quiet polls.
+      paneAgents.set(term, "antigravity");
+      const helper = paneChats.get(term).run.helper;
+      for (let i = 0; i < 4; i += 1) await pollHelperPages({ fromClock: true });
+      const backedOff = helper.quietPolls >= 4 && helper.nextPollAt > Date.now();
+      const pollsBeforeSkip = polls;
+      await pollHelperPages({ fromClock: true });
+      const skippedWhileQuiet = polls === pollsBeforeSkip;
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+      const followedHidden = helperPageFollowed(activeHelperPage());
+      delete document.hidden;
+      // Hooked idle agent still does not poll at rest.
+      hookStates.set(term, "idle");
+      const hookedIdleFollowed = helperPageFollowed(activeHelperPage());
+      hookStates.delete(term);
+      paneAgents.delete(term);
+      // Back to terminal
+      el("view-toggle-term").click();
+      await window.__PAINTED__();
+      const back = {
+        on: paneChatOn(term),
+        inTitlebar: document.querySelector("#view-toggle-home")?.contains(toggle) === true,
+        paneHeadHidden: !document.querySelector(`.pane-slot[data-term="${term}"]`)?.closest(".panes")?.querySelector(":scope > .pane-head:not([hidden])"),
+      };
+      return { before, inChat, backedOff, skippedWhileQuiet, followedHidden, hookedIdleFollowed, back };
+    });
+    ok(
+      "Option B: plain shell exposes view toggle without agent pane-head and switches cleanly to chat and back",
+      !shellToggle.before.toggleHidden && shellToggle.before.inTitlebar && shellToggle.before.paneHeadHidden &&
+        shellToggle.before.activeTermMatch && shellToggle.before.activeAgentMatch &&
+        shellToggle.inChat.on && shellToggle.inChat.chatShown && shellToggle.inChat.toggleInChatHead &&
+        shellToggle.inChat.markAria !== "" && shellToggle.inChat.rows === 2 &&
+        !shellToggle.back.on && shellToggle.back.inTitlebar && shellToggle.back.paneHeadHidden,
+      JSON.stringify(shellToggle),
+    );
+    ok(
+      "Option B: hookless agents and plain terminals follow while visible, pause when hidden, and back off when quiet while hooked idle rests",
+      shellToggle.inChat.followedVisible && shellToggle.backedOff && shellToggle.skippedWhileQuiet &&
+        !shellToggle.followedHidden && !shellToggle.hookedIdleFollowed,
+      JSON.stringify(shellToggle),
+    );
+
+    const fsmAndDiff = await page.evaluate(() => {
+      const s = new PaneChatState();
+      s.showChat();
+      const afterChat = [s.on, s.stood, s.arriving];
+      s.markPendingWire();
+      const afterPending = [s.pendingWire, s.handing];
+      s.beginHandover(1000);
+      s.markExitTyped();
+      const whileExit = [s.handing, s.exitTyped, s.pendingWire];
+      s.endHandover(false);
+      const afterExitStall = [s.handing, s.exitTyped];
+      s.beginHandover(2000);
+      s.refuseHandover({ reason: "busy", stays: true });
+      s.endHandover(false);
+      const afterRefuse = [s.handing, s.wireRefusal, s.wireStays];
+      s.showTerminal();
+      const afterTerm = [s.on, s.stood, s.wireRefusal, s.wireStays, s.exitTyped];
+
+      const a = [{ seq: 1, role: "assistant", text: "hi", tool: { call_id: "c1", name: "Bash", input: "ls" } }];
+      const b = [{ seq: 1, role: "assistant", text: "hi", tool: { call_id: "c1", name: "Bash", input: "ls" } }];
+      const c = [{ seq: 1, role: "assistant", text: "hi!", tool: { call_id: "c1", name: "Bash", input: "ls" } }];
+      return {
+        afterChat, afterPending, whileExit, afterExitStall, afterRefuse, afterTerm,
+        eqSame: liveTurnsEqual(a, b),
+        eqDiff: liveTurnsEqual(a, c),
+      };
+    });
+    ok(
+      "Option B: PaneChatState FSM transitions and liveTurnsEqual structural diffing stay consistent",
+      JSON.stringify(fsmAndDiff.afterChat) === '[true,true,"chat"]' &&
+        JSON.stringify(fsmAndDiff.afterPending) === "[true,false]" &&
+        JSON.stringify(fsmAndDiff.whileExit) === "[true,true,false]" &&
+        JSON.stringify(fsmAndDiff.afterExitStall) === "[false,true]" &&
+        JSON.stringify(fsmAndDiff.afterRefuse) === '[false,"busy",true]' &&
+        JSON.stringify(fsmAndDiff.afterTerm) === "[false,true,null,false,false]" &&
+        fsmAndDiff.eqSame && !fsmAndDiff.eqDiff,
+      JSON.stringify(fsmAndDiff),
+    );
+
+    // 420x800 narrow layout with both sidebars open and long chat title
+    await page.setViewportSize({ width: 420, height: 800 });
+    const narrow = await page.evaluate(async () => {
+      folded.sidebar = false;
+      folded.aside = false;
+      if (typeof applyPanelFolds === "function") applyPanelFolds();
+      const term = await openTermTab({ placement: "tab" });
+      const tab = tabOfTerm(term);
+      tab.paneNames = { ...(tab.paneNames ?? {}), [term]: "통합 터미널 세션 1" };
+      paneAgents.set(term, "devin");
+      window.__ANSWER__.pane_log = () => ({
+        found: true, next: 2,
+        turns: [{ role: "user", text: "좁은 화면 확인" }, { role: "assistant", text: "정상 동작합니다." }],
+        live_turns: [],
+      });
+      await setPaneChat(term, true, { wire: false });
+      await pollHelperPages();
+      await window.__PAINTED__();
+      await window.__PAINTED__();
+      const stage = document.querySelector(".stage")?.getBoundingClientRect();
+      const chat = document.querySelector(`.pane-slot[data-term="${term}"] .pane-chat`);
+      const name = chat?.querySelector(".chat-head .worker-name");
+      const nameBox = name?.getBoundingClientRect();
+      const threads = document.querySelector(".threads")?.getBoundingClientRect();
+      const files = document.querySelector(".files")?.getBoundingClientRect();
+      return {
+        stageH: Math.round(stage?.height ?? 0),
+        viewportH: window.innerHeight,
+        threadsH: Math.round(threads?.height ?? 0),
+        filesH: Math.round(files?.height ?? 0),
+        nameW: Math.round(nameBox?.width ?? 0),
+        nameText: name?.textContent ?? "",
+        overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    });
+    ok(
+      "Option B: 420x800 narrow split preserves >=50% vertical conversation height and readable chat-head title",
+      narrow.stageH >= narrow.viewportH * 0.5 && narrow.nameW >= 60 &&
+        narrow.nameText.includes("통합 터미널") && narrow.overflowX <= 0,
+      JSON.stringify(narrow),
+    );
+    ok("Option B: universal chat & narrow layout raised no page errors", faults.length === 0, faults.join("\n"));
+  } finally {
+    await page.close();
+  }
+}
+
 if (import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const { files, origin } = await createWindowServer();
   const browser = await chromium.launch({ headless: true });
@@ -778,6 +949,7 @@ if (import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
       if (!pass) failed++;
     };
     await testPaneRewind(browser, origin, report);
+    await testUniversalChatAndNarrow(browser, origin, report);
     await testPaneConversation(browser, origin, (name, pass, details = "") => {
       console.log(`${pass ? "PASS" : "FAIL"} ${name}${!pass ? `\n  ${details}` : ""}`);
       if (!pass) failed++;

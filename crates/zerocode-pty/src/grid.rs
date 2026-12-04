@@ -1529,6 +1529,8 @@ pub struct TerminalGrid {
     /// sequence. [`Terminal::feed`] stops the parser here
     /// ([`Perform::terminated`]) and reads the plain text that follows itself.
     reached_ground: bool,
+    /// OSC 133 semantic zone tracker and cached heuristic fallback snapshot.
+    blocks: crate::blocks::BlockTracker,
 }
 
 impl TerminalGrid {
@@ -1598,6 +1600,7 @@ impl TerminalGrid {
             told_color_scheme: None,
             identity: DeviceIdentity::default(),
             reached_ground: false,
+            blocks: crate::blocks::BlockTracker::new(),
         }
     }
 
@@ -2456,12 +2459,14 @@ impl TerminalGrid {
     }
 
     fn mark_row(&mut self, row: usize) {
+        self.blocks.mark_heuristic_stale();
         if let Some(flag) = self.dirty_rows.get_mut(row) {
             *flag = true;
         }
     }
 
     fn mark_all_rows(&mut self) {
+        self.blocks.mark_heuristic_stale();
         self.dirty_rows.iter_mut().for_each(|row| *row = true);
     }
 
@@ -3375,6 +3380,7 @@ impl TerminalGrid {
         // is blank and has to be sent as blanks.
         self.dirty_rows.remove(0);
         self.dirty_rows.insert(bottom, true);
+        self.blocks.mark_heuristic_stale();
         if bottom + 1 == self.rows {
             // The whole screen moved, so the window can shift its own rows.
             self.scrolled_since_take += 1;
@@ -3867,6 +3873,296 @@ impl TerminalGrid {
             self.cursor_row = row.min(self.rows - 1);
             self.cursor_col = col.min(self.cols - 1);
         }
+    }
+
+    /// Monotonic sequence counter for terminal blocks (OSC 133 and heuristic).
+    #[must_use]
+    pub const fn block_seq(&self) -> u64 {
+        self.blocks.current_seq()
+    }
+
+    /// Whether any OSC 133 markers have been seen on this grid.
+    #[must_use]
+    pub const fn saw_osc133(&self) -> bool {
+        self.blocks.saw_osc133()
+    }
+
+    /// Whether any completed or active OSC 133 blocks exist on this grid.
+    #[must_use]
+    pub fn has_osc133_blocks(&self) -> bool {
+        self.blocks.has_osc133_blocks()
+    }
+
+    /// Completed OSC 133 command/output blocks in chronological order (capped
+    /// at [`crate::blocks::MAX_TERMINAL_BLOCKS`]).
+    #[must_use]
+    pub fn completed_blocks(&self) -> &VecDeque<crate::blocks::TerminalBlock> {
+        self.blocks.completed()
+    }
+
+    /// Currently running OSC 133 command block, if `133;C` has fired without a
+    /// matching `133;D` yet.
+    #[must_use]
+    pub fn active_block(&self) -> Option<crate::blocks::TerminalBlock> {
+        let active = self.blocks.active()?;
+        let output = if self.alt_screen {
+            crate::blocks::trim_terminal_chrome(
+                &self.visible_text(),
+                crate::blocks::MAX_BLOCK_OUTPUT_BYTES,
+            )
+        } else {
+            self.extract_abs_range(
+                (active.output_start_line, active.output_start_col),
+                (self.abs_cursor_line(), self.cursor_col),
+                crate::blocks::MAX_BLOCK_OUTPUT_BYTES,
+                true,
+            )
+        };
+        self.blocks.active_snapshot(output)
+    }
+
+    /// All retained completed OSC 133 blocks followed by the currently running
+    /// active block, if any.
+    #[must_use]
+    pub fn blocks(&self) -> Vec<crate::blocks::TerminalBlock> {
+        let mut out: Vec<crate::blocks::TerminalBlock> =
+            self.blocks.completed().iter().cloned().collect();
+        if let Some(active) = self.active_block() {
+            out.push(active);
+        }
+        out
+    }
+
+    /// Extract a bounded, ANSI-stripped, chrome-trimmed snapshot of recent
+    /// scrollback/visible output for CLIs or SSH sessions without OSC 133.
+    /// Returns in O(1) when the grid contents have not changed since the last
+    /// call, and only increments the monotonic block `seq` when the trimmed
+    /// output actually changes.
+    pub fn heuristic_snapshot(&mut self) -> Option<&crate::blocks::TerminalBlock> {
+        if !self.blocks.is_heuristic_stale() {
+            return self.blocks.heuristic_cached();
+        }
+        let raw = self.recent_text_for_heuristic();
+        let trimmed = crate::blocks::trim_terminal_chrome(&raw, crate::blocks::MAX_HEURISTIC_BYTES);
+        self.blocks.update_heuristic(trimmed)
+    }
+
+    /// Absolute buffer line coordinate of the current cursor row.
+    fn abs_cursor_line(&self) -> usize {
+        self.scrollback_trimmed + self.scrollback.len() + self.cursor_row
+    }
+
+    /// Handle `OSC 133 ; A|B|C|D ...` semantic shell integration markers.
+    fn handle_osc133(&mut self, params: &[&[u8]]) {
+        if self.alt_screen {
+            return;
+        }
+        let Some(kind) = params.get(1).copied() else {
+            return;
+        };
+        let kind = kind.trim_ascii();
+        let abs_line = self.abs_cursor_line();
+        let col = self.cursor_col;
+        match kind {
+            b"A" => {
+                if let Some(active) = self.blocks.active() {
+                    let output = self.extract_abs_range(
+                        (active.output_start_line, active.output_start_col),
+                        (abs_line, col),
+                        crate::blocks::MAX_BLOCK_OUTPUT_BYTES,
+                        true,
+                    );
+                    self.blocks.finish_active(output, None);
+                }
+                self.blocks.mark_prompt(abs_line, col);
+            }
+            b"B" => {
+                self.blocks.mark_input(abs_line, col);
+            }
+            b"C" => {
+                if let Some(active) = self.blocks.active() {
+                    let output = self.extract_abs_range(
+                        (active.output_start_line, active.output_start_col),
+                        (abs_line, col),
+                        crate::blocks::MAX_BLOCK_OUTPUT_BYTES,
+                        true,
+                    );
+                    self.blocks.finish_active(output, None);
+                }
+                let mut command = self
+                    .blocks
+                    .input_start()
+                    .map(|start| {
+                        self.extract_abs_range(
+                            start,
+                            (abs_line, col),
+                            crate::blocks::MAX_BLOCK_COMMAND_BYTES,
+                            false,
+                        )
+                    })
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if command.is_empty()
+                    && let Some(cmdline) = crate::blocks::parse_osc133_cmdline(params)
+                {
+                    command = cmdline;
+                }
+                self.blocks.start_output(command, abs_line, col);
+            }
+            b"D" => {
+                let exit_code = crate::blocks::parse_osc133_exit_code(params);
+                let output = self
+                    .blocks
+                    .active()
+                    .map(|active| {
+                        self.extract_abs_range(
+                            (active.output_start_line, active.output_start_col),
+                            (abs_line, col),
+                            crate::blocks::MAX_BLOCK_OUTPUT_BYTES,
+                            true,
+                        )
+                    })
+                    .unwrap_or_default();
+                self.blocks.finish_active(output, exit_code);
+            }
+            _ => {}
+        }
+    }
+
+    /// Extract unwrapped grid text between two absolute `(abs_line, col)`
+    /// coordinates, bounded to `max_bytes`.
+    fn extract_abs_range(
+        &self,
+        from: (usize, usize),
+        to: (usize, usize),
+        max_bytes: usize,
+        keep_tail: bool,
+    ) -> String {
+        let total = self.scrollback.len() + self.rows;
+        if total == 0 || from >= to {
+            return String::new();
+        }
+        let origin = self.scrollback_trimmed;
+        if to.0 < origin {
+            return String::new();
+        }
+        let from_rel = from.0.saturating_sub(origin);
+        let from_col = if from.0 < origin { 0 } else { from.1 };
+        let to_rel = to.0.saturating_sub(origin).min(total - 1);
+        let (last_rel, last_col) = if to.1 == 0 && to_rel > from_rel {
+            (to_rel - 1, usize::MAX)
+        } else {
+            (to_rel, to.1)
+        };
+        if from_rel > last_rel || (from_rel == last_rel && from_col >= last_col) {
+            return String::new();
+        }
+        let mut out = String::new();
+        for line in from_rel..=last_rel {
+            let next = line + 1;
+            let carried = if next < total && line < last_rel {
+                self.wrapped_from_previous(next)
+            } else {
+                None
+            };
+            if line > from_rel && self.wrapped_from_previous(line).is_none() {
+                let trimmed_len = out.trim_end_matches(' ').len();
+                out.truncate(trimmed_len);
+                out.push('\n');
+            }
+            let width = self.logical_width_at(line);
+            let mut start = if line == from_rel {
+                from_col.min(width)
+            } else {
+                0
+            };
+            if start > 0
+                && start < width
+                && self
+                    .logical_cell_at(line, start)
+                    .is_some_and(|cell| cell.is_continuation())
+            {
+                start -= 1;
+            }
+            let logical_end = carried.map_or(width, |k| (k as usize).min(width));
+            let end = if line == last_rel {
+                last_col.min(logical_end)
+            } else {
+                logical_end
+            };
+            for col in start..end {
+                let Some(cell) = self.logical_cell_at(line, col) else {
+                    continue;
+                };
+                if cell.is_continuation() {
+                    continue;
+                }
+                out.push(cell.ch);
+                out.extend(cell.zw.scalars());
+            }
+        }
+        let trimmed_len = out.trim_end_matches(' ').len();
+        out.truncate(trimmed_len);
+        if keep_tail {
+            crate::blocks::bound_tail(&out, max_bytes)
+        } else {
+            crate::blocks::bound_prefix(&out, max_bytes)
+        }
+    }
+
+    /// Collect up to `MAX_HEURISTIC_LINES` of recent scrollback + visible rows
+    /// (or only the live alternate screen when `alt_screen` is active).
+    fn recent_text_for_heuristic(&self) -> String {
+        if self.alt_screen {
+            let mut out = String::new();
+            let last_non_empty = (0..self.rows).rev().find(|&row| !self.line(row).is_empty());
+            let Some(last_row) = last_non_empty else {
+                return out;
+            };
+            for row in 0..=last_row {
+                if row > 0 && self.wrap.get(row).copied().flatten().is_none() {
+                    let trimmed_len = out.trim_end_matches(' ').len();
+                    out.truncate(trimmed_len);
+                    out.push('\n');
+                }
+                let carried = if row < last_row {
+                    self.wrap.get(row + 1).copied().flatten()
+                } else {
+                    None
+                };
+                let width = self.cells.get(row).map_or(0, |cells| cells.len());
+                let take = carried.map_or(width, |k| (k as usize).min(width));
+                if let Some(cells) = self.cells.get(row) {
+                    for cell in cells.iter().take(take) {
+                        if cell.is_continuation() {
+                            continue;
+                        }
+                        out.push(cell.ch);
+                        out.extend(cell.zw.scalars());
+                    }
+                }
+            }
+            let trimmed_len = out.trim_end_matches(' ').len();
+            out.truncate(trimmed_len);
+            return out;
+        }
+        let history = self.scrollback.len();
+        let last_screen = (0..self.rows).rev().find(|&row| !self.line(row).is_empty());
+        let end = match last_screen {
+            Some(row) => history + row + 1,
+            None => history,
+        };
+        if end == 0 {
+            return String::new();
+        }
+        let start = end.saturating_sub(crate::blocks::MAX_HEURISTIC_LINES);
+        self.extract_abs_range(
+            (self.scrollback_trimmed + start, 0),
+            (self.scrollback_trimmed + end - 1, usize::MAX),
+            crate::blocks::MAX_HEURISTIC_BYTES * 2,
+            true,
+        )
     }
 
     /// Does this scalar belong to the grapheme already on screen?
@@ -5230,6 +5526,10 @@ impl Perform for TerminalGrid {
                 Some(uri) => self.open_hyperlink(&uri),
                 None => self.pen.link = None,
             }
+            return;
+        }
+        if params.first() == Some(&b"133".as_slice()) {
+            self.handle_osc133(params);
             return;
         }
         if params.first() == Some(&b"7788".as_slice()) {

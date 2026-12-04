@@ -13,7 +13,7 @@ use zerocode_core::SessionKey;
 use zerocode_core::pane_transcript::{Absent, Facts, bind_remembered};
 use zerocode_core::vault::{self, AgentSource};
 
-use crate::terminal_registry::{HeldTerminal, lock_pty};
+use crate::terminal_registry::{HeldTerminal, lock_pty_within};
 
 /// The most bytes of a file the first line may take. A first line longer than
 /// this names no session id, which is the safe answer.
@@ -72,9 +72,13 @@ impl Facts for PaneFacts {
         let Some(held) = self.pane.as_ref() else {
             return Vec::new();
         };
-        let Some(pid) = lock_pty(held).pid() else {
+        let Some(pty) = lock_pty_within(held, std::time::Duration::from_millis(20)) else {
             return Vec::new();
         };
+        let Some(pid) = pty.pid() else {
+            return Vec::new();
+        };
+        drop(pty);
         open_files_of(pid)
     }
 
@@ -82,7 +86,10 @@ impl Facts for PaneFacts {
         let Some(held) = self.pane.as_ref() else {
             return Vec::new();
         };
-        let text = lock_pty(held).terminal().grid().visible_text();
+        let Some(pty) = lock_pty_within(held, std::time::Duration::from_millis(20)) else {
+            return Vec::new();
+        };
+        let text = pty.terminal().grid().visible_text();
         text.lines().map(str::to_string).collect()
     }
 
@@ -186,6 +193,9 @@ const LSOF_NAME_FIELDS: &str = "-Fn";
 /// rule falls through to the screen.
 #[cfg(target_os = "macos")]
 fn open_files_of(pid: u32) -> Vec<PathBuf> {
+    if pid == 0 {
+        return Vec::new();
+    }
     let pid = pid.to_string();
     crate::system_runtime::run_lsof(&[
         LSOF_NO_LOOKUPS,
@@ -892,5 +902,121 @@ mod tests {
         for (label, got, want) in checks {
             assert_eq!(got, want, "{label}: the answer");
         }
+    }
+
+    #[test]
+    fn tier3_cursor_base_fits_in_js_safe_integer() {
+        use crate::cmd::terminal::TIER3_CURSOR_BASE;
+        // JS Number.MAX_SAFE_INTEGER = 2^53 - 1
+        const {
+            assert!(TIER3_CURSOR_BASE + 1_000_000 < (1u64 << 53));
+        }
+    }
+
+    #[test]
+    fn pty_blocks_log_streams_osc133_completed_and_active_turns() {
+        use crate::cmd::terminal::{LogRead, TIER3_CURSOR_BASE, pty_blocks_log};
+        let mut term = zerocode_pty::Terminal::new(10, 80);
+        term.feed(
+            b"\x1b]133;A\x07% \x1b]133;B\x07git status\r\n\x1b]133;C\x07On branch main\r\n\x1b]133;D;0\x07",
+        );
+
+        let first = pty_blocks_log(term.grid_mut(), LogRead::Tail, Some("s-1"));
+        assert!(first.found);
+        assert_eq!(first.next, TIER3_CURSOR_BASE + 1);
+        assert_eq!(first.start, 0);
+        assert!(!first.folded);
+        assert!(first.live_turns.is_empty());
+        assert_eq!(first.turns.len(), 2);
+        assert_eq!(first.turns[0].turn.role, "tool");
+        assert_eq!(first.turns[0].turn.text, "Bash · git status");
+        assert_eq!(
+            first.turns[0].turn.tool.as_ref().expect("tool").kind,
+            "bash"
+        );
+        assert_eq!(first.turns[1].turn.role, "tool_result");
+        assert_eq!(first.turns[1].turn.text, "On branch main");
+        assert!(!first.turns[1].turn.tool.as_ref().expect("tool").is_error);
+
+        // Start a second command still in progress.
+        term.feed(b"\x1b]133;A\x07% \x1b]133;B\x07cargo test\r\n\x1b]133;C\x07running...\r\n");
+        let mid = pty_blocks_log(term.grid_mut(), LogRead::After(first.next), Some("s-1"));
+        assert!(mid.found);
+        assert!(mid.turns.is_empty());
+        assert_eq!(mid.next, first.next);
+        assert_eq!(mid.live_turns.len(), 2);
+        assert_eq!(mid.live_turns[0].text, "Bash · cargo test");
+        assert_eq!(mid.live_turns[1].text, "running...");
+
+        // Finish the command with non-zero exit code.
+        term.feed(b"\x1b]133;D;2\x07");
+        let done = pty_blocks_log(term.grid_mut(), LogRead::After(mid.next), Some("s-1"));
+        assert!(done.found);
+        assert!(done.live_turns.is_empty());
+        assert_eq!(done.next, TIER3_CURSOR_BASE + 2);
+        assert_eq!(done.turns.len(), 2);
+        assert!(done.turns[1].turn.tool.as_ref().expect("tool").is_error);
+        assert!(done.turns[1].turn.text.contains("exit code 2"));
+    }
+
+    #[test]
+    fn pty_blocks_log_paginates_older_osc133_blocks_with_before() {
+        use crate::cmd::terminal::{
+            LogRead, PTY_BLOCK_PAGE_LIMIT, TIER3_CURSOR_BASE, pty_blocks_log,
+        };
+        let mut term = zerocode_pty::Terminal::new(10, 80);
+        for idx in 1..=45 {
+            let chunk = format!(
+                "\x1b]133;A\x07% \x1b]133;B\x07cmd-{idx}\r\n\x1b]133;C\x07out-{idx}\r\n\x1b]133;D;0\x07"
+            );
+            term.feed(chunk.as_bytes());
+        }
+        let tail = pty_blocks_log(term.grid_mut(), LogRead::Tail, None);
+        assert!(tail.found);
+        assert!(tail.folded);
+        assert!(tail.start > TIER3_CURSOR_BASE);
+        assert_eq!(tail.next, TIER3_CURSOR_BASE + 45);
+        assert_eq!(tail.turns.len(), PTY_BLOCK_PAGE_LIMIT * 2);
+
+        let earlier = pty_blocks_log(term.grid_mut(), LogRead::Before(tail.start), None);
+        assert!(earlier.found);
+        assert!(!earlier.folded);
+        assert_eq!(earlier.start, 0);
+        assert!(earlier.more);
+        assert_eq!(earlier.next, tail.start);
+        assert_eq!(earlier.turns.len(), 10);
+        assert_eq!(earlier.turns[0].turn.text, "Bash · cmd-1");
+    }
+
+    #[test]
+    fn pty_blocks_log_heuristic_fallback_handles_non_osc133_clis_and_ssh() {
+        use crate::cmd::terminal::{LogRead, TIER3_CURSOR_BASE, pty_blocks_log};
+        let mut term = zerocode_pty::Terminal::new(10, 80);
+        // Empty screen returns not found.
+        let empty = pty_blocks_log(term.grid_mut(), LogRead::Tail, None);
+        assert!(!empty.found);
+
+        // Non-OSC-133 CLI / SSH output with ANSI + box divider chrome.
+        term.feed(b"\x1b[36m---------\x1b[0m\r\n");
+        term.feed(b"Connected to acme-host\r\n");
+        let snap1 = pty_blocks_log(term.grid_mut(), LogRead::Tail, None);
+        assert!(snap1.found);
+        assert!(snap1.turns.is_empty());
+        assert_eq!(snap1.live_turns.len(), 1);
+        assert_eq!(snap1.live_turns[0].role, "assistant");
+        assert_eq!(snap1.live_turns[0].text, "Connected to acme-host");
+        assert_eq!(snap1.next, TIER3_CURSOR_BASE + 1);
+
+        // Unchanged poll keeps exact same seq.
+        let snap2 = pty_blocks_log(term.grid_mut(), LogRead::After(snap1.next), None);
+        assert!(snap2.found);
+        assert_eq!(snap2.next, snap1.next);
+
+        // New output advances monotonic seq.
+        term.feed(b"Ready.\r\n");
+        let snap3 = pty_blocks_log(term.grid_mut(), LogRead::After(snap2.next), None);
+        assert!(snap3.found);
+        assert_eq!(snap3.next, TIER3_CURSOR_BASE + 2);
+        assert_eq!(snap3.live_turns[0].text, "Connected to acme-host\nReady.");
     }
 }

@@ -13752,6 +13752,12 @@ listen("hook:agent", (event) => {
     // stands in by default is read, never handed over (2차 B).
     if (chat?.on && chat.chosen && !chat.handing && wireRowFor(term)) void handPaneToWire(term);
   }
+  if (agent && ownAgent !== agent && paneChatOn(term)) {
+    // A plain terminal already showing Conversation View gains its agent
+    // chips and header mark as soon as the agent identifies itself.
+    paintPaneChat(term);
+    wearCatalogChips();
+  }
   // A state change in the pane the person is already looking at is seen the
   // moment it happens — without this, working in the front tab still grew an
   // unseen dot on the board behind you. One event, one moment: the read and
@@ -14645,17 +14651,12 @@ async function handPaneToWire(term) {
   const held = paneChatOf(term);
   if (held.handing) return true;
   if (isMidTurn(hookStates.get(term))) {
-    held.pendingWire = true;
+    held.state.markPendingWire();
     // The view stands already (t-54304): it says so now, not on its next paint.
     paintPaneChat(term);
     return false;
   }
-  held.pendingWire = false;
-  held.handing = true;
-  held.exitTyped = false;
-  // When it began: what is sent meanwhile is held at most `COMPOSER_HOLD_MS`
-  // from here, whatever the hand-over does (t-84670).
-  held.handingSince = Date.now();
+  held.state.beginHandover();
   let tabId = null;
   try {
     // The transcript view says the wire is taking over, and holds what is sent
@@ -14672,8 +14673,10 @@ async function handPaneToWire(term) {
     // wire is never asked, and no wire process is started only to be stopped.
     const history = await beforeHandOverDeadline(readPaneTranscript(term), deadline);
     if (history === null) {
-      held.wireRefusal = t("worker.handOverStalled", "대화 기록 읽기가 {{s}}초 안에 끝나지 않았습니다", { s: Math.round(COMPOSER_HAND_OVER_DUE_MS / 1000) });
-      held.wireStays = false;
+      held.state.refuseHandover({
+        reason: t("worker.handOverStalled", "대화 기록 읽기가 {{s}}초 안에 끝나지 않았습니다", { s: Math.round(COMPOSER_HAND_OVER_DUE_MS / 1000) }),
+        stays: false,
+      });
       return false;
     }
     tabId = await openWirePage(row.id, owner?.worktree ?? activeWorktreePath, {
@@ -14694,26 +14697,24 @@ async function handPaneToWire(term) {
       // line, and what waited goes back to the box (`returnComposerQueueToBox`).
       refused: (reason) => {
         const said = String(reason?.message ?? reason);
-        held.exitTyped = held.exitTyped || said.startsWith(WIRE_EXIT_TYPED);
+        const exitTyped = held.exitTyped || said.startsWith(WIRE_EXIT_TYPED);
         const known = WIRE_PANE_REFUSALS.find(([words]) => said.startsWith(words));
-        held.wireStays = !held.exitTyped && known?.[1] === true;
-        held.wireRefusal = held.exitTyped
-          ? null
-          : said.startsWith(WIRE_NOT_READING)
-            ? t("worker.handOverNotReading", "판의 CLI가 아직 입력을 읽지 않습니다 — 판에서 글을 한 번 보낸 뒤 「{{button}}」를 다시 누르세요", { button: t("view.conversation", "대화") })
-            : known ? known[2]() : said;
+        held.state.refuseHandover({
+          exitTyped,
+          stays: !exitTyped && known?.[1] === true,
+          reason: exitTyped
+            ? null
+            : said.startsWith(WIRE_NOT_READING)
+              ? t("worker.handOverNotReading", "판의 CLI가 아직 입력을 읽지 않습니다 — 판에서 글을 한 번 보낸 뒤 「{{button}}」를 다시 누르세요", { button: t("view.conversation", "대화") })
+              : known ? known[2]() : said,
+        });
       },
     });
     // The conversation lives on the wire's tab now: the pane's own view steps
     // down, as it never stood when the hand-over came first.
-    if (tabId !== null) {
-      held.on = false;
-      held.exitTyped = false;
-    }
     return tabId !== null;
   } finally {
-    held.handing = false;
-    held.handingSince = null;
+    held.state.endHandover(tabId !== null);
     // The pane that left during the hand-over goes now, once the wire's page
     // has taken its seat and what waited on it.
     const left = held.left;
@@ -14891,7 +14892,7 @@ listen("wire:update", (event) => {
 listen("wire:exit-typed", (event) => {
   const held = paneChats.get(event.payload?.term);
   if (!held?.handing) return;
-  held.exitTyped = true;
+  held.state.markExitTyped();
   dropComposerRelease(held.run);
   syncWorkerComposers(held.run);
 });
@@ -15093,6 +15094,150 @@ const PANE_LOG_ID = "pane";
 /* A wire session's page reads `wire_log` — the same log shape a pane's
  * transcript comes in, with the session's own state beside the turns. */
 const WIRE_LOG_ID = "wire";
+/* Explicit view & wire handover state machine for a terminal pane's
+ * conversation (`paneChats`), replacing scattered boolean flags with a
+ * single source of truth while keeping legacy property accessors intact. */
+class PaneChatState {
+  constructor() {
+    this.view = "terminal";
+    this.hasStood = false;
+    this.userChosen = false;
+    this.firstView = undefined;
+    this.arriving = null;
+    this.handover = "idle";
+    this.handingSince = null;
+    this.refusalReason = null;
+    this.refusalStays = false;
+  }
+
+  get on() { return this.view === "chat"; }
+  set on(v) { this.view = v ? "chat" : "terminal"; }
+
+  get stood() { return this.hasStood; }
+  set stood(v) { this.hasStood = Boolean(v); }
+
+  get chosen() { return this.userChosen; }
+  set chosen(v) { this.userChosen = Boolean(v); }
+
+  get handing() { return this.handover === "handing" || this.handover === "handing-exit-typed"; }
+  set handing(v) {
+    if (v) {
+      if (!this.handing) this.handover = "handing";
+    } else if (this.handover === "handing-exit-typed") {
+      this.handover = "exit-stalled";
+    } else if (this.handover === "handing") {
+      this.handover = "idle";
+    }
+  }
+
+  get pendingWire() { return this.handover === "pending"; }
+  set pendingWire(v) {
+    if (v) this.handover = "pending";
+    else if (this.handover === "pending") this.handover = "idle";
+  }
+
+  get exitTyped() { return this.handover === "handing-exit-typed" || this.handover === "exit-stalled"; }
+  set exitTyped(v) {
+    if (v) this.handover = this.handing ? "handing-exit-typed" : "exit-stalled";
+    else if (this.handover === "handing-exit-typed") this.handover = "handing";
+    else if (this.handover === "exit-stalled") this.handover = "idle";
+  }
+
+  get wireRefusal() { return this.handover === "refused" ? this.refusalReason : null; }
+  set wireRefusal(reason) {
+    if (typeof reason === "string" && reason !== "") {
+      this.handover = "refused";
+      this.refusalReason = reason;
+    } else {
+      this.refusalReason = null;
+      if (this.handover === "refused") this.handover = "idle";
+    }
+  }
+
+  get wireStays() { return this.handover === "refused" ? this.refusalStays : false; }
+  set wireStays(v) { this.refusalStays = Boolean(v); }
+
+  showChat() {
+    this.view = "chat";
+    this.hasStood = true;
+    this.arriving = "chat";
+  }
+
+  showTerminal() {
+    this.view = "terminal";
+    this.arriving = "term";
+    this.clearHandover();
+  }
+
+  clearHandover() {
+    this.handover = "idle";
+    this.handingSince = null;
+    this.refusalReason = null;
+    this.refusalStays = false;
+  }
+
+  markPendingWire() {
+    this.handover = "pending";
+  }
+
+  beginHandover(now = Date.now()) {
+    this.handover = "handing";
+    this.handingSince = now;
+    this.refusalReason = null;
+    this.refusalStays = false;
+  }
+
+  markExitTyped() {
+    if (this.handing) this.handover = "handing-exit-typed";
+  }
+
+  refuseHandover({ reason = null, stays = false, exitTyped = false } = {}) {
+    if (exitTyped || this.exitTyped) {
+      this.handover = this.handing ? "handing-exit-typed" : "exit-stalled";
+      this.refusalReason = null;
+      this.refusalStays = false;
+      return;
+    }
+    this.handover = "refused";
+    this.refusalReason = reason;
+    this.refusalStays = Boolean(stays);
+  }
+
+  endHandover(succeeded) {
+    this.handingSince = null;
+    if (succeeded) {
+      this.view = "terminal";
+      this.clearHandover();
+    } else if (this.handover === "handing-exit-typed") {
+      this.handover = "exit-stalled";
+    } else if (this.handover === "handing") {
+      this.handover = "idle";
+    }
+  }
+}
+
+function attachPaneChatStateAccessors(held, state) {
+  const forward = (key) => ({
+    enumerable: true,
+    get: () => state[key],
+    set: (value) => { state[key] = value; },
+  });
+  Object.defineProperties(held, {
+    on: forward("on"),
+    stood: forward("stood"),
+    chosen: forward("chosen"),
+    handing: forward("handing"),
+    pendingWire: forward("pendingWire"),
+    wireRefusal: forward("wireRefusal"),
+    wireStays: forward("wireStays"),
+    exitTyped: forward("exitTyped"),
+    handingSince: forward("handingSince"),
+    arriving: forward("arriving"),
+    firstView: forward("firstView"),
+  });
+  return held;
+}
+
 const paneChats = paneLifecycle.map("paneChats", { release: releasePaneChat });
 
 function paneChatOf(term) {
@@ -15101,7 +15246,7 @@ function paneChatOf(term) {
   const run = {
     id: `chat:${term}`,
     term,
-    agent: paneAgents.get(term) ?? "claude",
+    agent: paneAgents.get(term) ?? "",
     name: "",
     command: "",
     status: "running",
@@ -15120,17 +15265,18 @@ function paneChatOf(term) {
     helper: {
       id: PANE_LOG_ID, session: paneSessions.get(term)?.session?.id ?? null,
       next: null, turns: [], seq: 0, skipped: false, found: null, from: null,
+      liveTurns: [], liveSeq: 0, quietPolls: 0, nextPollAt: 0,
     },
   };
-  held = {
-    on: false,
-    arriving: null,
+  const state = new PaneChatState();
+  held = attachPaneChatStateAccessors({
+    state,
     host: null,
     run,
     // The page's tab-shaped record: what `paintHelperPage` and the poll read.
     // `pane` is its own key, so its screen bookkeeping never touches a worker's.
     tab: { id: run.id, kind: "chat", pane: run.id, term, worker: run },
-  };
+  }, state);
   paneChats.set(term, held);
   return held;
 }
@@ -15146,7 +15292,9 @@ function syncPaneChatSession(term) {
   held.next = null;
   held.found = null;
   held.liveTurns = [];
-  held.liveSig = "";
+  held.liveSeq = (held.liveSeq ?? 0) + 1;
+  held.quietPolls = 0;
+  held.nextPollAt = 0;
   held.filling = false;
   held.dirtyPaint = true;
   return true;
@@ -15171,21 +15319,23 @@ async function setPaneChat(term, on, { wire = true } = {}) {
     // pane that once fell to the transcript view never tried the wire again.
     // The transcript is read again too: a conversation at rest is not followed
     // (`helperPageFollowed`), and a press is a look at it now.
-    if (on) void pollHelperPages();
+    if (on) {
+      held.run.helper.quietPolls = 0;
+      held.run.helper.nextPollAt = 0;
+      void pollHelperPages();
+    }
     if (on && wire && !held.handing) void handPaneToWire(term);
     return;
   }
   if (!on) {
-    held.wireRefusal = null;
-    held.wireStays = false;
-    held.exitTyped = false;
+    held.state.showTerminal();
+  } else {
+    // The late line's wait, read while nothing on the page has moved yet.
+    chatLateMs();
+    held.run.helper.quietPolls = 0;
+    held.run.helper.nextPollAt = 0;
+    held.state.showChat();
   }
-  // Once the conversation has stood on this pane it is a record the pane holds (`paneHoldsConversation`).
-  if (on) held.stood = true;
-  // The late line's wait, read while nothing on the page has moved yet.
-  if (on) chatLateMs();
-  held.on = on;
-  held.arriving = on ? "chat" : "term";
   updateStage();
   paintViewToggle();
   helperClock.sync();
@@ -15223,12 +15373,16 @@ function releasePaneChat(term, held) {
   clearQueueStartWatch(held.run);
 }
 
-/* The active pane's term when it runs an agent — the pane the toggle speaks
- * for. `null` for a plain shell, a document tab, nothing on stage. */
-function activeAgentTerm() {
+/* The active terminal tab's focused pane id, or null for non-terminal tabs. */
+function activeTerm() {
   const active = currentTab();
   if (active?.kind !== "term") return null;
-  const term = activePaneOf(active);
+  return activePaneOf(active);
+}
+
+/* The active pane's term when it wears an agent — used for agent-only chrome. */
+function activeAgentTerm() {
+  const term = activeTerm();
   return term !== null && paneWearsAgent(term) ? term : null;
 }
 
@@ -15248,12 +15402,20 @@ const viewToggle = el("view-toggle");
 const viewToggleButtons = [el("view-toggle-term"), el("view-toggle-chat")];
 
 function paintViewToggle() {
-  const term = activeAgentTerm();
+  const term = activeTerm();
   const wire = activeWireTab();
   viewToggle.hidden = term === null && wire === null;
-  // Beside the pane it speaks for, in its tab's head; a wire's page has no
-  // panes and keeps it at home in the title bar.
-  const home = term === null ? el("view-toggle-home") : paintPaneHead(currentTab(), term).__line.querySelector(".pane-head-view");
+  // Beside an agent pane in its pane head, inside `.chat-head-pane` for any
+  // terminal in chat view, or at home in the title bar for wire tabs and raw
+  // plain-shell terminals (preserving agent-only `.pane-head` semantics).
+  let home = el("view-toggle-home");
+  if (term !== null) {
+    if (paneWearsAgent(term)) {
+      home = paintPaneHead(currentTab(), term).__line.querySelector(".pane-head-view");
+    } else if (paneChatOn(term)) {
+      home = paneChats.get(term)?.host?.__helperPage?.head.querySelector(".chat-head-pane") ?? home;
+    }
+  }
   if (viewToggle.parentElement !== home) home.appendChild(viewToggle);
   if (viewToggle.hidden) return;
   // A wire tab that continues a pane's conversation IS its 「대화」.
@@ -15271,13 +15433,13 @@ el("view-toggle-term").addEventListener("click", () => {
     void handWireToScreen(wire);
     return;
   }
-  const term = activeAgentTerm();
+  const term = activeTerm();
   if (term === null) return;
   paneChatOf(term).chosen = true;
   void setPaneChat(term, false);
 });
 el("view-toggle-chat").addEventListener("click", () => {
-  const term = activeAgentTerm();
+  const term = activeTerm();
   if (term === null) return;
   paneChatOf(term).chosen = true;
   void setPaneChat(term, true);
@@ -15390,8 +15552,17 @@ function paintPaneHead(tab, term) {
  * changes. A head rebuilt by its page (`paintPaneChat`) takes the line again. */
 function placePaneHeadLine(tab, term) {
   const head = paneHeads.get(tab.id);
-  if (!head || activePaneOf(tab) !== term) return;
   const page = paneChatOn(term) ? paneChats.get(term)?.host?.__helperPage : null;
+  if (!head) {
+    // Plain terminals without an agent pane-head still host viewToggle in
+    // `.chat-head-pane` while in conversation view.
+    if (page && activeTerm() === term) {
+      const slot = page.head.querySelector(".chat-head-pane");
+      if (slot && viewToggle.parentElement !== slot) slot.appendChild(viewToggle);
+    }
+    return;
+  }
+  if (activePaneOf(tab) !== term) return;
   const dock = page?.head.querySelector(".chat-head-pane") ?? head;
   if (head.__line.parentElement !== dock) dock.append(head.__line);
   const aside = dock !== head;
@@ -15527,12 +15698,21 @@ function setPaneChatAside(held, term, slot) {
 }
 
 function arriveView(node) {
-  // Restart the animation on a node that wore it a moment ago — the read is
-  // what restarts it, so a node that does not wear it is spared the layout
-  // the read would force in the press (t-55369).
+  // Restart the animation via rAF if re-triggered mid-flight, avoiding any
+  // forced synchronous layout read (`offsetWidth`).
+  if (node.__arriveRaf) {
+    cancelAnimationFrame(node.__arriveRaf);
+    node.__arriveRaf = 0;
+  }
   if (node.classList.contains("is-arriving")) {
     node.classList.remove("is-arriving");
-    void node.offsetWidth;
+    node.__arriveRaf = requestAnimationFrame(() => {
+      node.__arriveRaf = 0;
+      if (!node.isConnected) return;
+      node.classList.add("is-arriving");
+      node.addEventListener("animationend", () => node.classList.remove("is-arriving"), { once: true });
+    });
+    return;
   }
   node.classList.add("is-arriving");
   node.addEventListener("animationend", () => node.classList.remove("is-arriving"), { once: true });
@@ -15565,8 +15745,10 @@ function paintPaneChat(term) {
   if (!held?.host || held.host.hidden || held.host.classList.contains("is-behind")) return;
   const run = held.run;
   run.helper.hookKey = paneChatKey(term);
-  run.agent = paneAgents.get(term) ?? run.agent;
-  run.name = agentPaneName(tabOfTerm(term), term, run.agent) || agentName(run.agent);
+  const owner = tabOfTerm(term);
+  run.agent = paneAgents.get(term) ?? "";
+  run.name = agentPaneName(owner, term, run.agent)
+    || (run.agent ? agentName(run.agent) : (owner ? tabLabel(owner) : t("view.terminal", "터미널")));
   const status = paneChatStatus(hookStates.get(term));
   // The head's clock is THIS turn's: a state change is stamped as it arrives
   // (`hookStamps`), so the count starts where the turn did — not where the
@@ -15588,7 +15770,6 @@ function paintPaneChat(term) {
   }
   paintHelperPage(held.host, held.tab);
   noticePaneReview(term);
-  const owner = tabOfTerm(term);
   if (owner) placePaneHeadLine(owner, term);
   // The composer's send is a stop while the turn is out and the send again
   // when it ends — the state it reads (`run.status`) moved here, so it is
@@ -15877,19 +16058,63 @@ function activeHelperPage() {
   return null;
 }
 
-/* A pane's own transcript is followed while its agent is at work. Between turns
- * nothing writes it but a turn, and every turn's start and end come as a hook
- * that reads the page at once (`hook:agent`) — so a conversation that stands
- * by default costs nothing at rest (2차 B; was a `pane_log` a second). A
- * helper's file and a wire's log tell no hook, and are followed while shown. */
+/* Live-turn structural equality (replaces JSON.stringify on every poll). */
+function liveTurnEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.seq !== b.seq || a.role !== b.role || a.text !== b.text || a.at_ms !== b.at_ms) return false;
+  const ta = a.tool ?? null;
+  const tb = b.tool ?? null;
+  if (ta !== tb) {
+    if (!ta || !tb) return false;
+    if (ta.call_id !== tb.call_id || ta.name !== tb.name || ta.kind !== tb.kind ||
+        ta.input !== tb.input || ta.result !== tb.result || ta.is_error !== tb.is_error ||
+        ta.facts !== tb.facts) return false;
+    const ea = ta.edits?.length ?? 0;
+    const eb = tb.edits?.length ?? 0;
+    if (ea !== eb) return false;
+    for (let i = 0; i < ea; i += 1) {
+      if (ta.edits[i]?.path !== tb.edits[i]?.path || ta.edits[i]?.lines?.length !== tb.edits[i]?.lines?.length) return false;
+    }
+  }
+  const ia = a.images?.length ?? 0;
+  const ib = b.images?.length ?? 0;
+  if (ia !== ib) return false;
+  for (let i = 0; i < ia; i += 1) {
+    if (a.images[i] !== b.images[i]) return false;
+  }
+  return true;
+}
+
+function liveTurnsEqual(prev, next) {
+  const pa = Array.isArray(prev) ? prev : [];
+  const na = Array.isArray(next) ? next : [];
+  if (pa === na) return true;
+  if (pa.length !== na.length) return false;
+  for (let i = 0; i < pa.length; i += 1) {
+    if (!liveTurnEqual(pa[i], na[i])) return false;
+  }
+  return true;
+}
+
+/* A pane's own transcript is followed while its agent is at work (for hooked
+ * agents, where start/end hooks wake the poll immediately) OR continuously at
+ * an adaptive cadence while visible for hookless agents (Antigravity, Devin
+ * without hooks, generic CLIs) and plain PTY terminals. Hidden windows pause. */
 function helperPageFollowed(tab) {
-  return tab !== null && (tab.worker.helper?.id !== PANE_LOG_ID || isMidTurn(hookStates.get(tab.worker.term)));
+  if (tab === null) return false;
+  const held = tab.worker.helper;
+  if (held?.id !== PANE_LOG_ID) return true;
+  if (windowAway()) return false;
+  const term = tab.worker.term;
+  if (hookStates.has(term)) return isMidTurn(hookStates.get(term));
+  return true;
 }
 
 const helperClock = idlePoller({
   wanted: () => helperPageFollowed(activeHelperPage()),
   every: HELPER_POLL_MS,
-  tick: () => void pollHelperPages(),
+  tick: () => void pollHelperPages({ fromClock: true }),
 });
 
 /* Request a refresh of the terminal pane's conversation in front. */
@@ -15907,6 +16132,8 @@ document.addEventListener("visibilitychange", () => {
     return;
   }
   held.resumeRead = true;
+  held.quietPolls = 0;
+  held.nextPollAt = 0;
   void pollHelperPages();
 });
 
@@ -15925,10 +16152,17 @@ function paneLogReadDeferred(held) {
 }
 
 async function pollHelperPages() {
+  const fromClock = arguments[0]?.fromClock === true;
   const tab = activeHelperPage();
   if (!tab) return;
   const held = tab.worker.helper;
   if (paneLogReadDeferred(held)) return;
+  const after = held.next;
+  const resumed = held.resumeRead === true;
+  if (fromClock && held.id === PANE_LOG_ID && !hookStates.has(tab.worker.term) &&
+      after !== null && !resumed && Date.now() < (held.nextPollAt ?? 0)) {
+    return;
+  }
   // News that arrives while a read is out is not lost: the read that is out
   // cannot carry it, so one more follows it (`wire:update` between polls).
   if (held.polling) {
@@ -15936,9 +16170,7 @@ async function pollHelperPages() {
     return;
   }
   held.polling = true;
-  const resumed = held.resumeRead === true;
   held.resumeRead = false;
-  const after = held.next;
   // A page that let everything go while the read was out (`forgetHeldTurns`)
   // asks again from its new place; what this read brings is not for it.
   const epoch = held.epoch;
@@ -16030,11 +16262,19 @@ async function pollHelperPages() {
         }
         held.next = more?.next ?? held.next;
         const incomingLive = Array.isArray(more?.live_turns) ? more.live_turns : [];
-        const liveSig = incomingLive.length > 0 ? JSON.stringify(incomingLive) : "";
-        const liveMoved = (held.liveSig ?? "") !== liveSig;
+        const liveMoved = !liveTurnsEqual(held.liveTurns, incomingLive);
         if (liveMoved) {
-          held.liveSig = liveSig;
           held.liveTurns = incomingLive;
+          held.liveSeq = (held.liveSeq ?? 0) + 1;
+        }
+        if (held.id === PANE_LOG_ID && !hookStates.has(tab.worker.term)) {
+          if (more?.turns?.length || liveMoved || replaced) {
+            held.quietPolls = 0;
+            held.nextPollAt = 0;
+          } else {
+            held.quietPolls = (held.quietPolls ?? 0) + 1;
+            if (held.quietPolls >= 4) held.nextPollAt = Date.now() + 2800;
+          }
         }
         // A wire's log carries the session's state beside its turns — status, the
         // open question, model, mode, commands. It lives on the run (the page and
@@ -18239,7 +18479,7 @@ function standEarlierRows(list, run, earlier, folded, spoken, pills) {
  * (`syncHelperTurns`). Drawn again only when what the hooks told or the run's
  * state moved; gone in the paint that brings the document's rows for them. */
 function syncProvisionalTurns(list, run) {
-  const sig = `${run.status}\n${run.helper?.liveSig ?? ""}`;
+  const sig = `${run.status}:${run.helper?.liveSeq ?? 0}`;
   if (list.__provisionalSig === sig) return;
   list.__provisionalSig = sig;
   for (const stale of list.querySelectorAll(":scope > .is-provisional")) stale.remove();
@@ -18532,10 +18772,26 @@ function workerBodyNode(tab) {
  * chip. Right: `/` (the palette) and the round send. A helper's page has no
  * composer (t-15683): it speaks to its parent through the footer. A command
  * run's page has its own context line, so it calls without `owner`. */
+const liveComposers = new Set();
+
+function activeComposerForms() {
+  const active = [];
+  for (const form of liveComposers) {
+    if (form.isConnected) {
+      form.__wasConnected = true;
+      active.push(form);
+    } else if (form.__wasConnected) {
+      liveComposers.delete(form);
+    }
+  }
+  return active;
+}
+
 function workerComposerNode(run, owner = null) {
   const form = document.createElement("form");
   form.className = "worker-composer";
   form.__workerRun = run;
+  liveComposers.add(form);
   const box = document.createElement("textarea");
   box.className = "worker-composer-box";
   box.rows = 1;
@@ -18895,7 +19151,7 @@ function paintWorkerComposerState(form, run, delivered = null) {
 }
 
 function syncWorkerComposers(run, delivered = null) {
-  for (const form of document.querySelectorAll(".worker-composer")) {
+  for (const form of activeComposerForms()) {
     if (form.__workerRun === run) paintWorkerComposerState(form, run, delivered);
   }
 }
@@ -18918,7 +19174,7 @@ function composerAgentChips(run, spec) {
  * report (t-136395). Once the rows are in, each such composer gets the chips
  * its creation would have given it, where its creation puts them. */
 function wearCatalogChips() {
-  for (const form of document.querySelectorAll(".worker-composer")) {
+  for (const form of activeComposerForms()) {
     const run = form.__workerRun;
     if (!run || form.querySelector(".worker-composer-agent")) continue;
     const spec = installedAgents().find((row) => row.id === run.agent) ?? null;
@@ -18932,7 +19188,7 @@ function wearCatalogChips() {
  * repainted when the pane's model, permission mode or hook state moves
  * (`hook:agent`, once the state has moved). */
 function paintComposerChipsFor(term) {
-  for (const form of document.querySelectorAll(".worker-composer")) {
+  for (const form of activeComposerForms()) {
     const run = form.__workerRun;
     if (run?.term === term) paintWorkerComposerState(form, run);
   }
@@ -19103,8 +19359,8 @@ function chatHeadNode(run) {
  * (`workerElapsedWords`) and nothing between turns. */
 function updateChatHead(head, run) {
   const mark = head.querySelector(".worker-mark");
-  writeTextContent(mark, agentVoice(run.agent).glyph);
-  writeAttribute(mark, "aria-label", agentName(run.agent));
+  writeTextContent(mark, run.agent ? agentVoice(run.agent).glyph : ">_");
+  writeAttribute(mark, "aria-label", run.agent ? agentName(run.agent) : t("view.terminal", "터미널"));
   writeTextContent(head.querySelector(".worker-name"), run.name);
   const branch = chatGitFacts(run)?.branch ?? "";
   writeHidden(head.querySelector(".chat-heading-branch"), branch === "");
@@ -19400,8 +19656,8 @@ function helperPageHeadNode(run, owner) {
 
 function updateHelperPageHead(head, run, owner) {
   const mark = head.querySelector(".worker-mark");
-  writeTextContent(mark, agentVoice(run.agent).glyph);
-  writeAttribute(mark, "aria-label", agentName(run.agent));
+  writeTextContent(mark, run.agent ? agentVoice(run.agent).glyph : ">_");
+  writeAttribute(mark, "aria-label", run.agent ? agentName(run.agent) : t("view.terminal", "터미널"));
   writeTextContent(head.querySelector(".worker-name"), run.name);
   updateHelperPageRole(head.querySelector(".helper-role"), run);
   updateHelperPageModel(head.querySelector(".helper-model"), run);

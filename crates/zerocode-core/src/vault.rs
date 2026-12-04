@@ -270,7 +270,11 @@ impl Format {
     pub const fn readable(self) -> bool {
         matches!(
             self,
-            Self::ClaudeLines | Self::CodexRollout | Self::ZoLines | Self::AtifDocument
+            Self::ClaudeLines
+                | Self::CodexRollout
+                | Self::ZoLines
+                | Self::AntigravityTranscript
+                | Self::AtifDocument
         )
     }
 
@@ -2836,79 +2840,30 @@ fn zo_session(text: &str) -> Option<Parsed> {
     Some(parsed)
 }
 
-/// Antigravity's transcript: one JSON object per line.
-///
-/// Verified against
-/// `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` on
-/// a working machine — 5 conversations. A line is a STEP, not a message:
-/// `{step_index, source, type, status, created_at, content}` where most
-/// steps are tool runs (`VIEW_FILE`, `GREP_SEARCH`, `MCP_TOOL`, …) and the
-/// conversation is the two kinds this reads:
-///
-/// - `type: "USER_INPUT"` — the person's turn, with the actual request
-///   wrapped in `<USER_REQUEST>…</USER_REQUEST>` between metadata blocks the
-///   CLI added for its own model;
-/// - `type: "PLANNER_RESPONSE", source: "MODEL"` — the assistant's turn
-///   (every planner line in every real file carries `source: "MODEL"`, and
-///   Orca's own extractor requires the pair, out/main/index.js — the
-///   `record.source === "MODEL" && record.type === "PLANNER_RESPONSE"`
-///   branch of its assistant reader).
+/// Antigravity's transcript: one JSON object per line, parsed through
+/// [`crate::transcript`] so cards and conversation turns share one reader.
 ///
 /// The conversation's ID is not in the file — it is the `brain/<id>/`
 /// directory, filled in by the scan from the path.
 fn antigravity_session(text: &str) -> Option<Parsed> {
-    let mut parsed = Parsed::default();
-    for line in text.lines() {
-        let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if let Some(when) = record.get("created_at").and_then(|v| v.as_str()) {
+    let mut parsed = Parsed {
+        model: crate::transcript::model_in(text),
+        ..Parsed::default()
+    };
+    for turn in crate::transcript::turns_in(text) {
+        if let Some(at_ms) = turn.at_ms {
+            let stamp = crate::civil::iso_utc_of(at_ms);
             if parsed.created_at.is_none() {
-                parsed.created_at = Some(when.to_string());
+                parsed.created_at = Some(stamp.clone());
             }
-            parsed.updated_at = Some(when.to_string());
+            parsed.updated_at = Some(stamp);
         }
-        let kind = record.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let role = match kind {
-            "USER_INPUT" => USER,
-            "PLANNER_RESPONSE"
-                if record.get("source").and_then(|v| v.as_str()) == Some("MODEL") =>
-            {
-                ASSISTANT
-            }
-            _ => continue,
-        };
-        parsed.said(role, || {
-            record
-                .get("content")
-                .and_then(|v| v.as_str())
-                .map(|content| {
-                    if role == USER {
-                        user_request_in(content)
-                    } else {
-                        content.to_string()
-                    }
-                })
-                .filter(|words| !words.trim().is_empty())
-        });
+        if turn.role == USER || turn.role == ASSISTANT {
+            let text = turn.text;
+            parsed.said(&turn.role, || (!text.trim().is_empty()).then_some(text));
+        }
     }
     Some(parsed)
-}
-
-/// The person's words out of a `USER_INPUT` step's content.
-///
-/// The CLI wraps the actual request in `<USER_REQUEST>…</USER_REQUEST>` and
-/// appends metadata blocks of its own (`<ADDITIONAL_METADATA>`,
-/// `<USER_SETTINGS_CHANGE>`) — a title taken from the whole content would
-/// begin with the request and end in boilerplate about the local time. A
-/// content with no wrapper is used whole: the wrapper is the CLI's habit,
-/// not a promise.
-fn user_request_in(content: &str) -> String {
-    let inner = content
-        .split_once("<USER_REQUEST>")
-        .and_then(|(_, rest)| rest.split_once("</USER_REQUEST>"))
-        .map(|(inner, _)| inner);
-    inner.unwrap_or(content).trim().to_string()
 }
 
 /// A system time as an RFC3339 string.

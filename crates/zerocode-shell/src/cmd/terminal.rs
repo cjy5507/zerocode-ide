@@ -327,11 +327,18 @@ pub(crate) fn transcript_log_source(
     Ok(log)
 }
 
+/// Cursor offset separating Tier 3 PTY block sequence numbers from Tier 1/2
+/// file byte offsets and document step counts (stays well under JS
+/// `Number.MAX_SAFE_INTEGER`). When a Tier 1/2 transcript later binds, any
+/// `after >= TIER3_CURSOR_BASE` is treated as a fresh `Tail` read whose smaller
+/// `next` triggers UI replacement cleanly without skipping bytes or steps.
+pub(crate) const TIER3_CURSOR_BASE: u64 = 1u64 << 48;
+
+pub(crate) const PTY_BLOCK_PAGE_LIMIT: usize = 40;
+
 /// A pane's own conversation, out of the transcript the one rule names for
-/// it (`pane_transcript`): the same bounded, complete-line read the helper's
-/// page makes, for a terminal turning its screen over to a conversation view.
-/// `found: false` where no file can be named — the view says so instead of
-/// guessing at a file.
+/// it (`pane_transcript`), with universal Tier 3 PTY block / screen fallback
+/// when no transcript file exists or yields turns yet.
 #[tauri::command(async)]
 pub(crate) fn pane_log(
     state: State<'_, AppState>,
@@ -342,6 +349,7 @@ pub(crate) fn pane_log(
     archive: Option<bool>,
 ) -> Result<SubagentLog, String> {
     let read = LogRead::asked(after, before)?;
+    let raw_read = read;
     let session_id = state
         .pane_sessions()
         .get(&term)
@@ -352,9 +360,17 @@ pub(crate) fn pane_log(
         // through its first turn: what its hooks told of that turn is the
         // conversation until then (t-125261) — of the pane's own conversation,
         // never of one a CLI the pane ran before told.
-        if matches!(read, LogRead::Tail | LogRead::After(_)) {
+        if matches!(raw_read, LogRead::Tail | LogRead::After(_)) {
             log.live_turns = live_rows(&state.pane_live_turns(), term, session_id.as_deref());
             log.found = !log.live_turns.is_empty();
+        }
+        if !log.found {
+            return Ok(pty_blocks_log_for_state(
+                &state,
+                term,
+                raw_read,
+                session_id.as_deref(),
+            ));
         }
         return Ok(log);
     };
@@ -362,6 +378,16 @@ pub(crate) fn pane_log(
     if archive && state.agent_terms().get(&term).copied() != Some("zo") {
         return Ok(SubagentLog::not_found(0));
     }
+    if matches!(raw_read, LogRead::Before(v) if v >= TIER3_CURSOR_BASE) {
+        return Ok(pty_blocks_log_for_state(
+            &state,
+            term,
+            raw_read,
+            session_id.as_deref(),
+        ));
+    }
+    let from_tier3 = matches!(raw_read, LogRead::After(v) if v >= TIER3_CURSOR_BASE);
+    let read = if from_tier3 { LogRead::Tail } else { raw_read };
     // A store that writes its session as one document is read whole, by
     // step — asked of the store row that keeps the file, never of the
     // agent's name (t-124593).
@@ -381,6 +407,23 @@ pub(crate) fn pane_log(
     if state.pane_sessions().get(&term).map(|session| &session.id) != session_id.as_ref() {
         return Err("conversation-session-changed".into());
     }
+    // If a newly created transcript file yields 0 turns while the terminal
+    // already has output, keep serving Tier 3 PTY blocks until real turns land.
+    let initial_or_zero_read = matches!(raw_read, LogRead::Tail)
+        || matches!(raw_read, LogRead::After(v) if v == 0 || from_tier3);
+    if !archive
+        && initial_or_zero_read
+        && log.turns.is_empty()
+        && log.live_turns.is_empty()
+        && !log.skipped
+        && !log.more
+        && !log.folded
+    {
+        let fallback = pty_blocks_log_for_state(&state, term, raw_read, session_id.as_deref());
+        if fallback.found {
+            return Ok(fallback);
+        }
+    }
     for turn in &mut log.turns {
         turn.session_id.clone_from(&session_id);
     }
@@ -397,6 +440,278 @@ pub(crate) fn pane_log(
         usage.window = window;
     }
     Ok(log)
+}
+
+fn pty_blocks_log_for_state(
+    state: &AppState,
+    term: TermId,
+    read: LogRead,
+    session_id: Option<&str>,
+) -> SubagentLog {
+    let after_or_default = match read {
+        LogRead::After(v) | LogRead::Before(v) => v,
+        LogRead::Tail => 0,
+    };
+    let Some(held) = state.terminals().handle(term) else {
+        return SubagentLog::not_found(after_or_default);
+    };
+    let Some(mut pty) =
+        crate::terminal_registry::lock_pty_within(&held, std::time::Duration::from_millis(25))
+    else {
+        return SubagentLog::not_found(after_or_default);
+    };
+    pty_blocks_log(pty.terminal_mut().grid_mut(), read, session_id)
+}
+
+/// Synthesize a [`SubagentLog`] from a terminal grid's OSC 133 blocks or
+/// bounded heuristic screen/scrollback snapshot (Tier 3 PTY fallback).
+pub(crate) fn pty_blocks_log(
+    grid: &mut zerocode_pty::TerminalGrid,
+    read: LogRead,
+    session_id: Option<&str>,
+) -> SubagentLog {
+    let fallback_cursor = match read {
+        LogRead::After(v) | LogRead::Before(v) => v,
+        LogRead::Tail => 0,
+    };
+    if grid.has_osc133_blocks() {
+        let completed = grid.completed_blocks().clone();
+        let active = grid.active_block();
+        return match read {
+            LogRead::Tail => {
+                let total = completed.len();
+                let skip = total.saturating_sub(PTY_BLOCK_PAGE_LIMIT);
+                let slice: Vec<&zerocode_pty::TerminalBlock> =
+                    completed.iter().skip(skip).collect();
+                let start = if skip > 0 {
+                    slice
+                        .first()
+                        .map_or(0, |block| TIER3_CURSOR_BASE + block.seq)
+                } else {
+                    0
+                };
+                let next_seq = slice.last().map_or(0, |block| block.seq);
+                let turns = blocks_to_line_turns(&slice, session_id);
+                let live_turns = active.as_ref().map_or_else(Vec::new, block_to_turns);
+                let found = !turns.is_empty() || !live_turns.is_empty();
+                SubagentLog {
+                    skipped: false,
+                    turns,
+                    model: None,
+                    next: if found {
+                        TIER3_CURSOR_BASE + next_seq
+                    } else {
+                        0
+                    },
+                    found,
+                    more: false,
+                    folded: start > 0,
+                    start,
+                    usage: None,
+                    about: None,
+                    live_turns,
+                }
+            }
+            LogRead::After(after) => {
+                let after_seq = after.saturating_sub(TIER3_CURSOR_BASE);
+                let slice: Vec<&zerocode_pty::TerminalBlock> = completed
+                    .iter()
+                    .filter(|block| block.seq > after_seq)
+                    .collect();
+                let max_seq = slice.last().map_or(after_seq, |block| block.seq);
+                let turns = blocks_to_line_turns(&slice, session_id);
+                let live_turns = active.as_ref().map_or_else(Vec::new, block_to_turns);
+                let found = !completed.is_empty() || !live_turns.is_empty();
+                SubagentLog {
+                    skipped: false,
+                    turns,
+                    model: None,
+                    next: if found {
+                        TIER3_CURSOR_BASE + max_seq
+                    } else {
+                        after
+                    },
+                    found,
+                    more: false,
+                    folded: false,
+                    start: 0,
+                    usage: None,
+                    about: None,
+                    live_turns,
+                }
+            }
+            LogRead::Before(before) => {
+                if before < TIER3_CURSOR_BASE {
+                    return SubagentLog::not_found(before);
+                }
+                let before_seq = before - TIER3_CURSOR_BASE;
+                let older: Vec<&zerocode_pty::TerminalBlock> = completed
+                    .iter()
+                    .filter(|block| block.seq < before_seq)
+                    .collect();
+                let skip = older.len().saturating_sub(PTY_BLOCK_PAGE_LIMIT);
+                let slice: Vec<&zerocode_pty::TerminalBlock> =
+                    older.into_iter().skip(skip).collect();
+                let start = if skip > 0 {
+                    slice
+                        .first()
+                        .map_or(0, |block| TIER3_CURSOR_BASE + block.seq)
+                } else {
+                    0
+                };
+                let more = completed
+                    .back()
+                    .is_some_and(|block| block.seq >= before_seq);
+                let turns = blocks_to_line_turns(&slice, session_id);
+                SubagentLog {
+                    skipped: false,
+                    turns,
+                    model: None,
+                    next: before,
+                    found: true,
+                    more,
+                    folded: start > 0,
+                    start,
+                    usage: None,
+                    about: None,
+                    live_turns: Vec::new(),
+                }
+            }
+        };
+    }
+
+    if matches!(read, LogRead::Before(_)) {
+        return SubagentLog {
+            skipped: false,
+            turns: Vec::new(),
+            model: None,
+            next: fallback_cursor,
+            found: true,
+            more: false,
+            folded: false,
+            start: 0,
+            usage: None,
+            about: None,
+            live_turns: Vec::new(),
+        };
+    }
+
+    let Some(snapshot) = grid.heuristic_snapshot() else {
+        return SubagentLog::not_found(fallback_cursor);
+    };
+    let seq = snapshot.seq;
+    let live_turns = block_to_turns(snapshot);
+    let found = !live_turns.is_empty();
+    SubagentLog {
+        skipped: false,
+        turns: Vec::new(),
+        model: None,
+        next: if found {
+            TIER3_CURSOR_BASE + seq
+        } else {
+            fallback_cursor
+        },
+        found,
+        more: false,
+        folded: false,
+        start: 0,
+        usage: None,
+        about: None,
+        live_turns,
+    }
+}
+
+fn blocks_to_line_turns(
+    blocks: &[&zerocode_pty::TerminalBlock],
+    session_id: Option<&str>,
+) -> Vec<LineTurn> {
+    let mut out = Vec::new();
+    for block in blocks {
+        for turn in block_to_turns(block) {
+            out.push(LineTurn {
+                line: TIER3_CURSOR_BASE + block.seq,
+                message_index: None,
+                session_id: session_id.map(str::to_string),
+                turn,
+            });
+        }
+    }
+    out
+}
+
+fn block_to_turns(
+    block: &zerocode_pty::TerminalBlock,
+) -> Vec<zerocode_core::transcript::TranscriptTurn> {
+    use zerocode_core::transcript::{TranscriptTool, TranscriptTurn};
+    let command = block.command.trim();
+    let output = block.output.trim();
+    if command.is_empty() && output.is_empty() && block.exit_code.is_none_or(|c| c == 0) {
+        return Vec::new();
+    }
+    if command.is_empty() {
+        let text = if output.is_empty() {
+            block
+                .exit_code
+                .map_or_else(String::new, |code| format!("exit code {code}"))
+        } else if let Some(code) = block.exit_code.filter(|code| *code != 0) {
+            format!("{output}\n\nexit code {code}")
+        } else {
+            output.to_string()
+        };
+        return vec![TranscriptTurn {
+            role: "assistant".to_string(),
+            text,
+            at_ms: Some(block.started_at_ms),
+            tool: None,
+            images: Vec::new(),
+        }];
+    }
+    let call_id = format!("pty-{}", block.seq);
+    let is_error = block.exit_code.is_some_and(|code| code != 0);
+    let mut turns = vec![TranscriptTurn {
+        role: "tool".to_string(),
+        text: format!("Bash · {command}"),
+        at_ms: Some(block.started_at_ms),
+        tool: Some(TranscriptTool {
+            call_id: call_id.clone(),
+            name: "Bash".to_string(),
+            kind: "bash".to_string(),
+            input: command.to_string(),
+            is_error: false,
+            edits: Vec::new(),
+            file: None,
+            facts: None,
+        }),
+        images: Vec::new(),
+    }];
+    if !output.is_empty() || block.exit_code.is_some() {
+        let result_text = if output.is_empty() {
+            block
+                .exit_code
+                .map_or_else(String::new, |code| format!("exit code {code}"))
+        } else if let Some(code) = block.exit_code.filter(|code| *code != 0) {
+            format!("{output}\n\nexit code {code}")
+        } else {
+            output.to_string()
+        };
+        turns.push(TranscriptTurn {
+            role: "tool_result".to_string(),
+            text: result_text,
+            at_ms: block.finished_at_ms.or(Some(block.started_at_ms)),
+            tool: Some(TranscriptTool {
+                call_id,
+                name: "Bash".to_string(),
+                kind: "bash".to_string(),
+                input: String::new(),
+                is_error,
+                edits: Vec::new(),
+                file: None,
+                facts: None,
+            }),
+            images: Vec::new(),
+        });
+    }
+    turns
 }
 
 /// The turns a pane's hooks told and its session document does not hold yet,

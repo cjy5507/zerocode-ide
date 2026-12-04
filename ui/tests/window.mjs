@@ -58290,7 +58290,7 @@ suite("pane-conversation-view", async ({ browser, origin, ok }) => {
       const term = await openTermTab({ placement: "tab" });
       await window.__PAINTED__();
       const toggle = el("view-toggle");
-      seen.hiddenBeforeAgent = toggle.hidden;
+      seen.shownBeforeAgent = !toggle.hidden;
       // The pane's transcript, answered the way the backend reads it: the turns
       // after the page's cursor (the tail on the first read) and the cursor past
       // them. A read that finds nothing new brings nothing, so the page's quick
@@ -58570,10 +58570,10 @@ suite("pane-conversation-view", async ({ browser, origin, ok }) => {
       await window.__PAINTED__();
       await settle();
       seen.askWearsNothing = longForm?.hasAttribute("data-permission-reach") === false;
-      // A plain shell has no conversation to show.
+      // Every connected terminal (including plain shells) exposes the universal view toggle.
       const plain = await openTermTab({ placement: "tab" });
       await window.__PAINTED__();
-      seen.hiddenOnPlain = el("view-toggle").hidden;
+      seen.shownOnPlain = !el("view-toggle").hidden;
       void plain;
       for (const tab of [...tabs]) dropTab(tab.id);
       for (const at of [...termViews.keys()]) dropTermView(at);
@@ -58581,8 +58581,8 @@ suite("pane-conversation-view", async ({ browser, origin, ok }) => {
       return seen;
     }, { idleWindowMs: IDLE_TICK_WINDOW_MS });
     ok(
-      "the active agent pane's toggle swaps its screen for its conversation in the same slot — turns from the pane's own transcript, a composer, the screen hidden, a described question standing as the extension's card (tool, diff, allow · deny · instead, on the agent's accent, quiet under the poll, gone when the agent moves on), an undescribed one bringing the screen back, and no toggle on a plain shell",
-      seen.hiddenBeforeAgent && seen.shownForAgent && seen.screenHidden && seen.chatShown && seen.chatArrived &&
+      "any active terminal pane's toggle swaps its screen for its conversation in the same slot — turns from the pane's own transcript, a composer, the screen hidden, a described question standing as the extension's card (tool, diff, allow · deny · instead, on the agent's accent, quiet under the poll, gone when the agent moves on), an undescribed one bringing the screen back, and universal toggle shown on plain shells",
+      seen.shownBeforeAgent && seen.shownForAgent && seen.screenHidden && seen.chatShown && seen.chatArrived &&
         seen.turns === 3 && seen.composer && seen.chatPressed === "true" && seen.name !== "" &&
         seen.hookPolled && seen.activityPolled && seen.otherPaneQuiet &&
         seen.busyWhileWorking && seen.quietWhenDone && seen.busyAgain &&
@@ -58593,7 +58593,7 @@ suite("pane-conversation-view", async ({ browser, origin, ok }) => {
         seen.insteadDenied && seen.insteadFocus &&
         seen.backOnQuestion && seen.termPressed === "true" && seen.againChat && seen.backByHand &&
         seen.reachWorn && seen.sendInverted && seen.askWearsNothing &&
-        seen.noticeSaid && seen.caughtUp && seen.openedAtTail && seen.turnClock && seen.hiddenOnPlain && seen.forgotten &&
+        seen.noticeSaid && seen.caughtUp && seen.openedAtTail && seen.turnClock && seen.shownOnPlain && seen.forgotten &&
         seen.toggleMs < 50,
       JSON.stringify(seen),
     );

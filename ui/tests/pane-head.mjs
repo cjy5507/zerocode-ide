@@ -641,9 +641,9 @@ export async function testPaneFirstView(browser, origin, ok, outputDir) {
       return seen;
     });
     ok(
-      "a pane whose agent left shows no head and no switch on its screen, keeps them under a conversation (the way back), and the agent's next word brings them back",
+      "a pane whose agent left shows no agent head on its screen while keeping the universal view toggle, keeps the head under a conversation (the way back), and the agent's next word brings the head back",
       left.screenBefore.head && left.screenBefore.toggle && !left.screenBefore.chat &&
-        !left.screenAfter.head && !left.screenAfter.toggle && left.screenBack.head && left.screenBack.toggle &&
+        !left.screenAfter.head && left.screenAfter.toggle && left.screenBack.head && left.screenBack.toggle &&
         left.chatKept.chat && left.chatKept.toggle && left.chatKept.pressed === "true" &&
         left.namedBefore && !left.namedAfter && left.namedBack,
       JSON.stringify(left),

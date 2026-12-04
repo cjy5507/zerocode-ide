@@ -151,6 +151,9 @@ pub fn clamp(text: &str) -> String {
 fn assistant_line_text(line: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
     let record = value.as_object()?;
+    if is_antigravity_planner(&value) {
+        return message_text(record.get("content"));
+    }
     let message = record.get("message").and_then(|v| v.as_object());
     let role = record
         .get("role")
@@ -549,6 +552,20 @@ fn past_the_envelopes(prompt: &str) -> &str {
         rest = rest[at + close.len()..].trim_start();
     }
     rest
+}
+
+/// Extracts the person's request from an Antigravity `USER_INPUT` step's
+/// `content`, stripping XML metadata blocks (`<ADDITIONAL_METADATA>`,
+/// `<USER_SETTINGS_CHANGE>`, etc.) outside `<USER_REQUEST>…</USER_REQUEST>`.
+/// Content with no wrapper is returned trimmed as-is.
+#[must_use]
+pub fn user_request_in(content: &str) -> &str {
+    content
+        .split_once("<USER_REQUEST>")
+        .and_then(|(_, rest)| rest.split_once("</USER_REQUEST>"))
+        .map(|(inner, _)| inner)
+        .unwrap_or(content)
+        .trim()
 }
 
 /// The frame a CLI writes around a block the person pasted:
@@ -1496,6 +1513,7 @@ pub fn file_in(name: &str, input: Option<&serde_json::Value>) -> Option<Transcri
     let text_at = |map: &serde_json::Map<String, serde_json::Value>, keys: &[&str]| {
         keys.iter()
             .find_map(|key| map.get(*key)?.as_str())
+            .map(unquote_arg)
             .map(str::to_string)
     };
     let path = text_at(
@@ -1506,6 +1524,8 @@ pub fn file_in(name: &str, input: Option<&serde_json::Value>) -> Option<Transcri
             "notebook_path",
             "notebookPath",
             "path",
+            "Path",
+            "TargetFile",
         ],
     )
     .filter(|path| !path.trim().is_empty())?;
@@ -2064,21 +2084,41 @@ impl Detail {
     }
 }
 
+fn tool_args(part: &serde_json::Value) -> Option<&serde_json::Value> {
+    part.get("input")
+        .or_else(|| part.get("arguments"))
+        .or_else(|| part.get("args"))
+}
+
+fn unquote_arg(value: &str) -> &str {
+    if value.len() >= 2
+        && value.starts_with('"')
+        && value.ends_with('"')
+        && !value[1..value.len() - 1].contains('"')
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
 fn transcript_tool(part: &serde_json::Value, result: bool, detail: Detail) -> TranscriptTool {
     let name = part
         .get(if result { "tool_name" } else { "name" })
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
+    let args = tool_args(part);
     let input = if result {
         String::new()
     } else {
-        tool_input(part.get("input").or_else(|| part.get("arguments")))
+        tool_input(args)
             .and_then(|input| {
                 input
                     .get("command")
                     .or_else(|| input.get("cmd"))
+                    .or_else(|| input.get("CommandLine"))
                     .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
+                    .map(|val| unquote_arg(val).to_string())
                     .or_else(|| serde_json::to_string_pretty(&input).ok())
             })
             .or_else(|| {
@@ -2096,21 +2136,18 @@ fn transcript_tool(part: &serde_json::Value, result: bool, detail: Detail) -> Tr
                 part.get(if result { "tool_use_id" } else { "id" })
                     .and_then(serde_json::Value::as_str)
             })
+            .or_else(|| part.get("tool_call_id").and_then(serde_json::Value::as_str))
             .unwrap_or_default()
             .to_string(),
         name: name.to_string(),
-        kind: tool_kind(name, part.get("input").or_else(|| part.get("arguments"))),
+        kind: tool_kind(name, args),
         input: detail.kept(&input),
         edits: if result {
             Vec::new()
         } else {
-            edits_in(name, part.get("input").or_else(|| part.get("arguments")))
+            edits_in(name, args)
         },
-        file: if result {
-            None
-        } else {
-            file_in(name, part.get("input").or_else(|| part.get("arguments")))
-        },
+        file: if result { None } else { file_in(name, args) },
         is_error: part
             .get("is_error")
             .and_then(serde_json::Value::as_bool)
@@ -2121,12 +2158,16 @@ fn transcript_tool(part: &serde_json::Value, result: bool, detail: Detail) -> Tr
 
 /// The moment a transcript line was written, in epoch milliseconds.
 ///
-/// Claude Code stamps every line `timestamp` (ISO 8601, with a zone); zo's
-/// session store stamps a message record `updated_at_ms` (epoch ms). Both are
-/// read here, and nothing else is: a stamp without a zone is refused by the
-/// calendar crate rather than resolved in whatever zone this machine is in.
+/// Claude Code and ATIF stamp `timestamp` (ISO 8601, with a zone); Antigravity
+/// stamps `created_at` (ISO 8601); zo's session store stamps `updated_at_ms`
+/// (epoch ms). A stamp without a zone is refused by the calendar crate rather
+/// than resolved in whatever zone this machine is in.
 fn moment_of(row: &serde_json::Value) -> Option<i64> {
-    if let Some(stamp) = row.get("timestamp").and_then(serde_json::Value::as_str) {
+    if let Some(stamp) = row
+        .get("timestamp")
+        .or_else(|| row.get("created_at"))
+        .and_then(serde_json::Value::as_str)
+    {
         return crate::civil::epoch_ms_of_iso(stamp);
     }
     row.get("updated_at_ms")
@@ -2141,8 +2182,7 @@ fn moment_of(row: &serde_json::Value) -> Option<i64> {
 /// one a terminal transcript shows ([`tool_target`]).
 fn tool_line(part: &serde_json::Value) -> Option<String> {
     let name = part.get("name").and_then(serde_json::Value::as_str)?;
-    let said = tool_input(part.get("input").or_else(|| part.get("arguments")))
-        .and_then(|input| tool_target(name, &input));
+    let said = tool_input(tool_args(part)).and_then(|input| tool_target(name, &input));
     Some(match said {
         Some(said) => format!("{name} · {}", clamp(&said)),
         None => name.to_string(),
@@ -2168,13 +2208,17 @@ fn tool_input(
 
 /// The keys a tool names its subject under, most telling first, for a tool
 /// that is neither a read nor a search.
-const TARGET_KEYS: [&str; 9] = [
+const TARGET_KEYS: [&str; 13] = [
     "file_path",
     "path",
+    "Path",
+    "TargetFile",
     "command",
+    "CommandLine",
     "cmd",
     "pattern",
     "query",
+    "Query",
     "url",
     "description",
     "prompt",
@@ -2190,37 +2234,55 @@ fn tool_target(name: &str, input: &serde_json::Map<String, serde_json::Value>) -
         input
             .get(key)
             .and_then(serde_json::Value::as_str)
-            .map(str::trim)
+            .map(|value| unquote_arg(value.trim()))
             .filter(|value| !value.is_empty())
     };
+    let line_num = |keys: &[&str]| {
+        keys.iter().find_map(|key| {
+            input.get(*key).and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+        })
+    };
     let flat = name.to_ascii_lowercase();
-    if flat.contains("read")
-        && let Some(path) = text("file_path").or_else(|| text("path"))
+    if (flat.contains("read") || flat.contains("view"))
+        && let Some(path) = text("file_path")
+            .or_else(|| text("path"))
+            .or_else(|| text("Path"))
+            .or_else(|| text("TargetFile"))
     {
-        let offset = input.get("offset").and_then(serde_json::Value::as_u64);
-        let limit = input
-            .get("limit")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|count| *count > 0);
-        return Some(match (offset, limit) {
-            (Some(start), Some(count)) => {
+        let offset = line_num(&["offset", "StartLine"]);
+        let limit = line_num(&["limit"]).filter(|count| *count > 0);
+        let end_line = line_num(&["EndLine"]);
+        return Some(match (offset, limit, end_line) {
+            (Some(start), _, Some(end)) if end >= start => format!("{path}:{start}-{end}"),
+            (Some(start), Some(count), _) => {
                 format!(
                     "{path}:{start}-{}",
                     start.saturating_add(count).saturating_sub(1)
                 )
             }
-            (Some(start), None) => format!("{path}:{start}-"),
-            (None, Some(count)) => format!("{path}:1-{count}"),
-            (None, None) => path.to_string(),
+            (Some(start), None, _) => format!("{path}:{start}-"),
+            (None, Some(count), _) => format!("{path}:1-{count}"),
+            (None, None, _) => path.to_string(),
         });
     }
     if (flat.contains("grep") || flat.contains("search") || flat.contains("glob"))
-        && let Some(pattern) = text("pattern").or_else(|| text("query"))
+        && let Some(pattern) = text("pattern")
+            .or_else(|| text("query"))
+            .or_else(|| text("Query"))
     {
-        return Some(match text("path").or_else(|| text("file_path")) {
-            Some(path) => format!("{pattern} in {path}"),
-            None => pattern.to_string(),
-        });
+        return Some(
+            match text("path")
+                .or_else(|| text("file_path"))
+                .or_else(|| text("SearchDirectory"))
+                .or_else(|| text("Path"))
+            {
+                Some(path) => format!("{pattern} in {path}"),
+                None => pattern.to_string(),
+            },
+        );
     }
     TARGET_KEYS
         .iter()
@@ -2229,7 +2291,7 @@ fn tool_target(name: &str, input: &serde_json::Map<String, serde_json::Value>) -
             input
                 .values()
                 .find_map(serde_json::Value::as_str)
-                .map(str::trim)
+                .map(|value| unquote_arg(value.trim()))
                 .filter(|value| !value.is_empty())
         })
         .map(str::to_string)
@@ -2334,16 +2396,25 @@ pub fn document_read(text: &str, detail: Detail) -> Option<DocumentRead> {
         step_source(step) == Some("agent")
             && step_calls(step)
                 .iter()
-                .any(|call| call_result(step, call).is_none())
+                .enumerate()
+                .any(|(idx, call)| call_result(step, call, idx).is_none())
     });
     Some(DocumentRead {
         steps: steps.iter().map(|step| step_turns(step, detail)).collect(),
         settled: steps.len() - usize::from(waiting),
         model: agent_steps()
-            .find_map(|step| named(step.get("model_name")))
+            .find_map(|step| named(step.get("model_name").or_else(|| step.get("model"))))
             .or_else(|| named(document.pointer("/agent/model_name"))),
         usage: agent_steps().find_map(|step| {
-            let tokens = step.pointer("/metrics/prompt_tokens")?.as_u64()?;
+            let prompt = step
+                .pointer("/metrics/prompt_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let cached = step
+                .pointer("/metrics/cached_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let tokens = prompt.max(cached);
             (tokens > 0).then_some(TranscriptUsage { tokens, window: 0 })
         }),
     })
@@ -2362,16 +2433,39 @@ fn step_calls(step: &serde_json::Value) -> &[serde_json::Value] {
         .unwrap_or_default()
 }
 
+/// The observation results in an ATIF step.
+fn step_results(step: &serde_json::Value) -> &[serde_json::Value] {
+    step.pointer("/observation/results")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
 /// What a call brought back, written in its step's `observation`.
 fn call_result<'a>(
     step: &'a serde_json::Value,
     call: &serde_json::Value,
+    call_index: usize,
 ) -> Option<&'a serde_json::Value> {
-    let id = call.get("tool_call_id")?;
-    step.pointer("/observation/results")?
-        .as_array()?
-        .iter()
-        .find(|result| result.get("source_call_id") == Some(id))
+    let results = step_results(step);
+    let id = call
+        .get("tool_call_id")
+        .or_else(|| call.get("call_id"))
+        .or_else(|| call.get("id"));
+    if let Some(id) = id
+        && let Some(found) = results
+            .iter()
+            .find(|result| result.get("source_call_id") == Some(id))
+    {
+        return Some(found);
+    }
+    if step_calls(step).len() == 1
+        && results.len() == 1
+        && results[0].get("source_call_id").is_none()
+    {
+        return results.get(call_index);
+    }
+    None
 }
 
 /// The turns of one ATIF step ([`document_read`]).
@@ -2387,7 +2481,12 @@ fn step_turns(step: &serde_json::Value, detail: Detail) -> Vec<TranscriptTurn> {
     let mut turns = Vec::new();
     match step_source(step) {
         Some("user") => {
-            turns.extend(message_text(step.get("message")).map(|text| said("user", text)));
+            if let Some(raw) = message_text(step.get("message").or_else(|| step.get("content"))) {
+                let text = past_the_envelopes(&raw).trim();
+                if !text.is_empty() {
+                    turns.push(said("user", text.to_string()));
+                }
+            }
         }
         Some("agent") => {
             turns.extend(
@@ -2395,25 +2494,51 @@ fn step_turns(step: &serde_json::Value, detail: Detail) -> Vec<TranscriptTurn> {
             );
             turns.extend(message_text(step.get("message")).map(|text| said("assistant", text)));
             let calls = step_calls(step);
+            let mut matched_results = Vec::new();
             for call in calls {
+                let call_id = call
+                    .get("tool_call_id")
+                    .or_else(|| call.get("call_id"))
+                    .or_else(|| call.get("id"));
+                let name = call.get("function_name").or_else(|| call.get("name"));
                 let part = serde_json::json!({
-                    "name": call.get("function_name"),
-                    "arguments": call.get("arguments"),
-                    "call_id": call.get("tool_call_id"),
+                    "name": name,
+                    "arguments": call.get("arguments").or_else(|| call.get("input")).or_else(|| call.get("args")),
+                    "call_id": call_id,
                 });
                 if let Some(turn) = tool_call_turn(&part, at_ms, detail) {
                     turns.push(turn);
                 }
             }
-            for call in calls {
-                if let Some(result) = call_result(step, call) {
+            let results = step_results(step);
+            for (idx, call) in calls.iter().enumerate() {
+                if let Some(result) = call_result(step, call, idx) {
+                    matched_results.push(result as *const serde_json::Value);
+                    let call_id = call
+                        .get("tool_call_id")
+                        .or_else(|| call.get("call_id"))
+                        .or_else(|| call.get("id"));
+                    let name = call.get("function_name").or_else(|| call.get("name"));
                     let part = serde_json::json!({
-                        "tool_name": call.get("function_name"),
-                        "call_id": call.get("tool_call_id"),
-                        "content": result.get("content"),
+                        "tool_name": name,
+                        "call_id": call_id,
+                        "content": result.get("content").or_else(|| result.get("output")),
+                        "is_error": result.get("is_error"),
                     });
                     turns.push(tool_result_turn(&part, at_ms, detail));
                 }
+            }
+            for result in results {
+                if matched_results.contains(&(result as *const serde_json::Value)) {
+                    continue;
+                }
+                let part = serde_json::json!({
+                    "tool_name": result.get("tool_name"),
+                    "call_id": result.get("source_call_id"),
+                    "content": result.get("content").or_else(|| result.get("output")),
+                    "is_error": result.get("is_error"),
+                });
+                turns.push(tool_result_turn(&part, at_ms, detail));
             }
         }
         _ => {}
@@ -2456,21 +2581,36 @@ pub fn model_written_since(chunk: &str, since_ms: i64) -> Option<String> {
     })
 }
 
+/// Whether a row is an Antigravity `PLANNER_RESPONSE` written by the model.
+fn is_antigravity_planner(row: &serde_json::Value) -> bool {
+    row.get("type").and_then(serde_json::Value::as_str) == Some("PLANNER_RESPONSE")
+        && row.get("source").and_then(serde_json::Value::as_str) == Some("MODEL")
+}
+
 /// The model one record names, where the vendors write it.
 fn model_of(row: &serde_json::Value) -> Option<String> {
     let model = row
         .get("message")
         .and_then(|message| message.get("model"))
         // Codex writes it once per turn, on the turn's own context record.
-        .or_else(|| turn_context(row)?.get("model"))?
+        .or_else(|| turn_context(row)?.get("model"))
+        // Antigravity stamps `model` at the top level of PLANNER_RESPONSE records.
+        .or_else(|| {
+            is_antigravity_planner(row)
+                .then(|| row.get("model"))
+                .flatten()
+        })?
         .as_str()?
         .trim();
     (!model.is_empty() && !model.starts_with('<')).then(|| model.to_string())
 }
 
-/// The spelling of the field [`usage_in`] looks for, used as a byte filter
+/// The spellings of the fields [`usage_in`] looks for, used as a byte filter
 /// before any line is parsed.
 const USAGE_FIELD: &str = "\"usage\"";
+const INPUT_TOKENS_FIELD: &str = "\"input_tokens\"";
+const CACHE_READ_TOKENS_FIELD: &str = "\"cache_read_tokens\"";
+const OUTPUT_TOKENS_FIELD: &str = "\"output_tokens\"";
 
 /// The context a transcript's last answer stood on — the tokens, and the
 /// window they stand in.
@@ -2485,14 +2625,45 @@ pub struct TranscriptUsage {
     pub window: u64,
 }
 
+/// The context one transcript record carried, when the vendor stamped usage.
+fn usage_of(row: &serde_json::Value) -> Option<TranscriptUsage> {
+    if let Some(usage) = row.get("message").and_then(|message| message.get("usage")) {
+        let count = |name: &str| {
+            usage
+                .get(name)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+        };
+        let tokens = count("input_tokens")
+            + count("cache_creation_input_tokens")
+            + count("cache_read_input_tokens");
+        return (tokens > 0).then_some(TranscriptUsage { tokens, window: 0 });
+    }
+    if is_antigravity_planner(row) {
+        let count = |name: &str| {
+            row.get(name)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+        };
+        let input = count("input_tokens") + count("cache_read_tokens");
+        let tokens = if input > 0 {
+            input
+        } else {
+            count("output_tokens")
+        };
+        return (tokens > 0).then_some(TranscriptUsage { tokens, window: 0 });
+    }
+    None
+}
+
 /// The context the LAST answer in this chunk carried — `input_tokens` plus
 /// both cache counts, the same three the wire adds.
 ///
 /// Claude Code and zo stamp it in the same place (`message.usage`, measured
-/// against both fixtures) and only on an answer, so the presence of the
-/// field is itself the test for whose line it is; asking the row's kind
-/// again would be the same question spelled twice, once per vendor. A chunk
-/// with no such line answers `None` and nothing is drawn.
+/// against both fixtures) and only on an answer, while Antigravity stamps
+/// `input_tokens` / `cache_read_tokens` / `output_tokens` directly on its
+/// `PLANNER_RESPONSE` record. A chunk with no such line answers `None` and
+/// nothing is drawn.
 ///
 /// The chunk is a quarter of a megabyte and this runs on every read, so the
 /// lines that cannot hold the field are turned away by a byte scan before
@@ -2505,20 +2676,15 @@ pub fn usage_in(chunk: &str) -> Option<TranscriptUsage> {
     chunk
         .lines()
         .rev()
-        .filter(|line| line.contains(USAGE_FIELD))
+        .filter(|line| {
+            line.contains(USAGE_FIELD)
+                || line.contains(INPUT_TOKENS_FIELD)
+                || line.contains(CACHE_READ_TOKENS_FIELD)
+                || line.contains(OUTPUT_TOKENS_FIELD)
+        })
         .find_map(|line| {
             let row: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-            let usage = row.get("message")?.get("usage")?;
-            let count = |name: &str| {
-                usage
-                    .get(name)
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0)
-            };
-            let tokens = count("input_tokens")
-                + count("cache_creation_input_tokens")
-                + count("cache_read_input_tokens");
-            (tokens > 0).then_some(TranscriptUsage { tokens, window: 0 })
+            usage_of(&row)
         })
 }
 
@@ -2722,12 +2888,207 @@ fn speaker<'kind>(kind: &'kind str, row: &serde_json::Value, text: &str, meta: M
     }
 }
 
+fn is_antigravity_tool_output(kind: &str, row: &serde_json::Value) -> bool {
+    let has_body = row.get("content").or_else(|| row.get("output")).is_some();
+    if !has_body {
+        return false;
+    }
+    kind == "GENERIC"
+        || (row.get("step_index").is_some()
+            && !kind.is_empty()
+            && kind.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
+}
+
+fn antigravity_tool_result_turn(
+    kind: &str,
+    row: &serde_json::Value,
+    at_ms: Option<i64>,
+    detail: Detail,
+) -> TranscriptTurn {
+    let status_err = matches!(
+        row.get("status").and_then(serde_json::Value::as_str),
+        Some("ERROR" | "FAILED")
+    );
+    let mut turn = tool_result_turn(row, at_ms, detail);
+    if let Some(tool) = turn.tool.as_mut() {
+        if tool.name.is_empty() && kind != "GENERIC" {
+            tool.name = kind.to_string();
+            tool.kind = tool_kind(kind, None);
+        }
+        if status_err {
+            tool.is_error = true;
+        }
+    }
+    turn
+}
+
+fn pty_block_call_id(
+    command: &str,
+    output: &str,
+    exit_code: Option<i32>,
+    at_ms: Option<i64>,
+) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(command.as_bytes());
+    mix(output.as_bytes());
+    mix(&exit_code.unwrap_or(-1).to_le_bytes());
+    mix(&at_ms.unwrap_or(-1).to_le_bytes());
+    format!("pty-{hash:016x}")
+}
+
+/// Converts a terminal/SSH/CLI command + output block into canonical
+/// [`TranscriptTurn`]s (`"tool"` for the command when non-empty, followed by
+/// `"tool_result"` for the output/exit status), sharing a deterministic `call_id`
+/// with zero schema duplication.
+#[must_use]
+pub fn pty_block_turns(
+    command: &str,
+    output: &str,
+    exit_code: Option<i32>,
+    at_ms: Option<i64>,
+) -> Vec<TranscriptTurn> {
+    pty_block_turns_with(command, output, exit_code, at_ms, Detail::Clipped)
+}
+
+/// [`pty_block_turns`], keeping command input and output according to `detail`.
+#[must_use]
+pub fn pty_block_turns_with(
+    command: &str,
+    output: &str,
+    exit_code: Option<i32>,
+    at_ms: Option<i64>,
+    detail: Detail,
+) -> Vec<TranscriptTurn> {
+    let cmd = command.trim();
+    let is_error = exit_code.is_some_and(|code| code != 0);
+    let has_output = !output.trim().is_empty();
+    if cmd.is_empty() && !has_output && !is_error {
+        return Vec::new();
+    }
+    let call_id = pty_block_call_id(cmd, output, exit_code, at_ms);
+    let mut turns = Vec::with_capacity(2);
+    if !cmd.is_empty() {
+        turns.push(TranscriptTurn {
+            role: "tool".into(),
+            text: format!("Bash · {}", clamp(cmd)),
+            at_ms,
+            tool: Some(TranscriptTool {
+                call_id: call_id.clone(),
+                name: "Bash".into(),
+                kind: "bash".into(),
+                input: detail.kept(cmd),
+                is_error,
+                edits: Vec::new(),
+                file: None,
+                facts: None,
+            }),
+            images: Vec::new(),
+        });
+    }
+    if has_output || exit_code.is_some() {
+        let result_text = if has_output {
+            detail.kept(output)
+        } else if let Some(code) = exit_code.filter(|code| *code != 0) {
+            format!("Exit code {code}")
+        } else {
+            String::new()
+        };
+        turns.push(TranscriptTurn {
+            role: "tool_result".into(),
+            text: result_text,
+            at_ms,
+            tool: Some(TranscriptTool {
+                call_id,
+                name: "Bash".into(),
+                kind: "bash".into(),
+                input: String::new(),
+                is_error,
+                edits: Vec::new(),
+                file: None,
+                facts: None,
+            }),
+            images: Vec::new(),
+        });
+    }
+    turns
+}
+
 fn turns_of(chunk: &str, detail: Detail, meta: Meta) -> Vec<TranscriptTurn> {
     let mut turns = Vec::new();
     for line in chunk.lines() {
         let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
+        match row.get("type").and_then(serde_json::Value::as_str) {
+            Some("USER_INPUT") => {
+                let at_ms = moment_of(&row);
+                if let Some(raw) = message_text(row.get("content")) {
+                    let text = past_the_envelopes(user_request_in(&raw)).trim();
+                    if !text.is_empty() {
+                        turns.push(TranscriptTurn {
+                            role: "user".into(),
+                            text: text.to_string(),
+                            at_ms,
+                            tool: None,
+                            images: Vec::new(),
+                        });
+                    }
+                }
+                continue;
+            }
+            Some("PLANNER_RESPONSE") => {
+                if row.get("source").and_then(serde_json::Value::as_str) == Some("MODEL") {
+                    let at_ms = moment_of(&row);
+                    if let Some(thought) = row
+                        .get("thinking")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|thought| !thought.is_empty())
+                    {
+                        turns.push(TranscriptTurn {
+                            role: "thinking".into(),
+                            text: thought.to_string(),
+                            at_ms,
+                            tool: None,
+                            images: Vec::new(),
+                        });
+                    }
+                    if let Some(text) = message_text(row.get("content")) {
+                        turns.push(TranscriptTurn {
+                            role: "assistant".into(),
+                            text,
+                            at_ms,
+                            tool: None,
+                            images: Vec::new(),
+                        });
+                    }
+                    if let Some(calls) = row.get("tool_calls").and_then(serde_json::Value::as_array)
+                    {
+                        for call in calls {
+                            if let Some(turn) = tool_call_turn(call, at_ms, detail) {
+                                turns.push(turn);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            Some("SYSTEM_MESSAGE") => continue,
+            Some(kind) if is_antigravity_tool_output(kind, &row) => {
+                let at_ms = moment_of(&row);
+                turns.push(antigravity_tool_result_turn(kind, &row, at_ms, detail));
+                continue;
+            }
+            _ => {}
+        }
         let response = (row.get("type").and_then(serde_json::Value::as_str)
             == Some("response_item"))
         .then(|| row.get("payload"))
@@ -5510,5 +5871,185 @@ mod tests {
                 window: 0
             })
         );
+    }
+
+    #[test]
+    fn antigravity_jsonl_reads_turns_model_usage_and_timestamps() {
+        let lines = [
+            serde_json::json!({
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-01-01T00:00:00Z",
+                "content": "internal system prompt"
+            }),
+            serde_json::json!({
+                "step_index": 1,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-01-01T00:00:01Z",
+                "content": "<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>\n<USER_REQUEST>\nfix the parser\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nnone\n</USER_SETTINGS_CHANGE>"
+            }),
+            serde_json::json!({
+                "step_index": 2,
+                "source": "HUMAN",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-01-01T00:00:02Z",
+                "content": "non-model planner line should be ignored"
+            }),
+            serde_json::json!({
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-01-01T00:00:03Z",
+                "model": "gemini-4-example",
+                "input_tokens": 1200,
+                "cache_read_tokens": 800,
+                "output_tokens": 150,
+                "thinking": "Let me read the file first.",
+                "content": "Checking the parser now.",
+                "tool_calls": [
+                    {
+                        "name": "read_file",
+                        "args": {
+                            "Path": "\"/Users/dev/repo/src/lib.rs\"",
+                            "StartLine": "10",
+                            "EndLine": "30"
+                        }
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-01-01T00:00:04Z",
+                "content": "pub fn parse() {}"
+            }),
+        ]
+        .map(|row| row.to_string())
+        .join("\n");
+
+        let turns = turns_in(&lines);
+        let roles: Vec<&str> = turns.iter().map(|t| t.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            ["user", "thinking", "assistant", "tool", "tool_result"]
+        );
+        assert_eq!(turns[0].text, "fix the parser");
+        assert_eq!(
+            turns[0].at_ms,
+            crate::civil::epoch_ms_of_iso("2026-01-01T00:00:01Z")
+        );
+        assert_eq!(turns[1].text, "Let me read the file first.");
+        assert_eq!(turns[2].text, "Checking the parser now.");
+        assert_eq!(
+            turns[3].text,
+            "read_file · /Users/dev/repo/src/lib.rs:10-30"
+        );
+        let tool = turns[3].tool.as_ref().expect("tool");
+        assert_eq!(tool.kind, "read");
+        assert_eq!(
+            tool.file.as_ref().map(|f| f.path.as_str()),
+            Some("/Users/dev/repo/src/lib.rs")
+        );
+        assert_eq!(turns[4].text, "pub fn parse() {}");
+        assert_eq!(
+            turns[4].at_ms,
+            crate::civil::epoch_ms_of_iso("2026-01-01T00:00:04Z")
+        );
+        assert_eq!(model_in(&lines).as_deref(), Some("gemini-4-example"));
+        assert_eq!(
+            usage_in(&lines),
+            Some(TranscriptUsage {
+                tokens: 2000,
+                window: 0
+            })
+        );
+        assert_eq!(
+            last_assistant_words(&std::path::PathBuf::from("/nonexistent")),
+            None
+        );
+        assert_eq!(
+            assistant_line_text(lines.lines().nth(3).unwrap()),
+            Some("Checking the parser now.".to_string())
+        );
+    }
+
+    #[test]
+    fn atif_document_handles_unmatched_results_and_errors() {
+        let step = serde_json::json!({
+            "step_id": 1,
+            "timestamp": "2026-01-02T03:04:05Z",
+            "source": "agent",
+            "model_name": "example-model",
+            "reasoning_content": "checking files",
+            "message": "running check",
+            "tool_calls": [
+                {"tool_call_id": "c1", "function_name": "exec", "arguments": {"command": "cargo test"}}
+            ],
+            "observation": {
+                "results": [
+                    {"source_call_id": "c1", "content": "failed", "is_error": true},
+                    {"source_call_id": "orphan-1", "tool_name": "Bash", "content": "extra output"}
+                ]
+            },
+            "metrics": {"prompt_tokens": 500}
+        });
+        let doc = atif_session(&step.to_string());
+        let read = document_read(&doc, Detail::Clipped).expect("doc");
+        assert_eq!(read.settled, 1);
+        let roles: Vec<&str> = read.steps[0].iter().map(|t| t.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            [
+                "thinking",
+                "assistant",
+                "tool",
+                "tool_result",
+                "tool_result"
+            ]
+        );
+        assert!(read.steps[0][3].tool.as_ref().unwrap().is_error);
+        assert_eq!(read.steps[0][4].text, "extra output");
+        assert_eq!(read.steps[0][4].tool.as_ref().unwrap().call_id, "orphan-1");
+    }
+
+    #[test]
+    fn pty_block_turns_builds_canonical_tool_and_result_pairs() {
+        let ok = pty_block_turns("cargo test", "all passed", Some(0), Some(1_700_000_000_000));
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0].role, "tool");
+        assert_eq!(ok[0].text, "Bash · cargo test");
+        assert_eq!(ok[1].role, "tool_result");
+        assert_eq!(ok[1].text, "all passed");
+        let t0 = ok[0].tool.as_ref().unwrap();
+        let t1 = ok[1].tool.as_ref().unwrap();
+        assert_eq!(t0.call_id, t1.call_id);
+        assert!(t0.call_id.starts_with("pty-"));
+        assert!(!t0.is_error && !t1.is_error);
+        assert_eq!((t0.name.as_str(), t0.kind.as_str()), ("Bash", "bash"));
+
+        let failed_empty = pty_block_turns("false", "", Some(1), None);
+        assert_eq!(failed_empty.len(), 2);
+        assert!(failed_empty[0].tool.as_ref().unwrap().is_error);
+        assert!(failed_empty[1].tool.as_ref().unwrap().is_error);
+        assert_eq!(failed_empty[1].text, "Exit code 1");
+
+        let running = pty_block_turns("sleep 5", "", None, Some(10));
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].role, "tool");
+
+        let fallback = pty_block_turns("", "ssh output", None, Some(20));
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].role, "tool_result");
+        assert_eq!(fallback[0].text, "ssh output");
+
+        assert!(pty_block_turns("   ", "  ", None, None).is_empty());
     }
 }
