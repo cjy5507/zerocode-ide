@@ -346,6 +346,10 @@ fmt:
 pre-handin suites='':
     #!/usr/bin/env bash
     set -u
+    # The gate runs under `env -i` (tools/release/lane-env.sh); a pane of the window plants
+    # TERM_PROGRAM=ZeroCode, which the palette code reads outside cfg(test), so integration
+    # tests (render_golden, tui_bytes) were red here and green in the gate (t-147506).
+    unset TERM_PROGRAM
     suites={{quote(suites)}}
     contracts_package=zerocode-shell    # the window's source contracts: stage one runs this target, so a crate's own
     contracts_target=source_contracts   # integration tests leave it out rather than run it again
