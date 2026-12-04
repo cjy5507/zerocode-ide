@@ -142,11 +142,12 @@ pub(crate) fn run_advisor(ctx: &ToolContext) -> Result<String, ToolError> {
 }
 
 /// What is kept of the advisor's answer or error: the text with credential
-/// values masked, the prose whole — a value the conversation carried, or one
+/// values masked the way a report is (named values and provider key shapes —
+/// not `sk-` inside `task-list`, not `tokens: 1234`), the prose whole — a value the conversation carried, or one
 /// a provider's error echoes, would otherwise reach the transcript, the
 /// screen and the headless stream (review t-147804, 9).
 fn kept_from_the_advisor(text: &str) -> String {
-    zerocode_core::credential::mask_values(text)
+    zerocode_core::private_data::mask(text).text
 }
 
 /// `answer`, waited for at most `deadline`. Past it the request is dropped,
