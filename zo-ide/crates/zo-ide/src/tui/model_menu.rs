@@ -357,7 +357,7 @@ impl ModelMenu {
         }
         if row == Row::Automatic && self.role == Role::Advisor {
             self.view.preview.push(Line::from_text(
-                "When advice is asked: the top model connected at the asking model's own provider.",
+                "When advice is asked: the top model connected at the asking model's own provider (auto effort scales low–high by difficulty).",
             ));
             return;
         }

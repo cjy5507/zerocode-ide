@@ -4828,32 +4828,6 @@ pub(crate) fn message_plain_text(message: &crate::types::InputMessage) -> String
     text
 }
 
-/// The most recent user-authored message's plain text, or empty if none.
-pub(crate) fn last_user_message_text(request: &crate::types::MessageRequest) -> String {
-    request
-        .messages
-        .iter()
-        .rev()
-        .find(|message| message.role == "user")
-        .map(message_plain_text)
-        .unwrap_or_default()
-}
-
-/// Total plain-text character count across every message — the large-context
-/// difficulty proxy (~6k tokens at the 24_000-char threshold).
-pub(crate) fn total_message_text_chars(request: &crate::types::MessageRequest) -> usize {
-    use crate::types::InputContentBlock;
-    request
-        .messages
-        .iter()
-        .flat_map(|message| &message.content)
-        .filter_map(|block| match block {
-            InputContentBlock::Text { text, .. } => Some(text.len()),
-            _ => None,
-        })
-        .sum()
-}
-
 /// Per-request difficulty signals for the dynamic ultra band: a heavy-intent
 /// keyword hit on the last user message, a large accumulated context
 /// (>`24_000` chars, ~6k tokens), and a long single ask (>600 chars). Mirrors
@@ -4874,20 +4848,42 @@ impl BandDifficulty {
     }
 }
 
-/// Classify a request's difficulty signals from its message content — the
-/// single source [`resolve_effort_band`] and the GPT auto-effort ladder both
-/// read, so a heavy-intent Korean prompt escalates identically whether it
-/// rides the dynamic ultra band or the legacy Auto ladder.
+/// Classify a conversation slice's difficulty signals from its message content —
+/// shared by [`band_difficulty_for_request`] and dynamic Advisor effort scaling.
 #[must_use]
-pub fn band_difficulty_for_request(request: &crate::types::MessageRequest) -> BandDifficulty {
-    let last_user = last_user_message_text(request);
-    let total_chars = total_message_text_chars(request);
+pub fn band_difficulty_for_messages(messages: &[crate::types::InputMessage]) -> BandDifficulty {
+    use crate::types::InputContentBlock;
+
+    let last_user = messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == "user")
+        .map(message_plain_text)
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or_default();
+    let total_chars: usize = messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            InputContentBlock::Text { text, .. } => Some(text.len()),
+            _ => None,
+        })
+        .sum();
     let lower = last_user.to_lowercase();
     BandDifficulty {
         heavy_intent: HEAVY_INTENT.iter().any(|kw| lower.contains(kw)),
         large_context: total_chars > 24_000,
         long_ask: last_user.chars().count() > 600,
     }
+}
+
+/// Classify a request's difficulty signals from its message content — the
+/// single source [`resolve_effort_band`] and the GPT auto-effort ladder both
+/// read, so a heavy-intent Korean prompt escalates identically whether it
+/// rides the dynamic ultra band or the legacy Auto ladder.
+#[must_use]
+pub fn band_difficulty_for_request(request: &crate::types::MessageRequest) -> BandDifficulty {
+    band_difficulty_for_messages(&request.messages)
 }
 
 /// Env var kill switch for the dynamic ultra band: `ZO_ULTRA_BAND=off`
