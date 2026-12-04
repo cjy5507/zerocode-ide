@@ -137,6 +137,16 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     // An account added, removed, switched, signed in or out.
     "add_claude_account",
     "add_codex_account",
+    "antigravity_read_current_account",
+    "antigravity_save_current_account",
+    "select_antigravity_account",
+    "remove_antigravity_account",
+    "antigravity_login_start",
+    "antigravity_login_complete",
+    "antigravity_login_cancel",
+    "set_antigravity_usage_enabled",
+    "set_antigravity_autoswitch_mode",
+    "apply_antigravity_account_switch",
     "remove_claude_account",
     "remove_codex_account",
     "select_claude_account",
@@ -245,6 +255,9 @@ pub(crate) const AGENT_ALLOWED_SENSITIVE: &[&str] = &[
     // Whether a keychain keeps router keys, which accounts stand, what they
     // used, and whether their logins still hold: reads.
     "api_router_keys_kept",
+    "antigravity_accounts",
+    "antigravity_account_usage",
+    "antigravity_login_status",
     "claude_accounts",
     "claude_account_usage",
     "claude_token_usage",

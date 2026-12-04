@@ -579,6 +579,196 @@ pub(crate) fn antigravity_usage(state: State<'_, AppState>, force: bool) -> Usag
     antigravity_usage_report(&state, force)
 }
 
+fn current_antigravity_report(
+    state: &State<'_, AppState>,
+) -> antigravity_accounts::AntigravityAccountsReport {
+    let settings = load_settings_resilient(state.settings()).document;
+    let can_add = agent_program("antigravity").is_some();
+    antigravity_accounts::report(
+        state.config_root(),
+        can_add,
+        settings.antigravity_usage_enabled,
+        settings.antigravity_autoswitch_mode.word(),
+    )
+}
+
+#[tauri::command(async)]
+pub(crate) fn antigravity_accounts(
+    state: State<'_, AppState>,
+) -> antigravity_accounts::AntigravityAccountsReport {
+    current_antigravity_report(&state)
+}
+
+#[tauri::command(async)]
+pub(crate) fn antigravity_account_usage(
+    state: State<'_, AppState>,
+    force: bool,
+) -> AntigravityAccountUsageReport {
+    antigravity_account_usage_report(&state, force)
+}
+
+#[tauri::command]
+pub(crate) async fn antigravity_read_current_account(
+    state: State<'_, AppState>,
+) -> Result<antigravity_accounts::AntigravityAccountsReport, String> {
+    let config = state.config_root().to_path_buf();
+    let now = epoch_ms_now();
+    tauri::async_runtime::spawn_blocking(move || antigravity_accounts::read_current(&config, now))
+        .await
+        .map_err(|error| error.to_string())??;
+    Ok(current_antigravity_report(&state))
+}
+
+#[tauri::command]
+pub(crate) async fn antigravity_save_current_account(
+    state: State<'_, AppState>,
+) -> Result<antigravity_accounts::AntigravityAccountsReport, String> {
+    let config = state.config_root().to_path_buf();
+    let local = state.local_data_root().to_path_buf();
+    let now = epoch_ms_now();
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        antigravity_accounts::save_current(&config, now)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    remember_antigravity_pick(
+        &local,
+        Some(&crate::account_switch::PersonPick {
+            account: saved.id,
+            at_ms: now,
+        }),
+    );
+    clear_antigravity_usage_cache(&local);
+    Ok(current_antigravity_report(&state))
+}
+
+#[tauri::command]
+pub(crate) async fn select_antigravity_account(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<antigravity_accounts::AntigravityAccountsReport, String> {
+    let config = state.config_root().to_path_buf();
+    let local = state.local_data_root().to_path_buf();
+    let target = id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        antigravity_accounts::select_account(&config, &target)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    remember_antigravity_pick(
+        &local,
+        Some(&crate::account_switch::PersonPick {
+            account: id,
+            at_ms: epoch_ms_now(),
+        }),
+    );
+    clear_antigravity_usage_cache(&local);
+    Ok(current_antigravity_report(&state))
+}
+
+#[tauri::command]
+pub(crate) async fn remove_antigravity_account(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<antigravity_accounts::AntigravityAccountsReport, String> {
+    let config = state.config_root().to_path_buf();
+    let local = state.local_data_root().to_path_buf();
+    let target = id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        antigravity_accounts::remove_account(&config, &target)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    forget_antigravity_account_usage(&local, &id);
+    if antigravity_person_pick(&local).is_some_and(|pick| pick.account == id) {
+        remember_antigravity_pick(&local, None);
+    }
+    clear_antigravity_usage_cache(&local);
+    Ok(current_antigravity_report(&state))
+}
+
+#[tauri::command(async)]
+pub(crate) fn antigravity_login_status() -> antigravity_accounts::AntigravityLoginStatus {
+    antigravity_accounts::login_status()
+}
+
+#[tauri::command]
+pub(crate) async fn antigravity_login_start(
+    state: State<'_, AppState>,
+) -> Result<antigravity_accounts::AntigravityLoginStatus, String> {
+    let program = agent_program("antigravity")
+        .ok_or_else(|| "이 기계에서 agy CLI를 찾지 못했습니다.".to_string())?;
+    let config = state.config_root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        antigravity_accounts::start_login(config, Path::new(&program))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command(async)]
+pub(crate) fn antigravity_login_complete(
+    flow_id: String,
+    pasted: String,
+) -> Result<antigravity_accounts::AntigravityLoginStatus, String> {
+    antigravity_accounts::complete_login(&flow_id, &pasted)
+}
+
+#[tauri::command(async)]
+pub(crate) fn antigravity_login_cancel() -> antigravity_accounts::AntigravityLoginStatus {
+    antigravity_accounts::cancel_login()
+}
+
+#[tauri::command(async)]
+pub(crate) fn set_antigravity_usage_enabled(
+    app: AppHandle,
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<SettingsSnapshot, String> {
+    let snapshot = commit_setting(
+        &app,
+        &webview,
+        &state,
+        &[setting_key::ANTIGRAVITY_USAGE_ENABLED],
+        |settings| {
+            settings.antigravity_usage_enabled = enabled;
+            Ok(())
+        },
+    )?;
+    if !enabled {
+        clear_antigravity_usage_cache(state.local_data_root());
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
+pub(crate) fn set_antigravity_autoswitch_mode(
+    app: AppHandle,
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    mode: zerocode_core::account_autoswitch::AutoSwitchMode,
+) -> Result<SettingsSnapshot, String> {
+    commit_setting(
+        &app,
+        &webview,
+        &state,
+        &[setting_key::ANTIGRAVITY_AUTOSWITCH_MODE],
+        |settings| {
+            settings.antigravity_autoswitch_mode = mode;
+            Ok(())
+        },
+    )
+}
+
+#[tauri::command(async)]
+pub(crate) fn apply_antigravity_account_switch(
+    state: State<'_, AppState>,
+    token: String,
+) -> Result<AntigravityAccountUsageReport, String> {
+    usage_runtime::apply_antigravity_account_switch(&state, &token)
+}
+
 #[tauri::command(async)]
 pub(crate) fn codex_account_list(state: State<'_, AppState>) -> CodexAccountsReport {
     codex_accounts_report(state.config_root())

@@ -1933,9 +1933,6 @@ pub(super) enum UsageRoad {
     },
     /// A provider's own web API — the gauges with no terminal behind them.
     Api,
-    /// The web API refused a call. The status and the method name are the
-    /// whole of it: the log keeps no body, no account and no token.
-    Refused { status: u16, call: &'static str },
     /// Answered without asking anybody: no login on disk, or the account's
     /// store refused before a request could go.
     Local,
@@ -1950,7 +1947,7 @@ impl UsageRoad {
         match self {
             Self::Oauth { .. } => "oauth",
             Self::Terminal { .. } => "terminal",
-            Self::Api | Self::Refused { .. } => "api",
+            Self::Api => "api",
             Self::Local => "local",
             Self::Cache => "cache",
         }
@@ -2009,9 +2006,6 @@ pub(super) fn usage_read_line(
         }
         UsageRoad::Terminal { oauth: Some(kind) } => {
             let _ = write!(line, " oauth={}", failure_word(kind));
-        }
-        UsageRoad::Refused { status, call } => {
-            let _ = write!(line, " http={status} call={call}");
         }
         _ => {}
     }
@@ -2446,46 +2440,405 @@ pub(super) fn antigravity_usage_cache(
     })
 }
 
-/// What the gauge starts a process holding: the reading on file, but not a
-/// refusal. A refusal holds the gauge until a person presses refresh, yet it
-/// answered the build that asked, and this one may ask as another client —
-/// the gauge took zo's identity after its own was refused (2026-10-28) — so
-/// a new process asks once, and holds again only on a refusal of its own.
+/// Seed the Antigravity gauge from disk on boot, ignoring legacy `"refused"` or
+/// `"disabled"` placeholders so an opted-in process asks cleanly once.
 pub(super) fn seeded_antigravity_usage(text: &str) -> Option<usage::ProviderUsage> {
     serde_json::from_str::<usage::ProviderUsage>(text)
         .ok()
-        .filter(|held| held.status != "refused")
+        .filter(|held| held.status != "refused" && held.status != "disabled")
+}
+
+pub(super) fn clear_antigravity_usage_cache(local_data_root: &Path) {
+    *antigravity_usage_cache(local_data_root)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    let _ = std::fs::remove_file(antigravity_usage_file(local_data_root));
+}
+
+pub(super) fn active_antigravity_account_id(config_root: &Path) -> Option<String> {
+    let store = antigravity_accounts::read_store(config_root);
+    antigravity_accounts::active_account(&store).map(|account| account.id.clone())
+}
+
+pub(super) fn antigravity_account_usage_file(local_data_root: &Path) -> PathBuf {
+    local_data_root.join(artifact_file::ANTIGRAVITY_ACCOUNT_USAGE)
+}
+
+pub(super) fn antigravity_account_usage_cache(
+    local_data_root: &Path,
+) -> &'static Mutex<HashMap<String, usage::ProviderUsage>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, usage::ProviderUsage>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let loaded = std::fs::read_to_string(antigravity_account_usage_file(local_data_root))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        Mutex::new(loaded)
+    })
+}
+
+pub(super) fn land_antigravity_account_usage(
+    local_data_root: &Path,
+    account_id: &str,
+    fresh: &usage::ProviderUsage,
+) {
+    let mut held = antigravity_account_usage_cache(local_data_root)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let landed = match held.remove(account_id) {
+        Some(previous) => usage_through_failure(previous, fresh.clone(), fresh.updated_at),
+        None => fresh.clone(),
+    };
+    held.insert(account_id.to_string(), landed);
+    if let Ok(text) = serde_json::to_string_pretty(&*held) {
+        let _ = durable_file::replace_bytes(
+            &antigravity_account_usage_file(local_data_root),
+            text.as_bytes(),
+        );
+    }
+}
+
+pub(super) fn forget_antigravity_account_usage(local_data_root: &Path, account_id: &str) {
+    let mut held = antigravity_account_usage_cache(local_data_root)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if held.remove(account_id).is_some()
+        && let Ok(text) = serde_json::to_string_pretty(&*held)
+    {
+        let _ = durable_file::replace_bytes(
+            &antigravity_account_usage_file(local_data_root),
+            text.as_bytes(),
+        );
+    }
+}
+
+fn antigravity_pick_file(local_data_root: &Path) -> PathBuf {
+    local_data_root.join(artifact_file::ANTIGRAVITY_ACCOUNT_PICK)
+}
+
+pub(super) fn antigravity_person_pick(
+    local_data_root: &Path,
+) -> Option<crate::account_switch::PersonPick> {
+    let text = std::fs::read_to_string(antigravity_pick_file(local_data_root)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub(super) fn remember_antigravity_pick(
+    local_data_root: &Path,
+    pick: Option<&crate::account_switch::PersonPick>,
+) {
+    let file = antigravity_pick_file(local_data_root);
+    match pick {
+        None => {
+            let _ = std::fs::remove_file(file);
+        }
+        Some(pick) => {
+            if let Ok(text) = serde_json::to_string_pretty(pick) {
+                let _ = durable_file::replace_bytes(&file, text.as_bytes());
+            }
+        }
+    }
+}
+
+fn antigravity_last_switch() -> &'static Mutex<Option<(i64, String)>> {
+    static HELD: std::sync::OnceLock<Mutex<Option<(i64, String)>>> = std::sync::OnceLock::new();
+    HELD.get_or_init(|| Mutex::new(None))
 }
 
 pub(super) static ANTIGRAVITY_USAGE_SCANNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// The same never-block contract as [`claude_usage`] and [`codex_usage`],
-/// against Google's quota API — no hidden terminal at all, but the same
-/// cache file, in-flight flag and refetch floor, so all gauges age by one rule.
+fn disabled_antigravity_usage(whose: Option<String>, now: i64) -> usage::ProviderUsage {
+    usage::ProviderUsage {
+        provider: "antigravity".to_string(),
+        session: None,
+        weekly: None,
+        fable_weekly: None,
+        monthly: None,
+        buckets: None,
+        updated_at: now,
+        error: None,
+        status: "disabled".to_string(),
+        failure_kind: None,
+        retry_at_ms: None,
+        plan_type: None,
+        reset_credits: None,
+        account: whose,
+    }
+}
+
+/// Read the active Antigravity profile's quota when `antigravity_usage_enabled`
+/// is true; returns `status: "disabled"` with zero CLI spawns while off.
 pub(super) fn antigravity_usage_report(state: &State<'_, AppState>, force: bool) -> UsageReport {
+    let enabled = load_settings_resilient(state.settings())
+        .document
+        .antigravity_usage_enabled;
+    let config_root = state.config_root().to_path_buf();
     let local_data_root = state.local_data_root().to_path_buf();
+    let whose = active_antigravity_account_id(&config_root);
+    if !enabled {
+        return UsageReport {
+            usage: Some(disabled_antigravity_usage(whose, epoch_ms_now())),
+            fetching: false,
+        };
+    }
+    let account_for_cache = whose.clone();
+    let account_for_scan = whose.clone();
     usage_report(
         UsageGauge {
             provider: "antigravity",
             cache: antigravity_usage_cache(&local_data_root),
             file: antigravity_usage_file(&local_data_root),
             scanning: &ANTIGRAVITY_USAGE_SCANNING,
-            log_root: local_data_root,
+            log_root: local_data_root.clone(),
         },
-        |_| true,
+        move |snapshot| snapshot.account == account_for_cache && snapshot.status != "disabled",
         force,
         move || {
-            let (usage, refusal) = usage_antigravity::scan(epoch_ms_now());
+            let mut usage = usage_antigravity::scan(epoch_ms_now());
+            usage.account = account_for_scan.clone();
+            if let Some(ref id) = account_for_scan {
+                land_antigravity_account_usage(&local_data_root, id, &usage);
+            }
             Scanned {
                 usage,
-                road: refusal.map_or(UsageRoad::Api, |refused| UsageRoad::Refused {
-                    status: refused.status,
-                    call: refused.call,
-                }),
+                road: UsageRoad::Terminal { oauth: None },
             }
         },
     )
+}
+
+#[derive(Serialize)]
+pub(crate) struct AntigravityAccountUsageRow {
+    pub(crate) id: String,
+    pub(crate) active: bool,
+    pub(crate) usage: Option<usage::ProviderUsage>,
+    pub(crate) fetching: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct AntigravitySwitchPlan {
+    pub(crate) mode: zerocode_core::account_autoswitch::AutoSwitchMode,
+    pub(crate) active: Option<String>,
+    pub(crate) decision: zerocode_core::account_autoswitch::Decision,
+    pub(crate) fitness: Vec<zerocode_core::account_autoswitch::Fitness>,
+    pub(crate) next: Option<zerocode_core::account_autoswitch::Fitness>,
+    pub(crate) last_switch_ms: Option<i64>,
+    pub(crate) cooldown_until_ms: Option<i64>,
+    pub(crate) picked_at_ms: Option<i64>,
+    pub(crate) token: String,
+    pub(crate) now_ms: i64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct AntigravityAccountUsageReport {
+    pub(crate) accounts: Vec<AntigravityAccountUsageRow>,
+    pub(crate) plan: AntigravitySwitchPlan,
+    pub(crate) fetching: bool,
+    pub(crate) usage_enabled: bool,
+}
+
+fn antigravity_gauge_of(
+    account: &zerocode_core::antigravity_account::AntigravityAccount,
+    snapshot: Option<&usage::ProviderUsage>,
+) -> zerocode_core::account_autoswitch::AccountGauge {
+    use zerocode_core::account_autoswitch::{AccountGauge, GaugeWindow};
+    let window = |kind: &str, held: Option<&usage::UsageWindow>| {
+        held.map(|held| GaugeWindow {
+            kind: kind.to_string(),
+            used_percent: held.used_percent,
+            resets_at_ms: held.resets_at,
+        })
+    };
+    AccountGauge {
+        id: account.id.clone(),
+        org_type: None,
+        identity: account.subject.clone().or_else(|| account.email.clone()),
+        windows: snapshot
+            .into_iter()
+            .flat_map(|held| {
+                [
+                    window("session", held.session.as_ref()),
+                    window("weekly", held.weekly.as_ref()),
+                ]
+            })
+            .flatten()
+            .collect(),
+        observed_at_ms: snapshot.map_or(0, |held| held.updated_at),
+        status: snapshot.map_or_else(|| "unknown".to_string(), |held| held.status.clone()),
+    }
+}
+
+fn compute_antigravity_plan(
+    config_root: &Path,
+    local_data_root: &Path,
+    mode: zerocode_core::account_autoswitch::AutoSwitchMode,
+    now_ms: i64,
+) -> (AntigravitySwitchPlan, Vec<AntigravityAccountUsageRow>) {
+    use sha2::{Digest, Sha256};
+    use zerocode_core::account_autoswitch::{
+        ANTIGRAVITY_ACCOUNT_AUTOSWITCH, ANTIGRAVITY_POLICY_WORD, Decision, Question,
+        best_candidate_with, decide_with, fitness_table_with,
+    };
+
+    let store = antigravity_accounts::read_store(config_root);
+    let active = antigravity_accounts::active_account(&store).map(|a| a.id.clone());
+    let map = antigravity_account_usage_cache(local_data_root)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let gauges: Vec<_> = store
+        .accounts
+        .iter()
+        .map(|account| antigravity_gauge_of(account, map.get(&account.id)))
+        .collect();
+    let last_switch_ms = antigravity_last_switch()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|(at, _)| *at);
+    let cooldown_until_ms = last_switch_ms
+        .map(|at| at.saturating_add(ANTIGRAVITY_ACCOUNT_AUTOSWITCH.cooldown_ms))
+        .filter(|until| *until > now_ms);
+    let picked = antigravity_person_pick(local_data_root)
+        .filter(|pick| active.as_deref() == Some(pick.account.as_str()));
+    let picked_at_ms = picked.as_ref().map(|p| p.at_ms);
+
+    let fitness = fitness_table_with(&ANTIGRAVITY_ACCOUNT_AUTOSWITCH, &gauges, now_ms);
+    let decision = if !mode.acts() {
+        Decision::Stay { why: "off" }
+    } else if let Some(ref source) = active {
+        decide_with(
+            &ANTIGRAVITY_ACCOUNT_AUTOSWITCH,
+            &Question {
+                source,
+                gauges: &gauges,
+                model: None,
+                last_switch_ms,
+                walled: false,
+                picked: picked.is_some(),
+                now_ms,
+            },
+        )
+    } else {
+        Decision::Stay { why: "unknown" }
+    };
+    let next = active.as_deref().and_then(|source| {
+        best_candidate_with(
+            &ANTIGRAVITY_ACCOUNT_AUTOSWITCH,
+            source,
+            &gauges,
+            None,
+            ANTIGRAVITY_ACCOUNT_AUTOSWITCH.default_moves_at_percent,
+            now_ms,
+        )
+    });
+
+    let token_seed = format!(
+        "{ANTIGRAVITY_POLICY_WORD}:{}:{:?}:{:?}",
+        mode.word(),
+        active,
+        decision
+    );
+    let token = format!("{:x}", Sha256::digest(token_seed.as_bytes()))[..16].to_string();
+
+    let fetching_active = ANTIGRAVITY_USAGE_SCANNING.load(std::sync::atomic::Ordering::Relaxed);
+    let rows = store
+        .accounts
+        .iter()
+        .map(|account| {
+            let is_active = active.as_deref() == Some(account.id.as_str());
+            AntigravityAccountUsageRow {
+                id: account.id.clone(),
+                active: is_active,
+                usage: map.get(&account.id).cloned(),
+                fetching: is_active && fetching_active,
+            }
+        })
+        .collect();
+
+    let plan = AntigravitySwitchPlan {
+        mode,
+        active,
+        decision,
+        fitness,
+        next,
+        last_switch_ms,
+        cooldown_until_ms,
+        picked_at_ms,
+        token,
+        now_ms,
+    };
+    (plan, rows)
+}
+
+pub(super) fn antigravity_account_usage_report(
+    state: &State<'_, AppState>,
+    force: bool,
+) -> AntigravityAccountUsageReport {
+    let settings = load_settings_resilient(state.settings()).document;
+    let usage_enabled = settings.antigravity_usage_enabled;
+    let mode = settings.antigravity_autoswitch_mode;
+    if usage_enabled && force {
+        let _ = antigravity_usage_report(state, true);
+    }
+    let config_root = state.config_root();
+    let local_data_root = state.local_data_root();
+    let now_ms = epoch_ms_now();
+    let (mut plan, mut accounts) =
+        compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
+
+    if usage_enabled
+        && mode == zerocode_core::account_autoswitch::AutoSwitchMode::Auto
+        && let zerocode_core::account_autoswitch::Decision::Switch { ref to, .. } = plan.decision
+        && antigravity_accounts::select_account(config_root, to).is_ok()
+    {
+        *antigravity_last_switch()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((now_ms, to.clone()));
+        remember_antigravity_pick(local_data_root, None);
+        clear_antigravity_usage_cache(local_data_root);
+        let refreshed = compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
+        plan = refreshed.0;
+        accounts = refreshed.1;
+    }
+
+    let fetching = accounts.iter().any(|row| row.fetching);
+    AntigravityAccountUsageReport {
+        accounts,
+        plan,
+        fetching,
+        usage_enabled,
+    }
+}
+
+pub(super) fn apply_antigravity_account_switch(
+    state: &State<'_, AppState>,
+    token: &str,
+) -> Result<AntigravityAccountUsageReport, String> {
+    let settings = load_settings_resilient(state.settings()).document;
+    let mode = settings.antigravity_autoswitch_mode;
+    let config_root = state.config_root();
+    let local_data_root = state.local_data_root();
+    let now_ms = epoch_ms_now();
+    let (plan, _) = compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
+    if plan.token != token {
+        return Err("전환 제안이 이미 변경되었습니다. 최신 사용량을 확인해 주세요.".to_string());
+    }
+    let zerocode_core::account_autoswitch::Decision::Switch { to, .. } = plan.decision else {
+        return Err("지금은 전환할 Antigravity 계정이 없습니다.".to_string());
+    };
+    antigravity_accounts::select_account(config_root, &to)?;
+    *antigravity_last_switch()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((now_ms, to));
+    remember_antigravity_pick(local_data_root, None);
+    clear_antigravity_usage_cache(local_data_root);
+    Ok(antigravity_account_usage_report(
+        state,
+        settings.antigravity_usage_enabled,
+    ))
 }
 
 /* ---- CI checks --------------------------------------------------------------

@@ -386,6 +386,20 @@ function applyAgentSettingsSnapshot(snapshot) {
     claudeAutoSwitchMode = snapshot.claude_autoswitch_mode ?? "ask";
     el("account-autoswitch").value = claudeAutoSwitchMode;
   }
+  if (hasSetting(snapshot, "antigravity_usage_enabled")) {
+    antigravityUsageEnabled = snapshot.antigravity_usage_enabled === true;
+    const toggle = el("antigravity-usage-enabled");
+    if (toggle.checked !== antigravityUsageEnabled) toggle.checked = antigravityUsageEnabled;
+    paintAntigravityAccounts();
+    paintAntigravityBarAccount();
+    if (typeof paintUsageSegments === "function") paintUsageSegments();
+    if (typeof paintUsagePanel === "function") paintUsagePanel();
+  }
+  if (hasSetting(snapshot, "antigravity_autoswitch_mode")) {
+    antigravityAutoSwitchMode = snapshot.antigravity_autoswitch_mode ?? "ask";
+    el("antigravity-autoswitch").value = antigravityAutoSwitchMode;
+    paintAntigravitySwitchNote();
+  }
   // 토큰 낭비 막기(t-26583): 워커 계속 판정과 호출 한도는 문서의 한 레코드라, 권위 있는
   // 스냅샷이 올 때마다 칸들이 그 값을 따라간다.
   if (hasSetting(snapshot, "harness")) {
@@ -1158,6 +1172,7 @@ function showSettingsPane(pane) {
     void refreshHarnessStatus();
     void refreshClaudeAccounts();
     void refreshCodexAccounts();
+    void refreshAntigravityAccounts();
     void refreshGoogleAccount();
     void refreshCliLogins();
   }
@@ -5856,18 +5871,39 @@ function accountBadge(id) {
 const ACCOUNT_ID_HEAD = 1;
 const ACCOUNT_ID_TAIL = 4;
 
-function accountShortId(id) {
+function shortAccountId(id, otherIds) {
   const whole = String(id ?? "");
   const head = whole.slice(0, ACCOUNT_ID_HEAD);
-  const others = [
-    ...(accountReport.accounts ?? []).map((row) => row.id),
-    ...(accountUsageReport?.accounts ?? []).map((row) => row.id),
-  ].filter((other) => other && other !== whole);
+  const others = otherIds.filter((other) => other && other !== whole);
   for (let tail = ACCOUNT_ID_TAIL; ACCOUNT_ID_HEAD + tail < whole.length; tail += 1) {
     const end = whole.slice(-tail);
     if (!others.some((other) => other.startsWith(head) && other.endsWith(end))) return `${head}…${end}`;
   }
   return whole;
+}
+
+function accountShortId(id) {
+  return shortAccountId(id, [
+    ...(accountReport.accounts ?? []).map((row) => row.id),
+    ...(accountUsageReport?.accounts ?? []).map((row) => row.id),
+  ]);
+}
+
+function antigravityShortId(id) {
+  return shortAccountId(id, [
+    ...(antigravityAccountReport.accounts ?? []).map((row) => row.id),
+    ...(antigravityAccountUsageReport?.accounts ?? []).map((row) => row.id),
+  ]);
+}
+
+function paintBarAccountChip(chipId, id, shortWords, tip) {
+  const chip = document.getElementById(chipId);
+  if (!chip) return;
+  const words = id ? shortWords : "";
+  if (chip.textContent !== words) chip.textContent = words;
+  const resolvedTip = id ? tip : "";
+  if (chip.dataset.tip !== resolvedTip) chip.dataset.tip = resolvedTip;
+  if (chip.hidden !== !id) chip.hidden = !id;
 }
 
 /* 한 계정이 지금 쓴 몫 — 그 계정 자신의 로그인으로 읽은 것에서 가장 많이 쓴 창,
@@ -5943,18 +5979,17 @@ function paneAccountWords(term) {
  * 자신의 로그인 — CLI가 갱신하는 저장소 — 으로 읽은 것이고(`usage.account`), 새로
  * 여는 판이 이 계정으로 뜬다. 읽은 계정이 없으면 서지 않는다. */
 function paintClaudeBarAccount() {
-  const chip = document.getElementById("sb-claude-account");
-  if (!chip) return;
   const id = claudeUsage?.account ?? null;
-  const words = id ? accountShortId(id) : "";
-  if (chip.textContent !== words) chip.textContent = words;
-  const tip = id
-    ? t("usage.barAccountTip", "기본 계정 {{badge}} — 막대의 숫자는 이 계정의 것이고, 새로 여는 판이 이 계정으로 뜹니다", {
-      badge: accountBadge(id),
-    })
-    : "";
-  if (chip.dataset.tip !== tip) chip.dataset.tip = tip;
-  if (chip.hidden !== !id) chip.hidden = !id;
+  paintBarAccountChip(
+    "sb-claude-account",
+    id,
+    id ? accountShortId(id) : "",
+    id
+      ? t("usage.barAccountTip", "기본 계정 {{badge}} — 막대의 숫자는 이 계정의 것이고, 새로 여는 판이 이 계정으로 뜹니다", {
+        badge: accountBadge(id),
+      })
+      : "",
+  );
 }
 
 /* 한 계정의 게이지 낱말: 창마다 「이름 N% · 리셋까지」, 뒤에 표의 판정(남은 몫·
@@ -6809,6 +6844,492 @@ el("codex-account-add").addEventListener("click", async () => {
   codexLoginMoved();
 });
 
+/* ---- and Antigravity (`agy`): single machine-wide slot, native swap ----
+ *
+ * Unlike Claude (`CLAUDE_CONFIG_DIR`) and Codex (`CODEX_HOME`), `agy` reads one
+ * machine-wide OS keyring / token file slot. Every saved profile keeps its own
+ * vaulted payload in `dev.zerocode.antigravity-accounts`, selecting swaps that
+ * payload into the native slot, and inactive accounts never swap in the
+ * background — only their last cached reading is compared. */
+let antigravityAccountReport = {
+  isolation: "native_slot_swap",
+  accounts: [],
+  active: null,
+  current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
+  can_add: false,
+  usage_enabled: false,
+  autoswitch_mode: "ask",
+  vault_error: null,
+};
+let antigravityAccountUsageReport = null;
+let antigravityUsageEnabled = false;
+let antigravityAutoSwitchMode = "ask";
+let switchingAntigravityAccount = null;
+let savingCurrentAntigravity = false;
+let antigravityLoginState = null;
+let antigravityLoginPollTimer = null;
+let applyingAntigravitySwitch = false;
+
+function antigravityUsageRow(id) {
+  return antigravityAccountUsageReport?.accounts?.find((row) => row.id === id) ?? null;
+}
+
+function antigravityFitness(id) {
+  return antigravityAccountUsageReport?.plan?.fitness?.find((row) => row.id === id) ?? null;
+}
+
+function antigravityAccountLabel(id) {
+  const row = antigravityAccountReport.accounts?.find((one) => one.id === id);
+  return row?.label || row?.email || id;
+}
+
+function paintAntigravityBarAccount() {
+  const rawId = antigravityUsage?.account ?? antigravityAccountReport.active ?? null;
+  const visibleId = antigravityUsageEnabled && antigravityUsage?.status !== "disabled" ? rawId : null;
+  paintBarAccountChip(
+    "sb-antigravity-account",
+    visibleId,
+    visibleId ? antigravityShortId(visibleId) : "",
+    visibleId
+      ? t("usage.antigravityBarAccountTip", "활성 Antigravity 계정 {{badge}} — 현재 agy CLI 슬롯에 적용된 계정입니다", {
+        badge: antigravityAccountLabel(visibleId),
+      })
+      : "",
+  );
+}
+
+async function refreshAntigravityAccounts() {
+  try {
+    antigravityAccountReport = (await invoke("antigravity_accounts")) ?? antigravityAccountReport;
+    antigravityUsageEnabled = antigravityAccountReport.usage_enabled === true;
+    antigravityAutoSwitchMode = antigravityAccountReport.autoswitch_mode ?? antigravityAutoSwitchMode;
+    el("antigravity-usage-enabled").checked = antigravityUsageEnabled;
+    el("antigravity-autoswitch").value = antigravityAutoSwitchMode;
+  } catch (error) {
+    showError(error);
+  }
+  paintAntigravityAccounts();
+  paintAntigravityBarAccount();
+  if (antigravityUsageEnabled) void refreshAntigravityAccountUsage(false);
+}
+
+async function refreshAntigravityAccountUsage(force = false) {
+  if (!antigravityUsageEnabled) {
+    antigravityAccountUsageReport = null;
+    paintAntigravityAccounts();
+    return;
+  }
+  let report;
+  try {
+    report = await invoke("antigravity_account_usage", { force });
+  } catch (error) {
+    showError(error);
+    return;
+  }
+  antigravityAccountUsageReport = report ?? null;
+  paintAntigravityAccounts();
+}
+
+function antigravityGaugeWords(row) {
+  if (!antigravityUsageEnabled) {
+    return t("settings.antigravityAccounts.gaugeOff", "사용량 읽기 꺼짐");
+  }
+  const held = antigravityUsageRow(row.id);
+  const fit = antigravityFitness(row.id);
+  const usage = held?.usage ?? null;
+  const parts = [];
+  for (const [key, label] of [
+    ["session", t("settings.accounts.gaugeSession", "세션")],
+    ["weekly", t("settings.accounts.gaugeWeekly", "주")],
+  ]) {
+    const window = usage?.[key];
+    if (!window) continue;
+    const reset = window.resets_at == null ? null : statusUsageDuration(window.resets_at - Date.now());
+    parts.push(reset ? `${label} ${Math.round(window.used_percent)}% (${reset})` : `${label} ${Math.round(window.used_percent)}%`);
+  }
+  if (usage?.status === "signed_out") parts.push(t("settings.accounts.gaugeSignedOut", "로그인 없음"));
+  else if (fit?.unfit === "blocked") parts.push(t("settings.accounts.gaugeBlocked", "한도"));
+  else if (fit?.unfit === "stale") parts.push(t("settings.accounts.gaugeStale", "오래됨"));
+  else if (typeof fit?.room_percent === "number") {
+    parts.push(t("settings.accounts.gaugeRoom", "남은 몫 {{room}}%", { room: fit.room_percent }));
+  } else if (!usage) {
+    parts.push(
+      row.id === antigravityAccountReport.active
+        ? t("settings.antigravityAccounts.gaugeUnread", "아직 읽은 기록 없음")
+        : t("settings.antigravityAccounts.gaugeCachedPending", "전환 시 갱신"),
+    );
+  }
+  return parts.join(" · ");
+}
+
+function antigravityAccountRow(row) {
+  const line = document.createElement("div");
+  line.className = "agent-row account-row";
+  const chosen = row.id === antigravityAccountReport.active;
+  const pick = document.createElement("button");
+  pick.className = "account-pick";
+  pick.type = "button";
+  pick.setAttribute("aria-pressed", chosen ? "true" : "false");
+  if (chosen) pick.classList.add("is-active");
+  pick.appendChild(accountMark(chosen));
+  const body = document.createElement("span");
+  body.className = "agent-row-body";
+  const top = document.createElement("span");
+  top.className = "account-topline";
+  const who = document.createElement("span");
+  who.className = "agent-row-name";
+  who.textContent = row.email ?? row.label ?? row.id;
+  top.appendChild(who);
+  body.appendChild(top);
+  const under = document.createElement("span");
+  under.className = "agent-row-cmd";
+  under.textContent = row.id === switchingAntigravityAccount
+    ? t("settings.accounts.applying", "전환 중…")
+    : (row.label && row.email ? row.label : (row.provider_account_id ?? row.id));
+  body.appendChild(under);
+  const gauge = document.createElement("span");
+  gauge.className = "agent-row-cmd account-gauge";
+  gauge.textContent = antigravityGaugeWords(row);
+  body.appendChild(gauge);
+  pick.appendChild(body);
+  pick.addEventListener("click", () => void selectAntigravityAccount(row.id));
+  line.appendChild(pick);
+  const drop = document.createElement("button");
+  drop.className = "account-drop";
+  drop.type = "button";
+  drop.textContent = t("settings.accounts.remove", "지우기");
+  drop.addEventListener("click", () => void removeAntigravityAccount(row));
+  line.appendChild(drop);
+  return line;
+}
+
+function antigravityAccountNote(rows) {
+  if (antigravityAccountReport.vault_error) {
+    return antigravityAccountReport.vault_error;
+  }
+  const cur = antigravityAccountReport.current ?? {};
+  if (cur.signed_in && !cur.saved) {
+    const who = cur.email ?? cur.account_id ?? t("settings.antigravityAccounts.currentUnknown", "현재 agy 로그인");
+    return t(
+      "settings.antigravityAccounts.unsavedCurrent",
+      "현재 슬롯에 저장되지 않은 로그인({{who}})이 있습니다.「현재 계정 저장」으로 프로필에 추가하세요.",
+      { who },
+    );
+  }
+  if (!antigravityAccountReport.can_add) {
+    return t("settings.antigravityAccounts.noAgy", "agy를 PATH에서 찾지 못해 새 계정을 추가할 수 없습니다.");
+  }
+  if (rows.length === 0) {
+    return t(
+      "settings.antigravityAccounts.none",
+      "저장된 프로필이 없습니다.「현재 계정 저장」또는「계정 추가」로 프로필을 만드세요.",
+    );
+  }
+  return t(
+    "settings.antigravityAccounts.hint",
+    "고른 계정을 agy의 기본 자격 증명 슬롯으로 전환합니다 — 전환 이후 실행하는 agy와 사용량 읽기에 적용됩니다.",
+  );
+}
+
+function paintAntigravityLoginPanel() {
+  const panel = el("antigravity-login-panel");
+  const status = el("antigravity-login-status");
+  const openBtn = el("antigravity-login-open");
+  const codeInput = el("antigravity-login-code");
+  const submitBtn = el("antigravity-login-submit");
+  const phase = antigravityLoginState?.phase ?? "idle";
+  const show = Boolean(antigravityLoginState && phase !== "idle");
+  if (panel.hidden !== !show) panel.hidden = !show;
+  if (!show) return;
+  const active = phase === "starting" || phase === "waiting" || phase === "verifying";
+  const hasUrl = Boolean(antigravityLoginState.url);
+  if (openBtn.hidden !== (!hasUrl || !active)) openBtn.hidden = !hasUrl || !active;
+  codeInput.disabled = !active;
+  submitBtn.disabled = !active;
+  let msg = "";
+  if (phase === "starting") msg = t("settings.antigravityAccounts.loginStarting", "agy acp --login 시작 중…");
+  else if (phase === "waiting") {
+    msg = hasUrl
+      ? t("settings.antigravityAccounts.loginWaitingUrl", "브라우저에서 Google 로그인을 마친 뒤 인증 코드 또는 리다이렉트 URL을 아래에 붙여넣으세요.")
+      : t("settings.antigravityAccounts.loginWaiting", "로그인 주소를 기다리는 중…");
+  } else if (phase === "verifying") msg = t("settings.antigravityAccounts.loginVerifying", "인증 코드를 확인하고 프로필을 저장하는 중…");
+  else if (phase === "signed_in") msg = t("settings.antigravityAccounts.loginDone", "Antigravity 계정을 저장했습니다.");
+  else if (phase === "cancelled") msg = t("settings.antigravityAccounts.loginCancelled", "로그인을 취소했습니다.");
+  else msg = antigravityLoginState.error ?? t("settings.antigravityAccounts.loginFailed", "로그인을 완료하지 못했습니다.");
+  if (status.textContent !== msg) status.textContent = msg;
+}
+
+function paintAntigravitySwitchNote() {
+  const note = el("antigravity-switch-note");
+  const said = el("antigravity-switch-said");
+  const button = el("antigravity-switch-now");
+  const plan = antigravityAccountUsageReport?.plan ?? null;
+  const decision = plan?.decision ?? null;
+  const paint = (shown, offered, words = "") => {
+    if (note.hidden !== !shown) note.hidden = !shown;
+    if (!shown) return;
+    if (button.hidden !== !offered) button.hidden = !offered;
+    if (said.textContent !== words) said.textContent = words;
+    if (!offered) return;
+    if (button.disabled !== applyingAntigravitySwitch) button.disabled = applyingAntigravitySwitch;
+    if (button.dataset.token !== plan.token) button.dataset.token = plan.token;
+  };
+  if (!antigravityUsageEnabled || !plan || !decision || plan.mode === "off") {
+    paint(false, false);
+    return;
+  }
+  if (decision.kind === "wait") {
+    paint(true, false, t("settings.accounts.switchWait", "리셋까지 {{minutes}}분 — 기다립니다", {
+      minutes: decision.minutes,
+    }));
+    return;
+  }
+  if (decision.why === "picked") {
+    paint(true, false, t("settings.accounts.switchPicked", "직접 고른 계정이라 한도에 닿을 때까지 자동으로 바꾸지 않습니다"));
+    return;
+  }
+  if (plan.mode !== "ask" || decision.kind !== "switch") {
+    paint(false, false);
+    return;
+  }
+  paint(true, true, t("settings.accounts.switchAsk", "계정을 {{to}}(으)로 바꿀까요? {{why}}", {
+    to: antigravityAccountLabel(decision.to),
+    why: switchReasonWords(decision.reason),
+  }));
+}
+
+function paintAntigravityAccounts() {
+  const rows = antigravityAccountReport.accounts ?? [];
+  writeTextContent(el("antigravity-account-count"), String(rows.length));
+  const loginInFlight = ["starting", "waiting", "verifying"].includes(antigravityLoginState?.phase);
+  const saveBtn = el("antigravity-account-save");
+  writeDisabled(saveBtn, savingCurrentAntigravity);
+  const addBtn = el("antigravity-account-add");
+  writeDisabled(addBtn, loginInFlight || !antigravityAccountReport.can_add);
+  say(addBtn, () =>
+    loginInFlight
+      ? t("settings.antigravityAccounts.adding", "로그인 진행 중…")
+      : t("settings.antigravityAccounts.add", "계정 추가"),
+  );
+  reconcileSettingsRows(el("antigravity-account-list"), rows.map((row) => ({
+    key: row.id,
+    shape: [row, row.id === antigravityAccountReport.active, row.id === switchingAntigravityAccount, antigravityUsageEnabled, antigravityAccountUsageReport?.plan?.now_ms ?? 0],
+    make: () => antigravityAccountRow(row),
+  })));
+  paintAntigravityLoginPanel();
+  say(el("antigravity-account-note"), () => antigravityAccountNote(rows));
+  paintAntigravitySwitchNote();
+}
+
+async function saveCurrentAntigravityAccount() {
+  if (savingCurrentAntigravity) return;
+  savingCurrentAntigravity = true;
+  paintAntigravityAccounts();
+  try {
+    antigravityAccountReport = (await invoke("antigravity_save_current_account", undefined, {
+      hand: handNow(),
+    })) ?? antigravityAccountReport;
+  } catch (error) {
+    showError(String(error));
+  } finally {
+    savingCurrentAntigravity = false;
+  }
+  paintAntigravityAccounts();
+  paintAntigravityBarAccount();
+  if (antigravityUsageEnabled) {
+    void refreshProviderUsage(usageProvider("antigravity"), true);
+    void refreshAntigravityAccountUsage(true);
+  }
+}
+
+async function selectAntigravityAccount(id) {
+  if (id === antigravityAccountReport.active || switchingAntigravityAccount !== null) return;
+  switchingAntigravityAccount = id;
+  paintAntigravityAccounts();
+  try {
+    antigravityAccountReport = await invoke("select_antigravity_account", { id }, { hand: handNow() });
+  } catch (error) {
+    showError(String(error));
+    switchingAntigravityAccount = null;
+    await refreshAntigravityAccounts();
+    return;
+  }
+  switchingAntigravityAccount = null;
+  paintAntigravityAccounts();
+  paintAntigravityBarAccount();
+  if (antigravityUsageEnabled) {
+    void refreshProviderUsage(usageProvider("antigravity"), true);
+    void refreshAntigravityAccountUsage(true);
+  }
+}
+
+async function removeAntigravityAccount(row) {
+  const started = handNow();
+  const said = await askConfirm({
+    title: t("settings.accounts.removeAsk", "이 계정을 지울까요?"),
+    body: t("settings.accounts.removeBody", "{{who}}의 로그인이 이 기계에서 지워집니다.", {
+      who: row.email ?? row.label ?? row.id,
+    }),
+    confirm: t("settings.accounts.remove", "지우기"),
+    deny: t("settings.accounts.keep", "그대로 두기"),
+    danger: true,
+  });
+  if (said !== true) return;
+  try {
+    antigravityAccountReport = await invoke("remove_antigravity_account", { id: row.id }, {
+      hand: flowHand(started),
+    });
+  } catch (error) {
+    showError(String(error));
+    await refreshAntigravityAccounts();
+    return;
+  }
+  paintAntigravityAccounts();
+  paintAntigravityBarAccount();
+  if (antigravityUsageEnabled) {
+    void refreshProviderUsage(usageProvider("antigravity"), true);
+    void refreshAntigravityAccountUsage(false);
+  }
+}
+
+function stopAntigravityLoginPoll() {
+  if (antigravityLoginPollTimer !== null) {
+    clearInterval(antigravityLoginPollTimer);
+    antigravityLoginPollTimer = null;
+  }
+}
+
+async function pollAntigravityLogin() {
+  let state;
+  try {
+    state = await invoke("antigravity_login_status");
+  } catch {
+    return;
+  }
+  antigravityLoginState = state;
+  paintAntigravityAccounts();
+  const phase = state?.phase ?? "idle";
+  if (!["starting", "waiting", "verifying"].includes(phase)) {
+    stopAntigravityLoginPoll();
+    if (phase === "signed_in") {
+      el("antigravity-login-code").value = "";
+      await refreshAntigravityAccounts();
+      if (antigravityUsageEnabled) void refreshProviderUsage(usageProvider("antigravity"), true);
+    }
+  }
+}
+
+async function startAntigravityLogin() {
+  stopAntigravityLoginPoll();
+  el("antigravity-login-code").value = "";
+  try {
+    antigravityLoginState = await invoke("antigravity_login_start", undefined, { hand: handNow() });
+  } catch (error) {
+    showError(String(error));
+    return;
+  }
+  paintAntigravityAccounts();
+  antigravityLoginPollTimer = setInterval(() => void pollAntigravityLogin(), 800);
+}
+
+async function completeAntigravityLogin() {
+  const flowId = antigravityLoginState?.flow_id;
+  const pasted = el("antigravity-login-code").value.trim();
+  if (!flowId || !pasted) return;
+  try {
+    antigravityLoginState = await invoke("antigravity_login_complete", { flowId, pasted }, { hand: handNow() });
+  } catch (error) {
+    showError(String(error));
+  }
+  paintAntigravityAccounts();
+}
+
+async function cancelAntigravityLogin() {
+  stopAntigravityLoginPoll();
+  try {
+    antigravityLoginState = await invoke("antigravity_login_cancel", undefined, { hand: handNow() });
+  } catch (error) {
+    showError(String(error));
+    antigravityLoginState = null;
+  }
+  paintAntigravityAccounts();
+}
+
+async function applyAntigravityAccountSwitch(token) {
+  if (!token || applyingAntigravitySwitch) return;
+  applyingAntigravitySwitch = true;
+  paintAntigravitySwitchNote();
+  try {
+    antigravityAccountUsageReport = await invoke("apply_antigravity_account_switch", { token }, { hand: handNow() });
+  } catch (error) {
+    showError(String(error));
+  } finally {
+    applyingAntigravitySwitch = false;
+  }
+  await refreshAntigravityAccounts();
+  if (antigravityUsageEnabled) void refreshProviderUsage(usageProvider("antigravity"), true);
+}
+
+async function requestAntigravityUsageToggle(nextEnabled) {
+  const started = handNow();
+  const toggle = el("antigravity-usage-enabled");
+  if (nextEnabled) {
+    const confirmed = await askConfirm({
+      title: t("settings.antigravityAccounts.usageConfirmTitle", "Antigravity(agy) 사용량 읽기를 켤까요?"),
+      body: t(
+        "settings.antigravityAccounts.usageConfirmBody",
+        "사용량을 확인할 때 설치된 agy CLI(agy usage --json 또는 /usage)를 호출합니다. 비활성 계정의 키체인은 자동으로 바꾸지 않으며, 언제든 다시 끌 수 있습니다.",
+      ),
+      confirm: t("settings.antigravityAccounts.usageConfirmAccept", "켜기"),
+      deny: t("settings.antigravityAccounts.usageConfirmCancel", "취소"),
+      initial: null,
+    });
+    if (confirmed !== true) {
+      toggle.checked = antigravityUsageEnabled;
+      return false;
+    }
+  }
+  const previous = antigravityUsageEnabled;
+  antigravityUsageEnabled = Boolean(nextEnabled);
+  toggle.checked = antigravityUsageEnabled;
+  const committed = await commitSetting("antigravity_usage_enabled", "set_antigravity_usage_enabled", {
+    enabled: antigravityUsageEnabled,
+  }, {
+    hand: nextEnabled ? flowHand(started) : handNow(),
+    onError: () => {
+      antigravityUsageEnabled = previous;
+      toggle.checked = previous;
+    },
+  });
+  if (!committed) return false;
+  paintAntigravityAccounts();
+  paintAntigravityBarAccount();
+  if (typeof refreshProviderUsage === "function") {
+    void refreshProviderUsage(usageProvider("antigravity"), true);
+  }
+  if (antigravityUsageEnabled) void refreshAntigravityAccountUsage(true);
+  else antigravityAccountUsageReport = null;
+  return true;
+}
+
+el("antigravity-account-save").addEventListener("click", () => void saveCurrentAntigravityAccount());
+el("antigravity-account-add").addEventListener("click", () => void startAntigravityLogin());
+el("antigravity-login-open").addEventListener("click", () => {
+  if (antigravityLoginState?.url) void invoke("open_url", { url: antigravityLoginState.url });
+});
+el("antigravity-login-submit").addEventListener("click", () => void completeAntigravityLogin());
+el("antigravity-login-cancel").addEventListener("click", () => void cancelAntigravityLogin());
+el("antigravity-autoswitch").addEventListener("change", (event) => {
+  antigravityAutoSwitchMode = event.target.value;
+  void commitSetting("antigravity_autoswitch_mode", "set_antigravity_autoswitch_mode", {
+    mode: antigravityAutoSwitchMode,
+  }, { hand: handNow() });
+});
+el("antigravity-switch-now").addEventListener("click", () =>
+  void applyAntigravityAccountSwitch(el("antigravity-switch-now").dataset.token));
+el("antigravity-usage-enabled").addEventListener("change", (event) =>
+  void requestAntigravityUsageToggle(event.target.checked));
+
 /* ---- and the third: this machine's Google login ----
  *
  * The one card whose login this WINDOW makes. Claude and Codex each have a
@@ -6922,7 +7443,7 @@ function googleLoginUnder() {
   }
   if (googleAccount.error) return googleAccount.error;
   if (!googleAccount.signed_in) {
-    return t("settings.googleAccount.none", "zo와 Antigravity 게이지가 쓸 로그인이 없습니다");
+    return t("settings.googleAccount.none", "zo가 쓸 Google 로그인이 없습니다");
   }
   if (!googleAccount.renewable) {
     return t(
@@ -6988,7 +7509,7 @@ function googleAccountNote() {
   }
   return `${t(
     "settings.googleAccount.hint",
-    "zo와 이 창이 같은 파일의 같은 로그인을 씁니다 — 여기서 로그인하면 zo도, Antigravity 사용량 게이지도 그 로그인을 씁니다.",
+    "zo 내장 에이전트용 Google 로그인입니다 — 여기서 로그인하면 zo가 이 로그인을 씁니다.",
   )} ${t(
     "settings.googleAccount.agyDiffers",
     "터미널의 agy는 자기 로그인을 따로 가지므로 다른 계정일 수 있습니다.",
@@ -7095,9 +7616,6 @@ async function googleLogout() {
  * they answer, so by the time this runs the new login is on disk. */
 function googleLoginMoved() {
   paintGoogleAccount();
-  // The gauge is read again only while its status-bar item is on: with the item
-  // off, a sign-in sends Google nothing (the consent covers the status-bar gauge).
-  if (statusBarItemEnabled("antigravity")) void refreshProviderUsage(usageProvider("antigravity"), true);
 }
 
 /* ---- and the fourth: every CLI that signs itself in ----

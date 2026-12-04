@@ -111,6 +111,10 @@ pub(super) mod setting_key {
     /// `accounts.claudeAutoSwitch` in the briefing's words: whether the
     /// window may move the Claude account by itself (t-7538).
     pub const CLAUDE_AUTOSWITCH_MODE: &str = "claude_autoswitch_mode";
+    /// Opt-in gate for polling `agy` usage quota from outside apps.
+    pub const ANTIGRAVITY_USAGE_ENABLED: &str = "antigravity_usage_enabled";
+    /// Whether the window may swap Antigravity (`agy`) profiles on limit.
+    pub const ANTIGRAVITY_AUTOSWITCH_MODE: &str = "antigravity_autoswitch_mode";
     /// The continue gate's mode and budgets and the launch ceilings (t-26583).
     pub const HARNESS: &str = "harness";
     pub const HIDDEN_SHORTCUTS: &str = "hidden_shortcuts";
@@ -221,12 +225,13 @@ pub(super) const STATUS_BAR_ITEMS: &[&str] = &[
 /// login decides it, once ([`record_status_bar_switches`], t-70039).
 const WITHDRAWN_THEN_RESTORED: &[&str] = &["antigravity"];
 /// Whether one login is on this machine, asked of the module that owns it.
+#[allow(dead_code)]
 type LoginOnFile = fn() -> bool;
 /// The login a status-bar item reads, where this window can see it without a
 /// keychain or a process — what decides a withdrawn-then-restored name
 /// ([`record_status_bar_switches`]). Each row asks the module that owns that
-/// login; an item with no row reads no login of its own here.
-const STATUS_BAR_LOGINS: &[(&str, LoginOnFile)] = &[("antigravity", google_login::on_this_machine)];
+/// login; Antigravity is opt-in and independent of `zo`'s Google login.
+const STATUS_BAR_LOGINS: &[(&str, LoginOnFile)] = &[];
 pub(super) const DEFAULT_APP_FONT_FAMILY: &str = "Geist";
 
 pub(super) fn default_status_bar_items() -> Vec<String> {
@@ -2545,6 +2550,12 @@ pub(super) struct SettingsDocument {
     /// `off`, `ask` (the default — a line and a button), `auto`.
     #[serde(default)]
     pub(super) claude_autoswitch_mode: zerocode_core::account_autoswitch::AutoSwitchMode,
+    /// Opt-in flag for checking Antigravity (`agy`) usage quota; defaults to `false`.
+    #[serde(default)]
+    pub(super) antigravity_usage_enabled: bool,
+    /// Auto-switch mode for Antigravity (`agy`) multi-profile swap.
+    #[serde(default)]
+    pub(super) antigravity_autoswitch_mode: zerocode_core::account_autoswitch::AutoSwitchMode,
     /// How the continue gate may act and what a task and a day may cost, and how
     /// many background launches of an agent's CLI may run at once, in an hour and
     /// in a day (t-26583). The defaults tell and end nobody.
@@ -2798,6 +2809,9 @@ impl Default for SettingsDocument {
             agent_teams_mode: TeamsMode::default(),
             claude_remote_control: zerocode_core::remote_control::ClaudeRemoteControl::default(),
             claude_autoswitch_mode: zerocode_core::account_autoswitch::AutoSwitchMode::default(),
+            antigravity_usage_enabled: false,
+            antigravity_autoswitch_mode: zerocode_core::account_autoswitch::AutoSwitchMode::default(
+            ),
             harness: crate::harness_settings::HarnessSettings::default(),
             worktree_prefs: WorktreePrefs::default(),
             notifications: NotificationPrefs::default(),

@@ -1570,6 +1570,95 @@ const stubBackend = ({ boot, pollers }) => {
     // suite must not have — what is checked here is the list, the choice, and
     // the button's three states.
     claude_accounts: () => window.__ACCOUNTS__ ?? { accounts: [], can_add: true },
+    antigravity_accounts: () => window.__ANTIGRAVITY_ACCOUNTS__ ?? {
+      isolation: "native_slot_swap",
+      accounts: [],
+      active: null,
+      current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
+      can_add: true,
+      usage_enabled: Boolean(window.__ANTIGRAVITY_USAGE_ENABLED__),
+      autoswitch_mode: window.__ANTIGRAVITY_AUTOSWITCH_MODE__ ?? "ask",
+      vault_error: null,
+    },
+    antigravity_account_usage: () => window.__ANTIGRAVITY_ACCOUNT_USAGE__ ?? {
+      accounts: [],
+      plan: {
+        mode: window.__ANTIGRAVITY_AUTOSWITCH_MODE__ ?? "ask",
+        active: window.__ANTIGRAVITY_ACCOUNTS__?.active ?? null,
+        decision: { kind: "stay", why: "only_one" },
+        fitness: [],
+        next: null,
+        last_switch_ms: null,
+        cooldown_until_ms: null,
+        picked_at_ms: null,
+        token: "",
+        now_ms: Date.now(),
+      },
+      fetching: false,
+      usage_enabled: Boolean(window.__ANTIGRAVITY_USAGE_ENABLED__),
+    },
+    antigravity_read_current_account: () => window.__ANTIGRAVITY_ACCOUNTS__ ?? {
+      isolation: "native_slot_swap",
+      accounts: [],
+      active: null,
+      current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
+      can_add: true,
+      usage_enabled: Boolean(window.__ANTIGRAVITY_USAGE_ENABLED__),
+      autoswitch_mode: window.__ANTIGRAVITY_AUTOSWITCH_MODE__ ?? "ask",
+      vault_error: null,
+    },
+    antigravity_save_current_account: () => window.__ANTIGRAVITY_ACCOUNTS__ ?? {
+      isolation: "native_slot_swap",
+      accounts: [],
+      active: null,
+      current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
+      can_add: true,
+      usage_enabled: Boolean(window.__ANTIGRAVITY_USAGE_ENABLED__),
+      autoswitch_mode: window.__ANTIGRAVITY_AUTOSWITCH_MODE__ ?? "ask",
+      vault_error: null,
+    },
+    select_antigravity_account: (args) => {
+      const held = window.__ANTIGRAVITY_ACCOUNTS__ ?? {
+        isolation: "native_slot_swap",
+        accounts: [],
+        active: null,
+        current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
+        can_add: true,
+        usage_enabled: Boolean(window.__ANTIGRAVITY_USAGE_ENABLED__),
+        autoswitch_mode: window.__ANTIGRAVITY_AUTOSWITCH_MODE__ ?? "ask",
+        vault_error: null,
+      };
+      window.__ANTIGRAVITY_ACCOUNTS__ = { ...held, active: args.id };
+      return window.__ANTIGRAVITY_ACCOUNTS__;
+    },
+    remove_antigravity_account: (args) => {
+      const held = window.__ANTIGRAVITY_ACCOUNTS__ ?? { accounts: [], active: null };
+      const accounts = (held.accounts ?? []).filter((row) => row.id !== args.id);
+      const active = held.active === args.id ? (accounts[0]?.id ?? null) : held.active;
+      window.__ANTIGRAVITY_ACCOUNTS__ = { ...held, accounts, active };
+      return window.__ANTIGRAVITY_ACCOUNTS__;
+    },
+    antigravity_login_status: () => window.__ANTIGRAVITY_LOGIN__ ?? { phase: "idle" },
+    antigravity_login_start: () => ({ phase: "starting", flow_id: "ag-flow-fixture" }),
+    antigravity_login_complete: () => ({ phase: "verifying", flow_id: "ag-flow-fixture" }),
+    antigravity_login_cancel: () => ({ phase: "cancelled" }),
+    apply_antigravity_account_switch: () => window.__ANTIGRAVITY_ACCOUNT_USAGE__ ?? {
+      accounts: [],
+      plan: {
+        mode: window.__ANTIGRAVITY_AUTOSWITCH_MODE__ ?? "ask",
+        active: window.__ANTIGRAVITY_ACCOUNTS__?.active ?? null,
+        decision: { kind: "stay", why: "only_one" },
+        fitness: [],
+        next: null,
+        last_switch_ms: null,
+        cooldown_until_ms: null,
+        picked_at_ms: null,
+        token: "",
+        now_ms: Date.now(),
+      },
+      fetching: false,
+      usage_enabled: Boolean(window.__ANTIGRAVITY_USAGE_ENABLED__),
+    },
     /* 링크가 될 수 있는지 묻는 문. 기본은 「다 있다」 — 이 하네스의 화면들은
      * 존재하지 않는 파일 이름을 예시로 쓰는 곳이 아니고, 없는 것으로 답하면
      * 링크에 대한 모든 단면이 링크의 부재를 재게 된다. 없는 경우는 그것을 재는
@@ -1835,6 +1924,14 @@ const stubBackend = ({ boot, pollers }) => {
     set_claude_autoswitch_mode: (args) => {
       window.__AUTOSWITCH_MODE__ = args.mode;
       return { revision: 1, claude_autoswitch_mode: args.mode };
+    },
+    set_antigravity_usage_enabled: (args) => {
+      window.__ANTIGRAVITY_USAGE_ENABLED__ = Boolean(args.enabled);
+      return { revision: 1, antigravity_usage_enabled: Boolean(args.enabled) };
+    },
+    set_antigravity_autoswitch_mode: (args) => {
+      window.__ANTIGRAVITY_AUTOSWITCH_MODE__ = args.mode;
+      return { revision: 1, antigravity_autoswitch_mode: args.mode };
     },
     // The settings card's one read of what the window has counted (t-26583):
     // nothing launched, nothing resting, nothing spent yet.

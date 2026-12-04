@@ -1,20 +1,12 @@
-//! The Antigravity gauge reads Google's Code Assist quota API, and nothing else does.
+//! The Antigravity gauge reads quota through the installed `agy` CLI (opt-in),
+//! and never calls Google's private Code Assist quota HTTP API.
 //!
-//! The status bar's Antigravity gauge reads this machine's Google login — the
-//! subscription sign-in zo and the window share — with two read-only calls on
-//! `daily-cloudcode-pa.googleapis.com/v1internal`: `loadCodeAssist`, then
-//! `retrieveUserQuota`. The person restored that one gauge on 2026-10-19
-//! (「이것만 예외로 되살리기」), first with ZeroCode's own headers (「정직한 신원으로
-//! 먼저」); Google refused those, and on 2026-10-28 the person moved the two reads
-//! to the identity zo sends for the same login (「zo와 같은 신원이면 될거같은데」).
-//! The rest of the subscription login stays the vendor's own clients' (「구독 OAuth로
-//! 제품 호출 금지」, decided 2026-10-17 14:04). This file keeps that scope fixed: the
-//! host, the version segment and the two methods are named only in
-//! `usage_antigravity.rs`, the bearer road has one caller, the scan has one entry
-//! point, and the orchestration beat and its ask table name no Antigravity gauge.
-//!
-//! Antigravity the AGENT — `agy` in a pane, its catalog row, trust preset and
-//! hook family — is not a gauge and is not what this file is about.
+//! Previously ZeroCode called `daily-cloudcode-pa.googleapis.com/v1internal`
+//! (`loadCodeAssist` / `retrieveUserQuota`) using `zo`'s Google credentials.
+//! It now delegates to the `agy` CLI itself (`agy usage --json` or
+//! `agy -p /usage --output-format json`) only when `antigravity_usage_enabled`
+//! is opted in, with multi-profile credential swapping owned by
+//! `antigravity_accounts.rs`.
 
 use std::path::{Path, PathBuf};
 
@@ -63,7 +55,7 @@ fn files_containing(sources: &[(PathBuf, String)], spelling: &str) -> Vec<String
         .collect()
 }
 
-/// The gauge's own module is the one place under the crate that names the API.
+/// No source under the crate names Google's private Code Assist quota API anymore.
 #[test]
 fn only_the_gauge_names_googles_code_assist_quota_api() {
     let sources = every_shell_source();
@@ -74,9 +66,6 @@ fn only_the_gauge_names_googles_code_assist_quota_api() {
     );
     let mut hits = Vec::new();
     for (path, text) in &sources {
-        if path.ends_with("usage_antigravity.rs") {
-            continue;
-        }
         for (number, line) in text.lines().enumerate() {
             for word in QUOTA_API_WORDS {
                 if line.contains(word) {
@@ -87,14 +76,14 @@ fn only_the_gauge_names_googles_code_assist_quota_api() {
     }
     assert!(
         hits.is_empty(),
-        "a source other than the gauge names Google's quota API ({} lines):\n{}",
+        "a source still names Google's private quota API ({} lines):\n{}",
         hits.len(),
         hits.join("\n")
     );
 }
 
-/// The gauge makes exactly two reads, and each goes through the one bearer road
-/// from the one scan that the status bar's refresh reaches.
+/// The gauge reads quota via the `agy` CLI only through the opt-in gate in
+/// `usage_runtime.rs`, never via `usage_http` or `google_login`.
 #[test]
 fn the_gauge_makes_exactly_two_reads_on_the_one_bearer_road() {
     let sources = every_shell_source();
@@ -103,78 +92,19 @@ fn the_gauge_makes_exactly_two_reads_on_the_one_bearer_road() {
         .find(|(path, _)| path.ends_with("usage_antigravity.rs"))
         .map(|(_, text)| text.as_str())
         .expect("the gauge module");
-    assert_eq!(
-        gauge.matches("v1internal:").count(),
-        2,
-        "the gauge names a Code Assist method other than its two reads"
+    assert!(
+        gauge.contains("--version") && gauge.contains("\"usage\"") && gauge.contains("\"/usage\""),
+        "the gauge no longer reads through the agy CLI subcommands"
     );
     assert!(
-        gauge.contains("v1internal:loadCodeAssist")
-            && gauge.contains("v1internal:retrieveUserQuota"),
-        "the gauge's two reads are not loadCodeAssist and retrieveUserQuota"
-    );
-    assert_eq!(
-        files_containing(&sources, "usage_http::post_json_bearer("),
-        ["usage_antigravity.rs"],
-        "the bearer road has a caller other than the gauge"
+        !gauge.contains("google_login::") && !gauge.contains("usage_http::"),
+        "the gauge still references google_login or usage_http"
     );
     assert_eq!(
         files_containing(&sources, "usage_antigravity::scan("),
         ["usage_runtime.rs"],
-        "the gauge's scan is reached from somewhere other than the status bar's refresh"
+        "the gauge's scan is reached from somewhere other than usage_runtime.rs"
     );
-}
-
-/// When Google's answer names no project, the gauge reads the one zo resolved
-/// for the same login (t-72144) — out of zo's credentials file, by zo's own
-/// spelling: the record's key and fields, the grant's sixteen hex digits of
-/// the refresh token's SHA-256, and the two variables the configured project
-/// is read from, in zo's order. A rename on either side is a record nobody
-/// reads, so both sides are pinned here.
-#[test]
-fn the_gauge_reads_zos_project_record_by_zos_own_spelling() {
-    let zo_store = include_str!("../../../../zo-ide/crates/api/src/oauth_store.rs");
-    for spelled in [
-        "const GOOGLE_CODE_ASSIST_PROJECT_KEY: &str = \"google_code_assist_project\";",
-        "const CONFIGURED_PROJECT_FIELD: &str = \"configured_project\";",
-        "const GRANT_FINGERPRINT_LEN: usize = 16;",
-        "format!(\"{:x}\", Sha256::digest(refresh_token.as_bytes()))",
-        "\"grant\": grant,",
-        "\"project\": project,",
-    ] {
-        assert!(
-            zo_store.contains(spelled),
-            "zo's project record no longer reads `{spelled}`"
-        );
-    }
-    let zo_client =
-        include_str!("../../../../zo-ide/crates/api/src/providers/gemini_code_assist.rs");
-    let configured = between(zo_client, "fn google_cloud_project(", "Ok(project)");
-    let first = configured
-        .find("std::env::var(\"GOOGLE_CLOUD_PROJECT\")")
-        .expect("zo reads GOOGLE_CLOUD_PROJECT");
-    let second = configured
-        .find("std::env::var(\"GOOGLE_CLOUD_PROJECT_ID\")")
-        .expect("zo reads GOOGLE_CLOUD_PROJECT_ID");
-    assert!(
-        first < second,
-        "zo reads its two variables in another order"
-    );
-
-    let window = include_str!("../../src/google_login.rs");
-    for spelled in [
-        "const PROJECT_KEY: &str = \"google_code_assist_project\";",
-        "const CONFIGURED_PROJECT_FIELD: &str = \"configured_project\";",
-        "const GRANT_FINGERPRINT_LEN: usize = 16;",
-        "[\"GOOGLE_CLOUD_PROJECT\", \"GOOGLE_CLOUD_PROJECT_ID\"]",
-        ".get(\"grant\")",
-        ".get(\"project\")",
-    ] {
-        assert!(
-            window.contains(spelled),
-            "the window does not read zo's project record as `{spelled}`"
-        );
-    }
 }
 
 /// The gauge is on the bar and in the settings again: the backend registers its
