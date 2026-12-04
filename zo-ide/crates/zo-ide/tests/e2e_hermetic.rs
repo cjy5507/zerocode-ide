@@ -231,7 +231,7 @@ fn mask_volatile(bytes: &[u8], layout: &Layout) -> Vec<u8> {
 
 /// Mask the clock on the turn-end row and the version and temporary directory
 /// on the session header. Every other byte, including each style, is evidence.
-fn mask_history_row(row: &[u8], layout: &Layout) -> Vec<u8> {
+fn mask_history_row(row: &[u8], layout: &Layout, seconds: Seconds) -> Vec<u8> {
     let masked = mask_volatile(row, layout);
     let Ok(text) = std::str::from_utf8(&masked) else { return masked };
     let first = &text[sgr_prefix_len(text)..];
@@ -251,12 +251,21 @@ fn mask_history_row(row: &[u8], layout: &Layout) -> Vec<u8> {
             }
         }
     }
-    mask_run_elapsed(text).unwrap_or_else(|| mask_turn_elapsed(text))
+    mask_run_elapsed(text, seconds).unwrap_or_else(|| mask_turn_elapsed(text))
+}
+
+/// What a command row's seconds become. `Named` is for a command that
+/// always takes a second (the golden keeps a `{ELAPSED}` there, so a row that
+/// loses its time fails); `Dropped` is for one that sometimes crosses it.
+#[derive(Clone, Copy)]
+enum Seconds {
+    Named,
+    Dropped,
 }
 
 /// A completed command can also report its wall time after the result, once
 /// it took a second: the machine's pace, so the row reads as it would without.
-fn mask_run_elapsed(text: &str) -> Option<Vec<u8>> {
+fn mask_run_elapsed(text: &str, mode: Seconds) -> Option<Vec<u8>> {
     let (body, duration) = text.rsplit_once("  ")?;
     let (seconds, tenth) = duration.strip_suffix('s')?.split_once('.')?;
     if seconds.is_empty() || !seconds.bytes().all(|byte| byte.is_ascii_digit())
@@ -268,7 +277,13 @@ fn mask_run_elapsed(text: &str) -> Option<Vec<u8>> {
     let first = &body[sgr_prefix_len(body)..];
     let call = first.strip_prefix(glyphs.result_first).or_else(|| first.strip_prefix(glyphs.result_rest))?;
     let rest = call[sgr_prefix_len(call)..].strip_prefix(strings::TOOL_RUN)?;
-    rest[sgr_prefix_len(rest)..].starts_with('(').then(|| body.as_bytes().to_vec())
+    if !rest[sgr_prefix_len(rest)..].starts_with('(') {
+        return None;
+    }
+    Some(match mode {
+        Seconds::Named => format!("{body}  {ELAPSED_TOKEN}").into_bytes(),
+        Seconds::Dropped => body.as_bytes().to_vec(),
+    })
 }
 
 /// Normalize the turn timer and its contribution to the padding before the
@@ -360,12 +375,18 @@ fn the_turn_clock_mask_keeps_the_tally_and_alignment() {
 fn only_the_measured_seconds_on_a_command_row_are_masked() {
     let layout = Layout::new();
     let lead = format!("\x1b[2m{}\x1b[22m\x1b[1mRun\x1b[22m(sleep 3)  1 line", style::glyphs().result_first);
-    let quick = mask_history_row(lead.as_bytes(), &layout);
+    let row = |text: &str, seconds| mask_history_row(text.as_bytes(), &layout, seconds);
+    let quick = row(&lead, Seconds::Dropped);
     assert_eq!(quick, lead.as_bytes());
-    assert_eq!(mask_history_row(format!("{lead}  3.1s").as_bytes(), &layout), quick);
-    assert_eq!(mask_history_row(format!("{lead}  12.0s").as_bytes(), &layout), quick);
-    assert_eq!(mask_run_elapsed(&format!("{lead}  3.11s")), None);
-    assert_eq!(mask_run_elapsed("the answer took  3.1s"), None);
+    assert_eq!(row(&format!("{lead}  3.1s"), Seconds::Dropped), quick);
+    assert_eq!(row(&format!("{lead}  12.0s"), Seconds::Dropped), quick);
+    let named = row(&format!("{lead}  3.1s"), Seconds::Named);
+    assert_eq!(named, format!("{lead}  {ELAPSED_TOKEN}").as_bytes());
+    assert_eq!(row(&format!("{lead}  12.0s"), Seconds::Named), named);
+    // A row that lost its time reads differently from one that kept it.
+    assert_ne!(row(&lead, Seconds::Named), named);
+    assert_eq!(mask_run_elapsed(&format!("{lead}  3.11s"), Seconds::Named), None);
+    assert_eq!(mask_run_elapsed("the answer took  3.1s", Seconds::Named), None);
 }
 
 /// `session-<millis>-<n>` 을 고정 문자열로. 숫자 자리는 시계에서 온다.
@@ -558,11 +579,15 @@ fn escape(bytes: &[u8]) -> String {
 /// whole capture made the goldens race the commit animation (red 1 run in 5 on
 /// this machine: "row count differs — want 15, got 19").
 fn assert_history_golden(capture: &[u8], name: &str, scenario: &str, layout: &Layout) {
+    assert_history_golden_with(capture, name, scenario, layout, Seconds::Named);
+}
+
+fn assert_history_golden_with(capture: &[u8], name: &str, scenario: &str, layout: &Layout, seconds: Seconds) {
     let rows = history_rows_raw(capture);
     assert!(!rows.is_empty(), "{scenario}: no history rows were captured");
     let masked: Vec<Vec<u8>> = rows
         .iter()
-        .map(|row| mask_history_row(row, layout))
+        .map(|row| mask_history_row(row, layout, seconds))
         .collect();
     if std::env::var_os("ZO_E2E_BLESS").is_some() {
         assert_golden_bytes(&masked.join(&b'\n'), name, scenario);
@@ -2406,7 +2431,7 @@ async fn e2e_pane_key_preserves_bare_terminal_history_bytes() {
     let masked = |capture: &[u8], layout: &Layout| {
         history_rows_raw(capture)
             .iter()
-            .map(|row| mask_history_row(row, layout))
+            .map(|row| mask_history_row(row, layout, Seconds::Dropped))
             .collect::<Vec<_>>()
     };
     assert_eq!(masked(&pane, &pane_layout), masked(&bare, &bare_layout));
@@ -2736,7 +2761,7 @@ async fn e2e_hook_context_reaches_the_model_and_never_the_screen() {
     // than any substring scan: a stray row, a lost colour, a reordered cell all
     // fail here. It reuses `tool-turn` rather than adding a golden, which is
     // the point: the two scenarios must draw the same bytes.
-    assert_history_golden(&capture, "tool-turn", "tool turn under context hooks", &layout);
+    assert_history_golden_with(&capture, "tool-turn", "tool turn under context hooks", &layout, Seconds::Dropped);
 
     let requests = service.request_bodies().await;
     assert_eq!(requests.len(), 2, "one request for tools and one final turn");

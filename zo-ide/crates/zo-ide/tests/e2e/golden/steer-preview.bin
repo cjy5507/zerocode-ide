@@ -1,7 +1,7 @@
 
 [1m[2m> [22m[22mRun the slow command
 
-[2m  ⎿ [22m[1mRun[22m[2m[2m([22m[36;49msleep[39;49m 3 [35;49m&&[39;49m [36;49mprintf[39;49m [32;49m'slow done'[2m[39;49m)[22m  [38;5;2;49m✓[2m[39;49m  1 line
+[2m  ⎿ [22m[1mRun[22m[2m[2m([22m[36;49msleep[39;49m 3 [35;49m&&[39;49m [36;49mprintf[39;49m [32;49m'slow done'[2m[39;49m)[22m  [38;5;2;49m✓[2m[39;49m  1 line  {ELAPSED}
 
 [1m[2m> [22m[22m아직 도는중?
 
