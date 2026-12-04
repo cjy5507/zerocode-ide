@@ -817,6 +817,8 @@ fn the_screen_keeps_the_stop_the_main_model_was_told_dated_by_its_rest() {
     let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let root = tempfile::tempdir().unwrap();
     let client = fake_door(root.path(), "stalled", true);
+    // The seat's worker was started: its attempt has a record (the stops are read from it, t-147295).
+    std::fs::write(root.path().join("started"), "yes").unwrap();
     let manifest = running_manifest(root.path());
     let mut rx = super::super::register_agent_completion_channel();
     super::super::mark_background_agent(manifest.agent_id.clone());
@@ -832,6 +834,7 @@ fn the_screen_keeps_the_stop_the_main_model_was_told_dated_by_its_rest() {
     let resumed_root = tempfile::tempdir().unwrap();
     std::fs::write(resumed_root.path().join("rest"), "1600").unwrap();
     let resumed_client = fake_door(resumed_root.path(), "resumed_in", true);
+    std::fs::write(resumed_root.path().join("started"), "yes").unwrap();
     let resumed = running_manifest(resumed_root.path());
     heed_stops(&resumed_client, &seat(), &resumed, &mut fresh_heard());
     let resumed_stored = stored_manifest(&resumed);
