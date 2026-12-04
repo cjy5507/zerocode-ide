@@ -487,14 +487,18 @@ pub(crate) fn is_deferred_tool(name: &str) -> bool {
 /// sentence of its own after the deferred line, not one more name at the end
 /// of it: named there, last of some sixty, three real-model runs never called
 /// it (t-146919 `v2-rest/real-run/`). Only such a session is sent it.
-pub(crate) const ADVISOR_HOOK: &str = "The person set an advisor model: before you report work done, and when stuck, \
-     run CapabilityInvoke({name:\"Advisor\",input:{}}) — a stronger model reads this whole conversation and advises.";
+pub const ADVISOR_HOOK: &str = "The person set an advisor model: before committing to a non-trivial design, \
+     when stuck after an approach fails, or before finalizing risky/multi-file changes, \
+     run CapabilityInvoke({name:\"Advisor\",input:{}}) — a stronger model reads this whole conversation and advises. \
+     Skip it for simple lookups, status checks, or single-command verifications.";
 
 /// Whether a session's prompt names `Advisor` in its deferred-tool line —
 /// what a reopened conversation was built with, set against the setting now.
 #[must_use]
 pub fn prompt_names_advisor(prompt: &[String]) -> bool {
-    prompt.iter().any(|section| section.contains(ADVISOR_HOOK))
+    prompt.iter().any(|section| {
+        section.contains(ADVISOR_HOOK) || section.contains("The person set an advisor model:")
+    })
 }
 
 /// The edit shape a builtin tool realizes, if it is an edit tool at all.
@@ -2209,7 +2213,10 @@ mod tests {
             "a call by name is told advice is off"
         );
 
-        registry.context().set_advisor_offered(true);
+        registry.context().set_advisor_model(Some(crate::HelperModel {
+            model: "sample/top".to_owned(),
+            effort: None,
+        }));
         assert!(registry.resolvable_tool_names().contains("Advisor"), "found by ToolSearch");
         assert!(
             !registry.definitions(None).iter().any(|definition| definition.name == "Advisor"),

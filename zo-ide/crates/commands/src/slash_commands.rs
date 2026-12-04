@@ -191,7 +191,6 @@ pub enum SlashCommand {
     Exit,
     Desktop,
     Brief,
-    Advisor,
     Insights,
     Thinkback,
     ReleaseNotes,
@@ -604,10 +603,6 @@ pub fn validate_slash_command_input(
         "brief" => {
             validate_no_args(command, &args)?;
             SlashCommand::Brief
-        }
-        "advisor" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Advisor
         }
         "insights" => {
             validate_no_args(command, &args)?;

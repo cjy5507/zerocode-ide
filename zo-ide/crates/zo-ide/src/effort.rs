@@ -182,7 +182,7 @@ impl Effort {
             // rendering a status banner for a DIFFERENT level — a "→" here
             // would make any "no arrow" assertion about that banner false
             // regardless of which level is actually active.
-            Effort::Smart => "dynamic top band, xhigh up to ceiling, + parallel agent orchestration",
+            Effort::Smart => "dynamic top band, xhigh up to max",
         }
     }
 

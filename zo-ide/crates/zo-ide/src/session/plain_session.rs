@@ -767,7 +767,6 @@ fn opening_roles(
 fn carry_roles(from: &tools::ToolContext, to: &tools::ToolContext) {
     to.set_helper_model(from.helper_model());
     to.set_advisor_model(from.advisor_model());
-    to.set_advisor_offered(from.advisor_offered());
     to.set_advisor_max_calls_per_turn(from.advisor_max_calls_per_turn());
 }
 
@@ -1146,7 +1145,6 @@ impl PlainSession {
         if let Some(inner) = runtime.try_runtime_mut() {
             let context = inner.tool_executor().tool_registry().context();
             context.set_helper_model(helper);
-            context.set_advisor_offered(advisor.is_some());
             context.set_advisor_max_calls_per_turn(persisted_preferences.advisor_max_calls_per_turn);
             let on = crate::conversation_support::advisor_told(advisor.is_some(), offer);
             context.set_advisor_model(advisor);
@@ -2135,10 +2133,8 @@ impl PlainSession {
     /// conversation — and the model is told once, after the next message.
     /// Saved for new chats unless the choice is for this chat only.
     fn set_advisor_model(&mut self, advisor: Option<&tools::HelperModel>) -> Result<(), Box<dyn std::error::Error>> {
-        let on = advisor.is_some();
         if let Some(inner) = self.runtime.try_runtime_mut() {
             let context = inner.tool_executor().tool_registry().context();
-            context.set_advisor_offered(on);
             context.set_advisor_model(advisor.cloned());
         }
         let told = self.advisor_told();
@@ -3533,7 +3529,6 @@ fn install_agent_registry(runtime: &BuiltRuntime, registry: &Arc<tools::AgentReg
 /// would re-bill the whole conversation — and `Advisor` runs by name. Told
 /// once, after the next message; a setting back where the prompt has it
 /// takes the other line back off.
-const ADVISOR_AVAILABLE_NOW: &str = "The person set an advisor model: before you report work done, and when stuck, run CapabilityInvoke({name:\"Advisor\",input:{}}).";
 const ADVISOR_OFF_NOW: &str = "Advisor is off now.";
 
 fn sync_advisor_notice(
@@ -3542,10 +3537,10 @@ fn sync_advisor_notice(
 ) {
     let wanted = advisor_notice(
         on,
-        runtime.last_persisted_notice(&[ADVISOR_AVAILABLE_NOW, ADVISOR_OFF_NOW]),
+        runtime.last_persisted_notice(&[tools::ADVISOR_HOOK, ADVISOR_OFF_NOW]),
         tools::prompt_names_advisor(runtime.system_prompt()),
     );
-    for notice in [ADVISOR_AVAILABLE_NOW, ADVISOR_OFF_NOW] {
+    for notice in [tools::ADVISOR_HOOK, ADVISOR_OFF_NOW] {
         runtime.replace_transient_system_reminder_by_prefix(notice, wanted.filter(|wanted| *wanted == notice));
     }
 }
@@ -3575,8 +3570,8 @@ fn helper_notice(line: &str, last: Option<&str>, prompt: &[String]) -> Option<St
 /// sent nothing for a change back: on, off and on again left it on `off`
 /// (review t-147804, 8).
 fn advisor_notice(on: bool, last: Option<&str>, prompt_on: bool) -> Option<&'static str> {
-    let told_on = last.map_or(prompt_on, |notice| notice == ADVISOR_AVAILABLE_NOW);
-    (on != told_on).then_some(if on { ADVISOR_AVAILABLE_NOW } else { ADVISOR_OFF_NOW })
+    let told_on = last.map_or(prompt_on, |notice| notice == tools::ADVISOR_HOOK);
+    (on != told_on).then_some(if on { tools::ADVISOR_HOOK } else { ADVISOR_OFF_NOW })
 }
 
 /// Publish the conversation a `fork` sub-agent inherits (t-2875): this
@@ -3744,7 +3739,8 @@ mod tests {
     /// t-147804, 8).
     #[test]
     fn advice_turned_back_is_told_from_what_the_model_last_heard() {
-        use super::{advisor_notice, ADVISOR_AVAILABLE_NOW as ON, ADVISOR_OFF_NOW as OFF};
+        use super::{advisor_notice, ADVISOR_OFF_NOW as OFF};
+        use tools::ADVISOR_HOOK as ON;
         assert_eq!(advisor_notice(true, None, true), None, "built with advice: nothing to tell");
         assert_eq!(advisor_notice(false, None, false), None, "never on: nothing, not a byte");
         assert_eq!(advisor_notice(true, None, false), Some(ON), "turned on in a chat built without it");
@@ -3784,7 +3780,6 @@ mod tests {
         let from = tools::ToolContext::new();
         from.set_helper_model(Some(tools::HelperModel { model: "sample/helper".into(), effort: None }));
         from.set_advisor_model(Some(tools::HelperModel { model: "sample/advisor".into(), effort: None }));
-        from.set_advisor_offered(true);
         from.set_advisor_max_calls_per_turn(Some(1));
         let to = tools::ToolContext::new();
         super::carry_roles(&from, &to);

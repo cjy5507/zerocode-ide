@@ -332,7 +332,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
             // request is what goes — nothing to summarise, and no schema a
             // deferred load would have to fetch first. Offered only to a
             // session built with an advisor model (`advisorModel`).
-            description: "Ask a stronger advisor model for advice. No input: your whole conversation — this request's instructions, tools, and every call and result so far — goes to the advisor model the person chose, and its advice comes back as the result. Call it before committing to an approach, when stuck, and before you say you are done.",
+            description: "Ask a stronger advisor model for advice. No input: your whole conversation — this request's instructions, tools, and every call and result so far — goes to the advisor model the person chose, and its advice comes back as the result. Call it before committing to a non-trivial design, when stuck after an approach fails, or before finalizing risky/multi-file changes; skip it for simple lookups, status checks, or single-command verifications.",
             input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
             // Reading the conversation the caller already holds asks for no
             // authority; the advisor's own request calls no tool.
