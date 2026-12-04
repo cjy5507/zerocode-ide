@@ -424,15 +424,6 @@ const stubBackend = ({ boot, pollers }) => {
   // Answers a test swaps in mid-run, checked before the stub's own table —
   // how a test hands the window a real project catalog, then takes it back.
   window.__ANSWER__ = {};
-  // The store path is a real one on purpose: the row shows it, and the logout
-  // question names it.
-  const GOOGLE_SIGNED_OUT = {
-    signed_in: false,
-    expired: false,
-    renewable: false,
-    scoped_for_agents: true,
-    store: "/h/.zo/credentials.json",
-  };
   window.__COUNTS__ = {};
   // 켜 둔 시험만 커맨드의 순서를 받아 적는다.
   window.__ORDER__ = null;
@@ -1715,28 +1706,6 @@ const stubBackend = ({ boot, pollers }) => {
       const left = (window.__CODEX_ACCOUNTS__?.accounts ?? []).filter((one) => one.id !== args.id);
       window.__CODEX_ACCOUNTS__ = { ...window.__CODEX_ACCOUNTS__, accounts: left, active: undefined };
       return window.__CODEX_ACCOUNTS__;
-    },
-    // Google is the third card and the only one whose login this window
-    // MAKES: two calls with a consent screen between them. So `finish` parks
-    // a resolver rather than answering — a fixture that answered immediately
-    // could never show the middle state, which is where the 취소 button and
-    // the system-browser escape hatch live.
-    google_account: () => window.__GOOGLE__ ?? GOOGLE_SIGNED_OUT,
-    google_login_start: () => {
-      window.__GOOGLE_STARTS__ = (window.__GOOGLE_STARTS__ ?? 0) + 1;
-      return "https://accounts.google.com/o/oauth2/v2/auth?state=fixture";
-    },
-    google_login_finish: () =>
-      new Promise((settle) => {
-        window.__GOOGLE_FINISH__ = settle;
-      }),
-    cancel_google_login: () => {
-      window.__GOOGLE_CANCELS__ = (window.__GOOGLE_CANCELS__ ?? 0) + 1;
-      return null;
-    },
-    google_logout: () => {
-      window.__GOOGLE__ = GOOGLE_SIGNED_OUT;
-      return window.__GOOGLE__;
     },
     // Counted forced, like the other two gauges: a login that moved has to be
     // re-read past the backend's own floor.

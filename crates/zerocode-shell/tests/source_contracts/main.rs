@@ -27333,23 +27333,6 @@ mod tests {
             moved.contains("refreshCodexUsage(true)"),
             "a Codex login change re-reads the bar unforced:\n{moved}"
         );
-        // Google's card now serves zo's built-in agent independently of Antigravity;
-        // Antigravity switching and opt-in usage refresh go through their own controls.
-        let picking = block_after(window, "async function startGoogleLogin(");
-        assert!(
-            picking.contains("googleLoginMoved()"),
-            "signing in to Google no longer repaints the Google card:\n{picking}"
-        );
-        let moved = block_after(window, "function googleLoginMoved(");
-        assert!(
-            moved.contains("paintGoogleAccount()") && !moved.contains("antigravity_usage"),
-            "Google login change should repaint the Google card without touching Antigravity:\n{moved}"
-        );
-        let leaving = block_after(window, "async function googleLogout(");
-        assert!(
-            leaving.contains("googleLoginMoved()"),
-            "logging out of Google no longer repaints the Google card:\n{leaving}"
-        );
         let ag_pick = block_after(window, "async function selectAntigravityAccount(");
         assert!(
             ag_pick.contains("select_antigravity_account")
@@ -29021,51 +29004,13 @@ mod tests {
             "the lock file is no longer the one zo takes"
         );
 
-        // The card: markup, the row, and the forced gauge re-read that every
-        // login change in this pane goes through.
+        // The Settings > AI 제공자 계정 pane no longer shows a separate Google
+        // card because Antigravity (agy) accounts are shown there directly.
         assert!(
-            markup.contains(r#"id="google-account-list""#)
-                && markup.contains(r#"data-i18n="settings.googleAccount.title""#),
-            "the Google card fell out of the settings markup"
-        );
-        let moved = block_after(window, "function googleLoginMoved(");
-        assert!(
-            moved.contains("paintGoogleAccount();") && !moved.contains("antigravity"),
-            "a Google login change for zo should repaint the Google card without polling Antigravity:\n{moved}"
-        );
-        // Google's desktop OAuth refuses embedded user agents, so the consent
-        // screen goes to the system browser while the loopback listener owns
-        // completion; the card's note says so while it waits.
-        let signing = block_after(window, "async function startGoogleLogin(");
-        assert!(
-            signing.contains(
-                r#"invoke("google_login_start", undefined, { hand: flowHand(started) })"#
-            ) && signing.contains("openGoogleConsentInSystemBrowser()")
-                && !signing.contains("openBrowserTab(")
-                && signing.contains(
-                    r#"invoke("google_login_finish", undefined, { hand: flowHand(started) })"#
-                )
-                && signing.contains("googleLoginMoved()"),
-            "the sign-in no longer hands consent to the system browser and \
-             waits for the loopback:\n{signing}"
-        );
-        let noting = block_after(window, "function googleAccountNote(");
-        assert!(
-            noting.contains("settings.googleAccount.systemBrowserHint"),
-            "the waiting card no longer says the sign-in continues in the \
-             system browser:\n{noting}"
-        );
-        // A cancel wrote nothing, so it must not spend a forced scan.
-        assert!(
-            signing.contains("if (googleLoginCancelled) paintGoogleAccount();"),
-            "a cancelled sign-in forces a gauge rescan of a login that never \
-             moved:\n{signing}"
-        );
-        let logging_out = block_after(window, "async function googleLogout(");
-        assert!(
-            logging_out.contains("askConfirm({") && logging_out.contains("googleLoginMoved()"),
-            "logging out of Google stopped asking first, or stopped re-reading \
-             the bar:\n{logging_out}"
+            !markup.contains(r#"id="google-account-list""#)
+                && !markup.contains(r#"data-i18n="settings.googleAccount.title""#)
+                && !window.contains("refreshGoogleAccount("),
+            "the retired Google settings card is still present in the window"
         );
 
         // Nothing here may carry a token into a log or a sentence. Exactly
