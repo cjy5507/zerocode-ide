@@ -5745,8 +5745,12 @@ function setActiveTab(id) {
   // The document surfaces are painted by `updateStage`, per leaf, rather than
   // here for the one tab that was clicked \u2014 see the note there.
   updateStage();
-  renderTabs();
+  // The switch before the strip: a plain terminal in front wears it in the title bar's right controls (1.1.191), so
+  // it moves the strip's width by some 129 px, and `revealActiveTab` must read the strip at the width it keeps. Painted
+  // after, the tab was revealed in the old width and stood 31 px under the fade until the strip's observer moved it on
+  // the next frame (t-150853).
   paintViewToggle();
+  renderTabs();
   paintStatusModel();
   // The right column's 「대화」 tells the conversation now in front (2026-11-08).
   paintChatActivity();
