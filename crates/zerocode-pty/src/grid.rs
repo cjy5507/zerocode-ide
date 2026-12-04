@@ -5401,8 +5401,8 @@ impl Perform for TerminalGrid {
                 self.end_grapheme();
                 let col = self.cursor_col.min(self.cols - 1);
                 let steps = first_param(params, 1) as usize;
-                self.cursor_col = ((col / 8).saturating_add(steps).saturating_mul(8))
-                    .min(self.cols - 1);
+                self.cursor_col =
+                    ((col / 8).saturating_add(steps).saturating_mul(8)).min(self.cols - 1);
             }
             // `CSI Ps Z` (`CBT`): backward `Ps` 8-column tab stops.
             (false, 'Z') => {
@@ -8338,10 +8338,7 @@ mod tests {
         assert_eq!(term.grid().cursor().0, 2);
 
         // Now move back up 2 rows (as writePrepend does) and repaint Korean line.
-        term.feed(
-            "\r\x1b[2A\x1b[?7l한글 답변\x1b[?7h\x1b[K\r\n"
-                .as_bytes(),
-        );
+        term.feed("\r\x1b[2A\x1b[?7l한글 답변\x1b[?7h\x1b[K\r\n".as_bytes());
         assert_eq!(term.grid().scrollback_len(), 0);
         assert!(term.grid().line(0).contains("한글 답변"));
         assert!(!term.grid().line(1).contains("한글 답변"));
