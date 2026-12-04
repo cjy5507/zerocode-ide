@@ -237,6 +237,24 @@ pub fn build_message_request(
     }
 }
 
+/// Resolve the concrete effort level this wire request will carry after
+/// dynamic-band selection (`resolve_effort_band`) and model-ceiling clamping
+/// (`effective_effort_for_model`).
+#[must_use]
+pub(crate) fn resolved_wire_effort(wire: &MessageRequest) -> Option<api::EffortLevel> {
+    let level = wire.effort?;
+    let picked = match wire.effort_band_ceiling {
+        Some(ceiling) => api::resolve_effort_band(
+            level,
+            ceiling,
+            &wire.model,
+            api::band_difficulty_for_request(wire),
+        ),
+        None => level,
+    };
+    Some(api::effective_effort_for_model(picked, &wire.model))
+}
+
 /// The effort a request goes out with, before the deep-gate floor: the turn's
 /// own, or — when the step effort governor decided one for this request
 /// (`ApiRequest::effort_step`) — the governor's level and band ceiling, with
@@ -358,6 +376,9 @@ pub struct LiveAsyncApiClient {
     /// declared on the way into the turn ([`runtime::declared_attendance`]);
     /// a test pins it.
     attendance: Option<runtime::Attendance>,
+    /// Live active-effort observer pushed right after each wire request is
+    /// built (t-smart-effort-display).
+    active_effort_tx: Option<tokio::sync::watch::Sender<Option<api::EffortLevel>>>,
 }
 
 impl LiveAsyncApiClient {
@@ -389,7 +410,19 @@ impl LiveAsyncApiClient {
             effort_band_ceiling,
             login_look_every: api::CLAUDE_LOGIN_LOOK_EVERY,
             attendance: None,
+            active_effort_tx: None,
         }
+    }
+
+    /// Attach a watch sender that receives the concrete effort level resolved
+    /// for each outgoing wire request.
+    #[must_use]
+    pub(crate) fn with_active_effort_tx(
+        mut self,
+        tx: tokio::sync::watch::Sender<Option<api::EffortLevel>>,
+    ) -> Self {
+        self.active_effort_tx = Some(tx);
+        self
     }
 }
 
@@ -443,6 +476,9 @@ impl AsyncApiClient for LiveAsyncApiClient {
                     RuntimeBridgeError::transport(format!("request build task failed: {err}"))
                 })?
             };
+            if let Some(tx) = self.active_effort_tx.as_ref() {
+                let _ = tx.send(resolved_wire_effort(&wire));
+            }
             if __wire_t.elapsed().as_millis() >= 50 && runtime::turn_profiling_enabled() {
                 eprintln!(
                     "[TURN-SEG] build_message_request = {}ms (offloaded to spawn_blocking; render_tick stays live)",
@@ -1431,6 +1467,85 @@ pub(in crate::session) mod tests {
             Some(api::EffortLevel::Xhigh),
             "Some(ceiling) bypasses the merge entirely, regardless of the budget"
         );
+    }
+
+    #[test]
+    fn resolved_wire_effort_reflects_band_difficulty_and_model_ceiling() {
+        let light_request = ApiRequest {
+            system_prompt: Arc::from(Vec::<String>::new()),
+            wire_reminders: Arc::from(Vec::<String>::new()),
+            messages: Arc::new(vec![runtime::ConversationMessage::user_text("hi")]),
+            tool_choice: None,
+            effort_override: None,
+            effort_step: None,
+            model_override: None,
+            picture_cap: None,
+            compaction_summary: false,
+        };
+        let fable_light_wire = build_message_request(
+            &light_request,
+            "claude-fable-5",
+            false,
+            None,
+            &GlobalToolRegistry::builtin(),
+            Some(api::ThinkingConfig::enabled(28_000)),
+            Some(api::EffortLevel::Xhigh),
+            Some(api::EffortLevel::Max),
+        );
+        assert_eq!(resolved_wire_effort(&fable_light_wire), Some(api::EffortLevel::Xhigh));
+
+        let opus46_light_wire = build_message_request(
+            &light_request,
+            "claude-opus-4-6",
+            false,
+            None,
+            &GlobalToolRegistry::builtin(),
+            Some(api::ThinkingConfig::enabled(28_000)),
+            Some(api::EffortLevel::Xhigh),
+            Some(api::EffortLevel::Max),
+        );
+        assert_eq!(resolved_wire_effort(&opus46_light_wire), Some(api::EffortLevel::High));
+
+        let heavy_prompt = format!("please architect and debug: {}", "x".repeat(650));
+        let heavy_request = ApiRequest {
+            messages: Arc::new(vec![runtime::ConversationMessage::user_text(&heavy_prompt)]),
+            ..light_request
+        };
+        let heavy_wire = build_message_request(
+            &heavy_request,
+            "claude-fable-5",
+            false,
+            None,
+            &GlobalToolRegistry::builtin(),
+            Some(api::ThinkingConfig::enabled(28_000)),
+            Some(api::EffortLevel::Xhigh),
+            Some(api::EffortLevel::Max),
+        );
+        assert_eq!(resolved_wire_effort(&heavy_wire), Some(api::EffortLevel::Max));
+
+        let gemini_wire = build_message_request(
+            &heavy_request,
+            "gemini-3.5-flash",
+            false,
+            None,
+            &GlobalToolRegistry::builtin(),
+            Some(api::ThinkingConfig::enabled(28_000)),
+            Some(api::EffortLevel::Xhigh),
+            Some(api::EffortLevel::Max),
+        );
+        assert_eq!(resolved_wire_effort(&gemini_wire), Some(api::EffortLevel::High));
+
+        let off_wire = build_message_request(
+            &heavy_request,
+            "claude-opus-4-6",
+            false,
+            None,
+            &GlobalToolRegistry::builtin(),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(resolved_wire_effort(&off_wire), None);
     }
 
     #[test]

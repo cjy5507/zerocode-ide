@@ -738,6 +738,8 @@ struct Ui {
     /// inline word beside the interrupt hint, replaced as the step governor
     /// moves the wire, cleared when the turn ends.
     route_fact: Option<RouteFact>,
+    /// Concrete effort resolved for the active wire request while a turn runs.
+    active_effort: Option<api::EffortLevel>,
     parked: Option<Parked>,
     /// Active mutually exclusive viewport overlay (`Ctrl+T`, `/model`, `/resume`, etc.).
     overlay: Option<ViewportOverlay>,
@@ -953,6 +955,8 @@ struct App {
     /// The turn's route facts (t-5872), read between frames while a turn
     /// runs. Re-subscribed whenever the session is replaced.
     route_fact: RouteFactReceiver,
+    /// Concrete effort resolved on outgoing wire requests; re-subscribed with the session.
+    active_effort: tokio::sync::watch::Receiver<Option<api::EffortLevel>>,
     /// A parent's `teammate.close` that arrived mid-turn (t-2513 §2.2): the
     /// turn was cancelled, and the teammate loop reads the reason here to
     /// write its closing document instead of waiting for the next word.
@@ -2401,6 +2405,7 @@ impl Ui {
         self.turn_checks.clear();
         self.end_rows.clear();
         self.status = None;
+        self.active_effort = None;
         self.subagent_progress.clear();
         self.subagent_wave = SubagentWave::default();
         self.published_activity = PublishedActivity::Never;
@@ -2680,7 +2685,7 @@ impl Ui {
         let popup = self.popup();
         let (active, tail_owns_slot) = self.active_cell(self.painter.cols() as usize);
         let pending_input = self.pending_input.lines(self.painter.cols() as usize);
-        let display_effort = fast::display_effort(&self.effort, self.fast);
+        let display_effort = self.footer_effort();
         let context_used_tokens = self
             .usage_known
             .then_some(self.ctx_tokens);
@@ -4019,6 +4024,7 @@ impl Ui {
     fn show_choice(&mut self, model: &str, effort: Effort) {
         self.sync_model_display(model);
         self.effort = effort.canonical().to_string();
+        self.active_effort = None;
         self.effort_tier = EffortTier::from_effort(effort);
     }
 
@@ -4030,6 +4036,21 @@ impl Ui {
             Some(badge) => (badge.model.as_str(), Some(badge.label)),
             None => (self.model.as_str(), self.login_note.as_deref()),
         }
+    }
+
+    /// The footer's effort label: appends `→ <active>` beside `smart` while
+    /// a turn is running so the user sees the resolved effort tier live;
+    /// idle states and static effort pins stay unchanged.
+    fn footer_effort(&self) -> String {
+        let base = match self.active_effort {
+            Some(level)
+                if self.turn_running() && self.effort == Effort::Smart.canonical() =>
+            {
+                format!("{} → {}", self.effort, level.label())
+            }
+            _ => self.effort.clone(),
+        };
+        fast::display_effort(&base, self.fast)
     }
 
     /// How much of the model's context window is left, in percent — `None`
@@ -4074,7 +4095,7 @@ impl Ui {
 
     #[cfg(test)]
     fn passive_footer_line(&self) -> Line {
-        let display_effort = fast::display_effort(&self.effort, self.fast);
+        let display_effort = self.footer_effort();
         let context_used_tokens = self
             .usage_known
             .then_some(self.ctx_tokens);
@@ -6535,6 +6556,7 @@ impl App {
         let cwd = view::short_cwd(&session_cwd.to_string_lossy());
         let footer_location = session_location(&session_cwd, &cwd);
         let route_fact = session.route_fact_receiver();
+        let active_effort = session.active_effort_receiver();
         let PageSearches { file_search, file_search_rx, mention_rerank, mention_rerank_rx } = page_searches(&session_cwd);
         let status_line = super::status_line::StatusLine::configured(&session_cwd);
         Ok(Self {
@@ -6571,6 +6593,7 @@ impl App {
                 published_activity: PublishedActivity::Never,
                 reasoning_scan: None,
                 route_fact: None,
+                active_effort: None,
                 parked: None,
                 recent_models: Vec::new(),
                 helper_model: session.helper_model(),
@@ -6639,6 +6662,7 @@ impl App {
             subagent_frame_relay,
             subagent_watcher,
             route_fact,
+            active_effort,
             close_requested: None,
             file_search_rx,
             mention_rerank_rx,
@@ -7884,6 +7908,7 @@ impl App {
                 let agent_completion_pump = session.start_agent_completion_pump();
                 self.session = Some(session);
                 self.route_fact = self.session().route_fact_receiver();
+                self.active_effort = self.session().active_effort_receiver();
                 self.agent_completion_pump = agent_completion_pump;
                 self.subagent_frame_relay = events::start_subagent_frame_relay(
                     events::channel(),
@@ -8075,6 +8100,7 @@ impl App {
                 let agent_completion_pump = session.start_agent_completion_pump();
                 self.session = Some(session);
                 self.route_fact = self.session().route_fact_receiver();
+                self.active_effort = self.session().active_effort_receiver();
                 self.agent_completion_pump = agent_completion_pump;
                 self.subagent_frame_relay = events::start_subagent_frame_relay(
                     events::channel(),
@@ -8325,6 +8351,7 @@ impl App {
         ui.subagent_wave.refresh(&ui.subagent_progress);
         ui.published_activity = PublishedActivity::Never;
         ui.set_route_fact(None);
+        ui.active_effort = None;
         let mut status = Status::working(Duration::ZERO);
         status.name_the_wait_after(super::view::WAIT_NAMED_AFTER);
         ui.status = Some(status);
@@ -8349,6 +8376,9 @@ impl App {
         // turn's first `changed()` is its own opening fact, not a stale word.
         let _ = route_fact.borrow_and_update();
         let mut route_fact_open = true;
+        let active_effort = &mut self.active_effort;
+        let _ = active_effort.borrow_and_update();
+        let mut active_effort_open = true;
         let mut turn = turn_scaffold
             .launch()
             .spawn(session, input.text.clone(), images);
@@ -8431,6 +8461,14 @@ impl App {
                         // The turn's session is gone with its sender; the
                         // last fact stands until the row does.
                         route_fact_open = false;
+                    }
+                }
+                changed = active_effort.changed(), if active_effort_open => {
+                    if changed.is_ok() {
+                        ui.active_effort = *active_effort.borrow_and_update();
+                        ui.draw_with_queue(|| block_rx.len());
+                    } else {
+                        active_effort_open = false;
                     }
                 }
                 Some(result) = self.file_search_rx.recv() => {
@@ -8561,6 +8599,7 @@ impl App {
             session.invocation.failure = None;
         }
         ui.status = None;
+        ui.active_effort = None;
         ui.publish_working_activity(turn_scaffold.ide);
         turn_scaffold.finish(&outcome);
         // Keep the watcher's last owned snapshot for an Alt+A viewer that is
@@ -9102,6 +9141,7 @@ fn test_ui() -> Ui {
         published_activity: PublishedActivity::Never,
         reasoning_scan: None,
         route_fact: None,
+        active_effort: None,
         parked: None,
         overlay: None,
         recent_models: Vec::new(),
@@ -14494,6 +14534,34 @@ mod tests {
         assert_eq!(ui.footer_hints().running_agents, 1);
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(5)));
         assert_eq!(ui.footer_hints().running_agents, 0, "busy working indicator already lists running agents");
+    }
+
+    #[test]
+    fn footer_effort_shows_active_resolved_level_beside_smart_only_while_running() {
+        let mut ui = test_ui();
+        ui.effort = "smart".to_string();
+        ui.active_effort = Some(api::EffortLevel::Max);
+        assert_eq!(ui.footer_effort(), "smart", "idle footer must keep static token");
+
+        ui.status = Some(crate::tui::view::Status::working(Duration::ZERO));
+        assert_eq!(ui.footer_effort(), "smart → max");
+
+        ui.fast = true;
+        assert_eq!(ui.footer_effort(), "smart → max fast");
+
+        ui.fast = false;
+        ui.effort = "high".to_string();
+        ui.active_effort = Some(api::EffortLevel::High);
+        assert_eq!(ui.footer_effort(), "high", "static effort pin does not repeat");
+
+        ui.effort = "smart".to_string();
+        ui.active_effort = Some(api::EffortLevel::Xhigh);
+        ui.show_choice("claude-opus-4-6", crate::effort::Effort::Max);
+        assert_eq!(ui.active_effort, None);
+
+        ui.active_effort = Some(api::EffortLevel::Xhigh);
+        ui.reset_conversation();
+        assert_eq!(ui.active_effort, None);
     }
 
     #[test]

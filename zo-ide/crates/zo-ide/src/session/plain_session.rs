@@ -217,6 +217,8 @@ pub struct PlainSession {
     /// The turn's route facts for the interactive front (t-5872): what the
     /// routing judgment and the step governor decided, as they decide it.
     route_fact: super::route_fact::RouteFactSender,
+    /// Concrete resolved effort sent on the active wire request for footer display.
+    active_effort: tokio::sync::watch::Sender<Option<api::EffortLevel>>,
     /// What this process saw of the person's work, told to the turns the
     /// person did not ask for — the window's mail line — and to their
     /// questions between turns (t-72017).
@@ -1199,6 +1201,7 @@ impl PlainSession {
             headless: options.headless,
             autonomy_notices: Vec::new(),
             route_fact: super::route_fact::channel(),
+            active_effort: tokio::sync::watch::channel(None).0,
             continuity: TaskContinuity::default(),
             send_words: SendWords::default(),
             idle_dreamer,
@@ -1268,6 +1271,14 @@ impl PlainSession {
     #[must_use]
     pub(crate) fn route_fact_receiver(&self) -> super::route_fact::RouteFactReceiver {
         self.route_fact.subscribe()
+    }
+
+    /// Receiver for the concrete wire effort level active on the current request.
+    #[must_use]
+    pub(crate) fn active_effort_receiver(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<api::EffortLevel>> {
+        self.active_effort.subscribe()
     }
 
     /// 도는 도구를 끊는 신호의 사본. 스캐폴드가 이걸 쥐고 있다가 Esc 에 쏜다.
@@ -1434,6 +1445,7 @@ impl PlainSession {
             thinking_config_for(self.effort),
             named_effort,
             effort_band_ceiling,
+            Some(self.active_effort.clone()),
         );
         let restore_reactive_gate =
             TurnHarness::install_reactive_verify_gate_if_coding(input, &mut self.runtime);
@@ -2744,6 +2756,7 @@ impl PlainSession {
             thinking_config_for(self.effort),
             self.effort.and_then(Effort::level),
             self.effort.and_then(Effort::band_ceiling),
+            None,
         );
         let report = {
             let Some(rt) = self.runtime.runtime.as_mut() else {
