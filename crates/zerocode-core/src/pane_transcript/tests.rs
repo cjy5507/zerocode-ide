@@ -375,7 +375,19 @@ fn a_store_this_window_cannot_read_yet_says_so() {
     );
     assert_eq!(
         bind("antigravity", None, Some("agy-1"), &disk),
-        Err(Absent::UnreadFormat)
+        Err(Absent::NoSessionFile)
+    );
+    let agy_file = PathBuf::from(format!(
+        "{HOME}/.gemini/antigravity/brain/agy-1/.system_generated/logs/transcript.jsonl"
+    ));
+    let agy_disk = disk_of(vec![agy_file.clone()]);
+    assert_eq!(
+        bind("antigravity", None, Some("agy-1"), &agy_disk),
+        Ok((agy_file.clone(), Via::SessionId))
+    );
+    assert_eq!(
+        format_of("antigravity", &agy_file, &agy_disk),
+        Some(Format::AntigravityTranscript)
     );
 }
 
@@ -441,8 +453,8 @@ fn each_shape_says_where_its_id_shows_and_which_shapes_are_readable() {
     assert!(Format::ClaudeLines.readable());
     assert!(Format::CodexRollout.readable());
     assert!(Format::ZoLines.readable());
+    assert!(Format::AntigravityTranscript.readable());
     assert!(Format::AtifDocument.readable());
-    assert!(!Format::AntigravityTranscript.readable());
     assert!(!Format::Unread.readable());
 }
 
