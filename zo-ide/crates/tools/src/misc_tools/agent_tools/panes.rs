@@ -687,16 +687,23 @@ mod tests {
         }
     }
 
-    /// `calls` accepts — the parent's `session.cancel_turn` then
+    /// `calls` requests — the parent's `session.cancel_turn` then
     /// `teammate.close` for a stop, the door alone for a release — answered
     /// the way an idle child answers them, and the child's
-    /// `result-final.json` written as it leaves.
+    /// `result-final.json` written as it leaves. A connection that ends
+    /// without a request is the parent's silent death watch, which a real
+    /// child's channel keeps without a word (zo-ide `ide/channel/server.rs`
+    /// `connection`): it takes no call and is counted apart. The first value
+    /// counts every connection taken, as it is taken.
     fn closing_child_channel(
         channel_file: &Path,
         directory: PathBuf,
         agent_id: String,
         calls: usize,
-    ) -> std::thread::JoinHandle<Vec<String>> {
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::thread::JoinHandle<(Vec<String>, usize)>,
+    ) {
         use std::io::{BufRead as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr").to_string();
@@ -710,10 +717,13 @@ mod tests {
         // Bounded: a parent that never calls leaves the methods empty instead
         // of parking the test on `accept` forever.
         listener.set_nonblocking(true).expect("nonblocking");
-        std::thread::spawn(move || {
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let taken = std::sync::Arc::clone(&accepted);
+        let served = std::thread::spawn(move || {
             let mut methods = Vec::new();
+            let mut silent = 0;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            for _ in 0..calls {
+            while methods.len() < calls {
                 let stream = loop {
                     match listener.accept() {
                         Ok((stream, _)) => break Some(stream),
@@ -726,10 +736,15 @@ mod tests {
                 let Some(stream) = stream else {
                     break;
                 };
+                taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 stream.set_nonblocking(false).expect("blocking stream");
                 let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
                 let mut line = String::new();
                 let _ = reader.read_line(&mut line);
+                if line.trim().is_empty() {
+                    silent += 1;
+                    continue;
+                }
                 let request: serde_json::Value = serde_json::from_str(line.trim()).expect("json");
                 let method = request["method"].as_str().unwrap_or_default().to_string();
                 let result = if method == runtime::subagent_panes::channel_method::TEAMMATE_CLOSE {
@@ -751,8 +766,9 @@ mod tests {
                 });
                 let _ = writeln!(writer, "{response}");
             }
-            methods
-        })
+            (methods, silent)
+        });
+        (accepted, served)
     }
 
     /// `StopAgent` on an idle pane child (t-2513 §2.2, the release the
@@ -784,7 +800,7 @@ mod tests {
         assert_eq!(settled.status, "completed", "precondition: the first turn settled");
         assert_eq!(settled.lifecycle.execution.as_deref(), Some(super::super::EXECUTION_PANE));
 
-        let served = closing_child_channel(
+        let (_, served) = closing_child_channel(
             &directory.join(CHANNEL_FILE),
             directory.clone(),
             manifest.agent_id.clone(),
@@ -801,7 +817,7 @@ mod tests {
             matches!(outcome, super::super::AgentStopOutcome::Closed { .. }),
             "an idle pane child is released, not 'already finished': {outcome:?}"
         );
-        let asked = served.join().expect("child channel");
+        let (asked, _) = served.join().expect("child channel");
         assert_eq!(
             asked,
             vec![
@@ -867,14 +883,26 @@ mod tests {
         let teammate_dir = isolated.store.join(&teammate.agent_id);
         // Both children's channels are up before they answer, as a real
         // child's is from boot.
-        let lane_channel =
+        let (lane_taken, lane_channel) =
             closing_child_channel(&lane_dir.join(CHANNEL_FILE), lane_dir.clone(), lane.agent_id.clone(), 1);
-        let teammate_channel = closing_child_channel(
+        let (teammate_taken, teammate_channel) = closing_child_channel(
             &teammate_dir.join(CHANNEL_FILE),
             teammate_dir.clone(),
             teammate.agent_id.clone(),
             1,
         );
+        // On macOS the waiting parent holds a silent connection to a channel
+        // the moment its file appears (`ChildWatch`). The answers wait for
+        // it, so the hold is seen whatever the machine's load.
+        #[cfg(target_os = "macos")]
+        for taken in [&lane_taken, &teammate_taken] {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while taken.load(std::sync::atomic::Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (&lane_taken, &teammate_taken);
         for (agent, directory) in [(&lane, &lane_dir), (&teammate, &teammate_dir)] {
             let mut said = TeammateResult::new(&agent.agent_id, Exit::Ok);
             said.final_message = "my answer".to_string();
@@ -893,8 +921,12 @@ mod tests {
                 std::fs::read_to_string(&settled.output_file).unwrap().contains("my answer"),
                 "the answer is on the manifest before the pane is asked to leave"
             );
-            let asked = channel.join().expect("child channel");
+            let (asked, silent) = channel.join().expect("child channel");
             assert_eq!(asked, the_door, "{word:?}: asked to leave on the read of its answer");
+            #[cfg(target_os = "macos")]
+            assert!(silent >= 1, "{word:?}: the waiting parent held the child's channel");
+            #[cfg(not(target_os = "macos"))]
+            let _ = silent;
             let closing = TeammateResult::read_final(directory).expect("the child wrote its closing document");
             assert_eq!(closing.reason, Some(word));
         }
