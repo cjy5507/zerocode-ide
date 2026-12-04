@@ -904,6 +904,7 @@
   --aside-width: 350px;
   --statusbar-height: 24px;
   --panel-folded-height: 26vh;
+  --panel-folded-chat-height: 16dvh;
 
   /* 2차 A (t-78107, 시안 17): the window widths the passed draft folds at —
    * the right panel to a counted rail, the sidebar to a rail of marks, the

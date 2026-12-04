@@ -870,7 +870,9 @@ function pinChatQuestion(list, row, { glide = false } = {}) {
  * question): what the foot's button is shown for. */
 function chatOffFoot(list) {
   const state = chatFollowState(list);
-  return state.away || (state.gliding === null && state.pinGlide === null && chatFootGap(list) >= CHAT_FOLLOW.slack);
+  const gap = chatFootGap(list);
+  if (gap <= 2 && !state.pin) return false;
+  return state.away || (state.gliding === null && state.pinGlide === null && gap >= CHAT_FOLLOW.slack);
 }
 
 /* The foot's button worn as the list stands: one class, and no write when

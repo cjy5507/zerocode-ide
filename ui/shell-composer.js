@@ -375,6 +375,13 @@ function composerQueueWhy(run) {
  * 제출과 대기열이 **같은 이 문**을 지나므로, 대기열에서 나간 글은 사람이
  * 직접 친 글과 한 글자도 다르지 않게 도착한다. */
 function composerDeliver(run, message, landed = null) {
+  if (!run.wire && run.term !== undefined) {
+    const held = paneChats.get(run.term)?.run?.helper;
+    if (held) {
+      held.quietPolls = 0;
+      held.nextPollAt = 0;
+    }
+  }
   return run.wire ? composerRoad(run).send(message) : deliverToPane(run.term, message, landed);
 }
 
@@ -612,7 +619,7 @@ function composerQueueNote(run, acts) {
 
 /* 한 실행에 입력칸이 여럿일 수 있다(같은 실행을 두 자리에서 본다) — 다 같이 그린다. */
 function composerFormsOf(run) {
-  return [...document.querySelectorAll(".worker-composer")].filter((form) => form.__workerRun === run);
+  return activeComposerForms().filter((form) => form.__workerRun === run);
 }
 
 /* 입력칸의 글을 정한다: 실행의 초안과 모든 상자가 같은 글을 말한다. */
@@ -879,7 +886,7 @@ function paintComposerQueueRows(run, queue) {
  * (`paintChordTitles`) calls this — it only forgets what the rows were dressed with, and the
  * next paint dresses them again (the rows themselves stay). */
 function paintComposerQueueTips() {
-  for (const form of document.querySelectorAll(".worker-composer")) {
+  for (const form of activeComposerForms()) {
     const queue = form.querySelector(".composer-queue");
     const run = form.__workerRun;
     if (!queue || !run) continue;
@@ -1372,7 +1379,7 @@ function sayComposerQueueLost(run) {
  * 한 번씩. 그림은 `paintComposerChipsFor`의 몫이고 이 문은 보내기만 한다. */
 function settleComposerQueuesFor(term) {
   const settled = new Set();
-  for (const form of document.querySelectorAll(".worker-composer")) {
+  for (const form of activeComposerForms()) {
     const run = form.__workerRun;
     if (run?.term !== term || settled.has(run)) continue;
     settled.add(run);
@@ -2112,7 +2119,7 @@ function rememberPaneEffort(term, said) {
 /* Ask again for every pane whose composer wears the chip — the turn edge
  * (`hook:agent`, once the state has crossed) is where its word can move. */
 function refreshComposerEffortFor(term) {
-  for (const form of document.querySelectorAll(".worker-composer")) {
+  for (const form of activeComposerForms()) {
     if (form.__workerRun?.term === term && form.querySelector(".worker-composer-effort")) {
       void refreshPaneEffort(term);
       return;

@@ -16914,6 +16914,10 @@ body.mod-held .term-link,
 .newchat-view[data-agent="antigravity"],
 .worker-view[data-agent="antigravity"] { --chat-accent: var(--agent-accent-antigravity); }
 
+.worker-view.has-beside .chat-head .chat-head-review {
+  display: none;
+}
+
 .is-chat-page .worker-head {
   flex: none;
   margin: 0;
@@ -20123,9 +20127,9 @@ details[open] > .helper-cap::after {
  * way. */
 .chat-foot-door {
   position: absolute;
-  right: var(--chat-turn-rail-w);
+  right: calc(var(--chat-turn-rail-w) + var(--chat-dock-inset) + var(--chat-beside-room));
   bottom: calc(var(--chat-dock-h) + var(--chat-dock-inset) + var(--space-2));
-  left: 0;
+  left: var(--chat-dock-inset);
   z-index: 3;
   display: inline-flex;
   align-items: center;
@@ -33221,6 +33225,13 @@ select {
     grid-row: 3;
   }
 
+  /* When a conversation pane is open on a narrow screen, keep stacked
+   * sidebars compact so the conversation surface keeps generous height. */
+  .body:not(.is-sidebar-rail):has(.pane-chat:not([hidden])) .threads,
+  .body:not(.is-sidebar-rail):has(.pane-chat:not([hidden])) .files {
+    max-height: var(--panel-folded-chat-height);
+  }
+
   /* Stacked, so a fold takes the panel's row rather than its column — and the
    * four-column fold rules must not reassert themselves down here. The row
    * collapses to nothing but the panel stays in the DOM, and its titlebar
@@ -33238,6 +33249,12 @@ select {
     padding-top: 0;
     padding-bottom: 0;
     border-top-width: 0;
+  }
+}
+
+@media (max-width: 520px) {
+  .body:not(.is-sidebar-rail):has(.pane-chat:not([hidden])) {
+    grid-template-rows: minmax(54dvh, 1fr) auto auto;
   }
 }
 
@@ -64389,6 +64406,41 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
  * the model's pill folds — the composer's chip still says it. */
 @container pane-chat (max-width: 560px) {
   .chat-head-pane .view-toggle .segment-btn > :not(.view-toggle-glyph) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
+/* At <= 520px keep the conversation title readable by folding non-essential
+ * header badges/labels while keeping every control reachable by icon/aria. */
+@container pane-chat (max-width: 520px) {
+  .is-chat-page .worker-head.chat-head {
+    flex-wrap: nowrap;
+    gap: var(--space-1);
+    padding-inline: var(--space-3);
+  }
+
+  .chat-head .chat-heading {
+    flex: 1 1 auto;
+    min-width: 5.5rem;
+  }
+
+  .chat-head .chat-heading-branch,
+  .chat-head .chat-head-review {
+    display: none;
+  }
+
+  .chat-head > .worker-meta {
+    flex-wrap: nowrap;
+    flex: 0 0 auto;
+  }
+
+  .chat-head .chat-view > :is(.chat-view-name, .chat-view-mode, .worker-composer-chevron),
+  .chat-head .chat-head-find > span {
     position: absolute;
     width: 1px;
     height: 1px;
