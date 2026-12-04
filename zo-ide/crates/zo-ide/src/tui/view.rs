@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use super::ansi::{Color, Line, Span, Style};
 use super::composer::Composer;
-use super::effort_effect::{EffortEffect, EffortTier};
+use super::effort_effect::EffortTier;
 use super::ground::Ground;
 use super::palette;
 use super::shimmer::{activity_marker, fmt_elapsed_compact, shimmer_spans};
@@ -1108,7 +1108,11 @@ fn selection_rows(
     model_band: Option<Style>,
 ) -> Vec<Line> {
     let column = if model_band.is_some() {
-        0
+        rows.iter()
+            .map(|row| unicode_width::UnicodeWidthStr::width(row.label.as_str()))
+            .max()
+            .unwrap_or(0)
+            .min((width * 45 / 100).max(18))
     } else {
         rows.iter()
             .map(|row| unicode_width::UnicodeWidthStr::width(row.label.as_str()))
@@ -1117,21 +1121,37 @@ fn selection_rows(
     };
     // 번호가 먹는 칸(`1. ` / `10. `)까지 세야 설명 열이 캡처처럼 선다.
     let number = rows.len().to_string().chars().count() + 2;
-    let continuation_indent = Span::raw(" ".repeat(column + 4));
+    let continuation_indent = Span::raw(" ".repeat(if model_band.is_some() { 2 } else { column + 4 }));
     let render = |index: usize| {
         let row = &rows[index];
-        let label = format!("{}. {}", index + 1, row.label);
         if let Some(band) = model_band {
             let active = index == selected;
             let marker = if active { "❯ " } else { "  " };
             let ink = if row.dim && !active { Style::new().dim() } else { Style::new() };
-            let line = Line::new(vec![Span::new(format!("{marker}{label}"), ink)]);
-            let mut lines = wrap_line(&line, width, &continuation_indent);
-            if active {
-                for line in &mut lines { line.fill_style(band, width); }
+            if row.description.is_empty() {
+                let line = Line::new(vec![Span::new(format!("{marker}{}", row.label), ink)]);
+                let mut lines = wrap_line(&line, width, &continuation_indent);
+                if active {
+                    for line in &mut lines { line.fill_style(band, width); }
+                }
+                return lines;
             }
-            return lines;
+            let label_width = unicode_width::UnicodeWidthStr::width(row.label.as_str());
+            let mut spans = vec![Span::new(format!("{marker}{}", row.label), ink)];
+            let max_label = width.saturating_sub(10);
+            if label_width < max_label {
+                let pad = column.saturating_sub(label_width) + 2;
+                let desc_ink = if active { Style::new() } else { Style::new().dim() };
+                spans.push(Span::new(" ".repeat(pad), ink));
+                spans.push(Span::new(row.description.clone(), desc_ink));
+            }
+            let mut line = Line::new(spans).truncated(width);
+            if active {
+                line.fill_style(band, width);
+            }
+            return vec![line];
         }
+        let label = format!("{}. {}", index + 1, row.label);
         let marker = if index == selected { "› " } else { "  " };
         let line = two_column(
             marker,
@@ -1929,7 +1949,6 @@ pub struct Frame<'a> {
     /// The person's `statusLine` line, which stands where the model row
     /// would ([`super::status_line`]).
     pub status_line: Option<&'a str>,
-    pub effort_effect: Option<&'a EffortEffect>,
     pub now: Instant,
     pub status: Option<&'a Status>,
     /// Pending steers and Tab-queued follow-ups. Codex places this between
@@ -2060,8 +2079,6 @@ fn build_question(
         frame.width,
         ANSWER_PLACEHOLDER,
         frame.effort_tier,
-        frame.effort_effect,
-        frame.now,
         frame.max_height.saturating_sub(others),
     );
     let mut rows = if question.is_other_input() {
@@ -2139,8 +2156,6 @@ fn build_start_page(frame: &Frame<'_>, page: &super::start::StartPage, focus: Co
         column,
         PLACEHOLDER,
         frame.effort_tier,
-        frame.effort_effect,
-        frame.now,
         frame.max_rows.saturating_sub(around),
     );
     let where_row = match frame.status_line {
@@ -2231,8 +2246,6 @@ fn build_bottom_pane(frame: &Frame<'_>, focus: Color) -> (Vec<Line>, Option<(u16
         frame.width,
         PLACEHOLDER,
         frame.effort_tier,
-        frame.effort_effect,
-        frame.now,
         room,
     );
     below.extend(lines);
@@ -2330,9 +2343,9 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
 }
 
 /// The footer's first row: the person's `statusLine` when it printed one,
-/// else the model row, with the effort effect over it while one runs.
+/// else the model row.
 fn footer_row(frame: &Frame<'_>) -> Line {
-    let line = match frame.status_line {
+    match frame.status_line {
         Some(custom) => custom_footer(custom, frame.permission, frame.width),
         None => footer(
             frame.model,
@@ -2348,13 +2361,6 @@ fn footer_row(frame: &Frame<'_>) -> Line {
             frame.permission,
             frame.effort_tier.map(EffortTier::caret_span),
         ),
-    };
-    match frame
-        .effort_effect
-        .filter(|effect| !effect.is_finished_at(frame.now))
-    {
-        Some(effect) => effect.footer_line_at(&line, frame.width, frame.now),
-        None => line,
     }
 }
 
@@ -2554,7 +2560,6 @@ mod tests {
             effort_tier: None,
             permission: None,
             status_line: None,
-            effort_effect: None,
             now: Instant::now(),
             status,
             pending_input: None,
@@ -3206,13 +3211,31 @@ mod tests {
             let before = selection_rows(&rows, 0, width, 40, palette::COMMAND_TOKEN, Some(band));
             let after = selection_rows(&rows, 1, width, 40, palette::COMMAND_TOKEN, Some(band));
             let focused: Vec<_> = before.iter().filter(|line| line.style.reverse).collect();
-            assert!(!focused.is_empty() && focused[0].plain().starts_with("❯ 1."));
+            assert!(
+                !focused.is_empty()
+                    && focused[0].plain().starts_with("❯ ")
+                    && focused.iter().any(|line| line.plain().contains("a-very")),
+                "width={width}: {focused:?}"
+            );
             assert!(focused.iter().all(|line| line.width() == width && line.spans.iter().all(|span| span.style.reverse && !span.style.dim)));
             assert!(after.iter().filter(|line| !line.plain().starts_with("❯ ")).all(|line| !line.style.reverse));
             let current = after.iter().find(|line| line.style.reverse).unwrap();
-            assert!(current.plain().starts_with("❯ 2."));
+            assert!(current.plain().starts_with("❯ 짧은 모델"));
             assert_eq!(current.width(), width);
         }
+
+        let meta_rows = [
+            PickerRow {
+                label: "claude-opus-5 (current)".into(),
+                description: "anthropic · 1M · frontier · 84% left".into(),
+                dim: false,
+            },
+        ];
+        let rendered = selection_rows(&meta_rows, 0, 90, 10, palette::COMMAND_TOKEN, Some(band));
+        let plain = rendered[0].plain();
+        assert!(plain.starts_with("❯ claude-opus-5 (current)"), "{plain}");
+        assert!(plain.contains("anthropic · 1M · frontier · 84% left"), "{plain}");
+        assert!(!plain.contains("1. "), "{plain}");
     }
 
     #[test]

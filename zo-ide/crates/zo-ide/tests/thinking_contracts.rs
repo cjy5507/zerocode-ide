@@ -51,7 +51,12 @@ fn thinking_is_shown_by_default_and_turned_off_by_name() {
     let app = shipped("src/tui/app.rs");
     assert!(app.contains("thinking::SHOW_BY_DEFAULT"), "the front reads the one default");
     assert!(app.contains("fn toggle_thinking(&mut self)"));
-    assert_eq!(app.matches("Some(Slash::Thinking) =>").count(), 2, "idle and mid-turn dispatch");
+    assert_eq!(app.matches("Some(Slash::Thinking) =>").count(), 1, "mid-turn dispatch");
+    assert_eq!(
+        app.matches("Slash::Thinking => self.ui.toggle_thinking()").count(),
+        1,
+        "idle and deferred dispatch"
+    );
     let preferences = shipped("src/preferences.rs");
     assert!(preferences.contains("pub const SHOW_THINKING_KEY: &str = \"showThinking\";"));
     let slash = shipped("src/slash.rs");
