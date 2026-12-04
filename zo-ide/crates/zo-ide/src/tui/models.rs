@@ -17,9 +17,10 @@
 //! 줄은 그 공급자의 목록(발견)이 오늘 이름을 댈 때만 서고, 목록이 아직 답하지
 //! 않은 공급자의 출하 줄은 서지 않는다(그 공급자는 [`waiting_lists`] 가 말한다).
 //! 출처가 뺀 줄은 세션이 골라 둔 것이라도 서지 않는다 — 저장된 선택은 그대로다.
-//! `pinned` 이거나 발견이 꺼졌으면, 또는 그 공급자의 목록을 물을 자격증명이
-//! 없으면(목록을 읽는 출처가 없는 OpenAI API 키) 올 목록이 없으므로 출하 줄이
-//! 목록이다.
+//! `pinned` 이거나 발견이 꺼졌으면, 또는 그 공급자에 닿는 자격증명이 목록을
+//! 묻지 않는 것뿐이면(ChatGPT 로그인 없는 OpenAI API 키) 올 목록이 없으므로
+//! 출하 줄이 목록이다. 닿는 자격증명이 하나도 없는 공급자의 출하 줄은 서지
+//! 않는다.
 //!
 //! 구글(Antigravity) 로그인으로 가는 Gemini 줄은 그 계정의 레지스트리가 정한다
 //! (t-71998, `runtime::model_discovery::antigravity_reach_in`): 레지스트리가
@@ -534,10 +535,11 @@ mod tests {
     }
 
     /// t-148834: a usable provider whose list has not answered is named as
-    /// one whose list is still coming — while lists decide, and only then.
+    /// one whose list is still coming — while lists decide, and only then. One
+    /// no credential reaches is not waited on, and offers no shipped row.
     #[test]
     fn a_provider_whose_list_has_not_answered_is_named_as_coming() {
-        use runtime::model_discovery::{DiscoveredCatalog, ANTHROPIC_SOURCE};
+        use runtime::model_discovery::{AntigravityList, DiscoveredCatalog, ANTHROPIC_SOURCE};
         let _lock = crate::support::test_env_lock();
         let _env = crate::support::EnvVarGuard::set(api::MODEL_CONTEXT_WINDOWS_ENV, None);
         let empty = DiscoveredCatalog::default();
@@ -549,6 +551,10 @@ mod tests {
         uncredentialled.reports[0].ok = false;
         uncredentialled.reports[0].failure_kind = "no_credentials".to_string();
         assert!(!super::waiting_lists_in(Some(&uncredentialled), true).contains(&"anthropic"), "no list comes without a credential");
+        let rows = super::choices_with("", Some(&uncredentialled), AntigravityList::NoLogin, &|_| api::AuthRoute::Auto);
+        for id in shipped_ids(api::ProviderKind::Anthropic) {
+            assert!(rows.iter().all(|row| !row.id.eq_ignore_ascii_case(id)), "{id}: offered with no Anthropic credential");
+        }
         assert_eq!(super::waiting_lists_in(Some(&empty), false), Vec::<&str>::new(), "no list comes: nothing waits");
     }
 

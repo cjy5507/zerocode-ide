@@ -324,9 +324,9 @@ impl Report<'_> {
 
     /// Whether the row's provider's list names it today (t-148834) — what the
     /// window offers a row on. One the list left out is not; a shipped row is
-    /// only while its provider's list names it, unless `pinned` — or no list
-    /// coming for its provider — makes the shipped rows the list; a row the
-    /// person's own overlay declares is.
+    /// only while its provider's list names it, unless `pinned` — or a
+    /// credential no list asks with, `model_discovery::lists_shipped` — makes
+    /// the shipped rows the list; a row the person's own overlay declares is.
     fn listed(&self, row: &CatalogRow) -> bool {
         if self.unlisted_since(row).is_some() {
             return false;

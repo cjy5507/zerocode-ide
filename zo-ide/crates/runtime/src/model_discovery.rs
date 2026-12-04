@@ -1308,38 +1308,55 @@ pub fn lists_decide(policy: UpdatePolicy) -> bool {
 
 /// Whether `catalog` lists the shipped `id` of `kind` today: a source of its
 /// provider answered with a row of that id and still lists it. `None` where
-/// no list comes for the provider ([`list_provider`]), whose shipped rows
-/// are then the only list there is.
+/// no list comes for the provider, whose shipped rows are then the only list
+/// there is: no source lists it (xAI, Ollama), or a credential no source
+/// asks with is what reaches it (t-148834: an `OpenAI` API key without a
+/// ChatGPT login). A provider reached by no credential at all lists nothing.
 #[must_use]
 pub fn lists_shipped(catalog: &DiscoveredCatalog, kind: api::ProviderKind, id: &str) -> Option<bool> {
-    let provider = list_provider(catalog, kind)?;
+    lists_shipped_when(catalog, kind, id, || reached_without_a_source(kind))
+}
+
+/// [`lists_shipped`], asking `reached` only when no source of the provider
+/// could ask — the credential probe is then the one question left.
+fn lists_shipped_when(
+    catalog: &DiscoveredCatalog, kind: api::ProviderKind, id: &str, reached: impl FnOnce() -> bool,
+) -> Option<bool> {
+    let provider = provider_key(kind)?;
+    if no_source_can_ask(catalog, provider) && reached() {
+        return None;
+    }
     Some(catalog.models.iter().any(|model| {
         model.unlisted_since.is_none() && model.provider == provider && model.id.eq_ignore_ascii_case(id)
     }))
 }
 
-/// Whether a source of `kind`'s provider has answered — now, or with the
-/// rows it carries from an earlier answer. `Some(false)` is a list still to
-/// come; `None` where none comes, as in [`lists_shipped`].
+/// Whether `kind`'s provider's sources have answered — now, with the rows
+/// they carry from an earlier answer, or each with no credential to ask
+/// with. `Some(false)` is a list still to come; `None` a provider no source
+/// lists.
 #[must_use]
 pub fn provider_answered(catalog: &DiscoveredCatalog, kind: api::ProviderKind) -> Option<bool> {
-    let provider = list_provider(catalog, kind)?;
+    let provider = provider_key(kind)?;
     Some(
         catalog.reports.iter().any(|report| report.ok && report.provider == provider)
-            || catalog.models.iter().any(|model| model.provider == provider),
+            || catalog.models.iter().any(|model| model.provider == provider)
+            || no_source_can_ask(catalog, provider),
     )
 }
 
-/// `kind`'s provider key while a list comes for it. None comes for a
-/// provider no source lists (xAI, Ollama), nor for one every source of which
-/// reported it has no credential to ask with — an `OpenAI` API key, which no
-/// source reads (t-148834).
-fn list_provider(catalog: &DiscoveredCatalog, kind: api::ProviderKind) -> Option<&'static str> {
-    let provider = provider_key(kind)?;
+/// Every source of `provider` reported it had no credential to ask with.
+fn no_source_can_ask(catalog: &DiscoveredCatalog, provider: &str) -> bool {
     let mut reports = catalog.reports.iter().filter(|report| report.provider == provider).peekable();
-    let uncredentialled = reports.peek().is_some()
-        && reports.all(|report| report.failure_kind == FailureKind::NoCredentials.key());
-    (!uncredentialled).then_some(provider)
+    reports.peek().is_some() && reports.all(|report| report.failure_kind == FailureKind::NoCredentials.key())
+}
+
+/// Whether a credential reaches `kind`'s provider when none of its sources
+/// can ask a list: a usable provider other than Anthropic is reached by one
+/// (an API key, a base URL). Anthropic counts as usable with no credential at
+/// all, and its one source reads every Anthropic credential there is.
+fn reached_without_a_source(kind: api::ProviderKind) -> bool {
+    kind != api::ProviderKind::Anthropic && api::provider_usable_for_smart_inventory(kind)
 }
 
 /// One row per id: when the OAuth registry and the API-key list both name a
@@ -3609,12 +3626,13 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     /// t-148834: a list decides a provider's shipped rows while one comes —
-    /// none comes for a provider no source lists, nor for one each of whose
-    /// sources had no credential to ask with; one that has not answered yet
-    /// is a list still coming, and an answer names what it lists.
+    /// none comes for a provider no source lists, nor for one a credential
+    /// no source asks with reaches; one no credential reaches lists nothing;
+    /// one that has not answered yet is a list still coming, and an answer
+    /// names what it lists.
     #[test]
     fn a_list_decides_the_shipped_rows_while_one_comes() {
-        use super::{lists_shipped, provider_answered, FailureKind, SourceReport};
+        use super::{lists_shipped, lists_shipped_when, provider_answered, FailureKind, SourceReport};
         use api::ProviderKind::{Anthropic, Google, OpenAi, Xai};
         let report = |provider: &str, source: &str, ok: bool, failure: Option<FailureKind>| SourceReport {
             provider: provider.to_string(),
@@ -3638,11 +3656,18 @@ mod tests {
             models: vec![model("google", "gemini-listed", 0)],
             ..DiscoveredCatalog::default()
         };
-        assert_eq!(lists_shipped(&catalog, OpenAi, "any"), None, "no source could ask: no list comes");
-        assert_eq!(provider_answered(&catalog, OpenAi), None);
+        assert_eq!(lists_shipped_when(&catalog, OpenAi, "any", || true), None, "an API key no source asks with: no list comes");
+        assert_eq!(lists_shipped_when(&catalog, OpenAi, "any", || false), Some(false), "no credential: nothing is listed");
+        assert_eq!(provider_answered(&catalog, OpenAi), Some(true), "no source can ask: nothing is coming");
         assert_eq!(lists_shipped(&catalog, Google, "GEMINI-LISTED"), Some(true), "one source answered");
         assert_eq!(lists_shipped(&catalog, Google, "gemini-unnamed"), Some(false));
         assert_eq!(provider_answered(&catalog, Anthropic), Some(false), "a failed ask is a list still coming");
+        let bare = DiscoveredCatalog {
+            reports: vec![report("anthropic", super::ANTHROPIC_SOURCE, false, Some(FailureKind::NoCredentials))],
+            ..DiscoveredCatalog::default()
+        };
+        assert_eq!(lists_shipped(&bare, Anthropic, "any"), Some(false), "no Anthropic credential: nothing is listed");
+        assert_eq!(provider_answered(&bare, Anthropic), Some(true));
     }
 
     fn model(provider: &str, id: &str, released: u64) -> DiscoveredModel {
