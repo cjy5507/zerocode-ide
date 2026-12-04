@@ -3291,7 +3291,7 @@ fn send_agent_message_scoped(
     // The Alt+A viewer already lists only this session's agents, and the user
     // picks a concrete row, so the target is unambiguous: resolve workspace
     // wide (`None`) exactly as before.
-    let Some(manifest) = lookup_agent_manifest(registry, target, None) else {
+    let Some(mut manifest) = lookup_agent_manifest(registry, target, None) else {
         return AgentSendOutcome::NotFound;
     };
     let name = manifest
@@ -3308,16 +3308,27 @@ fn send_agent_message_scoped(
         return AgentSendOutcome::NotOwned { name };
     }
     if manifest.status == "running" {
-        return if agent_tools::steer_agent_with_receipt(
+        let outcome = agent_tools::steer_agent_with_receipt(
             &manifest,
             format!("[message from the user] {message}"),
-        )
-        .delivered()
-        {
-            AgentSendOutcome::Steered { name }
+        );
+        if outcome.delivered() {
+            return AgentSendOutcome::Steered { name };
+        }
+        if !agent_tools::settle_dead_owner_agent(&manifest) {
+            return match outcome.reason {
+                Some(error) => AgentSendOutcome::Failed { name, error },
+                None => AgentSendOutcome::Unreachable { name },
+            };
+        }
+        if let Some(settled) = lookup_agent_manifest(registry, &manifest.agent_id, None) {
+            manifest = settled;
         } else {
-            AgentSendOutcome::Unreachable { name }
-        };
+            return match outcome.reason {
+                Some(error) => AgentSendOutcome::Failed { name, error },
+                None => AgentSendOutcome::Unreachable { name },
+            };
+        }
     }
     match agent_tools::resume_agent_with_message(
         Some(std::sync::Arc::clone(registry)),

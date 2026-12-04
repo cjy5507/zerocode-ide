@@ -116,15 +116,25 @@ where
         if steers.is_empty() {
             return Ok(());
         }
-        let append_in_place = matches!(
-            self.session.messages.last().map(|message| message.role),
-            Some(crate::session::MessageRole::User | crate::session::MessageRole::Tool)
-        );
-        if append_in_place {
+        // Scan backward past any trailing `System` wire-reminder messages so
+        // steering still lands on the latest settled `User`/`Tool` message
+        // (preserving reminder dedupe and keeping `newest_tool_run_start` valid).
+        let append_idx = self
+            .session
+            .messages
+            .iter()
+            .rposition(|message| message.role != crate::session::MessageRole::System)
+            .filter(|&idx| {
+                matches!(
+                    self.session.messages[idx].role,
+                    crate::session::MessageRole::User | crate::session::MessageRole::Tool
+                )
+            });
+        if let Some(idx) = append_idx {
             let messages = Arc::make_mut(&mut self.session.messages);
-            if let Some(last) = messages.last_mut() {
+            if let Some(target) = messages.get_mut(idx) {
                 for steer in steers {
-                    last.blocks.push(crate::ContentBlock::Text {
+                    target.blocks.push(crate::ContentBlock::Text {
                         text: super::steering_message(steer),
                     });
                 }

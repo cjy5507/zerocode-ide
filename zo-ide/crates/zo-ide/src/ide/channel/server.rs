@@ -202,7 +202,7 @@ fn dispatch(
         method::LIST => RpcResponse::ok(
             id,
             json!([{
-                "id": state.session_id(),
+                "id": state.active_session_id(),
                 "messages": state.history().len(),
                 runtime::subagent_panes::LIST_ASKING: state.live_prompts(),
                 runtime::subagent_panes::LIST_RUNNING: state.running_tools(),
@@ -220,7 +220,7 @@ fn dispatch(
             RpcResponse::ok(
                 id,
                 json!({
-                    "id": state.session_id(),
+                    "id": state.active_session_id(),
                     "model": status.model,
                     "permission_mode": status.permission_mode,
                     "cwd": status.cwd,
@@ -242,7 +242,7 @@ fn dispatch(
             RpcResponse::ok(
                 id,
                 json!({
-                    "id": state.session_id(),
+                    "id": state.active_session_id(),
                     "history": state.hydration_history(),
                     "next_seq": state.next_seq(),
                     "helm": Value::Null,
@@ -251,7 +251,7 @@ fn dispatch(
         }
         method::UNSUBSCRIBE => {
             *subscribed = None;
-            RpcResponse::ok(id, json!({ "id": state.session_id() }))
+            RpcResponse::ok(id, json!({ "id": state.active_session_id() }))
         }
         method::PERMISSION_RESPOND => permission_respond(state, params, id),
         method::QUESTION_RESPOND => question_respond(state, params, id),
@@ -451,13 +451,13 @@ fn mcp_call(state: &ChannelState, params: &Value, id: u64) -> RpcResponse {
 fn session_matches(state: &ChannelState, params: &Value, id: u64) -> Result<(), RpcResponse> {
     match params.get("id").and_then(Value::as_str) {
         None | Some("") => Ok(()),
-        Some(named) if named == state.session_id() => Ok(()),
+        Some(named) if state.matches_session(named) => Ok(()),
         Some(named) => Err(RpcResponse::err(
             id,
             CODE_NO_SUCH_SESSION,
             format!(
                 "this channel carries session {}, not {named}",
-                state.session_id()
+                state.active_session_id()
             ),
         )),
     }

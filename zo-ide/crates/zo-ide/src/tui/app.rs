@@ -4939,7 +4939,8 @@ impl Ui {
             return true;
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let interrupt = key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('c'));
+        let esc = key.code == KeyCode::Esc;
+        let ctrl_c = control && key.code == KeyCode::Char('c');
         if self.transcript.is_some() {
             self.transcript_key(*key);
             return true;
@@ -5013,8 +5014,8 @@ impl Ui {
             }
             MentionKey::Passed => {}
         }
-        if interrupt {
-            if self.pending_input.has_pending_steers() {
+        if esc || ctrl_c {
+            if esc && self.pending_input.has_pending_steers() {
                 self.pending_input.interrupt_and_submit_steers();
                 turn.interrupt_to_send();
                 return true;
@@ -6566,6 +6567,15 @@ impl App {
                         self.drive_autonomy(&mut events).await;
                         self.ui.draw();
                     }
+                    Command::Steer { text } => {
+                        let prompt = Submission {
+                            text,
+                            image_paths: Vec::new(),
+                        };
+                        Box::pin(self.run_turn_chain(Work::Turn(prompt), &mut events, None)).await;
+                        self.drive_autonomy(&mut events).await;
+                        self.ui.draw();
+                    }
                     _ => {}
                 },
                 // 움직일 것이 있을 때만 틱이 그린다([`Ui::animating`]). 유휴에는
@@ -6903,11 +6913,12 @@ impl App {
     /// 되살렸다(2026-10-15: zo 판에서 `/resume` 한 뒤 창 재시작이 그 전 대화를
     /// 데려왔다). source 는 사용자 훅(`fire_session_start`)과 같은 규칙이다.
     fn announce_session(&self) {
+        let session = self.session();
         if let Some(channel) = events::channel() {
             channel.enable_conversation_controls();
+            channel.set_session_id(&session.handle.id);
         }
         if let Some(reporter) = self.ui.reporter.as_ref() {
-            let session = self.session();
             reporter.session_start(
                 if session.resumed() { "resume" } else { "startup" },
                 &session.handle.id,
@@ -7863,19 +7874,21 @@ impl App {
                 break;
             }
 
-            if let Some(followup) = self
-                .agent_completion_pump
-                .as_mut()
-                .and_then(AgentCompletionPump::try_recv_followup)
-            {
-                next_turn = Some((
-                    Work::Turn(Submission {
-                        text: followup.text.clone(),
-                        image_paths: Vec::new(),
-                    }),
-                    Some(followup),
-                ));
-                continue;
+            if !self.ui.pending_input.has_interrupted_steers() {
+                if let Some(followup) = self
+                    .agent_completion_pump
+                    .as_mut()
+                    .and_then(AgentCompletionPump::try_recv_followup)
+                {
+                    next_turn = Some((
+                        Work::Turn(Submission {
+                            text: followup.text.clone(),
+                            image_paths: Vec::new(),
+                        }),
+                        Some(followup),
+                    ));
+                    continue;
+                }
             }
 
             let mut pending = self.next_input_after_turn(completion.cancelled);
@@ -7910,8 +7923,11 @@ impl App {
         }
 
         // A plain interrupt restores control to the composer. In particular,
-        // it must not unexpectedly auto-send a Tab-queued draft.
+        // it must not unexpectedly auto-send a Tab-queued draft. Still drain any
+        // unacknowledged steers so they do not stay orphaned in the runtime queue.
         if cancelled {
+            let rejected = self.ui.pending_input.reject_unacknowledged_steers();
+            self.remove_runtime_steers(&rejected);
             return None;
         }
         let rejected = self.ui.pending_input.reject_unacknowledged_steers();
@@ -8401,9 +8417,15 @@ impl App {
                         scaffold.cancel_turn();
                         ui.draw_with_queue(|| block_rx.len());
                     }
-                    // Nothing is listening for a steer while a summary streams;
-                    // a window notice waits for the next turn (t-75726).
-                    Command::Steer { .. } => {}
+                    // Queue steers received during compaction so they run on the
+                    // next turn instead of being dropped after `receipt: consumed`.
+                    Command::Steer { text } => {
+                        ui.pending_input.push_queued(Submission {
+                            text,
+                            image_paths: Vec::new(),
+                        });
+                        ui.draw_with_queue(|| block_rx.len());
+                    }
                     Command::Notice { text } => scaffold.hold_notice(text),
                     Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
                     Command::AccountSwitch { label } => {

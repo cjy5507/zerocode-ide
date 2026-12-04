@@ -1691,6 +1691,9 @@ struct DeepSubturnPermissionGuard<'a, C, T> {
     /// to [`VERIFY_LEG_MAX_ITERATIONS`]; Drop restores it so the main turn
     /// (and later legs) keep their full budget.
     saved_max_iterations: Option<usize>,
+    /// Detached parent steering queue during an isolated VERIFY subturn so
+    /// user/IDE steers never hijack the read-only verifier and survive in Drop.
+    saved_steering: Option<crate::SteeringQueue>,
 }
 
 impl<'a, C, T> DeepSubturnPermissionGuard<'a, C, T> {
@@ -1749,6 +1752,8 @@ impl<'a, C, T> DeepSubturnPermissionGuard<'a, C, T> {
         // judge and wrong for an author.
         let saved_isolated_messages = (client == SubturnClient::Verify)
             .then(|| std::mem::replace(&mut runtime.session.messages, Arc::new(Vec::new())));
+        let saved_steering = (client == SubturnClient::Verify)
+            .then(|| std::mem::take(&mut runtime.steering));
         let message_start = runtime.session.messages.len();
         let swapped = swap.is_some().then_some(client);
         // A leg on its own client is a model switch the router never saw:
@@ -1806,6 +1811,7 @@ impl<'a, C, T> DeepSubturnPermissionGuard<'a, C, T> {
             verify_images: Vec::new(),
             saved_phase_tool_block,
             saved_max_iterations,
+            saved_steering,
         }
     }
 }
@@ -1858,6 +1864,9 @@ where
 impl<C, T> Drop for DeepSubturnPermissionGuard<'_, C, T> {
     fn drop(&mut self) {
         self.runtime.deep_subturn_depth = self.runtime.deep_subturn_depth.saturating_sub(1);
+        if let Some(prior) = self.saved_steering.take() {
+            self.runtime.steering = prior;
+        }
         if let Some(mut prior) = self.saved_isolated_messages.take() {
             let leg_messages =
                 std::mem::replace(&mut self.runtime.session.messages, Arc::new(Vec::new()));

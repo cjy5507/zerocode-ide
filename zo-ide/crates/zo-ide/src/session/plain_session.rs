@@ -3063,6 +3063,20 @@ impl PlainSession {
         self.runtime.shutdown_lsp()?;
         self.runtime.shutdown_mcp()?;
         self.runtime.shutdown_plugins()?;
+        if let Some(old_queue) = self.steering_handle() {
+            let migrated: Vec<String> = old_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain(..)
+                .collect();
+            if !migrated.is_empty() {
+                new_runtime
+                    .steering_handle()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(migrated);
+            }
+        }
         let previous = std::mem::replace(&mut self.runtime, new_runtime);
         // Provider clients may own blocking transports. Retire the complete
         // runtime outside Tokio, including its transcript and tool registry.

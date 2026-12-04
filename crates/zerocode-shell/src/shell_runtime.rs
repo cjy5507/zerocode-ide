@@ -602,6 +602,45 @@ pub(super) fn zo_channel(state: &AppState, session: &str) -> Result<ZoChannel, S
     zo_channel_in(&state.channels(), state.supervisor(), session)
 }
 
+/// Resolve a session channel by `session` id, falling back to any live channel
+/// owned by `term` when `/new`, `/clear`, or `/resume` updated `pane_sessions`
+/// to a newer session id on the same running pane process.
+pub(super) fn zo_channel_for_term_in(
+    channels: &HashMap<String, ZoChannel>,
+    channel_owners: &HashMap<String, ZoChannelOwner>,
+    supervisor: Option<&LaneSupervisor>,
+    term: TermId,
+    session: &str,
+) -> Result<(ZoChannel, String), String> {
+    if !session.is_empty()
+        && let Ok(channel) = zo_channel_in(channels, supervisor, session)
+    {
+        return Ok((channel, session.to_string()));
+    }
+    let fallback_session = channel_owners
+        .iter()
+        .find(|(sid, owner)| **owner == ZoChannelOwner::Term(term) && channels.contains_key(*sid))
+        .map(|(sid, _)| sid.clone())
+        .ok_or_else(|| format!("세션 {session}의 이벤트 채널을 모릅니다"))?;
+    let channel = zo_channel_in(channels, supervisor, &fallback_session)?;
+    Ok((channel, fallback_session))
+}
+
+/// [`zo_channel_for_term_in`] over this window's registries.
+pub(super) fn zo_channel_for_term(
+    state: &AppState,
+    term: TermId,
+    session: &str,
+) -> Result<(ZoChannel, String), String> {
+    zo_channel_for_term_in(
+        &state.channels(),
+        &state.channel_owners(),
+        state.supervisor(),
+        term,
+        session,
+    )
+}
+
 /// What a card's answer that no live channel can take is called, so the
 /// window can take its question down.
 ///

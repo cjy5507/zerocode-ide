@@ -447,6 +447,29 @@ async fn run_frontend(
                     }
                     renderer.idle_marker();
                 }
+                Command::Steer { text } => {
+                    if run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, reporter.as_ref(), None).await.exit
+                        == TurnExit::ExitAfter
+                    {
+                        break ExitReason::UserExit;
+                    }
+                    if drive_autonomy(
+                        &mut session,
+                        &mut renderer,
+                        &mut input_rx,
+                        reporter.as_ref(),
+                        headless_loop.as_ref().and_then(HeadlessLoopRun::id),
+                    )
+                    .await
+                        == Drive::Leaving
+                    {
+                        break ExitReason::UserExit;
+                    }
+                    if let Some(reason) = headless_exit_reason(&session, headless_loop.as_ref()) {
+                        break reason;
+                    }
+                    renderer.idle_marker();
+                }
                 _ => {}
             },
             _ = tokio::signal::ctrl_c() => {
@@ -1354,7 +1377,7 @@ async fn run_compaction<W: Write>(
                 }
                 command = events::next_command(turn_scaffold.ide) => match command {
                     Command::CancelTurn { .. } | Command::Close { .. } => turn_scaffold.cancel_turn(),
-                    Command::Steer { .. } => {}
+                    Command::Steer { text } => turn_scaffold.hold_notice(text),
                     // A window notice waits for the next turn (t-75726).
                     Command::Notice { text } => turn_scaffold.hold_notice(text),
                     Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
