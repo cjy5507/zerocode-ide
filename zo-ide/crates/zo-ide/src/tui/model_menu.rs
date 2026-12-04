@@ -2,6 +2,7 @@
 //! changes the rows. Cursor and effort changes only update the selected detail.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::fmt::Write as _;
 
 use super::ansi::{Line, Span, Style};
 use super::models::IndexedChoice;
@@ -301,7 +302,7 @@ impl ModelMenu {
         self.view.title = format!("{role}  ·  {} {scope}", self.tr("Save:", "저장"));
         if !self.waiting.is_empty() {
             let coming = self.tr("list coming:", "목록 받는 중:");
-            self.view.title.push_str(&format!("  ·  {coming} {}", self.waiting.join(", ")));
+            let _ = write!(self.view.title, "  ·  {coming} {}", self.waiting.join(", "));
         }
         let effort = match self.role {
             Role::Lead => self.draft.effort.canonical(),

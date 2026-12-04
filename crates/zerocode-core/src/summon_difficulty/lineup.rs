@@ -1508,7 +1508,10 @@ mod tests {
         });
         let held = Lineup::from_catalog(&catalog, "claude").expect("a lineup");
         assert!(held.live("model-live"));
-        assert!(!held.live("model-unnamed"), "a row the list does not name is offered");
+        assert!(
+            !held.live("model-unnamed"),
+            "a row the list does not name is offered"
+        );
         assert!(held.live("model-older-zo"));
     }
 
