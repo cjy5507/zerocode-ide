@@ -268,8 +268,53 @@ const PANE_CUT_REFUSAL: &str = "another pane is still being cut";
 /// takes a second or two, so eight asks a second and a half apart outlast it,
 /// and a window that never stops cutting still answers within about twelve
 /// seconds instead of hanging the spawn.
-const PANE_CUT_ASKS: u32 = 8;
+const PANE_CUT_ASKS: u32 = 20;
 const PANE_CUT_PAUSE: Duration = Duration::from_millis(1500);
+
+fn is_read_only_ledger_role(subagent_type: Option<&str>) -> bool {
+    let normalized = subagent_type
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "code-reviewer"
+            | "explore"
+            | "plan"
+            | "deep-research"
+            | "research"
+            | "verifier"
+            | "reviewer"
+            | "auditor"
+            | "claude-code-guide"
+            | "statusline-setup"
+    )
+}
+
+fn is_inside_git_repo(dir: &std::path::Path) -> bool {
+    dir.ancestors().any(|ancestor| ancestor.join(".git").exists())
+}
+
+fn is_not_in_git_repo_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("not inside a git repository") || lower.contains("not a git repository")
+}
+
+fn default_worktree_if_unset(
+    launch: &mut Launch,
+    explicitly_typed: bool,
+    subagent_type: Option<&str>,
+    work_dir: Option<&std::path::Path>,
+) {
+    if launch.worktree.is_some() {
+        return;
+    }
+    let read_only = explicitly_typed && is_read_only_ledger_role(subagent_type);
+    let non_git = work_dir.is_some_and(|dir| !is_inside_git_repo(dir));
+    if read_only || non_git {
+        launch.worktree = Some(false);
+    }
+}
 
 /// The worker-start's request name for its `ask`th ask; the first is the one
 /// the starting receipt names.
@@ -336,14 +381,20 @@ fn execute_with_client(
         .subagent_type
         .as_deref()
         .is_some_and(|role| !role.trim().is_empty());
+    let worktree_explicit = launch.worktree.is_some();
+    let default_dir = std::env::current_dir().ok();
     super::execute_agent_with_spawn_and_parent_model_and_hooks(
         input,
         move |job| {
             // The manifest holds the resolved role, including roles inferred from the task.
-            if explicitly_typed && job.manifest.subagent_type.as_deref() == Some("code-reviewer") {
-                launch.worktree.get_or_insert(false);
-            }
-            spawn(&client, &launch, model, job)
+            let check_dir = job.cwd.as_deref().or(default_dir.as_deref());
+            default_worktree_if_unset(
+                &mut launch,
+                explicitly_typed,
+                job.manifest.subagent_type.as_deref(),
+                check_dir,
+            );
+            spawn_with_worktree_policy(&client, &launch, model, job, worktree_explicit)
         },
         parent,
         lsp,
@@ -351,7 +402,18 @@ fn execute_with_client(
     )
 }
 
+#[cfg(test)]
 fn spawn(client: &Client, launch: &Launch, model: Option<String>, job: AgentJob) -> Result<(), ToolError> {
+    spawn_with_worktree_policy(client, launch, model, job, launch.worktree.is_some())
+}
+
+fn spawn_with_worktree_policy(
+    client: &Client,
+    launch: &Launch,
+    model: Option<String>,
+    job: AgentJob,
+    worktree_explicit: bool,
+) -> Result<(), ToolError> {
     if job.permission_rules.is_some() || job.permission_mode.is_some_and(|mode| mode != runtime::PermissionMode::DangerFullAccess) {
         return Err(error("ledger worker launch cannot enforce a custom restricted harness"));
     }
@@ -360,14 +422,19 @@ fn spawn(client: &Client, launch: &Launch, model: Option<String>, job: AgentJob)
         return Err(error("ledger workers use worktree:true; native workflow isolation cannot be combined with a ledger launch"));
     }
     let reviewer = job.manifest.subagent_type.as_deref() == Some("code-reviewer");
+    let read_only_role = is_read_only_ledger_role(job.manifest.subagent_type.as_deref());
     let launch = launch.clone();
     let id = job.manifest.agent_id.clone();
     let mut prompt = job.prompt.clone();
     if !job.system_prompt.is_empty() {
         prompt = format!("{}\n\nTask:\n{prompt}", job.system_prompt.join("\n"));
     }
-    if reviewer && launch.worktree == Some(false) {
-        prompt.push_str("\nRead the requested commit or path. Report findings without editing files, building, or changing Git state.");
+    if read_only_role && launch.worktree == Some(false) {
+        if reviewer {
+            prompt.push_str("\nRead the requested commit or path. Report findings without editing files, building, or changing Git state.");
+        } else {
+            prompt.push_str("\nInspect the workspace read-only and report findings without editing files, building, or changing Git state.");
+        }
     }
     if let Some(schema) = &job.schema {
         let _ = write!(prompt, "\nReturn a JSON value matching this schema in worker_done's structured field: {schema}");
@@ -393,7 +460,7 @@ fn spawn(client: &Client, launch: &Launch, model: Option<String>, job: AgentJob)
     let starting = job.manifest.clone();
     start_in_background(&starting, move || {
         std::thread::Builder::new().name(format!("zo-ledger-{id}"))
-            .spawn(move || start_and_watch(&client, &launch, model, prompt, start.task, job))
+            .spawn(move || start_and_watch(&client, &launch, model, prompt, start.task, job, worktree_explicit))
             .map(|_| ())
     })
 }
@@ -412,9 +479,31 @@ fn start_in_background(manifest: &AgentOutput, start: impl FnOnce() -> std::io::
 /// while the window cuts another pane), its receipt held to what the launch
 /// pinned, the worker's binding written down, then the watch for its report.
 /// Every way it ends reaches the parent through the completion channel.
-fn start_and_watch(client: &Client, launch: &Launch, model: Option<String>, prompt: TextFile, task: String, mut job: AgentJob) {
+fn start_and_watch(
+    client: &Client,
+    launch: &Launch,
+    model: Option<String>,
+    prompt: TextFile,
+    task: String,
+    mut job: AgentJob,
+    worktree_explicit: bool,
+) {
     let _registration = super::spawn::pane_worker_registration(&job);
-    let started = start_worker(client, launch, model.as_deref(), &task, &prompt, &job.manifest.agent_id);
+    let (launch, started) = match start_worker(client, launch, model.as_deref(), &task, &prompt, &job.manifest.agent_id) {
+        Ok(receipt) => (launch.clone(), Ok(receipt)),
+        Err(failure)
+            if !worktree_explicit
+                && launch.worktree != Some(false)
+                && is_not_in_git_repo_error(&failure.to_string()) =>
+        {
+            let mut shared = launch.clone();
+            shared.worktree = Some(false);
+            let retry_id = format!("{}-shared", job.manifest.agent_id);
+            let retried = start_worker(client, &shared, model.as_deref(), &task, &prompt, &retry_id);
+            (shared, retried)
+        }
+        Err(failure) => (launch.clone(), Err(failure)),
+    };
     // The window has read the prompt for every ask; the watch below can run for
     // hours and keeps no file.
     drop(prompt);
