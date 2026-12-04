@@ -1068,10 +1068,22 @@ impl ToolGroup {
     pub(super) fn turns_committed_rows(&self, width: usize, hangs: bool) -> Vec<Line> {
         let mut rows = self.turns_live_rows(width, Duration::ZERO, hangs);
         let [call] = self.calls.as_slice() else { return rows };
-        if let Some(change) = call.done.as_ref().filter(|done| done.ok).and_then(|done| done.change.as_ref()) {
-            let inner = width.saturating_sub(DIFF_INDENT).max(1);
-            for line in super::diff::compact_preview(&change.view, inner) {
-                rows.push(line.prefixed(Span::raw(super::style::glyphs().result_rest)).truncated(width));
+        if let Some(done) = call.done.as_ref().filter(|done| done.ok) {
+            if let Some(change) = done.change.as_ref() {
+                let inner = width.saturating_sub(DIFF_INDENT).max(1);
+                for line in super::diff::compact_preview(&change.view, inner) {
+                    rows.push(line.prefixed(Span::raw(super::style::glyphs().result_rest)).truncated(width));
+                }
+            } else if matches!(call.kind, ToolKind::Advisor { .. }) {
+                for line in Self::advisor_compact_preview(&done.output, 2) {
+                    rows.push(
+                        Line::new(vec![
+                            Span::dim(super::style::glyphs().result_rest),
+                            Span::dim(line),
+                        ])
+                        .truncated(width),
+                    );
+                }
             }
         }
         rows
@@ -1260,7 +1272,15 @@ impl ToolGroup {
                 vec![step(StepKind::Other, &super::strings::mcp_name_shown(name), detail.clone())]
             }
             ToolKind::Advisor { model } => {
-                vec![step(StepKind::Other, core_types::tool_names::ADVISOR, model.clone().unwrap_or_default())]
+                let mut advisor = step(
+                    StepKind::Advisor,
+                    core_types::tool_names::ADVISOR,
+                    model.clone().unwrap_or_default(),
+                );
+                if done.ok {
+                    advisor.result = Self::advisor_step_summary(done);
+                }
+                vec![advisor]
             }
         }
     }
@@ -1784,6 +1804,27 @@ impl ToolGroup {
             out.extend(output_block(&done.output, width));
         }
         out
+    }
+
+    fn advisor_step_summary(done: &Outcome) -> Option<String> {
+        let first = done.output.lines().next()?;
+        first
+            .starts_with("advisor ")
+            .then(|| first.split_once(" · ").map(|(_, stats)| stats.trim().to_string()))
+            .flatten()
+            .filter(|stats| !stats.is_empty())
+    }
+
+    fn advisor_compact_preview(output: &str, max_lines: usize) -> Vec<&str> {
+        let mut lines = output.lines();
+        if lines.clone().next().is_some_and(|first| first.starts_with("advisor ")) {
+            let _ = lines.next();
+        }
+        lines
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .take(max_lines)
+            .collect()
     }
 
     /// `✓ Search <query> on the web` — a file search's row, with the web
@@ -3641,6 +3682,21 @@ mod tests {
         assert!(!after.iter().any(|line| line.contains("inputTokens")), "{after:?}");
         let step = group.steps().into_iter().next().expect("one step");
         assert_eq!(step.target, "sample/top high");
+
+        group.calls[0].took = Some(Duration::from_millis(7_600));
+        *group.calls[0].kept.get_mut() = super::KeptCall::default();
+        let compact = plain(&group.turns_committed_rows(120, false));
+        assert!(
+            compact[0].contains("Advisor(sample/top high)")
+                && compact[0].contains("✓")
+                && compact[0].contains("10 in · 2 out")
+                && compact[0].contains("7.6s"),
+            "compact turns row must show completion, stats, and duration: {compact:?}"
+        );
+        assert!(
+            compact.iter().skip(1).any(|line| line.contains("Check the leap year rule first.")),
+            "compact turns view must show a short advice preview: {compact:?}"
+        );
     }
 
     /// A message that delegates three times announces three spawns before any
