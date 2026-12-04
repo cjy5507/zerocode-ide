@@ -67,6 +67,9 @@ function measure() {
     barHeight: Math.round(box(document.querySelector(".titlebar")).height),
     barWidth: Math.round(box(document.querySelector(".titlebar")).width),
     rightWidth: Math.round(right.width),
+    // 1.1.191: a plain terminal in front wears the 「대화 | 터미널」 switch at home in the title bar's right
+    // controls, so their width is judged against a front of the same kind.
+    toggleHome: !el("view-toggle").hidden && el("view-toggle-home").contains(el("view-toggle")),
     rightInside: right.left >= 0 && right.right <= innerWidth,
     pageWidth: document.documentElement.scrollWidth,
     viewport: innerWidth,
@@ -124,6 +127,7 @@ export async function testTabstripOverflow(browser, origin, ok) {
       }, theme);
       let open = 0;
       let base = null;
+      const rightBase = {};
       for (const count of COUNTS) {
         await grow(page, open, count);
         open = count;
@@ -133,13 +137,14 @@ export async function testTabstripOverflow(browser, origin, ok) {
           await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
           const m = await page.evaluate(measure);
           base ??= m;
+          rightBase[m.toggleHome] ??= m;
           const tag = `${theme}, ${count} tabs, ${width}px`;
           ok(`the title bar stays one row inside the window (${tag})`,
             m.barHeight === base.barHeight && m.barWidth === width && m.pageWidth <= width &&
               m.stageTop === base.stageTop,
             JSON.stringify(m));
           ok(`the controls on the right keep their width on screen (${tag})`,
-            m.rightInside && m.rightWidth === base.rightWidth, JSON.stringify(m));
+            m.rightInside && m.rightWidth === rightBase[m.toggleHome].rightWidth, JSON.stringify(m));
           ok(`the tab in front is never behind the fade (${tag})`,
             m.shown.last && m.shown.first && m.shown.middle, JSON.stringify(m.shown));
           if (m.menuFold) {
