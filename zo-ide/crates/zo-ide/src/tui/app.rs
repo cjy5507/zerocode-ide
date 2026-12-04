@@ -572,19 +572,38 @@ impl Default for PassportGate {
 
 #[derive(Default)]
 struct SubagentWave {
-    seen: HashSet<String>,
+    seen: HashMap<String, String>,
+    completed_ids: HashSet<String>,
+    completed: Vec<String>,
     running: usize,
 }
 
 impl SubagentWave {
     fn refresh(&mut self, progress: &[SubagentProgress]) {
-        self.seen
-            .extend(progress.iter().map(|agent| agent.agent_id.clone()));
+        let active_ids: HashSet<&str> =
+            progress.iter().map(|agent| agent.agent_id.as_str()).collect();
+        for (id, label) in &self.seen {
+            if !active_ids.contains(id.as_str()) && self.completed_ids.insert(id.clone()) {
+                self.completed.push(label.clone());
+            }
+        }
+        for agent in progress {
+            self.seen.insert(agent.agent_id.clone(), agent.label.clone());
+            if self.completed_ids.remove(&agent.agent_id) {
+                self.completed.retain(|label| label != &agent.label);
+            }
+        }
         self.running = progress.len();
     }
 
     fn summary(&self) -> Option<String> {
         (self.running > 0).then(|| super::strings::helper_wave(self.seen.len(), self.running))
+    }
+
+    fn sticky_completed_rows(&self) -> impl Iterator<Item = String> + '_ {
+        self.completed
+            .iter()
+            .map(|label| format!("✓ {}", crate::util::ansi::sanitize_inline(label)))
     }
 }
 
@@ -684,11 +703,6 @@ struct Ui {
     /// Latest owned snapshot from the asynchronous manifest/transcript watcher.
     /// Paint code only formats these values; it never performs I/O.
     subagent_progress: Vec<SubagentProgress>,
-    /// The ledger workers of the same snapshot: CLIs of their own in window
-    /// tabs of their own. Their spawn cells, the wave and the rows under the
-    /// Working line show them (t-69472); the agents overview, which stops and
-    /// messages a helper, keeps to the helpers above.
-    ledger_helpers: Vec<SubagentProgress>,
     /// Helpers observed in the current foreground wave. Finished helpers leave
     /// the running snapshot but stay in this count until the turn ends.
     subagent_wave: SubagentWave,
@@ -935,6 +949,9 @@ struct App {
     /// the turn-local watcher used for paint, this remains alive while a
     /// detached child outlives its spawning foreground turn.
     subagent_frame_relay: Option<events::SubagentFrameRelay>,
+    /// Session-wide manifest/transcript watcher shared between idle loop and
+    /// turns so background helpers keep updating after the foreground turn ends.
+    subagent_watcher: SubagentProgressWatcher,
     /// The turn's route facts (t-5872), read between frames while a turn
     /// runs. Re-subscribed whenever the session is replaced.
     route_fact: RouteFactReceiver,
@@ -2208,12 +2225,7 @@ impl Ui {
     /// bounded details area while any are live; the ordinary tool context is
     /// restored as soon as the snapshot becomes empty.
     fn set_subagent_progress(&mut self, progress: Vec<SubagentProgress>) {
-        // The wave counts a ledger worker too; the agents overview, which
-        // stops and messages a helper, keeps to the helpers of this process.
         self.subagent_wave.refresh(&progress);
-        let (ledger_helpers, progress): (Vec<_>, Vec<_>) =
-            progress.into_iter().partition(|helper| helper.ledger);
-        self.ledger_helpers = ledger_helpers;
         if subagent_event_arrived(&self.subagent_progress, &progress) {
             if let Some(status) = self.status.as_mut() {
                 status.note_activity_event();
@@ -2237,14 +2249,17 @@ impl Ui {
         if !self.tool_cell.as_ref().is_some_and(ToolGroup::is_spawning) {
             return;
         }
-        let helpers = || self.subagent_progress.iter().chain(&self.ledger_helpers);
-        let rows: Vec<(String, String)> = helpers()
+        let rows: Vec<(String, String)> = self
+            .subagent_progress
+            .iter()
             .filter_map(|row| {
                 Some((row.tool_call_id.clone()?, subagent_cell_progress(row)))
             })
             .collect();
         // The file each helper writes its report to, for its finished cell.
-        let reports: Vec<(String, String)> = helpers()
+        let reports: Vec<(String, String)> = self
+            .subagent_progress
+            .iter()
             .filter_map(|row| {
                 Some((row.tool_call_id.clone()?, row.report.as_ref()?.display().to_string()))
             })
@@ -2252,7 +2267,9 @@ impl Ui {
         // The helpers that run on the helper model the person chose, as each
         // one's own record says: their calls say `sidekick` with that model
         // and effort (v2 PR 3; review t-147804, 11).
-        let sidekicks: Vec<(String, super::tools::Sidekick)> = helpers()
+        let sidekicks: Vec<(String, super::tools::Sidekick)> = self
+            .subagent_progress
+            .iter()
             .filter(|row| row.sidekick)
             .filter_map(|row| {
                 Some((row.tool_call_id.clone()?, super::tools::Sidekick {
@@ -2280,8 +2297,8 @@ impl Ui {
                 details.extend(
                     self.subagent_progress
                         .iter()
-                        .chain(&self.ledger_helpers)
-                        .map(subagent_status_detail),
+                        .map(subagent_status_detail)
+                        .chain(self.subagent_wave.sticky_completed_rows()),
                 );
             }
         }
@@ -2389,7 +2406,6 @@ impl Ui {
         self.end_rows.clear();
         self.status = None;
         self.subagent_progress.clear();
-        self.ledger_helpers.clear();
         self.subagent_wave = SubagentWave::default();
         self.published_activity = PublishedActivity::Never;
         self.parked = None;
@@ -3667,6 +3683,11 @@ impl Ui {
         FooterHints {
             mode,
             warnings: self.warnings.count(),
+            running_agents: if self.status.is_none() {
+                self.subagent_progress.len()
+            } else {
+                0
+            },
         }
     }
 
@@ -6297,6 +6318,8 @@ impl App {
             session.registry(),
             status.session_id.clone(),
         );
+        let subagent_watcher =
+            SubagentProgressWatcher::start(session.registry(), status.session_id.clone());
         let session_cwd = session.cwd.clone();
         let cwd = view::short_cwd(&session_cwd.to_string_lossy());
         let footer_location = session_location(&session_cwd, &cwd);
@@ -6333,7 +6356,6 @@ impl App {
                 passport_gate: PassportGate::default(),
                 status: None,
                 subagent_progress: Vec::new(),
-                ledger_helpers: Vec::new(),
                 subagent_wave: SubagentWave::default(),
                 published_activity: PublishedActivity::Never,
                 reasoning_scan: None,
@@ -6411,6 +6433,7 @@ impl App {
             session: Some(session),
             agent_completion_pump,
             subagent_frame_relay,
+            subagent_watcher,
             route_fact,
             close_requested: None,
             file_search_rx,
@@ -6526,6 +6549,12 @@ impl App {
                 Some(answer) = self.mention_rerank_rx.recv() => {
                     self.ui.on_mention_rerank(&answer);
                     self.ui.draw();
+                }
+                progress = self.subagent_watcher.changed() => {
+                    if let Some(progress) = progress {
+                        self.ui.set_subagent_progress(progress);
+                        self.ui.draw();
+                    }
                 }
                 followup = recv_agent_followup(&mut self.agent_completion_pump), if self.opening.is_none() => {
                     let prompt = Submission {
@@ -6813,6 +6842,12 @@ impl App {
                 Some(answer) = self.mention_rerank_rx.recv() => {
                     self.ui.on_mention_rerank(&answer);
                     self.ui.draw();
+                }
+                progress = self.subagent_watcher.changed() => {
+                    if let Some(progress) = progress {
+                        self.ui.set_subagent_progress(progress);
+                        self.ui.draw();
+                    }
                 }
                 command = crate::ide::events::next_command(crate::ide::events::channel()) => match command {
                     Command::Steer { text } => return IdleOutcome::NextTurn(text),
@@ -7626,6 +7661,10 @@ impl App {
                     self.session().registry(),
                     composer_session_id.clone(),
                 );
+                self.subagent_watcher = SubagentProgressWatcher::start(
+                    self.session().registry(),
+                    composer_session_id.clone(),
+                );
                 self.ui.reset_conversation();
                 self.ui
                     .composer
@@ -7810,6 +7849,10 @@ impl App {
                 self.agent_completion_pump = agent_completion_pump;
                 self.subagent_frame_relay = events::start_subagent_frame_relay(
                     events::channel(),
+                    self.session().registry(),
+                    composer_session_id.clone(),
+                );
+                self.subagent_watcher = SubagentProgressWatcher::start(
                     self.session().registry(),
                     composer_session_id.clone(),
                 );
@@ -8014,7 +8057,6 @@ impl App {
         // 턴이 시작되는 순간의 크기로 접는다 — 유휴 폴 사이에 판이 바뀌었을 수 있다.
         ui.reconcile_size();
         let session_id = session.handle.id.clone();
-        let registry = session.registry();
         let transcript = session.handle.path.to_string_lossy().into_owned();
         // A turn the window's mail notice opened (t-75726): its words are not
         // the person's prompt, so no prompt hook hears them and the screen
@@ -8051,8 +8093,8 @@ impl App {
         ui.turn_tally = TurnTally::default();
         ui.committed_tool_calls.clear();
         ui.subagent_wave = SubagentWave::default();
+        ui.subagent_wave.refresh(&ui.subagent_progress);
         ui.published_activity = PublishedActivity::Never;
-        ui.set_subagent_progress(Vec::new());
         ui.set_route_fact(None);
         let mut status = Status::working(Duration::ZERO);
         status.name_the_wait_after(super::view::WAIT_NAMED_AFTER);
@@ -8071,8 +8113,7 @@ impl App {
         // Start the watcher before the turn task: its timestamp is the turn
         // ownership boundary, so agents still running from the previous turn
         // cannot be relabelled as children of this one.
-        let mut subagent_watcher =
-            SubagentProgressWatcher::start(std::sync::Arc::clone(&registry), session_id.clone());
+        let subagent_watcher = &mut self.subagent_watcher;
         let mut subagent_watcher_open = true;
         let route_fact = &mut self.route_fact;
         // Whatever the previous turn last published is seen now, so this
@@ -8826,7 +8867,6 @@ fn test_ui() -> Ui {
         passport_gate: PassportGate::default(),
         status: None,
         subagent_progress: Vec::new(),
-        ledger_helpers: Vec::new(),
         subagent_wave: SubagentWave::default(),
         published_activity: PublishedActivity::Never,
         reasoning_scan: None,
@@ -14145,7 +14185,7 @@ mod tests {
         // The turn ends: the status goes first (`run_turn`'s end), and the
         // bottom pane it drew goes with it.
         ui.status = None;
-        assert!(ui.subagent_wave.seen.contains("agent-a"), "the wave still remembers the helper");
+        assert!(ui.subagent_wave.seen.contains_key("agent-a"), "the wave still remembers the helper");
         let composer = crate::tui::composer::Composer::new();
         let frame = crate::tui::view::Frame {
             composer: &composer,
@@ -14201,10 +14241,19 @@ mod tests {
         let mut ledger = helper("ledger-a");
         ledger.ledger = true;
         ui.set_subagent_progress(vec![ledger, helper("native-b")]);
+        assert!(
+            ui.subagent_progress.iter().any(|row| row.agent_id == "ledger-a" && row.ledger),
+            "unified Alt+A roster retains ledger workers instead of partitioning them out"
+        );
         ui.set_subagent_progress(vec![helper("native-b")]);
         assert_eq!(
             ui.status.as_ref().unwrap().details.first().map(String::as_str),
             Some("agents 2 · running 1 · done 1")
+        );
+        assert!(
+            ui.status.as_ref().unwrap().details.iter().any(|row| row == "✓ inspect"),
+            "finished helper stays sticky while sibling still runs: {:?}",
+            ui.status.as_ref().unwrap().details
         );
         ui.set_subagent_progress(Vec::new());
         assert!(ui.status.as_ref().unwrap().details.is_empty());
@@ -14214,6 +14263,16 @@ mod tests {
             ui.status.as_ref().unwrap().details.first().map(String::as_str),
             Some("agents 3 · running 1 · done 2")
         );
+    }
+
+    #[test]
+    fn idle_footer_shows_running_agent_chip_when_idle_and_none_when_zero() {
+        let mut ui = test_ui();
+        assert_eq!(ui.footer_hints().running_agents, 0);
+        ui.set_subagent_progress(vec![running_helper("agent-1", "scan", "Read · a.rs", 1, 5)]);
+        assert_eq!(ui.footer_hints().running_agents, 1);
+        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(5)));
+        assert_eq!(ui.footer_hints().running_agents, 0, "busy working indicator already lists running agents");
     }
 
     #[test]

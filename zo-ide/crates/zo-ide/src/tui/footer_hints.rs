@@ -108,6 +108,8 @@ pub struct FooterHints {
     pub mode: HintMode,
     /// Distinct warnings this conversation has shown; `0` draws no badge.
     pub warnings: usize,
+    /// Active background sub-agents while idle; `0` draws no chip.
+    pub running_agents: usize,
 }
 
 /// The second footer row at `width` columns.
@@ -119,7 +121,7 @@ pub struct FooterHints {
 #[must_use]
 pub fn hint_row(hints: FooterHints, width: usize) -> Line {
     let badge = if hints.mode.shows_badge() {
-        warning_badge(hints.warnings, width)
+        right_badges(hints.warnings, hints.running_agents, width)
     } else {
         None
     };
@@ -222,6 +224,56 @@ pub fn warning_badge(count: usize, width: usize) -> Option<Line> {
         .find(|line| line.width() <= budget)
 }
 
+#[must_use]
+pub fn agent_badge(running: usize, width: usize) -> Option<Line> {
+    if running == 0 {
+        return None;
+    }
+    let available = width.saturating_sub(BADGE_RIGHT_MARGIN);
+    let budget = (available / 2).max(BADGE_MIN_BUDGET).min(available);
+    let cyan = Style::new().fg(super::ansi::Color::CYAN);
+    let full = Line::new(vec![
+        Span::new("◇ ", cyan),
+        Span::new(format!("{running} running"), cyan),
+        Span::dim(SEPARATOR),
+        Span::bold("alt+a"),
+        Span::dim(" agents"),
+    ]);
+    let compact = Line::new(vec![
+        Span::new("◇ ", cyan),
+        Span::new(running.to_string(), cyan),
+        Span::dim(SEPARATOR),
+        Span::bold("alt+a"),
+    ]);
+    let bare = Line::new(vec![Span::new("◇ ", cyan), Span::new(running.to_string(), cyan)]);
+    [full, compact, bare]
+        .into_iter()
+        .find(|line| line.width() <= budget)
+}
+
+fn right_badges(warnings: usize, running_agents: usize, width: usize) -> Option<Line> {
+    match (
+        agent_badge(running_agents, width),
+        warning_badge(warnings, width),
+    ) {
+        (None, None) => None,
+        (Some(agents), None) => Some(agents),
+        (None, Some(warn)) => Some(warn),
+        (Some(agents), Some(warn)) => {
+            let available = width.saturating_sub(BADGE_RIGHT_MARGIN);
+            let budget = (available / 2).max(BADGE_MIN_BUDGET).min(available);
+            if agents.width() + SEPARATOR.len() + warn.width() <= budget {
+                let mut spans = agents.spans;
+                spans.push(Span::dim(SEPARATOR));
+                spans.extend(warn.spans);
+                Some(Line::new(spans))
+            } else {
+                Some(warn)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{hint_row, warning_badge, EnterKey, FooterHints, HintMode};
@@ -229,7 +281,15 @@ mod tests {
     use crate::tui::palette;
 
     fn row(mode: HintMode, warnings: usize, width: usize) -> String {
-        hint_row(FooterHints { mode, warnings }, width).plain()
+        hint_row(
+            FooterHints {
+                mode,
+                warnings,
+                running_agents: 0,
+            },
+            width,
+        )
+        .plain()
     }
 
     #[test]
@@ -288,6 +348,7 @@ mod tests {
             FooterHints {
                 mode: HintMode::Empty,
                 warnings: 3,
+                running_agents: 0,
             },
             80,
         );
@@ -309,5 +370,20 @@ mod tests {
             crate::tui::ansi::Role::Warning.terminal_color(),
             Color::Rgb(196, 167, 103)
         );
+    }
+
+    #[test]
+    fn idle_agent_badge_shows_running_count_and_respects_zero() {
+        let plain = hint_row(
+            FooterHints {
+                mode: HintMode::Empty,
+                warnings: 0,
+                running_agents: 2,
+            },
+            80,
+        )
+        .plain();
+        assert!(plain.ends_with("◇ 2 running · alt+a agents"), "{plain:?}");
+        assert_eq!(row(HintMode::Empty, 0, 80), "  ← for agents · ? for shortcuts");
     }
 }

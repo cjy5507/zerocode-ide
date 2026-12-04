@@ -1864,16 +1864,30 @@ impl ToolGroup {
         // the finished cell keeps, and the two never both need saying.
         if call.done.is_none() {
             if !spawn.progress.is_empty() {
-                let rows: Vec<Line> = spawn
+                let slice: Vec<&str> = spawn
                     .progress
                     .iter()
                     .rev()
                     .take(OUTPUT_MAX_ROWS)
+                    .map(String::as_str)
+                    .collect();
+                let count = slice.len();
+                let rows: Vec<Line> = slice
+                    .into_iter()
                     .rev()
+                    .enumerate()
                     // One row each, cut at the edge: a row grown by a
                     // ledger worker's stop does not fold the cell taller
                     // (review t-147804, 15).
-                    .map(|row| Line::from_text(row.clone()).truncated(width.saturating_sub(live_row_indent())))
+                    .map(|(idx, row)| {
+                        let text = if count > 1 {
+                            let branch = if idx + 1 == count { "└─ " } else { "├─ " };
+                            format!("{branch}{row}")
+                        } else {
+                            row.to_string()
+                        };
+                        Line::from_text(text).truncated(width.saturating_sub(live_row_indent()))
+                    })
                     .collect();
                 out.extend(prefixed(&rows, width, &Prefix::tool_output(), true));
             }
