@@ -1364,7 +1364,6 @@ fn turn_separator(
     if agent_count > 0 {
         parts.push(format!("agents {agent_count}"));
     }
-    parts.extend(tally.roles.iter().cloned());
     let width = super::style::current().reading_width(width);
     turn_outcome_line(width, end_kind, tally, parts, actions, full_view_checks)
 }
@@ -1463,11 +1462,12 @@ fn turn_outcome_line(
             super::strings::TOOL_RETRIED_RESULT
         )));
     }
-    if full_view_checks.is_none() && spans.len() > outcome_start && spans.iter().map(Span::width).sum::<usize>() > width {
-        let outcome = spans.split_off(outcome_start);
-        let available = width.saturating_sub(outcome.iter().map(Span::width).sum::<usize>());
-        spans = Line::new(spans).truncated(available).spans;
-        spans.extend(outcome);
+    let roles_start = spans.len();
+    for role in &tally.roles {
+        spans.push(super::ansi::Span::dim(format!(" · {role}")));
+    }
+    if full_view_checks.is_none() && spans.iter().map(Span::width).sum::<usize>() > width {
+        fit_outcome_and_roles(&mut spans, outcome_start, roles_start, width);
     }
     // If every call was refused, the transcript can explain why, but this
     // turn has no work to find, diff or rewind.
@@ -1476,6 +1476,30 @@ fn turn_outcome_line(
     // Laid out for `width`: a narrower screen takes its padding, not a row.
     row.fill = true;
     row
+}
+
+fn fit_outcome_and_roles(
+    spans: &mut Vec<super::ansi::Span>,
+    outcome_start: usize,
+    roles_start: usize,
+    width: usize,
+) {
+    use super::ansi::Span;
+    let roles = spans.split_off(roles_start);
+    let outcome = spans.split_off(outcome_start);
+    let outcome_width: usize = outcome.iter().map(Span::width).sum();
+    let prefix_width: usize = spans.iter().map(Span::width).sum();
+    if prefix_width + outcome_width > width {
+        let available = width.saturating_sub(outcome_width);
+        *spans = Line::new(std::mem::take(spans)).truncated(available).spans;
+        spans.extend(outcome);
+    } else {
+        spans.extend(outcome);
+        let remaining = width.saturating_sub(prefix_width + outcome_width);
+        if !roles.is_empty() && remaining > 0 {
+            spans.extend(Line::new(roles).truncated(remaining).spans);
+        }
+    }
 }
 
 /// Reserve the left-hand verdict before fitting the view hint and shortcuts.
@@ -13426,6 +13450,30 @@ mod tests {
         let tally = TurnTally { roles: vec!["sidekick sample/helper".to_string()], ..TurnTally::default() };
         let row = turn_separator(80, 18, 1, TurnEndKind::Completed, &tally, &[], Some(&[]));
         assert_eq!(row.plain(), "✓ Done in 18s · agents 1 · sidekick sample/helper");
+
+        let failed_with_advisor = TurnTally {
+            calls: 47,
+            added: 14,
+            removed: 5,
+            overflow_failed: 1,
+            roles: vec![
+                "sidekick sample-fast".to_string(),
+                "advisor sample-top".to_string(),
+            ],
+            ..TurnTally::default()
+        };
+        let row = turn_separator(140, 845, 5, TurnEndKind::Completed, &failed_with_advisor, &[], Some(&[]));
+        let plain = row.plain();
+        assert_eq!(
+            plain,
+            "✗ Ended in 14m 05s · 47 steps · +14 -5 · agents 5 · 1 failed · sidekick sample-fast · advisor sample-top"
+        );
+        assert!(
+            plain.find("1 failed").expect("failed") < plain.find("advisor sample-top").expect("advisor"),
+            "failure count must precede advisor role: {plain}"
+        );
+        let narrow = turn_separator(60, 845, 5, TurnEndKind::Completed, &failed_with_advisor, &[], None).plain();
+        assert!(narrow.contains("1 failed"), "narrow pane keeps outcome before roles: {narrow}");
     }
 
     /// The marks look ends a work turn on a line, not a rule.
