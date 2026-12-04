@@ -265,6 +265,11 @@ impl EventsChannel {
         self.state.set_idle_steer(accepted);
     }
 
+    /// Update the active session id reported by this channel after `/new`, `/clear`, or `/resume`.
+    pub fn set_session_id(&self, session_id: impl Into<String>) {
+        self.state.set_active_session_id(session_id);
+    }
+
     /// Install where `auth.reload` fans out to — this session's live pane
     /// children (t-2513 §2.6). `None` for a session with no children yet.
     pub fn set_child_fanout(&self, fanout: Option<channel::state::ChildFanout>) {
@@ -361,11 +366,12 @@ impl EventsChannel {
             snapshot.refresh(status, mode);
         });
         let card = status_card(status, cwd);
+        let session_id = self.state.active_session_id();
         self.state.publish_snapshot(
             FRAME_SESSION_STATUS,
             &StatusFrame {
                 kind: FRAME_SESSION_STATUS,
-                session: self.state.session_id(),
+                session: &session_id,
                 card: &card,
             },
         );
@@ -376,11 +382,12 @@ impl EventsChannel {
     pub fn publish_activity(&self, activity: Option<ActivityCard>) {
         let mut card = self.state.status();
         card.activity = activity;
+        let session_id = self.state.active_session_id();
         self.state.publish_snapshot(
             FRAME_SESSION_STATUS,
             &StatusFrame {
                 kind: FRAME_SESSION_STATUS,
-                session: self.state.session_id(),
+                session: &session_id,
                 card: &card,
             },
         );

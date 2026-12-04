@@ -292,6 +292,9 @@ enum StreamRace {
         /// reserved one: a turn that opens with reasoning spends that id on the
         /// `Reasoning` block and streams its text under a later one.
         open_text_block: Option<crate::message_stream::types::BlockId>,
+        /// The reasoning block this call left mid-stream, if any, so it closes
+        /// cleanly alongside any partial text before re-issuing.
+        open_reasoning_block: Option<crate::message_stream::types::BlockId>,
     },
 }
 
@@ -334,6 +337,7 @@ where
     // abandoning.
     let mut saw_tool_use = false;
     let mut open_text_block = None;
+    let mut open_reasoning_block = None;
     let mut probe_open = true;
     let mut forwarding = true;
     loop {
@@ -366,6 +370,9 @@ where
                                 RenderBlock::TextDelta { id, done, .. } => {
                                     open_text_block = (!done).then_some(*id);
                                 }
+                                RenderBlock::Reasoning { id, done, .. } => {
+                                    open_reasoning_block = (!done).then_some(*id);
+                                }
                                 _ => {}
                             }
                             if forwarding && render_tx.send(block).await.is_err() {
@@ -393,7 +400,10 @@ where
             && !abort.load(std::sync::atomic::Ordering::SeqCst)
             && steering_pending(steering)
         {
-            return StreamRace::SteeringReissue { open_text_block };
+            return StreamRace::SteeringReissue {
+                open_text_block,
+                open_reasoning_block,
+            };
         }
     }
 }
@@ -1415,6 +1425,20 @@ where
             // The two stream-failure paths further down still use
             // `message_count_before`; they are pre-existing behavior and are
             // deliberately left alone by this repair.
+            if steering_pending(&self.steering) {
+                let steers = self.drain_steering();
+                for steer in &steers {
+                    let _ = render_tx
+                        .send(RenderBlock::System {
+                            id: id_gen.next(),
+                            level: SystemLevel::Info,
+                            text: format!("{STEERING_ECHO_PREFIX}{steer}"),
+                        })
+                        .await;
+                }
+                self.fold_steering_into_settled_tail(&steers)
+                    .map_err(StreamingTurnError::from)?;
+            }
             let undispatched_from = self.session.messages.len();
             self.absorb_wire_reminders_into_session(&wire_reminders);
             if let Err(error) = self.ensure_request_context_budget(&[]) {
@@ -1600,7 +1624,10 @@ where
                             }
                             outcome
                         }
-                        StreamRace::SteeringReissue { open_text_block } => {
+                        StreamRace::SteeringReissue {
+                            open_text_block,
+                            open_reasoning_block,
+                        } => {
                             // Nothing from the abandoned call is settled: no
                             // assistant message, no iteration record, no
                             // retry/refusal/quota/deep-gate accounting — the
@@ -1619,6 +1646,16 @@ where
                             // the refusal path) — close their block so the
                             // re-issued call, which takes a fresh block id,
                             // opens cleanly.
+                            if let Some(id) = open_reasoning_block {
+                                let _ = render_tx
+                                    .send(RenderBlock::Reasoning {
+                                        id,
+                                        text: String::new(),
+                                        signature: None,
+                                        done: true,
+                                    })
+                                    .await;
+                            }
                             if let Some(id) = open_text_block {
                                 let _ = render_tx
                                     .send(RenderBlock::TextDelta {
@@ -3191,7 +3228,7 @@ where
             self.nudge_serial_reads_after_batch();
             self.govern_step_after_batch();
             self.reinject_todo_progress_reminder();
-            self.fire_post_batch_lifecycle_hooks();
+            self.fire_post_batch_lifecycle_hooks_async().await;
         }
 
         // The turn ended on its own terms: the recall seat hears the last of

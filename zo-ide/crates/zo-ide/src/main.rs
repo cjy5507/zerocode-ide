@@ -1012,6 +1012,8 @@ fn run_teammate(
         launch.open.parent_registry = Some(zo_ide::session::plain_session::ParentRegistry {
             session_id: parent,
             locator,
+            agent_id: Some(brief.agent_id.clone()),
+            subagent_type: brief.subagent_type.clone(),
         });
     }
     // A re-cut teammate continues the transcript its parent named (t-2513

@@ -1876,6 +1876,7 @@ where
         feature_config: &RuntimeFeatureConfig,
         context_window: u64,
     ) -> Self {
+        let initial_message_count = session.messages.len();
         let usage_tracker = UsageTracker::from_session(&session);
         let full_compaction_override_percent = feature_config.auto_compact_threshold_percent();
         let context_policy = ContextPolicy::for_model(feature_config.model())
@@ -1989,7 +1990,7 @@ where
             deep_gate: None,
             workspace_cwd: None,
             last_observed_cwd: None,
-            file_change_watermark: 0,
+            file_change_watermark: initial_message_count,
             todo_baseline: std::collections::BTreeMap::new(),
             team_inbox_turn: None,
             effort_override: None,
@@ -3618,7 +3619,7 @@ where
         );
         let turn_end = self.run_lifecycle_hook(HookEvent::TurnEnd, &turn_end_context);
 
-        Ok((summary, turn_end.followup().map(str::to_owned)))
+        Ok((summary, Self::turn_end_followup(&turn_end)))
     }
 
 }

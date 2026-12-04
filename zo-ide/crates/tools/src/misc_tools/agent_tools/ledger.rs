@@ -620,8 +620,13 @@ struct Heard {
 ///   acknowledged is still there, and the run's other mail cannot push one out.
 /// - A main model blocked on this `Agent` call cannot read a notice, so it is told once the call
 ///   is in the background.
+#[cfg_attr(not(test), allow(dead_code))]
 fn heed_stops(client: &Client, seat: &Seat, manifest: &AgentOutput, heard: &mut Heard) {
     let Ok(attempt) = client.read(&["dispatch-show", "--task", &seat.task]) else { return; };
+    heed_stops_from_attempt(&attempt, client, seat, manifest, heard);
+}
+
+fn heed_stops_from_attempt(attempt: &Value, client: &Client, seat: &Seat, manifest: &AgentOutput, heard: &mut Heard) {
     // Newest first (the record lists them as written): of one silence's letters, the newest is the one told.
     let news: Vec<_> = attempt["lifecycle"].as_array().into_iter().flatten().rev()
         .filter_map(|message| Some((message["messageId"].as_str()?.to_owned(), message, stop_news(message, seat)?)))
@@ -697,18 +702,26 @@ fn acknowledge(client: &Client, acted: &mut HashSet<String>) -> Result<(), ToolE
     Ok(())
 }
 
-fn collect_report(client: &Client, seat: &Seat, job: &AgentJob, acted: &mut HashSet<String>, next_probe: &mut Instant) -> Result<Option<AgentCompletion>, ToolError> {
+fn collect_report(
+    client: &Client,
+    seat: &Seat,
+    job: &AgentJob,
+    acted_lock: &Mutex<HashSet<String>>,
+    next_probe: &mut Instant,
+) -> Result<(Option<AgentCompletion>, Option<Value>), ToolError> {
     let batch = client.read(&["check", "--peek", "--types", "worker_done,worker_died,quota_walled"])?;
     let messages = batch["messages"].as_array().ok_or_else(|| error("ledger check omitted messages"))?;
     let mut candidate = matching_message(messages, seat).cloned();
     let mut ended = false;
+    let mut latest_attempt = None;
     if (candidate.is_none() && Instant::now() >= *next_probe)
         || candidate.as_ref().is_some_and(|message| message["type"] == "quota_walled") {
-        // 원장 코디네이터에게 간 통지도 자기 시도로 읽는다. 전체 우편 감사 목록을 폴링하지 않는다.
+        // 원장 코디네이터에게 간 통지도 자기 시도로 읽는다. 같은 dispatch-show 응답을 멈춤 감지에도 재사용한다.
         let observation = observe_dispatch(client, seat)?;
-        *next_probe = Instant::now() + Duration::from_secs(5);
+        *next_probe = Instant::now() + Duration::from_secs(1);
         ended = observation["open"] == false;
         candidate = matching_message(lifecycle(&observation)?, seat).cloned().or(candidate);
+        latest_attempt = Some(observation);
     }
     let completion = if let Some(mut message) = candidate {
         if message["type"] == "quota_walled" && !ended {
@@ -720,28 +733,34 @@ fn collect_report(client: &Client, seat: &Seat, job: &AgentJob, acted: &mut Hash
                 }
             }
         }
-        let Some(report) = message_result(&message, seat) else { return Ok(None); };
+        let Some(report) = message_result(&message, seat) else { return Ok((None, latest_attempt)); };
         let completion = prepare_completion(job, report)?;
-        acted.insert(required(&message, "messageId")?);
+        let message_id = required(&message, "messageId")?;
+        let mut matched_ids = vec![message_id];
         for held in messages {
-            if message_result(held, seat).is_some() { acted.insert(required(held, "messageId")?); }
+            if message_result(held, seat).is_some() {
+                matched_ids.push(required(held, "messageId")?);
+            }
+        }
+        let mut acted = acted_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        acted.extend(matched_ids);
+        // 보고서를 저장한 뒤 확인 응답이 끊겨도 이미 받은 결과를 실패로 덮지 않는다.
+        if let Err(failure) = acknowledge(client, &mut acted) {
+            eprintln!("zo ledger report stored; delivery acknowledgement pending: {failure}");
         }
         completion
     } else if ended {
         prepare_completion(job, Report { status: "failed", result: None, structured: None,
             failure: Some("the ledger attempt ended without a recoverable worker_done report".into()) })?
     } else {
-        return Ok(None);
+        return Ok((None, latest_attempt));
     };
-    // 보고서를 저장한 뒤 확인 응답이 끊겨도 이미 받은 결과를 실패로 덮지 않는다.
-    if let Err(failure) = acknowledge(client, acted) {
-        eprintln!("zo ledger report stored; delivery acknowledgement pending: {failure}");
-    }
-    Ok(Some(completion))
+    Ok((Some(completion), latest_attempt))
 }
 
 fn watch(client: &Client, seat: &Seat, job: &AgentJob) {
     static ACTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let acted_lock = ACTED.get_or_init(|| Mutex::new(HashSet::new()));
     let began = Instant::now();
     let mut next_probe = began;
     let mut heard = Heard::default();
@@ -753,20 +772,18 @@ fn watch(client: &Client, seat: &Seat, job: &AgentJob) {
             fail(job, status, &failure);
             return;
         }
-        let outcome = {
-            let mut acted = ACTED.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            collect_report(client, seat, job, &mut acted, &mut next_probe)
-        };
-        match outcome {
-            Ok(Some(completion)) => { notify(job, completion); return; },
+        match collect_report(client, seat, job, acted_lock, &mut next_probe) {
+            Ok((Some(completion), _)) => { notify(job, completion); return; },
             Err(e) => {
                 let stopped = stop(client, seat, "ledger completion watch failed");
                 fail(job, "failed", &format!("{e}; worker-stop: {stopped:?}"));
                 return;
             }
-            Ok(None) => {
-                heed_stops(client, seat, &job.manifest, &mut heard);
-                std::thread::sleep(Duration::from_secs(1));
+            Ok((None, attempt)) => {
+                if let Some(attempt) = attempt.as_ref() {
+                    heed_stops_from_attempt(attempt, client, seat, &job.manifest, &mut heard);
+                }
+                std::thread::sleep(Duration::from_millis(500));
             }
         }
     }

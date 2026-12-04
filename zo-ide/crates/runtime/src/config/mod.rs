@@ -35,12 +35,12 @@ pub use self::mcp_secrets::{
 
 pub(crate) use self::parsers::mcp_keys;
 use self::parsers::{
-    deep_merge_objects, extend_unique, merge_lsp_servers, merge_mcp_servers, optional_string_map,
+    collect_non_command_hook_warnings, deep_merge_objects, extend_unique, merge_lsp_servers,
+    merge_mcp_servers, optional_string_map, parse_json_object_contents,
     parse_optional_hooks_config, parse_optional_model, parse_optional_oauth_config,
-    parse_json_object_contents, parse_optional_permission_mode, parse_optional_permission_rules,
-    parse_optional_plugin_config, parse_optional_review_config, parse_optional_sandbox_config,
-    parse_optional_ship_config, parse_trusted_mcp_server_names, read_optional_json_object,
-    validate_optional_hooks_config,
+    parse_optional_permission_mode, parse_optional_permission_rules, parse_optional_plugin_config,
+    parse_optional_review_config, parse_optional_sandbox_config, parse_optional_ship_config,
+    parse_trusted_mcp_server_names, read_optional_json_object, validate_optional_hooks_config,
 };
 
 /// Schema name advertised by generated settings files.
@@ -240,6 +240,9 @@ pub struct RuntimeFeatureConfig {
     /// as it stands and that grants something, so zo does not write into it
     /// (153).
     always_allow_for_the_session_only: bool,
+    /// Warnings collected while loading hooks (stripped repo hooks or skipped
+    /// non-command hook entries).
+    hook_warnings: Vec<String>,
 }
 
 impl Default for RuntimeFeatureConfig {
@@ -272,6 +275,7 @@ impl Default for RuntimeFeatureConfig {
             second_brain: RuntimeSecondBrainConfig::default(),
             unowned_local_settings: Vec::new(),
             always_allow_for_the_session_only: false,
+            hook_warnings: Vec::new(),
         }
     }
 }
@@ -920,6 +924,8 @@ impl ConfigLoader {
         // project-scoped `providers` array adds to (and overrides by name) the
         // global registry instead of replacing it wholesale.
         let mut cumulative_providers: Vec<JsonValue> = Vec::new();
+        let mut cumulative_hooks: BTreeMap<String, Vec<JsonValue>> = BTreeMap::new();
+        let mut hook_warnings: Vec<String> = Vec::new();
         let mut permission_rule_sources = Vec::new();
 
         for entry in discovered_entries {
@@ -982,8 +988,11 @@ impl ConfigLoader {
             // `validate_optional_hooks_config` so a malformed project hook cannot
             // even DoS the load.
             if entry.source == ConfigSource::Project {
-                if !project_hooks_opt_in {
-                    value.remove("hooks");
+                if !project_hooks_opt_in && value.remove("hooks").is_some() {
+                    hook_warnings.push(format!(
+                        "{}: project hooks ignored until enableAllProjectHooks is true",
+                        entry.path.display()
+                    ));
                 }
                 if !project_ship_opt_in {
                     value.remove("ship");
@@ -1020,6 +1029,7 @@ impl ConfigLoader {
                 value.remove(DESK_GUARD_KEY);
             }
             validate_optional_hooks_config(&value, &entry.path)?;
+            collect_non_command_hook_warnings(&value, &entry.path, &mut hook_warnings);
             if !strict_mcp {
                 // Project-scoped `.zo/settings.json` lives in the repository and is
                 // attacker-controllable on clone, so their `mcpServers` are
@@ -1092,6 +1102,7 @@ impl ConfigLoader {
             collect_permission_list(&value, ask_key, &mut cumulative_ask);
             collect_permission_rule_sources(&value, &entry.path, &mut permission_rule_sources);
             collect_provider_entries(&value, &mut cumulative_providers);
+            collect_hook_lists(&value, &mut cumulative_hooks);
             deep_merge_objects(&mut merged, &value);
             loaded_entries.push(entry);
         }
@@ -1102,6 +1113,7 @@ impl ConfigLoader {
         // contribute either after the strip).
         apply_cumulative_permission_lists(&mut merged, cumulative_deny, cumulative_ask);
         apply_cumulative_providers(&mut merged, cumulative_providers);
+        apply_cumulative_hooks(&mut merged, cumulative_hooks);
 
         if let Some(path) = &self.mcp_config {
             let entry = ConfigEntry {
@@ -1162,6 +1174,7 @@ impl ConfigLoader {
             second_brain: parse_second_brain_config(&merged_value)?,
             unowned_local_settings,
             always_allow_for_the_session_only,
+            hook_warnings,
         };
 
         Ok(RuntimeConfig {
@@ -2316,6 +2329,39 @@ fn apply_cumulative_providers(merged: &mut BTreeMap<String, JsonValue>, provider
     merged.insert("providers".to_string(), JsonValue::Array(providers));
 }
 
+fn collect_hook_lists(
+    value: &BTreeMap<String, JsonValue>,
+    acc: &mut BTreeMap<String, Vec<JsonValue>>,
+) {
+    let Some(hooks) = value.get("hooks").and_then(JsonValue::as_object) else {
+        return;
+    };
+    for (event, entries) in hooks {
+        let Some(array) = entries.as_array() else {
+            continue;
+        };
+        let target = acc.entry(event.clone()).or_default();
+        for entry in array {
+            target.push(entry.clone());
+        }
+    }
+}
+
+fn apply_cumulative_hooks(
+    merged: &mut BTreeMap<String, JsonValue>,
+    hooks_by_event: BTreeMap<String, Vec<JsonValue>>,
+) {
+    if hooks_by_event.is_empty() {
+        return;
+    }
+    let Some(JsonValue::Object(hooks_obj)) = merged.get_mut("hooks") else {
+        return;
+    };
+    for (event, entries) in hooks_by_event {
+        hooks_obj.insert(event, JsonValue::Array(entries));
+    }
+}
+
 fn apply_cumulative_permission_lists(
     merged: &mut BTreeMap<String, JsonValue>,
     deny: Vec<JsonValue>,
@@ -2683,6 +2729,11 @@ impl RuntimeConfig {
         self.merged.get(key)
     }
 
+    #[must_use]
+    pub fn hook_warnings(&self) -> &[String] {
+        self.feature_config.hook_warnings()
+    }
+
     /// Session-transcript retention in days (CC-parity `cleanupPeriodDays`):
     /// how long to keep transcripts by last-activity date. Missing or
     /// non-numeric → the 30-day default; `0` → `None`, meaning cleanup is
@@ -3036,6 +3087,11 @@ impl RuntimeFeatureConfig {
     #[must_use]
     pub fn always_allow_for_the_session_only(&self) -> bool {
         self.always_allow_for_the_session_only
+    }
+
+    #[must_use]
+    pub fn hook_warnings(&self) -> &[String] {
+        &self.hook_warnings
     }
 
     #[must_use]

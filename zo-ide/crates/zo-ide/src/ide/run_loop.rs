@@ -447,6 +447,29 @@ async fn run_frontend(
                     }
                     renderer.idle_marker();
                 }
+                Command::Steer { text } => {
+                    if run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, reporter.as_ref(), None).await.exit
+                        == TurnExit::ExitAfter
+                    {
+                        break ExitReason::UserExit;
+                    }
+                    if drive_autonomy(
+                        &mut session,
+                        &mut renderer,
+                        &mut input_rx,
+                        reporter.as_ref(),
+                        headless_loop.as_ref().and_then(HeadlessLoopRun::id),
+                    )
+                    .await
+                        == Drive::Leaving
+                    {
+                        break ExitReason::UserExit;
+                    }
+                    if let Some(reason) = headless_exit_reason(&session, headless_loop.as_ref()) {
+                        break reason;
+                    }
+                    renderer.idle_marker();
+                }
                 _ => {}
             },
             _ = tokio::signal::ctrl_c() => {
@@ -1250,34 +1273,36 @@ fn observe_for_reporter(
             status,
             ..
         } => {
-            let key = tool_call_id.0.clone();
-            let first_sighting = !tool_names.contains_key(&key);
-            let file = crate::tui::activity::file_of(preview);
-            tool_names.entry(key).or_insert_with(|| ToolMemo {
-                name: name.clone(),
-                file: file.map(str::to_string),
-            });
-            if first_sighting && *status != ToolCallStatus::Pending {
-                if let Some(reporter) = reporter {
-                    let activity = crate::tui::activity::Activity::from_preview(name, preview);
-                    reporter.pre_tool_use(
-                        ToolCallFacts {
-                            call_id: &tool_call_id.0,
-                            name,
-                            file,
-                        },
-                        activity.hook_input(summary),
-                        input_print.as_deref(),
-                        &activity.started_card(),
-                        session_id,
-                    );
-                    if HookReporter::spawns_subagent(name) {
-                        reporter.subagent_start(
-                            &tool_call_id.0,
-                            name,
-                            HookReporter::detail_of(name, summary),
+            if *status != ToolCallStatus::Pending {
+                let key = tool_call_id.0.clone();
+                let first_sighting = !tool_names.contains_key(&key);
+                let file = crate::tui::activity::file_of(preview);
+                tool_names.entry(key).or_insert_with(|| ToolMemo {
+                    name: name.clone(),
+                    file: file.map(str::to_string),
+                });
+                if first_sighting {
+                    if let Some(reporter) = reporter {
+                        let activity = crate::tui::activity::Activity::from_preview(name, preview);
+                        reporter.pre_tool_use(
+                            ToolCallFacts {
+                                call_id: &tool_call_id.0,
+                                name,
+                                file,
+                            },
+                            activity.hook_input(summary),
+                            input_print.as_deref(),
+                            &activity.started_card(),
                             session_id,
                         );
+                        if HookReporter::spawns_subagent(name) {
+                            reporter.subagent_start(
+                                &tool_call_id.0,
+                                name,
+                                HookReporter::detail_of(name, summary),
+                                session_id,
+                            );
+                        }
                     }
                 }
             }
@@ -1373,9 +1398,10 @@ async fn run_compaction<W: Write>(
                 }
                 command = events::next_command(turn_scaffold.ide) => match command {
                     Command::CancelTurn { .. } | Command::Close { .. } => turn_scaffold.cancel_turn(),
-                    Command::Steer { .. } => {}
-                    // A window notice waits for the next turn (t-75726).
-                    Command::Notice { text } => turn_scaffold.hold_notice(text),
+                    // Both steer drafts and window notices wait for the next turn (t-75726).
+                    Command::Steer { text } | Command::Notice { text } => {
+                        turn_scaffold.hold_notice(text);
+                    }
                     Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
                     Command::AccountSwitch { label } => {
                         note(renderer, &crate::status_format::account_switch_notice(&label));

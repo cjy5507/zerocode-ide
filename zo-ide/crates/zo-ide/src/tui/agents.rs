@@ -425,8 +425,15 @@ impl Overview {
     }
 
     fn begin_message(&mut self) {
-        let Stage::Detail(agent_id) = self.stage.clone() else {
-            return;
+        let agent_id = match &self.stage {
+            Stage::Detail(id) => id.clone(),
+            Stage::List => {
+                let Some(agent) = self.agents.get(self.view.selected) else {
+                    return;
+                };
+                agent.agent_id.clone()
+            }
+            Stage::Message(_) | Stage::Stop(_) => return,
         };
         let Some(agent) = self.agent(&agent_id) else {
             self.show_list();
@@ -439,8 +446,15 @@ impl Overview {
     }
 
     fn begin_stop(&mut self) {
-        let Stage::Detail(agent_id) = self.stage.clone() else {
-            return;
+        let agent_id = match &self.stage {
+            Stage::Detail(id) => id.clone(),
+            Stage::List => {
+                let Some(agent) = self.agents.get(self.view.selected) else {
+                    return;
+                };
+                agent.agent_id.clone()
+            }
+            Stage::Message(_) | Stage::Stop(_) => return,
         };
         let Some(agent) = self.agent(&agent_id) else {
             self.show_list();
@@ -503,6 +517,45 @@ pub(crate) fn is_open_key(key: &KeyEvent) -> bool {
         && matches!(key.code, KeyCode::Char(ch) if ch.eq_ignore_ascii_case(&'a'))
 }
 
+fn execution_badge(agent: &SubagentProgress) -> &'static str {
+    if agent.ledger {
+        "[tab]"
+    } else if agent.pane.is_some() {
+        "[pane]"
+    } else {
+        "[inline]"
+    }
+}
+
+fn status_glyph(agent: &SubagentProgress) -> &'static str {
+    if agent.ledger_stop.is_some() || agent.may_be_stuck() {
+        "⚠"
+    } else {
+        "⠋"
+    }
+}
+
+fn list_row_description(agent: &SubagentProgress) -> String {
+    let mut parts = vec![execution_badge(agent).to_string()];
+    if let Some((kind, ago)) = agent.ledger_stop.as_ref() {
+        parts.push(crate::tui::strings::ledger_stop(kind, *ago));
+    } else {
+        let activity = clean(&agent.activity);
+        if !activity.is_empty() {
+            parts.push(activity);
+        }
+    }
+    if agent.tool_calls > 0 {
+        parts.push(format!(
+            "{} {}",
+            agent.tool_calls,
+            if agent.tool_calls == 1 { "tool" } else { "tools" }
+        ));
+    }
+    parts.push(fmt_elapsed_compact(agent.elapsed.as_secs()));
+    parts.join(" · ")
+}
+
 fn list_view(agents: &[SubagentProgress], selected: usize) -> Picker {
     Picker {
         title: "Running agents".to_string(),
@@ -515,27 +568,30 @@ fn list_view(agents: &[SubagentProgress], selected: usize) -> Picker {
         rows: agents
             .iter()
             .map(|agent| PickerRow {
-                label: clean(&agent.label),
-                description: format!(
-                    "{} · {}",
-                    clean(&agent.activity),
-                    fmt_elapsed_compact(agent.elapsed.as_secs())
-                ),
+                label: format!("{} {}", status_glyph(agent), clean(&agent.label)),
+                description: list_row_description(agent),
                 dim: false,
             })
             .collect(),
         selected: selected.min(agents.len().saturating_sub(1)),
-        footer: format!("enter details · {OPEN_KEY_LABEL}/esc close"),
+        footer: format!("enter details · m message · s stop · {OPEN_KEY_LABEL}/esc close"),
         preview: Vec::new(),
     }
 }
 
 fn detail_view(agent: &SubagentProgress, selected: usize) -> Picker {
-    let mut rows = vec![PickerRow {
-        label: "activity".to_string(),
-        description: clean(&agent.activity),
-        dim: false,
-    }];
+    let mut rows = vec![
+        PickerRow {
+            label: "mode".to_string(),
+            description: execution_badge(agent).to_string(),
+            dim: false,
+        },
+        PickerRow {
+            label: "activity".to_string(),
+            description: clean(&agent.activity),
+            dim: false,
+        },
+    ];
     // What the last message to this helper came to (t-2513 §2.3) — the same
     // word the `SendMessage` result and the `subagents` frame carry.
     if let Some(record) = agent.last_receipt.as_ref() {
@@ -761,5 +817,32 @@ mod tests {
         );
         assert!(overview.composer().is_none());
         assert_eq!(overview.picker().expect("back at detail").title, "scout");
+    }
+
+    #[test]
+    fn list_shows_execution_badges_glyphs_and_direct_message_or_stop() {
+        let mut ledger = agent("a-ledger", "parser");
+        ledger.ledger = true;
+        ledger.ledger_stop = Some(("went_quiet".to_string(), std::time::Duration::from_secs(30)));
+        let mut pane = agent("b-pane", "tests");
+        pane.pane = Some("%4".to_string());
+        let inline = agent("c-inline", "grep");
+
+        let mut overview = Overview::new(vec![ledger, pane, inline], test_registry());
+        let rows = &overview.picker().expect("list").rows;
+        assert!(rows[0].label.starts_with("⚠ "), "{:?}", rows[0].label);
+        assert!(rows[0].description.contains("[tab]"), "{:?}", rows[0].description);
+        assert!(rows[1].label.starts_with("⠋ "), "{:?}", rows[1].label);
+        assert!(rows[1].description.contains("[pane]"), "{:?}", rows[1].description);
+        assert!(rows[2].description.contains("[inline]"), "{:?}", rows[2].description);
+
+        // Calling begin_message directly from Stage::List opens the composer question for the selected agent.
+        overview.begin_message();
+        assert!(overview.question().is_some());
+        assert!(!overview.back());
+
+        // Calling begin_stop directly from Stage::List opens stop confirmation.
+        overview.begin_stop();
+        assert!(overview.picker().is_some());
     }
 }

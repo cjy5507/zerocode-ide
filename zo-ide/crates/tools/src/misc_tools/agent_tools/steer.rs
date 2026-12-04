@@ -78,6 +78,15 @@ pub(crate) fn steer_agent_with_receipt(manifest: &AgentOutput, text: String) -> 
         super::manifest::stamp_agent_receipt(manifest, SteerReceiptRecord::now(&outcome));
         return outcome;
     }
+    if manifest.lifecycle.execution.as_deref() == Some(super::EXECUTION_PANE)
+        && manifest.lifecycle.channel.is_none()
+    {
+        let outcome = SteerOutcome::rejected(
+            "the pane worker is still starting its channel, so nothing would read this message; send it again once its channel is ready",
+        );
+        super::manifest::stamp_agent_receipt(manifest, SteerReceiptRecord::now(&outcome));
+        return outcome;
+    }
     let outcome = match SteerRoute::for_manifest(manifest) {
         SteerRoute::InProcess => steer_in_process(manifest, text),
         SteerRoute::PaneChannel { channel } => {
@@ -298,6 +307,25 @@ mod tests {
         assert_eq!(children[0].channel, channel);
         std::fs::remove_file(&channel).unwrap();
         assert!(live_pane_children(&registry).is_empty(), "a gone channel file is a gone child");
+    }
+
+    #[test]
+    fn a_steer_to_a_pane_worker_without_channel_is_rejected() {
+        let isolated = crate::misc_tools::agent_tools::tests::IsolatedStore::new("steer-pane-boot");
+        let mut manifest = isolated.running_manifest("agent-pane-boot");
+        manifest.lifecycle.execution = Some(super::super::EXECUTION_PANE.to_string());
+        manifest.lifecycle.channel = None;
+        super::super::manifest::write_agent_manifest(&manifest).unwrap();
+
+        let receipt = steer_agent_with_receipt(&manifest, "early hello".to_string());
+        assert_eq!(receipt.receipt, SteerReceipt::Rejected);
+        assert!(
+            receipt
+                .reason
+                .as_deref()
+                .is_some_and(|why| why.contains("still starting its channel")),
+            "{receipt:?}"
+        );
     }
 
     /// One accept, one `session.steer` answer, then gone — the shape of a

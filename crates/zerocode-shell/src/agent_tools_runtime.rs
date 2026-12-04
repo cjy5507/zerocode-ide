@@ -2472,14 +2472,15 @@ impl agent_teams::Host for TeamWindow {
     fn quiet_since(&self, term: TermId, worker_started_ms: i64, now_ms: i64) -> Option<i64> {
         let state = self.app.state::<AppState>();
         let held = state.terminals().handle(term)?;
-        // A hook that still says `working` outranks screen quiet: a long tool
-        // call can legitimately print nothing for minutes. Absence is not a
-        // claim of work; hookless agents therefore use the same PTY evidence.
-        if state
-            .pane_states()
-            .get(&term)
-            .is_some_and(|pane| pane.state == zerocode_core::hook::HookState::Working)
-        {
+        // A hook that still says `working` outranks screen quiet, as long as
+        // that hook is not stale (matching `pane_turn_is_alive`): if a Stop
+        // hook was missed, silence still surfaces after STALE_AFTER_MS rather
+        // than suppressing stall detection forever.
+        if state.pane_states().get(&term).is_some_and(|pane| {
+            pane.state == zerocode_core::hook::HookState::Working
+                && pane.at > 0
+                && now_ms.saturating_sub(pane.at) <= zerocode_core::interrupt::STALE_AFTER_MS
+        }) {
             return None;
         }
         let last_output = lock_pty(&held).last_output_epoch_ms();

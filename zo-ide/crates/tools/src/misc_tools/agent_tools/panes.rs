@@ -109,6 +109,12 @@ fn cut_pane_for(tmux: &Tmux, job: AgentJob, first_turn: Option<u32>) -> Result<(
         })?;
     super::manifest::stamp_agent_pane(&job.manifest, &pane);
     super::manifest::stamp_agent_execution(&job.manifest, super::EXECUTION_PANE);
+    let _ = runtime::HookRunner::new(job.hook_config.clone())
+        .with_cwd(&directory)
+        .run_lifecycle_event(
+            runtime::HookEvent::SubagentStart,
+            &super::agent_runtime::subagent_hook_context(&job, "running", None, None),
+        );
 
     let thread_name = format!("zo-pane-{}", job.manifest.agent_id);
     let tmux = tmux.clone();
@@ -470,6 +476,20 @@ fn watch_pane(
             )),
         ),
     };
+    let hook_status = completion.status.clone();
+    let hook_result = completion.result.clone();
+    let hook_error = completion.error.clone();
+    let _ = runtime::HookRunner::new(job.hook_config.clone())
+        .with_cwd(directory)
+        .run_lifecycle_event(
+            runtime::HookEvent::SubagentStop,
+            &super::agent_runtime::subagent_hook_context(
+                job,
+                &hook_status,
+                hook_result.as_deref(),
+                hook_error.as_deref(),
+            ),
+        );
     super::spawn::publish_pane_completion(job, completion, seen_source);
     if let Some(reason) = release {
         close_pane_child(directory, &limits, reason);

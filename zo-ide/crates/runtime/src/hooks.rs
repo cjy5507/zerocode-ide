@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU8, Ordering},
@@ -345,6 +346,8 @@ pub struct HookRunner {
     /// hook command sees the same session environment as the bash tool (CC
     /// parity). Empty unless built via [`Self::from_feature_config`].
     env: BTreeMap<String, String>,
+    /// Working directory where hook commands run (session workspace cwd).
+    cwd: Option<PathBuf>,
 }
 
 impl HookRunner {
@@ -354,6 +357,7 @@ impl HookRunner {
             config,
             agent_context: None,
             env: BTreeMap::new(),
+            cwd: None,
         }
     }
 
@@ -366,12 +370,30 @@ impl HookRunner {
         self.agent_context = Some((agent_id.into(), agent_type.into()));
     }
 
+    /// Strip main-session-only hook events (Stop/TurnEnd, `UserPromptSubmit`,
+    /// Session*, Task*) when running as a spawned pane or inline sub-agent.
+    pub fn set_for_subagent(&mut self) {
+        self.config = self.config.for_subagent();
+    }
+
+    /// Set the working directory in which hook commands execute.
+    pub fn set_cwd(&mut self, cwd: impl Into<PathBuf>) {
+        self.cwd = Some(cwd.into());
+    }
+
+    #[must_use]
+    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+
     #[must_use]
     pub fn from_feature_config(feature_config: &RuntimeFeatureConfig) -> Self {
         Self {
             config: feature_config.hooks().clone(),
             agent_context: None,
             env: feature_config.env().clone(),
+            cwd: None,
         }
     }
 
@@ -461,9 +483,8 @@ impl HookRunner {
 
     #[must_use]
     pub fn run_lifecycle_event(&self, event: HookEvent, context: &Value) -> HookRunResult {
-        // Tool-agnostic lifecycle events (SessionStart, UserPromptSubmit, …)
-        // have no tool name to match against, so every rule's command runs.
-        let commands = self.config.matching_commands(event, None);
+        let match_target = lifecycle_match_target(event, context);
+        let commands = self.config.matching_commands(event, match_target);
         if commands.is_empty() {
             return HookRunResult::empty();
         }
@@ -553,6 +574,7 @@ impl HookRunner {
                 abort_signal,
                 self.config.hook_timeout().unwrap_or(DEFAULT_HOOK_TIMEOUT),
                 &self.env,
+                self.cwd.as_deref(),
             ) {
                 HookCommandOutcome::Allow { parsed } => {
                     if let Some(reporter) = reporter.as_deref_mut() {
@@ -618,8 +640,14 @@ impl HookRunner {
         abort_signal: Option<&HookAbortSignal>,
         timeout: Duration,
         env: &BTreeMap<String, String>,
+        cwd: Option<&Path>,
     ) -> HookCommandOutcome {
         let mut child = shell_command(command);
+        if let Some(dir) = cwd {
+            if dir.is_dir() {
+                child.current_dir(dir);
+            }
+        }
         child.stdin(Stdio::piped());
         child.stdout(Stdio::piped());
         child.stderr(Stdio::piped());
@@ -642,18 +670,31 @@ impl HookRunner {
                 let primary_message = parsed.primary_message().map(ToOwned::to_owned);
                 match output.status.code() {
                     Some(0) => {
-                        if parsed.deny {
+                        if parsed.deny
+                            || parsed.permission_override == Some(PermissionOverride::Deny)
+                        {
                             HookCommandOutcome::Deny { parsed }
                         } else {
                             HookCommandOutcome::Allow { parsed }
                         }
                     }
-                    Some(2) => HookCommandOutcome::Deny {
-                        parsed: parsed.with_fallback_message(format!(
-                            "{} hook denied tool `{tool_name}`",
-                            event.as_str()
-                        )),
-                    },
+                    Some(2) => {
+                        let mut parsed = parsed;
+                        if !stderr.is_empty() {
+                            if parsed.denial_reason.is_none() {
+                                parsed.denial_reason = Some(stderr.clone());
+                            }
+                            if !parsed.messages.iter().any(|msg| msg == &stderr) {
+                                parsed.messages.push(stderr.clone());
+                            }
+                        }
+                        HookCommandOutcome::Deny {
+                            parsed: parsed.with_fallback_message(format!(
+                                "{} hook denied tool `{tool_name}`",
+                                event.as_str()
+                            )),
+                        }
+                    }
                     Some(code) => HookCommandOutcome::Failed {
                         parsed: parsed.with_fallback_message(format_hook_failure(
                             command,
@@ -809,6 +850,14 @@ fn parse_hook_output(stdout: &str) -> ParsedHookOutput {
             .and_then(Value::as_str)
         {
             parsed.permission_reason = Some(reason.to_string());
+            if parsed.permission_override == Some(PermissionOverride::Deny) {
+                if parsed.denial_reason.is_none() {
+                    parsed.denial_reason = Some(reason.to_string());
+                }
+                if !parsed.messages.iter().any(|msg| msg == reason) {
+                    parsed.messages.push(reason.to_string());
+                }
+            }
         }
         if let Some(updated_input) = specific.get("updatedInput") {
             parsed.updated_input = serde_json::to_string(updated_input).ok();
@@ -818,15 +867,40 @@ fn parse_hook_output(stdout: &str) -> ParsedHookOutput {
         }
     }
 
-    // Don't echo the raw JSON as a feedback message when the hook only carried
-    // a structured directive (e.g. a bare `followupMessage`, or a bare
-    // `additionalContext` — the shape a context-contributing hook has).
-    if parsed.messages.is_empty() && parsed.followup.is_none() && parsed.additional_context.is_empty()
-    {
+    let has_directive = root.contains_key("systemMessage")
+        || root.contains_key("reason")
+        || root.contains_key("continue")
+        || root.contains_key("decision")
+        || root.contains_key("followupMessage")
+        || root.contains_key("suppressOutput")
+        || root.contains_key("hookSpecificOutput");
+    if parsed.messages.is_empty() && !has_directive && !root.is_empty() {
         parsed.messages.push(stdout.to_string());
     }
 
     parsed
+}
+
+fn lifecycle_match_target(event: HookEvent, context: &Value) -> Option<&str> {
+    let key = match event {
+        HookEvent::SubagentStart | HookEvent::SubagentStop => "agent_type",
+        HookEvent::PreCompact | HookEvent::PostCompact => "trigger",
+        HookEvent::SessionStart => "source",
+        HookEvent::SessionEnd => "reason",
+        HookEvent::Notification => "notification_type",
+        HookEvent::PermissionRequest | HookEvent::PermissionDenied => "tool_name",
+        HookEvent::PreToolUse
+        | HookEvent::PostToolUse
+        | HookEvent::PostToolUseFailure
+        | HookEvent::UserPromptSubmit
+        | HookEvent::TurnStart
+        | HookEvent::TurnEnd
+        | HookEvent::CwdChanged
+        | HookEvent::TaskCreated
+        | HookEvent::TaskCompleted
+        | HookEvent::FileChanged => return None,
+    };
+    context.get(key).and_then(Value::as_str)
 }
 
 /// A lifecycle event about a call (a permission request, a denial) names it
@@ -913,7 +987,7 @@ fn shell_command(command: &str) -> CommandWithStdin {
     #[cfg(not(windows))]
     let command_builder = {
         let mut command_builder = Command::new("sh");
-        command_builder.arg("-lc").arg(command);
+        command_builder.arg("-c").arg(command);
         CommandWithStdin::new(command_builder)
     };
 
@@ -994,6 +1068,11 @@ impl CommandWithStdin {
         V: AsRef<OsStr>,
     {
         self.command.envs(vars);
+        self
+    }
+
+    fn current_dir(&mut self, dir: &Path) -> &mut Self {
+        self.command.current_dir(dir);
         self
     }
 
@@ -1961,5 +2040,46 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn exit_code_two_preserves_stderr_message() {
+        let runner = HookRunner::new(RuntimeHookConfig::new(
+            vec![shell_snippet("printf 'denied from stderr' >&2; exit 2")],
+            Vec::new(),
+            Vec::new(),
+        ));
+        let result = runner.run_pre_tool_use("Bash", r#"{"command":"ls"}"#);
+        assert!(result.is_denied());
+        assert_eq!(result.denial_reason(), Some("denied from stderr"));
+        assert!(result.messages().iter().any(|m| m == "denied from stderr"));
+    }
+
+    #[test]
+    fn permission_decision_deny_short_circuits_and_keeps_reason() {
+        let runner = HookRunner::new(RuntimeHookConfig::new(
+            vec![
+                shell_snippet(r#"printf '{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"policy forbid"}}'"#),
+                shell_snippet("printf 'second hook should not run'"),
+            ],
+            Vec::new(),
+            Vec::new(),
+        ));
+        let result = runner.run_pre_tool_use("Bash", r#"{"command":"rm -rf"}"#);
+        assert!(result.is_denied());
+        assert_eq!(result.permission_override(), Some(PermissionOverride::Deny));
+        assert_eq!(result.denial_reason(), Some("policy forbid"));
+        assert!(!result.messages().iter().any(|m| m.contains("second hook should not run")));
+    }
+
+    #[test]
+    fn structured_json_noop_does_not_leak_raw_stdout() {
+        let empty = super::parse_hook_output("{}");
+        assert!(empty.messages.is_empty(), "{:?}", empty.messages);
+        let cont = super::parse_hook_output(r#"{"continue":true,"suppressOutput":true}"#);
+        assert!(cont.messages.is_empty(), "{:?}", cont.messages);
+        // Plain JSON payload echo (e.g. `cat` without hook directive keys) still populates messages.
+        let echoed = super::parse_hook_output(r#"{"tool_name":"Read","hook_event_name":"PreToolUse"}"#);
+        assert_eq!(echoed.messages.len(), 1);
     }
 }

@@ -3407,10 +3407,11 @@ fn steer_pane(
                 .pane_sessions()
                 .get(&term)
                 .map(|held| held.id.clone())
-                .ok_or_else(|| refused::NO_SESSION.to_string())?;
-            let channel = crate::shell_runtime::zo_channel(state, &session)
-                .map_err(|_| refused::NO_SESSION.to_string())?;
-            crate::zo_notice::steer_turn(channel, session, text.to_string())?;
+                .unwrap_or_default();
+            let (channel, channel_session) =
+                crate::shell_runtime::zo_channel_for_term(state, term, &session)
+                    .map_err(|_| refused::NO_SESSION.to_string())?;
+            crate::zo_notice::steer_turn(channel, channel_session, text.to_string())?;
         }
         SteerRoad::Typed => steer_by_typing(state, term, agent, text)?,
     }

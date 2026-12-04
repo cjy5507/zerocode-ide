@@ -1850,9 +1850,8 @@ pub const PANE_ASK_BARE: std::time::Duration = std::time::Duration::from_secs(5)
 pub const PANE_ASK_HELD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A wait that has lasted this long holds a connection to the child's channel.
-/// A child that answers within moments needs no death watch, and the
-/// connection costs a socket here and an accept there.
-pub const HOLD_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+/// Keep this short so fast-crashing teammates still attach a socket death-watch.
+pub const HOLD_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// The longest one tmux call — `list-panes`, `kill-pane` — is waited for or
 /// left running (t-18917). A call runs on a thread of its own and the wait
@@ -2050,6 +2049,7 @@ fn wait_with_cadence(
     let mut read_at: Option<std::time::Instant> = None;
     let mut pane_asked_at: Option<std::time::Instant> = None;
     let mut channel_tried_at: Option<std::time::Instant> = None;
+    let mut channel_closed_at: Option<std::time::Instant> = None;
     // The pane question out on a thread of its own. Dropped with the wait, a
     // question still out ends its tmux.
     let mut asking: Option<tmux_ask::Ask> = None;
@@ -2121,13 +2121,23 @@ fn wait_with_cadence(
         // time, whose steps take no real time — waits for the answer where it
         // asks, within the same bound.
         let held = watch.as_ref().is_some_and(ChildWatch::holds_channel);
-        let every = if held { cadence.pane_ask_held } else { cadence.pane_ask_bare };
         if woken.channel_closed {
+            channel_closed_at.get_or_insert(now);
             // What a question already out says may be from before the child
             // died: it is dropped, and its tmux with it, for one asked now —
             // the one question asked beside another.
             drop(asking.take());
+        } else if held {
+            channel_closed_at = None;
         }
+        let post_close_recheck = Duration::from_millis(200);
+        let every = if held {
+            cadence.pane_ask_held
+        } else if channel_closed_at.is_some() {
+            post_close_recheck.min(cadence.pane_ask_bare)
+        } else {
+            cadence.pane_ask_bare
+        };
         if let Some(said) = asking.as_ref().and_then(tmux_ask::Ask::heard) {
             asking = None;
             if !stands(&said, pane) {
@@ -2135,13 +2145,30 @@ fn wait_with_cadence(
                 return answered().unwrap_or(PaneOutcome::Vanished);
             }
         }
-        if asking.is_none() && (woken.channel_closed || pane_asked_at.is_none_or(|at| now.duration_since(at) >= every)) {
+        if let Some(closed_at) = channel_closed_at {
+            if !held && asking.is_none() && now.duration_since(closed_at) >= Duration::from_secs(3) {
+                let channel_alive = ChannelCoordinates::read(&directory.join(CHANNEL_FILE))
+                    .is_ok_and(|coordinates| coordinates.alive(Duration::from_millis(200)));
+                if !channel_alive {
+                    return answered().unwrap_or(PaneOutcome::Vanished);
+                }
+                channel_closed_at = None;
+            }
+        }
+        if asking.is_none()
+            && (woken.channel_closed || pane_asked_at.is_none_or(|at| now.duration_since(at) >= every))
+        {
             pane_asked_at = Some(now);
             if clock.listens() {
                 // Only the confirmation of a death wakes the wait when tmux
                 // has answered. Any other answer is read at the next look,
                 // which costs the wait no wake-up of its own.
-                asking = Some(tmux.ask_panes(if woken.channel_closed { waker.clone() } else { None }));
+                let wake_on_death = if woken.channel_closed || channel_closed_at.is_some() {
+                    waker.clone()
+                } else {
+                    None
+                };
+                asking = Some(tmux.ask_panes(wake_on_death));
             } else if !tmux.pane_exists(pane) {
                 // The child may have written between the read above and this ask.
                 return answered().unwrap_or(PaneOutcome::Vanished);
@@ -2153,10 +2180,12 @@ fn wait_with_cadence(
             // again, and one that has not appeared yet is looked for now and
             // then.
             let retry_due = channel_tried_at.is_none_or(|at| now.duration_since(at) >= cadence.pane_ask_bare);
-            if ran >= cadence.hold_after && (woken.directory || (!watch.holds_channel() && retry_due)) {
+            if woken.directory || (ran >= cadence.hold_after && !watch.holds_channel() && retry_due) {
                 channel_tried_at = Some(now);
                 if let Some(addr) = child_watch::channel_address(&directory.join(CHANNEL_FILE)) {
-                    watch.hold_channel(addr);
+                    if watch.hold_channel(addr) {
+                        channel_closed_at = None;
+                    }
                 }
             }
         }
@@ -2164,11 +2193,14 @@ fn wait_with_cadence(
         // wall clock's second), so the waits of three helpers and the idle loop
         // wake the process once between them and not once each.
         let interval = if watch.is_some() {
-            cadence
+            let mut rest = cadence
                 .look_every
                 .min(budget.rule().remaining(ran, quiet_for))
-                .min(crate::helper_activity::until_next_beat())
-                .max(Duration::from_millis(1))
+                .min(crate::helper_activity::until_next_beat());
+            if channel_closed_at.is_some() {
+                rest = rest.min(post_close_recheck);
+            }
+            rest.max(Duration::from_millis(1))
         } else {
             POLL_INTERVAL
         };
@@ -3822,6 +3854,46 @@ mod tests {
         assert_eq!(working_asks, 1, "tmux was asked while the child worked");
         assert_eq!(pane_asks(directory.path()), 2, "the start and the confirmation, and no more");
         assert!(lag < Duration::from_millis(500), "the death was heard {lag:?} after it");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn channel_close_before_tmux_forgets_pane_rechecks_within_subsecond_not_five_seconds() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        std::fs::write(directory.path().join("panes"), "%9\n").expect("panes");
+        let tmux = Tmux::at(fake_tmux_reading(directory.path()));
+        let child = directory.path().join("agent-race");
+        std::fs::create_dir_all(&child).expect("mkdir");
+        let channel = DyingChannel::stand(&child);
+        let (outcome, lag) = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let outcome = wait_with_cadence(
+                    &SystemWaitClock,
+                    &tmux,
+                    &child,
+                    "%9",
+                    1,
+                    PaneBudget::Wall(Duration::from_secs(60)),
+                    &|| false,
+                    &|| {},
+                    watching_cadence(),
+                );
+                (outcome, std::time::Instant::now())
+            });
+            std::thread::sleep(Duration::from_millis(250));
+            let died = std::time::Instant::now();
+            channel.die();
+            // Simulate ZeroCode PTY reap lag: pane leaves 350ms AFTER TCP FIN.
+            std::thread::sleep(Duration::from_millis(350));
+            std::fs::write(directory.path().join("panes"), "").expect("pane leaves");
+            let (outcome, heard) = waiting.join().expect("the wait");
+            (outcome, heard.duration_since(died))
+        });
+        assert_eq!(outcome, PaneOutcome::Vanished);
+        assert!(
+            lag < Duration::from_millis(1500),
+            "post-close recheck must not wait 5s/30s PANE_ASK_BARE (took {lag:?})"
+        );
     }
 
     /// A child that answers and then exits is a result, not a death: its

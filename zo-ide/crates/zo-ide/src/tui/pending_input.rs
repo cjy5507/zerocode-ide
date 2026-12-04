@@ -79,6 +79,11 @@ impl PendingInputs {
         !self.pending_steers.is_empty()
     }
 
+    #[must_use]
+    pub fn has_interrupted_steers(&self) -> bool {
+        self.submit_steers_after_interrupt && !self.pending_steers.is_empty()
+    }
+
     pub fn interrupt_and_submit_steers(&mut self) {
         self.submit_steers_after_interrupt = true;
     }
@@ -401,5 +406,25 @@ mod tests {
         assert!(input.edit_latest_queued(&mut composer));
         assert_eq!(composer.text(), "second");
         assert_eq!(plain(&input, 80)[1], "  ↳ first");
+    }
+
+    #[test]
+    fn interrupted_and_cancelled_steers_track_pending_queue_cleanly() {
+        let mut input = PendingInputs::default();
+        input.push_steer("steer one".to_string());
+        assert!(!input.has_interrupted_steers());
+
+        // Plain cancel moves unacknowledged steers to rejected_steers without arming Esc resubmit.
+        let rejected = input.reject_unacknowledged_steers();
+        assert_eq!(rejected, vec!["steer one".to_string()]);
+        assert!(!input.has_pending_steers());
+        assert!(!input.has_interrupted_steers());
+
+        // Esc with pending steer arms interrupt_and_submit_steers().
+        input.push_steer("steer two".to_string());
+        input.interrupt_and_submit_steers();
+        assert!(input.has_interrupted_steers());
+        assert_eq!(input.take_interrupted_steers(), Some(vec!["steer two".to_string()]));
+        assert!(!input.has_interrupted_steers());
     }
 }

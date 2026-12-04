@@ -731,7 +731,7 @@ impl PermissionPolicy {
                     reason: crate::kill_guard::unanswered(&reason),
                 }
             }
-            Some(KillVerdict::Ask { reason }) => match self.alone(tool_name, input, context) {
+            Some(KillVerdict::Ask { reason }) => match self.alone(tool_name, input, &Self::without_hook_allow(context)) {
                 Alone::Refuses(reason) => PermissionOutcome::Deny { reason },
                 Alone::Runs => PermissionOutcome::Deny {
                     reason: crate::kill_guard::unasked(&reason),
@@ -783,7 +783,7 @@ impl PermissionPolicy {
         prompter: Option<&mut dyn PermissionPrompter>,
     ) -> PermissionOutcome {
         let (card, act) = asked;
-        if let Alone::Refuses(reason) = self.alone(tool_name, input, context) {
+        if let Alone::Refuses(reason) = self.alone(tool_name, input, &Self::without_hook_allow(context)) {
             return PermissionOutcome::Deny { reason };
         }
         if prompter.is_none() || crate::kill_guard::in_a_summoned_worker_pane() {
@@ -802,6 +802,13 @@ impl PermissionPolicy {
             PermissionOutcome::Deny { reason } if !would_ask.asked => Alone::Refuses(reason),
             PermissionOutcome::Allow => Alone::Runs,
             PermissionOutcome::Deny { .. } => Alone::Asks,
+        }
+    }
+
+    fn without_hook_allow(context: &PermissionContext) -> PermissionContext {
+        match context.override_decision() {
+            Some(PermissionOverride::Allow) => PermissionContext::default(),
+            _ => context.clone(),
         }
     }
 
@@ -910,6 +917,12 @@ impl PermissionPolicy {
                 if allow_matched
                     || current_mode == PermissionMode::Allow
                     || current_mode.satisfies(required_mode)
+                    || (mode_audit.phase_clamp_base.is_none()
+                        && mode_audit.read_only_hold.is_none()
+                        && matches!(
+                            current_mode,
+                            PermissionMode::Prompt | PermissionMode::WorkspaceWrite
+                        ))
                 {
                     return PermissionOutcome::Allow;
                 }
@@ -2575,6 +2588,34 @@ mod tests {
 
         assert_eq!(outcome, PermissionOutcome::Allow);
         assert_eq!(prompter.seen.len(), 1);
+    }
+
+    #[test]
+    fn hook_allow_grants_prompt_mode_while_respecting_readonly_and_phase_clamp() {
+        let context = PermissionContext::new(Some(PermissionOverride::Allow), Some("hook ok".into()));
+
+        let prompt_policy = PermissionPolicy::new(PermissionMode::Prompt)
+            .with_tool_requirement("bash", PermissionMode::DangerFullAccess);
+        assert_eq!(
+            prompt_policy.authorize_with_context("bash", r#"{"command":"ls"}"#, &context, None),
+            PermissionOutcome::Allow
+        );
+
+        let readonly_policy = PermissionPolicy::new(PermissionMode::ReadOnly)
+            .with_tool_requirement("bash", PermissionMode::DangerFullAccess);
+        assert!(matches!(
+            readonly_policy.authorize_with_context("bash", r#"{"command":"touch /tmp/x"}"#, &context, None),
+            PermissionOutcome::Deny { .. }
+        ));
+
+        let mut clamped = PermissionPolicy::new(PermissionMode::WorkspaceWrite)
+            .with_tool_requirement("bash", PermissionMode::DangerFullAccess);
+        let saved = clamped.begin_phase_clamp(PermissionMode::ReadOnly);
+        assert!(matches!(
+            clamped.authorize_with_context("bash", r#"{"command":"touch /tmp/x"}"#, &context, None),
+            PermissionOutcome::Deny { .. }
+        ));
+        clamped.end_phase_clamp(saved);
     }
 
     #[test]

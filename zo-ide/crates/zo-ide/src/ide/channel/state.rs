@@ -225,6 +225,7 @@ pub const SNAPSHOT_KINDS: [&str; 4] = [
 /// 채널의 공유 상태.
 pub struct ChannelState {
     session_id: String,
+    active_session_id: Mutex<String>,
     frames: broadcast::Sender<Arc<String>>,
     status: Mutex<StatusCard>,
     capabilities: Mutex<super::capabilities::Snapshot>,
@@ -276,6 +277,7 @@ impl ChannelState {
         let (frames, _first) = broadcast::channel(FRAME_BUFFER);
         Self {
             capabilities: Mutex::new(super::capabilities::Snapshot::pending(&session_id)),
+            active_session_id: Mutex::new(session_id.clone()),
             session_id,
             frames,
             status: Mutex::new(StatusCard::default()),
@@ -380,6 +382,27 @@ impl ChannelState {
     #[must_use]
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Update the active session id after `/new`, `/clear`, or `/resume`.
+    pub fn set_active_session_id(&self, session_id: impl Into<String>) {
+        *self.active_session_id.lock().unwrap_or_else(PoisonError::into_inner) = session_id.into();
+    }
+
+    /// Current active session id (initially the launch id, updated on switch).
+    #[must_use]
+    pub fn active_session_id(&self) -> String {
+        self.active_session_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether `named` identifies this channel's current or launch session.
+    #[must_use]
+    pub fn matches_session(&self, named: &str) -> bool {
+        named == self.session_id
+            || *self.active_session_id.lock().unwrap_or_else(PoisonError::into_inner) == named
     }
 
     /// 지금까지 흘려보낸 프레임 수 — `session.subscribe` 의 `next_seq`.
@@ -1073,5 +1096,18 @@ mod tests {
         assert_eq!(state.queue_notice("later".to_string()), 0);
         state.restore_notice("held".to_string());
         assert_eq!(state.take_commands(), vec![Command::Notice { text: "later".to_string() }]);
+    }
+
+    #[test]
+    fn set_active_session_id_matches_both_launch_and_current_session() {
+        let state = ChannelState::new("launch-id".to_string());
+        assert!(state.matches_session("launch-id"));
+        assert_eq!(state.active_session_id(), "launch-id");
+
+        state.set_active_session_id("resumed-id");
+        assert_eq!(state.active_session_id(), "resumed-id");
+        assert!(state.matches_session("resumed-id"));
+        assert!(state.matches_session("launch-id"));
+        assert!(!state.matches_session("other-id"));
     }
 }

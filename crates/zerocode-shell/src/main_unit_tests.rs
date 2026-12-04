@@ -14349,6 +14349,24 @@ mod zo_channel_bearer {
         );
     }
 
+    #[test]
+    fn zo_channel_for_term_in_falls_back_after_session_switch() {
+        let (addr, _) = channel_taking(OWN, 0);
+        let channels = HashMap::from([(
+            "initial-session".to_string(),
+            zo_channel_entry(addr, Some(OWN.to_string())),
+        )]);
+        let owners = HashMap::from([("initial-session".to_string(), ZoChannelOwner::Term(7))]);
+
+        let (resolved, sid) =
+            zo_channel_for_term_in(&channels, &owners, None, 7, "switched-after-new")
+                .expect("falls back to channel owned by term 7");
+        assert_eq!(sid, "initial-session");
+        assert_eq!(resolved.token.as_deref(), Some(OWN));
+
+        assert!(zo_channel_for_term_in(&channels, &owners, None, 8, "switched-after-new").is_err());
+    }
+
     /// A bearer the channel did not publish is refused in the very words the
     /// person read on the card, and the refusal is all the window gets back.
     #[test]
