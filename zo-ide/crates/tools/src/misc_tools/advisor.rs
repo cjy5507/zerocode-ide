@@ -444,6 +444,20 @@ mod tests {
         );
     }
 
+    /// Advice is prose: a command name that holds `sk-` (`task-list`) and a
+    /// token count (`tokens: 1234`) stay, while a value the text names or a
+    /// provider-shaped key is still masked (review t-146919 GPT, 4).
+    #[test]
+    fn plain_advice_keeps_command_names_and_token_counts() {
+        let plain = "Run `zerocode-orc task-list`, then `disk-guard` and `ask-wait`.\nUsed tokens: 1234 so far.";
+        assert_eq!(kept_from_the_advisor(plain), plain);
+        let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+        for said in [format!("Set ANTHROPIC_API_KEY={secret} now"), format!("The key {secret} leaked")] {
+            let kept = kept_from_the_advisor(&said);
+            assert!(!kept.contains(secret), "{kept}");
+        }
+    }
+
     /// An advisor that holds the connection open with no answer does not
     /// hold the calling turn: past the deadline the call fails and the turn
     /// goes on (review t-147804, 4).
