@@ -6246,12 +6246,12 @@ async fn e2e_model_picker_under_pinned_offers_a_shipped_row_an_earlier_list_with
                 "prominence": 1,
                 "source": "chatgpt-backend"
             }],
-            "withdrawn": [{"provider": "openai", "id": "gpt-6-astra", "source": "chatgpt-backend", "since": since}]
+            "withdrawn": [{"provider": "openai", "id": "gpt-5.3-codex-spark", "source": "chatgpt-backend", "since": since}]
         }))
         .expect("serialize the discovery cache"),
     )
     .expect("write the discovery cache");
-    let args = ["--permission-mode", "danger-full-access", "--model", "gpt-6-astra"];
+    let args = ["--permission-mode", "danger-full-access", "--model", "gpt-5.3-codex-spark"];
     let mut run = PtyRun::spawn_with_env(
         &layout.cwd,
         &layout.home,
@@ -6267,7 +6267,7 @@ async fn e2e_model_picker_under_pinned_offers_a_shipped_row_an_earlier_list_with
     let picker_at = run.output_len();
     run.send(b"/model\r").expect("open model picker");
     run.wait_for_screen_after(MODEL_MENU_TITLE, 40, picker_at, TEST_TIMEOUT);
-    run.wait_for_screen_after("gpt-6-astra (current)", 40, picker_at, TEST_TIMEOUT);
+    run.wait_for_screen_after("gpt-5.3-codex-spark (current)", 40, picker_at, TEST_TIMEOUT);
     run.send(b"\x1b").expect("close model picker");
     run.wait_for_after("Ask zo to do anything", picker_at, TEST_TIMEOUT);
     let _ = run.finish();
