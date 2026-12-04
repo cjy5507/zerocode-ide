@@ -2679,6 +2679,13 @@ mod tests {
         assert!(rows[rows.len() - 1].ends_with("⚠ 2 warnings · f2 to view"), "{rows:#?}");
         assert_eq!(rows[rows.len() - 2], idle[last], "the model row is untouched");
 
+        // Agents running behind an idle prompt keep their chip on that row too.
+        let mut running = frame(&composer, None);
+        running.hints.running_agents = 2;
+        let rows = plain(&running);
+        assert!(rows[rows.len() - 1].ends_with("◇ 2 running · alt+a agents"), "{rows:#?}");
+        assert_eq!(rows[rows.len() - 2], idle[last], "the model row is untouched");
+
         let mut status = Status::working(Duration::from_secs(3));
         let mut drafting = Composer::new();
         drafting.insert_str("draft");
