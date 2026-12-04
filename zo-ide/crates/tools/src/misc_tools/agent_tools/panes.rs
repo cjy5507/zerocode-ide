@@ -1292,6 +1292,7 @@ mod tests {
             judged_agent: None,
             verify_loop: None,
             sees: Vec::new(),
+            sidekick: false,
         }
     }
 

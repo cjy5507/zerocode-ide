@@ -62,6 +62,7 @@ pub(super) fn run_synthesize(
         judged_agent: None,
         verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
     };
     let agent_id = backend.spawn(agent_input).ok()?;
     state.record_spawn();
@@ -224,6 +225,7 @@ pub(super) fn run_judge(
         judged_agent: None,
         verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
     };
     let agent_id = backend.spawn(agent_input).ok()?;
     state.record_spawn();

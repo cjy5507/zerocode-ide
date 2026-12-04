@@ -753,11 +753,16 @@ fn opening_roles(
     } else if resumed {
         recorded.map_or((None, None), |record| (record.helper.clone(), record.advisor.clone()))
     } else {
+        let suppress_saved = launch.unattended || launch.exact_selection;
+        let helper = launch
+            .helper_settings
+            .clone()
+            .or_else(|| if suppress_saved { None } else { preferences.helper_model.clone() });
         let advisor = launch
             .settings
             .clone()
-            .or_else(|| if launch.unattended { None } else { preferences.advisor_model.clone() });
-        (preferences.helper_model.clone(), advisor)
+            .or_else(|| if suppress_saved { None } else { preferences.advisor_model.clone() });
+        (helper, advisor)
     }
 }
 
@@ -778,19 +783,29 @@ fn carry_roles(from: &tools::ToolContext, to: &tools::ToolContext) {
 /// conversation to another model with nobody watching.
 #[derive(Debug, Default)]
 struct LaunchAdvice {
+    helper_settings: Option<tools::HelperModel>,
     settings: Option<tools::HelperModel>,
     max_calls_per_turn: Option<u32>,
     unattended: bool,
+    exact_selection: bool,
 }
 
 impl LaunchAdvice {
     fn read(headless: bool, settings_file: Option<&Path>, ledger_worker: bool) -> Self {
         let loaded = settings_file.map(crate::preferences::load_from_path);
         Self {
+            helper_settings: loaded.as_ref().and_then(|prefs| prefs.helper_model.clone()),
             settings: loaded.as_ref().and_then(|prefs| prefs.advisor_model.clone()),
             max_calls_per_turn: loaded.and_then(|prefs| prefs.advisor_max_calls_per_turn),
             unattended: headless || ledger_worker,
+            exact_selection: false,
         }
+    }
+
+    #[must_use]
+    fn with_exact_selection(mut self, exact_selection: bool) -> Self {
+        self.exact_selection = exact_selection;
+        self
     }
 }
 
@@ -1001,7 +1016,8 @@ impl PlainSession {
             options.headless,
             runtime::ConfigLoader::cli_settings_file().as_deref(),
             std::env::var(crate::line_cli::WORKER_VAR).is_ok_and(|worker| !worker.trim().is_empty()),
-        );
+        )
+        .with_exact_selection(options.exact_selection);
         let (helper, advisor) = opening_roles(
             options.parent_registry.is_some() || options.teammate_harness.is_some(),
             resumed,
@@ -3805,21 +3821,37 @@ mod tests {
     #[test]
     fn a_run_nobody_attends_asks_only_the_advisor_its_own_settings_name() {
         let saved = tools::HelperModel { model: "sample/saved".into(), effort: None };
-        let preferences = crate::preferences::Preferences { advisor_model: Some(saved.clone()), ..Default::default() };
+        let saved_helper = tools::HelperModel { model: "sample/saved-helper".into(), effort: Some("low".into()) };
+        let preferences = crate::preferences::Preferences {
+            helper_model: Some(saved_helper.clone()),
+            advisor_model: Some(saved.clone()),
+            ..Default::default()
+        };
         let dir = tempfile::tempdir().expect("temp dir");
         let settings = dir.path().join("run-settings.json");
-        std::fs::write(&settings, r#"{"advisorModel":{"model":"auto","effort":"max"},"model":"sample/other"}"#)
-            .expect("write settings");
-        let advisor = |launch: super::LaunchAdvice| super::opening_roles(false, false, None, &preferences, &launch).1;
+        std::fs::write(
+            &settings,
+            r#"{"helperModel":{"model":"sample/settings-helper","effort":"high"},"advisorModel":{"model":"auto","effort":"max"},"model":"sample/other"}"#,
+        )
+        .expect("write settings");
+        let roles = |launch: super::LaunchAdvice| super::opening_roles(false, false, None, &preferences, &launch);
 
-        assert_eq!(advisor(super::LaunchAdvice::read(true, None, false)), None, "headless with the saved default only");
-        assert_eq!(advisor(super::LaunchAdvice::read(false, None, true)), None, "a ledger worker with the saved default only");
+        assert_eq!(roles(super::LaunchAdvice::read(true, None, false)), (None, None), "headless with the saved defaults only");
+        assert_eq!(roles(super::LaunchAdvice::read(false, None, true)), (None, None), "a ledger worker with the saved defaults only");
         assert_eq!(
-            advisor(super::LaunchAdvice::read(true, Some(&settings), false)),
-            Some(tools::HelperModel { model: "auto".into(), effort: Some("max".into()) }),
-            "headless with its own --settings advisorModel"
+            roles(super::LaunchAdvice::read(false, None, false).with_exact_selection(true)),
+            (None, None),
+            "exact_selection suppresses both saved roles"
         );
-        assert_eq!(advisor(super::LaunchAdvice::read(false, None, false)), Some(saved), "a conversation the person opens");
+        assert_eq!(
+            roles(super::LaunchAdvice::read(true, Some(&settings), false)),
+            (
+                Some(tools::HelperModel { model: "sample/settings-helper".into(), effort: Some("high".into()) }),
+                Some(tools::HelperModel { model: "auto".into(), effort: Some("max".into()) }),
+            ),
+            "headless with its own --settings helperModel and advisorModel"
+        );
+        assert_eq!(roles(super::LaunchAdvice::read(false, None, false)), (Some(saved_helper), Some(saved)), "a conversation the person opens");
     }
 }
 

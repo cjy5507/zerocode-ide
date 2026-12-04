@@ -793,6 +793,7 @@ fn repair_agent_input(
         judged_agent: None,
         verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
     }
 }
 

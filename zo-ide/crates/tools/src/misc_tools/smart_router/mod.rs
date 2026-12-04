@@ -62,11 +62,11 @@ pub use agent_tool::{
 };
 pub use custom_decisions::{decide as custom_decide, CustomVerdict};
 pub(crate) use apply::{
-    apply_smart_models_to_spawn_input_with_auto_types, route_source_label, smart_parent_model_for_agent,
-    smart_parent_model_for_agent_with_auto_type,
-    ROUTE_DECISION_META_SMUGGLE_KEY, ROUTE_EFFORT_SMUGGLE_KEY,
-    ROUTE_FALLBACK_MODELS_SMUGGLE_KEY, ROUTE_JUDGED_AGENT_SMUGGLE_KEY,
-    ROUTE_MODEL_SMUGGLE_KEY, ROUTE_REASON_SMUGGLE_KEY,
+    apply_planner_bound_judged_agents, apply_smart_models_to_spawn_input_with_auto_types,
+    route_source_label, smart_parent_model_for_agent,
+    smart_parent_model_for_agent_with_auto_type, ROUTE_DECISION_META_SMUGGLE_KEY,
+    ROUTE_EFFORT_SMUGGLE_KEY, ROUTE_FALLBACK_MODELS_SMUGGLE_KEY, ROUTE_JUDGED_AGENT_SMUGGLE_KEY,
+    ROUTE_MODEL_SMUGGLE_KEY, ROUTE_REASON_SMUGGLE_KEY, ROUTE_SIDEKICK_SMUGGLE_KEY,
 };
 pub(crate) use apply::{route_source_is_a_persons, route_source_was_chosen_by_hand};
 pub(crate) use canonical::canonicalize_route_model_id;

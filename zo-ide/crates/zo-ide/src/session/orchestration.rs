@@ -56,6 +56,7 @@ struct PreludeJob {
     /// model asked for. The e2e large-turn case is where a missing handle
     /// showed as the fallback's debug assertion.
     registry: Option<std::sync::Arc<tools::AgentRegistry>>,
+    helper_model: Option<tools::HelperModel>,
 }
 
 enum FanoutOutcome {
@@ -93,6 +94,7 @@ impl PreludeJob {
             self.registry.clone(),
             // Pre-analysis reads; it never edits, whatever the session may.
             Some(PermissionMode::ReadOnly),
+            self.helper_model.as_ref(),
         ) {
             Ok(summary) => FanoutOutcome::Completed { subtasks, summary },
             Err(error) => FanoutOutcome::Failed(error.to_string()),
@@ -263,6 +265,9 @@ impl super::plain_session::PlainSession {
         block_tx: &mpsc::Sender<RenderBlock>,
         stop: impl Fn() -> bool,
     ) -> String {
+        if self.launch_flags().disable_spawn_family {
+            return input.to_string();
+        }
         let session_id = self.handle.id.clone();
         match run_host_prelude(&mut self.runtime, host, setup, input, &session_id, block_tx, stop)
             .await
@@ -292,6 +297,7 @@ fn prelude_job(
         hook_config: context.hook_config().clone(),
         session_id: session_id.to_string(),
         registry: context.registry_handle(),
+        helper_model: context.helper_model(),
     })
 }
 

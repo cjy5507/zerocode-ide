@@ -103,6 +103,7 @@ pub use smart_router::{
     plan_cohort_for_turn, choose_measured_plan, plan_pins_allow, read_plan_receipts, record_plan_receipt, PlanRunReceipt,
     measure_plan_usage, PlanUsage,
 };
+pub(crate) use dispatch::apply_helper_model_to_spawn_input;
 #[allow(unused_imports)]
 pub(crate) use agent_tools::{
     agent_usage_cost_for_attempt, AgentUsageCost, wait_for_next_agent_completions,
@@ -928,7 +929,8 @@ fn finish_blocking_agent_call(
         };
         return running_background_agent_result(manifest, Some(handoff));
     }
-    let sidekick = agent_tools::sidekick_ran_on(manifest);
+    let fresh_manifest = agent_tools::current_on_disk_manifest_or_spawn_time(manifest);
+    let sidekick = agent_tools::sidekick_ran_on(&fresh_manifest);
     to_pretty_json(match completion {
         Some(completion) => {
             let mut result = json!({
@@ -1450,6 +1452,10 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
             // as, not a later resume of it. Unresolvable (worker not
             // yet spawned, or the smuggle key is absent) stays `None` —
             // ambiguous binding must never guess.
+            let sidekick = agent_val
+                .get(smart_router::ROUTE_SIDEKICK_SMUGGLE_KEY)
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let judged_agent = agent_val
                 .get(smart_router::ROUTE_JUDGED_AGENT_SMUGGLE_KEY)
                 .and_then(Value::as_str)
@@ -1545,6 +1551,7 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
                 judged_agent,
                 verify_loop: None,
                 sees,
+                sidekick,
             };
             match agent_tools::execute_agent_with_parent_model_and_hooks(
                 agent_input,
