@@ -1768,12 +1768,16 @@ mod tests {
         assert_eq!(init.plugins[0].path, PathBuf::from("/p/codex"));
     }
 
+    /// A row the provider's list does not name today (`listed: false`, zo's
+    /// word — t-148834) and an older release of its line (`superseded`) are
+    /// not offered: the menu holds only what can be used now.
     #[test]
     fn models_follow_the_agents_provider_and_zo_lists_every_row() {
         let catalog = serde_json::json!({
             "models": [
                 {"id":"claude-opus-4-7","provider":"claude","displayName":"Opus 4.7","band":"superseded"},
                 {"id":"claude-opus-5","provider":"claude","displayName":"Opus 5","band":"top"},
+                {"id":"claude-unconfirmed","provider":"claude","displayName":"Unconfirmed","band":"top","listed":false},
                 {"id":"gpt-6-astra","provider":"openai","displayName":"GPT-6-Astra","band":"top"},
                 {"id":"gemini-3.6-flash","provider":"google","displayName":"Gemini 3.6 Flash","unlistedSince":1_793_400_000},
                 {"id":"gemini-4-argon","provider":"google","displayName":"Gemini 4 Argon","band":"top"},
@@ -1794,7 +1798,7 @@ mod tests {
                 .map(|row| row.id)
                 .collect()
         };
-        assert_eq!(ids("claude"), vec!["claude-opus-5", "claude-opus-4-7"]);
+        assert_eq!(ids("claude"), vec!["claude-opus-5"], "superseded and unlisted rows are omitted");
         assert_eq!(ids("codex"), vec!["gpt-6-astra"]);
         assert_eq!(
             ids("antigravity"),
@@ -1808,7 +1812,6 @@ mod tests {
                 "gpt-6-astra",
                 "gemini-4-argon",
                 "gemini-3.8-flash",
-                "claude-opus-4-7",
                 "openrouter/qwen-coder",
             ]
         );

@@ -1489,6 +1489,25 @@ mod tests {
         }
     }
 
+    /// t-148834: a row zo says its provider's list does not name today
+    /// (`listed: false` — a shipped row the list never named, or one of a
+    /// provider whose list has not answered) is out of every choice, as an
+    /// unlisted one is; a row that says nothing (an older zo) stays.
+    #[test]
+    fn a_row_its_providers_list_does_not_name_is_out_of_every_choice() {
+        let catalog = json!({
+            "models": [
+                {"provider": "claude", "id": "model-live", "band": "top", "rungs": [], "listed": true},
+                {"provider": "claude", "id": "model-unnamed", "band": "top", "rungs": [], "listed": false},
+                {"provider": "claude", "id": "model-older-zo", "band": "rest", "rungs": ["easy"]},
+            ],
+        });
+        let held = Lineup::from_catalog(&catalog, "claude").expect("a lineup");
+        assert!(held.live("model-live"));
+        assert!(!held.live("model-unnamed"), "a row the list does not name is offered");
+        assert!(held.live("model-older-zo"));
+    }
+
     /// One catalog of a line whose `old` release the classifier superseded
     /// by `new`, beside a model of the hard rung; `new_row` adds to the
     /// newer release's row (an unlisting, its efforts).

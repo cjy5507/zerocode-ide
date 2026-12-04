@@ -429,6 +429,92 @@ mod tests {
         );
     }
 
+    /// The canonical ids the shipped catalog carries for `kind`, once each.
+    fn shipped_ids(kind: api::ProviderKind) -> Vec<&'static str> {
+        let mut ids: Vec<&'static str> = Vec::new();
+        for entry in api::builtin_provider_catalog().iter().filter(|entry| entry.provider == kind) {
+            if !ids.iter().any(|id| id.eq_ignore_ascii_case(entry.canonical_model_id)) {
+                ids.push(entry.canonical_model_id);
+            }
+        }
+        ids
+    }
+
+    /// A refresh in which `source` answered for `provider` with `ids` alone.
+    fn answered(provider: &str, source: &str, ids: &[&str], key_only: bool) -> runtime::model_discovery::DiscoveredCatalog {
+        use runtime::model_discovery::{DiscoveredCatalog, DiscoveredModel, SourceReport};
+        DiscoveredCatalog {
+            fetched_at: 1_796_000_000,
+            reports: vec![SourceReport {
+                provider: provider.to_string(),
+                source: source.to_string(),
+                ok: true,
+                count: ids.len(),
+                fetched_at: 1_796_000_000,
+                ..SourceReport::default()
+            }],
+            models: ids
+                .iter()
+                .map(|id| DiscoveredModel {
+                    provider: provider.to_string(),
+                    id: (*id).to_string(),
+                    display_name: (*id).to_string(),
+                    source: source.to_string(),
+                    api_key_only: key_only,
+                    ..DiscoveredModel::default()
+                })
+                .collect(),
+            withdrawn: Vec::new(),
+        }
+    }
+
+    /// t-148834 (the person, 12-04: 「실제로 지금 쓸수있는 모델만 · 하드코딩
+    /// 삭제」): a shipped row is offered only while its provider's list names
+    /// it. One the list withdrew, one it never named, and every row of a
+    /// provider whose list has not answered yet are not in the picker — not
+    /// even dimmed. A Google API key's list is the list for its Gemini rows.
+    #[test]
+    fn the_picker_offers_only_the_rows_the_providers_list_today() {
+        use runtime::model_discovery::{AntigravityList, Withdrawn, ANTHROPIC_SOURCE, GOOGLE_API_SOURCE};
+        let _lock = crate::support::test_env_lock();
+        let _env = crate::support::EnvVarGuard::set(api::MODEL_CONTEXT_WINDOWS_ENV, None);
+        let _google = crate::support::EnvVarGuard::set("GOOGLE_BASE_URL", Some("http://127.0.0.1:9/v1beta"));
+        crate::model_wire_env::reset_ownership_for_tests();
+        let auto = |_: &str| api::AuthRoute::Auto;
+        let offered = |rows: &[super::ModelChoice], id: &str| rows.iter().any(|row| row.id.eq_ignore_ascii_case(id));
+
+        let claude = shipped_ids(api::ProviderKind::Anthropic);
+        assert!(claude.len() >= 3, "the shipped catalog carries Anthropic rows: {claude:?}");
+        let (kept, withdrawn) = (claude[0], claude[1]);
+        let mut catalog = answered("anthropic", ANTHROPIC_SOURCE, &[kept], false);
+        catalog.withdrawn.push(Withdrawn {
+            provider: "anthropic".to_string(),
+            id: withdrawn.to_string(),
+            source: ANTHROPIC_SOURCE.to_string(),
+            since: 1_796_000_000,
+        });
+        let rows = super::choices_with("", Some(&catalog), AntigravityList::NoLogin, &auto);
+        assert!(offered(&rows, kept), "the row the list names is offered: {rows:?}");
+        assert!(!offered(&rows, withdrawn), "a row the list withdrew is offered: {rows:?}");
+        for id in &claude[2..] {
+            assert!(!offered(&rows, id), "{id}: a shipped row the list does not name is offered");
+        }
+
+        let silent = super::choices_with("", Some(&runtime::model_discovery::DiscoveredCatalog::default()), AntigravityList::NoLogin, &auto);
+        for id in claude.iter().chain(shipped_ids(api::ProviderKind::Google).iter()) {
+            assert!(!offered(&silent, id), "{id}: a provider whose list has not answered offers its shipped row");
+        }
+
+        let gemini = shipped_ids(api::ProviderKind::Google);
+        assert!(gemini.len() >= 2, "the shipped catalog carries Gemini rows: {gemini:?}");
+        let key = answered("google", GOOGLE_API_SOURCE, &[gemini[0]], true);
+        let rows = super::choices_with("", Some(&key), AntigravityList::NoLogin, &auto);
+        assert!(offered(&rows, gemini[0]), "the Gemini row the key's list names is offered: {rows:?}");
+        for id in &gemini[1..] {
+            assert!(!offered(&rows, id), "{id}: a shipped Gemini row the key's list does not name is offered");
+        }
+    }
+
     /// The registry a synthetic Google login answers (t-71998): no
     /// `gemini-3.1-pro-preview` — 3.1 Pro is `gemini-3.1-pro-low` and the
     /// agent id labelled its High — a Flash newer than the shipped one, and
@@ -482,7 +568,7 @@ mod tests {
     /// registry document only.
     #[test]
     fn under_the_google_login_the_picker_offers_what_the_registry_serves() {
-        use super::{choices_with, local_clock, login_note_with, typed_pick_with, Pick};
+        use super::{choices_with, local_clock, login_note_with, typed_pick_with};
         use runtime::model_discovery::AntigravityList;
         let _lock = crate::support::test_env_lock();
         let _env = crate::support::EnvVarGuard::set(api::MODEL_CONTEXT_WINDOWS_ENV, None);
@@ -515,23 +601,20 @@ mod tests {
             }
         }
 
-        // (b) The picker offers the registry's releases under their names; a
-        // shipped id it names otherwise is no pick of its own unless it is the
-        // saved one, and then Enter takes the registry's release; one nothing
-        // serves stands dimmed and Enter takes nothing.
+        // (b) The picker offers the registry's releases under their names and
+        // nothing else (t-148834): a shipped id it names otherwise is no row,
+        // the saved one included — its release is the row — and one nothing
+        // serves is no row either. `/model <name>` still lands a saved name.
         let auto = |_: &str| api::AuthRoute::Auto;
         let rows = choices_with("claude-opus-5", Some(&catalog), AntigravityList::Read(now), &auto);
         let row = |id: &str| rows.iter().find(|choice| choice.id == id);
         assert!(row("gemini-3.1-pro-preview").is_none(), "{rows:?}");
         let pro = row("gemini-3.1-pro").expect("the registry's 3.1 Pro is a pick");
-        assert_eq!(pro.pick, Pick::Takes);
         assert!(pro.description.starts_with("Gemini 3.1 Pro · "), "{}", pro.description);
-        let gone = row("gemini-3-flash").expect("a shipped id nothing serves stands");
-        assert_eq!(gone.pick, Pick::Refused);
-        assert_eq!(gone.description, crate::tui::strings::ANTIGRAVITY_UNLISTED);
+        assert!(row("gemini-3-flash").is_none(), "a shipped id nothing serves is offered: {rows:?}");
         let saved = choices_with("gemini-3.1-pro-preview", Some(&catalog), AntigravityList::Read(now), &auto);
-        let saved = saved.iter().find(|choice| choice.id == "gemini-3.1-pro-preview").expect("the saved pick stands");
-        assert_eq!(saved.pick, Pick::LandsOn("gemini-3.1-pro".to_string()));
+        assert!(saved.iter().all(|choice| choice.id != "gemini-3.1-pro-preview"), "the saved id the registry renamed is offered: {saved:?}");
+        assert!(saved.iter().any(|choice| choice.id == "gemini-3.1-pro"), "its release is the row: {saved:?}");
         assert_eq!(
             typed_pick_with("gemini-3.1-pro-preview", Some(&catalog), AntigravityList::Read(now), api::AuthRoute::Auto),
             Ok("gemini-3.1-pro".to_string())

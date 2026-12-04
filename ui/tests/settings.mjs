@@ -8784,13 +8784,14 @@ await test("TypeSafe 키는 키체인에만 가고, Jev는 스위치 하나로 �
   assertEqual(await offered(lowEffort), FIXTURE_LINEUP.codex.find((pick) => pick.id === FIXTURE_AUTO.codex.low.model).efforts,
     "the effort offers what the row's model takes");
   // A connection's models are the zo row's to pick from; a keyless one is
-  // listed and offers nothing.
+  // not in the list at all — no option stands that cannot be picked
+  // (t-148834, the person: 「디세이블 시키지말고」).
   const zoModels = await cellOf("zo", "high", "model").locator("optgroup").evaluateAll((groups) =>
     groups.map((group) => [group.label, [...group.querySelectorAll("option")].map((option) => [option.value, option.disabled])]));
-  assertEqual(zoModels.slice(-2), [
+  assertEqual(zoModels.slice(-1), [
     [await said("settings.workerModels.connection", "연결 · {{name}}", { name: "fixture-router" }), [["fixture-router/model-x", false]]],
-    [await said("settings.workerModels.connectionKeyless", "연결 · {{name}} — 키 필요", { name: "fixture-keyless" }), [["fixture-keyless/model-y", true]]],
   ]);
+  assertEqual(await pageA.locator("#summon-profiles-table option[disabled]").count(), 0, "a model that cannot be picked is listed");
   assertEqual(await cellOf("codex", "high", "model").locator("optgroup").evaluateAll((groups) =>
     groups.some((group) => group.querySelector('option[value^="fixture-router/"]'))), false, "a one-provider agent offered a connection");
   // The agent's standing beside its name, as the readiness table saw it.
@@ -17271,31 +17272,33 @@ function chooserRows(role) {
   }, role);
 }
 
-await test("모델 목록: 코딩 목록의 행은 zo가 보여 주는 모델 전부이고, 이전 세대는 표시를 달고 그 로그인 맨 아래에 선다 (덧붙임 B·D)", async () => withModelScene(() => {
+/* A row zo's lists name today (t-148834): not an older generation, not one
+   its provider's list left out (`unlistedSince`) or does not name
+   (`listed: false`). */
+const liveZoRow = (row) => row.band !== "superseded" && !row.unlistedSince && row.listed !== false;
+
+await test("모델 목록: 코딩 목록의 행은 zo의 목록이 오늘 이름을 댄 모델만이고, 이전 세대 · 목록에서 빠진 · 목록이 이름을 대지 않은 모델은 서지 않는다 (t-148834)", async () => withModelScene(() => {
   backend.zoSettings.providers = [
     { name: "Gateway", base_url: "https://gateway.example.test/v1", models: ["vendor/coding-model", "second-model"], requires_auth: false, connection: { id: "gateway", generation: 1 } },
     { name: "Bench", base_url: "http://127.0.0.1:8090/v1", models: ["bench-model"], requires_auth: false, connection: { id: "bench", generation: 1 } },
   ];
   backend.zoEnvRouters = [{ name: "Elsewhere", models: ["Elsewhere/env-only-model"], usable: true, credentialEnvVars: [] }];
+  backend.zoList.models.push(
+    { id: "fixture-claude-unnamed", provider: "claude", displayName: "Fixture Claude Unnamed", band: "top", supersededBy: null, listed: false },
+    { id: "fixture-openai-gone", provider: "openai", displayName: "Fixture OpenAI Gone", band: "top", supersededBy: null, unlistedSince: 1796000000, listed: false },
+  );
 }, async () => {
   const listed = backend.zoModelList();
-  const expected = [...listed.models.map((row) => row.id), ...listed.customProviders.flatMap((row) => row.models)];
+  const expected = [...listed.models.filter(liveZoRow).map((row) => row.id), ...listed.customProviders.flatMap((row) => row.models)];
+  assert(listed.models.some((row) => !liveZoRow(row)), "the scene holds rows that are not live");
   await pageA.click('[data-model-change="coding"]');
   const rows = await chooserRows("coding");
-  assertEqual(rows.map((row) => row.value).sort(), [...expected].sort(), "the coding list is not every model zo lists");
+  assertEqual(rows.map((row) => row.value).sort(), [...expected].sort(), "the coding list is not the models zo's lists name today");
   assertEqual(rows.length, expected.length, "a model was listed twice or folded away");
   assert(!await pageA.locator('.model-chooser details').count(), "the coding list hides models behind a fold");
-  const words = await pageA.evaluate(() => t("settings.models.older", "이전 세대"));
-  for (const row of rows) {
-    const superseded = listed.models.find((model) => model.id === row.value)?.band === "superseded";
-    assertEqual(row.old, superseded, `${row.value} wears the wrong generation mark`);
-    if (!superseded) continue;
-    const group = rows.filter((other) => other.group === row.group);
-    assert(group.indexOf(row) > group.findLastIndex((other) => !other.old), `${row.value} stands above a current model of its login`, group);
-  }
-  assert(await pageA.locator(".model-chooser .model-old").first().textContent() === words);
+  assertEqual(rows.filter((row) => row.old || row.disabled), [], "a row stands marked older or that cannot be picked");
   await modelScenePictures("coding-list");
-  return `${rows.length} rows = ${listed.models.length} login + ${listed.customProviders.flatMap((row) => row.models).length} router models · ${rows.filter((row) => row.old).length} older generation at the foot`;
+  return `${rows.length} rows = ${listed.models.filter(liveZoRow).length} live login + ${listed.customProviders.flatMap((row) => row.models).length} router models · ${listed.models.length - listed.models.filter(liveZoRow).length} not offered`;
 }));
 
 /* `MODEL_REAL_ZO=<a copy of this machine's zo models --json>`: the coding
@@ -17309,31 +17312,29 @@ if (process.env.MODEL_REAL_ZO) await test("이 기계의 zo 목록: 구현된 �
   await pageA.click('[data-model-change="coding"]');
   const rows = await chooserRows("coding");
   const listed = backend.zoModelList();
-  const models = listed.models.length;
+  const models = listed.models.filter(liveZoRow).length;
   const routers = listed.customProviders.flatMap((row) => row.models).length;
-  assertEqual(rows.length, models + routers, "the coding list on this machine is not zo's whole list");
+  assertEqual(rows.length, models + routers, "the coding list on this machine is not the models zo's lists name today");
   await pageA.click('[data-model-change="judgment"]');
-  await pageA.locator("#model-judgment [data-model-logins] summary").click();
-  const logins = await pageA.locator("#model-judgment [data-model-logins] .model-pick-name").count();
-  assertEqual(logins, models, "the judgment list does not name every login model");
   await modelScenePictures("real-judgment-list");
   await pageA.click('[data-model-change="judgment"]');
   await pageA.click('[data-model-change="coding"]');
   await modelScenePictures("real-coding-list");
-  return `zoModels ${models} · zoCustomModels ${routers} · codingRows ${rows.length} · judgeLoginExpanded ${logins} · olderGeneration ${rows.filter((row) => row.old).length}`;
+  return `zoModels ${listed.models.length} · live ${models} · zoCustomModels ${routers} · codingRows ${rows.length}`;
 }));
 
-await test("모델 목록: 판단 목록은 로그인 모델 전부를 펼쳐 이름으로 보이고, 고를 수 없게 이유를 단다 (덧붙임 C)", async () => withModelScene(null, async () => {
+await test("모델 목록: 판단 목록에는 고를 수 없는 줄이 서지 않는다 — 로그인 모델 접힘도, 「지금은 쓸 수 없음」 묶음도 없다 (t-148834)", async () => withModelScene(() => {
+  backend.zoSettings.providers = [{ name: "Gateway", base_url: "https://gateway.example.test/v1", models: ["vendor/keyless-model"], requires_auth: true, auth_env: "ZEROCODE_ROUTER_GATEWAY_KEY", connection: { id: "gateway", generation: 1 } }];
+}, async () => {
   await pageA.click('[data-model-change="judgment"]');
-  const fold = pageA.locator("#model-judgment [data-model-logins]");
-  assertEqual(await fold.count(), 1, "the login models have no line of their own");
-  await fold.locator("summary").click();
-  const names = await fold.locator(".model-pick-name").allTextContents();
-  assertEqual(names.sort(), backend.zoList.models.map((model) => model.displayName).sort(), "the opened line does not name every login model");
-  assert(await fold.locator("input").evaluateAll((inputs) => inputs.every((input) => input.disabled)), "a login model can be picked for decisions");
-  assert((await fold.textContent()).includes(await pageA.evaluate(() => t("settings.models.loginWhy", "구독 로그인은 제품의 자동 요청에 쓰지 않습니다. 코딩 모델로는 고를 수 있습니다."))), "the reason is not said");
+  const rows = await chooserRows("judgment");
+  assertEqual(rows.filter((row) => row.disabled || row.why), [], "a row stands that cannot be picked");
+  assertEqual(await pageA.locator("#model-judgment [data-model-logins]").count(), 0, "the login models stand in the judgment list");
+  assert(!rows.some((row) => row.value === JSON.stringify(["gateway", "vendor/keyless-model"])), "a connection without its key is offered");
+  const off = await pageA.evaluate(() => t("settings.models.groupOff", "지금은 쓸 수 없음"));
+  assert(!rows.some((row) => row.group === off), "the 「cannot use now」 group stands");
   await modelScenePictures("judgment-list");
-  return `${names.length} login models, each named and dimmed with the reason`;
+  return `${rows.length} judgment rows, none that cannot be picked`;
 }));
 
 await test("모델 연결: 네 묶음이 실제 상태로 서고, 로그인 줄은 펼치면 모델 이름 전부가 나온다", async () => withModelScene(() => {
@@ -17346,7 +17347,7 @@ await test("모델 연결: 네 묶음이 실제 상태로 서고, 로그인 줄�
   assertEqual(logins, [["claude", "ok"], ["openai", "ok"], ["google", "ok"], ["xai", "nologin"]], "a login's state is not its report's");
   const claude = pageA.locator('[data-model-names="claude"]');
   await claude.locator("summary").click();
-  assertEqual(await claude.locator("li").allTextContents(), backend.zoList.models.filter((model) => model.provider === "claude").sort((a, b) => (a.band === "superseded") - (b.band === "superseded")).map((model) => model.displayName));
+  assertEqual(await claude.locator("li").allTextContents(), backend.zoList.models.filter((model) => model.provider === "claude" && liveZoRow(model)).map((model) => model.displayName));
   const key = pageA.locator('[data-connection-id="gateway"]');
   assertEqual(await key.locator(".model-state").getAttribute("data-model-state"), "nokey", "a connection with no key reads as reachable");
   await modelScenePictures("connections");
@@ -18090,7 +18091,7 @@ await test("로컬 판단 모델은 기본 후보가 아니다: 받기 전엔 �
   });
 });
 
-await test("판단 모델: 고르면 확인이 저절로 돌고, 통과하지 못한 모델은 적용할 수 없다; 키 없는 연결은 미리 흐리게 (시험 9)", async () => withModelScene(() => {
+await test("판단 모델: 고르면 확인이 저절로 돌고, 통과하지 못한 모델은 적용할 수 없고 목록에서 빠진다; 키 없는 연결은 목록에 서지 않는다 (시험 9, t-148834)", async () => withModelScene(() => {
   backend.zoSettings.providers = [
     { name: "Judge", base_url: "https://judge.example.test/v1", models: ["judge-model"], requires_auth: false, connection: { id: "judge", generation: 2 } },
     { name: "Locked", base_url: "https://locked.example.test/v1", models: ["locked-model"], requires_auth: true, auth_env: "ZEROCODE_ROUTER_LOCKED_KEY", connection: { id: "locked", generation: 1 } },
@@ -18098,9 +18099,7 @@ await test("판단 모델: 고르면 확인이 저절로 돌고, 통과하지 �
 }, async () => {
   await pageA.click('[data-model-change="judgment"]');
   const rows = await chooserRows("judgment");
-  const locked = rows.find((row) => row.value === JSON.stringify(["locked", "locked-model"]));
-  assert(locked?.disabled, "a connection with no key can be picked for decisions");
-  assert(locked.why.includes(await pageA.evaluate(() => t("settings.models.state.nokey", "키를 찾지 못했습니다"))), "the dimmed row does not say why");
+  assert(!rows.some((row) => row.value === JSON.stringify(["locked", "locked-model"])), "a connection with no key stands in the list");
   assert(!rows.find((row) => row.value === JSON.stringify(["judge", "judge-model"])).disabled, "a connection nobody has checked yet was dimmed");
   backend.connectionCheck = { answered: false, failure: "schema" };
   let at = backend.calls.length;
@@ -18109,8 +18108,8 @@ await test("판단 모델: 고르면 확인이 저절로 돌고, 통과하지 �
   await pageA.waitForSelector('[data-verdict="schema"]');
   assert(await pageA.locator('[data-model-apply="judgment"]').isDisabled(), "a model that failed its check can be applied");
   backend.connectionCheck = { answered: true, failure: null };
-  // A failed check dims the row; checking the connection again lets it be asked again.
-  assert(await pageA.locator(`input[value='${JSON.stringify(["judge", "judge-model"])}']`).isDisabled(), "a failed model stays pickable as if unchecked");
+  // A failed check takes the row out of the list; checking the connection again lets it be asked again.
+  assertEqual(await pageA.locator(`input[value='${JSON.stringify(["judge", "judge-model"])}']`).count(), 0, "a failed model stays in the list");
   await pageA.evaluate(() => modelConnectionsController.checkConnection(modelConnectionsController.state.connections.find((row) => row.id === "judge")));
   await pageA.click('[data-model-change="judgment"]');
   await pageA.click('[data-model-change="judgment"]');
@@ -18121,7 +18120,7 @@ await test("판단 모델: 고르면 확인이 저절로 돌고, 통과하지 �
   const applied = await backend.waitForCall("A", "select_model_connection", at);
   assertEqual(applied.args.reference, { id: "judge", generation: 2, model: "judge-model", protocol: "openai_logprobs" }, "the apply named another connection");
   await modelScenePictures("judgment-applied");
-  return "auto check on pick · failed check blocks apply · keyless row dimmed with its reason";
+  return "auto check on pick · failed check blocks apply and leaves the list · keyless row not listed";
 }));
 
 await test("판단 모델: 답 토큰 확률을 주지 않는 서버는 확률을 글로 적는 방식으로 다시 확인해 이어지고, 「고급」에서 고른 형식은 바꾸지 않는다 (2026-11-08)", async () => withModelScene(() => {
