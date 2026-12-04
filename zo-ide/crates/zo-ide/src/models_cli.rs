@@ -148,6 +148,7 @@ impl Report<'_> {
                 "from": self.row_source(row),
                 "authRoute": row.auth_route,
                 "unlistedSince": self.unlisted_since(row),
+                "listed": self.listed(row),
                 "band": self.tier(row).map(|tier| tier.band.key()),
                 "rungs": self.tier(row).map(|tier| tier.rungs.iter().map(|rung| rung.key()).collect::<Vec<_>>()),
                 // Who placed the model in its band: the fact rule, the one
@@ -319,6 +320,21 @@ impl Report<'_> {
             .iter()
             .find(|model| model.id.eq_ignore_ascii_case(&row.id))
             .and_then(|model| model.unlisted_since)
+    }
+
+    /// Whether the row's provider's list names it today (t-148834) — what the
+    /// window offers a row on. One the list left out is not; a shipped row is
+    /// only while its provider's list names it, unless `pinned` — or a
+    /// credential no list asks with, `model_discovery::lists_shipped` — makes
+    /// the shipped rows the list; a row the person's own overlay declares is.
+    fn listed(&self, row: &CatalogRow) -> bool {
+        if self.unlisted_since(row).is_some() {
+            return false;
+        }
+        if !row.builtin || self.policy == UpdatePolicy::Pinned {
+            return true;
+        }
+        model_discovery::lists_shipped(self.catalog, row.provider.kind(), &row.id) != Some(false)
     }
 
     /// What an alias line adds: a moved alias says where it came from; one
@@ -664,6 +680,67 @@ mod tests {
             .expect("the spark row");
         assert_eq!(spark["unlistedSince"], since);
         assert_eq!(json["aliasesWithoutRelease"][0]["alias"], "spark");
+    }
+
+    /// t-148834: every row says whether its provider's list names it today
+    /// (`listed`) — what the window offers a row on. A shipped row the list
+    /// does not name, and every shipped row of a provider whose list has not
+    /// answered, is not listed; under `pinned` the shipped rows are the list.
+    #[test]
+    fn every_row_says_whether_its_providers_list_names_it_today() {
+        use runtime::model_catalog::ModelCatalog;
+        use runtime::model_discovery::{DiscoveredCatalog, DiscoveredModel, Overlay, SourceReport, UpdatePolicy};
+        let home = tempfile::tempdir().expect("an overlay home");
+        let user = ModelCatalog::load_from_home(home.path()).expect("an empty overlay");
+        let rows = user.rows(&super::ALL_PROVIDERS, false);
+        let shipped = |provider: &str| -> Vec<String> {
+            rows.iter().filter(|row| row.builtin && row.provider.key() == provider).map(|row| row.id.clone()).collect()
+        };
+        let (openai, claude) = (shipped("openai"), shipped("claude"));
+        assert!(openai.len() >= 2 && !claude.is_empty(), "the shipped catalog carries OpenAI and Anthropic rows");
+        let catalog = DiscoveredCatalog {
+            fetched_at: 1_796_000_000,
+            reports: vec![SourceReport {
+                provider: "openai".to_string(),
+                source: runtime::model_discovery::OPENAI_SOURCE.to_string(),
+                ok: true,
+                count: 1,
+                fetched_at: 1_796_000_000,
+                ..SourceReport::default()
+            }],
+            models: vec![DiscoveredModel {
+                provider: "openai".to_string(),
+                id: openai[0].clone(),
+                display_name: openai[0].clone(),
+                source: runtime::model_discovery::OPENAI_SOURCE.to_string(),
+                ..DiscoveredModel::default()
+            }],
+            ..Default::default()
+        };
+        let overlay = Overlay::default();
+        let listed = |policy: UpdatePolicy| -> serde_json::Value {
+            let report = super::Report {
+                policy,
+                catalog: &catalog,
+                user: &user,
+                rows: &rows,
+                overlay: &overlay,
+                merged: None,
+                tiers: &[],
+                now: 1_796_000_060,
+            };
+            serde_json::from_str(&report.json().expect("json")).unwrap()
+        };
+        let auto = listed(UpdatePolicy::Auto);
+        let row = |json: &serde_json::Value, id: &str| -> serde_json::Value {
+            json["models"].as_array().unwrap().iter().find(|row| row["id"] == id).cloned().expect("the row")
+        };
+        assert_eq!(row(&auto, &openai[0])["listed"], true, "the row the list names");
+        assert_eq!(row(&auto, &openai[1])["listed"], false, "a shipped row the list does not name");
+        assert_eq!(row(&auto, &claude[0])["listed"], false, "a shipped row of a provider whose list has not answered");
+        let pinned = listed(UpdatePolicy::Pinned);
+        assert_eq!(row(&pinned, &openai[1])["listed"], true, "pinned: the shipped rows are the list");
+        assert_eq!(row(&pinned, &claude[0])["listed"], true, "pinned: the shipped rows are the list");
     }
 
     /// C5 (t-6248): the models another login lists — xAI's for a Grok login

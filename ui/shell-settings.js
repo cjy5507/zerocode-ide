@@ -8708,16 +8708,12 @@ function workerCell(state, agent, row) {
   if (fit.length) model.append(workerGroup(t("settings.workerModels.fits", "{{difficulty}}에 맞는 모델", { difficulty }), fit, picked));
   if (other.length) model.append(workerGroup(t("settings.workerModels.others", "그 밖의 모델"), other, picked));
   if (state.summonAgents?.[agent]?.anyProvider) {
+    // A connection without its key offers nothing, so it is not in the list
+    // (t-148834); the sources line above the table says it needs its key.
     for (const connection of state.summonSources?.connections ?? []) {
       const linked = picks.filter((pick) => pick.connection && pick.provider === connection.name);
       if (connection.usable && linked.length) {
         model.append(workerGroup(t("settings.workerModels.connection", "연결 · {{name}}", { name: connection.name }), linked, picked));
-      } else if (!connection.usable && connection.models.length) {
-        // A connection without its key is listed and offers nothing.
-        const group = document.createElement("optgroup");
-        group.label = t("settings.workerModels.connectionKeyless", "연결 · {{name}} — 키 필요", { name: connection.name });
-        for (const id of connection.models) group.append(Object.assign(workerOption(id, id, false), { disabled: true }));
-        model.append(group);
       }
     }
   }

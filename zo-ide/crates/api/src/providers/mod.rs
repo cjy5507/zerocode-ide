@@ -2241,15 +2241,6 @@ pub const OPENAI_FAST_MODEL_ALIAS: &str = "spark";
 pub const GOOGLE_LATEST_MODEL_ALIAS: &str = "google-latest";
 pub const XAI_LATEST_MODEL_ALIAS: &str = "xai-latest";
 
-/// Built-in model-discovery seeds for API-compatible provider presets.
-///
-/// They live with the provider catalog so CLI setup code never embeds release
-/// ids. Runtime custom-provider configuration still overrides these seeds.
-pub const DEEPSEEK_PRESET_MODELS: &[&str] = &["deepseek-chat", "deepseek-reasoner"];
-pub const KIMI_PRESET_MODELS: &[&str] = &["kimi-k2-0905-preview", "moonshot-v1-32k"];
-pub const QWEN_PRESET_MODELS: &[&str] = &["qwen-max", "qwen-plus", "qwen-turbo"];
-pub const NVIDIA_PRESET_MODELS: &[&str] = &["meta/llama-3.1-8b-instruct", "z-ai/glm-5.2"];
-
 /// The full provider catalog — the single source of truth mapping model
 /// aliases to canonical ids and providers.
 #[must_use]

@@ -12,28 +12,25 @@
 //! ChatGPT OAuth·API 키)이 있을 때만 참이다. 그 판단이 이미 `api` 안에 있으므로
 //! tui 는 새 pub 표면을 요구하지 않는다.
 //!
+//! 목록에는 지금 쓸 수 있는 모델만 선다(t-148834, 사람 12-04: 「실제로 지금
+//! 쓸수있는 모델만 디세이블 시키지말고 하드코딩 삭제 해」). 출하 카탈로그의
+//! 줄은 그 공급자의 목록(발견)이 오늘 이름을 댈 때만 서고, 목록이 아직 답하지
+//! 않은 공급자의 출하 줄은 서지 않는다(그 공급자는 [`waiting_lists`] 가 말한다).
+//! 출처가 뺀 줄은 세션이 골라 둔 것이라도 서지 않는다 — 저장된 선택은 그대로다.
+//! `pinned` 이거나 발견이 꺼졌으면, 또는 그 공급자에 닿는 자격증명이 목록을
+//! 묻지 않는 것뿐이면(ChatGPT 로그인 없는 OpenAI API 키) 올 목록이 없으므로
+//! 출하 줄이 목록이다. 닿는 자격증명이 하나도 없는 공급자의 출하 줄은 서지
+//! 않는다.
+//!
 //! 구글(Antigravity) 로그인으로 가는 Gemini 줄은 그 계정의 레지스트리가 정한다
 //! (t-71998, `runtime::model_discovery::antigravity_reach_in`): 레지스트리가
-//! 내주는 판은 그 표시 이름으로 서고, 다른 이름으로 내주는 출하 id 는 지금
-//! 모델일 때만 흐리게 서서 Enter 가 그 판을 고르며, 아무것도 내주지 않는 id 는
-//! 흐리게 서서 Enter 가 고르지 않는다. 키로 가는 줄과 다른 공급자의 줄은 그대로다.
+//! 내주는 판은 그 표시 이름으로 서고, 다른 이름으로 내주는 출하 id 와 아무것도
+//! 내주지 않는 id 는 서지 않는다. 키로 가는 줄과 다른 공급자의 줄은 그대로다.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use api::ModelClass;
 use runtime::model_discovery::{AntigravityList, AntigravityReach, DiscoveredCatalog};
-
-/// 줄에서 Enter 가 하는 일(t-71998).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Pick {
-    /// 그 줄의 id 를 고른다.
-    Takes,
-    /// 이 id 를 고른다 — 구글 로그인의 레지스트리가 그 줄의 판을 이 이름으로
-    /// 내준다. 저장된 선택은 제 이름 그대로 두고, 새로 고를 때만 이 이름이다.
-    LandsOn(String),
-    /// 아무것도 고르지 않는다 — 로그인이 가진 어느 목록도 내주지 않는다.
-    Refused,
-}
 
 /// 피커 한 줄.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,21 +39,14 @@ pub struct ModelChoice {
     pub id: String,
     /// 오른쪽 한 줄 설명.
     pub description: String,
-    /// 출처가 이 모델을 목록에서 뺀 시각(unix 초) — 세션이 고른 모델은
-    /// 사라지지 않고 흐리게 남는다(t-3054). 고르면 여전히 통한다; 답은 와이어가
-    /// 정한다.
-    pub unlisted_since: Option<u64>,
-    /// Enter 가 하는 일. [`Pick::Takes`] 가 아닌 줄은 흐리고, 까닭은
-    /// `description` 이 말한다.
-    pub pick: Pick,
 }
 
 /// 자격증명이 있는 provider 의 모델들. 카탈로그 순서(anthropic → openai → …)를
-/// 지키고, 같은 정규 id 를 가리키는 별칭들은 한 줄로 합친다. `current` 는 지금
-/// 모델이다.
+/// 지키고, 같은 정규 id 를 가리키는 별칭들은 한 줄로 합친다. 지금 모델이라고
+/// 목록에 없는 줄이 서지는 않는다(t-148834).
 #[must_use]
-pub fn choices(current: &str) -> Vec<ModelChoice> {
-    indexed_choices(current).into_iter().map(|item| item.choice).collect()
+pub fn choices() -> Vec<ModelChoice> {
+    indexed_choices().into_iter().map(|item| item.choice).collect()
 }
 
 pub(super) struct IndexedChoice {
@@ -66,7 +56,7 @@ pub(super) struct IndexedChoice {
     pub search: String,
 }
 
-pub(super) fn indexed_choices(current: &str) -> Vec<IndexedChoice> {
+pub(super) fn indexed_choices() -> Vec<IndexedChoice> {
     let discovered = runtime::model_discovery::current();
     let catalog = runtime::model_catalog::ModelCatalog::load().ok();
     let route = |id: &str| {
@@ -75,7 +65,39 @@ pub(super) fn indexed_choices(current: &str) -> Vec<IndexedChoice> {
             .and_then(|catalog| catalog.auth_route_for_model(id))
             .unwrap_or(api::AuthRoute::Auto)
     };
-    indexed_choices_with(current, discovered.as_deref(), login_list(), &route)
+    indexed_choices_with(discovered.as_deref(), login_list(), &route, lists_decide())
+}
+
+/// 목록이 출하 줄을 정하는가 — `pinned` 도 아니고 발견이 꺼지지도 않았을 때.
+fn lists_decide() -> bool {
+    runtime::model_discovery::lists_decide(runtime::model_discovery::UpdatePolicy::load())
+}
+
+/// 목록이 아직 답하지 않은, 쓸 수 있는 공급자들(t-148834) — 그 출하 줄은
+/// 서지 않으므로 피커가 「목록 받는 중」으로 이름을 댄다.
+pub(super) fn waiting_lists() -> Vec<&'static str> {
+    let discovered = runtime::model_discovery::current();
+    waiting_lists_in(discovered.as_deref(), lists_decide())
+}
+
+fn waiting_lists_in(discovered: Option<&DiscoveredCatalog>, decide: bool) -> Vec<&'static str> {
+    if !decide {
+        return Vec::new();
+    }
+    let none = DiscoveredCatalog::default();
+    let catalog = discovered.unwrap_or(&none);
+    let mut waiting: Vec<&'static str> = Vec::new();
+    for entry in api::provider_catalog() {
+        let provider = entry.provider.rate_limit_key();
+        if waiting.contains(&provider)
+            || runtime::model_discovery::provider_answered(catalog, entry.provider) != Some(false)
+            || !api::provider_usable_for_smart_inventory(entry.provider)
+        {
+            continue;
+        }
+        waiting.push(provider);
+    }
+    waiting
 }
 
 /// 피커와 상태 줄이 읽는 구글 로그인의 목록. `modelUpdatePolicy` 가 `pinned`
@@ -88,23 +110,30 @@ fn login_list() -> AntigravityList {
     }
 }
 
-/// [`choices`] 를 주어진 발견 사진·구글 로그인 목록·줄마다의 길 위에서 —
-/// 시험이 모는 자리.
+/// [`choices`] 를 주어진 발견 사진·구글 로그인 목록·줄마다의 길 위에서,
+/// 목록이 정하는 기계에서 — 시험이 모는 자리. 지금 모델(`_current`)은 시험이
+/// 장면을 적는 말일 뿐, 목록을 바꾸지 않는다.
 #[cfg(test)]
 pub(crate) fn choices_with(
-    current: &str, discovered: Option<&DiscoveredCatalog>, list: AntigravityList,
+    _current: &str, discovered: Option<&DiscoveredCatalog>, list: AntigravityList,
     route: &dyn Fn(&str) -> api::AuthRoute,
 ) -> Vec<ModelChoice> {
-    indexed_choices_with(current, discovered, list, route).into_iter().map(|item| item.choice).collect()
+    indexed_choices_with(discovered, list, route, true).into_iter().map(|item| item.choice).collect()
 }
 
 fn indexed_choices_with(
-    current: &str, discovered: Option<&DiscoveredCatalog>, list: AntigravityList,
-    route: &dyn Fn(&str) -> api::AuthRoute,
+    discovered: Option<&DiscoveredCatalog>, list: AntigravityList,
+    route: &dyn Fn(&str) -> api::AuthRoute, decide: bool,
 ) -> Vec<IndexedChoice> {
     let mut out: Vec<IndexedChoice> = Vec::new();
     let mut positions: HashMap<String, usize> = HashMap::new();
     let mut available = HashMap::new();
+    let none = DiscoveredCatalog::default();
+    let lists = discovered.unwrap_or(&none);
+    let shipped: HashSet<String> = api::builtin_provider_catalog()
+        .iter()
+        .map(|entry| entry.canonical_model_id.to_ascii_lowercase())
+        .collect();
     for entry in api::provider_catalog() {
         let provider = entry.provider.rate_limit_key();
         if !*available.entry(provider).or_insert_with(|| api::provider_usable_for_smart_inventory(entry.provider)) {
@@ -116,18 +145,20 @@ fn indexed_choices_with(
             out[index].search.push_str(&entry.alias.to_lowercase());
             continue;
         }
-        let mut choice = ModelChoice {
-            id: entry.canonical_model_id.to_string(),
-            description: describe(entry),
-            unlisted_since: discovered
-                .and_then(|catalog| runtime::model_discovery::unlisted_since_in(catalog, entry.canonical_model_id)),
-            pick: Pick::Takes,
-        };
+        // 출처가 뺀 줄, 그리고 목록이 정할 때 목록이 이름을 대지 않는 출하 줄은 서지 않는다.
+        if runtime::model_discovery::unlisted_since_in(lists, entry.canonical_model_id).is_some()
+            || (decide
+                && shipped.contains(&key)
+                && runtime::model_discovery::lists_shipped(lists, entry.provider, entry.canonical_model_id) == Some(false))
+        {
+            continue;
+        }
+        let mut choice = ModelChoice { id: entry.canonical_model_id.to_string(), description: describe(entry) };
         // 키로 가는 줄(키 목록에만 있는 발견 줄, 키로 정한 줄)은 로그인의 판단 밖이다.
         let over_the_login = entry.provider == api::ProviderKind::Google
             && list != AntigravityList::NoLogin
             && route(entry.canonical_model_id) != api::AuthRoute::ApiKey;
-        if over_the_login && !judge_gemini(&mut choice, current, discovered, list) {
+        if over_the_login && !judge_gemini(&mut choice, discovered, list) {
             continue;
         }
         let search = format!("{key} {provider} {}", entry.alias).to_lowercase();
@@ -147,7 +178,7 @@ fn indexed_choices_with(
             let description = describe_custom(provider, &id);
             out.push(IndexedChoice {
                 search: format!("{id} {provider}").to_lowercase(), provider,
-                choice: ModelChoice { id, description, unlisted_since: None, pick: Pick::Takes },
+                choice: ModelChoice { id, description },
             });
         }
     }
@@ -155,16 +186,11 @@ fn indexed_choices_with(
 }
 
 /// 구글 로그인으로 가는 Gemini 줄에 로그인의 말을 적는다(t-71998). 레지스트리가
-/// 내주는 판은 그 표시 이름을 앞에, 다른 이름으로 내주는 출하 id 는 지금
-/// 모델일 때만 그 판으로 가는 줄로, 아무것도 내주지 않는 id 는 고를 수 없는
-/// 줄로. 목록을 확인 못 했으면 그 말과 그 목록을 읽은 때를 뒤에 붙인다.
+/// 내주는 판은 그 표시 이름을 앞에 단다. 다른 이름으로 내주는 출하 id 와
+/// 아무것도 내주지 않는 id 는 서지 않는다(t-148834) — 그 판은 제 이름의 줄로
+/// 선다. 목록을 확인 못 했으면 그 말과 그 목록을 읽은 때를 뒤에 붙인다.
 /// `false` 면 그 줄은 서지 않는다.
-fn judge_gemini(
-    choice: &mut ModelChoice,
-    current: &str,
-    discovered: Option<&DiscoveredCatalog>,
-    list: AntigravityList,
-) -> bool {
+fn judge_gemini(choice: &mut ModelChoice, discovered: Option<&DiscoveredCatalog>, list: AntigravityList) -> bool {
     let reach = discovered.map_or(AntigravityReach::Unjudged, |catalog| {
         runtime::model_discovery::antigravity_reach_in(catalog, &choice.id)
     });
@@ -172,19 +198,7 @@ fn judge_gemini(
         AntigravityReach::Listed => {
             choice.description = format!("{} · {}", api::model_display_name(&choice.id), choice.description);
         }
-        AntigravityReach::Renamed(release) => {
-            if !choice.id.eq_ignore_ascii_case(current) {
-                return false;
-            }
-            choice.description = super::strings::antigravity_renamed(&release);
-            choice.unlisted_since = None;
-            choice.pick = Pick::LandsOn(release);
-        }
-        AntigravityReach::Unserved { .. } => {
-            choice.description = super::strings::ANTIGRAVITY_UNLISTED.to_string();
-            choice.unlisted_since = None;
-            choice.pick = Pick::Refused;
-        }
+        AntigravityReach::Renamed(_) | AntigravityReach::Unserved { .. } => return false,
         AntigravityReach::KeyOnly | AntigravityReach::Unjudged => {}
     }
     if let Some(mark) = unconfirmed_mark(list) {
@@ -365,7 +379,7 @@ mod tests {
                  "auth_env":"ZO_TEST_LOCKED_ROUTER_KEY_THAT_IS_NEVER_SET"}]"#,
         )
         .expect("custom providers");
-        let rows = choices("");
+        let rows = choices();
         let row = |id: &str| rows.iter().find(|choice| choice.id == id);
         let slashed = row("stubrouter/stub/router-model-a").expect("the slashed router model is listed");
         assert!(
@@ -409,13 +423,18 @@ mod tests {
         assert_eq!(context_label(900), "900");
     }
 
-    /// anthropic 은 자격증명 술어가 언제나 참이므로 최소한 그 줄들은 선다.
-    /// 별칭이 여럿인 정규 id 도 한 줄이어야 한다.
+    /// anthropic 은 자격증명 술어가 언제나 참이므로, 출하 줄이 목록인
+    /// 기계(`pinned`·발견 꺼짐)에서는 최소한 그 줄들은 선다. 별칭이 여럿인
+    /// 정규 id 도 한 줄이어야 한다.
     #[test]
     fn every_row_is_a_distinct_credentialled_model() {
         // Registry refusals have their own labels and coverage. A local
         // Antigravity login must not change this catalog/deduplication check.
-        let rows = super::choices_with("", None, super::AntigravityList::NoLogin, &|_| api::AuthRoute::Auto);
+        let rows: Vec<super::ModelChoice> =
+            super::indexed_choices_with(None, super::AntigravityList::NoLogin, &|_| api::AuthRoute::Auto, false)
+                .into_iter()
+                .map(|item| item.choice)
+                .collect();
         assert!(!rows.is_empty(), "anthropic rows are always available");
         let mut seen: Vec<&str> = Vec::new();
         for row in &rows {
@@ -427,6 +446,116 @@ mod tests {
             rows.iter().any(|row| row.id.starts_with("claude-")),
             "rows were {rows:?}"
         );
+    }
+
+    /// The canonical ids the shipped catalog carries for `kind`, once each.
+    fn shipped_ids(kind: api::ProviderKind) -> Vec<&'static str> {
+        let mut ids: Vec<&'static str> = Vec::new();
+        for entry in api::builtin_provider_catalog().iter().filter(|entry| entry.provider == kind) {
+            if !ids.iter().any(|id| id.eq_ignore_ascii_case(entry.canonical_model_id)) {
+                ids.push(entry.canonical_model_id);
+            }
+        }
+        ids
+    }
+
+    /// A refresh in which `source` answered for `provider` with `ids` alone.
+    fn answered(provider: &str, source: &str, ids: &[&str], key_only: bool) -> runtime::model_discovery::DiscoveredCatalog {
+        use runtime::model_discovery::{DiscoveredCatalog, DiscoveredModel, SourceReport};
+        DiscoveredCatalog {
+            fetched_at: 1_796_000_000,
+            reports: vec![SourceReport {
+                provider: provider.to_string(),
+                source: source.to_string(),
+                ok: true,
+                count: ids.len(),
+                fetched_at: 1_796_000_000,
+                ..SourceReport::default()
+            }],
+            models: ids
+                .iter()
+                .map(|id| DiscoveredModel {
+                    provider: provider.to_string(),
+                    id: (*id).to_string(),
+                    display_name: (*id).to_string(),
+                    source: source.to_string(),
+                    api_key_only: key_only,
+                    ..DiscoveredModel::default()
+                })
+                .collect(),
+            withdrawn: Vec::new(),
+        }
+    }
+
+    /// t-148834 (the person, 12-04: 「실제로 지금 쓸수있는 모델만 · 하드코딩
+    /// 삭제」): a shipped row is offered only while its provider's list names
+    /// it. One the list withdrew, one it never named, and every row of a
+    /// provider whose list has not answered yet are not in the picker — not
+    /// even dimmed. A Google API key's list is the list for its Gemini rows.
+    #[test]
+    fn the_picker_offers_only_the_rows_the_providers_list_today() {
+        use runtime::model_discovery::{AntigravityList, Withdrawn, ANTHROPIC_SOURCE, GOOGLE_API_SOURCE};
+        let _lock = crate::support::test_env_lock();
+        let _env = crate::support::EnvVarGuard::set(api::MODEL_CONTEXT_WINDOWS_ENV, None);
+        let _google = crate::support::EnvVarGuard::set("GOOGLE_BASE_URL", Some("http://127.0.0.1:9/v1beta"));
+        crate::model_wire_env::reset_ownership_for_tests();
+        let auto = |_: &str| api::AuthRoute::Auto;
+        let offered = |rows: &[super::ModelChoice], id: &str| rows.iter().any(|row| row.id.eq_ignore_ascii_case(id));
+
+        let claude = shipped_ids(api::ProviderKind::Anthropic);
+        assert!(claude.len() >= 3, "the shipped catalog carries Anthropic rows: {claude:?}");
+        let (kept, withdrawn) = (claude[0], claude[1]);
+        let mut catalog = answered("anthropic", ANTHROPIC_SOURCE, &[kept], false);
+        catalog.withdrawn.push(Withdrawn {
+            provider: "anthropic".to_string(),
+            id: withdrawn.to_string(),
+            source: ANTHROPIC_SOURCE.to_string(),
+            since: 1_796_000_000,
+        });
+        let rows = super::choices_with("", Some(&catalog), AntigravityList::NoLogin, &auto);
+        assert!(offered(&rows, kept), "the row the list names is offered: {rows:?}");
+        assert!(!offered(&rows, withdrawn), "a row the list withdrew is offered: {rows:?}");
+        for id in &claude[2..] {
+            assert!(!offered(&rows, id), "{id}: a shipped row the list does not name is offered");
+        }
+
+        let silent = super::choices_with("", Some(&runtime::model_discovery::DiscoveredCatalog::default()), AntigravityList::NoLogin, &auto);
+        for id in claude.iter().chain(shipped_ids(api::ProviderKind::Google).iter()) {
+            assert!(!offered(&silent, id), "{id}: a provider whose list has not answered offers its shipped row");
+        }
+
+        let gemini = shipped_ids(api::ProviderKind::Google);
+        assert!(gemini.len() >= 2, "the shipped catalog carries Gemini rows: {gemini:?}");
+        let key = answered("google", GOOGLE_API_SOURCE, &[gemini[0]], true);
+        let rows = super::choices_with("", Some(&key), AntigravityList::NoLogin, &auto);
+        assert!(offered(&rows, gemini[0]), "the Gemini row the key's list names is offered: {rows:?}");
+        for id in &gemini[1..] {
+            assert!(!offered(&rows, id), "{id}: a shipped Gemini row the key's list does not name is offered");
+        }
+    }
+
+    /// t-148834: a usable provider whose list has not answered is named as
+    /// one whose list is still coming — while lists decide, and only then. One
+    /// no credential reaches is not waited on, and offers no shipped row.
+    #[test]
+    fn a_provider_whose_list_has_not_answered_is_named_as_coming() {
+        use runtime::model_discovery::{AntigravityList, DiscoveredCatalog, ANTHROPIC_SOURCE};
+        let _lock = crate::support::test_env_lock();
+        let _env = crate::support::EnvVarGuard::set(api::MODEL_CONTEXT_WINDOWS_ENV, None);
+        let empty = DiscoveredCatalog::default();
+        assert!(super::waiting_lists_in(Some(&empty), true).contains(&"anthropic"));
+        assert!(super::waiting_lists_in(None, true).contains(&"anthropic"));
+        let answered = answered("anthropic", ANTHROPIC_SOURCE, &[], false);
+        assert!(!super::waiting_lists_in(Some(&answered), true).contains(&"anthropic"), "an empty answer is an answer");
+        let mut uncredentialled = answered.clone();
+        uncredentialled.reports[0].ok = false;
+        uncredentialled.reports[0].failure_kind = "no_credentials".to_string();
+        assert!(!super::waiting_lists_in(Some(&uncredentialled), true).contains(&"anthropic"), "no list comes without a credential");
+        let rows = super::choices_with("", Some(&uncredentialled), AntigravityList::NoLogin, &|_| api::AuthRoute::Auto);
+        for id in shipped_ids(api::ProviderKind::Anthropic) {
+            assert!(rows.iter().all(|row| !row.id.eq_ignore_ascii_case(id)), "{id}: offered with no Anthropic credential");
+        }
+        assert_eq!(super::waiting_lists_in(Some(&empty), false), Vec::<&str>::new(), "no list comes: nothing waits");
     }
 
     /// The registry a synthetic Google login answers (t-71998): no
@@ -482,7 +611,7 @@ mod tests {
     /// registry document only.
     #[test]
     fn under_the_google_login_the_picker_offers_what_the_registry_serves() {
-        use super::{choices_with, local_clock, login_note_with, typed_pick_with, Pick};
+        use super::{choices_with, local_clock, login_note_with, typed_pick_with};
         use runtime::model_discovery::AntigravityList;
         let _lock = crate::support::test_env_lock();
         let _env = crate::support::EnvVarGuard::set(api::MODEL_CONTEXT_WINDOWS_ENV, None);
@@ -515,23 +644,20 @@ mod tests {
             }
         }
 
-        // (b) The picker offers the registry's releases under their names; a
-        // shipped id it names otherwise is no pick of its own unless it is the
-        // saved one, and then Enter takes the registry's release; one nothing
-        // serves stands dimmed and Enter takes nothing.
+        // (b) The picker offers the registry's releases under their names and
+        // nothing else (t-148834): a shipped id it names otherwise is no row,
+        // the saved one included — its release is the row — and one nothing
+        // serves is no row either. `/model <name>` still lands a saved name.
         let auto = |_: &str| api::AuthRoute::Auto;
         let rows = choices_with("claude-opus-5", Some(&catalog), AntigravityList::Read(now), &auto);
         let row = |id: &str| rows.iter().find(|choice| choice.id == id);
         assert!(row("gemini-3.1-pro-preview").is_none(), "{rows:?}");
         let pro = row("gemini-3.1-pro").expect("the registry's 3.1 Pro is a pick");
-        assert_eq!(pro.pick, Pick::Takes);
         assert!(pro.description.starts_with("Gemini 3.1 Pro · "), "{}", pro.description);
-        let gone = row("gemini-3-flash").expect("a shipped id nothing serves stands");
-        assert_eq!(gone.pick, Pick::Refused);
-        assert_eq!(gone.description, crate::tui::strings::ANTIGRAVITY_UNLISTED);
+        assert!(row("gemini-3-flash").is_none(), "a shipped id nothing serves is offered: {rows:?}");
         let saved = choices_with("gemini-3.1-pro-preview", Some(&catalog), AntigravityList::Read(now), &auto);
-        let saved = saved.iter().find(|choice| choice.id == "gemini-3.1-pro-preview").expect("the saved pick stands");
-        assert_eq!(saved.pick, Pick::LandsOn("gemini-3.1-pro".to_string()));
+        assert!(saved.iter().all(|choice| choice.id != "gemini-3.1-pro-preview"), "the saved id the registry renamed is offered: {saved:?}");
+        assert!(saved.iter().any(|choice| choice.id == "gemini-3.1-pro"), "its release is the row: {saved:?}");
         assert_eq!(
             typed_pick_with("gemini-3.1-pro-preview", Some(&catalog), AntigravityList::Read(now), api::AuthRoute::Auto),
             Ok("gemini-3.1-pro".to_string())

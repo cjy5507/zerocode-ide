@@ -591,9 +591,11 @@ const modelConnectionsController = {
   /* Every login zo knows of: the providers its model rows name and the ones
    * its reports name, each with its rows (`models`, which zo routes) and the
    * rows another CLI's login lists (`listedModels`, including `otherLogins`
-   * such as xAI/Grok and Kimi). */
+   * such as xAI/Grok and Kimi). Only rows that can be used now (t-148834):
+   * none its provider's list left out or does not name (`unlistedSince`,
+   * `listed: false`), and no older release of its line (`superseded`). */
   logins() {
-    const rows = this.zo?.models ?? [];
+    const rows = (this.zo?.models ?? []).filter((row) => row.band !== "superseded" && !row.unlistedSince && row.listed !== false);
     const others = this.zo?.otherLogins ?? [];
     const reports = this.zo?.reports ?? [];
     const providers = new Set([...rows.map((row) => row.provider), ...others.map((row) => row.provider)]);
@@ -606,15 +608,14 @@ const modelConnectionsController = {
       const own = reports.filter((report) => (ZO_REPORT_PROVIDER[report.provider] ?? report.provider) === provider);
       const answered = own.filter((report) => report.ok);
       const models = rows.filter((row) => row.provider === provider);
-      const ordered = [...models.filter((row) => row.band !== "superseded"), ...models.filter((row) => row.band === "superseded")];
       const otherModels = others.filter((row) => row.provider === provider);
-      const listedModels = ordered.length ? ordered : otherModels;
+      const listedModels = models.length ? models : otherModels;
       return {
         provider,
         name: MODEL_LOGINS[provider]?.() ?? t("settings.models.login.other", "{{provider}} 로그인", { provider }),
         state: this.loginState(own, answered, listedModels),
         report: answered[0] ?? own[0] ?? null,
-        models: ordered,
+        models,
         listedModels,
       };
     });
@@ -677,14 +678,14 @@ const modelConnectionsController = {
       };
     });
   },
-  /* Every model zo would run, one row each (덧붙임 B): every login model —
-   * an older generation marked, at the foot of its login — and every router
-   * model, as zo spells it. */
+  /* Every model zo would run now, one row each (덧붙임 B, t-148834): every
+   * login model its list names today and every router model, as zo spells
+   * it. */
   codingRows() {
     const rows = [];
     for (const login of this.logins()) {
       for (const model of login.models) {
-        rows.push({ key: model.id, id: model.id, name: model.displayName || model.id, group: login.name, login, old: model.band === "superseded", band: model.band });
+        rows.push({ key: model.id, id: model.id, name: model.displayName || model.id, group: login.name, login, band: model.band });
       }
     }
     for (const router of this.routers()) {
@@ -1292,22 +1293,21 @@ const modelConnectionsController = {
     if (typeof invalidateSettingsSearchIndex === "function") invalidateSettingsSearchIndex("judgment-models");
   },
 
-  /* One model, on one line: its name, how it is reached, a reason when it
-   * cannot be picked, and its state. */
-  pickRow(role, row, { selected, disabled, why, state, current }, onPick = null) {
-    const label = modelNode("label", `model-pick${disabled ? " is-off" : ""}`);
+  /* One model, on one line: its name, how it is reached, and its state. A
+   * model that cannot be picked has no line (t-148834). */
+  pickRow(role, row, { selected, state, current }, onPick = null) {
+    const label = modelNode("label", "model-pick");
     const input = document.createElement("input");
     input.type = "radio";
     input.name = `model-pick-${role}`;
     input.value = row.key;
     input.checked = selected;
-    input.disabled = disabled || this.busy;
+    input.disabled = this.busy;
     input.dataset.modelPick = row.key;
     input.addEventListener("change", () => onPick?.(role, row));
     const copy = modelNode("span", "model-pick-copy");
     copy.append(modelNode("span", "model-pick-name", current ? t("settings.models.current", "{{name}} (지금 사용 중)", { name: row.name }) : row.name),
       ...(row.way ? [modelNode("span", "model-pick-way", row.way)] : []));
-    if (why) copy.append(modelNode("span", "model-pick-why", why));
     label.append(input, copy);
     if (state) label.append(state);
     return label;
@@ -1326,7 +1326,7 @@ const modelConnectionsController = {
           group(row.login ? row.group : row.router.local ? t("settings.models.wayLocal", "{{name}} · 이 컴퓨터", { name: row.group }) : t("settings.models.wayKey", "{{name}} · API 키", { name: row.group }));
           if (row.login && row.login.state !== "ok") field.append(modelNode("p", "model-pick-note", `${modelStateWords(row.login.state).word} — ${this.loginWords(row.login)}`));
         }
-        const state = row.old ? modelNode("span", "settings-badge model-old", t("settings.models.older", "이전 세대")) : row.login ? null : modelBadge(this.codingState(row));
+        const state = row.login ? null : modelBadge(this.codingState(row));
         field.append(this.pickRow(role, row, { selected: selected === row.key, current: current === row.key, state }, onPick));
       }
       if (!rows.length) field.append(modelNode("p", "settings-hint", t("settings.models.noZoList", "zo 모델 목록을 읽지 못했습니다. zo가 설치돼 있는지 확인하세요.")));
@@ -1340,41 +1340,21 @@ const modelConnectionsController = {
     const advice = modelNode("p", "settings-hint model-judgment-advice", t("settings.models.judgmentAdvice", "권장: System One(이 컴퓨터 모델 · Jev 서비스), 또는 답 토큰 확률을 주는 OpenAI 호환 서버. 판단마다 확률을 제대로 주어 자동 적용 기준이 섭니다."));
     advice.dataset.judgmentAdvice = "";
     field.append(advice);
-    for (const [name, label] of [["usable", t("settings.models.groupUsable", "판단에 쓸 수 있음")], ["check", t("settings.models.groupCheck", "고르면 바로 확인합니다")], ["off", t("settings.models.groupOff", "지금은 쓸 수 없음")]]) {
-      const members = rows.filter((entry) => entry.standing.group === name);
+    // Only what judgment can use or ask now (t-148834): a model that cannot
+    // be picked — no key, a failed check, a login model — has no line. The
+    // pick in hand is the exception: it stands, with its verdict, while it is
+    // checked and after its check fails, until another is picked.
+    const held = (entry) => entry.standing.group === "off" && entry.row.key === selected;
+    for (const [name, label] of [["usable", t("settings.models.groupUsable", "판단에 쓸 수 있음")], ["check", t("settings.models.groupCheck", "고르면 바로 확인합니다")]]) {
+      const members = rows.filter((entry) => entry.standing.group === name || (name === "check" && held(entry)));
       if (!members.length) continue;
       group(label);
       for (const { row, standing } of members) {
-        const off = name === "off";
-        const words = modelStateWords(standing.state, { env: row.connection?.provider.auth_env ?? "" });
-        const line = this.pickRow(role, row, {
-          selected: selected === row.key, current: current === row.key, disabled: off,
-          why: off ? t("settings.models.cannot", "쓸 수 없음 — {{reason}}", { reason: [words.word, words.todo].filter(Boolean).join(" — ") }) : "",
+        field.append(this.pickRow(role, row, {
+          selected: selected === row.key, current: current === row.key,
           state: modelBadge(standing.state, { env: row.connection?.provider.auth_env ?? "" }),
-        }, onPick);
-        if (off && row.connection?.legacyKey) {
-          const move = this.legacyButton(row.connection);
-          move.classList.add("model-pick-action");
-          line.append(move);
-        }
-        field.append(line);
-        if (off && row.connection?.legacyKey && this.adopting === row.connection.id) field.append(this.legacyConfirm(row.connection));
+        }, onPick));
       }
-    }
-    // Every login model, by name, dimmed with its reason (덧붙임 C).
-    const logins = this.logins().flatMap((login) => login.models.map((model) => ({ model, login })));
-    if (logins.length) {
-      group(t("settings.models.groupNever", "판단에는 쓰지 않음"));
-      const fold = modelNode("details", "model-pick-fold");
-      fold.dataset.modelLogins = "";
-      fold.open = this.loginsOpen === true;
-      fold.addEventListener("toggle", () => { this.loginsOpen = fold.open; });
-      fold.append(modelNode("summary", "", t("settings.models.loginModels", "로그인 모델 {{count}}개 — 판단에는 쓰지 않음", { count: logins.length })));
-      fold.append(modelNode("p", "model-pick-note", t("settings.models.loginWhy", "구독 로그인은 제품의 자동 요청에 쓰지 않습니다. 코딩 모델로는 고를 수 있습니다.")));
-      for (const { model, login } of logins) {
-        fold.append(this.pickRow(role, { key: `login:${model.id}`, name: model.displayName || model.id, way: login.name }, { selected: false, disabled: true }));
-      }
-      field.append(fold);
     }
     return field;
   },

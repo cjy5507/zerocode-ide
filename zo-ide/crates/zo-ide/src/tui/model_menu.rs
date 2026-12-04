@@ -4,7 +4,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::ansi::{Line, Span, Style};
-use super::models::{self, IndexedChoice, Pick};
+use super::models::IndexedChoice;
 use super::view::{Picker, PickerRow};
 use crate::effort::Effort;
 use crate::session::model_setup::{ModelSetup, SelectionScope};
@@ -53,6 +53,9 @@ pub(super) struct ModelMenu {
     input_mode: InputMode,
     details: bool,
     korean: bool,
+    /// The providers whose list has not answered yet (t-148834): their
+    /// shipped rows are not offered, and the title says their list is coming.
+    waiting: Vec<&'static str>,
 }
 
 impl ModelMenu {
@@ -107,10 +110,18 @@ impl ModelMenu {
             input_mode: InputMode::Shortcuts,
             details: false,
             korean,
+            waiting: Vec::new(),
         };
         menu.resize(width);
         menu.filter();
         menu
+    }
+
+    /// Name the providers whose list is still coming, in the title.
+    pub(super) fn waiting_for(mut self, providers: Vec<&'static str>) -> Self {
+        self.waiting = providers;
+        self.refresh();
+        self
     }
 
     fn tr(&self, english: &'static str, korean: &'static str) -> &'static str {
@@ -207,11 +218,7 @@ impl ModelMenu {
                     "  ·  다른 공급자 · 대화가 그쪽으로도 갑니다",
                 ));
             }
-            self.view.rows.push(PickerRow {
-                label,
-                description: String::new(),
-                dim: item.unlisted_since.is_some() || item.pick != Pick::Takes,
-            });
+            self.view.rows.push(PickerRow { label, ..PickerRow::default() });
         }
         self.view.selected = self
             .visible
@@ -246,12 +253,7 @@ impl ModelMenu {
             }
             Some(Row::Automatic) => self.draft.helper = None,
             Some(Row::Model(i)) => {
-                let item = &self.models[i].choice;
-                let model = match &item.pick {
-                    Pick::Takes => item.id.clone(),
-                    Pick::LandsOn(actual) => actual.clone(),
-                    Pick::Refused => return Err(format!("{} · {}", item.id, item.description)),
-                };
+                let model = self.models[i].choice.id.clone();
                 match self.role_choice() {
                     None => self.draft.model = model,
                     Some(slot) => choose(slot, &model),
@@ -297,6 +299,10 @@ impl ModelMenu {
             Role::Advisor => self.tr("Advisor", "조언 모델 (Advisor)"),
         };
         self.view.title = format!("{role}  ·  {} {scope}", self.tr("Save:", "저장"));
+        if !self.waiting.is_empty() {
+            let coming = self.tr("list coming:", "목록 받는 중:");
+            self.view.title.push_str(&format!("  ·  {coming} {}", self.waiting.join(", ")));
+        }
         let effort = match self.role {
             Role::Lead => self.draft.effort.canonical(),
             Role::Helper => self.draft.helper.as_ref().and_then(|h| helper_level(h.effort.as_deref())).map_or("auto", api::EffortLevel::label),
@@ -354,22 +360,10 @@ impl ModelMenu {
     fn describe_selected(&mut self, index: usize) {
         let entry = &self.models[index];
         let item = &entry.choice;
-        let effective_id = match &item.pick {
-            Pick::LandsOn(id) => id.as_str(),
-            _ => item.id.as_str(),
-        };
-        let detail = if let Some(since) = item.unlisted_since {
-            super::strings::unlisted_since(&models::local_clock(since))
-        } else {
-            item.description.clone()
-        };
-        if item.pick != Pick::Takes || item.unlisted_since.is_some() {
-            // The reason remains visible even where the optional preview gives way.
-            self.view.note = format!("{} · {detail}", item.id);
-        }
+        let effective_id = item.id.as_str();
         self.view.preview.push(Line::new(vec![
             Span::bold(entry.provider),
-            Span::dim(format!(" · {detail}")),
+            Span::dim(format!(" · {}", item.description)),
         ]));
         let requested = match self.role {
             Role::Lead => self.draft.effort.level(),
@@ -572,19 +566,14 @@ mod tests {
     use super::{Action, ModelMenu};
     use crate::effort::Effort;
     use crate::session::model_setup::{ModelSetup, SelectionScope};
-    use crate::tui::models::{IndexedChoice, ModelChoice, Pick};
+    use crate::tui::models::{IndexedChoice, ModelChoice};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     fn menu(helpers: bool) -> ModelMenu {
-        let model = |id: &str, provider, pick| IndexedChoice {
+        let model = |id: &str, provider| IndexedChoice {
             search: format!("{id} {provider}").to_lowercase(),
             provider,
-            choice: ModelChoice {
-                id: id.into(),
-                description: "catalog fact".into(),
-                pick,
-                unlisted_since: None,
-            },
+            choice: ModelChoice { id: id.into(), description: "catalog fact".into() },
         };
         let initial = ModelSetup {
             chose_lead: false,
@@ -598,9 +587,8 @@ mod tests {
         };
         ModelMenu::new(
             vec![
-                model("sample-a", "first", Pick::Takes),
-                model("sample-42", "second", Pick::Takes),
-                model("unavailable", "third", Pick::Refused),
+                model("sample-a", "first"),
+                model("sample-42", "second"),
             ],
             initial,
             &[],
@@ -778,19 +766,26 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_empty_and_cancelled_selections_never_apply() {
+    fn empty_and_cancelled_selections_never_apply() {
         let mut m = menu(false);
         assert!(matches!(press(&mut m, KeyCode::Tab), Action::Note(_)));
-        type_query(&mut m, "third");
-        assert!(matches!(press(&mut m, KeyCode::Enter), Action::Note(_)));
-        type_query(&mut m, "-missing");
+        type_query(&mut m, "no-such-model");
         assert!(m.view.rows.is_empty());
         assert!(matches!(press(&mut m, KeyCode::Enter), Action::Note(_)));
         assert!(matches!(press(&mut m, KeyCode::Esc), Action::Close));
         // The advisor's role refuses what the lead's refuses.
         let mut m = menu(true);
         let _ = press(&mut m, KeyCode::BackTab);
-        type_query(&mut m, "third");
+        type_query(&mut m, "no-such-model");
         assert!(matches!(press(&mut m, KeyCode::Enter), Action::Note(_)));
+    }
+
+    /// t-148834: a provider whose list is still coming is named in the title,
+    /// in every role.
+    #[test]
+    fn the_title_names_the_lists_still_coming() {
+        let m = menu(true).waiting_for(vec!["anthropic"]);
+        assert!(m.view.title.ends_with("anthropic"), "{}", m.view.title);
+        assert!(!menu(true).view.title.contains("anthropic"));
     }
 }
