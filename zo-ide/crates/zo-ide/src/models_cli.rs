@@ -148,6 +148,7 @@ impl Report<'_> {
                 "from": self.row_source(row),
                 "authRoute": row.auth_route,
                 "unlistedSince": self.unlisted_since(row),
+                "listed": self.listed(row),
                 "band": self.tier(row).map(|tier| tier.band.key()),
                 "rungs": self.tier(row).map(|tier| tier.rungs.iter().map(|rung| rung.key()).collect::<Vec<_>>()),
                 // Who placed the model in its band: the fact rule, the one
@@ -319,6 +320,21 @@ impl Report<'_> {
             .iter()
             .find(|model| model.id.eq_ignore_ascii_case(&row.id))
             .and_then(|model| model.unlisted_since)
+    }
+
+    /// Whether the row's provider's list names it today (t-148834) — what the
+    /// window offers a row on. One the list left out is not; a shipped row is
+    /// only while its provider's list names it, unless `pinned` — or no list
+    /// coming for its provider — makes the shipped rows the list; a row the
+    /// person's own overlay declares is.
+    fn listed(&self, row: &CatalogRow) -> bool {
+        if self.unlisted_since(row).is_some() {
+            return false;
+        }
+        if !row.builtin || self.policy == UpdatePolicy::Pinned {
+            return true;
+        }
+        model_discovery::lists_shipped(self.catalog, row.provider.kind(), &row.id) != Some(false)
     }
 
     /// What an alias line adds: a moved alias says where it came from; one

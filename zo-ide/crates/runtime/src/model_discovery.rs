@@ -1296,6 +1296,52 @@ pub fn unlisted_since_in(catalog: &DiscoveredCatalog, id: &str) -> Option<u64> {
         .or_else(|| withdrawn_since_in(catalog, id))
 }
 
+/// Whether the providers' lists decide which shipped rows a model list offers
+/// (t-148834, the person: 「실제로 지금 쓸수있는 모델만 · 하드코딩 삭제」):
+/// they do unless the person pinned the catalog (`modelUpdatePolicy:
+/// pinned`) or discovery is off — then no list will come, and the shipped
+/// rows are the list.
+#[must_use]
+pub fn lists_decide(policy: UpdatePolicy) -> bool {
+    policy != UpdatePolicy::Pinned && std::env::var_os("ZO_DISABLE_MODEL_DISCOVERY").is_none()
+}
+
+/// Whether `catalog` lists the shipped `id` of `kind` today: a source of its
+/// provider answered with a row of that id and still lists it. `None` where
+/// no list comes for the provider ([`list_provider`]), whose shipped rows
+/// are then the only list there is.
+#[must_use]
+pub fn lists_shipped(catalog: &DiscoveredCatalog, kind: api::ProviderKind, id: &str) -> Option<bool> {
+    let provider = list_provider(catalog, kind)?;
+    Some(catalog.models.iter().any(|model| {
+        model.unlisted_since.is_none() && model.provider == provider && model.id.eq_ignore_ascii_case(id)
+    }))
+}
+
+/// Whether a source of `kind`'s provider has answered — now, or with the
+/// rows it carries from an earlier answer. `Some(false)` is a list still to
+/// come; `None` where none comes, as in [`lists_shipped`].
+#[must_use]
+pub fn provider_answered(catalog: &DiscoveredCatalog, kind: api::ProviderKind) -> Option<bool> {
+    let provider = list_provider(catalog, kind)?;
+    Some(
+        catalog.reports.iter().any(|report| report.ok && report.provider == provider)
+            || catalog.models.iter().any(|model| model.provider == provider),
+    )
+}
+
+/// `kind`'s provider key while a list comes for it. None comes for a
+/// provider no source lists (xAI, Ollama), nor for one every source of which
+/// reported it has no credential to ask with — an `OpenAI` API key, which no
+/// source reads (t-148834).
+fn list_provider(catalog: &DiscoveredCatalog, kind: api::ProviderKind) -> Option<&'static str> {
+    let provider = provider_key(kind)?;
+    let mut reports = catalog.reports.iter().filter(|report| report.provider == provider).peekable();
+    let uncredentialled = reports.peek().is_some()
+        && reports.all(|report| report.failure_kind == FailureKind::NoCredentials.key());
+    (!uncredentialled).then_some(provider)
+}
+
 /// One row per id: when the OAuth registry and the API-key list both name a
 /// release, the registry row stays — it is the one the login can reach, and
 /// it carries the wire map the API-key list has no notion of.
@@ -3561,6 +3607,43 @@ mod tests {
     };
     use serde_json::{json, Value};
     use std::collections::{HashMap, HashSet};
+
+    /// t-148834: a list decides a provider's shipped rows while one comes —
+    /// none comes for a provider no source lists, nor for one each of whose
+    /// sources had no credential to ask with; one that has not answered yet
+    /// is a list still coming, and an answer names what it lists.
+    #[test]
+    fn a_list_decides_the_shipped_rows_while_one_comes() {
+        use super::{lists_shipped, provider_answered, FailureKind, SourceReport};
+        use api::ProviderKind::{Anthropic, Google, OpenAi, Xai};
+        let report = |provider: &str, source: &str, ok: bool, failure: Option<FailureKind>| SourceReport {
+            provider: provider.to_string(),
+            source: source.to_string(),
+            ok,
+            failure_kind: failure.map(|kind| kind.key().to_string()).unwrap_or_default(),
+            ..SourceReport::default()
+        };
+        let none = DiscoveredCatalog::default();
+        assert_eq!(provider_answered(&none, Anthropic), Some(false), "nothing asked yet: a list is coming");
+        assert_eq!(lists_shipped(&none, Anthropic, "any"), Some(false));
+        assert_eq!(provider_answered(&none, Xai), None, "no source lists xAI's shipped rows");
+
+        let catalog = DiscoveredCatalog {
+            reports: vec![
+                report("openai", super::OPENAI_SOURCE, false, Some(FailureKind::NoCredentials)),
+                report("google", super::GOOGLE_API_SOURCE, true, None),
+                report("google", super::ANTIGRAVITY_SOURCE, false, Some(FailureKind::NoCredentials)),
+                report("anthropic", super::ANTHROPIC_SOURCE, false, Some(FailureKind::Network)),
+            ],
+            models: vec![model("google", "gemini-listed", 0)],
+            ..DiscoveredCatalog::default()
+        };
+        assert_eq!(lists_shipped(&catalog, OpenAi, "any"), None, "no source could ask: no list comes");
+        assert_eq!(provider_answered(&catalog, OpenAi), None);
+        assert_eq!(lists_shipped(&catalog, Google, "GEMINI-LISTED"), Some(true), "one source answered");
+        assert_eq!(lists_shipped(&catalog, Google, "gemini-unnamed"), Some(false));
+        assert_eq!(provider_answered(&catalog, Anthropic), Some(false), "a failed ask is a list still coming");
+    }
 
     fn model(provider: &str, id: &str, released: u64) -> DiscoveredModel {
         DiscoveredModel {

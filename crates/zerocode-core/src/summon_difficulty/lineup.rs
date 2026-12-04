@@ -128,8 +128,9 @@ pub struct LiveModel {
     pub efforts: Option<Vec<String>>,
     /// Shipped in the binary, as opposed to discovered after it was built.
     pub builtin: bool,
-    /// The source stopped listing it; kept only because a session had it
-    /// selected.
+    /// The source stopped listing it — kept only because a session had it
+    /// selected — or its provider's list does not name it today (zo's
+    /// `listed: false`, t-148834).
     pub unlisted: bool,
     /// When the source first left it out, epoch seconds, when zo says.
     pub unlisted_since: Option<i64>,
@@ -344,9 +345,12 @@ impl Lineup {
                         })
                         .filter(|efforts| !efforts.is_empty()),
                     builtin: row.get("builtin").and_then(Value::as_bool).unwrap_or(false),
+                    // Unlisted too: a row zo says its provider's list does
+                    // not name today (`listed: false`, t-148834).
                     unlisted: row
                         .get("unlistedSince")
-                        .is_some_and(|since| !since.is_null()),
+                        .is_some_and(|since| !since.is_null())
+                        || row.get("listed") == Some(&Value::Bool(false)),
                     unlisted_since: row.get("unlistedSince").and_then(Value::as_i64),
                     connection: false,
                     superseded_by: row

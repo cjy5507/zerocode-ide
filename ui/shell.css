@@ -63822,17 +63822,12 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
 .model-pick > input { flex: none; margin-block-start: var(--space-1); }
 .model-pick-copy { display: grid; gap: var(--space-1); flex: 1 1 var(--field-sm); min-width: 0; }
 .model-pick-name { color: var(--ink-chalk); font: var(--type-label-13); word-break: keep-all; overflow-wrap: break-word; }
-.model-pick-way, .model-pick-why { color: var(--ink-mist); font: var(--type-copy-13); word-break: keep-all; overflow-wrap: break-word; }
-.model-pick.is-off { cursor: default; }
-.model-pick.is-off .model-pick-name { color: var(--ink-mist); }
-.model-pick-action { margin-inline-start: auto; }
-.model-pick-fold > summary, .model-names > summary { color: var(--ink-mist); font: var(--type-label-13); cursor: pointer; transition: color var(--motion-fast) var(--ease-standard); }
-.model-pick-fold > summary:hover, .model-names > summary:hover { color: var(--ink-chalk); }
-.model-pick-fold { padding: var(--space-2) var(--space-2) 0; }
+.model-pick-way { color: var(--ink-mist); font: var(--type-copy-13); word-break: keep-all; overflow-wrap: break-word; }
+.model-names > summary { color: var(--ink-mist); font: var(--type-label-13); cursor: pointer; transition: color var(--motion-fast) var(--ease-standard); }
+.model-names > summary:hover { color: var(--ink-chalk); }
 .model-names { margin-block-start: var(--space-1); }
 .model-name-list { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); margin: var(--space-2) 0 0; padding: 0; list-style: none; color: var(--ink-mist); font: var(--type-copy-13); }
 .model-name-list > li { min-width: 0; overflow-wrap: anywhere; }
-.model-old { margin: 0; white-space: normal; }
 .model-verdict, .model-result { display: grid; gap: var(--space-1); min-width: 0; margin-block: var(--space-3) 0; }
 .model-verdict.is-ok, .model-result.is-ok { box-shadow: inset var(--space-1) 0 0 var(--signal-ready); }
 .model-result-sub { color: var(--ink-mist); font: var(--type-copy-13); word-break: keep-all; overflow-wrap: break-word; }

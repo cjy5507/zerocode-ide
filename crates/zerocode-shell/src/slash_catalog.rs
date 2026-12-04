@@ -596,9 +596,11 @@ fn captured_lines_in(
 /// The models `agent` can switch to: the list its own CLI gives where its
 /// row names one (`ModelSource::OwnList`, the lineup `summon_lineup` holds —
 /// t-125261), else zo's live catalog (`zo models --json`), filtered to the
-/// provider the agent drives, with withdrawn rows omitted and active
-/// generations ordered ahead of superseded ones. An own list is offered only
-/// where a pick from it reaches the CLI ([`takes_a_model`]). One source per
+/// provider the agent drives, with only what can be used now: no row its
+/// provider's list left out or does not name (`unlistedSince`, `listed:
+/// false`) and no older release of its line (`superseded`, t-148834). An
+/// own list is offered only where a pick from it reaches the CLI
+/// ([`takes_a_model`]). One source per
 /// agent, chosen by its row's value.
 pub fn agent_models(agent: &str, home: &Path) -> Vec<ModelRow> {
     use zerocode_core::capabilities::ModelSource;
@@ -645,9 +647,7 @@ fn band_rank(band: Option<&str>) -> u8 {
         Some("top") => 0,
         Some("second") => 1,
         Some("rest") => 2,
-        None => 3,
-        Some("superseded") => 4,
-        Some(_) => 3,
+        _ => 3,
     }
 }
 
@@ -694,9 +694,12 @@ fn agent_models_from(agent: &str, catalog: &serde_json::Value) -> Vec<ModelRow> 
         .iter()
         .enumerate()
         .filter_map(|(index, row)| {
+            let band = row.get("band").and_then(serde_json::Value::as_str);
             if row
                 .get("unlistedSince")
                 .is_some_and(|since| !since.is_null())
+                || row.get("listed") == Some(&serde_json::Value::Bool(false))
+                || band == Some("superseded")
             {
                 return None;
             }
@@ -705,7 +708,7 @@ fn agent_models_from(agent: &str, catalog: &serde_json::Value) -> Vec<ModelRow> 
             if wanted_provider.is_some_and(|wanted| wanted != row_provider) {
                 return None;
             }
-            let rank = band_rank(row.get("band").and_then(serde_json::Value::as_str));
+            let rank = band_rank(band);
             Some((
                 rank,
                 index,
@@ -1798,7 +1801,11 @@ mod tests {
                 .map(|row| row.id)
                 .collect()
         };
-        assert_eq!(ids("claude"), vec!["claude-opus-5"], "superseded and unlisted rows are omitted");
+        assert_eq!(
+            ids("claude"),
+            vec!["claude-opus-5"],
+            "superseded and unlisted rows are omitted"
+        );
         assert_eq!(ids("codex"), vec!["gpt-6-astra"]);
         assert_eq!(
             ids("antigravity"),

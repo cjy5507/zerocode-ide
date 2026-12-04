@@ -3790,12 +3790,17 @@ impl Ui {
         // live for this list, and the sources that have gone quiet for the
         // TTL are asked again for the next one (t-3054).
         crate::runtime_support::model_picker_opening();
-        let models = models::indexed_choices(&self.model);
+        let models = models::indexed_choices();
+        // A provider whose list has not answered offers no row yet (t-148834):
+        // the opening above asked it, and the next opening shows its answer.
+        let waiting = models::waiting_lists();
         if models.is_empty() {
-            self.note(
-                SystemLevel::Info,
-                "no model provider is connected — /model <alias> still switches directly",
-            );
+            let words = if waiting.is_empty() {
+                "no model provider is connected — /model <alias> still switches directly".to_string()
+            } else {
+                format!("the model list of {} is on its way — open /model again in a moment", waiting.join(", "))
+            };
+            self.note(SystemLevel::Info, &words);
             return;
         }
         let setup = ModelSetup {
@@ -3806,7 +3811,9 @@ impl Ui {
             chose_advisor: false,
             advisor: self.advisor_model.clone(),
         };
-        self.picker = Some(Box::new(ModelMenu::new(models, setup, &self.recent_models, self.helpers_available, self.width())));
+        self.picker = Some(Box::new(
+            ModelMenu::new(models, setup, &self.recent_models, self.helpers_available, self.width()).waiting_for(waiting),
+        ));
     }
 
     /// 고른 모델·effort 를 **화면에** 즉시 세운다 — codex
