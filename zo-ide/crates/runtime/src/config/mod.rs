@@ -2340,10 +2340,8 @@ fn collect_hook_lists(
         let Some(array) = entries.as_array() else {
             continue;
         };
-        let target = acc.entry(event.clone()).or_default();
-        for entry in array {
-            target.push(entry.clone());
-        }
+        // A group two layers both carry is one group: it runs once.
+        extend_unique(acc.entry(event.clone()).or_default(), array);
     }
 }
 
