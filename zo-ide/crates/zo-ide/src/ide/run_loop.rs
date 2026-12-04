@@ -1379,9 +1379,10 @@ async fn run_compaction<W: Write>(
                 }
                 command = events::next_command(turn_scaffold.ide) => match command {
                     Command::CancelTurn { .. } | Command::Close { .. } => turn_scaffold.cancel_turn(),
-                    Command::Steer { text } => turn_scaffold.hold_notice(text),
-                    // A window notice waits for the next turn (t-75726).
-                    Command::Notice { text } => turn_scaffold.hold_notice(text),
+                    // Both steer drafts and window notices wait for the next turn (t-75726).
+                    Command::Steer { text } | Command::Notice { text } => {
+                        turn_scaffold.hold_notice(text);
+                    }
                     Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
                     Command::AccountSwitch { label } => {
                         note(renderer, &crate::status_format::account_switch_notice(&label));

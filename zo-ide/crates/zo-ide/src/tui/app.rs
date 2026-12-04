@@ -6486,6 +6486,7 @@ impl App {
     /// 풀린 다음이라야 `println!` 이 codex 와 같은 바이트를 낸다.
     /// 마지막 값은 이번 실행에서 완성된 마지막 어시스턴트 답변이다 —
     /// `--last-message` 가 쓰는 것.
+    #[allow(clippy::too_many_lines)] // 한 화면 이벤트 select! 루프가 한 자리에.
     async fn drive(
         mut self,
     ) -> Result<(ExitReason, Option<SessionSummary>, String), Box<dyn std::error::Error>> {
@@ -7597,6 +7598,7 @@ impl App {
 
     /// Start a fresh chat while keeping the previous one resumable. `/clear`
     /// takes the same road after purging both the visible screen and scrollback.
+    #[allow(clippy::too_many_lines)] // 새 세션 옵션 조립과 상태·워처 재연결이 한 자리에.
     fn start_fresh_session(&mut self, name: Option<&str>, clear_terminal: bool) {
         let invocation = self.session().invocation.clone();
         let launch: LaunchFlags = self.session().launch_flags();
@@ -8440,6 +8442,7 @@ impl App {
     /// and the summary's characters, Esc (or the IDE's Stop) stops it and
     /// leaves the conversation as it was, and a line typed meanwhile waits to
     /// be taken up after it like one typed behind a turn.
+    #[allow(clippy::too_many_lines)] // `/compact` select! 루프와 종료 정리가 한 자리에.
     async fn compaction(&mut self, focus: Option<String>, events: &mut TerminalEvents) -> TurnOutcome {
         let mut session = self
             .session

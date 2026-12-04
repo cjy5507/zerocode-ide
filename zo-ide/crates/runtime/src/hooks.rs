@@ -370,7 +370,7 @@ impl HookRunner {
         self.agent_context = Some((agent_id.into(), agent_type.into()));
     }
 
-    /// Strip main-session-only hook events (Stop/TurnEnd, UserPromptSubmit,
+    /// Strip main-session-only hook events (Stop/TurnEnd, `UserPromptSubmit`,
     /// Session*, Task*) when running as a spawned pane or inline sub-agent.
     pub fn set_for_subagent(&mut self) {
         self.config = self.config.for_subagent();
@@ -881,7 +881,7 @@ fn parse_hook_output(stdout: &str) -> ParsedHookOutput {
     parsed
 }
 
-fn lifecycle_match_target<'a>(event: HookEvent, context: &'a Value) -> Option<&'a str> {
+fn lifecycle_match_target(event: HookEvent, context: &Value) -> Option<&str> {
     let key = match event {
         HookEvent::SubagentStart | HookEvent::SubagentStop => "agent_type",
         HookEvent::PreCompact | HookEvent::PostCompact => "trigger",

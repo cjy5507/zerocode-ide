@@ -2180,9 +2180,7 @@ fn wait_with_cadence(
             // again, and one that has not appeared yet is looked for now and
             // then.
             let retry_due = channel_tried_at.is_none_or(|at| now.duration_since(at) >= cadence.pane_ask_bare);
-            if (ran >= cadence.hold_after || woken.directory)
-                && (woken.directory || (!watch.holds_channel() && retry_due))
-            {
+            if woken.directory || (ran >= cadence.hold_after && !watch.holds_channel() && retry_due) {
                 channel_tried_at = Some(now);
                 if let Some(addr) = child_watch::channel_address(&directory.join(CHANNEL_FILE)) {
                     if watch.hold_channel(addr) {

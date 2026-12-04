@@ -354,7 +354,6 @@ fn parse_hook_matcher_group(
             {
                 // Skip non-command Claude Code hook types (`prompt`, `http`, `agent`)
                 // gracefully rather than failing the whole settings load.
-                continue;
             } else {
                 return Err(ConfigError::Parse(format!(
                     "{context}: field {key} hook entry must have a string \"command\""

@@ -482,7 +482,7 @@ where
     }
 
     /// Apply sub-agent hook isolation (strips main-agent-only events such as
-    /// Stop/TurnEnd, UserPromptSubmit, SessionStart/End, Task*), set
+    /// Stop/TurnEnd, `UserPromptSubmit`, SessionStart/End, Task*), set
     /// `agent_id`/`agent_type`, and disable Stop-loop continuation.
     pub fn configure_subagent_hooks(
         &mut self,

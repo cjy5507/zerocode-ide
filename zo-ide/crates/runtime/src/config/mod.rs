@@ -2354,9 +2354,8 @@ fn apply_cumulative_hooks(
     if hooks_by_event.is_empty() {
         return;
     }
-    let hooks_obj = match merged.get_mut("hooks") {
-        Some(JsonValue::Object(obj)) => obj,
-        _ => return,
+    let Some(JsonValue::Object(hooks_obj)) = merged.get_mut("hooks") else {
+        return;
     };
     for (event, entries) in hooks_by_event {
         hooks_obj.insert(event, JsonValue::Array(entries));
