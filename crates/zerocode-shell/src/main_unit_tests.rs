@@ -8132,8 +8132,8 @@ fn the_status_bar_record_is_the_persons_and_the_login_decides_only_the_rest() {
         "the window's load does not ask this machine's login"
     );
     assert!(
-        backend.contains("&[(\"antigravity\", google_login::on_this_machine)]"),
-        "the Antigravity gauge's login is not the Google login the card makes"
+        backend.contains("const STATUS_BAR_LOGINS: &[(&str, LoginOnFile)] = &[];"),
+        "the status bar still gates defaults by a shared Google login"
     );
     let setter = block_after(backend, "fn set_status_bar_item(");
     assert!(
@@ -8197,6 +8197,11 @@ fn a_refusal_on_file_is_not_held_by_a_new_process() {
         seeded_antigravity_usage(&on_file("refused")),
         None,
         "the old build's refusal held the new process's gauge"
+    );
+    assert_eq!(
+        seeded_antigravity_usage(&on_file("disabled")),
+        None,
+        "a disabled snapshot should not seed over an enabled setting"
     );
     for status in ["ok", "no_project", "signed_out", "error"] {
         assert_eq!(

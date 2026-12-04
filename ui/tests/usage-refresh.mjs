@@ -444,8 +444,8 @@ export async function testUsageGoogleLogin(browser, origin, standBackend, ok) {
     askEveryProviderUsage();
     await frames();
     const switchedOff = { ...look(), asks: asked.count };
-    // No Google login on this machine: the backend's answer, word for word.
-    const sentence = "Google 로그인 필요 — 설정 > AI 제공자 계정";
+    // No agy login on this machine: the backend's answer, word for word.
+    const sentence = "Antigravity 로그인 필요 — 설정 > AI 제공자 계정";
     answer = { ...reading, session: null, buckets: null, status: "signed_out", error: sentence };
     toggle.click();
     await refreshProviderUsage(usageProvider("antigravity"), false);
@@ -453,7 +453,7 @@ export async function testUsageGoogleLogin(browser, origin, standBackend, ok) {
     const noLogin = {
       ...look(),
       sentence,
-      expected: t("usage.signedOutOf", "{{provider}} 로그인 필요", { provider: "Google" }),
+      expected: t("usage.signedOutOf", "{{provider}} 로그인 필요", { provider: "Antigravity" }),
     };
     // Google named no project for the login and none could be read (t-72144):
     // the backend's answer as it lands, its sentence synthetic.

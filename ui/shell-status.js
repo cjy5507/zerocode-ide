@@ -1070,13 +1070,7 @@ const USAGE_PROVIDERS = [
       antigravityUsage = usage;
       antigravityFetching = fetching;
     },
-    // 이제 갈 길이 있다: 이 로그인을 만드는 카드가 그 화면에 있다. 없던
-    // 동안 세그먼트는 「Antigravity 로그인 필요」라고만 말하고 사람을
-    // 터미널의 `zo login google` 로 보냈다.
     signIn: () => showProviderAccounts(),
-    // 이 게이지가 읽는 로그인은 Google의 것이다 — 그 카드도 「Google」이다. 로그인이
-    // 없을 때 막대의 낱말은 빠진 로그인을 부른다(t-70039).
-    login: "Google",
     alwaysShown: false,
   },
   // Kimi reads a credentials file the CLI owns and never writes it back
@@ -1306,6 +1300,7 @@ function paintProviderSegment(provider) {
   // Claude's figure says whose it is: the default account's short id before
   // it, whatever the figure says now (t-46106).
   if (provider.id === "claude" && typeof paintClaudeBarAccount === "function") paintClaudeBarAccount();
+  if (provider.id === "antigravity" && typeof paintAntigravityBarAccount === "function") paintAntigravityBarAccount();
   const { usage, fetching } = provider.read();
   const state = usageRosterState(usage, fetching, providerSections(usage));
   const signedOut = state.kind === "sign-in";
@@ -1321,7 +1316,8 @@ function paintProviderSegment(provider) {
   // wear its triangle, not flap off the bar.
   segment.hidden =
     !statusBarItemEnabled(provider.id) ||
-    (!provider.alwaysShown && ((!usage && !fetching) || usage?.status === "unavailable"));
+    (!provider.alwaysShown &&
+      ((!usage && !fetching) || usage?.status === "unavailable" || usage?.status === "disabled"));
   el(`${provider.prefix}-bar`).hidden = state.kind !== "usage" || statusBarUsageMode === "compact";
   // 숫자가 없어도 낱말은 있다: 수치가 서는 그 자리에 낱말이 선다 — 읽는 중이거나
   // 아직 아무 것도 읽지 않은 조각(「···」 글리프 하나는 「표시가 안 된다」로
@@ -1398,7 +1394,7 @@ function paintProviderSegment(provider) {
   segment.dataset.tip = provider.id === "antigravity"
     ? t(
       "usage.antigravityTip",
-      "zo와 창이 함께 쓰는 Google 로그인(credentials.json)으로 읽습니다 — 터미널의 agy는 다른 계정일 수 있습니다.",
+      "현재 활성 Antigravity(agy) 계정의 사용량을 agy CLI로 읽습니다.",
     )
     : t("usage.title", "플랜 사용량");
 }
@@ -1520,6 +1516,7 @@ function paintUsageUpdated(node, usage) {
  * 필요가 없고, 원본이 관리하던 그 위험(살아 있는 세션에 로그인을 권하는 일)이
  * 우리에게는 **구조적으로 없다**. */
 const USAGE_ROSTER_UNAVAILABLE = "unavailable";
+const USAGE_ROSTER_DISABLED = "disabled";
 const USAGE_ROSTER_ERROR = "error";
 
 function usageRosterState(usage, fetching, sections) {
@@ -1528,6 +1525,9 @@ function usageRosterState(usage, fetching, sections) {
   if (fetching || usage == null) return { kind: "loading", says: t("usage.loading", "확인 중…") };
   if (usage.status === USAGE_SIGNED_OUT) {
     return { kind: "sign-in", says: t("usage.notSignedIn", "로그인되어 있지 않습니다") };
+  }
+  if (usage.status === USAGE_ROSTER_DISABLED) {
+    return { kind: "disabled", says: t("usage.antigravityDisabled", "기본 꺼짐") };
   }
   // 오류는 **마지막 조회에 대한 사실**이라 그 문장을 그대로 보여 준다.
   if (usage.status === USAGE_ROSTER_ERROR || usage.error) {
@@ -1704,6 +1704,23 @@ function usageRosterRow(provider) {
     enter.textContent = offer;
     enter.addEventListener("click", () => signIn());
     row.appendChild(enter);
+  }
+  if (provider.id === "antigravity" && typeof requestAntigravityUsageToggle === "function") {
+    if (state.kind === "disabled") {
+      const enable = document.createElement("button");
+      enable.className = "usage-roster-signin";
+      enable.type = "button";
+      enable.textContent = t("usage.antigravityEnable", "사용량 켜기…");
+      enable.addEventListener("click", () => void requestAntigravityUsageToggle(true));
+      row.appendChild(enable);
+    } else if (typeof antigravityUsageEnabled === "boolean" && antigravityUsageEnabled) {
+      const disable = document.createElement("button");
+      disable.className = "usage-roster-signin";
+      disable.type = "button";
+      disable.textContent = t("usage.antigravityDisable", "사용량 끄기");
+      disable.addEventListener("click", () => void requestAntigravityUsageToggle(false));
+      row.appendChild(disable);
+    }
   }
 
   // 상세 모드의 두 번째 줄은 좁은 로스터용 지표다. 전체 폭의 설정 막대를 그대로

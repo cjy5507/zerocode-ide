@@ -438,6 +438,8 @@ const RUST_DEFAULT_DOCUMENT_JSON = String.raw`{
   "agent_teams_mode": "panes",
   "claude_remote_control": "mine",
   "claude_autoswitch_mode": "ask",
+  "antigravity_usage_enabled": false,
+  "antigravity_autoswitch_mode": "ask",
   "harness": {
     "gate": { "mode": "notify", "task_usd": null, "day_usd": null },
     "launches": { "concurrent": 4, "per_hour": 300, "per_day": 2000 },
@@ -859,7 +861,7 @@ const SETTINGS_MUTATION_COMMANDS = new Set([
   "set_notification_preference", "set_finish_notification_mode", "set_browser_home_page", "set_browser_search_engine",
   "patch_browser_link_routing", "patch_browser_user_agents", "set_browser_restore_tabs", "set_browser_default_zoom", "set_browser_open_tabs",
   "set_terminal_opacity",
-  "set_window_blur", "set_agent_teams_mode", "set_claude_remote_control", "set_claude_autoswitch_mode", "set_harness_settings", "set_default_agent",
+  "set_window_blur", "set_agent_teams_mode", "set_claude_remote_control", "set_claude_autoswitch_mode", "set_antigravity_usage_enabled", "set_antigravity_autoswitch_mode", "set_harness_settings", "set_default_agent",
   "set_shortcut_visibility", "set_task_source_visibility", "set_keybinding",
   "set_diff_side_by_side", "set_conversation_timeline_view", "set_agent_pane_first_view", "set_new_chat_engine", "set_confirm_close_pinned",
   "set_computer_live_reflex", "set_computer_generator_road", "set_computer_input_policy", "set_computer_share_required", "set_emulator_real_phone",
@@ -1807,6 +1809,15 @@ class StatefulBackend {
         this.settings.claude_autoswitch_mode = args.mode;
         keys = ["claude_autoswitch_mode"];
         break;
+      case "set_antigravity_usage_enabled":
+        this.settings.antigravity_usage_enabled = args.enabled === true;
+        keys = ["antigravity_usage_enabled"];
+        break;
+      case "set_antigravity_autoswitch_mode":
+        if (!["off", "ask", "auto"].includes(args.mode)) throw new Error(`${args.mode}는 이 창이 아는 자동 전환 낱말이 아닙니다 (off|ask|auto)`);
+        this.settings.antigravity_autoswitch_mode = args.mode;
+        keys = ["antigravity_autoswitch_mode"];
+        break;
       case "set_harness_settings": {
         // The Rust contract (`HarnessSettings::parse`): a launch ceiling is a whole
         // number of launches or blank — anything else refuses the save, so a typo
@@ -2675,6 +2686,140 @@ class StatefulBackend {
       case "verify_claude_accounts": return [];
       case "verify_codex_accounts": return [];
       case "codex_account_list": return { accounts: [], can_add: true };
+      case "antigravity_accounts":
+        return clone(this.antigravityAccounts ?? {
+          isolation: "native_slot_swap",
+          accounts: [],
+          active: null,
+          current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
+          can_add: true,
+          usage_enabled: this.settings.antigravity_usage_enabled === true,
+          autoswitch_mode: this.settings.antigravity_autoswitch_mode ?? "ask",
+          vault_error: null,
+        });
+      case "antigravity_account_usage":
+        return clone(this.antigravityAccountUsage ?? {
+          accounts: (this.antigravityAccounts?.accounts ?? []).map((row) => ({
+            id: row.id,
+            active: row.id === this.antigravityAccounts?.active,
+            usage: null,
+            fetching: false,
+          })),
+          plan: {
+            mode: this.settings.antigravity_autoswitch_mode ?? "ask",
+            active: this.antigravityAccounts?.active ?? null,
+            decision: { kind: "stay", why: "only_one" },
+            fitness: [],
+            next: null,
+            last_switch_ms: null,
+            cooldown_until_ms: null,
+            picked_at_ms: null,
+            token: "",
+            now_ms: Date.now(),
+          },
+          fetching: false,
+          usage_enabled: this.settings.antigravity_usage_enabled === true,
+        });
+      case "antigravity_read_current_account":
+        return clone(this.antigravityAccounts ?? {
+          isolation: "native_slot_swap",
+          accounts: [],
+          active: null,
+          current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
+          can_add: true,
+          usage_enabled: this.settings.antigravity_usage_enabled === true,
+          autoswitch_mode: this.settings.antigravity_autoswitch_mode ?? "ask",
+          vault_error: null,
+        });
+      case "antigravity_save_current_account": {
+        const held = this.antigravityAccounts ?? {
+          isolation: "native_slot_swap",
+          accounts: [],
+          active: null,
+          current: { signed_in: true, unread: false, email: "ag-first@example.com", account_id: "ag-first", saved: false },
+          can_add: true,
+        };
+        const savedRow = {
+          id: held.current?.account_id ?? `ag-${(held.accounts?.length ?? 0) + 1}`,
+          email: held.current?.email ?? "ag-first@example.com",
+          label: "Personal",
+          provider_account_id: "sub-ag-1",
+          signed_in: true,
+          active: true,
+          created_at: 1_700_000_000_000,
+          updated_at: 1_700_000_000_000,
+        };
+        const accounts = [
+          ...(held.accounts ?? []).filter((r) => r.id !== savedRow.id).map((r) => ({ ...r, active: false })),
+          savedRow,
+        ];
+        this.antigravityAccounts = {
+          ...held,
+          accounts,
+          active: savedRow.id,
+          current: { ...held.current, signed_in: true, saved: true, account_id: savedRow.id, email: savedRow.email },
+          usage_enabled: this.settings.antigravity_usage_enabled === true,
+          autoswitch_mode: this.settings.antigravity_autoswitch_mode ?? "ask",
+        };
+        return clone(this.antigravityAccounts);
+      }
+      case "select_antigravity_account": {
+        const held = this.antigravityAccounts ?? { isolation: "native_slot_swap", accounts: [], can_add: true };
+        const accounts = (held.accounts ?? []).map((row) => ({ ...row, active: row.id === args.id }));
+        const chosen = accounts.find((row) => row.id === args.id);
+        this.antigravityAccounts = {
+          ...held,
+          accounts,
+          active: args.id,
+          current: chosen
+            ? { signed_in: true, unread: false, email: chosen.email, account_id: chosen.id, saved: true }
+            : (held.current ?? { signed_in: false, unread: false, email: null, account_id: null, saved: false }),
+          usage_enabled: this.settings.antigravity_usage_enabled === true,
+          autoswitch_mode: this.settings.antigravity_autoswitch_mode ?? "ask",
+        };
+        return clone(this.antigravityAccounts);
+      }
+      case "remove_antigravity_account": {
+        const held = this.antigravityAccounts ?? { isolation: "native_slot_swap", accounts: [], can_add: true };
+        const accounts = (held.accounts ?? []).filter((row) => row.id !== args.id);
+        const active = held.active === args.id ? (accounts[0]?.id ?? null) : held.active;
+        this.antigravityAccounts = {
+          ...held,
+          accounts: accounts.map((row) => ({ ...row, active: row.id === active })),
+          active,
+          usage_enabled: this.settings.antigravity_usage_enabled === true,
+          autoswitch_mode: this.settings.antigravity_autoswitch_mode ?? "ask",
+        };
+        return clone(this.antigravityAccounts);
+      }
+      case "antigravity_login_status": return clone(this.antigravityLogin ?? { phase: "idle" });
+      case "antigravity_login_start":
+        this.antigravityLogin = { phase: "waiting", flow_id: "ag-flow-1", url: "https://accounts.google.com/o/oauth2/v2/auth?ag=1" };
+        return clone(this.antigravityLogin);
+      case "antigravity_login_complete":
+        this.antigravityLogin = { phase: "signed_in", flow_id: args.flowId };
+        return clone(this.antigravityLogin);
+      case "antigravity_login_cancel":
+        this.antigravityLogin = { phase: "cancelled" };
+        return clone(this.antigravityLogin);
+      case "apply_antigravity_account_switch":
+        return clone(this.antigravityAccountUsage ?? {
+          accounts: [],
+          plan: {
+            mode: this.settings.antigravity_autoswitch_mode ?? "ask",
+            active: this.antigravityAccounts?.active ?? null,
+            decision: { kind: "stay", why: "only_one" },
+            fitness: [],
+            next: null,
+            last_switch_ms: null,
+            cooldown_until_ms: null,
+            picked_at_ms: null,
+            token: "",
+            now_ms: Date.now(),
+          },
+          fetching: false,
+          usage_enabled: this.settings.antigravity_usage_enabled === true,
+        });
       case "cli_login_list": {
         // What the read found as it began: a read held in flight answers the
         // table as it stood then, however the table moved while it was out —
@@ -7042,7 +7187,7 @@ await test("provider marks share requests, keep offline initials, and leave unch
     favicon_domain: i === 0 ? "SHARED.TEST" : i === 1 ? "shared.test" : `cli-${i}.test`,
   }));
   backend.cliLogins = { rows };
-  backend.iconFixtures = new Map([["shared.test", png], ["google.com", png], ["cli-119.test", png], ["cli-3.test", "data:image/png;base64,iVBORw0KGgo="]]);
+  backend.iconFixtures = new Map([["shared.test", png], ["antigravity.google", png], ["google.com", png], ["cli-119.test", png], ["cli-3.test", "data:image/png;base64,iVBORw0KGgo="]]);
   const iconCalls = (domain) => backend.calls.filter(c =>
     c.window_id === id && c.command === "agent_icon" && c.args.domain === domain).length;
   try {
@@ -7053,14 +7198,14 @@ await test("provider marks share requests, keep offline initials, and leave unch
     await list.last().waitFor({ state: "attached" });
     assertEqual(await list.count(), rows.length, "not all providers painted");
     const heading = page.locator('[data-pane="provider-accounts"] h3').filter({ has: page.locator(".agent-ico") });
-    assertEqual(await heading.count(), 3, "missing provider heading marks");
-    for (const [i, provider] of ["Claude", "Codex", "Google"].entries()) {
+    assertEqual(await heading.count(), 4, "missing provider heading marks");
+    for (const [i, provider] of ["Claude", "Codex", "Antigravity", "Google"].entries()) {
       const title = heading.nth(i);
       assert(await title.getByText(new RegExp(provider)).count(), `${provider} lost its visible name`);
       await title.scrollIntoViewIfNeeded();
       await title.locator("img").evaluate(image => image.decode());
       const src = await title.locator("img").getAttribute("src");
-      assertEqual(src, i === 2 ? png : `marks/${provider.toLowerCase()}.svg`, `${provider} got the wrong mark`);
+      assertEqual(src, i >= 2 ? png : `marks/${provider.toLowerCase()}.svg`, `${provider} got the wrong mark`);
       assertEqual(await title.locator(".agent-ico").getAttribute("aria-hidden"), "true", "decorative mark repeats the heading");
     }
     await list.first().scrollIntoViewIfNeeded();
@@ -7117,7 +7262,7 @@ await test("provider marks share requests, keep offline initials, and leave unch
     const before = backend.calls.length;
     await page.evaluate(() => { setSettingsOpen(false); setSettingsOpen(true); });
     await renderSettled(page);
-    for (const cmd of ["claude_accounts", "codex_account_list", "google_account", "cli_login_list"]) {
+    for (const cmd of ["claude_accounts", "codex_account_list", "antigravity_accounts", "google_account", "cli_login_list"]) {
       assertEqual(backend.calls.slice(before).filter(c => c.window_id === id && c.command === cmd).length, 1, `${cmd} reads per reopen`);
     }
     return `${rows.length} CLI providers, one IPC per visible domain, stable rows on repeat paint`;
@@ -7158,12 +7303,12 @@ await test("the provider accounts pane carries a Google card whose login the win
     about: document.querySelector('[data-i18n="settings.googleAccount.about"]')?.textContent ?? "",
     note: document.getElementById("google-account-note")?.textContent ?? "",
     differs: t("settings.googleAccount.agyDiffers", "터미널의 agy는 자기 로그인을 따로 가지므로 다른 계정일 수 있습니다."),
-    shared: t("settings.googleAccount.about", "zo와 창이 함께 쓰는 Google 로그인(credentials.json)입니다."),
-    gauge: t("usage.antigravityTip", "zo와 창이 함께 쓰는 Google 로그인(credentials.json)으로 읽습니다 — 터미널의 agy는 다른 계정일 수 있습니다."),
+    shared: t("settings.googleAccount.about", "zo 내장 에이전트용 Google 로그인(credentials.json)입니다."),
+    gauge: t("usage.antigravityTip", "현재 활성 Antigravity(agy) 계정의 사용량을 agy CLI로 읽습니다."),
   }));
   assertEqual(loginWords.about.trim(), loginWords.shared, "the Google card does not say whose login it shows");
   assert(loginWords.note.includes(loginWords.differs), "the Google card does not say agy may use another login");
-  assert(loginWords.gauge.includes("credentials.json"), "the Antigravity gauge tip does not name its login");
+  assert(loginWords.gauge.includes("agy CLI"), "the Antigravity gauge tip does not describe agy CLI");
   // There is one Google login per machine, so there is nothing to choose —
   // and a pressed-state control here would be a radio with one option.
   assertEqual(
@@ -7193,9 +7338,6 @@ await test("the provider accounts pane carries a Google card whose login the win
   await backend.waitForCall("A", "google_login_start", signingIn);
   const consentOpened = await backend.waitForCall("A", "open_url", signingIn);
   await backend.waitForCall("A", "google_login_finish", signingIn);
-  // The forced Antigravity re-read is what keeps the status bar from standing
-  // under a fresh login saying 「Google 로그인 필요」.
-  await backend.waitForCall("A", "antigravity_usage", signingIn);
   await renderSettled(pageA);
   assertEqual(
     consentOpened.args.url,
@@ -18872,10 +19014,10 @@ await test("the Jev page is named for the decisions it shows — the tab, the ti
   return JSON.stringify(seen);
 });
 
-/* The Google card names what uses the sign-in: zo, and the Antigravity gauge that reads the same login.
- * Its signed-out line and its hint name both, in every language. */
+/* The Google card now serves zo's built-in agent only, and explicitly notes
+ * that terminal agy keeps its own separate sign-in — in every language. */
 await test("the Google card names zo and the gauge as the sign-in's users — in every language", async () => {
-  const gauge = /게이지|gauge|ゲージ|用量条|medidor/i;
+  const agy = /\bagy\b/;
   const seen = {};
   try {
     for (const locale of SETTINGS_QUALITY_SPEC.locales) {
@@ -18892,8 +19034,8 @@ await test("the Google card names zo and the gauge as the sign-in's users — in
         }
       });
       seen[locale] = words;
-      assert(typeof words.none === "string" && words.none.includes("zo") && gauge.test(words.none), `${locale}: the signed-out line names zo and the gauge`, words);
-      assert(typeof words.hint === "string" && words.hint.includes("zo") && gauge.test(words.hint), `${locale}: the hint names zo and the gauge`, words);
+      assert(typeof words.none === "string" && words.none.includes("zo"), `${locale}: the signed-out line names zo`, words);
+      assert(typeof words.hint === "string" && words.hint.includes("zo") && agy.test(words.hint), `${locale}: the hint names zo and agy`, words);
     }
   } finally {
     backend.settings.locale = "ko";
@@ -19482,6 +19624,121 @@ await test("settings search finds models and API connections that arrive after a
     backend.zoSettings.providers = savedProviders;
     backend.keychain.delete("dev.zerocode.router.ZEROCODE_ROUTER_LATEARRIVALKEY_KEY");
     await pageA.fill("#settings-search", "");
+  }
+});
+
+await test("Antigravity opt-in modal gates enabling usage reading and turns off cleanly", async () => {
+  await openSettings(pageA, "provider-accounts");
+  const toggle = pageA.locator("#antigravity-usage-enabled");
+  assertEqual(await toggle.isChecked(), false, "Antigravity usage should start disabled");
+
+  // Checking ON must show askConfirm; cancelling must keep it off with zero IPC call.
+  const denyStart = backend.calls.length;
+  await toggle.click();
+  await pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden, undefined, { timeout: UI_TIMEOUT });
+  await pageA.click("#ask-no");
+  await renderSettled(pageA);
+  assertEqual(await toggle.isChecked(), false, "cancelling opt-in left toggle checked");
+  assertEqual(
+    backend.calls.slice(denyStart).filter((c) => c.command === "set_antigravity_usage_enabled").length,
+    0,
+    "cancelling opt-in sent set_antigravity_usage_enabled",
+  );
+
+  // Confirming ON must commit antigravity_usage_enabled: true and query antigravity_usage.
+  const enableStart = backend.calls.length;
+  await toggle.click();
+  await pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden, undefined, { timeout: UI_TIMEOUT });
+  await pageA.click("#ask-yes");
+  const enabledCall = await backend.waitForCall("A", "set_antigravity_usage_enabled", enableStart);
+  assertEqual(enabledCall.args, { enabled: true }, "confirming opt-in did not send enabled: true");
+  await backend.waitForCall("A", "antigravity_usage", enableStart);
+  assertEqual(await toggle.isChecked(), true, "confirming opt-in did not keep toggle checked");
+
+  // Turning OFF commits directly without modal.
+  const offStart = backend.calls.length;
+  await toggle.click();
+  const disabledCall = await backend.waitForCall("A", "set_antigravity_usage_enabled", offStart);
+  assertEqual(disabledCall.args, { enabled: false }, "disabling opt-in did not send enabled: false");
+  assertEqual(await toggle.isChecked(), false, "disabling opt-in left toggle checked");
+  return "opt-in cancel blocked write, accept enabled usage, disable wrote false";
+});
+
+await test("Antigravity multi-profile list supports saving, switching, updating bar chip, and removing", async () => {
+  const previousAccounts = backend.antigravityAccounts;
+  try {
+    backend.antigravityAccounts = {
+      isolation: "native_slot_swap",
+      accounts: [
+        {
+          id: "ag-alpha-1111",
+          email: "alpha@example.com",
+          label: "Alpha",
+          provider_account_id: "sub-alpha",
+          signed_in: true,
+          active: true,
+          created_at: 1_700_000_000_000,
+          updated_at: 1_700_000_000_000,
+        },
+        {
+          id: "ag-beta-2222",
+          email: "beta@example.com",
+          label: "Beta",
+          provider_account_id: "sub-beta",
+          signed_in: true,
+          active: false,
+          created_at: 1_700_000_001_000,
+          updated_at: 1_700_000_001_000,
+        },
+      ],
+      active: "ag-alpha-1111",
+      current: {
+        signed_in: true,
+        unread: false,
+        email: "alpha@example.com",
+        account_id: "ag-alpha-1111",
+        saved: true,
+      },
+      can_add: true,
+      usage_enabled: true,
+      autoswitch_mode: "ask",
+      vault_error: null,
+    };
+    await backend.externalPatch({ antigravity_usage_enabled: true }, ["antigravity_usage_enabled"]);
+    await openSettings(pageA, "general");
+    const fetchStart = backend.calls.length;
+    await openSettings(pageA, "provider-accounts");
+    await backend.waitForCall("A", "antigravity_accounts", fetchStart);
+    await renderSettled(pageA);
+    assertEqual(await pageA.locator("#antigravity-account-list .account-row").count(), 2, "two profiles should render");
+
+    const switchStart = backend.calls.length;
+    await pageA.locator("#antigravity-account-list .account-row").nth(1).locator(".account-pick").click();
+    const picked = await backend.waitForCall("A", "select_antigravity_account", switchStart);
+    assertEqual(picked.args, { id: "ag-beta-2222" }, "selecting second profile sent wrong id");
+    await renderSettled(pageA);
+    assertEqual(
+      await pageA.evaluate(() => ({
+        secondPressed: document.querySelectorAll("#antigravity-account-list .account-pick")[1]?.getAttribute("aria-pressed"),
+        chip: document.getElementById("sb-antigravity-account")?.textContent,
+        chipHidden: document.getElementById("sb-antigravity-account")?.hidden,
+      })),
+      { secondPressed: "true", chip: "a…2222", chipHidden: false },
+      "selecting second profile did not update active state and bar chip",
+    );
+
+    const dropStart = backend.calls.length;
+    await pageA.locator("#antigravity-account-list .account-row").nth(1).locator(".account-drop").click();
+    await pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden, undefined, { timeout: UI_TIMEOUT });
+    await pageA.click("#ask-yes");
+    const removed = await backend.waitForCall("A", "remove_antigravity_account", dropStart);
+    assertEqual(removed.args, { id: "ag-beta-2222" }, "removing profile sent wrong id");
+    await renderSettled(pageA);
+    assertEqual(await pageA.locator("#antigravity-account-list .account-row").count(), 1, "removing profile did not drop row");
+    return "listed 2 profiles, switched active + chip, confirmed and removed profile";
+  } finally {
+    backend.antigravityAccounts = previousAccounts;
+    await backend.externalPatch({ antigravity_usage_enabled: false }, ["antigravity_usage_enabled"]);
   }
 });
 

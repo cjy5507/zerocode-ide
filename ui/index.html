@@ -4518,6 +4518,67 @@
         <div class="agent-list" id="codex-account-list"></div>
         <p class="settings-hint" id="codex-account-note"></p>
 
+        <!-- Antigravity (`agy`) uses a single machine-wide credential slot, so
+             multi-profile switching vaults each profile's OAuth payload in the
+             OS keyring and swaps the native slot when switching accounts. -->
+        <div class="settings-subhead settings-subhead--acts">
+          <div>
+            <h3 class="settings-subhead-title provider-heading" data-provider="antigravity" data-favicon-domain="antigravity.google">
+              <span data-i18n="settings.antigravityAccounts.title">Antigravity 계정</span>
+              <span class="settings-badge" id="antigravity-account-count"></span>
+            </h3>
+            <p class="settings-subhead-desc" data-i18n="settings.antigravityAccounts.about">
+              agy CLI는 기기의 단일 자격 증명 슬롯을 쓰므로, 저장한 프로필을 전환하면 그 슬롯이 선택한 계정으로 바뀝니다.
+            </p>
+          </div>
+          <div class="settings-action-row">
+            <button class="btn" id="antigravity-account-save" type="button" data-i18n="settings.antigravityAccounts.saveCurrent">현재 계정 저장</button>
+            <button class="btn" id="antigravity-account-add" type="button" data-i18n="settings.antigravityAccounts.add">계정 추가</button>
+          </div>
+        </div>
+        <div class="antigravity-login-panel" id="antigravity-login-panel" hidden>
+          <p class="settings-row-desc" id="antigravity-login-status" role="status" aria-live="polite"></p>
+          <div class="settings-action-row">
+            <button class="btn" id="antigravity-login-open" type="button" hidden data-i18n="settings.antigravityAccounts.openLoginUrl">로그인 페이지 열기</button>
+            <button class="btn" id="antigravity-login-cancel" type="button" data-i18n="settings.antigravityAccounts.cancelLogin">취소</button>
+          </div>
+          <div class="antigravity-login-submit-row">
+            <input type="text" class="settings-input settings-input--mono" id="antigravity-login-code"
+                   autocomplete="off" spellcheck="false"
+                   data-i18n-placeholder="settings.antigravityAccounts.codePlaceholder"
+                   placeholder="Google 로그인 후 받은 인증 코드 또는 URL을 붙여넣으세요" />
+            <button class="btn btn--primary" id="antigravity-login-submit" type="button" data-i18n="settings.antigravityAccounts.submitCode">완료</button>
+          </div>
+        </div>
+        <div class="agent-list" id="antigravity-account-list"></div>
+        <p class="settings-hint" id="antigravity-account-note"></p>
+        <div class="settings-grid">
+          <label class="settings-field">
+            <span class="settings-label" data-i18n="settings.accounts.autoSwitch">한도 앞에서 계정 자동 전환</span>
+            <select class="settings-input" id="antigravity-autoswitch">
+              <option value="off" data-i18n="settings.accounts.autoSwitchOff">끔</option>
+              <option value="ask" data-i18n="settings.accounts.autoSwitchAsk">물어보기</option>
+              <option value="auto" data-i18n="settings.accounts.autoSwitchAuto">자동</option>
+            </select>
+          </label>
+        </div>
+        <p class="settings-hint" data-i18n="settings.antigravityAccounts.autoSwitchHint">활성 계정의 최근 사용량과 저장된 계정의 마지막 기록을 비교해 새 agy 실행 전 기본 계정을 바꿉니다. 비활성 계정은 전환 전까지 백그라운드에서 키체인을 바꾸지 않습니다.</p>
+        <p class="settings-hint account-switch-note" id="antigravity-switch-note" hidden>
+          <span id="antigravity-switch-said"></span>
+          <button class="btn" id="antigravity-switch-now" type="button" data-i18n="settings.accounts.switchNow">지금 바꾸기</button>
+        </p>
+        <div class="settings-option-row settings-option-row--copy">
+          <label class="settings-check" for="antigravity-usage-enabled">
+            <input type="checkbox" id="antigravity-usage-enabled" />
+            <span>
+              <span class="settings-label" data-i18n="settings.antigravityAccounts.usageEnabled">Antigravity(agy) 사용량 읽기</span>
+              <span class="settings-row-desc" data-i18n="settings.antigravityAccounts.usageEnabledHint">
+                설치된 agy CLI로 현재 활성 계정의 사용량을 읽습니다. 기본은 꺼져 있으며 켜면 로컬 agy 호출이 발생합니다.
+              </span>
+            </span>
+          </label>
+        </div>
+
         <!-- And Google, which has no CLI of its own on this machine: zo signs
              in with `zo login google` and the Antigravity gauge reads the same
              file, so this window runs the OAuth flow ITSELF
@@ -4530,7 +4591,7 @@
             <span data-i18n="settings.googleAccount.title">Google 계정</span>
           </h3>
           <p class="settings-subhead-desc" data-i18n="settings.googleAccount.about">
-            zo와 창이 함께 쓰는 Google 로그인(credentials.json)입니다.
+            zo 내장 에이전트용 Google 로그인(credentials.json)입니다.
           </p>
         </div>
         <div class="agent-list" id="google-account-list"></div>
@@ -7743,7 +7804,7 @@
             <span>
               <span class="settings-label" data-i18n="settings.statusBar.antigravity">Antigravity 사용량</span>
               <span class="settings-row-desc" data-i18n="settings.statusBar.antigravityHint">
-                zo의 Google 로그인으로 Antigravity 모델별 쿼터를 표시합니다.
+                활성 agy CLI 계정의 Antigravity 사용량을 표시합니다(계정 설정에서 사용량 읽기를 켠 경우).
               </span>
             </span>
           </label>
@@ -8421,9 +8482,10 @@
         <span class="sb-figure sb-claude-pct" id="sb-codex-pct" hidden></span>
         <svg class="icon sb-claude-warn" id="sb-codex-warn" hidden aria-hidden="true"><use href="#i-alert"></use></svg>
       </span>
-      <!-- Antigravity reads the Google login saved by zo. -->
+      <!-- Antigravity reads usage through the installed agy CLI when opted in. -->
       <span class="sb-claude" id="sb-antigravity" hidden>
         <span class="sb-claude-ico" id="sb-antigravity-ico"></span>
+        <span class="sb-figure sb-claude-account" id="sb-antigravity-account" hidden></span>
         <span class="sb-usage-bar" id="sb-antigravity-bar" aria-hidden="true" hidden></span>
         <span class="sb-figure sb-claude-pct" id="sb-antigravity-pct" hidden></span>
         <svg class="icon sb-claude-warn" id="sb-antigravity-warn" hidden aria-hidden="true"><use href="#i-alert"></use></svg>

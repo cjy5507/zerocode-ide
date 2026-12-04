@@ -27333,25 +27333,28 @@ mod tests {
             moved.contains("refreshCodexUsage(true)"),
             "a Codex login change re-reads the bar unforced:\n{moved}"
         );
-        // And the third card in that pane, whose login this window MAKES.
-        // Its gauge reads the credential file directly rather than a
-        // per-account snapshot, so the forced re-read is the only thing
-        // standing between a fresh sign-in and 「Google 로그인 필요」
-        // sitting under it for fifteen minutes.
+        // Google's card now serves zo's built-in agent independently of Antigravity;
+        // Antigravity switching and opt-in usage refresh go through their own controls.
         let picking = block_after(window, "async function startGoogleLogin(");
         assert!(
             picking.contains("googleLoginMoved()"),
-            "signing in to Google no longer re-reads the bar's figure:\n{picking}"
+            "signing in to Google no longer repaints the Google card:\n{picking}"
         );
         let moved = block_after(window, "function googleLoginMoved(");
         assert!(
-            moved.contains(r#"refreshProviderUsage(usageProvider("antigravity"), true)"#),
-            "a Google login change re-reads the Antigravity gauge unforced:\n{moved}"
+            moved.contains("paintGoogleAccount()") && !moved.contains("antigravity_usage"),
+            "Google login change should repaint the Google card without touching Antigravity:\n{moved}"
         );
         let leaving = block_after(window, "async function googleLogout(");
         assert!(
             leaving.contains("googleLoginMoved()"),
-            "logging out of Google leaves the bar claiming a login:\n{leaving}"
+            "logging out of Google no longer repaints the Google card:\n{leaving}"
+        );
+        let ag_pick = block_after(window, "async function selectAntigravityAccount(");
+        assert!(
+            ag_pick.contains("select_antigravity_account")
+                && ag_pick.contains("refreshProviderUsage(usageProvider(\"antigravity\"), true)"),
+            "selecting an Antigravity profile no longer refreshes the gauge:\n{ag_pick}"
         );
 
         // A scheduled run is the same agent as a typed one. This one fires when
@@ -28832,7 +28835,7 @@ mod tests {
     }
 
     /// Antigravity has one backend command and one status-bar surface, and
-    /// the login behind it is read from the ONE module that owns it.
+    /// The Antigravity gauge reads opt-in CLI usage (`agy`) and decoupled from zo's Google card.
     #[test]
     fn the_antigravity_gauge_reads_zo_google_credentials() {
         let backend = shipped_backend();
@@ -28844,14 +28847,17 @@ mod tests {
         let window = window_source();
         let markup = include_str!("../../../../ui/index.html");
 
-        assert!(
-            shipped.contains("\n            antigravity_usage,\n"),
-            "the Antigravity command fell out of registration"
-        );
-        // The path, the key and the client live in `google_login` — ONE copy,
-        // because the gauge refreshes the same token the settings card signs
-        // in with, and a second copy is a login that works and a refresh that
-        // does not.
+        for cmd in [
+            "antigravity_usage",
+            "antigravity_accounts",
+            "select_antigravity_account",
+            "set_antigravity_usage_enabled",
+        ] {
+            assert!(
+                shipped.contains(&format!("\n            {cmd},\n")),
+                "`{cmd}` fell out of registration"
+            );
+        }
         assert!(
             storing.contains("google_code_assist_oauth")
                 && storing.contains("ZO_CONFIG_HOME")
@@ -28859,39 +28865,17 @@ mod tests {
             "the Google login store stopped naming zo's file"
         );
         assert!(
-            !fetching.contains("google_code_assist_oauth")
-                && !fetching.contains("ZO_CONFIG_HOME")
+            !fetching.contains("google_login::")
+                && !fetching.contains("daily-cloudcode-pa.googleapis.com")
                 && !fetching.contains("apps.googleusercontent.com"),
-            "the gauge grew its own copy of the store or the OAuth client:\n{fetching}"
+            "the Antigravity gauge grew a Google HTTP dependency:\n{fetching}"
         );
         assert!(
-            fetching.contains("google_login::read(path)")
-                && fetching.contains("google_login::credentials_path()")
-                && fetching.contains("google_login::needs_refresh")
-                && fetching.contains("google_login::refreshed_access_token"),
-            "the gauge stopped reading this machine's Google login through \
-             the module that owns it"
-        );
-        // And the sentence it shows when there is no login points at the
-        // surface that MAKES one, rather than at a zo command in a terminal.
-        assert!(
-            fetching.contains("\"signed_out\"")
-                && fetching.contains("Google 로그인 필요 — 설정 > AI 제공자 계정")
-                && !fetching.contains("zo login google"),
-            "the signed-out sentence no longer names the card that fixes it"
-        );
-        // The Code Assist calls carry the identity zo sends for the same
-        // login (the person's choice in d8760d7ab, after Google answered
-        // ZeroCode's own headers with a 403 on 2026-10-27), and only that
-        // identity: usage_antigravity's
-        // the_gauge_asks_as_the_identity_zo_sends_for_the_same_login reads
-        // zo's gemini_code_assist.rs value for value and turns red when either
-        // side moves. Here the gauge keeps no identity of its own beside it.
-        assert!(
-            fetcher.contains("fn the_gauge_asks_as_the_identity_zo_sends_for_the_same_login()")
-                && fetcher.contains("zo-ide/crates/api/src/providers/gemini_code_assist.rs")
-                && !fetching.contains("concat!(\"zerocode/\", env!(\"CARGO_PKG_VERSION\"))"),
-            "the Code Assist calls stopped following zo's identity for the same login"
+            fetching.contains("antigravity_accounts::credential_presence()")
+                && fetching.contains("\"signed_out\"")
+                && fetching.contains("--output-format")
+                && fetching.contains("\"usage\""),
+            "the gauge stopped reading via non-interactive agy credential check and CLI usage"
         );
         for spelled in [
             "command: \"antigravity_usage\",",
@@ -28902,32 +28886,36 @@ mod tests {
                 "the window lost its Antigravity gauge: {spelled}"
             );
         }
-        // Its signed-out answer is known by the bar's ONE judgment of a
-        // reading (t-7170): the segment asks `usageRosterState`, as the
-        // roster beside it does, and that judgment is what reads `signed_out`.
         let judging = block_after(window, "function usageRosterState(");
         let painting = block_after(window, "function paintProviderSegment(provider) {");
         assert!(
             judging.contains("if (usage.status === USAGE_SIGNED_OUT) {")
+                && judging.contains("if (usage.status === USAGE_ROSTER_DISABLED) {")
                 && painting.contains("usageRosterState(usage, fetching, providerSections(usage))")
                 && painting.contains("state.kind === \"sign-in\""),
-            "the window no longer knows the Antigravity gauge's signed-out answer:\n{judging}\n{painting}"
+            "the window no longer handles Antigravity signed_out / disabled states:\n{judging}\n{painting}"
         );
         assert!(
-            markup.contains(r#"id="sb-antigravity""#),
-            "the Antigravity surface fell out of the markup"
+            markup.contains(r#"id="sb-antigravity""#)
+                && markup.contains(r#"id="sb-antigravity-account""#)
+                && markup.contains(r#"id="antigravity-account-list""#)
+                && markup.contains(r#"id="antigravity-usage-enabled""#),
+            "the Antigravity multi-profile or status-bar surface fell out of the markup"
         );
     }
 
-    /// The card's sign-in re-reads the gauge only while the gauge is switched
-    /// on. With the status-bar item off, a sign-in sends Google nothing.
+    /// The opt-in toggle and profile selection only force-refresh Antigravity
+    /// usage while `antigravityUsageEnabled` is true.
     #[test]
     fn the_card_rereads_the_gauge_only_while_the_gauge_is_switched_on() {
         let window = window_source();
-        let moved = block_after(window, "function googleLoginMoved() {");
+        let selecting = block_after(window, "async function selectAntigravityAccount(");
+        let toggling = block_after(window, "async function requestAntigravityUsageToggle(");
         assert!(
-            moved.contains("statusBarItemEnabled(\"antigravity\")"),
-            "the card's sign-in asks Google for the gauge with the gauge switched off:\n{moved}"
+            selecting.contains("if (antigravityUsageEnabled)")
+                && toggling.contains("askConfirm(")
+                && toggling.contains("set_antigravity_usage_enabled"),
+            "Antigravity selection or opt-in toggle lost its guard:\n{selecting}\n{toggling}"
         );
     }
 
@@ -29042,9 +29030,9 @@ mod tests {
         );
         let moved = block_after(window, "function googleLoginMoved(");
         assert!(
-            moved.contains(r#"refreshProviderUsage(usageProvider("antigravity"), true)"#),
-            "a Google login change no longer re-reads the Antigravity gauge \
-             forced, so the bar keeps the previous login's word:\n{moved}"
+            moved.contains("paintGoogleAccount();")
+                && !moved.contains("antigravity"),
+            "a Google login change for zo should repaint the Google card without polling Antigravity:\n{moved}"
         );
         // Google's desktop OAuth refuses embedded user agents, so the consent
         // screen goes to the system browser while the loopback listener owns
