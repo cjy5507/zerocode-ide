@@ -306,7 +306,7 @@ export async function measureBoardLive(page, { polls = 30 } = {}) {
   await installPerfHands(page);
   await installLayoutCounter(page);
   await page.evaluate(liveFixture);
-  await page.waitForSelector(".task-board-row");
+  await page.waitForSelector(".task-board-row", { state: "attached" });
 
   const mapped = await page.evaluate(() => typeof setAgentGraphLive === "function");
   const off = await measureOneState(page, { live: false, polls });

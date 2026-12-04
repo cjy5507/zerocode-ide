@@ -4921,6 +4921,8 @@ registerI18nCatalog("zh", {
     "board.now.runningHintTalks": "先开始的排在前",
     "board.now.runningNone": "现在没有在运行的事 · 把工作交给智能体或运行构建后，会显示在这里",
     "board.now.talks": "智能体对话",
+    "board.now.otherTalks": "其他项目中正在进行的对话",
+    "board.now.openTalkProject": "打开 {{project}} · {{count}} 个进行中的对话",
     "board.workers.talksFoot": "已结束和空闲的对话",
     "board.workers.none": "现在没有被召唤的工作者",
     "board.workers.noneNote": "协调者启动工作者后，会连同模型 · 正在做的事 · 费用 · 改动行数显示在这里。",

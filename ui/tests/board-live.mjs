@@ -187,7 +187,7 @@ async function testLiveMap(browser, origin, ok) {
   try {
     await installBoardWaits(page);
     await page.evaluate(liveFixture);
-    await page.waitForSelector(".task-board-row");
+    await page.waitForSelector(".task-board-row", { state: "attached" });
 
     /* ---- ① 고르는 그림 ------------------------------------------------- */
 
@@ -1581,7 +1581,7 @@ async function testLiveMap(browser, origin, ok) {
 async function openLiveMap(page) {
   await installBoardWaits(page);
   await page.evaluate(liveFixture);
-  await page.waitForSelector(".task-board-row");
+  await page.waitForSelector(".task-board-row", { state: "attached" });
   await page.evaluate(async () => {
     document.querySelector('[data-board-mode="graph"]').click();
     await paintBoardView(undefined, { force: true });

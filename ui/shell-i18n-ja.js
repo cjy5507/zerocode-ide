@@ -4921,6 +4921,8 @@ registerI18nCatalog("ja", {
     "board.now.runningHintTalks": "早く始めたものから",
     "board.now.runningNone": "いま回っているものはありません · エージェントに仕事を任せるかビルドを回すと、ここに並びます",
     "board.now.talks": "エージェントの会話",
+    "board.now.otherTalks": "ほかのプロジェクトで進行中の会話",
+    "board.now.openTalkProject": "{{project}}を開く · 進行中の会話{{count}}件",
     "board.workers.talksFoot": "終わった会話と休んでいる会話",
     "board.workers.none": "いま呼び出されているワーカーはいません",
     "board.workers.noneNote": "コーディネーターがワーカーを起動すると、モデル · 作業内容 · 費用 · 変更行とともにここに並びます。",

@@ -41026,8 +41026,7 @@ details.task-board-section > summary {
   margin-top: var(--space-5);
 }
 
-/* 「에이전트 대화 N」(11-08 시안 v3): 원장이 있는 창의 기록 탭에서 옛 목록을 그 밑에 접는 한 줄. 원장이 없는 창은
- * 이 줄 없이 목록이 판 전체다. */
+/* 기록 탭에서 전체 대화 목록을 펼치는 줄. */
 .task-board-agents-fold {
   display: flex;
   align-items: center;
@@ -41058,11 +41057,7 @@ details.task-board-section > summary {
   transform: rotate(90deg);
 }
 
-.task-board-surface[data-board-ledger="none"] .task-board-agents-fold {
-  display: none;
-}
-
-.task-board-surface[data-board-ledger="on"][data-board-tab="history"][data-agents-open="off"] :is(.task-board-tally, .task-board-filters, .task-board-sections, .task-board-empty) {
+.task-board-surface[data-board-tab="history"][data-agents-open="off"] :is(.task-board-tally, .task-board-filters, .task-board-sections, .task-board-empty) {
   display: none;
 }
 
@@ -43207,15 +43202,11 @@ details.task-board-section > summary {
  * tokens.css의 역할과 Geist 묶음 글꼴(`--type-*`)이다. 파랑은 당신 차례에만 쓴다. 치수는
  * 시안의 것 그대로다(reports/t-67561/b.html, 사람 10-22 「시안대로」). */
 
-/* 탭이 보이는 블록을 정한다 — 블록마다 제 탭(`data-board-tab-of`), 표면에 고른 탭
- * 하나(`data-board-tab`). 원장이 없는 창에는 나눌 것이 없어 탭도 머리 문장도 서지
- * 않고, 에이전트 작업 목록이 예전처럼 판 전체에 선다. */
-.task-board-surface[data-board-ledger="on"][data-board-tab="now"] [data-board-tab-of]:not([data-board-tab-of="now"]),
-.task-board-surface[data-board-ledger="on"][data-board-tab="schedule"] [data-board-tab-of]:not([data-board-tab-of="schedule"]),
-.task-board-surface[data-board-ledger="on"][data-board-tab="workers"] [data-board-tab-of]:not([data-board-tab-of="workers"]),
-.task-board-surface[data-board-ledger="on"][data-board-tab="history"] [data-board-tab-of]:not([data-board-tab-of="history"]),
-.task-board-surface[data-board-ledger="none"] .board-now-tabs,
-.task-board-surface[data-board-ledger="none"] .task-board-intro {
+/* 표면의 선택 탭(`data-board-tab`)과 블록이 속한 탭(`data-board-tab-of`)이 맞을 때 보인다. */
+.task-board-surface[data-board-tab="now"] [data-board-tab-of]:not([data-board-tab-of="now"]),
+.task-board-surface[data-board-tab="schedule"] [data-board-tab-of]:not([data-board-tab-of="schedule"]),
+.task-board-surface[data-board-tab="workers"] [data-board-tab-of]:not([data-board-tab-of="workers"]),
+.task-board-surface[data-board-tab="history"] [data-board-tab-of]:not([data-board-tab-of="history"]) {
   display: none;
 }
 
@@ -43724,6 +43715,20 @@ details.task-board-section > summary {
 /* 시안의 발 한 줄: 「오늘 끝난 일 6개 · 기록에서 보기」 — 글과 문이 한 글줄로 흐른다. */
 .board-runs-foot {
   display: block;
+}
+
+.board-runs-away .board-link {
+  display: inline-flex;
+  max-width: 100%;
+  gap: var(--space-1);
+  vertical-align: bottom;
+}
+
+.board-runs-away .board-link + .board-link { margin-inline-start: var(--space-2); }
+.board-runs-away .board-link > :first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 발의 체크 원 — 시안의 회색 16px 아이콘(gray-700). 끝남의 색이 아니라 「더 없음」의 표시다. */
@@ -45121,7 +45126,7 @@ button.board-build-failure-part:focus-visible {
  * 가리킨 행은 옅은 바탕. 행을 누르면 그 밑에 자세히가 펼쳐지고 첫 칸의 꺾쇠가 돈다. 상태는 낱말
  * 곁의 채운 점(`.board-state`, 지금 탭의 점과 같은 규칙)이다. 좁은 판(1012 미만)에서는 시안처럼
  * 판·과업·수의 칸(`.is-wide`)이 물러난다. 누적·소식·과업 흐름은 지금 탭의 카드와 같은 재질이다. */
-.task-board-surface[data-board-ledger="on"]:is([data-board-tab="workers"], [data-board-tab="history"]) .task-board-desk {
+.task-board-surface:is([data-board-tab="workers"], [data-board-tab="history"]) .task-board-desk {
   margin-top: var(--space-5);
 }
 

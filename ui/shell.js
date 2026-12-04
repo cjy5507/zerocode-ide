@@ -8574,6 +8574,7 @@ function agentGraphSaid(columns, reviews, places, now, ledger = null) {
     locale,
     query: boardQuery,
     boardMode: agentBoardMode,
+    activeProjectPath,
     recalls: [secondBrainVault, taskBoardRecallsRevision],
     workspaceScope: workbenchScopes.tasks?.path,
     cards,

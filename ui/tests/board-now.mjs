@@ -4,8 +4,8 @@
  * 창의 데스크 답으로 세우고(`draftBoardOverlay`), 시안이 스스로 잰 넷을 같은 셈으로
  * 잰다: 1440×900 첫 화면의 숫자(개수·시각·분) ≤ 8, 묶음(카드) 3, 글자 크기 단계 4,
  * 원장의 영어 진단 노출 0. 그리고 네 탭(일정은 t-67482), 당신 차례의 단추가 원장의
- * 문(`desk_reply`·`desk_hold_resolve`·`desk_review_pass`)으로만 가는지, 원장이 없는 창에서 예전
- * 작업 목록이 그대로 서는지, 30과업·7워커의 그림이 저사양(CPU 4배 감속)에서 3 ms·
+ * 문(`desk_reply`·`desk_hold_resolve`·`desk_review_pass`)으로만 가는지, 런이 없는 창도 같은 탭에서
+ * 대화와 빌드를 보여 주는지, 30과업·7워커의 그림이 저사양(CPU 4배 감속)에서 3 ms·
  * 요소 400 안인지를 잰다.
  *
  * 사람 10-22(t-70028, 2000px 창의 사진): 「화면 크기에 맞추고 프로그레스도 멈춰 있음」·「시안대로
@@ -517,14 +517,14 @@ export async function testBoardNow(browser, origin, ok) {
     const head = await page.evaluate(() => {
       const surface = document.querySelector("#board-view .task-board-surface");
       return {
-        tab: surface.dataset.boardTab, ledger: surface.dataset.boardLedger,
+        tab: surface.dataset.boardTab, runs: deskLedger?.runs?.length,
         tabs: [...surface.querySelectorAll(".board-now-tab")].map((one) => [one.dataset.boardTabButton, one.getAttribute("aria-selected"), one.tabIndex]),
         title: surface.querySelector(".board-now-title").textContent,
         sub: surface.querySelector(".task-board-summary").textContent,
       };
     });
     ok("the board opens on the Now tab of four, the chosen one alone in the Tab order",
-      head.tab === "now" && head.ledger === "on" && JSON.stringify(head.tabs)
+      head.tab === "now" && head.runs > 0 && JSON.stringify(head.tabs)
         === JSON.stringify([["now", "true", 0], ["schedule", "false", -1], ["workers", "false", -1], ["history", "false", -1]]),
       JSON.stringify(head));
     // A report is the coordinator's to review (t-119569, the person 11-20: 「이건 cu 사라지지않음」): it is no figure here.
@@ -1081,15 +1081,17 @@ export async function testBoardNow(browser, origin, ok) {
         && /^\d+시간 \d+분 걸림$/.test(ended.build.meta.at(-1)),
       JSON.stringify(ended.build));
 
-    /* ---- 원장이 없는 창: 탭도 문장도 없이 예전 목록 ---- */
+    /* ---- 조율 런 없이도 같은 네 탭과 머리 문장. 전체 대화 목록은 기록에 있다. ---- */
     await page.evaluate(draftBoardOverlay, { ledger: false });
     await fullBoard(page);
     const bare = await page.evaluate(() => {
       const surface = document.querySelector("#board-view .task-board-surface");
-      return { ledger: surface.dataset.boardLedger, tabs: surface.querySelector(".board-now-tabs").checkVisibility(),
+      return { runs: deskLedger?.runs?.length, tabs: [...surface.querySelectorAll(".board-now-tab")].filter((tab) => tab.checkVisibility()).length,
+        intro: surface.querySelector(".board-now-title").checkVisibility(),
         list: surface.querySelector(".task-board-sections").checkVisibility() };
     });
-    ok("a window with no ledger run keeps the agents' list whole, without tabs", bare.ledger === "none" && !bare.tabs && bare.list,
+    ok("a window with no ledger run opens the same four tabs and headline with the full conversation list in History",
+      bare.runs === 0 && bare.tabs === 4 && bare.intro && !bare.list,
       JSON.stringify(bare));
 
     /* ---- 30과업·7워커, CPU 4배 감속: 그림 ≤ 3 ms · 요소 ≤ 400 ----
@@ -1332,9 +1334,7 @@ async function testBoardNowAnyProject(browser, origin, ok) {
     ok("when the goal-less group is the only one, it is named as the head's sentence names it — 「워커 과업」 — and beside goals it keeps 「목표 없이 적은 일」",
       besideGoals === "목표 없이 적은 일" && alone === "워커 과업", JSON.stringify({ besideGoals, alone }));
 
-    /* ---- 안 C1: 조율 런이 없는 프로젝트(12-03에 찾은 F3 · F11) — 예전 목록의 판은 빈 「당신 차례」 줄을 세우지 않는다.
-     * 그 줄은 「지금 당신을 기다리는 결정은 없습니다」라 하고 바로 아래 목록이 「내 확인 필요 1」을 세웠다; 빌드 칸은 그 곁의
-     * 오른쪽 열에 서서 왼쪽이 비었다. 사람을 기다리는 대화는 목록이 말한다 ---- */
+    /* ---- C2: 런 없이 묻는 대화와 일하는 대화가 있는 프로젝트. ---- */
     await page.evaluate(() => {
       const now = Date.now();
       const minute = 60_000;
@@ -1351,7 +1351,18 @@ async function testBoardNowAnyProject(browser, origin, ok) {
         { bucket: "done", cards: [] }, { bucket: "idle", cards: [] },
       ];
       window.__LEDGER__ = [];
-      window.__BUILDS_LINE__ = null;
+      window.__BUILDS__ = [{ id: "shop", name: "상품 빌드", state: "passed", started_ms: now - 2 * minute,
+        updated_ms: now - minute, steps: [] }];
+      const endings = ["stopped", "capped"].map((state) => ({ id: state, what: state, owner: "checks", state, rc: 143,
+        queued_ms: now - 4 * minute, started_ms: now - 3 * minute, ended_ms: now - minute }));
+      window.__BUILDS_LINE__ = { jobs: endings, places: {} };
+      window.__ANSWER__.schedule_timeline = () => ({
+        revision: 91, read_ms: now, line: { found: true, runner_lanes: [1] },
+        builds: window.__BUILDS__, jobs: [{ name: "shop-check", who: "checks", state: "running", lane: 1,
+          what: "상품 검사", start_ms: now - minute, queued_ms: now - 2 * minute, cap_secs: 600 },
+        ...endings.map((job) => ({ name: job.id, who: job.owner, state: job.state, rc: job.rc, lane: 1,
+          start_ms: job.started_ms, end_ms: job.ended_ms, secs: 120 }))],
+      });
       window.__DESK__ = { revision: 90, runs: [], mail: [], news: [], counts: { mail: 0, news: 0, folded: 0 }, folded_batches: [],
         land_batches: [], tasks: [], stages: [] };
       for (const listener of window.__LISTENERS__["ledger:changed"] ?? []) listener({ payload: now });
@@ -1359,18 +1370,139 @@ async function testBoardNowAnyProject(browser, origin, ok) {
     await boardAnyProjectSettle(page);
     const bare = await page.evaluate(() => {
       const view = document.querySelector("#board-view");
-      const width = (selector) => Math.round(view.querySelector(selector)?.getBoundingClientRect().width ?? 0);
+      const visibleText = (selector) => {
+        const node = view.querySelector(selector);
+        return node?.checkVisibility() ? node.textContent : "";
+      };
       return {
-        ledger: view.querySelector(".task-board-surface").dataset.boardLedger,
-        asks: view.querySelector('[data-desk-block="asks"]')?.checkVisibility() ?? false,
-        desk: width(".task-board-desk"), builds: width('[data-desk-block="builds"]'),
-        list: view.querySelector(".task-board-sections").checkVisibility()
-          && view.querySelector(".task-board-sections").textContent.includes("배포 스크립트 점검"),
+        project: visibleText(".board-now-project"), title: visibleText(".board-now-title"),
+        ask: visibleText(".board-ask-title"), door: visibleText(".board-ask-acts button:not([hidden])"),
+        talk: visibleText(".board-run.is-talk .board-run-door"), builds: visibleText('[data-desk-block="builds"]'),
+        stopped: visibleText('[data-job="stopped"] .board-line-state'), lineSum: visibleText(".board-line-sum"),
+        list: view.querySelector(".task-board-sections").checkVisibility(),
       };
     });
-    ok("a board with no coordinator run stands no empty 「당신 차례」 line over the list — the builds take its row, and the list says who waits on you",
-      bare.ledger === "none" && bare.asks === false && bare.builds > 0 && Math.abs(bare.builds - bare.desk) <= 1 && bare.list,
+    ok("without a coordinator run Now names the project, counts the real question, opens its conversation and shows the local running talk and build",
+      bare.project === "shop" && bare.title.includes("답할 일 1개") && bare.ask.includes("npm run deploy")
+        && bare.door === "대화 열기" && bare.talk === "결제 화면 고치기" && bare.builds.includes("상품 빌드") && !bare.list,
       JSON.stringify(bare));
+
+    const tab = (id) => page.evaluate((id) => chooseBoardTab(document.querySelector("#board-view"), id, false), id);
+    await tab("history");
+    const history = await page.evaluate(() => {
+      const view = document.querySelector("#board-view");
+      const fold = view.querySelector(".task-board-agents-fold");
+      const sections = view.querySelector(".task-board-sections");
+      const before = fold.checkVisibility() && fold.textContent === "에이전트 대화 2" && !sections.checkVisibility();
+      fold.click();
+      const after = sections.checkVisibility() && sections.textContent.includes("배포 스크립트 점검")
+        && view.querySelector(".task-board-tally").checkVisibility();
+      fold.click();
+      return { before, after };
+    });
+    ok("without a run the History fold opens both conversations and the original tally", history.before && history.after, JSON.stringify(history));
+    await tab("schedule");
+    await fullBoard(page);
+    const schedule = () => page.evaluate(() => {
+      const host = document.querySelector("#board-view .task-board-schedule");
+      const visible = (sel) => [...host.querySelectorAll(sel)].filter((node) => node.checkVisibility());
+      return { shown: host.checkVisibility(), groups: visible(".board-schedule-group").map((node) => node.dataset.group),
+        keys: visible(".board-schedule-block").map((node) => node.dataset.key),
+        lines: visible(".board-schedule-line").map((node) => node.dataset.line),
+        sum: host.querySelector(".board-schedule-board-sum")?.textContent, empty: visible(".board-schedule-empty")[0]?.textContent };
+    });
+    const busySchedule = await schedule();
+    const endings = await page.evaluate(() => {
+      const block = (id) => document.querySelector(`#board-view .board-schedule-block[data-key="job:${id}"]`);
+      const stopped = block("stopped"), capped = block("capped");
+      const ink = (node, role) => node && getComputedStyle(node).getPropertyValue(role).trim();
+      return { shown: stopped?.checkVisibility() && capped?.checkVisibility(), word: stopped?.querySelector(".board-schedule-label")?.dataset.sub?.split(" · ")[0],
+        neutral: ink(stopped, "--schedule-rail") === ink(stopped, "--edge-mark"),
+        failures: [...document.querySelectorAll('#board-view .board-schedule-block[data-bar-state="failed"]')].map((row) => row.dataset.key),
+        cappedRed: ink(capped, "--schedule-rail") === ink(capped, "--signal-halt") };
+    });
+    ok("Now and Schedule call the same stopped job 멈춤 in grey, while the capped job remains a failure",
+      bare.stopped === "멈춤" && bare.lineSum.startsWith("실패 1 ·") && endings.shown && endings.word === bare.stopped
+        && endings.neutral && endings.cappedRed && endings.failures.join() === "job:capped", JSON.stringify({ bare, endings }));
+    ok("a runless schedule shows the project's build and the machine's line with no coordinator placeholders",
+      busySchedule.shown && busySchedule.groups.join() === "builds,line" && busySchedule.lines.join() === "build"
+        && busySchedule.keys.some((key) => key.startsWith("build:shop:")) && busySchedule.keys.includes("job:shop-check")
+        && !busySchedule.sum?.includes("착지 대기"), JSON.stringify(busySchedule));
+    await page.evaluate(() => {
+      window.__ANSWER__.schedule_timeline = () => ({ revision: 92, read_ms: Date.now(), line: { found: false }, builds: [], jobs: [] });
+      refreshBoardSchedule({ fresh: true });
+    });
+    await fullBoard(page);
+    const emptySchedule = await schedule();
+    ok("a runless schedule with no builds or line says that the range is empty and shows no zero-count rows",
+      emptySchedule.shown && emptySchedule.empty === "이 범위에 일정이 없어요" && !emptySchedule.groups.length
+        && !emptySchedule.lines.length && !emptySchedule.sum, JSON.stringify(emptySchedule));
+    await tab("now");
+    await page.evaluate(() => { window.__COLUMNS__.find((column) => column.bucket === "attention").cards = []; });
+    await boardAnyProjectSettle(page);
+    const clear = await page.evaluate(() => {
+      const view = document.querySelector("#board-view");
+      const width = (selector) => view.querySelector(selector).getBoundingClientRect().width;
+      return { asks: view.querySelector('[data-desk-block="asks"]').checkVisibility(),
+        desk: width(".task-board-desk"), builds: width('[data-desk-block="builds"]') };
+    });
+    ok("without a coordinator run or a question the empty Your turn row stays hidden and builds use its width",
+      !clear.asks && clear.builds > 0 && Math.abs(clear.desk - clear.builds) <= 1, JSON.stringify(clear));
+
+    // D2 counts groups in their own project. A helper is part of its parent's conversation.
+    await page.evaluate(() => {
+      const local = window.__COLUMNS__.find((column) => column.bucket === "working");
+      const card = local.cards[0];
+      const project = (name) => ({ ...projects[0], name, path: `/repos/${name}`,
+        worktrees: projects[0].worktrees.slice(0, 1).map((tree) => ({ ...tree, path: `/repos/${name}`, active: false })) });
+      projects = [projects[0], project("work"), project("docs")];
+      const talk = (id, name, heading, extra = {}) =>
+        ({ ...card, pane: `term:${id}`, project: `/repos/${name}`, heading, ...extra });
+      local.cards.push(talk(501, "work", "보고서 초안"), talk(502, "work", "초안 보조", { parent: "term:501" }),
+        talk(503, "docs", "가이드 고치기"), talk(504, "docs", "설명 확인"));
+      window.__COLUMNS__.find((c) => c.bucket === "attention").cards.push(talk(505, "work", "대답을 기다림", { state: "needs-attention", ask: "계속할까요?" }));
+      window.__COLUMNS__.find((c) => c.bucket === "done").cards.push(talk(506, "docs", "끝난 대화", { state: "done" }));
+      window.__ANSWER__.open_project = ({ path }) => {
+        window.__BOARD_OPENED_PROJECT__ = path;
+        for (const p of projects) for (const tree of p.worktrees) tree.active = p.path === path;
+        return path;
+      };
+      window.__ANSWER__.project_catalog = () => projects;
+    });
+    await boardAnyProjectSettle(page);
+    const elsewhere = await page.evaluate(() => {
+      const view = document.querySelector("#board-view");
+      const running = view.querySelector('[data-desk-block="running"]');
+      const foot = running.querySelector(".board-runs-away");
+      const doors = [...foot?.querySelectorAll("button") ?? []];
+      const work = doors.find((one) => one.textContent === "work 1");
+      work?.focus();
+      paintCoordinatorDesk(view);
+      return { visible: foot?.checkVisibility(), text: foot?.textContent,
+        buttons: doors.map((one) => one.textContent).sort(), stable: Boolean(work) && document.activeElement === work,
+        local: [...running.querySelectorAll(".board-run.is-talk .board-run-door")].map((one) => one.textContent),
+        title: view.querySelector(".board-now-title").textContent };
+    });
+    ok("the running footer names each other project once, counts only working conversations and preserves keyboard focus",
+      elsewhere.visible && elsewhere.text.startsWith("다른 프로젝트에서 도는 대화") && elsewhere.buttons.join() === "docs 2,work 1"
+        && elsewhere.local.join() === "결제 화면 고치기" && elsewhere.stable && elsewhere.title === "지금 답할 일이 없습니다",
+      JSON.stringify(elsewhere));
+    const destination = await page.evaluate(async () => {
+      const door = [...document.querySelectorAll("#board-view .board-runs-away button")].find((one) => one.textContent === "work 1");
+      door?.click();
+      if (door) {
+        await switchingProject;
+        await window.__BOARD_SETTLED__();
+      }
+      const tab = boardTab();
+      const view = tab && docHost(tab.pane, "board");
+      return { opened: window.__BOARD_OPENED_PROJECT__, active: activeProjectPath, shown: view?.checkVisibility(),
+        head: view?.querySelector(".board-now-project")?.textContent,
+        talks: [...view.querySelectorAll(".board-run.is-talk .board-run-door")].map((one) => one.textContent) };
+    });
+    ok("pressing work opens the project by its path and shows its own board",
+      destination.opened === "/repos/work" && destination.active === "/repos/work" && destination.shown
+        && destination.head === "work" && destination.talks.join() === "보고서 초안", JSON.stringify(destination));
 
     ok("the any-project board raises no browser errors", faults.length === 0, faults.join("\n"));
   } finally {
@@ -1642,14 +1774,14 @@ async function testBoardNowClarity(browser, origin, ok) {
         const now = Date.now();
         const minute = 60_000;
         const job = (id, state, extra = {}) => ({ id, project: "/repos/zerocode/.git", checkout: "/repos/zerocode-wt/checks",
-          owner: "checks", what: `${id} 검사`, cap_secs: 3600, command: ["just", "test"], state, queued_ms: now - 50 * minute, ...extra });
+          owner: "checks", what: `${id} 검사`, cap_secs: 3600, command: ["just", "test"], state, queued_ms: now - 100 * minute, ...extra });
         const count = (n, make) => Array.from({ length: n }, (_, at) => make(at));
         window.__BUILDS_LINE__ = {
           jobs: [
             ...count(running, (at) => job(`j-run-${at}`, "running", { started_ms: now - 3 * minute, slot: at })),
             ...count(waiting, (at) => job(`j-wait-${at}`, "waiting")),
-            ...count(ended, (at) => job(`j-end-${at}`, at % 4 === 0 ? "failed" : "passed",
-              { started_ms: now - (80 + at) * minute, ended_ms: now - (60 + at) * minute, rc: at % 4 === 0 ? 1 : 0 })),
+            ...count(ended, (at) => job(`j-end-${at}`, at === 1 ? "stopped" : at % 4 === 0 ? "failed" : "passed",
+              { started_ms: now - (80 + at) * minute, ended_ms: now - (60 + at) * minute, rc: at === 1 ? 143 : at % 4 === 0 ? 1 : 0 })),
           ],
           places: Object.fromEntries(count(waiting, (at) => [`j-wait-${at}`, at + 1])),
           ...(paused ? { pause: { by: "person", since_ms: now - 60 * minute, why: "발행이 도는 동안" } } : {}),
@@ -1682,6 +1814,7 @@ async function testBoardNowClarity(browser, origin, ok) {
         fold: shown(fold) ? [fold.textContent, fold.getAttribute("aria-expanded")] : null,
         paused: shown(line.querySelector(".board-line-paused")) ? line.querySelector(".board-line-paused").textContent : "",
         retry: shown(line.querySelector(".board-line-retry")),
+        stopped: line.querySelector('[data-state="stopped"] .board-line-state')?.dataset.dot ?? null,
         whens: [...line.querySelectorAll(".board-line-job")].map((row) => row.querySelector(".board-line-when")?.textContent ?? ""),
         sum: line.querySelector(".board-line-sum").textContent,
         release: [Math.round(release.top), Math.round(release.bottom)],
@@ -1692,15 +1825,14 @@ async function testBoardNowClarity(browser, origin, ok) {
     const tally = (rows) => rows.reduce((counts, state) => ({ ...counts, [state]: (counts[state] ?? 0) + 1 }), {});
     /* ---- 빌드 줄의 묶음 (11-23 시안): 실패가 먼저, 조용한 끝만 접힌다 ----
      *
-     * 실패한 일감이 통과 열댓 개 사이에 묻히는 것이 옛 모양이었다. 지금은 실패(상한·멈춤·끝 모름 포함)가
-     * 늘 맨 앞에 서고 — 카드 아래에 선 줄에서도 — 종료코드가 그 옆에 선다. 접히는 것은 통과·뺌의 조용한
-     * 끝뿐이고, 실패가 둘 이상이면 「실패 전부 다시」가 머리에 선다. */
+     * 실패·상한·끝 모름을 먼저 세운다. 사람이 멈춘 일감은 회색으로 끝난 일감에 남는다.
+     * 실패가 둘 이상이면 「실패 전부 다시」가 머리에 선다. */
     await standLine({ running: 0, waiting: 5, ended: 12, paused: true });
     const stalled = await readLinePlace();
     ok("a paused line with five jobs waiting and twelve ended stands whole under the cards — the running release's card stands first, on the first screen",
       stalled.order[0] === "card:release" && stalled.order.at(-1) === "line" && stalled.release[0] < stalled.line[0]
         && stalled.release[1] <= stalled.screen && stalled.rows.length === 17 && stalled.fold === null
-        && stalled.rows.slice(0, 3).every((state) => state === "failed")
+        && stalled.rows.slice(0, 3).every((state) => state === "failed") && stalled.stopped === "queue"
         && stalled.whens.slice(0, 3).every((words) => words.includes("종료코드 1"))
         && stalled.sum === "실패 3 · 도는 0 · 기다림 5" && stalled.paused === "줄 멈춤 · 발행이 도는 동안",
       JSON.stringify(stalled));
@@ -1724,6 +1856,79 @@ async function testBoardNowClarity(browser, origin, ok) {
         && gathered.rows.length === 9 && JSON.stringify(gathered.fold) === JSON.stringify(["끝난 일감 9개", "false"])
         && gathered.line[1] === moving.line[1],
       JSON.stringify({ spread, gathered }));
+
+    await standLine({ running: 1, waiting: 0, ended: 2, paused: false });
+    const oneFailure = await readLinePlace();
+    ok("one failed job and one stopped job count as one failure and offer no bulk retry",
+      oneFailure.sum === "실패 1 · 도는 1 · 기다림 0" && !oneFailure.retry
+        && oneFailure.rows.join() === "failed,running" && oneFailure.fold?.[0] === "끝난 일감 1개",
+      JSON.stringify(oneFailure));
+
+    // Task identity takes precedence over a shared worker. Only a *later submission* can replace a failure.
+    await page.evaluate(() => {
+      const at = Date.now() - 60_000;
+      const ended = (id, task, owner, state = "failed") =>
+        ({ id, what: id, task, owner, state, queued_ms: at - 8000, ended_ms: at, rc: 1 });
+      const queued = (id, task, owner, offset) =>
+        ({ id, what: id, task, owner, state: "waiting", queued_ms: at + offset });
+      window.__BUILDS_LINE__ = { jobs: [
+        queued("after", "t-1", "w-new", 1), ended("old-task", "t-1", "w-old"),
+        ended("old-owner", null, "checks", "capped"), queued("legacy", "", "checks", 1),
+        ended("parallel", "t-2", "w-old"), queued("together", "t-2", "w-new", -1),
+        ended("boundary", "t-3", "w-old"), queued("at-end", "t-3", "w-new", 0),
+        { ...ended("unknown-end", "t-1", "w-new", "lost"), ended_ms: null },
+        ended("stopped", null, "other", "stopped"),
+        { ...queued("running", null, "runner", 2), state: "running", started_ms: at + 10 },
+      ], places: {} };
+      window.__LINE_RETRIES__ = [];
+      window.__ANSWER__.line_act = (args) => { window.__LINE_RETRIES__.push(args); return null; };
+    });
+    await boardAnyProjectSettle(page);
+    const line = page.locator("#board-view .board-line");
+    const failed = await line.locator('[data-dot="halt"]').evaluateAll((dots) => dots.map((dot) => dot.parentElement.dataset.job));
+    ok("a fresh submission folds the earlier failure by task or legacy owner, keeping parallel, simultaneous and undated endings actionable",
+      failed.join() === "parallel,boundary,unknown-end"
+        && await line.locator(".board-line-ended").textContent() === "끝난 일감 3개",
+      JSON.stringify(failed));
+    await line.locator(".board-line-retry").click();
+    await page.waitForFunction(() => !linePressing);
+    const retried = await page.evaluate(() => window.__LINE_RETRIES__.map(({ job, verb }) => [job, verb]));
+    ok("bulk retry sends only the failures that still need attention",
+      JSON.stringify(retried) === JSON.stringify(failed.map((id) => [id, "retry"])) && retried.length === 3, JSON.stringify(retried));
+    await line.locator(".board-line-ended").click();
+    await fullBoard(page);
+    const past = await line.locator('[data-job^="old-"]').evaluateAll((rows) => rows.map((row) => [
+      row.querySelector(".board-line-state").dataset.dot, row.querySelector(".board-line-acts").textContent,
+    ]));
+    ok("opening a replaced failure keeps its record in grey with only the forget action",
+      JSON.stringify(past) === JSON.stringify([["queue", "지우기"], ["queue", "지우기"]]), JSON.stringify(past));
+    await line.locator(".board-line-ended").click();
+    await fullBoard(page);
+    await page.evaluate(() => {
+      window.__BUILDS_LINE__.jobs = window.__BUILDS_LINE__.jobs.filter((job) => job.id === "old-task" || job.id === "after");
+      Object.assign(window.__BUILDS_LINE__.jobs[0], { state: "passed", ended_ms: Date.now(), rc: 0 });
+    });
+    await boardAnyProjectSettle(page);
+    ok("a replacement that already passed still folds the earlier failure on an idle line",
+      await line.locator('[data-job="after"]').isVisible() && await line.locator('[data-job="old-task"]').count() === 0
+        && await line.locator(".board-line-ended").isVisible() && await line.locator(".board-line-ended").textContent() === "끝난 일감 1개");
+
+    // A job withdrawn before it ever ran is no "next submission": the failure stays a failure and keeps its retry.
+    await page.evaluate(() => {
+      const at = Date.now() - 60_000;
+      window.__BUILDS_LINE__ = { jobs: [
+        { id: "lost-run", what: "lost-run", task: "t-9", owner: "w-9", state: "failed", queued_ms: at - 8000, ended_ms: at, rc: 1 },
+        { id: "pulled", what: "pulled", task: "t-9", owner: "w-9", state: "withdrawn", queued_ms: at + 1000 },
+      ], places: {} };
+    });
+    await boardAnyProjectSettle(page);
+    const pulled = await page.locator("#board-view .board-line").evaluate((node) => ({
+      halt: [...node.querySelectorAll('[data-dot="halt"]')].map((dot) => dot.parentElement.dataset.job),
+      acts: node.querySelector('[data-job="lost-run"] .board-line-acts')?.textContent ?? "",
+      sum: node.querySelector(".board-line-sum")?.textContent ?? "",
+    }));
+    ok("a job withdrawn before it ran does not fold the failure before it: it still counts and still offers a retry",
+      pulled.halt.join() === "lost-run" && pulled.acts.includes("다시") && pulled.sum.startsWith("실패 1"), JSON.stringify(pulled));
 
     /* ---- 사람을 기다리는 대화는 당신 차례의 행이다 ---- */
     await quietScene(page, { waiting: true });

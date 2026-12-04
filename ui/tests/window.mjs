@@ -43051,7 +43051,7 @@ const popoutPage = await openPlainWindowPage(browser, origin, {
     }, POPOUT_COLUMNS);
   },
   url: `${origin}/index.html?surface=popout`,
-  ready: (page) => page.waitForSelector(".task-board-row"),
+  ready: (page) => page.waitForSelector("#board-view .board-now-tabs"),
 });
 await popoutPage.click('[data-board-mode="graph"]');
 await popoutPage.waitForFunction(

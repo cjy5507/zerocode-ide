@@ -44,6 +44,8 @@ export async function testAutonomyBoard(browser, origin, ok) {
       agentBoardMode = "tasks";
       openBoard();
     });
+    await page.click('#board-view [data-board-tab-button="history"]');
+    await page.click('#board-view .task-board-agents-fold');
     await page.waitForSelector('.task-board-row');
     await page.evaluate(() => window.__GOAL_EVENT__({ goal: window.__GOAL__, loops: [] }));
     await page.waitForFunction(() => document.querySelector('.task-board-row.is-working .task-board-activity')?.textContent.includes("다음 실행 대기"));

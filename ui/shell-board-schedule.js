@@ -89,14 +89,13 @@ const BOARD_SCHEDULE = Object.freeze({
   namedStageSecs: 60,
 });
 
-/* 묶음 넷, 읽는 차례대로. 묶음은 그것을 채울 것이 이 프로젝트에 있을 때만 선다(`needs`): 빌드는 빌드 기록이
- * 하나라도 있을 때, 게이트와 빌드 줄은 이 프로젝트의 작업 폴더에 빌드 줄이 있을 때(`line.found`). */
+/* 묶음 넷, 읽는 차례대로. boardScheduleModel이 이 프로젝트에서 쓸 묶음을 고른다. */
 const BOARD_SCHEDULE_GROUPS = Object.freeze([
-  { id: "builds", key: "board.build.head", word: "빌드", needs: "builds",
+  { id: "builds", key: "board.build.head", word: "빌드",
     tip: { key: "board.schedule.tipBuilds", word: "이 프로젝트의 빌드 기록 — 빌드마다 한 줄" } },
-  { id: "gates", key: "board.schedule.groupGates", word: "게이트", needs: "line",
+  { id: "gates", key: "board.schedule.groupGates", word: "게이트",
     tip: { key: "board.schedule.tipGates", word: "착지 전에 과업들을 묶어 한 번에 도는 결합 시험" } },
-  { id: "line", key: "board.schedule.groupLine", word: "빌드 줄", needs: "line",
+  { id: "line", key: "board.schedule.groupLine", word: "빌드 줄",
     tip: { key: "board.schedule.tipLine", word: "이 컴퓨터에서 무거운 빌드와 시험이 차례로 도는 줄 — 칸마다 한 줄" } },
   { id: "workers", key: "board.schedule.groupWorkers", word: "워커 과업",
     tip: { key: "board.schedule.tipWorkers", word: "워커가 맡은 과업 — 시작부터 넘김·착지까지" } },
@@ -116,6 +115,7 @@ const BOARD_SCHEDULE_LINE_TIPS = Object.freeze({
 const BOARD_SCHEDULE_JOB_STATES = Object.freeze({
   passed: "done",
   failed: "failed",
+  stopped: "stopped",
   capped: "failed",
   refused: "failed",
   lost: "idle",
@@ -129,7 +129,7 @@ const BOARD_SCHEDULE_CLASS_RANK = Object.freeze({ first: 0, plain: 1, last: 2 })
 
 /* 끝난 막대의 상태: 묶음마다 최근 몇만 행이 되고 나머지는 접힌다(`boardScheduleEndedKept`). 끝 기록이
  * 없는 것(`idle`)은 도는 것처럼 늘 선다 — 볼 일이다. */
-const BOARD_SCHEDULE_ENDED_STATES = Object.freeze(["done", "failed"]);
+const BOARD_SCHEDULE_ENDED_STATES = Object.freeze(["done", "failed", "stopped"]);
 
 /* 워커 과업의 단계(데스크의 `DESK_STAGES` 낱말)마다 막대의 상태. */
 const BOARD_SCHEDULE_TASK_STATES = Object.freeze({
@@ -227,14 +227,13 @@ function noteBoardScheduleChoice() {
 }
 
 /* 「일정」 탭의 블록. 데스크의 그림(`paintCoordinatorDesk`)이 탭을 쓴 뒤에 부른다 — 그릇은
- * 표면이 지금 든 탭(`data-board-tab`)이 「일정」이고 원장의 런이 있어 탭이 설 때만
- * 보이고(`data-board-ledger`, `paintBoardTabs`), 그때만 묻고 박자를 돌린다. 탭을 바꾸는
+ * 표면이 지금 든 탭(`data-board-tab`)이 「일정」일 때만 보이고 그때만 묻고 박자를 돌린다. 탭을 바꾸는
  * 손은 상황판의 것이다(`chooseBoardTab`). */
 function paintBoardSchedule(view) {
   const surface = view.querySelector(".task-board-surface");
   const host = surface?.querySelector(".task-board-schedule");
   if (!host) return;
-  const chosen = surface.dataset.boardTab === "schedule" && surface.dataset.boardLedger === "on";
+  const chosen = surface.dataset.boardTab === "schedule";
   // A tab that opens asks at once, with no revision: the range it shows starts now.
   const opening = chosen && host.hidden;
   writeHidden(host, !chosen);
@@ -418,6 +417,7 @@ function boardScheduleJobSaid(job, place, now, stall) {
   const took = boardScheduleSpan((Number(job.secs) || 0) * 1_000);
   switch (job.state) {
     case "passed": return t("board.schedule.passed", "통과 · {{time}}", { time: took });
+    case "stopped": return t("board.schedule.took", "{{time}} 걸림", { time: took });
     case "failed": return Number.isInteger(job.rc)
       ? t("board.schedule.failedRc", "실패 rc {{rc}} · {{time}}", { rc: job.rc, time: took })
       : t("board.schedule.failed", "실패 · {{time}}", { time: took });
@@ -456,7 +456,7 @@ const BOARD_SCHEDULE_RUN_STATE = Object.freeze({
 });
 
 function boardScheduleSub(state, ...details) {
-  const word = BOARD_RUN_STATES[BOARD_SCHEDULE_RUN_STATE[state] ?? "queue"];
+  const word = state === "stopped" ? LINE_STATES.stopped : BOARD_RUN_STATES[BOARD_SCHEDULE_RUN_STATE[state] ?? "queue"];
   return [t(word.key, word.word), ...details].filter(Boolean).join(" · ");
 }
 
@@ -464,6 +464,7 @@ function boardScheduleSub(state, ...details) {
  * 시작을 모르면 「—」, 끝난 것은 「끝」, 멈춘 것은 「멈춤」이다. */
 function boardScheduleEndWord(state, end, now, unknown) {
   if (state === "done") return t("board.schedule.ended", "끝");
+  if (state === "stopped") return t(LINE_STATES.stopped.key, LINE_STATES.stopped.word);
   if (state === "failed" || state === "idle") return t(BOARD_RUN_STATES.halt.key, BOARD_RUN_STATES.halt.word);
   return unknown ? "—" : boardScheduleClock(end, now);
 }
@@ -984,7 +985,7 @@ function boardScheduleTimeline(zoomId) {
 
 /* 달력이 칸에 세우는 차례는 상태가 먼저다(검수 r1 P2-1): 도는 것, 실패한 것, 기다리는 것, 끝 기록이 없는 것, 끝난 것. 같은 상태
  * 안에서는 레인, 게이트, 과업, 줄의 일감 차례다 — 칸이 넘치면 먼저 접히는 것은 뒤의 것이다. */
-const BOARD_SCHEDULE_WEEK_STATES = Object.freeze({ running: 0, failed: 1, waiting: 2, held: 2, idle: 3, done: 4 });
+const BOARD_SCHEDULE_WEEK_STATES = Object.freeze({ running: 0, failed: 1, waiting: 2, held: 2, idle: 3, done: 4, stopped: 4 });
 const BOARD_SCHEDULE_WEEK_GROUPS = Object.freeze(["builds", "gates", "workers", "line"]);
 
 /* 시각 한 마디, 어느 날의 것이든 시:분. `boardClock`은 하루 밖이면 날짜를 말하는데, 칸이 이미 그 날이다. */
@@ -1281,7 +1282,7 @@ function boardScheduleBoardLines(groups, now, outsideBuild = null) {
         // 빌드 줄에서 도는 일감(11-10): 「도는 빌드 없음」 곁에서 줄의 일감이 도는 것을 말하지 않으면 아무것도 안 도는
         // 판으로 읽혔다.
         lineRunning.length > 0 ? t("board.schedule.boardLine", "빌드 줄 {{count}}개 도는 중", { count: lineRunning.length }) : "",
-        t("board.schedule.boardWaiting", "착지 대기 {{count}}", { count: waiting.length }),
+        stands("workers") ? t("board.schedule.boardWaiting", "착지 대기 {{count}}", { count: waiting.length }) : "",
       ].filter(Boolean).join(" · "),
     },
     lines: [
@@ -1321,7 +1322,11 @@ function boardScheduleModel(answer, tasks, now, choice, loud = false, metrics = 
   const facts = answer?.line ?? {};
   // What this project has to fill a group with: a build run kept, a build line in its workspace folder.
   const outside = boardScheduleOutsideBuild(answer, builds, now);
-  const has = { builds: builds.length > 0 || outside !== null, line: facts.found === true };
+  // A run can have an empty task list. A project without a run has no coordinator rows to report.
+  const hasRun = Array.isArray(tasks);
+  const has = { builds: builds.length > 0 || outside !== null,
+    line: facts.found === true && (hasRun || jobs.length > 0 || facts.paused === true),
+    gates: facts.found === true && hasRun, workers: hasRun };
   const runnerLanes = Array.isArray(facts.runner_lanes) ? facts.runner_lanes : [];
   const stall = boardScheduleStall(facts, runnerLanes);
   const plan = boardScheduleQueuePlan(jobs, runnerLanes, now);
@@ -1408,7 +1413,7 @@ function boardScheduleModel(answer, tasks, now, choice, loud = false, metrics = 
     return {
       id: group.id,
       label: t(group.key, group.word),
-      standing: !group.needs || has[group.needs],
+      standing: has[group.id],
       folded: choice.folded.has(group.id),
       count: heads.length,
       waiting: heads.filter((row) => ["waiting", "held"].includes(row.state)).length,
@@ -2143,7 +2148,8 @@ function paintBoardScheduleHost(host, view, now) {
   boardSchedulePainted.set(host, said);
   // The tick's room is read only when the schedule is drawn again — a look that changes nothing asks no style.
   const metrics = timeline ? { trackPx, tickRoomPx: boardScheduleTickRoom(parts.track) } : null;
-  const model = boardScheduleModel(answer, desk?.tasks, minute, boardScheduleChoice, machine?.load?.loud === true, metrics);
+  const tasks = desk?.runs?.length === 0 ? null : desk?.tasks;
+  const model = boardScheduleModel(answer, tasks, minute, boardScheduleChoice, machine?.load?.loud === true, metrics);
   paintBoardScheduleHead(parts.head, model);
   writeAttribute(host, "data-schedule-zoom", boardScheduleChoice.zoom);
   writeHidden(parts.day, !timeline);
