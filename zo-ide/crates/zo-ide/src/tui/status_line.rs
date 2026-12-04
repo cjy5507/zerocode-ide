@@ -139,8 +139,13 @@ impl StatusLine {
 fn shell_command(command: &str) -> std::process::Command {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt as _;
+
+        // `/S /C "<command>"` keeps the command's own quotes, as the hooks
+        // run theirs (`runtime::hooks`): `arg` would escape them the way
+        // CreateProcess does, and cmd does not read that escaping back.
         let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", command]);
+        cmd.raw_arg("/S").raw_arg("/C").raw_arg(format!("\"{command}\""));
         cmd
     }
     #[cfg(not(windows))]
