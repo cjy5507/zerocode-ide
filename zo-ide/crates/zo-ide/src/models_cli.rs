@@ -717,6 +717,7 @@ mod tests {
     fn every_row_carries_its_band_rungs_and_accepted_efforts() {
         use runtime::model_catalog::ModelCatalog;
         use runtime::model_discovery::{DiscoveredCatalog, Overlay, UpdatePolicy};
+        let _lock = crate::support::test_env_lock();
         let home = tempfile::tempdir().expect("an overlay home");
         let user = ModelCatalog::load_from_home(home.path()).expect("an empty overlay");
         let rows = user.rows(&super::ALL_PROVIDERS, false);

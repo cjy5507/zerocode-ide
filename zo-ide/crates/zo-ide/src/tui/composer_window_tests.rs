@@ -132,7 +132,6 @@ fn frame<'a>(
         effort_tier: None,
         permission: None,
         status_line: None,
-        effort_effect: None,
         now: Instant::now(),
         status,
         pending_input: pending,
@@ -336,7 +335,7 @@ fn plain(lines: &[Line]) -> Vec<String> {
 }
 
 fn render(composer: &Composer, width: usize, max_rows: usize) -> (Vec<Line>, (u16, u16)) {
-    composer.render_with_effort(width, "", None, None, Instant::now(), max_rows)
+    composer.render_with_effort(width, "", None, max_rows)
 }
 
 #[test]

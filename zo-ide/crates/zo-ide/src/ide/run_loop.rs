@@ -655,15 +655,34 @@ fn handle_slash<W: Write>(
         Some(Slash::Model) => {
             if arg.is_empty() {
                 note(renderer, &format!(
-                    "model {} — 바꾸려면 /model <alias>",
+                    "model {} — 바꾸려면 /model <alias> [effort]",
                     session.model
                 ));
                 return SlashOutcome::Continue;
             }
-            let result = tokio::task::block_in_place(|| session.set_model(arg));
+            let parsed = match crate::tui::models::parse_model_slash_arg(arg) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    note(renderer, &format!("model 교체 실패: {error}"));
+                    return SlashOutcome::Continue;
+                }
+            };
+            let result = tokio::task::block_in_place(|| session.set_model(&parsed.model));
             match result {
                 Ok(()) => {
-                    note(renderer, &format!("model → {}", session.model));
+                    if let Some(effort) = parsed.effort {
+                        if let Err(error) = session.set_effort(effort) {
+                            note(renderer, &format!("effort 교체 실패: {error}"));
+                        } else {
+                            let _ = session.persist();
+                            note(
+                                renderer,
+                                &format!("model → {} · effort → {}", session.model, effort.canonical()),
+                            );
+                        }
+                    } else {
+                        note(renderer, &format!("model → {}", session.model));
+                    }
                     // Same reason as the TUI path: the board's badge is sticky
                     // and would freeze on the replaced model.
                     if let Some(reporter) = reporter {

@@ -8,11 +8,11 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::ansi::{char_width, Line, Span, Style};
 use super::clipboard_paste::normalize_pasted_path;
-use super::effort_effect::{idle_border_style, EffortEffect, EffortTier};
+use super::effort_effect::{idle_border_style, EffortTier};
 use super::palette;
 
 /// 컴포저 caret **글자 하나**. 캡처의 `›` 그대로.
@@ -650,10 +650,10 @@ impl Composer {
     /// 높이에는 한도가 없다 — 한도가 있어야 하는 화면은 [`Self::render_with_effort`] 다.
     #[must_use]
     pub fn render(&self, width: usize, placeholder: &str) -> (Vec<Line>, (u16, u16)) {
-        self.render_with_effort(width, placeholder, None, None, Instant::now(), usize::MAX)
+        self.render_with_effort(width, placeholder, None, usize::MAX)
     }
 
-    /// [`Self::render`] 를 겉모습(effort tier·테두리 효과)과 **높이 한도**를 주어 그린다.
+    /// [`Self::render`] 를 겉모습(effort tier)과 **높이 한도**를 주어 그린다.
     ///
     /// `max_rows` 는 상자가 위아래 선까지 합쳐 쓸 수 있는 가장 큰 높이다. 초안이 그보다 많은
     /// 행이면 선은 그대로 두고 그 안에서 초안이 스크롤된다: 캐럿이 있는 행은 늘 보이는 행들
@@ -667,31 +667,22 @@ impl Composer {
         width: usize,
         placeholder: &str,
         tier: Option<EffortTier>,
-        effect: Option<&EffortEffect>,
-        now: Instant,
         max_rows: usize,
     ) -> (Vec<Line>, (u16, u16)) {
         self.render_with_effort_for_palette(
             width,
             placeholder,
             tier,
-            effect,
-            now,
             max_rows,
             palette::terminal_palette(),
         )
     }
 
-    // 인자가 여덟이다 — 폭과 높이 한도, 그리고 겉모습(tier·효과·시각·팔레트)을 시험이 따로 줄 수
-    // 있어야 해서 한 묶음으로 만들지 않았다.
-    #[allow(clippy::too_many_arguments)]
     fn render_with_effort_for_palette(
         &self,
         width: usize,
         placeholder: &str,
         tier: Option<EffortTier>,
-        effect: Option<&EffortEffect>,
-        now: Instant,
         max_rows: usize,
         terminal_palette: Option<palette::TerminalPalette>,
     ) -> (Vec<Line>, (u16, u16)) {
@@ -717,9 +708,7 @@ impl Composer {
         // 위아래 선이 두 줄을 먹는다. 그래도 캐럿이 있는 행 하나는 늘 남긴다.
         let visible = max_rows.saturating_sub(2);
         let (content, (col, row)) = self.render_content(inner_width, placeholder, caret, visible);
-        let border_style = effect.map_or_else(idle_border_style, |effect| {
-            effect.border_style_at(now)
-        });
+        let border_style = idle_border_style();
         let mut lines = Vec::with_capacity(content.len() + 2);
         lines.push(Line::new(vec![Span::new(
             format!("╭{}╮", "─".repeat(inner_width)),
@@ -1067,7 +1056,6 @@ mod tests {
     }
 
     use std::path::{Path, PathBuf};
-    use std::time::Instant;
 
     use super::{
         append_history, Composer, EffortTier, HistoryFile, HISTORY_FILE_NAME, PASTE_TAB_SPACES,
@@ -1166,8 +1154,6 @@ mod tests {
             40,
             "Ask zo to do anything",
             None,
-            None,
-            Instant::now(),
             usize::MAX,
             Some(palette),
         );
@@ -1196,8 +1182,6 @@ mod tests {
                 40,
                 "",
                 Some(tier),
-                None,
-                Instant::now(),
                 usize::MAX,
                 None,
             );

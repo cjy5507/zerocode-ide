@@ -4,7 +4,8 @@
 //! line typed now. A prompt command is looked for in zo's home too, so each test
 //! that types one brings a home of its own (`IsolatedHome`).
 
-use super::{test_ui, Deferred, FooterView};
+use super::{test_ui, Deferred, FooterView, ViewportOverlay};
+use crate::slash::Slash;
 
 /// Writes `.zo/skills/<name>/SKILL.md` under `folder`.
 fn write_skill(folder: &std::path::Path, name: &str, description: &str) {
@@ -81,7 +82,10 @@ fn slash_context_mid_turn_runs_when_the_turn_ends() {
     let mut ui = test_ui();
     ui.turn_slash("context");
     assert!(
-        matches!(ui.deferred.as_slice(), [Deferred::Slash(command)] if command == "context"),
+        matches!(
+            ui.deferred.as_slice(),
+            [Deferred::Slash { command: Slash::Context, arg }] if arg.is_empty()
+        ),
         "/context was not kept for the turn's end"
     );
 }
@@ -173,7 +177,10 @@ fn a_prompt_command_named_like_one_of_zos_never_runs_in_its_place() {
     let mut ui = test_ui();
     ui.session_cwd = folder.path().to_path_buf();
     ui.turn_slash("warnings");
-    assert!(matches!(ui.footer_view, Some(FooterView::Page(_))), "zo's /warnings did not open");
+    assert!(
+        matches!(ui.overlay, Some(ViewportOverlay::Footer(FooterView::Page(_)))),
+        "zo's /warnings did not open"
+    );
     assert!(ui.pending_input.pop_next_turn().is_none(), "the command file ran in zo's place");
 }
 
@@ -199,6 +206,25 @@ fn a_pending_harness_panel_leaves_the_conversation_in_place() {
     ui.show_slash_input("/harness all", "harness all");
     ui.turn_slash("harness all");
     assert!(ui.pending_history.is_empty());
-    assert!(ui.deferred.iter().any(|action| matches!(action, Deferred::Slash(text) if text == "harness all")));
+    assert!(ui.deferred.iter().any(|action| matches!(
+        action,
+        Deferred::Slash { command: Slash::Harness, arg } if arg == "all"
+    )));
     assert!(ui.status.as_ref().unwrap().line(100).plain().contains("runs when this turn ends"));
+}
+
+#[test]
+fn mid_turn_model_slash_defers_typed_command_without_leading_slash() {
+    let mut ui = test_ui();
+    ui.turn_slash("model claude-opus-5 max");
+    assert_eq!(ui.model, "claude-opus-5");
+    assert_eq!(ui.effort, "max");
+    assert!(
+        matches!(
+            ui.deferred.as_slice(),
+            [Deferred::Slash { command: Slash::Model, arg }] if arg == "claude-opus-5 max"
+        ),
+        "mid-turn /model must defer typed Slash::Model without leading '/': {:?}",
+        ui.deferred.len()
+    );
 }
