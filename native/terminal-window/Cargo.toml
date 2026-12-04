@@ -22,6 +22,12 @@ path = "src/lib.rs"
 name = "zerocode-terminal-window"
 path = "src/main.rs"
 
+# The run's check that no window became the front process: the pids the runs
+# printed against the `SETFRONT` log (`policy::verify_front_logs`).
+[[bin]]
+name = "terminal-window-front-check"
+path = "src/bin/front_check.rs"
+
 # The measurement passes (capture and timing), as stage 0 ran them.
 [[bin]]
 name = "terminal-window-measure"

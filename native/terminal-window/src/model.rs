@@ -45,10 +45,29 @@ impl Changed {
     }
 }
 
+/// Upper bounds on a grid this window will allocate: comfortably above the
+/// page's own clamp (`gridFor`, 200×400 in `ui/shell-term.js`) while capping
+/// memory against a malformed frame.
+pub const MAX_ROWS: usize = 512;
+pub const MAX_COLS: usize = 1024;
+
 /// A frame field this window does not draw, named so a run can say so rather
 /// than draw something else and call it equal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsupported(pub String);
+
+/// Checks that `(rows, cols)` is non-empty and within the window's allocation cap.
+pub fn validate_size(rows: usize, cols: usize) -> Result<(), Unsupported> {
+    if rows == 0 || cols == 0 {
+        return Err(Unsupported(format!("empty grid size {rows}×{cols}")));
+    }
+    if rows > MAX_ROWS || cols > MAX_COLS {
+        return Err(Unsupported(format!(
+            "grid size {rows}×{cols} exceeds the {MAX_ROWS}×{MAX_COLS} cap"
+        )));
+    }
+    Ok(())
+}
 
 impl Screen {
     pub fn new(rows: usize, cols: usize) -> Self {
@@ -63,19 +82,25 @@ impl Screen {
         }
     }
 
+    pub fn try_new(rows: usize, cols: usize) -> Result<Self, Unsupported> {
+        validate_size(rows, cols)?;
+        Ok(Self::new(rows, cols))
+    }
+
     /// One frame, in the contract's order: a full frame replaces everything;
     /// otherwise the rows move by `scrolled_lines` (up) or `view_shift` (up when
     /// positive, down when negative) with blanks over what they exposed; then
     /// the named rows are overwritten. A frame refused leaves the screen as it
     /// was.
+    ///
+    /// Frames carrying OSC 7788 fold metadata (`delta.folds` / `row.fold`) are
+    /// applied as sent by `zerocode-pty` rather than refused: refusing them
+    /// leaves stale rows on screen and blocks resync snapshots while the fold
+    /// table is non-empty.
     pub fn apply(&mut self, delta: &GridDelta) -> Result<(), Unsupported> {
-        if !delta.folds.is_empty() || delta.rows.iter().any(|row| row.fold.is_some()) {
-            return Err(Unsupported(
-                "folds (OSC 7788 regions): the page hides and shows rows for them; this window does not yet".into(),
-            ));
-        }
         let (rows, cols) = delta.size;
         if delta.full {
+            validate_size(rows, cols)?;
             self.rows = rows;
             self.cols = cols;
             self.cells = vec![vec![Cell::default(); cols]; rows];
@@ -228,5 +253,53 @@ mod tests {
             screen.apply(frame).unwrap();
         }
         assert_eq!(screen.take_changed(), Changed::All);
+    }
+
+    #[test]
+    fn grid_allocation_rejects_empty_and_oversized_frames() {
+        let mut screen = Screen::new(4, 10);
+        let base = Terminal::new(1, 1).grid().snapshot();
+        for bad_size in [(0, 10), (4, 0), (600, 10), (4, 1200)] {
+            let mut delta = base.clone();
+            delta.size = bad_size;
+            delta.rows.clear();
+            assert!(
+                screen.apply(&delta).is_err(),
+                "grid size {bad_size:?} must be refused"
+            );
+        }
+        assert_eq!((screen.rows, screen.cols), (4, 10));
+    }
+
+    #[test]
+    fn frames_with_fold_metadata_and_resync_snapshots_apply_without_leaving_stale_rows() {
+        let mut terminal = Terminal::new(6, 20);
+        let mut screen = Screen::new(6, 20);
+        terminal.feed(b"old 0\r\nold 1\r\nold 2");
+        for frame in &pull(&mut terminal) {
+            screen.apply(frame).unwrap();
+        }
+
+        terminal.feed(
+            b"\x1b[2J\x1b[1;1H\x1b]7788;begin;7;;summary\x1b\\head\r\nbody1\r\n\x1b]7788;end;7\x1b\\after",
+        );
+        let deltas = pull(&mut terminal);
+        let has_fold = deltas
+            .iter()
+            .any(|d| !d.folds.is_empty() || d.rows.iter().any(|r| r.fold.is_some()));
+        assert!(has_fold, "terminal must emit fold metadata");
+        for frame in &deltas {
+            screen
+                .apply(frame)
+                .expect("normal fold-carrying frame must apply");
+        }
+        let truth = terminal.grid().snapshot();
+        assert!(!truth.folds.is_empty(), "resync snapshot keeps fold table");
+        for row in &truth.rows {
+            assert_eq!(screen.cells[row.index], row.cells, "row {}", row.index);
+        }
+        screen
+            .apply(&truth)
+            .expect("resync snapshot with folds must apply");
     }
 }

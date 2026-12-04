@@ -10,6 +10,13 @@ use zerocode_pty::{CellStyle, Color};
 
 use crate::legibility::{Asked, Legibility, Rgb};
 
+/// Bounds on theme metrics so malformed values never produce zero, negative,
+/// non-finite, or absurdly large window dimensions.
+pub const MIN_FONT_SIZE: f32 = 1.0;
+pub const MAX_FONT_SIZE: f32 = 256.0;
+pub const MIN_CELL_SIZE: f32 = 1.0;
+pub const MAX_CELL_SIZE: f32 = 512.0;
+
 #[derive(Debug, Clone)]
 pub struct Theme {
     pub palette: Vec<Rgba>,
@@ -60,8 +67,13 @@ fn css_channels(text: &str) -> Result<[f64; 4], String> {
         .split([',', ' ', '/'])
         .filter(|part| !part.is_empty())
         .map(|part| {
-            part.parse::<f64>()
-                .map_err(|error| format!("{text}: {error}"))
+            let parsed = part
+                .parse::<f64>()
+                .map_err(|error| format!("{text}: {error}"))?;
+            if !parsed.is_finite() {
+                return Err(format!("{text}: non-finite colour channel"));
+            }
+            Ok(parsed)
         })
         .collect::<Result<_, _>>()?;
     let at = |i: usize, or: f64| parts.get(i).copied().unwrap_or(or);
@@ -107,6 +119,13 @@ fn number(value: &Value, what: &str) -> Result<f32, String> {
         .ok_or_else(|| format!("{what} is not a number"))
 }
 
+fn bounded_metric(value: f32, min: f32, max: f32, what: &str) -> Result<f32, String> {
+    if !value.is_finite() || !(min..=max).contains(&value) {
+        return Err(format!("{what} {value} is outside {min}..={max}"));
+    }
+    Ok(value)
+}
+
 /// A CSS `font-family` list, its quotes taken off.
 fn families(list: &str) -> Vec<String> {
     list.split(',')
@@ -146,14 +165,21 @@ impl Theme {
             bg: rgba(bg),
             cursor: rgba(color(&json["cursor"], "cursor")?),
             families: families(json["font"]["family"].as_str().unwrap_or_default()),
-            font_size: css_px(&json["font"]["size"], "font size")?,
+            font_size: bounded_metric(
+                css_px(&json["font"]["size"], "font size")?,
+                MIN_FONT_SIZE,
+                MAX_FONT_SIZE,
+                "font size",
+            )?,
             weight: json["font"]["weight"]
                 .as_str()
                 .and_then(|weight| weight.parse::<f32>().ok())
+                .filter(|weight| weight.is_finite() && (1.0..=1000.0).contains(weight))
                 .unwrap_or(400.0),
             bold_weight: json["boldWeight"]
                 .as_str()
                 .and_then(|weight| weight.parse::<f32>().ok())
+                .filter(|weight| weight.is_finite() && (1.0..=1000.0).contains(weight))
                 .unwrap_or(700.0),
             dim_ink: json["dimInk"]
                 .as_str()
@@ -164,9 +190,20 @@ impl Theme {
                         .map(|percent| percent / 100.0)
                         .or_else(|| ink.parse::<f32>().ok())
                 })
+                .filter(|ink| ink.is_finite() && (0.0..=1.0).contains(ink))
                 .unwrap_or(0.5),
-            cell_width: number(&json["cell"]["width"], "cell width")?,
-            cell_height: number(&json["cell"]["height"], "cell height")?,
+            cell_width: bounded_metric(
+                number(&json["cell"]["width"], "cell width")?,
+                MIN_CELL_SIZE,
+                MAX_CELL_SIZE,
+                "cell width",
+            )?,
+            cell_height: bounded_metric(
+                number(&json["cell"]["height"], "cell height")?,
+                MIN_CELL_SIZE,
+                MAX_CELL_SIZE,
+                "cell height",
+            )?,
             channels,
             lift,
         })
@@ -250,5 +287,39 @@ mod tests {
             families(r#""SF Mono", SFMono-Regular, ui-monospace, 'Cascadia Code'"#),
             ["SF Mono", "SFMono-Regular", "ui-monospace", "Cascadia Code"]
         );
+    }
+
+    #[test]
+    fn theme_rejects_non_positive_non_finite_and_oversized_metrics() {
+        let valid: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/dom-theme.json")).unwrap();
+        assert!(Theme::from_look(&valid).is_ok());
+
+        type Mutate = fn(&mut Value);
+        let cases: &[(&str, Mutate)] = &[
+            ("zero cell width", |v| v["cell"]["width"] = 0.0.into()),
+            ("negative cell height", |v| {
+                v["cell"]["height"] = (-4.0).into()
+            }),
+            ("oversized cell width", |v| {
+                v["cell"]["width"] = 1000.0.into()
+            }),
+            ("oversized cell height", |v| {
+                v["cell"]["height"] = 1000.0.into()
+            }),
+            ("zero font size", |v| v["font"]["size"] = "0px".into()),
+            ("negative font size", |v| v["font"]["size"] = "-14px".into()),
+            ("NaN font size", |v| v["font"]["size"] = "NaNpx".into()),
+            ("infinite font size", |v| v["font"]["size"] = "infpx".into()),
+            ("oversized font size", |v| {
+                v["font"]["size"] = "9999px".into()
+            }),
+            ("NaN colour channel", |v| v["fg"] = "rgb(NaN, 0, 0)".into()),
+        ];
+        for (label, mutate) in cases {
+            let mut look = valid.clone();
+            mutate(&mut look);
+            assert!(Theme::from_look(&look).is_err(), "{label} must be rejected");
+        }
     }
 }

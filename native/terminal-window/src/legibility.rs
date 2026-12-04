@@ -23,6 +23,9 @@ const WHITE: Rgb = [255.0, 255.0, 255.0];
 const PALETTE: usize = 256;
 /// `nearestReadableIndex`'s answer when it can read nothing.
 const NO_INDEX: u8 = 15;
+/// Upper bound on each legibility cache so varying 24-bit RGB output
+/// cannot grow memory without limit over a long-lived session.
+pub const CACHE_LIMIT: usize = 4096;
 
 /// What `cssColor` asks for: a palette token, a literal, or one of the two
 /// defaults (`var(--term-fg)`, `var(--term-bg-solid)`).
@@ -112,10 +115,18 @@ impl Legibility {
     /// `readableOn` / `computeReadable`: `Some` with the least lift that
     /// clears the bar, `None` when the ink stays as asked.
     pub fn readable(&mut self, ink: Asked, ground: Option<Asked>) -> Option<Rgb> {
+        if matches!(ink, Asked::Fg | Asked::BgSolid)
+            || matches!(ground, Some(Asked::Fg | Asked::BgSolid))
+        {
+            return None;
+        }
         if let Some(held) = self.readable.get(&(ink, ground)) {
             return *held;
         }
         let answer = self.compute_readable(ink, ground);
+        if self.readable.len() >= CACHE_LIMIT {
+            self.readable.clear();
+        }
         self.readable.insert((ink, ground), answer);
         answer
     }
@@ -174,6 +185,9 @@ impl Legibility {
                 best_distance = distance;
                 best = index as u8;
             }
+        }
+        if self.nearest.len() >= CACHE_LIMIT {
+            self.nearest.clear();
         }
         self.nearest.insert(key, best);
         best
@@ -278,6 +292,32 @@ mod tests {
         assert!(
             contrast_ratio(below, [10.0; 3]) < 3.0,
             "{ink:?} is not the nearest"
+        );
+    }
+
+    #[test]
+    fn readable_and_nearest_caches_stay_bounded_under_varying_rgb_output() {
+        let mut lift = Legibility::new(grey_palette(), Some([10.0; 3]));
+        for i in 0..10_000usize {
+            let r = (i & 0xff) as u8;
+            let g = ((i >> 8) & 0xff) as u8;
+            let b = ((i * 7) & 0xff) as u8;
+            let _ = lift.readable(Asked::Rgb([r, g, b]), None);
+            let _ = lift.nearest_readable_index([f64::from(r), f64::from(g), f64::from(b)], None);
+        }
+        let rlen = lift.readable.len();
+        let nlen = lift.nearest.len();
+        assert!(rlen <= 4096, "readable cache grew unbounded: {rlen}");
+        assert!(nlen <= 4096, "nearest cache grew unbounded: {nlen}");
+
+        let mut fresh = Legibility::new(grey_palette(), Some([10.0; 3]));
+        assert_eq!(
+            lift.readable(Asked::Rgb([20, 20, 60]), None),
+            fresh.readable(Asked::Rgb([20, 20, 60]), None)
+        );
+        assert_eq!(
+            lift.nearest_readable_index([120.0, 120.0, 120.0], None),
+            fresh.nearest_readable_index([120.0, 120.0, 120.0], None)
         );
     }
 }
