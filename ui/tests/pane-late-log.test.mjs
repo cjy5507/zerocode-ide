@@ -41,7 +41,7 @@ function pageAnswering(id = "pane", { paintError = false } = {}) {
   });
   vm.runInContext(lifecycle, context);
   vm.runInContext('const paneModels = paneLifecycle.map("paneModels"); const paneUsage = paneLifecycle.map("paneUsage");', context);
-  vm.runInContext(["rememberPaneUsage", "paneLogReadDeferred", "pollHelperPages"].map(production).join("\n"), context);
+  vm.runInContext(["rememberPaneUsage", "paneLogReadDeferred", "liveTurnEqual", "liveTurnsEqual", "pollHelperPages"].map(production).join("\n"), context);
   const stores = vm.runInContext("({ paneLifecycle, paneModels, paneUsage })", context);
   return {
     held, requests, ...stores,

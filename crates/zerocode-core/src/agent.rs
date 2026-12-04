@@ -2502,7 +2502,7 @@ const SILENT_CONSOLE: AgentVoice = AgentVoice {
     steer_road: None,
 };
 
-/// One agent's console: its bespoke row in [`AGENT_VOICES`], a deterministic
+/// One agent's console: its bespoke row in `AGENT_VOICES`, a deterministic
 /// fallback console for any other cataloged CLI in [`AGENT_SPECS`], or the
 /// silent console when `id` is unknown.
 #[must_use]
