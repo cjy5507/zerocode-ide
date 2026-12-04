@@ -620,7 +620,7 @@ struct Heard {
 ///   acknowledged is still there, and the run's other mail cannot push one out.
 /// - A main model blocked on this `Agent` call cannot read a notice, so it is told once the call
 ///   is in the background.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(all(test, unix))]
 fn heed_stops(client: &Client, seat: &Seat, manifest: &AgentOutput, heard: &mut Heard) {
     let Ok(attempt) = client.read(&["dispatch-show", "--task", &seat.task]) else { return; };
     heed_stops_from_attempt(&attempt, client, seat, manifest, heard);
