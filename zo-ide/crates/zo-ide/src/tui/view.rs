@@ -2321,7 +2321,8 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
         // how the open card closes, the second ctrl+c — takes the row for as
         // long as it applies, so the composer never moves for it; the keys of
         // an idle prompt are on the `?` card. Warnings keep their badge on a
-        // row of their own while there are any.
+        // row of their own while there are any, and so do agents running
+        // behind an idle prompt.
         under.clear();
         if let Some(dream) = frame.dream {
             under.push(dreamer_footer(dream, frame.width));
@@ -2332,7 +2333,7 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
         );
         if passive {
             under.push(footer_row(frame));
-            if frame.hints.warnings > 0 {
+            if frame.hints.warnings > 0 || frame.hints.running_agents > 0 {
                 under.push(super::footer_hints::hint_row(frame.hints, frame.width));
             }
         } else {
