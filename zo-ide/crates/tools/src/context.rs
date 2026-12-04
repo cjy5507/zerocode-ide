@@ -383,6 +383,9 @@ pub struct ToolContext {
     /// length in messages, and how many have run on it
     /// ([`Self::next_advisor_call_on`]).
     advisor_batch: Arc<Mutex<(usize, usize)>>,
+    /// Active turn's tool cancel signal so blocking tool calls like `Advisor`
+    /// abort immediately when the user cancels the turn.
+    tool_cancel: Arc<Mutex<Option<runtime::ToolCancelSignal>>>,
     /// Where this context's own client for a model was built to send, when
     /// the one who built it said so: a helper's executor does, of the model
     /// the helper runs on ([`Self::hold_active_model_home`]). The foreground
@@ -811,6 +814,7 @@ impl ToolContext {
             advisor_model: Arc::new(Mutex::new(None)),
             advisor_max_calls_per_turn: Arc::new(Mutex::new(None)),
             advisor_batch: Arc::default(),
+            tool_cancel: Arc::new(Mutex::new(None)),
             active_model_home: Arc::new(Mutex::new(None)),
             active_model_pinned: Arc::new(Mutex::new(false)),
             session_id: Arc::new(Mutex::new(None)),
@@ -1279,6 +1283,23 @@ impl ToolContext {
         }
         batch.1 += 1;
         batch.1
+    }
+
+    /// Install the active turn's [`runtime::ToolCancelSignal`].
+    pub fn set_tool_cancel_signal(&self, signal: Option<runtime::ToolCancelSignal>) {
+        *self
+            .tool_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = signal;
+    }
+
+    /// The active turn's [`runtime::ToolCancelSignal`], if installed.
+    #[must_use]
+    pub fn tool_cancel_signal(&self) -> Option<runtime::ToolCancelSignal> {
+        self.tool_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Whether the session offers `Advisor` — derived directly from whether a

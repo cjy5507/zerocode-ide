@@ -779,13 +779,16 @@ fn carry_roles(from: &tools::ToolContext, to: &tools::ToolContext) {
 #[derive(Debug, Default)]
 struct LaunchAdvice {
     settings: Option<tools::HelperModel>,
+    max_calls_per_turn: Option<u32>,
     unattended: bool,
 }
 
 impl LaunchAdvice {
     fn read(headless: bool, settings_file: Option<&Path>, ledger_worker: bool) -> Self {
+        let loaded = settings_file.map(crate::preferences::load_from_path);
         Self {
-            settings: settings_file.and_then(|file| crate::preferences::load_from_path(file).advisor_model),
+            settings: loaded.as_ref().and_then(|prefs| prefs.advisor_model.clone()),
+            max_calls_per_turn: loaded.and_then(|prefs| prefs.advisor_max_calls_per_turn),
             unattended: headless || ledger_worker,
         }
     }
@@ -1142,10 +1145,16 @@ impl PlainSession {
             runtime::memory::dreamer::automatic_dream_enabled(&cwd), now_unix_ms(),
             autonomy.limits.idle_dream_delay_secs.saturating_mul(1000),
         );
+        let tool_cancel = runtime::ToolCancelSignal::new();
         if let Some(inner) = runtime.try_runtime_mut() {
             let context = inner.tool_executor().tool_registry().context();
             context.set_helper_model(helper);
-            context.set_advisor_max_calls_per_turn(persisted_preferences.advisor_max_calls_per_turn);
+            context.set_tool_cancel_signal(Some(tool_cancel.clone()));
+            context.set_advisor_max_calls_per_turn(
+                launch_advice
+                    .max_calls_per_turn
+                    .or(persisted_preferences.advisor_max_calls_per_turn),
+            );
             let on = crate::conversation_support::advisor_told(advisor.is_some(), offer);
             context.set_advisor_model(advisor);
             // A reopened conversation keeps the prompt it was built with; a
@@ -1175,7 +1184,7 @@ impl PlainSession {
             disable_spawn_family: options.disable_spawn_family,
             resumed,
             autonomy,
-            tool_cancel: runtime::ToolCancelSignal::new(),
+            tool_cancel,
             agent_completion_receiver,
             headless: options.headless,
             autonomy_notices: Vec::new(),
@@ -3041,6 +3050,7 @@ impl PlainSession {
             let context = runtime.tool_executor_mut().tool_registry_mut().context();
             context.copy_workspace_checkpoint_state_from(previous_context);
             context.set_inspection_shell(previous_context.inspection_shell());
+            context.set_tool_cancel_signal(previous_context.tool_cancel_signal());
             carry_roles(previous_context, context);
             context.set_person_model_pin(previous_context.person_model_pin().as_deref());
         }
