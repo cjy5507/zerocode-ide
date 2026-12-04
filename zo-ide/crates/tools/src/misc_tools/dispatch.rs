@@ -180,9 +180,15 @@ fn prepare_agent_input_routing(
         && helper_choice.as_ref().is_some_and(|helper| {
             super::agent_tools::apply_helper_model_to_agent_input(inp, explicit_subagent_type, helper)
         });
+    let external_agent = inp
+        .launch
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|agent| !agent.is_empty() && !agent.eq_ignore_ascii_case("zo"));
     let route = !ctx.active_model_pinned()
         && !forking
-        && inp.launch.agent.is_none()
+        && !external_agent
         && !helper_applied
         && !custom_declares_model;
     if let Some(choice) = route
@@ -207,7 +213,7 @@ fn prepare_agent_input_routing(
     // the family gate does not re-judge what the person chose; the call's own
     // ask stays on the manifest as `requestedModel`. A fork keeps its
     // contract: it runs on the parent, unrouted.
-    if !forking && inp.launch.agent.is_none() {
+    if !forking && !external_agent {
         if let Some(pin) =
             super::agent_tools::person_named_model(turn_named_model, inp.model.as_deref())
         {
@@ -246,7 +252,7 @@ fn member_text<'a>(member: &'a serde_json::Map<String, Value>, key: &str) -> Opt
 /// The session helper on each `SpawnMultiAgent` member that does not own its
 /// model ([`super::agent_tools::helper_route_for`]). The entry already took out
 /// any route key a model wrote into a member, so only zo's own keys go in.
-fn apply_helper_model_to_spawn_input(
+pub(crate) fn apply_helper_model_to_spawn_input(
     input: &mut SpawnMultiAgentInput,
     helper: &crate::HelperModel,
     auto_types: &[Option<String>],
@@ -295,6 +301,10 @@ fn apply_helper_model_to_spawn_input(
                 ),
             }),
         );
+        object.insert(
+            super::smart_router::ROUTE_SIDEKICK_SMUGGLE_KEY.to_string(),
+            Value::Bool(true),
+        );
     }
 }
 
@@ -316,6 +326,7 @@ fn prepare_spawn_multi_agent_routing(
         .flatten()
     {
         apply_helper_model_to_spawn_input(inp, &helper, auto_types);
+        super::smart_router::apply_planner_bound_judged_agents(&mut inp.agents);
         return;
     }
     apply_smart_models_to_spawn_input_with_auto_types(parent, inp, auto_types);
@@ -1260,9 +1271,19 @@ mod tests {
             Some(json!({"model": "gemini-3-flash", "effort": "high"}))
         );
         let mut routed = manifest.clone();
+        routed.lifecycle.sidekick = false;
         routed.route_source = Some("auto".to_string());
         routed.route_reason = Some("role=implementation".to_string());
         assert_eq!(super::super::agent_tools::sidekick_ran_on(&routed), None);
+
+        let mut fallback_sidekick = manifest.clone();
+        fallback_sidekick.route_source = Some("fallback".to_string());
+        fallback_sidekick.route_reason = Some("runtime quota fallback".to_string());
+        fallback_sidekick.resolved_model = Some("gemini-3-pro".to_string());
+        assert_eq!(
+            super::super::agent_tools::sidekick_ran_on(&fallback_sidekick),
+            Some(json!({"model": "gemini-3-pro", "effort": "high"}))
+        );
         // A helper started in the background says so at once, on its receipt
         // (review t-147804, 11).
         let receipt = |manifest| -> serde_json::Value {
@@ -1672,5 +1693,72 @@ mod tests {
         .expect("Agent dispatch arm")
         .expect_err("permission gate must still block Agent when helper_model is set");
         assert!(matches!(denied, ToolError::PermissionDenied { .. }), "{denied:?}");
+    }
+
+    #[test]
+    fn helper_route_allows_zo_agent_resolves_alias_and_preserves_judged_binding() {
+        let helper = crate::HelperModel {
+            model: "gemini-flash".to_string(),
+            effort: Some("low".to_string()),
+        };
+        let zo_call = super::super::agent_tools::DelegatedCall {
+            subagent_type: Some("general-purpose"),
+            explicit_subagent_type: Some("general-purpose"),
+            agent: Some("zo"),
+            model: None,
+            effort: None,
+            description: "inspect",
+            prompt: "read module",
+        };
+        let canonical = api::resolve_model_alias("gemini-flash");
+        let resolved = super::super::agent_tools::helper_route_for(&helper, &zo_call)
+            .expect("agent zo uses session helper");
+        assert_eq!(resolved.0, canonical);
+        assert_eq!(resolved.1, Some(api::EffortLevel::Low));
+
+        let external_call = super::super::agent_tools::DelegatedCall {
+            agent: Some("codex"),
+            ..zo_call
+        };
+        assert_eq!(
+            super::super::agent_tools::helper_route_for(&helper, &external_call),
+            None
+        );
+
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+        ctx.set_active_model("claude-opus-4-8");
+        ctx.set_helper_model(Some(helper));
+        let mut pair: SpawnMultiAgentInput = serde_json::from_value(json!({
+            "agents": [
+                {
+                    "name": "worker-a",
+                    "description": "implement fix",
+                    "prompt": "edit module and run tests",
+                    "subagent_type": "general-purpose"
+                },
+                {
+                    "name": "reviewer-a",
+                    "description": "review worker-a patch",
+                    "prompt": "verify the implementation diff",
+                    "subagent_type": "code-reviewer"
+                }
+            ]
+        }))
+        .expect("pair batch");
+        let auto_types = stamp_inferred_spawn_types(&mut pair);
+        prepare_spawn_multi_agent_routing(
+            &ctx,
+            &mut pair,
+            &auto_types,
+            ctx.spawn_parent_model().as_deref(),
+        );
+        assert_eq!(
+            pair.agents[1][super::super::smart_router::ROUTE_JUDGED_AGENT_SMUGGLE_KEY],
+            "worker-a"
+        );
+        assert_eq!(
+            pair.agents[0][super::super::smart_router::ROUTE_SIDEKICK_SMUGGLE_KEY],
+            true
+        );
     }
 }

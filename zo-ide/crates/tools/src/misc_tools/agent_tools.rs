@@ -40,6 +40,7 @@ pub use self::registry::{
 };
 pub(crate) use self::labels::display_agent_label;
 pub(crate) use self::roster::{session_agent_rows, AgentRosterRow};
+pub(crate) use self::spawn::current_on_disk_manifest_or_spawn_time;
 use self::labels::{make_agent_id, slugify_agent_name};
 use self::manifest::{
     load_agent_manifest_from_scanned_path, persist_agent_stopped_state_with, read_agent_output,
@@ -161,6 +162,7 @@ use self::subagent_profile::{
 // --- Input/Output structs ---
 
 #[derive(Debug, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // independent dispatch/provenance flags
 pub(crate) struct AgentInput {
     #[serde(flatten)]
     pub launch: ledger::Launch,
@@ -392,6 +394,9 @@ pub(crate) struct AgentInput {
     /// the spawn instead of silently injecting nothing.
     #[serde(default)]
     pub sees: Vec<String>,
+    /// Explicit helper-model (sidekick) dispatch provenance.
+    #[serde(skip)]
+    pub sidekick: bool,
     /// The conversation a `fork` inherits (t-2875). Hidden from tool input;
     /// dispatch fills it from [`crate::ToolContext::fork_source`] when the
     /// call names `subagent_type: "fork"`, and the spawn refuses a fork
@@ -701,6 +706,18 @@ pub(crate) struct AgentLifecycle {
     /// once it did — the pane was asked to leave over its channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) released: Option<String>,
+    /// Whether this agent was dispatched on the session's helper model (sidekick),
+    /// preserved even if runtime fallback rewrites `routeSource`/`routeReason`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) sidekick: bool,
+}
+
+impl AgentOutput {
+    #[must_use]
+    pub(crate) fn is_sidekick(&self) -> bool {
+        self.lifecycle.sidekick
+            || runs_on_the_helper_model(self.route_source.as_deref(), self.route_reason.as_deref())
+    }
 }
 
 /// The two executors, as the manifest spells them.
@@ -775,7 +792,7 @@ const HELPER_ROUTE_REASON: &str = "session helper model";
 /// so the model that delegated and a headless stream know who implemented
 /// (v2 PR 3). `None` for a helper on any other model.
 pub(crate) fn sidekick_ran_on(manifest: &AgentOutput) -> Option<serde_json::Value> {
-    runs_on_the_helper_model(manifest.route_source.as_deref(), manifest.route_reason.as_deref()).then(|| {
+    manifest.is_sidekick().then(|| {
         serde_json::json!({
             "model": manifest.resolved_model.as_deref().or(manifest.model.as_deref()),
             "effort": manifest.activity.effective_effort,
@@ -845,17 +862,22 @@ pub(crate) fn helper_route_for(
     call: &DelegatedCall<'_>,
 ) -> Option<(String, Option<api::EffortLevel>)> {
     let named = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
-    let model = helper.model.trim();
-    if model.is_empty()
+    let external_agent = call
+        .agent
+        .map(str::trim)
+        .is_some_and(|agent| !agent.is_empty() && !agent.eq_ignore_ascii_case("zo"));
+    let raw_model = helper.model.trim();
+    if raw_model.is_empty()
         || is_fork_type(call.subagent_type)
-        || call.agent.is_some()
+        || external_agent
         || named(call.model)
         || custom_agent_declares_model(call.explicit_subagent_type, call.description, call.prompt)
     {
         return None;
     }
-    let effort = if named(call.effort) { None } else { resolved_helper_effort(helper, model) };
-    Some((model.to_string(), effort))
+    let model = api::resolve_model_alias(raw_model);
+    let effort = if named(call.effort) { None } else { resolved_helper_effort(helper, &model) };
+    Some((model, effort))
 }
 
 /// Apply the session's explicitly selected [`crate::HelperModel`] to an
@@ -891,6 +913,7 @@ pub(crate) fn apply_helper_model_to_agent_input(
         super::smart_router::route_source_label(runtime::RouteDecisionSource::Pinned).to_string(),
     );
     input.route_reason = Some(helper_model_route_reason(effort));
+    input.sidekick = true;
     true
 }
 
@@ -1588,6 +1611,8 @@ where
     manifest::write_new_agent_output(&output_file, &agent_id, &output_contents)
         .map_err(ToolError::Execution)?;
 
+    let sidekick = input.sidekick
+        || runs_on_the_helper_model(input.route_source.as_deref(), input.route_reason.as_deref());
     let mut manifest = AgentOutput {
         agent_id,
         parent_session_id: input.parent_session_id.clone(),
@@ -1635,6 +1660,7 @@ where
         },
         lifecycle: AgentLifecycle {
             execution: input.launch.selected.then(|| "ledger".into()),
+            sidekick,
             ..AgentLifecycle::default()
         },
     };

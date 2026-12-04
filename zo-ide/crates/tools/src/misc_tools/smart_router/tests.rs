@@ -654,6 +654,7 @@
             judged_agent: None,
             verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
         }
     }
 
@@ -3334,6 +3335,7 @@
                 judged_agent: None,
                 verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
             };
             // A trivial solo Default task can produce a difficulty-based audit route,
             // but smart routing must NOT inject an unrelated specialist model. The
@@ -3690,6 +3692,7 @@
                 judged_agent: None,
                 verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
             };
             let reviewer_choice = smart_parent_model_for_agent(
                 Some("claude-sonnet-main"),

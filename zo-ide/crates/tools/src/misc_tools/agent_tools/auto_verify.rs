@@ -94,6 +94,8 @@ pub(crate) struct ExecutionContract {
     pub route_risk: Option<String>,
     pub route_source: Option<String>,
     pub route_probe_confidence: Option<String>,
+    /// Whether the implementer ran as the session helper (sidekick).
+    pub sidekick: bool,
 }
 
 /// What is left of the loop's one wall-clock budget at a given moment.
@@ -145,6 +147,7 @@ impl ExecutionContract {
             route_risk: job.manifest.route_risk.clone(),
             route_source: job.manifest.route_source.clone(),
             route_probe_confidence: job.manifest.route_probe_confidence.clone(),
+            sidekick: job.manifest.is_sidekick(),
         }
     }
 
@@ -181,6 +184,7 @@ impl ExecutionContract {
         input.route_risk.clone_from(&self.route_risk);
         input.route_source.clone_from(&self.route_source);
         input.route_probe_confidence.clone_from(&self.route_probe_confidence);
+        input.sidekick = self.sidekick;
     }
 }
 

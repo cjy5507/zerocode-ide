@@ -124,7 +124,7 @@ def message(event):
     # The notice the window's ledger writes when a worker's tab closes under its work (announce_a_death).
     if kind == 'terminal_exited': body = {'workerId':'w-2','agent':'codex','pane':'%2','taskId':'t-4','dispatchId':'dp-3','reason':'the terminal holding this worker exited','taskStatus':'blocked','attemptsLeft':2,'archived':True,'takenOver':False,'checkout':None,'heldByGate':'g-5'}
     return {'messageId':'m-' + base.name + '-' + event, 'from':'worker:w-2' if event == 'worker_done' else 'ledger', 'dispatchId':'dp-3','type':event,'source':'agent' if event == 'worker_done' else 'ledger','body':json.dumps(body)}
-event = {'observed_death':'worker_died','terminal_exited':'worker_died','observed_quota':'quota_walled','observed_done':'worker_done','ack_failure':'worker_done','cut_once':'worker_done','slow_start':'worker_done'}.get(kind,kind)
+event = {'observed_death':'worker_died','terminal_exited':'worker_died','observed_quota':'quota_walled','observed_done':'worker_done','ack_failure':'worker_done','cut_once':'worker_done','slow_start':'worker_done','not_git_once':'worker_done'}.get(kind,kind)
 events = [message(event)] if event in ('worker_done','worker_died','quota_walled') else []
 if kind == 'quota_then_done': events = [message('quota_walled'),message('worker_done')]
 def stop(name, event, at, extra, dispatch='dp-3'):
@@ -158,6 +158,9 @@ elif verb == 'worker-start':
     if kind == 'cut_once' and not (base/'cut').exists():
         (base/'cut').write_text('yes')
         print('orchestration: another pane is still being cut \u2014 ask again in a moment', file=sys.stderr)
+        sys.exit(1)
+    if kind == 'not_git_once' and '--worktree' in args:
+        print('orchestration: the --worktree checkout for t-4 was refused: /tmp/non-git is not inside a git repository', file=sys.stderr)
         sys.exit(1)
     if kind == 'start_fails':
         print('fixture: the window could not open a pane for this agent', file=sys.stderr)
@@ -1100,4 +1103,102 @@ fn effective_effort_forwards_clamped_pinned_route_effort_for_zo_only() {
     // Non-pinned automatic routes keep existing behavior (no forced --effort).
     input.route_source = Some("auto".to_string());
     assert_eq!(launch.effective_effort(&input, Some("gemini-3-flash")), None);
+}
+
+#[test]
+fn read_only_roles_and_non_git_dirs_default_to_shared_worktree() {
+    for role in ["code-reviewer", "Explore", "Plan", "deep-research", "research", "verifier"] {
+        assert!(is_read_only_ledger_role(Some(role)), "{role} should be read-only");
+    }
+    for role in ["general-purpose", "worker", ""] {
+        assert!(!is_read_only_ledger_role(Some(role)), "{role} should not be read-only");
+    }
+    assert!(!is_read_only_ledger_role(None));
+
+    let non_git = tempfile::tempdir().unwrap();
+    let nested = non_git.path().join("sub/dir");
+    std::fs::create_dir_all(&nested).unwrap();
+    assert!(!is_inside_git_repo(&nested));
+
+    let mut launch = Launch::default();
+    default_worktree_if_unset(&mut launch, false, Some("general-purpose"), Some(&nested));
+    assert_eq!(launch.worktree, Some(false), "non-git dir defaults to --shared");
+
+    let mut explicit_isolated = Launch { worktree: Some(true), ..Launch::default() };
+    default_worktree_if_unset(&mut explicit_isolated, true, Some("Explore"), Some(&nested));
+    assert_eq!(explicit_isolated.worktree, Some(true), "explicit worktree:true is preserved");
+
+    std::fs::create_dir_all(non_git.path().join(".git")).unwrap();
+    assert!(is_inside_git_repo(&nested));
+
+    let mut git_general = Launch::default();
+    default_worktree_if_unset(&mut git_general, true, Some("general-purpose"), Some(&nested));
+    assert_eq!(git_general.worktree, None, "mutable role in git repo keeps worktree unset");
+
+    let mut git_explore = Launch::default();
+    default_worktree_if_unset(&mut git_explore, true, Some("Explore"), Some(&nested));
+    assert_eq!(git_explore.worktree, Some(false), "Explore role defaults to --shared");
+}
+
+#[cfg(unix)]
+#[test]
+fn explore_and_implicit_non_git_error_recover_with_shared_checkout() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Explicit Explore role uses --shared immediately even inside a git repo.
+    let root = tempfile::tempdir().unwrap();
+    let client = fake_door(root.path(), "worker_done", true);
+    let mut input: AgentInput = serde_json::from_value(json!({
+        "description": "audit non-git dir",
+        "prompt": "inspect all files",
+        "subagent_type": "Explore",
+        "agent": "codex"
+    }))
+    .unwrap();
+    input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-explore", &root.path().join("store")));
+    let manifest = execute_with_client(input, client, None, None, None).unwrap();
+    let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10));
+    assert_eq!(results[0].status, "completed", "{results:?}");
+    let raw = std::fs::read_to_string(root.path().join("raw.jsonl")).unwrap();
+    let start = raw.lines().map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
+        .find(|call| call[0] == "worker-start").expect("worker-start");
+    assert!(start.contains(&"--shared".to_string()), "{start:?}");
+
+    // Implicit worktree:None recovers once with --shared if worker-start refuses non-git checkout.
+    let root_retry = tempfile::tempdir().unwrap();
+    let client_retry = fake_door(root_retry.path(), "not_git_once", true);
+    let mut implicit: AgentInput = serde_json::from_value(json!({
+        "description": "patch module",
+        "prompt": "fix the bug",
+        "subagent_type": "general-purpose",
+        "agent": "codex"
+    }))
+    .unwrap();
+    implicit.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-retry", &root_retry.path().join("store")));
+    let manifest_retry = execute_with_client(implicit, client_retry, None, None, None).unwrap();
+    let results_retry = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest_retry.agent_id), Duration::from_secs(10));
+    assert_eq!(results_retry[0].status, "completed", "{results_retry:?}");
+    let raw_retry = std::fs::read_to_string(root_retry.path().join("raw.jsonl")).unwrap();
+    let starts: Vec<Vec<String>> = raw_retry.lines()
+        .map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
+        .filter(|call| call[0] == "worker-start")
+        .collect();
+    assert_eq!(starts.len(), 2, "expected --worktree refusal followed by --shared retry: {starts:?}");
+    assert!(starts[0].contains(&"--worktree".to_string()));
+    assert!(starts[1].contains(&"--shared".to_string()));
+
+    // Explicit worktree:Some(true) is NOT downgraded to --shared.
+    let root_explicit = tempfile::tempdir().unwrap();
+    let client_explicit = fake_door(root_explicit.path(), "not_git_once", true);
+    let mut explicit: AgentInput = serde_json::from_value(json!({
+        "description": "patch module",
+        "prompt": "fix the bug",
+        "subagent_type": "general-purpose",
+        "agent": "codex",
+        "worktree": true
+    }))
+    .unwrap();
+    explicit.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-explicit", &root_explicit.path().join("store")));
+    let manifest_explicit = execute_with_client(explicit, client_explicit, None, None, None).unwrap();
+    let results_explicit = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest_explicit.agent_id), Duration::from_secs(10));
+    assert_eq!(results_explicit[0].status, "failed", "{results_explicit:?}");
 }

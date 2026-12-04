@@ -21,6 +21,9 @@ pub(super) enum StepKind {
     /// A web fetch — looking around, as a read is: the fold counts the pages
     /// in the row that counts the files read.
     Fetch,
+    /// An `Advisor` consultation: shows the model in body ink, completion
+    /// mark, token stats, and duration.
+    Advisor,
     /// Any other call: a helper spawned, an MCP tool, a plan update.
     Other,
 }
@@ -194,6 +197,7 @@ fn target_spans(kind: StepKind, target: &str, style: Style) -> Vec<Span> {
     match kind {
         StepKind::Read | StepKind::Edit => vec![Span::new(target, Style::new().fg(palette::FILE_NAME))],
         StepKind::Run => command_spans(target).unwrap_or_else(|| vec![Span::new(target, style)]),
+        StepKind::Advisor => vec![Span::new(target, Style::new())],
         _ => vec![Span::new(target, style)],
     }
 }
@@ -228,14 +232,19 @@ fn step_tail(step: &Step) -> Vec<Span> {
         return vec![Span::raw(RESULT_GAP), added, gap, removed];
     }
     let mut tail = Vec::new();
-    if step.kind == StepKind::Run && step.exit_code == Some(0) {
+    if (step.kind == StepKind::Run && step.exit_code == Some(0))
+        || (step.kind == StepKind::Advisor && step.ok)
+    {
         tail.push(Span::raw(RESULT_GAP));
         tail.push(Span::new(strings::TOOL_DONE, Style::new().fg(palette::TOOL_OK)));
     }
     if let Some(result) = &step.result {
         tail.push(Span::dim(format!("{RESULT_GAP}{result}")));
     }
-    if let Some(took) = step.took.filter(|took| step.kind == StepKind::Run && took.as_secs() > 0) {
+    if let Some(took) = step.took.filter(|took| {
+        (step.kind == StepKind::Run && took.as_secs() > 0)
+            || (step.kind == StepKind::Advisor && took.as_millis() >= 100)
+    }) {
         tail.push(Span::dim(format!("{RESULT_GAP}{:.1}s", took.as_secs_f32())));
     }
     tail

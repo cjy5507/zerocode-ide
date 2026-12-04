@@ -228,9 +228,10 @@ pub use misc_tools::push_notification::{
     PushSurface, PUSH_NOTIFICATION_TOOL,
 };
 pub use registry::{
-    deferred_tool_manifest_section, deferred_tool_manifest_section_for, harness_tool_set, ledger_reachable, mvp_tool_specs, prompt_names_advisor, GlobalToolRegistry, RuntimeToolDefinition,
-    ToggleableTool, ToggleableToolSource, ToolManifestEntry, ToolOffer, ToolReach, ToolRegistry, ToolSource,
-    ToolSpec,
+    deferred_tool_manifest_section, deferred_tool_manifest_section_for, harness_tool_set,
+    ledger_reachable, mvp_tool_specs, prompt_names_advisor, GlobalToolRegistry,
+    RuntimeToolDefinition, ToggleableTool, ToggleableToolSource, ToolManifestEntry, ToolOffer,
+    ToolReach, ToolRegistry, ToolSource, ToolSpec, ADVISOR_HOOK,
 };
 pub use team_tools::{ensure_team_inbox_store, host_post_team_inbox_update};
 pub use workflow_tools::{

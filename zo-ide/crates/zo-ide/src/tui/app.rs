@@ -4028,6 +4028,20 @@ impl Ui {
         self.effort_tier = EffortTier::from_effort(effort);
     }
 
+    fn queue_deferred_choice(&mut self, mut setup: ModelSetup) {
+        if let Some(existing) = self.deferred.iter_mut().find_map(|work| match work {
+            Deferred::Choice(choice) => Some(choice),
+            _ => None,
+        }) {
+            setup.chose_lead |= existing.chose_lead;
+            setup.chose_helper |= existing.chose_helper;
+            setup.chose_advisor |= existing.chose_advisor;
+            *existing = setup;
+        } else {
+            self.deferred.push(Deferred::Choice(setup));
+        }
+    }
+
     /// The footer's model field and its note: the model on the wire with the
     /// footer's word for the swap while one stands, else the session model
     /// with the Google login's word on it, if any (t-71998).
@@ -5139,11 +5153,13 @@ impl Ui {
 
     fn choose_during_turn(&mut self, key: KeyEvent) {
         if let KeyOutcome::Chosen(setup) = self.picker_key(key) {
-            self.show_choice(&setup.model, setup.effort);
+            if setup.chose_lead {
+                self.show_choice(&setup.model, setup.effort);
+            }
             self.helper_model.clone_from(&setup.helper);
             self.advisor_model.clone_from(&setup.advisor);
             self.selection_scope = setup.scope;
-            self.deferred.push(Deferred::Choice(setup));
+            self.queue_deferred_choice(setup);
         }
     }
 
@@ -7838,7 +7854,9 @@ impl App {
         if let Err(error) = result {
             self.ui.note(SystemLevel::Error, &format!("model selection: {error}"));
         } else {
-            self.ui.show_choice(&setup.model, setup.effort);
+            if setup.chose_lead {
+                self.ui.show_choice(&setup.model, setup.effort);
+            }
             self.ui.note(SystemLevel::Info, &setup.summary());
         }
         self.resync_model_display();
@@ -7906,6 +7924,7 @@ impl App {
                     )
                 });
                 let agent_completion_pump = session.start_agent_completion_pump();
+                session.set_background_agent_default(true);
                 self.session = Some(session);
                 self.route_fact = self.session().route_fact_receiver();
                 self.active_effort = self.session().active_effort_receiver();
@@ -8098,6 +8117,7 @@ impl App {
                 // session retired its marks, so a queued late completion
                 // cannot cross the `/resume` boundary.
                 let agent_completion_pump = session.start_agent_completion_pump();
+                session.set_background_agent_default(true);
                 self.session = Some(session);
                 self.route_fact = self.session().route_fact_receiver();
                 self.active_effort = self.session().active_effort_receiver();
@@ -14043,6 +14063,24 @@ mod tests {
             matches!(ui.tools.get("advice-2").map(|pending| &pending.kind), Some(super::ToolKind::Advisor { model: None })),
             "the call runs on the advisor the turn began with"
         );
+
+        let second = crate::session::model_setup::ModelSetup {
+            chose_lead: false,
+            chose_helper: true,
+            model: ui.model.clone(),
+            effort: crate::session::plain_session::DEFAULT_EFFORT,
+            helper: Some(tools::HelperModel { model: "sample/helper".to_string(), effort: None }),
+            scope: ui.selection_scope,
+            chose_advisor: false,
+            advisor: Some(tools::HelperModel { model: "sample/other".to_string(), effort: None }),
+        };
+        ui.queue_deferred_choice(second);
+        let choices: Vec<&crate::session::model_setup::ModelSetup> = ui.deferred.iter().filter_map(|item| match item {
+            super::Deferred::Choice(setup) => Some(setup),
+            _ => None,
+        }).collect();
+        assert_eq!(choices.len(), 1, "consecutive Deferred::Choice entries coalesce");
+        assert!(choices[0].chose_advisor && choices[0].chose_helper);
     }
 
     /// The sidekick is what the helper's own record says, not a model name

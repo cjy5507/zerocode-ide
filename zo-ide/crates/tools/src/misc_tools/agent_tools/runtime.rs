@@ -307,7 +307,8 @@ fn subagent_parent_model(job: &AgentJob) -> Option<&str> {
 /// `routeSource`. Derived, not persisted: no new manifest field or input
 /// plumbing.
 fn subagent_model_pinned(job: &AgentJob) -> bool {
-    job.manifest.route_source.is_none() && subagent_parent_model(job).is_some()
+    job.manifest.is_sidekick()
+        || (job.manifest.route_source.is_none() && subagent_parent_model(job).is_some())
 }
 
 fn build_subagent_tool_executor(
@@ -1152,5 +1153,18 @@ mod tests {
         assert_eq!(helper_first, Vec::<String>::new(), "a helper is never handed its parent's plan");
         assert_eq!(parent_again, ["plan the parent's work"], "a helper never rewrites its parent's plan");
         assert_eq!(helper_seen, ["plan the helper's work"], "the helper's runtime re-reads its own plan");
+    }
+
+    #[test]
+    fn subagent_model_pinned_includes_sidekick() {
+        let mut job = job_with_parent_session(None);
+        job.manifest.route_source = Some("pin".to_string());
+        assert!(!subagent_model_pinned(&job));
+
+        job.manifest.lifecycle.sidekick = true;
+        assert!(subagent_model_pinned(&job));
+
+        job.manifest.route_source = Some("fallback".to_string());
+        assert!(subagent_model_pinned(&job));
     }
 }

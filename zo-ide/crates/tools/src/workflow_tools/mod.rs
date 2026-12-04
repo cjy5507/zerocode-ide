@@ -1723,6 +1723,7 @@ mod tests {
         judged_agent: None,
         verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
         };
         apply_smart_model_to_workflow_agent(Some("claude-sonnet-main"), false, None, &mut input);
         assert_eq!(input.model.as_deref(), Some("User/Explicit"));
@@ -1826,6 +1827,7 @@ mod tests {
         judged_agent: None,
         verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
         };
         apply_smart_model_to_workflow_agent(Some("claude-sonnet-main"), false, None, &mut input);
 

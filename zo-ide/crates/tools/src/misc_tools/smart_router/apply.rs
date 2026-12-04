@@ -524,6 +524,10 @@ pub(crate) const ROUTE_DECISION_META_SMUGGLE_KEY: &str = "__zo_route_decision_me
 /// completed/failed route-outcome record) at an arbitrary route.
 pub(crate) const ROUTE_JUDGED_AGENT_SMUGGLE_KEY: &str = "__zo_route_judged_agent";
 
+/// Smuggle key marking a `SpawnMultiAgent` member as dispatched on the session
+/// helper model (sidekick), scrubbed on entry alongside other `__zo_route_*` keys.
+pub(crate) const ROUTE_SIDEKICK_SMUGGLE_KEY: &str = "__zo_route_sidekick";
+
 /// Conservative planner-bound reviewer→worker pairing (Phase 4 verdict
 /// channel — source #2). A verdict is only ever attributed to a worker's
 /// route when the binding is UNAMBIGUOUS by construction — mirroring the
@@ -542,6 +546,24 @@ pub(crate) const ROUTE_JUDGED_AGENT_SMUGGLE_KEY: &str = "__zo_route_judged_agent
 /// name)` for the reviewer-shaped member of a recognized pair, `None`
 /// otherwise (including for the worker member itself — a worker is never its
 /// own judge).
+/// Resolve and attach planner-bound reviewer→worker pairing (`__zo_route_judged_agent`)
+/// onto an unambiguous two-member batch even when Smart model routing is bypassed
+/// (e.g., when `helperModel` handles `SpawnMultiAgent`).
+pub(crate) fn apply_planner_bound_judged_agents(agents: &mut [Value]) {
+    let judged_agent_names = planner_bound_judged_agent_names(agents);
+    for (index, agent) in agents.iter_mut().enumerate() {
+        let Some(object) = agent.as_object_mut() else {
+            continue;
+        };
+        if let Some(worker_name) = judged_agent_names.get(index).and_then(Option::as_ref) {
+            object.insert(
+                ROUTE_JUDGED_AGENT_SMUGGLE_KEY.to_string(),
+                Value::String(worker_name.clone()),
+            );
+        }
+    }
+}
+
 fn planner_bound_judged_agent_names(agents: &[Value]) -> Vec<Option<String>> {
     let none_for_all = || vec![None; agents.len()];
     if agents.len() != 2 {
@@ -711,6 +733,7 @@ pub(crate) fn apply_smart_models_to_spawn_input_with_auto_types(
             object.remove(ROUTE_EFFORT_SMUGGLE_KEY);
             object.remove(ROUTE_DECISION_META_SMUGGLE_KEY);
             object.remove(ROUTE_JUDGED_AGENT_SMUGGLE_KEY);
+            object.remove(ROUTE_SIDEKICK_SMUGGLE_KEY);
         }
     }
     let Some(parent_model) = parent_model.map(str::trim).filter(|model| !model.is_empty()) else {
@@ -724,7 +747,7 @@ pub(crate) fn apply_smart_models_to_spawn_input_with_auto_types(
     // planner-bound reviewer→worker pairing (see `planner_bound_judged_agent_names`).
     // Computed once over the whole (read-only at this point) batch, before the
     // mutable per-member loop below inserts the OTHER route smuggle keys.
-    let judged_agent_names = planner_bound_judged_agent_names(&input.agents);
+    apply_planner_bound_judged_agents(&mut input.agents);
     // Probed mode: fire the WHOLE batch's probes concurrently up front (one
     // probe of wall-clock, memoized per task fingerprint), instead of one
     // blocking probe per member inside the routing loop below. Members that
@@ -771,16 +794,6 @@ pub(crate) fn apply_smart_models_to_spawn_input_with_auto_types(
         let Some(object) = agent.as_object_mut() else {
             continue;
         };
-        // Judged-agent binding is orthogonal to THIS member's own model
-        // routing (an explicit `model` on the reviewer still lets it judge a
-        // sibling worker), so it is smuggled before the explicit-model
-        // early-continue below.
-        if let Some(worker_name) = judged_agent_names.get(index).and_then(Option::as_ref) {
-            object.insert(
-                ROUTE_JUDGED_AGENT_SMUGGLE_KEY.to_string(),
-                Value::String(worker_name.clone()),
-            );
-        }
         if object
             .get("model")
             .and_then(Value::as_str)

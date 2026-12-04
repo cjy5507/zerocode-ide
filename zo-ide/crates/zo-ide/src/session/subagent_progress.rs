@@ -393,6 +393,8 @@ struct AgentManifest {
     route_source: Option<String>,
     #[serde(rename = "routeReason", default)]
     route_reason: Option<String>,
+    #[serde(default)]
+    sidekick: bool,
 }
 
 /// The manifest's `ledgerStop` — `{kind, atMs}`, the epoch milliseconds of the
@@ -739,7 +741,8 @@ fn scan_rows(
             ledger_stop: manifest.ledger_stop.as_ref().filter(|_| ledger).map(|stop| {
                 (stop.kind.clone(), Duration::from_secs(now_epoch_seconds.saturating_sub(stop.at_ms / 1000)))
             }),
-            sidekick: tools::runs_on_the_helper_model(manifest.route_source.as_deref(), manifest.route_reason.as_deref()),
+            sidekick: manifest.sidekick
+                || tools::runs_on_the_helper_model(manifest.route_source.as_deref(), manifest.route_reason.as_deref()),
         });
     }
     ManifestFiles::keep_only(files, &seen, &stores);

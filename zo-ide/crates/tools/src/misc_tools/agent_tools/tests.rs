@@ -96,6 +96,7 @@ fn sample_agent_input() -> AgentInput {
         judged_agent: None,
         verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
     }
 }
 

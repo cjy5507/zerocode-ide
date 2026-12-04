@@ -283,13 +283,13 @@ pub fn format_tool_result(name: &str, output: &Value, is_error: bool) -> ToolRes
         return format_error_value_result(name, output);
     }
 
-    if name == "CapabilityInvoke" && todos_result_array(output).is_some() {
+    if name == "CapabilityInvoke"
+        && (todos_result_array(output).is_some() || is_advisor_result_payload(output))
+    {
         // The wrapper's input owns the inner tool name, but this formatter is
-        // called with only the wire name and output. Preserve a checklist-
-        // shaped result until the renderer matches it back to the announced
-        // preview; that second stage can format it with the inner name without
-        // trying to parse a truncated JSON document. Other wrapped results
-        // keep the ordinary generic-output cap below.
+        // called with only the wire name and output. Preserve structured
+        // TodoWrite / Advisor payloads until the renderer matches them back to
+        // the announced preview so it does not parse a truncated JSON document.
         return format_unresolved_indirected_result(name, output);
     }
 
@@ -459,6 +459,10 @@ fn todos_result_array(output: &Value) -> Option<&[Value]> {
         .or_else(|| output.get("todos"))
         .and_then(Value::as_array)
         .map(Vec::as_slice)
+}
+
+fn is_advisor_result_payload(output: &Value) -> bool {
+    output.get("advisor").is_some() && output.get("advice").is_some()
 }
 
 fn parse_todo_result_item(value: &Value) -> Option<TodoResultItem> {
@@ -1750,6 +1754,23 @@ mod tests {
             ToolResultBody::Generic { ref content, .. }
                 if content == "advisor sample/top high · 10 in · 2 out\n\nCheck the leap year rule first."
         ));
+
+        let long_advice = "Check the leap year rule first. ".repeat(200);
+        let long_raw = serde_json::json!({
+            "advisor": { "model": "sample/top", "effort": "high" },
+            "inputTokens": 12000,
+            "outputTokens": 900,
+            "advice": long_advice,
+        })
+        .to_string();
+        assert!(long_raw.len() > 5_000);
+        let indirected = format_tool_result_from_raw("CapabilityInvoke", &long_raw, false);
+        let unwrapped = format_indirected_tool_result("CapabilityInvoke", "Advisor", indirected, false);
+        let ToolResultBody::Generic { content, .. } = unwrapped else {
+            panic!("long CapabilityInvoke Advisor output must unwrap cleanly");
+        };
+        assert_eq!(advisor_named_in(&content), Some("sample/top high"));
+        assert!(content.contains("Check the leap year rule first."));
     }
 
     #[test]

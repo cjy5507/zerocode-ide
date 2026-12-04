@@ -383,11 +383,9 @@ pub struct ToolContext {
     /// length in messages, and how many have run on it
     /// ([`Self::next_advisor_call_on`]).
     advisor_batch: Arc<Mutex<(usize, usize)>>,
-    /// Whether this session was built with an advisor model, so its prompt
-    /// names `Advisor` and its registry offers it (`ToolSearch`, the tools a
-    /// request lists). Decided once when the session is built, like the prompt
-    /// it agrees with; `false` (the default) offers nothing new.
-    advisor_offered: Arc<std::sync::atomic::AtomicBool>,
+    /// Active turn's tool cancel signal so blocking tool calls like `Advisor`
+    /// abort immediately when the user cancels the turn.
+    tool_cancel: Arc<Mutex<Option<runtime::ToolCancelSignal>>>,
     /// Where this context's own client for a model was built to send, when
     /// the one who built it said so: a helper's executor does, of the model
     /// the helper runs on ([`Self::hold_active_model_home`]). The foreground
@@ -816,7 +814,7 @@ impl ToolContext {
             advisor_model: Arc::new(Mutex::new(None)),
             advisor_max_calls_per_turn: Arc::new(Mutex::new(None)),
             advisor_batch: Arc::default(),
-            advisor_offered: Arc::default(),
+            tool_cancel: Arc::new(Mutex::new(None)),
             active_model_home: Arc::new(Mutex::new(None)),
             active_model_pinned: Arc::new(Mutex::new(false)),
             session_id: Arc::new(Mutex::new(None)),
@@ -1287,16 +1285,28 @@ impl ToolContext {
         batch.1
     }
 
-    /// Say whether this session was built with an advisor model
-    /// ([`Self::advisor_offered`]).
-    pub fn set_advisor_offered(&self, offered: bool) {
-        self.advisor_offered.store(offered, std::sync::atomic::Ordering::Relaxed);
+    /// Install the active turn's [`runtime::ToolCancelSignal`].
+    pub fn set_tool_cancel_signal(&self, signal: Option<runtime::ToolCancelSignal>) {
+        *self
+            .tool_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = signal;
     }
 
-    /// Whether the session offers `Advisor` — set once when it is built.
+    /// The active turn's [`runtime::ToolCancelSignal`], if installed.
+    #[must_use]
+    pub fn tool_cancel_signal(&self) -> Option<runtime::ToolCancelSignal> {
+        self.tool_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether the session offers `Advisor` — derived directly from whether a
+    /// non-blank advisor model is currently set.
     #[must_use]
     pub fn advisor_offered(&self) -> bool {
-        self.advisor_offered.load(std::sync::atomic::Ordering::Relaxed)
+        self.advisor_model().is_some()
     }
 
     /// Replace the foreground session id used to stamp spawned agent manifests.

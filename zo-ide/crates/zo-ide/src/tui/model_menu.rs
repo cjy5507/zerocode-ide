@@ -50,6 +50,10 @@ pub(super) struct ModelMenu {
     /// The providers whose list has not answered yet (t-148834): their
     /// shipped rows are not offered, and the title says their list is coming.
     waiting: Vec<&'static str>,
+    /// The arrows moved the cursor since the rows were laid out: Tab then
+    /// takes the row it is on, as Enter would. Unmoved, Tab takes nothing, so
+    /// a role whose model is not listed is not overwritten by row 0.
+    browsed: bool,
 }
 
 impl ModelMenu {
@@ -65,6 +69,7 @@ impl ModelMenu {
         let rank = |id: &str| {
             std::iter::once(initial.model.as_str())
                 .chain(initial.helper.iter().map(|helper| helper.model.as_str()))
+                .chain(initial.advisor.iter().map(|advisor| advisor.model.as_str()))
                 .chain(recent.iter().rev().map(String::as_str))
                 .position(|used| used.eq_ignore_ascii_case(id))
         };
@@ -107,6 +112,7 @@ impl ModelMenu {
             width,
             details: false,
             waiting: Vec::new(),
+            browsed: false,
         };
         menu.resize(width);
         menu.filter();
@@ -153,6 +159,7 @@ impl ModelMenu {
     }
 
     fn filter(&mut self) {
+        self.browsed = false;
         let query = self.query.trim().to_lowercase();
         self.visible.clear();
         self.view.rows.clear();
@@ -181,6 +188,9 @@ impl ModelMenu {
             .iter()
             .find(|entry| entry.choice.id.eq_ignore_ascii_case(&self.draft.model))
             .map(|entry| entry.provider);
+        let lead_rank = (self.role == Role::Advisor)
+            .then(|| api::declared_model_class(&self.draft.model).map(model_class_rank))
+            .flatten();
         for (index, entry) in self.models.iter().enumerate() {
             let item = &entry.choice;
             if !entry.search.contains(&query) {
@@ -191,8 +201,18 @@ impl ModelMenu {
             if active.is_some_and(|m| m.eq_ignore_ascii_case(&item.id)) {
                 label.push_str(" (current)");
             }
-            if self.role == Role::Advisor && lead_provider.is_some_and(|lead| lead != entry.provider) {
-                label.push_str("  ·  another provider — the conversation goes there too");
+            if self.role == Role::Advisor {
+                if lead_provider.is_some_and(|lead| lead != entry.provider) {
+                    label.push_str("  ·  another provider — the conversation goes there too");
+                }
+                if let (Some(lead), Some(candidate)) = (
+                    lead_rank,
+                    api::declared_model_class(&item.id).map(model_class_rank),
+                ) {
+                    if candidate < lead {
+                        label.push_str("  ·  lower tier than lead");
+                    }
+                }
             }
             let description = self.row_description(index, entry);
             self.view.rows.push(PickerRow { label, description, dim: false });
@@ -398,14 +418,25 @@ impl ModelMenu {
                 profile.finish_rule.key(),
                 profile.finish_rule_source.key()
             )));
-        } else if let Some(helper) = self.draft.helper.as_ref() {
-            self.view.preview.push(Line::from_text(format!(
-                "Lead {} {}  ·  Sidekick {} {}",
-                self.draft.model,
-                self.draft.effort.canonical(),
-                helper.model,
-                helper_level(helper.effort.as_deref()).map_or("auto", api::EffortLevel::label)
-            )));
+        } else if self.draft.helper.is_some() || self.draft.advisor.is_some() {
+            let mut summary = format!("Lead {} {}", self.draft.model, self.draft.effort.canonical());
+            if let Some(helper) = self.draft.helper.as_ref() {
+                let _ = write!(
+                    summary,
+                    "  ·  Sidekick {} {}",
+                    helper.model,
+                    helper_level(helper.effort.as_deref()).map_or("auto", api::EffortLevel::label)
+                );
+            }
+            if let Some(advisor) = self.draft.advisor.as_ref() {
+                let _ = write!(
+                    summary,
+                    "  ·  Advisor {} {}",
+                    advisor.model,
+                    helper_level(advisor.effort.as_deref()).map_or("auto", api::EffortLevel::label)
+                );
+            }
+            self.view.preview.push(Line::from_text(summary));
         }
     }
 
@@ -433,7 +464,7 @@ impl ModelMenu {
                 self.refresh();
             }
             KeyCode::Tab | KeyCode::BackTab => {
-                if !self.query.is_empty() {
+                if !self.query.is_empty() || self.browsed {
                     if let Err(reason) = self.take_row() {
                         return Action::Note(reason);
                     }
@@ -466,7 +497,7 @@ impl ModelMenu {
                     KeyCode::Home => self.view.selected = 0,
                     _ => self.view.selected = self.visible.len().saturating_sub(1),
                 }
-                let _ = self.take_row();
+                self.browsed = true;
                 self.refresh();
             }
             KeyCode::Left | KeyCode::Right => self.adjust_effort(key.code == KeyCode::Right),
@@ -493,14 +524,18 @@ impl ModelMenu {
             Ok(()) => {
                 let promoting = self.initial.scope == SelectionScope::Session
                     && self.draft.scope == SelectionScope::NewSessions;
-                let explicit = promoting || !self.query.is_empty();
                 self.draft.chose_lead = self.draft.model != self.initial.model
                     || self.draft.effort != self.initial.effort
-                    || (explicit && self.role == Role::Lead);
+                    // A lead kept for this chat only stays so when another
+                    // role is promoted (e2e marks_new_chat_reads_saved_roles_independently).
+                    || (promoting && self.role == Role::Lead)
+                    || (!self.query.is_empty() && self.role == Role::Lead);
                 self.draft.chose_helper = self.draft.helper != self.initial.helper
-                    || (explicit && self.role == Role::Helper);
+                    || (promoting && self.draft.helper.is_some())
+                    || (!self.query.is_empty() && self.role == Role::Helper);
                 self.draft.chose_advisor = self.draft.advisor != self.initial.advisor
-                    || (explicit && self.role == Role::Advisor);
+                    || (promoting && self.draft.advisor.is_some())
+                    || (!self.query.is_empty() && self.role == Role::Advisor);
                 Action::Apply(self.draft.clone())
             }
             Err(reason) => Action::Note(reason),
@@ -513,6 +548,14 @@ fn choose(slot: &mut Option<tools::HelperModel>, model: &str) {
     match slot.as_mut() {
         Some(choice) => model.clone_into(&mut choice.model),
         None => *slot = Some(tools::HelperModel { model: model.to_owned(), effort: None }),
+    }
+}
+
+const fn model_class_rank(class: api::ModelClass) -> u8 {
+    match class {
+        api::ModelClass::Frontier => 3,
+        api::ModelClass::Balanced => 2,
+        api::ModelClass::Fast => 1,
     }
 }
 
@@ -823,6 +866,52 @@ mod tests {
         assert!(m.role == super::Role::Advisor, "back: Lead → Advisor");
         assert!(matches!(press(&mut m, KeyCode::BackTab), Action::Note(_)));
         assert!(m.role == super::Role::Lead, "back: Advisor → Lead, past the helper");
+    }
+
+    #[test]
+    fn browsing_does_not_mutate_draft_and_promote_marks_configured_roles() {
+        let mut m = menu(true);
+        let _ = press(&mut m, KeyCode::Down);
+        assert_eq!(m.draft.model, "sample-a", "cursor browse leaves draft intact");
+        assert_eq!(m.draft.helper, None);
+
+        let initial = ModelSetup {
+            chose_lead: false,
+            chose_helper: false,
+            model: "sample-a".into(),
+            effort: Effort::High,
+            helper: Some(tools::HelperModel { model: "sample-42".into(), effort: None }),
+            scope: SelectionScope::Session,
+            chose_advisor: false,
+            advisor: Some(tools::HelperModel { model: "sample-42".into(), effort: Some("max".into()) }),
+        };
+        let mut promo = ModelMenu::new(
+            vec![entry("sample-a", "first"), entry("sample-42", "second")],
+            initial,
+            &[],
+            true,
+            80,
+        );
+        let _ = promo.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let Action::Apply(applied) = press(&mut promo, KeyCode::Enter) else {
+            panic!("expected apply")
+        };
+        assert_eq!(applied.scope, SelectionScope::NewSessions);
+        assert!(applied.chose_lead && applied.chose_helper && applied.chose_advisor);
+    }
+
+    /// Browsing no longer writes the draft, so leaving a role must: a lead
+    /// picked with the arrows survives Tab to the sidekick and Enter there.
+    #[test]
+    fn a_lead_browsed_with_the_arrows_survives_tab_to_another_role() {
+        let mut m = menu(true);
+        let _ = press(&mut m, KeyCode::Down);
+        let _ = press(&mut m, KeyCode::Tab);
+        let Action::Apply(applied) = press(&mut m, KeyCode::Enter) else {
+            panic!("expected apply")
+        };
+        assert_eq!(applied.model, "sample-42");
+        assert!(applied.chose_lead);
     }
 
     #[test]

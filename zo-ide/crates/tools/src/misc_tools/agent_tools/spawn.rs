@@ -944,7 +944,7 @@ fn spawn_plan_shape(job: &AgentJob) -> runtime::PlanShape {
 /// effort), nothing it says belongs to the run that ended, and the spawn-time
 /// copy is this attempt's truth (t-3959). The same copy is what a
 /// verify-by-default verifier is bound to.
-pub(super) fn current_on_disk_manifest_or_spawn_time(spawn_time_manifest: &AgentOutput) -> AgentOutput {
+pub(crate) fn current_on_disk_manifest_or_spawn_time(spawn_time_manifest: &AgentOutput) -> AgentOutput {
     super::manifest::load_agent_manifest_from_scanned_path(std::path::Path::new(
         &spawn_time_manifest.manifest_file,
     ))

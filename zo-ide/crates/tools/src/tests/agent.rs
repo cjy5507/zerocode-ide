@@ -821,6 +821,7 @@ fn agent_persists_handoff_metadata() {
         judged_agent: None,
         verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
         },
         move |job| {
             *captured_for_spawn
@@ -982,6 +983,7 @@ fn agent_input_cwd_threads_into_job() {
         judged_agent: None,
         verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
         },
         move |job| {
             *captured_for_spawn
@@ -1066,6 +1068,7 @@ fn agent_hook_config_threads_into_job() {
         judged_agent: None,
         verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
         },
         move |job| {
             *captured_for_spawn
@@ -1141,6 +1144,7 @@ fn agent_manifest_records_requested_and_resolved_model_separately() {
         judged_agent: None,
         verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
         },
         move |job| {
             *captured_for_spawn
@@ -1241,6 +1245,7 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
         judged_agent: None,
         verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
         },
         |job| {
             Ok(persist_agent_terminal_state(
@@ -1309,6 +1314,7 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
         judged_agent: None,
         verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
         },
         |job| {
             Ok(persist_agent_terminal_state(
@@ -1386,6 +1392,7 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
         judged_agent: None,
         verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
         },
         |_| Err(ToolError::Execution("thread creation failed".into())),
     )
@@ -1750,6 +1757,7 @@ fn a_spawn_writes_into_the_sessions_registry_root_not_the_process_store() {
                 judged_agent: None,
                 verify_loop: None,
                 sees: Vec::new(),
+                sidekick: false,
             },
             move |job| {
                 *captured_for_spawn
@@ -1898,6 +1906,7 @@ fn fork_agent_input(source: Option<crate::ForkSource>) -> AgentInput {
         judged_agent: None,
         verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
     }
 }
 

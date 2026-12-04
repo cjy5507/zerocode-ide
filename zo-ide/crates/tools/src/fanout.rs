@@ -177,6 +177,7 @@ pub fn decompose_for_fanout_with_width(
         judged_agent: None,
         verify_loop: None,
         sees: Vec::new(),
+        sidekick: false,
     };
     let Ok(output) =
         execute_agent_with_parent_model_and_hooks(input, Some(&model), None, hook_config)
@@ -476,7 +477,7 @@ fn parse_subtasks(structured: &Value, width: usize) -> Vec<FanoutSubtask> {
 /// leaves the harness default.
 /// `registry` is the spawning session's agent registry (t-2511); every member
 /// is written into it. `None` is the bare/test fallback.
-#[allow(clippy::too_many_arguments)] // one more handle beside the parent's hooks, session id and mode
+#[allow(clippy::too_many_arguments)] // one more handle beside the parent's hooks, session id, mode and helper
 pub fn run_fanout_spawn_with_timeout_and_hooks(
     subtasks: &[FanoutSubtask],
     parent_model: Option<&str>,
@@ -486,6 +487,7 @@ pub fn run_fanout_spawn_with_timeout_and_hooks(
     parent_session_id: Option<&str>,
     registry: Option<std::sync::Arc<crate::AgentRegistry>>,
     parent_permission_mode: Option<runtime::PermissionMode>,
+    helper_model: Option<&crate::HelperModel>,
 ) -> Result<String, ToolError> {
     let agents: Vec<Value> = subtasks
         .iter()
@@ -496,6 +498,9 @@ pub fn run_fanout_spawn_with_timeout_and_hooks(
     input.parent_session_id = parent_session_id.map(str::to_string);
     input.registry = registry;
     input.parent_permission_mode = parent_permission_mode;
+    if let Some(helper) = helper_model {
+        crate::misc_tools::apply_helper_model_to_spawn_input(&mut input, helper, &[]);
+    }
     // The host's pre-analysis, not a fan-out the model asked for: the lanes
     // are read-only and the turn still does the work afterwards.
     input.plan_shape = Some(runtime::PlanShape::HostPrelude {

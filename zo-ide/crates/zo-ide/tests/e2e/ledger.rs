@@ -143,6 +143,9 @@ fn requested_native_task(requests: &[String], task: &str) -> bool {
 async fn e2e_full_access_plain_delegation_uses_the_pane_ledger() {
     let layout = Layout::new();
     layout.model_led();
+    // A plain delegation gets its own worktree inside a git checkout; outside
+    // one the launch is --shared, since no worktree can be cut there.
+    fs::create_dir_all(layout.cwd.join(".git")).unwrap();
     let (endpoint, door) = write_hand_started_ledger(&layout);
     let expected_path = door.join("expected.json");
     let mut expected: Value = serde_json::from_slice(&fs::read(&expected_path).unwrap()).unwrap();
