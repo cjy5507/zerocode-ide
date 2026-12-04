@@ -4578,24 +4578,6 @@
           </label>
         </div>
 
-        <!-- And Google, which has no CLI of its own on this machine: zo signs
-             in with `zo login google` and the Antigravity gauge reads the same
-             file, so this window runs the OAuth flow ITSELF
-             (`crates/zerocode-shell/src/google_login.rs`) and writes the
-             result where zo will find it. One machine, ONE Google login — a
-             picker here would be a choice with one option in it — so the list
-             is a single row: this machine's login, or the absence of one. -->
-        <div class="settings-subhead">
-          <h3 class="settings-subhead-title provider-heading" data-provider="google" data-favicon-domain="google.com">
-            <span data-i18n="settings.googleAccount.title">Google 계정</span>
-          </h3>
-          <p class="settings-subhead-desc" data-i18n="settings.googleAccount.about">
-            zo 내장 에이전트용 Google 로그인(credentials.json)입니다.
-          </p>
-        </div>
-        <div class="agent-list" id="google-account-list"></div>
-        <p class="settings-hint" id="google-account-note"></p>
-
         <!-- And every CLI that signs itself in — Grok, Kimi, and whichever
              provider gains an OAuth login next. One table in the backend
              (`crates/zerocode-shell/src/cli_login.rs`) says per provider where

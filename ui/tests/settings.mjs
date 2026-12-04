@@ -1055,16 +1055,6 @@ class StatefulBackend {
       changes: [],
       unsupportedKeys: [],
     };
-    // The Google login this window makes itself: one row on the provider
-    // accounts pane, and a store path the row shows.
-    this.googleAccount = {
-      signed_in: false,
-      expired: false,
-      renewable: false,
-      scoped_for_agents: true,
-      store: "/home/tester/.zo/credentials.json",
-    };
-    this.googleConsentUrl = "https://accounts.google.com/o/oauth2/v2/auth?state=fixture";
   }
 
   snapshot() {
@@ -2883,29 +2873,6 @@ class StatefulBackend {
       }
       case "relogin_codex_login": return { accounts: [], can_add: true };
       case "logout_codex_login": return { accounts: [], can_add: true };
-      case "google_account": return clone(this.googleAccount);
-      case "google_login_start": return this.googleConsentUrl;
-      // The consent screen is a person at Google, so the sign-in that lands
-      // here is the one this fixture grants: `google_login_finish` is what
-      // answers AFTER the redirect, and it answers with the login on file.
-      case "google_login_finish":
-        this.googleAccount = {
-          ...this.googleAccount,
-          signed_in: true,
-          email: "tester@example.com",
-          renewable: true,
-          scoped_for_agents: true,
-        };
-        return clone(this.googleAccount);
-      case "cancel_google_login": return null;
-      case "google_logout":
-        this.googleAccount = {
-          ...this.googleAccount,
-          signed_in: false,
-          email: undefined,
-          renewable: false,
-        };
-        return clone(this.googleAccount);
       case "hooks_report": return { enabled: true, listening: true, agents: [] };
       case "list_skills": return { skills: [], sources: [] };
       case "skills_list":
@@ -7187,7 +7154,7 @@ await test("provider marks share requests, keep offline initials, and leave unch
     favicon_domain: i === 0 ? "SHARED.TEST" : i === 1 ? "shared.test" : `cli-${i}.test`,
   }));
   backend.cliLogins = { rows };
-  backend.iconFixtures = new Map([["shared.test", png], ["antigravity.google", png], ["google.com", png], ["cli-119.test", png], ["cli-3.test", "data:image/png;base64,iVBORw0KGgo="]]);
+  backend.iconFixtures = new Map([["shared.test", png], ["antigravity.google", png], ["cli-119.test", png], ["cli-3.test", "data:image/png;base64,iVBORw0KGgo="]]);
   const iconCalls = (domain) => backend.calls.filter(c =>
     c.window_id === id && c.command === "agent_icon" && c.args.domain === domain).length;
   try {
@@ -7198,8 +7165,8 @@ await test("provider marks share requests, keep offline initials, and leave unch
     await list.last().waitFor({ state: "attached" });
     assertEqual(await list.count(), rows.length, "not all providers painted");
     const heading = page.locator('[data-pane="provider-accounts"] h3').filter({ has: page.locator(".agent-ico") });
-    assertEqual(await heading.count(), 4, "missing provider heading marks");
-    for (const [i, provider] of ["Claude", "Codex", "Antigravity", "Google"].entries()) {
+    assertEqual(await heading.count(), 3, "missing provider heading marks");
+    for (const [i, provider] of ["Claude", "Codex", "Antigravity"].entries()) {
       const title = heading.nth(i);
       assert(await title.getByText(new RegExp(provider)).count(), `${provider} lost its visible name`);
       await title.scrollIntoViewIfNeeded();
@@ -7218,10 +7185,10 @@ await test("provider marks share requests, keep offline initials, and leave unch
       assertEqual(await list.nth(i).locator(".agent-ico-letter").innerText(), "F", "missing or invalid mark lost the initial");
     }
     const retained = await page.evaluate(() => {
-      const hosts = ["cli-login-list", "codex-account-list", "google-account-list", "agent-installed", "agent-available"].map(el);
+      const hosts = ["cli-login-list", "codex-account-list", "agent-installed", "agent-available"].map(el);
       const watch = new MutationObserver(() => {});
       for (const host of hosts) watch.observe(host, { childList: true, subtree: true, attributes: true });
-      paintCliLogins(); paintCodexAccounts(); paintGoogleAccount(); paintAgents();
+      paintCliLogins(); paintCodexAccounts(); paintAgents();
       const mutations = watch.takeRecords().length;
       watch.disconnect();
       return mutations;
@@ -7262,7 +7229,7 @@ await test("provider marks share requests, keep offline initials, and leave unch
     const before = backend.calls.length;
     await page.evaluate(() => { setSettingsOpen(false); setSettingsOpen(true); });
     await renderSettled(page);
-    for (const cmd of ["claude_accounts", "codex_account_list", "antigravity_accounts", "google_account", "cli_login_list"]) {
+    for (const cmd of ["claude_accounts", "codex_account_list", "antigravity_accounts", "cli_login_list"]) {
       assertEqual(backend.calls.slice(before).filter(c => c.window_id === id && c.command === cmd).length, 1, `${cmd} reads per reopen`);
     }
     return `${rows.length} CLI providers, one IPC per visible domain, stable rows on repeat paint`;
@@ -7273,97 +7240,20 @@ await test("provider marks share requests, keep offline initials, and leave unch
   }
 });
 
-await test("the provider accounts pane carries a Google card whose login the window makes", async () => {
-  // The third card on that pane, and the one whose sign-in has no CLI behind
-  // it: `google_login_start` hands back the consent URL and the window opens
-  // it in its own browser tab, so the surface a person touches is the row's
-  // three states rather than a spawned program's output.
+await test("the provider accounts pane omits the retired Google card since Antigravity accounts are shown directly", async () => {
   const openedAt = backend.calls.length;
   await openSettings(pageA, "provider-accounts");
-  await backend.waitForCall("A", "google_account", openedAt);
-  const row = pageA.locator("#google-account-list .account-row");
-  assertEqual(await row.count(), 1, "the Google card is not one row");
-  // The words come through `t()` rather than written out here: this suite
-  // switches languages in another test, and a hard-coded Korean sentence
-  // would make this one depend on the order they run in.
-  const words = await pageA.evaluate(() => ({
-    signIn: t("settings.googleAccount.signIn", "로그인"),
-    signedOut: t("settings.googleAccount.signedOut", "로그인 안 됨"),
-    relogin: t("settings.accounts.relogin", "다시 로그인"),
-    logout: t("settings.accounts.logout", "로그아웃"),
-  }));
+  await renderSettled(pageA);
+  assertEqual(await pageA.locator("#google-account-list").count(), 0, "the retired Google card should be absent");
   assertEqual(
-    await row.locator(".agent-row-name").textContent(),
-    words.signedOut,
-    "a machine with no Google login did not say so",
-  );
-  // t-59962: the card says whose login this is — the one zo and the window
-  // share — and that a terminal's agy may be signed in as someone else.
-  const loginWords = await pageA.evaluate(() => ({
-    about: document.querySelector('[data-i18n="settings.googleAccount.about"]')?.textContent ?? "",
-    note: document.getElementById("google-account-note")?.textContent ?? "",
-    differs: t("settings.googleAccount.agyDiffers", "터미널의 agy는 자기 로그인을 따로 가지므로 다른 계정일 수 있습니다."),
-    shared: t("settings.googleAccount.about", "zo 내장 에이전트용 Google 로그인(credentials.json)입니다."),
-    gauge: t("usage.antigravityTip", "현재 활성 Antigravity(agy) 계정의 사용량을 agy CLI로 읽습니다."),
-  }));
-  assertEqual(loginWords.about.trim(), loginWords.shared, "the Google card does not say whose login it shows");
-  assert(loginWords.note.includes(loginWords.differs), "the Google card does not say agy may use another login");
-  assert(loginWords.gauge.includes("agy CLI"), "the Antigravity gauge tip does not describe agy CLI");
-  // There is one Google login per machine, so there is nothing to choose —
-  // and a pressed-state control here would be a radio with one option.
-  assertEqual(
-    await pageA.locator("#google-account-list .account-pick").count(),
+    backend.calls.slice(openedAt).filter((c) => c.window_id === "A" && c.command === "google_account").length,
     0,
-    "the Google row grew a radio it has nothing to choose between",
+    "opening provider-accounts should not ask for google_account",
   );
-  assertEqual(
-    await row.locator("button").allTextContents(),
-    [words.signIn],
-    "the signed-out row did not offer exactly one way in",
-  );
-  // Signing in: Google's desktop OAuth refuses embedded user agents, so the
-  // consent URL goes to the system browser (`open_url`) and never to a tab of
-  // the window's own; the loopback listener owns completion, and the login the
-  // backend reports afterwards names who arrived.
-  await pageA.evaluate(() => {
-    window.__CONSENT_TABS__ = [];
-    window.__REAL_OPEN_BROWSER_TAB__ = window.openBrowserTab;
-    window.openBrowserTab = async (url) => {
-      window.__CONSENT_TABS__.push(url);
-      return true;
-    };
-  });
-  const signingIn = backend.calls.length;
-  await row.locator("button").click();
-  await backend.waitForCall("A", "google_login_start", signingIn);
-  const consentOpened = await backend.waitForCall("A", "open_url", signingIn);
-  await backend.waitForCall("A", "google_login_finish", signingIn);
-  await renderSettled(pageA);
-  assertEqual(
-    consentOpened.args.url,
-    "https://accounts.google.com/o/oauth2/v2/auth?state=fixture",
-    "the consent screen did not go to the system browser",
-  );
-  assertEqual(
-    await pageA.evaluate(() => window.__CONSENT_TABS__),
-    [],
-    "the consent screen opened in the window's own browser tab, which Google refuses",
-  );
-  await pageA.evaluate(() => {
-    window.openBrowserTab = window.__REAL_OPEN_BROWSER_TAB__;
-  });
-  await renderSettled(pageA);
-  assertEqual(
-    await row.locator(".agent-row-name").textContent(),
-    "tester@example.com",
-    "the finished sign-in did not name the account it belongs to",
-  );
-  assertEqual(
-    await row.locator("button").allTextContents(),
-    [words.relogin, words.logout],
-    "a signed-in Google row did not offer the repair and the way out",
-  );
-  return "signed out → consent tab → named login";
+  const gaugeTip = await pageA.evaluate(() =>
+    t("usage.antigravityTip", "현재 활성 Antigravity(agy) 계정의 사용량을 agy CLI로 읽습니다."));
+  assert(gaugeTip.includes("agy CLI"), "the Antigravity gauge tip does not describe agy CLI");
+  return "Google card omitted; Antigravity card serves agy";
 });
 
 await test("CLI 로그인 카드는 행이 말하는 길만 걷고, 못 읽는 로그인은 못 읽는다고 말한다", async () => {
@@ -19006,36 +18896,6 @@ await test("the Jev page is named for the decisions it shows — the tab, the ti
       assert(words.navSr === want, `${locale}: the rail's tab reads the page's name`, words);
       assert(words.line?.includes(want) && !engineName.test(words.line), `${locale}: the TypeSafe card's line names the page`, words);
       if (locale === "ko") assert(words.navTip === want, "ko: the rail's tip is the page's name", words);
-    }
-  } finally {
-    backend.settings.locale = "ko";
-  await setQualityLocale(pageA, "ko");
-  }
-  return JSON.stringify(seen);
-});
-
-/* The Google card now serves zo's built-in agent only, and explicitly notes
- * that terminal agy keeps its own separate sign-in — in every language. */
-await test("the Google card names zo and the gauge as the sign-in's users — in every language", async () => {
-  const agy = /\bagy\b/;
-  const seen = {};
-  try {
-    for (const locale of SETTINGS_QUALITY_SPEC.locales) {
-      await setQualityLocale(pageA, locale);
-      const words = await pageA.evaluate(() => {
-        const was = googleAccount;
-        try {
-          googleAccount = { signed_in: false, store: "" };
-          const none = googleLoginUnder();
-          googleAccount = { signed_in: true, renewable: true, store: "file", email: "dev@example.com" };
-          return { none, hint: googleAccountNote() };
-        } finally {
-          googleAccount = was;
-        }
-      });
-      seen[locale] = words;
-      assert(typeof words.none === "string" && words.none.includes("zo"), `${locale}: the signed-out line names zo`, words);
-      assert(typeof words.hint === "string" && words.hint.includes("zo") && agy.test(words.hint), `${locale}: the hint names zo and agy`, words);
     }
   } finally {
     backend.settings.locale = "ko";
