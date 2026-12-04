@@ -434,14 +434,21 @@ fn remove_member(text: &str, key: &str) -> Option<String> {
 /// alias follows the family when the provider ships the next release, while
 /// a release id would freeze the choice on the day it was made.
 pub fn save_to_path(path: &Path, model: &str, effort: Effort) -> io::Result<()> {
-    save_model_settings(path, Some((model, effort)), HelperPreference::LegacyLeadOnly, HelperPreference::Preserve)
+    save_model_settings(path, LeadPreference::ModelAndEffort(model, effort), HelperPreference::LegacyLeadOnly, HelperPreference::Preserve)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LeadPreference<'a> {
+    Preserve,
+    EffortOnly(Effort),
+    ModelAndEffort(&'a str, Effort),
 }
 
 /// Save the roles in one locked settings update. An ordinary model-only
 /// writer leaves the saved delegation and advice preferences alone;
 /// `advisor` set to `None` takes `advisorModel` out — advice off.
 pub(crate) fn save_model_setup(
-    lead: Option<(&str, Effort)>, helper: HelperPreference<'_>, advisor: HelperPreference<'_>,
+    lead: LeadPreference<'_>, helper: HelperPreference<'_>, advisor: HelperPreference<'_>,
 ) -> io::Result<()> {
     save_model_settings(&preferences_path(), lead, helper, advisor)
 }
@@ -455,7 +462,7 @@ pub(crate) enum HelperPreference<'a> {
 }
 
 fn save_model_settings(
-    path: &Path, lead: Option<(&str, Effort)>, helper_update: HelperPreference<'_>, advisor_update: HelperPreference<'_>,
+    path: &Path, lead: LeadPreference<'_>, helper_update: HelperPreference<'_>, advisor_update: HelperPreference<'_>,
 ) -> io::Result<()> {
     let _guard = runtime::file_ops::SettingsFileLock::acquire(path)?;
     let mut object: Map<String, Value> = match helper_update {
@@ -481,22 +488,35 @@ fn save_model_settings(
         // One flag for "the roles changed": the write below happens for either.
         helper_changed |= object.get(ADVISOR_MODEL_KEY) != before.as_ref();
     }
-    if let Some((model, effort)) = lead {
-        let model = pinned_model_id(&persistable_model_id(model));
-        let same_model = object.get(MODEL_KEY).and_then(Value::as_str) == Some(model.as_str());
-        if !helper_changed && same_model && object.get(EFFORT_KEY).and_then(Value::as_str) == Some(effort.canonical()) {
-            return Ok(());
-        }
-        if !same_model {
-            if let Some(smart) = object.get_mut("smart").and_then(Value::as_object_mut) {
-                smart.remove(judgment_provider::connections::CODING_CONNECTION_KEY);
-                smart.remove(judgment_provider::connections::PREVIOUS_CODING_KEY);
+    match lead {
+        LeadPreference::Preserve => {
+            if !helper_changed {
+                return Ok(());
             }
         }
-        object.insert(MODEL_KEY.to_owned(), Value::String(model));
-        object.insert(EFFORT_KEY.to_owned(), Value::String(effort.canonical().to_owned()));
-    } else if !helper_changed {
-        return Ok(());
+        LeadPreference::EffortOnly(effort) => {
+            if !helper_changed
+                && object.get(EFFORT_KEY).and_then(Value::as_str) == Some(effort.canonical())
+            {
+                return Ok(());
+            }
+            object.insert(EFFORT_KEY.to_owned(), Value::String(effort.canonical().to_owned()));
+        }
+        LeadPreference::ModelAndEffort(model, effort) => {
+            let model = pinned_model_id(&persistable_model_id(model));
+            let same_model = object.get(MODEL_KEY).and_then(Value::as_str) == Some(model.as_str());
+            if !helper_changed && same_model && object.get(EFFORT_KEY).and_then(Value::as_str) == Some(effort.canonical()) {
+                return Ok(());
+            }
+            if !same_model {
+                if let Some(smart) = object.get_mut("smart").and_then(Value::as_object_mut) {
+                    smart.remove(judgment_provider::connections::CODING_CONNECTION_KEY);
+                    smart.remove(judgment_provider::connections::PREVIOUS_CODING_KEY);
+                }
+            }
+            object.insert(MODEL_KEY.to_owned(), Value::String(model));
+            object.insert(EFFORT_KEY.to_owned(), Value::String(effort.canonical().to_owned()));
+        }
     }
     let payload = serde_json::to_vec_pretty(&Value::Object(object)).map_err(io::Error::other)?;
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
@@ -640,15 +660,32 @@ mod tests {
         let path = path("helper-only");
         fs::write(&path, r#"{"model":"kept","reasoningEffort":"low","unrelated":17}"#).unwrap();
         let helper = tools::HelperModel { model: "sample/model".into(), effort: Some("high".into()) };
-        super::save_model_settings(&path, None, super::HelperPreference::Set(Some(&helper)), super::HelperPreference::Preserve).unwrap();
+        super::save_model_settings(&path, super::LeadPreference::Preserve, super::HelperPreference::Set(Some(&helper)), super::HelperPreference::Preserve).unwrap();
         let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(stored["model"], "kept");
         assert_eq!(stored["reasoningEffort"], "low");
         assert_eq!(stored["unrelated"], 17);
         assert_eq!(load_from_path(&path).helper_model, Some(helper));
         fs::write(&path, "{unfinished").unwrap();
-        assert!(super::save_model_settings(&path, None, super::HelperPreference::Set(None), super::HelperPreference::Preserve).is_err());
+        assert!(super::save_model_settings(&path, super::LeadPreference::Preserve, super::HelperPreference::Set(None), super::HelperPreference::Preserve).is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), "{unfinished");
+    }
+
+    #[test]
+    fn saving_effort_only_leaves_lead_model_and_smart_routes_untouched() {
+        let path = path("effort-only");
+        fs::write(&path, r#"{"reasoningEffort":"high","smart":{"codingConnection":"kept"}}"#).unwrap();
+        super::save_model_settings(
+            &path,
+            super::LeadPreference::EffortOnly(Effort::Smart),
+            super::HelperPreference::Preserve,
+            super::HelperPreference::Preserve,
+        )
+        .unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(stored.get("model").is_none(), "EffortOnly must not pin model");
+        assert_eq!(stored["reasoningEffort"], "smart");
+        assert_eq!(stored["smart"]["codingConnection"], "kept");
     }
 
     /// The `/model` menu's third role saves `advisorModel` and leaves every
@@ -660,12 +697,12 @@ mod tests {
         let before = r#"{"model":"kept","helperModel":{"model":"sample/helper","effort":null},"unrelated":17}"#;
         fs::write(&path, before).unwrap();
         let advisor = tools::HelperModel { model: "auto".into(), effort: Some("high".into()) };
-        super::save_model_settings(&path, None, super::HelperPreference::Preserve, super::HelperPreference::Set(Some(&advisor))).unwrap();
+        super::save_model_settings(&path, super::LeadPreference::Preserve, super::HelperPreference::Preserve, super::HelperPreference::Set(Some(&advisor))).unwrap();
         let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!((stored["model"].clone(), stored["unrelated"].clone()), (serde_json::json!("kept"), serde_json::json!(17)));
         assert_eq!(stored["helperModel"]["model"], "sample/helper");
         assert_eq!(load_from_path(&path).advisor_model, Some(advisor));
-        super::save_model_settings(&path, None, super::HelperPreference::Preserve, super::HelperPreference::Set(None)).unwrap();
+        super::save_model_settings(&path, super::LeadPreference::Preserve, super::HelperPreference::Preserve, super::HelperPreference::Set(None)).unwrap();
         let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(stored, serde_json::from_str::<serde_json::Value>(before).unwrap());
         assert_eq!(load_from_path(&path).advisor_model, None);

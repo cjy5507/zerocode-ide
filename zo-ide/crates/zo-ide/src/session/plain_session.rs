@@ -1147,7 +1147,6 @@ impl PlainSession {
         // The keep-selected rule: a refresh that no longer lists this model
         // keeps its row instead of erasing the session's choice (t-3054).
         runtime::model_discovery::note_selected(&model);
-        install_fork_source(&runtime, allowed_tools.as_ref());
         let autonomy = Autonomy::load(&handle.path, persisted_goal.as_deref(), resumed);
         sync_goal_reminder(
             &mut runtime,
@@ -1177,6 +1176,7 @@ impl PlainSession {
             // setting changed since is told once, after the next message.
             sync_advisor_notice(inner, on);
         }
+        install_fork_source(&runtime, allowed_tools.as_ref());
         let session = Self {
             selection_scope: scope,
             _held_bash_output: tasks.held_bash_output_guard(),
@@ -2117,7 +2117,7 @@ impl PlainSession {
     /// `/model` — 같은 세션을 들고 런타임을 재빌드한다(제공자 클라이언트가
     /// 모델에 묶여 있어 라이브 교체가 불가능하다).
     pub fn set_model(&mut self, model: &str) -> Result<(), Box<dyn std::error::Error>> {
-        self.change_selection(model, self.effort, self.helper_model(), self.selection_scope, true, false)
+        self.apply_selection_update(model, self.effort, self.helper_model(), None, self.selection_scope, true, false, false)
     }
 
     /// The session's helper model for delegated work (`helperModel`), if one is set.
@@ -2145,57 +2145,66 @@ impl PlainSession {
     }
 
     pub(crate) fn apply_model_setup(&mut self, choice: &ModelSetup) -> Result<(), Box<dyn std::error::Error>> {
-        self.change_selection(&choice.model, Some(choice.effort), choice.helper.clone(), choice.scope, choice.chose_lead, choice.chose_helper)?;
-        if choice.chose_advisor {
-            self.set_advisor_model(choice.advisor.as_ref())?;
-        }
-        Ok(())
+        self.apply_selection_update(
+            &choice.model,
+            Some(choice.effort),
+            choice.helper.clone(),
+            choice.advisor.as_ref(),
+            choice.scope,
+            choice.chose_lead,
+            choice.chose_helper,
+            choice.chose_advisor,
+        )
     }
 
-    /// Turn advice on or off, or move it to another model, under a running
-    /// conversation (v2 PR 5): the call reads the setting when it runs, the
-    /// prompt stays as built — a changed tool list would re-bill the whole
-    /// conversation — and the model is told once, after the next message.
-    /// Saved for new chats unless the choice is for this chat only.
-    fn set_advisor_model(&mut self, advisor: Option<&tools::HelperModel>) -> Result<(), Box<dyn std::error::Error>> {
-        if let Some(inner) = self.runtime.try_runtime_mut() {
-            let context = inner.tool_executor().tool_registry().context();
-            context.set_advisor_model(advisor.cloned());
-        }
-        let told = self.advisor_told();
-        if let Some(inner) = self.runtime.try_runtime_mut() {
-            sync_advisor_notice(inner, told);
-        }
-        // The conversation's own record first, as for its model: a reopen
-        // asks the advisor this chat has, whatever the scope.
-        self.persist_selection(false, false)?;
-        if self.selection_scope == SelectionScope::NewSessions {
-            crate::preferences::save_model_setup(
-                None,
-                crate::preferences::HelperPreference::Preserve,
-                crate::preferences::HelperPreference::Set(advisor),
-            )?;
-        }
-        Ok(())
-    }
-
-    fn change_selection(
-        &mut self, model: &str, effort: Option<Effort>, helper: Option<tools::HelperModel>, scope: SelectionScope, chose_lead: bool, chose_helper: bool,
+    #[allow(clippy::too_many_arguments)]
+    fn apply_selection_update(
+        &mut self,
+        model: &str,
+        effort: Option<Effort>,
+        helper: Option<tools::HelperModel>,
+        advisor: Option<&tools::HelperModel>,
+        scope: SelectionScope,
+        chose_lead: bool,
+        chose_helper: bool,
+        chose_advisor: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let model = crate::cli_args::resolve_model_alias(model);
         // Effort is applied when the next turn builds its live client. A
-        // helper-only change also needs no new provider or transcript clone.
+        // helper/advisor-only change also needs no new provider or transcript clone.
         if chose_lead {
             if self.model != model || self.runtime.api_client().model() != model {
                 self.rebuild_for_model(model, effort)?;
             }
             self.model_selection = super::plan_execution::ModelSelection::Pinned;
             self.effort = effort;
+            if let Some(inner) = self.runtime.try_runtime() {
+                inner.tool_executor().tool_registry().context().set_person_model_pin(Some(self.model.as_str()));
+            }
         }
         self.selection_scope = scope;
-        if chose_helper { self.runtime.tool_executor().tool_registry().context().set_helper_model(helper); }
+        if chose_helper {
+            self.runtime.tool_executor().tool_registry().context().set_helper_model(helper);
+        }
+        if chose_advisor {
+            if let Some(inner) = self.runtime.try_runtime_mut() {
+                inner.tool_executor().tool_registry().context().set_advisor_model(advisor.cloned());
+            }
+            let told = self.advisor_told();
+            if let Some(inner) = self.runtime.try_runtime_mut() {
+                sync_advisor_notice(inner, told);
+            }
+        }
         self.publish_selection();
-        self.persist_selection(chose_lead, chose_helper).map_err(|error| std::io::Error::other(
+        let lead = if chose_lead {
+            crate::preferences::LeadPreference::ModelAndEffort(
+                self.model.as_str(),
+                self.effort.unwrap_or(DEFAULT_EFFORT),
+            )
+        } else {
+            crate::preferences::LeadPreference::Preserve
+        };
+        self.persist_selection(lead, chose_helper, chose_advisor).map_err(|error| std::io::Error::other(
             format!("selection active; could not save model preferences: {error}"),
         ))?;
         self.persist()
@@ -2238,13 +2247,13 @@ impl PlainSession {
         install_agent_registry(&new_runtime, &self.registry);
         new_runtime.set_autonomous_surface(false);
         apply_active_model(&mut new_runtime, &model);
-        install_fork_source(&new_runtime, self.allowed_tools.as_ref());
         sync_goal_reminder(
             &mut new_runtime,
             self.autonomy.goal.reminder_state(),
             had_goal_reminder,
         );
         self.replace_runtime(new_runtime)?;
+        install_fork_source(&self.runtime, self.allowed_tools.as_ref());
         runtime::model_discovery::note_selected(&model);
         self.model = model;
         self.system_prompt = system_prompt;
@@ -2687,7 +2696,12 @@ impl PlainSession {
     pub fn set_effort(&mut self, effort: Effort) -> Result<(), Box<dyn std::error::Error>> {
         self.effort = Some(effort);
         self.publish_selection();
-        self.persist_preferences()
+        let lead = if self.model_selection == super::plan_execution::ModelSelection::Pinned {
+            crate::preferences::LeadPreference::ModelAndEffort(self.model.as_str(), effort)
+        } else {
+            crate::preferences::LeadPreference::EffortOnly(effort)
+        };
+        self.persist_selection(lead, false, false)
     }
 
     // Both frontends mutate selection through this seam. Publishing here also
@@ -2702,10 +2716,22 @@ impl PlainSession {
     /// preferences record, which a reopen of it reads, and as the defaults
     /// the next NEW session opens with.
     pub fn persist_preferences(&self) -> Result<(), Box<dyn std::error::Error>> {
-        self.persist_selection(true, false)
+        self.persist_selection(
+            crate::preferences::LeadPreference::ModelAndEffort(
+                self.model.as_str(),
+                self.effort.unwrap_or(DEFAULT_EFFORT),
+            ),
+            false,
+            false,
+        )
     }
 
-    fn persist_selection(&self, save_lead: bool, save_helper: bool) -> Result<(), Box<dyn std::error::Error>> {
+    fn persist_selection(
+        &self,
+        lead: crate::preferences::LeadPreference<'_>,
+        save_helper: bool,
+        save_advisor: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let effort = self.effort.unwrap_or(DEFAULT_EFFORT);
         // The conversation's record first, so a defaults file that cannot be
         // written does not also cost this conversation its own choice.
@@ -2714,12 +2740,13 @@ impl PlainSession {
         record.advisor = self.advisor_model();
         record.session_only = self.selection_scope == SelectionScope::Session;
         crate::resume::write_session_selection(&self.handle.path, &record)?;
-        if !record.session_only && (save_lead || save_helper) {
+        let save_lead = !matches!(lead, crate::preferences::LeadPreference::Preserve);
+        if !record.session_only && (save_lead || save_helper || save_advisor) {
             let helper = if save_helper { crate::preferences::HelperPreference::Set(record.helper.as_ref()) }
                 else { crate::preferences::HelperPreference::Preserve };
-            crate::preferences::save_model_setup(
-                save_lead.then_some((self.model.as_str(), effort)), helper, crate::preferences::HelperPreference::Preserve,
-            )?;
+            let advisor = if save_advisor { crate::preferences::HelperPreference::Set(record.advisor.as_ref()) }
+                else { crate::preferences::HelperPreference::Preserve };
+            crate::preferences::save_model_setup(lead, helper, advisor)?;
         }
         Ok(())
     }
@@ -2966,9 +2993,12 @@ impl PlainSession {
         let next_helper = saved.helper_model.as_ref().map_or_else(|| "automatic".to_owned(), |choice| {
             format!("{} {}", choice.model, choice.effort.as_deref().unwrap_or("auto"))
         });
+        let next_advisor = saved.advisor_model.as_ref().map_or_else(|| "off".to_owned(), |choice| {
+            format!("{} {}", choice.model, choice.effort.as_deref().unwrap_or("auto"))
+        });
         let save = match display {
-            HarnessDisplay::Text => format!("Picker save {scope}\nNew chats   Lead {next_lead} {next_effort} · Sidekick {next_helper}"),
-            HarnessDisplay::Panel { .. } => format!("Saves to    {scope} · New chats: {next_lead} {next_effort} / {next_helper}"),
+            HarnessDisplay::Text => format!("Picker save {scope}\nNew chats   Lead {next_lead} {next_effort} · Sidekick {next_helper} · Advisor {next_advisor}"),
+            HarnessDisplay::Panel { .. } => format!("Saves to    {scope} · New chats: {next_lead} {next_effort} / {next_helper} / {next_advisor}"),
         };
         let catalog = match display {
             HarnessDisplay::Panel { all: false } => "/harness all — catalog details".to_string(),
@@ -3067,6 +3097,7 @@ impl PlainSession {
             context.copy_workspace_checkpoint_state_from(previous_context);
             context.set_inspection_shell(previous_context.inspection_shell());
             context.set_tool_cancel_signal(previous_context.tool_cancel_signal());
+            context.set_background_agent_default(previous_context.background_agent_default());
             carry_roles(previous_context, context);
             context.set_person_model_pin(previous_context.person_model_pin().as_deref());
         }
