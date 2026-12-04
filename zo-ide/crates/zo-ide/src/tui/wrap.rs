@@ -7,7 +7,7 @@
 //! 규칙: 공백에서 끊고, 한 낱말이 폭보다 길면 글자 단위로 쪼갠다. CJK 는
 //! 낱말 경계가 없으므로 글자 폭 기준으로 자연히 글자 단위가 된다.
 
-use super::ansi::{char_width, Line, Span, Style};
+use super::ansi::{char_width, Hyperlink, Line, Span, Style};
 
 /// 줄을 넘기며 확정할 때 꼬리 공백을 버린다 — 접힌 자리에 공백을 남기면
 /// 히스토리 셀의 오른쪽 끝이 들쭉날쭉해지고 골든 비교도 흔들린다.
@@ -45,6 +45,57 @@ pub fn wrap_line(line: &Line, width: usize, indent: &Span) -> Vec<Line> {
         last.trail.clone_from(&line.trail);
     }
     out
+}
+
+fn append_char(spans: &mut Vec<Span>, ch: char, style: Style, link: Option<&Hyperlink>) {
+    match spans.last_mut() {
+        Some(last) if last.style == style && last.link.as_ref() == link => last.text.push(ch),
+        _ => spans.push(Span::new(ch.to_string(), style).linked(link.cloned())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_overflow_word(
+    word: &mut Vec<Span>,
+    word_width: &mut usize,
+    cell: usize,
+    width: usize,
+    indent: &Span,
+    indent_width: usize,
+    style: Style,
+    out: &mut Vec<Line>,
+    current: &mut Vec<Span>,
+    used: &mut usize,
+) {
+    let limit = |len: usize| if len == 0 { width } else { width.max(indent_width + 1) };
+    let next_row = |len: usize| {
+        if len == 0 || indent_width == 0 {
+            (Vec::new(), 0)
+        } else {
+            (vec![indent.clone()], indent_width)
+        }
+    };
+    let overflow = std::mem::take(word);
+    *word_width = 0;
+    for chunk in overflow {
+        for wch in chunk.text.chars() {
+            let cw = char_width(wch);
+            if *used + cw > limit(out.len()) && *used > next_row(out.len()).1 {
+                commit(out, std::mem::take(current), style);
+                let (fresh, fresh_width) = next_row(out.len());
+                *current = fresh;
+                *used = fresh_width;
+            }
+            append_char(current, wch, chunk.style, chunk.link.as_ref());
+            *used += cw;
+        }
+    }
+    if *used + cell > limit(out.len()) && *used > next_row(out.len()).1 {
+        commit(out, std::mem::take(current), style);
+        let (fresh, fresh_width) = next_row(out.len());
+        *current = fresh;
+        *used = fresh_width;
+    }
 }
 
 /// 스팬만 접는다 — 제어 바이트는 [`wrap_line`] 이 바깥에서 다시 단다.
@@ -112,21 +163,25 @@ fn wrap_spans(line: &Line, width: usize, indent: &Span) -> Vec<Line> {
                 let (fresh, fresh_width) = start_line(out.len());
                 *current = fresh;
                 *used = fresh_width;
-            } else {
-                // 낱말 하나가 폭보다 길다 — 글자 단위로 쪼갠다.
-                current.append(word);
-                commit(out, std::mem::take(current), style);
-                let (fresh, fresh_width) = start_line(out.len());
-                *current = fresh;
-                *used = fresh_width;
-                *word_width = 0;
+            }
+            if *used + *word_width + cell > limit(out.len()) && (*used > 0 || *word_width > 0) {
+                // 낱말 하나가 폭보다 길다 — 이어지는 줄에서도 넘치면 글자 단위로 쪼갠다.
+                flush_overflow_word(
+                    word,
+                    word_width,
+                    cell,
+                    width,
+                    indent,
+                    indent_width,
+                    style,
+                    out,
+                    current,
+                    used,
+                );
             }
         }
         let target = if is_space { &mut *current } else { &mut *word };
-        match target.last_mut() {
-            Some(last) if last.style == span.style && last.link == span.link => last.text.push(ch),
-            _ => target.push(Span::new(ch.to_string(), span.style).linked(span.link.clone())),
-        }
+        append_char(target, ch, span.style, span.link.as_ref());
         if is_space {
             *used += cell;
         } else {
@@ -224,5 +279,17 @@ mod tests {
         let wrapped = wrap_line(&Line::empty(), 8, &Span::raw("  "));
         assert_eq!(wrapped.len(), 1);
         assert_eq!(wrapped[0].plain(), "");
+    }
+
+    #[test]
+    fn overlong_word_after_short_prefix_stays_within_width() {
+        for indent in ["  ", "    "] {
+            let wrapped = wrap_line(
+                &Line::from_text("❯ a-very-long-model-name-over-two-lines"),
+                16,
+                &Span::raw(indent),
+            );
+            assert!(wrapped.iter().all(|row| row.width() <= 16), "{wrapped:?}");
+        }
     }
 }

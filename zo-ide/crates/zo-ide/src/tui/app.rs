@@ -47,7 +47,7 @@ use super::cells::{self, MarkdownStream};
 use super::clipboard_paste::paste_image_to_temp_png;
 use super::chunking::COMMIT_TICK;
 use super::composer::{Composer, Submission};
-use super::effort_effect::{EffortEffect, EffortTier};
+use super::effort_effect::EffortTier;
 use super::fast;
 use super::folds::{FoldIds, FoldMode};
 use super::input::TerminalEvents;
@@ -520,8 +520,11 @@ enum Deferred {
     Fast(bool),
     /// `/permissions` 피커가 즉시 표시한 permission-mode 전환.
     Permission(PermissionMode),
-    /// 세션을 만져야 하는 슬래시 한 줄(앞의 `/` 는 뗀 상태).
-    Slash(String),
+    /// 세션을 만져야 하는 슬래시 한 줄.
+    Slash {
+        command: Slash,
+        arg: String,
+    },
     /// `/resume` 피커가 턴 중에 고른 세션 id.
     Resume(String),
 }
@@ -553,6 +556,18 @@ enum KeyOutcome {
 enum FooterView {
     Shortcuts,
     Page(warnings::Viewer),
+}
+
+/// Mutually exclusive viewport overlays; [`Parked`] always preempts these.
+enum ViewportOverlay {
+    Model(Box<ModelMenu>),
+    Sessions(sessions::SessionPicker),
+    Permissions(PermissionPicker),
+    Theme(Box<ThemePicker>),
+    Agents(Box<agents::Overview>),
+    Footer(FooterView),
+    Transcript(transcript::Transcript),
+    Recovery(super::recovery::View),
 }
 
 /// 화면 쪽 상태 전부.
@@ -710,8 +725,8 @@ struct Ui {
     /// moves the wire, cleared when the turn ends.
     route_fact: Option<RouteFact>,
     parked: Option<Parked>,
-    /// 떠 있는 `/model` 메뉴.
-    picker: Option<Box<ModelMenu>>,
+    /// Active mutually exclusive viewport overlay (`Ctrl+T`, `/model`, `/resume`, etc.).
+    overlay: Option<ViewportOverlay>,
     recent_models: Vec<String>,
     helper_model: Option<tools::HelperModel>,
     /// The session's advisor model (`advisorModel`), kept here because the
@@ -719,12 +734,6 @@ struct Ui {
     advisor_model: Option<tools::HelperModel>,
     selection_scope: SelectionScope,
     helpers_available: bool,
-    /// 떠 있는 `/resume` 화면 — codex `resume_picker.rs` 를 옮긴 것
-    /// ([`super::sessions::SessionPicker`]). 번호 피커와 달리 자기 크롬
-    /// (검색·툴바·구분선)을 들고 있어서 [`Picker`] 가 아니다. `picker` 와 같은
-    /// 뷰포트 자리를 쓰므로 둘이 동시에 뜨는 일은 없다
-    /// ([`Ui::open_resume_picker`] 가 먼저 확인한다).
-    sessions: Option<sessions::SessionPicker>,
     /// Compact tool rows or full detail. The look's choice
     /// when the session opens; `ctrl+o` turns it.
     view: super::style::ConversationView,
@@ -757,26 +766,14 @@ struct Ui {
     session_scan: Option<tokio::sync::mpsc::Receiver<SessionScanResult>>,
     session_scan_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     session_page: usize,
-    /// 떠 있는 `/permissions` 피커. 모델·재개 피커와 같은 뷰포트 자리를 쓴다.
-    permissions: Option<PermissionPicker>,
-    /// 떠 있는 `/theme` 피커 — the same place on the screen again.
-    theme_picker: Option<ThemePicker>,
     /// A theme chosen over the one the conversation's rows were drawn in, on
     /// a screen that draws it, and the line that says so: the rows written
     /// keep their colours, so [`App`] draws the conversation again in the new
     /// theme and sets this line under it ([`App::redraw_in_chosen_theme`]).
     theme_redraw: Option<(SystemLevel, String)>,
-    /// Alt+A session-scoped in-process agent overview.
-    agents: Option<agents::Overview>,
-    /// The `?` card or the F2 viewer, while one is up.
-    footer_view: Option<FooterView>,
     /// Every distinct warning and error this conversation has shown — the
     /// footer's badge counts it and F2 pages through it.
     warnings: warnings::Retained,
-    /// Ctrl+T 로 연 트랜스크립트 페이저. 턴 중에도 열린다 — 긴 자율 실행에서
-    /// 20분 전 도구가 무엇을 찍었는지 읽으려고 턴을 끊을 수는 없다.
-    transcript: Option<transcript::Transcript>,
-    recovery: Option<super::recovery::View>,
     /// 이 UI 가 실제로 보여 준 턴들. 세션에서 읽지 않고 여기 쌓는 이유는
     /// 하나다 — 턴이 도는 동안 세션은 턴 future 가 가져가서 없다
     /// ([`App::session`] 이 "only away while a turn runs" 라고 적는 그것),
@@ -785,6 +782,8 @@ struct Ui {
     transcript_items: Arc<Vec<transcript::Entry>>,
     /// 스트리밍 중인 답변의 원문 — `done` 에서 한 항목으로 앉는다.
     transcript_answer: String,
+    /// In-flight reasoning text accumulated for `Ctrl+T` even when `Turns` view hides it on scrollback.
+    transcript_reasoning: Option<(u64, String)>,
     /// 마지막으로 **완성된** 어시스턴트 답변 — `--last-message` 의 값.
     last_answer: String,
     /// [`Ui::transcript_items`] 가 지금 쥔 본문 바이트. 예산을 넘으면 오래된
@@ -835,9 +834,8 @@ struct Ui {
     /// provider 모델 id에서 분리한 TUI fast 표시 상태.
     fast: bool,
     effort: String,
-    /// 현재 tier의 지속 caret accent와, 끝나면 유휴로 돌아가는 일회성 전환.
+    /// 현재 tier의 지속 caret accent.
     effort_tier: Option<EffortTier>,
-    effort_effect: Option<EffortEffect>,
     /// Context tokens occupied **right now**, from the latest response.
     ///
     /// Deliberately not derived from [`Self::usage`], which is the session
@@ -1915,16 +1913,9 @@ impl Ui {
     /// 틱을 끈다. 뷰포트에 스스로 움직이는 것을 새로 들이면 여기도 함께
     /// 넓혀야 한다.
     fn animating(&self) -> bool {
-        if self.transcript.as_ref().is_some_and(transcript::Transcript::needs_poll) { return true; }
+        if self.transcript().is_some_and(transcript::Transcript::needs_poll) { return true; }
         // The quit reminder has to be painted away when its second lapses.
         if self.status.is_some() || self.quit_reminder_until().is_some() {
-            return true;
-        }
-        if self
-            .effort_effect
-            .as_ref()
-            .is_some_and(|effect| !effect.is_finished_at(Instant::now()))
-        {
             return true;
         }
         match &self.segment {
@@ -2220,8 +2211,9 @@ impl Ui {
             }
         }
         self.subagent_progress = progress;
-        if let Some(overview) = self.agents.as_mut() {
-            overview.refresh(self.subagent_progress.clone());
+        let progress = self.subagent_progress.clone();
+        if let Some(overview) = self.agents_mut() {
+            overview.refresh(progress);
         }
         self.refresh_spawn_cell_progress();
         self.refresh_status_details();
@@ -2344,10 +2336,13 @@ impl Ui {
     /// and what it has cost stay as they are; only what a replay rebuilds is
     /// let go, so nothing is recorded twice.
     fn forget_drawn(&mut self) {
-        self.transcript = None;
+        if self.transcript().is_some() {
+            self.overlay = None;
+        }
         self.transcript_items = Arc::default();
         self.transcript_bytes = 0;
         self.transcript_answer.clear();
+        self.transcript_reasoning = None;
         self.segment = Segment::None;
         self.tools.clear();
         self.unseated.clear();
@@ -2366,11 +2361,12 @@ impl Ui {
     /// `/resume` 과 `/new` 가 세션을 갈아 끼우는 자리에서 부른다. 스크롤백은
     /// 건드리지 않는다(append-only 계약); `/clear` 만 별도로 터미널을 비운다.
     fn reset_conversation(&mut self) {
-        self.transcript = None;
-        self.recovery = None;
+        self.cancel_theme_picker();
+        self.overlay = None;
         self.transcript_items = Arc::default();
         self.transcript_bytes = 0;
         self.transcript_answer.clear();
+        self.transcript_reasoning = None;
         self.last_answer.clear();
         self.usage = TokenUsage::default();
         self.ctx_tokens = 0;
@@ -2393,13 +2389,8 @@ impl Ui {
         self.subagent_wave = SubagentWave::default();
         self.published_activity = PublishedActivity::Never;
         self.parked = None;
-        self.permissions = None;
-        self.cancel_theme_picker();
-        self.agents = None;
-        self.footer_view = None;
         self.warnings.clear();
         self.last_commit = None;
-        self.effort_effect = None;
         self.mentions.close();
         self.mention_rerank.disarm();
         self.skill_catalog = None;
@@ -2477,14 +2468,131 @@ impl Ui {
         }
     }
 
+    fn picker(&self) -> Option<&ModelMenu> {
+        match self.overlay.as_ref()? {
+            ViewportOverlay::Model(menu) => Some(menu),
+            _ => None,
+        }
+    }
+
+    fn picker_mut(&mut self) -> Option<&mut ModelMenu> {
+        match self.overlay.as_mut()? {
+            ViewportOverlay::Model(menu) => Some(menu),
+            _ => None,
+        }
+    }
+
+    fn sessions(&self) -> Option<&sessions::SessionPicker> {
+        match self.overlay.as_ref()? {
+            ViewportOverlay::Sessions(picker) => Some(picker),
+            _ => None,
+        }
+    }
+
+    fn sessions_mut(&mut self) -> Option<&mut sessions::SessionPicker> {
+        match self.overlay.as_mut()? {
+            ViewportOverlay::Sessions(picker) => Some(picker),
+            _ => None,
+        }
+    }
+
+    fn permissions_mut(&mut self) -> Option<&mut PermissionPicker> {
+        match self.overlay.as_mut()? {
+            ViewportOverlay::Permissions(picker) => Some(picker),
+            _ => None,
+        }
+    }
+
+    fn theme_picker_mut(&mut self) -> Option<&mut ThemePicker> {
+        match self.overlay.as_mut()? {
+            ViewportOverlay::Theme(picker) => Some(picker),
+            _ => None,
+        }
+    }
+
+    fn take_theme_picker(&mut self) -> Option<ThemePicker> {
+        match self.overlay {
+            Some(ViewportOverlay::Theme(_)) => match self.overlay.take() {
+                Some(ViewportOverlay::Theme(picker)) => Some(*picker),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn agents(&self) -> Option<&agents::Overview> {
+        match self.overlay.as_ref()? {
+            ViewportOverlay::Agents(overview) => Some(overview),
+            _ => None,
+        }
+    }
+
+    fn agents_mut(&mut self) -> Option<&mut agents::Overview> {
+        match self.overlay.as_mut()? {
+            ViewportOverlay::Agents(overview) => Some(overview),
+            _ => None,
+        }
+    }
+
+    fn footer_view(&self) -> Option<&FooterView> {
+        match self.overlay.as_ref()? {
+            ViewportOverlay::Footer(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    fn footer_view_mut(&mut self) -> Option<&mut FooterView> {
+        match self.overlay.as_mut()? {
+            ViewportOverlay::Footer(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    fn transcript(&self) -> Option<&transcript::Transcript> {
+        match self.overlay.as_ref()? {
+            ViewportOverlay::Transcript(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    fn transcript_mut(&mut self) -> Option<&mut transcript::Transcript> {
+        match self.overlay.as_mut()? {
+            ViewportOverlay::Transcript(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    fn recovery(&self) -> Option<&super::recovery::View> {
+        match self.overlay.as_ref()? {
+            ViewportOverlay::Recovery(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    fn recovery_mut(&mut self) -> Option<&mut super::recovery::View> {
+        match self.overlay.as_mut()? {
+            ViewportOverlay::Recovery(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    fn set_overlay(&mut self, next: ViewportOverlay) {
+        self.cancel_theme_picker();
+        self.overlay = Some(next);
+    }
+
     fn pager_lines(&mut self, width: usize, rows: usize) -> Option<Vec<Line>> {
-        self.transcript.as_mut().map(|view| view.lines(width, rows))
-            .or_else(|| self.recovery.as_ref().map(|view| view.lines(width, rows)))
+        match self.overlay.as_mut()? {
+            ViewportOverlay::Transcript(view) => Some(view.lines(width, rows)),
+            ViewportOverlay::Recovery(view) => Some(view.lines(width, rows)),
+            _ => None,
+        }
     }
 
     fn layout_footer_page(&mut self, width: usize) {
-        if let Some(FooterView::Page(viewer)) = &mut self.footer_view {
-            viewer.layout(width, usize::from(self.painter.popup_budget()));
+        let budget = usize::from(self.painter.popup_budget());
+        if let Some(FooterView::Page(viewer)) = self.footer_view_mut() {
+            viewer.layout(width, budget);
         }
     }
 
@@ -2504,6 +2612,32 @@ impl Ui {
         self.painter.end(cursor);
     }
 
+    fn active_pager_and_shortcuts(
+        &mut self,
+        parked_active: bool,
+    ) -> (Option<Vec<Line>>, Option<Vec<Line>>) {
+        if parked_active {
+            return (None, None);
+        }
+        let pager_width = self.painter.cols() as usize;
+        let pager_rows = self.painter.max_height() as usize;
+        let pager = self.pager_lines(pager_width, pager_rows);
+        let shortcuts = matches!(self.footer_view(), Some(FooterView::Shortcuts))
+            .then(|| shortcuts::card(pager_width, self.turn_running()));
+        self.layout_footer_page(pager_width);
+        (pager, shortcuts)
+    }
+
+    fn active_warnings(&self, parked_active: bool) -> Option<&[Line]> {
+        if parked_active {
+            return None;
+        }
+        match self.footer_view() {
+            Some(FooterView::Page(viewer)) => Some(viewer.rows()),
+            _ => None,
+        }
+    }
+
     /// [`Self::paint`] up to the frame's end: the rows are in the painter's
     /// frame, not yet written out, and the cursor's place is handed back. A
     /// test reads the frame's bytes here.
@@ -2512,21 +2646,21 @@ impl Ui {
         // 페이저는 뷰포트를 통째로 쓴다. 렌더가 창 높이를 정하므로 여기서
         // 미리 접어 두고(`&mut`), 프레임에는 그 줄들을 빌려준다 — 아래의
         // 불변 빌림들(`parked_dialog`, `overlay`)보다 **먼저**여야 한다.
-        let pager_width = self.painter.cols() as usize;
-        let pager_rows = self.painter.max_height() as usize;
-        let pager = self.pager_lines(pager_width, pager_rows);
-        let shortcuts = matches!(self.footer_view, Some(FooterView::Shortcuts))
-            .then(|| shortcuts::card(pager_width, self.turn_running()));
-        self.layout_footer_page(pager_width);
+        let parked_active = self.parked.is_some();
+        let (pager, shortcuts) = self.active_pager_and_shortcuts(parked_active);
         let dialog = self.parked_dialog();
-        let question = self
-            .parked_question()
-            .or_else(|| self.agents.as_ref().and_then(agents::Overview::question));
-        let composer = self
-            .agents
-            .as_ref()
-            .and_then(agents::Overview::composer)
-            .unwrap_or(&self.composer);
+        let question = self.parked_question().or_else(|| {
+            (!parked_active)
+                .then(|| self.agents().and_then(agents::Overview::question))
+                .flatten()
+        });
+        let composer = if parked_active {
+            &self.composer
+        } else {
+            self.agents()
+                .and_then(agents::Overview::composer)
+                .unwrap_or(&self.composer)
+        };
         let popup = self.popup();
         let (active, tail_owns_slot) = self.active_cell(self.painter.cols() as usize);
         let pending_input = self.pending_input.lines(self.painter.cols() as usize);
@@ -2550,17 +2684,18 @@ impl Ui {
             self.status.is_none()
                 && active.is_empty()
                 && pending_input.is_empty()
-                && self.footer_view.is_none()
-                && self.agents.is_none()
+                && !parked_active
+                && self.overlay.is_none()
         });
         let whole = dialog.is_some()
-            || self.overlay().is_some()
-            || self.sessions.is_some()
-            || pager.is_some()
+            || (!parked_active
+                && (self.overlay().is_some()
+                    || self.sessions().is_some()
+                    || pager.is_some()
+                    || self.footer_view().is_some()))
             || question.is_some()
             || popup.is_some()
             || self.mentions.is_open()
-            || self.footer_view.is_some()
             || start_page.is_some();
         let max_rows = if whole {
             self.painter.popup_budget()
@@ -2577,7 +2712,6 @@ impl Ui {
             effort_tier: self.effort_tier,
             permission: self.permission_mark(),
             status_line: status_line.as_deref(),
-            effort_effect: self.effort_effect.as_ref(),
             now,
             status: self.status.as_ref(),
             pending_input: (!pending_input.is_empty()).then_some(pending_input.as_slice()),
@@ -2590,18 +2724,15 @@ impl Ui {
             active_keeps_newest: tail_owns_slot,
             dialog,
             question,
-            picker: self.overlay(),
-            sessions: self.sessions.as_ref(),
+            picker: (!parked_active).then(|| self.overlay()).flatten(),
+            sessions: (!parked_active).then(|| self.sessions()).flatten(),
             start: start_page,
             start_notes: &self.start_notes,
             pager: pager.as_deref(),
             popup: popup.as_ref(),
             mention: self.mentions.popup(),
             shortcuts: shortcuts.as_deref(),
-            warnings: match &self.footer_view {
-                Some(FooterView::Page(viewer)) => Some(viewer.rows()),
-                _ => None,
-            },
+            warnings: self.active_warnings(parked_active),
             hints: self.footer_hints(),
             model: footer_model,
             effort: &display_effort,
@@ -2617,7 +2748,9 @@ impl Ui {
             max_rows: max_rows as usize,
             max_height: usize::from(self.painter.max_height()),
         };
-        let model_band = self.picker.as_ref().map(|menu| menu.focus_style);
+        let model_band = (!parked_active)
+            .then(|| self.picker().map(|menu| menu.focus_style))
+            .flatten();
         let built = view::build_with_model_band(&frame, model_band);
         let dense = self.work_opens_dense(tail_owns_slot) || self.tail_continues_its_answer(tail_owns_slot);
         self.place(built, whole, dense)
@@ -2874,7 +3007,7 @@ impl Ui {
     fn resize(&mut self, cols: u16, rows: u16) {
         self.painter.resize(cols, rows);
         let width = self.width();
-        if let Some(menu) = &mut self.picker { menu.resize(width); }
+        if let Some(menu) = self.picker_mut() { menu.resize(width); }
         if let Segment::Text(_, stream) | Segment::Reasoning(_, stream) = &mut self.segment {
             stream.set_width(width);
         }
@@ -3048,12 +3181,13 @@ impl Ui {
     /// 뷰포트를 통째로 가져간 **번호** 피커 화면. `/resume` 은 자기 크롬을
     /// 들고 따로 온다([`Ui::sessions`]) — 같은 자리를 쓰지만 문법이 다르다.
     fn overlay(&self) -> Option<&Picker> {
-        self.picker
-            .as_ref()
-            .map(|menu| &menu.view)
-            .or_else(|| self.permissions.as_ref().map(|picker| &picker.view))
-            .or_else(|| self.theme_picker.as_ref().map(|picker| &picker.view))
-            .or_else(|| self.agents.as_ref().and_then(agents::Overview::picker))
+        match self.overlay.as_ref()? {
+            ViewportOverlay::Model(menu) => Some(&menu.view),
+            ViewportOverlay::Permissions(picker) => Some(&picker.view),
+            ViewportOverlay::Theme(picker) => Some(&picker.view),
+            ViewportOverlay::Agents(overview) => overview.picker(),
+            _ => None,
+        }
     }
 
     /// 지금 컴포저 원문에 뜰 자동완성 팝업. 원문이 진실이므로 매 프레임
@@ -3063,12 +3197,19 @@ impl Ui {
     /// (`chatwidget/slash_dispatch.rs::slash_command_blocked_by_active_task`).
     /// 물러나는 것은 뷰포트를 통째로 쓰는 화면(피커·다이얼로그)뿐이다.
     fn popup(&self) -> Option<Popup> {
-        if self.overlay().is_some()
-            || self.sessions.is_some()
-            || self.parked.is_some()
-            || self.agents.is_some()
+        if self.parked.is_some()
             || self.mentions.is_open()
-            || self.footer_page_open()
+            || matches!(
+                self.overlay.as_ref(),
+                Some(
+                    ViewportOverlay::Model(_)
+                        | ViewportOverlay::Sessions(_)
+                        | ViewportOverlay::Permissions(_)
+                        | ViewportOverlay::Theme(_)
+                        | ViewportOverlay::Agents(_)
+                        | ViewportOverlay::Footer(FooterView::Page(_))
+                )
+            )
         {
             return None;
         }
@@ -3132,12 +3273,19 @@ impl Ui {
                 KeyOutcome::Nothing
             }
             Event::Paste(text) => {
-                if let Some(view) = self.transcript.as_mut() { view.paste(text); return KeyOutcome::Nothing; }
-                if self.recovery.is_some() { return KeyOutcome::Nothing; }
+                if self.parked.is_some() {
+                    if self.parked_question().is_some()
+                        && !self.composer.handle_paste_image_path(text)
+                    {
+                        self.composer.insert_pasted(text);
+                    }
+                    return KeyOutcome::Nothing;
+                }
+                if let Some(view) = self.transcript_mut() { view.paste(text); return KeyOutcome::Nothing; }
+                if self.recovery().is_some() { return KeyOutcome::Nothing; }
                 if self.paste_model_query(text) { return KeyOutcome::Nothing; }
                 if self
-                    .agents
-                    .as_mut()
+                    .agents_mut()
                     .is_some_and(|overview| overview.paste(text))
                 {
                     return KeyOutcome::Nothing;
@@ -3163,39 +3311,39 @@ impl Ui {
                 if self.session_opening.is_some() && (key.code == KeyCode::Esc || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))) {
                     return KeyOutcome::CancelOpening;
                 }
-                if self.session_opening.is_some() && key.code == KeyCode::Enter && self.transcript.is_none() {
-                    return KeyOutcome::Nothing;
-                }
-                if self.transcript.is_some() {
-                    self.transcript_key(*key);
-                    return KeyOutcome::Nothing;
-                }
-                if let Some(view) = self.recovery.as_mut() {
-                    let session = view.session.clone();
-                    return match view.key(*key) {
-                        super::recovery::Outcome::Handled => KeyOutcome::Nothing,
-                        super::recovery::Outcome::Close => { self.recovery = None; KeyOutcome::Nothing },
-                        super::recovery::Outcome::Action(action) => KeyOutcome::Recovery(session, action),
-                        super::recovery::Outcome::Changes(index) => KeyOutcome::ReviewChanges(index),
-                    };
-                }
-                if self.agents.is_some() {
-                    return self.agents_key(*key);
-                }
-                if self.picker.is_some() {
-                    return self.picker_key(*key);
-                }
-                if self.sessions.is_some() {
-                    return self.session_picker_key(*key);
-                }
-                if self.permissions.is_some() {
-                    return self.permission_picker_key(*key);
-                }
-                if self.theme_picker_key(*key) {
+                if self.session_opening.is_some() && key.code == KeyCode::Enter && self.transcript().is_none() {
                     return KeyOutcome::Nothing;
                 }
                 if self.parked.is_some() {
                     self.parked_key(*key);
+                    return KeyOutcome::Nothing;
+                }
+                if self.transcript().is_some() {
+                    self.transcript_key(*key);
+                    return KeyOutcome::Nothing;
+                }
+                if let Some(view) = self.recovery_mut() {
+                    let session = view.session.clone();
+                    return match view.key(*key) {
+                        super::recovery::Outcome::Handled => KeyOutcome::Nothing,
+                        super::recovery::Outcome::Close => { self.overlay = None; KeyOutcome::Nothing },
+                        super::recovery::Outcome::Action(action) => KeyOutcome::Recovery(session, action),
+                        super::recovery::Outcome::Changes(index) => KeyOutcome::ReviewChanges(index),
+                    };
+                }
+                if self.agents().is_some() {
+                    return self.agents_key(*key);
+                }
+                if self.picker().is_some() {
+                    return self.picker_key(*key);
+                }
+                if self.sessions().is_some() {
+                    return self.session_picker_key(*key);
+                }
+                if self.permissions_mut().is_some() {
+                    return self.permission_picker_key(*key);
+                }
+                if self.theme_picker_key(*key) {
                     return KeyOutcome::Nothing;
                 }
                 if self.footer_page_open() {
@@ -3225,12 +3373,20 @@ impl Ui {
             self.callables = Some(crate::slash::callables_on_disk(&self.session_cwd));
         }
         let was_open = self.mentions.is_open();
-        if self.overlay().is_some()
-            || self.sessions.is_some()
-            || self.parked.is_some()
-            || self.agents.is_some()
-            || self.transcript.is_some()
-            || self.footer_page_open()
+        if self.parked.is_some()
+            || matches!(
+                self.overlay.as_ref(),
+                Some(
+                    ViewportOverlay::Model(_)
+                        | ViewportOverlay::Sessions(_)
+                        | ViewportOverlay::Permissions(_)
+                        | ViewportOverlay::Theme(_)
+                        | ViewportOverlay::Agents(_)
+                        | ViewportOverlay::Transcript(_)
+                        | ViewportOverlay::Recovery(_)
+                        | ViewportOverlay::Footer(FooterView::Page(_))
+                )
+            )
         {
             self.mentions.close();
             self.file_search.on_user_query("");
@@ -3319,8 +3475,8 @@ impl Ui {
     /// zo (t-6042): the `/resume` list's first page as it stands, put to the
     /// mention seat when it changed. The words typed are the whole intent.
     fn resume_page_stands(&mut self) {
-        let Ui { sessions, mention_rerank, .. } = self;
-        let Some(picker) = sessions.as_mut() else {
+        let Ui { overlay, mention_rerank, .. } = self;
+        let Some(ViewportOverlay::Sessions(picker)) = overlay.as_mut() else {
             return;
         };
         picker.page_stands(|query, candidates: Vec<MentionCandidate>| {
@@ -3339,7 +3495,7 @@ impl Ui {
     fn on_mention_rerank(&mut self, answer: &MentionAnswer) {
         match answer.surface {
             MentionSurface::Resume => {
-                if let Some(picker) = self.sessions.as_mut() {
+                if let Some(picker) = self.sessions_mut() {
                     picker.apply_rerank(answer);
                 }
             }
@@ -3570,27 +3726,38 @@ impl Ui {
         );
     }
 
+    fn flush_transcript_reasoning(&mut self) {
+        if let Some((_, reasoning)) = self.transcript_reasoning.take() {
+            if !reasoning.trim().is_empty() {
+                self.record_reasoning_transcript(reasoning);
+            }
+        }
+    }
+
     /// Open the transcript on the session's replay items.
     ///
     /// Built fresh at the current width every time rather than kept in sync:
     /// a session that ran for hours is still only its own turns, and a stale
     /// overlay that missed the last twenty minutes is worse than a slow one.
     fn open_transcript(&mut self) {
+        if self.parked.is_some() {
+            return;
+        }
         let view = transcript::Transcript::from_shared_entries(Arc::clone(&self.transcript_items), self.width());
-        self.transcript = Some(view.with_source(self.transcript_source.clone()));
+        self.set_overlay(ViewportOverlay::Transcript(view.with_source(self.transcript_source.clone())));
     }
 
     fn open_result(&mut self) {
         self.open_transcript();
-        if let Some(view) = &mut self.transcript { view.focus_result(); }
+        if let Some(view) = self.transcript_mut() { view.focus_result(); }
     }
 
     fn transcript_key(&mut self, key: KeyEvent) {
-        let Some(view) = self.transcript.as_mut() else {
+        let Some(view) = self.transcript_mut() else {
             return;
         };
         if view.key(key) == transcript::Outcome::Close {
-            self.transcript = None;
+            self.overlay = None;
         }
     }
 
@@ -3598,33 +3765,35 @@ impl Ui {
     // ------------------------------------------------------------------
 
     fn open_agents(&mut self, progress: Vec<SubagentProgress>) {
-        if self.picker.is_some()
-            || self.sessions.is_some()
-            || self.permissions.is_some()
-            || self.theme_picker.is_some()
-            || self.parked.is_some()
-            || self.footer_page_open()
-        {
+        if self.parked.is_some() || self.overlay.is_some() {
             return;
         }
         self.subagent_progress.clone_from(&progress);
-        self.agents = Some(agents::Overview::new(
+        self.overlay = Some(ViewportOverlay::Agents(Box::new(agents::Overview::new(
             progress,
             std::sync::Arc::clone(&self.registry),
-        ));
+        ))));
     }
 
     fn agents_key(&mut self, key: KeyEvent) -> KeyOutcome {
-        let Some(overview) = self.agents.as_mut() else {
-            return KeyOutcome::Nothing;
+        let effect = {
+            let Ui {
+                overlay,
+                session_id,
+                permission_mode,
+                ..
+            } = self;
+            let Some(ViewportOverlay::Agents(overview)) = overlay.as_mut() else {
+                return KeyOutcome::Nothing;
+            };
+            overview.key(key, session_id, *permission_mode)
         };
-        let effect = overview.key(key, &self.session_id, self.permission_mode);
         if let Some(agent_id) = effect.remove_agent {
             self.subagent_progress
                 .retain(|agent| agent.agent_id != agent_id);
         }
         if effect.close {
-            self.agents = None;
+            self.overlay = None;
         }
         if let Some((level, text)) = effect.notice {
             let level = match level {
@@ -3652,7 +3821,7 @@ impl Ui {
     /// hint: Enter and Tab do nothing there.
     fn footer_hints(&self) -> FooterHints {
         let running = self.turn_running();
-        let overlay = matches!(self.footer_view, Some(FooterView::Shortcuts));
+        let overlay = matches!(self.footer_view(), Some(FooterView::Shortcuts));
         let mode = if overlay {
             HintMode::Overlay
         } else if self.quit_reminder_until().is_some() {
@@ -3711,9 +3880,9 @@ impl Ui {
     /// and so is the esc that closed it — before an interrupt could read it.
     /// Every other key goes on to do its own work.
     fn shortcut_overlay_key(&mut self, key: &KeyEvent) -> bool {
-        let open = matches!(self.footer_view, Some(FooterView::Shortcuts));
+        let open = matches!(self.footer_view(), Some(FooterView::Shortcuts));
         if open {
-            self.footer_view = None;
+            self.overlay = None;
         }
         let toggle = key.code == KeyCode::Char(SHORTCUTS_CHAR)
             && (key.modifiers - KeyModifiers::SHIFT).is_empty()
@@ -3722,7 +3891,7 @@ impl Ui {
             && !self.mentions.is_open();
         if toggle {
             if !open {
-                self.footer_view = Some(FooterView::Shortcuts);
+                self.set_overlay(ViewportOverlay::Footer(FooterView::Shortcuts));
             }
             return true;
         }
@@ -3750,33 +3919,31 @@ impl Ui {
 
     /// F2 and `/warnings`: the viewer on the warnings as they stand now.
     fn open_warnings(&mut self) {
-        if self.overlay().is_some()
-            || self.sessions.is_some()
-            || self.parked.is_some()
-            || self.agents.is_some()
-            || self.transcript.is_some()
-        {
+        if self.parked.is_some() || self.overlay.is_some() {
             return;
         }
-        self.footer_view = Some(FooterView::Page(self.warnings.viewer()));
+        self.overlay = Some(ViewportOverlay::Footer(FooterView::Page(self.warnings.viewer())));
     }
 
     /// `/help`: the `?` card, under the field as `?` opens it.
     fn help_card(&mut self) {
-        self.footer_view = Some(FooterView::Shortcuts);
+        if self.parked.is_some() {
+            return;
+        }
+        self.set_overlay(ViewportOverlay::Footer(FooterView::Shortcuts));
     }
 
     fn footer_page_key(&mut self, key: KeyEvent) {
-        let Some(FooterView::Page(viewer)) = self.footer_view.as_mut() else {
+        let Some(FooterView::Page(viewer)) = self.footer_view_mut() else {
             return;
         };
         if viewer.key(key) == warnings::Outcome::Close {
-            self.footer_view = None;
+            self.overlay = None;
         }
     }
 
     fn footer_page_open(&self) -> bool {
-        matches!(self.footer_view, Some(FooterView::Page(_)))
+        matches!(self.footer_view(), Some(FooterView::Page(_)))
     }
 
     // ------------------------------------------------------------------
@@ -3786,6 +3953,9 @@ impl Ui {
     /// 피커를 연다. 자격증명 있는 provider 가 하나도 없으면 열지 않고 안내만
     /// 남긴다 — 빈 목록을 띄우면 esc 밖에 할 일이 없다.
     fn open_model_picker(&mut self) {
+        if self.parked.is_some() || self.overlay.is_some() {
+            return;
+        }
         // A connection: what discovery learned since the last publish goes
         // live for this list, and the sources that have gone quiet for the
         // TTL are asked again for the next one (t-3054).
@@ -3811,9 +3981,9 @@ impl Ui {
             chose_advisor: false,
             advisor: self.advisor_model.clone(),
         };
-        self.picker = Some(Box::new(
+        self.overlay = Some(ViewportOverlay::Model(Box::new(
             ModelMenu::new(models, setup, &self.recent_models, self.helpers_available, self.width()).waiting_for(waiting),
-        ));
+        )));
     }
 
     /// 고른 모델·effort 를 **화면에** 즉시 세운다 — codex
@@ -3826,23 +3996,11 @@ impl Ui {
     /// 엔진은 여기서 안 바뀐다. 진행 중인 요청은 이미 자기 파라미터로 떠났고
     /// codex 도 in-flight 요청은 못 바꾼다 — 화면은 지금, 엔진은 턴 경계다.
     fn show_choice(&mut self, model: &str, effort: Effort) {
-        let previous_effort = Effort::from_token(&self.effort);
-        let previous_footer = self.passive_footer_line();
         self.sync_model_display(model);
         self.effort = effort.canonical().to_string();
-        let next_tier = EffortTier::from_effort(effort);
-        if previous_effort != Some(effort) {
-            self.effort_effect = if crate::render::no_color_env() {
-                None
-            } else {
-                next_tier.map(|tier| EffortEffect::new(tier, previous_footer))
-            };
-        }
-        self.effort_tier = next_tier;
+        self.effort_tier = EffortTier::from_effort(effort);
     }
 
-    /// 전환 직전의 실제 푸터 한 줄. 이 값을 잡아 둬야 Codex처럼 옛 모델/effort가
-    /// 오른쪽으로 밀려난 뒤 새 줄이 돌아온다.
     /// The footer's model field and its note: the model on the wire with the
     /// footer's word for the swap while one stands, else the session model
     /// with the Google login's word on it, if any (t-71998).
@@ -3870,6 +4028,8 @@ impl Ui {
             session_id: self.session_id.clone(),
             cwd: self.session_cwd.display().to_string(),
             model: self.model.clone(),
+            effort: fast::display_effort(&self.effort, self.fast),
+            wire_model: self.wire.as_ref().map(|badge| badge.model.clone()),
             version: env!("CARGO_PKG_VERSION"),
             permission_mode: super::permissions::mode_label(self.permission_mode),
             context_left_percent: self.context_left(),
@@ -3891,6 +4051,7 @@ impl Ui {
             .then(|| super::permissions::mode_label(self.permission_mode))
     }
 
+    #[cfg(test)]
     fn passive_footer_line(&self) -> Line {
         let display_effort = fast::display_effort(&self.effort, self.fast);
         let context_used_tokens = self
@@ -3956,7 +4117,7 @@ impl Ui {
     }
 
     fn paste_model_query(&mut self, text: &str) -> bool {
-        if let Some(menu) = &mut self.picker {
+        if let Some(menu) = self.picker_mut() {
             menu.paste(text);
             return true;
         }
@@ -3965,15 +4126,15 @@ impl Ui {
 
     /// 메뉴가 떠 있는 동안의 키 — 메뉴가 받는다.
     fn picker_key(&mut self, key: KeyEvent) -> KeyOutcome {
-        let Some(menu) = &mut self.picker else {
+        let Some(menu) = self.picker_mut() else {
             return KeyOutcome::Nothing;
         };
         match menu.key(key) {
             model_menu::Action::Stay => {}
-            model_menu::Action::Close => self.picker = None,
+            model_menu::Action::Close => self.overlay = None,
             model_menu::Action::Note(reason) => self.note(SystemLevel::Info, &reason),
             model_menu::Action::Apply(setup) => {
-                self.picker = None;
+                self.overlay = None;
                 return KeyOutcome::Chosen(setup);
             }
         }
@@ -3985,7 +4146,8 @@ impl Ui {
     fn permission_picker_key(&mut self, key: KeyEvent) -> KeyOutcome {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let mut confirm = false;
-        if let Some(picker) = self.permissions.as_mut() {
+        let mut selected_mode = None;
+        if let Some(picker) = self.permissions_mut() {
             match key.code {
                 KeyCode::Up => picker.view.up(),
                 KeyCode::Down => picker.view.down(),
@@ -3996,18 +4158,16 @@ impl Ui {
                 KeyCode::Enter => confirm = true,
                 _ => {}
             }
+            if confirm {
+                selected_mode = picker.modes.get(picker.view.selected).copied();
+            }
         }
         if confirm {
-            let mode = self
-                .permissions
-                .as_ref()
-                .and_then(|picker| picker.modes.get(picker.view.selected))
-                .copied();
-            self.permissions = None;
-            return mode.map_or(KeyOutcome::Nothing, KeyOutcome::Permission);
+            self.overlay = None;
+            return selected_mode.map_or(KeyOutcome::Nothing, KeyOutcome::Permission);
         }
         if key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('c')) {
-            self.permissions = None;
+            self.overlay = None;
         }
         KeyOutcome::Nothing
     }
@@ -4015,7 +4175,7 @@ impl Ui {
     /// Codex-style permissions screen. The rows and descriptions come from
     /// the v0.150.0 approval presets; only the final mode mapping is zo-owned.
     fn open_permissions_picker(&mut self) {
-        if self.picker.is_some() || self.sessions.is_some() {
+        if self.parked.is_some() || self.overlay.is_some() {
             return;
         }
         let choices = permissions::choices(self.permission_mode);
@@ -4032,7 +4192,7 @@ impl Ui {
                 dim: false,
             })
             .collect();
-        self.permissions = Some(PermissionPicker {
+        self.overlay = Some(ViewportOverlay::Permissions(PermissionPicker {
             modes,
             view: Picker {
                 title: permissions::TITLE.to_string(),
@@ -4045,7 +4205,7 @@ impl Ui {
                 footer: PICKER_FOOTER.to_string(),
                 preview: Vec::new(),
             },
-        });
+        }));
     }
 
     // ------------------------------------------------------------------
@@ -4059,7 +4219,7 @@ impl Ui {
     /// on its row (`theme_picker_rows`). The frame and the keys are the
     /// numbered pickers' ([`Picker`]).
     fn open_theme_picker(&mut self) {
-        if self.overlay().is_some() || self.sessions.is_some() {
+        if self.parked.is_some() || self.overlay.is_some() {
             return;
         }
         let original = super::theme::active();
@@ -4086,7 +4246,7 @@ impl Ui {
             .iter()
             .position(|entry| entry.slug == original.name)
             .unwrap_or(0);
-        self.theme_picker = Some(ThemePicker {
+        self.overlay = Some(ViewportOverlay::Theme(Box::new(ThemePicker {
             all: entries.clone(),
             query: String::new(),
             original,
@@ -4101,7 +4261,7 @@ impl Ui {
                 preview: view::theme_preview(),
             },
             entries,
-        });
+        })));
     }
 
     /// A key for the `/theme` picker — `false`, and nothing done, when it is
@@ -4122,7 +4282,7 @@ impl Ui {
         const PAGE: usize = 10;
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let chord = control || key.modifiers.contains(KeyModifiers::ALT);
-        let Some(picker) = self.theme_picker.as_mut() else {
+        let Some(picker) = self.theme_picker_mut() else {
             return false;
         };
         let before = picker.under_cursor().map(|entry| entry.slug.clone());
@@ -4177,7 +4337,7 @@ impl Ui {
     /// screen's rows again by itself: it reads the theme's revision
     /// ([`super::theme::revision`]).
     fn show_theme_under_cursor(&mut self) {
-        let Some(picker) = self.theme_picker.as_mut() else {
+        let Some(picker) = self.theme_picker_mut() else {
             return;
         };
         let theme = match picker.under_cursor() {
@@ -4188,14 +4348,16 @@ impl Ui {
             return;
         };
         let _ = super::theme::set(theme);
-        picker.view.preview = picker.sample();
+        if let Some(picker) = self.theme_picker_mut() {
+            picker.view.preview = picker.sample();
+        }
     }
 
     /// Enter in the picker: the theme under the cursor is the person's
     /// choice. A row whose theme is gone since the list was made (a theme
     /// file removed) chooses nothing and goes back, as esc does.
     fn confirm_theme_picker(&mut self) {
-        let Some(picker) = self.theme_picker.take() else {
+        let Some(picker) = self.take_theme_picker() else {
             return;
         };
         let chosen = picker
@@ -4213,7 +4375,7 @@ impl Ui {
     /// Esc in the picker — and a conversation replaced under it: the theme
     /// it opened on is on again, and nothing was saved.
     fn cancel_theme_picker(&mut self) {
-        if let Some(picker) = self.theme_picker.take() {
+        if let Some(picker) = self.take_theme_picker() {
             let _ = super::theme::set(picker.original);
         }
     }
@@ -4273,11 +4435,15 @@ impl Ui {
     /// 최근 세션 피커를 연다. 목록이 비었거나 못 읽으면 열지 않고 알린다 —
     /// codex 도 빈 목록에는 `render_empty_state_line` 한 줄만 남긴다.
     fn open_resume_picker(&mut self) {
-        if self.picker.is_some() {
+        if self.parked.is_some() || self.overlay.is_some() {
             return;
         }
         self.session_page = 0;
-        self.sessions = Some(sessions::SessionPicker::new(Vec::new(), Some(self.session_cwd.clone()), sessions::now_millis()));
+        self.overlay = Some(ViewportOverlay::Sessions(sessions::SessionPicker::new(
+            Vec::new(),
+            Some(self.session_cwd.clone()),
+            sessions::now_millis(),
+        )));
         self.start_session_scan();
     }
 
@@ -4285,11 +4451,11 @@ impl Ui {
         self.session_scan_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.session_scan_cancel = cancelled.clone();
-        let Some(picker) = self.sessions.as_ref() else { return; };
+        let Some(picker) = self.sessions() else { return; };
         let query = picker.query().to_string();
         let cwd = picker.search_cwd();
         let offset = self.session_page.saturating_mul(100);
-        if let Some(picker) = self.sessions.as_mut() { picker.begin_loading(); }
+        if let Some(picker) = self.sessions_mut() { picker.begin_loading(); }
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         self.session_scan = Some(receiver);
         std::thread::spawn(move || {
@@ -4308,12 +4474,12 @@ impl Ui {
         self.session_scan = None;
         // The start page's own scan: a folder it could not list is a page
         // with no list, not an error on a page that asked for nothing.
-        let for_the_start_page = self.sessions.is_none() && self.start.is_some();
+        let for_the_start_page = self.sessions().is_none() && self.start.is_some();
         let listed = match result {
             Ok(listed) => listed,
             Err(_) if for_the_start_page => return,
             Err(error) => {
-                if let Some(picker) = self.sessions.as_mut() { picker.replace_rows(Vec::new()); }
+                if let Some(picker) = self.sessions_mut() { picker.replace_rows(Vec::new()); }
                 self.note(SystemLevel::Error, &format!("resume: {error}")); return;
             }
         };
@@ -4330,7 +4496,7 @@ impl Ui {
             }
             return;
         }
-        if let Some(picker) = self.sessions.as_mut() { picker.replace_rows(rows); }
+        if let Some(picker) = self.sessions_mut() { picker.replace_rows(rows); }
         // zo (t-6042): the list is a page the mention seat may reorder once
         // the person types what they are looking for.
         self.mention_rerank.arm();
@@ -4348,7 +4514,7 @@ impl Ui {
 
     /// Return the startup notices to the conversation when the start page closes.
     fn close_start_page(&mut self) -> Vec<Line> {
-        if self.start.take().is_some() && self.sessions.is_none() {
+        if self.start.take().is_some() && self.sessions().is_none() {
             self.session_scan_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             self.session_scan = None;
         }
@@ -4440,11 +4606,11 @@ impl Ui {
             self.start_session_scan();
             return KeyOutcome::Nothing;
         }
-        let before = self.sessions.as_ref().map(|picker| (picker.query().to_string(), picker.search_cwd()));
+        let before = self.sessions().map(|picker| (picker.query().to_string(), picker.search_cwd()));
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let mut confirm = false;
         let mut close = false;
-        if let Some(picker) = self.sessions.as_mut() {
+        if let Some(picker) = self.sessions_mut() {
             match key.code {
                 KeyCode::Char('o') if control => picker.toggle_density(),
                 KeyCode::Char('c') if control => close = true,
@@ -4467,26 +4633,25 @@ impl Ui {
         }
         if confirm {
             let chosen = self
-                .sessions
-                .as_ref()
+                .sessions()
                 .and_then(sessions::SessionPicker::selected_id)
                 .map(ToOwned::to_owned);
             if let Some(id) = chosen {
                 // zo (t-6042): the pick, read against the page the seat saw,
                 // before the page goes.
-                if let Some(pick) = self.sessions.as_ref().and_then(sessions::SessionPicker::pick) {
+                if let Some(pick) = self.sessions().and_then(sessions::SessionPicker::pick) {
                     let _ = self.mention_rerank.note_chosen(pick.ticket, pick.position, pick.reordered);
                 }
-                self.sessions = None;
+                self.overlay = None;
                 self.mention_rerank.disarm();
                 return KeyOutcome::Resumed(id);
             }
         }
         if close {
-            self.sessions = None;
+            self.overlay = None;
             self.mention_rerank.disarm();
         }
-        let after = self.sessions.as_ref().map(|picker| (picker.query().to_string(), picker.search_cwd()));
+        let after = self.sessions().map(|picker| (picker.query().to_string(), picker.search_cwd()));
         if before != after {
             self.session_page = 0;
             self.start_session_scan();
@@ -4898,11 +5063,18 @@ impl Ui {
                 true
             }
             Event::Paste(text) => {
-                if let Some(view) = self.transcript.as_mut() { view.paste(text); return true; }
-                if self.recovery.is_some() || self.paste_model_query(text) { return true; }
+                if self.parked.is_some() {
+                    if self.parked_question().is_some()
+                        && !self.composer.handle_paste_image_path(text)
+                    {
+                        self.composer.insert_pasted(text);
+                    }
+                    return true;
+                }
+                if let Some(view) = self.transcript_mut() { view.paste(text); return true; }
+                if self.recovery().is_some() || self.paste_model_query(text) { return true; }
                 if self
-                    .agents
-                    .as_mut()
+                    .agents_mut()
                     .is_some_and(|overview| overview.paste(text))
                 {
                     return true;
@@ -4938,31 +5110,29 @@ impl Ui {
     /// Split out of [`Self::turn_event`] so the event dispatch stays readable:
     /// the other arms are two lines each and this one carries every mid-turn
     /// binding.
-    fn turn_key(&mut self, key: &KeyEvent, turn: &TurnScaffold, exit_after: &mut bool) -> bool {
-        // Before anything reads this key: a palette reply that arrived
-        // late is not the operator, and its leading ESC would otherwise
-        // read as an interrupt.
-        if self.swallow_late_osc_reply(key) {
-            return true;
-        }
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let interrupt = key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('c'));
-        if self.transcript.is_some() {
+    fn turn_overlay_key(&mut self, key: &KeyEvent) -> bool {
+        if self.transcript().is_some() {
             self.transcript_key(*key);
             return true;
         }
-        if self.agents.is_some() {
+        if let Some(view) = self.recovery_mut() {
+            if matches!(view.key(*key), super::recovery::Outcome::Close) {
+                self.overlay = None;
+            }
+            return true;
+        }
+        if self.agents().is_some() {
             self.agents_key(*key);
             return true;
         }
-        if self.picker.is_some() {
+        if self.picker().is_some() {
             // 턴 중에도 피커는 돌고, 확정은 codex 처럼 **그 자리에서**
             // 화면에 반영된다([`Ui::show_choice`]). 세션(엔진)만 턴
             // 경계로 미룬다 — 그 요청은 이미 옛 파라미터로 떠났다.
             self.choose_during_turn(*key);
             return true;
         }
-        if self.permissions.is_some() {
+        if self.permissions_mut().is_some() {
             if let KeyOutcome::Permission(mode) = self.permission_picker_key(*key) {
                 self.take_permission_mode_mid_turn(mode);
             }
@@ -4973,7 +5143,7 @@ impl Ui {
         if self.theme_picker_key(*key) {
             return true;
         }
-        if self.sessions.is_some() {
+        if self.sessions().is_some() {
             // codex `SlashCommand::Resume` 은 `available_during_task()`
             // 가 참이라 턴 중에도 피커가 돈다. 고른 세션으로 갈아 끼우는
             // 것만 턴 경계로 미룬다 — 도는 턴이 옛 세션에 쓰고 있다.
@@ -4983,16 +5153,28 @@ impl Ui {
             }
             return true;
         }
-        if self.parked.is_some() {
-            self.parked_key(*key);
-            return true;
-        }
         if self.footer_page_open() {
             self.footer_page_key(*key);
             return true;
         }
         // The card closes on any key, and esc closing it is not an interrupt.
-        if self.shortcut_overlay_key(key) {
+        self.shortcut_overlay_key(key)
+    }
+
+    fn turn_key(&mut self, key: &KeyEvent, turn: &TurnScaffold, exit_after: &mut bool) -> bool {
+        // Before anything reads this key: a palette reply that arrived
+        // late is not the operator, and its leading ESC would otherwise
+        // read as an interrupt.
+        if self.swallow_late_osc_reply(key) {
+            return true;
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let interrupt = key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('c'));
+        if self.parked.is_some() {
+            self.parked_key(*key);
+            return true;
+        }
+        if self.turn_overlay_key(key) {
             return true;
         }
         if transcript::is_open_key(key) {
@@ -5136,16 +5318,16 @@ impl Ui {
             None => (command, ""),
         };
         match Slash::from_word(name) {
-            Some(Slash::Fork | Slash::Rename | Slash::Export) => {
-                self.deferred.push(Deferred::Slash(command.to_string()));
+            Some(cmd @ (Slash::Fork | Slash::Rename | Slash::Export)) => {
+                self.deferred.push(Deferred::Slash { command: cmd, arg: arg.to_string() });
             }
             Some(Slash::Result) => self.open_result(),
             Some(Slash::Find) => {
                 self.open_transcript();
-                if let Some(view) = self.transcript.as_mut() { view.find(arg); }
+                if let Some(view) = self.transcript_mut() { view.find(arg); }
             }
             Some(Slash::Diff) => {
-                self.deferred.push(Deferred::Slash(command.to_string()));
+                self.deferred.push(Deferred::Slash { command: Slash::Diff, arg: arg.to_string() });
                 self.note(SystemLevel::Info, "/diff opens after this turn finishes");
             }
             Some(Slash::Help) => self.help_card(),
@@ -5160,12 +5342,8 @@ impl Ui {
                 self.deferred.push(Deferred::Resume(arg.to_string()));
                 self.note(SystemLevel::Info, "↳ /resume runs when this turn ends");
             }
-            // `/model <alias>` 도 화면은 즉시다 — 피커 확정과 같은 길이라야
-            // 한다(codex 는 둘 다 `UpdateModel` 하나로 흐른다). 별칭은 세션을
-            // 안 건드리고도 풀 수 있으므로 푸터·다음 카드가 바로 새 이름을
-            // 읽는다. 문구는 없다: codex 가 안 찍는다. 구글 로그인의 말은
-            // 피커와 같다(t-71998): 다른 이름이면 그 판을, 아무것도 내주지
-            // 않으면 고르지 않고 까닭을 남긴다.
+            // `/model <alias> [effort]` 도 화면은 즉시다 — 피커 확정과 같은
+            // 길이라야 한다.
             Some(Slash::Model) => self.turn_model(arg),
             Some(Slash::Fast) => {
                 if let Some(enabled) = self.toggle_fast_display() {
@@ -5189,10 +5367,10 @@ impl Ui {
             Some(Slash::Status) => self.status_card(),
             // The breakdown is the session's to count, and the turn holds the
             // session — so it is answered the moment the turn ends.
-            Some(Slash::Context | Slash::Harness) => {
-                self.deferred.push(Deferred::Slash(command.to_string()));
+            Some(cmd @ (Slash::Context | Slash::Harness)) => {
+                self.deferred.push(Deferred::Slash { command: cmd, arg: arg.to_string() });
                 let pending = format!("↳ {command} runs when this turn ends");
-                if Slash::from_word(name) == Some(Slash::Harness) {
+                if cmd == Slash::Harness {
                     if let Some(status) = &mut self.status { status.note_housekeeping(&pending); }
                 } else {
                     self.note(SystemLevel::Info, &pending);
@@ -5206,7 +5384,7 @@ impl Ui {
             }
             // 권한은 세션에 **쓰는** 명령이라 여전히 턴 경계로 미룬다.
             Some(Slash::Permissions) => {
-                self.deferred.push(Deferred::Slash(command.to_string()));
+                self.deferred.push(Deferred::Slash { command: Slash::Permissions, arg: arg.to_string() });
                 let text = format!("↳ /{name} runs when this turn ends");
                 self.note(SystemLevel::Info, &text);
             }
@@ -5230,11 +5408,11 @@ impl Ui {
                 self.note(SystemLevel::Error, super::strings::REWIND_BUSY);
             }
             Some(Slash::Goal) => {
-                self.deferred.push(Deferred::Slash(command.to_string()));
+                self.deferred.push(Deferred::Slash { command: Slash::Goal, arg: arg.to_string() });
                 self.note(SystemLevel::Info, "↳ /goal runs when this turn ends");
             }
             Some(Slash::Loop) => {
-                self.deferred.push(Deferred::Slash(command.to_string()));
+                self.deferred.push(Deferred::Slash { command: Slash::Loop, arg: arg.to_string() });
                 self.note(SystemLevel::Info, "↳ /loop runs when this turn ends");
             }
             // A prompt command is a prompt: expanded, it waits in the queue
@@ -5257,13 +5435,24 @@ impl Ui {
     /// `/plan` during a turn. The plan card's approval: the boundary moves now,
     /// the approval policy at the turn's end — Shift+Tab's mid-turn path.
     fn turn_model(&mut self, arg: &str) {
-        match models::typed_pick(arg) {
-                Ok(model) => {
-                    self.sync_model_display(&model);
-                    self.deferred.push(Deferred::Slash(format!("/model {model}")));
+        match models::parse_model_slash_arg(arg) {
+            Ok(parsed) => {
+                if let Some(effort) = parsed.effort {
+                    self.show_choice(&parsed.model, effort);
+                } else {
+                    self.sync_model_display(&parsed.model);
                 }
-                Err(text) => self.note(SystemLevel::Info, &text),
+                let deferred_arg = match parsed.effort {
+                    Some(effort) => format!("{} {}", parsed.model, effort.canonical()),
+                    None => parsed.model,
+                };
+                self.deferred.push(Deferred::Slash {
+                    command: Slash::Model,
+                    arg: deferred_arg,
+                });
             }
+            Err(text) => self.note(SystemLevel::Info, &text),
+        }
     }
 
     fn turn_plan(&mut self, arg: &str) {
@@ -5388,8 +5577,23 @@ impl Ui {
                 self.absorb_reasoning_heading(id.0, &text, done);
                 self.absorb_thinking_tail(&text, done);
                 // The compact view shows live thinking under the status row.
-                // Its full text is available in the transcript.
+                // Its full text is still recorded for the live Ctrl+T transcript.
                 if !self.flags.show_thinking || self.compact_turns() {
+                    if self
+                        .transcript_reasoning
+                        .as_ref()
+                        .is_some_and(|(prev, _)| *prev != id.0)
+                    {
+                        self.flush_transcript_reasoning();
+                    }
+                    let buf = &mut self
+                        .transcript_reasoning
+                        .get_or_insert_with(|| (id.0, String::new()))
+                        .1;
+                    buf.push_str(&text);
+                    if done {
+                        self.flush_transcript_reasoning();
+                    }
                     return;
                 }
                 self.open_reasoning(id.0);
@@ -6345,13 +6549,11 @@ impl App {
                 reasoning_scan: None,
                 route_fact: None,
                 parked: None,
-                picker: None,
                 recent_models: Vec::new(),
                 helper_model: session.helper_model(),
                 advisor_model: session.advisor_model(),
                 selection_scope: session.selection_scope,
                 helpers_available: session.helpers_available(),
-                sessions: None,
                 start: None,
                 view: super::style::current().view,
                 thinking_line: super::style::current().thinking_line,
@@ -6364,16 +6566,12 @@ impl App {
             session_scan: None,
             session_scan_cancel: std::sync::Arc::default(),
             session_page: 0,
-                permissions: None,
-                theme_picker: None,
                 theme_redraw: None,
-                agents: None,
-                footer_view: None,
+                overlay: None,
                 warnings: warnings::Retained::default(),
-                transcript: None,
-                recovery: None,
                 transcript_items: Arc::default(),
                 transcript_answer: String::new(),
+                transcript_reasoning: None,
                 transcript_bytes: 0,
                 last_answer: String::new(),
                 popup_selected: 0,
@@ -6391,7 +6589,6 @@ impl App {
                 login_note_for: None,
                 effort,
                 effort_tier,
-                effort_effect: None,
                 osc_guard: LateOscGuard::armed_if_needed(),
                 ctx_tokens: 0,
                 permission_mode: session.permission_mode,
@@ -7075,24 +7272,27 @@ impl App {
     fn apply_recovery_key(&mut self, expected_session: &str, action: &zerocode_core::conversation_control::Action) {
         match self.execute_conversation_action(expected_session, action) {
             Ok(value) if matches!(action, zerocode_core::conversation_control::Action::Preview { .. }) => {
-                if let Some(view) = self.ui.recovery.as_mut() { view.set_preview(value); }
+                if let Some(view) = self.ui.recovery_mut() { view.set_preview(value); }
             }
             Ok(value) if matches!(value["kind"].as_str(), Some("restored" | "forked")) => {
-                self.ui.recovery = None;
+                self.ui.overlay = None;
                 if value["scope"].as_str() != Some("files") && self.ui.composer.text().is_empty() {
                     if let Some(prompt) = value["prompt"].as_str() { self.ui.composer.insert_str(prompt); }
                 }
             }
             Ok(_) => {
-                if let Some(view) = self.ui.recovery.as_mut() { view.error = Some("Recovery did not complete; inspect file state".into()); }
+                if let Some(view) = self.ui.recovery_mut() { view.error = Some("Recovery did not complete; inspect file state".into()); }
             }
             Err(error) => {
-                if let Some(view) = self.ui.recovery.as_mut() { view.error = Some(error); }
+                if let Some(view) = self.ui.recovery_mut() { view.error = Some(error); }
             }
         }
     }
 
     fn open_recovery(&mut self) {
+        if self.ui.parked.is_some() {
+            return;
+        }
         let session = self.session().runtime.session();
         let turns = session.messages.iter().enumerate().filter_map(|(at, message)| {
             if !message.is_user_prompt() { return None; }
@@ -7103,12 +7303,14 @@ impl App {
             Some((index, words))
         }).collect();
         let id = self.session().handle.id.clone();
-        self.ui.transcript = None;
-        self.ui.recovery = Some(super::recovery::View::new(id, turns));
+        self.ui.set_overlay(ViewportOverlay::Recovery(super::recovery::View::new(id, turns)));
     }
 
     fn open_recorded_changes(&mut self, target: Option<u32>) {
         use runtime::message_stream::{DiffView, DiffHunk, DiffLine, DiffLineKind};
+        if self.ui.parked.is_some() {
+            return;
+        }
         let session = self.session().runtime.session();
         let target = target.or_else(|| session.messages.iter().enumerate().rev().find_map(|(at, message)| {
             message.is_user_prompt().then(|| session.first_message_index().saturating_add(u32::try_from(at).unwrap_or(u32::MAX)))
@@ -7135,7 +7337,9 @@ impl App {
             }
         }
         if entries.is_empty() { entries.push(transcript::Entry::Replay(ReplayItem::Assistant("No linked text-file edits recorded for this turn.".into()))); }
-        self.ui.transcript = Some(transcript::Transcript::from_shared_entries(Arc::new(entries), self.ui.width()).with_title("Recorded changes"));
+        self.ui.set_overlay(ViewportOverlay::Transcript(
+            transcript::Transcript::from_shared_entries(Arc::new(entries), self.ui.width()).with_title("Recorded changes"),
+        ));
     }
 
     /// 화면을 놓고 세션을 닫는다. 종료 요약을 돌려주면 [`run`] 이 찍는다.
@@ -7206,76 +7410,93 @@ impl App {
         }))
     }
 
-    #[allow(clippy::too_many_lines)] // keep-list 슬래시마다 한 arm.
     fn slash(&mut self, command: &str) {
         let (name, arg) = match command.split_once(char::is_whitespace) {
             Some((name, arg)) => (name, arg.trim()),
             None => (command, ""),
         };
         match Slash::from_word(name) {
-            Some(Slash::Exit) => self.ui.exit = Some(ExitReason::UserExit),
-            Some(Slash::Fork) => match self.session().fork((!arg.is_empty()).then_some(arg)) {
+            Some(cmd) => self.run_slash(cmd, arg),
+            // A prompt command runs as the turn its expanded body is; the
+            // screen already shows the line as typed.
+            None => match crate::slash::prompt_command(&self.session().cwd, name, arg, self.session().permission_mode, self.ui.mode_origin()) {
+                Some(expansion) => {
+                    for line in &expansion.shown {
+                        self.ui.note(SystemLevel::Info, line);
+                    }
+                    self.asked = Some(Work::Turn(Submission { text: expansion.text, image_paths: Vec::new() }));
+                }
+                None => self.ui.note(SystemLevel::Info, &not_in_zo(name)),
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // keep-list 슬래시마다 한 arm.
+    fn run_slash(&mut self, command: Slash, arg: &str) {
+        match command {
+            Slash::Exit => self.ui.exit = Some(ExitReason::UserExit),
+            Slash::Fork => match self.session().fork((!arg.is_empty()).then_some(arg)) {
                 Ok(path) => self.resume_session(&path.to_string_lossy()),
                 Err(error) => self.ui.note(SystemLevel::Error, &error),
             },
-            Some(Slash::Rename) => match self.session_mut().set_name(arg) {
+            Slash::Rename => match self.session_mut().set_name(arg) {
                 Ok(()) => self.ui.note(SystemLevel::Info, "Session renamed"),
                 Err(error) => self.ui.note(SystemLevel::Error, &error.to_string()),
             },
-            Some(Slash::Export) => match self.session().export(std::path::Path::new(arg)) {
+            Slash::Export => match self.session().export(std::path::Path::new(arg)) {
                 Ok(()) => self.ui.note(SystemLevel::Info, &format!("Exported to {arg}")),
                 Err(error) => self.ui.note(SystemLevel::Error, &error),
             },
-            Some(Slash::Result) => self.ui.open_result(),
-            Some(Slash::Find) => {
+            Slash::Result => self.ui.open_result(),
+            Slash::Find => {
                 self.ui.open_transcript();
-                if let Some(view) = self.ui.transcript.as_mut() { view.find(arg); }
+                if let Some(view) = self.ui.transcript_mut() { view.find(arg); }
             }
-            Some(Slash::Diff) => self.open_recorded_changes(None),
-            Some(Slash::Copy) => self.ui.copy_last_answer(),
-            Some(Slash::Help) => self.ui.help_card(),
-            Some(Slash::Warnings) => self.ui.open_warnings(),
+            Slash::Diff => self.open_recorded_changes(None),
+            Slash::Copy => self.ui.copy_last_answer(),
+            Slash::Help => self.ui.help_card(),
+            Slash::Warnings => self.ui.open_warnings(),
             // codex 는 `/status` 에 한 줄이 아니라 카드로 답한다 — 조립은
             // `status_format::session_status_card` 한 함수뿐이고, 파이프도
             // 같은 행을 인쇄한다.
-            Some(Slash::Status) => {
+            Slash::Status => {
                 let width = self.ui.width();
                 let rows = crate::status_format::session_status_card(self.session(), width);
                 // 카드 앞에 빈 줄을 넣지 않는다 — 캡처의 `/status` 는 유저 셀의
                 // 꼬리 빈 줄 **하나** 뒤에 곧장 상자를 세운다(부팅 카드와 같다).
                 self.ui.history(&rows);
             }
-            Some(Slash::Harness) => {
+            Slash::Harness => {
                 let report = self.session().harness_summary(HarnessDisplay::Panel { all: arg.eq_ignore_ascii_case("all") });
-                self.ui.footer_view = Some(FooterView::Page(warnings::Viewer::report(
-                    concat!("Harness · zo ", env!("CARGO_PKG_VERSION")), report,
-                )));
+                if self.ui.parked.is_none() {
+                    self.ui.set_overlay(ViewportOverlay::Footer(FooterView::Page(warnings::Viewer::report(
+                        concat!("Harness · zo ", env!("CARGO_PKG_VERSION")), report,
+                    ))));
+                }
             }
-            Some(Slash::Context) => {
+            Slash::Context => {
                 let report = self.session().runtime.context_breakdown_report();
                 let rows: Vec<Line> = report.lines().map(Line::from_text).collect();
                 self.ui.history(&rows);
             }
-            Some(Slash::Model) => {
+            Slash::Model => {
                 if arg.is_empty() {
                     self.ui.open_model_picker();
                     return;
                 }
-                // The Google login's word on a Gemini name, as the picker's
-                // (t-71998).
-                match models::typed_pick(arg) {
-                    Ok(model) => self.set_model(&model),
+                match models::parse_model_slash_arg(arg) {
+                    Ok(parsed) => self.apply_typed_model(&parsed),
                     Err(text) => self.ui.note(SystemLevel::Info, &text),
                 }
             }
-            Some(Slash::Fast) => {
+            Slash::Fast => {
                 let enabled = !self.ui.fast;
                 self.set_fast_mode(enabled);
             }
-            Some(Slash::Thinking) => self.ui.toggle_thinking(),
-            Some(Slash::Theme) if arg.is_empty() => self.ui.open_theme_picker(),
-            Some(Slash::Theme) => self.ui.apply_typed_theme(arg),
-            Some(Slash::Plan) => match plan_command(arg, self.ui.permission_mode) {
+            Slash::Thinking => self.ui.toggle_thinking(),
+            Slash::Theme if arg.is_empty() => self.ui.open_theme_picker(),
+            Slash::Theme => self.ui.apply_typed_theme(arg),
+            Slash::Plan => match plan_command(arg, self.ui.permission_mode) {
                 PlanCommand::Switch(mode) => {
                     self.session_mut().set_permission_mode(mode);
                     self.persist_or_warn();
@@ -7285,21 +7506,21 @@ impl App {
                 }
                 PlanCommand::Say(text) => self.ui.note(SystemLevel::Info, text),
             },
-            Some(Slash::New) => {
+            Slash::New => {
                 self.start_fresh_session((!arg.is_empty()).then_some(arg), false);
             }
             // codex `/resume` 는 인자를 받지 않는다 — 언제나 피커를 띄운다
             // (`slash_command.rs::Resume`, `resume_picker.rs`). 인자로 온 낱말은
             // 목록의 첫 필터가 아니라(우리는 검색이 없다) 바로 그 세션 id 로
             // 읽는 편이 쓸모 있으므로 그때만 곧장 갈아 끼운다.
-            Some(Slash::Resume) => {
+            Slash::Resume => {
                 if arg.is_empty() {
                     self.ui.open_resume_picker();
                 } else {
                     self.resume_session(arg);
                 }
             }
-            Some(Slash::Permissions) => {
+            Slash::Permissions => {
                 if arg.is_empty() {
                     self.ui.open_permissions_picker();
                     return;
@@ -7322,26 +7543,15 @@ impl App {
             // Not here: the summary round-trip runs as work of its own
             // ([`App::compaction`]) so the screen keeps painting and Esc
             // stops it — it used to hold this loop for the whole summary.
-            Some(Slash::Compact) => {
+            Slash::Compact => {
                 self.asked = Some(Work::Compact((!arg.is_empty()).then(|| arg.to_string())));
             }
-            Some(Slash::Rewind) => self.apply_rewind_command(arg),
-            Some(Slash::Goal) => self.apply_goal_command(arg),
-            Some(Slash::Loop) => self.apply_loop_command(arg),
-            Some(Slash::Clear) => {
+            Slash::Rewind => self.apply_rewind_command(arg),
+            Slash::Goal => self.apply_goal_command(arg),
+            Slash::Loop => self.apply_loop_command(arg),
+            Slash::Clear => {
                 self.start_fresh_session((!arg.is_empty()).then_some(arg), true);
             }
-            // A prompt command runs as the turn its expanded body is; the
-            // screen already shows the line as typed.
-            None => match crate::slash::prompt_command(&self.session().cwd, name, arg, self.session().permission_mode, self.ui.mode_origin()) {
-                Some(expansion) => {
-                    for line in &expansion.shown {
-                        self.ui.note(SystemLevel::Info, line);
-                    }
-                    self.asked = Some(Work::Turn(Submission { text: expansion.text, image_paths: Vec::new() }));
-                }
-                None => self.ui.note(SystemLevel::Info, &not_in_zo(name)),
-            },
         }
     }
 
@@ -7369,8 +7579,21 @@ impl App {
         }
     }
 
-    fn set_model(&mut self, model: &str) {
-        if self.switch_model(model) {
+    fn apply_typed_model(&mut self, parsed: &models::TypedModelArg) {
+        if !self.switch_model(&parsed.model) {
+            return;
+        }
+        if let Some(effort) = parsed.effort {
+            if let Err(error) = self.session_mut().set_effort(effort) {
+                self.ui
+                    .note(SystemLevel::Error, &format!("effort change failed: {error}"));
+                return;
+            }
+            self.sync_effort_display(effort);
+            self.persist_or_warn();
+            let text = format!("model → {} · effort → {}", self.ui.model, effort.canonical());
+            self.ui.note(SystemLevel::Info, &text);
+        } else {
             let text = format!("model → {}", self.ui.model);
             self.ui.note(SystemLevel::Info, &text);
         }
@@ -7419,7 +7642,7 @@ impl App {
                 Deferred::Choice(setup) => self.apply_setup(&setup),
                 Deferred::Fast(enabled) => self.set_fast_mode(enabled),
                 Deferred::Permission(mode) => self.apply_permission_mode(mode),
-                Deferred::Slash(command) => self.slash(&command),
+                Deferred::Slash { command, arg } => self.run_slash(command, &arg),
                 Deferred::Resume(id) => self.resume_session(&id),
             }
         }
@@ -7533,9 +7756,6 @@ impl App {
 
     fn sync_effort_display(&mut self, effort: Effort) {
         let canonical = effort.canonical();
-        if self.ui.effort != canonical {
-            self.ui.effort_effect = None;
-        }
         canonical.clone_into(&mut self.ui.effort);
         self.ui.effort_tier = EffortTier::from_effort(effort);
     }
@@ -7952,7 +8172,7 @@ impl App {
     }
 
     async fn drive_autonomy(&mut self, events: &mut TerminalEvents) {
-        if self.opening.is_some() || self.ui.recovery.is_some() { return; }
+        if self.opening.is_some() || self.ui.recovery().is_some() { return; }
         let mut front = TuiFrontend { app: self, events };
         driver::drive(&mut front).await;
     }
@@ -8252,6 +8472,7 @@ impl App {
             ui.block(block);
         });
         ui.close_segment();
+        ui.flush_transcript_reasoning();
         // 아직 열린 도구 셀은 여기서 접힌다 — 도는 것이 남아 있으면 codex 의
         // `mark_failed` 로 닫고 커밋한다.
         ui.retire_tool_cell();
@@ -8802,13 +9023,12 @@ fn test_ui() -> Ui {
         reasoning_scan: None,
         route_fact: None,
         parked: None,
-        picker: None,
+        overlay: None,
         recent_models: Vec::new(),
         helper_model: None,
         advisor_model: None,
         selection_scope: SelectionScope::NewSessions,
         helpers_available: true,
-        sessions: None,
         start: None,
         view: super::style::ConversationView::Full,
         thinking_line: false,
@@ -8821,16 +9041,11 @@ fn test_ui() -> Ui {
             session_scan: None,
             session_scan_cancel: std::sync::Arc::default(),
             session_page: 0,
-        permissions: None,
-        theme_picker: None,
         theme_redraw: None,
-        agents: None,
-        footer_view: None,
         warnings: warnings::Retained::default(),
-        transcript: None,
-        recovery: None,
         transcript_items: Arc::default(),
         transcript_answer: String::new(),
+        transcript_reasoning: None,
         last_answer: String::new(),
         transcript_bytes: 0,
         popup_selected: 0,
@@ -8851,7 +9066,6 @@ fn test_ui() -> Ui {
         login_note_for: None,
         effort: String::new(),
         effort_tier: None,
-        effort_effect: None,
         osc_guard: None,
         ctx_tokens: 0,
         permission_mode: PermissionMode::WorkspaceWrite,
@@ -9959,6 +10173,7 @@ mod tests {
         frames.push(work_screen(ui, width));
         // The turn's end, as `run_turn` says it.
         ui.close_segment();
+        ui.flush_transcript_reasoning();
         ui.retire_tool_cell();
         ui.status = None;
         ui.history(&[Line::empty(), Line::from_text("✓ Done")]);
@@ -11074,6 +11289,7 @@ mod tests {
         }
         // The turn's end, as `run_turn` says it.
         ui.close_segment();
+        ui.flush_transcript_reasoning();
         ui.retire_tool_cell();
         ui.status = None;
         ui.history(&[Line::empty(), Line::from_text("✓ Done in 3s")]);
@@ -12007,6 +12223,7 @@ mod tests {
 
     fn finish_tool_frame(ui: &mut super::Ui) -> String {
         ui.close_segment();
+        ui.flush_transcript_reasoning();
         ui.retire_tool_cell();
         // What a frame would do next: the lines handed over go to the painter.
         ui.flush_history();
@@ -13040,12 +13257,7 @@ mod tests {
         );
     }
 
-    /// codex runs two different cadences and they must not collapse into one:
-    /// the shimmer ticks at 32ms (`status_indicator_widget.rs:246`) while the
-    /// effort transition ticks at 33ms (`bottom_pane/effort_status_line.rs`).
-    /// Our single drive-loop ticker samples at the shimmer's rate because the
-    /// effort effect measures its own phases against the wall clock; taking
-    /// 33ms instead would silently slow the shimmer away from the capture.
+    /// Shimmer ticks at 32ms (`status_indicator_widget.rs:246`).
     #[test]
     fn the_shimmer_and_the_effort_effect_keep_their_own_cadences() {
         use super::{Duration, FRAME_TICK};
@@ -14122,7 +14334,6 @@ mod tests {
             effort_tier: None,
             permission: None,
             status_line: None,
-            effort_effect: None,
             now: std::time::Instant::now(),
             status: ui.status.as_ref(),
             pending_input: None,
@@ -14582,6 +14793,66 @@ mod tests {
         assert_eq!(lines[0], format!("> Allow {}", CoreTool::Bash.wire()), "{text}");
     }
 
+    #[test]
+    fn parked_permission_prompt_preempts_open_transcript_render_and_keys() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use runtime::message_stream::types::PermissionDecision;
+
+        let mut ui = test_ui();
+        let ids = BlockIdGen::default();
+        ui.record_transcript(ReplayItem::Assistant("transcript marker line".to_string()));
+        ui.open_transcript();
+        assert!(ui.transcript().is_some());
+
+        let (block, mut decision) = permission_prompt(&ids, "call-ms1", "bash");
+        ui.block(block);
+        assert!(ui.parked.is_some());
+
+        let _ = ui.paint_rows();
+        let frame = ui.painter.take_frame();
+        assert!(
+            frame.contains("Allow once") && !frame.contains("transcript marker line"),
+            "parked dialog must render above open transcript: {frame:?}"
+        );
+
+        let _ = ui.idle_event(&Event::Key(KeyEvent::new(
+            KeyCode::Char('1'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(decision.try_recv(), Ok(PermissionDecision::AllowOnce));
+        assert!(ui.parked.is_none());
+        assert!(ui.transcript().is_some(), "transcript stays open underneath");
+    }
+
+    #[test]
+    fn turns_view_records_reasoning_into_live_transcript() {
+        let mut ui = test_ui();
+        ui.view = crate::tui::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        let id = ids.next();
+        ui.block(RenderBlock::Reasoning {
+            id,
+            text: "First reasoning step. ".to_string(),
+            done: false,
+            signature: None,
+        });
+        ui.block(RenderBlock::Reasoning {
+            id,
+            text: "Second reasoning step.".to_string(),
+            done: true,
+            signature: None,
+        });
+
+        assert!(
+            ui.transcript_items.iter().any(|entry| matches!(
+                entry,
+                super::transcript::Entry::Reasoning(text)
+                    if text == "First reasoning step. Second reasoning step."
+            )),
+            "Turns view must capture full reasoning for Ctrl+T"
+        );
+    }
+
     /// What a resumed session draws is what the live screen drew (t-51389).
     /// The runtime stores what the model reads: a steer behind its preamble
     /// line — one block folded into a tool result, or several after a
@@ -14771,6 +15042,7 @@ mod tests {
         }
         ui.block(RenderBlock::TextDelta { id: ids.next(), text: "Done.".to_string(), done: true });
         ui.close_segment();
+        ui.flush_transcript_reasoning();
 
         let rows: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
         let first = rows
@@ -14803,11 +15075,11 @@ mod footer_key_tests {
     }
 
     fn card_open(ui: &super::Ui) -> bool {
-        matches!(ui.footer_view, Some(FooterView::Shortcuts))
+        matches!(ui.footer_view(), Some(FooterView::Shortcuts))
     }
 
     fn viewer_open(ui: &super::Ui) -> bool {
-        matches!(ui.footer_view, Some(FooterView::Page(_)))
+        matches!(ui.footer_view(), Some(FooterView::Page(_)))
     }
 
     /// Codex `handle_empty_prompt_shortcut`: a plain ← on a prompt with
@@ -14817,9 +15089,9 @@ mod footer_key_tests {
     fn left_on_an_empty_prompt_opens_the_agents_on_both_roads() {
         let mut ui = test_ui();
         assert!(matches!(ui.idle_key(press(KeyCode::Left)), KeyOutcome::OpenAgents));
-        assert!(ui.agents.is_none(), "idle hands the overview to the App");
+        assert!(ui.agents().is_none(), "idle hands the overview to the App");
         ui.turn_composer_key(press(KeyCode::Left));
-        assert!(ui.agents.is_some(), "mid-turn the screen opens it on this turn's rows");
+        assert!(ui.agents().is_some(), "mid-turn the screen opens it on this turn's rows");
     }
 
     #[test]
@@ -15021,7 +15293,7 @@ mod footer_key_tests {
         let _ = ui.idle_key(press(KeyCode::F(2)));
         assert!(viewer_open(&ui));
         ui.note(SystemLevel::Warn, "second");
-        let Some(FooterView::Page(viewer)) = ui.footer_view.as_mut() else {
+        let Some(FooterView::Page(viewer)) = ui.footer_view_mut() else {
             panic!("the viewer is up");
         };
         assert_eq!(viewer.lines(80, 12)[0].plain(), "  Warnings · 1 of 1 · Warning");
@@ -15968,7 +16240,7 @@ mod theme_tests {
             .expect("read this file");
         let call = concat!("self.theme_picker", "_key(");
         assert_eq!(source.matches(call).count(), 2, "the idle road and the mid-turn road");
-        let arms = concat!("Some(Slash::", "Theme)");
+        let arms = concat!("Slash::", "Theme");
         assert_eq!(source.matches(arms).count(), 4, "bare and named, idle and mid-turn");
     }
 

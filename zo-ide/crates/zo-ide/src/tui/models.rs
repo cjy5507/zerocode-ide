@@ -52,12 +52,16 @@ pub fn choices() -> Vec<ModelChoice> {
 pub(super) struct IndexedChoice {
     pub choice: ModelChoice,
     pub provider: &'static str,
+    pub provider_kind: Option<api::ProviderKind>,
+    pub inline_meta: String,
     /// Lowercase model, provider and aliases, built when discovery is read.
     pub search: String,
 }
 
 pub(super) fn indexed_choices() -> Vec<IndexedChoice> {
-    let discovered = runtime::model_discovery::current();
+    // `pinned` 이면 출하 줄이 목록이다 — 고정하기 전 목록이 뺀 줄도 선다(t-149288).
+    let pinned = runtime::model_discovery::UpdatePolicy::load() == runtime::model_discovery::UpdatePolicy::Pinned;
+    let discovered = if pinned { None } else { runtime::model_discovery::current() };
     let catalog = runtime::model_catalog::ModelCatalog::load().ok();
     let route = |id: &str| {
         catalog
@@ -162,8 +166,15 @@ fn indexed_choices_with(
             continue;
         }
         let search = format!("{key} {provider} {}", entry.alias).to_lowercase();
+        let meta = inline_meta(provider, entry.canonical_model_id, entry.orchestration_rank.is_some());
         positions.insert(key, out.len());
-        out.push(IndexedChoice { choice, provider, search });
+        out.push(IndexedChoice {
+            choice,
+            provider,
+            provider_kind: Some(entry.provider),
+            inline_meta: meta,
+            search,
+        });
     }
     // The providers the person connected — in the window's settings (API
     // 라우터) or through `/connect` — after the built-ins, each model as the
@@ -176,8 +187,12 @@ fn indexed_choices_with(
             let std::collections::hash_map::Entry::Vacant(slot) = positions.entry(id.to_ascii_lowercase()) else { continue };
             slot.insert(out.len());
             let description = describe_custom(provider, &id);
+            let meta = format!("{provider} · {}", context_label(api::context_window_for_model(&id)));
             out.push(IndexedChoice {
-                search: format!("{id} {provider}").to_lowercase(), provider,
+                search: format!("{id} {provider}").to_lowercase(),
+                provider,
+                provider_kind: None,
+                inline_meta: meta,
                 choice: ModelChoice { id, description },
             });
         }
@@ -260,6 +275,34 @@ pub(crate) fn login_note_with(
         (Some(word), Some(mark)) => Some(format!("{word} · {mark}")),
         (word, mark) => word.or(mark),
     }
+}
+
+/// Parsed `/model <alias> [effort]` argument shared between TUI and pipe mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedModelArg {
+    pub model: String,
+    pub effort: Option<crate::effort::Effort>,
+}
+
+/// Parses `/model <alias> [effort]` and validates the model name through [`typed_pick`].
+pub fn parse_model_slash_arg(arg: &str) -> Result<TypedModelArg, String> {
+    let mut parts = arg.split_whitespace();
+    let Some(alias) = parts.next() else {
+        return Err("usage: /model <alias> [effort]".to_string());
+    };
+    let effort = match parts.next() {
+        Some(token) => Some(crate::effort::Effort::from_token(token).ok_or_else(|| {
+            format!(
+                "unknown effort '{token}' — expected off|low|medium|high|xhigh|max|ultra|smart"
+            )
+        })?),
+        None => None,
+    };
+    if parts.next().is_some() {
+        return Err("usage: /model <alias> [effort]".to_string());
+    }
+    let model = typed_pick(alias)?;
+    Ok(TypedModelArg { model, effort })
 }
 
 /// `/model <이름>` 이 고르는 것(t-71998): 친 이름 그대로, 또는 구글 로그인의
@@ -345,6 +388,22 @@ fn describe(entry: &api::ProviderCatalogEntry) -> String {
         text.push_str(&hint.display_label());
     }
     text
+}
+
+/// Compact one-line row metadata for the model picker (`provider · ctx · class`).
+fn inline_meta(provider: &str, model_id: &str, reasoning_first: bool) -> String {
+    let ctx = context_label(api::context_window_for_model(model_id));
+    let class_tag = if reasoning_first {
+        "reasoning"
+    } else {
+        match api::declared_model_class(model_id) {
+            Some(ModelClass::Frontier) => "frontier",
+            Some(ModelClass::Balanced) => "balanced",
+            Some(ModelClass::Fast) => "fast",
+            None => "general",
+        }
+    };
+    format!("{provider} · {ctx} · {class_tag}")
 }
 
 /// `1_000_000 → 1M`, `258_000 → 258k`. 창 크기는 사람이 읽는 자리에만 쓴다.
@@ -727,5 +786,23 @@ mod tests {
 
         crate::model_wire_env::publish(Some(r#"{"models":[],"aliases":[]}"#), None).expect("restore");
         assert_eq!(api::resolve_catalog_alias("gemini-pro"), "gemini-3.1-pro-preview");
+    }
+
+    #[test]
+    fn parse_model_slash_arg_handles_alias_and_optional_effort() {
+        use super::parse_model_slash_arg;
+        use crate::effort::Effort;
+
+        let one = parse_model_slash_arg("claude-opus-5").expect("single alias");
+        assert_eq!(one.model, "claude-opus-5");
+        assert_eq!(one.effort, None);
+
+        let two = parse_model_slash_arg("  claude-opus-5   max ").expect("alias + effort");
+        assert_eq!(two.model, "claude-opus-5");
+        assert_eq!(two.effort, Some(Effort::Max));
+
+        assert!(parse_model_slash_arg("").is_err());
+        assert!(parse_model_slash_arg("claude-opus-5 bogus").is_err());
+        assert!(parse_model_slash_arg("claude-opus-5 max extra").is_err());
     }
 }

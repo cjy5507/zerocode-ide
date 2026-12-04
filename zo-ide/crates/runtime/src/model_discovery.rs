@@ -1345,10 +1345,16 @@ pub fn provider_answered(catalog: &DiscoveredCatalog, kind: api::ProviderKind) -
     )
 }
 
-/// Every source of `provider` reported it had no credential to ask with.
+/// Every source of `provider` reported it had no credential to ask with —
+/// by its kind, or, from an older zo that cached no kind, by its `skipped:`
+/// words (t-149288).
 fn no_source_can_ask(catalog: &DiscoveredCatalog, provider: &str) -> bool {
     let mut reports = catalog.reports.iter().filter(|report| report.provider == provider).peekable();
-    reports.peek().is_some() && reports.all(|report| report.failure_kind == FailureKind::NoCredentials.key())
+    reports.peek().is_some()
+        && reports.all(|report| {
+            report.failure_kind == FailureKind::NoCredentials.key()
+                || (report.failure_kind.is_empty() && report.skipped())
+        })
 }
 
 /// Whether a credential reaches `kind`'s provider when none of its sources
@@ -3668,6 +3674,30 @@ mod tests {
         };
         assert_eq!(lists_shipped(&bare, Anthropic, "any"), Some(false), "no Anthropic credential: nothing is listed");
         assert_eq!(provider_answered(&bare, Anthropic), Some(true));
+    }
+
+    /// t-149288: a skip an older zo cached names no kind, only its `skipped:`
+    /// words — it is no credential all the same, so an `OPENAI_API_KEY`
+    /// alone still makes the shipped rows the list. A failure with no kind
+    /// is not.
+    #[test]
+    fn a_skip_an_older_zo_cached_without_a_kind_is_no_credential() {
+        use super::{lists_shipped_when, SourceReport};
+        use api::ProviderKind::OpenAi;
+        let cached = |detail: &str| DiscoveredCatalog {
+            reports: vec![SourceReport {
+                provider: "openai".to_string(),
+                source: super::OPENAI_SOURCE.to_string(),
+                ok: false,
+                detail: detail.to_string(),
+                ..SourceReport::default()
+            }],
+            ..DiscoveredCatalog::default()
+        };
+        let skipped = cached("skipped: no ChatGPT login");
+        assert_eq!(lists_shipped_when(&skipped, OpenAi, "any", || true), None, "an old skip without a kind is no credential");
+        let failed = cached("error sending request");
+        assert_eq!(lists_shipped_when(&failed, OpenAi, "any", || true), Some(false), "a failure without a kind is a list still coming");
     }
 
     fn model(provider: &str, id: &str, released: u64) -> DiscoveredModel {

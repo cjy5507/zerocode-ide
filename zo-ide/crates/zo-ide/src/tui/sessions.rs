@@ -325,8 +325,7 @@ pub struct SessionPicker {
     /// `filtered` 안 색인.
     selected: usize,
     /// `filtered` 안 색인. 창 높이는 그리는 순간에야 알기 때문에
-    /// `ensure_selected_visible` 이 그때 잡는다 — `Cell` 인 이유이고,
-    /// `EffortEffect::started_at` 이 같은 이유로 `Cell` 이다.
+    /// `ensure_selected_visible` 이 그때 잡는다 — `Cell` 인 이유다.
     scroll_top: Cell<usize>,
     /// zo (t-6042): 이 목록의 첫 페이지를 두고 mention 자리에 물은 것과 그
     /// 답. `filtered` 는 답이 실행되기 전까지 필터·검색·정렬 그대로다.

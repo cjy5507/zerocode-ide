@@ -34,7 +34,7 @@
 //! | [`thinking`] | reasoning 의 상태 낱말(굵은 제목 또는 마지막 문장)과 접힌 thinking 셀 |
 //! | [`folds`] | 도구 셀 경계의 접기 마커(OSC 7788) |
 //! | [`composer`] | `›` 한 줄 편집기(UTF-8·붙여넣기 안전) |
-//! | [`effort_effect`] | Max·Ultra·Smart 컴포저/푸터 일회성 전환 |
+//! | [`effort_effect`] | Max·Ultra·Smart 컴포저 캐럿과 중립 테두리 |
 //! | [`slash`] | keep-list 와 컴포저 자동완성 팝업의 재료 |
 //! | [`mention`] | `@` 파일·스킬·볼트 페이지 팝업(codex `mentions_v2`) |
 //! | [`models`] | 자격증명 있는 provider 의 모델 목록(`/model` 피커) |

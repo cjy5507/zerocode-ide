@@ -666,16 +666,18 @@ const modelConnectionsController = {
     return modelStateWords(login.state).todo;
   },
   /* The routers zo reads — the settings' connections and any its own
-   * environment adds — with the saved connection behind each, if any. */
+   * environment adds — with the saved connection behind each, if any. One
+   * whose key zo or the window cannot read is left out: zo would not run it. */
   routers() {
-    return (this.zo?.customProviders ?? []).map((provider) => {
+    return (this.zo?.customProviders ?? []).flatMap((provider) => {
       const row = this.state?.connections.find((connection) => connection.provider.name === provider.name) ?? null;
-      return {
+      if (provider.usable === false || (row?.provider.requires_auth && !row.keyAvailable)) return [];
+      return [{
         name: provider.name,
         row,
         local: row ? this.location(row.provider.base_url) === "local" : false,
         models: (provider.models ?? []).map((id) => ({ id, label: id.startsWith(`${provider.name}/`) ? id.slice(provider.name.length + 1) : id })),
-      };
+      }];
     });
   },
   /* Every model zo would run now, one row each (덧붙임 B, t-148834): every

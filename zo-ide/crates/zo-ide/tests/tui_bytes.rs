@@ -42,7 +42,7 @@ use zo_ide::status_format;
 use zo_ide::tui::cells::{self, MarkdownStream};
 use zo_ide::tui::composer::{Composer, Submission};
 use zo_ide::tui::fast;
-use zo_ide::tui::effort_effect::{EffortEffect, EffortTier};
+use zo_ide::tui::effort_effect::EffortTier;
 use zo_ide::tui::folds::{FoldIds, FoldMode};
 use zo_ide::tui::markdown;
 use zo_ide::tui::painter::Painter;
@@ -2417,7 +2417,6 @@ fn question_frame<'a>(composer: &'a Composer, question: &'a view::Question) -> F
         effort_tier: None,
         permission: None,
         status_line: None,
-        effort_effect: None,
         now: Instant::now(),
         status: None,
         pending_input: None,
@@ -2585,7 +2584,6 @@ fn frame_build_cost() {
         effort_tier: None,
         permission: None,
         status_line: None,
-        effort_effect: None,
         now: Instant::now(),
         status: None,
         pending_input: None,
@@ -2858,8 +2856,6 @@ fn the_composer_marker_span_boundary_is_the_captured_one() {
         40,
         "Ask zo to do anything",
         Some(EffortTier::Max),
-        None,
-        Instant::now(),
         usize::MAX,
     );
     let mut tiered = String::new();
@@ -2895,28 +2891,6 @@ fn composer_border_is_confined_to_its_own_block() {
     assert_eq!(
         border,
         "\u{1b}[38;2;128;128;128;49m╭──────────╮"
-    );
-
-    // 같은 핀에서 실측 푸터 이펙트와 ZeroCode-only Smart 확장도 고정한다.
-    let previous = Line::from_text("gpt-5.6-sol medium · /tmp");
-    let current = Line::from_text("gpt-5.6-sol ultra · /tmp");
-    let frame_zero = Instant::now();
-    let ultra = EffortEffect::new(EffortTier::Ultra, previous.clone());
-    let _ = ultra.footer_line_at(&current, 32, frame_zero);
-    assert_eq!(
-        ultra
-            .footer_line_at(&current, 32, frame_zero + Duration::from_millis(1_500))
-            .plain(),
-        "           U L T R A"
-    );
-
-    let smart = EffortEffect::new(EffortTier::Smart, previous);
-    let _ = smart.footer_line_at(&current, 32, frame_zero);
-    assert_eq!(
-        smart
-            .footer_line_at(&current, 32, frame_zero + Duration::from_millis(1_500))
-            .plain(),
-        "           S M A R T"
     );
 }
 
