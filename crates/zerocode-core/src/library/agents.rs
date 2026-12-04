@@ -110,6 +110,9 @@ pub struct LibraryAgent {
     pub follows_links: bool,
     pub mcp: McpPlace,
     pub format: Format,
+    /// The subagents it is given where it reads them machine-wide
+    /// ([`super::team`], t-148144); `None`: none.
+    pub team: Option<super::team::Team>,
 }
 
 /// Every agent the store serves, in the order a person reads them and the
@@ -125,6 +128,7 @@ pub const AGENTS: [LibraryAgent; 10] = [
         follows_links: true,
         mcp: McpPlace::ClaudeWindow,
         format: Format::Claude,
+        team: None,
     },
     LibraryAgent {
         id: "codex",
@@ -136,6 +140,7 @@ pub const AGENTS: [LibraryAgent; 10] = [
         follows_links: false,
         mcp: McpPlace::Home(".codex/config.toml"),
         format: Format::Codex,
+        team: None,
     },
     LibraryAgent {
         id: "zo",
@@ -147,6 +152,7 @@ pub const AGENTS: [LibraryAgent; 10] = [
         follows_links: true,
         mcp: McpPlace::Home(".zo/settings.json"),
         format: Format::Zo,
+        team: None,
     },
     LibraryAgent {
         id: "gemini",
@@ -158,6 +164,7 @@ pub const AGENTS: [LibraryAgent; 10] = [
         follows_links: false,
         mcp: McpPlace::Home(".gemini/settings.json"),
         format: Format::Gemini,
+        team: None,
     },
     LibraryAgent {
         id: "qwen-code",
@@ -169,6 +176,7 @@ pub const AGENTS: [LibraryAgent; 10] = [
         follows_links: false,
         mcp: McpPlace::Home(".qwen/settings.json"),
         format: Format::Qwen,
+        team: None,
     },
     LibraryAgent {
         id: "grok",
@@ -180,6 +188,7 @@ pub const AGENTS: [LibraryAgent; 10] = [
         follows_links: false,
         mcp: McpPlace::Home(".grok/config.toml"),
         format: Format::Grok,
+        team: None,
     },
     LibraryAgent {
         id: "antigravity",
@@ -191,6 +200,7 @@ pub const AGENTS: [LibraryAgent; 10] = [
         follows_links: false,
         mcp: McpPlace::Home(".gemini/config/mcp_config.json"),
         format: Format::Antigravity,
+        team: Some(super::team::ANTIGRAVITY),
     },
     LibraryAgent {
         id: "opencode",
@@ -202,6 +212,7 @@ pub const AGENTS: [LibraryAgent; 10] = [
         follows_links: false,
         mcp: McpPlace::OpenCode,
         format: Format::OpenCode,
+        team: None,
     },
     LibraryAgent {
         id: "kiro",
@@ -213,6 +224,7 @@ pub const AGENTS: [LibraryAgent; 10] = [
         follows_links: false,
         mcp: McpPlace::Home(".kiro/settings/mcp.json"),
         format: Format::Kiro,
+        team: None,
     },
     LibraryAgent {
         id: "cursor",
@@ -224,6 +236,7 @@ pub const AGENTS: [LibraryAgent; 10] = [
         follows_links: false,
         mcp: McpPlace::Home(".cursor/mcp.json"),
         format: Format::Cursor,
+        team: None,
     },
 ];
 

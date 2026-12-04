@@ -449,7 +449,10 @@ impl Launcher for AnyAgent {
 /// and the pair in one request and runs the pair; one that takes a model
 /// but no effort has no pair to offer and is asked nothing, its CLI's own
 /// default running and the reply saying so; one that takes neither is asked
-/// nothing either, and refuses a model it was handed.
+/// nothing either, and refuses a model it was handed. One whose catalog row
+/// names its own default model (t-148144, the person on 2026-12-04:
+/// 「agy를 어디서 부르든 Neon 팀으로」) is asked the difficulty alone and
+/// runs that model, no pair offered.
 #[test]
 fn every_agent_of_the_catalog_passes_the_same_moment() {
     let (mut pairs, mut models_only, mut neither) = (0, 0, 0);
@@ -472,6 +475,20 @@ fn every_agent_of_the_catalog_passes_the_same_moment() {
         );
         let reply: serde_json::Value = serde_json::from_str(&planned.reply.stdout).unwrap();
         let asked = launcher.0.asked.borrow();
+        if let Some(own) = default_model(agent) {
+            assert_eq!(asked.len(), 1, "{agent}: one request");
+            assert!(
+                asked[0].difficulty.is_some() && asked[0].pair_of(agent).is_none(),
+                "{agent}: the difficulty alone rides it: {asked:?}"
+            );
+            assert_eq!(
+                (reply["model"].as_str(), reply["effort"].as_str()),
+                (Some(own), None),
+                "{agent}: {reply}"
+            );
+            assert_eq!(reply["dials"]["modelFrom"], "agent", "{agent}: {reply}");
+            continue;
+        }
         let takes_a_model = launch_tuning(agent, Some("model-b"), None).is_ok();
         let takes_an_effort = !ladder_efforts(agent).is_empty();
         match (takes_a_model, takes_an_effort) {

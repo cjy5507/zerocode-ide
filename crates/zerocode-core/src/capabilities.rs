@@ -546,6 +546,13 @@ pub struct LaunchTuning {
     /// its own is offered at in the model seat's pair question; never one a
     /// summons runs at by default (t-74181). Empty without a ride.
     pub efforts: &'static [&'static str],
+    /// The model a launch runs at when nobody named a model or an effort —
+    /// not the summons, not the person's row in settings, not the window's
+    /// start screen. Not a measurement: the person's word for this agent
+    /// (t-148144). It stands where the lineup's pick would, and never under
+    /// an effort, which it may not take. `None`: the lineup's pick, else the
+    /// CLI's own default.
+    pub default_model: Option<&'static str>,
 }
 
 /// Which usage gauge an agent draws on — the window's own gauge names

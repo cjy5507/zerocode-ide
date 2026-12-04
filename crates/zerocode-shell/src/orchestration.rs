@@ -11554,16 +11554,21 @@ impl Launcher for Catalog {
         // A summons is a new conversation whatever the launch args saved
         // (t-68069): a saved `--continue` started a worker on the newest
         // conversation of a folder a neighbour was writing.
+        let saved = launch_plan(agent, self.override_for(agent)).args;
         words.extend(
             spec.capabilities()
                 .resume
-                .launch_args_without_selectors(&launch_plan(agent, self.override_for(agent)).args),
+                .launch_args_without_selectors(&saved),
         );
         // The ledger's launch tuning — `--model`, and effort where the agent
         // takes one — rides after the launch flags and BEFORE the prompt:
         // past the separator it would be part of the instruction, and an
         // agent would read its own model id as work.
-        words.extend(tuning.iter().cloned());
+        // The agent's own default model stays off a line whose saved
+        // arguments already chose a model or an effort (t-148144).
+        words.extend(zerocode_core::orchestration::tuning_after_saved_args(
+            agent, &saved, tuning,
+        ));
         match prompt_injection(spec, prompt) {
             Some(Injected::Argv(said)) => words.extend(said),
             // The typed road needs the readiness machine, which belongs to the

@@ -3798,7 +3798,8 @@ fn a_new_conversation_runs_in_a_pane_unless_the_person_chose_the_wire() {
 /// The 「새 대화」 start screen's model and effort reach the CLI in the measured
 /// launch table's spelling (2026-11-08): a pane takes both; a fresh wire takes
 /// them only on Claude's stream-json, and Codex's app-server refuses rather than
-/// drops them; neither picked is no words at all.
+/// drops them; neither picked is no words at all, but on a pane whose agent's
+/// row names its own default model (t-148144).
 #[test]
 fn the_start_screen_dials_are_the_launch_tables_words() {
     use zerocode_core::orchestration::tuning_words;
@@ -3817,7 +3818,7 @@ fn the_start_screen_dials_are_the_launch_tables_words() {
     assert!(
         launch.contains("model: Option<String>")
             && launch.contains("effort: Option<String>")
-            && launch.contains("zerocode_core::orchestration::tuning_words("),
+            && launch.contains("zerocode_core::orchestration::opening_words("),
         "a pane launch no longer takes the start screen's dials:\n{launch}"
     );
     let wire = block_after(backend, "fn wire_tuning(");
