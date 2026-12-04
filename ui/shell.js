@@ -18771,26 +18771,17 @@ function workerBodyNode(tab) {
  * chip. Right: `/` (the palette) and the round send. A helper's page has no
  * composer (t-15683): it speaks to its parent through the footer. A command
  * run's page has its own context line, so it calls without `owner`. */
-const liveComposers = new Set();
-
+// Every composer on the page, read from the page each time: a cached list
+// dropped a box that was off the page for a moment (a pane rename, a
+// re-render) and never took it back, so its queued words were not sent.
 function activeComposerForms() {
-  const active = [];
-  for (const form of liveComposers) {
-    if (form.isConnected) {
-      form.__wasConnected = true;
-      active.push(form);
-    } else if (form.__wasConnected) {
-      liveComposers.delete(form);
-    }
-  }
-  return active;
+  return Array.from(document.querySelectorAll(".worker-composer"));
 }
 
 function workerComposerNode(run, owner = null) {
   const form = document.createElement("form");
   form.className = "worker-composer";
   form.__workerRun = run;
-  liveComposers.add(form);
   const box = document.createElement("textarea");
   box.className = "worker-composer-box";
   box.rows = 1;
