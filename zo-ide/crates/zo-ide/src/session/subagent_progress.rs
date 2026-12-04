@@ -43,6 +43,11 @@ pub(crate) struct SubagentProgress {
     pub(crate) tool_call_id: Option<String>,
     pub(crate) label: String,
     pub(crate) model: Option<String>,
+    /// The reasoning effort the helper's requests carry when one was chosen
+    /// for it (the manifest's `activity.effectiveEffort`: the person's helper
+    /// effort or the router's, clamped to the model). `None` when the helper
+    /// runs on its model's default.
+    pub(crate) effort: Option<String>,
     pub(crate) activity: String,
     pub(crate) recent_tools: Vec<String>,
     /// How many tools the helper has started so far — Claude Code's
@@ -82,6 +87,16 @@ pub(crate) struct SubagentProgress {
     /// work its parent does not see (t-11962). Only the turn's own watcher
     /// lists one (t-69472).
     pub(crate) ledger: bool,
+    /// A ledger worker's last stop, as the ledger's letter had it recorded
+    /// (the manifest's `ledgerStop`: `went_quiet`, `turn_failed` or
+    /// `resume_ceiling`), and how long ago it was. It stays after the worker
+    /// moves again, so its row says when (t-146919).
+    pub(crate) ledger_stop: Option<(String, Duration)>,
+    /// The helper runs on the session's helper model, as its own manifest
+    /// records the route (`tools::runs_on_the_helper_model`): the sidekick.
+    /// Not a model name that matches — the lead may run on the same model
+    /// (review t-147804, 11).
+    pub(crate) sidekick: bool,
 }
 
 impl SubagentProgress {
@@ -370,6 +385,30 @@ struct AgentManifest {
     /// The file the helper writes its whole report to (t-69472).
     #[serde(rename = "outputFile", default)]
     output_file: Option<PathBuf>,
+    #[serde(default)]
+    activity: ManifestActivity,
+    #[serde(rename = "ledgerStop", default)]
+    ledger_stop: Option<LedgerStop>,
+    #[serde(rename = "routeSource", default)]
+    route_source: Option<String>,
+    #[serde(rename = "routeReason", default)]
+    route_reason: Option<String>,
+}
+
+/// The manifest's `ledgerStop` — `{kind, atMs}`, the epoch milliseconds of the
+/// stop (`tools`' ledger `Stop`).
+#[derive(Deserialize)]
+struct LedgerStop {
+    kind: String,
+    #[serde(rename = "atMs")]
+    at_ms: u64,
+}
+
+/// The one key of the manifest's `activity` object a live row shows.
+#[derive(Debug, Default, Deserialize)]
+struct ManifestActivity {
+    #[serde(rename = "effectiveEffort", default)]
+    effective_effort: Option<String>,
 }
 
 /// What this process last read of each manifest file, whichever watcher
@@ -677,6 +716,7 @@ fn scan_rows(
             tool_call_id: manifest.tool_call_id.clone(),
             label,
             model: manifest.resolved_model.clone().or_else(|| manifest.model.clone()),
+            effort: manifest.activity.effective_effort.clone(),
             activity,
             recent_tools: manifest.recent_tools.clone(),
             tool_calls: tally.as_ref().map_or(manifest.tool_calls, |tally| tally.tool_calls),
@@ -696,6 +736,10 @@ fn scan_rows(
             },
             report: manifest.output_file.clone().filter(|report| report.is_file()),
             ledger,
+            ledger_stop: manifest.ledger_stop.as_ref().filter(|_| ledger).map(|stop| {
+                (stop.kind.clone(), Duration::from_secs(now_epoch_seconds.saturating_sub(stop.at_ms / 1000)))
+            }),
+            sidekick: tools::runs_on_the_helper_model(manifest.route_source.as_deref(), manifest.route_reason.as_deref()),
         });
     }
     ManifestFiles::keep_only(files, &seen, &stores);
@@ -1100,6 +1144,24 @@ mod tests {
             Some(temp.path().join("agent-live.session.jsonl").as_path()),
             "the row names the helper's own transcript"
         );
+    }
+
+    /// A row carries the effort the helper's requests carry, read from the
+    /// manifest's activity, so the row that names its model can name that
+    /// too; a manifest without one reads as none (v2 PR 3).
+    #[test]
+    fn a_row_carries_the_effort_its_helper_runs_at() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for (id, activity) in [("with", json!({"effectiveEffort": "low"})), ("without", json!({}))] {
+            fs::write(temp.path().join(format!("{id}.json")), serde_json::to_vec(&json!({
+                "agentId": id, "parentSessionId": "parent", "name": id, "resolvedModel": "sample/helper",
+                "status": "running", "startedAt": "100", "activity": activity,
+            })).expect("json")).expect("manifest");
+        }
+        let rows = scan_store(temp.path(), "parent", 200, None);
+        let effort = |id: &str| rows.iter().find(|row| row.agent_id == id).and_then(|row| row.effort.clone());
+        assert_eq!(effort("with").as_deref(), Some("low"));
+        assert_eq!(effort("without"), None);
     }
 
     /// A helper that got a pane of its own carries its pane id, and one that
@@ -1793,6 +1855,7 @@ mod tests {
             if let Some(execution) = execution {
                 manifest["execution"] = json!(execution);
                 manifest["pane"] = json!("%9");
+                manifest["ledgerStop"] = json!({"kind": "went_quiet", "atMs": (started - 5) * 1000});
             }
             fs::write(
                 store.path().join(format!("{id}.json")),
@@ -1823,6 +1886,11 @@ mod tests {
         assert!(ledger.ledger, "the ledger worker's row is marked: {ledger:?}");
         assert_eq!(ledger.tool_call_id.as_deref(), Some("toolu_agent-ledger"));
         assert_eq!(ledger.no_new_output_for, None, "its parent cannot see its output: {ledger:?}");
+        assert_eq!(
+            ledger.ledger_stop.as_ref().map(|(kind, _)| kind.as_str()),
+            Some("went_quiet"),
+            "its last stop, as the ledger had it recorded: {ledger:?}"
+        );
 
         let mut session = SubagentProgressWatcher::start_for_session(
             std::sync::Arc::clone(&registry),

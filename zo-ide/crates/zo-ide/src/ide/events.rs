@@ -1457,6 +1457,7 @@ mod tests {
                 tool_call_id: None,
                 label: (*id).to_string(),
                 model: None,
+                effort: None,
                 activity: "working".to_string(),
                 recent_tools: Vec::new(),
                 tool_calls: 0,
@@ -1470,6 +1471,8 @@ mod tests {
                 in_tool: false,
                 report: None,
                 ledger: false,
+                ledger_stop: None,
+                sidekick: false,
             })
             .collect()
     }

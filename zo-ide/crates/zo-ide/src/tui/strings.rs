@@ -324,15 +324,32 @@ pub const LEDGER_HELPER_WHERE: &str = "running in its own tab";
 /// A ledger worker's row (t-69472): what its parent can know of it — the
 /// helper, its model, how long it has run, and where its work is. Its tool
 /// calls and its words are in its own tab, so the row counts and quotes none.
+/// A last stop the ledger recorded ([`ledger_stop`]) stands right after the
+/// helper: a row cut at a narrow pane's edge keeps it (review t-147804, 15).
 #[must_use]
-pub fn ledger_helper(label: &str, model: Option<&str>, elapsed: Duration) -> String {
+pub fn ledger_helper(label: &str, model: Option<&str>, elapsed: Duration, stop: Option<&str>) -> String {
     let mut parts: Vec<String> = vec![label.to_string()];
+    parts.extend(stop.map(str::to_string));
     if let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) {
         parts.push(model.to_string());
     }
     parts.push(fmt_elapsed_compact(elapsed.as_secs()));
     parts.push(LEDGER_HELPER_WHERE.to_string());
     parts.join(core_types::helper_run::FACT_SEPARATOR)
+}
+
+/// A ledger worker's last stop (the manifest's `ledgerStop`) and how long
+/// ago: `went quiet 3m 00s ago`. The stop stays after the worker moves
+/// again, so the row says when, not that it is stopped (t-146919).
+#[must_use]
+pub fn ledger_stop(kind: &str, ago: Duration) -> String {
+    let what = match kind {
+        "went_quiet" => "went quiet",
+        "turn_failed" => "turn failed",
+        "resume_ceiling" => "automatic resumes used up",
+        other => other,
+    };
+    format!("{what} {} ago", fmt_elapsed_compact(ago.as_secs()))
 }
 
 /// The word before the report file a finished helper's cell names (t-69472).
@@ -511,9 +528,30 @@ pub const THE_WEB: &str = "the web";
 pub const MCP_IMAGE_ITEM: &str = "[image]";
 /// What any other item that is not text stands as there — a resource, a link.
 pub const MCP_RESOURCE_ITEM: &str = "[resource]";
-/// A spawn row's result when the dispatch kept the work inline: a policy
-/// verdict, not a failure.
-pub const SPAWN_DECLINED_RESULT: &str = "declined — kept inline";
+/// The role word of a delegation that runs on the helper model the person
+/// chose for the session (`helperModel`, the `/model` menu's Sidekick).
+pub const ROLE_SIDEKICK: &str = "sidekick";
+/// The role word of the advisor model (`advisorModel`, the `/model` menu's
+/// Advisor) on the line a turn ends on.
+pub const ROLE_ADVISOR: &str = "advisor";
+/// What an `Advisor` call's row says while the advisor model reads.
+pub const ADVISOR_READING: &str = "reading the conversation";
+
+/// A model as a role row names it: the model, then the effort its requests
+/// carry when one was chosen (`claude-sonnet-5 low`).
+#[must_use]
+pub fn model_with_effort(model: &str, effort: Option<&str>) -> String {
+    match effort.map(str::trim).filter(|effort| !effort.is_empty()) {
+        Some(effort) => format!("{model} {effort}"),
+        None => model.to_string(),
+    }
+}
+
+/// `sidekick claude-sonnet-5 low` — who implemented, as a step names it.
+#[must_use]
+pub fn sidekick(model: &str, effort: Option<&str>) -> String {
+    format!("{ROLE_SIDEKICK} {}", model_with_effort(model, effort))
+}
 /// A check row's result: the command exited 0 after the turn's last edit.
 pub const CHECK_PASSED: &str = "passed after the last edit";
 /// How a finished tool row's call ended.

@@ -1,0 +1,604 @@
+//! `Advisor` — the third role (v2 PR 4; `reports/zo-advisor-1129/v2/PLAN.md`
+//! 1-2 ~ 1-5).
+//!
+//! A tool with no input. The agent that calls it has its own whole request —
+//! its system prompt, its tool definitions, its conversation and tool results
+//! so far — sent once to the advisor model the person chose (`advisorModel`),
+//! with one line that asks for advice, and the advice comes back as the tool
+//! result. Nothing is summarised by the caller, and every provider can serve
+//! it: the request goes the way a sub-agent's client is built, on the login the
+//! session is on.
+//!
+//! The advisor's request carries the tool definitions, so it can read the
+//! calls in the conversation, with tool calls off and without `Advisor`
+//! itself: an advisor does not call an advisor.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use core_types::session::{ContentBlock, ConversationMessage, MessageRole, Session};
+use core_types::tool_names::{is_advisor_call, ADVISOR};
+use serde_json::json;
+
+use crate::context::ToolContext;
+use crate::ToolError;
+
+/// The `advisorModel` word that has the session's provider pick its own top
+/// model ([`auto_advisor`]).
+const AUTO: &str = core_types::tool_names::ADVISOR_AUTO;
+
+/// What a call meets when the person has set no advisor model.
+pub(crate) const ADVICE_OFF: &str =
+    "Advice is off: no advisor model is set (`advisorModel`). Go on without it.";
+
+/// What a call meets past the person's `advisorMaxCallsPerTurn`.
+pub(crate) const CAP_REACHED: &str =
+    "This turn has reached its advice limit (`advisorMaxCallsPerTurn`). Go on without advice.";
+
+/// The one line the advisor's request carries beyond the caller's own, as the
+/// person's message after the caller's calls are answered.
+const ASK: &str = "You are now the advisor: a stronger model reading another agent's whole \
+conversation, which asked you for advice with this call. Answer that agent in a few short \
+paragraphs: whether its approach holds, what it has missed or got wrong, and the next step you \
+would take. You cannot call tools.";
+
+/// The answer, in the advisor's request, to the caller's own advisor call: the
+/// ask follows it. An ask left as this answer was taken by a model as the
+/// caller's own work to finish, or answered with no text at all (measured on
+/// an OpenAI-compatible endpoint: text 2 of 4 times, both a report to the
+/// person; as the person's message, advice 4 of 4).
+const ASKED: &str = "Advice was asked for; the ask follows.";
+
+/// The answer, in the advisor's request, to a call of the caller's batch that
+/// was still running when it asked.
+const STILL_RUNNING: &str = "Still running when advice was asked; no result yet.";
+
+/// How long a call waits for the advisor's whole answer. The shared client
+/// bounds the connection only, and a call holds the turn that made it.
+/// Measured: 2.4 s to 12.7 s over 13 advisor requests of 10k to 17k input
+/// tokens at `max` (`reports/helper-advisor-1203/v2-rest/real-run`); 300 s
+/// is the bound Gemini Code Assist's own generation request keeps.
+const ADVICE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Run one `Advisor` call for the agent `ctx` belongs to.
+///
+/// # Errors
+/// Declined: advice off, the turn's limit reached, an advisor model below the
+/// caller's. Failed: no advisor model that resolves, no conversation to read,
+/// the request failing. Each a result the caller reads and goes on from.
+pub(crate) fn run_advisor(ctx: &ToolContext) -> Result<String, ToolError> {
+    let choice = ctx.advisor_model().ok_or_else(|| ToolError::Declined(ADVICE_OFF.to_string()))?;
+    // The turn's limit first: it reads the conversation alone, and a call
+    // past it costs nothing more.
+    let source = ctx.fork_source().ok_or_else(|| {
+        "Advice reads the calling conversation, and this call has none published.".to_string()
+    })?;
+    let session = Session::load_from_path(&source.transcript)
+        .map_err(|error| format!("Cannot read the conversation to advise on: {error}"))?;
+    let mut messages: Vec<ConversationMessage> = session.messages.iter().cloned().collect();
+    if let Some(cap) = ctx.advisor_max_calls_per_turn() {
+        // The calls of one batch read the same conversation, every one of
+        // them still unanswered in it: each counts those before it.
+        let unanswered = unanswered_calls(&messages);
+        let this_one = ctx.next_advisor_call_on(messages.len());
+        if calls_this_turn(&messages).saturating_sub(unanswered) + this_one > cap as usize {
+            return Err(ToolError::Declined(CAP_REACHED.to_string()));
+        }
+    }
+    let caller = ctx
+        .active_model()
+        .ok_or_else(|| "Advice needs the calling agent's model, and none is known.".to_string())?;
+    let model = advisor_for(
+        &choice.model,
+        &caller,
+        &runtime::connected_model_inventory(&caller),
+        &|model: &str| super::goes_the_sessions_way(model, &caller),
+    )?;
+    answer_pending_calls(&mut messages);
+    let tools: Vec<api::ToolDefinition> =
+        source.tools.into_iter().filter(|tool| tool.name != ADVISOR).collect();
+    let messages = carried_calls(messages, &tools, &model);
+    let request = api::MessageRequest {
+        model: api::wire_model_id(&model),
+        max_tokens: api::max_tokens_for_model(&model),
+        messages: runtime::convert_messages_for(&messages, runtime::WireTarget::for_model(&model)),
+        system: Some(runtime::split_system_with_identity(&source.system_prompt.join("\n\n"))),
+        tools: (!tools.is_empty()).then_some(tools),
+        tool_choice: Some(api::ToolChoice::None),
+        stream: false,
+        thinking: None,
+        output_config: None,
+        effort: choice.effort.as_deref().and_then(api::parse_effort_level),
+        effort_band_ceiling: None,
+    };
+    // The sub-agent client, on the login the session is on where the advisor
+    // runs at the session's provider (named for the fast model, its first
+    // caller; nothing in it is about speed).
+    let client = super::build_provider_client_for_the_sessions_fast_model(&model, &caller)?;
+    let response = within(ADVICE_DEADLINE, client.send_message(&request))
+        .map_err(|error| kept_from_the_advisor(&format!("The advisor `{model}` could not answer: {error}")))?;
+    let usage = response.usage.token_usage();
+    let advice = kept_from_the_advisor(
+        &response
+            .content
+            .into_iter()
+            .filter_map(|block| match block {
+                api::OutputContentBlock::Text { text } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let mut result = json!({
+        "advisor": { "model": &model, "effort": &choice.effort },
+        "inputTokens": usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens,
+        "outputTokens": usage.output_tokens,
+        "advice": advice,
+    });
+    if let Some(cost) = core_types::usage::estimate_request_cost(&model, usage, 0) {
+        result["estimatedCostUsd"] = json!(cost.total_cost_usd());
+    }
+    Ok(serde_json::to_string_pretty(&result).map_err(|error| error.to_string())?)
+}
+
+/// What is kept of the advisor's answer or error: the text with credential
+/// values masked the way a report is (named values and provider key shapes —
+/// not `sk-` inside `task-list`, not `tokens: 1234`), the prose whole — a value the conversation carried, or one
+/// a provider's error echoes, would otherwise reach the transcript, the
+/// screen and the headless stream (review t-147804, 9).
+fn kept_from_the_advisor(text: &str) -> String {
+    zerocode_core::private_data::mask(text).text
+}
+
+/// `answer`, waited for at most `deadline`. Past it the request is dropped,
+/// which closes its connection, and the call fails with why.
+fn within<T, E: std::fmt::Display>(
+    deadline: std::time::Duration,
+    answer: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    api::sync_bridge::run_blocking(async { tokio::time::timeout(deadline, answer).await })
+        .map_err(|_| format!("no answer within {}s", deadline.as_secs()))?
+        .map_err(|error| error.to_string())
+}
+
+/// The model advice runs on for an agent on `caller`: the person's choice,
+/// `auto` resolved ([`auto_advisor`]) — refused when no connected provider
+/// lists it, or when it ranks below the caller, by the classifier's band.
+fn advisor_for(
+    chosen: &str,
+    caller: &str,
+    inventory: &runtime::ModelInventory,
+    on_the_callers_road: &dyn Fn(&str) -> bool,
+) -> Result<String, ToolError> {
+    let model = if chosen.trim().eq_ignore_ascii_case(AUTO) {
+        auto_advisor(caller, inventory, on_the_callers_road).ok_or_else(|| {
+            format!(
+                "No advisor model resolves for `{caller}`: its provider has no top model connected on \
+                 the login it runs on."
+            )
+        })?
+    } else {
+        api::resolve_model_alias(chosen.trim())
+    };
+    // Only a model listed now: a `<provider>/<model>` name whose provider is
+    // gone would be sent wherever its bare name lands, on whichever login
+    // the machine holds — as a reopen refuses for the session's own model.
+    let advisor = connected(inventory, &model).ok_or_else(|| {
+        ToolError::Declined(format!(
+            "The advisor model `{model}` is not among the models connected now (its provider may be \
+             gone from your settings): choose another in /model. Go on without advice."
+        ))
+    })?;
+    if let Some(own) = connected(inventory, caller) {
+        if advisor.band() > own.band() {
+            return Err(ToolError::Declined(format!(
+                "The advisor model `{model}` ranks below `{caller}`, the model asking: an advisor \
+                 ranks at or above it. Go on without advice."
+            )));
+        }
+    }
+    Ok(model)
+}
+
+/// The connected model `model` names: a listed id, or `<provider>/<id>` — the
+/// name the picker gives a model of a provider of the person's — while that
+/// provider lists it.
+fn connected<'a>(inventory: &'a runtime::ModelInventory, model: &str) -> Option<&'a runtime::ModelDescriptor> {
+    inventory.find(model).or_else(|| {
+        let (provider, id) = model.split_once('/')?;
+        inventory.models().iter().find(|listed| listed.provider() == provider && listed.id() == id)
+    })
+}
+
+/// `auto`: the first model of the connected top tier that runs at the
+/// caller's provider — computed from the catalog every call, so no model is
+/// named here — or, where that provider has one model only (a person's own
+/// endpoint), that model. `auto` never crosses to another provider, nor to
+/// another login or endpoint of the caller's: `on_the_callers_road` says
+/// which models a client would send where the caller's goes, on its login.
+fn auto_advisor(
+    caller: &str,
+    inventory: &runtime::ModelInventory,
+    on_the_callers_road: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let provider = inventory.find(caller)?.provider().to_string();
+    let at_provider = |id: &str| {
+        inventory.find(id).is_some_and(|model| model.provider() == provider) && on_the_callers_road(id)
+    };
+    runtime::dynamic_deep_tier_models(inventory)
+        .into_iter()
+        .find(|id| at_provider(id))
+        .or_else(|| {
+            let mut own = inventory.models().iter().filter(|model| model.provider() == provider);
+            match (own.next(), own.next()) {
+                (Some(only), None) if on_the_callers_road(only.id()) => Some(only.id().to_string()),
+                _ => None,
+            }
+        })
+}
+
+/// How many `Advisor` calls the turn now running has made, this one counted:
+/// those since the person's last message.
+fn calls_this_turn(messages: &[ConversationMessage]) -> usize {
+    messages
+        .iter()
+        .rev()
+        .take_while(|message| message.role != MessageRole::User)
+        .flat_map(|message| &message.blocks)
+        .filter(|block| matches!(block, ContentBlock::ToolUse { name, input, .. } if is_advisor_call(name, input)))
+        .count()
+}
+
+/// The `Advisor` calls the conversation has not answered yet: this one and
+/// any of the same batch.
+fn unanswered_calls(messages: &[ConversationMessage]) -> usize {
+    let asks = advisor_call_ids(messages);
+    super::agent_tools::pending_tool_uses(messages)
+        .into_iter()
+        .filter(|(id, _)| asks.contains(id))
+        .count()
+}
+
+/// The ids of the conversation's `Advisor` calls, by name or carried.
+fn advisor_call_ids(messages: &[ConversationMessage]) -> BTreeSet<String> {
+    messages
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, name, input } if is_advisor_call(name, input) => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Answer each call the conversation has not — the caller's own advisor call
+/// with [`ASKED`], any other with [`STILL_RUNNING`] — and then ask.
+fn answer_pending_calls(messages: &mut Vec<ConversationMessage>) {
+    let asks = advisor_call_ids(messages);
+    for (id, name) in super::agent_tools::pending_tool_uses(messages) {
+        let answer = if asks.contains(&id) { ASKED } else { STILL_RUNNING };
+        messages.push(ConversationMessage::tool_result(id, name, answer, false));
+    }
+    messages.push(ConversationMessage::user_text(ASK));
+}
+
+/// The conversation with each call the advisor's provider cannot take back
+/// written as prose: an Anthropic model takes a call of any tool, a strict
+/// provider only of the tools the request defines — the rule the session's
+/// own requests keep (`runtime::session::reconcile_tool_history`).
+fn carried_calls(
+    messages: Vec<ConversationMessage>,
+    tools: &[api::ToolDefinition],
+    model: &str,
+) -> Vec<ConversationMessage> {
+    let defined: BTreeSet<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+    let called: BTreeSet<String> = messages
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let known = if api::detect_provider_kind(model) == api::ProviderKind::Anthropic {
+        defined.union(&called).cloned().collect()
+    } else {
+        defined.clone()
+    };
+    let resolvable: BTreeSet<String> = defined.union(&called).cloned().collect();
+    let reconciled =
+        core_types::session::reconcile_tool_history(&Arc::new(messages), &known, &resolvable);
+    Arc::unwrap_or_clone(reconciled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(id: &str, name: &str) -> ConversationMessage {
+        ConversationMessage::assistant(vec![ContentBlock::ToolUse {
+            id: id.to_string(),
+            name: name.to_string(),
+            input: "{}".to_string(),
+        }])
+    }
+
+    #[test]
+    fn advice_is_off_until_the_person_sets_an_advisor_model() {
+        let ctx = ToolContext::new();
+        ctx.set_active_model("sample/main");
+        assert!(matches!(run_advisor(&ctx), Err(ToolError::Declined(text)) if text == ADVICE_OFF));
+    }
+
+    /// Two providers, each with a declared top model and one below it, and a
+    /// person's own endpoint with one model. `beta-top` is the newest, so it
+    /// leads the connected top tier.
+    fn inventory(main: &str) -> runtime::ModelInventory {
+        use runtime::model_router::{ModelSource, TiersProvenance};
+        use runtime::{ModelDescriptor, ModelInventory, ModelTier};
+        let model = |id: &str, provider: &str, tiers: [ModelTier; 2], rank: u32| {
+            ModelDescriptor::new(id, provider, "family")
+                .source(if id == main { ModelSource::CurrentMainModel } else { ModelSource::EnabledBuiltinProvider })
+                .tiers(tiers)
+                .tiers_provenance(TiersProvenance::ProviderDeclared)
+                .release_rank(rank)
+        };
+        let (deep, balanced) = ([ModelTier::Deep, ModelTier::Strong], [ModelTier::Balanced, ModelTier::Fast]);
+        ModelInventory::new(
+            main,
+            vec![
+                model("alpha-top", "alpha", deep, 10),
+                model("alpha-mid", "alpha", balanced, 9),
+                model("beta-top", "beta", deep, 20),
+                model("beta-mid", "beta", balanced, 19),
+                model("solo-own", "solo", balanced, 1),
+            ],
+        )
+    }
+
+    #[test]
+    fn auto_is_the_top_model_of_the_callers_own_provider() {
+        assert_eq!(advisor_for(AUTO, "alpha-mid", &inventory("alpha-mid"), &|_: &str| true).ok().as_deref(), Some("alpha-top"),
+            "never the other provider's, though it leads the top tier");
+        assert_eq!(advisor_for(AUTO, "alpha-top", &inventory("alpha-top"), &|_: &str| true).ok().as_deref(), Some("alpha-top"),
+            "a caller already on the top model is advised by itself");
+        assert_eq!(advisor_for(AUTO, "solo-own", &inventory("solo-own"), &|_: &str| true).ok().as_deref(), Some("solo-own"),
+            "a provider with one model: that model");
+    }
+
+    #[test]
+    fn an_advisor_below_the_caller_is_refused_and_another_providers_is_allowed() {
+        assert!(matches!(
+            advisor_for("alpha-mid", "alpha-top", &inventory("alpha-top"), &|_: &str| true),
+            Err(ToolError::Declined(text)) if text.contains("ranks below")
+        ));
+        assert_eq!(
+            advisor_for("beta-top", "alpha-mid", &inventory("alpha-mid"), &|_: &str| true).ok().as_deref(),
+            Some("beta-top"),
+            "a model the person names at another provider is theirs to choose"
+        );
+    }
+
+    /// `auto` takes only a model whose client goes where the caller's goes,
+    /// on its login: the caller's provider on another key or endpoint is
+    /// another road, and the person did not choose it (review t-147804, 5).
+    #[test]
+    fn auto_takes_only_a_model_on_the_callers_own_road() {
+        let not_the_top = |id: &str| id != "alpha-top";
+        assert_eq!(
+            advisor_for(AUTO, "alpha-mid", &inventory("alpha-mid"), &not_the_top).ok(),
+            None,
+            "the provider's top model on another login is not taken"
+        );
+        assert_eq!(
+            advisor_for(AUTO, "alpha-mid", &inventory("alpha-mid"), &|_: &str| true).ok().as_deref(),
+            Some("alpha-top")
+        );
+        assert_eq!(
+            advisor_for("beta-top", "alpha-mid", &inventory("alpha-mid"), &not_the_top).ok().as_deref(),
+            Some("beta-top"),
+            "a model the person names is theirs, wherever it runs"
+        );
+    }
+
+    /// Advice goes only to a model the connected models list now: one whose
+    /// provider of the person's is gone — or that no list ever had — is
+    /// refused, never sent wherever its bare name would land (review
+    /// t-147804, 2).
+    #[test]
+    fn an_advisor_no_connected_provider_lists_is_refused() {
+        let refused = |chosen: &str| {
+            matches!(
+                advisor_for(chosen, "alpha-mid", &inventory("alpha-mid"), &|_: &str| true),
+                Err(ToolError::Declined(text)) if text.contains("not among the models connected")
+            )
+        };
+        assert!(refused("gone/alpha-top"), "the provider it was chosen at is gone");
+        assert!(refused("nowhere-model"), "no provider lists it");
+        assert_eq!(
+            advisor_for("solo/solo-own", "solo-own", &inventory("solo-own"), &|_: &str| true).ok().as_deref(),
+            Some("solo/solo-own"),
+            "a provider of the person's that lists it now serves it by its `<provider>/<model>` name"
+        );
+        assert!(
+            matches!(
+                advisor_for("alpha/alpha-mid", "alpha-top", &inventory("alpha-top"), &|_: &str| true),
+                Err(ToolError::Declined(text)) if text.contains("ranks below")
+            ),
+            "the band is read for a `<provider>/<model>` name too"
+        );
+    }
+
+    /// What the advisor's provider sends back — its advice, or its error —
+    /// is kept with credential values masked: it lands in the conversation,
+    /// on the screen and in the headless stream (review t-147804, 9).
+    #[test]
+    fn a_credential_in_the_advisors_answer_is_masked() {
+        let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+        let kept = kept_from_the_advisor(&format!(
+            "Your approach holds.\nANTHROPIC_API_KEY={secret}\nNext: run the tests."
+        ));
+        assert!(!kept.contains(secret), "{kept}");
+        assert!(
+            kept.contains("Your approach holds.") && kept.contains("Next: run the tests."),
+            "the advice itself stays: {kept}"
+        );
+    }
+
+    /// Advice is prose: a command name that holds `sk-` (`task-list`) and a
+    /// token count (`tokens: 1234`) stay, while a value the text names or a
+    /// provider-shaped key is still masked (review t-146919 GPT, 4).
+    #[test]
+    fn plain_advice_keeps_command_names_and_token_counts() {
+        let plain = "Run `zerocode-orc task-list`, then `disk-guard` and `ask-wait`.\nUsed tokens: 1234 so far.";
+        assert_eq!(kept_from_the_advisor(plain), plain);
+        let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+        for said in [format!("Set ANTHROPIC_API_KEY={secret} now"), format!("The key {secret} leaked")] {
+            let kept = kept_from_the_advisor(&said);
+            assert!(!kept.contains(secret), "{kept}");
+        }
+    }
+
+    /// An advisor that holds the connection open with no answer does not
+    /// hold the calling turn: past the deadline the call fails and the turn
+    /// goes on (review t-147804, 4).
+    #[test]
+    fn an_advisor_that_never_answers_gives_up_at_the_deadline() {
+        let started = std::time::Instant::now();
+        let answer = within(
+            std::time::Duration::from_millis(50),
+            std::future::pending::<Result<(), String>>(),
+        );
+        assert!(matches!(&answer, Err(text) if text.contains("no answer within")), "{answer:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "it gave up near the deadline");
+    }
+
+    #[test]
+    fn a_turn_counts_its_own_advice_since_the_persons_last_message() {
+        let messages = vec![
+            ConversationMessage::user_text("first"),
+            call("a1", ADVISOR),
+            ConversationMessage::tool_result("a1", ADVISOR, "advice", false),
+            ConversationMessage::user_text("second"),
+            call("r1", "read_file"),
+            ConversationMessage::tool_result("r1", "read_file", "text", false),
+            call("a2", ADVISOR),
+            ConversationMessage::tool_result("a2", ADVISOR, "advice", false),
+            call("a3", ADVISOR),
+        ];
+        assert_eq!(calls_this_turn(&messages), 2, "the last turn's two, not the first turn's");
+    }
+
+    #[test]
+    fn past_the_persons_limit_a_call_is_told_and_the_turn_goes_on() {
+        let dir = std::env::temp_dir().join(format!("zo-advisor-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let transcript = dir.join("cap.session.jsonl");
+        let mut session = Session::new();
+        for message in [
+            ConversationMessage::user_text("do it"),
+            call("a1", ADVISOR),
+            ConversationMessage::tool_result("a1", ADVISOR, "advice", false),
+            call("a2", ADVISOR),
+        ] {
+            session.push_message(message).expect("push");
+        }
+        session.save_to_path(&transcript).expect("save");
+        let ctx = ToolContext::new();
+        ctx.set_active_model("sample/main");
+        ctx.set_advisor_model(Some(crate::HelperModel { model: "sample/main".into(), effort: None }));
+        ctx.set_advisor_max_calls_per_turn(Some(1));
+        ctx.install_fork_source(crate::ForkSource {
+            transcript,
+            system_prompt: vec!["system".into()],
+            tools: Vec::new(),
+        });
+        assert!(matches!(run_advisor(&ctx), Err(ToolError::Declined(text)) if text == CAP_REACHED));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two calls of one batch under a limit of one: both read the same
+    /// conversation, and the first is asked while the second is told — each
+    /// counts the calls before it, not its sibling (review t-147804, 7).
+    #[test]
+    fn two_calls_of_one_batch_count_in_the_order_they_run() {
+        let dir = std::env::temp_dir().join(format!("zo-advisor-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let transcript = dir.join("batch.session.jsonl");
+        let mut session = Session::new();
+        let both = ConversationMessage::assistant(
+            ["a1", "a2"]
+                .into_iter()
+                .map(|id| ContentBlock::ToolUse { id: id.to_string(), name: ADVISOR.to_string(), input: "{}".to_string() })
+                .collect(),
+        );
+        for message in [ConversationMessage::user_text("do it"), both] {
+            session.push_message(message).expect("push");
+        }
+        session.save_to_path(&transcript).expect("save");
+        // No model asking: a call that passes the limit stops right after it.
+        let ctx = ToolContext::new();
+        ctx.set_advisor_model(Some(crate::HelperModel { model: "sample/advisor".into(), effort: None }));
+        ctx.set_advisor_max_calls_per_turn(Some(1));
+        ctx.install_fork_source(crate::ForkSource { transcript, system_prompt: vec!["system".into()], tools: Vec::new() });
+        let capped = |result: Result<String, ToolError>| matches!(result, Err(ToolError::Declined(text)) if text == CAP_REACHED);
+        assert!(!capped(run_advisor(&ctx)), "the first of the batch is within the limit");
+        assert!(capped(run_advisor(&ctx)), "the second is past it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_call_carried_by_capability_invoke_is_asked_and_counted() {
+        let carried = ConversationMessage::assistant(vec![ContentBlock::ToolUse {
+            id: "c1".to_string(),
+            name: core_types::tool_names::CAPABILITY_INVOKE.to_string(),
+            input: json!({"name": ADVISOR, "input": {}}).to_string(),
+        }]);
+        let mut messages = vec![ConversationMessage::user_text("do it"), carried, call("r1", "read_file")];
+        assert_eq!(calls_this_turn(&messages), 1);
+        answer_pending_calls(&mut messages);
+        let answers: Vec<(&str, &str)> = messages
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { tool_use_id, output, .. } => Some((tool_use_id.as_str(), output.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, vec![("c1", ASKED), ("r1", STILL_RUNNING)]);
+        assert!(
+            matches!(messages.last(), Some(message) if message.role == MessageRole::User
+                && matches!(&message.blocks[..], [ContentBlock::Text { text }] if text == ASK)),
+            "the ask is the person's message after the answers"
+        );
+    }
+
+    #[test]
+    fn the_advisors_request_answers_the_callers_own_call_with_the_ask_and_drops_the_tool() {
+        let tools = vec![
+            api::ToolDefinition { name: "read_file".into(), description: None, input_schema: json!({"type": "object"}) },
+        ];
+        let mut messages = vec![ConversationMessage::user_text("do it"), call("a1", ADVISOR)];
+        answer_pending_calls(&mut messages);
+        let carried = carried_calls(messages, &tools, "gpt-sample");
+        let text: Vec<&str> = carried
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                ContentBlock::ToolResult { output, .. } => Some(output.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            text.iter().any(|text| text.contains("You are now the advisor")),
+            "the ask reaches the advisor: {text:?}"
+        );
+        assert!(
+            !carried.iter().flat_map(|message| &message.blocks).any(
+                |block| matches!(block, ContentBlock::ToolUse { name, .. } if name == ADVISOR)
+            ),
+            "a strict provider is sent no call of a tool its request does not define"
+        );
+    }
+}

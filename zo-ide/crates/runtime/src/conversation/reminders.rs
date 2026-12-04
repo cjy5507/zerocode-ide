@@ -175,6 +175,27 @@ where
         self.replace_transient_system_reminder_by_prefix(prefix, effective);
     }
 
+    /// Which of `notices` the model heard last: the one the newest persisted
+    /// reminder block opens with. Each notice is a whole reminder text, or the
+    /// opening every notice of a subject shares; the first that a block opens
+    /// with is the one it carries. `None`: none was ever persisted, or a
+    /// compaction summarized them away.
+    #[must_use]
+    pub fn last_persisted_notice<'a>(&self, notices: &[&'a str]) -> Option<&'a str> {
+        self.session
+            .messages
+            .iter()
+            .rev()
+            .filter(|message| message.role == crate::session::MessageRole::System)
+            .flat_map(|message| message.blocks.iter())
+            .find_map(|block| match block {
+                crate::ContentBlock::Text { text } => {
+                    notices.iter().copied().find(|notice| reminder_block_declares_prefix(text, notice))
+                }
+                _ => None,
+            })
+    }
+
     /// Persist this request's reminder set into the transcript as a trailing
     /// `System` message, one pre-wrapped text block per reminder. A recalled
     /// memory section whose entries all folded to pointers is omitted because

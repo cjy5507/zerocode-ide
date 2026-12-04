@@ -1646,6 +1646,7 @@ mod tests {
         input.fork_source = Some(crate::ForkSource {
             transcript: parent_transcript,
             system_prompt: vec!["PARENT_PROMPT_CANARY".to_string()],
+            tools: Vec::new(),
         });
 
         let manifest = execute_agent_with_spawn_and_parent_model(

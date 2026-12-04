@@ -1308,6 +1308,7 @@ fn a_running_agent_keeps_only_the_latest_bounded_progress_rows() {
             prompt: String::new(),
             progress: (0..20).map(|index| format!("progress {index}")).collect(),
             reports: Vec::new(),
+            sidekick: None,
         },
     ));
 

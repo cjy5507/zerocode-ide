@@ -10004,6 +10004,32 @@ fn reminder_until_persisted_teaches_once_and_rearms_after_compaction() {
         .all(|reminder| !reminder.starts_with(PREFIX)));
 }
 
+/// What the model heard last on a subject is the newest persisted reminder
+/// block that opens with one of its notices (review t-147804, 8).
+#[test]
+fn the_last_persisted_notice_is_the_newest_of_them() {
+    const ON: &str = "[zo:test-on] on now";
+    const OFF: &str = "[zo:test-off] off now";
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        vec!["base prompt".to_string()],
+    );
+    runtime.session.push_user_text("hello").expect("seed message");
+    assert_eq!(runtime.last_persisted_notice(&[ON, OFF]), None, "nothing told yet");
+    for notice in [ON, OFF] {
+        let other = if notice == ON { OFF } else { ON };
+        runtime.replace_transient_system_reminder_by_prefix(other, None);
+        runtime.replace_transient_system_reminder_by_prefix(notice, Some(notice));
+        let reminders = runtime.request_wire_reminders();
+        runtime.absorb_wire_reminders_into_session(&reminders);
+        runtime.session.push_user_text("next").expect("next turn");
+        assert_eq!(runtime.last_persisted_notice(&[ON, OFF]), Some(notice), "told {notice} last");
+    }
+}
+
 /// Newest persisted reminder message, flattened — shared by the recall
 /// session-lifecycle tests below.
 fn last_system_reminder_text(session: &Session) -> String {
@@ -12394,6 +12420,63 @@ fn tool_repetition_escalates_soft_then_hard_stop() {
     assert!(
         saw_hard,
         "hard stop must fire once a later batch repeats after the warning",
+    );
+}
+
+fn finish_call(session: &mut Session, id: &str, name: &str) {
+    session
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
+            id: id.to_string(),
+            name: name.to_string(),
+            input: "{}".to_string(),
+        }]))
+        .expect("tool use");
+    session
+        .push_message(ConversationMessage::tool_result(id, name, "done", false))
+        .expect("tool result");
+}
+
+/// `Advisor` takes no input, so every call of it reads the same. Advice asked
+/// after other calls finished is a new call; only advice asked again with
+/// nothing done in between counts toward the guard — told at the third,
+/// stopped at the fourth (v2 PR 4).
+#[test]
+fn advice_repeats_only_when_nothing_finished_since_the_last() {
+    struct SimpleApi;
+    impl ApiClient for SimpleApi {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            Ok(vec![AssistantEvent::MessageStop])
+        }
+    }
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        SimpleApi,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    let advisor = core_types::tool_names::ADVISOR;
+    finish_call(&mut runtime.session, "advice-0", advisor);
+    for index in 1..=super::TOOL_REPETITION_HARD_STOP {
+        finish_call(&mut runtime.session, &format!("read-{index}"), "read_file");
+        runtime.arm_tool_repetition_hard_stops();
+        assert!(
+            matches!(runtime.note_tool_repetition(advisor, "{}", false), super::ToolRepetition::Ok),
+            "advice {index}, asked after a read finished, is a new call"
+        );
+    }
+    assert!(matches!(runtime.note_tool_repetition(advisor, "{}", false), super::ToolRepetition::Ok));
+    assert!(
+        matches!(runtime.note_tool_repetition(advisor, "{}", false), super::ToolRepetition::Advise(_)),
+        "the third with nothing done in between is told"
+    );
+    runtime.arm_tool_repetition_hard_stops();
+    assert!(
+        matches!(
+            runtime.note_tool_repetition(advisor, "{}", false),
+            super::ToolRepetition::HardStop { .. }
+        ),
+        "the fourth with nothing done in between stops"
     );
 }
 

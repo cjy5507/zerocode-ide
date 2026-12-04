@@ -894,6 +894,17 @@ pub(crate) fn build_provider_client_for_the_sessions_fast_model(
     build_as(fast_model, &on_the_sessions_login(built_by(fast_model), session_model), false)
 }
 
+/// Whether a client for `model`, built as the session's fast model's is
+/// ([`build_provider_client_for_the_sessions_fast_model`]), sends where the
+/// session on `session_model` sends and on the same login — the one road
+/// `auto` advice takes (review t-147804, 5). The session's own model goes
+/// its own way.
+pub(crate) fn goes_the_sessions_way(model: &str, session_model: &str) -> bool {
+    let session = built_by(session_model);
+    let built = on_the_sessions_login(built_by(model), session_model);
+    model == session_model || (session.home.is_where(&built.home) && session.auth_route == built.auth_route)
+}
+
 /// `built` on the login the session's own client for `session_model` is
 /// pinned to, where the two send to the same place and `built` pins none of
 /// its own. A session on any login pins nothing, a model with a pin of its

@@ -361,13 +361,26 @@ pub(super) fn get_simple_doing_tasks_section(finish_rule: api::FinishRule) -> St
 /// The delegation rubric's bar for working alone — kept by both the full
 /// section and the solo one.
 const DELEGATION_SOLO_FIRST: &str = "Classify the task. Work SOLO for common renames, typos, focused commands, named-file lookups, and one-file/module implementations; delegate only genuinely larger work.";
+/// The rubric's first line: the bar for working alone, or — in a session whose
+/// person chose a helper model for delegated work (`helperModel`) — the split
+/// that choice asks for: the session's model plans and verifies, the helper
+/// implements. `helper` is the helper as the delegation tools run it (model,
+/// then effort when one is set).
+#[must_use]
+pub fn delegation_first_line(helper: Option<&str>) -> String {
+    helper.map_or_else(
+        || DELEGATION_SOLO_FIRST.to_string(),
+        |helper| format!("The person chose a helper model ({helper}) for implementation: plan each change yourself, hand its implementation to `Agent` (it runs on that model) with the plan and the files it touches, then review the result and run the checks yourself; make only typo-sized edits directly."),
+    )
+}
 /// What one `Agent` is for — kept by both the full section and the solo one.
 const DELEGATION_ONE_AGENT: &str = "Use `Agent` for one bounded specialist investigation or edit, or a broad search whose conclusion should preserve your context. Set `subagent_type` when a specialist fits.";
-const DELEGATION_HEADING: &str = "# Delegation and workflow routing";
+/// The heading the delegation rubric opens with, in a prompt that has one.
+pub const DELEGATION_HEADING: &str = "# Delegation and workflow routing";
 
-pub(super) fn get_delegation_section() -> String {
+pub(super) fn get_delegation_section(helper: Option<&str>) -> String {
     let items = prepend_bullets(vec![
-        DELEGATION_SOLO_FIRST.to_string(),
+        delegation_first_line(helper),
         "Inside ZeroCode, this pane's team grant and installed zerocode-orc command let Agent, SpawnMultiAgent and Workflow launch ledger workers in their own tabs. Use agent for an exact catalog id (zo, claude, codex, or another installed agent), model and effort for exact launch choices, and worktree (default true) for the ledger checkout. Check `zerocode-orc agent-list` before choosing; `zo agent-list` is not a command. If the ledger reports a missing grant or command, report that cause before trying more launches. No provider substitution or native teammate fallback is permitted after a ledger launch fails. Outside ZeroCode these tools keep their native helpers; agent, effort and worktree are ledger launch options.".to_string(),
         DELEGATION_ONE_AGENT.to_string(),
         "Use `SpawnMultiAgent` only for independent, non-overlapping slices needing separate context or perspectives. Use the minimum agents; shared quota makes dependent fan-out slower than solo work or one `Agent`.".to_string(),
@@ -390,10 +403,10 @@ pub(super) fn get_delegation_section() -> String {
 /// ledger: the rest of the full section speaks of the ledger's workers, of
 /// `/goal` and of requirements a person adds mid-run, none of which that run
 /// has, while its `Agent` still needs the bar for working alone.
-pub(super) fn get_solo_delegation_section() -> String {
+pub(super) fn get_solo_delegation_section(helper: Option<&str>) -> String {
     std::iter::once(DELEGATION_HEADING.to_string())
         .chain(prepend_bullets(vec![
-            DELEGATION_SOLO_FIRST.to_string(),
+            delegation_first_line(helper),
             DELEGATION_ONE_AGENT.to_string(),
         ]))
         .collect::<Vec<_>>()

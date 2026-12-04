@@ -14,12 +14,17 @@ use crate::default_prompt_date;
 ///
 /// `model` must be the session's *settled* model — the one the runtime is
 /// about to be bound to, after preference resolution — because it is what the
-/// prompt's `Model family:` line reports back to the model itself.
+/// prompt's `Model family:` line reports back to the model itself. `helper` is
+/// the helper model the person chose for the session's delegated work, which
+/// the delegation rubric's first line names. `advisor`: the person chose an
+/// advisor model, and the deferred-tool line names `Advisor`.
 pub(crate) fn build_system_prompt_for_mode(
     cwd: &Path,
     mode: runtime::PromptMode,
     model: &str,
     offer: tools::ToolOffer<'_>,
+    helper: Option<&tools::HelperModel>,
+    advisor: bool,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     // Main-loop prompt: the only surface that carries the configured
     // `outputStyle` (sub-agents and status views stay on the stock prompt).
@@ -36,7 +41,9 @@ pub(crate) fn build_system_prompt_for_mode(
         "unknown",
         Some(model),
         mode,
-        runtime::PromptToolReach::from_fn(|tool| offer.reaches(tool)).with_ledger(offer.reaches_ledger()),
+        runtime::PromptToolReach::from_fn(|tool| offer.reaches(tool))
+            .with_ledger(offer.reaches_ledger())
+            .with_helper(helper.map(helper_spelling)),
     )?;
     // Deferred-tool manifest: the model cannot ToolSearch for names it has
     // never seen. Session-stable, so it never disturbs the prompt cache — the
@@ -52,9 +59,26 @@ pub(crate) fn build_system_prompt_for_mode(
         sections.push(tools::deferred_tool_manifest_section_for(
             tools::ToolReach::here(),
             denied_by.as_ref(),
+            advisor_told(advisor, offer),
         ));
     }
     Ok(sections)
+}
+
+/// Whether an advisor set for a session is told to its model: only where its
+/// tool list reaches `Advisor` — a list that names `CapabilityInvoke` alone
+/// does not, and the call would be refused (review t-147804, 13).
+pub(crate) fn advisor_told(set: bool, offer: tools::ToolOffer<'_>) -> bool {
+    set && offer.reaches(core_types::tool_names::ADVISOR)
+}
+
+/// A helper as the rubric names it, the way the delegation tools run it: its
+/// model, then its effort when one is set.
+pub(crate) fn helper_spelling(helper: &tools::HelperModel) -> String {
+    match &helper.effort {
+        Some(effort) => format!("{} {effort}", helper.model),
+        None => helper.model.clone(),
+    }
 }
 
 /// The tool the deferred-tool manifest sends a model to for MCP and plugin
@@ -243,7 +267,7 @@ mod system_prompt_tests {
         fs::write(root.join("context.md"), "SUPPLIED_CWD_RULE").expect("write instructions");
 
         let prompt =
-            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-opus-5", tools::ToolOffer::default())
+            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-opus-5", tools::ToolOffer::default(), None, false)
                 .expect("system prompt should load")
                 .join("\n\n");
 
@@ -271,7 +295,7 @@ mod system_prompt_tests {
         .expect("write settings");
 
         let prompt =
-            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-opus-5", tools::ToolOffer::default())
+            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-opus-5", tools::ToolOffer::default(), None, false)
                 .expect("system prompt should load")
                 .join("\n\n");
         let line = prompt
@@ -299,6 +323,50 @@ mod system_prompt_tests {
         fs::remove_dir_all(root).ok();
     }
 
+    /// A session with no advisor model is sent the prompt it was sent before;
+    /// one with an advisor model differs only by `Advisor`'s entry in the
+    /// deferred line (v2 PR 4).
+    #[test]
+    fn an_advisor_model_adds_only_its_deferred_entry_to_the_prompt() {
+        // The settings come from the config home the env names: no other test
+        // may move it, or delete the folder it names, while this one reads it.
+        let _lock = crate::test_env_lock();
+        let root = crate::support::temp_dir("advisor-entry");
+        let build = |advisor| {
+            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-opus-5", tools::ToolOffer::default(), None, advisor)
+                .expect("system prompt should load")
+                .join("\n\n")
+        };
+        let (off, on) = (build(false), build(true));
+        assert!(!off.contains("Advisor"), "off: nothing new");
+        assert!(tools::prompt_names_advisor(std::slice::from_ref(&on)));
+        let start = on.find("\nThe person set an advisor model").expect("the advisor's sentence");
+        let end = on[start + 1..].find('\n').map_or(on.len(), |at| start + 1 + at);
+        assert_eq!(format!("{}{}", &on[..start], &on[end..]), off, "on: that sentence, and only it");
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// A tool list that names `CapabilityInvoke` alone does not reach
+    /// `Advisor` — the call would be refused — and is not told of it: it is
+    /// sent the prompt a session without an advisor is (review t-147804, 13).
+    #[test]
+    fn a_list_that_does_not_reach_advisor_is_not_told_of_it() {
+        let _lock = crate::test_env_lock();
+        let root = crate::support::temp_dir("advisor-unreached");
+        let only = std::collections::BTreeSet::from([tools::capability::CAPABILITY_INVOKE.to_string()]);
+        let offer = tools::ToolOffer::new(Some(&only), None);
+        let build = |advisor| {
+            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-opus-5", offer, None, advisor)
+                .expect("system prompt should load")
+                .join("\n\n")
+        };
+        assert_eq!(build(true), build(false));
+        assert!(!super::advisor_told(true, offer));
+        assert!(super::advisor_told(true, tools::ToolOffer::default()));
+        assert!(!super::advisor_told(false, tools::ToolOffer::default()));
+        fs::remove_dir_all(root).ok();
+    }
+
     /// The main-loop prompt reports the SESSION's model back to it. Before this
     /// the `Model family:` line was a hardcoded release name, so every session
     /// — and every sub-agent — was told it was that model no matter what it
@@ -311,14 +379,14 @@ mod system_prompt_tests {
         let root = crate::support::temp_dir("bound-model");
 
         let fable =
-            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-fable-5", tools::ToolOffer::default())
+            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-fable-5", tools::ToolOffer::default(), None, false)
                 .expect("system prompt should load")
                 .join("\n\n");
         assert!(fable.contains("Model family: Claude Fable 5"), "{fable}");
         assert!(!fable.contains("Opus"), "fable session must not claim Opus");
 
         let opus =
-            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-opus-5", tools::ToolOffer::default())
+            build_system_prompt_for_mode(&root, runtime::PromptMode::Interactive, "claude-opus-5", tools::ToolOffer::default(), None, false)
                 .expect("system prompt should load")
                 .join("\n\n");
         assert!(opus.contains("Model family: Claude Opus 5"), "{opus}");

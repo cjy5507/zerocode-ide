@@ -18,6 +18,10 @@ pub(crate) struct ModelSetup {
     pub effort: Effort,
     pub helper: Option<tools::HelperModel>,
     pub scope: SelectionScope,
+    /// The third role (v2 PR 5): the advisor model an `Advisor` call asks
+    /// (`advisorModel`), `None` for advice off.
+    pub chose_advisor: bool,
+    pub advisor: Option<tools::HelperModel>,
 }
 
 impl ModelSetup {
@@ -37,11 +41,22 @@ impl ModelSetup {
             },
         );
         let lead = format!("Lead {} {}", self.model, self.effort.canonical());
-        match (self.chose_lead, self.chose_helper) {
-            (true, true) => format!("{lead} · Sidekick {helper} · {scope}"),
-            (true, false) => format!("{lead} · {scope}"),
-            (false, true) => format!("Sidekick {helper} · {scope}"),
-            (false, false) => format!("Save scope · {scope}"),
+        let advisor = self.advisor.as_ref().map_or_else(
+            || "off".to_owned(),
+            |choice| format!("{} {}", choice.model, choice.effort.as_deref().unwrap_or("auto")),
+        );
+        let chosen: Vec<String> = [
+            self.chose_lead.then_some(lead),
+            self.chose_helper.then(|| format!("Sidekick {helper}")),
+            self.chose_advisor.then(|| format!("Advisor {advisor}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if chosen.is_empty() {
+            format!("Save scope · {scope}")
+        } else {
+            format!("{} · {scope}", chosen.join(" · "))
         }
     }
 }

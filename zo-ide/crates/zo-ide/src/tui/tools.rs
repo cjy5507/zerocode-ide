@@ -77,6 +77,14 @@ const COLLAB_AGENT_RESPONSE_PREVIEW_GRAPHEMES: usize = 240;
 /// delegated prompt a spawn cell keeps under `└`.
 const COLLAB_PROMPT_PREVIEW_GRAPHEMES: usize = 160;
 
+/// The session's helper model a spawn runs on, with the effort its requests
+/// carry when one was chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sidekick {
+    pub model: String,
+    pub effort: Option<String>,
+}
+
 /// 도구 하나가 무엇을 하는지 — codex 의 `ParsedCommand`/셀 종류에 대응한다.
 #[derive(Debug, Clone)]
 pub enum ToolKind {
@@ -117,6 +125,11 @@ pub enum ToolKind {
         /// first named it, kept after the helper leaves the live rows: the
         /// finished cell names the file when there is one (t-69472).
         reports: Vec<String>,
+        /// The helper model the call's helper runs on, when it is the one the
+        /// person chose for the session's delegated work (`helperModel`). Kept
+        /// from its live row, so the row says who implements while the helper
+        /// works and after it is done (v2 PR 3).
+        sidekick: Option<Sidekick>,
     },
     /// A re-injected sub-agent report. `Completed` / `Failed`, with a larger
     /// body budget, and what the run cost when the helper reported it.
@@ -126,6 +139,10 @@ pub enum ToolKind {
     },
     /// 그 밖의 도구 — `Call` 줄에 이름과 인자를 쓴다.
     Call { name: String, detail: String },
+    /// An `Advisor` call (v2 PR 5): the role by its word, the advisor model
+    /// the session asks in the text's own color, and — while it runs — what
+    /// it is doing.
+    Advisor { model: Option<String> },
 }
 
 impl ToolKind {
@@ -196,6 +213,7 @@ impl ToolKind {
                 name,
                 input_summary,
             } if is_spawn_tool(name) => spawn_kind(input_summary),
+            ToolPreview::Generic { name, .. } if name == core_types::tool_names::ADVISOR => Self::Advisor { model: None },
             ToolPreview::Generic {
                 name,
                 input_summary,
@@ -257,6 +275,7 @@ impl ToolKind {
             Self::WebFetch { .. } => "WebFetch",
             Self::Spawn { .. } => "Agent",
             Self::Call { name, .. } => name,
+            Self::Advisor { .. } => core_types::tool_names::ADVISOR,
             Self::Plan(_) | Self::AgentResult { .. } => announced_name,
         }
     }
@@ -314,6 +333,7 @@ fn spawn_kind(summary: &str) -> ToolKind {
         prompt: sanitize(prompt, ""),
         progress: Vec::new(),
         reports: Vec::new(),
+        sidekick: None,
     }
 }
 
@@ -326,6 +346,7 @@ struct SpawnCell<'a> {
     progress: &'a [String],
     /// The one report file the call's helper wrote, when it is one helper's.
     report: Option<&'a str>,
+    sidekick: Option<&'a Sidekick>,
 }
 
 /// `Exploring`/`Explored` 목록의 한 항목 — codex `ParsedCommand` 의 세 갈래.
@@ -666,6 +687,8 @@ impl RetryKey {
                 }
                 Some(Self::hash_parts(12, &[shown.trim(), detail.trim()]))
             }
+            // No input: two pieces of advice are never the same call.
+            ToolKind::Advisor { .. } => None,
         }
     }
 
@@ -863,6 +886,23 @@ impl ToolCall {
     pub(super) fn complete(&mut self, outcome: Outcome, kind: Option<ToolKind>, retried: bool) {
         self.retried = retried;
         if let Some(kind) = kind { self.kind = kind; }
+        // Who advised and who implemented, as the result names them: the
+        // advisor `auto` became, a helper done before its first live row
+        // (review t-147804, 11).
+        let text = &outcome.output;
+        match &mut self.kind {
+            ToolKind::Advisor { model } => {
+                if let Some(named) = runtime::message_stream::anthropic::tools::advisor_named_in(text) {
+                    *model = Some(named.to_string());
+                }
+            }
+            ToolKind::Spawn { sidekick, .. } => {
+                if let Some((model, effort)) = runtime::message_stream::anthropic::tools::sidekick_named_in(text) {
+                    *sidekick = Some(Sidekick { model: model.to_string(), effort: effort.map(str::to_string) });
+                }
+            }
+            _ => {}
+        }
         self.took = Some(self.started.elapsed());
         self.done = Some(outcome);
         *self.kept.get_mut() = KeptCall::default();
@@ -1059,6 +1099,14 @@ impl ToolGroup {
                     ToolKind::WebSearch { detail } => (super::strings::TOOL_SEARCH, plain_text(&web_search_target(detail)), StepKind::Search, None),
                     ToolKind::WebFetch { url } => (super::strings::TOOL_FETCH, super::strings::address_shown(url).to_string(), StepKind::Fetch, None),
                     ToolKind::Call { name, detail } => return running_step_row(spinner.clone(), &super::strings::mcp_name_shown(name), detail, StepKind::Other, None, width),
+                    ToolKind::Advisor { model } => {
+                        // The model first, as on the full row (review t-147804, 15).
+                        let model = model.as_deref().unwrap_or_default();
+                        let called = running_step_row(spinner.clone(), core_types::tool_names::ADVISOR, model, StepKind::Other, None, width);
+                        let room = width.saturating_sub(called.width() + super::turns::RESULT_GAP.len());
+                        let note = Line::from_text(super::strings::ADVISOR_READING.to_string()).truncated(room).plain();
+                        return running_step_row(spinner.clone(), core_types::tool_names::ADVISOR, model, StepKind::Other, Some(&note).filter(|note| !note.is_empty()).map(String::as_str), width);
+                    }
                     ToolKind::Spawn { .. } | ToolKind::Plan(_) | ToolKind::AgentResult { .. } => unreachable!("specialized cell"),
                 };
                 running_step_row(spinner.clone(), verb, &target, kind, note.as_deref(), width)
@@ -1194,12 +1242,25 @@ impl ToolGroup {
                 let target = super::strings::address_shown(url).to_string();
                 vec![with_result(step(StepKind::Fetch, TOOL_FETCH, target), web_result(done))]
             }
-            ToolKind::Spawn { label, .. } => vec![step(StepKind::Other, TOOL_SPAWN, label.clone())],
+            ToolKind::Spawn { label, sidekick, .. } => {
+                let target = match sidekick {
+                    Some(sidekick) => format!(
+                        "{label}{}{}",
+                        core_types::helper_run::FACT_SEPARATOR,
+                        super::strings::sidekick(&sidekick.model, sidekick.effort.as_deref()),
+                    ),
+                    None => label.clone(),
+                };
+                vec![step(StepKind::Other, TOOL_SPAWN, target)]
+            }
             ToolKind::AgentResult { label, .. } => {
                 vec![step(StepKind::Other, super::strings::STEP_AGENT, label.clone())]
             }
             ToolKind::Call { name, detail } => {
                 vec![step(StepKind::Other, &super::strings::mcp_name_shown(name), detail.clone())]
+            }
+            ToolKind::Advisor { model } => {
+                vec![step(StepKind::Other, core_types::tool_names::ADVISOR, model.clone().unwrap_or_default())]
             }
         }
     }
@@ -1291,6 +1352,32 @@ impl ToolGroup {
                 }
             }
         }
+    }
+
+    /// Keep the helper model each running call's helper runs on, when it is
+    /// the session's (`rows`: the `tool_use` id, then the model and effort).
+    pub(super) fn set_spawn_sidekicks(&mut self, rows: &[(String, Sidekick)]) {
+        for call in &mut self.calls {
+            if call.done.is_some() {
+                continue;
+            }
+            let ToolKind::Spawn { sidekick, .. } = &mut call.kind else {
+                continue;
+            };
+            if let Some((_, found)) = rows.iter().find(|(id, _)| *id == call.id) {
+                if sidekick.as_ref() != Some(found) {
+                    *sidekick = Some(found.clone());
+                }
+            }
+        }
+    }
+
+    /// The session's helper model the call `id` ran on, when it did.
+    pub(super) fn spawn_sidekick(&self, id: &str) -> Option<&Sidekick> {
+        self.calls.iter().find(|call| call.id == id).and_then(|call| match &call.kind {
+            ToolKind::Spawn { sidekick, .. } => sidekick.as_ref(),
+            _ => None,
+        })
     }
 
     /// Install the newest live rows, keyed by the `tool_use` id each helper
@@ -1477,6 +1564,7 @@ impl ToolGroup {
                 prompt,
                 progress,
                 reports,
+                sidekick,
             } => self.spawn_lines(
                 call,
                 &SpawnCell {
@@ -1489,6 +1577,7 @@ impl ToolGroup {
                         [report] => Some(report.as_str()),
                         _ => None,
                     },
+                    sidekick: sidekick.as_ref(),
                 },
                 width,
                 elapsed,
@@ -1499,6 +1588,7 @@ impl ToolGroup {
             ToolKind::Call { name, detail } => {
                 self.mcp_lines(call, name, detail, width, elapsed)
             }
+            ToolKind::Advisor { model } => self.advisor_lines(call, model.as_deref(), width, elapsed),
         }
     }
 
@@ -1673,6 +1763,29 @@ impl ToolGroup {
         out
     }
 
+    /// `Advisor(<model> <effort>)`: the advisor model in the text's own color;
+    /// while it runs, quiet, that it is reading the conversation; once done,
+    /// its advice under it (v2 PR 5).
+    fn advisor_lines(&self, call: &ToolCall, model: Option<&str>, width: usize, elapsed: Duration) -> Vec<Line> {
+        let target = model.map(|model| vec![Span::raw(model.to_string())]).unwrap_or_default();
+        let result = match call.done.as_ref() {
+            // The model first: on a narrow pane the words that say it reads
+            // give way before it does (review t-147804, 15).
+            None => {
+                let called = model.map_or(0, |model| super::ansi::str_width(model) + CALL_CLOSE.len());
+                let room = target_budget(core_types::tool_names::ADVISOR, &[], width).saturating_sub(called + 1);
+                Line::new(vec![Span::dim(super::strings::ADVISOR_READING)]).truncated(room).spans
+            }
+            Some(done) if !done.ok => failure_result(done),
+            Some(_) => Vec::new(),
+        };
+        let mut out = self.uncut_row(call, core_types::tool_names::ADVISOR, target, result, width, elapsed);
+        if let Some(done) = call.done.as_ref().filter(|done| !done.output.is_empty()) {
+            out.extend(output_block(&done.output, width));
+        }
+        out
+    }
+
     /// `✓ Search <query> on the web` — a file search's row, with the web
     /// where a file search names its path.
     fn web_search_lines(
@@ -1722,18 +1835,31 @@ impl ToolGroup {
                 Style::new().fg(Color::MAGENTA),
             ));
         }
+        // Who implements, in words and place only, right behind the call: the
+        // role quiet, the model in the text's own color (v2 PR 3, PLAN 4).
+        let mut after = Vec::new();
+        if let Some(sidekick) = spawn.sidekick {
+            after.push(Span::dim(format!("{}{} ", core_types::helper_run::FACT_SEPARATOR, super::strings::ROLE_SIDEKICK)));
+            after.push(Span::raw(super::strings::model_with_effort(&sidekick.model, sidekick.effort.as_deref())));
+        }
         let result = match call.done.as_ref() {
-            // A policy verdict is not a failure: the dispatch kept the work
-            // inline and said so (`ToolResultBody::Declined`), and a person
-            // reading "failed" here looked for a fault that was not there
-            // (2026-09-15, "이것도 오류인거같은데").
-            Some(done) if done.declined => vec![Span::dim(super::strings::SPAWN_DECLINED_RESULT)],
+            // A policy verdict is not a failure: the dispatch said why it did
+            // not run (`ToolResultBody::Declined`), and a person reading
+            // "failed" here looked for a fault that was not there
+            // (2026-09-15, "이것도 오류인거같은데"). The row says that why in
+            // its own first words, cut to half the row, not a line of ours
+            // (v2 PR 3, H6); the whole of it hangs below. Cleaned as every
+            // word a row takes from outside (review t-147804, 12).
+            Some(done) if done.declined => {
+                let why = sanitize(done.output.lines().next().unwrap_or_default(), super::strings::TOOL_DECLINED_RESULT);
+                Line::new(vec![Span::dim(why)]).truncated(width / 2).spans
+            }
             Some(done) if !done.ok => failure_result(done),
             _ => Vec::new(),
         };
 
         let mut out =
-            self.uncut_row(call, super::strings::TOOL_SPAWN, target, result, width, elapsed);
+            self.uncut_row_after(call, super::strings::TOOL_SPAWN, (target, after), result, width, elapsed);
         // While it runs, the live row owns the `└` slot; the prompt is what
         // the finished cell keeps, and the two never both need saying.
         if call.done.is_none() {
@@ -1744,7 +1870,10 @@ impl ToolGroup {
                     .rev()
                     .take(OUTPUT_MAX_ROWS)
                     .rev()
-                    .map(|row| Line::from_text(row.clone()))
+                    // One row each, cut at the edge: a row grown by a
+                    // ledger worker's stop does not fold the cell taller
+                    // (review t-147804, 15).
+                    .map(|row| Line::from_text(row.clone()).truncated(width.saturating_sub(live_row_indent())))
                     .collect();
                 out.extend(prefixed(&rows, width, &Prefix::tool_output(), true));
             }
@@ -1808,12 +1937,27 @@ impl ToolGroup {
         width: usize,
         elapsed: Duration,
     ) -> Vec<Line> {
+        self.uncut_row_after(call, verb, (target, Vec::new()), result, width, elapsed)
+    }
+
+    /// [`Self::uncut_row`] with the second half of `target` drawn right behind
+    /// the call's closing parenthesis.
+    fn uncut_row_after(
+        &self,
+        call: &ToolCall,
+        verb: &str,
+        (target, after): (Vec<Span>, Vec<Span>),
+        result: Vec<Span>,
+        width: usize,
+        elapsed: Duration,
+    ) -> Vec<Line> {
+        let reserved: Vec<Span> = after.iter().chain(&result).cloned().collect();
         let (target, rest) = if call.done.is_some() {
-            split_target(vec![Line::new(target)], target_budget(verb, &result, width))
+            split_target(vec![Line::new(target)], target_budget(verb, &reserved, width))
         } else {
             (target, Vec::new())
         };
-        let mut out = vec![tool_row(self.row_glyph(call, elapsed), verb, target, result, width)];
+        let mut out = vec![tool_row_after(self.row_glyph(call, elapsed), verb, target, after, result, width)];
         out.extend(hung(&rest, width));
         out
     }
@@ -1898,25 +2042,39 @@ const LIVE_TAIL_ROWS: usize = 4;
 /// result on the last column, and the target giving way to it when the row
 /// is short.
 fn tool_row(glyph: Span, verb: &str, target: Vec<Span>, result: Vec<Span>, width: usize) -> Line {
+    tool_row_after(glyph, verb, target, Vec::new(), result, width)
+}
+
+/// [`tool_row`] with `after` right behind the closing parenthesis, kept whole
+/// while the target gives up its columns (the sidekick, v2 PR 3).
+/// The columns the prefix of a call's output rows takes.
+fn live_row_indent() -> usize {
+    let prefix = Prefix::tool_output();
+    prefix.initial.width().max(prefix.subsequent.width())
+}
+
+fn tool_row_after(glyph: Span, verb: &str, target: Vec<Span>, after: Vec<Span>, result: Vec<Span>, width: usize) -> Line {
     let look = super::style::current();
     let closing = CALL_CLOSE.len();
+    let reserved: Vec<Span> = after.iter().chain(&result).cloned().collect();
     // The result ends where prose ends, not at the far edge of a wide pane —
     // unless the target does not fit there: then the row takes what the pane
     // has, and gives up its column before it gives up its words.
     let column = look.reading_width(width);
     let wanted: usize = target.iter().map(Span::width).sum();
-    let short = wanted.saturating_sub(target_budget(verb, &result, column).saturating_sub(closing));
+    let short = wanted.saturating_sub(target_budget(verb, &reserved, column).saturating_sub(closing));
     let width = width.min(column + short);
     // A call with nothing to say about its argument is its verb alone.
     let bare = wanted == 0;
     let opened = if bare { verb.to_string() } else { format!("{verb}{CALL_OPEN}") };
     let mut spans = vec![glyph, Span::raw(" "), Span::bold(opened)];
     let result_width: usize = result.iter().map(Span::width).sum();
-    let target = Line::new(target).truncated(target_budget(verb, &result, width).saturating_sub(closing));
+    let target = Line::new(target).truncated(target_budget(verb, &reserved, width).saturating_sub(closing));
     spans.extend(target.spans);
     if !bare {
         spans.push(Span::bold(CALL_CLOSE));
     }
+    spans.extend(after);
     let used: usize = spans.iter().map(Span::width).sum();
     if result_width > 0 {
         spans.push(Span::raw(" ".repeat(width.saturating_sub(used + result_width).max(1))));
@@ -2330,6 +2488,12 @@ pub(crate) fn strip_agent_result_harness(mut output: &str) -> &str {
 /// report lands later as its own `AgentResult` cell.
 fn completed_preview(output: &str) -> Option<Line> {
     let output = strip_agent_result_harness(output);
+    // The sidekick line a result ends on is the row's, not the helper's words
+    // (review t-147804, 11).
+    let output = match runtime::message_stream::anthropic::tools::sidekick_named_in(output) {
+        Some(_) => output.rsplit_once('\n').map_or(output, |(words, _)| words),
+        None => output,
+    };
     let trimmed = output.trim();
     if trimmed.is_empty()
         || trimmed.ends_with(
@@ -2757,7 +2921,7 @@ mod tests {
     use runtime::message_stream::{BashResult, ToolResultBody};
     use serde_json::json;
 
-    use super::{persisted_agent_result, Explored, Outcome, ToolCall, ToolGroup, ToolKind};
+    use super::{persisted_agent_result, Explored, Outcome, Sidekick, ToolCall, ToolGroup, ToolKind};
     use runtime::message_stream::AgentResultStatus;
     use crate::tui::ansi::Line;
 
@@ -3286,6 +3450,22 @@ mod tests {
         assert_eq!(lines[0].spans[0].style.fg, Some(super::palette::TOOL_OK));
     }
 
+    /// A refusal's own first words stand in the row without the control
+    /// characters they may carry — a model name that holds one — as every
+    /// other word a row takes from outside (review t-147804, 12).
+    #[test]
+    fn a_refusals_first_line_reaches_the_row_without_control_characters() {
+        let preview = preview_tool_input("Agent", &json!({"description":"look up remote", "prompt":"delegated prompt"}));
+        let kind = ToolKind::from_preview(&preview, &preview_summary(&preview));
+        let mut group = ToolGroup::new(ToolCall::new("a".to_string(), kind));
+        let reason = "Model `sample/\u{1b}[2J\u{7}x` is reserved for orchestration.\nDo not retry this spawn.";
+        let body = ToolResultBody::Declined { reason: reason.to_owned() };
+        group.complete("a", Outcome::from_result(true, &body, reason));
+        let row = plain(&group.lines(200, Duration::ZERO)).remove(0);
+        assert!(!row.chars().any(char::is_control), "{row:?}");
+        assert!(row.contains("is reserved for orchestration."), "{row}");
+    }
+
     #[test]
     fn failed_spawn_shows_the_refusal_instead_of_the_delegated_prompt() {
         let preview = preview_tool_input("Agent", &json!({"description":"look up remote", "prompt":"delegated prompt"}));
@@ -3298,7 +3478,7 @@ mod tests {
         let rows = plain(&lines);
         let text = rows.join("\n");
         assert!(rows[0].starts_with(&failed_call("Spawn(")), "{text}");
-        assert!(rows[0].ends_with("declined — kept inline") && text.contains(reason), "{text}");
+        assert!(rows[0].contains("Small delegated task: do it inline.") && text.contains(reason), "{text}");
         // A policy verdict is not a failure: it does not say so, and its ✗ is
         // dimmed rather than red.
         assert!(!text.contains("failed"), "a verdict is not a failure:\n{text}");
@@ -3365,6 +3545,102 @@ mod tests {
                 result("Investigate the flaky orchestration test"),
             ]
         );
+    }
+
+    /// A spawn that runs on the helper model the person chose says so — the
+    /// role, the model and its effort — while its helper works and after it
+    /// is done, and its fold step says it too (v2 PR 3). A spawn on any other
+    /// model draws the row it drew before.
+    #[test]
+    fn a_spawn_on_the_sidekick_names_role_model_and_effort_while_running_and_after() {
+        let preview = preview_tool_input(
+            "Agent",
+            &json!({"name": "robie", "subagent_type": "worker", "description": "Implement the leap year rule"}),
+        );
+        let kind = ToolKind::from_preview(&preview, &preview_summary(&preview));
+        let mut group = ToolGroup::new(ToolCall::new("a".to_string(), kind.clone()));
+        let mut other = ToolGroup::new(ToolCall::new("b".to_string(), kind));
+        let sidekick = Sidekick { model: "sample/helper".to_string(), effort: Some("low".to_string()) };
+        group.set_spawn_sidekicks(&[("a".to_string(), sidekick.clone())]);
+        other.set_spawn_sidekicks(&[("a".to_string(), sidekick)]);
+        assert_eq!(
+            plain(&group.lines(100, Duration::ZERO)),
+            vec!["⠋ Spawn(robie [worker]) · sidekick sample/helper low".to_string()]
+        );
+        assert_eq!(plain(&other.lines(100, Duration::ZERO)), vec!["⠋ Spawn(robie [worker])".to_string()]);
+
+        let body = format_tool_result_from_raw("Agent", r#"{"status":"running","subagentType":"worker"}"#, false);
+        assert!(group.complete("a", Outcome::from_result(false, &body, "")));
+        assert_eq!(plain(&group.lines(100, Duration::ZERO))[0], done("Spawn(robie [worker]) · sidekick sample/helper low"));
+        assert_eq!(group.spawn_sidekick("a").map(|sidekick| sidekick.model.as_str()), Some("sample/helper"));
+        let step = group.steps().into_iter().next().expect("one step");
+        assert_eq!(step.target, "robie · sidekick sample/helper low");
+    }
+
+    /// A detached spawn on the sidekick names it on its receipt's last line,
+    /// and the receipt is still no answer of the helper's (review t-147804,
+    /// 11).
+    #[test]
+    fn a_detached_spawns_receipt_names_the_sidekick_and_is_no_answer() {
+        let raw = r#"{"status":"running","subagentType":"worker","sidekick":{"model":"sample/helper","effort":"low"}}"#;
+        let text = super::body_text(&format_tool_result_from_raw("Agent", raw, false));
+        assert!(text.ends_with("\nsidekick sample/helper low"), "{text}");
+        assert!(super::completed_preview(&text).is_none(), "{text}");
+    }
+
+    /// On a narrow pane the new role facts keep their row: an advisor's model
+    /// gives way after the words that say it reads, and a helper's live row
+    /// is one row, cut at the edge, however long it grew (review t-147804,
+    /// 15).
+    #[test]
+    fn a_narrow_pane_keeps_the_advisors_model_and_one_row_a_helper() {
+        let advice = ToolGroup::new(ToolCall::new("a".to_string(), ToolKind::Advisor { model: Some("auto max".to_string()) }));
+        let rows = plain(&advice.lines(42, Duration::ZERO));
+        assert!(rows[0].contains("Advisor(auto max)"), "{rows:#?}");
+        assert!(rows[0].contains("reading"), "what it does, as far as it fits: {rows:#?}");
+        let compact = plain(&advice.turns_live_rows(42, Duration::ZERO, false));
+        assert!(compact[0].contains("Advisor(auto max)") && compact[0].contains("reading"), "{compact:#?}");
+
+        let preview = preview_tool_input("Agent", &json!({"name": "robie", "description": "Survey the parser"}));
+        let mut group = ToolGroup::new(ToolCall::new("s".to_string(), ToolKind::from_preview(&preview, &preview_summary(&preview))));
+        let long = "survey the parser · went quiet 3m 00s ago · claude-opus-5-5 · 1m 35s · running in its own tab";
+        assert!(group.set_spawn_progress(&[("s".to_string(), long.to_string())]));
+        let rows = plain(&group.lines(42, Duration::ZERO));
+        assert_eq!(rows.len(), 2, "the call and one live row: {rows:#?}");
+        assert!(rows[1].contains("went quiet"), "{rows:#?}");
+    }
+
+    /// An `Advisor` call says the role and the advisor model, and while it
+    /// runs that it reads the conversation; once done, its advice hangs
+    /// under it, not the envelope it came in (v2 PR 5).
+    #[test]
+    fn an_advisor_call_names_its_model_while_it_reads_and_shows_the_advice_after() {
+        let preview = preview_tool_input("Advisor", &json!({}));
+        let ToolKind::Advisor { .. } = ToolKind::from_preview(&preview, &preview_summary(&preview)) else {
+            panic!("an Advisor call is the advisor's row")
+        };
+        let kind = ToolKind::Advisor { model: Some("sample/top high".to_string()) };
+        let mut group = ToolGroup::new(ToolCall::new("a".to_string(), kind));
+        let running = plain(&group.lines(100, Duration::ZERO));
+        assert_eq!(running.len(), 1, "{running:?}");
+        assert!(running[0].starts_with("⠋ Advisor(sample/top high)"), "{running:?}");
+        assert!(running[0].trim_end().ends_with(crate::tui::strings::ADVISOR_READING), "{running:?}");
+        let live = plain(&group.turns_live_rows(100, Duration::ZERO, false));
+        assert!(
+            live[0].contains("Advisor") && live[0].contains("sample/top high") && live[0].contains(crate::tui::strings::ADVISOR_READING),
+            "the compact view says the same: {live:?}"
+        );
+
+        let raw = r#"{"advisor":{"model":"sample/top","effort":"high"},"inputTokens":10,"outputTokens":2,"advice":"Check the leap year rule first."}"#;
+        let body = format_tool_result_from_raw("Advisor", raw, false);
+        assert!(group.complete("a", Outcome::from_result(false, &body, "")));
+        let after = plain(&group.lines(100, Duration::ZERO));
+        assert_eq!(after[0].trim_end(), done("Advisor(sample/top high)"), "{after:?}");
+        assert!(after.iter().any(|line| line.contains("Check the leap year rule first.")), "{after:?}");
+        assert!(after.iter().any(|line| line.contains("advisor sample/top high · 10 in · 2 out")), "who advised, at what cost: {after:?}");
+        assert!(!after.iter().any(|line| line.contains("inputTokens")), "{after:?}");
+        let step = group.steps().into_iter().next().expect("one step");
+        assert_eq!(step.target, "sample/top high");
     }
 
     /// A message that delegates three times announces three spawns before any

@@ -1,4 +1,5 @@
 pub(crate) mod agent_tools;
+mod advisor;
 mod audit;
 mod config_tools;
 pub(crate) mod council;
@@ -107,7 +108,7 @@ pub(crate) use agent_tools::{
     agent_usage_cost_for_attempt, AgentUsageCost, wait_for_next_agent_completions,
     agent_worker_generation_is_live, cancel_and_salvage_agent_attempt,
     build_provider_client_for_agent, build_provider_client_for_the_sessions_fast_model,
-    agent_permission_policy, allowed_tools_for_subagent, apply_helper_model_to_agent_input,
+    goes_the_sessions_way, agent_permission_policy, allowed_tools_for_subagent, apply_helper_model_to_agent_input,
     custom_agent_declares_model, inspection_shell_for_subagent, cancel_and_salvage_agent,
     classify_lane_failure, execute_agent_with_parent_model_and_hooks, execute_agent_with_spawn,
     execute_agent_with_spawn_and_parent_model_and_hooks, final_assistant_text,
@@ -122,7 +123,7 @@ pub use agent_tools::{
     agent_store_dir, agent_worker_is_live, mark_session_process, registry_locator_for,
     store_root_for, AgentRegistry, RegistryRecord, background_completion_matches_session,
     background_agent_ids_snapshot, clear_background_agent, is_background_agent,
-    mark_background_agent,
+    mark_background_agent, runs_on_the_helper_model,
     reconcile_dead_agent_worker,
     background_task_completion, notify_background_task_completion,
     loaded_custom_agents, LoadedCustomAgent,
@@ -899,6 +900,11 @@ fn running_background_agent_result(
     if let Some(start) = &manifest.lifecycle.ledger_start {
         result["ledgerStart"] = json!(start);
     }
+    // A helper on the session's helper model says so at once, as a finished
+    // call does (review t-147804, 11).
+    if let Some(sidekick) = agent_tools::sidekick_ran_on(manifest) {
+        result["sidekick"] = sidekick;
+    }
     to_pretty_json(result)
 }
 
@@ -922,8 +928,10 @@ fn finish_blocking_agent_call(
         };
         return running_background_agent_result(manifest, Some(handoff));
     }
+    let sidekick = agent_tools::sidekick_ran_on(manifest);
     to_pretty_json(match completion {
-        Some(completion) => json!({
+        Some(completion) => {
+            let mut result = json!({
             "agentId": manifest.agent_id,
             "name": manifest.name,
             "subagentType": manifest.subagent_type,
@@ -943,7 +951,14 @@ fn finish_blocking_agent_call(
             // to learn two grammars for one fact.
             "summary": completion.run.summary(),
             "outputFile": manifest.output_file,
-        }),
+            });
+            // Only a helper on the session's helper model says so: a session
+            // without one is sent the result it was sent before.
+            if let (Some(sidekick), Some(object)) = (sidekick, result.as_object_mut()) {
+                object.insert("sidekick".to_string(), sidekick);
+            }
+            result
+        }
         // Defensive fallback for a backend that returns no completion at all:
         // hand back the output-file path and a live brief.
         None => json!({

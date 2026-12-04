@@ -13,6 +13,8 @@ use crate::session::model_setup::{ModelSetup, SelectionScope};
 enum Role {
     Lead,
     Helper,
+    /// The model an `Advisor` call asks (v2 PR 5).
+    Advisor,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,6 +25,8 @@ enum InputMode {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Row {
+    /// The advisor's first row, and its default: no advice.
+    Off,
     Automatic,
     Model(usize),
 }
@@ -136,6 +140,16 @@ impl ModelMenu {
         match self.role {
             Role::Lead => Some(&self.draft.model),
             Role::Helper => self.draft.helper.as_ref().map(|h| h.model.as_str()),
+            Role::Advisor => self.draft.advisor.as_ref().map(|a| a.model.as_str()),
+        }
+    }
+
+    /// The role's own `{model, effort}` choice — the helper's or the advisor's.
+    fn role_choice(&mut self) -> Option<&mut Option<tools::HelperModel>> {
+        match self.role {
+            Role::Lead => None,
+            Role::Helper => Some(&mut self.draft.helper),
+            Role::Advisor => Some(&mut self.draft.advisor),
         }
     }
 
@@ -143,19 +157,33 @@ impl ModelMenu {
         let query = self.query.trim().to_lowercase();
         self.visible.clear();
         self.view.rows.clear();
-        if self.role == Role::Helper
+        if self.role == Role::Advisor && (query.is_empty() || "off".contains(&query) || "끔".contains(&query)) {
+            self.visible.push(Row::Off);
+            self.view.rows.push(PickerRow { label: self.tr("Off", "끔").into(), ..PickerRow::default() });
+        }
+        if self.role != Role::Lead
             && (query.is_empty() || "automatic".contains(&query) || "자동".contains(&query))
         {
             self.visible.push(Row::Automatic);
-            self.view.rows.push(PickerRow {
-                label: self.tr("Automatic delegation", "자동 위임").into(),
-                ..PickerRow::default()
-            });
+            let label = if self.role == Role::Helper {
+                self.tr("Automatic delegation", "자동 위임")
+            } else {
+                self.tr("Automatic", "자동")
+            };
+            self.view.rows.push(PickerRow { label: label.into(), ..PickerRow::default() });
         }
         let active = match self.role {
             Role::Lead => Some(self.initial.model.as_str()),
             Role::Helper => self.initial.helper.as_ref().map(|h| h.model.as_str()),
+            Role::Advisor => self.initial.advisor.as_ref().map(|a| a.model.as_str()),
         };
+        // An advisor at another provider than the lead's reads this whole
+        // conversation there: the row says so (PLAN 1-3).
+        let lead_provider = self
+            .models
+            .iter()
+            .find(|entry| entry.choice.id.eq_ignore_ascii_case(&self.draft.model))
+            .map(|entry| entry.provider);
         let mut last_group = None;
         for (index, entry) in self.models.iter().enumerate() {
             let item = &entry.choice;
@@ -173,6 +201,12 @@ impl ModelMenu {
                 label.push_str(group);
                 last_group = Some(group);
             }
+            if self.role == Role::Advisor && lead_provider.is_some_and(|lead| lead != entry.provider) {
+                label.push_str(self.tr(
+                    "  ·  another provider — the conversation goes there too",
+                    "  ·  다른 공급자 · 대화가 그쪽으로도 갑니다",
+                ));
+            }
             self.view.rows.push(PickerRow {
                 label,
                 description: String::new(),
@@ -183,7 +217,10 @@ impl ModelMenu {
             .visible
             .iter()
             .position(|row| match row {
-                Row::Automatic => self.role_model().is_none(),
+                Row::Automatic if self.role == Role::Advisor => self
+                    .role_model()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(core_types::tool_names::ADVISOR_AUTO)),
+                Row::Off | Row::Automatic => self.role_model().is_none(),
                 Row::Model(i) => self
                     .role_model()
                     .is_some_and(|id| self.models[*i].choice.id.eq_ignore_ascii_case(id)),
@@ -203,28 +240,21 @@ impl ModelMenu {
                     .tr("No matching models", "일치하는 모델이 없습니다")
                     .into())
             }
+            Some(Row::Off) => self.draft.advisor = None,
+            Some(Row::Automatic) if self.role == Role::Advisor => {
+                choose(&mut self.draft.advisor, core_types::tool_names::ADVISOR_AUTO);
+            }
             Some(Row::Automatic) => self.draft.helper = None,
             Some(Row::Model(i)) => {
                 let item = &self.models[i].choice;
                 let model = match &item.pick {
-                    Pick::Takes => &item.id,
-                    Pick::LandsOn(actual) => actual,
+                    Pick::Takes => item.id.clone(),
+                    Pick::LandsOn(actual) => actual.clone(),
                     Pick::Refused => return Err(format!("{} · {}", item.id, item.description)),
                 };
-                match self.role {
-                    Role::Lead => {
-                        self.draft.model.clone_from(model);
-                    }
-                    Role::Helper => {
-                        if let Some(helper) = self.draft.helper.as_mut() {
-                            helper.model.clone_from(model);
-                        } else {
-                            self.draft.helper = Some(tools::HelperModel {
-                                model: model.clone(),
-                                effort: None,
-                            });
-                        }
-                    }
+                match self.role_choice() {
+                    None => self.draft.model = model,
+                    Some(slot) => choose(slot, &model),
                 }
             }
         }
@@ -242,8 +272,9 @@ impl ModelMenu {
                 .position(|e| *e == self.draft.effort)
                 .unwrap_or(0);
             self.draft.effort = levels[adjacent(i, levels.len(), forward)];
-        } else if let Some(helper) = self.draft.helper.as_mut() {
-            // A helper with no requested effort inherits the existing routing rule.
+        } else if let Some(helper) = self.role_choice().and_then(Option::as_mut) {
+            // A helper or advisor with no requested effort inherits the
+            // existing routing rule.
             let levels = api::EffortLevel::LADDER;
             let current = helper_level(helper.effort.as_deref())
                 .and_then(|level| levels.iter().position(|l| *l == level))
@@ -260,20 +291,16 @@ impl ModelMenu {
         } else {
             self.tr("this chat + new chats", "현재·새 대화 기본값")
         };
-        let role = if self.role == Role::Lead {
-            self.tr("Lead", "주 모델 (Lead)")
-        } else {
-            self.tr("Sidekick", "보조 모델 (Sidekick)")
+        let role = match self.role {
+            Role::Lead => self.tr("Lead", "주 모델 (Lead)"),
+            Role::Helper => self.tr("Sidekick", "보조 모델 (Sidekick)"),
+            Role::Advisor => self.tr("Advisor", "조언 모델 (Advisor)"),
         };
         self.view.title = format!("{role}  ·  {} {scope}", self.tr("Save:", "저장"));
-        let effort = if self.role == Role::Lead {
-            self.draft.effort.canonical()
-        } else {
-            self.draft
-                .helper
-                .as_ref()
-                .and_then(|h| helper_level(h.effort.as_deref()))
-                .map_or("auto", api::EffortLevel::label)
+        let effort = match self.role {
+            Role::Lead => self.draft.effort.canonical(),
+            Role::Helper => self.draft.helper.as_ref().and_then(|h| helper_level(h.effort.as_deref())).map_or("auto", api::EffortLevel::label),
+            Role::Advisor => self.draft.advisor.as_ref().and_then(|a| helper_level(a.effort.as_deref())).map_or("auto", api::EffortLevel::label),
         };
         let filter = if self.query.is_empty() && self.input_mode == InputMode::Search {
             self.tr("search…", "검색…")
@@ -297,6 +324,20 @@ impl ModelMenu {
             );
             return;
         };
+        if row == Row::Off {
+            self.view.preview.push(Line::from_text(self.tr(
+                "No advice: no request carries the Advisor tool.",
+                "조언 끔: 어떤 요청에도 Advisor 도구가 실리지 않습니다.",
+            )));
+            return;
+        }
+        if row == Row::Automatic && self.role == Role::Advisor {
+            self.view.preview.push(Line::from_text(self.tr(
+                "When advice is asked: the top model connected at the asking model's own provider.",
+                "조언을 부를 때, 부른 모델의 공급자에서 접속한 최상위 모델을 씁니다.",
+            )));
+            return;
+        }
         if row == Row::Automatic {
             self.view.preview.push(Line::from_text(self.tr(
                 "The existing router selects an eligible helper when work is delegated.",
@@ -337,6 +378,7 @@ impl ModelMenu {
                 .helper
                 .as_ref()
                 .and_then(|helper| helper_level(helper.effort.as_deref())),
+            Role::Advisor => self.draft.advisor.as_ref().and_then(|advisor| helper_level(advisor.effort.as_deref())),
         };
         if self.role == Role::Lead && self.draft.effort == Effort::Smart {
             self.view.preview.push(Line::from_text(Effort::Smart.description()));
@@ -405,7 +447,26 @@ impl ModelMenu {
                 self.refresh();
             }
             KeyCode::Tab | KeyCode::BackTab => {
-                if !self.helpers_available {
+                if !self.query.is_empty() {
+                    if let Err(reason) = self.take_row() {
+                        return Action::Note(reason);
+                    }
+                }
+                // Tab walks the three roles forward, Shift+Tab back. Where
+                // delegation is off it passes over the helper's, saying why,
+                // and the advisor's stays in reach (review t-147804, 13).
+                let back = key.code == KeyCode::BackTab;
+                let next = |role| match (role, back) {
+                    (Role::Lead, false) | (Role::Advisor, true) => Role::Helper,
+                    (Role::Helper, false) | (Role::Lead, true) => Role::Advisor,
+                    (Role::Advisor, false) | (Role::Helper, true) => Role::Lead,
+                };
+                let passed_over = next(self.role) == Role::Helper && !self.helpers_available;
+                self.role = if passed_over { next(Role::Helper) } else { next(self.role) };
+                self.query.clear();
+                self.input_mode = InputMode::Shortcuts;
+                self.filter();
+                if passed_over {
                     return Action::Note(
                         self.tr(
                             "Delegation is disabled for this session.",
@@ -414,19 +475,6 @@ impl ModelMenu {
                         .into(),
                     );
                 }
-                if !self.query.is_empty() {
-                    if let Err(reason) = self.take_row() {
-                        return Action::Note(reason);
-                    }
-                }
-                self.role = if self.role == Role::Lead {
-                    Role::Helper
-                } else {
-                    Role::Lead
-                };
-                self.query.clear();
-                self.input_mode = InputMode::Shortcuts;
-                self.filter();
             }
             KeyCode::Char('?') => {
                 self.details = !self.details;
@@ -486,10 +534,20 @@ impl ModelMenu {
                     || self.draft.effort != self.initial.effort || (explicit && self.role == Role::Lead);
                 self.draft.chose_helper = self.draft.helper != self.initial.helper
                     || (explicit && self.role == Role::Helper);
+                self.draft.chose_advisor = self.draft.advisor != self.initial.advisor
+                    || (explicit && self.role == Role::Advisor);
                 Action::Apply(self.draft.clone())
             }
             Err(reason) => Action::Note(reason),
         }
+    }
+}
+
+/// Put `model` in a role's choice, keeping the effort it asked for.
+fn choose(slot: &mut Option<tools::HelperModel>, model: &str) {
+    match slot.as_mut() {
+        Some(choice) => model.clone_into(&mut choice.model),
+        None => *slot = Some(tools::HelperModel { model: model.to_owned(), effort: None }),
     }
 }
 
@@ -535,6 +593,8 @@ mod tests {
             effort: Effort::High,
             helper: None,
             scope: SelectionScope::NewSessions,
+            chose_advisor: false,
+            advisor: None,
         };
         ModelMenu::new(
             vec![
@@ -641,9 +701,41 @@ mod tests {
         let _ = press(&mut m, KeyCode::Tab);
         type_query(&mut m, "second");
         let _ = press(&mut m, KeyCode::Tab);
+        let _ = press(&mut m, KeyCode::Tab);
         let Action::Apply(setup) = press(&mut m, KeyCode::Enter) else { panic!("expected helper") };
         assert!(!setup.chose_lead);
         assert!(setup.chose_helper);
+    }
+
+    /// The third role (v2 PR 5): off first and by default, then automatic,
+    /// then the models — one at another provider than the lead's says the
+    /// conversation goes there; choosing it leaves the lead and helper be.
+    #[test]
+    fn the_advisor_role_picks_off_automatic_or_a_model_and_touches_nothing_else() {
+        let mut m = menu(true);
+        let _ = press(&mut m, KeyCode::Tab);
+        let _ = press(&mut m, KeyCode::Tab);
+        assert!(m.view.title.starts_with(m.tr("Advisor", "조언 모델 (Advisor)")), "{}", m.view.title);
+        assert_eq!(m.view.rows[0].label, m.tr("Off", "끔"));
+        assert_eq!(m.view.selected, 0, "off is the default");
+        let other = m.tr("another provider", "다른 공급자");
+        let row = |m: &ModelMenu, id: &str| m.view.rows.iter().find(|row| row.label.starts_with(id)).expect(id).label.clone();
+        assert!(row(&m, "sample-42").contains(other), "{}", row(&m, "sample-42"));
+        assert!(!row(&m, "sample-a").contains(other), "the lead's own provider says nothing");
+        let _ = press(&mut m, KeyCode::Down);
+        let Action::Apply(setup) = press(&mut m, KeyCode::Enter) else { panic!("expected advisor") };
+        assert_eq!(setup.advisor.as_ref().map(|advisor| advisor.model.as_str()), Some("auto"));
+        assert!(setup.chose_advisor && !setup.chose_lead && !setup.chose_helper);
+        assert!(setup.summary().starts_with("Advisor auto auto"), "{}", setup.summary());
+
+        let mut m = menu(true);
+        let _ = press(&mut m, KeyCode::BackTab);
+        type_query(&mut m, "sample-42");
+        let _ = press(&mut m, KeyCode::Right);
+        let Action::Apply(setup) = press(&mut m, KeyCode::Enter) else { panic!("expected advisor") };
+        let advisor = setup.advisor.expect("a named advisor");
+        assert_eq!((advisor.model.as_str(), advisor.effort.as_deref()), ("sample-42", Some("low")));
+        assert_eq!(setup.model, "sample-a", "the lead stays");
     }
 
     #[test]
@@ -669,6 +761,22 @@ mod tests {
         assert!(m.view.rows.is_empty());
     }
 
+    /// Where delegation is off, Tab passes over the helper's role — saying
+    /// why, as it did — and the advisor's stays in reach, so an advisor set
+    /// for every session can be turned off here too (review t-147804, 13).
+    #[test]
+    fn without_delegation_tab_passes_over_the_helper_to_the_advisor() {
+        let mut m = menu(false);
+        assert!(matches!(press(&mut m, KeyCode::Tab), Action::Note(_)));
+        assert!(m.role == super::Role::Advisor, "Lead → Advisor");
+        assert!(matches!(press(&mut m, KeyCode::Tab), Action::Stay));
+        assert!(m.role == super::Role::Lead, "Advisor → Lead");
+        assert!(matches!(press(&mut m, KeyCode::BackTab), Action::Stay));
+        assert!(m.role == super::Role::Advisor, "back: Lead → Advisor");
+        assert!(matches!(press(&mut m, KeyCode::BackTab), Action::Note(_)));
+        assert!(m.role == super::Role::Lead, "back: Advisor → Lead, past the helper");
+    }
+
     #[test]
     fn unavailable_empty_and_cancelled_selections_never_apply() {
         let mut m = menu(false);
@@ -679,5 +787,10 @@ mod tests {
         assert!(m.view.rows.is_empty());
         assert!(matches!(press(&mut m, KeyCode::Enter), Action::Note(_)));
         assert!(matches!(press(&mut m, KeyCode::Esc), Action::Close));
+        // The advisor's role refuses what the lead's refuses.
+        let mut m = menu(true);
+        let _ = press(&mut m, KeyCode::BackTab);
+        type_query(&mut m, "third");
+        assert!(matches!(press(&mut m, KeyCode::Enter), Action::Note(_)));
     }
 }

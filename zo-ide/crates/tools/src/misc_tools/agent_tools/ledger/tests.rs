@@ -808,6 +808,42 @@ fn a_silence_is_told_once_and_a_new_one_after_the_worker_worked_again() {
     assert!(calls.lines().all(|call| !call.contains("--ack")), "a stop letter was acknowledged: {calls}");
 }
 
+/// Review t-147804 14: one silence has one stop, on the screen as to the main model — the one it
+/// was told; a later letter of the same silence changes neither — and a stop after the last
+/// continuation is dated by the rest it came at, not by the continuation's letter before it.
+#[cfg(unix)]
+#[test]
+fn the_screen_keeps_the_stop_the_main_model_was_told_dated_by_its_rest() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir().unwrap();
+    let client = fake_door(root.path(), "stalled", true);
+    let manifest = running_manifest(root.path());
+    let mut rx = super::super::register_agent_completion_channel();
+    super::super::mark_background_agent(manifest.agent_id.clone());
+    let mut heard = fresh_heard();
+    heed_stops(&client, &seat(), &manifest, &mut heard);
+    let told = stalled_told(&mut rx, &manifest.agent_id);
+    // A later letter of the same silence (the worker still rests since 2000).
+    std::fs::write(root.path().join("more"), "yes").unwrap();
+    heed_stops(&client, &seat(), &manifest, &mut heard);
+    let told_again = stalled_told(&mut rx, &manifest.agent_id);
+    let stored = stored_manifest(&manifest);
+    // A last continuation that went in (its letter at 1500), and the rest after it (1600).
+    let resumed_root = tempfile::tempdir().unwrap();
+    std::fs::write(resumed_root.path().join("rest"), "1600").unwrap();
+    let resumed_client = fake_door(resumed_root.path(), "resumed_in", true);
+    let resumed = running_manifest(resumed_root.path());
+    heed_stops(&resumed_client, &seat(), &resumed, &mut fresh_heard());
+    let resumed_stored = stored_manifest(&resumed);
+    super::super::clear_agent_completion_channel_for_tests();
+    super::super::clear_background_agent(&manifest.agent_id);
+    assert_eq!(told.len(), 1, "{told:#?}");
+    assert!(told[0].starts_with("went quiet without reporting"), "{told:#?}");
+    assert!(told_again.is_empty(), "{told_again:#?}");
+    assert_eq!(stored["ledgerStop"], json!({"kind":"went_quiet","atMs":1007}), "the stop it was told: {stored}");
+    assert_eq!(resumed_stored["ledgerStop"], json!({"kind":"resume_ceiling","atMs":1600}), "{resumed_stored}");
+}
+
 /// t-146950: a main model blocked on the `Agent` call cannot read a notice, so none is told
 /// while it waits; the manifest has the stop for the screen at once, and the stop is told
 /// once the call is in the background.

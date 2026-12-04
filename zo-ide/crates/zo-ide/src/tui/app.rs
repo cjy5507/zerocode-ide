@@ -714,6 +714,9 @@ struct Ui {
     picker: Option<Box<ModelMenu>>,
     recent_models: Vec<String>,
     helper_model: Option<tools::HelperModel>,
+    /// The session's advisor model (`advisorModel`), kept here because the
+    /// session is away while a turn runs and an `Advisor` row names it then.
+    advisor_model: Option<tools::HelperModel>,
     selection_scope: SelectionScope,
     helpers_available: bool,
     /// 떠 있는 `/resume` 화면 — codex `resume_picker.rs` 를 옮긴 것
@@ -1226,6 +1229,10 @@ struct TurnTally {
     overflow_interrupted: usize,
     open_len: usize,
     open: [Option<OpenOutcome>; MAX_OPEN_OUTCOMES],
+    /// The roles other than the session's model that worked this turn, each
+    /// with its model (`sidekick claude-sonnet-5`), in the order they first
+    /// finished (v2 PR 3).
+    roles: Vec<String>,
 }
 
 impl TurnTally {
@@ -1338,6 +1345,7 @@ fn turn_separator(
     if agent_count > 0 {
         parts.push(format!("agents {agent_count}"));
     }
+    parts.extend(tally.roles.iter().cloned());
     let width = super::style::current().reading_width(width);
     turn_outcome_line(width, end_kind, tally, parts, actions, full_view_checks)
 }
@@ -1531,7 +1539,8 @@ fn ledger_helper_line(progress: &SubagentProgress) -> String {
         .model
         .as_deref()
         .map(crate::util::ansi::sanitize_inline);
-    super::strings::ledger_helper(&label, model.as_deref(), progress.elapsed)
+    let stop = progress.ledger_stop.as_ref().map(|(kind, ago)| super::strings::ledger_stop(kind, *ago));
+    super::strings::ledger_helper(&label, model.as_deref(), progress.elapsed, stop.as_deref())
 }
 
 /// One helper's line under `Working`: `label · activity · elapsed`, then the
@@ -2240,9 +2249,22 @@ impl Ui {
                 Some((row.tool_call_id.clone()?, row.report.as_ref()?.display().to_string()))
             })
             .collect();
+        // The helpers that run on the helper model the person chose, as each
+        // one's own record says: their calls say `sidekick` with that model
+        // and effort (v2 PR 3; review t-147804, 11).
+        let sidekicks: Vec<(String, super::tools::Sidekick)> = helpers()
+            .filter(|row| row.sidekick)
+            .filter_map(|row| {
+                Some((row.tool_call_id.clone()?, super::tools::Sidekick {
+                    model: row.model.clone()?,
+                    effort: row.effort.clone(),
+                }))
+            })
+            .collect();
         if let Some(cell) = self.tool_cell.as_mut() {
             cell.set_spawn_progress(&rows);
             cell.set_spawn_reports(&reports);
+            cell.set_spawn_sidekicks(&sidekicks);
         }
     }
 
@@ -3781,6 +3803,8 @@ impl Ui {
             effort: Effort::from_token(&self.effort).unwrap_or(crate::session::plain_session::DEFAULT_EFFORT),
             helper: self.helper_model.clone(),
             scope: self.selection_scope,
+            chose_advisor: false,
+            advisor: self.advisor_model.clone(),
         };
         self.picker = Some(Box::new(ModelMenu::new(models, setup, &self.recent_models, self.helpers_available, self.width())));
     }
@@ -4896,6 +4920,7 @@ impl Ui {
         if let KeyOutcome::Chosen(setup) = self.picker_key(key) {
             self.show_choice(&setup.model, setup.effort);
             self.helper_model.clone_from(&setup.helper);
+            self.advisor_model.clone_from(&setup.advisor);
             self.selection_scope = setup.scope;
             self.deferred.push(Deferred::Choice(setup));
         }
@@ -5387,7 +5412,16 @@ impl Ui {
                     // Its result belongs to this occurrence, in its original queue position.
                     self.committed_tool_calls.remove(&tool_call_id.0);
                 }
-                let kind = ToolKind::from_preview(&preview, &summary);
+                let mut kind = ToolKind::from_preview(&preview, &summary);
+                // The advisor by its word and its model while it reads (v2 PR 5).
+                // One chosen mid-turn applies after the turn: until then the
+                // call runs on another, and names the one that answered when
+                // it does (review t-147804, 11).
+                if let ToolKind::Advisor { model } = &mut kind {
+                    let changing = self.deferred.iter().any(|work| matches!(work, Deferred::Choice(setup) if setup.chose_advisor));
+                    *model = self.advisor_model.as_ref().filter(|_| !changing)
+                        .map(|choice| super::strings::model_with_effort(&choice.model, choice.effort.as_deref()));
+                }
                 let presentation = preview.presentation();
                 let activity = super::activity::Activity::from_preview(&name, &preview);
                 let result_name = kind.result_formatter_name(&name).to_string();
@@ -5456,13 +5490,6 @@ impl Ui {
                     return;
                 }
                 self.words_newest = None;
-                if !is_error
-                    && announced
-                        .as_ref()
-                        .is_some_and(|pending| matches!(&pending.kind, ToolKind::Spawn { .. }))
-                {
-                    self.turn_agent_count = self.turn_agent_count.saturating_add(1);
-                }
                 let body = match announced.as_ref() {
                     Some(pending) => format_indirected_tool_result(
                         &pending.name,
@@ -5476,6 +5503,43 @@ impl Ui {
                 // 살아 있으므로 여기 없어도 사람이 못 보는 것이 아니다 —
                 // 반대로 접혀서 못 보게 되는 것이 바로 이 `body` 다.
                 let raw = super::tools::body_text(&body);
+                if !is_error
+                    && announced
+                        .as_ref()
+                        .is_some_and(|pending| matches!(&pending.kind, ToolKind::Spawn { .. }))
+                {
+                    self.turn_agent_count = self.turn_agent_count.saturating_add(1);
+                    // Who implemented, for the line the turn ends on: as the
+                    // result names it, else as the helper's live row did — a
+                    // helper done before its first row has only the result
+                    // (review t-147804, 11).
+                    let named = runtime::message_stream::anthropic::tools::sidekick_named_in(&raw)
+                        .map(|(model, _)| model.to_string())
+                        .or_else(|| {
+                            self.tool_cell
+                                .as_ref()
+                                .and_then(|cell| cell.spawn_sidekick(&tool_call_id.0))
+                                .map(|sidekick| sidekick.model.clone())
+                        });
+                    if let Some(model) = named {
+                        let role = format!("{} {model}", super::strings::ROLE_SIDEKICK);
+                        if !self.turn_tally.roles.contains(&role) {
+                            self.turn_tally.roles.push(role);
+                        }
+                    }
+                }
+                // Who advised, for the same line: the one that answered, as
+                // its result names it (review t-147804, 11).
+                if let Some(model) = announced
+                    .as_ref()
+                    .filter(|pending| !is_error && matches!(&pending.kind, ToolKind::Advisor { .. }))
+                    .and_then(|_| runtime::message_stream::anthropic::tools::advisor_named_in(&raw))
+                {
+                    let role = format!("{} {model}", super::strings::ROLE_ADVISOR);
+                    if !self.turn_tally.roles.contains(&role) {
+                        self.turn_tally.roles.push(role);
+                    }
+                }
                 let verdict = ToolOutcomeKind::from_body(is_error, &body, &raw);
                 self.record_transcript(ReplayItem::ToolCall {
                     name: announced
@@ -6277,6 +6341,7 @@ impl App {
                 picker: None,
                 recent_models: Vec::new(),
                 helper_model: session.helper_model(),
+                advisor_model: session.advisor_model(),
                 selection_scope: session.selection_scope,
                 helpers_available: session.helpers_available(),
                 sessions: None,
@@ -7772,6 +7837,7 @@ impl App {
         }
         self.ui.permission_mode = self.session().permission_mode;
         self.ui.helper_model = self.session().helper_model();
+        self.ui.advisor_model = self.session().advisor_model();
         self.ui.selection_scope = self.session().selection_scope;
         self.ui.helpers_available = self.session().helpers_available();
     }
@@ -8732,6 +8798,7 @@ fn test_ui() -> Ui {
         picker: None,
         recent_models: Vec::new(),
         helper_model: None,
+        advisor_model: None,
         selection_scope: SelectionScope::NewSessions,
         helpers_available: true,
         sessions: None,
@@ -8900,6 +8967,7 @@ mod tests {
             tool_call_id: Some("workflow-1".to_string()),
             label: label.to_string(),
             model: None,
+            effort: None,
             activity: activity.to_string(),
             recent_tools: vec![activity.to_string()],
             tool_calls,
@@ -8913,6 +8981,8 @@ mod tests {
             in_tool: false,
             report: None,
             ledger: false,
+            ledger_stop: None,
+            sidekick: false,
         }
     }
 
@@ -11791,6 +11861,7 @@ mod tests {
                 tool_call_id: None,
                 label: "verify TUI channel".to_string(),
                 model: Some("gpt-5.6-sol".to_string()),
+                effort: None,
                 activity: "working".to_string(),
                 recent_tools: Vec::new(),
                 tool_calls: 0,
@@ -11804,6 +11875,8 @@ mod tests {
                 in_tool: false,
                 report: None,
                 ledger: false,
+                ledger_stop: None,
+                sidekick: false,
             }]})
             .expect("roster change");
 
@@ -12985,6 +13058,17 @@ mod tests {
         assert_eq!(agent_turn.plain(), "✓ Done in 30s · agents 2");
     }
 
+    /// A turn whose delegated work ran on the helper model the person chose
+    /// ends on a row that names the role and its model (v2 PR 3).
+    #[test]
+    fn a_turn_the_sidekick_worked_in_names_it_on_the_row_it_ends_on() {
+        use super::{turn_separator, TurnEndKind, TurnTally};
+
+        let tally = TurnTally { roles: vec!["sidekick sample/helper".to_string()], ..TurnTally::default() };
+        let row = turn_separator(80, 18, 1, TurnEndKind::Completed, &tally, &[], Some(&[]));
+        assert_eq!(row.plain(), "✓ Done in 18s · agents 1 · sidekick sample/helper");
+    }
+
     /// The marks look ends a work turn on a line, not a rule.
     #[test]
     fn the_marks_look_ends_a_work_turn_with_done_in() {
@@ -13537,6 +13621,127 @@ mod tests {
         assert_eq!(ui.turn_agent_count, 1);
     }
 
+    /// An `Advisor` call carries the session's advisor model from the moment
+    /// it starts, and a turn it advised in ends on a row that says who
+    /// advised (v2 PR 5); a refused call names no one.
+    #[test]
+    fn a_turn_the_advisor_answered_in_names_it_on_the_row_it_ends_on() {
+        let mut ui = test_ui();
+        ui.advisor_model = Some(tools::HelperModel { model: "sample/top".to_string(), effort: Some("high".to_string()) });
+        let ids = BlockIdGen::default();
+        for (call_id, is_error) in [("advice-refused", true), ("advice", false)] {
+            let preview = preview_tool_input("Advisor", &json!({}));
+            let summary = preview_summary(&preview);
+            ui.block(RenderBlock::ToolCall {
+                id: ids.next(),
+                tool_call_id: ToolCallId(call_id.to_string()),
+                name: "Advisor".to_string(),
+                summary,
+                preview,
+                input_print: None,
+                status: ToolCallStatus::Running,
+            });
+            let raw = r#"{"advisor":{"model":"sample/top","effort":"high"},"advice":"Looks right."}"#;
+            ui.block(RenderBlock::ToolResult {
+                id: ids.next(),
+                tool_call_id: ToolCallId(call_id.to_string()),
+                is_error,
+                body: format_tool_result_from_raw("Advisor", if is_error { "advice refused" } else { raw }, is_error),
+            });
+        }
+
+        assert_eq!(ui.turn_tally.roles, vec!["advisor sample/top high".to_string()]);
+    }
+
+    /// The advisor a row and the turn's line name is the one that answered,
+    /// as its result says — `auto` turned into a model — and a call made
+    /// while an advisor chosen mid-turn waits for the turn to end names none
+    /// until it answers (review t-147804, 11).
+    #[test]
+    fn the_advisor_named_is_the_one_that_answered() {
+        let mut ui = test_ui();
+        ui.advisor_model = Some(tools::HelperModel { model: "auto".to_string(), effort: Some("max".to_string()) });
+        let ids = BlockIdGen::default();
+        let announce = |ui: &mut super::Ui, call_id: &str| {
+            let preview = preview_tool_input("Advisor", &json!({}));
+            let summary = preview_summary(&preview);
+            ui.block(RenderBlock::ToolCall {
+                id: ids.next(),
+                tool_call_id: ToolCallId(call_id.to_string()),
+                name: "Advisor".to_string(),
+                summary,
+                preview,
+                input_print: None,
+                status: ToolCallStatus::Running,
+            });
+        };
+        announce(&mut ui, "advice");
+        let raw = r#"{"advisor":{"model":"sample/top","effort":"max"},"advice":"Looks right."}"#;
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("advice".to_string()),
+            is_error: false,
+            body: format_tool_result_from_raw("Advisor", raw, false),
+        });
+        assert_eq!(ui.turn_tally.roles, vec!["advisor sample/top max".to_string()]);
+        ui.flush_tool_cell();
+        let history: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
+        assert!(history.iter().any(|row| row.contains("Advisor(sample/top max)")), "{history:#?}");
+
+        ui.deferred.push(super::Deferred::Choice(crate::session::model_setup::ModelSetup {
+            chose_lead: false,
+            chose_helper: false,
+            model: ui.model.clone(),
+            effort: crate::session::plain_session::DEFAULT_EFFORT,
+            helper: None,
+            scope: ui.selection_scope,
+            chose_advisor: true,
+            advisor: Some(tools::HelperModel { model: "sample/other".to_string(), effort: None }),
+        }));
+        ui.advisor_model = Some(tools::HelperModel { model: "sample/other".to_string(), effort: None });
+        announce(&mut ui, "advice-2");
+        assert!(
+            matches!(ui.tools.get("advice-2").map(|pending| &pending.kind), Some(super::ToolKind::Advisor { model: None })),
+            "the call runs on the advisor the turn began with"
+        );
+    }
+
+    /// The sidekick is what the helper's own record says, not a model name
+    /// that matches: with the lead and the helper on one model, a reviewer on
+    /// that model is no sidekick; and a helper that finished before any row
+    /// of it came is named from its result (review t-147804, 11).
+    #[test]
+    fn the_sidekick_is_the_helpers_own_record_not_a_matching_model() {
+        let mut ui = test_ui();
+        ui.helper_model = Some(tools::HelperModel { model: "sample/one".to_string(), effort: None });
+        let ids = BlockIdGen::default();
+        announce_agent(&mut ui, &ids, "toolu_review", "review the change");
+        let mut reviewer = running_helper("agent-review", "review the change", "Read · src/lib.rs", 1, 3);
+        reviewer.tool_call_id = Some("toolu_review".to_string());
+        reviewer.model = Some("sample/one".to_string());
+        ui.set_subagent_progress(vec![reviewer]);
+        assert!(
+            ui.tool_cell.as_ref().and_then(|cell| cell.spawn_sidekick("toolu_review")).is_none(),
+            "the same model, on a road of its own"
+        );
+
+        announce_agent(&mut ui, &ids, "toolu_quick", "implement the rule");
+        let finished = json!({
+            "status": "completed",
+            "subagentType": "general-purpose",
+            "result": "Done.",
+            "sidekick": {"model": "sample/one", "effort": "low"},
+        })
+        .to_string();
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("toolu_quick".to_string()),
+            is_error: false,
+            body: format_tool_result_from_raw("Agent", &finished, false),
+        });
+        assert_eq!(ui.turn_tally.roles, vec!["sidekick sample/one".to_string()]);
+    }
+
     /// A read and a delegation announced in one batch must both survive: the
     /// viewport has one live slot, and whichever took it used to close the
     /// other as failed. The delegation keeps the slot because its helper runs
@@ -13730,6 +13935,30 @@ mod tests {
         assert!(
             details.iter().any(|row| row.starts_with("read the lexer · 3 tool uses · 40s")),
             "the helper of this process keeps its row: {details:#?}"
+        );
+    }
+
+    /// A ledger worker that stopped — went quiet, a failed turn, its window's
+    /// last automatic resume — looked like one at work (t-146919: six of
+    /// seven lost workers had stopped before their tabs closed). Its row
+    /// says the last stop the ledger recorded and how long ago, beside the
+    /// rest, in the same words and colour.
+    #[test]
+    fn a_stopped_ledger_workers_row_says_how_and_since_when() {
+        let mut ui = test_ui();
+        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(95)));
+        let mut ledger = running_helper("agent-ledger", "survey the parser", "working", 0, 95);
+        ledger.model = Some("claude-opus-5-5".to_string());
+        ledger.ledger = true;
+        ledger.ledger_stop = Some(("went_quiet".to_string(), Duration::from_secs(180)));
+        ui.set_subagent_progress(vec![ledger]);
+
+        let details = &ui.status.as_ref().expect("working status").details;
+        assert!(
+            details
+                .iter()
+                .any(|row| row == "survey the parser · went quiet 3m 00s ago · claude-opus-5-5 · 1m 35s · running in its own tab"),
+            "{details:#?}"
         );
     }
 

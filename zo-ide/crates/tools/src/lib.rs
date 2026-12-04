@@ -209,6 +209,7 @@ pub use misc_tools::{
     agent_worker_is_live, background_completion_matches_session, clear_background_agent,
     background_agent_ids_snapshot, execute_config, execute_enter_plan_mode,
     execute_exit_plan_mode, forget_plan_mode_put_backs, is_background_agent,
+    runs_on_the_helper_model,
     reconcile_dead_agent_worker,
     mark_background_agent,
     background_task_completion, notify_background_task_completion, notify_remote,
@@ -227,7 +228,7 @@ pub use misc_tools::push_notification::{
     PushSurface, PUSH_NOTIFICATION_TOOL,
 };
 pub use registry::{
-    deferred_tool_manifest_section, deferred_tool_manifest_section_for, harness_tool_set, ledger_reachable, mvp_tool_specs, GlobalToolRegistry, RuntimeToolDefinition,
+    deferred_tool_manifest_section, deferred_tool_manifest_section_for, harness_tool_set, ledger_reachable, mvp_tool_specs, prompt_names_advisor, GlobalToolRegistry, RuntimeToolDefinition,
     ToggleableTool, ToggleableToolSource, ToolManifestEntry, ToolOffer, ToolReach, ToolRegistry, ToolSource,
     ToolSpec,
 };

@@ -238,6 +238,10 @@ pub struct ForkSource {
     /// retargets included, which the stored sidecar beside the transcript
     /// does not carry.
     pub system_prompt: Vec<String>,
+    /// The tool definitions the session's requests carry — what an
+    /// `Advisor` call hands the advisor model with the conversation, so it
+    /// can read the calls in it (v2 PR 4). A fork does not read them.
+    pub tools: Vec<api::ToolDefinition>,
 }
 
 /// The target, coordinates and mark numbering of a staged Computer picture,
@@ -367,6 +371,23 @@ pub struct ToolContext {
     /// concurrent-dispatch closure — without requiring a runtime rebuild.
     /// `None` (the default) leaves every delegated path unchanged.
     helper_model: Arc<Mutex<Option<HelperModel>>>,
+    /// The advisor model the person chose (`advisorModel`: a model id or
+    /// `auto`, and an optional effort) — what an `Advisor` call reads when it
+    /// runs, so a change under a session reaches its next call. `None` (the
+    /// default): advice is off.
+    advisor_model: Arc<Mutex<Option<HelperModel>>>,
+    /// The person's `advisorMaxCallsPerTurn`: past it an `Advisor` call is
+    /// told so and the turn goes on. `None` (the default): no limit.
+    advisor_max_calls_per_turn: Arc<Mutex<Option<u32>>>,
+    /// The `Advisor` calls run on the conversation as one batch read it: its
+    /// length in messages, and how many have run on it
+    /// ([`Self::next_advisor_call_on`]).
+    advisor_batch: Arc<Mutex<(usize, usize)>>,
+    /// Whether this session was built with an advisor model, so its prompt
+    /// names `Advisor` and its registry offers it (`ToolSearch`, the tools a
+    /// request lists). Decided once when the session is built, like the prompt
+    /// it agrees with; `false` (the default) offers nothing new.
+    advisor_offered: Arc<std::sync::atomic::AtomicBool>,
     /// Where this context's own client for a model was built to send, when
     /// the one who built it said so: a helper's executor does, of the model
     /// the helper runs on ([`Self::hold_active_model_home`]). The foreground
@@ -792,6 +813,10 @@ impl ToolContext {
             user_question_channel: Arc::new(Mutex::new(None)),
             active_model: Arc::new(Mutex::new(None)),
             helper_model: Arc::new(Mutex::new(None)),
+            advisor_model: Arc::new(Mutex::new(None)),
+            advisor_max_calls_per_turn: Arc::new(Mutex::new(None)),
+            advisor_batch: Arc::default(),
+            advisor_offered: Arc::default(),
             active_model_home: Arc::new(Mutex::new(None)),
             active_model_pinned: Arc::new(Mutex::new(false)),
             session_id: Arc::new(Mutex::new(None)),
@@ -1211,6 +1236,67 @@ impl ToolContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Set (or clear) the advisor model an `Advisor` call runs on. A blank
+    /// model clears it.
+    pub fn set_advisor_model(&self, choice: Option<HelperModel>) {
+        let choice = choice.filter(|choice| !choice.model.trim().is_empty());
+        *self
+            .advisor_model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = choice;
+    }
+
+    /// The advisor model an `Advisor` call runs on now, if any.
+    #[must_use]
+    pub fn advisor_model(&self) -> Option<HelperModel> {
+        self.advisor_model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Set (or clear) the limit of `Advisor` calls in one turn.
+    pub fn set_advisor_max_calls_per_turn(&self, limit: Option<u32>) {
+        *self
+            .advisor_max_calls_per_turn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = limit;
+    }
+
+    /// The limit of `Advisor` calls in one turn, if the person set one.
+    #[must_use]
+    pub fn advisor_max_calls_per_turn(&self) -> Option<u32> {
+        *self
+            .advisor_max_calls_per_turn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Count one more `Advisor` call on the conversation as it stood at
+    /// `snapshot` messages, and say which this one is, from 1. The calls of
+    /// one batch all read the conversation as the batch began, so they are
+    /// told apart by the order they run in (review t-147804, 7).
+    pub fn next_advisor_call_on(&self, snapshot: usize) -> usize {
+        let mut batch = self.advisor_batch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if batch.0 != snapshot {
+            *batch = (snapshot, 0);
+        }
+        batch.1 += 1;
+        batch.1
+    }
+
+    /// Say whether this session was built with an advisor model
+    /// ([`Self::advisor_offered`]).
+    pub fn set_advisor_offered(&self, offered: bool) {
+        self.advisor_offered.store(offered, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the session offers `Advisor` — set once when it is built.
+    #[must_use]
+    pub fn advisor_offered(&self) -> bool {
+        self.advisor_offered.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Replace the foreground session id used to stamp spawned agent manifests.

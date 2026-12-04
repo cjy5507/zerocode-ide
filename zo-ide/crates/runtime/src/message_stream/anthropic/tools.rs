@@ -315,6 +315,8 @@ pub fn format_tool_result(name: &str, output: &Value, is_error: bool) -> ToolRes
             format_delegation_result(name, output)
                 .unwrap_or_else(|| format_generic_result(name, output))
         }
+        "Advisor" => advisor_text(output)
+            .map_or_else(|| format_generic_result(name, output), |text| format_generic_text_result(name, &text)),
         _ => format_generic_result(name, output),
     }
 }
@@ -369,7 +371,7 @@ fn format_delegation_result(name: &str, value: &Value) -> Option<ToolResultBody>
             .unwrap_or_default();
         return Some(ToolResultBody::Generic {
             name: name.to_string(),
-            content: format!("{kind} started{on} · {DETACHED_SPAWN_RECEIPT}"),
+            content: format!("{kind} started{on} · {DETACHED_SPAWN_RECEIPT}{}", sidekick_line(value).unwrap_or_default()),
             truncated: false,
         });
     }
@@ -391,9 +393,50 @@ fn format_delegation_result(name: &str, value: &Value) -> Option<ToolResultBody>
         .unwrap_or_else(|| format!("{kind} {status}"));
     Some(ToolResultBody::Generic {
         name: name.to_string(),
-        content: report,
+        content: format!("{report}{}", sidekick_line(value).unwrap_or_default()),
         truncated: false,
     })
+}
+
+/// What opens the line a delegation result ends on where its helper ran on
+/// the person's helper model.
+const SIDEKICK_LINE: &str = "\nsidekick ";
+
+/// Who implemented, where the call ran on the person's helper model
+/// (`sidekick`, v2 PR 3): the last line of its result, started or finished,
+/// for a reader with no row that names it — the headless stream.
+fn sidekick_line(value: &Value) -> Option<String> {
+    let sidekick = value.get("sidekick")?;
+    let model = extract_str(sidekick, "model")?;
+    Some(match extract_str(sidekick, "effort") {
+        Some(effort) => format!("{SIDEKICK_LINE}{model} {effort}"),
+        None => format!("{SIDEKICK_LINE}{model}"),
+    })
+}
+
+/// The helper model and effort a delegation result's text names on its last
+/// line (`format_delegation_result`), for a reader that has only that text —
+/// the window, whose live row of the helper may never have come (review
+/// t-147804, 11).
+#[must_use]
+pub fn sidekick_named_in(text: &str) -> Option<(&str, Option<&str>)> {
+    let (_, named) = text.rsplit_once(SIDEKICK_LINE)?;
+    if named.contains('\n') {
+        return None;
+    }
+    Some(match named.split_once(' ') {
+        Some((model, effort)) => (model, Some(effort)),
+        None => (named, None),
+    })
+}
+
+/// The model and effort that answered, as an `Advisor` result's first line
+/// names it (`advisor_text`) — what `auto` became — for a reader that has
+/// only the text (review t-147804, 11).
+#[must_use]
+pub fn advisor_named_in(text: &str) -> Option<&str> {
+    let first = text.lines().next()?;
+    first.split_once(" · ").map_or(first, |(who, _)| who).strip_prefix("advisor ")
 }
 
 /// Parse a `TodoWrite` result into a typed checklist body so the TUI renders
@@ -526,6 +569,21 @@ fn format_error_text_result(name: &str, text: &str) -> ToolResultBody {
     } else {
         ToolResultBody::Text { content, truncated }
     }
+}
+
+/// An `Advisor` result (`{advisor, inputTokens, outputTokens, advice}`) as a
+/// reader wants it (v2 PR 5): who advised and what it read and wrote on one
+/// line — the model an `auto` choice became included, which a headless
+/// stream carries too — then the advice, not the envelope cut at its cap.
+fn advisor_text(output: &Value) -> Option<String> {
+    let advice = output.get("advice")?.as_str()?;
+    let advisor = |key: &str| output.get("advisor").and_then(|advisor| advisor.get(key)).and_then(Value::as_str);
+    let who = ["advisor"].into_iter().chain(advisor("model")).chain(advisor("effort")).collect::<Vec<_>>().join(" ");
+    let tokens = match (output.get("inputTokens").and_then(Value::as_u64), output.get("outputTokens").and_then(Value::as_u64)) {
+        (Some(read), Some(wrote)) => format!(" · {read} in · {wrote} out"),
+        _ => String::new(),
+    };
+    Some(format!("{who}{tokens}\n\n{advice}"))
 }
 
 fn format_generic_text_result(name: &str, raw: &str) -> ToolResultBody {
@@ -1685,6 +1743,16 @@ mod tests {
     }
 
     #[test]
+    fn an_advisor_result_reads_as_its_advice() {
+        let raw = r#"{"advisor":{"model":"sample/top","effort":"high"},"inputTokens":10,"outputTokens":2,"advice":"Check the leap year rule first."}"#;
+        assert!(matches!(
+            format_tool_result_from_raw("Advisor", raw, false),
+            ToolResultBody::Generic { ref content, .. }
+                if content == "advisor sample/top high · 10 in · 2 out\n\nCheck the leap year rule first."
+        ));
+    }
+
+    #[test]
     fn format_tool_result_from_raw_preserves_plain_error_shape() {
         let body = format_tool_result_from_raw("Bash", "plain failure", true);
         assert!(matches!(
@@ -1694,6 +1762,43 @@ mod tests {
                 truncated: false
             } if content == "plain failure"
         ));
+    }
+
+    #[test]
+    fn a_delegation_on_the_helper_model_ends_with_who_implemented() {
+        let on_helper = r#"{"status":"completed","subagentType":"general-purpose","result":"Done.","sidekick":{"model":"sample/helper","effort":"low"}}"#;
+        assert!(matches!(
+            format_tool_result_from_raw("Agent", on_helper, false),
+            ToolResultBody::Generic { ref content, .. } if content == "Done.\nsidekick sample/helper low"
+        ));
+        let elsewhere = r#"{"status":"completed","subagentType":"general-purpose","result":"Done."}"#;
+        assert!(matches!(
+            format_tool_result_from_raw("Agent", elsewhere, false),
+            ToolResultBody::Generic { ref content, .. } if content == "Done."
+        ));
+    }
+
+    /// Who implemented and who advised read back from the text a result is
+    /// formatted to — for a reader that has only that text, the window —
+    /// and a helper started in the background names its sidekick at once
+    /// (review t-147804, 11).
+    #[test]
+    fn the_roles_a_result_names_read_back_from_its_text() {
+        let text = |name: &str, raw: &str| match format_tool_result_from_raw(name, raw, false) {
+            ToolResultBody::Generic { content, .. } => content,
+            other => panic!("{other:?}"),
+        };
+        let done = text("Agent", r#"{"status":"completed","subagentType":"worker","result":"Done.","sidekick":{"model":"sample/helper","effort":"low"}}"#);
+        assert_eq!(sidekick_named_in(&done), Some(("sample/helper", Some("low"))));
+        let started = text("Agent", r#"{"status":"running","subagentType":"worker","sidekick":{"model":"sample/helper"}}"#);
+        assert_eq!(sidekick_named_in(&started), Some(("sample/helper", None)), "{started}");
+        let elsewhere = text("Agent", r#"{"status":"running","subagentType":"worker"}"#);
+        assert_eq!(sidekick_named_in(&elsewhere), None);
+        assert!(elsewhere.ends_with(DETACHED_SPAWN_RECEIPT), "a session without one reads as before: {elsewhere}");
+
+        let advised = text("Advisor", r#"{"advisor":{"model":"sample/top","effort":"max"},"inputTokens":10,"outputTokens":2,"advice":"Fine."}"#);
+        assert_eq!(advisor_named_in(&advised), Some("sample/top max"));
+        assert_eq!(advisor_named_in("The advisor model is not among the models connected now."), None);
     }
 
     #[test]

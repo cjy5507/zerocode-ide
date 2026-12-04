@@ -735,6 +735,63 @@ fn opening_selection(sources: &SelectionSources<'_>) -> OpeningSelection {
     }
 }
 
+/// The helper and advisor models a conversation opens on. A reopened one has
+/// its own, like its model — none where its record names none, so advice
+/// turned off for this chat only stays off, and a default saved since is not
+/// this conversation's. A new one takes the saved defaults — the advisor as
+/// its launch says ([`LaunchAdvice`]). A `child` — a teammate or a helper
+/// session — runs on what its parent gave it, so it takes neither.
+fn opening_roles(
+    child: bool,
+    resumed: bool,
+    recorded: Option<&crate::resume::SessionSelection>,
+    preferences: &crate::preferences::Preferences,
+    launch: &LaunchAdvice,
+) -> (Option<tools::HelperModel>, Option<tools::HelperModel>) {
+    if child {
+        (None, None)
+    } else if resumed {
+        recorded.map_or((None, None), |record| (record.helper.clone(), record.advisor.clone()))
+    } else {
+        let advisor = launch
+            .settings
+            .clone()
+            .or_else(|| if launch.unattended { None } else { preferences.advisor_model.clone() });
+        (preferences.helper_model.clone(), advisor)
+    }
+}
+
+/// The roles a runtime rebuilt for another model keeps from the one it
+/// replaces: the helper, and advice — its model, whether the prompt offered
+/// it, and the person's limit per turn (review t-147804, 7).
+fn carry_roles(from: &tools::ToolContext, to: &tools::ToolContext) {
+    to.set_helper_model(from.helper_model());
+    to.set_advisor_model(from.advisor_model());
+    to.set_advisor_offered(from.advisor_offered());
+    to.set_advisor_max_calls_per_turn(from.advisor_max_calls_per_turn());
+}
+
+/// What a launch says of advice for a new conversation (review t-147804, 3):
+/// the `advisorModel` of the run's own `--settings` file — that key alone, for
+/// that run alone — and whether nobody chose the saved default for this run:
+/// one nobody attends (`headless`), or a ledger worker
+/// ([`crate::line_cli::WORKER_VAR`]). Advice there costs and sends the
+/// conversation to another model with nobody watching.
+#[derive(Debug, Default)]
+struct LaunchAdvice {
+    settings: Option<tools::HelperModel>,
+    unattended: bool,
+}
+
+impl LaunchAdvice {
+    fn read(headless: bool, settings_file: Option<&Path>, ledger_worker: bool) -> Self {
+        Self {
+            settings: settings_file.and_then(|file| crate::preferences::load_from_path(file).advisor_model),
+            unattended: headless || ledger_worker,
+        }
+    }
+}
+
 /// A conversation's preferences record of what it runs on: its model when one
 /// is pinned (a router-chosen session records none), and its effort.
 fn selection_record(
@@ -938,18 +995,21 @@ impl PlainSession {
         } else {
             SelectionScope::NewSessions
         };
-        // The helper model a reopened conversation had is its own, like its
-        // model; a new one opens on the saved default. A teammate or a helper
-        // session runs on what its parent gave it, so it takes none.
-        let helper = if options.parent_registry.is_some() || options.teammate_harness.is_some() {
-            None
-        } else if resumed {
-            recorded_selection.as_ref().and_then(|record| record.helper.clone())
-        } else {
-            persisted_preferences.helper_model.clone()
-        };
+        let launch_advice = LaunchAdvice::read(
+            options.headless,
+            runtime::ConfigLoader::cli_settings_file().as_deref(),
+            std::env::var(crate::line_cli::WORKER_VAR).is_ok_and(|worker| !worker.trim().is_empty()),
+        );
+        let (helper, advisor) = opening_roles(
+            options.parent_registry.is_some() || options.teammate_harness.is_some(),
+            resumed,
+            recorded_selection.as_ref(),
+            &persisted_preferences,
+            &launch_advice,
+        );
         let mut record = selection_record(opening.model_selection, &opening.model, Some(opening.effort));
         record.helper.clone_from(&helper);
+        record.advisor.clone_from(&advisor);
         record.session_only = scope == SelectionScope::Session;
         let _ = crate::resume::write_session_selection(&handle.path, &record);
         let person_chose_the_model = opening.person_chose_the_model();
@@ -1014,6 +1074,8 @@ impl PlainSession {
                     },
                     &model,
                     offer,
+                    helper.as_ref(),
+                    advisor.is_some(),
                 )
             })?,
         };
@@ -1067,7 +1129,7 @@ impl PlainSession {
         // The keep-selected rule: a refresh that no longer lists this model
         // keeps its row instead of erasing the session's choice (t-3054).
         runtime::model_discovery::note_selected(&model);
-        install_fork_source(&runtime);
+        install_fork_source(&runtime, allowed_tools.as_ref());
         let autonomy = Autonomy::load(&handle.path, persisted_goal.as_deref(), resumed);
         sync_goal_reminder(
             &mut runtime,
@@ -1081,8 +1143,16 @@ impl PlainSession {
             runtime::memory::dreamer::automatic_dream_enabled(&cwd), now_unix_ms(),
             autonomy.limits.idle_dream_delay_secs.saturating_mul(1000),
         );
-        if let Some(inner) = runtime.try_runtime() {
-            inner.tool_executor().tool_registry().context().set_helper_model(helper);
+        if let Some(inner) = runtime.try_runtime_mut() {
+            let context = inner.tool_executor().tool_registry().context();
+            context.set_helper_model(helper);
+            context.set_advisor_offered(advisor.is_some());
+            context.set_advisor_max_calls_per_turn(persisted_preferences.advisor_max_calls_per_turn);
+            let on = crate::conversation_support::advisor_told(advisor.is_some(), offer);
+            context.set_advisor_model(advisor);
+            // A reopened conversation keeps the prompt it was built with; a
+            // setting changed since is told once, after the next message.
+            sync_advisor_notice(inner, on);
         }
         let session = Self {
             selection_scope: scope,
@@ -1322,6 +1392,7 @@ impl PlainSession {
             return self.run_scheduled_workflow(input, payload, block_tx, hook_abort_signal, user_cancel_requested).await;
         }
         self.sync_project_rule_advice();
+        self.sync_role_notices();
         self.refresh_credentials_for_turn(&block_tx).await.inspect_err(|_| self.clear_notice_mark())?;
         let origin = self.begin_task_continuity(input, &block_tx).await;
         self.runtime
@@ -1744,6 +1815,22 @@ impl PlainSession {
         tools::note_project_rule_turn(&self.cwd, &self.handle.id, &attempt, &messages[from..]);
     }
 
+    /// The role notices, kept in step with the settings at each turn: a change
+    /// since the model last heard is told once, and a notice it has heard
+    /// stops riding the requests after (review t-147804, 8).
+    fn sync_role_notices(&mut self) {
+        let advisor_on = self.advisor_told();
+        let helper = self.helper_model();
+        if let Some(inner) = self.runtime.try_runtime_mut() {
+            sync_advisor_notice(inner, advisor_on);
+            let line = runtime::delegation_first_line(helper.as_ref().map(crate::conversation_support::helper_spelling).as_deref());
+            let wanted = format!("{HELPER_NOTICE}{line}");
+            let last = inner.last_persisted_notice(&[wanted.as_str(), HELPER_NOTICE]).map(str::to_string);
+            let notice = helper_notice(&line, last.as_deref(), inner.system_prompt());
+            inner.replace_transient_system_reminder_by_prefix(HELPER_NOTICE, notice.as_deref());
+        }
+    }
+
     fn sync_project_rule_advice(&mut self) {
         const PREFIX: &str = "[zo:project-rules:";
         let advice = tools::pending_project_rule_advice(&self.cwd, &self.handle.id,
@@ -2015,6 +2102,19 @@ impl PlainSession {
         self.runtime.tool_executor().tool_registry().context().helper_model()
     }
 
+    /// The advisor model an `Advisor` call asks (`advisorModel`), if one is set.
+    pub(crate) fn advisor_model(&self) -> Option<tools::HelperModel> {
+        self.runtime.tool_executor().tool_registry().context().advisor_model()
+    }
+
+    /// The advisor set, where this session's tool list reaches it
+    /// (`conversation_support::advisor_told`).
+    fn advisor_told(&self) -> bool {
+        let denied = self.runtime.tool_executor().tool_registry().disabled_tool_names();
+        let offer = tools::ToolOffer::new(self.allowed_tools.as_ref(), Some(&denied));
+        crate::conversation_support::advisor_told(self.advisor_model().is_some(), offer)
+    }
+
     pub(crate) fn helpers_available(&self) -> bool {
         if self.disable_spawn_family { return false; }
         let denied = self.runtime.tool_executor().tool_registry().disabled_tool_names();
@@ -2022,7 +2122,40 @@ impl PlainSession {
     }
 
     pub(crate) fn apply_model_setup(&mut self, choice: &ModelSetup) -> Result<(), Box<dyn std::error::Error>> {
-        self.change_selection(&choice.model, Some(choice.effort), choice.helper.clone(), choice.scope, choice.chose_lead, choice.chose_helper)
+        self.change_selection(&choice.model, Some(choice.effort), choice.helper.clone(), choice.scope, choice.chose_lead, choice.chose_helper)?;
+        if choice.chose_advisor {
+            self.set_advisor_model(choice.advisor.as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// Turn advice on or off, or move it to another model, under a running
+    /// conversation (v2 PR 5): the call reads the setting when it runs, the
+    /// prompt stays as built — a changed tool list would re-bill the whole
+    /// conversation — and the model is told once, after the next message.
+    /// Saved for new chats unless the choice is for this chat only.
+    fn set_advisor_model(&mut self, advisor: Option<&tools::HelperModel>) -> Result<(), Box<dyn std::error::Error>> {
+        let on = advisor.is_some();
+        if let Some(inner) = self.runtime.try_runtime_mut() {
+            let context = inner.tool_executor().tool_registry().context();
+            context.set_advisor_offered(on);
+            context.set_advisor_model(advisor.cloned());
+        }
+        let told = self.advisor_told();
+        if let Some(inner) = self.runtime.try_runtime_mut() {
+            sync_advisor_notice(inner, told);
+        }
+        // The conversation's own record first, as for its model: a reopen
+        // asks the advisor this chat has, whatever the scope.
+        self.persist_selection(false, false)?;
+        if self.selection_scope == SelectionScope::NewSessions {
+            crate::preferences::save_model_setup(
+                None,
+                crate::preferences::HelperPreference::Preserve,
+                crate::preferences::HelperPreference::Set(advisor),
+            )?;
+        }
+        Ok(())
     }
 
     fn change_selection(
@@ -2084,7 +2217,7 @@ impl PlainSession {
         install_agent_registry(&new_runtime, &self.registry);
         new_runtime.set_autonomous_surface(false);
         apply_active_model(&mut new_runtime, &model);
-        install_fork_source(&new_runtime);
+        install_fork_source(&new_runtime, self.allowed_tools.as_ref());
         sync_goal_reminder(
             &mut new_runtime,
             self.autonomy.goal.reminder_state(),
@@ -2557,12 +2690,15 @@ impl PlainSession {
         // written does not also cost this conversation its own choice.
         let mut record = selection_record(self.model_selection, &self.model, Some(effort));
         record.helper = self.helper_model();
+        record.advisor = self.advisor_model();
         record.session_only = self.selection_scope == SelectionScope::Session;
         crate::resume::write_session_selection(&self.handle.path, &record)?;
         if !record.session_only && (save_lead || save_helper) {
             let helper = if save_helper { crate::preferences::HelperPreference::Set(record.helper.as_ref()) }
                 else { crate::preferences::HelperPreference::Preserve };
-            crate::preferences::save_model_setup(save_lead.then_some((self.model.as_str(), effort)), helper)?;
+            crate::preferences::save_model_setup(
+                save_lead.then_some((self.model.as_str(), effort)), helper, crate::preferences::HelperPreference::Preserve,
+            )?;
         }
         Ok(())
     }
@@ -2799,6 +2935,9 @@ impl PlainSession {
                 format!("{} {} (when delegated)", choice.model, choice.effort.as_deref().unwrap_or("auto"))
             })
         } else { "disabled by session tool limits".into() };
+        let advisor = self.advisor_model().map_or_else(|| "off".into(), |choice| {
+            format!("{} {} (when asked)", choice.model, choice.effort.as_deref().unwrap_or("auto"))
+        });
         let scope = if self.selection_scope == SelectionScope::Session { "this chat only" } else { "this chat and new chats" };
         let saved = crate::preferences::load();
         let next_lead = saved.model.as_deref().unwrap_or("automatic");
@@ -2817,7 +2956,7 @@ impl PlainSession {
                 profile.edit_tool.key(), profile.edit_tool_source.key(), profile.finish_rule.key(), profile.finish_rule_source.key()),
         };
         format!(
-            "Lead        {} {}\nSidekick    {helper}\n{save}\nPermission  {}\nCurrent     {} wire tools · ~{} fixed input tokens (chars/4)\n{catalog}",
+            "Lead        {} {}\nSidekick    {helper}\nAdvisor     {advisor}\n{save}\nPermission  {}\nCurrent     {} wire tools · ~{} fixed input tokens (chars/4)\n{catalog}",
             self.model, self.effort.unwrap_or(DEFAULT_EFFORT).canonical(), permission_label(self.permission_mode),
             input.wire_tools, input.fixed_harness_tokens(),
         )
@@ -2906,7 +3045,7 @@ impl PlainSession {
             let context = runtime.tool_executor_mut().tool_registry_mut().context();
             context.copy_workspace_checkpoint_state_from(previous_context);
             context.set_inspection_shell(previous_context.inspection_shell());
-            context.set_helper_model(previous_context.helper_model());
+            carry_roles(previous_context, context);
             context.set_person_model_pin(previous_context.person_model_pin().as_deref());
         }
         // A gateway that refused zo's recalled memory refuses it under the next
@@ -3389,13 +3528,64 @@ fn install_agent_registry(runtime: &BuiltRuntime, registry: &Arc<tools::AgentReg
     }
 }
 
+/// The line a session is told when its advisor setting is not the one its
+/// prompt was built with (v2 PR 4): the prompt stays — a changed tool list
+/// would re-bill the whole conversation — and `Advisor` runs by name. Told
+/// once, after the next message; a setting back where the prompt has it
+/// takes the other line back off.
+const ADVISOR_AVAILABLE_NOW: &str = "The person set an advisor model: before you report work done, and when stuck, run CapabilityInvoke({name:\"Advisor\",input:{}}).";
+const ADVISOR_OFF_NOW: &str = "Advisor is off now.";
+
+fn sync_advisor_notice(
+    runtime: &mut ConversationRuntime<crate::AnthropicRuntimeClient, crate::CliToolExecutor>,
+    on: bool,
+) {
+    let wanted = advisor_notice(
+        on,
+        runtime.last_persisted_notice(&[ADVISOR_AVAILABLE_NOW, ADVISOR_OFF_NOW]),
+        tools::prompt_names_advisor(runtime.system_prompt()),
+    );
+    for notice in [ADVISOR_AVAILABLE_NOW, ADVISOR_OFF_NOW] {
+        runtime.replace_transient_system_reminder_by_prefix(notice, wanted.filter(|wanted| *wanted == notice));
+    }
+}
+
+/// What opens the notice of a helper set, changed or taken out under a
+/// running conversation: its prompt keeps the rubric line it was built with,
+/// since a changed prompt would re-bill the whole conversation (review
+/// t-147804, 10).
+const HELPER_NOTICE: &str = "The person changed the helper model; the delegation rubric's first line is now: ";
+
+/// The helper notice to send now, if any: the rubric's first line for the
+/// helper set now (`line`), where the model last heard another — from the
+/// newest helper notice it was sent (`last`), else from its prompt. A prompt
+/// with no rubric teaches no delegation, so it is told nothing.
+fn helper_notice(line: &str, last: Option<&str>, prompt: &[String]) -> Option<String> {
+    if !prompt.iter().any(|section| section.contains(runtime::DELEGATION_HEADING)) {
+        return None;
+    }
+    let notice = format!("{HELPER_NOTICE}{line}");
+    let told = last.map_or_else(|| prompt.iter().any(|section| section.contains(line)), |last| last == notice);
+    (!told).then_some(notice)
+}
+
+/// The advisor notice to send now, if any: the one for `on`, where the model
+/// last heard otherwise — from the newest notice it was sent (`last`), else
+/// from the prompt it was built with (`prompt_on`). Checking the prompt alone
+/// sent nothing for a change back: on, off and on again left it on `off`
+/// (review t-147804, 8).
+fn advisor_notice(on: bool, last: Option<&str>, prompt_on: bool) -> Option<&'static str> {
+    let told_on = last.map_or(prompt_on, |notice| notice == ADVISOR_AVAILABLE_NOW);
+    (on != told_on).then_some(if on { ADVISOR_AVAILABLE_NOW } else { ADVISOR_OFF_NOW })
+}
+
 /// Publish the conversation a `fork` sub-agent inherits (t-2875): this
 /// session's transcript — appended before every tool of a batch runs, so it
 /// is current at the boundary a fork is taken on — and the system prompt as
 /// the runtime holds it (CLI overrides and a `/model` retarget included,
 /// which the stored sidecar does not carry). After every build and rebuild,
 /// like the registry, since a rebuilt runtime is a fresh context.
-fn install_fork_source(runtime: &BuiltRuntime) {
+fn install_fork_source(runtime: &BuiltRuntime, allowed_tools: Option<&AllowedToolSet>) {
     let Some(inner) = runtime.runtime.as_ref() else {
         return;
     };
@@ -3409,6 +3599,7 @@ fn install_fork_source(runtime: &BuiltRuntime) {
         .install_fork_source(tools::ForkSource {
             transcript: transcript.to_path_buf(),
             system_prompt: inner.system_prompt().to_vec(),
+            tools: crate::filter_tool_specs(inner.tool_executor().tool_registry(), allowed_tools),
         });
 }
 
@@ -3524,6 +3715,106 @@ mod tests {
                 && production.contains("DREAMER_LAST_PASS_REMINDER_PREFIX"),
             "the host must use the runtime's once-per-session persisted-reminder seam"
         );
+    }
+
+    /// A reopened conversation asks the advisor its own record names — none
+    /// where it names none — whatever the saved default says by then; a new
+    /// one takes the saved default; a teammate or a helper session takes none
+    /// (review t-147804, 1).
+    #[test]
+    fn a_reopened_conversation_keeps_its_own_advisor_and_a_new_one_takes_the_default() {
+        let saved = tools::HelperModel { model: "sample/saved".into(), effort: None };
+        let own = tools::HelperModel { model: "sample/own".into(), effort: Some("max".into()) };
+        let preferences = crate::preferences::Preferences { advisor_model: Some(saved.clone()), ..Default::default() };
+        let off = crate::resume::SessionSelection::of(Some("sample/main"), None);
+        let mut on = off.clone();
+        on.advisor = Some(own.clone());
+        let advisor = |child: bool, recorded: Option<&crate::resume::SessionSelection>| {
+            super::opening_roles(child, recorded.is_some(), recorded, &preferences, &super::LaunchAdvice::default()).1
+        };
+        assert_eq!(advisor(false, Some(&off)), None, "turned off for this chat only, it stays off");
+        assert_eq!(advisor(false, Some(&on)), Some(own), "its own advisor, not the saved one");
+        assert_eq!(advisor(false, None), Some(saved), "a new conversation takes the saved default");
+        assert_eq!(advisor(true, None), None, "a teammate or a helper session takes none");
+    }
+
+    /// Advice turned on, off and on again is told from what the model last
+    /// heard — the newest notice it was sent, else its prompt — so the last
+    /// change always reaches it, and an unchanged one sends nothing (review
+    /// t-147804, 8).
+    #[test]
+    fn advice_turned_back_is_told_from_what_the_model_last_heard() {
+        use super::{advisor_notice, ADVISOR_AVAILABLE_NOW as ON, ADVISOR_OFF_NOW as OFF};
+        assert_eq!(advisor_notice(true, None, true), None, "built with advice: nothing to tell");
+        assert_eq!(advisor_notice(false, None, false), None, "never on: nothing, not a byte");
+        assert_eq!(advisor_notice(true, None, false), Some(ON), "turned on in a chat built without it");
+        assert_eq!(advisor_notice(false, Some(ON), false), Some(OFF), "off again, after the model heard on");
+        assert_eq!(advisor_notice(true, Some(OFF), true), Some(ON), "on again, after the model heard off");
+        assert_eq!(advisor_notice(false, Some(OFF), true), None, "off, as it last heard");
+    }
+
+    /// A helper set, changed or taken out mid-conversation is told once, as
+    /// the rubric's first line for it: the prompt keeps the line it was built
+    /// with (review t-147804, 10).
+    #[test]
+    fn a_helper_changed_mid_conversation_is_told_its_rubric_line_once() {
+        use super::helper_notice;
+        let solo = runtime::delegation_first_line(None);
+        let with = runtime::delegation_first_line(Some("sample/helper low"));
+        let built_on = |line: &str| vec![format!("{}\n- {line}", runtime::DELEGATION_HEADING)];
+        assert_eq!(helper_notice(&solo, None, &built_on(&solo)), None, "as built: nothing, not a byte");
+        let told = helper_notice(&with, None, &built_on(&solo)).expect("a helper set mid-conversation is told");
+        assert!(told.ends_with(&with), "{told}");
+        assert_eq!(helper_notice(&with, Some(&told), &built_on(&solo)), None, "once");
+        assert!(
+            helper_notice(&solo, Some(&told), &built_on(&solo)).is_some_and(|notice| notice.ends_with(&solo)),
+            "taken out again: back to working alone"
+        );
+        assert!(
+            helper_notice(&solo, None, &built_on(&with)).is_some_and(|notice| notice.ends_with(&solo)),
+            "taken out of a chat built with one"
+        );
+        assert_eq!(helper_notice(&with, None, &["no rubric here".to_string()]), None, "no rubric: no delegation to tell of");
+    }
+
+    /// A runtime rebuilt for another model keeps advice as it was, the
+    /// person's limit per turn with it (review t-147804, 7).
+    #[test]
+    fn a_rebuilt_runtime_keeps_the_advice_limit() {
+        let from = tools::ToolContext::new();
+        from.set_helper_model(Some(tools::HelperModel { model: "sample/helper".into(), effort: None }));
+        from.set_advisor_model(Some(tools::HelperModel { model: "sample/advisor".into(), effort: None }));
+        from.set_advisor_offered(true);
+        from.set_advisor_max_calls_per_turn(Some(1));
+        let to = tools::ToolContext::new();
+        super::carry_roles(&from, &to);
+        assert_eq!(to.advisor_max_calls_per_turn(), Some(1), "the limit");
+        assert_eq!((to.helper_model(), to.advisor_model()), (from.helper_model(), from.advisor_model()));
+        assert!(to.advisor_offered());
+    }
+
+    /// A new conversation nobody attends — a headless run, or a ledger
+    /// worker — takes no saved advisor default: nobody chose it for that run.
+    /// Its own `--settings` file's `advisorModel` turns advice on for that
+    /// run alone (review t-147804, 3).
+    #[test]
+    fn a_run_nobody_attends_asks_only_the_advisor_its_own_settings_name() {
+        let saved = tools::HelperModel { model: "sample/saved".into(), effort: None };
+        let preferences = crate::preferences::Preferences { advisor_model: Some(saved.clone()), ..Default::default() };
+        let dir = tempfile::tempdir().expect("temp dir");
+        let settings = dir.path().join("run-settings.json");
+        std::fs::write(&settings, r#"{"advisorModel":{"model":"auto","effort":"max"},"model":"sample/other"}"#)
+            .expect("write settings");
+        let advisor = |launch: super::LaunchAdvice| super::opening_roles(false, false, None, &preferences, &launch).1;
+
+        assert_eq!(advisor(super::LaunchAdvice::read(true, None, false)), None, "headless with the saved default only");
+        assert_eq!(advisor(super::LaunchAdvice::read(false, None, true)), None, "a ledger worker with the saved default only");
+        assert_eq!(
+            advisor(super::LaunchAdvice::read(true, Some(&settings), false)),
+            Some(tools::HelperModel { model: "auto".into(), effort: Some("max".into()) }),
+            "headless with its own --settings advisorModel"
+        );
+        assert_eq!(advisor(super::LaunchAdvice::read(false, None, false)), Some(saved), "a conversation the person opens");
     }
 }
 
@@ -3897,6 +4188,8 @@ mod prompt_mode_tests {
                 mode,
                 "claude-opus-5",
                 tools::ToolOffer::default(),
+                None,
+                false,
             )
             .expect("prompt builds")
             .join("\n")

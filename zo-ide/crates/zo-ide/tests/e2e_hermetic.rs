@@ -10425,7 +10425,7 @@ async fn e2e_reserved_implementation_refusal_is_followed_by_inline_work() {
     assert_eq!(requests.len(), 4, "no child or pinned retry request");
     assert!(requests[1].contains("reserved for orchestration") && requests[1].contains("Do this work inline"));
     let screen = strip_ansi(&String::from_utf8_lossy(&capture));
-    assert!(screen.contains("declined — kept inline") && screen.contains("reserved for orchestration"), "{screen}");
+    assert!(screen.lines().any(|line| line.contains("Spawn(") && line.contains("Implementation model")) && screen.contains("reserved for orchestration"), "the row says the refusal's own first words:\n{screen}");
     assert!(!screen.lines().any(|line| line.contains("Spawn ") && line.contains("failed")), "a policy verdict is not drawn as a failure:\n{screen}");
 }
 

@@ -366,7 +366,7 @@ pub use prompt::{
     REMINDERS_SECTION_HEADING, REMINDER_LINE_PREFIX,
     PROJECT_INSTRUCTIONS_HEADING, SCOPED_INSTRUCTIONS_HEADING,
     frontier_model_name, retarget_prompt_model, CLAUDE_CODE_IDENTITY,
-    SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+    SYSTEM_PROMPT_DYNAMIC_BOUNDARY, delegation_first_line, DELEGATION_HEADING,
 };
 pub use skills::{
     build_skill_recommendation_reminder, recommend_skills, SkillDecision, SkillMatchInput,

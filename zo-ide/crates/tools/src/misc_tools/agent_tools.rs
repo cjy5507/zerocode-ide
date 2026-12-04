@@ -22,7 +22,7 @@ mod usage;
 pub(crate) use self::usage::{agent_usage_cost_for_attempt, AgentUsageCost};
 
 pub(crate) use self::topology::{prompt_with_seen_context, resolve_seen_outputs};
-pub(crate) use self::fork::is_fork_type;
+pub(crate) use self::fork::{is_fork_type, pending_tool_uses};
 
 use core_types::helper_run::HelperRun;
 use self::agent_runtime::allowed_tools_for_resolved;
@@ -144,7 +144,7 @@ pub(crate) use self::manifest::{
 };
 pub(crate) use self::provider_client::{
     build_provider_client_for_agent, build_provider_client_for_the_sessions_fast_model,
-    push_output_block,
+    goes_the_sessions_way, push_output_block,
 };
 pub(crate) use self::rate_limit::{
     rate_limit_headroom_low, shared_agent_runtime, workflow_concurrency_limit,
@@ -761,9 +761,38 @@ pub(crate) fn resolved_helper_effort(
 /// Human-readable manifest `routeReason` for a session-default helper model.
 pub(crate) fn helper_model_route_reason(effort: Option<api::EffortLevel>) -> String {
     match effort {
-        Some(level) => format!("session helper model (effort={})", level.label()),
-        None => "session helper model".to_string(),
+        Some(level) => format!("{HELPER_ROUTE_REASON} (effort={})", level.label()),
+        None => HELPER_ROUTE_REASON.to_string(),
     }
+}
+
+/// The route reason a helper the session's helper model runs carries
+/// ([`helper_model_route_reason`]).
+const HELPER_ROUTE_REASON: &str = "session helper model";
+
+/// The session's helper model a helper was sent to run on (`helperModel`),
+/// with the effort its requests carry — what a finished call's result says,
+/// so the model that delegated and a headless stream know who implemented
+/// (v2 PR 3). `None` for a helper on any other model.
+pub(crate) fn sidekick_ran_on(manifest: &AgentOutput) -> Option<serde_json::Value> {
+    runs_on_the_helper_model(manifest.route_source.as_deref(), manifest.route_reason.as_deref()).then(|| {
+        serde_json::json!({
+            "model": manifest.resolved_model.as_deref().or(manifest.model.as_deref()),
+            "effort": manifest.activity.effective_effort,
+        })
+    })
+}
+
+/// Whether a helper whose manifest records this route (`routeSource`,
+/// `routeReason`) runs on the session's helper model: pinned there, for the
+/// reason the helper model writes ([`helper_model_route_reason`]). The one
+/// judgment the call's result and the window's live row both read — a model
+/// name that matches says nothing where the lead runs on the same model
+/// (review t-147804, 11).
+#[must_use]
+pub fn runs_on_the_helper_model(route_source: Option<&str>, route_reason: Option<&str>) -> bool {
+    route_source == Some(super::smart_router::route_source_label(runtime::RouteDecisionSource::Pinned))
+        && route_reason.is_some_and(|reason| reason.starts_with(HELPER_ROUTE_REASON))
 }
 
 /// Whether `explicit_subagent_type` resolves to a file-based custom agent

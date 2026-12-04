@@ -559,6 +559,55 @@ fn a_run_nobody_attends_without_the_ledger_keeps_only_the_solo_delegation_lines(
     }
 }
 
+/// A session whose person chose a helper model (`helperModel`) is told so in
+/// the delegation rubric's first line — it plans and verifies, the helper
+/// implements — and only there: every other line of both rubrics is the one a
+/// session without a helper is sent (v2 PR 2).
+#[test]
+fn a_chosen_helper_changes_only_the_rubrics_first_line() {
+    let rubric = |mode, ledger, helper: Option<&str>| {
+        SystemPromptBuilder::new()
+            .with_mode(mode)
+            .with_tool_reach(PromptToolReach::default().with_ledger(ledger).with_helper(helper.map(str::to_string)))
+            .build()
+            .into_iter()
+            .find(|section| section.starts_with("# Delegation and workflow routing"))
+            .expect("Agent is reached, so the rubric is sent")
+    };
+    let helper_line = "The person chose a helper model (sample/helper low) for implementation: plan each change yourself, hand its implementation to `Agent` (it runs on that model) with the plan and the files it touches, then review the result and run the checks yourself; make only typo-sized edits directly.";
+    for (mode, ledger) in [(PromptMode::Interactive, true), (PromptMode::Autonomous, false)] {
+        let without = rubric(mode, ledger, None);
+        let with = rubric(mode, ledger, Some("sample/helper low"));
+        let lines = |text: &str| text.lines().map(str::to_string).collect::<Vec<_>>();
+        let (without, with) = (lines(&without), lines(&with));
+        assert_eq!(with.len(), without.len(), "the helper replaces a line, it adds none");
+        let differ: Vec<_> = without.iter().zip(&with).filter(|(a, b)| a != b).collect();
+        assert_eq!(differ.len(), 1, "only the first line differs: {differ:?}");
+        assert!(differ[0].0.contains("Work SOLO for common renames"), "the bar for working alone gives way: {differ:?}");
+        assert_eq!(differ[0].1.as_str(), format!(" - {helper_line}"));
+    }
+}
+
+/// No helper chosen: the prompt is the one every session was sent before a
+/// helper could be chosen, byte for byte.
+#[test]
+fn no_helper_sends_the_prompt_unchanged() {
+    assert_eq!(
+        SystemPromptBuilder::new().with_tool_reach(PromptToolReach::default().with_helper(None)).build(),
+        SystemPromptBuilder::new().build(),
+    );
+}
+
+/// A session that reaches no delegation tool is sent no rubric, so a chosen
+/// helper adds nothing to its prompt.
+#[test]
+fn a_helper_adds_nothing_to_a_session_without_delegation_tools() {
+    let no_delegation = || PromptToolReach::from_fn(|tool| !core_types::tool_names::delegation_tools().any(|name| name == tool));
+    let with = SystemPromptBuilder::new().with_tool_reach(no_delegation().with_helper(Some("sample/helper".to_string()))).build();
+    assert!(!with.iter().any(|section| section.contains("helper model")), "{with:?}");
+    assert_eq!(with, SystemPromptBuilder::new().with_tool_reach(no_delegation()).build());
+}
+
 #[test]
 fn delegation_section_exposes_the_bounded_goal_loop() {
     let sections = SystemPromptBuilder::new().build();

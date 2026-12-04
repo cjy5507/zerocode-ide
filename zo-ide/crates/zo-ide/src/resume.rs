@@ -283,6 +283,11 @@ pub struct SessionSelection {
     /// so a reopen delegates as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) helper: Option<tools::HelperModel>,
+    /// The advisor model this conversation asks (`advisorModel`), kept so a
+    /// reopen asks the same one — or none, where none was set or it was
+    /// turned off for this chat only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) advisor: Option<tools::HelperModel>,
     /// The picker saved this conversation's choice for it alone (Ctrl+S
     /// "this chat only"), so the defaults file was left as it was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -306,6 +311,7 @@ impl SessionSelection {
             effort: effort.map(|effort| effort.canonical().to_string()),
             provider: None,
             helper: None,
+            advisor: None,
             session_only: false,
         }
     }

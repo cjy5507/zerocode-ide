@@ -106,7 +106,8 @@ pub(super) fn fork_prompt(prompt: &str, forked: ForkedTranscript) -> String {
 /// The `tool_use` blocks no `tool_result` answers, in order: the parent's
 /// batch still running when the fork was taken, the fork's own `Agent` call
 /// among them. A transcript with every call answered yields nothing.
-fn pending_tool_uses(messages: &[ConversationMessage]) -> Vec<(String, String)> {
+/// `Advisor` answers them the same way before it sends the conversation on.
+pub(crate) fn pending_tool_uses(messages: &[ConversationMessage]) -> Vec<(String, String)> {
     let answered: BTreeSet<&str> = messages
         .iter()
         .flat_map(|message| message.blocks.iter())

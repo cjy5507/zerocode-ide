@@ -1231,8 +1231,8 @@ fn a_tool_denied_outright_is_not_offered() {
     let policy = runtime::PermissionPolicy::new(runtime::PermissionMode::DangerFullAccess).with_permission_rules(&rules);
     let reach = crate::ToolReach::everywhere();
 
-    let open = crate::deferred_tool_manifest_section_for(reach, None);
-    let denied = crate::deferred_tool_manifest_section_for(reach, Some(&policy));
+    let open = crate::deferred_tool_manifest_section_for(reach, None, false);
+    let denied = crate::deferred_tool_manifest_section_for(reach, Some(&policy), false);
     assert_eq!(open, crate::deferred_tool_manifest_section(reach), "no rules, the line as before");
     assert!(open.contains("WebSearch"), "{open}");
     assert!(!denied.contains("WebSearch"), "{denied}");

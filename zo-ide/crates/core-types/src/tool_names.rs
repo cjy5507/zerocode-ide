@@ -64,6 +64,13 @@ pub const APPLY_PATCH: &str = "apply_patch";
 /// grants nothing: whatever judges a call — an executor's gates, the
 /// permission policy — judges the call it carries ([`carried_call`]).
 pub const CAPABILITY_INVOKE: &str = "CapabilityInvoke";
+/// The argument-less tool that has the advisor model the person chose
+/// (`advisorModel`) read the calling agent's whole conversation once and
+/// answer with advice (v2 PR 4). Offered only to a session that has one.
+pub const ADVISOR: &str = "Advisor";
+/// The `advisorModel` word that has the caller's own provider pick its top
+/// model when advice is asked, in place of a model id.
+pub const ADVISOR_AUTO: &str = "auto";
 
 /// The field of a [`CAPABILITY_INVOKE`] input that names the tool it carries.
 const CARRIED_NAME: &str = "name";
@@ -114,6 +121,18 @@ pub fn carried_call(input: &Value) -> Result<(String, Value), NoCarriedCall> {
         }
     };
     Ok((name.to_string(), arguments))
+}
+
+/// Whether a call asks the advisor: by its own name, or carried by
+/// [`CAPABILITY_INVOKE`], the way the prompt has a deferred tool called.
+#[must_use]
+pub fn is_advisor_call(name: &str, input: &str) -> bool {
+    name == ADVISOR
+        || (name == CAPABILITY_INVOKE
+            && crate::tool_input::parse_tool_arguments(input)
+                .ok()
+                .and_then(|value| carried_call(&value).ok())
+                .is_some_and(|(carried, _)| carried == ADVISOR))
 }
 
 /// The [`CAPABILITY_INVOKE`] input that carries a call of `name` with

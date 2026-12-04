@@ -658,6 +658,7 @@ mod tests {
             tool_call_id: None,
             label: label.to_string(),
             model: Some("gpt-5.6-sol".to_string()),
+            effort: None,
             activity: "read_file · src/main.rs".to_string(),
             recent_tools: vec!["grep_search · auth".to_string()],
             tool_calls: 0,
@@ -671,6 +672,8 @@ mod tests {
             in_tool: false,
             report: None,
             ledger: false,
+            ledger_stop: None,
+            sidekick: false,
         }
     }
 
