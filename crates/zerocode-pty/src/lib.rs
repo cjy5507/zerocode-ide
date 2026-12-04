@@ -11,6 +11,7 @@
 //! terminal — keeps working.
 
 pub mod answer;
+pub mod blocks;
 pub mod briefing;
 pub mod colors;
 pub mod echo_shapes;
@@ -30,6 +31,10 @@ pub mod screens;
 pub mod serialize;
 pub mod zo;
 
+pub use blocks::{
+    MAX_BLOCK_COMMAND_BYTES, MAX_BLOCK_OUTPUT_BYTES, MAX_HEURISTIC_BYTES, MAX_HEURISTIC_LINES,
+    MAX_TERMINAL_BLOCKS, TerminalBlock, trim_terminal_chrome,
+};
 pub use colors::{
     ANSI_COLOR_COUNT, Rgb, TerminalColors, format_x_color_rgb_spec, parse_x_color_spec,
     reads_as_dark, relative_luminance,

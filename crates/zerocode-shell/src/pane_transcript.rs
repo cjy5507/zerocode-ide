@@ -13,7 +13,7 @@ use zerocode_core::SessionKey;
 use zerocode_core::pane_transcript::{Absent, Facts, bind_remembered};
 use zerocode_core::vault::{self, AgentSource};
 
-use crate::terminal_registry::{HeldTerminal, lock_pty};
+use crate::terminal_registry::{HeldTerminal, lock_pty_within};
 
 /// The most bytes of a file the first line may take. A first line longer than
 /// this names no session id, which is the safe answer.
@@ -72,9 +72,13 @@ impl Facts for PaneFacts {
         let Some(held) = self.pane.as_ref() else {
             return Vec::new();
         };
-        let Some(pid) = lock_pty(held).pid() else {
+        let Some(pty) = lock_pty_within(held, std::time::Duration::from_millis(20)) else {
             return Vec::new();
         };
+        let Some(pid) = pty.pid() else {
+            return Vec::new();
+        };
+        drop(pty);
         open_files_of(pid)
     }
 
@@ -82,7 +86,10 @@ impl Facts for PaneFacts {
         let Some(held) = self.pane.as_ref() else {
             return Vec::new();
         };
-        let text = lock_pty(held).terminal().grid().visible_text();
+        let Some(pty) = lock_pty_within(held, std::time::Duration::from_millis(20)) else {
+            return Vec::new();
+        };
+        let text = pty.terminal().grid().visible_text();
         text.lines().map(str::to_string).collect()
     }
 
@@ -186,6 +193,9 @@ const LSOF_NAME_FIELDS: &str = "-Fn";
 /// rule falls through to the screen.
 #[cfg(target_os = "macos")]
 fn open_files_of(pid: u32) -> Vec<PathBuf> {
+    if pid == 0 {
+        return Vec::new();
+    }
     let pid = pid.to_string();
     crate::system_runtime::run_lsof(&[
         LSOF_NO_LOOKUPS,

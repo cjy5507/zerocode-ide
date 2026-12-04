@@ -327,11 +327,18 @@ pub(crate) fn transcript_log_source(
     Ok(log)
 }
 
+/// Cursor offset separating Tier 3 PTY block sequence numbers from Tier 1/2
+/// file byte offsets and document step counts (stays well under JS
+/// `Number.MAX_SAFE_INTEGER`). When a Tier 1/2 transcript later binds, any
+/// `after >= TIER3_CURSOR_BASE` is treated as a fresh `Tail` read whose smaller
+/// `next` triggers UI replacement cleanly without skipping bytes or steps.
+pub(crate) const TIER3_CURSOR_BASE: u64 = 1u64 << 48;
+
+const PTY_BLOCK_PAGE_LIMIT: usize = 40;
+
 /// A pane's own conversation, out of the transcript the one rule names for
-/// it (`pane_transcript`): the same bounded, complete-line read the helper's
-/// page makes, for a terminal turning its screen over to a conversation view.
-/// `found: false` where no file can be named — the view says so instead of
-/// guessing at a file.
+/// it (`pane_transcript`), with universal Tier 3 PTY block / screen fallback
+/// when no transcript file exists or yields turns yet.
 #[tauri::command(async)]
 pub(crate) fn pane_log(
     state: State<'_, AppState>,
@@ -356,12 +363,30 @@ pub(crate) fn pane_log(
             log.live_turns = live_rows(&state.pane_live_turns(), term, session_id.as_deref());
             log.found = !log.live_turns.is_empty();
         }
+        if !log.found {
+            return Ok(pty_blocks_log_for_state(
+                &state,
+                term,
+                read,
+                session_id.as_deref(),
+            ));
+        }
         return Ok(log);
     };
     let archive = archive.unwrap_or(false);
     if archive && state.agent_terms().get(&term).copied() != Some("zo") {
         return Ok(SubagentLog::not_found(0));
     }
+    if matches!(read, LogRead::Before(v) if v >= TIER3_CURSOR_BASE) {
+        return Ok(pty_blocks_log_for_state(
+            &state,
+            term,
+            read,
+            session_id.as_deref(),
+        ));
+    }
+    let from_tier3 = matches!(read, LogRead::After(v) if v >= TIER3_CURSOR_BASE);
+    let effective_read = if from_tier3 { LogRead::Tail } else { read };
     // A store that writes its session as one document is read whole, by
     // step — asked of the store row that keeps the file, never of the
     // agent's name (t-124593).
@@ -372,14 +397,31 @@ pub(crate) fn pane_log(
             term,
             session_id.as_deref(),
             &path,
-            read,
+            effective_read,
             whole.unwrap_or(false),
         )?
     } else {
-        transcript_log_source(&path, read, whole.unwrap_or(false), archive)?
+        transcript_log_source(&path, effective_read, whole.unwrap_or(false), archive)?
     };
     if state.pane_sessions().get(&term).map(|session| &session.id) != session_id.as_ref() {
         return Err("conversation-session-changed".into());
+    }
+    // If a newly created transcript file yields 0 turns while the terminal
+    // already has output, keep serving Tier 3 PTY blocks until real turns land.
+    let initial_or_zero_read =
+        matches!(read, LogRead::Tail) || matches!(read, LogRead::After(v) if v == 0 || from_tier3);
+    if !archive
+        && initial_or_zero_read
+        && log.turns.is_empty()
+        && log.live_turns.is_empty()
+        && !log.skipped
+        && !log.more
+        && !log.folded
+    {
+        let fallback = pty_blocks_log_for_state(&state, term, read, session_id.as_deref());
+        if fallback.found {
+            return Ok(fallback);
+        }
     }
     for turn in &mut log.turns {
         turn.session_id.clone_from(&session_id);
@@ -397,6 +439,278 @@ pub(crate) fn pane_log(
         usage.window = window;
     }
     Ok(log)
+}
+
+fn pty_blocks_log_for_state(
+    state: &AppState,
+    term: TermId,
+    read: LogRead,
+    session_id: Option<&str>,
+) -> SubagentLog {
+    let after_or_default = match read {
+        LogRead::After(v) | LogRead::Before(v) => v,
+        LogRead::Tail => 0,
+    };
+    let Some(held) = state.terminals().handle(term) else {
+        return SubagentLog::not_found(after_or_default);
+    };
+    let Some(mut pty) =
+        crate::terminal_registry::lock_pty_within(&held, std::time::Duration::from_millis(25))
+    else {
+        return SubagentLog::not_found(after_or_default);
+    };
+    pty_blocks_log(pty.terminal_mut().grid_mut(), read, session_id)
+}
+
+/// Synthesize a [`SubagentLog`] from a terminal grid's OSC 133 blocks or
+/// bounded heuristic screen/scrollback snapshot (Tier 3 PTY fallback).
+pub(crate) fn pty_blocks_log(
+    grid: &mut zerocode_pty::TerminalGrid,
+    read: LogRead,
+    session_id: Option<&str>,
+) -> SubagentLog {
+    let fallback_cursor = match read {
+        LogRead::After(v) | LogRead::Before(v) => v,
+        LogRead::Tail => 0,
+    };
+    if grid.has_osc133_blocks() {
+        let completed = grid.completed_blocks().clone();
+        let active = grid.active_block();
+        return match read {
+            LogRead::Tail => {
+                let total = completed.len();
+                let skip = total.saturating_sub(PTY_BLOCK_PAGE_LIMIT);
+                let slice: Vec<&zerocode_pty::TerminalBlock> =
+                    completed.iter().skip(skip).collect();
+                let start = if skip > 0 {
+                    slice
+                        .first()
+                        .map_or(0, |block| TIER3_CURSOR_BASE + block.seq)
+                } else {
+                    0
+                };
+                let next_seq = slice.last().map_or(0, |block| block.seq);
+                let turns = blocks_to_line_turns(&slice, session_id);
+                let live_turns = active.as_ref().map_or_else(Vec::new, block_to_turns);
+                let found = !turns.is_empty() || !live_turns.is_empty();
+                SubagentLog {
+                    skipped: false,
+                    turns,
+                    model: None,
+                    next: if found {
+                        TIER3_CURSOR_BASE + next_seq
+                    } else {
+                        0
+                    },
+                    found,
+                    more: false,
+                    folded: start > 0,
+                    start,
+                    usage: None,
+                    about: None,
+                    live_turns,
+                }
+            }
+            LogRead::After(after) => {
+                let after_seq = after.saturating_sub(TIER3_CURSOR_BASE);
+                let slice: Vec<&zerocode_pty::TerminalBlock> = completed
+                    .iter()
+                    .filter(|block| block.seq > after_seq)
+                    .collect();
+                let max_seq = slice.last().map_or(after_seq, |block| block.seq);
+                let turns = blocks_to_line_turns(&slice, session_id);
+                let live_turns = active.as_ref().map_or_else(Vec::new, block_to_turns);
+                let found = !completed.is_empty() || !live_turns.is_empty();
+                SubagentLog {
+                    skipped: false,
+                    turns,
+                    model: None,
+                    next: if found {
+                        TIER3_CURSOR_BASE + max_seq
+                    } else {
+                        after
+                    },
+                    found,
+                    more: false,
+                    folded: false,
+                    start: 0,
+                    usage: None,
+                    about: None,
+                    live_turns,
+                }
+            }
+            LogRead::Before(before) => {
+                if before < TIER3_CURSOR_BASE {
+                    return SubagentLog::not_found(before);
+                }
+                let before_seq = before - TIER3_CURSOR_BASE;
+                let older: Vec<&zerocode_pty::TerminalBlock> = completed
+                    .iter()
+                    .filter(|block| block.seq < before_seq)
+                    .collect();
+                let skip = older.len().saturating_sub(PTY_BLOCK_PAGE_LIMIT);
+                let slice: Vec<&zerocode_pty::TerminalBlock> =
+                    older.into_iter().skip(skip).collect();
+                let start = if skip > 0 {
+                    slice
+                        .first()
+                        .map_or(0, |block| TIER3_CURSOR_BASE + block.seq)
+                } else {
+                    0
+                };
+                let more = completed
+                    .back()
+                    .is_some_and(|block| block.seq >= before_seq);
+                let turns = blocks_to_line_turns(&slice, session_id);
+                SubagentLog {
+                    skipped: false,
+                    turns,
+                    model: None,
+                    next: before,
+                    found: true,
+                    more,
+                    folded: start > 0,
+                    start,
+                    usage: None,
+                    about: None,
+                    live_turns: Vec::new(),
+                }
+            }
+        };
+    }
+
+    if matches!(read, LogRead::Before(_)) {
+        return SubagentLog {
+            skipped: false,
+            turns: Vec::new(),
+            model: None,
+            next: fallback_cursor,
+            found: true,
+            more: false,
+            folded: false,
+            start: 0,
+            usage: None,
+            about: None,
+            live_turns: Vec::new(),
+        };
+    }
+
+    let Some(snapshot) = grid.heuristic_snapshot() else {
+        return SubagentLog::not_found(fallback_cursor);
+    };
+    let seq = snapshot.seq;
+    let live_turns = block_to_turns(snapshot);
+    let found = !live_turns.is_empty();
+    SubagentLog {
+        skipped: false,
+        turns: Vec::new(),
+        model: None,
+        next: if found {
+            TIER3_CURSOR_BASE + seq
+        } else {
+            fallback_cursor
+        },
+        found,
+        more: false,
+        folded: false,
+        start: 0,
+        usage: None,
+        about: None,
+        live_turns,
+    }
+}
+
+fn blocks_to_line_turns(
+    blocks: &[&zerocode_pty::TerminalBlock],
+    session_id: Option<&str>,
+) -> Vec<LineTurn> {
+    let mut out = Vec::new();
+    for block in blocks {
+        for turn in block_to_turns(block) {
+            out.push(LineTurn {
+                line: TIER3_CURSOR_BASE + block.seq,
+                message_index: None,
+                session_id: session_id.map(str::to_string),
+                turn,
+            });
+        }
+    }
+    out
+}
+
+fn block_to_turns(
+    block: &zerocode_pty::TerminalBlock,
+) -> Vec<zerocode_core::transcript::TranscriptTurn> {
+    use zerocode_core::transcript::{TranscriptTool, TranscriptTurn};
+    let command = block.command.trim();
+    let output = block.output.trim();
+    if command.is_empty() && output.is_empty() && block.exit_code.is_none_or(|c| c == 0) {
+        return Vec::new();
+    }
+    if command.is_empty() {
+        let text = if output.is_empty() {
+            block
+                .exit_code
+                .map_or_else(String::new, |code| format!("exit code {code}"))
+        } else if let Some(code) = block.exit_code.filter(|code| *code != 0) {
+            format!("{output}\n\nexit code {code}")
+        } else {
+            output.to_string()
+        };
+        return vec![TranscriptTurn {
+            role: "assistant".to_string(),
+            text,
+            at_ms: Some(block.started_at_ms),
+            tool: None,
+            images: Vec::new(),
+        }];
+    }
+    let call_id = format!("pty-{}", block.seq);
+    let is_error = block.exit_code.is_some_and(|code| code != 0);
+    let mut turns = vec![TranscriptTurn {
+        role: "tool".to_string(),
+        text: format!("Bash · {command}"),
+        at_ms: Some(block.started_at_ms),
+        tool: Some(TranscriptTool {
+            call_id: call_id.clone(),
+            name: "Bash".to_string(),
+            kind: "bash".to_string(),
+            input: command.to_string(),
+            is_error: false,
+            edits: Vec::new(),
+            file: None,
+            facts: None,
+        }),
+        images: Vec::new(),
+    }];
+    if !output.is_empty() || block.exit_code.is_some() {
+        let result_text = if output.is_empty() {
+            block
+                .exit_code
+                .map_or_else(String::new, |code| format!("exit code {code}"))
+        } else if let Some(code) = block.exit_code.filter(|code| *code != 0) {
+            format!("{output}\n\nexit code {code}")
+        } else {
+            output.to_string()
+        };
+        turns.push(TranscriptTurn {
+            role: "tool_result".to_string(),
+            text: result_text,
+            at_ms: block.finished_at_ms.or(Some(block.started_at_ms)),
+            tool: Some(TranscriptTool {
+                call_id,
+                name: "Bash".to_string(),
+                kind: "bash".to_string(),
+                input: String::new(),
+                is_error,
+                edits: Vec::new(),
+                file: None,
+                facts: None,
+            }),
+            images: Vec::new(),
+        });
+    }
+    turns
 }
 
 /// The turns a pane's hooks told and its session document does not hold yet,
@@ -3809,4 +4123,118 @@ pub(crate) fn resize_lane(
         .registry()
         .resize(id, rows, cols)
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zerocode_pty::Terminal;
+
+    #[test]
+    fn tier3_cursor_base_fits_in_js_safe_integer() {
+        // JS Number.MAX_SAFE_INTEGER = 2^53 - 1
+        assert!(TIER3_CURSOR_BASE + 1_000_000 < (1u64 << 53));
+    }
+
+    #[test]
+    fn pty_blocks_log_streams_osc133_completed_and_active_turns() {
+        let mut term = Terminal::new(10, 80);
+        term.feed(
+            b"\x1b]133;A\x07% \x1b]133;B\x07git status\r\n\x1b]133;C\x07On branch main\r\n\x1b]133;D;0\x07",
+        );
+
+        let first = pty_blocks_log(term.grid_mut(), LogRead::Tail, Some("s-1"));
+        assert!(first.found);
+        assert_eq!(first.next, TIER3_CURSOR_BASE + 1);
+        assert_eq!(first.start, 0);
+        assert!(!first.folded);
+        assert!(first.live_turns.is_empty());
+        assert_eq!(first.turns.len(), 2);
+        assert_eq!(first.turns[0].turn.role, "tool");
+        assert_eq!(first.turns[0].turn.text, "Bash · git status");
+        assert_eq!(
+            first.turns[0].turn.tool.as_ref().expect("tool").kind,
+            "bash"
+        );
+        assert_eq!(first.turns[1].turn.role, "tool_result");
+        assert_eq!(first.turns[1].turn.text, "On branch main");
+        assert!(!first.turns[1].turn.tool.as_ref().expect("tool").is_error);
+
+        // Start a second command still in progress.
+        term.feed(b"\x1b]133;A\x07% \x1b]133;B\x07cargo test\r\n\x1b]133;C\x07running...\r\n");
+        let mid = pty_blocks_log(term.grid_mut(), LogRead::After(first.next), Some("s-1"));
+        assert!(mid.found);
+        assert!(mid.turns.is_empty());
+        assert_eq!(mid.next, first.next);
+        assert_eq!(mid.live_turns.len(), 2);
+        assert_eq!(mid.live_turns[0].text, "Bash · cargo test");
+        assert_eq!(mid.live_turns[1].text, "running...");
+
+        // Finish the command with non-zero exit code.
+        term.feed(b"\x1b]133;D;2\x07");
+        let done = pty_blocks_log(term.grid_mut(), LogRead::After(mid.next), Some("s-1"));
+        assert!(done.found);
+        assert!(done.live_turns.is_empty());
+        assert_eq!(done.next, TIER3_CURSOR_BASE + 2);
+        assert_eq!(done.turns.len(), 2);
+        assert!(done.turns[1].turn.tool.as_ref().expect("tool").is_error);
+        assert!(done.turns[1].turn.text.contains("exit code 2"));
+    }
+
+    #[test]
+    fn pty_blocks_log_paginates_older_osc133_blocks_with_before() {
+        let mut term = Terminal::new(10, 80);
+        for idx in 1..=45 {
+            let chunk = format!(
+                "\x1b]133;A\x07% \x1b]133;B\x07cmd-{idx}\r\n\x1b]133;C\x07out-{idx}\r\n\x1b]133;D;0\x07"
+            );
+            term.feed(chunk.as_bytes());
+        }
+        let tail = pty_blocks_log(term.grid_mut(), LogRead::Tail, None);
+        assert!(tail.found);
+        assert!(tail.folded);
+        assert!(tail.start > TIER3_CURSOR_BASE);
+        assert_eq!(tail.next, TIER3_CURSOR_BASE + 45);
+        assert_eq!(tail.turns.len(), PTY_BLOCK_PAGE_LIMIT * 2);
+
+        let earlier = pty_blocks_log(term.grid_mut(), LogRead::Before(tail.start), None);
+        assert!(earlier.found);
+        assert!(!earlier.folded);
+        assert_eq!(earlier.start, 0);
+        assert!(earlier.more);
+        assert_eq!(earlier.next, tail.start);
+        assert_eq!(earlier.turns.len(), 10);
+        assert_eq!(earlier.turns[0].turn.text, "Bash · cmd-1");
+    }
+
+    #[test]
+    fn pty_blocks_log_heuristic_fallback_handles_non_osc133_clis_and_ssh() {
+        let mut term = Terminal::new(10, 80);
+        // Empty screen returns not found.
+        let empty = pty_blocks_log(term.grid_mut(), LogRead::Tail, None);
+        assert!(!empty.found);
+
+        // Non-OSC-133 CLI / SSH output with ANSI + box divider chrome.
+        term.feed(b"\x1b[36m---------\x1b[0m\r\n");
+        term.feed(b"Connected to acme-host\r\n");
+        let snap1 = pty_blocks_log(term.grid_mut(), LogRead::Tail, None);
+        assert!(snap1.found);
+        assert!(snap1.turns.is_empty());
+        assert_eq!(snap1.live_turns.len(), 1);
+        assert_eq!(snap1.live_turns[0].role, "assistant");
+        assert_eq!(snap1.live_turns[0].text, "Connected to acme-host");
+        assert_eq!(snap1.next, TIER3_CURSOR_BASE + 1);
+
+        // Unchanged poll keeps exact same seq.
+        let snap2 = pty_blocks_log(term.grid_mut(), LogRead::After(snap1.next), None);
+        assert!(snap2.found);
+        assert_eq!(snap2.next, snap1.next);
+
+        // New output advances monotonic seq.
+        term.feed(b"Ready.\r\n");
+        let snap3 = pty_blocks_log(term.grid_mut(), LogRead::After(snap2.next), None);
+        assert!(snap3.found);
+        assert_eq!(snap3.next, TIER3_CURSOR_BASE + 2);
+        assert_eq!(snap3.live_turns[0].text, "Connected to acme-host\nReady.");
+    }
 }
