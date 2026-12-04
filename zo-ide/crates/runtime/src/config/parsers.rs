@@ -342,26 +342,74 @@ fn parse_hook_matcher_group(
         )));
     };
     for hook in hook_entries {
-        let command = if let Some(command) = hook.as_str() {
-            command.to_owned()
+        if let Some(command) = hook.as_str() {
+            rules.push(HookRule::new(matcher.clone(), command.to_owned()));
         } else if let Some(object) = hook.as_object() {
-            object
-                .get("command")
+            if let Some(command) = object.get("command").and_then(JsonValue::as_str) {
+                rules.push(HookRule::new(matcher.clone(), command.to_owned()));
+            } else if object
+                .get("type")
                 .and_then(JsonValue::as_str)
-                .ok_or_else(|| {
-                    ConfigError::Parse(format!(
-                        "{context}: field {key} hook entry must have a string \"command\""
-                    ))
-                })?
-                .to_owned()
+                .is_some_and(|hook_type| hook_type != "command")
+            {
+                // Skip non-command Claude Code hook types (`prompt`, `http`, `agent`)
+                // gracefully rather than failing the whole settings load.
+                continue;
+            } else {
+                return Err(ConfigError::Parse(format!(
+                    "{context}: field {key} hook entry must have a string \"command\""
+                )));
+            }
         } else {
             return Err(ConfigError::Parse(format!(
                 "{context}: field {key} hook entry must be a string or object"
             )));
-        };
-        rules.push(HookRule::new(matcher.clone(), command));
+        }
     }
     Ok(())
+}
+
+/// Collect warnings for non-command hook entries in `root` that were skipped at load.
+pub(super) fn collect_non_command_hook_warnings(
+    root: &BTreeMap<String, JsonValue>,
+    path: &Path,
+    warnings: &mut Vec<String>,
+) {
+    let Some(hooks) = root.get("hooks").and_then(JsonValue::as_object) else {
+        return;
+    };
+    for (event, entries) in hooks {
+        let Some(groups) = entries.as_array() else {
+            continue;
+        };
+        for group in groups {
+            let Some(hook_entries) = group
+                .as_object()
+                .and_then(|obj| obj.get("hooks"))
+                .and_then(JsonValue::as_array)
+            else {
+                continue;
+            };
+            for hook in hook_entries {
+                let Some(obj) = hook.as_object() else {
+                    continue;
+                };
+                if obj.get("command").and_then(JsonValue::as_str).is_some() {
+                    continue;
+                }
+                if let Some(kind) = obj
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .filter(|kind| *kind != "command")
+                {
+                    warnings.push(format!(
+                        "{}: skipped unsupported hook type \"{kind}\" under {event} (only \"command\" hooks execute)",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn parse_optional_permission_rules(

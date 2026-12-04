@@ -2353,6 +2353,45 @@ fn hooks_parse_nested_matcher_form_and_filter_by_tool() {
     fs::remove_dir_all(root).expect("cleanup");
 }
 
+#[test]
+fn hooks_cumulative_merge_across_layers_and_skips_non_command_entries() {
+    use crate::hooks::HookEvent;
+    let _overrides_stable = overrides_stable();
+    let root = temp_dir();
+    let cwd = root.join("project");
+    let home = root.join("home").join(".zo");
+    fs::create_dir_all(cwd.join(".zo")).expect("project config dir");
+    fs::create_dir_all(&home).expect("home config dir");
+    fs::write(
+        home.join("settings.json"),
+        r#"{"enableAllProjectHooks":true,"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"user-gate"}]}]}}"#,
+    )
+    .expect("write user settings");
+    fs::write(
+        cwd.join(".zo").join("settings.json"),
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"prompt","prompt":"ignored"},{"type":"command","command":"project-gate"}]}]}}"#,
+    )
+    .expect("write project settings");
+
+    let config = ConfigLoader::new(&cwd, &home)
+        .load()
+        .expect("config should load");
+    assert_eq!(
+        config.hooks().matching_commands(HookEvent::PreToolUse, Some("Bash")),
+        vec!["user-gate".to_string(), "project-gate".to_string()]
+    );
+    assert!(
+        config
+            .hook_warnings()
+            .iter()
+            .any(|w| w.contains("unsupported hook type \"prompt\"")),
+        "{:?}",
+        config.hook_warnings()
+    );
+
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
 /// Shared setup for the permission supply-chain tests: a trusted user
 /// `settings.json` plus a repo-committed Project `.zo/settings.json`, loaded
 /// through the real precedence chain.

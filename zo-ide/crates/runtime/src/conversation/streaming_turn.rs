@@ -3228,7 +3228,7 @@ where
             self.nudge_serial_reads_after_batch();
             self.govern_step_after_batch();
             self.reinject_todo_progress_reminder();
-            self.fire_post_batch_lifecycle_hooks();
+            self.fire_post_batch_lifecycle_hooks_async().await;
         }
 
         // The turn ended on its own terms: the recall seat hears the last of

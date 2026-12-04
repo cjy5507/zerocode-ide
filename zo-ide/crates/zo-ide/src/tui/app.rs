@@ -7602,6 +7602,13 @@ impl App {
                 let previous_summary = self.session.take().map(|mut previous| {
                     let reason = if clear_terminal { "clear" } else { "new" };
                     previous.fire_session_end(reason);
+                    if let Some(reporter) = self.ui.reporter.as_ref() {
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            tokio::task::block_in_place(|| {
+                                rt.block_on(reporter.session_end(&previous.handle.id, reason));
+                            });
+                        }
+                    }
                     let _ = previous.persist();
                     summary::session_summary(
                         self.ui.usage,
@@ -7776,7 +7783,15 @@ impl App {
                 // 뜬다 — 재개 힌트가 트랜스크립트의 실재를 보기 때문이다.
                 let mut previous_summary = None;
                 if let Some(mut previous) = self.session.take() {
-                    previous.fire_session_end(hook_reason(ExitReason::UserExit));
+                    let reason = hook_reason(ExitReason::UserExit);
+                    previous.fire_session_end(reason);
+                    if let Some(reporter) = self.ui.reporter.as_ref() {
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            tokio::task::block_in_place(|| {
+                                rt.block_on(reporter.session_end(&previous.handle.id, reason));
+                            });
+                        }
+                    }
                     let _ = previous.persist();
                     previous_summary = summary::session_summary(
                         self.ui.usage,

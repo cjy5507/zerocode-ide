@@ -1254,34 +1254,36 @@ fn observe_for_reporter(
             status,
             ..
         } => {
-            let key = tool_call_id.0.clone();
-            let first_sighting = !tool_names.contains_key(&key);
-            let file = crate::tui::activity::file_of(preview);
-            tool_names.entry(key).or_insert_with(|| ToolMemo {
-                name: name.clone(),
-                file: file.map(str::to_string),
-            });
-            if first_sighting && *status != ToolCallStatus::Pending {
-                if let Some(reporter) = reporter {
-                    let activity = crate::tui::activity::Activity::from_preview(name, preview);
-                    reporter.pre_tool_use(
-                        ToolCallFacts {
-                            call_id: &tool_call_id.0,
-                            name,
-                            file,
-                        },
-                        activity.hook_input(summary),
-                        input_print.as_deref(),
-                        &activity.started_card(),
-                        session_id,
-                    );
-                    if HookReporter::spawns_subagent(name) {
-                        reporter.subagent_start(
-                            &tool_call_id.0,
-                            name,
-                            HookReporter::detail_of(name, summary),
+            if *status != ToolCallStatus::Pending {
+                let key = tool_call_id.0.clone();
+                let first_sighting = !tool_names.contains_key(&key);
+                let file = crate::tui::activity::file_of(preview);
+                tool_names.entry(key).or_insert_with(|| ToolMemo {
+                    name: name.clone(),
+                    file: file.map(str::to_string),
+                });
+                if first_sighting {
+                    if let Some(reporter) = reporter {
+                        let activity = crate::tui::activity::Activity::from_preview(name, preview);
+                        reporter.pre_tool_use(
+                            ToolCallFacts {
+                                call_id: &tool_call_id.0,
+                                name,
+                                file,
+                            },
+                            activity.hook_input(summary),
+                            input_print.as_deref(),
+                            &activity.started_card(),
                             session_id,
                         );
+                        if HookReporter::spawns_subagent(name) {
+                            reporter.subagent_start(
+                                &tool_call_id.0,
+                                name,
+                                HookReporter::detail_of(name, summary),
+                                session_id,
+                            );
+                        }
                     }
                 }
             }

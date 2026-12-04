@@ -124,6 +124,8 @@ pub struct TeammateHarness {
 pub struct ParentRegistry {
     pub session_id: String,
     pub locator: PathBuf,
+    pub agent_id: Option<String>,
+    pub subagent_type: Option<String>,
 }
 
 /// 한 줄 상태(`/status`·IDE status 프레임 재료).
@@ -1121,6 +1123,21 @@ impl PlainSession {
         {
             if let Some(inner) = runtime.try_runtime_mut() {
                 inner.add_permission_rules(rules);
+            }
+        }
+        if !root {
+            if let Some(inner) = runtime.try_runtime_mut() {
+                let agent_id = options
+                    .parent_registry
+                    .as_ref()
+                    .and_then(|parent| parent.agent_id.as_deref())
+                    .unwrap_or(&handle.id);
+                let agent_type = options
+                    .parent_registry
+                    .as_ref()
+                    .and_then(|parent| parent.subagent_type.as_deref())
+                    .unwrap_or("general-purpose");
+                inner.configure_subagent_hooks(agent_id, agent_type);
             }
         }
         install_headless_task_delivery(&runtime, &tasks, options.headless, &handle.id);

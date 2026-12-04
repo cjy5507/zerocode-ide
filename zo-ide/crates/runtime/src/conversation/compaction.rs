@@ -1932,13 +1932,13 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     ) -> (Option<AutoCompactionEvent>, Option<LocalSummary>) {
         let _ = self.run_lifecycle_hook(
             HookEvent::PreCompact,
-            &json!({"message_count": self.session.messages.len()}),
+            &json!({"message_count": self.session.messages.len(), "trigger": "auto"}),
         );
         // Auto-compaction has no user focus directive.
         let (result, local_summary) = self.compact_with_api_fallback_explained(config, None);
         let _ = self.run_lifecycle_hook(
             HookEvent::PostCompact,
-            &json!({"removed": result.removed_message_count}),
+            &json!({"removed": result.removed_message_count, "trigger": "auto"}),
         );
         (self.finish_auto_compaction(result), local_summary)
     }
@@ -1955,18 +1955,22 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         id_gen: &BlockIdGen,
         progress: Option<&mpsc::Sender<RenderBlock>>,
     ) -> (Option<AutoCompactionEvent>, Option<LocalSummary>) {
-        let _ = self.run_lifecycle_hook(
-            HookEvent::PreCompact,
-            &json!({"message_count": self.session.messages.len()}),
-        );
+        let _ = self
+            .run_lifecycle_hook_async(
+                HookEvent::PreCompact,
+                &json!({"message_count": self.session.messages.len(), "trigger": "auto"}),
+            )
+            .await;
         // Auto-compaction has no user focus directive.
         let (result, local_summary) = self
             .compact_with_api_fallback_async(config, id_gen, None, progress)
             .await;
-        let _ = self.run_lifecycle_hook(
-            HookEvent::PostCompact,
-            &json!({"removed": result.removed_message_count}),
-        );
+        let _ = self
+            .run_lifecycle_hook_async(
+                HookEvent::PostCompact,
+                &json!({"removed": result.removed_message_count, "trigger": "auto"}),
+            )
+            .await;
         (self.finish_auto_compaction(result), local_summary)
     }
 
@@ -2367,6 +2371,12 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 .await;
             tokio::task::yield_now().await;
         }
+        let _ = self
+            .run_lifecycle_hook_async(
+                HookEvent::PreCompact,
+                &json!({"message_count": self.session.messages.len(), "trigger": "manual"}),
+            )
+            .await;
 
         let (result, local_summary) = if self.async_api_client.is_some() {
             self.compact_with_api_fallback_async(config, id_gen, focus, Some(render_tx))
@@ -2404,8 +2414,15 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// (nothing removed) leaves the session and prompt untouched.
     pub fn apply_manual_compaction(&mut self, result: CompactionResult) {
         let retained = result.cleared_tool_results > 0;
-        if self.finish_compaction_swap(result, COMPACTION_RESUME_REMINDER) && !retained {
-            self.schedule_compaction_curation();
+        let removed = result.removed_message_count;
+        if self.finish_compaction_swap(result, COMPACTION_RESUME_REMINDER) {
+            let _ = self.run_lifecycle_hook(
+                HookEvent::PostCompact,
+                &json!({"removed": removed, "trigger": "manual"}),
+            );
+            if !retained {
+                self.schedule_compaction_curation();
+            }
         }
     }
 

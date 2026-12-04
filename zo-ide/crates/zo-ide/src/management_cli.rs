@@ -77,6 +77,10 @@ pub fn hooks(args: &[String], cwd: &Path) -> Result<String, String> {
         ("TaskCompleted", merged.task_completed()), ("FileChanged", merged.file_changed()), ("Notification", merged.notification()),
     ];
     let rows: Vec<_> = rows.into_iter().flat_map(|(event, rules)| rules.iter().map(move |rule| json!({"event":event,"command":rule.command(),"rule":rule.to_string()}))).collect();
-    let value = json!({"hooks":rows,"timeout_seconds":merged.timeout_seconds()});
+    let warnings = config.hook_warnings();
+    let mut value = json!({"hooks":rows,"timeout_seconds":merged.timeout_seconds()});
+    if !warnings.is_empty() {
+        value["warnings"] = json!(warnings);
+    }
     if as_json { Ok(value.to_string()) } else { serde_json::to_string_pretty(&value).map_err(|e| e.to_string()) }
 }

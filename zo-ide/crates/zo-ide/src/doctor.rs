@@ -514,6 +514,18 @@ fn inspect_mcp(config: Option<&runtime::RuntimeConfig>, config_failed: bool) -> 
 }
 
 fn inspect_hook_env() -> Finding {
+    inspect_hook_env_with(env_non_empty)
+}
+
+fn inspect_hook_env_with(has_var: impl Fn(&str) -> bool) -> Finding {
+    let has_pane_key = has_var(crate::ide::reporter::ENV_PANE_KEY);
+    if has_pane_key && has_var(crate::ide::reporter::ENV_HOOK_ENDPOINT) {
+        return Finding {
+            label: "Hook env".to_string(),
+            status: Status::Pass,
+            value: "reporter ready (endpoint + pane key)".to_string(),
+        };
+    }
     let required = [
         crate::ide::reporter::ENV_PORT,
         crate::ide::reporter::ENV_TOKEN,
@@ -521,7 +533,7 @@ fn inspect_hook_env() -> Finding {
     ];
     let missing = required
         .iter()
-        .filter(|name| !env_non_empty(name))
+        .filter(|name| !has_var(name))
         .copied()
         .collect::<Vec<_>>();
     if missing.is_empty() {
@@ -534,7 +546,12 @@ fn inspect_hook_env() -> Finding {
         Finding {
             label: "Hook env".to_string(),
             status: Status::Warn,
-            value: format!("reporter inactive; missing {}", missing.join(", ")),
+            value: format!(
+                "reporter inactive; set {} + {} or {}",
+                crate::ide::reporter::ENV_HOOK_ENDPOINT,
+                crate::ide::reporter::ENV_PANE_KEY,
+                missing.join(", ")
+            ),
         }
     }
 }
@@ -903,5 +920,21 @@ mod tests {
         let finding = expiry_finding("Codex", "auth.json", None, false);
         assert_eq!(finding.status, Status::Pass);
         assert!(finding.value.contains("expiry not recorded"));
+    }
+
+    #[test]
+    fn hook_env_accepts_endpoint_and_pane_key() {
+        let finding = super::inspect_hook_env_with(|name| {
+            matches!(
+                name,
+                crate::ide::reporter::ENV_HOOK_ENDPOINT | crate::ide::reporter::ENV_PANE_KEY
+            )
+        });
+        assert_eq!(finding.status, Status::Pass);
+        assert!(finding.value.contains("endpoint + pane key"), "{}", finding.value);
+
+        let missing = super::inspect_hook_env_with(|_| false);
+        assert_eq!(missing.status, Status::Warn);
+        assert!(missing.value.contains(crate::ide::reporter::ENV_HOOK_ENDPOINT));
     }
 }

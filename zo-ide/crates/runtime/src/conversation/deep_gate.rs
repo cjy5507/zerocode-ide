@@ -2626,6 +2626,10 @@ where
     /// chdirs) and `zo serve` (many sessions, one process) — must call this so
     /// trace producers and the auto-dream consumer agree on one `.zo/`.
     pub fn set_workspace_cwd(&mut self, cwd: std::path::PathBuf) {
+        self.hook_runner.set_cwd(&cwd);
+        if self.last_observed_cwd.is_none() {
+            self.last_observed_cwd = Some(cwd.clone());
+        }
         self.workspace_cwd = Some(cwd);
     }
 
@@ -2845,8 +2849,8 @@ where
                     &files_changed,
                     self.session.session_goal.as_deref(),
                 );
-                let outcome = self.run_lifecycle_hook(HookEvent::TurnEnd, &context);
-                outcome.followup().map(str::to_owned)
+                let outcome = self.run_lifecycle_hook_async(HookEvent::TurnEnd, &context).await;
+                Self::turn_end_followup(&outcome)
             };
             match followup {
                 Some(followup) if loop_count < self.max_stop_loops => {

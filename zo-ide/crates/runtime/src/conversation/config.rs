@@ -481,6 +481,19 @@ where
         self.hook_runner.set_agent_context(agent_id, agent_type);
     }
 
+    /// Apply sub-agent hook isolation (strips main-agent-only events such as
+    /// Stop/TurnEnd, UserPromptSubmit, SessionStart/End, Task*), set
+    /// `agent_id`/`agent_type`, and disable Stop-loop continuation.
+    pub fn configure_subagent_hooks(
+        &mut self,
+        agent_id: impl Into<String>,
+        agent_type: impl Into<String>,
+    ) {
+        self.hook_runner.set_for_subagent();
+        self.hook_runner.set_agent_context(agent_id, agent_type);
+        self.max_stop_loops = 0;
+    }
+
     /// Cap consecutive `TurnEnd`-hook continuations (the Stop-loop). `0`
     /// disables continuation entirely (the turn always returns after one run).
     pub fn set_max_stop_loops(&mut self, max_stop_loops: usize) {
@@ -1136,46 +1149,35 @@ where
         let _ = self.run_lifecycle_hook(event, context);
     }
 
-    /// Fire `CwdChanged` when the process working directory has actually moved
-    /// since the last look.
+    /// Fire `CwdChanged` / `FileChanged` / `TaskCreated` / `TaskCompleted`
+    /// from the one seam both turn loops share.
     ///
-    /// `CwdChanged` was declared, parsed out of settings, and routed by
-    /// `rules_for_event` — and emitted from nowhere. A person could write the
-    /// hook, watch zo accept the config without a word, and never see it run.
-    /// That is worse than not offering the event at all, because the silence
-    /// reads as "nothing changed directories".
-    ///
-    /// Observed rather than announced at the call sites that chdir: the ones
-    /// that exist today (`EnterWorktree` / `ExitWorktree`) live in the tools
-    /// crate with no hook channel, and a hand-maintained list of "tools that
-    /// move the cwd" is a list that goes stale silently — the same failure a
-    /// second time. One `current_dir()` per tool batch costs a syscall and can
-    /// never drift from what the process actually did.
-    ///
-    /// The first observation seeds the baseline without firing: a session that
-    /// starts somewhere has not *changed* anywhere.
-    pub(super) fn fire_cwd_changed_if_moved(&mut self) {
-        let Ok(current) = std::env::current_dir() else {
-            // An unreadable cwd (the directory was removed under us) is not a
-            // move. Leave the baseline alone so the next readable value is
-            // compared against where we actually were.
-            return;
-        };
-        self.observe_cwd(&current);
+    /// These events exist so something OUTSIDE the process can follow a long
+    /// autonomous run by being told, instead of by polling a transcript. That
+    /// only works if they fire from a place that sees every batch — which is
+    /// why they live here together and not scattered across tools.
+    pub(super) fn fire_post_batch_lifecycle_hooks(&mut self) {
+        for (event, context) in self.collect_post_batch_lifecycle_hooks() {
+            self.fire_lifecycle_hook(event, &context);
+        }
     }
 
-    /// Every per-tool-batch lifecycle hook, fired from the one seam both turn
-    /// loops share.
-    ///
-    /// These three events (plus `CwdChanged`) exist so something OUTSIDE the
-    /// process can follow a long autonomous run by being told, instead of by
-    /// polling a transcript it has to parse. That only works if they fire from
-    /// a place that sees every batch — which is why they live here together and
-    /// not scattered across the tools that happen to trigger them.
-    pub(super) fn fire_post_batch_lifecycle_hooks(&mut self) {
-        self.fire_cwd_changed_if_moved();
-        self.fire_file_changed_for_new_edits();
-        self.fire_todo_lifecycle_hooks();
+    pub(super) async fn fire_post_batch_lifecycle_hooks_async(&mut self) {
+        for (event, context) in self.collect_post_batch_lifecycle_hooks() {
+            let _ = self.run_lifecycle_hook_async(event, &context).await;
+        }
+    }
+
+    fn collect_post_batch_lifecycle_hooks(&mut self) -> Vec<(HookEvent, Value)> {
+        let mut events = Vec::new();
+        if let Ok(current) = std::env::current_dir() {
+            if let Some(context) = self.take_cwd_changed_context(&current) {
+                events.push((HookEvent::CwdChanged, context));
+            }
+        }
+        events.extend(self.take_file_changed_contexts());
+        events.extend(self.take_todo_lifecycle_contexts());
+        events
     }
 
     /// Fire `FileChanged` once per file this batch's results say was written.
@@ -1188,19 +1190,29 @@ where
     /// way `CwdChanged` came to have no emitter at all.
     ///
     /// A file edited twice in one turn fires twice: it changed twice.
+    #[cfg(test)]
     pub(super) fn fire_file_changed_for_new_edits(&mut self) {
+        for (event, context) in self.take_file_changed_contexts() {
+            self.fire_lifecycle_hook(event, &context);
+        }
+    }
+
+    fn take_file_changed_contexts(&mut self) -> Vec<(HookEvent, Value)> {
         let watermark = self.file_change_watermark.min(self.session.messages.len());
         let paths = crate::edited_file_paths(&self.session.messages[watermark..]);
         self.file_change_watermark = self.session.messages.len();
-        for path in paths {
-            self.fire_lifecycle_hook(
-                HookEvent::FileChanged,
-                &serde_json::json!({
-                    "path": path,
-                    "session_id": self.session.session_id,
-                }),
-            );
-        }
+        paths
+            .into_iter()
+            .map(|path| {
+                (
+                    HookEvent::FileChanged,
+                    serde_json::json!({
+                        "path": path,
+                        "session_id": self.session.session_id,
+                    }),
+                )
+            })
+            .collect()
     }
 
     /// Seed the todo baseline at turn entry, so a plan the FIRST tool batch
@@ -1216,30 +1228,39 @@ where
     /// wire; a reworded item therefore reads as one completed-elsewhere item
     /// disappearing and a new one appearing, which is the honest reading of the
     /// only evidence there is.
+    #[cfg(test)]
     pub(super) fn fire_todo_lifecycle_hooks(&mut self) {
+        for (event, context) in self.take_todo_lifecycle_contexts() {
+            self.fire_lifecycle_hook(event, &context);
+        }
+    }
+
+    fn take_todo_lifecycle_contexts(&mut self) -> Vec<(HookEvent, Value)> {
         use crate::todo_progress::TodoStatus;
         let current = self.current_todo_statuses();
         if current == self.todo_baseline {
-            return;
+            return Vec::new();
         }
+        let mut events = Vec::new();
         for (content, status) in &current {
             let previous = self.todo_baseline.get(content);
             if previous.is_none() {
-                self.fire_lifecycle_hook(
+                events.push((
                     HookEvent::TaskCreated,
-                    &serde_json::json!({ "task": content, "status": status.token() }),
-                );
+                    serde_json::json!({ "task": content, "status": status.token() }),
+                ));
             }
             if *status == TodoStatus::Completed
                 && previous.is_none_or(|before| *before != TodoStatus::Completed)
             {
-                self.fire_lifecycle_hook(
+                events.push((
                     HookEvent::TaskCompleted,
-                    &serde_json::json!({ "task": content }),
-                );
+                    serde_json::json!({ "task": content }),
+                ));
             }
         }
         self.todo_baseline = current;
+        events
     }
 
     fn current_todo_statuses(
@@ -1257,20 +1278,62 @@ where
     /// of read from the process, so a test can drive both edges without
     /// `set_current_dir` — which is process-global and would race every other
     /// test in the binary.
+    #[cfg(test)]
     pub(super) fn observe_cwd(&mut self, current: &std::path::Path) {
-        let Some(previous) = self.last_observed_cwd.replace(current.to_path_buf()) else {
-            return;
-        };
-        if previous == current {
-            return;
+        if let Some(context) = self.take_cwd_changed_context(current) {
+            self.fire_lifecycle_hook(HookEvent::CwdChanged, &context);
         }
-        self.fire_lifecycle_hook(
-            HookEvent::CwdChanged,
-            &serde_json::json!({
-                "from": previous.display().to_string(),
-                "to": current.display().to_string(),
-            }),
+    }
+
+    fn take_cwd_changed_context(&mut self, current: &std::path::Path) -> Option<Value> {
+        let previous = self.last_observed_cwd.replace(current.to_path_buf())?;
+        if previous == current {
+            return None;
+        }
+        Some(serde_json::json!({
+            "from": previous.display().to_string(),
+            "to": current.display().to_string(),
+        }))
+    }
+
+    pub(super) fn turn_end_followup(outcome: &HookRunResult) -> Option<String> {
+        if let Some(followup) = outcome.followup() {
+            return Some(followup.to_string());
+        }
+        if outcome.is_denied() {
+            return outcome
+                .denial_reason()
+                .or_else(|| outcome.messages().first().map(String::as_str))
+                .map(ToOwned::to_owned);
+        }
+        None
+    }
+
+    pub(super) async fn run_lifecycle_hook_async(
+        &mut self,
+        event: HookEvent,
+        context: &Value,
+    ) -> HookRunResult {
+        let command_count = self.hook_runner.lifecycle_command_count(event);
+        if command_count == 0 {
+            return HookRunResult::empty();
+        }
+        self.record_lifecycle_hook_audit("lifecycle_hook_started", event, command_count, None);
+        let runner = self.hook_runner.clone();
+        let context = context.clone();
+        let result =
+            tokio::task::spawn_blocking(move || runner.run_lifecycle_event(event, &context))
+                .await
+                .unwrap_or_else(|error| {
+                    HookRunResult::failed(format!("{} hook task failed: {error}", event.as_str()))
+                });
+        self.record_lifecycle_hook_audit(
+            "lifecycle_hook_finished",
+            event,
+            command_count,
+            Some(&result),
         );
+        result
     }
 
     pub(super) fn run_lifecycle_hook(&self, event: HookEvent, context: &Value) -> HookRunResult {
