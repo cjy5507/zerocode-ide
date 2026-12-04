@@ -2392,6 +2392,38 @@ fn hooks_cumulative_merge_across_layers_and_skips_non_command_entries() {
     fs::remove_dir_all(root).expect("cleanup");
 }
 
+#[test]
+fn hooks_the_same_group_in_two_layers_is_one_rule() {
+    use crate::hooks::HookEvent;
+    let _overrides_stable = overrides_stable();
+    let root = temp_dir();
+    let cwd = root.join("project");
+    let home = root.join("home").join(".zo");
+    fs::create_dir_all(cwd.join(".zo")).expect("project config dir");
+    fs::create_dir_all(&home).expect("home config dir");
+    let group = r#"{"matcher":"Bash","hooks":[{"type":"command","command":"shared-gate"}]}"#;
+    fs::write(
+        home.join("settings.json"),
+        format!(r#"{{"enableAllProjectHooks":true,"hooks":{{"PreToolUse":[{group}]}}}}"#),
+    )
+    .expect("write user settings");
+    fs::write(
+        cwd.join(".zo").join("settings.json"),
+        format!(r#"{{"hooks":{{"PreToolUse":[{group}]}}}}"#),
+    )
+    .expect("write project settings");
+
+    let config = ConfigLoader::new(&cwd, &home)
+        .load()
+        .expect("config should load");
+    assert_eq!(
+        config.hooks().matching_commands(HookEvent::PreToolUse, Some("Bash")),
+        vec!["shared-gate".to_string()]
+    );
+
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
 /// Shared setup for the permission supply-chain tests: a trusted user
 /// `settings.json` plus a repo-committed Project `.zo/settings.json`, loaded
 /// through the real precedence chain.
