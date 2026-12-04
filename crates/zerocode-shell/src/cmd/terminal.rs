@@ -334,7 +334,7 @@ pub(crate) fn transcript_log_source(
 /// `next` triggers UI replacement cleanly without skipping bytes or steps.
 pub(crate) const TIER3_CURSOR_BASE: u64 = 1u64 << 48;
 
-const PTY_BLOCK_PAGE_LIMIT: usize = 40;
+pub(crate) const PTY_BLOCK_PAGE_LIMIT: usize = 40;
 
 /// A pane's own conversation, out of the transcript the one rule names for
 /// it (`pane_transcript`), with universal Tier 3 PTY block / screen fallback
@@ -349,6 +349,7 @@ pub(crate) fn pane_log(
     archive: Option<bool>,
 ) -> Result<SubagentLog, String> {
     let read = LogRead::asked(after, before)?;
+    let raw_read = read;
     let session_id = state
         .pane_sessions()
         .get(&term)
@@ -359,7 +360,7 @@ pub(crate) fn pane_log(
         // through its first turn: what its hooks told of that turn is the
         // conversation until then (t-125261) — of the pane's own conversation,
         // never of one a CLI the pane ran before told.
-        if matches!(read, LogRead::Tail | LogRead::After(_)) {
+        if matches!(raw_read, LogRead::Tail | LogRead::After(_)) {
             log.live_turns = live_rows(&state.pane_live_turns(), term, session_id.as_deref());
             log.found = !log.live_turns.is_empty();
         }
@@ -367,7 +368,7 @@ pub(crate) fn pane_log(
             return Ok(pty_blocks_log_for_state(
                 &state,
                 term,
-                read,
+                raw_read,
                 session_id.as_deref(),
             ));
         }
@@ -377,16 +378,16 @@ pub(crate) fn pane_log(
     if archive && state.agent_terms().get(&term).copied() != Some("zo") {
         return Ok(SubagentLog::not_found(0));
     }
-    if matches!(read, LogRead::Before(v) if v >= TIER3_CURSOR_BASE) {
+    if matches!(raw_read, LogRead::Before(v) if v >= TIER3_CURSOR_BASE) {
         return Ok(pty_blocks_log_for_state(
             &state,
             term,
-            read,
+            raw_read,
             session_id.as_deref(),
         ));
     }
-    let from_tier3 = matches!(read, LogRead::After(v) if v >= TIER3_CURSOR_BASE);
-    let effective_read = if from_tier3 { LogRead::Tail } else { read };
+    let from_tier3 = matches!(raw_read, LogRead::After(v) if v >= TIER3_CURSOR_BASE);
+    let read = if from_tier3 { LogRead::Tail } else { raw_read };
     // A store that writes its session as one document is read whole, by
     // step — asked of the store row that keeps the file, never of the
     // agent's name (t-124593).
@@ -397,19 +398,19 @@ pub(crate) fn pane_log(
             term,
             session_id.as_deref(),
             &path,
-            effective_read,
+            read,
             whole.unwrap_or(false),
         )?
     } else {
-        transcript_log_source(&path, effective_read, whole.unwrap_or(false), archive)?
+        transcript_log_source(&path, read, whole.unwrap_or(false), archive)?
     };
     if state.pane_sessions().get(&term).map(|session| &session.id) != session_id.as_ref() {
         return Err("conversation-session-changed".into());
     }
     // If a newly created transcript file yields 0 turns while the terminal
     // already has output, keep serving Tier 3 PTY blocks until real turns land.
-    let initial_or_zero_read =
-        matches!(read, LogRead::Tail) || matches!(read, LogRead::After(v) if v == 0 || from_tier3);
+    let initial_or_zero_read = matches!(raw_read, LogRead::Tail)
+        || matches!(raw_read, LogRead::After(v) if v == 0 || from_tier3);
     if !archive
         && initial_or_zero_read
         && log.turns.is_empty()
@@ -418,7 +419,7 @@ pub(crate) fn pane_log(
         && !log.more
         && !log.folded
     {
-        let fallback = pty_blocks_log_for_state(&state, term, read, session_id.as_deref());
+        let fallback = pty_blocks_log_for_state(&state, term, raw_read, session_id.as_deref());
         if fallback.found {
             return Ok(fallback);
         }
@@ -4123,118 +4124,4 @@ pub(crate) fn resize_lane(
         .registry()
         .resize(id, rows, cols)
         .map_err(|error| error.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zerocode_pty::Terminal;
-
-    #[test]
-    fn tier3_cursor_base_fits_in_js_safe_integer() {
-        // JS Number.MAX_SAFE_INTEGER = 2^53 - 1
-        assert!(TIER3_CURSOR_BASE + 1_000_000 < (1u64 << 53));
-    }
-
-    #[test]
-    fn pty_blocks_log_streams_osc133_completed_and_active_turns() {
-        let mut term = Terminal::new(10, 80);
-        term.feed(
-            b"\x1b]133;A\x07% \x1b]133;B\x07git status\r\n\x1b]133;C\x07On branch main\r\n\x1b]133;D;0\x07",
-        );
-
-        let first = pty_blocks_log(term.grid_mut(), LogRead::Tail, Some("s-1"));
-        assert!(first.found);
-        assert_eq!(first.next, TIER3_CURSOR_BASE + 1);
-        assert_eq!(first.start, 0);
-        assert!(!first.folded);
-        assert!(first.live_turns.is_empty());
-        assert_eq!(first.turns.len(), 2);
-        assert_eq!(first.turns[0].turn.role, "tool");
-        assert_eq!(first.turns[0].turn.text, "Bash · git status");
-        assert_eq!(
-            first.turns[0].turn.tool.as_ref().expect("tool").kind,
-            "bash"
-        );
-        assert_eq!(first.turns[1].turn.role, "tool_result");
-        assert_eq!(first.turns[1].turn.text, "On branch main");
-        assert!(!first.turns[1].turn.tool.as_ref().expect("tool").is_error);
-
-        // Start a second command still in progress.
-        term.feed(b"\x1b]133;A\x07% \x1b]133;B\x07cargo test\r\n\x1b]133;C\x07running...\r\n");
-        let mid = pty_blocks_log(term.grid_mut(), LogRead::After(first.next), Some("s-1"));
-        assert!(mid.found);
-        assert!(mid.turns.is_empty());
-        assert_eq!(mid.next, first.next);
-        assert_eq!(mid.live_turns.len(), 2);
-        assert_eq!(mid.live_turns[0].text, "Bash · cargo test");
-        assert_eq!(mid.live_turns[1].text, "running...");
-
-        // Finish the command with non-zero exit code.
-        term.feed(b"\x1b]133;D;2\x07");
-        let done = pty_blocks_log(term.grid_mut(), LogRead::After(mid.next), Some("s-1"));
-        assert!(done.found);
-        assert!(done.live_turns.is_empty());
-        assert_eq!(done.next, TIER3_CURSOR_BASE + 2);
-        assert_eq!(done.turns.len(), 2);
-        assert!(done.turns[1].turn.tool.as_ref().expect("tool").is_error);
-        assert!(done.turns[1].turn.text.contains("exit code 2"));
-    }
-
-    #[test]
-    fn pty_blocks_log_paginates_older_osc133_blocks_with_before() {
-        let mut term = Terminal::new(10, 80);
-        for idx in 1..=45 {
-            let chunk = format!(
-                "\x1b]133;A\x07% \x1b]133;B\x07cmd-{idx}\r\n\x1b]133;C\x07out-{idx}\r\n\x1b]133;D;0\x07"
-            );
-            term.feed(chunk.as_bytes());
-        }
-        let tail = pty_blocks_log(term.grid_mut(), LogRead::Tail, None);
-        assert!(tail.found);
-        assert!(tail.folded);
-        assert!(tail.start > TIER3_CURSOR_BASE);
-        assert_eq!(tail.next, TIER3_CURSOR_BASE + 45);
-        assert_eq!(tail.turns.len(), PTY_BLOCK_PAGE_LIMIT * 2);
-
-        let earlier = pty_blocks_log(term.grid_mut(), LogRead::Before(tail.start), None);
-        assert!(earlier.found);
-        assert!(!earlier.folded);
-        assert_eq!(earlier.start, 0);
-        assert!(earlier.more);
-        assert_eq!(earlier.next, tail.start);
-        assert_eq!(earlier.turns.len(), 10);
-        assert_eq!(earlier.turns[0].turn.text, "Bash · cmd-1");
-    }
-
-    #[test]
-    fn pty_blocks_log_heuristic_fallback_handles_non_osc133_clis_and_ssh() {
-        let mut term = Terminal::new(10, 80);
-        // Empty screen returns not found.
-        let empty = pty_blocks_log(term.grid_mut(), LogRead::Tail, None);
-        assert!(!empty.found);
-
-        // Non-OSC-133 CLI / SSH output with ANSI + box divider chrome.
-        term.feed(b"\x1b[36m---------\x1b[0m\r\n");
-        term.feed(b"Connected to acme-host\r\n");
-        let snap1 = pty_blocks_log(term.grid_mut(), LogRead::Tail, None);
-        assert!(snap1.found);
-        assert!(snap1.turns.is_empty());
-        assert_eq!(snap1.live_turns.len(), 1);
-        assert_eq!(snap1.live_turns[0].role, "assistant");
-        assert_eq!(snap1.live_turns[0].text, "Connected to acme-host");
-        assert_eq!(snap1.next, TIER3_CURSOR_BASE + 1);
-
-        // Unchanged poll keeps exact same seq.
-        let snap2 = pty_blocks_log(term.grid_mut(), LogRead::After(snap1.next), None);
-        assert!(snap2.found);
-        assert_eq!(snap2.next, snap1.next);
-
-        // New output advances monotonic seq.
-        term.feed(b"Ready.\r\n");
-        let snap3 = pty_blocks_log(term.grid_mut(), LogRead::After(snap2.next), None);
-        assert!(snap3.found);
-        assert_eq!(snap3.next, TIER3_CURSOR_BASE + 2);
-        assert_eq!(snap3.live_turns[0].text, "Connected to acme-host\nReady.");
-    }
 }
