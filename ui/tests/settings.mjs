@@ -18091,7 +18091,7 @@ await test("로컬 판단 모델은 기본 후보가 아니다: 받기 전엔 �
   });
 });
 
-await test("판단 모델: 고르면 확인이 저절로 돌고, 통과하지 못한 모델은 적용할 수 없고 목록에서 빠진다; 키 없는 연결은 목록에 서지 않는다 (시험 9, t-148834)", async () => withModelScene(() => {
+await test("판단 모델: 고르면 확인이 저절로 돌고, 통과하지 못한 모델은 적용할 수 없으며 고른 동안만 판정과 함께 서고 그 뒤 목록에서 빠진다; 키 없는 연결은 목록에 서지 않는다 (시험 9, t-148834)", async () => withModelScene(() => {
   backend.zoSettings.providers = [
     { name: "Judge", base_url: "https://judge.example.test/v1", models: ["judge-model"], requires_auth: false, connection: { id: "judge", generation: 2 } },
     { name: "Locked", base_url: "https://locked.example.test/v1", models: ["locked-model"], requires_auth: true, auth_env: "ZEROCODE_ROUTER_LOCKED_KEY", connection: { id: "locked", generation: 1 } },
@@ -18108,8 +18108,14 @@ await test("판단 모델: 고르면 확인이 저절로 돌고, 통과하지 �
   await pageA.waitForSelector('[data-verdict="schema"]');
   assert(await pageA.locator('[data-model-apply="judgment"]').isDisabled(), "a model that failed its check can be applied");
   backend.connectionCheck = { answered: true, failure: null };
-  // A failed check takes the row out of the list; checking the connection again lets it be asked again.
-  assertEqual(await pageA.locator(`input[value='${JSON.stringify(["judge", "judge-model"])}']`).count(), 0, "a failed model stays in the list");
+  // The pick in hand stands with its verdict after its check fails; once it
+  // is not the pick, the failed row is out of the list. Checking the
+  // connection again lets it be asked again.
+  const failed = pageA.locator(`input[value='${JSON.stringify(["judge", "judge-model"])}']`);
+  assert(await failed.isChecked() && !await failed.isDisabled(), "the pick in hand left the list or was dimmed when its check failed");
+  await pageA.click('[data-model-change="judgment"]');
+  await pageA.click('[data-model-change="judgment"]');
+  assertEqual(await failed.count(), 0, "a failed model stays in the list once it is not the pick");
   await pageA.evaluate(() => modelConnectionsController.checkConnection(modelConnectionsController.state.connections.find((row) => row.id === "judge")));
   await pageA.click('[data-model-change="judgment"]');
   await pageA.click('[data-model-change="judgment"]');
@@ -18120,7 +18126,7 @@ await test("판단 모델: 고르면 확인이 저절로 돌고, 통과하지 �
   const applied = await backend.waitForCall("A", "select_model_connection", at);
   assertEqual(applied.args.reference, { id: "judge", generation: 2, model: "judge-model", protocol: "openai_logprobs" }, "the apply named another connection");
   await modelScenePictures("judgment-applied");
-  return "auto check on pick · failed check blocks apply and leaves the list · keyless row not listed";
+  return "auto check on pick · failed check blocks apply, stands while picked, then leaves the list · keyless row not listed";
 }));
 
 await test("판단 모델: 답 토큰 확률을 주지 않는 서버는 확률을 글로 적는 방식으로 다시 확인해 이어지고, 「고급」에서 고른 형식은 바꾸지 않는다 (2026-11-08)", async () => withModelScene(() => {

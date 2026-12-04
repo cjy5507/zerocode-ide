@@ -1341,9 +1341,12 @@ const modelConnectionsController = {
     advice.dataset.judgmentAdvice = "";
     field.append(advice);
     // Only what judgment can use or ask now (t-148834): a model that cannot
-    // be picked — no key, a failed check, a login model — has no line.
+    // be picked — no key, a failed check, a login model — has no line. The
+    // pick in hand is the exception: it stands, with its verdict, while it is
+    // checked and after its check fails, until another is picked.
+    const held = (entry) => entry.standing.group === "off" && entry.row.key === selected;
     for (const [name, label] of [["usable", t("settings.models.groupUsable", "판단에 쓸 수 있음")], ["check", t("settings.models.groupCheck", "고르면 바로 확인합니다")]]) {
-      const members = rows.filter((entry) => entry.standing.group === name);
+      const members = rows.filter((entry) => entry.standing.group === name || (name === "check" && held(entry)));
       if (!members.length) continue;
       group(label);
       for (const { row, standing } of members) {
