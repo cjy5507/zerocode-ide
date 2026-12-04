@@ -57,7 +57,9 @@ pub(super) struct IndexedChoice {
 }
 
 pub(super) fn indexed_choices() -> Vec<IndexedChoice> {
-    let discovered = runtime::model_discovery::current();
+    // `pinned` 이면 출하 줄이 목록이다 — 고정하기 전 목록이 뺀 줄도 선다(t-149288).
+    let pinned = runtime::model_discovery::UpdatePolicy::load() == runtime::model_discovery::UpdatePolicy::Pinned;
+    let discovered = if pinned { None } else { runtime::model_discovery::current() };
     let catalog = runtime::model_catalog::ModelCatalog::load().ok();
     let route = |id: &str| {
         catalog
