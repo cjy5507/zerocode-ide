@@ -598,13 +598,11 @@ fn stop_news(message: &Value, seat: &Seat) -> Option<(&'static str, String, Opti
     }
 }
 
-/// What a watch keeps of the stops it heard (t-146950): when it began (epoch ms; no letter about
-/// its worker is older), the letters it is done with, the time of the latest one on the manifest,
-/// and the silence it last told the main model of (the window's `idleSinceMs` for the worker,
-/// which a new turn moves).
+/// What a watch keeps of the stops it heard (t-146950): the letters it is done with, the time of
+/// the latest one on the manifest, and the silence it last told the main model of (the window's
+/// `idleSinceMs` for the worker, which a new turn moves).
 #[derive(Default)]
 struct Heard {
-    since_ms: i64,
     done: HashSet<String>,
     stamped_at: i64,
     told_rest: Option<i64>,
@@ -614,15 +612,16 @@ struct Heard {
 /// the main model is told once a silence. Six of the seven workers people closed between
 /// 2026-12-01 and 12-03 had stopped first, and the main model heard nothing of it.
 /// - A stop the worker has already left (it works again) is not told.
-/// - The letters are read from the run's mail history, newest first, from the watch's start: they
-///   stay the run's to read, a letter its coordinator acknowledged is still seen, and the oldest
-///   unread letters a peek answers (100 at most) cannot hide a new one.
+/// - The letters are the run chair's mail. The watch reads them in the attempt's record
+///   (`dispatch-show`), where the ledger keeps them for whoever summoned the worker, and never the
+///   chair's mail: a zo that works in another's run is not its chair (t-147295). A letter the chair
+///   acknowledged is still there, and the run's other mail cannot push one out.
 /// - A main model blocked on this `Agent` call cannot read a notice, so it is told once the call
 ///   is in the background.
 fn heed_stops(client: &Client, seat: &Seat, manifest: &AgentOutput, heard: &mut Heard) {
-    let (since, address) = (heard.since_ms.to_string(), format!("run:{}", seat.run));
-    let Ok(batch) = client.read(&["inbox", "--since", &since, "--address", &address, "--limit", "100"]) else { return; };
-    let news: Vec<_> = batch["messages"].as_array().into_iter().flatten()
+    let Ok(attempt) = client.read(&["dispatch-show", "--task", &seat.task]) else { return; };
+    // Newest first (the record lists them as written): of one silence's letters, the newest is the one told.
+    let news: Vec<_> = attempt["lifecycle"].as_array().into_iter().flatten().rev()
         .filter_map(|message| Some((message["messageId"].as_str()?.to_owned(), message, stop_news(message, seat)?)))
         .filter(|(id, _, _)| !heard.done.contains(id))
         .collect();
@@ -740,8 +739,7 @@ fn watch(client: &Client, seat: &Seat, job: &AgentJob) {
     static ACTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let began = Instant::now();
     let mut next_probe = began;
-    let since_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX));
-    let mut heard = Heard { since_ms, ..Heard::default() };
+    let mut heard = Heard::default();
     loop {
         let ended = if job.cancel_signal.is_aborted() { Some(("stopped", "parent cancelled the ledger worker")) }
             else if job.time_budget.is_some_and(|budget| began.elapsed() >= budget) { Some(("failed", "ledger worker timed out")) } else { None };

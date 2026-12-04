@@ -28129,8 +28129,9 @@ fn worker_json(run: &Run, worker: &Worker, team: &Team) -> serde_json::Value {
 }
 
 // 사망·쿼터 통지는 실행의 코디네이터가 받는다. 자식을 기다리는 워커도 배달을 빼앗지 않고 자기 시도의 사실을 읽어야 한다.
+// 멈춤 소식도 같다(t-147295): 남의 런에서 일하는 zo가 부른 워커의 멈춤은 의자의 편지라, 부른 쪽은 여기서 쓰인 차례대로 읽는다.
 fn dispatch_lifecycle(run: &Run, dispatch: &str) -> Vec<serde_json::Value> {
-    [
+    let ending = [
         MessageKind::WorkerDone,
         MessageKind::WorkerDied,
         MessageKind::QuotaWalled,
@@ -28141,9 +28142,28 @@ fn dispatch_lifecycle(run: &Run, dispatch: &str) -> Vec<serde_json::Value> {
             .iter()
             .rev()
             .find(|message| message.dispatch.as_deref() == Some(dispatch) && message.kind == kind)
-    })
-    .map(message_json)
-    .collect()
+    });
+    let stops = run
+        .messages
+        .iter()
+        .filter(|message| message.dispatch.as_deref() == Some(dispatch) && tells_a_stop(message));
+    ending.chain(stops).map(message_json).collect()
+}
+
+/// A failed turn, a continuation's receipt, or a silence the run's chair was told of — not the
+/// row a silence keeps for each quiet turn, which says `notification: false` (a row from before
+/// that bit was written was told, as [`quiet_episode`] reads it).
+fn tells_a_stop(message: &Message) -> bool {
+    match message.kind {
+        MessageKind::TurnFailed | MessageKind::Resumed => true,
+        MessageKind::WentQuiet => {
+            serde_json::from_str::<serde_json::Value>(message.body.as_str())
+                .ok()
+                .and_then(|body| body.get("notification")?.as_bool())
+                != Some(false)
+        }
+        _ => false,
+    }
 }
 
 fn message_json(message: &Message) -> serde_json::Value {
