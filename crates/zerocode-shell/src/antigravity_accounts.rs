@@ -1017,6 +1017,25 @@ pub(crate) fn save_current_with(
     })
 }
 
+/// Read the slot's revision right after a write. A fresh macOS keychain entry reports
+/// `settled: false` for its first second, and an unsettled read would store no fingerprint
+/// (the card would then call the account just chosen "not saved"), so wait it out once.
+fn settled_revision(slot: &dyn NativeSlot) -> Option<KeychainRevision> {
+    let mut revision = slot.revision().ok().flatten()?;
+    for _ in 0..2 {
+        if revision.settled {
+            break;
+        }
+        let wait_ms = revision
+            .stable_from_ms
+            .saturating_sub(crate::usage_runtime::epoch_ms_now())
+            .clamp(0, 1_500);
+        std::thread::sleep(Duration::from_millis(wait_ms as u64 + 50));
+        revision = slot.revision().ok().flatten()?;
+    }
+    Some(revision)
+}
+
 /// Swap a saved profile from the ZeroCode vault into `agy`'s native slot.
 pub(crate) fn select_account_with(
     config_root: &Path,
@@ -1036,7 +1055,7 @@ pub(crate) fn select_account_with(
         .map_err(|error| format!("보안 저장소에서 `{id}` 자격 증명을 읽지 못했습니다 ({error:?})."))?;
     let parsed = parse_native_credential(&secret).map_err(str::to_string)?;
     slot.write_secret(&secret)?;
-    let revision = slot.revision().ok().flatten();
+    let revision = settled_revision(slot);
     update_store(config_root, |store| {
         store.selection.selected_account_id = Some(id.to_string());
         let fingerprint = revision
@@ -1403,11 +1422,21 @@ mod tests {
 
     struct FakeNativeSlot {
         state: Mutex<(AgyCredentialPresence, Option<String>, Option<KeychainRevision>)>,
+        /// A write leaves the entry unsettled until it has been read once (macOS `mdat` is 1 s).
+        lagging: bool,
     }
 
     impl FakeNativeSlot {
+        fn lagging(secret: Option<&str>) -> Self {
+            Self {
+                lagging: true,
+                ..Self::new(secret)
+            }
+        }
+
         fn new(secret: Option<&str>) -> Self {
             Self {
+                lagging: false,
                 state: Mutex::new((
                     if secret.is_some() {
                         AgyCredentialPresence::Present
@@ -1433,7 +1462,12 @@ mod tests {
         }
 
         fn revision(&self) -> Result<Option<KeychainRevision>, String> {
-            Ok(self.state.lock().unwrap().2.clone())
+            let mut guard = self.state.lock().unwrap();
+            let seen = guard.2.clone();
+            if let Some(rev) = guard.2.as_mut() {
+                rev.settled = true;
+            }
+            Ok(seen)
         }
 
         fn read_secret(&self) -> Result<Option<Zeroizing<String>>, String> {
@@ -1455,7 +1489,7 @@ mod tests {
                 created_at: Some("20261204000000Z".to_string()),
                 keychain_path: None,
                 stable_from_ms: 0,
-                settled: true,
+                settled: !self.lagging,
             });
             Ok(())
         }
@@ -1508,6 +1542,21 @@ mod tests {
         // Remove B -> only A remains.
         remove_account_with(dir.path(), &vault, &b.id).unwrap();
         assert_eq!(read_store(dir.path()).accounts.len(), 1);
+    }
+
+    #[test]
+    fn card_reads_the_account_just_switched_to_as_saved_even_if_the_keychain_entry_is_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = vault_with_store(Arc::new(MemorySecretStore::default()));
+        let slot = FakeNativeSlot::lagging(Some(&credential_json("tok-a", "ref-a")));
+        let lookup = |_: &str, _: i64| Ok((Some("sub-a".into()), Some("a@example.com".into())));
+        let a = save_current_with(dir.path(), &slot, &vault, 1000, &lookup).unwrap();
+
+        select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
+
+        let report = build_report_with(dir.path(), &slot, true, false, "ask");
+        assert!(report.current.saved, "{:?}", report.current);
+        assert!(!report.current.unread);
     }
 
     #[test]
