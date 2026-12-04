@@ -162,6 +162,7 @@ use self::subagent_profile::{
 // --- Input/Output structs ---
 
 #[derive(Debug, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // independent dispatch/provenance flags
 pub(crate) struct AgentInput {
     #[serde(flatten)]
     pub launch: ledger::Launch,
