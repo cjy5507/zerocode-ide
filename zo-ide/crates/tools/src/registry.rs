@@ -807,7 +807,7 @@ pub fn deferred_tool_manifest_section(reach: ToolReach) -> String {
 /// permission rules, read once when the prompt is built (a rule changed under
 /// a session reaches the line in the next one; its calls are judged live).
 /// `advisor`: the session was built with an advisor model, and the line is
-/// followed by when and how to call `Advisor` ([`ADVISOR_HOOK`]); a session
+/// followed by when and how to call `Advisor` (`ADVISOR_HOOK`); a session
 /// without one is sent the line it was sent before.
 #[must_use]
 pub fn deferred_tool_manifest_section_for(reach: ToolReach, denied_by: Option<&PermissionPolicy>, advisor: bool) -> String {

@@ -785,7 +785,7 @@ pub(crate) fn sidekick_ran_on(manifest: &AgentOutput) -> Option<serde_json::Valu
 
 /// Whether a helper whose manifest records this route (`routeSource`,
 /// `routeReason`) runs on the session's helper model: pinned there, for the
-/// reason the helper model writes ([`helper_model_route_reason`]). The one
+/// reason the helper model writes (`helper_model_route_reason`). The one
 /// judgment the call's result and the window's live row both read — a model
 /// name that matches says nothing where the lead runs on the same model
 /// (review t-147804, 11).
