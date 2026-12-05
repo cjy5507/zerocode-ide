@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::ansi::{Color, Role, Style};
+use super::ground::{self, Ground};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ParsedOscPalette {
@@ -213,6 +214,12 @@ impl TerminalPalette {
             }
         }
         self.foreground
+    }
+
+    /// Primary colours keep at least the contrast of the text around them,
+    /// up to the 4.5:1 target. Only dim text uses a share of that contrast.
+    pub(crate) fn primary_contrast_floor(self, background: (u8, u8, u8)) -> f64 {
+        contrast_ratio(self.foreground, background).min(MIN_SECONDARY_CONTRAST)
     }
 
     pub(crate) fn text_contrast_floor(self, background: (u8, u8, u8)) -> f64 {
@@ -489,20 +496,23 @@ pub(crate) fn is_light_background((red, green, blue): (u8, u8, u8)) -> bool {
 /// readability instead of merely asserting a hand-picked RGB triplet.
 #[must_use]
 pub fn contrast_ratio(foreground: (u8, u8, u8), background: (u8, u8, u8)) -> f64 {
-    fn luminance((red, green, blue): (u8, u8, u8)) -> f64 {
-        fn linear(component: u8) -> f64 {
-            let component = f64::from(component) / 255.0;
-            if component <= 0.040_45 {
-                component / 12.92
-            } else {
-                ((component + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
-    }
+    luminance_contrast(relative_luminance(foreground), relative_luminance(background))
+}
 
-    let foreground = luminance(foreground);
-    let background = luminance(background);
+pub(crate) fn srgb_to_linear(component: u8) -> f64 {
+    let component = f64::from(component) / 255.0;
+    if component <= 0.040_45 {
+        component / 12.92
+    } else {
+        ((component + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance((red, green, blue): (u8, u8, u8)) -> f64 {
+    0.2126 * srgb_to_linear(red) + 0.7152 * srgb_to_linear(green) + 0.0722 * srgb_to_linear(blue)
+}
+
+fn luminance_contrast(foreground: f64, background: f64) -> f64 {
     (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05)
 }
 
@@ -543,6 +553,7 @@ struct ContrastCacheEntry {
     palette: TerminalPalette,
     color: (u8, u8, u8),
     background: (u8, u8, u8),
+    dimmed: bool,
     adjusted: (u8, u8, u8),
 }
 
@@ -572,16 +583,23 @@ pub(crate) fn cached_colour_entries() -> (usize, usize) {
     )
 }
 
-/// Cached contrast adjustment keyed by `(revision, palette, color, background)`.
-/// In `terminal` theme it blends toward `palette.foreground`; in a named theme
-/// it shifts HSL lightness while keeping hue and saturation. A miss drops the
-/// entries an earlier theme revision left, so switching themes keeps one
-/// revision's worth.
+/// Cached contrast adjustment. In `terminal` it blends toward body ink. A
+/// named theme moves OKLCH lightness to preserve its hue.
 #[must_use]
 pub(crate) fn ensure_text_contrast_cached(
     palette: TerminalPalette,
     color: (u8, u8, u8),
     background: (u8, u8, u8),
+) -> (u8, u8, u8) {
+    fit_text_contrast_cached(palette, color, background, false)
+}
+
+/// The named-theme resolver also blends dimmed ink and uses the secondary floor.
+pub(crate) fn fit_text_contrast_cached(
+    palette: TerminalPalette,
+    color: (u8, u8, u8),
+    background: (u8, u8, u8),
+    dimmed: bool,
 ) -> (u8, u8, u8) {
     let revision = super::theme::revision();
     let named_theme = !super::theme::is_terminal();
@@ -592,12 +610,16 @@ pub(crate) fn ensure_text_contrast_cached(
                 && entry.palette == palette
                 && entry.color == color
                 && entry.background == background
+                && entry.dimmed == dimmed
         }) {
             return entry.adjusted;
         }
         #[cfg(test)]
         CONTRAST_COMPUTES.with(|count| count.set(count.get() + 1));
-        let adjusted = if named_theme {
+        let adjusted = if dimmed {
+            let blended = blend_rgb(color, background, SECONDARY_INK_START_SHARE);
+            super::theme::fit_lightness_to_floor(blended, background, palette.text_contrast_floor(background))
+        } else if named_theme {
             super::theme::fit_lightness(color, palette, background)
         } else {
             palette.ensure_text_contrast(color, background)
@@ -608,6 +630,7 @@ pub(crate) fn ensure_text_contrast_cached(
             palette,
             color,
             background,
+            dimmed,
             adjusted,
         });
         adjusted
@@ -632,6 +655,25 @@ pub(crate) fn ensure_marks_fg_contrast(
     let (red, green, blue) =
         ensure_text_contrast_cached(palette, (red, green, blue), background_of(palette));
     Color::Rgb(red, green, blue)
+}
+
+/// Fits syntax RGB even when only the terminal's lightness is known.
+#[must_use]
+pub(crate) fn ensure_marks_fg_contrast_on(
+    ground: Ground,
+    color: Color,
+    background_of: impl FnOnce(TerminalPalette) -> (u8, u8, u8),
+) -> Color {
+    match (ground, color) {
+        (Ground::Measured(palette), _) => ensure_marks_fg_contrast(Some(palette), color, background_of),
+        (Ground::Lightness { light }, Color::Rgb(red, green, blue))
+            if color_level_from_env() != ColorLevel::Ansi16 =>
+        {
+            let (red, green, blue) = ground::fit_without_body_ink((red, green, blue), ground::stand_in(light));
+            Color::Rgb(red, green, blue)
+        }
+        _ => color,
+    }
 }
 
 struct Ansi16InkCacheEntry {
@@ -1079,7 +1121,39 @@ pub(crate) fn nearest_xterm_index(target: (u8, u8, u8)) -> u8 {
         .unwrap_or(16)
 }
 
-fn xterm_rgb(index: u8) -> (u8, u8, u8) {
+/// Keeps the nearest xterm colour unless rounding puts it below `floor`.
+/// In that case, chooses the closest readable entry without guessing ANSI-16 colours.
+pub(crate) fn nearest_readable_xterm_index(
+    rgb: (u8, u8, u8),
+    background: (u8, u8, u8),
+    floor: f64,
+) -> u8 {
+    static LUMINANCE: OnceLock<[f64; 256]> = OnceLock::new();
+    let nearest = nearest_xterm_index(rgb);
+    let luminance = LUMINANCE.get_or_init(|| {
+        let mut entries = [0.0; 256];
+        for index in 16u8..=255 {
+            entries[usize::from(index)] = relative_luminance(xterm_rgb(index));
+        }
+        entries
+    });
+    let bg = relative_luminance(background);
+    let clears = |index: u8| luminance_contrast(luminance[usize::from(index)], bg) >= floor;
+    if clears(nearest) {
+        return nearest;
+    }
+    (16u8..=255)
+        .filter(|&index| clears(index))
+        .min_by_key(|&index| {
+            let (r, g, b) = xterm_rgb(index);
+            u32::from(rgb.0.abs_diff(r)).pow(2)
+                + u32::from(rgb.1.abs_diff(g)).pow(2)
+                + u32::from(rgb.2.abs_diff(b)).pow(2)
+        })
+        .unwrap_or(nearest)
+}
+
+pub(crate) fn xterm_rgb(index: u8) -> (u8, u8, u8) {
     const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
     match index {
         16..=231 => {
@@ -1121,6 +1195,34 @@ pub fn user_marker() -> Style {
 mod tests {
     use super::{Color, ColorLevel, TerminalPalette, parse_osc_color, soften_status_line_style};
     use crate::tui::ansi::Style;
+
+    #[test]
+    fn primary_contrast_matches_low_contrast_body_ink_instead_of_dim_ink() {
+        let solarized = TerminalPalette::new((101, 123, 131), (253, 246, 227), ColorLevel::TrueColor);
+        let bg = solarized.background();
+        let body = super::contrast_ratio(solarized.foreground(), bg);
+        assert!(body < super::MIN_SECONDARY_CONTRAST);
+        assert!((solarized.primary_contrast_floor(bg) - body).abs() < f64::EPSILON);
+        assert!(solarized.text_contrast_floor(bg) < solarized.primary_contrast_floor(bg));
+        let high_contrast = TerminalPalette::new((0, 0, 0), (255, 255, 255), ColorLevel::TrueColor);
+        assert!((high_contrast.primary_contrast_floor(high_contrast.background()) - super::MIN_SECONDARY_CONTRAST).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn xterm_rounding_chooses_the_nearest_readable_colour_when_needed() {
+        let floor = super::MIN_SECONDARY_CONTRAST;
+        let rgb = (92, 92, 92);
+        let bg = (213, 213, 213);
+        let nearest = super::nearest_xterm_index(rgb);
+        assert!(super::contrast_ratio(rgb, bg) >= floor);
+        assert!(super::contrast_ratio(super::xterm_rgb(nearest), bg) < floor);
+
+        let readable = super::nearest_readable_xterm_index(rgb, bg, floor);
+        assert_eq!(super::xterm_rgb(readable), (88, 88, 88));
+        assert!(super::contrast_ratio(super::xterm_rgb(readable), bg) >= floor);
+        assert_eq!(super::nearest_readable_xterm_index(rgb, (255, 255, 255), floor), nearest);
+        assert_eq!(super::nearest_readable_xterm_index(rgb, bg, 22.0), nearest);
+    }
 
     #[test]
     fn model_focus_meets_the_text_floor_on_light_dark_and_indexed_terminals() {

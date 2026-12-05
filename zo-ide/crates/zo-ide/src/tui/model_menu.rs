@@ -99,6 +99,7 @@ impl ModelMenu {
                 selected: 0,
                 footer: String::new(),
                 preview: Vec::new(),
+                highlight_selected_row: false,
             },
             models,
             recent_count,
@@ -174,7 +175,7 @@ impl ModelMenu {
             } else {
                 ("Automatic", "")
             };
-            self.view.rows.push(PickerRow { label: label.into(), description: description.into(), dim: false });
+            self.view.rows.push(PickerRow { label: label.into(), description: description.into(), ..PickerRow::default() });
         }
         let active = match self.role {
             Role::Lead => Some(self.initial.model.as_str()),
@@ -215,7 +216,7 @@ impl ModelMenu {
                 }
             }
             let description = self.row_description(index, entry);
-            self.view.rows.push(PickerRow { label, description, dim: false });
+            self.view.rows.push(PickerRow { label, description, ..PickerRow::default() });
         }
         self.view.selected = self
             .visible

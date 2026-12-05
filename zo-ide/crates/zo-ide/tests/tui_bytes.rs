@@ -987,12 +987,13 @@ fn the_r8_permissions_picker_matches_codex_preset_copy() {
             .map(|choice| PickerRow {
                 label: choice.label.clone(),
                 description: choice.description.to_string(),
-                dim: false,
+                ..PickerRow::default()
             })
             .collect(),
         selected: 0,
         footer: "Press enter to confirm or esc to go back".to_string(),
         preview: Vec::new(),
+        highlight_selected_row: false,
     };
     let lines = picker.lines(120, 40);
     let plain: Vec<String> = lines.iter().map(Line::plain).collect();

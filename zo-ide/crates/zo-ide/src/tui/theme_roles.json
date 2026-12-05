@@ -1,0 +1,126 @@
+{
+  "ayu-dark": {
+    "heading": "#ffb454", "link": "#59c2ff", "caret": "#e6b450",
+    "model": "#d2a6ff", "cwd": "#aad94c", "warning": "#f9af4f"
+  },
+  "builtin-tango-light": {
+    "heading": "#75507b", "link": "#05727e", "caret": "#c45a00",
+    "model": "#204a87", "cwd": "#1b7a1b", "warning": "#8e7700"
+  },
+  "catppuccin-latte": {
+    "heading": "#8839ef", "link": "#04a5e5", "caret": "#fe640b",
+    "model": "#1e66f5", "cwd": "#179299", "warning": "#df8e1d"
+  },
+  "catppuccin-mocha": {
+    "heading": "#cba6f7", "link": "#89dceb", "caret": "#fab387",
+    "model": "#89b4fa", "cwd": "#94e2d5", "warning": "#f9e2af"
+  },
+  "dracula": {
+    "heading": "#ff79c6", "link": "#8be9fd", "caret": "#ffb86c",
+    "model": "#bd93f9", "cwd": "#50fa7b", "warning": "#f1fa8c"
+  },
+  "everforest-dark": {
+    "heading": "#e67e80", "link": "#7fbbb3", "caret": "#e69875",
+    "model": "#d699b6", "cwd": "#83c092", "warning": "#dbbc7f"
+  },
+  "everforest-light": {
+    "heading": "#c84b49", "link": "#2578a5", "caret": "#c45c00",
+    "model": "#a64683", "cwd": "#237f5c", "warning": "#9e6c00"
+  },
+  "ghostty-default-style-dark": {
+    "heading": "#c397d8", "link": "#70c0b1", "caret": "#f0c674",
+    "model": "#7aa6da", "cwd": "#b5bd68", "warning": "#e7c547"
+  },
+  "github-light": {
+    "heading": "#8250df", "link": "#0598bc", "caret": "#bc4c00",
+    "model": "#0366d6", "cwd": "#1a7f37", "warning": "#9a6700"
+  },
+  "gruvbox-dark": {
+    "heading": "#fe8019", "link": "#83a598", "caret": "#fabd2f",
+    "model": "#d3869b", "cwd": "#b8bb26", "warning": "#fabd2f"
+  },
+  "gruvbox-light": {
+    "heading": "#af3a03", "link": "#076678", "caret": "#b57614",
+    "model": "#8f3f71", "cwd": "#79740e", "warning": "#b57614"
+  },
+  "homebrew": {
+    "heading": "#00ff00", "link": "#00e5e5", "caret": "#e5e500",
+    "model": "#00d900", "cwd": "#00a600", "warning": "#e5e500"
+  },
+  "horizon-dark": {
+    "heading": "#e95678", "link": "#26bbd9", "caret": "#fab795",
+    "model": "#ee64ac", "cwd": "#29d398", "warning": "#fab795"
+  },
+  "kanagawa": {
+    "heading": "#957fb8", "link": "#7fb4ca", "caret": "#ffa066",
+    "model": "#7e9cd8", "cwd": "#7aa89f", "warning": "#e6c384"
+  },
+  "material-dark": {
+    "heading": "#c792ea", "link": "#89ddff", "caret": "#f78c6c",
+    "model": "#82aaff", "cwd": "#c3e88d", "warning": "#ffcb6b"
+  },
+  "monokai": {
+    "heading": "#f92672", "link": "#66d9ef", "caret": "#a6e22e",
+    "model": "#ae81ff", "cwd": "#a6e22e", "warning": "#e6db74"
+  },
+  "night-owl": {
+    "heading": "#c792ea", "link": "#7fdbca", "caret": "#f78c6c",
+    "model": "#82aaff", "cwd": "#22da6e", "warning": "#ffcb8b"
+  },
+  "nightfox": {
+    "heading": "#9d79d6", "link": "#719cd6", "caret": "#f4a261",
+    "model": "#86abdc", "cwd": "#81b29a", "warning": "#dbc074"
+  },
+  "nord": {
+    "heading": "#b48ead", "link": "#81a1c1", "caret": "#d08770",
+    "model": "#88c0d0", "cwd": "#a3be8c", "warning": "#ebcb8b"
+  },
+  "one-dark": {
+    "heading": "#c678dd", "link": "#56b6c2", "caret": "#d19a66",
+    "model": "#61afef", "cwd": "#98c379", "warning": "#e5c07b"
+  },
+  "one-light": {
+    "heading": "#a626a4", "link": "#0184bc", "caret": "#986801",
+    "model": "#4078f2", "cwd": "#50a14f", "warning": "#c18401"
+  },
+  "palenight": {
+    "heading": "#c792ea", "link": "#89ddff", "caret": "#f78c6c",
+    "model": "#82aaff", "cwd": "#80cbc4", "warning": "#ffcb6b"
+  },
+  "rose-pine": {
+    "heading": "#eb6f92", "link": "#c4a7e7", "caret": "#f6c177",
+    "model": "#ebbcba", "cwd": "#31748f", "warning": "#f6c177"
+  },
+  "rose-pine-dawn": {
+    "heading": "#b4637a", "link": "#907aa9", "caret": "#ea9d34",
+    "model": "#d7827e", "cwd": "#286983", "warning": "#ea9d34"
+  },
+  "snazzy": {
+    "heading": "#ff6ac1", "link": "#9aedfe", "caret": "#f3f99d",
+    "model": "#57c7ff", "cwd": "#5af78e", "warning": "#f3f99d"
+  },
+  "solarized-dark": {
+    "heading": "#cb4b16", "link": "#268bd2", "caret": "#d33682",
+    "model": "#6c71c4", "cwd": "#859900", "warning": "#b58900"
+  },
+  "solarized-light": {
+    "heading": "#cb4b16", "link": "#268bd2", "caret": "#d33682",
+    "model": "#6c71c4", "cwd": "#859900", "warning": "#b58900"
+  },
+  "tango-dark": {
+    "heading": "#ad7fa8", "link": "#34e2e2", "caret": "#fcaf3e",
+    "model": "#729fcf", "cwd": "#8ae234", "warning": "#fce94f"
+  },
+  "tokyo-night": {
+    "heading": "#bb9af7", "link": "#7aa2f7", "caret": "#ff9e64",
+    "model": "#7dcfff", "cwd": "#9ece6a", "warning": "#e0af68"
+  },
+  "tokyo-night-light": {
+    "heading": "#7847bd", "link": "#007268", "caret": "#a85500",
+    "model": "#2058b8", "cwd": "#3b6e22", "warning": "#9a5200",
+    "ansi": {
+      "red": "#c6284d", "green": "#387020", "yellow": "#9a5200",
+      "blue": "#2058b8", "magenta": "#7847bd", "cyan": "#007268"
+    }
+  }
+}

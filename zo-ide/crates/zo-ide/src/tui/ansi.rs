@@ -314,7 +314,8 @@ impl Style {
     }
 
     fn resolve_named_theme(&mut self, ground: Ground, color_level: ColorLevel, keep_sgr_dim: bool) {
-        let explicit_bg = explicit_rgb(self.bg);
+        let raw_bg = explicit_rgb(self.bg);
+        let dimmed = self.dim && !keep_sgr_dim;
         let palette = ground.palette();
         match self.fg {
             None => {
@@ -330,33 +331,32 @@ impl Style {
                 if let Some(rgb) = theme_rgb {
                     let resolved_rgb = match ground {
                         Ground::Measured(palette) => {
-                            let bg = explicit_bg.unwrap_or_else(|| palette.background());
-                            let base = if !keep_sgr_dim && self.dim {
+                            let bg = raw_bg.unwrap_or(palette.background());
+                            if dimmed {
                                 self.dim = false;
-                                palette::blend_rgb(rgb, bg, 0.60)
-                            } else {
-                                rgb
-                            };
-                            palette::ensure_text_contrast_cached(palette, base, bg)
+                            }
+                            palette::fit_text_contrast_cached(palette, rgb, bg, dimmed)
                         }
                         // Only the lightness: the colour keeps the floor on the
                         // stand-in ground, or on the span's own. A dim span
                         // stays SGR 2 — no ground to blend it toward.
                         Ground::Lightness { light } => ground::fit_without_body_ink(
                             rgb,
-                            explicit_bg.unwrap_or(ground::stand_in(light)),
+                            raw_bg.unwrap_or(ground::stand_in(light)),
                         ),
                         Ground::Unknown => rgb,
                     };
-                    self.fg = Some(if color_level == ColorLevel::Ansi256 {
-                        Color::Indexed(palette::nearest_xterm_index(resolved_rgb))
-                    } else {
-                        Color::Rgb(resolved_rgb.0, resolved_rgb.1, resolved_rgb.2)
-                    });
+                    self.fg = Some(Color::Rgb(resolved_rgb.0, resolved_rgb.1, resolved_rgb.2));
                 } else {
                     self.fg = lower_role_to_terminal(fg);
                     match ground {
-                        Ground::Measured(palette) => self.resolve_terminal_fg(palette, keep_sgr_dim),
+                        Ground::Measured(palette) => {
+                            // Keep literal RGB (like syntax ink) until the contrast-aware
+                            // conversion below; terminal slots still use their own rules.
+                            if color_level != ColorLevel::Ansi256 || explicit_rgb(self.fg).is_none() {
+                                self.resolve_terminal_fg(palette, keep_sgr_dim);
+                            }
+                        }
                         // A role this theme has no colour for is drawn as
                         // `terminal` draws it.
                         Ground::Lightness { light: true } => {
@@ -374,8 +374,39 @@ impl Style {
         if let Some(palette) = palette {
             self.bg = self.bg.and_then(|color| palette.resolve_depth(color));
         } else if color_level == ColorLevel::Ansi256 {
-            if let Some(Color::Rgb(red, green, blue)) = self.bg {
-                self.bg = Some(Color::Indexed(palette::nearest_xterm_index((red, green, blue))));
+            if let Some(rgb) = explicit_rgb(self.bg) {
+                self.bg = Some(Color::Indexed(palette::nearest_xterm_index(rgb)));
+            }
+        }
+        if color_level == ColorLevel::Ansi256 {
+            if let Some(mut rgb) = explicit_rgb(self.fg) {
+                // An explicit band may itself round to a different xterm colour.
+                let explicit_bg = match self.bg {
+                    Some(Color::Indexed(index @ 16..=255)) => Some(palette::xterm_rgb(index)),
+                    _ => explicit_rgb(self.bg),
+                };
+                let index = match ground {
+                    Ground::Measured(palette) => {
+                        let bg = explicit_bg.unwrap_or(palette.background());
+                        let floor = if dimmed {
+                            if self.dim {
+                                rgb = palette::fit_text_contrast_cached(palette, rgb, bg, true);
+                                self.dim = false;
+                            }
+                            palette.text_contrast_floor(bg)
+                        } else {
+                            palette.primary_contrast_floor(bg)
+                        };
+                        palette::nearest_readable_xterm_index(rgb, bg, floor)
+                    }
+                    Ground::Lightness { light } => palette::nearest_readable_xterm_index(
+                        rgb,
+                        explicit_bg.unwrap_or(ground::stand_in(light)),
+                        palette::MIN_SECONDARY_CONTRAST,
+                    ),
+                    Ground::Unknown => palette::nearest_xterm_index(rgb),
+                };
+                self.fg = Some(Color::Indexed(index));
             }
         }
     }
@@ -1073,6 +1104,32 @@ pub(crate) fn write_spans_for_ground_and_level(
 #[cfg(test)]
 mod tests {
     use super::{write_spans, Color, Line, Span, Style};
+
+    #[test]
+    fn named_theme_rgb_syntax_quantizes_against_the_ground_or_the_code_band() {
+        use super::{ground, palette, ColorLevel, Ground, TerminalPalette};
+        let floor = palette::MIN_SECONDARY_CONTRAST;
+        let light = ground::stand_in(true);
+        let measured = TerminalPalette::new((30, 30, 30), (255, 255, 255), ColorLevel::Ansi256);
+        let cases = [
+            (Ground::Measured(measured), Some((222, 222, 222)), (218, 218, 218), (98, 98, 98)),
+            (Ground::Lightness { light: true }, None, light, (92, 92, 92)),
+        ];
+        for (ground, explicit_bg, bg, rgb) in cases {
+            let nearest = palette::xterm_rgb(palette::nearest_xterm_index(rgb));
+            assert!(palette::contrast_ratio(nearest, bg) < floor);
+            let mut style = Style::new().fg(Color::Rgb(rgb.0, rgb.1, rgb.2));
+            style.bg = explicit_bg.map(|(r, g, b)| Color::Rgb(r, g, b));
+            style.resolve_named_theme(ground, ColorLevel::Ansi256, false);
+            let Some(Color::Indexed(index)) = style.fg else { panic!("not quantized: {style:?}") };
+            assert!(palette::contrast_ratio(palette::xterm_rgb(index), bg) >= floor);
+            if let Some(requested) = explicit_bg {
+                let Some(Color::Indexed(bg_index)) = style.bg else { panic!("not quantized: {style:?}") };
+                assert_eq!(palette::xterm_rgb(bg_index), bg);
+                assert!(palette::contrast_ratio(nearest, requested) >= floor);
+            }
+        }
+    }
 
     #[test]
     fn reversed_padding_is_visible_and_the_next_row_resets_it() {

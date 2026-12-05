@@ -117,14 +117,14 @@ pub fn rows(options: &[QuestionOption]) -> Vec<PickerRow> {
                 .as_deref()
                 .map(crate::util::ansi::sanitize_inline)
                 .unwrap_or_default(),
-            dim: false,
+            ..PickerRow::default()
         })
         .collect::<Vec<_>>();
     if !rows.is_empty() {
         rows.push(PickerRow {
             label: OTHER_OPTION_LABEL.to_string(),
             description: OTHER_OPTION_DESCRIPTION.to_string(),
-            dim: false,
+            ..PickerRow::default()
         });
     }
     rows

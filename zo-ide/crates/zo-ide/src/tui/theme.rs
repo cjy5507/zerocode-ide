@@ -1,5 +1,6 @@
 //! Interactive TUI colour themes (`terminal` + built-in 30 terminal palettes).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
@@ -11,7 +12,7 @@ use two_face::theme::EmbeddedThemeName;
 use crate::preferences::Preferences;
 
 use super::ansi::Role;
-use super::palette::{contrast_ratio, is_light_background, TerminalPalette};
+use super::palette::{contrast_ratio, is_light_background, srgb_to_linear, TerminalPalette};
 
 /// `ZO_THEME`: overrides `"theme"` from `settings.json` for one run.
 pub const THEME_ENV: &str = "ZO_THEME";
@@ -27,6 +28,7 @@ const TERMINAL_THEMES_JSON: &str =
 /// own sources give a markdown code span, where they give one. A theme not
 /// named here draws inline code in its blue slot ([`Theme::role_color`]).
 const THEME_INLINE_CODE_JSON: &str = include_str!("theme_inline_code.json");
+const THEME_ROLES_JSON: &str = include_str!("theme_roles.json");
 
 /// A TUI colour theme: 16 ANSI slots, seven semantic role overrides, and an
 /// optional syntax theme name.
@@ -82,6 +84,24 @@ impl Theme {
         self.name == TERMINAL_THEME_NAME
     }
 
+    /// Whether the theme's own background is light, when it has one.
+    #[must_use]
+    pub fn is_light(&self) -> Option<bool> {
+        self.background.map(is_light_background)
+    }
+
+    /// The swatches shown beside a named theme in the picker.
+    #[must_use]
+    pub fn preview_swatches(&self) -> Vec<(u8, u8, u8)> {
+        if self.is_terminal() {
+            return Vec::new();
+        }
+        [Role::Heading, Role::Code, Role::Link, Role::Cwd, Role::Warning]
+            .into_iter()
+            .filter_map(|role| self.role_color(role))
+            .collect()
+    }
+
     /// Theme RGB colour for `role`, falling back through the theme's 16-colour
     /// table when no explicit role override is set. Inline code falls back to
     /// the blue slot, as `terminal` draws it ([`Role::terminal_ink`]): the
@@ -92,10 +112,10 @@ impl Theme {
         match role {
             Role::Code => self.code.or(self.ansi[4]),
             Role::Link => self.link.or(self.ansi[6]),
-            Role::Heading => self.heading.or(self.accent).or(self.ansi[4]),
-            Role::Caret => self.caret.or(self.ansi[5]),
+            Role::Heading => self.heading.or(self.accent).or(self.ansi[5]),
+            Role::Caret => self.caret.or(self.ansi[3]).or(self.ansi[5]),
             Role::Model => self.model.or(self.accent).or(self.ansi[4]),
-            Role::Cwd => self.cwd.or(self.ansi[6]),
+            Role::Cwd => self.cwd.or(self.ansi[2]),
             Role::Warning => self.warning.or(self.ansi[3]),
         }
     }
@@ -106,8 +126,8 @@ impl Theme {
     pub fn ansi_slot(&self, slot: u8) -> Option<(u8, u8, u8)> {
         match slot {
             1..=5 | 9..=13 => self.ansi[usize::from(slot)],
-            6 => self.accent.or(self.ansi[4]),
-            14 => self.accent.or(self.ansi[12]),
+            6 => self.accent.or(self.ansi[6]).or(self.ansi[4]),
+            14 => self.accent.or(self.ansi[14]).or(self.ansi[12]),
             _ => None,
         }
     }
@@ -172,13 +192,60 @@ impl<'de> Deserialize<'de> for OrderedThemes {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawThemeRoles {
+    heading: String,
+    link: String,
+    caret: String,
+    model: String,
+    cwd: String,
+    warning: String,
+    ansi: Option<RawThemeAnsi>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawThemeAnsi {
+    red: String,
+    green: String,
+    yellow: String,
+    blue: String,
+    magenta: String,
+    cyan: String,
+}
+
+impl RawThemeRoles {
+    fn apply(&self, theme: &mut Theme) {
+        let hex = |value: &str| Some(parse_hex_color(value).expect("valid theme_roles.json colour"));
+        theme.heading = hex(&self.heading);
+        theme.link = hex(&self.link);
+        theme.caret = hex(&self.caret);
+        theme.model = hex(&self.model);
+        theme.cwd = hex(&self.cwd);
+        theme.warning = hex(&self.warning);
+        if let Some(ansi) = &self.ansi {
+            theme.ansi[1..=6].copy_from_slice(&[
+                hex(&ansi.red),
+                hex(&ansi.green),
+                hex(&ansi.yellow),
+                hex(&ansi.blue),
+                hex(&ansi.magenta),
+                hex(&ansi.cyan),
+            ]);
+        }
+    }
+}
+
 fn builtin_themes() -> &'static [Theme] {
     static BUILTIN: OnceLock<Vec<Theme>> = OnceLock::new();
     BUILTIN.get_or_init(|| {
         let parsed: OrderedThemes =
             serde_json::from_str(TERMINAL_THEMES_JSON).expect("valid terminal_themes.json");
-        let inline_code: std::collections::BTreeMap<String, String> =
+        let inline_code: BTreeMap<String, String> =
             serde_json::from_str(THEME_INLINE_CODE_JSON).expect("valid theme_inline_code.json");
+        let roles: BTreeMap<String, RawThemeRoles> =
+            serde_json::from_str(THEME_ROLES_JSON).expect("valid theme_roles.json");
         parsed
             .0
             .into_iter()
@@ -208,6 +275,7 @@ fn builtin_themes() -> &'static [Theme] {
                     hex(raw.bright_cyan),
                     hex(raw.bright_white),
                 ];
+                roles.get(&theme.name).expect("roles for every built-in theme").apply(&mut theme);
                 theme
             })
             .collect()
@@ -421,96 +489,81 @@ pub fn init(preferences: &Preferences) {
     }
 }
 
-/// Converts `(red, green, blue)` to HSL `(hue_deg in 0..360, sat in 0..=1, light in 0..=1)`.
+/// Converts sRGB to OKLCH `(lightness, chroma, hue in degrees)`.
 #[must_use]
-pub(crate) fn rgb_to_hsl((red, green, blue): (u8, u8, u8)) -> (f64, f64, f64) {
-    let red_f = f64::from(red) / 255.0;
-    let green_f = f64::from(green) / 255.0;
-    let blue_f = f64::from(blue) / 255.0;
-    let max_c = red_f.max(green_f).max(blue_f);
-    let min_c = red_f.min(green_f).min(blue_f);
-    let lightness = f64::midpoint(max_c, min_c);
-    let delta = max_c - min_c;
-    if delta == 0.0 {
-        return (0.0, 0.0, lightness);
+pub(crate) fn rgb_to_oklch((red, green, blue): (u8, u8, u8)) -> (f64, f64, f64) {
+    if red == green && green == blue {
+        return (srgb_to_linear(red).cbrt(), 0.0, 0.0);
     }
-    let saturation = if lightness > 0.5 {
-        delta / (2.0 - max_c - min_c)
-    } else {
-        delta / (max_c + min_c)
-    };
-    let hue = if (max_c - red_f).abs() < f64::EPSILON {
-        let shift = if green_f < blue_f { 6.0 } else { 0.0 };
-        ((green_f - blue_f) / delta + shift) * 60.0
-    } else if (max_c - green_f).abs() < f64::EPSILON {
-        ((blue_f - red_f) / delta + 2.0) * 60.0
-    } else {
-        ((red_f - green_f) / delta + 4.0) * 60.0
-    };
-    (hue.rem_euclid(360.0), saturation, lightness)
+    let [r, g, b] = [red, green, blue].map(srgb_to_linear);
+    // Björn Ottosson's updated Oklab matrices for linear sRGB.
+    let l_root = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
+    let m_root = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
+    let s_root = (0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b).cbrt();
+    let lightness = 0.210_454_255_3 * l_root + 0.793_617_785_0 * m_root - 0.004_072_046_8 * s_root;
+    let axis_a = 1.977_998_495_1 * l_root - 2.428_592_205_0 * m_root + 0.450_593_709_9 * s_root;
+    let axis_b = 0.025_904_037_1 * l_root + 0.782_771_766_2 * m_root - 0.808_675_766_0 * s_root;
+    (lightness, axis_a.hypot(axis_b), axis_b.atan2(axis_a).to_degrees().rem_euclid(360.0))
 }
 
-fn unit_to_u8(value: f64) -> u8 {
-    let scaled = (value.clamp(0.0, 1.0) * 255.0).round();
-    for candidate in 0u8..=255 {
-        if f64::from(candidate) >= scaled - 0.5 {
-            return candidate;
+fn oklab_to_linear_rgb(lightness: f64, axis_a: f64, axis_b: f64) -> [f64; 3] {
+    let l = (lightness + 0.396_337_777_4 * axis_a + 0.215_803_757_3 * axis_b).powi(3);
+    let m = (lightness - 0.105_561_345_8 * axis_a - 0.063_854_172_8 * axis_b).powi(3);
+    let s = (lightness - 0.089_484_177_5 * axis_a - 1.291_485_548_0 * axis_b).powi(3);
+    [
+        4.076_741_662_1 * l - 3.307_711_591_3 * m + 0.230_969_929_2 * s,
+        -1.268_438_004_6 * l + 2.609_757_401_1 * m - 0.341_319_396_5 * s,
+        -0.004_196_086_3 * l - 0.703_418_614_7 * m + 1.707_614_701_0 * s,
+    ]
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn linear_to_srgb(channel: f64) -> u8 {
+    let encoded = if channel <= 0.003_130_8 {
+        12.92 * channel
+    } else {
+        1.055 * channel.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+const FIT_ITERATIONS: usize = 20;
+
+fn gamut_mapped_rgb(lightness: f64, chroma: f64, (hue_sin, hue_cos): (f64, f64)) -> (u8, u8, u8) {
+    let linear_rgb = |chroma| oklab_to_linear_rgb(lightness, chroma * hue_cos, chroma * hue_sin);
+    let in_gamut = |rgb: [f64; 3]| rgb.iter().all(|channel| (0.0..=1.0).contains(channel));
+    let mut rgb = linear_rgb(chroma);
+    if !in_gamut(rgb) {
+        let (mut inside, mut outside) = (0.0, chroma);
+        rgb = [lightness.powi(3); 3];
+        for _ in 0..FIT_ITERATIONS {
+            let mid = f64::midpoint(inside, outside);
+            let candidate = linear_rgb(mid);
+            if in_gamut(candidate) {
+                inside = mid;
+                rgb = candidate;
+            } else {
+                outside = mid;
+            }
         }
     }
-    255
+    let [red, green, blue] = rgb.map(linear_to_srgb);
+    (red, green, blue)
 }
 
-/// Converts HSL `(hue_deg, sat in 0..=1, light in 0..=1)` back to `(red, green, blue)`.
-#[must_use]
-pub(crate) fn hsl_to_rgb(hue: f64, saturation: f64, lightness: f64) -> (u8, u8, u8) {
-    if saturation <= 0.0 {
-        let gray = unit_to_u8(lightness);
-        return (gray, gray, gray);
-    }
-    let upper = if lightness < 0.5 {
-        lightness * (1.0 + saturation)
-    } else {
-        lightness + saturation - lightness * saturation
-    };
-    let lower = 2.0 * lightness - upper;
-    let hue_turn = hue.rem_euclid(360.0) / 360.0;
-    let channel = |offset: f64| {
-        let shifted = (hue_turn + offset).rem_euclid(1.0);
-        let value = if shifted < 1.0 / 6.0 {
-            lower + (upper - lower) * 6.0 * shifted
-        } else if shifted < 0.5 {
-            upper
-        } else if shifted < 2.0 / 3.0 {
-            lower + (upper - lower) * (2.0 / 3.0 - shifted) * 6.0
-        } else {
-            lower
-        };
-        unit_to_u8(value)
-    };
-    (
-        channel(1.0 / 3.0),
-        channel(0.0),
-        channel(-1.0 / 3.0),
-    )
-}
-
-/// Adjusts `color`'s HSL lightness in 1%p steps away from `background` until
-/// contrast clears `palette.text_contrast_floor(background)`.
+/// Adjusts a primary colour's OKLCH lightness to keep its contrast against `background`.
 #[must_use]
 pub fn fit_lightness(
     color: (u8, u8, u8),
     palette: TerminalPalette,
     background: (u8, u8, u8),
 ) -> (u8, u8, u8) {
-    fit_lightness_to_floor(color, background, palette.text_contrast_floor(background))
+    fit_lightness_to_floor(color, background, palette.primary_contrast_floor(background))
 }
 
-/// Adjusts `color`'s HSL lightness in 1%p steps away from `background` until
-/// its contrast against `background` clears `floor` — the rule
-/// [`fit_lightness`] follows with the floor a measured body ink gives, and
-/// `ground` with the fixed floor it takes when only the ground's lightness is
-/// known. Hue and saturation stay; a colour that clears `floor` already is
-/// returned as it is.
+/// Keeps colours that already clear `floor`. Otherwise searches for the closest
+/// passing OKLCH lightness, reducing chroma only to stay in the sRGB gamut.
+/// Checks the contrast of the rounded sRGB triplet, not the linear colour.
 #[must_use]
 pub(crate) fn fit_lightness_to_floor(
     color: (u8, u8, u8),
@@ -520,27 +573,27 @@ pub(crate) fn fit_lightness_to_floor(
     if contrast_ratio(color, background) >= floor {
         return color;
     }
-    let light = is_light_background(background);
-    let (hue, saturation, lightness) = rgb_to_hsl(color);
-    for step in 1..=100 {
-        let next_lightness = if light {
-            (lightness - f64::from(step) * 0.01).max(0.0)
-        } else {
-            (lightness + f64::from(step) * 0.01).min(1.0)
-        };
-        let candidate = hsl_to_rgb(hue, saturation, next_lightness);
-        if contrast_ratio(candidate, background) >= floor {
-            return candidate;
-        }
-        if (light && next_lightness <= 0.0) || (!light && next_lightness >= 1.0) {
-            break;
-        }
-    }
-    if light {
-        (0, 0, 0)
+    let (mut passing, mut fitted) = if is_light_background(background) {
+        (0.0, (0, 0, 0))
     } else {
-        (255, 255, 255)
+        (1.0, (255, 255, 255))
+    };
+    if contrast_ratio(fitted, background) < floor {
+        return fitted;
     }
+    let (mut failing, chroma, hue) = rgb_to_oklch(color);
+    let direction = hue.to_radians().sin_cos();
+    for _ in 0..FIT_ITERATIONS {
+        let mid = f64::midpoint(passing, failing);
+        let candidate = gamut_mapped_rgb(mid, chroma, direction);
+        if contrast_ratio(candidate, background) >= floor {
+            passing = mid;
+            fitted = candidate;
+        } else {
+            failing = mid;
+        }
+    }
+    fitted
 }
 
 /// Why [`resolve_name`] took no theme for a name.
@@ -640,8 +693,7 @@ pub fn names_line() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        choose, find, fit_lightness, hsl_to_rgb, is_valid_slug, names, parse_hex_color,
-        rgb_to_hsl,
+        choose, find, fit_lightness, is_valid_slug, names, parse_hex_color, rgb_to_oklch,
     };
     use crate::preferences::Preferences;
     use crate::tui::palette::{contrast_ratio, ColorLevel, TerminalPalette};
@@ -653,15 +705,7 @@ mod tests {
 
     #[test]
     fn lightness_fit_keeps_hue_and_meets_the_floor() {
-        let colors = [
-            parse_hex_color("#bd93f9").unwrap(),
-            parse_hex_color("#ff79c6").unwrap(),
-            parse_hex_color("#50fa7b").unwrap(),
-            parse_hex_color("#8be9fd").unwrap(),
-            parse_hex_color("#ff5555").unwrap(),
-            parse_hex_color("#ffb86c").unwrap(),
-            parse_hex_color("#f1fa8c").unwrap(),
-        ];
+        let colors = ["#50fa7b", "#bd93f9", "#8be9fd", "#ff5555", "#ffb86c", "#f1fa8c", "#0000b2"];
         let grounds = [
             ((40, 42, 54), (248, 248, 242)),
             ((28, 30, 38), (224, 224, 224)),
@@ -670,41 +714,99 @@ mod tests {
         ];
         for (bg, fg) in grounds {
             let palette = TerminalPalette::new(fg, bg, ColorLevel::TrueColor);
-            let floor = palette.text_contrast_floor(bg);
-            let is_light = u32::from(bg.0) * 299 + u32::from(bg.1) * 587 + u32::from(bg.2) * 114
-                > 128_000;
-            for orig in colors {
+            let floor = palette.primary_contrast_floor(bg);
+            let mut moved = 0;
+            for hex in colors {
+                let orig = parse_hex_color(hex).expect("an RGB colour");
                 let fitted = fit_lightness(orig, palette, bg);
-                assert!(
-                    contrast_ratio(fitted, bg) >= floor,
-                    "fitted {fitted:?} below floor {floor:.2} on {bg:?}"
-                );
-                let (h0, s0, l0) = rgb_to_hsl(orig);
-                let (h1, s1, l1) = rgb_to_hsl(fitted);
-                assert!(
-                    hue_diff(h0, h1) <= 3.0,
-                    "hue drifted for {orig:?} -> {fitted:?} on {bg:?}: {h0:.2} vs {h1:.2}"
-                );
-                assert!(
-                    (s0 - s1).abs() <= 0.05,
-                    "sat drifted for {orig:?} -> {fitted:?} on {bg:?}: {s0:.3} vs {s1:.3}"
-                );
+                assert!(contrast_ratio(fitted, bg) >= floor, "{fitted:?} below {floor:.2} on {bg:?}");
                 if contrast_ratio(orig, bg) >= floor {
                     assert_eq!(fitted, orig, "compliant colour must stay unchanged");
-                } else {
-                    let prev_l = if is_light {
-                        (l1 + 0.01).min(l0)
-                    } else {
-                        (l1 - 0.01).max(l0)
-                    };
-                    let prev_rgb = hsl_to_rgb(h0, s0, prev_l);
-                    assert!(
-                        contrast_ratio(prev_rgb, bg) < floor,
-                        "one step less moved ({prev_rgb:?}) must be below floor {floor:.2}"
-                    );
+                    continue;
                 }
+                moved += 1;
+                let (original_l, chroma, hue) = rgb_to_oklch(orig);
+                let (fitted_l, fitted_chroma, fitted_hue) = rgb_to_oklch(fitted);
+                assert!(
+                    hue_diff(hue, fitted_hue) <= 3.0,
+                    "{orig:?} -> {fitted:?} on {bg:?}: hue {hue:.2}° -> {fitted_hue:.2}°"
+                );
+                assert!(fitted_chroma <= chroma + 0.004, "fitting must not add chroma");
+                let nearer = if palette.has_light_background() {
+                    (fitted_l + 0.005).min(original_l)
+                } else {
+                    (fitted_l - 0.005).max(original_l)
+                };
+                let nearer_rgb = super::gamut_mapped_rgb(nearer, chroma, hue.to_radians().sin_cos());
+                assert!(contrast_ratio(nearer_rgb, bg) < floor, "{fitted:?} moved too far on {bg:?}");
+            }
+            assert!(moved > 0, "the fit was not exercised on {bg:?}");
+        }
+    }
+
+    #[test]
+    fn the_role_table_covers_every_builtin_and_uses_valid_rgb_values() {
+        use super::{RawThemeRoles, THEME_ROLES_JSON, Theme, builtin_themes};
+        let roles: std::collections::BTreeMap<String, RawThemeRoles> =
+            serde_json::from_str(THEME_ROLES_JSON).expect("a map of theme roles");
+        let builtins = builtin_themes();
+        assert_eq!(roles.len(), builtins.len());
+        for builtin in builtins {
+            let raw = roles.get(&builtin.name).expect(&builtin.name);
+            assert_eq!(raw.ansi.is_some(), builtin.name == "tokyo-night-light");
+            let mut parsed = Theme::empty(&builtin.name, &builtin.label);
+            // Applying the raw values checks every hex code, including ANSI overrides.
+            raw.apply(&mut parsed);
+            assert_eq!(parsed.heading, builtin.heading);
+            assert_eq!(parsed.link, builtin.link);
+            assert_eq!(parsed.caret, builtin.caret);
+            assert_eq!(parsed.model, builtin.model);
+            assert_eq!(parsed.cwd, builtin.cwd);
+            assert_eq!(parsed.warning, builtin.warning);
+            if raw.ansi.is_some() {
+                assert_eq!(&parsed.ansi[1..=6], &builtin.ansi[1..=6]);
             }
         }
+    }
+
+    #[test]
+    fn every_builtin_separates_prose_and_footer_roles() {
+        use crate::tui::ansi::Role;
+        for theme in super::builtin_themes() {
+            let color = |role| theme.role_color(role).expect(&theme.name);
+            let [heading, code, link] = [Role::Heading, Role::Code, Role::Link].map(color);
+            assert!(heading != code && heading != link && code != link, "{}: prose", theme.name);
+            assert_ne!(color(Role::Model), color(Role::Cwd), "{}: footer", theme.name);
+            assert_eq!(theme.preview_swatches(), [heading, code, link, color(Role::Cwd), color(Role::Warning)]);
+            assert!(theme.is_light().is_some(), "{}: tone", theme.name);
+        }
+        let terminal = super::Theme::terminal();
+        assert!(terminal.preview_swatches().is_empty());
+        assert_eq!(terminal.is_light(), None);
+    }
+
+    #[test]
+    fn a_partial_custom_theme_uses_separate_slots_for_its_roles() {
+        use crate::tui::ansi::Role;
+        let mut theme = super::Theme::empty("custom", "Custom");
+        theme.ansi[2] = Some((25, 100, 75));
+        theme.ansi[3] = Some((200, 180, 5));
+        theme.ansi[4] = Some((55, 95, 230));
+        theme.ansi[5] = Some((125, 45, 180));
+        theme.ansi[6] = Some((50, 140, 170));
+        theme.ansi[12] = Some((85, 120, 250));
+        assert_eq!(theme.role_color(Role::Heading), theme.ansi[5]);
+        assert_eq!(theme.role_color(Role::Code), theme.ansi[4]);
+        assert_eq!(theme.role_color(Role::Link), theme.ansi[6]);
+        assert_eq!(theme.role_color(Role::Caret), theme.ansi[3]);
+        assert_eq!(theme.role_color(Role::Model), theme.ansi[4]);
+        assert_eq!(theme.role_color(Role::Cwd), theme.ansi[2]);
+        assert_eq!(theme.ansi_slot(6), theme.ansi[6]);
+        assert_eq!(theme.ansi_slot(14), theme.ansi[12]);
+        theme.accent = Some((100, 200, 250));
+        assert_eq!(theme.ansi_slot(6), theme.accent);
+        assert_eq!(theme.ansi_slot(14), theme.accent);
+        assert_eq!(theme.role_color(Role::Link), theme.ansi[6]);
     }
 
     #[test]
@@ -975,7 +1077,7 @@ mod tests {
         assert_eq!(code("ghostty-default-style-dark"), Some((0x81, 0xa2, 0xbe)));
         assert_eq!(code("github-light"), Some((0x03, 0x66, 0xd6)));
         assert_eq!(code("snazzy"), Some((0x57, 0xc7, 0xff)));
-        assert_eq!(code("tokyo-night-light"), Some((0x34, 0x54, 0x8a)));
+        assert_eq!(code("tokyo-night-light"), Some((0x20, 0x58, 0xb8)));
         // `terminal` has no colour of its own: the role is drawn in a slot.
         assert_eq!(super::Theme::terminal().role_color(Role::Code), None);
 
