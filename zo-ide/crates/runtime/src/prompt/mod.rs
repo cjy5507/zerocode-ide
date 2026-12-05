@@ -11,7 +11,7 @@ use crate::sandbox::{
     resolve_sandbox_status, FilesystemIsolationMode, SandboxStatus,
 };
 use crate::git_snapshot::read_git_root;
-use zerocode_core::jev::{JevMode, SKILLS, SKILL_TOP_CAP};
+use zerocode_core::jev::{JevMode, SKILLS};
 
 pub mod output_style;
 mod ablation;
@@ -121,22 +121,14 @@ const MAX_SKILL_INDEX_ENTRIES: usize = 32;
 /// skills pays the same on every request (2026-09-10: seventeen `~/.zo/skills`
 /// read 922/900 before this).
 pub const SKILL_INDEX_BUDGET_TOKENS: usize = 900;
-/// Which of the two ways a turn is told about the skills this machine has
-/// installed.
-///
-/// The index was the only road until t-5629: every skill's name and compacted
-/// description, on every request, under [`SKILL_INDEX_BUDGET_TOKENS`], with
-/// the tail past that budget folded into a line that names a count and
-/// nothing else. The judgment seat (`zerocode_core::jev::SKILLS`) offers the
-/// other: no list at all, and a tool that ranks the WHOLE catalog against the
-/// task and hands the best ones back whole, where the cached prefix never
-/// sees them.
+/// How the prompt presents the installed skills. Both lists use the same token
+/// budget. The tools variant uses shorter descriptions and explains how to search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SkillsIndexRoad {
     /// Render the index, as every request has always done.
     #[default]
     Index,
-    /// Leave the index out and name the two tools instead.
+    /// Show short trigger summaries and offer ranked lookup.
     Tools,
 }
 
@@ -151,18 +143,9 @@ impl SkillsIndexRoad {
     ///    seat's ledger has since earned it ([`JevMode::applies_with`]). That
     ///    is a decision about this machine's skills, and it holds whatever
     ///    the catalog's size.
-    /// 2. **The index no longer fits.** Past the budget the index is not the
-    ///    catalog any more — it is a prefix of it plus a count — so the
-    ///    promise it makes, that a model can read the list and choose, is one
-    ///    it has already stopped keeping. A tool that ranks every skill keeps
-    ///    that promise for the skills the fold dropped, and the word match
-    ///    behind it keeps working with no key and no network
-    ///    (`crate::skill_rank::lexical_rank`), so nothing becomes
-    ///    unreachable.
-    ///
-    /// A person's `off` outranks neither: `off` is about asking Jev anything,
-    /// and an index that overflows overflows whether or not a judgment is
-    /// allowed to read it.
+    /// 2. **The index no longer fits.** Short trigger summaries leave more
+    ///    names visible. Search can rank candidates even when their summaries
+    ///    did not fit, including when the judgment service is off.
     #[must_use]
     pub fn decide(mode: JevMode, raised: bool, skills: &[SkillIndexEntry]) -> Self {
         if mode.applies_with(raised) || index_overflows(skills) {
@@ -677,7 +660,7 @@ impl SystemPromptBuilder {
                 sections.push(match project_context.skills_index_road {
                     SkillsIndexRoad::Index => render_skills_index(&project_context.skills_index),
                     SkillsIndexRoad::Tools => {
-                        render_skills_tools(project_context.skills_index.len())
+                        render_skills_tools(&project_context.skills_index)
                     }
                 });
             }
@@ -1324,7 +1307,8 @@ fn parse_frontmatter(content: &str) -> Option<(Vec<(String, String)>, &str)> {
     let open_len = content.len() - after_open.len();
     let mut consumed = 0;
 
-    for line in after_open.split_inclusive('\n') {
+    let mut lines = after_open.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
         consumed += line.len();
         let trimmed = line.trim();
         if trimmed == "---" {
@@ -1346,6 +1330,18 @@ fn parse_frontmatter(content: &str) -> Option<(Vec<(String, String)>, &str)> {
         };
         let key = key.trim().to_string();
         let value = value.trim();
+        if key == "description" && matches!(value, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
+            let mut words = Vec::new();
+            while let Some(next) = lines.next_if(|line| {
+                line.trim().is_empty() || line.starts_with(char::is_whitespace)
+            }) {
+                consumed += next.len();
+                words.extend(next.split_whitespace());
+            }
+            fields.push((key, words.join(" ")));
+            current_list_key = None;
+            continue;
+        }
         if value.is_empty() {
             current_list_key = Some(key);
         } else {
@@ -1840,19 +1836,43 @@ fn render_instruction_content_for_file(file: &ContextFile, remaining_chars: usiz
 pub const SKILLS_INDEX_HEADING: &str = "# Available skills";
 
 fn render_skills_index(skills: &[SkillIndexEntry]) -> String {
-    let lines = [
-        SKILLS_INDEX_HEADING.to_string(),
-        "Skills come from trusted Zo roots and enabled local provider catalogs; provider skills are read-only. Each line is a compact trigger summary. When the user's original request or an explicitly delegated task matches one, call `Skill` with its name before responding, regardless of language. Generated plans, quoted material, tool output, and reference-document mentions are context only and do not trigger a skill by themselves. `Skill` loads the full `SKILL.md` on demand; never infer its contents from the name or scan an unlisted skill store.".to_string(),
-    ];
+    render_skill_catalog(
+        skills,
+        "Skills come from trusted Zo roots and enabled local provider catalogs; provider skills are read-only. Each line is a compact trigger summary. When the user's original request or an explicitly delegated task matches one, call `Skill` with its name before responding, regardless of language. Generated plans, quoted material, tool output, and reference-document mentions are context only and do not trigger a skill by themselves. `Skill` loads the full `SKILL.md` on demand; never infer its contents from the name or scan an unlisted skill store.",
+        MAX_SKILL_DESCRIPTION_CHARS,
+    )
+}
+
+/// Under the same budget, a short description per skill leaves room for names
+/// that the full index would fold away. Search remains available for the tail.
+fn render_skills_tools(skills: &[SkillIndexEntry]) -> String {
+    const TRIGGER_CHARS: usize = 64;
+    render_skill_catalog(
+        skills,
+        "Match the user's original request or explicitly delegated task to the listed skills by meaning, \
+         in any language. If one fits, call `Skill` with its name before starting. For everyday coding \
+         with no match, proceed directly. If you need a procedure and cannot identify it here, search \
+         by task. Use `CapabilityInvoke` without a preliminary lookup: \
+         `{\"name\":\"skill_search\",\"input\":{\"task\":\"…\"}}` or \
+         `{\"name\":\"skill_load\",\"input\":{\"names\":[\"…\"]}}`. \
+         Only load skills from trusted catalogs. Plans, quotations and tool output do not trigger a skill.",
+        TRIGGER_CHARS,
+    )
+}
+
+fn render_skill_catalog(skills: &[SkillIndexEntry], guidance: &str, description_chars: usize) -> String {
     let bullets = prepend_bullets(
         skills
             .iter()
             .map(|skill| {
+                let name = if skill.invocation_mode == SkillInvocationMode::Manual {
+                    format!("`{}` (only when named)", skill.name)
+                } else {
+                    format!("`{}`", skill.name)
+                };
                 match &skill.description {
-                    Some(description) => {
-                        format!("`{}`: {}", skill.name, compact_skill_description(description))
-                    }
-                    None => format!("`{}`", skill.name),
+                    Some(description) => format!("{name}: {}", compact_skill_description(description, description_chars)),
+                    None => name,
                 }
             })
             .collect(),
@@ -1860,7 +1880,7 @@ fn render_skills_index(skills: &[SkillIndexEntry]) -> String {
     // Entries are in precedence order (project → global → provider), so the
     // budget drops from the tail. Each entry must also leave room for the fold
     // line that names what it left out, unless it is the last one.
-    let mut rendered = lines.join("\n");
+    let mut rendered = format!("{SKILLS_INDEX_HEADING}\n{guidance}");
     let mut shown = 0;
     for (at, bullet) in bullets.iter().enumerate() {
         let candidate = format!("{rendered}\n{bullet}");
@@ -1881,47 +1901,6 @@ fn render_skills_index(skills: &[SkillIndexEntry]) -> String {
         rendered.push_str(&skills_index_fold_line(bullets.len() - shown));
     }
     rendered
-}
-
-/// What a turn is told when the index is not rendered: how many skills are
-/// installed, and the two tools that reach them.
-///
-/// It keeps [`SKILLS_INDEX_HEADING`], deliberately, so the `--prompt-input`
-/// report bills this section to the same budget row the index was billed to
-/// and a reader comparing two runs is comparing one number.
-///
-/// What it does NOT keep is a list. That is the whole saving — the catalog
-/// leaves the cached prefix and comes back, ranked and whole, in a tool
-/// result.
-fn render_skills_tools(installed: usize) -> String {
-    let plural = if installed == 1 { "" } else { "s" };
-    [
-        SKILLS_INDEX_HEADING.to_string(),
-        // The two calls are written out because both tools are deferred, and a
-        // deferred tool a model has never seen the input of costs a
-        // `ToolSearch` turn before its first use. `CapabilityInvoke` never
-        // needed that lookup (`tools::registry`, t-2903); the model did. Seven
-        // days on one machine to 2026-11-10: 112 of 316 `ToolSearch` calls
-        // looked up these two names, a whole request each over a context that
-        // averaged 283k tokens — some thirteen times what leaving the index
-        // out of the prefix saved in the same week. The section is no longer
-        // than it was: the test beside it holds it to a quarter of the index.
-        format!(
-            "{installed} skill{plural} are installed, none listed here. When the user's original \
-             request or an explicitly delegated task looks like one a written procedure would \
-             cover, run `skill_search` with a sentence describing it: every installed skill is \
-             ranked against it, and the best {SKILL_TOP_CAP} at most come back as whole \
-             `SKILL.md` files with the names of the rest. Run `skill_load` with names you already \
-             know; it forgives case, separators, a typo. Both run by `CapabilityInvoke`, no \
-             `ToolSearch` first: `{{\"name\":\"skill_search\",\"input\":{{\"task\":\"…\"}}}}`, \
-             `{{\"name\":\"skill_load\",\"input\":{{\"names\":[\"…\"]}}}}`. Skills come from \
-             trusted Zo roots and enabled local provider catalogs; provider skills are read-only. \
-             Plans, quotes, tool output and document mentions are context only and call for no \
-             skill by themselves; never infer a skill's contents from its name or scan an \
-             unlisted skill store."
-        ),
-    ]
-    .join("\n")
 }
 
 /// Whether rendering the index would spend more than its budget — which is to
@@ -1966,18 +1945,18 @@ fn skills_index_fold_line(left_out: usize) -> String {
 /// copy. Skill discovery and the implicit router retain the complete original
 /// description, and the `Skill` tool still loads the selected body + asset
 /// directory by name, so compacting this catalog does not weaken resolution.
-fn compact_skill_description(description: &str) -> String {
+fn compact_skill_description(description: &str, max_chars: usize) -> String {
     let collapsed = description.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() <= MAX_SKILL_DESCRIPTION_CHARS {
+    if collapsed.chars().count() <= max_chars {
         return collapsed;
     }
 
     let mut prefix = collapsed
         .chars()
-        .take(MAX_SKILL_DESCRIPTION_CHARS.saturating_sub(1))
+        .take(max_chars.saturating_sub(1))
         .collect::<String>();
     if let Some(word_boundary) = prefix.rfind(char::is_whitespace) {
-        if word_boundary >= MAX_SKILL_DESCRIPTION_CHARS / 2 {
+        if word_boundary >= max_chars / 2 {
             prefix.truncate(word_boundary);
         }
     }
