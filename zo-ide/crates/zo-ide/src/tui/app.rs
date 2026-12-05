@@ -854,6 +854,8 @@ struct Ui {
     effort: String,
     /// 현재 tier의 지속 caret accent.
     effort_tier: Option<EffortTier>,
+    /// Filters terminal replies on platforms that query the palette.
+    osc_guard: Option<OscReplyGuard>,
     /// Context tokens occupied **right now**, from the latest response.
     ///
     /// Deliberately not derived from [`Self::usage`], which is the session
@@ -862,9 +864,6 @@ struct Ui {
     /// a long session reads as `0% context left` after a handful of turns.
     /// codex splits the same way — its percentage comes from `last_token_usage`
     /// and the session total is only the fallback when no window is known.
-    /// Swallows solicited or unsolicited OSC replies before they reach the
-    /// composer. See [`Ui::swallow_late_osc_reply`].
-    osc_guard: Option<OscReplyGuard>,
     ctx_tokens: u64,
     permission_mode: PermissionMode,
     /// The mode named on the command line, if one was
