@@ -825,8 +825,8 @@ impl OscReplyGuard {
     const MAX_OSC_BYTES: usize = 512;
 
     #[must_use]
-    pub(super) fn new() -> Self {
-        Self {
+    pub(super) fn for_palette_queries(_supported: bool) -> Option<Self> {
+        Some(Self {
             startup_esc_until: probe_reply_may_be_late()
                 .then(|| Instant::now() + Self::STARTUP_WINDOW),
             saw_startup_esc: false,
@@ -834,7 +834,7 @@ impl OscReplyGuard {
             saw_st_esc: false,
             last_osc_at: None,
             osc_bytes: 0,
-        }
+        })
     }
 
     fn reset_osc(&mut self) {
