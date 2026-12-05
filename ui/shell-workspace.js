@@ -7976,8 +7976,7 @@ function dressTeamNode(node, entry) {
 }
 
 function paintSidebarTeam() {
-  if (!standSidebarLayout({ rebuild: true })) return;
-  if (!sidebarTeamData.read) return;
+  if (sidebarTeam.hidden || !sidebarTeamData.read) return;
   sidebarTeamCounts.paints += 1;
   const now = Date.now();
   const wanted = [];
