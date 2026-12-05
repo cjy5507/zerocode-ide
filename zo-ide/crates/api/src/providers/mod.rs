@@ -7620,6 +7620,8 @@ mod tests {
     #[test]
     fn resolve_effort_band_examples_sol_fable_luna() {
         use crate::types::EffortLevel::{Max, Ultra, Xhigh};
+        // The kill-switch test flips ULTRA_BAND_ENV under this lock.
+        let _lock = crate::test_env_lock();
 
         let none = BandDifficulty::default();
         let one = BandDifficulty {
@@ -7661,6 +7663,8 @@ mod tests {
     #[test]
     fn resolve_effort_band_gemini_collapses_to_its_own_ceiling() {
         use crate::types::EffortLevel::{High, Ultra, Xhigh};
+        // The kill-switch test flips ULTRA_BAND_ENV under this lock.
+        let _lock = crate::test_env_lock();
         // Gemini's declared ceiling is High regardless of signal count, so the
         // band degenerates to a single rung — matching the pre-band static
         // projection (`EffortLevel::gemini()` already collapses everything
