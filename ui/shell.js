@@ -13418,7 +13418,8 @@ function flushAgentPaint() {
     paintWorktreeUnread();
     paintWorktreeAgents();
     // The team view's rows read the same panes' states (t-56141); a row whose words did not move is not touched.
-    paintSidebarTeam();
+    // A coordinator arriving or leaving can switch views. The team's clock only repaints the visible rows.
+    if (standSidebarLayout({ rebuild: true })) paintSidebarTeam();
     // So does the sidebar's conversation list, and a wire's state (`holdWireState`): it follows the news on
     // this beat, putting its rows in place by their keys (`paintChatList`, 2026-11-10).
     if (typeof paintChatList === "function") paintChatList();

@@ -7976,8 +7976,7 @@ function dressTeamNode(node, entry) {
 }
 
 function paintSidebarTeam() {
-  if (!standSidebarLayout({ rebuild: true })) return;
-  if (!sidebarTeamData.read) return;
+  if (sidebarTeam.hidden || !sidebarTeamData.read) return;
   sidebarTeamCounts.paints += 1;
   const now = Date.now();
   const wanted = [];
@@ -10399,29 +10398,33 @@ async function lookForCheckoutsNobodyAskedFor() {
  *   Right  opens what is shut — the project or lane the checkout stands in, else its own sessions;
  *   Enter  opens the current checkout, the way a press on its row does. */
 worktreeList.dataset.treeKeys = "ArrowLeft ArrowRight Enter";
-/* The project header the last first press in the list landed on, and when (nav-195 R3 #5). That press unfolds a
- * resting project, whose header then leaves the resting line for the end of the projects at work (the line goes
- * with the last one): in a list too short to scroll `foldWithScrollAnchor` cannot keep it under the hand, and the
- * second press lands on whatever rose into its place. Any other first press in the list clears it. */
+/* Unfolding a resting project can move its header out from under the pointer. Remember where the first click
+ * landed before the header folds or unfolds. A new first click anywhere starts a fresh pair. */
 let headerFirstPress = null;
-worktreeList.addEventListener("click", (event) => {
+document.addEventListener("click", (event) => {
   if (event.detail !== 1) return;
-  const header = event.target.closest(".proj-row[data-project-path]");
+  const header = worktreeList.contains(event.target) && event.target.closest?.(".proj-row[data-project-path]");
   headerFirstPress = header && !event.target.closest("button, a, input")
-    ? { path: header.dataset.projectPath, at: event.timeStamp } : null;
+    ? { path: header.dataset.projectPath, at: event.timeStamp, rect: header.getBoundingClientRect() } : null;
 }, true);
+
+function displacedProjectHeader(pressed, event) {
+  if (!pressed || event.timeStamp - pressed.at >= 2000) return null;
+  const { left, right, top, bottom } = pressed.rect;
+  if (event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom) return null;
+  const header = worktreeList.querySelector(`.proj-row[data-project-path="${CSS.escape(pressed.path)}"]`);
+  if (!header || header.contains(event.target)) return null;
+  const current = header.getBoundingClientRect();
+  return current.left !== left || current.top !== top ? header : null;
+}
+
 // In the capture phase, so a row that rose into the header's place does not take the double click for itself.
 worktreeList.addEventListener("dblclick", (event) => {
-  // The double click belongs to the header its first press reached, wherever the second press landed. The page
-  // cannot read the system's double-click interval: two seconds is longer than a double click takes, and a press
-  // left over only counts when the double click's own first press fell outside the list.
-  const pressed = headerFirstPress;
+  const displaced = displacedProjectHeader(headerFirstPress, event);
   headerFirstPress = null;
-  const first = pressed && event.timeStamp - pressed.at < 2000
-    ? worktreeList.querySelector(`.proj-row[data-project-path="${CSS.escape(pressed.path)}"]`) : null;
-  if (first && !first.contains(event.target)) event.stopPropagation();
+  if (displaced) event.stopPropagation();
   else if (event.target.closest("button, a, input, .wt-row")) return;
-  const header = first ?? event.target.closest(".proj-row[data-project-path]");
+  const header = displaced ?? event.target.closest(".proj-row[data-project-path]");
   if (!header) return;
   const projectPath = header.dataset.projectPath;
   const project = projects.find((one) => one.path === projectPath);

@@ -1313,7 +1313,8 @@ async function queue(browser, origin, ok) {
 /* The boot restores a terminal tab and hands that tab's key sink the keyboard. A question that arrived first keeps it: the
  * boot's restoring is raced here on purpose, from the first boot phase at which the window can hear a question. */
 const raiseBeforeTheBootsTabs = (page) => page.addInitScript(() => {
-  window.__BOOT_RACE__ = { raisedAtPhase: null, sinkFocusedBehind: 0 };
+  const race = { raisedAtPhase: null, restoredTerm: null, routedTerm: null, sinkFocusedBehind: 0 };
+  window.__BOOT_RACE__ = race;
   window.__BOOT_PHASES__ = [];
   const real = HTMLElement.prototype.focus;
   HTMLElement.prototype.focus = function focusWatched(...args) {
@@ -1322,6 +1323,12 @@ const raiseBeforeTheBootsTabs = (page) => page.addInitScript(() => {
   };
   window.__ANSWER__.boot_phase = (args) => {
     window.__BOOT_PHASES__.push(args?.phase ?? null);
+    if (args?.phase === "panes_restored" && race.raisedAtPhase !== null) {
+      const tab = currentTab();
+      if (tab?.kind === "term" && termFloat.hidden) race.restoredTerm = activePaneOf(tab);
+      // setActiveTab records the terminal for keyboard routing even when the modal keeps DOM focus.
+      race.routedTerm = focusedTerm;
+    }
     const hearing = window.__LISTENERS__["session:frame"] ?? [];
     if (window.__BOOT_RACE__.raisedAtPhase !== null || hearing.length === 0) return null;
     window.__BOOT_RACE__.raisedAtPhase = args?.phase ?? null;
@@ -1350,7 +1357,8 @@ async function bootRace(browser, origin, ok) {
     const seen = await page.evaluate(() => ({ race: window.__BOOT_RACE__, look: window.__ASK_T__.look() }));
     ok(
       "a question raised before the boot restores its tabs keeps the keyboard when the boot hands the terminal its key sink",
-      seen.race.raisedAtPhase !== null && seen.race.sinkFocusedBehind > 0 && seen.look.shown && seen.look.focus === "한 번 허용",
+      Number.isInteger(seen.race.restoredTerm) && seen.race.routedTerm === seen.race.restoredTerm
+        && seen.race.sinkFocusedBehind === 0 && seen.look.shown && seen.look.focus === "한 번 허용",
       JSON.stringify({ race: seen.race, focus: seen.look.focus, shown: seen.look.shown }),
     );
     await page.keyboard.press("Tab");
