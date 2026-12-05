@@ -2636,6 +2636,10 @@ async function switchProject(path) {
   // Same as a worktree pick: the column that offered this row is beside the
   // settings screen, not under it.
   setSettingsOpen(false);
+  closedProjects.delete(root);
+  startupFoldProjects.delete(root);
+  handFoldedProjects.delete(root);
+  sidebarHiddenProjects.delete(root);
   // The lane ROWS go — they hang under worktree rows the sidebar is about to
   // stop naming — but their sessions live in the window's `zo serve` and
   // survive to be reattached (ADR-0003: 창을 닫으면 PTY만 죽고 세션은 서버에
@@ -2725,17 +2729,23 @@ async function chooseAndSwitchProject() {
  * the panel answers. One toast, however many times the clock rings. */
 let folderPanelToast = null;
 let folderPanelToastGeneration = null;
+let folderPanelToastBase = 0;
 let folderPanelSettledThrough = 0;
 
 function dismissFolderPanelToast() {
   const note = folderPanelToast;
   folderPanelToast = null;
+  folderPanelToastGeneration = null;
   if (note?.isConnected) closing(note, () => note.remove());
 }
 
 function showFolderPanelProgress(overdue = false, generation = null) {
   if (generation !== null && generation <= folderPanelSettledThrough) return;
-  folderPanelToastGeneration = generation;
+  if (generation !== null) folderPanelToastGeneration = generation;
+  else if (!folderPanelToast?.isConnected) {
+    folderPanelToastGeneration = null;
+    folderPanelToastBase = folderPanelSettledThrough;
+  }
   const words = () => overdue
     ? t("project.folderPanelOverdue", "폴더 선택 창이 아직 열려 있습니다. 보이지 않으면 앞으로 가져오세요.")
     : t("project.folderPanelChoosing", "시스템 창에서 폴더를 선택하세요.");
@@ -2770,7 +2780,12 @@ listen("project:folder-panel-overdue", ({ payload }) => showFolderPanelProgress(
 listen("project:folder-panel-settled", ({ payload }) => {
   const generation = payload?.generation ?? null;
   if (generation !== null) folderPanelSettledThrough = Math.max(folderPanelSettledThrough, generation);
-  if (generation === null || folderPanelToastGeneration === null || generation === folderPanelToastGeneration) {
+  if (
+    generation === null
+    || (folderPanelToastGeneration !== null
+      ? generation === folderPanelToastGeneration
+      : generation > folderPanelToastBase)
+  ) {
     dismissFolderPanelToast();
   }
 });
@@ -2782,8 +2797,15 @@ listen("project:folder-panel-settled", ({ payload }) => {
  * interleave `open_project`, the repaint and the terminal spawn, and the
  * window ends up naming one project with a shell started in the other. */
 function openProjectAt(path) {
+  if (switchingProject && typeof pathBrowser !== "undefined" && pathBrowser?.systemAsk) {
+    void invoke("recall_folder_panel").catch(() => {});
+    showFolderPanelProgress();
+  }
   if (switchingProject) return switchingProject;
-  switchingProject = switchProject(path).finally(() => {
+  switchingProject = switchProject(path).catch((error) => {
+    showError(error);
+    return null;
+  }).finally(() => {
     switchingProject = null;
   });
   return switchingProject;
@@ -2807,6 +2829,7 @@ const addProjectScrim = el("addproj-scrim");
 let addProjectName = null;
 let addProjectNameTimer = null;
 let addProjectCloning = false;
+let addProjectCreating = false;
 // 복제의 폴더 칸: 사람이 고치기 전까지는 기본 위치 + 주소의 이름을 따라간다.
 let addProjectCloneDirTyped = false;
 let addProjectCloneParent = "";
@@ -2830,6 +2853,11 @@ const ADD_PROJECT_NAME_DEBOUNCE_MS = 120;
 function setAddProject(on, step = "start") {
   if (!on) {
     hideModal(addProjectScrim);
+    return;
+  }
+  if (switchingProject && typeof pathBrowser !== "undefined" && pathBrowser?.systemAsk) {
+    void invoke("recall_folder_panel").catch(() => {});
+    showFolderPanelProgress();
     return;
   }
   showModal(addProjectScrim, {
@@ -3314,7 +3342,7 @@ function paintAddProjectNewTarget() {
     : t("project.gitHintOff", "폴더만 만듭니다. 작업 트리는 나중에 「git으로 시작하기」로 만들 수 있습니다"));
   const ready = Boolean(name) && parent.length > 0 && !nameProblem
     && !(plan && (plan.exists || (plan.problem && !plan.target)));
-  el("addproj-create-go").disabled = !ready;
+  el("addproj-create-go").disabled = addProjectCreating || !ready;
 }
 
 /* The folder browser, for a field that holds a path — the same door the
@@ -3396,9 +3424,11 @@ async function runAddProjectClone() {
 }
 
 async function runAddProjectCreate() {
+  if (addProjectCreating) return;
   const parent = el("addproj-new-parent").value.trim();
   const name = el("addproj-new-name").value.trim();
   if (!parent || !name) return;
+  addProjectCreating = true;
   el("addproj-create-go").disabled = true;
   el("addproj-new-error").textContent = "";
   let made;
@@ -3406,9 +3436,11 @@ async function runAddProjectCreate() {
     made = await invoke("create_project", { parent, name, git: el("addproj-new-git").checked });
   } catch (error) {
     el("addproj-new-error").textContent = String(error);
+    addProjectCreating = false;
     paintAddProjectNewTarget();
     return;
   }
+  addProjectCreating = false;
   setAddProject(false);
   // The project stands even when git would not make its first commit (a
   // machine with no git identity) — said once, and the worktree dialog asks
@@ -3445,7 +3477,7 @@ el("addproj-q").addEventListener("input", () => {
     void readAddProjectPath();
   }, ADD_PROJECT_NAME_DEBOUNCE_MS);
 });
-el("addproj-q").addEventListener("keydown", (event) => {
+el("addproj-q").addEventListener("keydown", async (event) => {
   if (event.isComposing || event.key === "Process" || event.keyCode === 229) return;
   const rows = addProjectRows();
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -3456,7 +3488,21 @@ el("addproj-q").addEventListener("keydown", (event) => {
     rows[addProjectRowIndex]?.scrollIntoView({ block: "nearest" });
   } else if (event.key === "Enter") {
     event.preventDefault();
-    actOnAddProjectRow(rows[addProjectRowIndex]);
+    const picked = rows[addProjectRowIndex];
+    if (picked) {
+      actOnAddProjectRow(picked);
+      return;
+    }
+    const query = el("addproj-q").value.trim();
+    if (looksLikePath(query) && addProjectPathKind?.path !== query) {
+      if (addProjectPathTimer !== null) {
+        clearTimeout(addProjectPathTimer);
+        addProjectPathTimer = null;
+      }
+      await readAddProjectPath();
+      const nextRows = addProjectRows();
+      actOnAddProjectRow(nextRows[addProjectRowIndex] ?? nextRows[0]);
+    }
   }
 });
 // ⌘↵ makes the step's thing, by the worktree dialog's own rule — unless the
@@ -4093,7 +4139,8 @@ function makeStateGroupHeader(group) {
   // Its words show beside it on the sidebar and nothing is added there; in the rail, where they fold away, the tip says
   // them (`railTipOf`, t-84803 r2).
   row.dataset.tip = "";
-  actsAsButton(row, () => {
+  actsAsButton(row, (event) => {
+    if (event?.detail > 1) return;
     // The fold keeps the header under the hand — Orca's own
     // `toggleGroupWithScrollAnchor`: everything above this header is what
     // moved, so the header is what must not.
@@ -4310,7 +4357,8 @@ function makeProjectHeader(project) {
     event.preventDefault();
     projectMenuAt(event.clientX, event.clientY, project.path);
   });
-  actsAsButton(row, () => {
+  actsAsButton(row, (event) => {
+    if (event?.detail > 1) return;
     // Same anchor rule as the lane headers: the fold must not scroll a
     // different header under the hand.
     foldWithScrollAnchor(row, () => {
@@ -5076,8 +5124,9 @@ let worktreeSpinStep = -1;
 
 function spinWorktreeDots(now) {
   worktreeSpinFrame = 0;
+  if (document.hidden || (folded.sidebar && !rails.sidebar)) return;
   // The team view's dots turn with the list's: one loop, one step, each dot keeping its own class.
-  const turning = document.querySelectorAll(".wt-dot.is-working, .team-dot.is-working");
+  const turning = (sidebarScroller ?? document).querySelectorAll(".wt-dot.is-working, .team-dot.is-working");
   if (turning.length === 0) return;
   const step = Math.floor(((now % WORKTREE_SPIN_PERIOD_MS) / WORKTREE_SPIN_PERIOD_MS) * WORKTREE_SPIN_STEPS);
   if (step !== worktreeSpinStep) {
@@ -5093,6 +5142,12 @@ function spinWorktreeDots(now) {
     worktreeSpinFrame = requestAnimationFrame(spinWorktreeDots);
   }, stepMs - (now % stepMs));
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && (sidebarScroller ?? document).querySelector(".wt-dot.is-working, .team-dot.is-working")) {
+    wakeWorktreeSpin();
+  }
+});
 
 /* The step the turning dots stand on now, by the document's clock — the same
  * sum the loop does on its frame's time. A dot that starts working, or one a
@@ -5567,7 +5622,7 @@ function makeWorktreeNode(worktree, held) {
     activateWorktree(worktree, { preserveSelection: intent !== "replace" });
   });
   row.addEventListener("dblclick", (event) => {
-    if (event.target.closest("button")) return;
+    if (event.target.closest("button, .wt-landing")) return;
     event.preventDefault();
     setWorktreeEditor(worktree);
   });
@@ -5950,7 +6005,7 @@ function renderSidebarWindows() {
       setSidebarDebt(0);
       sidebarScroller.scrollTop += owed;
     }
-    return;
+    return false;
   }
   const carried = sidebarCarry;
   sidebarCarry = null;
@@ -5986,6 +6041,7 @@ function renderSidebarWindows() {
     }
   }
   if (sidebarDebt || sidebarGuessesStale) armSidebarSettle();
+  return built;
 }
 
 /* 쉴 때의 정산, 창을 옮기기 전에: 빚을 갚고, 재지 못한 행을 새 셈으로 다시
@@ -6676,9 +6732,12 @@ function restingProjectsRow(resting) {
   // written, and the line read whole ran them together (「…5newbcr」).
   fold.setAttribute("aria-label", `${word.textContent} · ${names.textContent}`);
   fold.dataset.tip = t("sidebar.restingProjectsTip", "에이전트가 없는 접힌 프로젝트입니다 — 누르면 펼칩니다");
-  fold.addEventListener("click", () => foldWithScrollAnchor(fold, () => {
-    restingProjectsOpen = !restingProjectsOpen;
-  }));
+  fold.addEventListener("click", (event) => {
+    if (event.detail > 1) return;
+    foldWithScrollAnchor(fold, () => {
+      restingProjectsOpen = !restingProjectsOpen;
+    });
+  });
   // The list is a tree and owns only tree items: like a project, the resting
   // line stands in one of its own, button and all (t-88672).
   const line = document.createElement("div");
@@ -6786,6 +6845,8 @@ async function refreshWorktrees() {
     );
     allWorktrees.push(...project.worktrees);
   }
+  const ownsAgentCache = beginWorktreeAgentRowsPass();
+  try {
   // One row a task before anything below reads the list (t-45336).
   foldTaskCheckouts(projects);
   foldFinishedCheckouts(projects);
@@ -6979,17 +7040,17 @@ async function refreshWorktrees() {
 
   worktreeList.replaceChildren(...nextNodes);
   // 절이 모두 판에 앉은 다음에야 창을 잰다 — 범위는 실제 자리에서 나온다.
-  renderSidebarWindows();
+  const rebuiltWindows = renderSidebarWindows();
 
   // 열려 있는 다이얼로그는 방금 다시 읽은 답으로 고쳐 말한다. 카탈로그가 바뀐
   // 뒤에도 옛 카운트를 들고 있는 카드는 사람이 방금 한 일을 부정한다.
   if (!el("ext-scrim").hidden) paintExternalWorktrees();
   paintWorktreeActive();
-  paintWorktreeAgents();
+  if (!rebuiltWindows) paintWorktreeAgents();
   // Freshly built rows carry hidden pins; the LAST scan already knows which
   // of them own ports, and waiting for the next beat would blink them out
   // for four seconds on every sidebar rebuild.
-  paintWorktreePortPins();
+  if (!rebuiltWindows) paintWorktreePortPins();
   // The workspaces being made right now, back into the list the rebuild just
   // replaced. Rebuilt rather than moved: a row this window holds in a map is
   // the truth, and the DOM is where it is drawn.
@@ -7002,6 +7063,9 @@ async function refreshWorktrees() {
   keepTurnsInStep(worktreeList);
   scheduleWorkspaceBoardPaint();
   return allWorktrees;
+  } finally {
+    endWorktreeAgentRowsPass(ownsAgentCache);
+  }
 }
 
 /* ---- the team view (t-56141) ----------------------------------------------
@@ -7119,7 +7183,7 @@ function refreshSidebarTeam() {
   }
   sidebarTeamAsking = true;
   sidebarTeamCounts.reads += 1;
-  Promise.all([readLedgerAgents(), invoke("coordinator_seats")])
+  Promise.all([readLedgerAgents(), readCoordinatorSeats()])
     .then(([rows, seats]) => {
       sidebarTeamData.rows = Array.isArray(rows) ? rows.filter((row) => row && teamKeepsRow(row)) : [];
       if (Array.isArray(seats)) sidebarTeamData.seats = seats;
@@ -7188,7 +7252,12 @@ function standSidebarLayout({ rebuild }) {
 /* The rows' clocks are said again on a slow beat while the team stands — a paint whose words did not move writes
  * nothing. The beat only schedules that paint: it asks the backend nothing. */
 function startSidebarTeamClock() {
-  if (!sidebarTeamClock) sidebarTeamClock = window.setInterval(scheduleSidebarTeamPaint, TEAM_CLOCK_MS);
+  if (!sidebarTeamClock) {
+    sidebarTeamClock = window.setInterval(() => {
+      if (document.hidden || (folded.sidebar && !rails.sidebar)) return;
+      scheduleSidebarTeamPaint();
+    }, TEAM_CLOCK_MS);
+  }
 }
 
 function stopSidebarTeamClock() {
@@ -7740,9 +7809,12 @@ function dressTeamNode(node, entry) {
     return;
   }
   if (entry.kind === "coordinator") {
-    const face = entry.agent ? agentIcon(agentRows.find((one) => one.id === entry.agent)
-      ?? { id: entry.agent, name: agentName(entry.agent), favicon_domain: "" }) : null;
-    parts.face.replaceChildren(...(face ? [face] : []));
+    if ((parts.face.dataset.agent ?? "") !== (entry.agent ?? "")) {
+      parts.face.dataset.agent = entry.agent ?? "";
+      const face = entry.agent ? agentIcon(agentRows.find((one) => one.id === entry.agent)
+        ?? { id: entry.agent, name: agentName(entry.agent), favicon_domain: "" }) : null;
+      parts.face.replaceChildren(...(face ? [face] : []));
+    }
     writeTextContent(parts.name, entry.name);
     writeTeamText(parts.project, entry.project, entry.projectTip);
     writeTeamText(parts.run, entry.run);
@@ -7954,8 +8026,16 @@ for (const name of ["pointerout", "focusout"]) {
   sidebarTeam.addEventListener(name, settleTeamClose);
   teamCloseButton.addEventListener(name, settleTeamClose);
 }
-sidebarScroller.addEventListener("scroll", () => placeTeamClose(), { passive: true });
-window.addEventListener("resize", () => placeTeamClose());
+let teamClosePlaceFrame = 0;
+function scheduleTeamClosePlacement() {
+  if (teamClosePlaceFrame || (!teamCloseOpen && !teamCloseHere)) return;
+  teamClosePlaceFrame = requestAnimationFrame(() => {
+    teamClosePlaceFrame = 0;
+    placeTeamClose();
+  });
+}
+sidebarScroller.addEventListener("scroll", scheduleTeamClosePlacement, { passive: true });
+window.addEventListener("resize", scheduleTeamClosePlacement);
 // A press anywhere else puts the why away (what was written stays with the question, by its name).
 document.addEventListener("pointerdown", (event) => {
   if (!teamCloseOpen || teamCloseFormNode.contains(event.target) || teamCloseButton.contains(event.target)) return;
@@ -8154,6 +8234,7 @@ sidebarTeam.addEventListener("click", (event) => {
   }
   const node = event.target.closest?.(".team-row");
   if (!node || !sidebarTeam.contains(node) || !node.__entry) return;
+  if (event.detail > 1 && entry.kind === "group") return;
   sidebarTeamFocus = node.dataset.teamKey;
   const entry = node.__entry;
   if (entry.kind === "group") {
@@ -10225,6 +10306,28 @@ async function lookForCheckoutsNobodyAskedFor() {
  *   Right  opens what is shut — the project or lane the checkout stands in, else its own sessions;
  *   Enter  opens the current checkout, the way a press on its row does. */
 worktreeList.dataset.treeKeys = "ArrowLeft ArrowRight Enter";
+worktreeList.addEventListener("dblclick", (event) => {
+  if (event.target.closest("button, a, input, .wt-row")) return;
+  const header = event.target.closest(".proj-row[data-project-path]");
+  if (!header) return;
+  const projectPath = header.dataset.projectPath;
+  const project = projects.find((one) => one.path === projectPath);
+  if (!project) return;
+  event.preventDefault();
+  startupFoldProjects.delete(projectPath);
+  closedProjects.delete(projectPath);
+  handFoldedProjects.delete(projectPath);
+  const candidates = shownWorktrees(project);
+  const primary = candidates.find((one) => one.path === activeWorktreePath)
+    ?? candidates.find((one) => one.is_main)
+    ?? candidates[0]
+    ?? project.worktrees?.[0];
+  if (primary) {
+    selectWorktree(primary.path, event);
+    void activateWorktree(primary);
+  }
+  void refreshWorktrees();
+});
 
 /* The head of the project or lane the checkout stands in, found by what the window knows rather than by the DOM:
  * a shut project builds no rows, so its checkouts are not there to be looked up. */
@@ -17905,7 +18008,8 @@ function chatListGroupNode(group) {
   chevron.classList.add("chat-group-chevron");
   chevron.setAttribute("aria-hidden", "true");
   head.append(mark, words, count, chevron);
-  head.addEventListener("click", () => {
+  head.addEventListener("click", (event) => {
+    if (event.detail > 1) return;
     if (chatListOpen.has(group.name)) chatListOpen.delete(group.name);
     else chatListOpen.add(group.name);
     paintChatList();
@@ -17968,6 +18072,7 @@ function chatRowNode(row) {
   const pinned = chatListNotes.pinned.has(row.key);
   const pin = document.createElement("button");
   pin.type = "button";
+  pin.tabIndex = -1;
   pin.className = "chat-row-act chat-row-pin";
   pin.setAttribute("aria-pressed", String(pinned));
   labelButton(pin, pinned ? t("chatList.unpin", "고정 풀기") : t("chatList.pin", "고정"));
@@ -17975,6 +18080,7 @@ function chatRowNode(row) {
   pin.addEventListener("click", () => setChatPinned(row.key, !pinned));
   const away = document.createElement("button");
   away.type = "button";
+  away.tabIndex = -1;
   away.className = "chat-row-act chat-row-away";
   labelButton(away, t("chatList.putAway", "목록에서 치우기"));
   away.append(iconNode("check"));
@@ -18022,6 +18128,48 @@ function putChatAway(row) {
 }
 
 el("chat-list-new").addEventListener("click", () => void startNewConversation());
+{
+  const groupsHost = el("chat-list-groups");
+  if (groupsHost) {
+    groupsHost.dataset.keyboardOwner = "true";
+    groupsHost.addEventListener("keydown", (event) => {
+      const target = event.target.closest("button");
+      if (!target || !groupsHost.contains(target)) return;
+      if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+        const row = target.closest(".chat-row");
+        if (!row) return;
+        const pin = row.querySelector(".chat-row-pin");
+        const away = row.querySelector(".chat-row-away");
+        const open = row.querySelector(".chat-row-open");
+        if (event.key === "ArrowRight") {
+          event.preventDefault();
+          if (target === open) (pin ?? away)?.focus({ preventScroll: true });
+          else if (target === pin) away?.focus({ preventScroll: true });
+        } else if (target === away || target === pin) {
+          event.preventDefault();
+          if (target === away && pin) pin.focus({ preventScroll: true });
+          else open?.focus({ preventScroll: true });
+        }
+        return;
+      }
+      const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+      if (step === 0 && event.key !== "Home" && event.key !== "End") return;
+      const stops = [...groupsHost.querySelectorAll(".chat-group-head, .chat-row-open")]
+        .filter((item) => item.offsetParent !== null);
+      if (stops.length === 0) return;
+      event.preventDefault();
+      const current = target.closest(".chat-row")?.querySelector(".chat-row-open") ?? target;
+      const at = stops.indexOf(current);
+      const nextIndex = event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? stops.length - 1
+          : Math.max(0, Math.min(stops.length - 1, (at === -1 ? 0 : at) + step));
+      stops[nextIndex]?.focus({ preventScroll: true });
+      stops[nextIndex]?.scrollIntoView({ block: "nearest" });
+    });
+  }
+}
 
 /* ---- 「새 대화」, the start screen (2026-11-08, the T3 Code chat view, stage 3, D8) ----
  *

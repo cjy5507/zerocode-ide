@@ -202,6 +202,14 @@ function readLedgerAgents() {
   return ledgerAgentsPending;
 }
 
+let coordinatorSeatsPending = null;
+function readCoordinatorSeats() {
+  if (!coordinatorSeatsPending) {
+    coordinatorSeatsPending = invoke("coordinator_seats").finally(() => { coordinatorSeatsPending = null; });
+  }
+  return coordinatorSeatsPending;
+}
+
 const paneLedger = new Map();
 /* And the work the ledger keeps for a checkout after releasing the worker that
  * did it (t-10993): the pane is gone, so no term names it, but the checkout
@@ -225,9 +233,12 @@ async function refreshPaneLedger() {
   try {
     // A seat read that fails keeps the seats it had: the workers' rows are the
     // part a failure must not freeze, and they are read the way they always were.
+    const seatsRead = coordinatorSeatsPending ?? (coordinatorSeatsPending = invoke("coordinator_seats").finally(() => {
+      coordinatorSeatsPending = null;
+    }));
     const [rows, seats] = await Promise.all([
       readLedgerAgents(),
-      invoke("coordinator_seats").catch(() => null),
+      seatsRead.catch(() => null),
     ]);
     const next = new Map();
     const settled = new Map();
@@ -10690,7 +10701,21 @@ function agentParentOf(term) {
  * and a grandchild is two. The stylesheet caps the visual indent for a narrow
  * column, while the row model keeps the real depth so the parent/child chain
  * remains unambiguous even after the visual cap. */
+let worktreeAgentRowsCache = null;
+
+function beginWorktreeAgentRowsPass() {
+  if (worktreeAgentRowsCache !== null) return false;
+  worktreeAgentRowsCache = new Map();
+  return true;
+}
+
+function endWorktreeAgentRowsPass(owner) {
+  if (owner) worktreeAgentRowsCache = null;
+}
+
 function worktreeAgentRows(path) {
+  const cached = worktreeAgentRowsCache?.get(path);
+  if (cached !== undefined) return cached;
   const here = [];
   for (const tab of tabs) {
     if (tab.kind !== "term" || tab.worktree !== path) continue;
@@ -10889,6 +10914,7 @@ function worktreeAgentRows(path) {
   // coordinator happens to sit, and `seen` is what keeps this from drawing one
   // twice.
   for (const row of here) walk(row, 0);
+  worktreeAgentRowsCache?.set(path, ordered);
   return ordered;
 }
 
@@ -13280,7 +13306,6 @@ function paintWorktreeAgents() {
     host.dataset.said = signature;
     dressWorktreeReviewFoot(host, waiting);
     dressWorktreeTwist(host.previousElementSibling, path, hidden);
-    dressWorktreeTitle(host.previousElementSibling);
     if (rows.length > 0) {
       // A root agent is still a CHILD of the workspace row. Reserve the
       // disclosure seat even when it is the only agent and has no children;

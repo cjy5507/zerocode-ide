@@ -158,7 +158,9 @@ function closePathBrowser(paths = []) {
     if (held.dismissRequested) return;
     held.dismissRequested = true;
     held.pendingPaths = [...paths];
-    void invoke("cancel_folder_panel").catch((error) => {
+    void invoke("cancel_folder_panel").then((cancelled) => {
+      if (!cancelled && pathBrowser === held) held.dismissRequested = false;
+    }).catch((error) => {
       if (pathBrowser === held) held.dismissRequested = false;
       showError(error);
     });
@@ -412,9 +414,24 @@ function highlightPathBrowserRow(index) {
   const height = pathBrowserRowHeight();
   const top = bounded * height;
   const viewport = pbList.clientHeight;
+  const prevScroll = pbList.scrollTop;
   if (top < pbList.scrollTop) pbList.scrollTop = top;
   else if (top + height > pbList.scrollTop + viewport) pbList.scrollTop = top + height - viewport;
-  renderPathBrowserWindow();
+  const target = pbRows.querySelector(`.pb-row[data-index="${bounded}"]`);
+  if (pbList.scrollTop === prevScroll && target) {
+    // Keep the row DOM node intact on same-viewport click so a rapid second click
+    // still lands on the same `.pb-row` and dispatches `dblclick`.
+    const previous = pathBrowserSelectedNode();
+    if (previous && previous !== target) {
+      previous.classList.remove("is-sel");
+      previous.setAttribute("aria-selected", "false");
+    }
+    target.classList.add("is-sel");
+    target.setAttribute("aria-selected", "true");
+    announcePathBrowserRow();
+  } else {
+    renderPathBrowserWindow();
+  }
   paintPathBrowserConfirm();
 }
 
@@ -609,7 +626,7 @@ pbList.addEventListener("click", (event) => {
   const node = event.target.closest(".pb-row");
   if (!node) return;
   const index = Number(node.dataset.index);
-  highlightPathBrowserRow(index);
+  if (event.detail <= 1) highlightPathBrowserRow(index);
   if (event.target.closest(".pb-check")) {
     togglePathBrowserPick(index);
     return;
@@ -617,7 +634,7 @@ pbList.addEventListener("click", (event) => {
   const row = pathBrowser?.rows[index];
   // A click on a file in attach mode is the check; a click on a folder is
   // the highlight, and a double click enters it.
-  if (row && !row.isDir && pathBrowser.mode === "attach") togglePathBrowserPick(index);
+  if (event.detail <= 1 && row && !row.isDir && pathBrowser.mode === "attach") togglePathBrowserPick(index);
 });
 
 pbList.addEventListener("dblclick", (event) => {

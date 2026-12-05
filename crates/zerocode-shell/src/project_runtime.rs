@@ -431,7 +431,8 @@ pub(super) async fn pick_paths(
             move |pid| {
                 folder_panel_desk().attach_helper(generation, HelperHandle::new(pid, cancel));
                 // The panel is the helper's window: hand it the activation this
-                // window holds, once it has had time to open.
+                // window holds, once it has had time to open, plus a follow-up
+                // raise in case cold macOS XPC panel initialization takes ~1s.
                 tokio::spawn(async move {
                     tokio::time::sleep(FOLDER_PANEL_RAISE_DELAY).await;
                     let noted = app.clone();
@@ -446,6 +447,14 @@ pub(super) async fn pick_paths(
                             ),
                         );
                     });
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                    if folder_panel_desk().helper_pid(Instant::now()) == Some(pid) {
+                        let _ = app.run_on_main_thread(move || {
+                            if folder_panel_desk().helper_pid(Instant::now()) == Some(pid) {
+                                let _ = bring_helper_forward(pid);
+                            }
+                        });
+                    }
                 });
             }
         },

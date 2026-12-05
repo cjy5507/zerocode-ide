@@ -969,7 +969,12 @@ function slotClass(id) {
 function actsAsButton(node, run) {
   node.tabIndex = 0;
   node.setAttribute("role", "button");
-  node.addEventListener("click", run);
+  node.addEventListener("click", (event) => {
+    // Nested interactive controls own their own clicks; keep pointer path in
+    // parity with keydown below.
+    if (event.target !== node && event.target.closest("button, a, input")) return;
+    run(event);
+  });
   node.addEventListener("keydown", (event) => {
     // A real button nested in a composite row owns its own Enter/Space. Letting
     // that key bubble into the row would run both the action and the project

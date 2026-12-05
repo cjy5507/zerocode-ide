@@ -1345,9 +1345,16 @@ kbd {
   opacity: 1;
 }
 
-.chat-row:hover > .chat-row-open > .chat-row-word,
-.chat-row:focus-within > .chat-row-open > .chat-row-word {
+.chat-group:not([data-group="waiting"]) .chat-row:hover > .chat-row-open > .chat-row-word,
+.chat-group:not([data-group="waiting"]) .chat-row:focus-within > .chat-row-open > .chat-row-word {
   opacity: 0;
+}
+
+/* Waiting conversations keep their attention badge readable on hover by shifting
+ * left of the revealed pin/away buttons instead of disappearing. */
+.chat-group[data-group="waiting"] .chat-row:hover > .chat-row-open > .chat-row-word,
+.chat-group[data-group="waiting"] .chat-row:focus-within > .chat-row-open > .chat-row-word {
+  padding-right: calc(var(--space-6) * 2 + var(--space-2));
 }
 
 .chat-row-act:hover,
@@ -2457,7 +2464,7 @@ kbd {
 
 /* Beside the heading it switches from (t-78107, 시안 7), not over the list. */
 .team-switch {
-  margin: var(--space-2) auto 0 var(--space-2);
+  margin: 0 auto 0 var(--space-2);
 }
 
 .team-row {
@@ -2825,11 +2832,15 @@ kbd {
 }
 
 .team-foot {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-1);
-  padding: var(--space-1) var(--space-1) 0;
+  padding: var(--space-1) var(--space-1) var(--space-1);
+  background: var(--nav-plane);
   color: var(--ink-mist);
   font-size: var(--text-3xs);
 }

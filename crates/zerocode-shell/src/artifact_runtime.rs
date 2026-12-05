@@ -393,6 +393,8 @@ pub(crate) struct PlaceCount {
 /// task row, the worktree row ask "how many for mine" and nothing else.
 #[derive(Debug, Default, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct Counts {
+    #[serde(default)]
+    pub(crate) revision: u64,
     pub(crate) total: usize,
     pub(crate) by_worker: BTreeMap<String, usize>,
     pub(crate) by_task: BTreeMap<String, usize>,
@@ -514,6 +516,16 @@ struct Index {
     /// Lines appended since the last compaction. Nothing reads it but the
     /// sweep, which rewrites the file whole when it has removed anything.
     appended: usize,
+    /// Monotonic generation bumped on every row insert/remove/prune for O(1) count cache.
+    revision: u64,
+    counts_cache: Option<Counts>,
+}
+
+impl Index {
+    fn invalidate_counts(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.counts_cache = None;
+    }
 }
 
 /// The store. One per window, installed at boot ([`install`]) and found by
@@ -653,6 +665,8 @@ impl Store {
                 rows,
                 appended: 0,
                 page_scan_after: None,
+                revision: 0,
+                counts_cache: None,
             }),
             previews: Mutex::new(PreviewCache::default()),
             sources: Mutex::new(Vec::new()),
@@ -918,6 +932,7 @@ impl Store {
             }
         }
         index.rows.insert(row.artifact.id.clone(), row);
+        index.invalidate_counts();
         Ok(())
     }
 
@@ -2033,6 +2048,7 @@ impl Store {
         let Some(row) = index.rows.remove(id) else {
             return Ok(None);
         };
+        index.invalidate_counts();
         self.append_line(&IndexLine::Tombstone {
             tombstone: id.to_string(),
         })?;
@@ -2162,6 +2178,9 @@ impl Store {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .evict(&artifact.id);
+        }
+        if pruned.rows > 0 {
+            index.invalidate_counts();
         }
         // The manifests of what a worker handed in go on the same age as the rows
         // they point at (t-32798).
@@ -2398,10 +2417,16 @@ impl Store {
         }
     }
 
-    /// Counts by origin, for the chips.
+    /// Counts by origin, for the chips (cached per index revision).
     pub(crate) fn counts(&self) -> Counts {
-        let index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut counts = Counts::default();
+        let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = &index.counts_cache {
+            return cached.clone();
+        }
+        let mut counts = Counts {
+            revision: index.revision,
+            ..Counts::default()
+        };
         for row in index.rows.values() {
             counts.total += 1;
             let origin = &row.artifact.origin;
@@ -2436,6 +2461,7 @@ impl Store {
                 }
             }
         }
+        index.counts_cache = Some(counts.clone());
         counts
     }
 
@@ -5050,10 +5076,16 @@ mod tests {
         );
         assert_eq!(store.counts().by_automation.get("auto-1"), Some(&1));
         assert_eq!(store.counts().by_worktree.get("/wt/a"), Some(&3));
+        let rev_before = store.counts().revision;
+        assert_eq!(store.counts().revision, rev_before);
 
         let forgotten = store.forget_under(&[dir.path().join("evidence")]);
         assert_eq!(forgotten, 1);
         assert_eq!(store.len(), 3);
+        let after_forget = store.counts();
+        assert_ne!(after_forget.revision, rev_before);
+        assert_eq!(after_forget.total, 3);
+        assert_eq!(after_forget.by_automation.get("auto-1"), None);
     }
 
     /// 런타임이 탭·프로젝트·기간·파일 존재를 함께 거르고, 목록 상한 뒤의

@@ -502,9 +502,13 @@ export async function testComposerAttach(page, ok, limits) {
     await H.settle(150);
     seen.browserOpen = el("pb-scrim").hidden === false;
     seen.attachTitle = el("pb-title").textContent === t("project.browse.attachTitle", "파일 및 폴더 첨부");
-    // 시작점이 없으면 시작 화면 — 최근 행으로 들어간다.
+    // 시작점이 없으면 시작 화면 — 최근 행으로 들어간다 (실제 두 번 클릭 + dblclick에서도 행 노드가 끊기지 않아야 한다).
     if (el("pb-path").value === "") {
-      el("pb-rows").firstElementChild?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      const targetRow = el("pb-rows").firstElementChild;
+      targetRow?.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+      targetRow?.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 2 }));
+      seen.rowStayedConnectedOnDblclick = Boolean(targetRow?.isConnected);
+      targetRow?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
       await H.settle(150);
     }
     seen.at = el("pb-path").value;
@@ -528,6 +532,7 @@ export async function testComposerAttach(page, ok, limits) {
   ok(
     "the files-and-folders row opens the window's one browser in attach mode and its checked rows — a file and a folder — become chips with absolute paths",
     browser.browserOpen && browser.attachTitle && browser.confirmWords === browser.wantConfirm &&
+      browser.rowStayedConnectedOnDblclick !== false &&
       browser.browserGone &&
       JSON.stringify(browser.names) === JSON.stringify(["one.md", "sub"]) &&
       JSON.stringify(browser.glyphs) === JSON.stringify(["#i-file", "#i-folder"]) &&

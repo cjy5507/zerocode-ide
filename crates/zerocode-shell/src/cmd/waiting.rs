@@ -55,7 +55,7 @@ const fn word(waiting: Waiting) -> &'static str {
 /// one list and one set of numbers, that project's desk and panes counted
 /// once (`orchestration::inbox::project_inbox`), and how much waits in each
 /// other of the sidebar's `projects`.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn board_inbox(
     state: State<'_, AppState>,
     worktree: Option<String>,
