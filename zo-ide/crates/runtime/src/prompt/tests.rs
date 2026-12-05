@@ -3078,31 +3078,62 @@ fn an_index_that_overflows_its_budget_gives_way_to_the_tools() {
     );
 }
 
-/// What the tool road costs, in the bytes `--prompt-input` counts: the
-/// section keeps its heading, so the budget row still bills it, and what
-/// leaves is the list.
 #[test]
-fn the_tool_road_costs_a_fraction_of_the_index_and_keeps_its_heading() {
-    let wide = skill_catalog(40, 30);
-    let index = super::render_skills_index(&wide);
-    let tools = super::render_skills_tools(wide.len());
+fn skill_catalog_reads_a_folded_description_as_one_field() {
+    let path = PathBuf::from("/tmp/p/.zo/skills/worker-coordination/SKILL.md");
+    let markdown = "---\r\nname: worker-coordination\r\ndescription: >-\r\n  Coordinate workers\r\n  name: keep this in the description.\r\ninvocation: auto\r\n---\r\nPrivate body.";
+    let skill = super::parse_skill_index_entry(path, markdown).expect("skill");
+    assert_eq!(skill.name, "worker-coordination");
+    assert_eq!(skill.description.as_deref(), Some("Coordinate workers name: keep this in the description."));
+    assert_eq!(skill.invocation_mode, super::SkillInvocationMode::Auto);
+}
 
-    assert!(tools.starts_with(super::SKILLS_INDEX_HEADING), "{tools}");
-    assert!(
-        tools.contains("skill_search") && tools.contains("skill_load"),
-        "the section names the tools that replace the list: {tools}"
-    );
-    assert!(
-        !tools.contains("`skill-00`"),
-        "the point is that no skill is listed: {tools}"
-    );
-    assert!(tools.contains("40 skills"), "it says how many are installed: {tools}");
-    assert!(
-        super::estimated_tokens(&tools) * 4 < super::estimated_tokens(&index),
-        "the tool road is {} tokens against the index's {}",
-        super::estimated_tokens(&tools),
-        super::estimated_tokens(&index)
-    );
+#[test]
+fn oversized_skill_catalog_shows_triggers_without_changing_the_static_prefix() {
+    let skills = skill_catalog(32, 40);
+    let mut context = ProjectContext {
+        cwd: PathBuf::from("/tmp/p"),
+        skills_index_road: super::SkillsIndexRoad::decide(
+            zerocode_core::jev::JevMode::Off,
+            false,
+            &skills,
+        ),
+        skills_index: skills,
+        ..ProjectContext::default()
+    };
+    assert_eq!(context.skills_index_road, super::SkillsIndexRoad::Tools);
+    context.skills_index[0].invocation_mode = super::SkillInvocationMode::Manual;
+    let build = |context: &ProjectContext| {
+        SystemPromptBuilder::new()
+            .with_project_context(context.clone())
+            .build()
+    };
+    let prompt = build(&context);
+    let section = prompt.iter().find(|s| s.starts_with(super::SKILLS_INDEX_HEADING)).unwrap();
+    for i in 0..32 {
+        assert!(section.contains(&format!("skill-{i:02}")), "missing skill {i}");
+        assert!(section.contains(&format!("Trigger words for skill {i}:")), "missing trigger {i}");
+    }
+    assert!(super::estimated_tokens(section) <= super::SKILL_INDEX_BUDGET_TOKENS);
+    assert!(section.contains("`skill-00` (only when named)"));
+    assert!(section.contains("skill_search"));
+    context.skills_index.clear();
+    let without_skills = build(&context);
+    let boundary = super::SYSTEM_PROMPT_DYNAMIC_BOUNDARY;
+    let prefix_end = prompt.iter().position(|s| s == boundary).unwrap();
+    assert_eq!(prompt[..=prefix_end], without_skills[..=prefix_end]);
+}
+
+#[test]
+fn compact_skill_summaries_stay_in_budget_when_names_alone_overflow() {
+    let mut skills = skill_catalog(40, 30);
+    for skill in &mut skills {
+        skill.name.push_str(&"a".repeat(300));
+    }
+    let section = super::render_skills_tools(&skills);
+    assert!(section.starts_with(super::SKILLS_INDEX_HEADING));
+    assert!(section.contains(super::SKILLS_INDEX_FOLD_MARK));
+    assert!(super::estimated_tokens(&section) <= super::SKILL_INDEX_BUDGET_TOKENS);
 }
 
 /// The tool road names two deferred tools, and a deferred tool whose input the
@@ -3111,7 +3142,7 @@ fn the_tool_road_costs_a_fraction_of_the_index_and_keeps_its_heading() {
 /// look the schemas up.
 #[test]
 fn the_tool_road_shows_both_calls_so_neither_needs_a_lookup_turn() {
-    let tools = super::render_skills_tools(40);
+    let tools = super::render_skills_tools(&skill_catalog(40, 30));
     assert!(
         tools.contains(r#"{"name":"skill_search","input":{"task":"#),
         "the search call is written out: {tools}"
@@ -3151,14 +3182,8 @@ fn a_rendered_prompt_carries_one_road_or_the_other_and_never_both() {
 
     context.skills_index_road = super::SkillsIndexRoad::Tools;
     let with_tools = rendered(&context);
-    assert!(!with_tools.contains("`skill-00`"), "no skill is listed");
+    assert!(with_tools.contains("`skill-00`"));
     assert!(with_tools.contains("skill_search") && with_tools.contains("skill_load"));
-    assert!(
-        with_tools.len() < with_index.len(),
-        "the tool road is the shorter prompt: {} against {}",
-        with_tools.len(),
-        with_index.len()
-    );
     // Both still carry the heading the prompt-input report bills by.
     for prompt in [&with_index, &with_tools] {
         assert!(prompt.contains(super::SKILLS_INDEX_HEADING));
