@@ -272,7 +272,7 @@ fn endpoint_dir(local_data_root: &Path) -> PathBuf {
 /// hooks are a reporting channel, and a window that refuses to start because
 /// a port could not bind has its priorities backwards.
 pub type HookBridgeReceivers = (
-    tokio::sync::mpsc::UnboundedReceiver<zerocode_core::HookEnvelope>,
+    tokio::sync::mpsc::UnboundedReceiver<zerocode_hookd::BridgeHook>,
     tokio::sync::mpsc::Receiver<zerocode_hookd::TeamRequest>,
     tokio::sync::mpsc::UnboundedReceiver<zerocode_hookd::BrowserRequest>,
     tokio::sync::mpsc::UnboundedReceiver<zerocode_hookd::ComputerRequest>,
@@ -2834,6 +2834,7 @@ fn sanitize_card_text(text: String) -> String {
 pub fn report_of(
     envelope: &zerocode_core::HookEnvelope,
     expected_launch_token: Option<&str>,
+    turn_continued: bool,
 ) -> Option<PaneHookReport> {
     let term = term_of_pane_key(&envelope.pane_key)?;
     if let Some(expected) = expected_launch_token
@@ -2855,22 +2856,9 @@ pub fn report_of(
     } else {
         zerocode_core::hook::hook_state_parsed(&event, &payload)?
     };
-    /* A turn a hook just CONTINUED did not end.
-     *
-     * The bridge answered this very `Stop` with the pane's waiting ledger
-     * pointer, which tells the agent to go and read its mail rather than
-     * stop. Reported as `Done`, the same event would light a finished card,
-     * ring a completion, and hand the pointer road a pane it thinks is idle —
-     * three claims about a turn that is still running. The mark is taken
-     * rather than read: one continuation answers for one event.
-     *
-     * Only the state is corrected. What the agent said, the session, the
-     * whole rest of the report stay exactly as the payload gave them. */
-    let state = if state == zerocode_core::hook::HookState::Done
-        && crate::orchestration_pointer_mailbox::turn_was_continued(
-            term,
-            crate::orchestration_pointer_mailbox::CONTINUATION_RECOGNITION,
-        ) {
+    // A Stop answered with a continuation is still working, even if its
+    // report waited behind other events from this pane.
+    let state = if turn_continued && state == zerocode_core::hook::HookState::Done {
         zerocode_core::hook::HookState::Working
     } else {
         state
@@ -4044,6 +4032,10 @@ pub(crate) mod tests {
         assert_eq!(lane.state_dir, local_data.path());
     }
 
+    fn report_of(envelope: &HookEnvelope, token: Option<&str>) -> Option<PaneHookReport> {
+        super::report_of(envelope, token, false)
+    }
+
     fn envelope(pane_key: &str, launch_token: &str, payload: &str) -> HookEnvelope {
         HookEnvelope {
             agent: AgentKind::Claude,
@@ -4081,66 +4073,6 @@ pub(crate) mod tests {
         assert_eq!(session_end_of(&stopped, Some("tok-1")), None);
         let nameless = envelope("tab-1/leaf-2", "", r#"{"hook_event_name":"SessionEnd"}"#);
         assert_eq!(session_end_of(&nameless, None), None);
-    }
-
-    /// A `Stop` the bridge answered with a continuation is not a turn that
-    /// ended.
-    ///
-    /// Reported as `Done`, that same event would light a finished card, ring a
-    /// completion, and hand the pointer pass a pane it believes is idle —
-    /// three claims about a turn the hook has just told the model to carry on
-    /// with. The mark is TAKEN, so one continuation answers for one event and
-    /// the next `Stop` is a real one.
-    #[test]
-    fn a_stop_a_hook_continued_is_reported_as_work_and_only_once() {
-        const TERM: u32 = 9_311;
-        let stop = envelope(
-            &crate::hooks::pane_key_of(TERM),
-            "",
-            r#"{"hook_event_name":"Stop","session_id":"s-1"}"#,
-        );
-
-        // Without a continuation it is exactly what it has always been.
-        crate::orchestration_pointer_mailbox::forget_term(TERM);
-        assert_eq!(
-            report_of(&stop, None).expect("a row").state,
-            zerocode_core::hook::HookState::Done
-        );
-
-        // The bridge takes this pane's pointer, which is what marks the turn
-        // as continued — and it does so before the envelope ever reaches this
-        // road, which is the whole reason the mark can be here to read.
-        assert!(crate::orchestration_pointer_mailbox::park(
-            TERM,
-            "run-1",
-            "run:run-1",
-            "m-1",
-            None,
-            zerocode_hookd::session_notify::PointerNotice::new("run-1", "run:run-1", "m-1", 1)
-                .expect("a pointer"),
-        ));
-        assert!(
-            zerocode_hookd::pointer_mailbox::PointerMailbox::take(
-                &*crate::orchestration_pointer_mailbox::mailbox(),
-                &crate::hooks::pane_key_of(TERM),
-                "",
-                zerocode_hookd::pointer_mailbox::PointerMoment::TurnEnding,
-            )
-            .is_some()
-        );
-        assert_eq!(
-            report_of(&stop, None).expect("a row").state,
-            zerocode_core::hook::HookState::Working,
-            "a turn a hook told the model to carry on with was announced as finished"
-        );
-
-        // Once. The next Stop is a real one.
-        assert_eq!(
-            report_of(&stop, None).expect("a row").state,
-            zerocode_core::hook::HookState::Done,
-            "one continuation answered for two events"
-        );
-        crate::orchestration_pointer_mailbox::forget_term(TERM);
     }
 
     /// A resumed session lands as an idle done row, flagged as the boundary

@@ -9327,6 +9327,34 @@ fn tell_notice_delivery(host: &dyn Host, delivery: NoticeDelivery, now_ms: i64) 
     }
 }
 
+fn park_session_starting_pointer(
+    host: &dyn Host,
+    run_id: &str,
+    address: &str,
+    term: u32,
+    newest: &str,
+    count: usize,
+) {
+    if !crate::orchestration_pointer_mailbox::agent_has_hook_route(host.agent_of(term).as_deref()) {
+        return;
+    }
+    if let Some(notice) = zerocode_hookd::session_notify::PointerNotice::new(
+        run_id.to_string(),
+        address.to_string(),
+        newest.to_string(),
+        count,
+    ) && crate::orchestration_pointer_mailbox::park(
+        term,
+        run_id,
+        address,
+        newest,
+        host.launch_token_of(term),
+        notice,
+    ) {
+        note_pointer_parked(run_id, address, term);
+    }
+}
+
 fn point_at_waiting_mail(host: &dyn Host, now_ms: i64) {
     let Some(held) = runtime() else {
         return;
@@ -9441,6 +9469,11 @@ fn point_at_waiting_mail(host: &dyn Host, now_ms: i64) {
         let tables = crate::agent_teams::teams();
         continuing = project_scope::continuing(host, &tables);
         let mut marks = pointed().lock().unwrap_or_else(|held| held.into_inner());
+        let mut hook_mail: std::collections::HashMap<_, Vec<_>> =
+            crate::orchestration_pointer_mailbox::tracked_terms()
+                .into_iter()
+                .map(|term| (term, Vec::new()))
+                .collect();
         for run in rows.runs() {
             /* Which teams this run has actually cut panes in. A worker sits
              * in a pane its coordinator cut, so `worker.team` names the
@@ -9884,6 +9917,11 @@ fn point_at_waiting_mail(host: &dyn Host, now_ms: i64) {
                 );
             }
             for (address, term, seat) in seats {
+                if let Some(mail) = hook_mail.get_mut(&term)
+                    && let Some(newest) = run.newest_unread(&address)
+                {
+                    mail.push((run.id.as_str(), address.clone(), newest));
+                }
                 let key = (run.id.clone(), address.clone());
                 /* A wake's words own this composer until the pane takes them
                  * (t-11537): the continuation says what is waiting, and a
@@ -10161,11 +10199,16 @@ fn point_at_waiting_mail(host: &dyn Host, now_ms: i64) {
                     marks.insert(
                         key,
                         Pointed {
-                            newest,
+                            newest: newest.clone(),
                             term: Some(term),
                             standing: Standing::Unattended,
                         },
                     );
+                    if heard.is_none() {
+                        park_session_starting_pointer(
+                            host, &run.id, &address, term, &newest, count,
+                        );
+                    }
                     continue;
                 }
                 match standing {
@@ -10350,6 +10393,13 @@ fn point_at_waiting_mail(host: &dyn Host, now_ms: i64) {
                 }
             }
         }
+        crate::orchestration_pointer_mailbox::retain_unread(|term, run, address, newest| {
+            // A term first parked during this pass has no previous pointers to retire.
+            hook_mail.get(&term).is_none_or(|mail| {
+                mail.iter()
+                    .any(|(r, a, m)| *r == run && a == address && *m == newest)
+            })
+        });
     }
     // Everything below writes, and the ledger read above goes back first:
     // a chair taken again on every beat would otherwise copy it (t-81273).

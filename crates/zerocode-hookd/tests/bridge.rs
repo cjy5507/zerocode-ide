@@ -258,7 +258,7 @@ async fn a_plugin_may_post_json_with_camel_case_metadata_and_a_structured_payloa
         .expect("service");
 
     assert_eq!(response.status(), StatusCode::ACCEPTED);
-    let envelope = events.recv().await.expect("envelope");
+    let envelope = events.recv().await.expect("envelope").envelope;
     assert_eq!(envelope.agent, AgentKind::Amp);
     assert_eq!(envelope.pane_key, "term-7");
     assert_eq!(envelope.tab_id, "t2");
@@ -418,7 +418,7 @@ async fn a_string_payload_is_not_re_quoted_on_its_way_through() {
         .oneshot(post_json("/hook/amp", Some(TOKEN), body))
         .await
         .expect("service");
-    let envelope = events.recv().await.expect("envelope");
+    let envelope = events.recv().await.expect("envelope").envelope;
     assert_eq!(envelope.payload, r#"{"hook_event_name":"Stop"}"#);
     assert_eq!(
         zerocode_core::hook::envelope_event_name(&envelope).as_deref(),
@@ -435,7 +435,7 @@ async fn a_valid_hook_is_accepted_and_delivered_with_the_agent_from_the_url() {
         .expect("service");
 
     assert_eq!(response.status(), StatusCode::ACCEPTED);
-    let envelope = events.recv().await.expect("envelope");
+    let envelope = events.recv().await.expect("envelope").envelope;
     assert_eq!(envelope.agent, AgentKind::Claude);
     assert_eq!(envelope.pane_key, "tab/leaf");
     assert_eq!(envelope.tab_id, "t1");
@@ -496,7 +496,7 @@ async fn every_measured_coordinator_gets_the_shared_contract_in_its_own_event_sh
             reply["hookSpecificOutput"]["additionalContext"],
             zerocode_core::delegation::AGENT_SELECTION_CONTEXT
         );
-        assert_eq!(events.recv().await.expect("envelope").agent, agent);
+        assert_eq!(events.recv().await.expect("envelope").envelope.agent, agent);
     }
 }
 
@@ -678,7 +678,7 @@ async fn fields_the_bridge_does_not_know_are_ignored() {
 
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     assert_eq!(
-        events.recv().await.expect("envelope").agent,
+        events.recv().await.expect("envelope").envelope.agent,
         AgentKind::Antigravity
     );
 }
@@ -1458,7 +1458,9 @@ async fn a_waiting_pointer_reaches_a_measured_provider_as_its_turn_ends() {
     );
     // The payload still reaches the window: a pointer is an extra answer, not
     // a swallowed event.
-    assert_eq!(events.recv().await.expect("envelope").pane_key, "term-4");
+    let continued = events.recv().await.expect("the continued Stop");
+    assert!(continued.turn_continued);
+    assert_eq!(continued.envelope.pane_key, "term-4");
 
     // Collected once. The next turn end finds the mailbox empty and the hook
     // answers nothing, which is what keeps a continuation from continuing
@@ -1472,6 +1474,7 @@ async fn a_waiting_pointer_reaches_a_measured_provider_as_its_turn_ends() {
         .await
         .expect("the second stop hook");
     assert_eq!(reply_of(again).await, serde_json::Value::Null);
+    assert!(!events.recv().await.expect("the next Stop").turn_continued);
 }
 
 /// A turn that is itself a hook's continuation is never blocked again, and the
@@ -2151,7 +2154,10 @@ async fn a_brief_joins_the_prompts_context_after_the_vault_and_carries_nothing_e
             wall: zerocode_hookd::TURN_BRIEF_WALL,
         }]
     );
-    assert_eq!(events.recv().await.expect("envelope").pane_key, "term-3");
+    assert_eq!(
+        events.recv().await.expect("envelope").envelope.pane_key,
+        "term-3"
+    );
 }
 
 /// A brief later than its wall is left out, and the rest of the reply still
@@ -2657,7 +2663,10 @@ async fn a_post_again_is_given_the_first_ones_answer_and_reaches_the_window_once
         1,
         "the post again was worked a second time"
     );
-    assert_eq!(events.recv().await.expect("envelope").pane_key, "term-9");
+    assert_eq!(
+        events.recv().await.expect("envelope").envelope.pane_key,
+        "term-9"
+    );
     assert!(
         events.try_recv().is_err(),
         "the window was handed one delivery twice"

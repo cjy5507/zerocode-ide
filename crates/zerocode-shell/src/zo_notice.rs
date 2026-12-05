@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use zerocode_hookd::session_notify::{NotificationOutcome, PointerNotice, SessionNotifier};
 
-const NOTICE_DEADLINE: Duration = Duration::from_secs(2);
+const NOTICE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// A steer capability alone cannot wake an idle root. Require the complete
 /// notice contract rather than learning support by sending a person's text.

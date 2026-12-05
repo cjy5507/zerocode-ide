@@ -568,7 +568,7 @@ pub struct BridgeState {
     federation_token: Arc<FederationToken>,
     browser_token: Arc<String>,
     computer_token: Arc<String>,
-    events: mpsc::UnboundedSender<HookEnvelope>,
+    events: mpsc::UnboundedSender<BridgeHook>,
     teams: mpsc::Sender<TeamRequest>,
     team_bodies: Seats,
     team_waits: Seats,
@@ -849,16 +849,23 @@ pub trait ArtifactCommands: Send + Sync {
     fn execute(&self, request: serde_json::Value) -> Result<serde_json::Value, String>;
 }
 
+/// A provider hook and the decision this bridge made for that exact request.
+#[derive(Debug)]
+pub struct BridgeHook {
+    pub envelope: HookEnvelope,
+    pub turn_continued: bool,
+}
+
 pub type BridgeReceivers = (
     BridgeState,
-    mpsc::UnboundedReceiver<HookEnvelope>,
+    mpsc::UnboundedReceiver<BridgeHook>,
     mpsc::Receiver<TeamRequest>,
     mpsc::UnboundedReceiver<BrowserRequest>,
 );
 
 pub type BridgeReceiversWithComputer = (
     BridgeState,
-    mpsc::UnboundedReceiver<HookEnvelope>,
+    mpsc::UnboundedReceiver<BridgeHook>,
     mpsc::Receiver<TeamRequest>,
     mpsc::UnboundedReceiver<BrowserRequest>,
     mpsc::UnboundedReceiver<ComputerRequest>,
@@ -1830,19 +1837,8 @@ async fn answer_hook(
             wall: TURN_BRIEF_WALL,
         });
 
-    /* The pointer, decided BEFORE the envelope goes.
-     *
-     * Every other reply on this road is composed after the send, so nothing
-     * is spent on a payload that found no consumer. This one is the
-     * exception, and the ordering is the whole point: a `Stop` that is about
-     * to be CONTINUED is not a turn that ended, and the window must know that
-     * before it reads the same event and rings a completion. Taken first, the
-     * mark is standing when the envelope arrives; taken after, the window
-     * would announce the end of a turn that is still going.
-     *
-     * Nothing is lost by the swap. The mailbox lives in the window's own
-     * process, so a send that fails is a window that is gone — and a shelf
-     * that went with it. */
+    // The window receives the decision with this envelope, even if other
+    // events from the same terminal are still queued ahead of it.
     let knock = PointerKnock {
         agent: envelope.agent,
         event: zerocode_core::hook::envelope_event_and_session(&envelope)
@@ -1863,7 +1859,11 @@ async fn answer_hook(
     // bridge. A 202 here would tell the script its payload landed when nobody
     // can consume it; 503 lets the script leave its silent marker instead.
     // The script still exits zero, so this never becomes the agent's failure.
-    if state.events.send(envelope).is_err() {
+    let hook = BridgeHook {
+        envelope,
+        turn_continued: matches!(pointer, Some(PointerAnswer::Continuation(_))),
+    };
+    if state.events.send(hook).is_err() {
         /* The window half of this bridge is gone, so nothing will consume
          * that payload — and the pointer taken a moment ago is a pointer this
          * reply is not going to deliver. Handed back before the 503, because

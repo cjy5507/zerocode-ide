@@ -443,7 +443,8 @@ async fn a_live_bridge_receives_what_the_script_sends() {
     let envelope = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
         .await
         .expect("bridge should receive the hook")
-        .expect("envelope");
+        .expect("envelope")
+        .envelope;
     assert_eq!(envelope.agent, AgentKind::Claude);
     assert_eq!(envelope.pane_key, "tab-1/leaf-1");
     assert_eq!(envelope.worktree_id, "wt-7");
@@ -498,7 +499,8 @@ async fn only_a_failed_model_request_leaves_codexs_script() {
     let envelope = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
         .await
         .expect("a failed request never reached the window")
-        .expect("envelope");
+        .expect("envelope")
+        .envelope;
     assert_eq!(envelope.payload, failed);
     // Every other event still goes, whatever words its payload happens to hold.
     let stop = r#"{"hook_event_name":"Stop","last_assistant_message":"\"status\":\"completed\""}"#;
@@ -510,7 +512,8 @@ async fn only_a_failed_model_request_leaves_codexs_script() {
     let envelope = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
         .await
         .expect("a Stop never reached the window")
-        .expect("envelope");
+        .expect("envelope")
+        .envelope;
     assert_eq!(envelope.payload, stop);
 }
 
@@ -555,7 +558,8 @@ async fn a_hook_child_reads_the_bridge_token_from_the_endpoint_path() {
     let envelope = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
         .await
         .expect("bridge should receive the hook")
-        .expect("envelope");
+        .expect("envelope")
+        .envelope;
     assert_eq!(envelope.pane_key, "path-only/claude");
     assert_eq!(envelope.payload, "{\"event\":\"stop\"}");
 }
@@ -602,7 +606,7 @@ async fn measured_coordinator_scripts_print_the_bridge_context_as_valid_json() {
             reply["hookSpecificOutput"]["additionalContext"],
             zerocode_core::delegation::AGENT_SELECTION_CONTEXT
         );
-        assert_eq!(events.recv().await.expect("envelope").agent, agent);
+        assert_eq!(events.recv().await.expect("envelope").envelope.agent, agent);
     }
 }
 

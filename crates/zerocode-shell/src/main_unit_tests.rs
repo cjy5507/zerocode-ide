@@ -7397,7 +7397,7 @@ fn a_question_notification_is_a_pane_asking_and_never_a_tool_approval() {
             hook_event_name: String::new(),
             payload: payload.into(),
         };
-        crate::hooks::report_of(&envelope, None).expect("a report")
+        crate::hooks::report_of(&envelope, None, false).expect("a report")
     };
     let question = heard(
         r#"{"hook_event_name":"Notification","notification_type":"question","message":"question: 모델을 바꿀까요?"}"#,
@@ -31494,7 +31494,7 @@ mod handoff_code_road {
                 hook_event_name: String::new(),
                 payload: payload.into(),
             };
-            crate::hooks::report_of(&envelope, None).and_then(|report| report.said)
+            crate::hooks::report_of(&envelope, None, false).and_then(|report| report.said)
         };
         let file_of = |said: Option<String>| {
             let at = dir.path().join("last-status.json");
@@ -35313,7 +35313,7 @@ fn a_turn_shown_from_its_hooks_then_its_document_shows_each_step_once() {
     };
     let hook = |event: &str, body: &serde_json::Value| -> HookFold {
         let envelope = settling_hook(TERM, event, body.clone());
-        let report = crate::hooks::report_of(&envelope, None).expect("a report");
+        let report = crate::hooks::report_of(&envelope, None, false).expect("a report");
         hear_live_turn(lock, &report, &envelope.payload, || file_stamp(&path), 1_000).expect("Devin's store settles after a turn")
     };
     let roles = |turns: &[TranscriptTurn]| turns.iter().map(|turn| turn.role.clone()).collect::<Vec<_>>();
@@ -35385,7 +35385,7 @@ fn a_session_document_with_a_pending_tool_result_does_not_end_the_stop_checks() 
     let path = dir.path().join("example-session.json");
     let hook = |event, body| {
         let envelope = settling_hook(TERM, event, body);
-        let report = crate::hooks::report_of(&envelope, None).expect("a report");
+        let report = crate::hooks::report_of(&envelope, None, false).expect("a report");
         hear_live_turn(lock, &report, &envelope.payload, || file_stamp(&path), 1_000);
     };
     let read = |read| whole_document_log(lock, TERM, Some("example-session"), &path, read, false)
@@ -35434,7 +35434,7 @@ fn a_result_after_its_turns_stop_reaches_the_page_and_not_the_panes_state() {
     let mut page_told = Vec::new();
     let mut dispatch = |event, body| {
         let envelope = settling_hook(TERM, event, body);
-        let report = crate::hooks::report_of(&envelope, None).expect("a report");
+        let report = crate::hooks::report_of(&envelope, None, false).expect("a report");
         let fold = hear_live_turn(lock, &report, &envelope.payload, || None, 1_000);
         route_hook_report(report, fold, |term| page_told.push(term), |report| published.push(report.state));
     };
@@ -35482,7 +35482,7 @@ fn a_pane_whose_cli_changed_shows_no_row_of_the_one_before() {
     let held = std::sync::Mutex::new(HashMap::new());
     let lock = || held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let envelope = settling_hook(TERM, "UserPromptSubmit", serde_json::json!({"prompt": "hello", "prompt_id": "p-1"}));
-    let report = crate::hooks::report_of(&envelope, None).expect("a report");
+    let report = crate::hooks::report_of(&envelope, None, false).expect("a report");
     assert!(hear_live_turn(lock, &report, &envelope.payload, || None, 1_000).is_some());
     assert_eq!(live_rows(&lock(), TERM, Some("example-session")).len(), 1);
     assert!(live_rows(&lock(), TERM, Some("another-session")).is_empty(), "another conversation's rows");
@@ -35494,7 +35494,7 @@ fn a_pane_whose_cli_changed_shows_no_row_of_the_one_before() {
         payload: serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": "hi", "session_id": "another-session"}).to_string(),
         ..envelope
     };
-    let report = crate::hooks::report_of(&other, None).expect("a report");
+    let report = crate::hooks::report_of(&other, None, false).expect("a report");
     assert_eq!(hear_live_turn(lock, &report, &other.payload, || None, 1_000), None);
     assert!(!lock().contains_key(&TERM), "the turns of the CLI before stayed");
 }
