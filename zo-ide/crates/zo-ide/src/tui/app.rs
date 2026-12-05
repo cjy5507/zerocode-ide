@@ -9082,13 +9082,13 @@ fn theme_search_key(text: &str) -> String {
 }
 
 /// Whether `query` finds the theme `entry`: it is in the theme's visible
-/// name, slug or tone, compared as `theme_search_key` makes them. An empty
-/// query finds every theme.
+/// name or slug (substring), or matches its whole tone (`dark` / `light`),
+/// compared as `theme_search_key` makes them. An empty query finds every theme.
 fn theme_matches(entry: &ThemeEntry, query: &str) -> bool {
     let wanted = theme_search_key(query);
     theme_search_key(&entry.label).contains(&wanted)
         || theme_search_key(&entry.slug).contains(&wanted)
-        || entry.tone.is_some_and(|tone| tone.contains(&wanted))
+        || entry.tone.is_some_and(|tone| tone == wanted)
 }
 
 /// The themes of `all` that `query` finds, in the order they have there.
@@ -16330,6 +16330,38 @@ mod theme_tests {
 
         // The entries found are the ones given, whole.
         assert_eq!(theme_entries_matching(&all, "nord"), [all[2].clone(), all[5].clone()]);
+
+        // Tone matches whole words only (`dark` / `light`), never substrings
+        // like `a` or `gh` that would drag in unrelated themes.
+        let with_tone = |slug: &str, label: &str, tone: Option<&'static str>| ThemeEntry {
+            slug: slug.to_owned(),
+            label: label.to_owned(),
+            problems: 0,
+            is_terminal: false,
+            tone,
+            swatch: Vec::new(),
+        };
+        let toned = vec![
+            with_tone("nord", "Nord", Some("dark")),
+            with_tone("dracula", "Dracula", Some("dark")),
+            with_tone("solarized-light", "Solarized Light", Some("light")),
+            with_tone("rose-pine-dawn", "Rose Pine Dawn", Some("light")),
+        ];
+        let found_toned = |query: &str| -> Vec<String> {
+            theme_entries_matching(&toned, query).into_iter().map(|e| e.slug).collect()
+        };
+        assert_eq!(found_toned("a"), ["dracula", "solarized-light", "rose-pine-dawn"]);
+        assert!(
+            !found_toned("a").contains(&"nord".to_owned()),
+            "a single letter inside 'dark' must not keep a dark theme without 'a' in its name"
+        );
+        assert_eq!(found_toned("gh"), ["solarized-light"]);
+        assert!(
+            !found_toned("gh").contains(&"rose-pine-dawn".to_owned()),
+            "'gh' inside 'light' must not keep a light theme without 'gh' in its name"
+        );
+        assert_eq!(found_toned("dark"), ["nord", "dracula"]);
+        assert_eq!(found_toned("light"), ["solarized-light", "rose-pine-dawn"]);
     }
 
     /// The row under the title on an 80-column terminal: its last words —
