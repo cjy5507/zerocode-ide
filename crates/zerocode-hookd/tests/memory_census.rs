@@ -2,7 +2,7 @@
 //! prints, not a contract.
 //!
 //! The bridge runs inside the window's process: it parses each hook into a
-//! [`HookEnvelope`] and hands it to the window over a channel, and keeps
+//! [`zerocode_core::HookEnvelope`] and hands it to the window over a channel, and keeps
 //! nothing once the window has taken it. The one place it holds memory is that
 //! channel while the window is not taking — a main thread held up. This posts
 //! hooks shaped like a tool's result with nobody taking, then counts what the
@@ -11,7 +11,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header::CONTENT_TYPE};
 use tower::ServiceExt;
-use zerocode_core::HookEnvelope;
+use zerocode_hookd::BridgeHook;
 use zerocode_hookd::{BridgeState, HOOK_TOKEN_HEADER, router};
 
 const TOKEN: &str = "census-token";
@@ -22,8 +22,9 @@ const QUEUED: usize = 500;
 const RESULT_BYTES: usize = 16 * 1024;
 
 /// The bytes one queued envelope holds: the struct and every string it owns.
-fn held(envelope: &HookEnvelope) -> usize {
-    size_of::<HookEnvelope>()
+fn held(event: &BridgeHook) -> usize {
+    let envelope = &event.envelope;
+    size_of::<BridgeHook>()
         + [
             &envelope.pane_key,
             &envelope.tab_id,

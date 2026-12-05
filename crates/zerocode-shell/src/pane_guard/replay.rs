@@ -951,7 +951,8 @@ fn the_hooks_round_trip_with_and_without_the_guard() {
         std::thread::spawn(move || {
             let mut handles = Vec::new();
             let mut received = 0_usize;
-            while let Some(envelope) = envelopes_rx.blocking_recv() {
+            while let Some(event) = envelopes_rx.blocking_recv() {
+                let envelope = event.envelope;
                 received += 1;
                 if guarding.load(std::sync::atomic::Ordering::SeqCst) {
                     let session =

@@ -14181,20 +14181,7 @@ fn a_working_claude_pane_is_pointed_at_through_its_own_hook_and_never_its_compos
         "the agent's own hook was handed something other than the fixed pointer"
     );
 
-    /* The same `Stop` the bridge just continued must not read as the end
-     * of a turn. Reported as done, it would light a finished card, ring a
-     * completion, and hand this very pass a pane it thinks is idle. */
-    assert!(
-        !crate::orchestration_pointer_mailbox::turn_was_continued(
-            WORKER,
-            crate::orchestration_pointer_mailbox::CONTINUATION_RECOGNITION,
-        ),
-        "another pane's turn was called a continuation"
-    );
-
-    // The turn ends. The shelf is empty and the pointer has already been
-    // written down as delivered, so NOTHING is typed: two roads must never
-    // both carry the same sentence.
+    // The hook has offered this pointer, so the composer holds off.
     super::pane_turn_ended(LEADER, 90, false, clock());
     for _ in 0..3 {
         super::tick(&host, &[], clock());
@@ -33621,8 +33608,8 @@ fn hook_review_sweep_retires_acknowledged_mail_and_absent_seats() {
     use crate::orchestration_pointer_mailbox as pointers;
     use zerocode_hookd::{pointer_mailbox::PointerMoment, session_notify::PointerNotice};
 
-    const LEADER: u32 = 11_080;
-    const WORKER: u32 = 11_081;
+    const LEADER: u32 = 113_786;
+    const WORKER: u32 = 113_787;
     let (_window, _store) = PrivateWindow::boot();
     let _turn = one_beat_at_a_time();
     let team = format!("team-retire-{LEADER}");
@@ -33633,31 +33620,86 @@ fn hook_review_sweep_retires_acknowledged_mail_and_absent_seats() {
     let capability = crate::agent_teams::current_pane_capability(&team, &pane).unwrap();
     let leader = zerocode_core::agent_teams::LEADER_PANE;
     let park = |run: &str, address: &str, newest: &str| {
-        pointers::park(LEADER, run, address, newest, None,
-            PointerNotice::new(run, address, newest, 1).unwrap())
+        pointers::park(
+            LEADER,
+            run,
+            address,
+            newest,
+            None,
+            PointerNotice::new(run, address, newest, 1).unwrap(),
+        )
     };
 
+    let worker_address = format!("worker:{worker}");
+    let worker_mail = said_at(
+        &host,
+        &team,
+        leader,
+        TEST_CAPABILITY,
+        &format!(
+            "send --to {worker_address} --type status --body hello --retry-request other-seat-{worker}"
+        ),
+    );
+    let worker_msg = worker_mail["messageId"].as_str().unwrap();
     for offered in [false, true] {
-        let sent = said_at(&host, &team, &pane, &capability,
-            &format!("send --type status --body hello --retry-request sweep-{worker}-{offered}"));
+        let sent = said_at(
+            &host,
+            &team,
+            &pane,
+            &capability,
+            &format!("send --type status --body hello --retry-request sweep-{worker}-{offered}"),
+        );
         let newest = sent["messageId"].as_str().unwrap();
         assert!(park(&run_id, &address, newest));
         if offered {
-            assert!(pointers::mailbox().take(&key, "", PointerMoment::ToolBoundary).is_some());
+            assert!(
+                pointers::mailbox()
+                    .take(&key, "", PointerMoment::ToolBoundary)
+                    .is_some()
+            );
         }
-        assert!(reads_its_mail(&host, &team, leader, TEST_CAPABILITY) > 0);
+        let batch = said_at(&host, &team, leader, TEST_CAPABILITY, "check");
+        let delivery = batch["deliveryId"].as_str().unwrap();
         assert!(park("gone-run", "run:gone-run", "m-gone"));
-        assert!(park(&run_id, "worker:gone", "m-gone"));
+        assert!(park(&run_id, &worker_address, worker_msg));
+
         super::point_at_waiting_mail(&host, clock());
-        for (run, address, msg) in [
-            (run_id.as_str(), address.as_str(), newest),
-            ("gone-run", "run:gone-run", "m-gone"),
-            (&run_id, "worker:gone", "m-gone"),
-        ] {
-            assert_eq!(pointers::collect_stale(LEADER, run, address, msg, std::time::Duration::MAX),
-                pointers::Parked::Empty, "retired pointer for {run}/{address} remained");
-        }
-        assert!(pointers::mailbox().take(&key, "", PointerMoment::SessionStarting).is_none());
+        let standing = |run, addr, msg| {
+            pointers::collect_stale(LEADER, run, addr, msg, std::time::Duration::MAX)
+        };
+        assert_eq!(
+            standing(&run_id, &address, newest),
+            pointers::Parked::Fresh,
+            "an open delivery is still unread"
+        );
+        assert_eq!(
+            standing("gone-run", "run:gone-run", "m-gone"),
+            pointers::Parked::Empty
+        );
+        assert_eq!(
+            standing(&run_id, &worker_address, worker_msg),
+            pointers::Parked::Empty,
+            "this unread address belongs to a different pane"
+        );
+
+        said_at(
+            &host,
+            &team,
+            leader,
+            TEST_CAPABILITY,
+            &format!("check --ack {delivery}"),
+        );
+        super::point_at_waiting_mail(&host, clock());
+        assert_eq!(
+            standing(&run_id, &address, newest),
+            pointers::Parked::Empty,
+            "the acknowledged pointer remained"
+        );
+        assert!(
+            pointers::mailbox()
+                .take(&key, "", PointerMoment::SessionStarting)
+                .is_none()
+        );
     }
     pointers::forget_term(LEADER);
     crate::agent_teams::forget_term(LEADER);

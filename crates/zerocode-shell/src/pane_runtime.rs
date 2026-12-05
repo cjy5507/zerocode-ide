@@ -380,9 +380,13 @@ pub(super) fn codex_panes(state: &AppState) -> Vec<hooks::CodexPane> {
 /// than reaching for it.
 pub(super) async fn hook_loop(
     app: AppHandle,
-    mut events: tokio::sync::mpsc::UnboundedReceiver<zerocode_core::HookEnvelope>,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<zerocode_hookd::BridgeHook>,
 ) {
     while let Some(envelope) = events.recv().await {
+        let zerocode_hookd::BridgeHook {
+            envelope,
+            turn_continued,
+        } = envelope;
         // Addressed first, so every road below reads the pane the report
         // belongs to: a typed Codex's hooks run in its shared daemon and wear
         // the pane key that daemon was started under (t-94962).
@@ -847,7 +851,7 @@ pub(super) async fn hook_loop(
                 crate::emulator::borrower_gone(term, crate::emulator::LoanEnd::SessionEnded);
             }
         }
-        let Some(report) = hooks::report_of(&envelope, expected.as_deref()) else {
+        let Some(report) = hooks::report_of(&envelope, expected.as_deref(), turn_continued) else {
             continue;
         };
         // A nested run's hooks wear the PANE's identity — it inherited the
