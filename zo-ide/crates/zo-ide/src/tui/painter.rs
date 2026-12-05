@@ -3678,20 +3678,19 @@ mod theme_tests {
             Line::new(vec![Span::raw("  "), Span::new("model", Style::new().fg(palette::FOOTER_MODEL))]),
             Line::new(vec![Span::raw("  "), Span::new("/command", Style::new().fg(palette::COMMAND_TOKEN))]),
         ];
-        // Dracula's accent — its blue, #bd93f9 — is the footer model's colour
-        // and the command token's.
-        let accent = "\u{1b}[38;2;189;147;249;49m";
+        let purple = "\u{1b}[38;2;189;147;249;49m";
+        let cyan = "\u{1b}[38;2;139;233;253;49m";
         let mut painter = Painter::new(Vec::new(), 40, 12, 1, true);
         painter.set_height(2);
         painter.paint(&rows);
         let first = painter.take_frame();
-        assert!(first.contains("model") && !first.contains(accent), "{first:?}");
+        assert!(first.contains("model") && !first.contains(purple), "{first:?}");
 
         assert!(theme::set(theme::find("dracula").expect("the dracula theme")));
         painter.paint(&rows);
         let second = painter.take_frame();
-        assert!(second.contains(&format!("{accent}model")), "the model row kept its old colour: {second:?}");
-        assert!(second.contains(&format!("{accent}/command")), "the command row kept its old colour: {second:?}");
+        assert!(second.contains(&format!("{purple}model")), "the model row kept its old colour: {second:?}");
+        assert!(second.contains(&format!("{cyan}/command")), "the command row kept its old colour: {second:?}");
 
         // The same theme again is the same screen: nothing is written twice.
         painter.paint(&rows);
@@ -3701,6 +3700,6 @@ mod theme_tests {
         assert!(theme::set(theme::Theme::terminal()));
         painter.paint(&rows);
         let back = painter.take_frame();
-        assert!(back.contains("model") && !back.contains(accent), "{back:?}");
+        assert!(back.contains("model") && !back.contains(purple), "{back:?}");
     }
 }

@@ -133,7 +133,12 @@ fn code_theme_for(ground: Ground, color_level: super::palette::ColorLevel) -> &'
     if !use_named_syntax_theme(color_level) {
         return ansi_theme();
     }
-    theme_for(ground, color_level)
+    let theme = theme_for(ground, color_level);
+    if std::ptr::eq(theme, ansi_theme()) {
+        named_ansi_syntax_theme()
+    } else {
+        theme
+    }
 }
 
 /// The `ansi` theme: code in the terminal's own sixteen slots.
@@ -143,9 +148,26 @@ fn ansi_theme() -> &'static Theme {
         .get(two_face::theme::EmbeddedThemeName::Ansi)
 }
 
-fn theme() -> &'static Theme {
-    let ground = super::ground::current();
-    code_theme_for(ground, production_color_level(ground.palette()))
+/// A named theme without its own syntax bundle colours more scopes than the
+/// terminal's conservative ANSI theme. The slots still follow the named palette.
+fn named_ansi_syntax_theme() -> &'static Theme {
+    static NAMED_ANSI: OnceLock<Theme> = OnceLock::new();
+    NAMED_ANSI.get_or_init(|| {
+        let mut theme = ansi_theme().clone();
+        // Syntect uses the first of two equally specific selectors.
+        theme.scopes.splice(..0, [
+            ansi_scope_rule("keyword, storage.type, storage.modifier", 5),
+            ansi_scope_rule("entity.name.function, variable.function, support.function", 4),
+            ansi_scope_rule("string, string.quoted", 2),
+            ansi_scope_rule("constant.numeric, constant.language, constant.character", 3),
+            ansi_scope_rule(
+                "entity.name.type, support.type, entity.name.struct, entity.name.enum, entity.name.trait",
+                6,
+            ),
+            ansi_scope_rule("variable.parameter, entity.name.tag, support.macro", 1),
+        ]);
+        theme
+    })
 }
 
 // -- 안전 한계(원본 `Guardrail constants`) --------------------------------
@@ -182,14 +204,11 @@ fn convert_syntect_color(color: SyntectColor) -> Option<Color> {
 }
 
 /// syntect 스타일 → 우리 스타일. 전경색과 bold 만 살아남는다.
-fn convert_style(
-    syn_style: SyntectStyle,
-    palette: Option<super::palette::TerminalPalette>,
-) -> Style {
+fn convert_style(syn_style: SyntectStyle, ground: Ground) -> Style {
     let mut style = Style::new();
     if let Some(fg) = convert_syntect_color(syn_style.foreground) {
-        let fg = super::palette::ensure_marks_fg_contrast(
-            palette,
+        let fg = super::palette::ensure_marks_fg_contrast_on(
+            ground,
             fg,
             super::palette::code_background_rgb,
         );
@@ -315,13 +334,13 @@ fn find_syntax(lang: &str) -> Option<&'static SyntaxReference> {
 /// 없으면 빈 스팬 하나를 둔다.
 fn highlighted_line_spans(
     ranges: Vec<(SyntectStyle, &str)>,
-    palette: Option<super::palette::TerminalPalette>,
+    ground: Ground,
 ) -> Vec<Span> {
     let mut spans = Vec::new();
     for (style, text) in ranges {
         let text = text.trim_end_matches(['\n', '\r']);
         if !text.is_empty() {
-            spans.push(Span::new(text.to_string(), convert_style(style, palette)));
+            spans.push(Span::new(text.to_string(), convert_style(style, ground)));
         }
     }
     if spans.is_empty() {
@@ -338,14 +357,14 @@ fn highlight_to_line_spans(
     ground: Ground,
     color_level: super::palette::ColorLevel,
 ) -> Option<Vec<Vec<Span>>> {
-    highlight_in_theme(code, lang, code_theme_for(ground, color_level), ground.palette())
+    highlight_in_theme(code, lang, code_theme_for(ground, color_level), ground)
 }
 
 fn highlight_in_theme(
     code: &str,
     lang: &str,
     theme: &Theme,
-    palette: Option<super::palette::TerminalPalette>,
+    ground: Ground,
 ) -> Option<Vec<Vec<Span>>> {
     // 빈 입력은 강조할 것이 없다. 평문 경로가 빈 줄 하나를 옳게 만든다.
     if code.is_empty() {
@@ -371,7 +390,7 @@ fn highlight_in_theme(
         #[cfg(test)]
         probe::highlighted(line.len());
         let ranges = highlighter.highlight_line(line, syntax_set()).ok()?;
-        lines.push(highlighted_line_spans(ranges, palette));
+        lines.push(highlighted_line_spans(ranges, ground));
     }
 
     Some(lines)
@@ -407,8 +426,12 @@ pub(crate) fn highlight_command_to_lines(command: &str) -> Option<Vec<Line>> {
         return kept;
     }
     let theme = code_theme_for(ground, production_color_level(ground.palette()));
-    let theme = if std::ptr::eq(theme, ansi_theme()) { command_theme() } else { theme };
-    let lines: Option<Vec<Line>> = highlight_in_theme(command, "bash", theme, ground.palette())
+    let theme = if std::ptr::eq(theme, ansi_theme()) || std::ptr::eq(theme, named_ansi_syntax_theme()) {
+        command_theme()
+    } else {
+        theme
+    };
+    let lines: Option<Vec<Line>> = highlight_in_theme(command, "bash", theme, ground)
         .map(|lines| lines.into_iter().map(|spans| Line::new(merged(spans))).collect());
     // A command not coloured (past the limits) is not kept: it is not parsed
     // again either, and its text may be long.
@@ -464,16 +487,20 @@ fn command_theme() -> &'static Theme {
     static COMMAND_THEME: OnceLock<Theme> = OnceLock::new();
     COMMAND_THEME.get_or_init(|| {
         let mut theme = ansi_theme().clone();
-        theme.scopes.push(ThemeItem {
-            scope: ScopeSelectors::from_str("variable.function").expect("a scope selector"),
-            style: StyleModifier {
-                foreground: Some(SyntectColor { r: super::palette::COMMAND_SLOT, g: 0, b: 0, a: ANSI_ALPHA_INDEX }),
-                background: None,
-                font_style: None,
-            },
-        });
+        theme.scopes.push(ansi_scope_rule("variable.function", super::palette::COMMAND_SLOT));
         theme
     })
+}
+
+fn ansi_scope_rule(scopes: &str, slot: u8) -> ThemeItem {
+    ThemeItem {
+        scope: ScopeSelectors::from_str(scopes).expect("a scope selector"),
+        style: StyleModifier {
+            foreground: Some(SyntectColor { r: slot, g: 0, b: 0, a: ANSI_ALPHA_INDEX }),
+            background: None,
+            font_style: None,
+        },
+    }
 }
 
 /// Whether a complete diff is too large to syntax-highlight without making a
@@ -524,7 +551,9 @@ impl StreamingCodeHighlighter {
             return Some(Self { state: None });
         };
         let theme_revision = super::theme::revision();
-        let mut highlighter = HighlightLines::new(syntax, theme());
+        let ground = super::ground::current();
+        let theme = code_theme_for(ground, production_color_level(ground.palette()));
+        let mut highlighter = HighlightLines::new(syntax, theme);
         for line in LinesWithEndings::from(code) {
             #[cfg(test)]
             probe::highlighted(line.len());
@@ -562,15 +591,15 @@ impl StreamingCodeHighlighter {
             return None;
         }
         let (highlight_state, parse_state) = state.syntax;
-        let mut highlighter =
-            HighlightLines::from_state(theme(), highlight_state, parse_state);
+        let ground = super::ground::current();
+        let theme = code_theme_for(ground, production_color_level(ground.palette()));
+        let mut highlighter = HighlightLines::from_state(theme, highlight_state, parse_state);
         let mut rendered = Vec::with_capacity(lines - state.lines);
-        let palette = super::palette::terminal_palette();
         for line in LinesWithEndings::from(appended) {
             #[cfg(test)]
             probe::highlighted(line.len());
             let ranges = highlighter.highlight_line(line, syntax_set()).ok()?;
-            rendered.push(Line::new(highlighted_line_spans(ranges, palette)));
+            rendered.push(Line::new(highlighted_line_spans(ranges, ground)));
         }
         state.bytes = bytes;
         state.lines = lines;
@@ -599,8 +628,8 @@ pub(crate) fn highlight_code_to_lines_for_palette(
 }
 
 /// The lines of `code` on `ground` at `color_level`: the syntax theme follows
-/// the ground's lightness, measured or only said, and a syntax colour is
-/// fitted to a measured ground alone.
+/// the ground's lightness, measured or only said, and RGB syntax colours
+/// keep their contrast on either.
 pub(crate) fn highlight_code_lines_on(
     code: &str,
     lang: &str,
@@ -651,6 +680,60 @@ mod tests {
             "rust should have coloured spans: {:?}",
             lines[0].spans
         );
+    }
+
+    #[test]
+    fn named_ansi_gives_syntax_categories_separate_slots() {
+        let theme = super::named_ansi_syntax_theme();
+        let highlighter = super::Highlighter::new(theme);
+        for (scope, slot) in [
+            ("keyword.control", 5),
+            ("storage.modifier", 5),
+            ("entity.name.function", 4),
+            ("variable.function", 4),
+            ("string.quoted", 2),
+            ("constant.numeric", 3),
+            ("constant.language", 3),
+            ("entity.name.struct", 6),
+            ("support.type", 6),
+            ("variable.parameter", 1),
+            ("entity.name.tag", 1),
+            ("support.macro", 1),
+        ] {
+            let scope_path = [super::Scope::new(scope).expect("valid scope")];
+            let ink = highlighter.style_for_stack(&scope_path).foreground;
+            assert_eq!(super::convert_syntect_color(ink), Some(Color::Base(slot)), "{scope}");
+        }
+    }
+
+    #[test]
+    fn rgb_syntax_keeps_its_contrast_when_only_the_ground_lightness_is_known() {
+        use crate::tui::{ground, palette, style, theme};
+        if !style::in_fresh_run_with_and_without(
+            "tui::highlight::tests::rgb_syntax_keeps_its_contrast_when_only_the_ground_lightness_is_known",
+            &[("COLORTERM", "truecolor")], &[],
+        ) {
+            return;
+        }
+        let _ = theme::set(theme::find_builtin("dracula").expect("Dracula"));
+        let highlighted = |ground| super::highlight_code_lines_on(
+            "fn main() { let msg = \"ok\"; let answer = 42; }", "rust", ground, palette::ColorLevel::TrueColor,
+        );
+        let raw = highlighted(ground::Ground::Unknown);
+        let bg = ground::stand_in(true);
+        let floor = palette::MIN_SECONDARY_CONTRAST;
+        let rgbs = |rows: Vec<super::Line>| -> Vec<(u8, u8, u8)> {
+            rows.into_iter().flat_map(|row| row.spans).filter_map(|span| match span.style.fg {
+                Some(Color::Rgb(r, g, b)) => Some((r, g, b)),
+                _ => None,
+            }).collect()
+        };
+        assert!(rgbs(raw).into_iter().any(|ink| palette::contrast_ratio(ink, bg) < floor));
+        let fitted = rgbs(highlighted(ground::Ground::Lightness { light: true }));
+        assert!(!fitted.is_empty());
+        for ink in fitted {
+            assert!(palette::contrast_ratio(ink, bg) >= floor, "{ink:?} on {bg:?}");
+        }
     }
 
     /// mocha 는 RGB 테마다 — 팔레트 번호가 아니라 트루컬러가 나가야 한다.

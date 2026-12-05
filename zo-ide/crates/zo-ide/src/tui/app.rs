@@ -503,6 +503,8 @@ struct ThemeEntry {
     /// read — none for a file without one and for a built-in theme.
     problems: usize,
     is_terminal: bool,
+    tone: Option<&'static str>,
+    swatch: Vec<(u8, u8, u8)>,
 }
 
 /// 턴 중에 눌렀지만 지금 돌 수 없는 일 — 턴이 끝나면 [`App`] 이 푼다.
@@ -4269,7 +4271,7 @@ impl Ui {
             .map(|choice| PickerRow {
                 label: choice.label,
                 description: choice.description.to_string(),
-                dim: false,
+                ..PickerRow::default()
             })
             .collect();
         self.overlay = Some(ViewportOverlay::Permissions(PermissionPicker {
@@ -4284,6 +4286,7 @@ impl Ui {
                 selected,
                 footer: PICKER_FOOTER.to_string(),
                 preview: Vec::new(),
+                highlight_selected_row: false,
             },
         }));
     }
@@ -4313,6 +4316,8 @@ impl Ui {
                     label: super::theme::shown_name(&theme).to_string(),
                     problems: super::theme_files::problems(&slug),
                     is_terminal: theme.is_terminal(),
+                    tone: theme.is_light().map(|light| if light { "light" } else { "dark" }),
+                    swatch: theme.preview_swatches(),
                     slug,
                 })
             })
@@ -4339,6 +4344,7 @@ impl Ui {
                 selected,
                 footer: PICKER_FOOTER.to_string(),
                 preview: view::theme_preview(),
+                highlight_selected_row: true,
             },
             entries,
         })));
@@ -9052,7 +9058,7 @@ fn theme_picker_rows(entries: &[ThemeEntry], current: &str, pinned: bool) -> Vec
                 description.push_str(" · ");
                 description.push_str(&super::strings::theme_file_problems(entry.problems));
             }
-            PickerRow { label, description, dim: false }
+            PickerRow { label, description, swatch: entry.swatch.clone(), badge: entry.tone, dim: false }
         })
         .collect()
 }
@@ -9076,12 +9082,13 @@ fn theme_search_key(text: &str) -> String {
 }
 
 /// Whether `query` finds the theme `entry`: it is in the theme's visible
-/// name or in its slug, compared as `theme_search_key` makes them. An empty
+/// name, slug or tone, compared as `theme_search_key` makes them. An empty
 /// query finds every theme.
 fn theme_matches(entry: &ThemeEntry, query: &str) -> bool {
     let wanted = theme_search_key(query);
     theme_search_key(&entry.label).contains(&wanted)
         || theme_search_key(&entry.slug).contains(&wanted)
+        || entry.tone.is_some_and(|tone| tone.contains(&wanted))
 }
 
 /// The themes of `all` that `query` finds, in the order they have there.
@@ -15855,8 +15862,7 @@ mod theme_tests {
         let mut ui = ui_saving_to(&settings);
         // `test_ui` draws without colour, which writes the text alone.
         ui.painter = Painter::new(std::io::stdout(), 120, 40, 1, true);
-        // Dracula's blue, #bd93f9, is its accent and so the model's colour;
-        // its green, #50fa7b, is inline code's and an added line's.
+        // Dracula uses purple for the model and green for inline code.
         let model_in_dracula = format!("\u{1b}[38;2;189;147;249;49m{}", ui.model);
         let dracula_green = "38;2;80;250;123";
         // The escape a frame wrote right before the sample's inline code —
@@ -15877,15 +15883,14 @@ mod theme_tests {
         ui.open_theme_picker();
         let _ = ui.paint_rows();
         let opened = ui.painter.take_frame();
-        assert!(!opened.contains(dracula_green), "{opened:?}");
         let in_terminal = code_colour(&opened).expect("the sample's sentence is drawn");
+        assert!(!in_terminal.contains(dracula_green), "{in_terminal:?}");
         let dracula = row_of(&ui, "Dracula");
         for _ in 0..dracula {
             let _ = ui.idle_event(&press(KeyCode::Down));
         }
         let _ = ui.paint_rows();
         let moved = ui.painter.take_frame();
-        assert!(moved.contains(dracula_green), "the sample kept the old theme's colours: {moved:?}");
         let in_dracula = code_colour(&moved);
         assert!(
             in_dracula.as_deref().is_some_and(|sgr| sgr != in_terminal && sgr.contains(dracula_green)),
@@ -15924,6 +15929,8 @@ mod theme_tests {
             label: label.to_string(),
             problems,
             is_terminal: slug == theme::TERMINAL_THEME_NAME,
+            tone: None,
+            swatch: Vec::new(),
         };
         let entries = [
             entry("terminal", "terminal", 0),
@@ -16010,6 +16017,20 @@ mod theme_tests {
         assert_eq!(picker.rows.len(), total);
         assert_eq!(picker.note, strings::THEME_PICKER_NOTE);
         assert!(picker.note.ends_with("type to filter"), "{}", picker.note);
+
+        assert!(picker.highlight_selected_row);
+        let terminal = &picker.rows[0];
+        assert_eq!(terminal.badge, None);
+        assert!(terminal.swatch.is_empty());
+        let dracula = picker.rows.iter().find(|row| row.label == "Dracula").expect("Dracula row");
+        assert_eq!(dracula.badge, Some("dark"));
+        assert_eq!(dracula.swatch, theme::find_builtin("dracula").expect("Dracula").preview_swatches());
+        type_word(&mut ui, "light");
+        assert!(labels(&ui).iter().any(|label| label == "Rose Pine Dawn"));
+        assert!(ui.overlay().expect("tone filter").rows.iter().all(|row| row.badge == Some("light")));
+        for _ in 0.."light".len() {
+            let _ = ui.idle_event(&press(KeyCode::Backspace));
+        }
 
         // `tok`: the two Tokyo Night themes, and the first of them on.
         type_word(&mut ui, "tok");
@@ -16278,6 +16299,8 @@ mod theme_tests {
             label: label.to_string(),
             problems: 0,
             is_terminal: slug == theme::TERMINAL_THEME_NAME,
+            tone: None,
+            swatch: Vec::new(),
         };
         let all = [
             entry("terminal", "terminal"),

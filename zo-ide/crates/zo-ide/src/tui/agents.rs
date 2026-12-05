@@ -570,12 +570,13 @@ fn list_view(agents: &[SubagentProgress], selected: usize) -> Picker {
             .map(|agent| PickerRow {
                 label: format!("{} {}", status_glyph(agent), clean(&agent.label)),
                 description: list_row_description(agent),
-                dim: false,
+                ..PickerRow::default()
             })
             .collect(),
         selected: selected.min(agents.len().saturating_sub(1)),
         footer: format!("enter details · m message · s stop · {OPEN_KEY_LABEL}/esc close"),
         preview: Vec::new(),
+        highlight_selected_row: false,
     }
 }
 
@@ -584,12 +585,12 @@ fn detail_view(agent: &SubagentProgress, selected: usize) -> Picker {
         PickerRow {
             label: "mode".to_string(),
             description: execution_badge(agent).to_string(),
-            dim: false,
+            ..PickerRow::default()
         },
         PickerRow {
             label: "activity".to_string(),
             description: clean(&agent.activity),
-            dim: false,
+            ..PickerRow::default()
         },
     ];
     // What the last message to this helper came to (t-2513 §2.3) — the same
@@ -601,20 +602,20 @@ fn detail_view(agent: &SubagentProgress, selected: usize) -> Picker {
                 Some(reason) => format!("{} · {}", record.receipt.as_str(), clean(reason)),
                 None => record.receipt.as_str().to_string(),
             },
-            dim: false,
+            ..PickerRow::default()
         });
     }
     rows.extend(agent.recent_tools.iter().map(|tool| PickerRow {
         label: "tool".to_string(),
         description: clean(tool),
-        dim: false,
+        ..PickerRow::default()
     }));
     let output: Vec<&str> = agent.output_tail.lines().collect();
     if output.is_empty() {
         rows.push(PickerRow {
             label: "output".to_string(),
             description: "No streamed text yet.".to_string(),
-            dim: false,
+            ..PickerRow::default()
         });
     } else {
         let start = output.len().saturating_sub(OUTPUT_LINES);
@@ -622,7 +623,7 @@ fn detail_view(agent: &SubagentProgress, selected: usize) -> Picker {
             PickerRow {
                 label: if index == 0 { "output" } else { "" }.to_string(),
                 description: clean(line),
-                dim: false,
+                ..PickerRow::default()
             }
         }));
     }
@@ -642,6 +643,7 @@ fn detail_view(agent: &SubagentProgress, selected: usize) -> Picker {
         rows,
         footer: "m message · s stop · up/down scroll · esc agents".to_string(),
         preview: Vec::new(),
+        highlight_selected_row: false,
     }
 }
 
@@ -654,17 +656,18 @@ fn stop_view(label: &str) -> Picker {
             PickerRow {
                 label: "Keep running".to_string(),
                 description: "Return without changing the agent.".to_string(),
-                dim: false,
+                ..PickerRow::default()
             },
             PickerRow {
                 label: "Stop agent".to_string(),
                 description: "Cooperatively cancel this agent only.".to_string(),
-                dim: false,
+                ..PickerRow::default()
             },
         ],
         selected: 0,
         footer: "enter confirm · esc details".to_string(),
         preview: Vec::new(),
+        highlight_selected_row: false,
     }
 }
 

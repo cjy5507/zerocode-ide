@@ -17,8 +17,8 @@
 //! - the scope colours the footer borrows are Catppuccin Latte's on a light
 //!   ground and Mocha's on a dark one under `terminal` (code under
 //!   `terminal` is drawn in the terminal's own sixteen colours whatever the
-//!   ground, and under a named theme in its own, or in its own colour slots,
-//!   which keep the floor above);
+//!   ground; under a named theme both syntax RGB and its colour slots keep
+//!   the floor above);
 //! - the `terminal` theme's roles take their light-ground colours on a light
 //!   ground.
 //!
@@ -274,10 +274,9 @@ pub(crate) const DARK_STAND_IN: (u8, u8, u8) = (45, 53, 59);
 pub(crate) const LIGHT_STAND_IN: (u8, u8, u8) = (213, 214, 219);
 
 /// The floor a named theme's colour is held to when only the ground's
-/// lightness is known. The measured floor is the smaller of 4.5:1 and three
-/// quarters of the body text's own contrast
-/// ([`TerminalPalette::text_contrast_floor`]); with no body ink to count, it
-/// is the 4.5:1 cap.
+/// lightness is known. The measured primary floor is the smaller of 4.5:1
+/// and the body text's own contrast (`TerminalPalette::primary_contrast_floor`);
+/// with no body ink to count, use the 4.5:1 cap.
 const LIGHTNESS_ONLY_FLOOR: f64 = MIN_SECONDARY_CONTRAST;
 
 /// The stand-in ground for a light ground, or for a dark one.
@@ -303,7 +302,7 @@ thread_local! {
 
 /// A named theme's `color` on `background` — the stand-in ground, or a
 /// span's own — when only the ground's lightness is known: its lightness
-/// moved until it keeps 4.5:1 there, hue and saturation kept. Kept for one
+/// moved until it keeps 4.5:1 there, preserving hue. Kept for one
 /// theme revision at a time, as the measured fit is
 /// (`palette::ensure_text_contrast_cached`).
 #[must_use]

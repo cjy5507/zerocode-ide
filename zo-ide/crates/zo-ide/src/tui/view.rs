@@ -13,7 +13,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::ansi::{Color, Line, Span, Style};
+use super::ansi::{Color, Line, Role, Span, Style};
 use super::composer::Composer;
 use super::effort_effect::EffortTier;
 use super::ground::Ground;
@@ -936,6 +936,23 @@ pub struct PickerRow {
     /// The row is offered but faded — a model its source stopped listing
     /// (the description says since when). Still selectable: the wire decides.
     pub dim: bool,
+    /// Named-theme colours to show beside the description.
+    pub swatch: Vec<(u8, u8, u8)>,
+    pub badge: Option<&'static str>,
+}
+
+impl PickerRow {
+    fn append_details(&self, line: &mut Line, show_swatches: bool) {
+        if show_swatches && !self.swatch.is_empty() {
+            line.spans.push(Span::raw(" "));
+            line.spans.extend(self.swatch.iter().map(|&(r, g, b)| {
+                Span::new("▪", Style::new().fg(Color::Rgb(r, g, b)))
+            }));
+        }
+        if let Some(tone) = self.badge {
+            line.spans.push(Span::dim(format!(" ({tone})")));
+        }
+    }
 }
 
 /// 뷰포트를 통째로 가져가는 번호 피커 — 캡처(model-picker.bin, 11.03s)의
@@ -968,6 +985,14 @@ pub struct Picker {
     /// choice under the cursor looks like (`/theme`). Empty for a picker with
     /// nothing to show. The choices come first: see [`Self::lines`].
     pub preview: Vec<Line>,
+    /// Draw a subtle band behind the selected choice when its ground is measured.
+    pub highlight_selected_row: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PickerRowColors {
+    swatches: bool,
+    selected_band: Option<Style>,
 }
 
 /// 피커가 옵션 줄 말고 쓰는 행 수 — 빈 줄 둘·제목·안내·빈 줄·빈 줄·푸터.
@@ -1034,7 +1059,17 @@ impl Picker {
         // The preview's rows and the blank row above them.
         let taken = if preview == 0 { 0 } else { preview + 1 };
         let budget = room.saturating_sub(taken).max(1);
-        out.extend(selection_rows(&self.rows, self.selected, width, budget, focus, model_band));
+        let measured = palette::terminal_palette();
+        let swatches = !crate::render::colour_off()
+            && measured.map_or_else(palette::color_level_from_env, palette::TerminalPalette::color_level)
+                != palette::ColorLevel::Ansi16;
+        let row_colors = PickerRowColors {
+            swatches,
+            selected_band: measured
+                .filter(|_| swatches && self.highlight_selected_row)
+                .map(|pal| Style::new().bg(palette::row_background(pal, true))),
+        };
+        out.extend(selection_rows(&self.rows, self.selected, width, budget, focus, model_band, row_colors));
         if preview > 0 {
             out.push(Line::empty());
             out.extend(self.preview.iter().take(preview).map(|row| {
@@ -1059,35 +1094,58 @@ impl Picker {
     }
 }
 
-/// The `/theme` picker's sample, in the theme that is on now: a heading, a
-/// sentence with inline code and a link, a line of code in the theme's
-/// syntax colours and a count of changed lines — what a theme colours. The
-/// code's colours are fixed when the line is built, so the sample is built
-/// again after every change of theme. The link's address is left out: the
-/// sample shows a link's colour, and leads nowhere.
+/// The `/theme` picker's sample, rebuilt when the active theme changes so the
+/// syntax colours follow the preview. Sample links show colour but lead nowhere.
 #[must_use]
 pub fn theme_preview() -> Vec<Line> {
     let prose = |source: &str| {
         super::markdown::render(source)
             .into_iter()
             .filter(|row| !row.plain().trim().is_empty())
-            .map(|mut row| {
-                for span in &mut row.spans {
-                    span.link = None;
-                }
-                row
-            })
             .collect::<Vec<_>>()
     };
     let mut rows = prose("## Heading");
+    if let Some(heading) = rows.first_mut() {
+        heading.spans.push(Span::raw("  "));
+        heading.spans.push(Span::new("/theme", Style::new().fg(palette::COMMAND_TOKEN).bold()));
+    }
     rows.extend(prose("Text with `inline code` and a [link](https://example.com)."));
-    rows.extend(super::highlight::highlight_code_to_lines("fn main() { let answer = 42; }", "rust"));
+    let code_bg = palette::terminal_palette().map(palette::code_background);
+    rows.extend(super::highlight::highlight_code_to_lines(
+        "fn main() { let msg = \"ok\"; let answer = 42; }", "rust",
+    ).into_iter().map(|mut row| {
+        if let Some(bg) = code_bg {
+            row.style = row.style.bg(bg);
+        }
+        row
+    }));
     rows.push(Line::new(vec![
-        Span::raw("src/main.rs  "),
+        Span::new("✻ ", Style::new().fg(palette::WORKING_MARK)),
+        Span::new("cargo test", Style::new().bold()),
+        Span::raw("  "),
+        Span::new("src/main.rs", Style::new().fg(palette::FILE_NAME)),
+        Span::raw("  "),
         Span::new("+1", Style::new().fg(Color::GREEN)),
         Span::raw(" "),
         Span::new("-1", Style::new().fg(Color::RED)),
+        Span::raw("  "),
+        Span::new("⚠ 1 warning", Style::new().fg(palette::WARNING_NOTICE)),
     ]));
+    let mut roles = Vec::new();
+    for (role, label) in [
+        (Role::Heading, "heading"), (Role::Code, "code"), (Role::Link, "link"),
+        (Role::Model, "model"), (Role::Cwd, "cwd"), (Role::Warning, "warn"),
+    ] {
+        if !roles.is_empty() {
+            roles.push(Span::raw("  "));
+        }
+        roles.push(Span::new("●", Style::new().fg(Color::Role(role))));
+        roles.push(Span::raw(format!(" {label}")));
+    }
+    rows.push(Line::new(roles));
+    for span in rows.iter_mut().flat_map(|row| &mut row.spans) {
+        span.link = None;
+    }
     rows
 }
 
@@ -1106,6 +1164,7 @@ fn selection_rows(
     budget: usize,
     focus: Color,
     model_band: Option<Style>,
+    colors: PickerRowColors,
 ) -> Vec<Line> {
     let column = if model_band.is_some() {
         rows.iter()
@@ -1152,17 +1211,25 @@ fn selection_rows(
             return vec![line];
         }
         let label = format!("{}. {}", index + 1, row.label);
-        let marker = if index == selected { "› " } else { "  " };
-        let line = two_column(
+        let active = index == selected;
+        let marker = if active { "› " } else { "  " };
+        let mut line = two_column(
             marker,
             &label,
             column + number,
             &row.description,
-            index == selected,
+            active,
             row.dim,
             focus,
         );
-        wrap_line(&line, width, &continuation_indent)
+        row.append_details(&mut line, colors.swatches);
+        let mut lines = wrap_line(&line, width, &continuation_indent);
+        if let Some(band) = colors.selected_band.filter(|_| active) {
+            for line in &mut lines {
+                line.fill_style(band, width);
+            }
+        }
+        lines
     };
     let mut visible = budget.max(1).min(rows.len());
     let mut start = selected
@@ -1486,6 +1553,7 @@ impl Question {
                 ),
                 description: row.description.clone(),
                 dim: row.dim,
+                ..PickerRow::default()
             })
             .collect()
     }
@@ -1651,6 +1719,7 @@ impl Question {
             budget,
             focus,
             None,
+            PickerRowColors::default(),
         ));
         out.push(Line::empty());
         out
@@ -2473,7 +2542,7 @@ mod tests {
         build, dreamer_footer, footer, footer_location, palette, selection_rows, shortcut_card,
         Dialog, Frame, Picker, PickerRow, Status, StatusDetailsCapitalization,
     };
-    use crate::tui::ansi::{Line, Style};
+    use crate::tui::ansi::{Color, Line, Style};
     use crate::tui::composer::Composer;
     use crate::tui::effort_effect::EffortTier;
 
@@ -3145,9 +3214,38 @@ mod tests {
         assert!(narrow.plain().contains("wt/task ← main"));
     }
 
-    /// The window's budget is lines on screen: a row whose description wraps
-    /// counts for every line it takes, and the window sheds rows from the
-    /// end away from the selection until it fits.
+    #[test]
+    fn selected_theme_row_keeps_its_swatch_inks_and_fills_its_background() {
+        let measured = palette::TerminalPalette::new((230, 230, 230), (20, 20, 20), palette::ColorLevel::TrueColor);
+        let bg = palette::row_background(measured, true);
+        let colors = super::PickerRowColors { swatches: true, selected_band: Some(Style::new().bg(bg)) };
+        let rows = [
+            PickerRow {
+                label: "Dracula (current)".into(),
+                description: "dracula".into(),
+                swatch: vec![(255, 121, 198), (80, 250, 123)],
+                badge: Some("dark"),
+                ..PickerRow::default()
+            },
+            PickerRow { label: "Terminal".into(), ..PickerRow::default() },
+        ];
+        let drawn = selection_rows(&rows, 0, 80, 10, palette::COMMAND_TOKEN, None, colors);
+        assert_eq!(drawn[0].width(), 80);
+        assert_eq!(drawn[0].style.bg, Some(bg));
+        assert_eq!(drawn[1].style.bg, None);
+        assert!(drawn[0].plain().starts_with("› 1. Dracula (current)"));
+        assert!(drawn[0].plain().trim_end().ends_with("dracula ▪▪ (dark)"));
+        assert!(drawn[0].spans.iter().all(|span| span.style.bg == Some(bg)));
+        let swatches = drawn[0].spans.iter().filter(|span| span.text == "▪").map(|span| span.style.fg);
+        assert!(swatches.eq([Some(Color::Rgb(255, 121, 198)), Some(Color::Rgb(80, 250, 123))]));
+
+        let plain = selection_rows(&rows, 0, 80, 10, palette::COMMAND_TOKEN, None, super::PickerRowColors::default());
+        assert!(plain[0].plain().starts_with("› 1. Dracula (current)"));
+        assert!(plain[0].plain().ends_with("dracula (dark)"));
+        assert_eq!(plain[0].style.bg, None);
+    }
+
+    /// The window counts wrapped rows against its budget.
     #[test]
     fn a_wrapping_row_costs_the_window_the_lines_it_takes() {
         let picker = Picker {
@@ -3158,12 +3256,13 @@ mod tests {
                 .map(|index| PickerRow {
                     label: format!("choice {index}"),
                     description: "a description long enough to wrap onto a second line at this width for sure".to_string(),
-                    dim: false,
+                    ..PickerRow::default()
                 })
                 .collect(),
             selected: 0,
             footer: "enter or esc".to_string(),
             preview: Vec::new(),
+            highlight_selected_row: false,
         };
         // Chrome is six rows here (no note); a budget of four lines holds two
         // wrapped rows, and the selection is the first of them.
@@ -3186,14 +3285,15 @@ mod tests {
                 label: "gpt-6-astra (current)".to_string(),
                 description: "공급자 목록에서 빠짐 · 09-07 23:25".to_string(),
                 dim: true,
+                ..PickerRow::default()
             },
             PickerRow {
                 label: "gpt-5.6-sol".to_string(),
                 description: "Frontier model".to_string(),
-                dim: false,
+                ..PickerRow::default()
             },
         ];
-        let selected_first = selection_rows(&rows, 0, 80, 10, palette::COMMAND_TOKEN, None);
+        let selected_first = selection_rows(&rows, 0, 80, 10, palette::COMMAND_TOKEN, None, super::PickerRowColors::default());
         let astra = &selected_first[0];
         assert!(astra.plain().starts_with("› 1. gpt-6-astra (current)"));
         assert!(astra.spans.iter().all(|span| span.style.dim && !span.style.bold), "{astra:?}");
@@ -3201,7 +3301,7 @@ mod tests {
         let sol = &selected_first[1];
         assert!(!sol.spans[1].style.dim, "a listed row's label is not dim");
 
-        let selected_second = selection_rows(&rows, 1, 80, 10, palette::COMMAND_TOKEN, None);
+        let selected_second = selection_rows(&rows, 1, 80, 10, palette::COMMAND_TOKEN, None, super::PickerRowColors::default());
         let astra = &selected_second[0];
         assert!(astra.spans.iter().all(|span| span.style.dim && !span.style.bold && span.style.fg.is_none()), "{astra:?}");
         let sol = &selected_second[1];
@@ -3216,8 +3316,8 @@ mod tests {
         ];
         let band = Style::new().bold().reversed().fg(super::Color::YELLOW);
         for width in [16, 80, 139] {
-            let before = selection_rows(&rows, 0, width, 40, palette::COMMAND_TOKEN, Some(band));
-            let after = selection_rows(&rows, 1, width, 40, palette::COMMAND_TOKEN, Some(band));
+            let before = selection_rows(&rows, 0, width, 40, palette::COMMAND_TOKEN, Some(band), super::PickerRowColors::default());
+            let after = selection_rows(&rows, 1, width, 40, palette::COMMAND_TOKEN, Some(band), super::PickerRowColors::default());
             let focused: Vec<_> = before.iter().filter(|line| line.style.reverse).collect();
             assert!(
                 !focused.is_empty()
@@ -3236,10 +3336,10 @@ mod tests {
             PickerRow {
                 label: "claude-opus-5 (current)".into(),
                 description: "anthropic · 1M · frontier · 84% left".into(),
-                dim: false,
+                ..PickerRow::default()
             },
         ];
-        let rendered = selection_rows(&meta_rows, 0, 90, 10, palette::COMMAND_TOKEN, Some(band));
+        let rendered = selection_rows(&meta_rows, 0, 90, 10, palette::COMMAND_TOKEN, Some(band), super::PickerRowColors::default());
         let plain = rendered[0].plain();
         assert!(plain.starts_with("❯ claude-opus-5 (current)"), "{plain}");
         assert!(plain.contains("anthropic · 1M · frontier · 84% left"), "{plain}");
@@ -3256,12 +3356,13 @@ mod tests {
                 .map(|index| PickerRow {
                     label: format!("choice {index}"),
                     description: String::new(),
-                    dim: false,
+                    ..PickerRow::default()
                 })
                 .collect(),
             selected: 4,
             footer: "enter or esc".to_string(),
             preview: Vec::new(),
+            highlight_selected_row: false,
         };
         let tall: Vec<String> = picker.lines(80, 39).iter().map(Line::plain).collect();
         assert_eq!(
@@ -3285,27 +3386,34 @@ mod tests {
         assert_eq!(short.len(), 10, "the window gave up rows, not the chrome");
     }
 
-    /// The `/theme` picker's sample is four rows — a heading, a sentence
-    /// with inline code and a link, a line of code, a changed-lines count —
-    /// carried by the roles and colour slots a theme draws, and its link
-    /// leads nowhere.
+    /// The `/theme` sample shows the roles and syntax the active theme draws.
     #[test]
-    fn the_theme_preview_is_a_heading_a_sentence_a_code_line_and_a_count() {
+    fn the_theme_preview_shows_prose_syntax_work_and_semantic_roles() {
         use crate::tui::ansi::{Color, Role};
         let rows = super::theme_preview();
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-        assert_eq!(rows.len(), 4, "{plain:#?}");
-        assert!(plain[0].contains("Heading"), "{plain:#?}");
+        assert_eq!(rows.len(), 5, "{plain:#?}");
+        assert!(plain[0].contains("Heading  /theme"), "{plain:#?}");
         assert!(plain[1].contains("inline code") && plain[1].contains("link"), "{plain:#?}");
-        assert!(plain[2].contains("fn main()"), "{plain:#?}");
-        assert!(plain[3].contains("+1 -1"), "{plain:#?}");
+        assert_eq!(plain[2], "fn main() { let msg = \"ok\"; let answer = 42; }");
+        assert_eq!(plain[3], "✻ cargo test  src/main.rs  +1 -1  ⚠ 1 warning");
+        assert_eq!(plain[4], "● heading  ● code  ● link  ● model  ● cwd  ● warn");
         let colour_of = |row: usize, text: &str| {
             rows[row].spans.iter().find(|span| span.text.contains(text)).and_then(|span| span.style.fg)
         };
+        assert_eq!(colour_of(0, "/theme"), Some(palette::COMMAND_TOKEN));
         assert_eq!(colour_of(1, "inline code"), Some(Color::Role(Role::Code)));
         assert_eq!(colour_of(1, "link"), Some(Color::Role(Role::Link)));
+        assert_eq!(colour_of(3, "✻"), Some(palette::WORKING_MARK));
+        assert_eq!(colour_of(3, "src/main.rs"), Some(palette::FILE_NAME));
+        assert_eq!(colour_of(3, "warning"), Some(palette::WARNING_NOTICE));
         assert_eq!(colour_of(3, "+1"), Some(Color::GREEN));
         assert_eq!(colour_of(3, "-1"), Some(Color::RED));
+        assert_eq!(
+            rows[4].spans.iter().filter(|span| span.text == "●").map(|span| span.style.fg).collect::<Vec<_>>(),
+            [Role::Heading, Role::Code, Role::Link, Role::Model, Role::Cwd, Role::Warning]
+                .map(|role| Some(Color::Role(role)))
+        );
         assert!(rows[2].spans.len() > 1, "the code line is one colour: {:?}", rows[2].spans);
         assert!(
             rows.iter().flat_map(|row| &row.spans).all(|span| span.link.is_none()),
@@ -3327,11 +3435,12 @@ mod tests {
                 .map(|index| PickerRow {
                     label: format!("choice {index}"),
                     description: String::new(),
-                    dim: false,
+                    ..PickerRow::default()
                 })
                 .collect(),
             selected: 0,
             footer: "enter or esc".to_string(),
+            highlight_selected_row: false,
             preview: ["sample one", "sample two", "sample three", "sample four"]
                 .into_iter()
                 .map(Line::from_text)

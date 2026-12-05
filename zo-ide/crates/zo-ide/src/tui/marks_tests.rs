@@ -1291,7 +1291,7 @@ fn dracula_draws_roles_and_slots_in_theme_colours_on_a_dark_ground() {
         "link: {link_sgr:?}"
     );
 
-    // H1, H2 and table header = #bd93f9
+    // H1, H2 and table header = #ff79c6
     for level in [
         pulldown_cmark::HeadingLevel::H1,
         pulldown_cmark::HeadingLevel::H2,
@@ -1299,21 +1299,21 @@ fn dracula_draws_roles_and_slots_in_theme_colours_on_a_dark_ground() {
         let heading = super::markdown::heading_style_for_palette(level, Some(dark));
         let heading_sgr = render_style(heading);
         assert!(
-            heading_sgr.contains("38;2;189;147;249"),
+            heading_sgr.contains("38;2;255;121;198"),
             "heading {level:?}: {heading_sgr:?}"
         );
     }
     let header_sgr = render_style(super::tables::header_style_for_palette(Some(dark)));
-    assert!(header_sgr.contains("38;2;189;147;249"), "table header: {header_sgr:?}");
+    assert!(header_sgr.contains("38;2;255;121;198"), "table header: {header_sgr:?}");
 
-    // Cyan slots -> accent (#bd93f9), bright cyan -> brightBlue (#d6acff)
+    // Command cyan uses #8be9fd and bright cyan uses #a4ffff.
     for cyan in [Color::CYAN, Color::Indexed(6)] {
         let sgr = render_style(Style::new().fg(cyan));
-        assert!(sgr.contains("38;2;189;147;249"), "{cyan:?}: {sgr:?}");
+        assert!(sgr.contains("38;2;139;233;253"), "{cyan:?}: {sgr:?}");
     }
     for bright_cyan in [Color::BrightBase(6), Color::Indexed(14)] {
         let sgr = render_style(Style::new().fg(bright_cyan));
-        assert!(sgr.contains("38;2;214;172;255"), "{bright_cyan:?}: {sgr:?}");
+        assert!(sgr.contains("38;2;164;255;255"), "{bright_cyan:?}: {sgr:?}");
     }
 
     // Red, green, yellow, magenta slots
@@ -1327,7 +1327,7 @@ fn dracula_draws_roles_and_slots_in_theme_colours_on_a_dark_ground() {
         assert!(sgr.contains(expected), "{slot:?}: {sgr:?}");
     }
 
-    // Footer model = #bd93f9, cwd = #8be9fd, caret = #ff79c6, warning = #f1fa8c
+    // Footer model = #bd93f9, cwd = #50fa7b, caret = #ffb86c, warning = #f1fa8c
     let model_style = super::view::footer_theme_style_for_palette(
         &["entity.name.type", "support.type", "variable"],
         palette::FOOTER_MODEL,
@@ -1339,8 +1339,8 @@ fn dracula_draws_roles_and_slots_in_theme_colours_on_a_dark_ground() {
         palette::FOOTER_CWD,
         Some(dark),
     );
-    assert!(render_style(cwd_style).contains("38;2;139;233;253"));
-    assert!(render_style(Style::new().fg(palette::COMPOSER_CARET)).contains("38;2;255;121;198"));
+    assert!(render_style(cwd_style).contains("38;2;80;250;123"));
+    assert!(render_style(Style::new().fg(palette::COMPOSER_CARET)).contains("38;2;255;184;108"));
     assert!(render_style(Style::new().fg(palette::WARNING_NOTICE)).contains("38;2;241;250;140"));
 
     // Dimmed ANSI slot mixes 40% toward background, clears floor, and turns off SGR 2.
@@ -1370,7 +1370,7 @@ fn dracula_draws_roles_and_slots_in_theme_colours_on_a_dark_ground() {
 fn a_named_theme_fits_by_lightness_on_a_light_ground_and_keeps_roles_apart() {
     use super::ansi::{write_spans_for_palette, Color, Role, Span, Style};
     use super::palette::{contrast_ratio, ColorLevel, TerminalPalette};
-    use super::theme::rgb_to_hsl;
+    use super::theme::rgb_to_oklch;
 
     if !style::in_fresh_run(&path("a_named_theme_fits_by_lightness_on_a_light_ground_and_keeps_roles_apart")) {
         return;
@@ -1382,7 +1382,7 @@ fn a_named_theme_fits_by_lightness_on_a_light_ground_and_keeps_roles_apart() {
     let bg = (255, 255, 255);
     let fg = (46, 52, 52);
     let light = TerminalPalette::new(fg, bg, ColorLevel::TrueColor);
-    let floor = (contrast_ratio(fg, bg) * 0.75).min(4.5);
+    let floor = light.primary_contrast_floor(bg);
 
     let resolve_rgb = |color: Color| -> (u8, u8, u8) {
         let mut out = String::new();
@@ -1412,10 +1412,9 @@ fn a_named_theme_fits_by_lightness_on_a_light_ground_and_keeps_roles_apart() {
             contrast_ratio(fitted, bg) >= floor,
             "{role:?} {fitted:?} below floor {floor:.2}"
         );
-        let (h0, s0, _) = rgb_to_hsl(orig);
-        let (h1, s1, _) = rgb_to_hsl(fitted);
+        let (_, _, h0) = rgb_to_oklch(orig);
+        let (_, _, h1) = rgb_to_oklch(fitted);
         assert!(hue_diff(h0, h1) <= 3.0, "{role:?} hue drift: {h0:.2} -> {h1:.2}");
-        assert!((s0 - s1).abs() <= 0.05, "{role:?} sat drift: {s0:.3} -> {s1:.3}");
         fitted_roles.push((orig, fitted));
     }
 
@@ -1425,8 +1424,8 @@ fn a_named_theme_fits_by_lightness_on_a_light_ground_and_keeps_roles_apart() {
             if fitted_roles[i].0 == fitted_roles[j].0 {
                 continue;
             }
-            let h_a = rgb_to_hsl(fitted_roles[i].1).0;
-            let h_b = rgb_to_hsl(fitted_roles[j].1).0;
+            let h_a = rgb_to_oklch(fitted_roles[i].1).2;
+            let h_b = rgb_to_oklch(fitted_roles[j].1).2;
             assert!(
                 hue_diff(h_a, h_b) > 25.0,
                 "roles {i} and {j} too close in hue: {h_a:.2} vs {h_b:.2}"
@@ -1562,7 +1561,7 @@ fn switching_themes_twice_leaves_no_stale_colour() {
     assert_eq!(
         dracula_writer_first,
         expected_writer(
-            [(189, 147, 249), (255, 85, 85), (80, 250, 123), (189, 147, 249), (241, 250, 140)],
+            [(139, 233, 253), (255, 85, 85), (80, 250, 123), (189, 147, 249), (241, 250, 140)],
             (189, 147, 249),
         ),
         "dracula writer bytes"
@@ -1573,12 +1572,12 @@ fn switching_themes_twice_leaves_no_stale_colour() {
     let _ = super::theme::set(super::theme::find("nord").expect("nord"));
     let (nord_writer, nord_hl) = capture();
     // Nord's #bf616a (191, 97, 106) has 4.06:1 contrast against #1c1e26,
-    // so fit_lightness lifts it 3%p to (195, 108, 116) to clear the 4.5 floor.
+    // so the OKLCH fit lifts it to (199, 105, 113) to clear the 4.5:1 floor.
     assert_eq!(
         nord_writer,
         expected_writer(
-            [(129, 161, 193), (195, 108, 116), (143, 188, 187), (129, 161, 193), (235, 203, 139)],
-            (129, 161, 193),
+            [(136, 192, 208), (199, 105, 113), (143, 188, 187), (136, 192, 208), (235, 203, 139)],
+            (136, 192, 208),
         ),
         "nord writer bytes"
     );
@@ -1666,33 +1665,17 @@ fn a_theme_without_a_syntax_theme_of_its_own_draws_code_in_its_own_colours() {
     }
     style::init(&Preferences::default());
     let dark = TerminalPalette::new((224, 224, 224), (28, 30, 38), ColorLevel::TrueColor);
-    let inks = || -> Vec<Color> {
-        super::highlight::highlight_code_to_lines_for_palette(
-            "fn main() { let name = \"zo\"; if name.len() > 1 { println!(\"{name}\"); } }\n",
-            "rust",
-            Some(dark),
-        )[0]
-            .spans
-            .iter()
-            .filter_map(|span| span.style.fg)
-            .collect()
-    };
     let ayu = super::theme::find("ayu-dark").expect("ayu-dark");
     let tokyo = super::theme::find("tokyo-night").expect("tokyo-night");
     let _ = super::theme::set(ayu.clone());
-    let slots: Vec<u8> = inks()
-        .into_iter()
-        .map(|ink| match ink {
-            Color::Base(slot) | Color::Indexed(slot @ 0..=15) => slot,
-            other => panic!("ayu-dark draws code in its colour slots, not {other:?}"),
-        })
-        .collect();
-    let coloured: Vec<u8> = slots.iter().copied().filter(|slot| ayu.ansi_slot(*slot).is_some()).collect();
-    assert!(!coloured.is_empty(), "some of the code is in slots the theme colours: {slots:?}");
-    assert!(
-        coloured.iter().any(|slot| ayu.ansi_slot(*slot) != tokyo.ansi_slot(*slot)),
-        "ayu-dark and tokyo-night draw that code apart: {coloured:?}"
+    let lines = super::highlight::highlight_code_to_lines_for_palette(
+        "fn main() { let msg = \"ok\"; let answer = 42; }", "rust", Some(dark),
     );
+    for (text, slot) in [("fn", 5), ("main", 4), ("ok", 2), ("42", 3)] {
+        let span = lines[0].spans.iter().find(|span| span.text == text).expect(text);
+        assert_eq!(span.style.fg, Some(Color::Base(slot)), "{text}");
+        assert_ne!(ayu.ansi_slot(slot), tokyo.ansi_slot(slot), "{text} follows the named palette");
+    }
 }
 
 #[test]
@@ -1824,10 +1807,10 @@ fn the_same_syntax_ink_fits_by_blend_under_terminal_and_by_lightness_under_catpp
     let _ = super::theme::set(terminal);
     assert_eq!(ensure_text_contrast_cached(light, ink, ground), first, "back on terminal — {values}");
 
-    // The values the report quotes: Latte's yellow (#df8e1d) on the code band.
+    // Latte's yellow (#df8e1d) on the code band.
     assert_eq!(
         (ink, ground, blended, lightness_fit),
-        ((223, 142, 29), (247, 247, 247), (143, 101, 39), (155, 99, 20)),
+        ((223, 142, 29), (247, 247, 247), (143, 101, 39), (162, 99, 0)),
         "{values}"
     );
 }
@@ -1937,8 +1920,8 @@ fn an_empty_named_theme_resolves_roles_like_terminal_on_a_light_ground() {
 fn with_only_the_lightness_known_a_named_theme_clears_four_point_five_on_the_stand_in_ground() {
     use super::ansi::{write_spans_for_ground_and_level, Color, Role, Span, Style};
     use super::ground::{stand_in, Ground};
-    use super::palette::{contrast_ratio, nearest_xterm_index, ColorLevel};
-    use super::theme::rgb_to_hsl;
+    use super::palette::{contrast_ratio, xterm_rgb, ColorLevel};
+    use super::theme::rgb_to_oklch;
 
     if !style::in_fresh_run(&path(
         "with_only_the_lightness_known_a_named_theme_clears_four_point_five_on_the_stand_in_ground",
@@ -1991,17 +1974,17 @@ fn with_only_the_lightness_known_a_named_theme_clears_four_point_five_on_the_sta
                 continue;
             }
             moved += 1;
-            let ((hue, saturation, _), (fitted_hue, fitted_saturation, _)) =
-                (rgb_to_hsl(*theirs), rgb_to_hsl(fitted));
+            let (_, _, hue) = rgb_to_oklch(*theirs);
+            let (_, _, fitted_hue) = rgb_to_oklch(fitted);
             assert!(hue_apart(hue, fitted_hue) <= 3.0, "{color:?} hue {hue:.1} -> {fitted_hue:.1}");
-            assert!(
-                (saturation - fitted_saturation).abs() <= 0.05,
-                "{color:?} saturation {saturation:.3} -> {fitted_saturation:.3}"
-            );
             let dim = draw(Style::new().fg(*color).dim(), ground, ColorLevel::TrueColor);
             assert!(dim.contains("\u{1b}[2m") && parse_fg_rgb(&dim) == fitted, "{color:?} dim: {dim:?}");
             let indexed = draw(Style::new().fg(*color), ground, ColorLevel::Ansi256);
-            assert_eq!(indexed, format!("\u{1b}[38;5;{};49mx", nearest_xterm_index(fitted)), "{color:?}");
+            let index = indexed.strip_prefix("\x1b[38;5;")
+                .and_then(|rest| rest.split_once(';'))
+                .and_then(|(index, _)| index.parse::<u8>().ok())
+                .expect("an xterm colour");
+            assert!(contrast_ratio(xterm_rgb(index), behind) >= 4.5, "{color:?}: index {index}");
         }
         assert!(moved > 0, "a Dracula colour moves on the stand-in for light={light}");
     }
@@ -2173,16 +2156,16 @@ fn auto_with_no_answer_writes_todays_bytes() {
         [
             "\u{1b}[38;2;80;250;123;49mx",
             "\u{1b}[38;2;139;233;253;49mx",
-            "\u{1b}[38;2;189;147;249;49mx",
             "\u{1b}[38;2;255;121;198;49mx",
+            "\u{1b}[38;2;255;184;108;49mx",
             "\u{1b}[38;2;189;147;249;49mx",
-            "\u{1b}[38;2;139;233;253;49mx",
+            "\u{1b}[38;2;80;250;123;49mx",
             "\u{1b}[38;2;241;250;140;49mx",
             "\u{1b}[38;2;255;85;85;49mx",
             "\u{1b}[38;2;80;250;123;49mx",
             "\u{1b}[38;2;241;250;140;49mx",
             "\u{1b}[38;2;255;121;198;49mx",
-            "\u{1b}[38;2;189;147;249;49mx",
+            "\u{1b}[38;2;139;233;253;49mx",
             "\u{1b}[2mx",
         ]
     );
@@ -2298,7 +2281,7 @@ fn light_turns_on_the_light_role_colours_and_code_stays_the_terminals_for_termin
 fn every_builtin_themes_inline_code_clears_the_floor_on_its_own_ground() {
     use super::ansi::{write_spans_for_palette, Color, Role, Span, Style};
     use super::palette::{contrast_ratio, ColorLevel, TerminalPalette};
-    use super::theme::rgb_to_hsl;
+    use super::theme::rgb_to_oklch;
 
     if !style::in_fresh_run(&path("every_builtin_themes_inline_code_clears_the_floor_on_its_own_ground")) {
         return;
@@ -2315,7 +2298,7 @@ fn every_builtin_themes_inline_code_clears_the_floor_on_its_own_ground() {
         }
         let (fg, bg) = (theme.foreground.expect("its ink"), theme.background.expect("its ground"));
         let palette = TerminalPalette::new(fg, bg, ColorLevel::TrueColor);
-        let floor = palette.text_contrast_floor(bg);
+        let floor = palette.primary_contrast_floor(bg);
         let given = theme.role_color(Role::Code).expect("every built-in theme colours inline code");
         let _ = super::theme::set(theme);
         let mut out = String::new();
@@ -2326,10 +2309,9 @@ fn every_builtin_themes_inline_code_clears_the_floor_on_its_own_ground() {
         );
         let drawn = parse_fg_rgb(&out);
         assert!(contrast_ratio(drawn, bg) >= floor, "{slug}: {drawn:?} under {floor:.2} on {bg:?}");
-        let (hue_given, sat_given, _) = rgb_to_hsl(given);
-        let (hue_drawn, sat_drawn, _) = rgb_to_hsl(drawn);
+        let (_, _, hue_given) = rgb_to_oklch(given);
+        let (_, _, hue_drawn) = rgb_to_oklch(drawn);
         assert!(hue_diff(hue_given, hue_drawn) <= 3.0, "{slug}: hue {hue_given:.1} -> {hue_drawn:.1}");
-        assert!((sat_given - sat_drawn).abs() <= 0.05, "{slug}: saturation {sat_given:.3} -> {sat_drawn:.3}");
     }
     let _ = super::theme::set(super::theme::Theme::terminal());
 }
