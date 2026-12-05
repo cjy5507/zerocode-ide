@@ -797,18 +797,18 @@ fn probe_reply_may_be_late() -> bool {
 /// Swallows OSC terminal replies (e.g. OSC 10/11/4 palette responses) before
 /// they leak into the composer as raw `]10;rgb:...` text.
 ///
-/// Why always active (and not only for 3 seconds at boot):
+/// On platforms that query the palette, the guard stays active after startup:
 /// - A child process sharing the pane PTY, tmux/SSH relays, or late theme
 ///   notifications can emit unsolicited OSC replies mid-session long after the
 ///   startup probe finished.
 /// - Crossterm delivers `\x1b]` arriving together as `Alt+]`, so catching
 ///   `Alt+]` does not intercept standalone `Esc` once the startup window ends
 ///   (keeping `Esc` interrupt instantaneous).
-/// - Inside an OSC body, printable ASCII chars are absorbed until `ST` (`\x1b\\`
+/// - A palette response starts with `1` (OSC 10/11) or `4` (OSC 4). Once its
+///   first digit arrives, printable ASCII chars are absorbed until `ST` (`\x1b\\`
 ///   -> `Alt+\` or `Esc` `\\`) or `BEL` (`\x07` -> `Ctrl+g`), bounded by a
 ///   150ms inter-char gap, a 512-byte cap per sequence, and immediate bailout on
-///   any non-OSC key (`Enter`, `Backspace`, arrows, non-ASCII) so real operator
-///   typing is never lost.
+///   any non-OSC key (`Enter`, `Backspace`, arrows, non-ASCII).
 #[derive(Debug)]
 pub(super) struct OscReplyGuard {
     pub(super) startup_esc_until: Option<Instant>,
@@ -825,8 +825,8 @@ impl OscReplyGuard {
     const MAX_OSC_BYTES: usize = 512;
 
     #[must_use]
-    pub(super) fn new() -> Self {
-        Self {
+    pub(super) fn for_palette_queries(supported: bool) -> Option<Self> {
+        supported.then(|| Self {
             startup_esc_until: probe_reply_may_be_late()
                 .then(|| Instant::now() + Self::STARTUP_WINDOW),
             saw_startup_esc: false,
@@ -834,7 +834,7 @@ impl OscReplyGuard {
             saw_st_esc: false,
             last_osc_at: None,
             osc_bytes: 0,
-        }
+        })
     }
 
     fn reset_osc(&mut self) {
@@ -860,6 +860,17 @@ impl OscReplyGuard {
             if timed_out || self.osc_bytes >= Self::MAX_OSC_BYTES {
                 self.reset_osc();
             } else {
+                // A fresh opener restarts even an empty or truncated reply.
+                if (self.saw_st_esc || key.modifiers.contains(KeyModifiers::ALT))
+                    && matches!(key.code, KeyCode::Char(']'))
+                {
+                    self.enter_osc(now);
+                    return true;
+                }
+                if self.osc_bytes == 0 && !matches!(key.code, KeyCode::Char('1' | '4')) {
+                    self.reset_osc();
+                    return false;
+                }
                 let is_bel = matches!(key.code, KeyCode::Char('\u{7}'))
                     || (matches!(key.code, KeyCode::Char('g'))
                         && key.modifiers.contains(KeyModifiers::CONTROL));
@@ -869,15 +880,6 @@ impl OscReplyGuard {
                         || key.modifiers.is_empty());
                 if is_bel || is_st {
                     self.reset_osc();
-                    return true;
-                }
-                // A second OSC opener before ST/BEL (back-to-back or truncated reply)
-                // restarts the active OSC guard instead of leaking `Alt+]` or counting
-                // toward the previous sequence's byte cap.
-                if (self.saw_st_esc || key.modifiers.contains(KeyModifiers::ALT))
-                    && matches!(key.code, KeyCode::Char(']'))
-                {
-                    self.enter_osc(now);
                     return true;
                 }
                 if matches!(key.code, KeyCode::Esc) {

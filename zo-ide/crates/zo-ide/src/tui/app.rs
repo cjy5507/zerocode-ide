@@ -854,6 +854,8 @@ struct Ui {
     effort: String,
     /// 현재 tier의 지속 caret accent.
     effort_tier: Option<EffortTier>,
+    /// Filters terminal replies on platforms that query the palette.
+    osc_guard: Option<OscReplyGuard>,
     /// Context tokens occupied **right now**, from the latest response.
     ///
     /// Deliberately not derived from [`Self::usage`], which is the session
@@ -862,9 +864,6 @@ struct Ui {
     /// a long session reads as `0% context left` after a handful of turns.
     /// codex splits the same way — its percentage comes from `last_token_usage`
     /// and the session total is only the fallback when no window is known.
-    /// Swallows solicited or unsolicited OSC replies before they reach the
-    /// composer. See [`Ui::swallow_late_osc_reply`].
-    osc_guard: OscReplyGuard,
     ctx_tokens: u64,
     permission_mode: PermissionMode,
     /// The mode named on the command line, if one was
@@ -2227,7 +2226,7 @@ impl Ui {
     /// Put (or clear) ordinary foreground-tool context under the status header.
     /// Drop an OSC palette reply before it reaches the composer or keybindings.
     fn swallow_late_osc_reply(&mut self, key: &KeyEvent) -> bool {
-        self.osc_guard.swallows(key, Instant::now())
+        self.osc_guard.as_mut().is_some_and(|guard| guard.swallows(key, Instant::now()))
     }
 
     /// Install the collector's latest in-memory snapshot. Agent rows take the
@@ -6667,7 +6666,7 @@ impl App {
                 login_note_for: None,
                 effort,
                 effort_tier,
-                osc_guard: OscReplyGuard::new(),
+                osc_guard: OscReplyGuard::for_palette_queries(cfg!(unix)),
                 ctx_tokens: 0,
                 permission_mode: session.permission_mode,
                 named_permission_mode: session.named_permission_mode,
@@ -9220,7 +9219,7 @@ fn test_ui() -> Ui {
         login_note_for: None,
         effort: String::new(),
         effort_tier: None,
-        osc_guard: OscReplyGuard::new(),
+        osc_guard: OscReplyGuard::for_palette_queries(cfg!(unix)),
         ctx_tokens: 0,
         permission_mode: PermissionMode::WorkspaceWrite,
         named_permission_mode: None,
@@ -12729,6 +12728,74 @@ mod tests {
         assert!(parse_submitted_plan(&text(serde_json::json!("not a plan"))).is_none());
         assert!(parse_submitted_plan(&text(serde_json::json!({ "status": "ok" }))).is_none());
         assert!(parse_submitted_plan(&text(serde_json::json!({ "plan": "   " }))).is_none());
+    }
+
+    #[test]
+    fn osc_reply_guard_returns_fast_typing_to_the_composer() {
+        use super::{KeyCode, KeyEvent, KeyModifiers, OscReplyGuard};
+        use std::time::Instant;
+
+        for split_opener in [false, true] {
+            for typed in ["hello", "2nd", "\\path"] {
+                let mut ui = test_ui();
+                let mut now = Instant::now();
+                let mut guard = OscReplyGuard::for_palette_queries(true).expect("palette queries enabled");
+                guard.startup_esc_until = Some(now + Duration::from_secs(3));
+                if split_opener {
+                    assert!(guard.swallows(&KeyEvent::from(KeyCode::Esc), now));
+                    assert!(guard.swallows(&KeyEvent::from(KeyCode::Char(']')), now));
+                } else {
+                    assert!(guard.swallows(&KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT), now));
+                }
+                for ch in typed.chars() {
+                    now += Duration::from_millis(1);
+                    let key = KeyEvent::from(KeyCode::Char(ch));
+                    if !guard.swallows(&key, now) {
+                        ui.idle_key(key);
+                    }
+                }
+                assert_eq!(ui.composer.text(), typed);
+            }
+        }
+    }
+
+    #[test]
+    fn osc_reply_guard_consumes_split_background_replies_with_st_or_bel() {
+        use super::{Event, KeyCode, KeyEvent, KeyModifiers, OscReplyGuard};
+        use std::time::Instant;
+
+        for terminator in [
+            KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        ] {
+            let mut ui = test_ui();
+            ui.osc_guard = OscReplyGuard::for_palette_queries(true);
+            ui.osc_guard.as_mut().unwrap().startup_esc_until = Some(Instant::now() + Duration::from_secs(3));
+            ui.idle_event(&Event::Key(KeyEvent::from(KeyCode::Esc)));
+            for ch in "]11;rgb:0101/0202/0303".chars() {
+                ui.idle_event(&Event::Key(KeyEvent::from(KeyCode::Char(ch))));
+            }
+            ui.idle_event(&Event::Key(terminator));
+            ui.idle_event(&Event::Key(KeyEvent::from(KeyCode::Char('x'))));
+            assert_eq!(ui.composer.text(), "x");
+        }
+    }
+
+    #[test]
+    fn osc_reply_guard_passes_every_key_without_palette_queries() {
+        use super::{KeyCode, KeyEvent, KeyModifiers, OscReplyGuard};
+
+        let mut ui = test_ui();
+        assert_eq!(ui.osc_guard.is_some(), cfg!(unix));
+        ui.osc_guard = OscReplyGuard::for_palette_queries(false);
+        let alt = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT);
+        let keys = [alt(']'), KeyEvent::from(KeyCode::Esc)]
+            .into_iter()
+            .chain("]11;rgb:0101/0202/0303".chars().map(|ch| KeyEvent::from(KeyCode::Char(ch))))
+            .chain([alt('\\'), KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)]);
+        for key in keys {
+            assert!(!ui.swallow_late_osc_reply(&key), "{key:?} was swallowed");
+        }
     }
 
     /// A palette reply that arrives after the probe gave up is not the
