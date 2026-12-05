@@ -65,6 +65,8 @@ const INBOX_READ_MAX = 500;
 let inboxSnapshot = INBOX_NONE;
 let inboxSaid = "";
 let inboxRefreshTimer = 0;
+/* The number of the newest `board_inbox` ask: an answer to an older ask is not drawn (nav-195 review #3). */
+let inboxAskSeq = 0;
 /* What the person chose: the tab, the switch and the letter shown. Kept across repaints. */
 const inboxChoice = { tab: "all", unreadOnly: false, selected: null, oldNotices: false };
 /* The letters opened (`id`s) — unread is the absence of the id. */
@@ -128,12 +130,15 @@ async function refreshInbox() {
   if (isPopout) return;
   let answer = null;
   const asked = activeWorktreePath;
+  const seq = ++inboxAskSeq;
   try {
     answer = await invoke("board_inbox", { worktree: asked, projects: projects.map((project) => project.path) });
   } catch {
     // The page reads the rows as they are now. A failed read shows none, never the rows of
     // the last good read.
   }
+  // A newer ask is out or already drawn: its answer is the one that stands.
+  if (seq !== inboxAskSeq) return;
   if (asked !== activeWorktreePath) {
     scheduleInbox();
     return;

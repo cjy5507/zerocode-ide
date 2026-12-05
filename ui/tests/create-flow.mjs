@@ -848,6 +848,31 @@ const browser = async ({ home }) => {
   closePathBrowser([]);
   await asked;
   await wait(10);
+
+  // Pressing Enter then closing with Escape while `path_kinds` is in flight must not open the project later.
+  const priorPathKinds = window.__ANSWER__.path_kinds;
+  const opening2 = window.openProjectAt;
+  const openedLate = [];
+  let releaseKinds;
+  window.openProjectAt = async (path) => { openedLate.push(path); };
+  window.__ANSWER__.path_kinds = () => new Promise((resolve) => { releaseKinds = resolve; });
+  try {
+    setAddProject(true);
+    input(el("addproj-q"), "/Users/dev/acme");
+    el("addproj-q").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await settle(() => typeof releaseKinds === "function");
+    setAddProject(false);
+    releaseKinds(["folder"]);
+    await wait(60);
+    seen.cancelledEnter = {
+      modalHidden: addProjectScrim.hidden,
+      openedCount: openedLate.length,
+    };
+  } finally {
+    window.__ANSWER__.path_kinds = priorPathKinds;
+    window.openProjectAt = opening2;
+  }
+
   return seen;
 };
 
@@ -1033,6 +1058,11 @@ export async function testCreateFlow({ browser: chromium, origin, ok }) {
     six.offer.includes("/Users/dev/acme/brand-new") && six.madeMissing === "/Users/dev/acme/brand-new" && six.offerGone &&
       six.askedHome && six.attachHidesNewFolder,
     JSON.stringify({ offer: six.offer, made: six.madeMissing, home: six.askedHome, attach: six.attachHidesNewFolder }),
+  );
+  ok(
+    "⑥ pressing Enter then closing with Escape before path_kinds resolves keeps the modal closed and never opens the project",
+    six.cancelledEnter?.modalHidden === true && six.cancelledEnter?.openedCount === 0,
+    JSON.stringify(six.cancelledEnter),
   );
   ok(
     "⑩ the browser's rows stand at the control height (32 px), twice the names in the same list",

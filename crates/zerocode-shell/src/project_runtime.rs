@@ -237,6 +237,25 @@ impl FolderPanelDesk {
             .map(|helper| helper.pid)
     }
 
+    /// Answer whether `generation`'s helper `pid` still stands for an
+    /// automatic raise — not replaced, cancelled, settled, or presumed lost.
+    pub(super) fn standing_helper_for_raise(
+        &self,
+        generation: u64,
+        pid: u32,
+        now: Instant,
+    ) -> bool {
+        self.standing_for(now).is_some()
+            && self.standing.as_ref().is_some_and(|panel| {
+                panel.generation == generation
+                    && !panel.cancel_requested
+                    && panel
+                        .helper
+                        .as_ref()
+                        .is_some_and(|helper| helper.pid == pid)
+            })
+    }
+
     /// Kill the standing helper. Answers whether there was one to kill; the
     /// road answers `Cancelled` and clears the desk itself.
     pub(super) fn cancel_helper(&mut self) -> bool {
@@ -431,12 +450,27 @@ pub(super) async fn pick_paths(
             move |pid| {
                 folder_panel_desk().attach_helper(generation, HelperHandle::new(pid, cancel));
                 // The panel is the helper's window: hand it the activation this
-                // window holds, once it has had time to open.
+                // window holds, once it has had time to open, plus a follow-up
+                // raise in case cold macOS XPC panel initialization takes ~1s.
                 tokio::spawn(async move {
                     tokio::time::sleep(FOLDER_PANEL_RAISE_DELAY).await;
+                    if !folder_panel_desk().standing_helper_for_raise(
+                        generation,
+                        pid,
+                        Instant::now(),
+                    ) {
+                        return;
+                    }
                     let noted = app.clone();
                     let _ = app.run_on_main_thread(move || {
-                        let forwarded = bring_helper_forward(pid);
+                        if !folder_panel_desk().standing_helper_for_raise(
+                            generation,
+                            pid,
+                            Instant::now(),
+                        ) {
+                            return;
+                        }
+                        let forwarded = bring_helper_forward_cooperatively(pid);
                         note_folder_panel(
                             &noted,
                             &format!(
@@ -446,6 +480,22 @@ pub(super) async fn pick_paths(
                             ),
                         );
                     });
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                    if folder_panel_desk().standing_helper_for_raise(
+                        generation,
+                        pid,
+                        Instant::now(),
+                    ) {
+                        let _ = app.run_on_main_thread(move || {
+                            if folder_panel_desk().standing_helper_for_raise(
+                                generation,
+                                pid,
+                                Instant::now(),
+                            ) {
+                                let _ = bring_helper_forward_cooperatively(pid);
+                            }
+                        });
+                    }
                 });
             }
         },

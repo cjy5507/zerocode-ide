@@ -1098,6 +1098,25 @@ export async function testSidebarTeamFamilies({ browser, origin, ok, faults }) {
     const missing = Object.entries(langs).flatMap(([code, list]) => list.filter((one) => one.fallback).map((one) => `${code}:${one.key}`));
     ok("every new word of the family rows reads in English, Japanese, Chinese and Spanish, not in the Korean fallback", missing.length === 0,
       JSON.stringify({ missing }));
+
+    /* ⑥ — a second click (detail > 1) on a team group or worker row never throws TDZ ReferenceError and leaves group fold intact. */
+    const faultsBeforeDbl = faults.length;
+    const dbl = await page.evaluate(async () => {
+      const group = document.querySelector('#sidebar-team [data-team-key="g:run-fam/t-9100"]');
+      const expandedBefore = group?.getAttribute("aria-expanded");
+      group?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 2 }));
+      await window.__TEAM_SETTLED__();
+      const expandedAfter = document.querySelector('#sidebar-team [data-team-key="g:run-fam/t-9100"]')?.getAttribute("aria-expanded");
+      const worker = document.querySelector('#sidebar-team [data-team-key="w:run-fam/w-g1"]');
+      worker?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 2 }));
+      await window.__TEAM_SETTLED__();
+      return { hadGroup: Boolean(group), hadWorker: Boolean(worker), expandedBefore, expandedAfter };
+    });
+    ok(
+      "a second click on a team group or worker row raises no ReferenceError and keeps the group fold intact",
+      dbl.hadGroup && dbl.hadWorker && dbl.expandedBefore === dbl.expandedAfter && faults.length === faultsBeforeDbl,
+      JSON.stringify({ dbl, newFaults: faults.slice(faultsBeforeDbl) }),
+    );
   } finally {
     await page.close().catch(() => {});
   }

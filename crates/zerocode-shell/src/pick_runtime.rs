@@ -198,3 +198,38 @@ pub(super) fn bring_helper_forward(pid: u32) -> bool {
         false
     }
 }
+
+/// Whether this application currently owns macOS foreground activation.
+#[cfg(target_os = "macos")]
+pub(super) fn current_app_is_active() -> bool {
+    use objc2_app_kit::NSRunningApplication;
+    NSRunningApplication::currentApplication().isActive()
+}
+
+/// Yield focus from this active window to a standing helper dialog without
+/// stealing focus from another app when ZeroCode is backgrounded.
+pub(super) fn bring_helper_forward_cooperatively(pid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if !current_app_is_active() {
+            return false;
+        }
+        use objc2::runtime::NSObjectProtocol as _;
+        use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        NSRunningApplication::runningApplicationWithProcessIdentifier(pid).is_some_and(|helper| {
+            helper.respondsToSelector(objc2::sel!(activateFromApplication:options:))
+                && helper.activateFromApplication_options(
+                    &NSRunningApplication::currentApplication(),
+                    NSApplicationActivationOptions::empty(),
+                )
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        false
+    }
+}

@@ -137,7 +137,10 @@ pub(crate) fn project_inbox(
             if here.as_ref() == Some(&root) {
                 return None;
             }
-            let waiting = inbox_at(&root).counts.waiting;
+            let waiting = waiting_count_of(
+                &desks.of(&root),
+                panes_of.get(&root).map_or(&[][..], Vec::as_slice),
+            );
             (waiting > 0).then(|| Elsewhere {
                 project: project.clone(),
                 waiting,
@@ -145,6 +148,32 @@ pub(crate) fn project_inbox(
         })
         .collect();
     inbox
+}
+
+fn waiting_count_of(desk: &DeskSnapshot, panes: &[WaitingRow]) -> usize {
+    let question = desk.mail.len();
+    let pane_blocked = panes
+        .iter()
+        .filter(|pane| pane_what(pane.waiting).0 == "blocked")
+        .count();
+    let news_blocked = desk
+        .news
+        .iter()
+        .filter(|line| BLOCKING_LETTERS.contains(&line.kind))
+        .count();
+    let blocked = pane_blocked + news_blocked;
+    let in_handoff = desk
+        .tasks
+        .iter()
+        .filter(|task| task.stage == HANDED_IN && task.left.is_none())
+        .count();
+    let handed_in = desk
+        .stages
+        .iter()
+        .find(|stage| stage.stage == HANDED_IN)
+        .map_or(0, |stage| stage.count.saturating_sub(stage.left));
+    let handoff = handed_in.max(in_handoff);
+    question + handoff + blocked
 }
 
 fn rank(tab: &str) -> usize {
@@ -369,6 +398,49 @@ mod tests {
                 project: named(theirs.path()),
                 waiting: 1,
             }]
+        );
+    }
+
+    #[test]
+    fn waiting_count_matches_inbox_of_waiting() {
+        let mail = |id: &str, kind: &'static str, created_ms: i64| DeskMail {
+            run: "r-1".into(),
+            id: id.into(),
+            kind,
+            from: "worker:w-1".into(),
+            worker: None,
+            task_id: None,
+            task: None,
+            body: String::new(),
+            reason: None,
+            resets_at_ms: None,
+            since_ms: None,
+            category: None,
+            routed: None,
+            rung: None,
+            switched_to: None,
+            scope: None,
+            verdict: None,
+            rc: None,
+            clashes: None,
+            created_ms,
+            delivery: "pending",
+            delivery_id: None,
+            batch: None,
+            notices: 1,
+        };
+        let mut desk = DeskSnapshot::default();
+        desk.mail.push(mail("m-1", "question", 10));
+        desk.news.push(mail("m-2", "worker_died", 11));
+        desk.news.push(mail("m-3", "resumed", 12));
+        let panes = vec![
+            pane(1, Path::new("/tmp/p"), "question"),
+            pane(2, Path::new("/tmp/p"), "blocked"),
+            pane(3, Path::new("/tmp/p"), "finished"),
+        ];
+        assert_eq!(
+            waiting_count_of(&desk, &panes),
+            inbox_of(&desk, &panes).counts.waiting
         );
     }
 }

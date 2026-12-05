@@ -81,6 +81,8 @@ export async function testInbox(browser, origin, standBackend, ok) {
       const state = window.__INBOX__;
       if (name === "board_inbox") {
         state.asks += 1;
+        // A test that holds the answers resolves each one itself, in the order it chooses.
+        if (state.held) return new Promise((resolve) => state.held.push(resolve));
         return Promise.resolve(JSON.parse(JSON.stringify(state.snapshot)));
       }
       if (["desk_reply", "desk_ack", "desk_review_pass", "desk_question_close", "clear_finish_mark"].includes(name)) {
@@ -536,6 +538,51 @@ export async function testInbox(browser, origin, standBackend, ok) {
     };
   });
   ok("closed questions leave the list and the open numbers when the ledger reads them out", closedOut.rows.length === 0 && closedOut.count === "3" && closedOut.badge === "7", JSON.stringify(closedOut));
+
+  // Two reads of the same checkout answered in reverse (nav-195 review #3): the newer ask's answer
+  // stands, and the older one, landing last, does not take back the letter it lacked, nor the read
+  // mark and the answer written on that letter meanwhile.
+  const heldAt = Date.now();
+  const olderAnswer = inboxFixture(heldAt);
+  const newerAnswer = inboxFixture(heldAt);
+  newerAnswer.items.push(item("question", "question", {
+    id: "run-a/m-q9", at_ms: heldAt - MINUTE,
+    letter: letter(heldAt, { id: "m-q9", body: "새로 온 질문", created_ms: heldAt - MINUTE, delivery_id: "d-q9" }),
+  }));
+  newerAnswer.counts = { ...newerAnswer.counts, all: 11, question: 4, waiting: 8 };
+  const reversed = await page.evaluate(async ({ olderAnswer, newerAnswer }) => {
+    const state = window.__INBOX__;
+    state.held = [];
+    const older = refreshInbox();
+    const newer = refreshInbox();
+    const held = state.held.length;
+    const [answerOlder, answerNewer] = state.held;
+    state.held = null;
+    answerNewer(newerAnswer);
+    await newer;
+    const view = document.querySelector(".inbox-view:not([hidden])");
+    view.querySelector('.inbox-tab[data-inbox-tab="question"]').click();
+    view.querySelector('.inbox-row[data-id="run-a/m-q9"]')?.click();
+    const field = view.querySelector(".inbox-reply-field");
+    if (field) {
+      field.value = "새 질문에 쓰던 답";
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    answerOlder(olderAnswer);
+    await older;
+    return {
+      held,
+      row: Boolean(view.querySelector('.inbox-row[data-id="run-a/m-q9"]')),
+      read: inboxRead.has("run-a/m-q9"),
+      draft: inboxDrafts.get("run-a/m-q9")?.text ?? null,
+      count: view.querySelector('.inbox-tab[data-inbox-tab="question"] .inbox-tab-count').textContent,
+    };
+  }, { olderAnswer, newerAnswer });
+  ok(
+    "a late answer for the same checkout does not undo the newer one: its letter, read mark and draft stay",
+    reversed.held === 2 && reversed.row && reversed.read && reversed.draft === "새 질문에 쓰던 답" && reversed.count === "4",
+    JSON.stringify(reversed),
+  );
 
   // An agent pressing in the window (t-74825): the page answers a look with the marks it draws, and the
   // backend refuses a control whose marks say it is the person's (core `judge`). This stands in for that

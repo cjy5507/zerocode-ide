@@ -502,9 +502,13 @@ export async function testComposerAttach(page, ok, limits) {
     await H.settle(150);
     seen.browserOpen = el("pb-scrim").hidden === false;
     seen.attachTitle = el("pb-title").textContent === t("project.browse.attachTitle", "파일 및 폴더 첨부");
-    // 시작점이 없으면 시작 화면 — 최근 행으로 들어간다.
+    // 시작점이 없으면 시작 화면 — 최근 행으로 들어간다 (실제 두 번 클릭 + dblclick에서도 행 노드가 끊기지 않아야 한다).
     if (el("pb-path").value === "") {
-      el("pb-rows").firstElementChild?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      const targetRow = el("pb-rows").firstElementChild;
+      targetRow?.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+      targetRow?.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 2 }));
+      seen.rowStayedConnectedOnDblclick = Boolean(targetRow?.isConnected);
+      targetRow?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
       await H.settle(150);
     }
     seen.at = el("pb-path").value;
@@ -520,6 +524,91 @@ export async function testComposerAttach(page, ok, limits) {
     seen.glyphs = H.glyphs();
     seen.paths = H.chips().map((chip) => chip.dataset.path);
     seen.wantPaths = [joinBrowsePath(seen.at, "one.md"), joinBrowsePath(seen.at, "sub")];
+    await H.clearChips();
+
+    // REVIEW-nav item 6: (a) partially visible edge folder keeps row DOM node after scrollTop adjustment so dblclick enters it;
+    // (b) rapid detail:1 + detail:2 click on .pb-check keeps node connected and toggles only once.
+    let edge;
+    {
+      const longEntries = [
+        ...Array.from({ length: 30 }, (_, i) => ({ name: `dir-${String(i).padStart(2, "0")}`, is_dir: true })),
+        { name: "pick.md", is_dir: false },
+      ];
+      let currentPath = "";
+      window.__ANSWER__.browse_dir = ({ path }) => {
+        currentPath = path;
+        if (path.endsWith("/many")) return { path, parent: start, entries: longEntries, total: longEntries.length, truncated: false };
+        return { path, parent: joinBrowsePath(start, "many"), entries: [], total: 0, truncated: false };
+      };
+      const askedEdge = openPathBrowser({ mode: "attach", start: joinBrowsePath(start, "many") });
+      await H.settle(120);
+      const listEl = el("pb-list");
+      const visible = [...el("pb-rows").children];
+      // Find a partially clipped row at the bottom edge of pb-list so clicking it changes scrollTop.
+      const listRect = listEl.getBoundingClientRect();
+      const clipped = visible.find((row) => {
+        const r = row.getBoundingClientRect();
+        return row.classList.contains("is-dir") && r.top < listRect.bottom && r.bottom > listRect.bottom - 1;
+      }) ?? visible[Math.min(visible.length - 1, 8)];
+      const pickedName = clipped?.dataset.path;
+      const checkIndex = longEntries.length - 1;
+      listEl.scrollTop = 0;
+      clipped?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+      await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+      const stayedConnected = Boolean(clipped?.isConnected);
+      clipped?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 2 }));
+      clipped?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+      await H.settle(120);
+      const enteredClipped = currentPath === pickedName;
+
+      // Test .pb-check double-click in attach mode on the last file entry
+      await enterPathBrowserFolder(joinBrowsePath(start, "many"));
+      await H.settle(100);
+      movePathBrowser(checkIndex - (pathBrowser?.highlight ?? -1));
+      await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+      const fileRow = el("pb-rows").querySelector(`.pb-row[data-index="${checkIndex}"]`);
+      const checkBtn = fileRow?.querySelector(".pb-check");
+      checkBtn?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+      await new Promise((done) => requestAnimationFrame(done));
+      const checkStayedConnected = Boolean(checkBtn?.isConnected);
+      checkBtn?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 2 }));
+      const finalPressed = checkBtn?.getAttribute("aria-pressed");
+      el("pb-cancel").click();
+      await askedEdge;
+      await H.settle(100);
+      edge = { stayedConnected, enteredClipped, pickedName, currentPath, checkStayedConnected, finalPressed };
+    }
+    seen.edge = edge;
+
+    // nav-195 review #9: a double click on a file's name in attach mode leaves the file checked. The
+    // first press checks it; the double click that follows lands on the same row and must not undo it.
+    {
+      window.__ANSWER__.browse_dir = ({ path }) => ({
+        path,
+        parent: null,
+        entries: [{ name: "one.md", is_dir: false }, { name: "sub", is_dir: true }],
+        total: 2,
+        truncated: false,
+      });
+      const askedName = openPathBrowser({ mode: "attach", start });
+      await H.settle(120);
+      const fileRow = el("pb-rows").querySelector(".pb-row:not(.is-dir)");
+      const name = fileRow?.querySelector(".qo-label");
+      name?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+      name?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 2 }));
+      name?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+      await H.settle(60);
+      seen.nameDouble = {
+        want: fileRow?.dataset.path ?? null,
+        picked: [...(pathBrowser?.picked.keys() ?? [])],
+        pressed: fileRow?.querySelector(".pb-check")?.getAttribute("aria-pressed") ?? null,
+        connected: Boolean(fileRow?.isConnected),
+      };
+      el("pb-cancel").click();
+      await askedName;
+      await H.settle(100);
+    }
+
     delete window.__ANSWER__.browse_dir;
     delete window.__ANSWER__.browse_places;
     await H.clearChips();
@@ -528,11 +617,22 @@ export async function testComposerAttach(page, ok, limits) {
   ok(
     "the files-and-folders row opens the window's one browser in attach mode and its checked rows — a file and a folder — become chips with absolute paths",
     browser.browserOpen && browser.attachTitle && browser.confirmWords === browser.wantConfirm &&
+      browser.rowStayedConnectedOnDblclick !== false &&
       browser.browserGone &&
       JSON.stringify(browser.names) === JSON.stringify(["one.md", "sub"]) &&
       JSON.stringify(browser.glyphs) === JSON.stringify(["#i-file", "#i-folder"]) &&
-      JSON.stringify(browser.paths) === JSON.stringify(browser.wantPaths),
+      JSON.stringify(browser.paths) === JSON.stringify(browser.wantPaths) &&
+      browser.edge?.stayedConnected === true &&
+      browser.edge?.enteredClipped === true &&
+      browser.edge?.checkStayedConnected === true &&
+      browser.edge?.finalPressed === "true",
     JSON.stringify(browser),
+  );
+  ok(
+    "a double click on a file's name in the attach browser leaves the file checked: the first press checks it and the double click does not take it back",
+    browser.nameDouble?.connected === true && browser.nameDouble.pressed === "true"
+      && JSON.stringify(browser.nameDouble.picked) === JSON.stringify([browser.nameDouble.want]),
+    JSON.stringify(browser.nameDouble ?? browser),
   );
 
   /* ⑩ 그림 행과 열린 파일 행. */

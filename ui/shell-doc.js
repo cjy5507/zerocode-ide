@@ -8136,6 +8136,14 @@ async function refreshArtifactCounts() {
   // Only a change repaints: the ledger beats often, the counts move rarely,
   // and a repaint of every card and row for an unchanged number is the cost
   // this window keeps out of its beats.
+  if (
+    next &&
+    artifactCounts &&
+    next.revision !== undefined &&
+    next.revision === artifactCounts.revision
+  ) {
+    return;
+  }
   if (JSON.stringify(next) === JSON.stringify(artifactCounts)) return;
   artifactCounts = next;
   scheduleAgentPaint(["cards", "board"]);
@@ -8155,6 +8163,18 @@ function artifactCountFor(field, value) {
   return table?.[value] ?? 0;
 }
 
+function formatCompactArtifactCount(count) {
+  if (count < 1000) return String(count);
+  const k = count / 1000;
+  return `${(k < 10 ? k.toFixed(1) : k.toFixed(0)).replace(/\.0$/, "")}k`;
+}
+
+function artifactChipWords(className, count) {
+  return className === "wt-artifacts"
+    ? formatCompactArtifactCount(count)
+    : t("artifacts.chip", "아티팩트 {{n}}", { n: count });
+}
+
 /* 「아티팩트 N」 칩 — 카드·인스펙터·워크트리 행이 같은 조립기로 짓는다. 누르면
  * 그 출처로 걸러진 아티팩트 뷰가 열린다; 묻지 않는다. */
 function artifactChipNode(className, field, value, label) {
@@ -8163,9 +8183,10 @@ function artifactChipNode(className, field, value, label) {
   const chip = document.createElement("button");
   chip.type = "button";
   chip.className = `artifact-chip ${className}`;
+  chip.dataset.count = String(count);
   chip.innerHTML = icon("archive");
   const words = document.createElement("span");
-  words.textContent = t("artifacts.chip", "아티팩트 {{n}}", { n: count });
+  words.textContent = artifactChipWords(className, count);
   chip.appendChild(words);
   chip.dataset.tip = t("artifacts.chipTip", "{{name}}의 아티팩트 {{n}}개 보기", { name: label, n: count });
   chip.setAttribute("aria-label", chip.dataset.tip);
@@ -8183,11 +8204,24 @@ function artifactChipNode(className, field, value, label) {
 function paintArtifactChipsInSidebar() {
   for (const row of document.querySelectorAll(".wt-row[data-worktree-path]")) {
     const path = row.dataset.worktreePath;
+    const count = artifactCountFor("worktree", path);
     const held = row.querySelector(".wt-artifacts");
-    const chip = artifactChipNode("wt-artifacts", "worktree", path, basename(path));
-    if (held && chip) held.replaceWith(chip);
-    else if (held) held.remove();
-    else if (chip) row.insertBefore(chip, row.querySelector(".wt-ports"));
+    if (count === 0) {
+      if (held) held.remove();
+      continue;
+    }
+    const label = basename(path);
+    if (held) {
+      if (held.dataset.count === String(count)) continue;
+      held.dataset.count = String(count);
+      const words = held.querySelector("span");
+      if (words) words.textContent = artifactChipWords("wt-artifacts", count);
+      held.dataset.tip = t("artifacts.chipTip", "{{name}}의 아티팩트 {{n}}개 보기", { name: label, n: count });
+      held.setAttribute("aria-label", held.dataset.tip);
+      continue;
+    }
+    const chip = artifactChipNode("wt-artifacts", "worktree", path, label);
+    if (chip) row.insertBefore(chip, row.querySelector(".wt-ports"));
   }
 }
 
