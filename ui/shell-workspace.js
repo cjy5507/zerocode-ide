@@ -10399,9 +10399,29 @@ async function lookForCheckoutsNobodyAskedFor() {
  *   Right  opens what is shut — the project or lane the checkout stands in, else its own sessions;
  *   Enter  opens the current checkout, the way a press on its row does. */
 worktreeList.dataset.treeKeys = "ArrowLeft ArrowRight Enter";
-worktreeList.addEventListener("dblclick", (event) => {
-  if (event.target.closest("button, a, input, .wt-row")) return;
+/* The project header the last first press in the list landed on, and when (nav-195 R3 #5). That press unfolds a
+ * resting project, whose header then leaves the resting line for the end of the projects at work (the line goes
+ * with the last one): in a list too short to scroll `foldWithScrollAnchor` cannot keep it under the hand, and the
+ * second press lands on whatever rose into its place. Any other first press in the list clears it. */
+let headerFirstPress = null;
+worktreeList.addEventListener("click", (event) => {
+  if (event.detail !== 1) return;
   const header = event.target.closest(".proj-row[data-project-path]");
+  headerFirstPress = header && !event.target.closest("button, a, input")
+    ? { path: header.dataset.projectPath, at: event.timeStamp } : null;
+}, true);
+// In the capture phase, so a row that rose into the header's place does not take the double click for itself.
+worktreeList.addEventListener("dblclick", (event) => {
+  // The double click belongs to the header its first press reached, wherever the second press landed. The page
+  // cannot read the system's double-click interval: two seconds is longer than a double click takes, and a press
+  // left over only counts when the double click's own first press fell outside the list.
+  const pressed = headerFirstPress;
+  headerFirstPress = null;
+  const first = pressed && event.timeStamp - pressed.at < 2000
+    ? worktreeList.querySelector(`.proj-row[data-project-path="${CSS.escape(pressed.path)}"]`) : null;
+  if (first && !first.contains(event.target)) event.stopPropagation();
+  else if (event.target.closest("button, a, input, .wt-row")) return;
+  const header = first ?? event.target.closest(".proj-row[data-project-path]");
   if (!header) return;
   const projectPath = header.dataset.projectPath;
   const project = projects.find((one) => one.path === projectPath);
@@ -10420,7 +10440,7 @@ worktreeList.addEventListener("dblclick", (event) => {
     void activateWorktree(primary);
   }
   void refreshWorktrees();
-});
+}, true);
 
 /* The head of the project or lane the checkout stands in, found by what the window knows rather than by the DOM:
  * a shut project builds no rows, so its checkouts are not there to be looked up. */
