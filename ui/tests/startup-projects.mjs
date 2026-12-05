@@ -174,7 +174,7 @@ export async function testStartupProjects(browser, origin, ok) {
     // first press unfolds it: it leaves the resting line for the end of the projects at work, and in a list too short
     // to scroll nothing holds it under the hand, so the second press lands on whatever rose into its place. The
     // double click still opens the pressed project's main worktree, and no other project's.
-    const pressResting = async (resting, pressed, hideMain) => {
+    const pressProject = async (resting, pressed, hideMain, beforeSecond) => {
       await page.mouse.move(page.viewportSize().width - 8, Math.round(page.viewportSize().height / 2));
       const setup = await page.evaluate(async ({ resting, hideMain }) => {
         const catalog = [
@@ -208,23 +208,30 @@ export async function testStartupProjects(browser, origin, ok) {
           scrolls: scroller.scrollHeight > scroller.clientHeight };
       }, { resting, hideMain });
       const header = `.proj-row[data-project-path="/press/${pressed}"]`;
+      const headerBox = await page.locator(header).boundingBox();
+      const folded = await page.locator(header).getAttribute("aria-expanded") === "false";
       const box = await page.locator(`${header} .proj-name`).boundingBox();
       const at = { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
       await page.mouse.move(at.x, at.y);
       await page.mouse.down({ clickCount: 1 });
       await page.mouse.up({ clickCount: 1 });
-      await page.waitForFunction((selector) => document.querySelector(selector)?.getAttribute("aria-expanded") === "true", header);
+      await page.waitForFunction(({ header, folded }) =>
+        document.querySelector(header)?.getAttribute("aria-expanded") === String(folded), { header, folded });
       await page.waitForTimeout(80);
-      const between = await page.evaluate(({ selector, at }) => {
+      const between = await page.evaluate(({ selector, headerBox, at }) => {
         const under = document.elementFromPoint(at.x, at.y);
+        const header = document.querySelector(selector);
+        const bounds = header.getBoundingClientRect();
         return {
-          moved: !document.querySelector(selector).contains(under),
+          stayed: bounds.x === headerBox.x && bounds.y === headerBox.y,
+          moved: !header.contains(under),
           under: under?.closest(".proj-row[data-project-path]")?.dataset.projectPath
             ?? under?.closest(".wt-row[data-worktree-path]")?.dataset.worktreePath
             ?? (under?.closest(".proj-resting") ? "resting line" : under?.className || under?.nodeName || null),
           lineLeft: Boolean(document.querySelector(".proj-resting")),
         };
-      }, { selector: header, at });
+      }, { selector: header, headerBox, at });
+      if (beforeSecond) await beforeSecond(at);
       await page.mouse.down({ clickCount: 2 });
       await page.mouse.up({ clickCount: 2 });
       await page.waitForTimeout(120);
@@ -238,19 +245,37 @@ export async function testStartupProjects(browser, origin, ok) {
         restingProjectsOpen = false;
         return { opened: state.selected, editor };
       });
-      const main = `/press/${pressed}`;
       return {
-        pass: setup.line === "true" && !setup.scrolls && between.moved
-          && after.opened.length > 0 && after.opened.every((path) => path === main) && !after.editor,
-        seen: JSON.stringify({ pressed: main, ...setup, ...between, ...after }),
+        moved: between.moved,
+        stayed: between.stayed,
+        openedOnly: (name) => setup.line === "true" && !setup.scrolls && !after.editor
+          && after.opened.length > 0 && after.opened.every((path) => path === `/press/${name}`),
+        seen: JSON.stringify({ pressed, ...setup, ...between, ...after }),
       };
     };
-    const ofThree = await pressResting(["rest-a", "rest-b", "rest-c"], "rest-c", true);
+    const ofThree = await pressProject(["rest-a", "rest-b", "rest-c"], "rest-c", true);
     ok("a resting project's header double-clicked where it stood opens its own main worktree, not the resting project that rose into its place",
-      ofThree.pass, ofThree.seen);
-    const alone = await pressResting(["rest-only"], "rest-only", false);
+      ofThree.moved && ofThree.openedOnly("rest-c"), ofThree.seen);
+    const alone = await pressProject(["rest-only"], "rest-only", false);
     ok("the only resting project's header double-clicked where it stood opens its main worktree while the resting line goes",
-      alone.pass, alone.seen);
+      alone.moved && alone.openedOnly("rest-only"), alone.seen);
+
+    const moveToRestA = () => page.hover('.proj-row[data-project-path="/press/rest-a"] .proj-name');
+    const stationary = await pressProject(["rest-a"], "busy", true, moveToRestA);
+    const moved = await pressProject(["rest-a", "rest-b", "rest-c"], "rest-c", true, moveToRestA);
+    ok("moving the pointer to another header opens that project, whether the first header stayed or moved",
+      stationary.stayed && stationary.openedOnly("rest-a") && moved.moved && moved.openedOnly("rest-a"),
+      `${stationary.seen}\n${moved.seen}`);
+
+    const fromOutside = await pressProject(["rest-a", "rest-b", "rest-c"], "rest-c", true, async (at) => {
+      const outside = { x: page.viewportSize().width - 8, y: Math.round(page.viewportSize().height / 2) };
+      const inList = await page.evaluate(({ x, y }) => worktreeList.contains(document.elementFromPoint(x, y)), outside);
+      if (inList) throw new Error("The new first click needs to land outside the worktree list");
+      await page.mouse.click(outside.x, outside.y);
+      await page.mouse.move(at.x, at.y);
+    });
+    ok("a double click that starts outside the list opens the project now under the pointer",
+      fromOutside.moved && fromOutside.openedOnly("rest-b"), fromOutside.seen);
 
     ok("startup project folding raises no browser errors", faults.length === 0, faults.join("\n"));
   } finally { await page.close(); }
