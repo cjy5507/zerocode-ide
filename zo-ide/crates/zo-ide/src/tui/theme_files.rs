@@ -334,7 +334,27 @@ fn build_theme(slug: &str, fields: &Map<String, Value>, notes: &mut Notes<'_>) -
         match key.as_str() {
             "base" => {}
             "ansi" => read_colours(&mut made, key, value, ansi_field, "colour slot", notes),
-            "colors" => read_colours(&mut made, key, value, role_field, "role", notes),
+            "colors" => {
+                let before_accent = made.accent;
+                read_colours(&mut made, key, value, role_field, "role", notes);
+                if made.accent != before_accent {
+                    if let Some(colours) = value.as_object() {
+                        let sets = |name: &str| {
+                            colours
+                                .get(name)
+                                .and_then(Value::as_str)
+                                .and_then(theme::parse_hex_color)
+                                .is_some()
+                        };
+                        if !sets("heading") {
+                            made.heading = None;
+                        }
+                        if !sets("model") {
+                            made.model = None;
+                        }
+                    }
+                }
+            }
             "syntax" => match value.as_str() {
                 Some(name) if theme::syntax_theme_for_name(name).is_some() => {
                     made.syntax = Some(name.to_owned());
@@ -685,7 +705,7 @@ mod tests {
             r##"{
                 "base": "dracula",
                 "ansi": { "green": "#69ff94" },
-                "colors": { "accent": "#ff79c6", "heading": "#ab52c8" }
+                "colors": { "accent": "#11aaee" }
             }"##,
         );
 
@@ -695,29 +715,51 @@ mod tests {
 
         let dracula = find_builtin("dracula").expect("dracula builtin");
         let custom = &themes[0];
-        // Unwritten colours still come from Dracula.
+        // Unwritten colours still come from Dracula, while `accent` overrides
+        // inherited base `heading` and `model` unless those are set explicitly.
         let mut expected = dracula.clone();
         expected.name = "my-dracula".to_owned();
         expected.label = "my-dracula".to_owned();
         expected.ansi[2] = Some((0x69, 0xff, 0x94));
-        expected.accent = Some((0xff, 0x79, 0xc6));
-        expected.heading = Some((0xab, 0x52, 0xc8));
+        expected.accent = Some((0x11, 0xaa, 0xee));
+        expected.heading = None;
+        expected.model = None;
         expected.syntax.clone_from(&custom.syntax);
         assert_eq!(custom, &expected);
         // Inline code is the base's own colour: a green slot written over it
         // does not move it — `colors.code` does.
         assert_eq!(custom.role_color(Role::Code), dracula.role_color(Role::Code));
         assert_eq!(custom.role_color(Role::Code), Some((0x50, 0xfa, 0x7b)));
-        assert_eq!(custom.role_color(Role::Heading), Some((0xab, 0x52, 0xc8)));
+        assert_eq!(custom.role_color(Role::Heading), Some((0x11, 0xaa, 0xee)));
+        assert_eq!(custom.role_color(Role::Model), Some((0x11, 0xaa, 0xee)));
         assert_eq!(custom.role_color(Role::Caret), dracula.role_color(Role::Caret));
         // … and so is its syntax theme, whatever the file is called.
         assert_eq!(custom.syntax_theme(), EmbeddedThemeName::Dracula);
 
+        // An explicit `heading` still wins over `accent`.
+        write_theme(
+            dir.path(),
+            "my-dracula-heading.json",
+            r##"{
+                "base": "dracula",
+                "colors": { "accent": "#11aaee", "heading": "#ab52c8" }
+            }"##,
+        );
+        let (themes_with_explicit, warnings) = load_from(dir.path());
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let explicit = themes_with_explicit
+            .iter()
+            .find(|theme| theme.name == "my-dracula-heading")
+            .expect("my-dracula-heading");
+        assert_eq!(explicit.role_color(Role::Heading), Some((0xab, 0x52, 0xc8)));
+        assert_eq!(explicit.role_color(Role::Model), Some((0x11, 0xaa, 0xee)));
+
         let mut catalog = Catalog::new();
         let (list, catalog_warnings) = catalog.names(Some(dir.path()));
         assert!(catalog_warnings.is_empty());
-        assert_eq!(list.len(), 32);
+        assert_eq!(list.len(), 33);
         assert_eq!(list[31], "my-dracula");
+        assert_eq!(list[32], "my-dracula-heading");
         assert_eq!(catalog.find("my-dracula").as_ref(), Some(custom));
     }
 
