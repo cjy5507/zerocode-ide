@@ -170,6 +170,88 @@ export async function testStartupProjects(browser, origin, ok) {
     ok("the double click on the chevron reaches the node the first click reached and opens the main worktree",
       restingDouble.sameTarget && restingDouble.opened === "/restart/busy", restingSeen);
 
+    // A resting project's own header, pressed twice where it stands with the resting line open (nav-195 R3 #5). The
+    // first press unfolds it: it leaves the resting line for the end of the projects at work, and in a list too short
+    // to scroll nothing holds it under the hand, so the second press lands on whatever rose into its place. The
+    // double click still opens the pressed project's main worktree, and no other project's.
+    const pressResting = async (resting, pressed, hideMain) => {
+      await page.mouse.move(page.viewportSize().width - 8, Math.round(page.viewportSize().height / 2));
+      const setup = await page.evaluate(async ({ resting, hideMain }) => {
+        const catalog = [
+          { name: "busy", path: "/press/busy", worktrees: [
+            { path: "/press/busy", branch: "main", is_main: true, is_folder: false, active: false },
+            { path: "/press/busy-wt", branch: "feat", is_main: false, is_folder: false, active: true },
+          ] },
+          ...resting.map((name) => ({ name, path: `/press/${name}`, worktrees: [
+            { path: `/press/${name}`, branch: "main", is_main: true, is_folder: false, active: false },
+          ] })),
+        ];
+        window.__ANSWER__.project_catalog = () => catalog;
+        const state = { selected: [], prior: window.__ANSWER__.set_active_worktree, hidMain: hideDefaultBranchWorkspaces };
+        window.__PRESS__ = state;
+        window.__ANSWER__.set_active_worktree = (args) => {
+          state.selected.push(args?.path);
+          for (const project of catalog) for (const wt of project.worktrees) wt.active = wt.path === args?.path;
+          return state.prior ? state.prior(args) : "main";
+        };
+        // With the main checkouts hidden an unfolded resting project draws no row under its header, so the header
+        // of the resting project above it lands exactly where it stood.
+        hideDefaultBranchWorkspaces = hideMain;
+        sidebarGroupBy = "repo";
+        startupProjectFoldsReady = true;
+        restingProjectsOpen = true;
+        closedProjects.clear(); handFoldedProjects.clear(); startupFoldProjects.clear();
+        for (const name of resting) closedProjects.add(`/press/${name}`);
+        await refreshWorktrees();
+        const scroller = worktreeList.closest(".sidebar-scroll");
+        return { line: document.querySelector(".proj-resting")?.getAttribute("aria-expanded") ?? null,
+          scrolls: scroller.scrollHeight > scroller.clientHeight };
+      }, { resting, hideMain });
+      const header = `.proj-row[data-project-path="/press/${pressed}"]`;
+      const box = await page.locator(`${header} .proj-name`).boundingBox();
+      const at = { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
+      await page.mouse.move(at.x, at.y);
+      await page.mouse.down({ clickCount: 1 });
+      await page.mouse.up({ clickCount: 1 });
+      await page.waitForFunction((selector) => document.querySelector(selector)?.getAttribute("aria-expanded") === "true", header);
+      await page.waitForTimeout(80);
+      const between = await page.evaluate(({ selector, at }) => {
+        const under = document.elementFromPoint(at.x, at.y);
+        return {
+          moved: !document.querySelector(selector).contains(under),
+          under: under?.closest(".proj-row[data-project-path]")?.dataset.projectPath
+            ?? under?.closest(".wt-row[data-worktree-path]")?.dataset.worktreePath
+            ?? (under?.closest(".proj-resting") ? "resting line" : under?.className || under?.nodeName || null),
+          lineLeft: Boolean(document.querySelector(".proj-resting")),
+        };
+      }, { selector: header, at });
+      await page.mouse.down({ clickCount: 2 });
+      await page.mouse.up({ clickCount: 2 });
+      await page.waitForTimeout(120);
+      const after = await page.evaluate(() => {
+        const state = window.__PRESS__;
+        const editor = !wtEditScrim.hidden;
+        if (editor) setWorktreeEditor(null);
+        if (state.prior) window.__ANSWER__.set_active_worktree = state.prior;
+        else delete window.__ANSWER__.set_active_worktree;
+        hideDefaultBranchWorkspaces = state.hidMain;
+        restingProjectsOpen = false;
+        return { opened: state.selected, editor };
+      });
+      const main = `/press/${pressed}`;
+      return {
+        pass: setup.line === "true" && !setup.scrolls && between.moved
+          && after.opened.length > 0 && after.opened.every((path) => path === main) && !after.editor,
+        seen: JSON.stringify({ pressed: main, ...setup, ...between, ...after }),
+      };
+    };
+    const ofThree = await pressResting(["rest-a", "rest-b", "rest-c"], "rest-c", true);
+    ok("a resting project's header double-clicked where it stood opens its own main worktree, not the resting project that rose into its place",
+      ofThree.pass, ofThree.seen);
+    const alone = await pressResting(["rest-only"], "rest-only", false);
+    ok("the only resting project's header double-clicked where it stood opens its main worktree while the resting line goes",
+      alone.pass, alone.seen);
+
     ok("startup project folding raises no browser errors", faults.length === 0, faults.join("\n"));
   } finally { await page.close(); }
 }
