@@ -6758,27 +6758,23 @@ function forwardTreeItemPress(node, row) {
   });
 }
 
-function restingProjectsRow(resting) {
+/* `standing` is the line already in the list, re-dressed rather than rebuilt: a new line would make the list's
+ * top nodes differ and every project be detached and put back on any fold (nav-195 review #5). */
+function restingProjectsRow(resting, standing = null) {
+  if (standing) {
+    dressRestingProjectsRow(standing, resting);
+    return standing;
+  }
   const fold = document.createElement("button");
   fold.type = "button";
   fold.className = "proj-resting";
-  fold.setAttribute("aria-expanded", String(restingProjectsOpen));
   const twist = document.createElement("span");
   twist.className = "twist";
-  twist.innerHTML = icon("chevron", restingProjectsOpen);
   const word = document.createElement("span");
   word.className = "proj-resting-word";
-  word.textContent = t("sidebar.restingProjects", "쉬는 프로젝트 {{count}}", { count: resting.length });
-  // The rail folds the words to the number; the line's name keeps them (t-84803).
-  word.dataset.count = String(resting.length);
   const names = document.createElement("span");
   names.className = "proj-resting-names";
-  names.textContent = resting.map((project) => project.name).join(" · ");
   fold.append(twist, word, names);
-  // Spoken apart: the gap between the count and the names is drawn, not
-  // written, and the line read whole ran them together (「…5newbcr」).
-  fold.setAttribute("aria-label", `${word.textContent} · ${names.textContent}`);
-  fold.dataset.tip = t("sidebar.restingProjectsTip", "에이전트가 없는 접힌 프로젝트입니다 — 누르면 펼칩니다");
   fold.addEventListener("click", (event) => {
     if (event.detail > 1) return;
     foldWithScrollAnchor(fold, () => {
@@ -6796,7 +6792,23 @@ function restingProjectsRow(resting) {
   forwardTreeItemPress(line, fold);
   // Its Enter is its own: the window's floor would hand it to the staged terminal.
   fold.dataset.keyboardOwner = "true";
+  dressRestingProjectsRow(line, resting);
   return line;
+}
+
+function dressRestingProjectsRow(line, resting) {
+  const fold = line.querySelector(".proj-resting");
+  const [twist, word, names] = fold.children;
+  fold.setAttribute("aria-expanded", String(restingProjectsOpen));
+  twist.innerHTML = icon("chevron", restingProjectsOpen);
+  word.textContent = t("sidebar.restingProjects", "쉬는 프로젝트 {{count}}", { count: resting.length });
+  // The rail folds the words to the number; the line's name keeps them (t-84803).
+  word.dataset.count = String(resting.length);
+  names.textContent = resting.map((project) => project.name).join(" · ");
+  // Spoken apart: the gap between the count and the names is drawn, not
+  // written, and the line read whole ran them together (「…5newbcr」).
+  fold.setAttribute("aria-label", `${word.textContent} · ${names.textContent}`);
+  fold.dataset.tip = t("sidebar.restingProjectsTip", "에이전트가 없는 접힌 프로젝트입니다 — 누르면 펼칩니다");
 }
 
 async function refreshWorktrees() {
@@ -7052,16 +7064,19 @@ async function refreshWorktrees() {
   const restingList = listed.filter((project) => resting.has(project.path));
   const working = listed.filter((project) => !resting.has(project.path));
   const existingProjects = new Map();
+  let existingResting = null;
   if (sidebarGroupBy === "repo") {
     for (const child of worktreeList.children) {
       if (child.classList?.contains("proj") && child.dataset.projectPath) {
         existingProjects.set(child.dataset.projectPath, child);
+      } else if (child.firstElementChild?.classList.contains("proj-resting")) {
+        existingResting = child;
       }
     }
   }
   const drawnProjects = [...working, ...(restingProjectsOpen ? restingList : [])];
   for (const [at, project] of (sidebarGroupBy === "repo" ? drawnProjects : []).entries()) {
-    if (at === working.length) nextNodes.push(restingProjectsRow(restingList));
+    if (at === working.length) nextNodes.push(restingProjectsRow(restingList, existingResting));
     const reusedNode = existingProjects.get(project.path);
     const projectNode = reusedNode ?? document.createElement("div");
     if (!reusedNode) {
@@ -7109,7 +7124,7 @@ async function refreshWorktrees() {
     }
     nextNodes.push(projectNode);
   }
-  if (restingList.length > 0 && !restingProjectsOpen) nextNodes.push(restingProjectsRow(restingList));
+  if (restingList.length > 0 && !restingProjectsOpen) nextNodes.push(restingProjectsRow(restingList, existingResting));
 
   const sameTopOrder =
     worktreeList.children.length === nextNodes.length

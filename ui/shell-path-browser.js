@@ -661,7 +661,10 @@ pbList.addEventListener("click", (event) => {
 pbList.addEventListener("dblclick", (event) => {
   const node = event.target.closest(".pb-row");
   if (!node || event.target.closest(".pb-check")) return;
-  activatePathBrowserRow(Number(node.dataset.index));
+  const index = Number(node.dataset.index);
+  // The first press already checked a file in attach mode; the double click must not take it back.
+  if (pathBrowser?.mode === "attach" && pathBrowser.rows[index] && !pathBrowser.rows[index].isDir) return;
+  activatePathBrowserRow(index);
 });
 
 pbPath.addEventListener("keydown", (event) => {

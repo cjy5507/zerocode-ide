@@ -1837,6 +1837,13 @@ kbd {
   color: var(--repo-badge);
 }
 
+/* A fold redraws the folder and the chevron. The press lands on their box, which stays, so the
+ * second press of a double click reaches the node the first one did (nav-195 review #5). */
+.proj-avatar > .icon,
+.project-twist > .icon {
+  pointer-events: none;
+}
+
 /* The repository's colour mark, beside its name.
  *
  * Orca's `RepoBadgeMark` measured: `block size-1.5 shrink-0` with the colour as
