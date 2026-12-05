@@ -2646,15 +2646,6 @@ where
         }
     }
 
-    /// Record a green-verified acceptance as a Dreamer candidate lesson.
-    ///
-    /// Called from both accept paths (reactive and plan-first) when a change is
-    /// accepted *and* the objective check ran green. Best-effort and silent: it
-    /// appends one candidate to `.zo/dream/` rooted at the session's stable
-    /// workspace ([`Self::trace_cwd`]), which a later between-sessions
-    /// [`crate::maybe_auto_dream`] pass may promote once the same project check
-    /// has been green-verified across enough distinct sessions. A turn is never
-    /// failed or slowed by a recording problem.
     /// Record what the project's own check command settled about this
     /// attempt — an OBJECTIVE verdict, the one kind the ledger had none of.
     ///
@@ -2691,22 +2682,6 @@ where
         .with_shape_label(::api::plan_shape_for_attempt(self.attempt()).unwrap_or_default())
         .with_attempt_key(self.attempt());
         let _ = crate::record_route_outcome(&cwd, &record);
-    }
-
-    fn record_verified_accept(&self, objective_ok: bool) {
-        if !objective_ok {
-            return;
-        }
-        let Some(check) = self
-            .deep_gate
-            .as_ref()
-            .and_then(|c| c.check_command.clone())
-        else {
-            return;
-        };
-        if let Some(cwd) = self.trace_cwd() {
-            let _ = crate::record_verified_check(&cwd, &self.session.session_id, Some(&check));
-        }
     }
 
     /// Drop-in streaming entry point for hosts: routes to the deep gate when one
@@ -3242,9 +3217,6 @@ where
 
             match decision {
                 DeepDecision::Accept | DeepDecision::GiveUp => {
-                    if decision == DeepDecision::Accept {
-                        self.record_verified_accept(objective_ok);
-                    }
                     // Retry-conversion evidence: only a turn that actually
                     // spent a retry carries signal. fired = the retry
                     // converted to Accept; failed = the budget went for
@@ -4093,9 +4065,6 @@ where
 
             match decision {
                 DeepDecision::Accept | DeepDecision::GiveUp => {
-                    if decision == DeepDecision::Accept {
-                        self.record_verified_accept(objective_ok);
-                    }
                     // Retry-conversion evidence: only a turn that actually
                     // spent a retry carries signal. fired = the retry
                     // converted to Accept; failed = the budget went for

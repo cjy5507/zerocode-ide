@@ -855,11 +855,9 @@ fn renders_help_from_shared_specs() {
     // +1 for the /deep deep-lane gate toggle.
     // +1 for the /auto reactive auto-verify toggle.
     // +1 for the /loop session-local scheduler command.
-    // +1 for the /dream between-sessions memory curation command.
     // +1 for the /dump transcript pager/editor escape hatch.
     // +1 for the /inbox TeamInbox viewer/report.
     // +1 for the /hunks attribution review modal.
-    assert!(help.contains("/dream"));
     assert!(help.contains("/dump [edit]"));
     // +1 for the /restart re-exec command (Control category).
     assert!(help.contains("/restart"));
@@ -869,10 +867,8 @@ fn renders_help_from_shared_specs() {
     // /summary folded into /status, and /sandbox into /permissions. +1 for
     // /providers, the register/edit/delete manager split out of /connect.
     assert!(help.contains("/providers"));
-    // +1 in 2026-08: /refine, the evidence-backed tuning report that seals
-    // the attest ledger, shadow routing, and the /improve pipeline.
-    assert!(help.contains("/refine"));
-    assert_eq!(slash_command_specs().len(), 160);
+    // -2 in 2026-12: removed unwired /dream and /refine stubs.
+    assert_eq!(slash_command_specs().len(), 158);
     assert!(resume_supported_slash_commands().len() >= 25);
 }
 

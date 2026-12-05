@@ -2140,7 +2140,7 @@ fn merge_entries_from_read_roots(
 }
 
 fn resolve_index_entry_path(root: &Path, entry: &MemoryEntry) -> Option<PathBuf> {
-    if !crate::memory::curation::is_safe_memory_slug(&entry.slug) {
+    if !crate::memory::store::is_safe_memory_slug(&entry.slug) {
         return None;
     }
     let expected = format!("{}.md", entry.slug);

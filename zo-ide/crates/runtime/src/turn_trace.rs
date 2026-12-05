@@ -16,13 +16,6 @@
 //! happened, how it ended, what it touched — not a full transcript: the
 //! transcript is the model's job, this is the *audit trail*.
 //!
-//! The Dreamer (`crate::memory::dreamer`) does not read it. It once did:
-//! [`read_all_digests`] maps every session's turn log into the curation
-//! brain's `TurnDigest`, and `TurnLogLessonSource` made a lesson of each tool
-//! that failed in two sessions — one sentence per tool name, which is how a
-//! tool behaves and not something to remember about a project. A pass leaves
-//! that reader alone now (`dream_at_cwd` says why).
-//!
 //! Following zo's pure-brain ↔ IO-seam convention, [`TurnRecord`] and
 //! [`TurnRecord::from_summary`] are pure and unit-tested; only [`append`] and
 //! [`read_session`] touch the filesystem.
@@ -36,7 +29,7 @@ use core_types::paths::ZO_DIR_NAME;
 use serde::{Deserialize, Serialize};
 
 use crate::conversation::TurnSummary;
-use crate::jsonl_log::{jsonl_files_newest_first, prune_jsonl_lines, read_jsonl_resumed};
+use crate::jsonl_log::{jsonl_files_newest_first, prune_jsonl_lines};
 use crate::session::ContentBlock;
 
 /// Directory under `.zo/` holding append-only per-session turn logs.
@@ -51,11 +44,6 @@ pub(crate) const MAX_TURN_LOG_LINES: usize = 20_000;
 const MAX_TURN_LOG_FILES: usize = 4;
 #[cfg(not(test))]
 const MAX_TURN_LOG_FILES: usize = 256;
-
-#[cfg(test)]
-const MAX_TURN_DIGESTS: usize = 8;
-#[cfg(not(test))]
-const MAX_TURN_DIGESTS: usize = 10_000;
 
 /// How a turn ended. Kept coarse on purpose: the trace records the *shape* of
 /// the outcome (did it finish, fail, or get cancelled), not error specifics —
@@ -556,30 +544,6 @@ pub fn record_terminal(
     append(cwd, &record).ok().map(|()| {
         crate::commit_ledger::confirm_persisted(session_id, persisted);
         record
-    })
-}
-
-/// Read every session's turn records under `<cwd>/.zo/turns/`, mapping each
-/// to the Dreamer's portable `TurnDigest`. Best-effort and lossy: an
-/// unreadable directory or a corrupt line is skipped, never fatal. A turn with
-/// no errored tools still yields a digest (with an empty `error_tools`), so the
-/// brain — not this IO seam — owns the "is there a lesson here?" decision.
-///
-/// This is the bridge that lets the Dreamer mine the externalized turn trace
-/// (recurring tool failures) alongside the deep-gate green-accept producer, so
-/// curation no longer depends on a single signal source. Each log is read only
-/// past where the last call stopped (`jsonl_log::read_jsonl_resumed`).
-#[must_use]
-pub fn read_all_digests(cwd: &Path) -> Vec<decision_core::dreamer::TurnDigest> {
-    // Same root as the writer (`log_path`): the caller-resolved `trace_cwd`.
-    let dir = crate::traces_base(cwd).join(ZO_DIR_NAME).join(TURNS_DIR);
-    read_jsonl_resumed(&dir, MAX_TURN_LOG_FILES, MAX_TURN_DIGESTS, |line| {
-        serde_json::from_str::<TurnRecord>(line).ok().map(|record| {
-            decision_core::dreamer::TurnDigest {
-                session_id: record.session_id,
-                error_tools: record.error_tools,
-            }
-        })
     })
 }
 

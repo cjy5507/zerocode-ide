@@ -2702,7 +2702,6 @@ impl Ui {
             .usage_known
             .then_some(self.ctx_tokens);
         let context_left = self.context_left();
-        let dream = crate::dream::last_pass_line();
         // A surface up for a while and then gone — a picker, a dialog, a
         // question, the composer's own suggestion list — is a popup: drawn
         // over the rows above the head, and given back when it closes, so
@@ -2776,7 +2775,6 @@ impl Ui {
             plan_mode: self.permission_mode == PermissionMode::ReadOnly,
             goal_status: goal::footer_status_from_snapshot(&self.goal, &self.autonomous),
             loop_status: (self.loops != "none").then_some(self.loops.as_str()),
-            dream: dream.as_deref(),
             width: self.painter.cols() as usize,
             max_rows: max_rows as usize,
             max_height: usize::from(self.painter.max_height()),
@@ -7468,7 +7466,6 @@ impl App {
             self.ui.usage,
             &session.handle.id,
             &session.handle.path,
-            crate::dream::session_end_line(),
         )
     }
 
@@ -7932,7 +7929,6 @@ impl App {
                         self.ui.usage,
                         &previous.handle.id,
                         &previous.handle.path,
-                        crate::dream::session_end_line(),
                     )
                 });
                 let agent_completion_pump = session.start_agent_completion_pump();
@@ -8121,7 +8117,6 @@ impl App {
                         self.ui.usage,
                         &previous.handle.id,
                         &previous.handle.path,
-                        crate::dream::session_end_line(),
                     );
                 }
                 // `PlainSession::open` registered the new process-global
@@ -12806,6 +12801,31 @@ mod tests {
         assert!(!guard.swallows(&KeyEvent::from(KeyCode::Esc), after));
     }
 
+    #[test]
+    fn real_operator_key_disarms_startup_escape_absorber() {
+        use super::{KeyCode, KeyEvent, KeyModifiers, OscReplyGuard};
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let mut guard = OscReplyGuard {
+            startup_esc_until: Some(now + Duration::from_secs(3)),
+            saw_startup_esc: false,
+            inside_osc: false,
+            saw_st_esc: false,
+            last_osc_at: None,
+            osc_bytes: 0,
+        };
+
+        assert!(!guard.swallows(&KeyEvent::from(KeyCode::Char('/')), now));
+        assert!(!guard.swallows(&KeyEvent::from(KeyCode::Esc), now));
+        assert!(guard.swallows(&KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT), now));
+        for ch in "10;rgb:f0f0/f0f0/f0f0".chars() {
+            assert!(guard.swallows(&KeyEvent::from(KeyCode::Char(ch)), now));
+        }
+        assert!(guard.swallows(&KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::ALT), now));
+        assert!(!guard.swallows(&KeyEvent::from(KeyCode::Char('a')), now));
+    }
+
     /// Crossterm parses `ESC ]` as `Alt+]` and `ESC \` as `Alt+\` when both
     /// bytes arrive in one read, and a second colour reply (`OSC 11`) follows
     /// immediately after `OSC 10`. Both replies must be swallowed and the
@@ -14621,7 +14641,6 @@ mod tests {
             plan_mode: false,
             goal_status: None,
             loop_status: None,
-            dream: None,
             width: 80,
             max_rows: 23,
             max_height: 23,

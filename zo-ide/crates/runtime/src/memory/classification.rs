@@ -1,4 +1,4 @@
-use decision_core::dreamer::LessonKind;
+use decision_core::memory::LessonKind;
 
 use super::model_tag::MemoryModelTag;
 

@@ -3539,7 +3539,7 @@ mod tests {
     #[test]
     fn lifted_turn_cost() {
         use std::time::Instant;
-        const FLOOR: [&str; 7] = ["", "", "╭─────╮", "│› Ask zo to do anything", "╰─────╯", "  dreamer: nothing new", "  ⏵⏵ Full Access"];
+        const FLOOR: [&str; 6] = ["", "", "╭─────╮", "│› Ask zo to do anything", "╰─────╯", "  ⏵⏵ Full Access"];
         let turn = |lift: bool| {
             let mut painter = Painter::new(Vec::new(), 201, 71, 0, true);
             let size = |painter: &mut Painter<Vec<u8>>, upper: usize, height: usize| {
@@ -3550,7 +3550,7 @@ mod tests {
                     painter.set_height(height);
                 }
             };
-            painter.set_height(7);
+            painter.set_height(6);
             painter.paint(&lines(FLOOR));
             painter.insert_history(&lines((0..12).map(|n| format!("an earlier row {n}"))));
             let _ = drain(&mut painter);
@@ -3587,7 +3587,7 @@ mod tests {
                     step(&mut painter, tail, &said);
                 }
             }
-            painter.set_height(7);
+            painter.set_height(6);
             painter.settle_on_the_floor();
             painter.paint(&lines(FLOOR));
             bytes += drain(&mut painter).len();

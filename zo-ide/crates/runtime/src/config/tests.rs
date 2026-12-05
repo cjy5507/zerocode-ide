@@ -95,7 +95,12 @@ fn a_settings_file_that_still_says_dream_lessons_loads() {
     fs::create_dir_all(&home).expect("home dir");
     let plain = ConfigLoader::new(&cwd, &home).load().expect("default config");
 
-    for left_over in [r#"{"dreamLessons":true}"#, r#"{"dreamLessons":"yes"}"#] {
+    for left_over in [
+        r#"{"dreamLessons":true}"#,
+        r#"{"dreamLessons":"yes"}"#,
+        r#"{"autoDreamEnabled":false,"autoImproveProposalsEnabled":true,"idleDreamDelaySecs":60}"#,
+        r#"{"autoDreamEnabled":"false","autoImproveProposalsEnabled":"yes"}"#,
+    ] {
         fs::write(home.join("settings.json"), left_over).expect("own settings");
         fs::write(cwd.join(".zo").join("settings.json"), left_over).expect("project settings");
         let loaded = ConfigLoader::new(&cwd, &home)

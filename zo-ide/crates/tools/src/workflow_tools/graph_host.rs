@@ -1,7 +1,7 @@
-//! Production adapters for graph identity and evidence-backed dreaming.
+//! Production adapters for workflow graph identity and execution scope.
 
 use runtime::PermissionMode;
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::ToolError;
@@ -99,73 +99,11 @@ fn authored_spec(spec: &Value) -> Value {
     }
 }
 
-pub(super) fn dream(
-    checks: &[String],
-    session: &str,
-    model: Option<&str>,
-    mode: Option<PermissionMode>,
-) -> Result<Value, String> {
-    if matches!(mode, None | Some(PermissionMode::ReadOnly)) {
-        return Err("dreaming needs write permission for project memory".to_string());
-    }
-    if session.trim().is_empty() || checks.is_empty() {
-        return Err("dreaming needs a source session and verified checks".to_string());
-    }
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let config = runtime::ConfigLoader::default_for(&cwd).load().map_err(|e| e.to_string())?;
-    if std::env::var("ZO_DREAM").ok().as_deref() == Some("0") || !config.dream_automation_enabled() {
-        return Ok(json!({"status":"disabled", "promoted":[]}));
-    }
-    dream_at(&cwd, checks, session, model)
-}
-
-fn dream_at(cwd: &std::path::Path, checks: &[String], session: &str, model: Option<&str>) -> Result<Value, String> {
-    // Check the entire batch before writing its first observation. Reusable
-    // memory follows the same credential rule as MemoryWrite and SkillDistill.
-    let fields: Vec<_> = checks.iter().map(|command| ("check", command.as_str())).collect();
-    crate::misc_tools::refuse_kept_credentials(&fields).map_err(|error| error.to_string())?;
-    for command in checks {
-        let observation = runtime::memory::verified_check_observation(session, Some(command))
-            .ok_or_else(|| "empty verification command".to_string())?;
-        runtime::memory::record_observation(cwd, &observation).map_err(|e| e.to_string())?;
-    }
-    let report = runtime::memory::dream_at_cwd(cwd, model).map_err(|e| e.to_string())?;
-    Ok(json!({
-        "status":"completed", "summary":report.summary_line(),
-        "promoted": report.applied.iter().map(|item| item.slug.as_str()).collect::<Vec<_>>(),
-        "skipped":report.plan.skipped,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
-    use core_types::MemoryRetriever;
-    use runtime::memory::MemoryStore;
-
-    struct MemoryEnv([(&'static str, Option<std::ffi::OsString>); 5]);
-
-    impl MemoryEnv {
-        fn at(root: &std::path::Path) -> Self {
-            let keys = ["HOME", "ZO_HOME", "ZO_CONFIG_HOME", "ZO_STATE_DIR", "ZEROCODE_SECOND_BRAIN"];
-            let previous = keys.map(|key| (key, std::env::var_os(key)));
-            for key in keys {
-                std::env::set_var(key, root);
-            }
-            Self(previous)
-        }
-    }
-
-    impl Drop for MemoryEnv {
-        fn drop(&mut self) {
-            for (key, value) in &self.0 {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
 
     #[test]
     fn graph_run_identity_is_explicit_or_stable_and_never_ambiguous() {
@@ -271,67 +209,5 @@ mod tests {
         assert_eq!(fingerprint(&first, &Value::Null).unwrap(), fingerprint(&second, &Value::Null).unwrap());
         assert_eq!(fingerprint(&clean, &Value::Null).unwrap(), fingerprint(&second, &Value::Null).unwrap());
         assert_ne!(fingerprint(&clean, &json!({"__zo_value":1})).unwrap(), fingerprint(&clean, &json!({"__zo_value":2})).unwrap());
-    }
-
-    #[test]
-    fn graph_dreaming_requires_write_permission_before_any_io() {
-        assert!(dream(&["cargo test".into()], "session", None, Some(PermissionMode::ReadOnly)).is_err());
-        assert!(dream(&["cargo test".into()], "session", None, None).is_err());
-    }
-
-    #[test]
-    fn graph_dreaming_promotes_independent_sessions_once_into_real_memory() {
-        let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home");
-        let workspace = root.path().join("workspace");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&workspace).unwrap();
-        let _env = MemoryEnv::at(&home);
-        let checks = vec!["cargo test -p acme".to_string()];
-
-        let first = dream_at(&workspace, &checks, "source-one", None).unwrap();
-        assert_eq!(first["promoted"], json!([]));
-        let replay = dream_at(&workspace, &checks, "source-one", None).unwrap();
-        assert_eq!(replay["promoted"], json!([]), "replays are not independent evidence");
-        let second = dream_at(&workspace, &checks, "source-two", None).unwrap();
-        let promoted = second["promoted"].as_array().unwrap();
-        assert_eq!(promoted.len(), 1);
-        let slug = promoted[0].as_str().unwrap();
-        let memory = runtime::memory::paths::memory_write_dir(&workspace, true);
-        assert!(memory.starts_with(&home));
-        let body = std::fs::read_to_string(memory.join(format!("{slug}.md"))).unwrap();
-        assert!(body.contains(&checks[0]));
-        assert_eq!(runtime::memory::classify_memory_body(&body).source, runtime::memory::MemorySource::Dreamer);
-        let index = std::fs::read_to_string(memory.join("MEMORY.md")).unwrap();
-        assert!(index.contains(&format!("]({slug}.md)")));
-
-        let retriever = runtime::memory::load_lexical_memory_retriever(&workspace, None).unwrap();
-        let hits = retriever.recall("cargo test acme verify", 3);
-        assert!(hits.iter().any(|hit| hit.entry.slug == slug), "the next session must recall the promoted lesson");
-
-        let third = dream_at(&workspace, &checks, "source-three", None).unwrap();
-        assert_eq!(third["promoted"], json!([]));
-        assert_eq!(runtime::memory::FsMemoryStore::local_at_cwd(&workspace).existing_slugs(), [slug]);
-        assert_eq!(std::fs::read_to_string(memory.join(format!("{slug}.md"))).unwrap(), body);
-    }
-
-    #[test]
-    fn graph_dreaming_refuses_credentials_before_writing_any_observation() {
-        let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home");
-        let workspace = root.path().join("workspace");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&workspace).unwrap();
-        let _env = MemoryEnv::at(&home);
-        let refused = dream_at(&workspace, &[
-            "cargo test -p acme".to_string(),
-            "password=fixture-pass-7731 cargo test".to_string(),
-        ], "source-one", None).unwrap_err();
-        assert!(refused.contains("credential value"));
-        assert!(!refused.contains("fixture-pass-7731"));
-        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
-        assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 0);
     }
 }

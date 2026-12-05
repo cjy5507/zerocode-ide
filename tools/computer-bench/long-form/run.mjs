@@ -81,7 +81,7 @@ const AGENTS = {
       HOME: join(options.out, "home"),
       ZO_CONFIG_HOME: join(options.out, "zo-home"), ZO_STATE_DIR: join(options.out, "zo-state"),
       ZO_SESSION_ROOT: join(options.out, "zo-sessions"), ZO_DISABLE_KEYCHAIN: "1", ZEROCODE_SECOND_BRAIN: "off",
-      ZO_DREAM: "0", ZO_AUTO_VERIFY: "0", ZO_PROFILE_DISABLE_HOOK_REPORTER: "1",
+      ZO_AUTO_VERIFY: "0", ZO_PROFILE_DISABLE_HOOK_REPORTER: "1",
       ZO_TURN_DEADLINE_SECS: String(options.capSeconds),
     }),
     // One line on stdin, then closed: zo's unattended run.

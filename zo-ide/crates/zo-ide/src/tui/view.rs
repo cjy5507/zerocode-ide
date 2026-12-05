@@ -1843,12 +1843,6 @@ pub fn footer(
     Line::new(spans).truncated(width)
 }
 
-/// Last completed Dreamer pass, kept as one secondary-chrome row above the
-/// ordinary turn footer. A narrow pane truncates the detail, never the layout.
-fn dreamer_footer(dream: &str, width: usize) -> Line {
-    Line::new(vec![Span::dim(format!("  {dream}"))]).truncated(width)
-}
-
 fn footer_theme_style(scopes: &[&str], fallback: Color) -> Style {
     let ground = super::ground::current();
     let color_level = ground.palette().map_or_else(
@@ -2018,8 +2012,6 @@ pub struct Frame<'a> {
     pub plan_mode: bool,
     pub goal_status: Option<crate::goal::GoalFooterStatus>,
     pub loop_status: Option<&'a str>,
-    /// Last completed Dreamer pass. `None` preserves the old footer height.
-    pub dream: Option<&'a str>,
     pub width: usize,
     /// 뷰포트가 쓸 수 있는 최대 높이 — 피커가 목록 창을 여기에 맞춘다. 팝업·질문처럼 화면
     /// 위를 덮는 것이 떠 있는 동안은 화면을 밀지 않고 쓸 수 있는 예산이라 화면보다 작다.
@@ -2324,9 +2316,6 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
         // row of their own while there are any, and so do agents running
         // behind an idle prompt.
         under.clear();
-        if let Some(dream) = frame.dream {
-            under.push(dreamer_footer(dream, frame.width));
-        }
         let passive = matches!(
             frame.hints.mode,
             super::footer_hints::HintMode::Empty | super::footer_hints::HintMode::Draft
@@ -2470,8 +2459,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        build, dreamer_footer, footer, footer_location, palette, selection_rows, shortcut_card,
-        Dialog, Frame, Picker, PickerRow, Status, StatusDetailsCapitalization,
+        build, footer, footer_location, palette, selection_rows, shortcut_card, Dialog, Frame,
+        Picker, PickerRow, Status, StatusDetailsCapitalization,
     };
     use crate::tui::ansi::{Line, Style};
     use crate::tui::composer::Composer;
@@ -2588,7 +2577,6 @@ mod tests {
             plan_mode: false,
             goal_status: None,
             loop_status: None,
-            dream: None,
             width: 60,
             max_rows: 39,
             max_height: 39,
@@ -3090,34 +3078,6 @@ mod tests {
             .find(|span| span.text == "safety fallback")
             .expect("note span");
         assert_eq!(note.style.fg, Some(crate::tui::palette::NOTICE_WARN));
-    }
-
-    #[test]
-    fn the_dreamer_turn_footer_is_one_dim_bounded_line() {
-        let dream = "dreamer: kept 2 lessons (now): gate-order, pty-lane-flush";
-        let line = dreamer_footer(dream, 44);
-        assert!(line.plain().starts_with("  dreamer: kept 2 lessons"));
-        assert!(line.width() <= 44, "footer must stay within the pane");
-        assert!(
-            line.spans.iter().all(|span| span.style.dim),
-            "the whole dreamer footer must remain secondary chrome"
-        );
-
-        let composer = Composer::new();
-        let mut frame = frame(&composer, None);
-        frame.dream = Some(dream);
-        let (rows, _) = build(&frame);
-        assert_eq!(
-            rows[rows.len() - 2].plain(),
-            dreamer_footer(dream, frame.width).plain()
-        );
-        assert!(
-            rows[rows.len() - 2]
-                .spans
-                .iter()
-                .all(|span| span.style.dim),
-            "the integrated row must keep the helper's dim style"
-        );
     }
 
     #[test]

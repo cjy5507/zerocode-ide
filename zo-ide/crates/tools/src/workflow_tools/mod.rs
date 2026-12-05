@@ -55,7 +55,7 @@ use engine::{AgentBackend, RunOptions};
 use spec::{ApplyPolicy, Isolation, NormalizedWorkflow, PhaseSource, WorkflowMode, WorkflowSpec};
 
 const WORKFLOW_DESCRIPTION: &str = "Run a declarative agent workflow and return a structured report. \
-Mode graph adds agent/check/branch/dream/end nodes with conditional edges, bounded cycles, durable checkpoints and cumulative budgets. Provide graph:{entry,max_steps,nodes}; agent nodes reference phases, check nodes use command/on_pass/on_fail, branch nodes use source/pointer/equals/on_match/on_miss, dream nodes lead to a completed end. A single agent receives the previous node output as {item}. A completed agent is not verification: use an explicit check before dreaming. Use runId for a new logical graph run or resumeFromRunId for the same spec/input; uncertain in-flight work is blocked for reconciliation, never silently retried. \
+Mode graph adds agent/check/branch/end nodes with conditional edges, bounded cycles, durable checkpoints and cumulative budgets. Provide graph:{entry,max_steps,nodes}; agent nodes reference phases, check nodes use command/on_pass/on_fail, branch nodes use source/pointer/equals/on_match/on_miss. A single agent receives the previous node output as {item}. Use runId for a new logical graph run or resumeFromRunId for the same spec/input; uncertain in-flight work is blocked for reconciliation, never silently retried. \
 Generalizes SpawnMultiAgent from a single flat fan-out into multi-phase fan-out → reduce → synthesize, with the intermediate results held in the engine rather than your context. \
 Input is either the spec directly, {\"spec\": <spec>, \"input\": <any>} where `input` is the workflow argument (substituted as {input}), or {\"preset\":\"cross_model_verified\", \"input\": <task>, \"coding_model\": <model>, \"review_model\": <different-model>, \"design_model\"?: <model>, \"repair_model\"?: <second-coding-model>, \"design\"?: true, \"verify_command\"?: <cmd>, \"max_rounds\"?: 3} for the built-in cross-model verification loop (`ZO_AGENT_MODEL` must be unset); add \"resumeFromRunId\" (a prior run's id) alongside `spec` or `preset` to resume the same request (legacy phases/pipeline also allow edited requests). \
 Spec: {name, description?, mode?, phases:[...], graph?, budget?, synthesize?, isolation?, apply?}. \
@@ -183,7 +183,7 @@ fn graph_schema() -> Value {
     let text = json!({"type":"string","minLength":1});
     json!({
         "type":"object", "additionalProperties":false,
-        "description":"Required for mode graph. Agent nodes reuse phases; a single agent receives the previous node output as {item}. Checks route by actual exit code; branches compare a JSON pointer in the latest named node output. Cycles stop at max_steps. Dream requires fresh passing checks and must lead directly to a completed end. Resume preserves budgets and refuses changed spec/input or uncertain in-flight work.",
+        "description":"Required for mode graph. Agent nodes reuse phases; a single agent receives the previous node output as {item}. Checks route by actual exit code; branches compare a JSON pointer in the latest named node output. Cycles stop at max_steps. Resume preserves budgets and refuses changed spec/input or uncertain in-flight work.",
         "required":["entry","max_steps","nodes"],
         "properties":{
             "entry":text,
@@ -192,7 +192,6 @@ fn graph_schema() -> Value {
                 node("agent",json!({"phase":text,"next":text,"on_error":text}), &["phase","next"]),
                 node("check",json!({"command":text,"on_pass":text,"on_fail":text}), &["command","on_pass","on_fail"]),
                 node("branch",json!({"source":text,"pointer":{"type":"string"},"equals":{},"on_match":text,"on_miss":text}), &["source","pointer","equals","on_match","on_miss"]),
-                node("dream",json!({"next":text}), &["next"]),
                 node("end",json!({"status":{"enum":["completed","failed"]}}), &["status"])
             ]}}
         }
@@ -402,9 +401,6 @@ pub(crate) fn run_workflow(
     let graph_fingerprint = if graph_store.is_some() {
         graph_host::fingerprint(&prepared.spec_value, &prepared.workflow_input)?
     } else { String::new() };
-    let dream = |checks: &[String], session: &str| {
-        graph_host::dream(checks, session, parent_model, parent_permission_mode)
-    };
     let file_cache = (validated.mode != WorkflowMode::Graph)
         .then(|| cache::FileCache::resolve(run_id.clone())).flatten();
     let semantic_cache = (validated.mode != WorkflowMode::Graph)
@@ -461,7 +457,7 @@ pub(crate) fn run_workflow(
             strict_accounting: input.get("__zo_scheduled").and_then(Value::as_bool) == Some(true),
             check: Some(&graph_check),
             store, fingerprint: &graph_fingerprint,
-            session_id: parent_session_id.unwrap_or_default(), dream: Some(&dream),
+            session_id: parent_session_id.unwrap_or_default(),
         });
     }
     let mut backend = LiveBackend {

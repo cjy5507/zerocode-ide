@@ -131,7 +131,6 @@ fn options(store: &MemoryStore) -> RunOptions<'_> {
         store,
         fingerprint: "same-spec-and-input",
         session_id: "original-session",
-        dream: None,
     });
     options
 }
@@ -141,9 +140,8 @@ fn repair_graph() -> Value {
         "name": "repair", "mode": "graph",
         "phases": [{"id": "fix", "prompt": "Repair this failure: {item}"}],
         "graph": {"entry": "check", "max_steps": 8, "nodes": [
-            {"kind": "check", "id": "check", "command": "cargo test", "on_pass": "dream", "on_fail": "fix"},
+            {"kind": "check", "id": "check", "command": "cargo test", "on_pass": "done", "on_fail": "fix"},
             {"kind": "agent", "id": "fix", "phase": "fix", "next": "check", "on_error": "failed"},
-            {"kind": "dream", "id": "dream", "next": "done"},
             {"kind": "end", "id": "done", "status": "completed"},
             {"kind": "end", "id": "failed", "status": "failed"}
         ]}
@@ -163,7 +161,7 @@ fn two_agents() -> Value {
 }
 
 #[test]
-fn red_check_repairs_reverifies_and_dreams_only_the_fresh_green() {
+fn red_check_repairs_and_reverifies_until_fresh_green() {
     let workflow = workflow(repair_graph());
     let store = MemoryStore::default();
     let mut backend = Backend::default();
@@ -173,14 +171,8 @@ fn red_check_repairs_reverifies_and_dreams_only_the_fresh_green() {
         checks.set(checks.get() + 1);
         i32::from(checks.get() == 1)
     };
-    let dreams = RefCell::new(Vec::new());
-    let dream = |commands: &[String], session: &str| {
-        dreams.borrow_mut().push((commands.to_vec(), session.to_string()));
-        Ok(json!({"promoted": 0, "observations": 1}))
-    };
     let mut opts = options(&store);
     opts.check = Some(&check);
-    opts.graph.as_mut().unwrap().dream = Some(&dream);
 
     let report = engine::run(&workflow, &Value::Null, &mut backend, &opts);
 
@@ -188,8 +180,7 @@ fn red_check_repairs_reverifies_and_dreams_only_the_fresh_green() {
     assert_eq!(checks.get(), 2);
     assert_eq!(backend.prompts.len(), 1);
     assert!(backend.prompts[0].contains("\"exit_code\":1"), "the failed check reaches repair");
-    assert_eq!(*dreams.borrow(), [(vec!["cargo test".to_string()], "original-session".to_string())]);
-    assert_eq!(report.graph.as_ref().unwrap()["steps"], 5);
+    assert_eq!(report.graph.as_ref().unwrap()["steps"], 4);
     assert_eq!(store.snapshot()["terminal"], "completed");
 }
 
@@ -217,12 +208,10 @@ fn a_graph_check_relays_its_diagnostic_receipt_into_the_repair_prompt() {
         }
     };
     let legacy = |_: &str| -> i32 { panic!("graph receipt checker takes precedence") };
-    let dream = |_: &[String], _: &str| Ok(json!({"promoted": 0}));
     let mut opts = options(&store);
     opts.check = Some(&legacy);
     let graph = opts.graph.as_mut().unwrap();
     graph.check = Some(&check);
-    graph.dream = Some(&dream);
 
     let report = engine::run(&workflow, &Value::Null, &mut backend, &opts);
 
@@ -378,9 +367,7 @@ fn uncertain_intent_and_changed_fingerprint_never_execute() {
         }
         store.save(&serde_json::to_value(checkpoint).unwrap()).unwrap();
         let check = |_: &str| -> i32 { panic!("uncertain work must not be checked again") };
-        let dream = |_: &[String], _: &str| -> Result<Value, String> { panic!("no new learning from an invalid resume") };
         opts.check = Some(&check);
-        opts.graph.as_mut().unwrap().dream = Some(&dream);
         let mut backend = Backend::default();
         let report = engine::run(&workflow, &Value::Null, &mut backend, &opts);
         assert_eq!(report.status, "blocked");
@@ -462,57 +449,14 @@ fn stopped_or_still_live_workers_never_retry_or_take_an_error_edge() {
 }
 
 #[test]
-fn dreaming_refuses_unverified_or_invalidated_checks() {
-    let graphs = [
-        json!({"entry":"dream", "max_steps":2, "nodes":[
-            {"kind":"dream", "id":"dream", "next":"done"},
-            {"kind":"end", "id":"done", "status":"completed"}
-        ]}),
-        json!({"entry":"check", "max_steps":4, "nodes":[
-            {"kind":"check", "id":"check", "command":"cargo test", "on_pass":"edit", "on_fail":"failed"},
-            {"kind":"agent", "id":"edit", "phase":"work", "next":"dream"},
-            {"kind":"dream", "id":"dream", "next":"done"},
-            {"kind":"end", "id":"done", "status":"completed"},
-            {"kind":"end", "id":"failed", "status":"failed"}
-        ]}),
-        json!({"entry":"red", "max_steps":4, "nodes":[
-            {"kind":"check", "id":"red", "command":"red", "on_pass":"green", "on_fail":"green"},
-            {"kind":"check", "id":"green", "command":"green", "on_pass":"dream", "on_fail":"failed"},
-            {"kind":"dream", "id":"dream", "next":"done"},
-            {"kind":"end", "id":"done", "status":"completed"},
-            {"kind":"end", "id":"failed", "status":"failed"}
-        ]}),
-    ];
-    for graph in graphs {
-        let workflow = workflow(json!({
-            "name":"learning-gate", "mode":"graph", "graph":graph,
-            "phases":[{"id":"work", "prompt":"Mutate workspace"}]
-        }));
-        let store = MemoryStore::default();
-        let mut backend = Backend::default();
-        let check = |command: &str| i32::from(command == "red");
-        let dream = |_: &[String], _: &str| -> Result<Value, String> { panic!("no verified current evidence") };
-        let mut opts = options(&store);
-        opts.check = Some(&check);
-        opts.graph.as_mut().unwrap().dream = Some(&dream);
-        let report = engine::run(&workflow, &Value::Null, &mut backend, &opts);
-        assert_eq!(report.status, "blocked");
-        assert!(report.notes.iter().any(|note| note.contains("dream requires")));
-    }
-}
-
-#[test]
-fn terminal_replay_does_not_repeat_verification_or_dreaming() {
+fn terminal_replay_does_not_repeat_verification() {
     let workflow = workflow(repair_graph());
     let store = MemoryStore::default();
     let mut backend = Backend::default();
     let checked = Cell::new(0);
-    let dreamed = Cell::new(0);
     let check = |_: &str| { checked.set(checked.get() + 1); 0 };
-    let dream = |_: &[String], _: &str| { dreamed.set(dreamed.get() + 1); Ok(json!({"promoted":0})) };
     let mut opts = options(&store);
     opts.check = Some(&check);
-    opts.graph.as_mut().unwrap().dream = Some(&dream);
     let first = engine::run(&workflow, &Value::Null, &mut backend, &opts);
     let replayed = engine::run(&workflow, &Value::Null, &mut backend, &opts);
     assert_eq!(first.status, "completed");
@@ -521,7 +465,6 @@ fn terminal_replay_does_not_repeat_verification_or_dreaming() {
     assert_eq!(replayed.graph.as_ref().unwrap()["verified"], true);
     assert_eq!(replayed.graph.as_ref().unwrap()["verification_scope"], "recorded_run");
     assert_eq!(checked.get(), 1);
-    assert_eq!(dreamed.get(), 1);
     assert!(backend.prompts.is_empty());
 }
 
@@ -563,41 +506,6 @@ fn missing_branch_data_blocks_instead_of_taking_the_miss_edge() {
 }
 
 #[test]
-fn a_nonterminal_resume_cannot_dream_from_an_earlier_process_green() {
-    let workflow = workflow(repair_graph());
-    let cancel = Arc::new(AtomicBool::new(false));
-    let store = MemoryStore::cancelling_after(1, &cancel);
-    let mut backend = Backend::default();
-    let checked = Cell::new(0);
-    let dreamed = Cell::new(0);
-    let check = |_: &str| {
-        checked.set(checked.get() + 1);
-        assert_eq!(checked.get(), 1, "a resumed graph must not repeat a completed check");
-        0
-    };
-    let dream = |_: &[String], _: &str| {
-        dreamed.set(dreamed.get() + 1);
-        Ok(json!({"promoted": 1}))
-    };
-    let mut opts = options(&store);
-    opts.cancel = Some(&cancel);
-    opts.check = Some(&check);
-    opts.graph.as_mut().unwrap().dream = Some(&dream);
-    let first = engine::run(&workflow, &Value::Null, &mut backend, &opts);
-    assert_eq!(first.status, "cancelled");
-    assert_eq!(store.snapshot()["cursor"], "dream");
-    assert_eq!(store.snapshot()["checks"]["cargo test"], true);
-
-    cancel.store(false, Ordering::Relaxed);
-    let resumed = engine::run(&workflow, &Value::Null, &mut backend, &opts);
-    assert_eq!(resumed.status, "blocked");
-    assert_eq!(resumed.graph.as_ref().unwrap()["verified"], false);
-    assert_eq!(dreamed.get(), 0, "stale evidence cannot write a learned lesson");
-    assert_eq!(checked.get(), 1);
-    assert!(backend.prompts.is_empty());
-}
-
-#[test]
 fn syntactically_valid_but_inconsistent_checkpoints_refuse_all_work() {
     let workflow = workflow(repair_graph());
     let cancel = Arc::new(AtomicBool::new(false));
@@ -615,7 +523,7 @@ fn syntactically_valid_but_inconsistent_checkpoints_refuse_all_work() {
         ("/terminal", json!("invented-success")),
         ("/cursor", json!("missing-node")),
         ("/usage/cost", json!(-0.1)),
-        ("/visits/0/node", json!("dream")),
+        ("/visits/0/node", json!("fix")),
         ("/visits/0/next", json!("failed")),
         ("/visits/0/step", json!(2)),
         ("/steps", json!(2)),
@@ -628,12 +536,8 @@ fn syntactically_valid_but_inconsistent_checkpoints_refuse_all_work() {
         };
         let mut backend = Backend::default();
         let no_check = |_: &str| -> i32 { panic!("invalid checkpoint ran a command") };
-        let no_dream = |_: &[String], _: &str| -> Result<Value, String> {
-            panic!("invalid checkpoint wrote memory")
-        };
         let mut opts = options(&store);
         opts.check = Some(&no_check);
-        opts.graph.as_mut().unwrap().dream = Some(&no_dream);
         let report = engine::run(&workflow, &Value::Null, &mut backend, &opts);
         assert_eq!(report.status, "blocked", "accepted mutation of {pointer}");
         assert!(backend.prompts.is_empty(), "accepted mutation of {pointer}");

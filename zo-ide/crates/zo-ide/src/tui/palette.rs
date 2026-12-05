@@ -879,6 +879,12 @@ impl OscReplyGuard {
             } else if matches!(key.code, KeyCode::Esc) {
                 self.saw_startup_esc = true;
                 return true;
+            } else {
+                // Once the operator starts interacting, disarm the startup
+                // split-ESC absorber so `Esc` (close menu / cancel / interrupt)
+                // is never eaten. Unsolicited `Alt+]` OSC replies remain guarded
+                // unconditionally above.
+                self.startup_esc_until = None;
             }
         }
         false

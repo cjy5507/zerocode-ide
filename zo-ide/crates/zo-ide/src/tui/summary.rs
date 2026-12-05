@@ -91,10 +91,6 @@ impl Counts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
     usage_line: Option<String>,
-    /// 이 세션이 남긴 기억 한 줄(`crate::dream::session_end_line`). 승격된 것이
-    /// 없으면 `None` 이고 줄은 아예 안 나간다 — 종료 요약은 사람이 창을 닫는
-    /// 순간에 지나가는 두 줄이라 할 말이 없으면 자리를 비운다.
-    dream_line: Option<String>,
     resume_hint: Option<String>,
 }
 
@@ -109,9 +105,6 @@ impl SessionSummary {
         let mut lines = Vec::new();
         if let Some(usage_line) = &self.usage_line {
             lines.push(usage_line.clone());
-        }
-        if let Some(dream_line) = &self.dream_line {
-            lines.push(dream_line.clone());
         }
         if let Some(command) = &self.resume_hint {
             let command = if color {
@@ -155,9 +148,6 @@ impl SessionSummary {
         if let Some(usage_line) = &self.usage_line {
             lines.push(Line::from_text(usage_line.clone()));
         }
-        if let Some(dream_line) = &self.dream_line {
-            lines.push(Line::from_text(dream_line.clone()));
-        }
         if let Some(command) = &self.resume_hint {
             lines.push(Line::new(vec![
                 Span::raw(RESUME_LEAD),
@@ -199,24 +189,20 @@ fn transcript_is_resumable(path: &Path) -> bool {
 
 /// 두 줄을 만든다. 둘 다 설 자리가 없으면 `None`.
 #[must_use]
-/// `dream_line` 은 호출자가 읽어 넘긴다([`crate::dream::session_end_line`]) —
-/// 이 함수는 순수하게 남아 시계도 전역 상태도 읽지 않는다.
 pub fn session_summary(
     usage: TokenUsage,
     session_id: &str,
     transcript: &Path,
-    dream_line: Option<String>,
 ) -> Option<SessionSummary> {
     let usage_line = usage_line(usage);
     let resume_hint = transcript_is_resumable(transcript)
         .then(|| format!("{RESUME_COMMAND} {session_id}"));
 
-    if usage_line.is_none() && dream_line.is_none() && resume_hint.is_none() {
+    if usage_line.is_none() && resume_hint.is_none() {
         return None;
     }
     Some(SessionSummary {
         usage_line,
-        dream_line,
         resume_hint,
     })
 }
@@ -245,7 +231,6 @@ mod tests {
             TokenUsage::default(),
             "01a03d06",
             &dir.path().join("missing.jsonl"),
-            None
         )
         .is_none());
     }
@@ -255,7 +240,7 @@ mod tests {
     #[test]
     fn an_empty_transcript_earns_no_resume_hint() {
         let (_dir, path) = transcript(b"");
-        assert!(session_summary(TokenUsage::default(), "01a03d06", &path, None).is_none());
+        assert!(session_summary(TokenUsage::default(), "01a03d06", &path).is_none());
     }
 
     /// codex `session_summary_includes_resume_hint_for_persisted_rollout`.
@@ -267,7 +252,7 @@ mod tests {
             output_tokens: 2,
             ..TokenUsage::default()
         };
-        let summary = session_summary(usage, "01a03d06", &path, None).expect("summary");
+        let summary = session_summary(usage, "01a03d06", &path).expect("summary");
         assert_eq!(
             summary.exit_lines(/*color*/ false),
             vec![
@@ -288,7 +273,7 @@ mod tests {
             cache_creation_input_tokens: 0,
             output_tokens_details: None,
         };
-        let summary = session_summary(usage, "x", &path, None).expect("summary");
+        let summary = session_summary(usage, "x", &path).expect("summary");
         assert_eq!(
             summary.exit_lines(/*color*/ false)[0],
             "Token usage: total=8,118 input=7,940 (+ 9,984 cached) output=178"
@@ -306,7 +291,7 @@ mod tests {
             cache_read_input_tokens: 1_000,
             output_tokens_details: None,
         };
-        let summary = session_summary(usage, "x", &path, None).expect("summary");
+        let summary = session_summary(usage, "x", &path).expect("summary");
         assert_eq!(
             summary.exit_lines(/*color*/ false)[0],
             "Token usage: total=510 input=500 (+ 1,000 cached) output=10"
@@ -317,7 +302,7 @@ mod tests {
     #[test]
     fn colour_wraps_only_the_command() {
         let (_dir, path) = transcript(b"{}\n");
-        let summary = session_summary(TokenUsage::default(), "01a03d06", &path, None).expect("summary");
+        let summary = session_summary(TokenUsage::default(), "01a03d06", &path).expect("summary");
         assert_eq!(
             summary.exit_lines(/*color*/ true),
             vec![
@@ -331,7 +316,7 @@ mod tests {
     #[test]
     fn the_history_lines_carry_the_same_words() {
         let (_dir, path) = transcript(b"{}\n");
-        let summary = session_summary(TokenUsage::default(), "01a03d06", &path, None).expect("summary");
+        let summary = session_summary(TokenUsage::default(), "01a03d06", &path).expect("summary");
         let lines = summary.history_lines();
         assert_eq!(lines.len(), 1);
         assert_eq!(

@@ -3,7 +3,6 @@
 
 pub mod crons;
 pub mod driver;
-pub(crate) mod dreaming;
 pub mod limits;
 pub mod loops;
 pub mod runner;

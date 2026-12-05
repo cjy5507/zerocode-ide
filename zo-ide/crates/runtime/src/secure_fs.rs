@@ -513,86 +513,16 @@ pub(crate) struct RetainedDir {
     fd: std::os::fd::OwnedFd,
 }
 
-/// A no-follow regular file retained so a later rename can verify identity.
+/// A no-follow regular file retained so its bytes can be read without path races.
 #[cfg(unix)]
 pub(crate) struct RetainedRegularFile {
     file: fs::File,
-    device: i128,
-    inode: i128,
 }
 
 #[cfg(unix)]
 impl RetainedDir {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
         open_root(path).map(|fd| Self { fd })
-    }
-
-    pub(crate) fn entry_names(&self) -> io::Result<Vec<OsString>> {
-        use std::os::unix::ffi::OsStringExt as _;
-
-        let entries = rustix::fs::Dir::read_from(&self.fd).map_err(io::Error::from)?;
-        entries
-            .map(|entry| {
-                entry
-                    .map(|entry| OsString::from_vec(entry.file_name().to_bytes().to_vec()))
-                    .map_err(io::Error::from)
-            })
-            .collect()
-    }
-
-    pub(crate) fn ensure_private_subdir(&self, relative: &Path) -> io::Result<Self> {
-        use rustix::fs::{Mode, fchmod, mkdirat};
-
-        validate_relative(relative, false)?;
-        let mode = Mode::from_raw_mode(0o700);
-        let mut dir = rustix::io::dup(&self.fd).map_err(io::Error::from)?;
-        for component in relative.components() {
-            let Component::Normal(name) = component else {
-                continue;
-            };
-            match mkdirat(&dir, name, mode) {
-                Ok(()) => {}
-                Err(error) if error == rustix::io::Errno::EXIST => {}
-                Err(error) => return Err(io::Error::from(error)),
-            }
-            let child = open_child_dir(&dir, name)?;
-            fchmod(&child, mode).map_err(io::Error::from)?;
-            dir = child;
-        }
-        Ok(Self { fd: dir })
-    }
-
-    /// Atomically create one new private child directory. Existing entries are
-    /// rejected rather than opened, so callers can retain ownership of a run
-    /// directory they later clean up.
-    pub(crate) fn create_private_subdir_new(&self, name: &Path) -> io::Result<()> {
-        use rustix::fs::{AtFlags, Mode, fchmod, mkdirat, unlinkat};
-
-        validate_relative(name, false)?;
-        let mut components = name.components();
-        let Some(Component::Normal(component)) = components.next() else {
-            return Err(invalid_path("secure state directory must name one child"));
-        };
-        if components.next().is_some() {
-            return Err(invalid_path("secure state directory must name one child"));
-        }
-        let mode = Mode::from_raw_mode(0o700);
-        mkdirat(&self.fd, component, mode).map_err(io::Error::from)?;
-        let cleanup = |error: io::Error| match unlinkat(&self.fd, component, AtFlags::REMOVEDIR) {
-            Ok(()) => Err(error),
-            Err(cleanup) => Err(io::Error::other(format!(
-                "{error}; secure new-directory cleanup also failed: {cleanup}"
-            ))),
-        };
-        let child = match open_child_dir(&self.fd, component) {
-            Ok(child) => child,
-            Err(error) => return cleanup(error),
-        };
-        if let Err(error) = fchmod(&child, mode).map_err(io::Error::from) {
-            drop(child);
-            return cleanup(error);
-        }
-        Ok(())
     }
 
     pub(crate) fn open_regular_file(
@@ -610,11 +540,9 @@ impl RetainedDir {
             Mode::empty(),
         )
         .map_err(io::Error::from)?;
-        let stat = validate_opened_regular_file(&parent, &file_name, &fd, None)?;
+        let _ = validate_opened_regular_file(&parent, &file_name, &fd, None)?;
         Ok(RetainedRegularFile {
             file: fs::File::from(fd),
-            device: i128::from(stat.st_dev),
-            inode: i128::from(stat.st_ino),
         })
     }
 
@@ -644,55 +572,6 @@ impl RetainedDir {
         fchmod(&fd, Mode::from_raw_mode(0o600)).map_err(io::Error::from)?;
         validate_opened_regular_file(&parent, &file_name, &fd, Some(owner))?;
         fs::File::from(fd).write_all(contents)
-    }
-
-    /// Append with durability guarantees: the appended data is fsynced before
-    /// returning, and the parent directory is synced because the append may
-    /// have created (or re-linked) the file entry.
-    pub(crate) fn append_owner_only_durable(
-        &self,
-        relative: &Path,
-        contents: &[u8],
-    ) -> io::Result<()> {
-        self.append_owner_only_durable_observed(relative, contents, &mut |_| {})
-    }
-
-    /// Seam for tests: `observe` receives, in order, `append_write`,
-    /// `file_synced`, and `parent_dir_synced` as each durability step completes.
-    pub(crate) fn append_owner_only_durable_observed(
-        &self,
-        relative: &Path,
-        contents: &[u8],
-        observe: &mut dyn FnMut(&'static str),
-    ) -> io::Result<()> {
-        use rustix::fs::{Mode, OFlags, fchmod, openat};
-
-        validate_relative(relative, false)?;
-        let (parent, file_name) = open_parent_and_name_from(&self.fd, relative)?;
-        let fd = openat(
-            &parent,
-            &file_name,
-            OFlags::WRONLY
-                | OFlags::APPEND
-                | OFlags::CREATE
-                | OFlags::NOFOLLOW
-                | OFlags::NONBLOCK
-                | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )
-        .map_err(io::Error::from)?;
-        let owner = current_euid_from_new_file(&parent)?;
-        validate_opened_regular_file(&parent, &file_name, &fd, Some(owner))?;
-        fchmod(&fd, Mode::from_raw_mode(0o600)).map_err(io::Error::from)?;
-        validate_opened_regular_file(&parent, &file_name, &fd, Some(owner))?;
-        let mut file = fs::File::from(fd);
-        file.write_all(contents)?;
-        observe("append_write");
-        file.sync_all()?;
-        observe("file_synced");
-        sync_directory(&parent)?;
-        observe("parent_dir_synced");
-        Ok(())
     }
 
     pub(crate) fn try_lock_owner_only(
@@ -802,65 +681,6 @@ impl RetainedDir {
             },
         }
     }
-
-    pub(crate) fn rename_file_no_replace(
-        &self,
-        source: &Path,
-        retained: &RetainedRegularFile,
-        destination: &Self,
-        destination_name: &Path,
-    ) -> io::Result<bool> {
-        use rustix::fs::{AtFlags, FileType, statat};
-
-        validate_relative(source, false)?;
-        validate_relative(destination_name, false)?;
-        let (source_parent, source_name) = open_parent_and_name_from(&self.fd, source)?;
-        let (destination_parent, destination_name) =
-            open_parent_and_name_from(&destination.fd, destination_name)?;
-        let source_stat = match statat(&source_parent, &source_name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => stat,
-            Err(error) if error == rustix::io::Errno::NOENT => return Ok(false),
-            Err(error) => return Err(io::Error::from(error)),
-        };
-        if FileType::from_raw_mode(source_stat.st_mode) != FileType::RegularFile
-            || source_stat.st_nlink != 1
-            || !retained.matches(&source_stat)
-        {
-            return Ok(false);
-        }
-        let source_stat = statat(&source_parent, &source_name, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(io::Error::from)?;
-        if source_stat.st_nlink != 1 || !retained.matches(&source_stat) {
-            return Ok(false);
-        }
-        match renameat_noreplace(
-            &source_parent,
-            &source_name,
-            &destination_parent,
-            &destination_name,
-        ) {
-            Ok(()) => {}
-            Err(error) if error.raw_os_error() == Some(rustix::io::Errno::EXIST.raw_os_error()) => {
-                return Ok(false);
-            }
-            Err(error) => return Err(error),
-        }
-        let destination_stat = statat(
-            &destination_parent,
-            &destination_name,
-            AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .map_err(io::Error::from)?;
-        if !retained.matches(&destination_stat) {
-            return Err(io::Error::other(
-                "secure state source changed while it was being renamed",
-            ));
-        }
-        retained.make_owner_only()?;
-        sync_directory(&source_parent)?;
-        sync_directory(&destination_parent)?;
-        Ok(true)
-    }
 }
 
 #[cfg(unix)]
@@ -870,71 +690,6 @@ impl RetainedRegularFile {
         self.file.read_to_string(&mut contents)?;
         Ok(contents)
     }
-
-    pub(crate) fn modified(&self) -> io::Result<std::time::SystemTime> {
-        self.file.metadata()?.modified()
-    }
-
-    fn matches(&self, stat: &rustix::fs::Stat) -> bool {
-        self.device == i128::from(stat.st_dev) && self.inode == i128::from(stat.st_ino)
-    }
-
-    fn make_owner_only(&self) -> io::Result<()> {
-        use rustix::fs::{Mode, fchmod, fstat};
-
-        let stat = fstat(&self.file).map_err(io::Error::from)?;
-        if stat.st_nlink != 1 || !self.matches(&stat) {
-            return Err(invalid_path(
-                "secure state target must remain a singly-linked regular file",
-            ));
-        }
-        fchmod(&self.file, Mode::from_raw_mode(0o600)).map_err(io::Error::from)?;
-        let stat = fstat(&self.file).map_err(io::Error::from)?;
-        if stat.st_nlink != 1 || !self.matches(&stat) {
-            return Err(invalid_path(
-                "secure state target must remain a singly-linked regular file",
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-fn renameat_noreplace(
-    old_dir: &std::os::fd::OwnedFd,
-    old_path: &std::ffi::OsStr,
-    new_dir: &std::os::fd::OwnedFd,
-    new_path: &std::ffi::OsStr,
-) -> io::Result<()> {
-    rustix::fs::renameat_with(
-        old_dir,
-        old_path,
-        new_dir,
-        new_path,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .map_err(io::Error::from)
-}
-
-#[cfg(all(
-    unix,
-    not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))
-))]
-fn renameat_noreplace(
-    old_dir: &std::os::fd::OwnedFd,
-    old_path: &std::ffi::OsStr,
-    new_dir: &std::os::fd::OwnedFd,
-    new_path: &std::ffi::OsStr,
-) -> io::Result<()> {
-    use rustix::fs::{AtFlags, linkat, unlinkat};
-
-    linkat(&old_dir, &old_path, &new_dir, &new_path, AtFlags::empty())
-        .map_err(io::Error::from)?;
-    if let Err(error) = unlinkat(&old_dir, &old_path, AtFlags::empty()) {
-        let _ = unlinkat(&new_dir, &new_path, AtFlags::empty());
-        return Err(io::Error::from(error));
-    }
-    Ok(())
 }
 
 /// An exclusive owner-only advisory lock. Its lock file is intentionally
@@ -2686,68 +2441,15 @@ mod tests {
             .open_regular_file(Path::new("entry.md"))
             .unwrap();
         assert_eq!(entry.read_to_string().unwrap(), "entry");
-        let archive = retained
-            .ensure_private_subdir(Path::new("archive"))
-            .unwrap();
-        assert!(retained
-            .rename_file_no_replace(
-                Path::new("entry.md"),
-                &entry,
-                &archive,
-                Path::new("entry.md"),
-            )
-            .unwrap());
         retained
             .write_atomic_owner_only_retained(Path::new("MEMORY.md"), b"retained")
             .unwrap();
 
         assert_eq!(
-            fs::read_to_string(original.join("archive/entry.md")).unwrap(),
-            "entry"
-        );
-        assert_eq!(
-            fs::metadata(original.join("archive")).unwrap().mode() & 0o777,
-            0o700
-        );
-        assert_eq!(
-            fs::metadata(original.join("archive/entry.md"))
-                .unwrap()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        assert_eq!(
             fs::metadata(original.join("MEMORY.md")).unwrap().mode() & 0o777,
             0o600
         );
         assert_eq!(fs::read_to_string(state.join("MEMORY.md")).unwrap(), "replacement");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn durable_append_orders_write_file_and_parent_directory_sync() {
-        let root = TestRoot::new();
-        let private = ensure_private_dir(root.path(), Path::new("private")).unwrap();
-        let retained = RetainedDir::open(&private).unwrap();
-        let mut events = Vec::new();
-
-        let mut observe = |event| events.push(event);
-        retained
-            .append_owner_only_durable_observed(
-                Path::new("events.jsonl"),
-                b"event\n",
-                &mut observe,
-            )
-            .unwrap();
-
-        assert_eq!(
-            events,
-            vec!["append_write", "file_synced", "parent_dir_synced"]
-        );
-        assert_eq!(
-            fs::read_to_string(private.join("events.jsonl")).unwrap(),
-            "event\n"
-        );
     }
 
     #[cfg(not(any(unix, windows)))]

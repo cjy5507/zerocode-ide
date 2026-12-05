@@ -331,10 +331,8 @@ pub use model_router::{
     REPOSITORY_PIN_NOT_APPLIED,
 };
 pub use memory::{
-    dream_at_cwd, load_lexical_memory_retriever, load_memory_retriever, maybe_auto_dream,
-    parse_memory_index, record_auto_dream_failure, record_observation,
-    record_verified_check, render_recalled_memory_section, DreamReport, Dreamer,
-    LexicalMemoryRetriever,
+    load_lexical_memory_retriever, load_memory_retriever, parse_memory_index,
+    render_recalled_memory_section, LexicalMemoryRetriever,
 };
 pub use memory::recall_seat::{RecallSeat, TurnProgress};
 pub use mcp_oauth::open_browser;
