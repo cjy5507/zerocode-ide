@@ -255,11 +255,11 @@ fn steering_pending(queue: &SteeringQueue) -> bool {
 /// model's sake, never against the person's words — they are what the model
 /// reads next. Checked on the same tick as a silent generation. Returns the
 /// time actually slept.
-async fn sleep_unless_steered(delay: Duration, steering: &SteeringQueue) -> Duration {
+async fn sleep_unless_steered(delay: Duration, steering: &SteeringQueue, notices: &super::WindowNotices) -> Duration {
     let started = std::time::Instant::now();
     loop {
         let slept = started.elapsed();
-        if slept >= delay || steering_pending(steering) {
+        if slept >= delay || steering_pending(steering) || notices.has_newer_than(None) {
             return slept.min(delay);
         }
         tokio::time::sleep(STEERING_INTERRUPT_POLL_INTERVAL.min(delay.saturating_sub(slept))).await;
@@ -322,7 +322,7 @@ async fn race_stream_against_steering<F>(
     stream: &mut F,
     probe_rx: &mut mpsc::Receiver<RenderBlock>,
     render_tx: &mpsc::Sender<RenderBlock>,
-    steering: &SteeringQueue,
+    pending: impl Fn() -> bool,
     abort: &std::sync::atomic::AtomicBool,
     interrupt_armed: bool,
     stamps: &mut crate::request_timings::StreamStamps,
@@ -398,7 +398,7 @@ where
         if interrupt_armed
             && !saw_tool_use
             && !abort.load(std::sync::atomic::Ordering::SeqCst)
-            && steering_pending(steering)
+            && pending()
         {
             return StreamRace::SteeringReissue {
                 open_text_block,
@@ -1443,7 +1443,9 @@ where
             }
             let undispatched_from = self.session.messages.len();
             self.absorb_wire_reminders_into_session(&wire_reminders);
-            if let Err(error) = self.ensure_request_context_budget(&[]) {
+            let notice = self.window_notices.snapshot();
+            let notice_text = notice.as_ref().map(|text| format!("[Window notice]\n{text}"));
+            if let Err(error) = self.ensure_request_context_budget(notice_text.as_slice()) {
                 self.clear_empty_retry_reminder(empty_retries);
                 self.record_turn_failed(iterations, &error);
                 // Always drop the reminder message the absorb may have appended
@@ -1459,7 +1461,12 @@ where
                 self.withdraw_undispatched_reminders(rollback_to);
                 return Err(StreamingTurnError::from(error));
             }
-            let request = self.assemble_request(Arc::from(Vec::new()), wrap_up_choice);
+            let mut request = self.assemble_request(Arc::from(Vec::new()), wrap_up_choice);
+            let notice_message = notice_text.map(|text| ConversationMessage::user_text(text)
+                .with_origin(core_types::session::MessageOrigin::Notice));
+            if let Some(message) = &notice_message {
+                Arc::make_mut(&mut request.messages).push(message.clone());
+            }
             self.note_request_pictures();
             // The compaction/resume status reminder has now ridden this request;
             // drop it so it does not re-instruct `session_recall` on every later
@@ -1598,7 +1605,7 @@ where
                         &mut stream_fut,
                         &mut probe_rx,
                         &render_tx,
-                        &self.steering,
+                        || steering_pending(&self.steering) || self.window_notices.has_newer_than(notice.as_ref()),
                         self.hook_abort_signal.flag(),
                         !steering_reissued,
                         &mut stream_stamps,
@@ -2033,6 +2040,13 @@ where
                     events
                 };
 
+            if let (Some(sent), Some(message)) = (&notice, notice_message) {
+                self.session.push_message(message).map_err(|e| StreamingTurnError::runtime(e.to_string()))?;
+                self.window_notices.acknowledge(sent);
+                let _ = render_tx.send(RenderBlock::System {
+                    id: id_gen.next(), level: SystemLevel::Info, text: format!("Window notice: {sent}"),
+                }).await;
+            }
             let __ba_t = std::time::Instant::now();
             // The category a refusal names rides as its own event; read it
             // before the build consumes the events (t-6747).
@@ -2481,6 +2495,10 @@ where
                     &mut truncation_continuations,
                 );
                 if steers.is_empty() && !truncated {
+                    if self.window_notices.has_newer_than(None) {
+                        steering_reissued = false;
+                        continue;
+                    }
                     // Only check a natural end, after steering and truncation.
                     if let Some(issue) = super::turn_end_gate::take_turn_end_gate_issue(
                         &final_visible_text,
@@ -2681,29 +2699,30 @@ where
                                     }),
                                 )
                                 .await;
-                            if !sync_request.person_only
-                                && perm_hook.permission_override()
-                                    == Some(crate::permissions::PermissionOverride::Allow)
+                            let hook_decision = perm_hook.permission_override();
+                            let resolved = if perm_hook.is_denied() || perm_hook.is_failed() || perm_hook.is_cancelled()
+                                || hook_decision == Some(crate::permissions::PermissionOverride::Deny)
                             {
-                                PermissionOutcome::Allow
-                            } else if perm_hook.is_denied()
-                                || perm_hook.permission_override()
-                                    == Some(crate::permissions::PermissionOverride::Deny)
+                                Some(PermissionOutcome::Deny {
+                                    reason: perm_hook.denial_reason().or_else(|| perm_hook.messages().last().map(String::as_str))
+                                        .unwrap_or("PermissionRequest hook did not approve the call").to_owned(),
+                                })
+                            } else if !sync_request.person_only
+                                && permission_context.override_decision() != Some(crate::permissions::PermissionOverride::Ask)
+                                && hook_decision == Some(crate::permissions::PermissionOverride::Allow)
                             {
-                                PermissionOutcome::Deny {
-                                    reason: perm_hook
-                                        .permission_reason()
-                                        .or_else(|| perm_hook.denial_reason())
-                                        .or_else(|| perm_hook.messages().first().map(String::as_str))
-                                        .map_or_else(
-                                            || {
-                                                format!(
-                                                    "PermissionRequest hook denied tool '{tool_label}'"
-                                                )
-                                            },
-                                            ToOwned::to_owned,
-                                        ),
-                                }
+                                let context = PermissionContext::new(hook_decision, perm_hook.permission_reason().map(str::to_owned));
+                                let mut capture = CapturePrompter::new(PermissionPromptDecision::Allow);
+                                let outcome = crate::kill_guard::for_one_command(kill_judgment.clone(), || {
+                                    self.permission_policy.authorize_with_context(tool_name, &effective_input, &context, Some(&mut capture))
+                                });
+                                // An ask from the policy still goes to the original prompt.
+                                capture.take().is_none().then_some(outcome)
+                            } else {
+                                None
+                            };
+                            if let Some(outcome) = resolved {
+                                outcome
                             } else {
                                 self.run_lifecycle_hook_async(
                                     HookEvent::Notification,
@@ -2985,7 +3004,7 @@ where
                                 let execution_input = if let Some((delay, input)) =
                                     sleep_tool_execution_input(&p.tool_name, &p.effective_input)
                                 {
-                                    let slept = sleep_unless_steered(delay, &self.steering).await;
+                                    let slept = sleep_unless_steered(delay, &self.steering, &self.window_notices).await;
                                     Cow::Owned(if slept < delay {
                                         sleep_tool_cut_short(&input, slept)
                                     } else {
@@ -3549,7 +3568,7 @@ where
         let reviewed = (!is_error && self.reviews_edits_of(&told_name)).then(|| output.clone());
         // So does the text guard, for a block a file read, a web tool, the
         // window's browser or an MCP tool handed back (t-6348).
-        let text_asked = self.text_guard_ask(&p.tool_use_id, &told_name, &output, is_error);
+        let mut text_asked = self.text_guard_ask(&p.tool_use_id, &told_name, &output, is_error);
         if options.notify_slow {
             crate::notifications::notify_if_slow(
                 &p.tool_name,
@@ -3585,6 +3604,7 @@ where
         if post_hook_is_error {
             is_error = true;
         } else if let Some(updated) = post_hook_result.updated_output() {
+            text_asked = self.text_guard_ask(&p.tool_use_id, &told_name, updated, is_error);
             output = updated.to_string();
         }
 
@@ -3660,6 +3680,8 @@ where
         output = self
             .guarded_result(&p.tool_use_id, &told_name, text_asked, output, is_error)
             .await;
+
+        post_hook_result.label_replacement(&mut output, is_error);
 
         // Drain images the tool staged. The real live dispatcher shares the
         // image sink through cloned contexts, so this remains correct whether

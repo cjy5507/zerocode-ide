@@ -277,7 +277,7 @@ impl Default for RuntimeFeatureConfig {
 ///   list of literal tool names (`"Bash"`, `"Edit|Write"`).
 /// * `Regex` — anything else is a regular expression over the tool name
 ///   (`"mcp__.*"`, `"^Notebook"`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize)]
 pub enum HookMatcher {
     #[default]
     Any,

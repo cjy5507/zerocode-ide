@@ -943,6 +943,42 @@ mod tests {
     }
 
     #[test]
+    fn hook_review_subagent_command_receives_configured_environment() {
+        struct Silent;
+        impl runtime::ApiClient for Silent {
+            fn stream(
+                &mut self,
+                _: runtime::ApiRequest,
+            ) -> Result<Vec<runtime::AssistantEvent>, runtime::RuntimeError> {
+                Ok(vec![runtime::AssistantEvent::MessageStop])
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let command = if cfg!(windows) {
+            "echo %HOOK_FIXTURE%>observed.txt"
+        } else {
+            "echo \"$HOOK_FIXTURE\" > observed.txt"
+        };
+        let mut job = job_with_parent_session(None);
+        job.hook_config = runtime::RuntimeHookConfig::default()
+            .with_subagent_lifecycle(vec![command.into()], vec![])
+            .with_env([("HOOK_FIXTURE".to_string(), "child fixture".to_string())].into());
+        let mut child = build_agent_runtime_on(&job, |_, _, _| Ok(Silent)).expect("child runtime");
+        child.set_workspace_cwd(dir.path().to_path_buf());
+        child.configure_subagent_hooks("fixture", "Explore");
+        child.fire_lifecycle_hook(
+            runtime::HookEvent::SubagentStart,
+            &json!({"agent_type":"Explore"}),
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("observed.txt"))
+                .unwrap()
+                .trim(),
+            "child fixture"
+        );
+    }
+
+    #[test]
     fn inspection_tool_search_script_drops_three_hunts_to_zero() {
         // Scripted release-readiness probe: if the advertised shell is absent,
         // repeat the three real incident searches; otherwise inspect directly.

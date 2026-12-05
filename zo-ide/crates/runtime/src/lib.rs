@@ -173,7 +173,7 @@ pub use config::{
     write_local_settings_for_a_tool, local_settings_record_stamp, LocalSettingsWrite, LOCAL_RECORD_FILE,
     RECORDED_LOCAL_FILES,
 };
-pub use conversation::{adjustable_mode_skip, is_fan_out_tool, ModelSwitch, SteeringObserver, SteeringQueue, SwitchObserver};
+pub use conversation::{adjustable_mode_skip, is_fan_out_tool, ModelSwitch, SteeringObserver, SteeringQueue, SwitchObserver, WindowNotices};
 pub use conversation::{
     step_questions, step_request, step_state, EffortStep,
     RungMove, StepAsk, StepAskContext, StepBatch, StepDecision, StepEffortConfig,

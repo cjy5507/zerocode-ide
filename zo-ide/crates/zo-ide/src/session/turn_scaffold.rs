@@ -43,7 +43,7 @@ const RENDER_CHANNEL_CAPACITY: usize = 64;
 const PERMISSION_QUEUE_CAPACITY: usize = 4;
 
 /// 도는 턴 하나에 붙어 있는 배선 전부.
-pub(crate) struct TurnScaffold {
+pub(crate) struct TurnScaffold<'channel> {
     /// 이번 턴의 블록 id 발급기. 프런트가 제 손으로 만드는 블록
     /// (유저 메시지 셀)도 같은 발급기에서 번호를 받아야 한다.
     pub(crate) ids: BlockIdGen,
@@ -52,7 +52,7 @@ pub(crate) struct TurnScaffold {
     /// 사람이 끊었는가. 턴 결과 판정([`Self::finish`])이 이 값을 읽는다.
     cancel: Arc<AtomicBool>,
     /// 열려 있으면 IDE 이벤트 채널. 맨 터미널에서는 `None` 이다.
-    pub(crate) ide: Option<&'static EventsChannel>,
+    pub(crate) ide: Option<&'channel EventsChannel>,
     /// 턴 중 스티어 큐. 런타임이 없으면 `None`.
     steer: Option<SteeringQueue>,
     /// 도는 도구를 끊는 신호. `abort`·`cancel` 은 깃발이라 도구 디스패치의
@@ -71,9 +71,8 @@ pub(crate) struct TurnScaffold {
     /// has no turn to steer (t-75726). [`Self::finish`] puts it back, so it
     /// opens the next turn instead of being lost.
     held_notice: Option<String>,
-    /// Window notices pushed onto `steer` mid-turn. Reclaimed in [`Self::finish`]
-    /// if the turn ended before `drain_steering()` consumed them.
-    steered_notices: Vec<String>,
+    /// Shares the runtime's receipt for the latest mid-turn window notice.
+    notices: Option<runtime::WindowNotices>,
 }
 
 /// `run_turn` 에 넘길 재료 한 벌. 한 턴에 한 번만 존재한다 — 소유로 넘겨야
@@ -86,7 +85,7 @@ pub(crate) struct TurnLaunch {
     cancel: Arc<AtomicBool>,
 }
 
-impl TurnScaffold {
+impl TurnScaffold<'_> {
     /// 배선을 세운다. 돌려주는 수신기가 이번 턴의 렌더 블록 전부를 나른다.
     ///
     /// IDE 채널이 열려 있으면 여기서 `turn{phase:"start"}` 가 나간다 — 창은
@@ -134,7 +133,7 @@ impl TurnScaffold {
                 cancel,
             }),
             held_notice: None,
-            steered_notices: Vec::new(),
+            notices: session.runtime.try_runtime().map(runtime::ConversationRuntime::window_notices),
         };
         (scaffold, block_rx)
     }
@@ -187,24 +186,13 @@ impl TurnScaffold {
         self.held_notice = Some(text);
     }
 
-    /// Push a window notice into the running turn's steering queue while
-    /// tracking it so any unconsumed notice is reclaimed when the turn ends.
-    /// When no steering queue exists, hold it for the next turn instead.
+    /// Offer a window notice to the current request, or hold it for the next turn.
     pub(crate) fn steer_notice(&mut self, text: String) {
-        let Some(queue) = self.steer.as_ref() else {
+        if let Some(notices) = &self.notices {
+            notices.offer(text);
+        } else {
             self.hold_notice(text);
-            return;
-        };
-        let mut queue = queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for previous in self.steered_notices.drain(..) {
-            if let Some(pos) = queue.iter().rposition(|queued| *queued == previous) {
-                queue.remove(pos);
-            }
         }
-        queue.push(text.clone());
-        self.steered_notices.push(text);
     }
 
     /// 사람이 턴 중에 넣은 줄을 스티어 큐에 넣는다. 줄이 큐에 들어갔으면 참 —
@@ -260,12 +248,8 @@ impl TurnScaffold {
     /// `/compact` 가 같은 판정을 지난다 — 결과의 모양만 다르다.
     pub(crate) fn finish<T>(mut self, outcome: &Result<T, String>) {
         self.pump.abort();
-        let unconsumed = reclaim_unconsumed_notice(self.steer.as_ref(), &mut self.steered_notices);
-        if !self.cancelled() && self.held_notice.is_none() {
-            if let Some(text) = unconsumed {
-                self.held_notice = Some(text);
-            }
-        }
+        let unread = self.notices.as_ref().and_then(runtime::WindowNotices::take_unread);
+        self.held_notice = self.held_notice.or(unread);
         if let (Some(text), Some(channel)) = (self.held_notice.take(), self.ide) {
             channel.restore_notice(text);
         }
@@ -396,38 +380,17 @@ const fn is_prompt(block: &RenderBlock) -> bool {
     )
 }
 
-fn reclaim_unconsumed_notice(
-    steer: Option<&SteeringQueue>,
-    tracked: &mut Vec<String>,
-) -> Option<String> {
-    let entries = std::mem::take(tracked);
-    if entries.is_empty() {
-        return None;
-    }
-    let queue = steer?;
-    let mut queue = queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut reclaimed = None;
-    for entry in entries {
-        if let Some(pos) = queue.iter().rposition(|queued| *queued == entry) {
-            reclaimed = Some(queue.remove(pos));
-        }
-    }
-    reclaimed
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{reclaim_unconsumed_notice, TurnScaffold};
+    use super::TurnScaffold;
     use runtime::message_stream::BlockIdGen;
     use runtime::permission::ChannelPrompter;
     use runtime::{HookAbortSignal, SteeringQueue, ToolCancelSignal};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use tokio::sync::mpsc;
 
-    fn test_scaffold(steer: Option<SteeringQueue>) -> TurnScaffold {
+    fn test_scaffold<'channel>(steer: Option<SteeringQueue>) -> TurnScaffold<'channel> {
         let (_prompter, rx) = ChannelPrompter::new(1);
         let (block_tx, _block_rx) = mpsc::channel(1);
         let pump = tokio::spawn(crate::session::permission_bridge::run_permission_pump(
@@ -440,6 +403,7 @@ mod tests {
             abort: HookAbortSignal::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             ide: None,
+            notices: steer.as_ref().map(|_| runtime::WindowNotices::default()),
             steer,
             tool_cancel: ToolCancelSignal::default(),
             send_words: crate::session::task_continuity::SendWords::default(),
@@ -447,58 +411,62 @@ mod tests {
             pump,
             launch: None,
             held_notice: None,
-            steered_notices: Vec::new(),
+
         }
     }
 
     #[tokio::test]
-    async fn steer_notice_reclaims_unconsumed_notice_from_queue_on_turn_end() {
-        let queue = SteeringQueue::default();
-        let mut scaffold = test_scaffold(Some(Arc::clone(&queue)));
-        scaffold.steer_notice("unread mail".to_string());
+    async fn notices_coalesce_and_a_scaffold_without_a_runtime_holds_the_latest() {
+        let mut scaffold = test_scaffold(Some(SteeringQueue::default()));
+        scaffold.steer_notice("one".into());
+        scaffold.steer_notice("two".into());
         assert_eq!(
-            queue.lock().expect("lock").as_slice(),
-            ["unread mail".to_string()]
+            scaffold.notices.as_ref().unwrap().take_unread().as_deref(),
+            Some("two")
         );
-
-        let reclaimed = reclaim_unconsumed_notice(scaffold.steer.as_ref(), &mut scaffold.steered_notices);
-        assert_eq!(reclaimed.as_deref(), Some("unread mail"));
-        assert!(queue.lock().expect("lock").is_empty());
-        scaffold.pump.abort();
+        scaffold.finish(&Ok(()));
+        let mut scaffold = test_scaffold(None);
+        scaffold.steer_notice("held".into());
+        assert_eq!(scaffold.held_notice.as_deref(), Some("held"));
+        scaffold.finish(&Ok(()));
     }
 
     #[tokio::test]
-    async fn steer_notice_does_not_restore_notice_already_drained_by_turn() {
+    async fn hook_review_cancel_restores_unread_notice_to_channel() {
+        use crate::ide::events::{Command, EventsChannel, EventsConfig};
+        let channel = EventsChannel::bind(&EventsConfig {
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            session_id: "fixture".into(),
+            addr_file: None,
+            discovery_file: None,
+        })
+        .await
+        .expect("fixture channel");
         let queue = SteeringQueue::default();
-        let mut scaffold = test_scaffold(Some(Arc::clone(&queue)));
-        scaffold.steer_notice("unread mail".to_string());
-        queue.lock().expect("lock").clear();
-
-        let reclaimed = reclaim_unconsumed_notice(scaffold.steer.as_ref(), &mut scaffold.steered_notices);
-        assert_eq!(reclaimed, None);
-        assert!(!scaffold.cancel.load(Ordering::SeqCst));
-        scaffold.pump.abort();
+        let mut scaffold = test_scaffold(Some(queue));
+        scaffold.ide = Some(&channel);
+        scaffold.steer_notice("mail".into());
+        scaffold.cancel_turn();
+        scaffold.finish(&Ok(()));
+        assert_eq!(
+            channel.take_incoming(),
+            vec![Command::Notice {
+                text: "mail".into()
+            }]
+        );
     }
 
     #[tokio::test]
-    async fn steer_notice_coalesces_newer_unconsumed_notice_and_holds_without_queue() {
+    async fn hook_review_same_text_from_user_survives_notice_replacement() {
         let queue = SteeringQueue::default();
         let mut scaffold = test_scaffold(Some(Arc::clone(&queue)));
-        scaffold.steer_notice("mail 1".to_string());
-        scaffold.steer_notice("mail 2".to_string());
-        assert_eq!(
-            queue.lock().expect("lock").as_slice(),
-            ["mail 2".to_string()]
-        );
-        let reclaimed = reclaim_unconsumed_notice(scaffold.steer.as_ref(), &mut scaffold.steered_notices);
-        assert_eq!(reclaimed.as_deref(), Some("mail 2"));
-        assert!(queue.lock().expect("lock").is_empty());
-        scaffold.pump.abort();
-
-        let mut no_queue_scaffold = test_scaffold(None);
-        no_queue_scaffold.steer_notice("held mail".to_string());
-        assert_eq!(no_queue_scaffold.held_notice.as_deref(), Some("held mail"));
-        no_queue_scaffold.pump.abort();
+        scaffold.steer_notice("mail".into());
+        queue.lock().unwrap().clear();
+        scaffold.steer("mail".into());
+        scaffold.steer_notice("later".into());
+        scaffold.finish(&Ok(()));
+        assert_eq!(queue.lock().unwrap().as_slice(), ["mail".to_string()]);
     }
 
     use super::catch_lifeline_panic;

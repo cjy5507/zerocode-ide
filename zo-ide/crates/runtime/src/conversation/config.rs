@@ -39,6 +39,17 @@ where
         Arc::clone(&self.steering)
     }
 
+    /// Delivery handle for host notices sent while a turn runs.
+    #[must_use]
+    pub fn window_notices(&self) -> super::WindowNotices {
+        self.window_notices.clone()
+    }
+
+    /// Keep the frontend's notice handle when rebuilding a live runtime.
+    pub fn set_window_notices(&mut self, notices: super::WindowNotices) {
+        self.window_notices = notices;
+    }
+
     /// Replace the runtime's steering queue with a caller-provided one, so a
     /// host can hold the delivery handle BEFORE the runtime exists (and
     /// therefore before [`Self::steering_handle`] could be called). The
@@ -1478,6 +1489,7 @@ where
         // the floor its last compaction left.
         self.dropped_thinking_spans.clear();
         self.post_compaction_context_tokens = None;
+        self.hook_runner.bind_session(&session);
         self.session = session;
     }
 

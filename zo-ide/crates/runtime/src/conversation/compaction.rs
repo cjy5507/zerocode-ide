@@ -31,6 +31,28 @@ const AUTO_COMPACT_WINDOW_ENV_VAR: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 /// the full window, and this is the value it picks instead.
 pub(super) const CLAUDE_CODE_AUTO_COMPACT_WINDOW_TOKENS: u64 = 650_000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutoCompactCause {
+    Threshold,
+    Overflow,
+}
+
+impl AutoCompactCause {
+    const fn trigger(self) -> &'static str {
+        match self {
+            Self::Threshold => "auto",
+            Self::Overflow => "overflow",
+        }
+    }
+
+    fn veto_notice(self, result: &crate::HookRunResult) -> Option<String> {
+        (self == Self::Threshold && result.is_denied()).then(|| {
+            let reason = super::format_hook_message(result, "PreCompact hook declined");
+            format!("Automatic compaction skipped: {reason}. Use /compact to compact manually. Context overflow recovery remains available.")
+        })
+    }
+}
+
 /// The window the compaction tiers are percentages of: the model's own window,
 /// capped at [`CLAUDE_CODE_AUTO_COMPACT_WINDOW_TOKENS`].
 ///
@@ -1313,7 +1335,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
 
     pub(super) fn recover_provider_context_overflow(&mut self) -> Option<AutoCompactionEvent> {
         let config = self.compaction_config_if_possible()?;
-        self.apply_auto_compaction(config)
+        self.compact_for_cause(config, AutoCompactCause::Overflow)
     }
 
     /// Adopt a prompt ceiling the provider stated while rejecting a request, when
@@ -1919,69 +1941,24 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     }
 
     pub(super) fn apply_auto_compaction(&mut self, config: CompactionConfig) -> Option<AutoCompactionEvent> {
-        let (event, local_summary) = self.apply_auto_compaction_explained(config);
-        say_local_summary_on_stderr(event.and(local_summary.as_ref()));
-        event
+        self.compact_for_cause(config, AutoCompactCause::Threshold)
     }
 
-    /// [`Self::apply_auto_compaction`], saying nothing: the fold, and why the
-    /// local summary stood in when it did.
-    fn apply_auto_compaction_explained(
-        &mut self,
-        config: CompactionConfig,
-    ) -> (Option<AutoCompactionEvent>, Option<LocalSummary>) {
-        let pre_compact = self.run_lifecycle_hook(
-            HookEvent::PreCompact,
-            &json!({"message_count": self.session.messages.len(), "trigger": "auto"}),
-        );
-        if pre_compact.is_denied() {
-            return (None, None);
+    fn compact_for_cause(&mut self, config: CompactionConfig, cause: AutoCompactCause) -> Option<AutoCompactionEvent> {
+        let trigger = cause.trigger();
+        let pre = self.run_lifecycle_hook(HookEvent::PreCompact,
+            &json!({"message_count": self.session.messages.len(), "trigger": trigger}));
+        if let Some(notice) = cause.veto_notice(&pre) {
+            eprintln!("{notice}");
+            return None;
         }
-        // Auto-compaction has no user focus directive.
         let (result, local_summary) = self.compact_with_api_fallback_explained(config, None);
-        let post_compact = self.run_lifecycle_hook(
-            HookEvent::PostCompact,
-            &json!({"removed": result.removed_message_count, "trigger": "auto"}),
-        );
-        let event = self.finish_auto_compaction(result);
-        self.apply_post_compact_hook_context(&post_compact);
-        (event, local_summary)
-    }
-
-    /// Async sibling of [`Self::apply_auto_compaction`]. Identical bookkeeping,
-    /// but the summarizing API round-trip is driven through the async client so
-    /// the call await-suspends instead of blocking the drive-loop `select!`
-    /// task — the difference between the spinner/stream freezing for the whole
-    /// summary and staying live. Used only on the streaming path when an async
-    /// client is installed; headless (`zo -p`) keeps the sync method.
-    async fn apply_auto_compaction_async(
-        &mut self,
-        config: CompactionConfig,
-        id_gen: &BlockIdGen,
-        progress: Option<&mpsc::Sender<RenderBlock>>,
-    ) -> (Option<AutoCompactionEvent>, Option<LocalSummary>) {
-        let pre_compact = self
-            .run_lifecycle_hook_async(
-                HookEvent::PreCompact,
-                &json!({"message_count": self.session.messages.len(), "trigger": "auto"}),
-            )
-            .await;
-        if pre_compact.is_denied() {
-            return (None, None);
-        }
-        // Auto-compaction has no user focus directive.
-        let (result, local_summary) = self
-            .compact_with_api_fallback_async(config, id_gen, None, progress)
-            .await;
-        let post_compact = self
-            .run_lifecycle_hook_async(
-                HookEvent::PostCompact,
-                &json!({"removed": result.removed_message_count, "trigger": "auto"}),
-            )
-            .await;
-        let event = self.finish_auto_compaction(result);
-        self.apply_post_compact_hook_context(&post_compact);
-        (event, local_summary)
+        let event = self.finish_auto_compaction(result)?;
+        let post = self.run_lifecycle_hook(HookEvent::PostCompact,
+            &json!({"removed":event.removed_message_count, "trigger":trigger}));
+        self.apply_post_compact_hook_context(&post);
+        say_local_summary_on_stderr(local_summary.as_ref());
+        Some(event)
     }
 
     fn apply_post_compact_hook_context(&mut self, post_compact: &crate::hooks::HookRunResult) {
@@ -2228,6 +2205,26 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         render_tx: &mpsc::Sender<RenderBlock>,
         id_gen: &BlockIdGen,
     ) -> Option<AutoCompactionEvent> {
+        self.compact_streaming_for_cause(config, render_tx, id_gen, AutoCompactCause::Threshold).await
+    }
+
+    async fn compact_streaming_for_cause(
+        &mut self,
+        config: CompactionConfig,
+        render_tx: &mpsc::Sender<RenderBlock>,
+        id_gen: &BlockIdGen,
+        cause: AutoCompactCause,
+    ) -> Option<AutoCompactionEvent> {
+        let trigger = cause.trigger();
+        let pre = self.run_lifecycle_hook_async(HookEvent::PreCompact,
+            &json!({"message_count":self.session.messages.len(), "trigger":trigger})).await;
+        if let Some(text) = cause.veto_notice(&pre) {
+            let _ = render_tx.send(RenderBlock::System { id: id_gen.next(), level: SystemLevel::Warn, text }).await;
+            return None;
+        }
+        if pre.is_cancelled() {
+            return None;
+        }
         let _ = render_tx
             .send(RenderBlock::System {
                 id: id_gen.next(),
@@ -2247,11 +2244,17 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         // this `select!` drive-loop task — otherwise the spinner/reveal/input
         // freeze for the entire summary stream. Headless `-p` (no async client)
         // keeps the synchronous path.
-        let (event, local_summary) = if self.async_api_client.is_some() {
-            self.apply_auto_compaction_async(config, id_gen, Some(render_tx)).await
+        let (result, local_summary) = if self.async_api_client.is_some() {
+            self.compact_with_api_fallback_async(config, id_gen, None, Some(render_tx)).await
         } else {
-            self.apply_auto_compaction_explained(config)
+            self.compact_with_api_fallback_explained(config, None)
         };
+        let event = self.finish_auto_compaction(result);
+        if let Some(done) = event {
+            let post = self.run_lifecycle_hook_async(HookEvent::PostCompact,
+                &json!({"removed":done.removed_message_count, "trigger":trigger})).await;
+            self.apply_post_compact_hook_context(&post);
+        }
         // A local summary that folded the conversation is said on screen:
         // the turn did not stop, and the model's summary did not stand.
         if let Some(local_summary) = event.and(local_summary.as_ref()) {
@@ -2291,8 +2294,11 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         id_gen: &BlockIdGen,
     ) -> Option<AutoCompactionEvent> {
         let config = self.auto_compaction_config_if_ready()?;
-        self.apply_auto_compaction_streaming(config, render_tx, id_gen)
-            .await
+        if self.ensure_request_context_budget(&[]).is_err() {
+            self.compact_streaming_for_cause(config, render_tx, id_gen, AutoCompactCause::Overflow).await
+        } else {
+            self.apply_auto_compaction_streaming(config, render_tx, id_gen).await
+        }
     }
 
     pub(super) async fn recover_provider_context_overflow_streaming(
@@ -2301,7 +2307,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         id_gen: &BlockIdGen,
     ) -> Option<AutoCompactionEvent> {
         let config = self.compaction_config_if_possible()?;
-        self.apply_auto_compaction_streaming(config, render_tx, id_gen)
+        self.compact_streaming_for_cause(config, render_tx, id_gen, AutoCompactCause::Overflow)
             .await
     }
 
@@ -2311,8 +2317,11 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         id_gen: &BlockIdGen,
     ) -> Option<AutoCompactionEvent> {
         let config = self.auto_compaction_config_if_preflight_ready()?;
-        self.apply_auto_compaction_streaming(config, render_tx, id_gen)
-            .await
+        if self.ensure_request_context_budget(&[]).is_err() {
+            self.compact_streaming_for_cause(config, render_tx, id_gen, AutoCompactCause::Overflow).await
+        } else {
+            self.apply_auto_compaction_streaming(config, render_tx, id_gen).await
+        }
     }
 
     /// True while a quota cooldown is armed: `decide_quota_escape` set

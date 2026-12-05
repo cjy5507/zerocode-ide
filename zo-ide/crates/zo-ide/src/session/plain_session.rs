@@ -3133,6 +3133,9 @@ impl PlainSession {
         self.runtime.shutdown_lsp()?;
         self.runtime.shutdown_mcp()?;
         self.runtime.shutdown_plugins()?;
+        if let (Some(old), Some(new)) = (self.runtime.try_runtime(), new_runtime.try_runtime_mut()) {
+            new.set_window_notices(old.window_notices());
+        }
         if let Some(old_queue) = self.steering_handle() {
             let migrated: Vec<String> = old_queue
                 .lock()

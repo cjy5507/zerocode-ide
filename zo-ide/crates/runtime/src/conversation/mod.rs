@@ -932,6 +932,7 @@ pub struct ConversationRuntime<C, T> {
     /// alternation the API requires is never broken. The TUI command pump
     /// pushes into this via [`ConversationRuntime::steering_handle`].
     steering: SteeringQueue,
+    window_notices: WindowNotices,
     /// Told the exact steers a boundary just drained — the moment a message a
     /// parent posted was READ by this turn (t-2513 contract 2: the receipt
     /// moves from `queued` to `consumed` here and nowhere else). `None` for
@@ -1731,6 +1732,55 @@ impl<C, T> ConversationRuntime<C, T> {
 /// command pump can push while the streaming turn holds `&mut self`.
 pub type SteeringQueue = Arc<Mutex<Vec<String>>>;
 
+/// The latest unacknowledged window notice. A new allocation identifies each
+/// delivery, including two successive notices with identical text.
+#[derive(Clone, Default)]
+pub struct WindowNotices(Arc<Mutex<Option<Arc<str>>>>);
+
+impl WindowNotices {
+    /// Replace an older pending notice, leaving user steering untouched.
+    pub fn offer(&self, text: String) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text.into());
+    }
+
+    fn snapshot(&self) -> Option<Arc<str>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn has_newer_than(&self, sent: Option<&Arc<str>>) -> bool {
+        self.snapshot()
+            .is_some_and(|notice| !sent.is_some_and(|old| Arc::ptr_eq(old, &notice)))
+    }
+
+    fn acknowledge(&self, sent: &Arc<str>) {
+        let mut pending = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending
+            .as_ref()
+            .is_some_and(|notice| Arc::ptr_eq(notice, sent))
+        {
+            *pending = None;
+        }
+    }
+
+    /// Recover a notice whose request never completed.
+    pub fn take_unread(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .map(|text| text.to_string())
+    }
+}
+
 /// Told the steers a boundary drained, in the order they were read. Installed
 /// by a host that reports receipts ([`ConversationRuntime::with_steering_observer`]).
 pub type SteeringObserver = Arc<dyn Fn(&[String]) + Send + Sync>;
@@ -1879,7 +1929,7 @@ where
         let transient_reminders = resume_compaction_reminders(&session);
         let recalled_memory_slugs = recalled_slugs_from_session(&session);
         let mut hook_runner = HookRunner::from_feature_config(feature_config);
-        hook_runner.set_session_context(session.session_id.clone(), None);
+        hook_runner.bind_session(&session);
         hook_runner.set_permission_mode(permission_policy.active_mode().as_str());
         Self {
             session,
@@ -1950,6 +2000,7 @@ where
             overflow_recovery: overflow_recovery::OverflowRecovery::default(),
             precompaction_warned: false,
             steering: Arc::new(Mutex::new(Vec::new())),
+            window_notices: WindowNotices::default(),
             steering_observer: None,
             switch_observer: None,
             agent_notifications: Arc::new(Mutex::new(Vec::new())),
@@ -3382,7 +3433,7 @@ where
                         let reviewed = (!is_error && self.reviews_edits_of(&told_name))
                             .then(|| output.clone());
                         // So does the text guard (t-6348).
-                        let text_asked =
+                        let mut text_asked =
                             self.text_guard_ask(&p.tool_use_id, &told_name, &output, is_error);
                         output = merge_hook_feedback(p.pre_hook_result.messages(), output, false);
 
@@ -3406,6 +3457,7 @@ where
                         {
                             is_error = true;
                         } else if let Some(updated) = post_hook_result.updated_output() {
+                            text_asked = self.text_guard_ask(&p.tool_use_id, &told_name, updated, is_error);
                             output = updated.to_string();
                         }
                         output = merge_hook_feedback(
@@ -3460,6 +3512,8 @@ where
                             output,
                             is_error,
                         );
+
+                        post_hook_result.label_replacement(&mut output, is_error);
 
                         // Drain any images the tool staged (single-threaded: image
                         // tools run on this serial path). Drained unconditionally so

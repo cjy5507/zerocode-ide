@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -53,6 +53,20 @@ pub enum HookEvent {
 }
 
 impl HookEvent {
+    /// Context field whose value selects the lifecycle event's matching rules.
+    #[must_use]
+    pub fn lifecycle_match_field(self) -> Option<&'static str> {
+        match self {
+            Self::SubagentStart | Self::SubagentStop => Some("agent_type"),
+            Self::PreCompact | Self::PostCompact => Some("trigger"),
+            Self::SessionStart => Some("source"),
+            Self::SessionEnd => Some("reason"),
+            Self::Notification => Some("notification_type"),
+            Self::PermissionRequest | Self::PermissionDenied => Some("tool_name"),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -314,6 +328,17 @@ impl HookRunResult {
     /// The result with the input a hook rewrote, when one did, put through
     /// `rewrite`: a hook told of the call a wrapper carries rewrites that
     /// call, and its caller holds the wrapper.
+    /// Attribute a replacement only when the post-hook completed successfully.
+    pub(crate) fn label_replacement(&self, output: &mut String, is_tool_error: bool) {
+        if self.updated_output.is_some() && !self.denied && !self.failed && !self.cancelled {
+            output.push_str(if is_tool_error {
+                "\n\n[Source: PostToolUseFailure hook]"
+            } else {
+                "\n\n[Source: PostToolUse hook]"
+            });
+        }
+    }
+
     #[must_use]
     pub(crate) fn map_updated_input(mut self, rewrite: impl FnOnce(String) -> String) -> Self {
         self.updated_input = self.updated_input.map(rewrite);
@@ -361,8 +386,8 @@ pub struct HookRunner {
     transcript_path: Option<PathBuf>,
     /// Active permission mode name included in stdin payload (`permission_mode`).
     permission_mode: Option<String>,
-    /// Tracks `<event>:<command>` pairs already run for `once: true` rules.
-    once_fired: Arc<Mutex<HashSet<String>>>,
+    /// Claims are shared with the session and with off-thread runner clones.
+    once_fired: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl PartialEq for HookRunner {
@@ -391,7 +416,7 @@ impl HookRunner {
             session_id: None,
             transcript_path: None,
             permission_mode: None,
-            once_fired: Arc::new(Mutex::new(HashSet::new())),
+            once_fired: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 
@@ -399,6 +424,11 @@ impl HookRunner {
     pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
         self.env = env;
         self
+    }
+
+    pub(crate) fn bind_session(&mut self, session: &crate::Session) {
+        self.once_fired = session.fired_hooks();
+        self.set_session_context(session.session_id.clone(), session.persistence_path().map(Path::to_owned));
     }
 
     /// Tag this runner as belonging to a sub-agent; see `agent_context`.
@@ -459,7 +489,7 @@ impl HookRunner {
             session_id: None,
             transcript_path: None,
             permission_mode: None,
-            once_fired: Arc::new(Mutex::new(HashSet::new())),
+            once_fired: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 
@@ -630,19 +660,19 @@ impl HookRunner {
         let mut result = HookRunResult::allow(Vec::new());
         let default_timeout = self.config.hook_timeout().unwrap_or(DEFAULT_HOOK_TIMEOUT);
 
-        for rule in rules {
+        for (index, rule) in rules.iter().enumerate() {
             if !rule.is_enabled() {
                 continue;
             }
             let command = rule.command();
-            if rule.is_once() && !self.mark_once_fired(event, command) {
+            if rule.is_once() && !self.mark_once_fired(event, rule, &rules[..index]) {
                 continue;
             }
             let timeout = rule
                 .timeout_seconds()
                 .map_or(default_timeout, Duration::from_secs);
 
-            if rule.is_async() {
+            if rule.is_async() && !matches!(event, HookEvent::PreToolUse | HookEvent::PermissionRequest) {
                 self.spawn_async_hook(
                     command,
                     event,
@@ -730,8 +760,12 @@ impl HookRunner {
         payload.to_string()
     }
 
-    fn mark_once_fired(&self, event: HookEvent, command: &str) -> bool {
-        let key = format!("{}:{command}", event.as_str());
+    fn mark_once_fired(&self, event: HookEvent, rule: &HookRule, preceding: &[HookRule]) -> bool {
+        use sha2::{Digest, Sha256};
+        let occurrence = preceding.iter().filter(|prior| prior.is_once()
+            && prior.command() == rule.command() && prior.matcher() == rule.matcher()).count();
+        let identity = serde_json::json!([event.as_str(), rule.matcher(), rule.command(), occurrence]);
+        let key = format!("{:x}", Sha256::digest(identity.to_string().as_bytes()));
         let Ok(mut seen) = self.once_fired.lock() else {
             return false;
         };
@@ -1138,25 +1172,7 @@ fn parse_hook_specific_output(
 }
 
 fn lifecycle_match_target(event: HookEvent, context: &Value) -> Option<&str> {
-    let key = match event {
-        HookEvent::SubagentStart | HookEvent::SubagentStop => "agent_type",
-        HookEvent::PreCompact | HookEvent::PostCompact => "trigger",
-        HookEvent::SessionStart => "source",
-        HookEvent::SessionEnd => "reason",
-        HookEvent::Notification => "notification_type",
-        HookEvent::PermissionRequest | HookEvent::PermissionDenied => "tool_name",
-        HookEvent::PreToolUse
-        | HookEvent::PostToolUse
-        | HookEvent::PostToolUseFailure
-        | HookEvent::UserPromptSubmit
-        | HookEvent::TurnStart
-        | HookEvent::TurnEnd
-        | HookEvent::CwdChanged
-        | HookEvent::TaskCreated
-        | HookEvent::TaskCompleted
-        | HookEvent::FileChanged => return None,
-    };
-    context.get(key).and_then(Value::as_str)
+    context.get(event.lifecycle_match_field()?).and_then(Value::as_str)
 }
 
 /// A lifecycle event about a call (a permission request, a denial) names it

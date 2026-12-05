@@ -131,8 +131,11 @@ fn parse_hook_event_name(raw: &str) -> Result<runtime::HookEvent, String> {
 }
 
 pub fn hooks(args: &[String], cwd: &Path) -> Result<String, String> {
-    let usage = "zo hooks list|show|test <event> [--tool <name>] [--input <json>] [--cwd <dir>] [--json]";
-    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
+    let usage = "zo hooks list|show|test <event> [--tool <match target>] [--input <json>] [--cwd <dir>] [--json]\n\
+        test executes the configured commands. Their side effects are real. Hook output is displayed. \
+        Fields containing configured environment values or known credential environment values are redacted. \
+        Other hook output may contain private data.";
+    if matches!(args, [flag] | [_, flag] if flag == "--help" || flag == "-h") {
         return Ok(usage.into());
     }
     let opts = hook_cli_options(args, cwd)?;
@@ -264,13 +267,28 @@ fn hooks_test_output(
             )
         }
         _ => {
-            let context: serde_json::Value = serde_json::from_str(input_text)
+            let mut context: serde_json::Value = serde_json::from_str(input_text)
                 .map_err(|error| format!("--input must be valid JSON: {error}"))?;
-            let matched = if let Some(tool) = opts.tool.as_deref() {
-                merged.matching_rules(event, Some(tool)).len()
+            let fields = context.as_object_mut().ok_or("--input must be an event object")?;
+            let target = if let Some(field) = event.lifecycle_match_field() {
+                if let Some(target) = &opts.tool {
+                    let value = fields.entry(field).or_insert_with(|| json!(target));
+                    if value.as_str() != Some(target) {
+                        return Err(format!("--tool conflicts with --input field {field}"));
+                    }
+                }
+                let target = fields.get(field).map(|v| v.as_str().ok_or_else(|| format!("{field} must be a string"))).transpose()?;
+                if target.is_none() && merged.rules_for_event(event).iter().any(|r| r.is_enabled() && !matches!(r.matcher(), runtime::HookMatcher::Any)) {
+                    return Err(format!("supply --tool or --input with {field} to select a hook"));
+                }
+                target
             } else {
-                runner.lifecycle_command_count(event)
+                if opts.tool.is_some() {
+                    return Err(format!("{} does not match on --tool", event.as_str()));
+                }
+                None
             };
+            let matched = merged.matching_rules(event, target).len();
             (matched, runner.run_lifecycle_event(event, &context))
         }
     };
@@ -284,7 +302,7 @@ fn hooks_test_output(
     } else {
         "allow"
     };
-    let value = json!({
+    let mut value = json!({
         "event": event.as_str(),
         "disabled_all": merged.is_disabled_all(),
         "matched_rules": matched_rules,
@@ -298,10 +316,38 @@ fn hooks_test_output(
         "updated_output": result.updated_output(),
         "followup": result.followup(),
     });
+    let mut secrets: Vec<String> = merged.env().values().chain(feature_config.env().values()).cloned().collect();
+    secrets.extend(std::env::vars_os().filter_map(|(key, value)| {
+        let key = key.to_string_lossy().to_ascii_uppercase();
+        ["TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "API_KEY", "PRIVATE_KEY", "COOKIE"]
+            .iter().any(|marker| key.contains(marker)).then(|| value.to_string_lossy().into_owned())
+    }));
+    secrets.retain(|secret| !secret.is_empty());
+    // updated_input and updated_output can themselves contain serialized JSON.
+    let escaped: Vec<_> = secrets.iter().map(|secret| {
+        let quoted = json!(secret).to_string();
+        quoted[1..quoted.len()-1].to_owned()
+    }).collect();
+    secrets.extend(escaped);
+    for field in ["messages", "additional_context", "denial_reason", "updated_input", "updated_output", "followup"] {
+        redact_hook_value(&mut value[field], &secrets);
+    }
     if opts.as_json {
         Ok(value.to_string())
     } else {
         serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+    }
+}
+
+fn redact_hook_value(value: &mut serde_json::Value, secrets: &[String]) {
+    match value {
+        serde_json::Value::String(text) if secrets.iter().any(|secret| text.contains(secret)) => {
+            *text = "[REDACTED]".into();
+        }
+        serde_json::Value::Array(items) => {
+            for item in items { redact_hook_value(item, secrets); }
+        }
+        _ => {}
     }
 }
 
@@ -314,11 +360,11 @@ mod tests {
         let dir = crate::support::temp_dir("hooks-cli-test");
         let home = dir.join("home").join(".zo");
         std::fs::create_dir_all(&home).expect("mkdir home .zo");
-        std::fs::write(
-            home.join("settings.json"),
-            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"printf '{\"decision\":\"block\",\"reason\":\"no bash\"}'","timeout":5,"statusMessage":"checking"}]}]}}"#,
-        )
-        .expect("write settings");
+        std::fs::write(dir.join("reply.json"), r#"{"decision":"block","reason":"no bash"}"#).expect("fixture");
+        let command = if cfg!(windows) { "type reply.json" } else { "cat reply.json" };
+        std::fs::write(home.join("settings.json"), json!({"hooks":{"PreToolUse":[{
+            "matcher":"Bash","hooks":[{"type":"command","command":command,"timeout":5,"statusMessage":"checking"}]
+        }]}}).to_string()).expect("write settings");
         let args = vec![
             "test".into(),
             "PreToolUse".into(),
@@ -336,5 +382,80 @@ mod tests {
         assert_eq!(val["decision"], "deny");
         assert_eq!(val["denial_reason"], "no bash");
         assert_eq!(val["matched_rules"], 1);
+    }
+}
+
+#[cfg(test)]
+mod hook_review {
+    use super::*;
+
+    fn test_in(settings: serde_json::Value, args: &[&str]) -> Result<String, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+        let args: Vec<_> = args.iter().map(|s| (*s).to_owned()).collect();
+        let opts = hook_cli_options(&args, dir.path())?;
+        hooks_with_loader(
+            &opts,
+            &runtime::ConfigLoader::new(dir.path(), home),
+            "usage",
+        )
+    }
+
+    #[test]
+    fn help_explains_execution_and_output() {
+        let help = hooks(&["--help".into()], Path::new("."))
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(
+            help.contains("execute") && help.contains("output") && help.contains("side effects"),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn lifecycle_counts_only_the_hooks_it_runs() {
+        let settings = json!({"hooks":{"Notification":[
+            {"matcher":"one","hooks":["echo first"]},{"matcher":"two","hooks":["echo second"]}
+        ]}});
+        for flags in [
+            vec!["--tool", "one"],
+            vec!["--input", r#"{"notification_type":"one"}"#],
+        ] {
+            let mut args = vec!["test", "Notification", "--json"];
+            args.extend(flags);
+            let value: serde_json::Value =
+                serde_json::from_str(&test_in(settings.clone(), &args).unwrap()).unwrap();
+            assert_eq!(value["matched_rules"], 1);
+            assert_eq!(value["messages"], json!(["first"]));
+        }
+    }
+
+    #[test]
+    fn masks_returned_values_and_failure_messages_in_both_formats() {
+        let sample = "fixture-environment-value";
+        let fail = if cfg!(windows) {
+            "echo %HOOK_FIXTURE% 1>&2 & exit /b 1"
+        } else {
+            "echo \"$HOOK_FIXTURE\" >&2; exit 1"
+        };
+        let success = if cfg!(windows) {
+            "echo %HOOK_FIXTURE%"
+        } else {
+            "echo \"$HOOK_FIXTURE\""
+        };
+        for command in [success, fail] {
+            let settings = json!({"env":{"HOOK_FIXTURE":sample},"hooks":{"PreToolUse":[command]}});
+            for mut args in [
+                vec!["test", "PreToolUse"],
+                vec!["test", "PreToolUse", "--json"],
+            ] {
+                args.extend(["--tool", "Read"]);
+                let out = test_in(settings.clone(), &args).unwrap();
+                assert!(!out.contains(sample));
+                assert!(out.contains("[REDACTED]"), "{out}");
+            }
+        }
     }
 }
