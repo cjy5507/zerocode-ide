@@ -389,7 +389,7 @@ mod tests {
 mod hook_review {
     use super::*;
 
-    fn test_in(settings: serde_json::Value, args: &[&str]) -> Result<String, String> {
+    fn test_in(settings: &serde_json::Value, args: &[&str]) -> Result<String, String> {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         std::fs::create_dir(&home).unwrap();
@@ -427,7 +427,7 @@ mod hook_review {
             let mut args = vec!["test", "Notification", "--json"];
             args.extend(flags);
             let value: serde_json::Value =
-                serde_json::from_str(&test_in(settings.clone(), &args).unwrap()).unwrap();
+                serde_json::from_str(&test_in(&settings, &args).unwrap()).unwrap();
             assert_eq!(value["matched_rules"], 1);
             assert_eq!(value["messages"], json!(["first"]));
         }
@@ -453,7 +453,7 @@ mod hook_review {
                 vec!["test", "PreToolUse", "--json"],
             ] {
                 args.extend(["--tool", "Read"]);
-                let out = test_in(settings.clone(), &args).unwrap();
+                let out = test_in(&settings, &args).unwrap();
                 assert!(!out.contains(sample));
                 assert!(out.contains("[REDACTED]"), "{out}");
             }
