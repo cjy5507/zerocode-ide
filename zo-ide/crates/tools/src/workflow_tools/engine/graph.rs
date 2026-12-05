@@ -10,8 +10,6 @@ use super::{AgentBackend, EngineState, ItemResult, PhaseReport, RunOptions, Work
 use crate::workflow_tools::graph_store::GraphStore;
 use crate::workflow_tools::spec::{GraphEndStatus, GraphNode, NormalizedWorkflow, PhaseSource};
 
-pub(crate) type DreamCallback<'a> = dyn Fn(&[String], &str) -> Result<Value, String> + 'a;
-
 #[derive(Default)]
 pub(crate) struct CheckResult {
     pub exit_code: i32,
@@ -26,7 +24,6 @@ pub(crate) struct GraphRunOptions<'a> {
     /// SHA-256 of the authored spec and input. Resume never accepts an edit.
     pub fingerprint: &'a str,
     pub session_id: &'a str,
-    pub dream: Option<&'a DreamCallback<'a>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,7 +129,7 @@ fn validate_checkpoint(checkpoint: &Checkpoint, workflow: &NormalizedWorkflow) -
         }
         let node = graph.nodes.iter().find(|node| node.id() == visit.node).ok_or_else(invalid)?;
         let (next, end) = match (node, visit.outcome.as_str()) {
-            (GraphNode::Agent { next, .. }, "completed") | (GraphNode::Dream { next, .. }, "dreamed") => (Some(next.as_str()), None),
+            (GraphNode::Agent { next, .. }, "completed") => (Some(next.as_str()), None),
             (GraphNode::Agent { .. }, "budget_exhausted") => (None, Some("budget_exhausted")),
             (GraphNode::Agent { on_error, .. }, "failed") => (on_error.as_deref(), on_error.is_none().then_some("failed")),
             (GraphNode::Check { on_pass, .. }, "passed") => (Some(on_pass.as_str()), None),
@@ -161,7 +158,7 @@ fn validate_checkpoint(checkpoint: &Checkpoint, workflow: &NormalizedWorkflow) -
 pub(super) const fn node_kind(node: &GraphNode) -> &'static str {
     match node {
         GraphNode::Agent { .. } => "agent", GraphNode::Check { .. } => "check",
-        GraphNode::Branch { .. } => "branch", GraphNode::Dream { .. } => "dream",
+        GraphNode::Branch { .. } => "branch",
         GraphNode::End { .. } => "end",
     }
 }
@@ -239,11 +236,6 @@ pub(super) fn run(
         };
         if matches!(node, GraphNode::Agent { .. }) && state.budget_blocks_spawn() {
             notes.extend(state.exhaustion_reason());
-            state.budget_exhausted = true;
-            break "budget_exhausted";
-        }
-        if matches!(node, GraphNode::Dream { .. }) && checkpoint.steps.saturating_add(2) > graph.max_steps {
-            notes.push("graph has no step budget for dreaming and its completed end".to_string());
             state.budget_exhausted = true;
             break "budget_exhausted";
         }
@@ -398,16 +390,6 @@ fn execute(
                 next: Some(if matched { on_match } else { on_miss }.clone()),
                 terminal: None,
             })
-        }
-        GraphNode::Dream { next, .. } => {
-            if !checkpoint.verified() {
-                return Err("dream requires a passing check after the latest agent work and no unresolved red checks".to_string());
-            }
-            let options = opts.graph.as_ref().expect("graph options checked");
-            let dream = options.dream.ok_or_else(|| "graph dreaming is unavailable".to_string())?;
-            let checks: Vec<_> = checkpoint.checks.keys().cloned().collect();
-            let output = dream(&checks, &checkpoint.session_id)?;
-            Ok(Transition { output, outcome: "dreamed", next: Some(next.clone()), terminal: None })
         }
         GraphNode::End { status, .. } => {
             let status = match status { GraphEndStatus::Completed => "completed", GraphEndStatus::Failed => "failed" };

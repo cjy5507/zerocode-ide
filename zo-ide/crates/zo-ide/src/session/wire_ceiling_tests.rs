@@ -233,7 +233,7 @@ async fn turn_on(base_url: String, messages: Vec<ConversationMessage>) -> Outcom
     );
     let mut session = Session::new();
     session.messages = Arc::new(messages);
-    let features = RuntimeFeatureConfig::default().with_auto_dream_enabled(false);
+    let features = RuntimeFeatureConfig::default();
     let mut runtime = ConversationRuntime::new_with_features(
         session,
         NoSyncClient,

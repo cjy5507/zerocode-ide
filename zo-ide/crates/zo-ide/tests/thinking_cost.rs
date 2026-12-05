@@ -42,7 +42,6 @@ fn frame<'a>(composer: &'a Composer, status: Option<&'a Status>) -> Frame<'a> {
         plan_mode: false,
         goal_status: None,
         loop_status: None,
-        dream: None,
         width: 120,
         max_rows: 39,
         max_height: 39,

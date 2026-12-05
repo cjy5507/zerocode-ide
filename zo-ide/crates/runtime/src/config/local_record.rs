@@ -46,6 +46,7 @@ const PLAIN_SETTINGS: [&str; 8] = [
     "outputStyle",
     "language",
     "autoMemoryEnabled",
+    // Retired key kept here so older settings.local.json files stay plain.
     "autoDreamEnabled",
     "recallHintEnabled",
 ];

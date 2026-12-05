@@ -19,8 +19,7 @@ pub use goal_checks::GoalCheck;
 pub use remote_command::RemoteAction;
 pub use slash_commands::{
     validate_slash_command_input, DurationSpec, GoalCommand, GoalOptions, LoopCommand,
-    SelfImproveAction, SlashCommand, SlashCommandParseError, WorkspaceRewindAction,
-    MAX_SESSION_NAME_CHARS,
+    SlashCommand, SlashCommandParseError, WorkspaceRewindAction, MAX_SESSION_NAME_CHARS,
 };
 pub use slash_help::{
     public_slash_command_specs, public_slash_command_specs_iter, render_slash_command_help,

@@ -488,12 +488,6 @@ async fn run_frontend(
     };
 
     session.fire_session_end(reason.hook_reason());
-    // 세션 종료 훅이 드리머를 돌린 **뒤**라야 승격 결과가 남아 있다. 파이프는
-    // 종료 요약이 없으므로 이 한 줄이 "긴 세션이 기억을 남겼다"의 유일한
-    // 증거다 — 승격된 것이 없으면 줄도 없다.
-    if let Some(line) = crate::dream::session_end_line() {
-        note(&mut renderer, &line);
-    }
     if let Some(reporter) = reporter.as_ref() {
         reporter
             .session_end(&session.handle.id, reason.hook_reason())

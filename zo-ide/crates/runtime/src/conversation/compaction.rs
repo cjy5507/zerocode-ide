@@ -1994,7 +1994,6 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             });
         if let Some(event) = &event {
             self.record_compaction_round(if retained { "retained_auto" } else { "full_auto" }, event.tokens_before, event.tokens_after, event.removed_message_count);
-            if !retained { self.schedule_compaction_curation(); }
         }
         event
     }
@@ -2413,33 +2412,13 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// long enough to need `/compact` in the first place. A no-op compaction
     /// (nothing removed) leaves the session and prompt untouched.
     pub fn apply_manual_compaction(&mut self, result: CompactionResult) {
-        let retained = result.cleared_tool_results > 0;
         let removed = result.removed_message_count;
         if self.finish_compaction_swap(result, COMPACTION_RESUME_REMINDER) {
             let _ = self.run_lifecycle_hook(
                 HookEvent::PostCompact,
                 &json!({"removed": removed, "trigger": "manual"}),
             );
-            if !retained {
-                self.schedule_compaction_curation();
-            }
         }
-    }
-
-    /// A successful full compaction is the curation boundary: the transcript's
-    /// old trajectory is complete and will no longer be in the prompt. The
-    /// Dreamer itself runs on a detached worker — never on the streaming render
-    /// task — and its cheap evidence/throttle gate decides whether the costly
-    /// scan is warranted. The retriever's directory/index fingerprint reload
-    /// observes any resulting write on the next turn.
-    fn schedule_compaction_curation(&self) {
-        if !self.dream_automation_enabled {
-            return;
-        }
-        let Some(cwd) = self.trace_cwd() else {
-            return;
-        };
-        let _ = crate::memory::spawn_auto_dream_on_compaction(cwd, self.context_model.clone());
     }
 
     fn compact_with_api(

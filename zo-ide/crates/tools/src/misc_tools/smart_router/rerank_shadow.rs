@@ -1151,7 +1151,7 @@ impl TurnSeen {
 }
 
 /// The targets the assistant's own words cite in `text`
-/// (`decision_core::dreamer::cited_targets`), outside what it quotes and
+/// (`decision_core::memory::cited_targets`), outside what it quotes and
 /// what it shows as code (t-6264). The answer is read as `CommonMark`, by the
 /// parser the window's renderer draws it with (`pulldown_cmark`), so a block
 /// quote carries someone else's words to its end and not to its last `>`:
@@ -1173,7 +1173,7 @@ fn own_citations(text: &str) -> Vec<String> {
         }
     }
     own.push_str(text.get(from..).unwrap_or_default());
-    decision_core::dreamer::cited_targets(&own)
+    decision_core::memory::cited_targets(&own)
 }
 
 /// The ranks of the notes a turn touched, in the order it touched them, each

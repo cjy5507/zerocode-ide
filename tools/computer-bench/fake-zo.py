@@ -23,7 +23,7 @@ if "--version" in sys.argv:
     sys.exit(0)
 prompt = sys.stdin.read()
 keep = ("ZEROCODE_RUN_EVIDENCE_DIR", "ZO_PROFILE_DISABLE_HOOK_REPORTER", "ZO_TURN_DEADLINE_SECS",
-        "ZO_SESSION_ROOT", "ZEROCODE_SECOND_BRAIN", "ZO_DREAM", "ZO_AUTO_VERIFY", "ZO_COMPUTER_MARKS")
+        "ZO_SESSION_ROOT", "ZEROCODE_SECOND_BRAIN", "ZO_AUTO_VERIFY", "ZO_COMPUTER_MARKS")
 with open(os.path.join(state, "zo-calls"), "a") as log:
     clipboard = os.path.join(state, "clipboard")
     log.write(json.dumps({"argv": sys.argv[1:], "env": {name: os.environ.get(name) for name in keep},

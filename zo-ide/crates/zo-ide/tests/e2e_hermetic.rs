@@ -11515,7 +11515,7 @@ async fn e2e_a_file_the_turn_read_stands_first_in_the_at_popup() {
 ///
 /// With `ZO_E2E_DUMP=<path>` each moment's screen is written to
 /// `<path>.<rows>x<cols>.<moment>.txt` before anything is asserted.
-/// `palette::LateOscGuard::WINDOW`.
+/// `palette::OscReplyGuard::STARTUP_WINDOW`.
 const LATE_OSC_WINDOW: Duration = Duration::from_secs(3);
 
 async fn footer_keys_open_their_views(rows: u16, cols: u16) {
@@ -11569,7 +11569,7 @@ async fn footer_keys_open_their_views(rows: u16, cols: u16) {
     assert_eq!(card[card.len() - 1].trim_end(), "  ? / esc close", "{card:#?}");
 
     // The harness leaves the palette probe unanswered, so for its first three
-    // seconds zo reads an Esc as the head of a late reply (`LateOscGuard`).
+    // seconds zo reads an Esc as the head of a late reply (`OscReplyGuard`).
     std::thread::sleep(LATE_OSC_WINDOW.saturating_sub(painted.elapsed()));
     let at = run.output_len();
     run.send(b"\x1b").expect("close the card");
@@ -11980,6 +11980,79 @@ async fn e2e_late_osc_colour_replies_never_reach_composer() {
         b"\x1b]10;rgb:e0e0/e0e0/e0e0\x1b\\\x1b]11;rgb:1c1c/1e1e/2626\x1b\\\x1b]10;rgb:d0d0/d0d0/d0d0\x07\x1b]11;rgb:1010/1212/1818\x07",
     )
     .await;
+}
+
+/// Unsolicited 19-reply OSC 10/11/4 bursts arriving long after the 3-second
+/// startup window (for instance when a subprocess shares the controlling TTY or
+/// the terminal re-emits palette replies mid-session) must never leak
+/// `]10;rgb:...` text into the composer, while normal typing right after works.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_unsolicited_mid_session_osc_palette_burst_never_reaches_composer() {
+    use std::fmt::Write as _;
+
+    let rows = 30;
+    let cols = 120;
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("unused\n")
+        .await
+        .expect("start provider");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_controlling_sized(
+        rows,
+        cols,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.send(b"\x1b[1;1R").expect("answer cursor position query");
+    run.wait_for("Ask zo to do anything", TEST_TIMEOUT);
+
+    // Wait past the 3s startup split-ESC window before sending an unsolicited burst.
+    std::thread::sleep(LATE_OSC_WINDOW + Duration::from_millis(200));
+
+    let mut burst = String::from("\x1b]10;rgb:f0f0/f0f0/f0f0\x1b\\\x1b]11;rgb:1c1c/1e1e/2626\x1b\\");
+    for slot in 0..16 {
+        let _ = write!(burst, "\x1b]4;{slot};rgb:2626/bbbb/d9d9\x1b\\");
+    }
+    burst.push_str("\x1b]10;rgb:f0f0/f0f0/f0f0\x1b\\");
+    run.send(burst.as_bytes()).expect("send unsolicited OSC burst");
+    wait_until_quiet(&run, Duration::from_millis(250), TEST_TIMEOUT);
+
+    let visible = settled_screen(&run.snapshot_output(), rows).visible();
+    let joined = visible.join("\n");
+    assert!(
+        !joined.contains("]10;")
+            && !joined.contains("]11;")
+            && !joined.contains("]4;")
+            && !joined.contains("rgb:"),
+        "mid-session OSC burst leaked into composer:\n{joined}"
+    );
+    assert!(
+        visible.iter().any(|row| row.contains("Ask zo to do anything")),
+        "composer placeholder must remain empty after mid-session burst:\n{joined}"
+    );
+
+    assert!(
+        service.request_bodies().await.is_empty(),
+        "no leaked OSC bytes should trigger a turn"
+    );
+    run.send(b"hello").expect("type after burst");
+    run.wait_for_screen("hello", usize::from(rows), TEST_TIMEOUT);
+    // Clear the composer before `finish()` sends `/exit\r` so it does not
+    // submit `"hello/exit"` as a turn on shutdown.
+    run.send(b"\x15").expect("clear composer before exit");
+    wait_until_quiet(&run, Duration::from_millis(100), TEST_TIMEOUT);
+    let _ = run.finish();
+    assert!(
+        service.request_bodies().await.is_empty(),
+        "no leaked OSC bytes should trigger a turn"
+    );
 }
 
 /// `/theme` over a conversation (the person, 2026-11-18: 「theme 색상 글씨가

@@ -196,15 +196,6 @@ pub struct RuntimeFeatureConfig {
     /// defaults (80% Claude, 85% otherwise).
     auto_compact_threshold_percent: Option<u8>,
     auto_memory_enabled: bool,
-    auto_dream_enabled: bool,
-    /// Settings `autoImproveProposalsEnabled`: opt-in. When on (and dream
-    /// automation is on), the startup self-improve preflight does not stop at
-    /// the read-only fusion report — it runs the headless generator and parks a
-    /// gated patch **proposal** (`state: proposed`, quarantined) for review.
-    /// Applying still requires an explicit `/improve apply`; this only automates
-    /// the propose half a human used to trigger with `/improve`. Defaults off
-    /// because it spends a minutes-long `zo -p` turn in the background.
-    auto_improve_proposals_enabled: bool,
     /// Settings `specLiteralAutopatchEnabled`: opt-in (t-132606). When on, a
     /// finished turn rewrites a backticked literal of the request that a file
     /// this turn's own tools edited reproduced in the wrong case
@@ -264,8 +255,6 @@ impl Default for RuntimeFeatureConfig {
             auto_compact_enabled: true,
             auto_compact_threshold_percent: None,
             auto_memory_enabled: true,
-            auto_dream_enabled: true,
-            auto_improve_proposals_enabled: false,
             spec_literal_autopatch_enabled: false,
             team_inbox_digest_enabled: true,
             team_inbox_digest_max_updates: 8,
@@ -1154,11 +1143,6 @@ impl ConfigLoader {
             auto_compact_enabled: parse_enabled_flag(&merged_value, "autoCompactEnabled")?,
             auto_compact_threshold_percent: parse_auto_compact_threshold_percent(&merged_value)?,
             auto_memory_enabled: parse_enabled_flag(&merged_value, "autoMemoryEnabled")?,
-            auto_dream_enabled: parse_enabled_flag(&merged_value, "autoDreamEnabled")?,
-            auto_improve_proposals_enabled: parse_opt_in_flag(
-                &merged_value,
-                "autoImproveProposalsEnabled",
-            )?,
             spec_literal_autopatch_enabled: parse_opt_in_flag(
                 &merged_value,
                 "specLiteralAutopatchEnabled",
@@ -2863,19 +2847,6 @@ impl RuntimeConfig {
     }
 
     #[must_use]
-    pub fn auto_dream_enabled(&self) -> bool {
-        self.feature_config.auto_dream_enabled()
-    }
-
-    /// Opt-in: the startup preflight auto-generates a gated `/improve` proposal
-    /// (never applies). Only meaningful while `dream_automation_enabled` is
-    /// also on — that master switch still gates whether the preflight runs.
-    #[must_use]
-    pub fn auto_improve_proposals_enabled(&self) -> bool {
-        self.feature_config.auto_improve_proposals_enabled()
-    }
-
-    #[must_use]
     pub fn checkpoint_durable(&self) -> bool {
         self.feature_config.checkpoint_durable()
     }
@@ -2898,14 +2869,6 @@ impl RuntimeConfig {
     #[must_use]
     pub const fn second_brain(&self) -> &RuntimeSecondBrainConfig {
         self.feature_config.second_brain()
-    }
-
-    /// Central kill switch for all Dreamer automation, including natural
-    /// self-improve pulses. Kept as an alias so callers express intent without
-    /// introducing another user-facing setting.
-    #[must_use]
-    pub fn dream_automation_enabled(&self) -> bool {
-        self.auto_dream_enabled()
     }
 }
 
@@ -2934,18 +2897,6 @@ impl RuntimeFeatureConfig {
     #[must_use]
     pub fn with_auto_compact_threshold_percent(mut self, percent: u8) -> Self {
         self.auto_compact_threshold_percent = Some(percent);
-        self
-    }
-
-    #[must_use]
-    pub fn with_auto_dream_enabled(mut self, enabled: bool) -> Self {
-        self.auto_dream_enabled = enabled;
-        self
-    }
-
-    #[must_use]
-    pub fn with_auto_improve_proposals_enabled(mut self, enabled: bool) -> Self {
-        self.auto_improve_proposals_enabled = enabled;
         self
     }
 
@@ -3038,16 +2989,6 @@ impl RuntimeFeatureConfig {
     }
 
     #[must_use]
-    pub fn auto_dream_enabled(&self) -> bool {
-        self.auto_dream_enabled
-    }
-
-    #[must_use]
-    pub fn auto_improve_proposals_enabled(&self) -> bool {
-        self.auto_improve_proposals_enabled
-    }
-
-    #[must_use]
     pub fn spec_literal_autopatch_enabled(&self) -> bool {
         self.spec_literal_autopatch_enabled
     }
@@ -3109,14 +3050,6 @@ impl RuntimeFeatureConfig {
     #[must_use]
     pub const fn second_brain(&self) -> &RuntimeSecondBrainConfig {
         &self.second_brain
-    }
-
-    /// Central kill switch for startup Dreamer, natural candidate pulses, and
-    /// future self-improve scheduler/runner work. This intentionally aliases the
-    /// existing `autoDreamEnabled` setting instead of adding another knob.
-    #[must_use]
-    pub fn dream_automation_enabled(&self) -> bool {
-        self.auto_dream_enabled()
     }
 }
 
@@ -3771,8 +3704,6 @@ mod feature_toggle_tests {
         let config = RuntimeFeatureConfig::default();
         assert!(config.auto_compact_enabled());
         assert!(config.auto_memory_enabled());
-        assert!(config.auto_dream_enabled());
-        assert!(config.dream_automation_enabled());
         assert!(config.team_inbox_digest_enabled());
         assert_eq!(config.team_inbox_digest_max_updates(), 8);
 
@@ -3785,35 +3716,10 @@ mod feature_toggle_tests {
         let mut object = BTreeMap::new();
         object.insert("autoCompactEnabled".to_string(), JsonValue::Bool(false));
         object.insert("autoMemoryEnabled".to_string(), JsonValue::Bool(false));
-        object.insert("autoDreamEnabled".to_string(), JsonValue::Bool(false));
         let value = JsonValue::Object(object);
 
         assert!(!parse_enabled_flag(&value, "autoCompactEnabled").unwrap());
         assert!(!parse_enabled_flag(&value, "autoMemoryEnabled").unwrap());
-        assert!(!parse_enabled_flag(&value, "autoDreamEnabled").unwrap());
-        assert!(!RuntimeFeatureConfig::default()
-            .with_auto_dream_enabled(false)
-            .dream_automation_enabled());
-    }
-
-    #[test]
-    fn auto_improve_proposals_is_opt_in_off_by_default() {
-        // Opt-in: absent key and empty settings both stay off, unlike the
-        // default-on flags above.
-        assert!(!RuntimeFeatureConfig::default().auto_improve_proposals_enabled());
-        let empty = JsonValue::Object(BTreeMap::new());
-        assert!(!super::parse_opt_in_flag(&empty, "autoImproveProposalsEnabled").unwrap());
-
-        let mut object = BTreeMap::new();
-        object.insert(
-            "autoImproveProposalsEnabled".to_string(),
-            JsonValue::Bool(true),
-        );
-        let value = JsonValue::Object(object);
-        assert!(super::parse_opt_in_flag(&value, "autoImproveProposalsEnabled").unwrap());
-        assert!(RuntimeFeatureConfig::default()
-            .with_auto_improve_proposals_enabled(true)
-            .auto_improve_proposals_enabled());
     }
 
     #[test]
@@ -3834,14 +3740,14 @@ mod feature_toggle_tests {
     fn auto_feature_flags_reject_non_booleans() {
         let mut object = BTreeMap::new();
         object.insert(
-            "autoDreamEnabled".to_string(),
+            "autoMemoryEnabled".to_string(),
             JsonValue::String("false".to_string()),
         );
         let value = JsonValue::Object(object);
 
-        let error = parse_enabled_flag(&value, "autoDreamEnabled")
+        let error = parse_enabled_flag(&value, "autoMemoryEnabled")
             .expect_err("non-bool flag should fail config parsing");
-        assert!(error.to_string().contains("autoDreamEnabled"));
+        assert!(error.to_string().contains("autoMemoryEnabled"));
     }
 
     #[test]

@@ -400,10 +400,6 @@ pub struct StatusCard<'a> {
     /// (`crate::runtime_support::all_account_facts`). 비면 그 구역은 통째로
     /// 접힌다 — 계정 저장소가 없는 판에 빈 줄을 세우지 않는다.
     pub accounts: &'a [crate::runtime_support::AccountFacts],
-    /// 마지막 드리머 패스 한 줄(`crate::dream::last_pass_line`). 이 프로세스에서
-    /// 패스가 끝난 적이 없으면 `None` 이고 그 행은 통째로 접힌다 — "아직
-    /// 모른다" 를 "아무 일도 없었다" 로 그리지 않는다.
-    pub dream: Option<&'a str>,
     /// "같은 날인가" 를 재는 기준 시각.
     pub now_unix: u64,
     /// 화면 폭. 상자의 **천장**만 정한다 — 상자는 내용에 맞춰 줄어든다.
@@ -542,13 +538,6 @@ pub fn status_card(card: &StatusCard<'_>) -> Vec<Line> {
         card.context_limit,
     )));
     rows.extend(usage_rows(card.usage, card.model, card.now_unix));
-    if let Some(dream) = card.dream {
-        // 기억이 이 CLI 의 컨셉이라 카드가 그 증거를 든다. 문안이 `dreamer:` 로
-        // 스스로를 밝히므로 라벨 열에 넣지 않는다 — 넣으면 라벨 폭만 넓히고
-        // 값 열은 비는 행이 된다.
-        rows.push(Row::Blank);
-        rows.push(Row::Spans(vec![Span::dim(format!(" {dream}"))]));
-    }
 
     let label_width = label_column(rows.iter().filter_map(Row::label));
     let lines = rows
@@ -794,11 +783,9 @@ pub struct StatusFacts {
 #[must_use]
 pub fn card_from_facts(facts: &StatusFacts, width: usize) -> Vec<Line> {
     let usage = crate::usage::for_provider(provider_for_model(&facts.model));
-    let dream = crate::dream::last_pass_line();
     let accounts = crate::runtime_support::all_account_facts();
     status_card(&StatusCard {
         accounts: &accounts,
-        dream: dream.as_deref(),
         product: PRODUCT,
         version: env!("CARGO_PKG_VERSION"),
         model: &facts.model,
@@ -938,12 +925,7 @@ mod card_tests {
     const NOW: u64 = 1_787_851_500;
 
     fn rows(usage: &UsageReport) -> Vec<Line> {
-        card_rows(usage, None)
-    }
-
-    fn card_rows(usage: &UsageReport, dream: Option<&str>) -> Vec<Line> {
         status_card(&StatusCard {
-            dream,
             product: "zo",
             version: "0.1.0",
             model: "claude-opus-5",
@@ -987,7 +969,6 @@ mod card_tests {
             windows: Vec::new(),
         };
         let text = super::card_text(&super::status_card(&super::StatusCard {
-            dream: None,
             product: "zo",
             version: "0.1.0",
             model: "claude-opus-5",
@@ -1131,40 +1112,6 @@ mod card_tests {
         assert!(
             rows.iter().any(|row| row.contains("Opus limit:")),
             "머리글이 선다: {rows:#?}"
-        );
-    }
-
-    #[test]
-    fn a_card_without_a_dreamer_pass_has_no_dreamer_row() {
-        let rows: Vec<String> = card_rows(&report(Vec::new()), None)
-            .iter()
-            .map(Line::plain)
-            .collect();
-
-        assert!(
-            !rows.iter().any(|row| row.contains("dreamer")),
-            "패스가 없으면 줄을 접는다: {rows:#?}"
-        );
-    }
-
-    /// 문안은 스스로를 밝히므로 라벨 열에 들어가지 않는다 — 들어가면 값 열이
-    /// 빈 채로 라벨 폭만 넓어지고, 그만큼 모든 행의 값이 오른쪽으로 밀린다.
-    #[test]
-    fn the_dreamer_row_stands_outside_the_label_column() {
-        let dream = "dreamer: kept 2 lessons (2m ago): zo-gate, orc-verbs";
-        let rows: Vec<String> = card_rows(&report(Vec::new()), Some(dream))
-            .iter()
-            .map(Line::plain)
-            .collect();
-
-        let row = row_with(&rows, "dreamer:");
-        assert!(row.contains(dream), "문안 그대로 실린다: {row:?}");
-        let model = row_with(&rows, "Model:");
-        let value_column = model.find("claude-opus-5").expect("모델 값 열");
-        let dream_column = row.find("dreamer:").expect("드리머 줄 시작");
-        assert!(
-            dream_column < value_column,
-            "라벨 열 밖에서 시작한다: {dream_column} < {value_column}"
         );
     }
 

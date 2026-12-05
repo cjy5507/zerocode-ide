@@ -6,14 +6,12 @@
 //! and the vault's own `AGENTS.md` carries the house rules. Obsidian is an
 //! optional reader, so nothing here depends on the application being installed.
 //!
-//! Three seams use it, and each pays only for what it needs:
+//! Two seams use it, and each pays only for what it needs:
 //!
 //! * **The system prompt** (`prompt::sections::render_second_brain_section`)
 //!   names the vault and the protocol, once per session.
 //! * **Recall** ([`corpus`]) merges `wiki/**/*.md` into the existing lexical
 //!   memory index as a read-only corpus — no second retriever, no new ranking.
-//! * **Session end** ([`promote`]) appends what the Dreamer promoted as new
-//!   atomic pages plus one line in the vault's ingest log.
 //!
 //! Everything is off — at zero cost — when no vault is configured.
 //!
@@ -27,7 +25,6 @@
 //! is never rewritten.
 
 pub mod corpus;
-pub mod promote;
 
 use std::path::{Path, PathBuf};
 

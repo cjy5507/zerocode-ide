@@ -104,10 +104,9 @@ impl crate::RecallSeat for SettledOnce {
 /// entry the section already named: a duplicate is this block's whole budget
 /// spent saying something the request already says.
 ///
-/// Only lesson-shaped slugs become reminders. A promoted lesson is always
-/// `<kind>-<signature>` ([`decision_core::dreamer::slug_for`]), so the prefix
-/// is the cheap, IO-free way to tell "what this project learned" from a
-/// hand-filed note — and a hand-filed `gotcha-…` is exactly as much a lesson.
+/// Only lesson-shaped slugs become reminders (`<kind>-<signature>`), so the
+/// prefix is the cheap, IO-free way to tell a lesson from a hand-filed note —
+/// and a hand-filed `gotcha-…` is recognized identically.
 ///
 /// Both halves read the hits the recall seat handed back, so a note that seat
 /// left out is out of the reminder block too ([`crate::RecallSeat`]). That is
@@ -149,10 +148,10 @@ fn recall_and_reminder_sections(hits: &[core_types::MemoryHit]) -> Vec<String> {
 fn is_lesson_slug(slug: &str) -> bool {
     let leaf = slug.rsplit('/').next().unwrap_or(slug);
     [
-        decision_core::dreamer::LessonKind::Preference,
-        decision_core::dreamer::LessonKind::Gotcha,
-        decision_core::dreamer::LessonKind::Workflow,
-        decision_core::dreamer::LessonKind::Constraint,
+        decision_core::memory::LessonKind::Preference,
+        decision_core::memory::LessonKind::Gotcha,
+        decision_core::memory::LessonKind::Workflow,
+        decision_core::memory::LessonKind::Constraint,
     ]
     .iter()
     .any(|kind| {

@@ -787,89 +787,147 @@ pub(crate) fn resolved_ansi16_ink(
 static PROBE_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PROBE_ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `true` when a query was sent and never answered in time.
+/// `true` when a startup query went out and never finished in time.
 #[must_use]
 fn probe_reply_may_be_late() -> bool {
     use std::sync::atomic::Ordering;
     PROBE_SENT.load(Ordering::Acquire) && !PROBE_ANSWERED.load(Ordering::Acquire)
 }
 
-/// Swallows a palette reply that arrived after its probe gave up.
+/// Swallows OSC terminal replies (e.g. OSC 10/11/4 palette responses) before
+/// they leak into the composer as raw `]10;rgb:...` text.
 ///
-/// The probe closes its `/dev/tty` handle at the deadline, so a later reply
-/// stays in the terminal's input queue and the event stream reads it as
-/// keystrokes. Measured with a 150ms reply: 46 characters of
-/// `]10;rgb:eeee/eeee/ecec\]11;rgb:ffff/ffff/ffff\` landed in the composer,
-/// one Enter away from being sent as a prompt. Waiting longer cannot fix this —
-/// a reply can always be later than any budget — so the answer is to recognize
-/// it on the way in.
-///
-/// Armed only when a probe actually went unanswered, and only briefly: after
-/// the window it disarms and every key is the operator's again.
+/// Why always active (and not only for 3 seconds at boot):
+/// - A child process sharing the pane PTY, tmux/SSH relays, or late theme
+///   notifications can emit unsolicited OSC replies mid-session long after the
+///   startup probe finished.
+/// - Crossterm delivers `\x1b]` arriving together as `Alt+]`, so catching
+///   `Alt+]` does not intercept standalone `Esc` once the startup window ends
+///   (keeping `Esc` interrupt instantaneous).
+/// - Inside an OSC body, printable ASCII chars are absorbed until `ST` (`\x1b\\`
+///   -> `Alt+\` or `Esc` `\\`) or `BEL` (`\x07` -> `Ctrl+g`), bounded by a
+///   150ms inter-char gap, a 512-byte cap per sequence, and immediate bailout on
+///   any non-OSC key (`Enter`, `Backspace`, arrows, non-ASCII) so real operator
+///   typing is never lost.
 #[derive(Debug)]
-pub(super) struct LateOscGuard {
-    pub(super) until: Instant,
-    pub(super) saw_escape: bool,
-    pub(super) inside: bool,
+pub(super) struct OscReplyGuard {
+    pub(super) startup_esc_until: Option<Instant>,
+    pub(super) saw_startup_esc: bool,
+    pub(super) inside_osc: bool,
+    pub(super) saw_st_esc: bool,
+    pub(super) last_osc_at: Option<Instant>,
+    pub(super) osc_bytes: usize,
 }
 
-impl LateOscGuard {
-    /// How long a reply is still plausibly in flight. Generous next to the
-    /// 100ms probe budget and short enough that a real `Esc` `]` typed later
-    /// is never touched.
-    const WINDOW: Duration = Duration::from_secs(3);
+impl OscReplyGuard {
+    const STARTUP_WINDOW: Duration = Duration::from_secs(3);
+    const OSC_CHAR_GAP: Duration = Duration::from_millis(150);
+    const MAX_OSC_BYTES: usize = 512;
 
-    pub(super) fn armed_if_needed() -> Option<Self> {
-        probe_reply_may_be_late().then(|| Self {
-            until: Instant::now() + Self::WINDOW,
-            saw_escape: false,
-            inside: false,
-        })
+    #[must_use]
+    pub(super) fn new() -> Self {
+        Self {
+            startup_esc_until: probe_reply_may_be_late()
+                .then(|| Instant::now() + Self::STARTUP_WINDOW),
+            saw_startup_esc: false,
+            inside_osc: false,
+            saw_st_esc: false,
+            last_osc_at: None,
+            osc_bytes: 0,
+        }
     }
 
-    /// Whether this key belongs to a late reply and should be dropped.
+    fn reset_osc(&mut self) {
+        self.inside_osc = false;
+        self.saw_st_esc = false;
+        self.last_osc_at = None;
+        self.osc_bytes = 0;
+    }
+
+    fn enter_osc(&mut self, now: Instant) {
+        self.inside_osc = true;
+        self.saw_st_esc = false;
+        self.last_osc_at = Some(now);
+        self.osc_bytes = 0;
+    }
+
+    /// Whether this key belongs to an OSC reply and should be dropped.
     pub(super) fn swallows(&mut self, key: &KeyEvent, now: Instant) -> bool {
-        if now >= self.until {
-            return false;
-        }
-        if self.inside {
-            // `ESC \` (parsed as `Alt+\` or `Esc` then `\`) or `BEL` (parsed
-            // as `Ctrl+g` by crossterm) closes this reply. Keep the guard
-            // armed until `self.until` because `query_default_colors` sends
-            // two queries (OSC 10 and 11) and multiple replies can follow.
-            let is_st = matches!(key.code, KeyCode::Char('\\'));
-            let is_bel = matches!(key.code, KeyCode::Char('\u{7}'))
-                || (matches!(key.code, KeyCode::Char('g'))
-                    && key.modifiers.contains(KeyModifiers::CONTROL));
-            if is_st || is_bel {
-                self.inside = false;
+        if self.inside_osc {
+            let timed_out = self
+                .last_osc_at
+                .is_some_and(|at| now.saturating_duration_since(at) > Self::OSC_CHAR_GAP);
+            if timed_out || self.osc_bytes >= Self::MAX_OSC_BYTES {
+                self.reset_osc();
+            } else {
+                let is_bel = matches!(key.code, KeyCode::Char('\u{7}'))
+                    || (matches!(key.code, KeyCode::Char('g'))
+                        && key.modifiers.contains(KeyModifiers::CONTROL));
+                let is_st = matches!(key.code, KeyCode::Char('\\'))
+                    && (key.modifiers.contains(KeyModifiers::ALT)
+                        || self.saw_st_esc
+                        || key.modifiers.is_empty());
+                if is_bel || is_st {
+                    self.reset_osc();
+                    return true;
+                }
+                // A second OSC opener before ST/BEL (back-to-back or truncated reply)
+                // restarts the active OSC guard instead of leaking `Alt+]` or counting
+                // toward the previous sequence's byte cap.
+                if (self.saw_st_esc || key.modifiers.contains(KeyModifiers::ALT))
+                    && matches!(key.code, KeyCode::Char(']'))
+                {
+                    self.enter_osc(now);
+                    return true;
+                }
+                if matches!(key.code, KeyCode::Esc) {
+                    self.saw_st_esc = true;
+                    self.last_osc_at = Some(now);
+                    return true;
+                }
+                if matches!(key.code, KeyCode::Char(c) if (' '..='~').contains(&c))
+                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+                {
+                    self.saw_st_esc = false;
+                    self.last_osc_at = Some(now);
+                    self.osc_bytes += 1;
+                    return true;
+                }
+                // Any non-OSC control/navigation key belongs to the operator.
+                self.reset_osc();
+                return false;
             }
-            return true;
         }
-        if self.saw_escape {
-            self.saw_escape = false;
+
+        if self.saw_startup_esc {
+            self.saw_startup_esc = false;
             if matches!(key.code, KeyCode::Char(']')) {
-                self.inside = true;
+                self.enter_osc(now);
                 return true;
             }
-            // Not a reply after all. The Esc that opened this was already
-            // swallowed; disarm so the next one reaches the operator.
-            self.until = now;
+            // Not an OSC reply; disarm the startup split-ESC absorber.
+            self.startup_esc_until = None;
             return false;
         }
-        // Crossterm parses `ESC ]` arriving in one read as `Alt+]`.
+
         if matches!(key.code, KeyCode::Char(']')) && key.modifiers.contains(KeyModifiers::ALT) {
-            self.inside = true;
+            self.enter_osc(now);
             return true;
         }
-        if matches!(key.code, KeyCode::Esc) {
-            // The reply begins with ESC, and letting that through fires an
-            // interrupt the operator never asked for. Inside the window the Esc
-            // is swallowed too: losing one Esc in the three seconds after boot
-            // is a smaller harm than a spurious cancel plus 46 characters of
-            // escape codes in the prompt.
-            self.saw_escape = true;
-            return true;
+
+        if let Some(until) = self.startup_esc_until {
+            if now >= until {
+                self.startup_esc_until = None;
+            } else if matches!(key.code, KeyCode::Esc) {
+                self.saw_startup_esc = true;
+                return true;
+            } else {
+                // Once the operator starts interacting, disarm the startup
+                // split-ESC absorber so `Esc` (close menu / cancel / interrupt)
+                // is never eaten. Unsolicited `Alt+]` OSC replies remain guarded
+                // unconditionally above.
+                self.startup_esc_until = None;
+            }
         }
         false
     }
@@ -951,47 +1009,63 @@ const MARKS_OSC_QUERY: &[u8] = concat!(
 
 #[cfg(unix)]
 fn query_default_colors() -> Option<ParsedOscPalette> {
-    use std::fs::OpenOptions;
-    use std::io::{ErrorKind, Read as _, Write as _};
-    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::io::Write as _;
+    use std::os::fd::{AsFd as _, AsRawFd as _};
     use std::time::Instant;
 
-    let mut tty = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(nix::libc::O_NONBLOCK)
-        .open("/dev/tty")
-        .ok()?;
-    tty.write_all(MARKS_OSC_QUERY).ok()?;
-    tty.flush().ok()?;
+    use nix::errno::Errno;
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 
-    // The reply may still be in flight when the budget runs out — a tmux relay,
-    // an SSH hop, or a terminal still booting can all miss 100ms. Record that
-    // so the event loop can swallow the answer instead of typing it into the
-    // composer: measured, a reply that arrived at 150ms became 46 characters of
-    // `]10;rgb:…` sitting in the prompt, one Enter away from being sent.
+    // Query this process's own stdio rather than opening `/dev/tty` so a
+    // subprocess without its own controlling terminal never queries—and leaks
+    // OSC replies into—the parent shell or parent `zo` session.
+    {
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        out.write_all(MARKS_OSC_QUERY).ok()?;
+        out.flush().ok()?;
+    }
+
     PROBE_SENT.store(true, std::sync::atomic::Ordering::Release);
+    let stdin = std::io::stdin();
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let mut response = Vec::with_capacity(512);
     let mut chunk = [0u8; 256];
-    while Instant::now() < deadline {
-        match tty.read(&mut chunk) {
-            Ok(0) => std::thread::sleep(std::time::Duration::from_millis(1)),
-            Ok(read) => {
-                response.extend_from_slice(&chunk[..read]);
-                let status = parse_osc_palette_response(&response);
-                if status.complete {
-                    PROBE_ANSWERED.store(true, std::sync::atomic::Ordering::Release);
-                    return status.palette;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let wait_ms = u16::try_from(deadline.duration_since(now).as_millis()).unwrap_or(u16::MAX);
+        let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, PollTimeout::from(wait_ms)) {
+            Ok(0) => break,
+            Ok(_) => {
+                let readable = fds[0]
+                    .revents()
+                    .is_some_and(|revents| revents.contains(PollFlags::POLLIN));
+                if !readable {
+                    break;
                 }
-                if response.len() > 4_096 {
-                    response.drain(..response.len() - 4_096);
+                match nix::unistd::read(stdin.as_raw_fd(), &mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        response.extend_from_slice(&chunk[..read]);
+                        let status = parse_osc_palette_response(&response);
+                        if status.complete {
+                            PROBE_ANSWERED.store(true, std::sync::atomic::Ordering::Release);
+                            return status.palette;
+                        }
+                        if response.len() > 4_096 {
+                            response.drain(..response.len() - 4_096);
+                        }
+                    }
+                    Err(Errno::EAGAIN | Errno::EINTR) => {}
+                    Err(_) => return parse_osc_palette_response(&response).palette,
                 }
             }
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            Err(_) => return None,
+            Err(Errno::EINTR) => {}
+            Err(_) => return parse_osc_palette_response(&response).palette,
         }
     }
     parse_osc_palette_response(&response).palette

@@ -86,7 +86,7 @@ fn one_session(root: &Path, scenario: &str, phase: &str, jev: &Mutex<Vec<usize>>
         text:"OLD_FACT_ALPHA: The previous build used cargo test.".into() }])).unwrap();
     let calls=Arc::new(Mutex::new(Calls::default()));
     let sink=Arc::new(MemoryTelemetrySink::default());
-    let features=runtime::RuntimeFeatureConfig::default().with_auto_dream_enabled(false);
+    let features=runtime::RuntimeFeatureConfig::default();
     let mut runtime=ConversationRuntime::new_with_features(session,ReplayClient(Arc::clone(&calls)),StaticToolExecutor::new(),
         PermissionPolicy::new(PermissionMode::DangerFullAccess),vec!["Synthetic impact fixture; preserve supplied facts.".into()],&features)
         .with_session_tracer(SessionTracer::new("impact",sink.clone()));

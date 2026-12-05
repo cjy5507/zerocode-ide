@@ -250,7 +250,7 @@ class Bench(unittest.TestCase):
         self.assertEqual(call["env"]["ZO_PROFILE_DISABLE_HOOK_REPORTER"], "1")
         self.assertEqual(call["env"]["ZO_TURN_DEADLINE_SECS"], "5")
         self.assertTrue(call["env"]["ZO_SESSION_ROOT"].startswith(folder))
-        self.assertEqual((call["env"]["ZEROCODE_SECOND_BRAIN"], call["env"]["ZO_DREAM"], call["env"]["ZO_AUTO_VERIFY"]), ("off", "0", "0"))
+        self.assertEqual((call["env"]["ZEROCODE_SECOND_BRAIN"], call["env"]["ZO_AUTO_VERIFY"]), ("off", "0"))
         self.assertEqual(call["stdin"].count("\n"), 1, "one line: zo reads stdin a line at a time")
         self.assertTrue(call["stdin"].startswith(self.raw["preamble"]["value"]))
         for flag in ("--json", "--no-spawn", "--permission-mode", "--cwd", "--last-message"):
@@ -486,7 +486,7 @@ class Bench(unittest.TestCase):
         self.assertEqual([call["env"]["ZEROCODE_RUN_EVIDENCE_DIR"] for call in self.zo_calls()], [str(self.top / "live-t-answer-a-1")])
         for configs, asked, why in (
                 (raw["configs"]["value"], ["c"], "no config c"),
-                ([{"id": "a", "model": None, "effort": None, "env": {"ZO_DREAM": "1"}}], [], "ZO_DREAM is the runner's"),
+                ([{"id": "a", "model": None, "effort": None, "env": {"ZO_AUTO_VERIFY": "1"}}], [], "ZO_AUTO_VERIFY is the runner's"),
                 ([{"id": "a", "model": None, "effort": None, "env": {"ZEROCODE_RUN_EVIDENCE_DIR": "/"}}], [], "ZEROCODE_RUN_EVIDENCE_DIR is the runner's")):
             before = len(self.zo_calls())
             raw["configs"]["value"] = configs
@@ -563,7 +563,6 @@ class Bench(unittest.TestCase):
                            ("ZO_TURN_DEADLINE_SECS", "zo-ide/crates/runtime/src/conversation/config.rs"),
                            ("ZO_SESSION_ROOT", "zo-ide/crates/runtime/src/session_control.rs"),
                            ("ZO_AUTO_VERIFY", "zo-ide/crates/tools/src/misc_tools/agent_tools/auto_verify.rs"),
-                           ("ZO_DREAM", "zo-ide/crates/zo-ide/src/session/dreamer_hook.rs"),
                            ("ZEROCODE_SECOND_BRAIN", "zo-ide/crates/runtime/src/second_brain/mod.rs"),
                            ("ZEROCODE_RUN_EVIDENCE_DIR", "crates/zerocode-core/src/computer_use.rs")):
             self.assertIn(f'"{name}"', (REPO / home).read_text(), f"{name} lives in {home}")
@@ -571,8 +570,6 @@ class Bench(unittest.TestCase):
                 self.assertTrue(name in values["zo_env"] or name in ("ZO_TURN_DEADLINE_SECS", "ZO_SESSION_ROOT"), name)
         vault = (REPO / "zo-ide/crates/runtime/src/second_brain/mod.rs").read_text()
         self.assertIn(f'pub const VAULT_OFF: &str = "{values["zo_env"]["ZEROCODE_SECOND_BRAIN"]}";', vault)
-        self.assertIn('const DREAM_ENV: &str = "ZO_DREAM";', (REPO / "zo-ide/crates/zo-ide/src/session/dreamer_hook.rs").read_text())
-        self.assertEqual(values["zo_env"]["ZO_DREAM"], "0")
         args = (REPO / "zo-ide/crates/zo-ide/src/ide/args.rs").read_text()
         for flag in values["zo_flags"] + ["--allowed-tools", "--cwd", "--last-message", "--model", "--effort"]:
             if flag.startswith("--"):

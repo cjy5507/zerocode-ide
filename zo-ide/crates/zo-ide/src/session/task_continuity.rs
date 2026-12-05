@@ -532,7 +532,7 @@ mod tests {
             let provider = Provider::default();
             let mut session = core_types::Session::new();
             session.session_id = session_id.to_string();
-            let features = RuntimeFeatureConfig::default().with_auto_dream_enabled(false);
+            let features = RuntimeFeatureConfig::default();
             let mut runtime = ConversationRuntime::new_with_features(
                 session,
                 provider.clone(),

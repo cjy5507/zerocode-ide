@@ -36,7 +36,6 @@ pub mod scoreboard_cli;
 pub mod vault_cli;
 pub mod custom_provider_env;
 pub mod doctor;
-pub mod dream;
 pub mod effort;
 pub mod goal;
 pub mod ide;

@@ -2555,10 +2555,12 @@ fn execute_memory_write(input: &MemoryWriteInput, ctx: &ToolContext) -> Result<V
         },
     )
     .map_err(|error| match error {
-        runtime::memory::DreamError::ScopeConflict { slug } => {
+        runtime::memory::MemoryStoreError::ScopeConflict { slug } => {
             ToolError::Declined(local_would_hide_global(&slug))
         }
-        error @ runtime::memory::DreamError::Io(_) => ToolError::Io(std::io::Error::other(error)),
+        error @ runtime::memory::MemoryStoreError::Io(_) => {
+            ToolError::Io(std::io::Error::other(error))
+        }
     })?;
     let memory_dir = runtime::memory::paths::memory_write_dir(&cwd, input.local);
     let entry_path = memory_dir.join(format!("{slug}.md"));

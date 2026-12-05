@@ -1,4 +1,4 @@
-//! Explicit control flow over existing agent phases, checks, and dreaming.
+//! Explicit control flow over existing agent phases and checks.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,10 +44,6 @@ pub(crate) enum GraphNode {
         on_match: String,
         on_miss: String,
     },
-    Dream {
-        id: String,
-        next: String,
-    },
     End {
         id: String,
         status: GraphEndStatus,
@@ -67,7 +63,6 @@ impl GraphNode {
             Self::Agent { id, .. }
             | Self::Check { id, .. }
             | Self::Branch { id, .. }
-            | Self::Dream { id, .. }
             | Self::End { id, .. } => id,
         }
     }
@@ -79,7 +74,6 @@ impl GraphNode {
             }
             Self::Check { on_pass, on_fail, .. } => vec![on_pass, on_fail],
             Self::Branch { on_match, on_miss, .. } => vec![on_match, on_miss],
-            Self::Dream { next, .. } => vec![next],
             Self::End { .. } => Vec::new(),
         }
     }
@@ -177,11 +171,6 @@ fn validate_node(
                 )));
             }
         }
-        GraphNode::Dream { id, next } => {
-            if !matches!(nodes.get(next.as_str()), Some(GraphNode::End { status: GraphEndStatus::Completed, .. })) {
-                return Err(invalid(format!("dream node `{id}` must lead directly to a completed end")));
-            }
-        }
         _ => {}
     }
     Ok(())
@@ -237,9 +226,9 @@ mod tests {
             "name": "repair-loop", "mode": "graph",
             "phases": [{"id": "fix", "prompt": "Repair the observed failure"}],
             "graph": {"entry": "verify", "max_steps": 12, "nodes": [
-                {"kind": "check", "id": "verify", "command": "cargo test", "on_pass": "dream", "on_fail": "repair"},
+                {"kind": "check", "id": "verify", "command": "cargo test", "on_pass": "branch_check", "on_fail": "repair"},
                 {"kind": "agent", "id": "repair", "phase": "fix", "next": "verify", "on_error": "failed"},
-                {"kind": "dream", "id": "dream", "next": "done"},
+                {"kind": "branch", "id": "branch_check", "source": "verify", "pointer": "/exit_code", "equals": 0, "on_match": "done", "on_miss": "done"},
                 {"kind": "end", "id": "done", "status": "completed"},
                 {"kind": "end", "id": "failed", "status": "failed"}
             ]}
@@ -304,7 +293,7 @@ mod tests {
             ("/graph/nodes/1/on_error", "missing", "unknown node"),
             ("/graph/nodes/0/id", "repair", "not unique"),
             ("/graph/entry", " verify", "surrounding whitespace"),
-            ("/graph/nodes/0/on_pass", "dream ", "surrounding whitespace"),
+            ("/graph/nodes/0/on_pass", "branch_check ", "surrounding whitespace"),
             ("/graph/nodes/1/phase", " fix", "surrounding whitespace"),
             ("/graph/nodes/0/command", " ", "non-empty command"),
         ] {
@@ -341,7 +330,7 @@ mod tests {
     fn branch_sources_and_json_pointer_escapes_are_validated() {
         let mut value = cycle();
         value["graph"]["nodes"][2] = json!({
-            "kind": "branch", "id": "dream", "source": "verify", "pointer": "/exit_code", "equals": 0,
+            "kind": "branch", "id": "branch_check", "source": "verify", "pointer": "/exit_code", "equals": 0,
             "on_match": "done", "on_miss": "failed"
         });
         for pointer in ["", "/", "/a~0b/c~1d", "/nested/0"] {
@@ -353,7 +342,7 @@ mod tests {
             rejects(&value, "JSON pointer");
         }
         value["graph"]["nodes"][2]["pointer"] = json!("");
-        for source in ["absent", "dream", "done"] {
+        for source in ["absent", "branch_check", "done"] {
             value["graph"]["nodes"][2]["source"] = json!(source);
             rejects(&value, "must name an agent or check node");
         }
@@ -370,7 +359,7 @@ mod tests {
         value["graph"]["unknown"] = json!(true);
         rejects(&value, "unknown field");
         let mut value = cycle();
-        value["graph"]["nodes"][0]["on_pas"] = json!("dream");
+        value["graph"]["nodes"][0]["on_pas"] = json!("branch_check");
         rejects(&value, "unknown field");
     }
 

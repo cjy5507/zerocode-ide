@@ -14551,7 +14551,7 @@ fn streaming_request_buffer_overflow_compacts_once_then_retries_smaller_request(
         calls: calls.clone(),
         request_sizes: request_sizes.clone(),
     });
-    let features = RuntimeFeatureConfig::default().with_auto_dream_enabled(false);
+    let features = RuntimeFeatureConfig::default();
     let mut runtime = ConversationRuntime::new_with_features(
         session,
         StopApiClient,
@@ -14627,7 +14627,7 @@ fn repeated_request_buffer_overflow_compacts_only_once_then_surfaces() {
         session.push_message(message).expect("seed message");
     }
     let calls = Arc::new(AtomicUsize::new(0));
-    let features = RuntimeFeatureConfig::default().with_auto_dream_enabled(false);
+    let features = RuntimeFeatureConfig::default();
     let mut runtime = ConversationRuntime::new_with_features(
         session,
         AlwaysBufferOverflow {
@@ -15584,7 +15584,7 @@ fn refusing_runtime(
     carried_recall: Arc<Mutex<Vec<bool>>>,
     refuses_everything: bool,
 ) -> ConversationRuntime<StopApiClient, StaticToolExecutor> {
-    let features = RuntimeFeatureConfig::default().with_auto_dream_enabled(false);
+    let features = RuntimeFeatureConfig::default();
     let mut runtime = ConversationRuntime::new_with_features(
         Session::new(),
         StopApiClient,

@@ -333,13 +333,13 @@ pub fn cleanup_expired_sessions_under(
             if !memory_store_is_contentless(&memory_dir) {
                 continue;
             }
-            let lock = memory_dir.join(crate::memory::dreamer::MEMORY_STORE_LOCK_FILE);
+            let lock = memory_dir.join(crate::memory::store::MEMORY_STORE_LOCK_FILE);
             if lock.exists() && core_types::session::try_reclaim_orphan_lock(&lock) {
                 report.removed_locks += 1;
             }
             // Both removals refuse non-empty targets, so a writer that raced
-            // in keeps everything it created.
-            let _ = fs::remove_dir(memory_dir.join(crate::memory::dreamer::DREAMER_OWNED_DIR));
+            // in keeps everything it created (including any legacy `.dreamer-owned` dir).
+            let _ = fs::remove_dir(memory_dir.join(LEGACY_DREAMER_OWNED_DIR));
             if fs::remove_dir(&memory_dir).is_ok() {
                 report.removed_dirs += 1;
             }
@@ -427,16 +427,18 @@ fn session_sidecar_stem(name: &str) -> Option<&str> {
 /// journal, a marker, an archive or any entry is state — the sweep never
 /// deletes content, only the scaffolding a store leaves behind when it was
 /// opened and never used.
+const LEGACY_DREAMER_OWNED_DIR: &str = ".dreamer-owned";
+
 fn memory_store_is_contentless(memory_dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(memory_dir) else {
         return false;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name == crate::memory::dreamer::MEMORY_STORE_LOCK_FILE {
+        if name == crate::memory::store::MEMORY_STORE_LOCK_FILE {
             continue;
         }
-        if name == crate::memory::dreamer::DREAMER_OWNED_DIR {
+        if name == LEGACY_DREAMER_OWNED_DIR {
             match fs::read_dir(entry.path()) {
                 Ok(mut marker_entries) => {
                     if marker_entries.next().is_some() {

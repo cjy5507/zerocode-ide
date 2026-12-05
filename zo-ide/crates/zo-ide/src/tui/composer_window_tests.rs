@@ -159,7 +159,6 @@ fn frame<'a>(
         plan_mode: false,
         goal_status: None,
         loop_status: None,
-        dream: None,
         width,
         max_rows,
         // 이 시험들의 프레임에는 팝업이 없어 예산과 화면의 한계가 같다.

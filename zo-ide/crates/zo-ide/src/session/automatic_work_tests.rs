@@ -1,5 +1,5 @@
-//! Host-level proof that registered graphs and idle dreaming execute without
-//! asking a parent model to decide whether to invoke a tool.
+//! Host-level proof that registered graphs execute without asking a parent
+//! model to decide whether to invoke a tool.
 #![cfg(unix)]
 
 use std::collections::BTreeSet;
@@ -21,7 +21,7 @@ use super::plain_session::{OpenOptions, PlainSession, TeammateHarness};
 const CHECK: &str = "printf 'checked\\n' >> automatic-witness.txt";
 
 struct World {
-    root: tempfile::TempDir,
+    _root: tempfile::TempDir,
     cwd: PathBuf,
     store: PathBuf,
     previous_cwd: PathBuf,
@@ -41,7 +41,7 @@ impl World {
         let state = directory("state");
         let store = directory("workflows");
         let sessions = directory("sessions");
-        fs::write(home.join("settings.json"), r#"{"autoDreamEnabled":true,"smart":{"autoClassifier":"off","orchestration":"model"}}"#).unwrap();
+        fs::write(home.join("settings.json"), r#"{"smart":{"autoClassifier":"off","orchestration":"model"}}"#).unwrap();
         let values: Vec<(&str, OsString)> = vec![
             ("HOME", home.clone().into_os_string()),
             ("USERPROFILE", home.clone().into_os_string()),
@@ -62,8 +62,6 @@ impl World {
             ("ZO_DISABLE_EXTERNAL_CREDENTIALS", "1".into()),
             ("ZO_DISABLE_MODEL_DISCOVERY", "1".into()),
             ("ZO_TOOL_DIGEST", "off".into()),
-            ("ZO_DREAM", "1".into()),
-            ("ZO_AUTONOMY_IDLE_DREAM_DELAY_SECS", "1".into()),
             ("ZO_BASH_TIMEOUT_MS", "5000".into()),
         ];
         let mut keys: BTreeSet<OsString> = std::env::vars_os().map(|(key, _)| key)
@@ -80,7 +78,7 @@ impl World {
             "ZO_SUBAGENT_MODE", "TMUX", "TMUX_PANE",
         ].into_iter().map(OsString::from));
         let previous_env = keys.iter().map(|key| (key.clone(), std::env::var_os(key))).collect();
-        let world = Self { root, cwd, store, previous_cwd:std::env::current_dir().unwrap(), previous_env };
+        let world = Self { _root: root, cwd, store, previous_cwd:std::env::current_dir().unwrap(), previous_env };
         for key in keys { std::env::remove_var(key); }
         for (key, value) in values { std::env::set_var(key, value); }
         std::env::set_current_dir(&world.cwd).unwrap();
@@ -164,8 +162,7 @@ fn graph() -> Value {
     json!({"spec":{
         "name":"automatic-check", "mode":"graph",
         "graph":{"entry":"check", "max_steps":3, "nodes":[
-            {"kind":"check", "id":"check", "command":CHECK, "on_pass":"learn", "on_fail":"failed"},
-            {"kind":"dream", "id":"learn", "next":"done"},
+            {"kind":"check", "id":"check", "command":CHECK, "on_pass":"done", "on_fail":"failed"},
             {"kind":"end", "id":"done", "status":"completed"},
             {"kind":"end", "id":"failed", "status":"failed"}
         ]}
@@ -295,39 +292,6 @@ fn unknown_scheduled_outcome_blocks_future_automation_after_reload() {
     register_due(&session);
     assert!(session.dispatch_cron_turn().unwrap_err().contains("unknown"));
     assert!(executor.block_on(provider.captured_requests()).is_empty());
-}
-
-#[test]
-fn real_session_idle_clock_promotes_existing_evidence_without_a_model_turn() {
-    if isolated_process("real_session_idle_clock_promotes_existing_evidence_without_a_model_turn") { return; }
-    let _lock = crate::test_env_lock();
-    let executor = executor();
-    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
-    let world = World::new(&provider.base_url());
-    let session = world.open(PermissionMode::WorkspaceWrite);
-    for source in ["verified-one", "verified-two"] {
-        assert!(runtime::memory::record_verified_check(&world.cwd, source, Some("cargo test -p acme")));
-    }
-    let due = session.next_autonomy_wakeup().expect("idle dreaming participates in the host clock");
-    let now = crate::autonomy::scheduler::now_unix_ms();
-    assert!(due <= now + 1000, "test config uses a one-second idle delay");
-    executor.block_on(async {
-        tokio::time::sleep(Duration::from_millis(due.saturating_sub(now))).await;
-        session.dream_when_idle();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let memory = runtime::memory::paths::memory_write_dir(&world.cwd, true);
-                if memory.join("MEMORY.md").is_file()
-                    && session.next_autonomy_wakeup().is_some_and(|next| next > crate::autonomy::scheduler::now_unix_ms() + 60_000) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }).await.expect("idle pass must write promoted memory");
-    });
-    assert!(executor.block_on(provider.captured_requests()).is_empty());
-    // Keep the whole fixture alive through the detached pass's completed mark.
-    assert!(world.root.path().exists());
 }
 
 fn session_with_recorded_edit(world: &World) -> (PlainSession, PathBuf) {

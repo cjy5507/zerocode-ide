@@ -218,7 +218,7 @@ fn runtime_over(
 ) -> ConversationRuntime<Gateway, StaticToolExecutor> {
     let mut session = Session::new();
     session.messages = Arc::new(messages);
-    let features = RuntimeFeatureConfig::default().with_auto_dream_enabled(false);
+    let features = RuntimeFeatureConfig::default();
     let mut runtime = ConversationRuntime::new_with_features(
         session,
         gateway.clone(),

@@ -76,11 +76,10 @@ pub const MAX_PAGE_RELATIONS: usize = 64;
 /// company without turning the recall section into an adjacency list.
 const MAX_SUMMARY_RELATIONS: usize = 3;
 
-/// Frontmatter key holding when a page entered the vault. The spelling is a
-/// contract with [`super::promote`], which writes it, and with the vault's own
-/// house rules, which ask a person to. Recall reads it for one purpose: when
-/// two pages `contradicts` each other, saying which of the two is the later
-/// word.
+/// Frontmatter key holding when a page entered the vault. The spelling matches
+/// the vault's own house rules, which ask the writer to record it. Recall reads
+/// it for one purpose: when two pages `contradicts` each other, saying which of
+/// the two is the later word.
 pub const INGESTED_AT_FIELD: &str = "ingested_at";
 
 /// `ingested_at` as seconds since the Unix epoch, or nothing when it is not a

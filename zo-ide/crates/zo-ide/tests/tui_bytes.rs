@@ -2023,7 +2023,6 @@ fn the_resume_summary_rows_are_the_captured_ones() {
         captured_usage(),
         "01a0406b-c6ec-72d1-957b-511f138cd908",
         &transcript,
-        None,
     )
     .expect("summary");
     let rows: Vec<String> = cells::plain_cell(&summary.history_lines(), 120)
@@ -2061,7 +2060,6 @@ fn the_exit_summary_lines_are_the_captured_ones() {
         captured_usage(),
         "01a03d06-be3b-7980-88a0-ba4fdc91b49e",
         &transcript,
-        None,
     )
     .expect("summary");
 
@@ -2348,7 +2346,6 @@ fn the_status_card_renders_persistent_goal_and_all_autonomous_limits() {
         context_limit: 200_000,
         usage: &usage,
         accounts: &[],
-        dream: None,
         now_unix: 0,
         width: 120,
     });
@@ -2447,7 +2444,6 @@ fn question_frame<'a>(composer: &'a Composer, question: &'a view::Question) -> F
         plan_mode: false,
         goal_status: None,
         loop_status: None,
-        dream: None,
         width: 120,
         max_rows: 39,
         max_height: 39,
@@ -2614,7 +2610,6 @@ fn frame_build_cost() {
         plan_mode: false,
         goal_status: None,
         loop_status: None,
-        dream: None,
         width: 120,
         max_rows: 39,
         max_height: 39,

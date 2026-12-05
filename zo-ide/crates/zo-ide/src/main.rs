@@ -54,20 +54,14 @@ fn main() -> ExitCode {
     // catalog this process declares instead of answering from the shipped
     // seed alone (t-44087).
     api::install_model_catalog_loader(zo_ide::runtime_support::load_model_catalog);
-    // This process owns its workspaces: zo's own bookkeeping (`.zo/turns`,
-    // `.zo/dream`) lives beside the transcript under `~/.zo/projects/<slug>`,
+    // This process owns its workspaces: zo's own bookkeeping (`.zo/turns`)
+    // lives beside the transcript under `~/.zo/projects/<slug>`,
     // never in the person's checkout. The crates keep the in-tree default for
     // their own tests; the host is the one that asks.
     runtime::relocate_traces_out_of_tree();
     // The marks the person chose to lift go once, here and in the window's own
     // start (t-87506).
     let _ = zerocode_core::jev::erase::lift_kept_seats(&runtime::default_config_home().join("settings.json"));
-    // This binary answers `auto-dream`, so a session's idle and compaction
-    // passes curate in a process of their own and the memory a pass reads goes
-    // back when it ends.
-    if let Ok(zo) = std::env::current_exe() {
-        runtime::memory::curate_automatic_passes_in(zo);
-    }
     let mut process_exit = zo_ide::session::process_lifecycle::install();
     match run(&mut process_exit) {
         Ok((reason, code)) => {
@@ -150,7 +144,6 @@ const ANSWERED_BEFORE_A_SESSION: &[(&str, Answer)] = &[
     ("hooks", run_hooks),
     ("settings", run_settings),
     ("vault", run_vault),
-    ("auto-dream", run_auto_dream),
 ];
 
 fn run_doctor(_: &[String]) -> Answered {
@@ -468,34 +461,6 @@ fn run_mcp(args: &[String]) -> Result<(&'static str, u8), Box<dyn std::error::Er
         Err(message) => {
             eprintln!("zo mcp: {message}");
             ("mcp-refused", 1)
-        }
-    })
-}
-
-/// `zo auto-dream --on idle|compaction --cwd <dir> [--session <id>] [--model
-/// <name>]` is one automatic curation pass, which a session runs in a process
-/// of its own: one JSON line on stdout saying what the pass found, no model
-/// call, no session.
-#[allow(clippy::unnecessary_wraps)]
-fn run_auto_dream(args: &[String]) -> Answered {
-    use std::io::Write as _;
-    // The session stops a pass that runs past the deadline; the pass stops
-    // itself as well, so one whose session has gone still lets go of the lock.
-    let _ = std::thread::Builder::new().name("auto-dream-deadline".to_string()).spawn(|| {
-        std::thread::sleep(runtime::memory::AUTO_DREAM_PASS_DEADLINE);
-        eprintln!("zo auto-dream: stopped at its deadline");
-        std::process::exit(1);
-    });
-    Ok(match zo_ide::session::answer_auto_dream(args) {
-        Ok(reply) => {
-            // A session that went first has closed the pipe, where `println!`
-            // panics; the pass is done all the same.
-            let _ = writeln!(std::io::stdout(), "{reply}");
-            success("auto-dream")
-        }
-        Err(message) => {
-            eprintln!("zo auto-dream: {message}");
-            ("auto-dream-refused", 1)
         }
     })
 }

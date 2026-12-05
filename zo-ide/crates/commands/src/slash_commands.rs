@@ -6,21 +6,6 @@ use crate::remote_command::{RemoteAction, parse_remote_action};
 use crate::slash_help::render_slash_command_help_detail;
 
 pub const MAX_SESSION_NAME_CHARS: usize = 24;
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SelfImproveAction {
-    Propose,
-    Apply { patch_digest: String },
-    Status,
-    Show { proposal_id: String },
-    Review { proposal_id: String },
-    Reject { proposal_id: String },
-}
-
-/// Exact 64-hex SHA-256 form shared by `/improve` proposal IDs and patch
-/// digests.
-fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceRewindAction {
@@ -63,15 +48,6 @@ pub enum SlashCommand {
     Distill {
         topic: Option<String>,
     },
-    /// Dreamer self-repair: read the top self-improvement candidate, generate a
-    /// fix in an isolated worktree, validate it through the quarantine + manual
-    /// apply gate, and (only with `apply` + explicit approval) apply it.
-    SelfImprove {
-        /// `/improve` (propose), `/improve status`, and the review-first
-        /// lifecycle on an exact proposal ID: `show`, `review`, `reject`,
-        /// `apply` (all take the 64-hex SHA-256 ID).
-        action: SelfImproveAction,
-    },
     /// Pair a phone over Tailscale with this live local session.
     Remote {
         action: RemoteAction,
@@ -111,12 +87,6 @@ pub enum SlashCommand {
     },
     Tools,
     Memory,
-    Dream,
-    /// `/refine` — the evidence-backed tuning report: harness attest health,
-    /// learned-specialty shadow deltas, and the improve-pipeline hand-off.
-    /// Read-only by contract; every finding names the command that would
-    /// apply it.
-    Refine,
     Init,
     Diff,
     Version,
@@ -431,35 +401,6 @@ pub fn validate_slash_command_input(
         "ultraplan" => SlashCommand::Ultraplan { task: remainder },
         "council" => SlashCommand::Council { task: remainder },
         "distill" => SlashCommand::Distill { topic: remainder },
-        "improve" => SlashCommand::SelfImprove {
-            action: match args.as_slice() {
-                [] => SelfImproveAction::Propose,
-                ["status"] => SelfImproveAction::Status,
-                ["apply", patch_digest] if is_sha256_hex(patch_digest) => {
-                    SelfImproveAction::Apply {
-                        patch_digest: (*patch_digest).to_ascii_lowercase(),
-                    }
-                }
-                ["show", proposal_id] if is_sha256_hex(proposal_id) => SelfImproveAction::Show {
-                    proposal_id: (*proposal_id).to_ascii_lowercase(),
-                },
-                ["review", proposal_id] if is_sha256_hex(proposal_id) => {
-                    SelfImproveAction::Review {
-                        proposal_id: (*proposal_id).to_ascii_lowercase(),
-                    }
-                }
-                ["reject", proposal_id] if is_sha256_hex(proposal_id) => {
-                    SelfImproveAction::Reject {
-                        proposal_id: (*proposal_id).to_ascii_lowercase(),
-                    }
-                }
-                _ => {
-                    return Err(SlashCommandParseError::new(
-                        "Usage: /improve [status|show <id>|review <id>|reject <id>|apply <64-character SHA-256 proposal ID>]",
-                    ));
-                }
-            },
-        },
         "remote" => SlashCommand::Remote {
             action: parse_remote_action(&args)?,
         },
@@ -503,14 +444,6 @@ pub fn validate_slash_command_input(
         "memory" => {
             validate_no_args(command, &args)?;
             SlashCommand::Memory
-        }
-        "dream" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Dream
-        }
-        "refine" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Refine
         }
         "init" => {
             validate_no_args(command, &args)?;
@@ -1642,97 +1575,5 @@ mod session_name_tests {
         let empty = parse_name_command(Some("   ".to_string()))
             .expect_err("empty name must be rejected");
         assert!(empty.to_string().contains("Usage: /name <name>"));
-    }
-}
-
-#[cfg(test)]
-mod self_improve_tests {
-    use super::{SelfImproveAction, SlashCommand};
-
-    #[test]
-    fn refine_parses_bare_and_rejects_arguments() {
-        let refine = SlashCommand::parse("/refine")
-            .expect("parse should succeed")
-            .expect("slash command expected");
-        assert_eq!(refine, SlashCommand::Refine);
-        assert!(
-            SlashCommand::parse("/refine now").is_err(),
-            "/refine takes no arguments"
-        );
-    }
-
-    #[test]
-    fn improve_parses_status_apply_and_default_actions() {
-        let status = SlashCommand::parse("/improve status")
-            .expect("parse should succeed")
-            .expect("slash command expected");
-        assert_eq!(
-            status,
-            SlashCommand::SelfImprove {
-                action: SelfImproveAction::Status,
-            }
-        );
-
-        let apply = SlashCommand::parse(
-        "/improve apply 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-    )
-    .expect("parse should succeed")
-    .expect("slash command expected");
-    assert_eq!(
-        apply,
-        SlashCommand::SelfImprove {
-            action: SelfImproveAction::Apply {
-                patch_digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                    .to_string(),
-            },
-        }
-    );
-    assert!(SlashCommand::parse("/improve apply").is_err());
-
-        let propose = SlashCommand::parse("/improve")
-            .expect("parse should succeed")
-            .expect("slash command expected");
-        assert_eq!(
-            propose,
-            SlashCommand::SelfImprove {
-                action: SelfImproveAction::Propose,
-            }
-        );
-
-        // Review-first lifecycle actions select an exact 64-hex proposal ID.
-        let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        for (verb, expected) in [
-            (
-                "show",
-                SelfImproveAction::Show {
-                    proposal_id: id.to_string(),
-                },
-            ),
-            (
-                "review",
-                SelfImproveAction::Review {
-                    proposal_id: id.to_string(),
-                },
-            ),
-            (
-                "reject",
-                SelfImproveAction::Reject {
-                    proposal_id: id.to_string(),
-                },
-            ),
-        ] {
-            let parsed = SlashCommand::parse(&format!("/improve {verb} {id}"))
-                .expect("parse should succeed")
-                .expect("slash command expected");
-            assert_eq!(parsed, SlashCommand::SelfImprove { action: expected });
-            assert!(
-                SlashCommand::parse(&format!("/improve {verb}")).is_err(),
-                "{verb} without an ID must be a usage error"
-            );
-            assert!(
-                SlashCommand::parse(&format!("/improve {verb} nothex")).is_err(),
-                "{verb} with a non-hex ID must be a usage error"
-            );
-        }
     }
 }
