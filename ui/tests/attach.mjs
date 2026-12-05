@@ -580,6 +580,35 @@ export async function testComposerAttach(page, ok, limits) {
     }
     seen.edge = edge;
 
+    // nav-195 review #9: a double click on a file's name in attach mode leaves the file checked. The
+    // first press checks it; the double click that follows lands on the same row and must not undo it.
+    {
+      window.__ANSWER__.browse_dir = ({ path }) => ({
+        path,
+        parent: null,
+        entries: [{ name: "one.md", is_dir: false }, { name: "sub", is_dir: true }],
+        total: 2,
+        truncated: false,
+      });
+      const askedName = openPathBrowser({ mode: "attach", start });
+      await H.settle(120);
+      const fileRow = el("pb-rows").querySelector(".pb-row:not(.is-dir)");
+      const name = fileRow?.querySelector(".qo-label");
+      name?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+      name?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 2 }));
+      name?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+      await H.settle(60);
+      seen.nameDouble = {
+        want: fileRow?.dataset.path ?? null,
+        picked: [...(pathBrowser?.picked.keys() ?? [])],
+        pressed: fileRow?.querySelector(".pb-check")?.getAttribute("aria-pressed") ?? null,
+        connected: Boolean(fileRow?.isConnected),
+      };
+      el("pb-cancel").click();
+      await askedName;
+      await H.settle(100);
+    }
+
     delete window.__ANSWER__.browse_dir;
     delete window.__ANSWER__.browse_places;
     await H.clearChips();
@@ -598,6 +627,12 @@ export async function testComposerAttach(page, ok, limits) {
       browser.edge?.checkStayedConnected === true &&
       browser.edge?.finalPressed === "true",
     JSON.stringify(browser),
+  );
+  ok(
+    "a double click on a file's name in the attach browser leaves the file checked: the first press checks it and the double click does not take it back",
+    browser.nameDouble?.connected === true && browser.nameDouble.pressed === "true"
+      && JSON.stringify(browser.nameDouble.picked) === JSON.stringify([browser.nameDouble.want]),
+    JSON.stringify(browser.nameDouble ?? browser),
   );
 
   /* ⑩ 그림 행과 열린 파일 행. */
