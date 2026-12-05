@@ -265,6 +265,8 @@ pub(super) fn parse_optional_hooks_config_object(
         file_changed: f("FileChanged")?,
         notification: f("Notification")?,
         timeout_seconds: parse_hook_timeout_seconds(hooks, context)?,
+        disabled_all: false,
+        env: BTreeMap::new(),
     })
 }
 
@@ -336,6 +338,7 @@ fn parse_hook_matcher_group(
         .get("matcher")
         .and_then(JsonValue::as_str)
         .map_or(HookMatcher::Any, HookMatcher::parse);
+    let group_enabled = optional_bool(group, "enabled", context)?.unwrap_or(true);
     let Some(hook_entries) = group.get("hooks").and_then(JsonValue::as_array) else {
         return Err(ConfigError::Parse(format!(
             "{context}: field {key} matcher group must have a \"hooks\" array"
@@ -343,10 +346,31 @@ fn parse_hook_matcher_group(
     };
     for hook in hook_entries {
         if let Some(command) = hook.as_str() {
-            rules.push(HookRule::new(matcher.clone(), command.to_owned()));
+            rules.push(HookRule::new(matcher.clone(), command.to_owned()).with_enabled(group_enabled));
         } else if let Some(object) = hook.as_object() {
             if let Some(command) = object.get("command").and_then(JsonValue::as_str) {
-                rules.push(HookRule::new(matcher.clone(), command.to_owned()));
+                let entry_enabled = optional_bool(object, "enabled", context)?.unwrap_or(true);
+                let timeout = match optional_u64(object, "timeout", context)? {
+                    Some(seconds) => Some(seconds),
+                    None => optional_u64(object, "timeoutSeconds", context)?,
+                };
+                if timeout == Some(0) {
+                    return Err(ConfigError::Parse(format!(
+                        "{context}: field {key} hook timeout must be greater than zero"
+                    )));
+                }
+                let is_async = optional_bool(object, "async", context)?.unwrap_or(false);
+                let once = optional_bool(object, "once", context)?.unwrap_or(false);
+                let status_message =
+                    optional_string(object, "statusMessage", context)?.map(ToOwned::to_owned);
+                rules.push(
+                    HookRule::new(matcher.clone(), command.to_owned())
+                        .with_enabled(group_enabled && entry_enabled)
+                        .with_timeout_seconds(timeout)
+                        .with_async(is_async)
+                        .with_once(once)
+                        .with_status_message(status_message),
+                );
             } else if object
                 .get("type")
                 .and_then(JsonValue::as_str)

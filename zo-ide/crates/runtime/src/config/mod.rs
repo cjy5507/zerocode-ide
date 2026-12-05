@@ -294,7 +294,7 @@ impl HookMatcher {
         }
         if raw
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '|')
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '|')
         {
             return Self::Exact(
                 raw.split('|')
@@ -333,12 +333,18 @@ impl HookMatcher {
     }
 }
 
-/// A hook command paired with the tool-name matcher that gates it. A flat
-/// command string in settings.json parses to [`HookRule::any`].
+/// A hook command paired with the tool-name matcher and per-rule execution
+/// options that gate it. A flat command string in settings.json parses to
+/// [`HookRule::any`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookRule {
     matcher: HookMatcher,
     command: String,
+    timeout_seconds: Option<u64>,
+    is_async: bool,
+    enabled: bool,
+    status_message: Option<String>,
+    once: bool,
 }
 
 impl HookRule {
@@ -348,6 +354,11 @@ impl HookRule {
         Self {
             matcher: HookMatcher::Any,
             command: command.into(),
+            timeout_seconds: None,
+            is_async: false,
+            enabled: true,
+            status_message: None,
+            once: false,
         }
     }
 
@@ -357,7 +368,42 @@ impl HookRule {
         Self {
             matcher,
             command: command.into(),
+            timeout_seconds: None,
+            is_async: false,
+            enabled: true,
+            status_message: None,
+            once: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_timeout_seconds(mut self, timeout_seconds: Option<u64>) -> Self {
+        self.timeout_seconds = timeout_seconds;
+        self
+    }
+
+    #[must_use]
+    pub fn with_async(mut self, is_async: bool) -> Self {
+        self.is_async = is_async;
+        self
+    }
+
+    #[must_use]
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_status_message(mut self, status_message: Option<String>) -> Self {
+        self.status_message = status_message;
+        self
+    }
+
+    #[must_use]
+    pub fn with_once(mut self, once: bool) -> Self {
+        self.once = once;
+        self
     }
 
     #[must_use]
@@ -368,6 +414,31 @@ impl HookRule {
     #[must_use]
     pub fn matcher(&self) -> &HookMatcher {
         &self.matcher
+    }
+
+    #[must_use]
+    pub fn timeout_seconds(&self) -> Option<u64> {
+        self.timeout_seconds
+    }
+
+    #[must_use]
+    pub fn is_async(&self) -> bool {
+        self.is_async
+    }
+
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[must_use]
+    pub fn status_message(&self) -> Option<&str> {
+        self.status_message.as_deref()
+    }
+
+    #[must_use]
+    pub fn is_once(&self) -> bool {
+        self.once
     }
 }
 
@@ -407,6 +478,8 @@ pub struct RuntimeHookConfig {
     file_changed: Vec<HookRule>,
     notification: Vec<HookRule>,
     timeout_seconds: Option<u64>,
+    disabled_all: bool,
+    env: BTreeMap<String, String>,
 }
 
 /// One permission rule as a settings file wrote it: the file, the
@@ -894,6 +967,7 @@ impl ConfigLoader {
         let project_statusline_opt_in =
             enable_all_project_flag(&trusted_settings, "enableAllProjectStatusLine");
         let project_lsp_opt_in = enable_all_project_flag(&trusted_settings, "enableAllProjectLsp");
+        let disable_all_hooks = enable_all_project_flag(&trusted_settings, "disableAllHooks");
         // Whether the operator's trusted config is in ordered `rules` mode. If so,
         // an untrusted project's category deny/ask cannot coexist with it (the
         // strict parse rejects the combination and bricks the whole load), so it is
@@ -1122,7 +1196,7 @@ impl ConfigLoader {
         let merged_value = JsonValue::Object(merged.clone());
 
         let feature_config = RuntimeFeatureConfig {
-            hooks: parse_optional_hooks_config(&merged_value)?,
+            hooks: parse_optional_hooks_config(&merged_value)?.with_disabled_all(disable_all_hooks),
             plugins: parse_optional_plugin_config(&merged_value)?,
             review: parse_optional_review_config(&merged_value)?,
             ship: parse_optional_ship_config(&merged_value)?,
@@ -3325,6 +3399,28 @@ impl RuntimeHookConfig {
         self
     }
 
+    #[must_use]
+    pub fn with_disabled_all(mut self, disabled_all: bool) -> Self {
+        self.disabled_all = disabled_all;
+        self
+    }
+
+    #[must_use]
+    pub fn is_disabled_all(&self) -> bool {
+        self.disabled_all
+    }
+
+    #[must_use]
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
+    #[must_use]
+    pub fn env(&self) -> &BTreeMap<String, String> {
+        &self.env
+    }
+
     /// Append `TurnEnd` (Stop) hook commands. A `TurnEnd` hook that returns a
     /// `followupMessage` drives the [`ConversationRuntime`](crate::ConversationRuntime)
     /// stop-loop (continue until done).
@@ -3366,6 +3462,27 @@ impl RuntimeHookConfig {
     #[must_use]
     pub fn with_file_changed(mut self, commands: Vec<String>) -> Self {
         self.file_changed
+            .extend(commands.into_iter().map(HookRule::any));
+        self
+    }
+
+    #[must_use]
+    pub fn with_session_start(mut self, commands: Vec<String>) -> Self {
+        self.session_start
+            .extend(commands.into_iter().map(HookRule::any));
+        self
+    }
+
+    #[must_use]
+    pub fn with_pre_compact(mut self, commands: Vec<String>) -> Self {
+        self.pre_compact
+            .extend(commands.into_iter().map(HookRule::any));
+        self
+    }
+
+    #[must_use]
+    pub fn with_post_compact(mut self, commands: Vec<String>) -> Self {
+        self.post_compact
             .extend(commands.into_iter().map(HookRule::any));
         self
     }
@@ -3527,6 +3644,49 @@ impl RuntimeHookConfig {
         }
     }
 
+    /// Enabled rules for `event` whose matcher accepts `tool_name`. Pass `None`
+    /// for tool-agnostic lifecycle events (`SessionStart`, `UserPromptSubmit`, …).
+    #[must_use]
+    pub fn matching_rules(
+        &self,
+        event: crate::hooks::HookEvent,
+        tool_name: Option<&str>,
+    ) -> Vec<HookRule> {
+        if self.disabled_all {
+            return Vec::new();
+        }
+        self.rules_for_event(event)
+            .iter()
+            .filter(|rule| {
+                rule.enabled
+                    && match tool_name {
+                        Some(name) => rule.matcher.matches(name),
+                        None => true,
+                    }
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Whether at least one enabled rule matches `event` and `tool_name`.
+    #[must_use]
+    pub fn has_matching_rules(
+        &self,
+        event: crate::hooks::HookEvent,
+        tool_name: Option<&str>,
+    ) -> bool {
+        if self.disabled_all {
+            return false;
+        }
+        self.rules_for_event(event).iter().any(|rule| {
+            rule.enabled
+                && match tool_name {
+                    Some(name) => rule.matcher.matches(name),
+                    None => true,
+                }
+        })
+    }
+
     /// Commands for `event` whose matcher accepts `tool_name`. Pass `None` for
     /// tool-agnostic lifecycle events (`SessionStart`, `UserPromptSubmit`, …)
     /// where the matcher is meaningless and every command runs — this mirrors
@@ -3537,13 +3697,9 @@ impl RuntimeHookConfig {
         event: crate::hooks::HookEvent,
         tool_name: Option<&str>,
     ) -> Vec<String> {
-        self.rules_for_event(event)
-            .iter()
-            .filter(|rule| match tool_name {
-                Some(name) => rule.matcher.matches(name),
-                None => true,
-            })
-            .map(|rule| rule.command.clone())
+        self.matching_rules(event, tool_name)
+            .into_iter()
+            .map(|rule| rule.command)
             .collect()
     }
 
@@ -3579,6 +3735,10 @@ impl RuntimeHookConfig {
         extend_unique(&mut self.notification, other.notification());
         if other.timeout_seconds.is_some() {
             self.timeout_seconds = other.timeout_seconds;
+        }
+        self.disabled_all |= other.disabled_all;
+        for (key, value) in &other.env {
+            self.env.insert(key.clone(), value.clone());
         }
     }
 }

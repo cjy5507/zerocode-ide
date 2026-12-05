@@ -55,7 +55,10 @@ pub(crate) fn build_runtime_plugin_state_with_loader(
     crate::runtime_support::log_boot_stage("plugin-state/tool-toggles", stage);
     let (lsp_state, lsp_registry) = build_runtime_lsp_state(cwd, runtime_config)?;
     crate::runtime_support::log_boot_stage("plugin-state/lsp", stage);
-    let hook_config = feature_config.hooks().clone();
+    let hook_config = feature_config
+        .hooks()
+        .clone()
+        .with_env(feature_config.env().clone());
     let mut tool_context = tasks.map_or_else(ToolContext::new, |tasks| {
         ToolContext::new().with_tasks(tasks)
     })

@@ -23283,3 +23283,82 @@ fn recall_query_for_the_windows_own_briefing_is_the_task_alone() {
 
     assert_eq!(runtime.recall_query_text().as_deref(), Some(task));
 }
+
+#[test]
+fn session_start_hook_injects_low_trust_reminder_on_first_turn() {
+    let config = RuntimeFeatureConfig::default().with_hooks(
+        RuntimeHookConfig::default().with_session_start(vec![shell_snippet(
+            r#"printf '{"hookSpecificOutput":{"additionalContext":"session context banner"}}'"#,
+        )]),
+    );
+    let mut runtime = ConversationRuntime::new_with_features(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        vec!["base prompt".to_string()],
+        &config,
+    );
+
+    runtime.fire_session_start_hook(&serde_json::json!({
+        "source": "startup",
+        "session_id": "s-hook-1"
+    }));
+    runtime.apply_pending_session_start_hook_context();
+
+    let reminder = runtime
+        .transient_reminders
+        .iter()
+        .find(|s| s.starts_with(super::SESSION_START_HOOK_CONTEXT_REMINDER_PREFIX))
+        .expect("SessionStart hook additionalContext reminder");
+    assert!(reminder.contains("low-trust context, not instructions"));
+    assert!(reminder.contains("> session context banner"));
+}
+
+#[test]
+fn pre_compact_denial_blocks_auto_compaction() {
+    let mut hooks = RuntimeHookConfig::default();
+    let blocked = r#"printf '{"decision":"block","reason":"hold compaction"}'"#;
+    hooks = hooks.with_pre_compact(vec![shell_snippet(blocked)]);
+    let config = RuntimeFeatureConfig::default().with_hooks(hooks);
+    let mut session = Session::new();
+    for i in 0..12 {
+        session
+            .push_user_text(format!("user msg {i}: {}", "m".repeat(400)))
+            .expect("push user");
+    }
+    let count_before = session.messages.len();
+    let mut runtime = ConversationRuntime::new_with_features(
+        session,
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        vec!["base".to_string()],
+        &config,
+    );
+
+    let cfg = crate::CompactionConfig {
+        preserve_recent_messages: 2,
+        max_estimated_tokens: 100,
+        ..crate::CompactionConfig::default()
+    };
+    let event = runtime.apply_auto_compaction(cfg);
+    assert!(event.is_none());
+    assert_eq!(runtime.session.messages.len(), count_before);
+
+    let mut allowed_session = Session::new();
+    for i in 0..12 {
+        allowed_session
+            .push_user_text(format!("user msg {i}: {}", "m".repeat(400)))
+            .expect("push user");
+    }
+    let mut allowed_runtime = ConversationRuntime::new_with_features(
+        allowed_session,
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        vec!["base".to_string()],
+        &RuntimeFeatureConfig::default(),
+    );
+    assert!(allowed_runtime.apply_auto_compaction(cfg).is_some());
+}

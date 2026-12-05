@@ -1930,17 +1930,22 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         &mut self,
         config: CompactionConfig,
     ) -> (Option<AutoCompactionEvent>, Option<LocalSummary>) {
-        let _ = self.run_lifecycle_hook(
+        let pre_compact = self.run_lifecycle_hook(
             HookEvent::PreCompact,
             &json!({"message_count": self.session.messages.len(), "trigger": "auto"}),
         );
+        if pre_compact.is_denied() {
+            return (None, None);
+        }
         // Auto-compaction has no user focus directive.
         let (result, local_summary) = self.compact_with_api_fallback_explained(config, None);
-        let _ = self.run_lifecycle_hook(
+        let post_compact = self.run_lifecycle_hook(
             HookEvent::PostCompact,
             &json!({"removed": result.removed_message_count, "trigger": "auto"}),
         );
-        (self.finish_auto_compaction(result), local_summary)
+        let event = self.finish_auto_compaction(result);
+        self.apply_post_compact_hook_context(&post_compact);
+        (event, local_summary)
     }
 
     /// Async sibling of [`Self::apply_auto_compaction`]. Identical bookkeeping,
@@ -1955,23 +1960,42 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         id_gen: &BlockIdGen,
         progress: Option<&mpsc::Sender<RenderBlock>>,
     ) -> (Option<AutoCompactionEvent>, Option<LocalSummary>) {
-        let _ = self
+        let pre_compact = self
             .run_lifecycle_hook_async(
                 HookEvent::PreCompact,
                 &json!({"message_count": self.session.messages.len(), "trigger": "auto"}),
             )
             .await;
+        if pre_compact.is_denied() {
+            return (None, None);
+        }
         // Auto-compaction has no user focus directive.
         let (result, local_summary) = self
             .compact_with_api_fallback_async(config, id_gen, None, progress)
             .await;
-        let _ = self
+        let post_compact = self
             .run_lifecycle_hook_async(
                 HookEvent::PostCompact,
                 &json!({"removed": result.removed_message_count, "trigger": "auto"}),
             )
             .await;
-        (self.finish_auto_compaction(result), local_summary)
+        let event = self.finish_auto_compaction(result);
+        self.apply_post_compact_hook_context(&post_compact);
+        (event, local_summary)
+    }
+
+    fn apply_post_compact_hook_context(&mut self, post_compact: &crate::hooks::HookRunResult) {
+        if post_compact.is_denied() || post_compact.is_failed() || post_compact.is_cancelled() {
+            return;
+        }
+        if let Some(reminder) = super::reminders::build_post_compact_hook_context_reminder(
+            post_compact.additional_context_messages(),
+        ) {
+            self.replace_transient_system_reminder_by_prefix(
+                super::reminders::POST_COMPACT_HOOK_CONTEXT_REMINDER_PREFIX,
+                Some(&reminder),
+            );
+        }
     }
 
     /// Shared tail of sync/async auto-compaction: swap in the compacted session
@@ -2414,10 +2438,11 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     pub fn apply_manual_compaction(&mut self, result: CompactionResult) {
         let removed = result.removed_message_count;
         if self.finish_compaction_swap(result, COMPACTION_RESUME_REMINDER) {
-            let _ = self.run_lifecycle_hook(
+            let post_compact = self.run_lifecycle_hook(
                 HookEvent::PostCompact,
                 &json!({"removed": removed, "trigger": "manual"}),
             );
+            self.apply_post_compact_hook_context(&post_compact);
         }
     }
 

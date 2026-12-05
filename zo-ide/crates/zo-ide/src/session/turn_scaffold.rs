@@ -71,6 +71,9 @@ pub(crate) struct TurnScaffold {
     /// has no turn to steer (t-75726). [`Self::finish`] puts it back, so it
     /// opens the next turn instead of being lost.
     held_notice: Option<String>,
+    /// Window notices pushed onto `steer` mid-turn. Reclaimed in [`Self::finish`]
+    /// if the turn ended before `drain_steering()` consumed them.
+    steered_notices: Vec<String>,
 }
 
 /// `run_turn` 에 넘길 재료 한 벌. 한 턴에 한 번만 존재한다 — 소유로 넘겨야
@@ -131,6 +134,7 @@ impl TurnScaffold {
                 cancel,
             }),
             held_notice: None,
+            steered_notices: Vec::new(),
         };
         (scaffold, block_rx)
     }
@@ -181,6 +185,26 @@ impl TurnScaffold {
     /// ([`Self::held_notice`]); a later one replaces it.
     pub(crate) fn hold_notice(&mut self, text: String) {
         self.held_notice = Some(text);
+    }
+
+    /// Push a window notice into the running turn's steering queue while
+    /// tracking it so any unconsumed notice is reclaimed when the turn ends.
+    /// When no steering queue exists, hold it for the next turn instead.
+    pub(crate) fn steer_notice(&mut self, text: String) {
+        let Some(queue) = self.steer.as_ref() else {
+            self.hold_notice(text);
+            return;
+        };
+        let mut queue = queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for previous in self.steered_notices.drain(..) {
+            if let Some(pos) = queue.iter().rposition(|queued| *queued == previous) {
+                queue.remove(pos);
+            }
+        }
+        queue.push(text.clone());
+        self.steered_notices.push(text);
     }
 
     /// 사람이 턴 중에 넣은 줄을 스티어 큐에 넣는다. 줄이 큐에 들어갔으면 참 —
@@ -236,6 +260,12 @@ impl TurnScaffold {
     /// `/compact` 가 같은 판정을 지난다 — 결과의 모양만 다르다.
     pub(crate) fn finish<T>(mut self, outcome: &Result<T, String>) {
         self.pump.abort();
+        let unconsumed = reclaim_unconsumed_notice(self.steer.as_ref(), &mut self.steered_notices);
+        if !self.cancelled() && self.held_notice.is_none() {
+            if let Some(text) = unconsumed {
+                self.held_notice = Some(text);
+            }
+        }
         if let (Some(text), Some(channel)) = (self.held_notice.take(), self.ide) {
             channel.restore_notice(text);
         }
@@ -366,8 +396,111 @@ const fn is_prompt(block: &RenderBlock) -> bool {
     )
 }
 
+fn reclaim_unconsumed_notice(
+    steer: Option<&SteeringQueue>,
+    tracked: &mut Vec<String>,
+) -> Option<String> {
+    let entries = std::mem::take(tracked);
+    if entries.is_empty() {
+        return None;
+    }
+    let queue = steer?;
+    let mut queue = queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut reclaimed = None;
+    for entry in entries {
+        if let Some(pos) = queue.iter().rposition(|queued| *queued == entry) {
+            reclaimed = Some(queue.remove(pos));
+        }
+    }
+    reclaimed
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{reclaim_unconsumed_notice, TurnScaffold};
+    use runtime::message_stream::BlockIdGen;
+    use runtime::permission::ChannelPrompter;
+    use runtime::{HookAbortSignal, SteeringQueue, ToolCancelSignal};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    fn test_scaffold(steer: Option<SteeringQueue>) -> TurnScaffold {
+        let (_prompter, rx) = ChannelPrompter::new(1);
+        let (block_tx, _block_rx) = mpsc::channel(1);
+        let pump = tokio::spawn(crate::session::permission_bridge::run_permission_pump(
+            rx,
+            block_tx,
+            BlockIdGen::default(),
+        ));
+        TurnScaffold {
+            ids: BlockIdGen::default(),
+            abort: HookAbortSignal::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            ide: None,
+            steer,
+            tool_cancel: ToolCancelSignal::default(),
+            send_words: crate::session::task_continuity::SendWords::default(),
+            turn_id: None,
+            pump,
+            launch: None,
+            held_notice: None,
+            steered_notices: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn steer_notice_reclaims_unconsumed_notice_from_queue_on_turn_end() {
+        let queue = SteeringQueue::default();
+        let mut scaffold = test_scaffold(Some(Arc::clone(&queue)));
+        scaffold.steer_notice("unread mail".to_string());
+        assert_eq!(
+            queue.lock().expect("lock").as_slice(),
+            ["unread mail".to_string()]
+        );
+
+        let reclaimed = reclaim_unconsumed_notice(scaffold.steer.as_ref(), &mut scaffold.steered_notices);
+        assert_eq!(reclaimed.as_deref(), Some("unread mail"));
+        assert!(queue.lock().expect("lock").is_empty());
+        scaffold.pump.abort();
+    }
+
+    #[tokio::test]
+    async fn steer_notice_does_not_restore_notice_already_drained_by_turn() {
+        let queue = SteeringQueue::default();
+        let mut scaffold = test_scaffold(Some(Arc::clone(&queue)));
+        scaffold.steer_notice("unread mail".to_string());
+        queue.lock().expect("lock").clear();
+
+        let reclaimed = reclaim_unconsumed_notice(scaffold.steer.as_ref(), &mut scaffold.steered_notices);
+        assert_eq!(reclaimed, None);
+        assert!(!scaffold.cancel.load(Ordering::SeqCst));
+        scaffold.pump.abort();
+    }
+
+    #[tokio::test]
+    async fn steer_notice_coalesces_newer_unconsumed_notice_and_holds_without_queue() {
+        let queue = SteeringQueue::default();
+        let mut scaffold = test_scaffold(Some(Arc::clone(&queue)));
+        scaffold.steer_notice("mail 1".to_string());
+        scaffold.steer_notice("mail 2".to_string());
+        assert_eq!(
+            queue.lock().expect("lock").as_slice(),
+            ["mail 2".to_string()]
+        );
+        let reclaimed = reclaim_unconsumed_notice(scaffold.steer.as_ref(), &mut scaffold.steered_notices);
+        assert_eq!(reclaimed.as_deref(), Some("mail 2"));
+        assert!(queue.lock().expect("lock").is_empty());
+        scaffold.pump.abort();
+
+        let mut no_queue_scaffold = test_scaffold(None);
+        no_queue_scaffold.steer_notice("held mail".to_string());
+        assert_eq!(no_queue_scaffold.held_notice.as_deref(), Some("held mail"));
+        no_queue_scaffold.pump.abort();
+    }
+
     use super::catch_lifeline_panic;
 
     #[tokio::test]

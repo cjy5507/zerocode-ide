@@ -127,7 +127,8 @@ use reminders::{
 #[cfg(test)]
 use reminders::{
     todo_progress_reminder_for, GOAL_CLARIFY_REMINDER_PREFIX,
-    USER_PROMPT_HOOK_CONTEXT_MAX_CHARS, USER_PROMPT_HOOK_CONTEXT_TRUNCATED_MARKER,
+    SESSION_START_HOOK_CONTEXT_REMINDER_PREFIX, USER_PROMPT_HOOK_CONTEXT_MAX_CHARS,
+    USER_PROMPT_HOOK_CONTEXT_TRUNCATED_MARKER,
 };
 // Spec-literal-gate seams the `#[cfg(test)] mod tests` reaches through `super::`.
 #[cfg(test)]
@@ -861,6 +862,9 @@ pub struct ConversationRuntime<C, T> {
     max_stop_loops: usize,
     usage_tracker: UsageTracker,
     hook_runner: HookRunner,
+    /// Bounded `<system-reminder>` produced by `SessionStart` hooks'
+    /// `additionalContext`, moved into `transient_reminders` on turn entry.
+    pending_session_start_hook_context: std::sync::Mutex<Option<String>>,
     auto_compaction_input_tokens_threshold: u32,
     precompaction_input_tokens_threshold: u64,
     context_policy: ContextPolicy,
@@ -1874,6 +1878,9 @@ where
             .with_full_compaction_override(full_compaction_override_percent);
         let transient_reminders = resume_compaction_reminders(&session);
         let recalled_memory_slugs = recalled_slugs_from_session(&session);
+        let mut hook_runner = HookRunner::from_feature_config(feature_config);
+        hook_runner.set_session_context(session.session_id.clone(), None);
+        hook_runner.set_permission_mode(permission_policy.active_mode().as_str());
         Self {
             session,
             api_client,
@@ -1912,7 +1919,8 @@ where
             max_tool_calls: usize::MAX,
             max_stop_loops: DEFAULT_MAX_STOP_LOOPS,
             usage_tracker,
-            hook_runner: HookRunner::from_feature_config(feature_config),
+            hook_runner,
+            pending_session_start_hook_context: std::sync::Mutex::new(None),
             auto_compaction_input_tokens_threshold: auto_compaction_threshold_from_env_or_policy(
                 compaction::auto_compaction_window(context_window),
                 context_policy,
@@ -2061,7 +2069,7 @@ where
 
         let result = self.run_lifecycle_hook(
             HookEvent::UserPromptSubmit,
-            &json!({"user_input": user_input}),
+            &json!({ "prompt": user_input, "user_input": user_input }),
         );
         if result.is_denied() {
             return PromptSubmitDecision::Denied {
@@ -2304,6 +2312,7 @@ where
             &json!({"session_id": self.session.session_id}),
         );
         self.clear_turn_start_transient_reminders();
+        self.apply_pending_session_start_hook_context();
         self.seed_todo_baseline();
         match self.apply_user_prompt_submit_hook(user_input) {
             PromptSubmitDecision::Proceed => {
@@ -2455,6 +2464,7 @@ where
             &json!({"session_id": self.session.session_id}),
         );
         self.clear_turn_start_transient_reminders();
+        self.apply_pending_session_start_hook_context();
         self.seed_todo_baseline();
         match self.apply_user_prompt_submit_hook(&user_input) {
             PromptSubmitDecision::Proceed => {}
@@ -3395,6 +3405,8 @@ where
                             || post_hook_result.is_cancelled()
                         {
                             is_error = true;
+                        } else if let Some(updated) = post_hook_result.updated_output() {
+                            output = updated.to_string();
                         }
                         output = merge_hook_feedback(
                             post_hook_result.messages(),

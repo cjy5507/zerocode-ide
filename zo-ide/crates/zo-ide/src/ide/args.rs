@@ -28,7 +28,7 @@ zo commands [--json]
 zo session list|fork|rename|export (zo session --help for arguments)
 zo review --uncommitted|--base <ref>|--commit <ref> [--model <alias>] [--effort <level>] [--json]
 zo plugin list|get|install|validate|enable|disable|uninstall|update [<id|source>] [--json] [--cwd <dir>]
-zo hooks list|show [--json] [--cwd <dir>]
+zo hooks list|show|test <event> [--tool <name>] [--input <json>] [--json] [--cwd <dir>]
 zo mcp diagnose|list|get|add|remove|login|logout [<name>] [--url <url>|-- <command>…] [--env K=V] [--header K=V]
        [--transport stdio|http|sse|ws] [--scopes <a,b>] [--project [--trust]] [--cwd <dir>] [--json]
 zo build [--build <id> …] [--step <step>] [--label <text>] | zo build stop|approve [--build <id> …]
