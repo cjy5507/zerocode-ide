@@ -60,7 +60,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
-                    "timeout": { "type": "integer", "minimum": 1, "description": "Milliseconds; default 120000; values below 1000 use it." },
+                    "timeout": { "type": "integer", "minimum": 1, "description": "Foreground wait in ms; default 120000, also used below 1000." },
                     "description": { "type": "string" },
                     "run_in_background": { "type": "boolean" }
                 },
@@ -217,7 +217,7 @@ pub(crate) fn dispatch_result(
                         run_bash(
                             inp,
                             cwd,
-                            Some(&ctx.tasks),
+                            (!ctx.inspection_shell()).then_some(&ctx.tasks),
                             session_id.as_deref(),
                             polls_start_detached(ctx),
                         ).map(ToolExecutionResult::from)
@@ -1463,6 +1463,37 @@ mod tests {
             runtime::live_output::sanitize_live_output(raw),
             "진행 · 2%\nnext"
         );
+    }
+
+    #[test]
+    fn timed_out_bash_keeps_running_and_task_output_reads_its_late_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = runtime::task_registry::TaskRegistry::default();
+        let context = crate::ToolContext::new().with_tasks(registry.clone());
+        context.set_session_id("test-session");
+        // The second half can only run after the foreground result returns.
+        let input = serde_json::from_value(json!({
+            "command": "echo early; echo warning >&2; while test ! -f proceed; do sleep 0.1; done; echo late",
+            "timeout": 1000
+        })).unwrap();
+        let output = run_bash_output(input, Some(dir.path()), Some(&registry), Some("test-session"), false).unwrap();
+        std::fs::write(dir.path().join("proceed"), "").unwrap();
+        let id = output.background_task_id.expect("the original command must continue as a task");
+        assert!(!output.interrupted);
+        assert!(output.stdout.lines().any(|line| line == "early"));
+        assert!(output.stderr.lines().any(|line| line == "warning"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let log = crate::execute_tool(&context, "TaskOutput", &json!({"task_id": id})).unwrap();
+            let log: serde_json::Value = serde_json::from_str(&log).unwrap();
+            let text = log["output"].as_str().unwrap();
+            if text.ends_with("[exit 0]\n") {
+                assert!(text.lines().any(|line| line == "late"), "{text}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "{text}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

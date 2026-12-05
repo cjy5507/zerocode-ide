@@ -215,17 +215,22 @@ pub struct TaskRegistry {
     /// completion only ([`TaskReach::Completion`]); clear — the default — while
     /// the task tools reach it.
     completion_only: Arc<AtomicBool>,
+    pub(crate) promoted_groups: Arc<Mutex<crate::bash::promoted::Groups>>,
     // The Bash drainer holds only receivers; it never keeps a session alive.
     held_output_scope: tokio::sync::watch::Sender<bool>,
 }
 
 /// Closes held Bash pipes at session exit even when an explicit background
 /// task still owns a registry clone.
-pub struct HeldBashOutputGuard(tokio::sync::watch::Sender<bool>);
+pub struct HeldBashOutputGuard {
+    closed: tokio::sync::watch::Sender<bool>,
+    promoted: Arc<Mutex<crate::bash::promoted::Groups>>,
+}
 
 impl Drop for HeldBashOutputGuard {
     fn drop(&mut self) {
-        self.0.send_replace(true);
+        lock_recovered(&self.promoted).close();
+        self.closed.send_replace(true);
     }
 }
 
@@ -408,6 +413,7 @@ impl TaskRegistry {
             live_background_processes: Arc::default(),
             completion_only: Arc::default(),
             held_output_scope: tokio::sync::watch::Sender::default(),
+            promoted_groups: Arc::default(),
         }
     }
 
@@ -418,7 +424,7 @@ impl TaskRegistry {
     /// Give the session host an owner for Bash's kept output pipes.
     #[must_use]
     pub fn held_bash_output_guard(&self) -> HeldBashOutputGuard {
-        HeldBashOutputGuard(self.held_output_scope.clone())
+        HeldBashOutputGuard { closed: self.held_output_scope.clone(), promoted: Arc::clone(&self.promoted_groups) }
     }
 
     /// Say how the session's model reaches its background tasks. Set once,

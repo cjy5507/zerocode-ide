@@ -62,11 +62,16 @@ pub(crate) struct Capture {
 
 impl Capture {
     pub(crate) fn redirect(command: &mut Command) -> io::Result<Self> {
+        let (capture, stdout, stderr) = Self::open()?;
+        command.stdout(stdout).stderr(stderr);
+        Ok(capture)
+    }
+
+    pub(crate) fn open() -> io::Result<(Self, File, File)> {
         let dir = prepare_raw_spill_dir()?;
         let (stdout, stdout_writer) = Stream::open(&dir)?;
         let (stderr, stderr_writer) = Stream::open(&dir)?;
-        command.stdout(stdout_writer).stderr(stderr_writer);
-        Ok(Self { stdout, stderr })
+        Ok((Self { stdout, stderr }, stdout_writer, stderr_writer))
     }
 
     pub(crate) fn read(&mut self, finished: bool) -> (String, bool) {
