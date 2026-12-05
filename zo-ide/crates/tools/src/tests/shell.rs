@@ -32,17 +32,17 @@ fn bash_tool_reports_success_exit_failure_timeout_and_background() {
     // genuine 1s deadline against a command that runs well past it.
     let timeout = run_tool_in_cwd_outside_windows(
         "bash",
-        &json!({ "command": "sleep 30", "timeout": 1000 }),
+        &json!({ "command": "sleep 2", "timeout": 1000 }),
         &cwd,
     )
     .expect("bash timeout should return output");
     let timeout_output: serde_json::Value = serde_json::from_str(&timeout).expect("json");
-    assert_eq!(timeout_output["interrupted"], true);
-    assert_eq!(timeout_output["returnCodeInterpretation"], "timeout");
+    assert_eq!(timeout_output["interrupted"], false);
+    assert!(timeout_output["backgroundTaskId"].as_str().unwrap().starts_with("task_"));
     assert!(timeout_output["stderr"]
         .as_str()
         .expect("stderr")
-        .contains("Command exceeded timeout"));
+        .contains("Continuing as background task"));
 
     let background = run_tool_in_cwd_outside_windows(
         "bash",

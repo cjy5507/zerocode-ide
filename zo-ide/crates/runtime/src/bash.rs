@@ -22,6 +22,8 @@ use crate::task_registry::{TaskReach, TaskRegistry};
 use crate::ConfigLoader;
 use zerocode_core::surface_execution::{ExecutionEnvelope, SurfaceExecution};
 
+pub(crate) mod promoted;
+
 pub const BASH_TRANSPORT_MAX_BYTES: u64 = 256_000;
 
 /// Input schema for the built-in bash execution tool.
@@ -658,12 +660,24 @@ impl TaskRegistry {
         let child = spawn_background_child(command.stdin(Stdio::null()))?;
         drop(command);
         let pid = child.id();
+        let task_id = self.register_bash_process(prompt, description, session_id, pid, capture);
+        spawn_background_task_watcher(self.clone(), task_id.clone(), child);
+        Ok((task_id, pid))
+    }
+
+    fn register_bash_process(
+        &self,
+        prompt: &str,
+        description: &str,
+        session_id: Option<&str>,
+        pid: u32,
+        capture: crate::background_log::Capture,
+    ) -> String {
         let task = self.create_background_process(prompt, Some(description), session_id);
         let _ = self.set_status(&task.task_id, crate::task_registry::TaskStatus::Running);
         let _ = self.append_output(&task.task_id, &crate::background_log::head(prompt, pid));
         self.capture_background_output(&task.task_id, capture);
-        spawn_background_task_watcher(self.clone(), task.task_id.clone(), child);
-        Ok((task.task_id, pid))
+        task.task_id
     }
 }
 
@@ -855,12 +869,6 @@ pub fn execute_bash_with_tasks(
     let low_disk = low_disk_warning(&cwd);
     refuse_when_disk_critical(&cwd, &input.command)?;
 
-    // Captured before the background branch consumes `tasks`: the foreground
-    // timeout reply below may only promise a kept output when a registry is
-    // what a background re-run would land in, and names the road the session
-    // reaches it by.
-    let background = tasks.map(TaskRegistry::reach);
-
     if input.run_in_background.unwrap_or(false) {
         let mut command = prepare_command(&input.command, &cwd, &sandbox_status, false, input.run_as_allowed)?;
 
@@ -938,90 +946,21 @@ pub fn execute_bash_with_tasks(
     // bounded observation window.
     let _head_scope = crate::commit_ledger::HeadTransitionScope::begin(session_id, &cwd);
 
-    // Owner of the foreground process group for the cancel registry (see
-    // `interrupt_foreground_bash`). Owned because the async body outlives the
-    // borrow across the `std::thread::spawn` fallback below.
-    let owner_session = session_id.map(ToOwned::to_owned);
-    let held_output_scope = tasks.map(TaskRegistry::held_output_scope);
-
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        // Already inside a tokio runtime — use `block_in_place` which lets
-        // the current worker thread run blocking code while migrating other
-        // async tasks to sibling workers.  This avoids the previous approach
-        // of `std::thread::spawn` + a fresh single-threaded runtime per bash
-        // command, eliminating ~1ms OS thread creation overhead (P0 L2).
-        //
-        // For current-thread runtimes (tests), fall back to a dedicated
-        // thread since `block_in_place` panics on single-threaded executors.
-        let result = if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
-            let live_writer = live_writer.clone();
-            let owner_session = owner_session.clone();
-            std::thread::spawn(move || {
-                let runtime = Builder::new_current_thread().enable_all().build()?;
-                let result = runtime.block_on(execute_bash_async(
-                    input,
-                    sandbox_status,
-                    cwd,
-                    live_writer,
-                    background,
-                    owner_session,
-                    held_output_scope,
-                ));
-                end_call_runtime(runtime);
-                result
-            })
-            .join()
-            .map_err(|_| io::Error::other("bash execution thread panicked"))?
-        } else {
-            tokio::task::block_in_place(|| {
-                handle.block_on(execute_bash_async(
-                    input,
-                    sandbox_status,
-                    cwd,
-                    live_writer,
-                    background,
-                    owner_session,
-                    held_output_scope,
-                ))
-            })
-        };
-        return result.map(|output| attach_disk_warning(output, low_disk));
-    }
-
-    let runtime = Builder::new_current_thread().enable_all().build()?;
-    let result = runtime.block_on(execute_bash_async(
-        input,
-        sandbox_status,
-        cwd,
-        live_writer,
-        background,
-        owner_session,
-        held_output_scope,
-    ));
-    end_call_runtime(runtime);
+    // A promoted child and its pipes need the same IO driver after this call
+    // returns, even when the caller used a short-lived or current-thread runtime.
+    let runtime = shell_runtime()?;
+    let run = execute_bash_async(input, sandbox_status, cwd, live_writer, tasks.cloned(), session_id, promoted::TIME_LIMIT);
+    let result = match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread => {
+            std::thread::scope(|scope| scope.spawn(|| runtime.block_on(run)).join())
+                .map_err(|_| io::Error::other("bash execution thread panicked"))?
+        }
+        Ok(_) => tokio::task::block_in_place(|| runtime.block_on(run)),
+        Err(_) => runtime.block_on(run),
+    };
     result.map(|output| attach_disk_warning(output, low_disk))
 }
 
-/// Ends the runtime a call built for itself without waiting for its blocking
-/// pool. Dropping a runtime waits for every blocking task, and on Windows tokio
-/// reads a child's output pipes on that pool (`process/windows.rs`, `ChildStdio`
-/// over `Blocking`): a read cannot be cancelled and returns only when every
-/// holder of the pipe's write end has let go. A deadline that ended the `sh` but
-/// not what it started, or a `taskkill` that did not reach it, then kept the
-/// call for as long as the command ran: a `!` line with a 1 s limit and
-/// `sleep 20` under it returned after 20.6 s on the Windows run of PR #9 (run
-/// 41825393794). The detached read ends with the pipe. Nothing the call needs
-/// is left on the pool: its output was read, or its deadline gave the reply up.
-fn end_call_runtime(runtime: tokio::runtime::Runtime) {
-    runtime.shutdown_background();
-}
-
-/// `background` records whether the caller reached here through
-/// [`execute_bash_with_tasks`] **with** a task registry, and how the session
-/// reaches its tasks. It changes no execution, only what the timeout reply may
-/// promise: without a registry a re-run with `run_in_background` detaches and
-/// discards its output, so naming `TaskOutput` there would be false.
-///
 /// If the shell exited and a background writer still has the pipes at the
 /// end of the grace, return the shell's output and exit and keep the writer.
 // The run reads as one unit (spawn → read → reap → three endings).
@@ -1031,9 +970,9 @@ async fn execute_bash_async(
     sandbox_status: SandboxStatus,
     cwd: std::path::PathBuf,
     live_output: crate::live_output::LiveOutputWriter,
-    background: Option<TaskReach>,
-    owner_session: Option<String>,
-    held_output_scope: Option<tokio::sync::watch::Receiver<bool>>,
+    tasks: Option<TaskRegistry>,
+    owner_session: Option<&str>,
+    background_limit: Duration,
 ) -> io::Result<BashCommandOutput> {
     let mut command = prepare_tokio_command(&input.command, &cwd, &sandbox_status, true, input.run_as_allowed)?;
 
@@ -1060,7 +999,7 @@ async fn execute_bash_async(
     // can reap it. Dropped on every exit path below, including the timeout
     // branch that reaps the group itself.
     #[cfg(unix)]
-    let _foreground_group = ForegroundBashGroup::register(owner_session.as_deref(), child_pid);
+    let mut foreground_group = ForegroundBashGroup::register(owner_session, child_pid);
     #[cfg(not(unix))]
     let _ = &owner_session;
 
@@ -1143,18 +1082,49 @@ async fn execute_bash_async(
                 drain_held_pipes(
                     stdout_reader.into_owned_fd()?,
                     stderr_reader.into_owned_fd()?,
-                    held_output_scope,
+                    tasks.as_ref().map(TaskRegistry::held_output_scope),
                 )?;
             }
-            #[cfg(not(unix))]
-            let _ = held_output_scope;
             (status, held_output)
         }
-        // Its deadline passed: its group is ended (`end_cut_run`), then the
-        // run returns.
         Err(_) => {
+            if let (Some(registry), Some(pid)) = (tasks, child_pid) {
+                // A cancel that already sent TERM still owns the group through KILL.
+                #[cfg(unix)]
+                let can_promote = foreground_group.release_running();
+                #[cfg(not(unix))]
+                let can_promote = true;
+                if can_promote {
+                    let raw_output_path = spill_path(spill);
+                    let stdout = stdout_cap.render(raw_output_path.as_deref());
+                    let stderr = stderr_cap.render(raw_output_path.as_deref());
+                    child.stdout = Some(stdout_reader);
+                    child.stderr = Some(stderr_reader);
+                    let (task_id, reach) = promoted::start(
+                        registry, owner_session, &input.command, child, pid,
+                        [stdout_cap.prefix_for_task(&stdout), stderr_cap.prefix_for_task(&stderr)],
+                        background_limit,
+                    )?;
+                    let advice = match reach {
+                        TaskReach::TaskTools => "Read with TaskOutput(task_id), wait for completion, or stop with TaskStop.",
+                        TaskReach::Completion => "Its output comes back to you when it exits.",
+                    };
+                    let separator = if stderr.is_empty() || stderr.ends_with('\n') { "" } else { "\n" };
+                    return Ok(BashCommandOutput {
+                        stdout,
+                        stderr: format!("{stderr}{separator}Foreground timeout of {effective_timeout_ms} ms reached. Continuing as background task {task_id} for up to {} s. {advice}", background_limit.as_secs()),
+                        raw_output_path,
+                        background_task_id: Some(task_id),
+                        backgrounded_by_user: Some(false),
+                        assistant_auto_backgrounded: Some(true),
+                        no_output_expected: Some(false),
+                        sandbox_status: Some(sandbox_status),
+                        ..BashCommandOutput::default()
+                    });
+                }
+            }
             end_cut_run(child_pid, &spill).await;
-            let stderr = timeout_stderr_with_background_advice(effective_timeout_ms, background);
+            let stderr = timeout_stderr_with_background_advice(effective_timeout_ms, None);
             return Ok(cut_output(stderr, sandbox_status));
         }
     };
@@ -1225,7 +1195,7 @@ fn drain_held_pipes(
         let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
     }
 
-    let runtime = held_pipe_runtime()?;
+    let runtime = shell_runtime()?;
     let (stdout, stderr) = {
         let _entered = runtime.enter();
         (Receiver::from_owned_fd(stdout)?, Receiver::from_owned_fd(stderr)?)
@@ -1246,14 +1216,13 @@ fn drain_held_pipes(
     Ok(())
 }
 
-#[cfg(unix)]
-fn held_pipe_runtime() -> io::Result<&'static tokio::runtime::Runtime> {
+fn shell_runtime() -> io::Result<&'static tokio::runtime::Runtime> {
     static DRAINER: OnceLock<io::Result<tokio::runtime::Runtime>> = OnceLock::new();
     DRAINER.get_or_init(|| {
         Builder::new_multi_thread()
             .worker_threads(1)
-            .thread_name("zo-bash-held-output")
-            .enable_io()
+            .thread_name("zo-bash-io")
+            .enable_all()
             .build()
     })
     .as_ref()
@@ -1728,6 +1697,18 @@ impl ForegroundBashGroup {
                 .push((owner.map(ToOwned::to_owned), pid, GroupTermination::Running));
         }
         Self { pid }
+    }
+
+    fn release_running(&mut self) -> bool {
+        let mut groups = foreground_bash_groups().lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = groups.iter().position(|(_, pid, state)| {
+            Some(*pid) == self.pid && *state == GroupTermination::Running
+        }) {
+            groups.swap_remove(index);
+            self.pid = None;
+            return true;
+        }
+        false
     }
 }
 
@@ -2600,7 +2581,7 @@ mod tests {
         // The test's watch receivers fall out of scope only after both pipes
         // reach EOF. No completed run remains attached to the shared worker.
         assert_eq!(scope.receiver_count(), 0);
-        assert_eq!(super::held_pipe_runtime().unwrap().metrics().num_workers(), 1);
+        assert_eq!(super::shell_runtime().unwrap().metrics().num_workers(), 1);
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
@@ -2954,7 +2935,8 @@ mod tests {
         let output = execute_bash_with_tasks(input("sleep 5", None), Some(&registry), Some("s"))
             .expect("bash command should execute");
         std::env::remove_var("ZO_BASH_TIMEOUT_MS");
-        assert!(output.interrupted, "the deadline must fire");
+        assert!(!output.interrupted);
+        registry.stop(output.background_task_id.as_deref().expect("continued task")).unwrap();
         assert!(output.stderr.contains("comes back to you when it exits"), "{}", output.stderr);
         assert!(!output.stderr.contains("TaskOutput"), "{}", output.stderr);
     }
@@ -2971,12 +2953,50 @@ mod tests {
             .expect("bash command should execute");
         std::env::remove_var("ZO_BASH_TIMEOUT_MS");
 
-        assert!(output.interrupted, "the deadline must fire");
+        assert!(!output.interrupted);
+        registry.stop(output.background_task_id.as_deref().expect("continued task")).unwrap();
         assert!(
             output.stderr.contains("TaskOutput(task_id)"),
-            "a registry-backed re-run is pollable: {}",
+            "a registry-backed timeout is pollable: {}",
             output.stderr
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promoted_bash_ends_its_process_group_on_limit_stop_or_session_close() {
+        for cause in ["limit", "stop", "close"] {
+            let cwd = tempfile::tempdir().unwrap();
+            let cmd = "sleep 60 & echo $$ > leader; wait";
+            let registry = TaskRegistry::new_in_memory();
+            let guard = registry.held_bash_output_guard();
+            let live = registry.live_background_process_count(Some(cause));
+            let budget = if cause == "limit" { Duration::from_millis(200) } else { Duration::from_secs(60) };
+            let result = super::shell_runtime().unwrap().block_on(super::execute_bash_async(
+                input(cmd, Some(1000)), super::sandbox_status_for_cwd(cwd.path()),
+                cwd.path().to_owned(), crate::live_output::register(None).writer(),
+                Some(registry.clone()), Some(cause), budget,
+            )).unwrap();
+            let id = result.background_task_id.expect("promoted");
+            let pid = std::fs::read_to_string(cwd.path().join("leader")).unwrap().trim().parse().unwrap();
+            assert_eq!(super::interrupt_foreground_bash(Some(cause)), 0);
+            match cause {
+                "stop" => { registry.stop(&id).unwrap(); }
+                "close" => drop(guard),
+                _ => {}
+            }
+            wait_for(Duration::from_secs(5), || (live.load() == 0).then_some(()));
+            assert_group_empty(pid);
+            let task = registry.get(&id).unwrap();
+            if cause == "stop" {
+                assert_eq!(task.status, TaskStatus::Stopped);
+            } else {
+                assert_eq!(task.status, TaskStatus::Failed);
+            }
+            if cause == "limit" {
+                assert!(task.output.contains("[background time limit reached: 200 ms]"), "{}", task.output);
+            }
+        }
     }
 
     #[test]
@@ -3793,6 +3813,11 @@ impl CappedStream {
             cap,
             tail_cap,
         }
+    }
+
+    // Keep an unfinished UTF-8 sequence intact across the foreground deadline.
+    fn prefix_for_task<'a>(&'a self, rendered: &'a str) -> &'a [u8] {
+        if self.total <= self.cap { &self.head } else { rendered.as_bytes() }
     }
 
     /// The stream as the result shows it ([`render_capped`]).
