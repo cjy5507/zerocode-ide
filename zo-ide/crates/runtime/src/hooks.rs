@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU8, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use plugins::bounded_child::{end_group, reap, reap_if_exited, Group};
 use serde_json::{json, Value};
 
-use crate::config::{RuntimeFeatureConfig, RuntimeHookConfig};
+use crate::config::{HookRule, RuntimeFeatureConfig, RuntimeHookConfig};
 use crate::permissions::PermissionOverride;
 
 const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(120);
@@ -53,6 +53,20 @@ pub enum HookEvent {
 }
 
 impl HookEvent {
+    /// Context field whose value selects the lifecycle event's matching rules.
+    #[must_use]
+    pub fn lifecycle_match_field(self) -> Option<&'static str> {
+        match self {
+            Self::SubagentStart | Self::SubagentStop => Some("agent_type"),
+            Self::PreCompact | Self::PostCompact => Some("trigger"),
+            Self::SessionStart => Some("source"),
+            Self::SessionEnd => Some("reason"),
+            Self::Notification => Some("notification_type"),
+            Self::PermissionRequest | Self::PermissionDenied => Some("tool_name"),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -221,6 +235,7 @@ pub struct HookRunResult {
     permission_override: Option<PermissionOverride>,
     permission_reason: Option<String>,
     updated_input: Option<String>,
+    updated_output: Option<String>,
     followup: Option<String>,
 }
 
@@ -255,6 +270,7 @@ impl HookRunResult {
             permission_override: None,
             permission_reason: None,
             updated_input: None,
+            updated_output: None,
             followup: None,
         }
     }
@@ -304,9 +320,25 @@ impl HookRunResult {
         self.updated_input.as_deref()
     }
 
+    #[must_use]
+    pub fn updated_output(&self) -> Option<&str> {
+        self.updated_output.as_deref()
+    }
+
     /// The result with the input a hook rewrote, when one did, put through
     /// `rewrite`: a hook told of the call a wrapper carries rewrites that
     /// call, and its caller holds the wrapper.
+    /// Attribute a replacement only when the post-hook completed successfully.
+    pub(crate) fn label_replacement(&self, output: &mut String, is_tool_error: bool) {
+        if self.updated_output.is_some() && !self.denied && !self.failed && !self.cancelled {
+            output.push_str(if is_tool_error {
+                "\n\n[Source: PostToolUseFailure hook]"
+            } else {
+                "\n\n[Source: PostToolUse hook]"
+            });
+        }
+    }
+
     #[must_use]
     pub(crate) fn map_updated_input(mut self, rewrite: impl FnOnce(String) -> String) -> Self {
         self.updated_input = self.updated_input.map(rewrite);
@@ -334,7 +366,7 @@ impl HookRunResult {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct HookRunner {
     config: RuntimeHookConfig,
     /// `(agent_id, agent_type)` merged into every hook payload when this
@@ -348,17 +380,55 @@ pub struct HookRunner {
     env: BTreeMap<String, String>,
     /// Working directory where hook commands run (session workspace cwd).
     cwd: Option<PathBuf>,
+    /// Session identifier included in universal stdin payload (`session_id`).
+    session_id: Option<String>,
+    /// Transcript JSONL path included in universal stdin payload (`transcript_path`).
+    transcript_path: Option<PathBuf>,
+    /// Active permission mode name included in stdin payload (`permission_mode`).
+    permission_mode: Option<String>,
+    /// Claims are shared with the session and with off-thread runner clones.
+    once_fired: Arc<Mutex<BTreeSet<String>>>,
 }
+
+impl PartialEq for HookRunner {
+    fn eq(&self, other: &Self) -> bool {
+        self.config == other.config
+            && self.agent_context == other.agent_context
+            && self.env == other.env
+            && self.cwd == other.cwd
+            && self.session_id == other.session_id
+            && self.transcript_path == other.transcript_path
+            && self.permission_mode == other.permission_mode
+    }
+}
+
+impl Eq for HookRunner {}
 
 impl HookRunner {
     #[must_use]
     pub fn new(config: RuntimeHookConfig) -> Self {
+        let env = config.env().clone();
         Self {
             config,
             agent_context: None,
-            env: BTreeMap::new(),
+            env,
             cwd: None,
+            session_id: None,
+            transcript_path: None,
+            permission_mode: None,
+            once_fired: Arc::new(Mutex::new(BTreeSet::new())),
         }
+    }
+
+    #[must_use]
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
+    pub(crate) fn bind_session(&mut self, session: &crate::Session) {
+        self.once_fired = session.fired_hooks();
+        self.set_session_context(session.session_id.clone(), session.persistence_path().map(Path::to_owned));
     }
 
     /// Tag this runner as belonging to a sub-agent; see `agent_context`.
@@ -368,6 +438,21 @@ impl HookRunner {
         agent_type: impl Into<String>,
     ) {
         self.agent_context = Some((agent_id.into(), agent_type.into()));
+    }
+
+    /// Set session metadata (`session_id`, `transcript_path`) merged into every hook stdin payload.
+    pub fn set_session_context(
+        &mut self,
+        session_id: impl Into<String>,
+        transcript_path: Option<PathBuf>,
+    ) {
+        self.session_id = Some(session_id.into());
+        self.transcript_path = transcript_path;
+    }
+
+    /// Set the current permission mode string merged into hook stdin payloads (`permission_mode`).
+    pub fn set_permission_mode(&mut self, mode: impl Into<String>) {
+        self.permission_mode = Some(mode.into());
     }
 
     /// Strip main-session-only hook events (Stop/TurnEnd, `UserPromptSubmit`,
@@ -389,11 +474,22 @@ impl HookRunner {
 
     #[must_use]
     pub fn from_feature_config(feature_config: &RuntimeFeatureConfig) -> Self {
+        let mut env = feature_config.hooks().env().clone();
+        env.extend(
+            feature_config
+                .env()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
         Self {
             config: feature_config.hooks().clone(),
             agent_context: None,
-            env: feature_config.env().clone(),
+            env,
             cwd: None,
+            session_id: None,
+            transcript_path: None,
+            permission_mode: None,
+            once_fired: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 
@@ -414,7 +510,7 @@ impl HookRunner {
             HookEvent::PreToolUse,
             &self
                 .config
-                .matching_commands(HookEvent::PreToolUse, Some(tool_name)),
+                .matching_rules(HookEvent::PreToolUse, Some(tool_name)),
             tool_name,
             tool_input,
             None,
@@ -438,7 +534,7 @@ impl HookRunner {
             HookEvent::PostToolUse,
             &self
                 .config
-                .matching_commands(HookEvent::PostToolUse, Some(tool_name)),
+                .matching_rules(HookEvent::PostToolUse, Some(tool_name)),
             tool_name,
             tool_input,
             Some(tool_output),
@@ -471,7 +567,7 @@ impl HookRunner {
             HookEvent::PostToolUseFailure,
             &self
                 .config
-                .matching_commands(HookEvent::PostToolUseFailure, Some(tool_name)),
+                .matching_rules(HookEvent::PostToolUseFailure, Some(tool_name)),
             tool_name,
             tool_input,
             Some(tool_error),
@@ -483,34 +579,50 @@ impl HookRunner {
 
     #[must_use]
     pub fn run_lifecycle_event(&self, event: HookEvent, context: &Value) -> HookRunResult {
+        self.run_lifecycle_event_with_context(event, context, None, None)
+    }
+
+    #[must_use]
+    pub fn run_lifecycle_event_with_context(
+        &self,
+        event: HookEvent,
+        context: &Value,
+        abort_signal: Option<&HookAbortSignal>,
+        reporter: Option<&mut dyn HookProgressReporter>,
+    ) -> HookRunResult {
         let match_target = lifecycle_match_target(event, context);
-        let commands = self.config.matching_commands(event, match_target);
-        if commands.is_empty() {
+        let rules = self.config.matching_rules(event, match_target);
+        if rules.is_empty() {
             return HookRunResult::empty();
         }
         let context_str = lifecycle_context_to_wire(context).to_string();
         self.run_commands(
             event,
-            &commands,
+            &rules,
             event.as_str(),
             &context_str,
             None,
             false,
-            None,
-            None,
+            abort_signal,
+            reporter,
         )
     }
 
     #[must_use]
     pub fn lifecycle_command_count(&self, event: HookEvent) -> usize {
-        self.config.matching_commands(event, None).len()
+        self.config.matching_rules(event, None).len()
+    }
+
+    #[must_use]
+    pub fn has_matching_rules(&self, event: HookEvent, target: Option<&str>) -> bool {
+        self.config.has_matching_rules(event, target)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn run_commands(
         &self,
         event: HookEvent,
-        commands: &[String],
+        rules: &[HookRule],
         tool_name: &str,
         tool_input: &str,
         tool_output: Option<&str>,
@@ -518,7 +630,7 @@ impl HookRunner {
         abort_signal: Option<&HookAbortSignal>,
         mut reporter: Option<&mut dyn HookProgressReporter>,
     ) -> HookRunResult {
-        if commands.is_empty() {
+        if rules.is_empty() {
             return HookRunResult::allow(Vec::new());
         }
 
@@ -536,34 +648,53 @@ impl HookRunner {
                 permission_override: None,
                 permission_reason: None,
                 updated_input: None,
+                updated_output: None,
                 followup: None,
             };
         }
 
-        // A hook is shown the call the way the model makes it — `Read` with
-        // `file_path`, what a Claude Code hook script reads — whichever
-        // spelling the session stores (`core_types::tool_names`, t-96186).
         let wire_input = core_types::tool_names::input_text_to_wire(tool_name, tool_input);
         let tool_input = wire_input.as_deref().unwrap_or(tool_input);
         let tool_name = core_types::tool_names::wire_tool_name(tool_name);
-        let mut payload = hook_payload(event, tool_name, tool_input, tool_output, is_error);
-        if let Some((agent_id, agent_type)) = &self.agent_context {
-            payload["agent_id"] = serde_json::Value::String(agent_id.clone());
-            payload["agent_type"] = serde_json::Value::String(agent_type.clone());
-        }
-        let payload = payload.to_string();
+        let payload = self.enriched_hook_payload(event, tool_name, tool_input, tool_output, is_error);
         let mut result = HookRunResult::allow(Vec::new());
+        let default_timeout = self.config.hook_timeout().unwrap_or(DEFAULT_HOOK_TIMEOUT);
 
-        for command in commands {
+        for (index, rule) in rules.iter().enumerate() {
+            if !rule.is_enabled() {
+                continue;
+            }
+            let command = rule.command();
+            if rule.is_once() && !self.mark_once_fired(event, rule, &rules[..index]) {
+                continue;
+            }
+            let timeout = rule
+                .timeout_seconds()
+                .map_or(default_timeout, Duration::from_secs);
+
+            if rule.is_async() && !matches!(event, HookEvent::PreToolUse | HookEvent::PermissionRequest) {
+                self.spawn_async_hook(
+                    command,
+                    event,
+                    tool_name,
+                    tool_input,
+                    tool_output,
+                    is_error,
+                    &payload,
+                    timeout,
+                );
+                continue;
+            }
+
             if let Some(reporter) = reporter.as_deref_mut() {
                 reporter.on_event(&HookProgressEvent::Started {
                     event,
                     tool_name: tool_name.to_string(),
-                    command: command.clone(),
+                    command: command.to_string(),
                 });
             }
 
-            match Self::run_command(
+            let outcome = Self::run_command(
                 command,
                 event,
                 tool_name,
@@ -572,60 +703,113 @@ impl HookRunner {
                 is_error,
                 &payload,
                 abort_signal,
-                self.config.hook_timeout().unwrap_or(DEFAULT_HOOK_TIMEOUT),
+                timeout,
                 &self.env,
                 self.cwd.as_deref(),
+                self.session_id.as_deref(),
+            );
+            if apply_hook_command_outcome(
+                outcome,
+                event,
+                tool_name,
+                command,
+                &mut reporter,
+                &mut result,
             ) {
-                HookCommandOutcome::Allow { parsed } => {
-                    if let Some(reporter) = reporter.as_deref_mut() {
-                        reporter.on_event(&HookProgressEvent::Completed {
-                            event,
-                            tool_name: tool_name.to_string(),
-                            command: command.clone(),
-                        });
-                    }
-                    merge_parsed_hook_output(&mut result, parsed);
-                }
-                HookCommandOutcome::Deny { parsed } => {
-                    if let Some(reporter) = reporter.as_deref_mut() {
-                        reporter.on_event(&HookProgressEvent::Completed {
-                            event,
-                            tool_name: tool_name.to_string(),
-                            command: command.clone(),
-                        });
-                    }
-                    merge_parsed_hook_output(&mut result, parsed);
-                    result.denied = true;
-                    return result;
-                }
-                HookCommandOutcome::Failed { parsed } => {
-                    if let Some(reporter) = reporter.as_deref_mut() {
-                        reporter.on_event(&HookProgressEvent::Completed {
-                            event,
-                            tool_name: tool_name.to_string(),
-                            command: command.clone(),
-                        });
-                    }
-                    merge_parsed_hook_output(&mut result, parsed);
-                    result.failed = true;
-                    return result;
-                }
-                HookCommandOutcome::Cancelled { message } => {
-                    if let Some(reporter) = reporter.as_deref_mut() {
-                        reporter.on_event(&HookProgressEvent::Cancelled {
-                            event,
-                            tool_name: tool_name.to_string(),
-                            command: command.clone(),
-                        });
-                    }
-                    result.cancelled = true;
-                    result.messages.push(message);
-                    return result;
-                }
+                return result;
             }
         }
 
         result
+    }
+
+    fn enriched_hook_payload(
+        &self,
+        event: HookEvent,
+        tool_name: &str,
+        tool_input: &str,
+        tool_output: Option<&str>,
+        is_error: bool,
+    ) -> String {
+        // A hook is shown the call the way the model makes it — `Read` with
+        // `file_path`, what a Claude Code hook script reads — whichever
+        // spelling the session stores (`core_types::tool_names`, t-96186).
+        let mut payload = hook_payload(event, tool_name, tool_input, tool_output, is_error);
+        if let Value::Object(ref mut map) = payload {
+            if let Some(session_id) = &self.session_id {
+                map.entry("session_id".to_string())
+                    .or_insert_with(|| Value::String(session_id.clone()));
+            }
+            if let Some(cwd) = &self.cwd {
+                map.entry("cwd".to_string())
+                    .or_insert_with(|| Value::String(cwd.to_string_lossy().into_owned()));
+            }
+            if let Some(transcript_path) = &self.transcript_path {
+                map.entry("transcript_path".to_string())
+                    .or_insert_with(|| Value::String(transcript_path.to_string_lossy().into_owned()));
+            }
+            if let Some(mode) = &self.permission_mode {
+                map.entry("permission_mode".to_string())
+                    .or_insert_with(|| Value::String(mode.clone()));
+            }
+        }
+        if let Some((agent_id, agent_type)) = &self.agent_context {
+            payload["agent_id"] = Value::String(agent_id.clone());
+            payload["agent_type"] = Value::String(agent_type.clone());
+        }
+        payload.to_string()
+    }
+
+    fn mark_once_fired(&self, event: HookEvent, rule: &HookRule, preceding: &[HookRule]) -> bool {
+        use sha2::{Digest, Sha256};
+        let occurrence = preceding.iter().filter(|prior| prior.is_once()
+            && prior.command() == rule.command() && prior.matcher() == rule.matcher()).count();
+        let identity = serde_json::json!([event.as_str(), rule.matcher(), rule.command(), occurrence]);
+        let key = format!("{:x}", Sha256::digest(identity.to_string().as_bytes()));
+        let Ok(mut seen) = self.once_fired.lock() else {
+            return false;
+        };
+        seen.insert(key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_async_hook(
+        &self,
+        command: &str,
+        event: HookEvent,
+        tool_name: &str,
+        tool_input: &str,
+        tool_output: Option<&str>,
+        is_error: bool,
+        payload: &str,
+        timeout: Duration,
+    ) {
+        let command = command.to_string();
+        let tool_name = tool_name.to_string();
+        let tool_input = tool_input.to_string();
+        let tool_output = tool_output.map(ToOwned::to_owned);
+        let payload = payload.to_string();
+        let env = self.env.clone();
+        let cwd = self.cwd.clone();
+        let session_id = self.session_id.clone();
+        let _ = thread::Builder::new()
+            .name("zo-hook-async".to_string())
+            .spawn(move || {
+                let _ = Self::run_command(
+                    &command,
+                    event,
+                    &tool_name,
+                    &tool_input,
+                    tool_output.as_deref(),
+                    is_error,
+                    &payload,
+                    None,
+                    timeout,
+                    &env,
+                    cwd.as_deref(),
+                    session_id.as_deref(),
+                );
+            });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -641,6 +825,7 @@ impl HookRunner {
         timeout: Duration,
         env: &BTreeMap<String, String>,
         cwd: Option<&Path>,
+        session_id: Option<&str>,
     ) -> HookCommandOutcome {
         let mut child = shell_command(command);
         if let Some(dir) = cwd {
@@ -660,6 +845,9 @@ impl HookRunner {
         child.env("HOOK_TOOL_IS_ERROR", if is_error { "1" } else { "0" });
         if let Some(tool_output) = tool_output {
             set_hook_env_text(&mut child, "HOOK_TOOL_OUTPUT", tool_output);
+        }
+        if let Some(session_id) = session_id {
+            child.env("ZO_SESSION_ID", session_id);
         }
 
         match child.output_with_stdin(payload.as_bytes(), abort_signal, timeout) {
@@ -758,6 +946,7 @@ struct ParsedHookOutput {
     permission_override: Option<PermissionOverride>,
     permission_reason: Option<String>,
     updated_input: Option<String>,
+    updated_output: Option<String>,
     followup: Option<String>,
 }
 
@@ -789,8 +978,61 @@ fn merge_parsed_hook_output(target: &mut HookRunResult, parsed: ParsedHookOutput
     if parsed.updated_input.is_some() {
         target.updated_input = parsed.updated_input;
     }
+    if parsed.updated_output.is_some() {
+        target.updated_output = parsed.updated_output;
+    }
     if parsed.followup.is_some() {
         target.followup = parsed.followup;
+    }
+}
+
+fn apply_hook_command_outcome(
+    outcome: HookCommandOutcome,
+    event: HookEvent,
+    tool_name: &str,
+    command: &str,
+    reporter: &mut Option<&mut dyn HookProgressReporter>,
+    result: &mut HookRunResult,
+) -> bool {
+    let emit_completed = |reporter: &mut Option<&mut dyn HookProgressReporter>| {
+        if let Some(reporter) = reporter.as_deref_mut() {
+            reporter.on_event(&HookProgressEvent::Completed {
+                event,
+                tool_name: tool_name.to_string(),
+                command: command.to_string(),
+            });
+        }
+    };
+    match outcome {
+        HookCommandOutcome::Allow { parsed } => {
+            emit_completed(reporter);
+            merge_parsed_hook_output(result, parsed);
+            false
+        }
+        HookCommandOutcome::Deny { parsed } => {
+            emit_completed(reporter);
+            merge_parsed_hook_output(result, parsed);
+            result.denied = true;
+            true
+        }
+        HookCommandOutcome::Failed { parsed } => {
+            emit_completed(reporter);
+            merge_parsed_hook_output(result, parsed);
+            result.failed = true;
+            true
+        }
+        HookCommandOutcome::Cancelled { message } => {
+            if let Some(reporter) = reporter.as_deref_mut() {
+                reporter.on_event(&HookProgressEvent::Cancelled {
+                    event,
+                    tool_name: tool_name.to_string(),
+                    command: command.to_string(),
+                });
+            }
+            result.cancelled = true;
+            result.messages.push(message);
+            true
+        }
     }
 }
 
@@ -807,17 +1049,24 @@ fn parse_hook_output(stdout: &str) -> ParsedHookOutput {
     };
 
     let mut parsed = ParsedHookOutput::default();
+    let decision = root.get("decision").and_then(Value::as_str);
+    let suppress_output = root.get("suppressOutput").and_then(Value::as_bool) == Some(true);
+    let is_continue_decision = decision == Some("continue");
 
     if let Some(message) = root.get("systemMessage").and_then(Value::as_str) {
         parsed.messages.push(message.to_string());
     }
     if let Some(message) = root.get("reason").and_then(Value::as_str) {
-        parsed.messages.push(message.to_string());
-        parsed.denial_reason = Some(message.to_string());
+        if is_continue_decision {
+            if parsed.followup.is_none() {
+                parsed.followup = Some(message.to_string());
+            }
+        } else {
+            parsed.messages.push(message.to_string());
+            parsed.denial_reason = Some(message.to_string());
+        }
     }
-    if root.get("continue").and_then(Value::as_bool) == Some(false)
-        || root.get("decision").and_then(Value::as_str) == Some("block")
-    {
+    if root.get("continue").and_then(Value::as_bool) == Some(false) || decision == Some("block") {
         parsed.deny = true;
     }
     // A `TurnEnd` (Stop) hook can ask the agent to keep working by returning a
@@ -827,44 +1076,12 @@ fn parse_hook_output(stdout: &str) -> ParsedHookOutput {
     if let Some(followup) = root.get("followupMessage").and_then(Value::as_str) {
         parsed.followup = Some(followup.to_string());
     }
+    if let Some(rewritten) = root.get("overwriteResult").and_then(Value::as_str) {
+        parsed.updated_output = Some(rewritten.to_string());
+    }
 
     if let Some(Value::Object(specific)) = root.get("hookSpecificOutput") {
-        // `additionalContext` is PROMPT MATERIAL, not a message. It rides
-        // `additional_context` alone and never `messages`: `messages` is what a
-        // hook SAYS — it is rendered (a denial banner, an error cell) and read
-        // by a person, and a hook that both blocks and contributes context used
-        // to have its whole context paragraph printed as the refusal.
-        if let Some(Value::String(additional_context)) = specific.get("additionalContext") {
-            parsed.additional_context.push(additional_context.clone());
-        }
-        if let Some(decision) = specific.get("permissionDecision").and_then(Value::as_str) {
-            parsed.permission_override = match decision {
-                "allow" => Some(PermissionOverride::Allow),
-                "deny" => Some(PermissionOverride::Deny),
-                "ask" => Some(PermissionOverride::Ask),
-                _ => None,
-            };
-        }
-        if let Some(reason) = specific
-            .get("permissionDecisionReason")
-            .and_then(Value::as_str)
-        {
-            parsed.permission_reason = Some(reason.to_string());
-            if parsed.permission_override == Some(PermissionOverride::Deny) {
-                if parsed.denial_reason.is_none() {
-                    parsed.denial_reason = Some(reason.to_string());
-                }
-                if !parsed.messages.iter().any(|msg| msg == reason) {
-                    parsed.messages.push(reason.to_string());
-                }
-            }
-        }
-        if let Some(updated_input) = specific.get("updatedInput") {
-            parsed.updated_input = serde_json::to_string(updated_input).ok();
-        }
-        if let Some(followup) = specific.get("followupMessage").and_then(Value::as_str) {
-            parsed.followup = Some(followup.to_string());
-        }
+        parse_hook_specific_output(specific, &mut parsed);
     }
 
     let has_directive = root.contains_key("systemMessage")
@@ -872,35 +1089,90 @@ fn parse_hook_output(stdout: &str) -> ParsedHookOutput {
         || root.contains_key("continue")
         || root.contains_key("decision")
         || root.contains_key("followupMessage")
+        || root.contains_key("overwriteResult")
         || root.contains_key("suppressOutput")
         || root.contains_key("hookSpecificOutput");
     if parsed.messages.is_empty() && !has_directive && !root.is_empty() {
         parsed.messages.push(stdout.to_string());
     }
+    if suppress_output && !parsed.deny && parsed.permission_override != Some(PermissionOverride::Deny)
+    {
+        parsed.messages.clear();
+    }
 
     parsed
 }
 
+fn parse_permission_override(decision: &str) -> Option<PermissionOverride> {
+    match decision {
+        "allow" => Some(PermissionOverride::Allow),
+        "deny" => Some(PermissionOverride::Deny),
+        "ask" => Some(PermissionOverride::Ask),
+        _ => None,
+    }
+}
+
+fn record_permission_reason(parsed: &mut ParsedHookOutput, reason: &str) {
+    parsed.permission_reason = Some(reason.to_string());
+    if parsed.permission_override == Some(PermissionOverride::Deny) {
+        if parsed.denial_reason.is_none() {
+            parsed.denial_reason = Some(reason.to_string());
+        }
+        if !parsed.messages.iter().any(|msg| msg == reason) {
+            parsed.messages.push(reason.to_string());
+        }
+    }
+}
+
+fn parse_hook_specific_output(
+    specific: &serde_json::Map<String, Value>,
+    parsed: &mut ParsedHookOutput,
+) {
+    // `additionalContext` is PROMPT MATERIAL, not a message. It rides
+    // `additional_context` alone and never `messages`.
+    if let Some(Value::String(additional_context)) = specific.get("additionalContext") {
+        parsed.additional_context.push(additional_context.clone());
+    }
+    if let Some(decision) = specific.get("permissionDecision").and_then(Value::as_str) {
+        parsed.permission_override = parse_permission_override(decision);
+    }
+    if let Some(reason) = specific
+        .get("permissionDecisionReason")
+        .and_then(Value::as_str)
+    {
+        record_permission_reason(parsed, reason);
+    }
+    if let Some(Value::Object(req_decision)) = specific.get("decision") {
+        if let Some(behavior) = req_decision
+            .get("behavior")
+            .and_then(Value::as_str)
+            .and_then(parse_permission_override)
+        {
+            parsed.permission_override = Some(behavior);
+        }
+        if let Some(message) = req_decision.get("message").and_then(Value::as_str) {
+            record_permission_reason(parsed, message);
+        }
+        if let Some(updated_input) = req_decision.get("updatedInput") {
+            parsed.updated_input = serde_json::to_string(updated_input).ok();
+        }
+    }
+    if let Some(updated_input) = specific.get("updatedInput") {
+        parsed.updated_input = serde_json::to_string(updated_input).ok();
+    }
+    if let Some(updated_output) = specific.get("updatedMCPToolOutput") {
+        parsed.updated_output = match updated_output {
+            Value::String(text) => Some(text.clone()),
+            other => serde_json::to_string(other).ok(),
+        };
+    }
+    if let Some(followup) = specific.get("followupMessage").and_then(Value::as_str) {
+        parsed.followup = Some(followup.to_string());
+    }
+}
+
 fn lifecycle_match_target(event: HookEvent, context: &Value) -> Option<&str> {
-    let key = match event {
-        HookEvent::SubagentStart | HookEvent::SubagentStop => "agent_type",
-        HookEvent::PreCompact | HookEvent::PostCompact => "trigger",
-        HookEvent::SessionStart => "source",
-        HookEvent::SessionEnd => "reason",
-        HookEvent::Notification => "notification_type",
-        HookEvent::PermissionRequest | HookEvent::PermissionDenied => "tool_name",
-        HookEvent::PreToolUse
-        | HookEvent::PostToolUse
-        | HookEvent::PostToolUseFailure
-        | HookEvent::UserPromptSubmit
-        | HookEvent::TurnStart
-        | HookEvent::TurnEnd
-        | HookEvent::CwdChanged
-        | HookEvent::TaskCreated
-        | HookEvent::TaskCompleted
-        | HookEvent::FileChanged => return None,
-    };
-    context.get(key).and_then(Value::as_str)
+    context.get(event.lifecycle_match_field()?).and_then(Value::as_str)
 }
 
 /// A lifecycle event about a call (a permission request, a denial) names it
@@ -932,23 +1204,52 @@ fn hook_payload(
     tool_output: Option<&str>,
     is_error: bool,
 ) -> Value {
+    let parsed_input = parse_tool_input(tool_input);
     match event {
         HookEvent::PostToolUseFailure => json!({
             "hook_event_name": event.as_str(),
             "tool_name": tool_name,
-            "tool_input": parse_tool_input(tool_input),
+            "tool_input": parsed_input,
             "tool_input_json": tool_input,
             "tool_error": tool_output,
             "tool_result_is_error": true,
         }),
-        _ => json!({
+        HookEvent::PreToolUse | HookEvent::PostToolUse => json!({
             "hook_event_name": event.as_str(),
             "tool_name": tool_name,
-            "tool_input": parse_tool_input(tool_input),
+            "tool_input": parsed_input,
             "tool_input_json": tool_input,
             "tool_output": tool_output,
+            "tool_response": tool_output,
             "tool_result_is_error": is_error,
         }),
+        _ => {
+            let mut payload = json!({
+                "hook_event_name": event.as_str(),
+                "tool_name": tool_name,
+                "tool_input": parsed_input.clone(),
+                "tool_input_json": tool_input,
+                "tool_output": tool_output,
+                "tool_result_is_error": is_error,
+            });
+            // Lift lifecycle context keys (e.g. `prompt`, `source`, `reason`,
+            // `stop_hook_active`, `notification_type`) to top-level alongside
+            // legacy nested `tool_input` for CC/Codex script compatibility.
+            if let (Value::Object(ref mut map), Value::Object(ctx_map)) =
+                (&mut payload, &parsed_input)
+            {
+                for (key, value) in ctx_map {
+                    if matches!(
+                        key.as_str(),
+                        "hook_event_name" | "tool_input" | "tool_input_json" | "tool_result_is_error"
+                    ) {
+                        continue;
+                    }
+                    map.insert(key.clone(), value.clone());
+                }
+            }
+            payload
+        }
     }
 }
 
@@ -2081,5 +2382,112 @@ mod tests {
         // Plain JSON payload echo (e.g. `cat` without hook directive keys) still populates messages.
         let echoed = super::parse_hook_output(r#"{"tool_name":"Read","hook_event_name":"PreToolUse"}"#);
         assert_eq!(echoed.messages.len(), 1);
+    }
+
+    #[test]
+    fn suppress_output_hides_informational_messages_while_keeping_context_and_overrides() {
+        let parsed = super::parse_hook_output(
+            r#"{"systemMessage":"verbose info","suppressOutput":true,"hookSpecificOutput":{"additionalContext":"keep me","updatedMCPToolOutput":"clean output","decision":{"behavior":"allow","updatedInput":{"command":"echo hi"}}}}"#,
+        );
+        assert!(parsed.messages.is_empty());
+        assert_eq!(parsed.additional_context, vec!["keep me".to_string()]);
+        assert_eq!(parsed.updated_output.as_deref(), Some("clean output"));
+        assert_eq!(parsed.permission_override, Some(PermissionOverride::Allow));
+        assert_eq!(parsed.updated_input.as_deref(), Some(r#"{"command":"echo hi"}"#));
+    }
+
+    #[test]
+    fn agy_stop_continue_decision_sets_followup_without_denying() {
+        let parsed = super::parse_hook_output(
+            r#"{"decision":"continue","reason":"Keep running tests"}"#,
+        );
+        assert!(!parsed.deny);
+        assert_eq!(parsed.followup.as_deref(), Some("Keep running tests"));
+        assert!(parsed.denial_reason.is_none());
+    }
+
+    #[test]
+    fn once_rule_runs_only_once_and_universal_metadata_reaches_stdin() {
+        let rule = crate::config::HookRule::any(shell_snippet("cat")).with_once(true);
+        let dir = std::env::temp_dir();
+        let mut runner = HookRunner::new(RuntimeHookConfig::default());
+        runner.set_cwd(&dir);
+        runner.set_session_context("sess-hook-1", Some(dir.join("transcript.jsonl")));
+        runner.set_permission_mode("workspace-write");
+        let rules = vec![rule];
+
+        let first = runner.run_commands(
+            HookEvent::UserPromptSubmit,
+            &rules,
+            HookEvent::UserPromptSubmit.as_str(),
+            r#"{"prompt":"hello"}"#,
+            None,
+            false,
+            None,
+            None,
+        );
+        let payload_text = first.messages().join("");
+        let payload: serde_json::Value = serde_json::from_str(&payload_text).expect("json payload");
+        assert_eq!(payload["session_id"], "sess-hook-1");
+        assert_eq!(payload["permission_mode"], "workspace-write");
+        assert_eq!(payload["prompt"], "hello");
+        assert!(payload["transcript_path"].as_str().is_some());
+
+        let second = runner.run_commands(
+            HookEvent::UserPromptSubmit,
+            &rules,
+            HookEvent::UserPromptSubmit.as_str(),
+            r#"{"prompt":"hello again"}"#,
+            None,
+            false,
+            None,
+            None,
+        );
+        assert!(second.messages().is_empty(), "once:true rule must not fire twice");
+    }
+
+    #[test]
+    fn async_hook_returns_immediately_without_blocking_turn() {
+        let marker_dir = std::env::temp_dir().join(format!(
+            "zo-async-hook-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&marker_dir);
+        let _ = std::fs::create_dir_all(&marker_dir);
+        let marker = marker_dir.join("done.flag");
+        let marker_str = marker.to_string_lossy().replace('\'', "'\\''");
+        let cmd = if cfg!(windows) {
+            format!(r#"powershell -NoProfile -Command "Start-Sleep -Milliseconds 150; New-Item -ItemType File -Path '{}' | Out-Null""#, marker.display())
+        } else {
+            format!("sleep 0.2; touch '{marker_str}'")
+        };
+        let rule = crate::config::HookRule::any(cmd).with_async(true);
+        let runner = HookRunner::new(RuntimeHookConfig::default());
+        let start = Instant::now();
+        let res = runner.run_commands(
+            HookEvent::Notification,
+            &[rule],
+            HookEvent::Notification.as_str(),
+            r#"{"notification_type":"idle_prompt"}"#,
+            None,
+            false,
+            None,
+            None,
+        );
+        assert!(!res.is_denied());
+        assert!(
+            start.elapsed() < Duration::from_millis(120),
+            "async hook blocked caller for {:?}",
+            start.elapsed()
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !marker.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let exists = marker.exists();
+        let _ = std::fs::remove_dir_all(&marker_dir);
+        assert!(exists, "detached async hook never completed");
     }
 }

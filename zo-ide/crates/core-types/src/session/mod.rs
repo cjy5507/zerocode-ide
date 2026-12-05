@@ -227,6 +227,7 @@ struct FullSnapshotState {
     compaction: Option<SessionCompaction>,
     fork: Option<SessionFork>,
     session_goal: Option<String>,
+    fired_hooks: BTreeSet<String>,
     first_message_index: u32,
 }
 
@@ -410,6 +411,8 @@ pub struct Session {
     /// gating. Optional in the persisted header, so older session files load
     /// unchanged.
     pub session_goal: Option<String>,
+    /// Digests of once-only hook rules claimed in this session.
+    fired_hooks: Arc<Mutex<BTreeSet<String>>>,
     first_message_index: u32,
     /// The highest turn ordinal this session has given out
     /// ([`Self::claim_turn_ordinal`]). It only moves forward: a compaction
@@ -460,6 +463,7 @@ impl Session {
             compaction: None,
             fork: None,
             session_goal: None,
+            fired_hooks: Arc::default(),
             first_message_index: 0,
             turn_mark: 0,
             persistence: None,
@@ -592,6 +596,19 @@ impl Session {
         }
     }
 
+    /// Shared by runners built for this session, including model switches.
+    #[must_use]
+    pub fn fired_hooks(&self) -> Arc<Mutex<BTreeSet<String>>> {
+        Arc::clone(&self.fired_hooks)
+    }
+
+    fn write_fired_hooks(&self, object: &mut BTreeMap<String, JsonValue>) {
+        let keys = self.fired_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !keys.is_empty() {
+            object.insert("fired_hooks".into(), JsonValue::Array(keys.iter().cloned().map(JsonValue::String).collect()));
+        }
+    }
+
     fn full_snapshot_state(&self) -> FullSnapshotState {
         FullSnapshotState {
             version: self.version,
@@ -601,6 +618,7 @@ impl Session {
             compaction: self.compaction.clone(),
             fork: self.fork.clone(),
             session_goal: self.session_goal.clone(),
+            fired_hooks: self.fired_hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
             first_message_index: self.first_message_index,
         }
     }
@@ -1463,6 +1481,7 @@ impl Session {
                 branch_name: normalize_optional_string(branch_name),
             }),
             session_goal: self.session_goal.clone(),
+            fired_hooks: Arc::default(),
             first_message_index: self.first_message_index,
             turn_mark: self.turns_taken(),
             persistence: None,
@@ -1506,6 +1525,7 @@ impl Session {
         if let Some(fork) = &self.fork {
             object.insert("fork".to_string(), fork.to_json());
         }
+        self.write_fired_hooks(&mut object);
         if let Some(goal) = &self.session_goal {
             object.insert("session_goal".to_string(), JsonValue::String(goal.clone()));
         }
@@ -1576,6 +1596,7 @@ impl Session {
             compaction,
             fork,
             session_goal,
+            fired_hooks: Arc::new(Mutex::new(read_fired_hooks(object))),
             first_message_index,
             turn_mark,
             persistence: None,
@@ -1597,6 +1618,7 @@ impl Session {
         let mut compaction = None;
         let mut fork = None;
         let mut session_goal = None;
+        let mut fired_hooks = BTreeSet::new();
         let mut first_message_index = None;
         let mut turn_base = None;
         // User messages a `--from-turn` read leaves out: turns all the same.
@@ -1641,6 +1663,7 @@ impl Session {
                     record_updated_at_ms,
                     record_fork,
                     record_session_goal,
+                    record_fired_hooks,
                     record_turn_base,
                 } => {
                     version = record_version;
@@ -1650,6 +1673,7 @@ impl Session {
                     updated_at_ms = Some(record_updated_at_ms);
                     fork = record_fork;
                     session_goal = record_session_goal;
+                    fired_hooks = record_fired_hooks;
                     turn_base = record_turn_base;
                 }
                 SessionJsonlRecord::Message {
@@ -1730,6 +1754,7 @@ impl Session {
             compaction,
             fork,
             session_goal,
+            fired_hooks: Arc::new(Mutex::new(fired_hooks)),
             first_message_index,
             turn_mark,
             persistence: None,
@@ -1920,6 +1945,7 @@ impl Session {
         if let Some(fork) = &self.fork {
             object.insert("fork".to_string(), fork.to_json());
         }
+        self.write_fired_hooks(&mut object);
         if let Some(goal) = &self.session_goal {
             object.insert("session_goal".to_string(), JsonValue::String(goal.clone()));
         }
@@ -2264,6 +2290,7 @@ pub(super) enum SessionJsonlRecord {
         record_updated_at_ms: u64,
         record_fork: Option<SessionFork>,
         record_session_goal: Option<String>,
+        record_fired_hooks: BTreeSet<String>,
         record_turn_base: Option<u32>,
     },
     Message {
@@ -2273,6 +2300,17 @@ pub(super) enum SessionJsonlRecord {
         line_number: usize,
     },
     Compaction(SessionCompaction),
+}
+
+fn read_fired_hooks(object: &BTreeMap<String, JsonValue>) -> BTreeSet<String> {
+    object
+        .get("fired_hooks")
+        .and_then(JsonValue::as_array)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The header field that keeps a session's turn numbers from running
@@ -2379,6 +2417,7 @@ pub(super) fn parse_jsonl_record(
                 .get("session_goal")
                 .and_then(JsonValue::as_str)
                 .map(ToOwned::to_owned),
+            record_fired_hooks: read_fired_hooks(object),
             record_turn_base: turn_base_field(object),
         },
         "message" => {

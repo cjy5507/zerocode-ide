@@ -255,11 +255,11 @@ fn steering_pending(queue: &SteeringQueue) -> bool {
 /// model's sake, never against the person's words — they are what the model
 /// reads next. Checked on the same tick as a silent generation. Returns the
 /// time actually slept.
-async fn sleep_unless_steered(delay: Duration, steering: &SteeringQueue) -> Duration {
+async fn sleep_unless_steered(delay: Duration, steering: &SteeringQueue, notices: &super::WindowNotices) -> Duration {
     let started = std::time::Instant::now();
     loop {
         let slept = started.elapsed();
-        if slept >= delay || steering_pending(steering) {
+        if slept >= delay || steering_pending(steering) || notices.has_newer_than(None) {
             return slept.min(delay);
         }
         tokio::time::sleep(STEERING_INTERRUPT_POLL_INTERVAL.min(delay.saturating_sub(slept))).await;
@@ -322,7 +322,7 @@ async fn race_stream_against_steering<F>(
     stream: &mut F,
     probe_rx: &mut mpsc::Receiver<RenderBlock>,
     render_tx: &mpsc::Sender<RenderBlock>,
-    steering: &SteeringQueue,
+    pending: impl Fn() -> bool,
     abort: &std::sync::atomic::AtomicBool,
     interrupt_armed: bool,
     stamps: &mut crate::request_timings::StreamStamps,
@@ -398,7 +398,7 @@ where
         if interrupt_armed
             && !saw_tool_use
             && !abort.load(std::sync::atomic::Ordering::SeqCst)
-            && steering_pending(steering)
+            && pending()
         {
             return StreamRace::SteeringReissue {
                 open_text_block,
@@ -904,13 +904,15 @@ where
     ) -> Result<RefusalAnswer, crate::permission::PermissionError> {
         // A question names no tool, so the payload names none: what it is
         // about rides as its topic (t-17474).
-        self.fire_lifecycle_hook(
+        self.run_lifecycle_hook_async(
             HookEvent::Notification,
             &serde_json::json!({
+                "notification_type": "elicitation_dialog",
                 "message": format!("Zo asks: {}", question.reasoning),
                 "topic": question.question.as_ref().map(|asked| asked.topic.as_str()),
             }),
-        );
+        )
+        .await;
         let abort = self.hook_abort_signal.clone();
         let asked = until_answered_or_aborted(prompter.decide(question), &abort);
         let answered = match permission_prompt_timeout() {
@@ -1441,7 +1443,9 @@ where
             }
             let undispatched_from = self.session.messages.len();
             self.absorb_wire_reminders_into_session(&wire_reminders);
-            if let Err(error) = self.ensure_request_context_budget(&[]) {
+            let notice = self.window_notices.snapshot();
+            let notice_text = notice.as_ref().map(|text| format!("[Window notice]\n{text}"));
+            if let Err(error) = self.ensure_request_context_budget(notice_text.as_slice()) {
                 self.clear_empty_retry_reminder(empty_retries);
                 self.record_turn_failed(iterations, &error);
                 // Always drop the reminder message the absorb may have appended
@@ -1457,7 +1461,12 @@ where
                 self.withdraw_undispatched_reminders(rollback_to);
                 return Err(StreamingTurnError::from(error));
             }
-            let request = self.assemble_request(Arc::from(Vec::new()), wrap_up_choice);
+            let mut request = self.assemble_request(Arc::from(Vec::new()), wrap_up_choice);
+            let notice_message = notice_text.map(|text| ConversationMessage::user_text(text)
+                .with_origin(core_types::session::MessageOrigin::Notice));
+            if let Some(message) = &notice_message {
+                Arc::make_mut(&mut request.messages).push(message.clone());
+            }
             self.note_request_pictures();
             // The compaction/resume status reminder has now ridden this request;
             // drop it so it does not re-instruct `session_recall` on every later
@@ -1596,7 +1605,7 @@ where
                         &mut stream_fut,
                         &mut probe_rx,
                         &render_tx,
-                        &self.steering,
+                        || steering_pending(&self.steering) || self.window_notices.has_newer_than(notice.as_ref()),
                         self.hook_abort_signal.flag(),
                         !steering_reissued,
                         &mut stream_stamps,
@@ -2031,6 +2040,13 @@ where
                     events
                 };
 
+            if let (Some(sent), Some(message)) = (&notice, notice_message) {
+                self.session.push_message(message).map_err(|e| StreamingTurnError::runtime(e.to_string()))?;
+                self.window_notices.acknowledge(sent);
+                let _ = render_tx.send(RenderBlock::System {
+                    id: id_gen.next(), level: SystemLevel::Info, text: format!("Window notice: {sent}"),
+                }).await;
+            }
             let __ba_t = std::time::Instant::now();
             // The category a refusal names rides as its own event; read it
             // before the build consumes the events (t-6747).
@@ -2479,6 +2495,10 @@ where
                     &mut truncation_continuations,
                 );
                 if steers.is_empty() && !truncated {
+                    if self.window_notices.has_newer_than(None) {
+                        steering_reissued = false;
+                        continue;
+                    }
                     // Only check a natural end, after steering and truncation.
                     if let Some(issue) = super::turn_end_gate::take_turn_end_gate_issue(
                         &final_visible_text,
@@ -2663,88 +2683,121 @@ where
                             // when the model called through it — so the hook,
                             // the notification and a refusal name that call.
                             let tool_label = sync_request.tool_name.clone();
-                            // The user is about to see a permission prompt:
-                            // fire PermissionRequest plus Notification (the
-                            // event Claude Code uses for OS-level pings).
-                            self.fire_lifecycle_hook(
-                                HookEvent::PermissionRequest,
-                                &serde_json::json!({
-                                    "tool_name": sync_request.tool_name,
-                                    "input": sync_request.input,
-                                    "reason": sync_request.reason,
-                                }),
-                            );
-                            self.fire_lifecycle_hook(
-                                HookEvent::Notification,
-                                &serde_json::json!({
-                                    "message": format!(
-                                        "Zo needs permission to run `{}`",
-                                        core_types::tool_names::wire_tool_name(&sync_request.tool_name)
-                                    ),
-                                    "tool_name": sync_request.tool_name,
-                                }),
-                            );
-                            // `None` = the prompt ceiling expired with nobody
-                            // answering. Distinct from `Some(Deny)` (a real
-                            // human "no") so the two get different model-facing
-                            // text — see `permission_prompt_expired_reason`.
-                            let budget = permission_prompt_timeout();
-                            let awaited = match budget {
-                                Some(budget) => {
-                                    tokio::time::timeout(budget, prompter.decide(async_request))
-                                        .await
-                                        .ok()
-                                }
-                                None => Some(prompter.decide(async_request).await),
-                            };
-                            let decision = match awaited {
-                                Some(Ok(decision)) => Some(decision),
-                                Some(Err(error)) => {
-                                    if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
-                                        iterations,
-                                        "permission prompt interrupted by abort signal",
-                                    ) {
-                                        return Err(cancelled);
-                                    }
-                                    self.record_turn_host_failure(
-                                        iterations,
-                                        "permission prompt abandoned",
-                                    );
-                                    Arc::make_mut(&mut self.session.messages)
-                                        .truncate(message_count_before);
-                                    self.session.mark_transcript_dirty();
-                                    return Err(StreamingTurnError::Permission(error));
-                                }
-                                None => None,
-                            };
-                            match decision {
-                                // "Always allow" grants a durable rule: it takes
-                                // effect for the rest of this session and is
-                                // queued for the host to persist to settings.
-                                Some(AsyncPermissionDecision::Allow)
-                                    if leaves_a_rule(AsyncPermissionDecision::Allow, sync_request.person_only) =>
-                                {
-                                    // The rule is for the call the person was
-                                    // asked about: the one a wrapper carried,
-                                    // when the model called through it.
-                                    self.permission_policy
-                                        .grant_always(&sync_request.tool_name, &sync_request.input);
-                                    PermissionOutcome::Allow
-                                }
-                                Some(AsyncPermissionDecision::Allow | AsyncPermissionDecision::AllowOnce) => {
-                                    PermissionOutcome::Allow
-                                }
-                                Some(AsyncPermissionDecision::Deny) => PermissionOutcome::Deny {
-                                    reason: reason_for_deny.unwrap_or_else(|| {
-                                        format!("user denied tool '{tool_label}'")
+                            // Let PermissionRequest hooks evaluate (allow/deny/rewrite)
+                            // asynchronously before notifying or prompting the person.
+                            let parsed_tool_input =
+                                serde_json::from_str::<serde_json::Value>(&sync_request.input)
+                                    .unwrap_or_else(|_| serde_json::json!({ "raw": sync_request.input }));
+                            let perm_hook = self
+                                .run_lifecycle_hook_async(
+                                    HookEvent::PermissionRequest,
+                                    &serde_json::json!({
+                                        "tool_name": sync_request.tool_name,
+                                        "tool_input": parsed_tool_input,
+                                        "input": sync_request.input,
+                                        "reason": sync_request.reason,
                                     }),
-                                },
-                                None => PermissionOutcome::Deny {
-                                    reason: permission_prompt_expired_reason(
-                                        &tool_label,
-                                        budget.unwrap_or_default(),
-                                    ),
-                                },
+                                )
+                                .await;
+                            let hook_decision = perm_hook.permission_override();
+                            let resolved = if perm_hook.is_denied() || perm_hook.is_failed() || perm_hook.is_cancelled()
+                                || hook_decision == Some(crate::permissions::PermissionOverride::Deny)
+                            {
+                                Some(PermissionOutcome::Deny {
+                                    reason: perm_hook.denial_reason().or_else(|| perm_hook.messages().last().map(String::as_str))
+                                        .unwrap_or("PermissionRequest hook did not approve the call").to_owned(),
+                                })
+                            } else if !sync_request.person_only
+                                && permission_context.override_decision() != Some(crate::permissions::PermissionOverride::Ask)
+                                && hook_decision == Some(crate::permissions::PermissionOverride::Allow)
+                            {
+                                let context = PermissionContext::new(hook_decision, perm_hook.permission_reason().map(str::to_owned));
+                                let mut capture = CapturePrompter::new(PermissionPromptDecision::Allow);
+                                let outcome = crate::kill_guard::for_one_command(kill_judgment.clone(), || {
+                                    self.permission_policy.authorize_with_context(tool_name, &effective_input, &context, Some(&mut capture))
+                                });
+                                // An ask from the policy still goes to the original prompt.
+                                capture.take().is_none().then_some(outcome)
+                            } else {
+                                None
+                            };
+                            if let Some(outcome) = resolved {
+                                outcome
+                            } else {
+                                self.run_lifecycle_hook_async(
+                                    HookEvent::Notification,
+                                    &serde_json::json!({
+                                        "notification_type": "permission_prompt",
+                                        "message": format!(
+                                            "Zo needs permission to run `{}`",
+                                            core_types::tool_names::wire_tool_name(&sync_request.tool_name)
+                                        ),
+                                        "tool_name": sync_request.tool_name,
+                                    }),
+                                )
+                                .await;
+                                // `None` = the prompt ceiling expired with nobody
+                                // answering. Distinct from `Some(Deny)` (a real
+                                // human "no") so the two get different model-facing
+                                // text — see `permission_prompt_expired_reason`.
+                                let budget = permission_prompt_timeout();
+                                let awaited = match budget {
+                                    Some(budget) => {
+                                        tokio::time::timeout(budget, prompter.decide(async_request))
+                                            .await
+                                            .ok()
+                                    }
+                                    None => Some(prompter.decide(async_request).await),
+                                };
+                                let decision = match awaited {
+                                    Some(Ok(decision)) => Some(decision),
+                                    Some(Err(error)) => {
+                                        if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
+                                            iterations,
+                                            "permission prompt interrupted by abort signal",
+                                        ) {
+                                            return Err(cancelled);
+                                        }
+                                        self.record_turn_host_failure(
+                                            iterations,
+                                            "permission prompt abandoned",
+                                        );
+                                        Arc::make_mut(&mut self.session.messages)
+                                            .truncate(message_count_before);
+                                        self.session.mark_transcript_dirty();
+                                        return Err(StreamingTurnError::Permission(error));
+                                    }
+                                    None => None,
+                                };
+                                match decision {
+                                    // "Always allow" grants a durable rule: it takes
+                                    // effect for the rest of this session and is
+                                    // queued for the host to persist to settings.
+                                    Some(AsyncPermissionDecision::Allow)
+                                        if leaves_a_rule(AsyncPermissionDecision::Allow, sync_request.person_only) =>
+                                    {
+                                        // The rule is for the call the person was
+                                        // asked about: the one a wrapper carried,
+                                        // when the model called through it.
+                                        self.permission_policy
+                                            .grant_always(&sync_request.tool_name, &sync_request.input);
+                                        PermissionOutcome::Allow
+                                    }
+                                    Some(AsyncPermissionDecision::Allow | AsyncPermissionDecision::AllowOnce) => {
+                                        PermissionOutcome::Allow
+                                    }
+                                    Some(AsyncPermissionDecision::Deny) => PermissionOutcome::Deny {
+                                        reason: reason_for_deny.unwrap_or_else(|| {
+                                            format!("user denied tool '{tool_label}'")
+                                        }),
+                                    },
+                                    None => PermissionOutcome::Deny {
+                                        reason: permission_prompt_expired_reason(
+                                            &tool_label,
+                                            budget.unwrap_or_default(),
+                                        ),
+                                    },
+                                }
                             }
                         }
                         (Some(_), PermissionOutcome::Deny { reason }) => {
@@ -2753,10 +2806,11 @@ where
                     }
                 };
                 if let PermissionOutcome::Deny { reason } = &permission_outcome {
-                    self.fire_lifecycle_hook(
+                    self.run_lifecycle_hook_async(
                         HookEvent::PermissionDenied,
                         &serde_json::json!({ "tool_name": told_name, "reason": reason }),
-                    );
+                    )
+                    .await;
                 }
 
                 let tool_block_id = id_gen.next();
@@ -2813,11 +2867,14 @@ where
             // post-tool hooks takes waves; otherwise every tool runs serially
             // in model order so hook order is kept.
             let mut precomputed: HashMap<usize, PrecomputedStreamingToolResult> = HashMap::new();
-            let waves = if self.hook_runner.lifecycle_command_count(HookEvent::PostToolUse) == 0
-                && self
-                    .hook_runner
-                    .lifecycle_command_count(HookEvent::PostToolUseFailure)
-                    == 0
+            let has_matching_post_hook = prepared.iter().any(|p| {
+                self.hook_runner
+                    .has_matching_rules(HookEvent::PostToolUse, Some(&p.tool_name))
+                    || self
+                        .hook_runner
+                        .has_matching_rules(HookEvent::PostToolUseFailure, Some(&p.tool_name))
+            });
+            let waves = if !has_matching_post_hook
                 && !self.streaming_parallel_batch_has_repetition_risk(&prepared)
             {
                 parallel_waves(
@@ -2947,7 +3004,7 @@ where
                                 let execution_input = if let Some((delay, input)) =
                                     sleep_tool_execution_input(&p.tool_name, &p.effective_input)
                                 {
-                                    let slept = sleep_unless_steered(delay, &self.steering).await;
+                                    let slept = sleep_unless_steered(delay, &self.steering, &self.window_notices).await;
                                     Cow::Owned(if slept < delay {
                                         sleep_tool_cut_short(&input, slept)
                                     } else {
@@ -3511,7 +3568,7 @@ where
         let reviewed = (!is_error && self.reviews_edits_of(&told_name)).then(|| output.clone());
         // So does the text guard, for a block a file read, a web tool, the
         // window's browser or an MCP tool handed back (t-6348).
-        let text_asked = self.text_guard_ask(&p.tool_use_id, &told_name, &output, is_error);
+        let mut text_asked = self.text_guard_ask(&p.tool_use_id, &told_name, &output, is_error);
         if options.notify_slow {
             crate::notifications::notify_if_slow(
                 &p.tool_name,
@@ -3546,13 +3603,20 @@ where
             || post_hook_result.is_cancelled();
         if post_hook_is_error {
             is_error = true;
+        } else if let Some(updated) = post_hook_result.updated_output() {
+            text_asked = self.text_guard_ask(&p.tool_use_id, &told_name, updated, is_error);
+            output = updated.to_string();
         }
 
         let body = if is_error {
             output = merge_hook_feedback(post_hook_result.messages(), output, post_hook_is_error);
             tool_error_body(&p.tool_name, output.clone(), kind)
         } else {
-            let render_output = pure_output_for_render.as_deref().unwrap_or(&output);
+            let render_output = if post_hook_result.updated_output().is_some() {
+                output.as_str()
+            } else {
+                pure_output_for_render.as_deref().unwrap_or(&output)
+            };
             let body = format_tool_result_from_raw(&p.tool_name, render_output, false);
             output = merge_hook_feedback(post_hook_result.messages(), output, false);
             body
@@ -3616,6 +3680,8 @@ where
         output = self
             .guarded_result(&p.tool_use_id, &told_name, text_asked, output, is_error)
             .await;
+
+        post_hook_result.label_replacement(&mut output, is_error);
 
         // Drain images the tool staged. The real live dispatcher shares the
         // image sink through cloned contexts, so this remains correct whether

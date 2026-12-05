@@ -1028,9 +1028,13 @@ async fn run_one_turn<W: Write>(
                     turn_scaffold.cancel_turn();
                 }
                 // The window's notice goes into the running turn as a steer
-                // does (t-75726).
-                Command::Steer { text } | Command::Notice { text } => {
+                // does, and is reclaimed back onto the channel if the turn ends
+                // before draining it (t-75726).
+                Command::Steer { text } => {
                     let _ = turn_scaffold.steer(text);
+                }
+                Command::Notice { text } => {
+                    turn_scaffold.steer_notice(text);
                 }
                 Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
                     Command::AccountSwitch { label } => {

@@ -1123,6 +1123,9 @@ impl PlainSession {
             options.remote_mcp.clone(),
         )?;
         crate::runtime_support::log_boot_stage("open/runtime", runtime_started);
+        if let Some(inner) = runtime.try_runtime_mut() {
+            inner.set_hook_session_context(handle.id.clone(), Some(handle.path.clone()));
+        }
         install_agent_registry(&runtime, &registry);
         if let Some(inner) = runtime.runtime.as_ref() {
             inner.tool_executor().tool_registry().context().set_person_model_pin(options.person_model_pin.as_deref()
@@ -2080,7 +2083,7 @@ impl PlainSession {
             "session_id": self.handle.id,
         });
         self.runtime
-            .fire_lifecycle_hook(HookEvent::SessionStart, &payload);
+            .fire_session_start_hook(&payload);
     }
 
     pub fn fire_session_end(&mut self, reason: &str) {
@@ -2263,6 +2266,9 @@ impl PlainSession {
             self.remote_mcp.clone(),
         )?;
         install_agent_registry(&new_runtime, &self.registry);
+        if let Some(inner) = new_runtime.try_runtime_mut() {
+            inner.set_hook_session_context(self.handle.id.clone(), Some(self.handle.path.clone()));
+        }
         new_runtime.set_autonomous_surface(false);
         apply_active_model(&mut new_runtime, &model);
         sync_goal_reminder(
@@ -3127,6 +3133,9 @@ impl PlainSession {
         self.runtime.shutdown_lsp()?;
         self.runtime.shutdown_mcp()?;
         self.runtime.shutdown_plugins()?;
+        if let (Some(old), Some(new)) = (self.runtime.try_runtime(), new_runtime.try_runtime_mut()) {
+            new.set_window_notices(old.window_notices());
+        }
         if let Some(old_queue) = self.steering_handle() {
             let migrated: Vec<String> = old_queue
                 .lock()

@@ -132,14 +132,27 @@ pub(super) fn build_turn_end_hook_context(
             )
         })
         .count();
+    let last_assistant_message = summary
+        .assistant_messages
+        .iter()
+        .rev()
+        .flat_map(|message| message.blocks.iter().rev())
+        .find_map(|block| match block {
+            ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        });
     let mut context = json!({
         "iterations": summary.iterations,
         "loop_count": loop_count,
+        "stop_hook_active": loop_count > 0,
         "tool_results": summary.tool_results.len(),
         "edit_write_count": edit_write_count,
         "files_changed_count": files_changed.len(),
         "files_changed": files_changed,
     });
+    if let Some(last_message) = last_assistant_message {
+        context["last_assistant_message"] = Value::String(last_message.to_string());
+    }
     // Stop-gate fuel: a `TurnEnd` hook judging "is the work done?" needs the
     // standing objective, not just turn mechanics.
     if let Some(goal) = session_goal {

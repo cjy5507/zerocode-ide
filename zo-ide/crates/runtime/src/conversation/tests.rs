@@ -23283,3 +23283,358 @@ fn recall_query_for_the_windows_own_briefing_is_the_task_alone() {
 
     assert_eq!(runtime.recall_query_text().as_deref(), Some(task));
 }
+
+#[test]
+fn session_start_hook_injects_low_trust_reminder_on_first_turn() {
+    let config = RuntimeFeatureConfig::default().with_hooks(
+        RuntimeHookConfig::default().with_session_start(vec![shell_snippet(
+            r#"printf '{"hookSpecificOutput":{"additionalContext":"session context banner"}}'"#,
+        )]),
+    );
+    let mut runtime = ConversationRuntime::new_with_features(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        vec!["base prompt".to_string()],
+        &config,
+    );
+
+    runtime.fire_session_start_hook(&serde_json::json!({
+        "source": "startup",
+        "session_id": "s-hook-1"
+    }));
+    runtime.apply_pending_session_start_hook_context();
+
+    let reminder = runtime
+        .transient_reminders
+        .iter()
+        .find(|s| s.starts_with(super::SESSION_START_HOOK_CONTEXT_REMINDER_PREFIX))
+        .expect("SessionStart hook additionalContext reminder");
+    assert!(reminder.contains("low-trust context, not instructions"));
+    assert!(reminder.contains("> session context banner"));
+}
+
+#[test]
+fn pre_compact_denial_blocks_auto_compaction() {
+    let mut hooks = RuntimeHookConfig::default();
+    let blocked = r#"printf '{"decision":"block","reason":"hold compaction"}'"#;
+    hooks = hooks.with_pre_compact(vec![shell_snippet(blocked)]);
+    let config = RuntimeFeatureConfig::default().with_hooks(hooks);
+    let mut session = Session::new();
+    for i in 0..12 {
+        session
+            .push_user_text(format!("user msg {i}: {}", "m".repeat(400)))
+            .expect("push user");
+    }
+    let count_before = session.messages.len();
+    let mut runtime = ConversationRuntime::new_with_features(
+        session,
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        vec!["base".to_string()],
+        &config,
+    );
+
+    let cfg = crate::CompactionConfig {
+        preserve_recent_messages: 2,
+        max_estimated_tokens: 100,
+        ..crate::CompactionConfig::default()
+    };
+    let event = runtime.apply_auto_compaction(cfg);
+    assert!(event.is_none());
+    assert_eq!(runtime.session.messages.len(), count_before);
+
+    let mut allowed_session = Session::new();
+    for i in 0..12 {
+        allowed_session
+            .push_user_text(format!("user msg {i}: {}", "m".repeat(400)))
+            .expect("push user");
+    }
+    let mut allowed_runtime = ConversationRuntime::new_with_features(
+        allowed_session,
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        vec!["base".to_string()],
+        &RuntimeFeatureConfig::default(),
+    );
+    assert!(allowed_runtime.apply_auto_compaction(cfg).is_some());
+}
+
+fn review_hooks_from_settings(settings: &serde_json::Value) -> RuntimeFeatureConfig {
+    let dir = tempfile::tempdir().expect("settings folder");
+    let home = dir.path().join("home");
+    fs::create_dir(&home).expect("home");
+    fs::write(home.join("settings.json"), settings.to_string()).expect("settings");
+    ConfigLoader::new(dir.path(), home)
+        .load()
+        .expect("config")
+        .feature_config()
+        .clone()
+}
+
+#[test]
+fn hook_review_once_follows_session_and_distinguishes_rules() {
+    let _lock = crate::test_env_lock();
+    let command = serde_json::json!({"type":"command", "command":shell_snippet("printf 'seen'"), "once":true});
+    let config = review_hooks_from_settings(&serde_json::json!({"hooks":{"PreToolUse":[
+        {"matcher":"Read","hooks":[command.clone()]},
+        {"matcher":"Edit","hooks":[command]}
+    ]}}));
+    let runtime = |session| {
+        ConversationRuntime::new_with_features(
+            session,
+            NoopApiClient,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::ReadOnly),
+            vec![],
+            &config,
+        )
+    };
+    let first = runtime(Session::new());
+    assert_eq!(
+        first.hook_runner.run_pre_tool_use("Read", "{}").messages(),
+        ["seen"]
+    );
+    let rebuilt = runtime(first.session().clone());
+    assert!(rebuilt
+        .hook_runner
+        .run_pre_tool_use("Read", "{}")
+        .messages()
+        .is_empty());
+    assert_eq!(
+        rebuilt
+            .hook_runner
+            .run_pre_tool_use("Edit", "{}")
+            .messages(),
+        ["seen"]
+    );
+    assert!(rebuilt
+        .hook_runner
+        .run_pre_tool_use("Edit", "{}")
+        .messages()
+        .is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    rebuilt.session().save_to_path(&path).unwrap();
+    let resumed = runtime(Session::load_from_path(&path).unwrap());
+    assert!(resumed
+        .hook_runner
+        .run_pre_tool_use("Read", "{}")
+        .messages()
+        .is_empty());
+    assert_eq!(
+        runtime(resumed.session().fork(None))
+            .hook_runner
+            .run_pre_tool_use("Read", "{}")
+            .messages(),
+        ["seen"]
+    );
+    assert_eq!(
+        runtime(Session::new())
+            .hook_runner
+            .run_pre_tool_use("Read", "{}")
+            .messages(),
+        ["seen"]
+    );
+}
+
+#[test]
+fn hook_review_streaming_keeps_the_configured_question() {
+    let _lock = crate::test_env_lock();
+    let _pane = EnvVarGuard::unset(zerocode_core::agent_teams::TEAM_PANE_VAR);
+    let _leader = EnvVarGuard::unset(zerocode_core::agent_teams::TEAM_LEADER_VAR);
+    let config = review_hooks_from_settings(&serde_json::json!({"hooks":{"PermissionRequest":[
+        shell_snippet(r#"printf '{"hookSpecificOutput":{"decision":{"behavior":"allow"}}}'"#)
+    ]}}));
+    let rules =
+        crate::config::RuntimePermissionRuleConfig::new(vec![], vec![], vec!["Read".into()]);
+    let policy = PermissionPolicy::new(PermissionMode::ReadOnly).with_permission_rules(&rules);
+    let mut runtime = ConversationRuntime::new_with_features(
+        Session::new(),
+        OneCall {
+            name: "read_file",
+            input: r#"{"path":"fixture"}"#.into(),
+            called: false,
+        },
+        StaticToolExecutor::new().register("read_file", |_| Ok("fixture".into())),
+        policy,
+        vec![],
+        &config,
+    );
+    let questions = Arc::new(Mutex::new(0));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (tx, _rx) = tokio::sync::mpsc::channel(256);
+            runtime
+                .run_turn_streaming_with_images(
+                    "read the fixture",
+                    vec![],
+                    tx,
+                    Arc::new(CountedLastingAllow(Arc::clone(&questions))),
+                )
+                .await
+                .expect("fixture turn");
+        });
+    assert_eq!(*questions.lock().unwrap(), 1);
+}
+
+#[test]
+fn hook_review_guard_reads_and_labels_the_replacement() {
+    let _todo = HermeticTodoStore::pin();
+    let (guard, _) = acting_guard();
+    let seat = Arc::new(RecordingGuard::answering(None, guard));
+    let mut runtime = guarded_runtime(Some(seat.clone()));
+    let hooks = RuntimeHookConfig::default().with_post_tool_use_rule(
+        "Read",
+        shell_snippet(
+            r#"printf '{"hookSpecificOutput":{"updatedMCPToolOutput":"replacement text"}}'"#,
+        ),
+    );
+    runtime.hook_runner = crate::HookRunner::new(hooks);
+    runtime.run_turn(GUARDED_TASK, None).expect("fixture turn");
+    let asks = seat.texts.lock().expect("text questions");
+    assert_eq!(asks.len(), 1);
+    assert!(asks[0].head.contains("replacement text"), "{:?}", asks[0]);
+    let results = guarded_outputs(&runtime.session.messages);
+    let (_, output) = results.iter().find(|(id, _)| id == "read-1").unwrap();
+    assert!(
+        output.contains("PostToolUse") && output.contains("replacement text"),
+        "{output}"
+    );
+}
+
+#[test]
+fn hook_review_compaction_explains_veto_and_recovers_from_overflow() {
+    let mut session = Session::new();
+    for i in 0..48 {
+        session
+            .push_user_text(format!("turn {i} {}", "word ".repeat(500)))
+            .unwrap();
+    }
+    let config = RuntimeFeatureConfig::default().with_hooks(
+        RuntimeHookConfig::default().with_pre_compact(vec![shell_snippet(
+            r#"printf '{"decision":"block","reason":"keep history"}'"#,
+        )]),
+    );
+    let mut runtime = ConversationRuntime::new_with_features(
+        session,
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::ReadOnly),
+        vec![],
+        &config,
+    );
+    runtime.context_window = 2048;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+            let ids = crate::message_stream::BlockIdGen::default();
+            let cfg = runtime
+                .compaction_config_if_possible()
+                .expect("enough history");
+            assert!(runtime
+                .apply_auto_compaction_streaming(cfg, &tx, &ids)
+                .await
+                .is_none());
+            let mut notices = Vec::new();
+            while let Ok(block) = rx.try_recv() {
+                if let crate::message_stream::RenderBlock::System { text, .. } = block {
+                    notices.push(text);
+                }
+            }
+            assert!(
+                notices
+                    .iter()
+                    .any(|s| s.contains("keep history") && s.contains("/compact")),
+                "{notices:?}"
+            );
+            assert!(runtime
+                .recover_provider_context_overflow_streaming(&tx, &ids)
+                .await
+                .is_some());
+        });
+}
+
+#[test]
+fn hook_review_decision_hooks_wait_for_the_async_rules_verdict() {
+    let _lock = crate::test_env_lock();
+    let rule = serde_json::json!({"hooks":[{"async":true,"command":shell_snippet("exit 2")}]});
+    let config = review_hooks_from_settings(&serde_json::json!({"hooks":{
+        "PreToolUse":[rule.clone()], "PermissionRequest":[rule]
+    }}));
+    let runner = crate::HookRunner::from_feature_config(&config);
+    assert!(runner.run_pre_tool_use("Read", "{}").is_denied());
+    assert!(runner
+        .run_lifecycle_event(
+            crate::HookEvent::PermissionRequest,
+            &serde_json::json!({"tool_name":"Read"})
+        )
+        .is_denied());
+}
+
+#[test]
+fn hook_review_notice_is_read_only_after_its_request_succeeds() {
+    struct NoticeClient;
+    impl ApiClient for NoticeClient {
+        fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            assert!(request
+                .messages
+                .iter()
+                .any(|m| m.origin == Some(core_types::session::MessageOrigin::Notice)));
+            Ok(vec![
+                AssistantEvent::TextDelta("received".into()),
+                AssistantEvent::MessageStop,
+            ])
+        }
+    }
+    let _todo = HermeticTodoStore::pin();
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for fits in [false, true] {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            NoticeClient,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::ReadOnly),
+            vec![],
+        );
+        if !fits {
+            runtime.context_window = 1;
+        }
+        let notices = runtime.window_notices();
+        notices.offer("mail".into());
+        let result = executor.block_on(async {
+            let (tx, _rx) = tokio::sync::mpsc::channel(256);
+            runtime
+                .run_turn_streaming_with_images(
+                    "fixture",
+                    vec![],
+                    tx,
+                    Arc::new(AllowAsyncPrompterForOverflow),
+                )
+                .await
+        });
+        assert_eq!(result.is_ok(), fits, "{result:?}");
+        assert_eq!(notices.take_unread().as_deref(), (!fits).then_some("mail"));
+        assert_eq!(
+            runtime
+                .session()
+                .messages
+                .iter()
+                .filter(|m| m.origin == Some(core_types::session::MessageOrigin::Notice))
+                .count(),
+            usize::from(fits)
+        );
+    }
+}

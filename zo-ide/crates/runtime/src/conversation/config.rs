@@ -39,6 +39,17 @@ where
         Arc::clone(&self.steering)
     }
 
+    /// Delivery handle for host notices sent while a turn runs.
+    #[must_use]
+    pub fn window_notices(&self) -> super::WindowNotices {
+        self.window_notices.clone()
+    }
+
+    /// Keep the frontend's notice handle when rebuilding a live runtime.
+    pub fn set_window_notices(&mut self, notices: super::WindowNotices) {
+        self.window_notices = notices;
+    }
+
     /// Replace the runtime's steering queue with a caller-provided one, so a
     /// host can hold the delivery handle BEFORE the runtime exists (and
     /// therefore before [`Self::steering_handle`] could be called). The
@@ -468,6 +479,18 @@ where
             return Err(RuntimeError::new("agent cancelled"));
         }
         Ok(())
+    }
+
+    /// Tag this runtime's hooks with session metadata (`session_id` and
+    /// `transcript_path`) so every hook invocation receives standard session
+    /// fields.
+    pub fn set_hook_session_context(
+        &mut self,
+        session_id: impl Into<String>,
+        transcript_path: Option<std::path::PathBuf>,
+    ) {
+        self.hook_runner
+            .set_session_context(session_id, transcript_path);
     }
 
     /// Tag this runtime's hooks as belonging to a spawned sub-agent: every
@@ -1041,6 +1064,8 @@ where
     }
 
     pub fn set_permission_policy(&mut self, permission_policy: PermissionPolicy) {
+        self.hook_runner
+            .set_permission_mode(permission_policy.active_mode().as_str());
         self.permission_policy = permission_policy;
     }
 
@@ -1077,12 +1102,17 @@ where
     /// call the hold refuses names the hold and the way past it, not the
     /// session's mode (t-117004).
     pub fn begin_read_only_hold(&mut self, hold: crate::permissions::ReadOnlyHold) -> PermissionMode {
-        self.permission_policy.begin_read_only_hold(hold)
+        let saved = self.permission_policy.begin_read_only_hold(hold);
+        self.hook_runner
+            .set_permission_mode(self.permission_policy.active_mode().as_str());
+        saved
     }
 
     /// Give back the mode [`Self::begin_read_only_hold`] held below.
     pub fn end_read_only_hold(&mut self, saved: PermissionMode) {
         self.permission_policy.end_read_only_hold(saved);
+        self.hook_runner
+            .set_permission_mode(self.permission_policy.active_mode().as_str());
     }
 
     /// Add ephemeral allow rules for the duration of a scoped phase, returning an
@@ -1147,6 +1177,37 @@ where
 
     pub fn fire_lifecycle_hook(&self, event: HookEvent, context: &Value) {
         let _ = self.run_lifecycle_hook(event, context);
+    }
+
+    /// Fire `SessionStart` hooks and stage any returned `additionalContext` to
+    /// be installed on the session's next turn entry as a bounded low-trust
+    /// `<system-reminder>`.
+    pub fn fire_session_start_hook(&self, context: &Value) {
+        let result = self.run_lifecycle_hook(HookEvent::SessionStart, context);
+        if result.is_denied() || result.is_failed() || result.is_cancelled() {
+            return;
+        }
+        if let Some(reminder) = super::reminders::build_session_start_hook_context_reminder(
+            result.additional_context_messages(),
+        ) {
+            if let Ok(mut pending) = self.pending_session_start_hook_context.lock() {
+                *pending = Some(reminder);
+            }
+        }
+    }
+
+    pub(super) fn apply_pending_session_start_hook_context(&mut self) {
+        let pending = self
+            .pending_session_start_hook_context
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(reminder) = pending {
+            self.replace_transient_system_reminder_by_prefix(
+                super::reminders::SESSION_START_HOOK_CONTEXT_REMINDER_PREFIX,
+                Some(&reminder),
+            );
+        }
     }
 
     /// Fire `CwdChanged` / `FileChanged` / `TaskCreated` / `TaskCompleted`
@@ -1321,12 +1382,14 @@ where
         self.record_lifecycle_hook_audit("lifecycle_hook_started", event, command_count, None);
         let runner = self.hook_runner.clone();
         let context = context.clone();
-        let result =
-            tokio::task::spawn_blocking(move || runner.run_lifecycle_event(event, &context))
-                .await
-                .unwrap_or_else(|error| {
-                    HookRunResult::failed(format!("{} hook task failed: {error}", event.as_str()))
-                });
+        let abort = self.hook_abort_signal.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            runner.run_lifecycle_event_with_context(event, &context, Some(&abort), None)
+        })
+        .await
+        .unwrap_or_else(|error| {
+            HookRunResult::failed(format!("{} hook task failed: {error}", event.as_str()))
+        });
         self.record_lifecycle_hook_audit(
             "lifecycle_hook_finished",
             event,
@@ -1342,7 +1405,12 @@ where
             self.record_lifecycle_hook_audit("lifecycle_hook_started", event, command_count, None);
         }
 
-        let result = self.hook_runner.run_lifecycle_event(event, context);
+        let result = self.hook_runner.run_lifecycle_event_with_context(
+            event,
+            context,
+            Some(&self.hook_abort_signal),
+            None,
+        );
         if command_count > 0 {
             self.record_lifecycle_hook_audit(
                 "lifecycle_hook_finished",
@@ -1421,6 +1489,7 @@ where
         // the floor its last compaction left.
         self.dropped_thinking_spans.clear();
         self.post_compaction_context_tokens = None;
+        self.hook_runner.bind_session(&session);
         self.session = session;
     }
 

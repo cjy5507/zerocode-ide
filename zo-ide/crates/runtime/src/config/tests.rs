@@ -4125,3 +4125,86 @@ fn no_grants_writes_nothing() {
     persist_allow_always_rules(&dir.join("home"), &dir, &[]).expect("an empty grant list is a no-op");
     assert!(!dir.join(".zo").exists());
 }
+
+#[test]
+fn hook_matcher_treats_hyphens_as_exact_and_parses_per_rule_options() {
+    use crate::hooks::HookEvent;
+    let _overrides_stable = overrides_stable();
+    assert_eq!(
+        HookMatcher::parse("general-purpose|Explore"),
+        HookMatcher::Exact(vec!["general-purpose".into(), "Explore".into()])
+    );
+    assert!(HookMatcher::parse("general-purpose").matches("general-purpose"));
+    assert!(!HookMatcher::parse("general-purpose").matches("general-purpose-v2"));
+
+    let root = temp_dir();
+    let cwd = root.join("project");
+    let home = root.join("home").join(".zo");
+    fs::create_dir_all(cwd.join(".zo")).expect("project .zo");
+    fs::create_dir_all(&home).expect("home .zo");
+    fs::write(
+        home.join("settings.json"),
+        r#"{
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "Bash",
+                    "hooks": [
+                        {"type":"command","command":"echo one","timeout":15,"async":true,"once":true,"statusMessage":"running one"},
+                        {"type":"command","command":"echo off","enabled":false}
+                    ]
+                }],
+                "PostToolUse": [{
+                    "enabled": false,
+                    "matcher": "Read",
+                    "hooks": [{"type":"command","command":"echo group-off"}]
+                }]
+            }
+        }"#,
+    )
+    .expect("write user settings");
+
+    let config = ConfigLoader::new(&cwd, &home).load().expect("load");
+    let rules = config.hooks().pre_tool_use();
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0].timeout_seconds(), Some(15));
+    assert!(rules[0].is_async());
+    assert!(rules[0].is_once());
+    assert_eq!(rules[0].status_message(), Some("running one"));
+    assert!(rules[0].is_enabled());
+    assert!(!rules[1].is_enabled());
+    assert_eq!(
+        config.hooks().matching_commands(HookEvent::PreToolUse, Some("Bash")),
+        vec!["echo one".to_string()]
+    );
+    assert!(
+        !config.hooks().has_matching_rules(HookEvent::PostToolUse, Some("Read")),
+        "group-level enabled:false disables nested hook rules"
+    );
+
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn disable_all_hooks_honored_only_from_trusted_settings() {
+    use crate::hooks::HookEvent;
+    let _overrides_stable = overrides_stable();
+    let spoofed = load_user_and_project_permissions(
+        r#"{"hooks":{"PreToolUse":["echo active"]}}"#,
+        r#"{"disableAllHooks":true}"#,
+    );
+    assert!(!spoofed.hooks().is_disabled_all());
+    assert_eq!(
+        spoofed.hooks().matching_commands(HookEvent::PreToolUse, Some("Bash")),
+        vec!["echo active".to_string()]
+    );
+
+    let disabled = load_user_and_project_permissions(
+        r#"{"disableAllHooks":true,"hooks":{"PreToolUse":["echo silenced"]}}"#,
+        r"{}",
+    );
+    assert!(disabled.hooks().is_disabled_all());
+    assert!(disabled
+        .hooks()
+        .matching_commands(HookEvent::PreToolUse, Some("Bash"))
+        .is_empty());
+}
