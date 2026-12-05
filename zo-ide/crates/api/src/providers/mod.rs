@@ -4784,8 +4784,8 @@ pub fn known_effort_ceiling(model: &str) -> Option<crate::types::EffortLevel> {
 
 /// Heavy-reasoning intent keywords (EN + KO), matched as substrings/stems of
 /// the last user message. Single source of truth for per-request difficulty
-/// classification — [`band_difficulty_for_request`] is its only consumer; do
-/// not duplicate it elsewhere.
+/// classification — `band_difficulty_from` is its only consumer; do not
+/// duplicate it elsewhere.
 pub(crate) const HEAVY_INTENT: &[&str] = &[
     "analy",
     "debug",
@@ -4848,19 +4848,11 @@ impl BandDifficulty {
     }
 }
 
-/// Classify a conversation slice's difficulty signals from its message content —
-/// shared by [`band_difficulty_for_request`] and dynamic Advisor effort scaling.
-#[must_use]
-pub fn band_difficulty_for_messages(messages: &[crate::types::InputMessage]) -> BandDifficulty {
+/// The difficulty signals of one ask (`last_user`) read against the text volume
+/// of the whole slice — the body both classifiers below share.
+fn band_difficulty_from(last_user: &str, messages: &[crate::types::InputMessage]) -> BandDifficulty {
     use crate::types::InputContentBlock;
 
-    let last_user = messages
-        .iter()
-        .rev()
-        .filter(|message| message.role == "user")
-        .map(message_plain_text)
-        .find(|text| !text.trim().is_empty())
-        .unwrap_or_default();
     let total_chars: usize = messages
         .iter()
         .flat_map(|message| &message.content)
@@ -4877,13 +4869,37 @@ pub fn band_difficulty_for_messages(messages: &[crate::types::InputMessage]) -> 
     }
 }
 
+/// Classify a conversation slice for dynamic Advisor effort scaling. The ask is
+/// the newest user message that carries text, so the tool results the advisor
+/// call sits behind do not hide the person's request.
+#[must_use]
+pub fn band_difficulty_for_messages(messages: &[crate::types::InputMessage]) -> BandDifficulty {
+    let last_user = messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == "user")
+        .map(message_plain_text)
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or_default();
+    band_difficulty_from(&last_user, messages)
+}
+
 /// Classify a request's difficulty signals from its message content — the
 /// single source [`resolve_effort_band`] and the GPT auto-effort ladder both
 /// read, so a heavy-intent Korean prompt escalates identically whether it
-/// rides the dynamic ultra band or the legacy Auto ladder.
+/// rides the dynamic ultra band or the legacy Auto ladder. The ask is the
+/// newest user message as it stands: a request that ends in tool results reads
+/// no ask, so a tool loop's later requests stay at the band's floor.
 #[must_use]
 pub fn band_difficulty_for_request(request: &crate::types::MessageRequest) -> BandDifficulty {
-    band_difficulty_for_messages(&request.messages)
+    let last_user = request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .map(message_plain_text)
+        .unwrap_or_default();
+    band_difficulty_from(&last_user, &request.messages)
 }
 
 /// Env var kill switch for the dynamic ultra band: `ZO_ULTRA_BAND=off`
@@ -7573,6 +7589,32 @@ mod tests {
             band_difficulty_for_request(&request_with_text("gpt-5.5", &heavy_and_long));
         assert!(two_signal.heavy_intent && two_signal.long_ask);
         assert_eq!(two_signal.signal_count(), 2);
+    }
+
+    #[test]
+    fn a_request_ending_in_tool_results_reads_no_ask_while_the_advisor_slice_reads_the_person() {
+        // The main model's band reads the newest user message as it stands: in a
+        // tool loop that is the tool results, so the person's heavy ask lifts only
+        // the turn's first request. The advisor's slice skips text-less user
+        // messages and still reads the ask.
+        let mut request = request_with_text("gpt-5.5", "please refactor this module");
+        request.messages.push(crate::types::InputMessage {
+            role: "assistant".to_string(),
+            content: vec![crate::types::InputContentBlock::ToolUse {
+                id: "t1".to_string(),
+                name: "read_file".to_string(),
+                input: serde_json::json!({}),
+                cache_control: None,
+            }],
+            thought_signature: None,
+            reasoning_replay: None,
+        });
+        request
+            .messages
+            .push(crate::types::InputMessage::user_tool_result("t1", "fn main() {}", false));
+
+        assert_eq!(band_difficulty_for_request(&request), BandDifficulty::default());
+        assert!(super::band_difficulty_for_messages(&request.messages).heavy_intent);
     }
 
     #[test]
