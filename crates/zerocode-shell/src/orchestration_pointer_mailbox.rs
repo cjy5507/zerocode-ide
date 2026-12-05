@@ -812,6 +812,47 @@ mod tests {
     }
 
     #[test]
+    fn hook_review_poll_and_take_share_one_offer() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const TERM: u32 = 9_464;
+        let key = crate::hooks::pane_key_of(TERM);
+        let boundary = Barrier::new(2);
+        let taken = AtomicBool::new(false);
+        let mut duplicate = false;
+        let mut missing = false;
+        std::thread::scope(|workers| {
+            workers.spawn(|| {
+                for _ in 0..512 {
+                    boundary.wait();
+                    shelf().take(&key, "", PointerMoment::TurnEnding).unwrap();
+                    taken.store(true, Ordering::Release);
+                    boundary.wait();
+                }
+            });
+            for _ in 0..512 {
+                forget_term(TERM);
+                assert!(park(TERM, "run-1", "run:run-1", "m-1", None, notice("m-1", 1)));
+                taken.store(false, Ordering::Release);
+                boundary.wait();
+                loop {
+                    missing |= collect_stale(TERM, "run-1", "run:run-1", "m-1", Duration::MAX)
+                        == Parked::Empty;
+                    duplicate |= park(TERM, "run-1", "run:run-1", "m-1", None, notice("m-1", 1));
+                    if taken.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                boundary.wait();
+                duplicate |= shelf().take(&key, "", PointerMoment::ToolBoundary).is_some();
+            }
+        });
+        forget_term(TERM);
+        assert!(!missing && !duplicate, "missing offer: {missing}, duplicate pointer: {duplicate}");
+    }
+
+    #[test]
     fn pointers_from_two_runs_on_one_pane_do_not_clobber_each_other() {
         const TERM: u32 = 9_462;
         forget_term(TERM);

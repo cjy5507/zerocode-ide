@@ -33615,3 +33615,51 @@ fn a_never_heard_claude_pane_parks_its_pointer_for_session_start() {
     crate::agent_teams::forget_term(LEADER);
     crate::agent_teams::forget_term(WORKER);
 }
+
+#[test]
+fn hook_review_sweep_retires_acknowledged_mail_and_absent_seats() {
+    use crate::orchestration_pointer_mailbox as pointers;
+    use zerocode_hookd::{pointer_mailbox::PointerMoment, session_notify::PointerNotice};
+
+    const LEADER: u32 = 11_080;
+    const WORKER: u32 = 11_081;
+    let (_window, _store) = PrivateWindow::boot();
+    let _turn = one_beat_at_a_time();
+    let team = format!("team-retire-{LEADER}");
+    let (run_id, worker, pane) = a_worker_carrying_work(&team, LEADER, WORKER);
+    let address = format!("run:{run_id}");
+    let key = crate::hooks::pane_key_of(LEADER);
+    let host = Pointing::default();
+    let capability = crate::agent_teams::current_pane_capability(&team, &pane).unwrap();
+    let leader = zerocode_core::agent_teams::LEADER_PANE;
+    let park = |run: &str, address: &str, newest: &str| {
+        pointers::park(LEADER, run, address, newest, None,
+            PointerNotice::new(run, address, newest, 1).unwrap())
+    };
+
+    for offered in [false, true] {
+        let sent = said_at(&host, &team, &pane, &capability,
+            &format!("send --type status --body hello --retry-request sweep-{worker}-{offered}"));
+        let newest = sent["messageId"].as_str().unwrap();
+        assert!(park(&run_id, &address, newest));
+        if offered {
+            assert!(pointers::mailbox().take(&key, "", PointerMoment::ToolBoundary).is_some());
+        }
+        assert!(reads_its_mail(&host, &team, leader, TEST_CAPABILITY) > 0);
+        assert!(park("gone-run", "run:gone-run", "m-gone"));
+        assert!(park(&run_id, "worker:gone", "m-gone"));
+        super::point_at_waiting_mail(&host, clock());
+        for (run, address, msg) in [
+            (run_id.as_str(), address.as_str(), newest),
+            ("gone-run", "run:gone-run", "m-gone"),
+            (&run_id, "worker:gone", "m-gone"),
+        ] {
+            assert_eq!(pointers::collect_stale(LEADER, run, address, msg, std::time::Duration::MAX),
+                pointers::Parked::Empty, "retired pointer for {run}/{address} remained");
+        }
+        assert!(pointers::mailbox().take(&key, "", PointerMoment::SessionStarting).is_none());
+    }
+    pointers::forget_term(LEADER);
+    crate::agent_teams::forget_term(LEADER);
+    crate::agent_teams::forget_term(WORKER);
+}
