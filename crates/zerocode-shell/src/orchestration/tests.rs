@@ -33549,3 +33549,69 @@ fn a_receipt_is_read_as_a_text_file_is() {
     assert!(reads.contains("text_file::open_plain("), "{reads}");
     assert!(!reads.contains("File::open("), "{reads}");
 }
+
+#[test]
+fn a_never_heard_claude_pane_parks_its_pointer_for_session_start() {
+    const LEADER: u32 = 11_078;
+    const WORKER: u32 = 11_079;
+    let _window = the_window();
+    let _turn = one_beat_at_a_time();
+    let _stood = crate::standing_clock::stand_still();
+    let team = format!("team-session-start-{LEADER}");
+    let (run_id, worker, pane) = a_worker_carrying_work(&team, LEADER, WORKER);
+    super::pane_turns().lock().unwrap().remove(&LEADER);
+    crate::orchestration_pointer_mailbox::forget_term(LEADER);
+
+    let host = Pointing::default();
+    let held = crate::agent_teams::current_pane_capability(&team, &pane)
+        .expect("the split minted the worker a capability");
+    let done = run(
+        &host,
+        Vec::new(),
+        &team,
+        &pane,
+        &held,
+        &words(&format!(
+            "send --type worker_done --body {{\"ok\":true}} --retry-request never-heard-{worker}"
+        )),
+        clock(),
+    );
+    assert_eq!(done.exit_code, 0, "{}", done.stderr);
+    let reported: serde_json::Value =
+        serde_json::from_str(&done.stdout).expect("worker_done answers JSON");
+    let newest = reported["messageId"]
+        .as_str()
+        .expect("a message id")
+        .to_string();
+
+    super::tick(&host, &[], clock());
+    assert!(
+        Pointing::typed(&host).is_empty(),
+        "a never-heard pane was typed at before SessionStart"
+    );
+    assert_eq!(
+        crate::orchestration_pointer_mailbox::collect_stale(
+            LEADER,
+            &run_id,
+            &format!("run:{run_id}"),
+            &newest,
+            crate::orchestration_pointer_mailbox::HOOK_COLLECTION_GRACE,
+        ),
+        crate::orchestration_pointer_mailbox::Parked::Fresh,
+        "a never-heard hook-capable pane did not park its pointer for SessionStart"
+    );
+    use zerocode_hookd::pointer_mailbox::PointerMoment;
+    let collected = crate::orchestration_pointer_mailbox::mailbox().take(
+        &crate::hooks::pane_key_of(LEADER),
+        "",
+        PointerMoment::SessionStarting,
+    );
+    assert_eq!(
+        collected.as_ref().map(|notice| notice.text().to_string()),
+        Some(zerocode_core::orchestration::pointer_text(1)),
+        "SessionStart hook did not collect the parked pointer"
+    );
+    crate::orchestration_pointer_mailbox::forget_term(LEADER);
+    crate::agent_teams::forget_term(LEADER);
+    crate::agent_teams::forget_term(WORKER);
+}

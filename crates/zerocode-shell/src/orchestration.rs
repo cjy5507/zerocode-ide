@@ -9327,6 +9327,34 @@ fn tell_notice_delivery(host: &dyn Host, delivery: NoticeDelivery, now_ms: i64) 
     }
 }
 
+fn park_session_starting_pointer(
+    host: &dyn Host,
+    run_id: &str,
+    address: &str,
+    term: u32,
+    newest: &str,
+    count: usize,
+) {
+    if !crate::orchestration_pointer_mailbox::agent_has_hook_route(host.agent_of(term).as_deref()) {
+        return;
+    }
+    if let Some(notice) = zerocode_hookd::session_notify::PointerNotice::new(
+        run_id.to_string(),
+        address.to_string(),
+        newest.to_string(),
+        count,
+    ) && crate::orchestration_pointer_mailbox::park(
+        term,
+        run_id,
+        address,
+        newest,
+        host.launch_token_of(term),
+        notice,
+    ) {
+        note_pointer_parked(run_id, address, term);
+    }
+}
+
 fn point_at_waiting_mail(host: &dyn Host, now_ms: i64) {
     let Some(held) = runtime() else {
         return;
@@ -10161,11 +10189,16 @@ fn point_at_waiting_mail(host: &dyn Host, now_ms: i64) {
                     marks.insert(
                         key,
                         Pointed {
-                            newest,
+                            newest: newest.clone(),
                             term: Some(term),
                             standing: Standing::Unattended,
                         },
                     );
+                    if heard.is_none() {
+                        park_session_starting_pointer(
+                            host, &run.id, &address, term, &newest, count,
+                        );
+                    }
                     continue;
                 }
                 match standing {

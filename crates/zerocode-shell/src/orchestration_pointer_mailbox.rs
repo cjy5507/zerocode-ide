@@ -34,7 +34,7 @@
 //! same pointer being handed over twice, because a continuation that keeps
 //! continuing is a loop; so the shelf is a TAKE.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -72,22 +72,18 @@ struct Standing {
     since: Instant,
 }
 
+type OfferedKey = (u32, String, String);
+type OfferedMap = HashMap<OfferedKey, (Standing, Instant)>;
+
 #[derive(Default)]
 struct Shelf {
-    waiting: Mutex<HashMap<u32, Standing>>,
-    /// Pointers handed out but not yet PROVEN to have arrived.
-    ///
-    /// A take is not a delivery. The reply still has to be composed, written
-    /// down the socket and read by the agent, and the window still has to
-    /// have been there to consume the event that carried it — none of which
-    /// this process can observe. So a taken pointer moves here rather than
-    /// being written off, and if the mail is still pending when the
-    /// re-notification bound passes, the road that types gets it back.
-    ///
-    /// In memory on purpose. The durable delivered-mark is what makes a
-    /// watermark survive a restart, and writing one for a pointer that may
-    /// never have arrived is how mail goes quiet forever.
-    offered: Mutex<HashMap<u32, (Standing, Instant)>>,
+    waiting: Mutex<HashMap<u32, VecDeque<Standing>>>,
+    /// Pointers handed out but not yet PROVEN to have arrived, keyed by
+    /// `(term, run, address)` so one run's offer cannot overwrite another's.
+    offered: Mutex<OfferedMap>,
+    /// The `(run, address)` last taken for each terminal, so `restore` returns
+    /// that exact offer to the waiting queue without disturbing other runs.
+    last_taken: Mutex<HashMap<u32, (String, String)>>,
     /// Terms whose turn a collected pointer has just CONTINUED.
     ///
     /// A `Stop` answered with a continuation is not a turn that ended, and the
@@ -126,11 +122,13 @@ pub(crate) enum Parked {
 
 impl std::fmt::Debug for Shelf {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let held = self
+        let held: usize = self
             .waiting
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len();
+            .values()
+            .map(VecDeque::len)
+            .sum();
         formatter
             .debug_struct("Shelf")
             .field("waiting", &held)
@@ -150,19 +148,25 @@ impl PointerMailbox for Shelf {
          * ending and not a session starting would leave a resumed pane's mail
          * sitting behind a turn boundary that is never coming. */
         let term = crate::hooks::term_of_pane_key(pane_key)?;
-        let mut held = self
-            .waiting
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        /* The identity gate, and it is a LOOK before it is a take: a knock
-         * from another launch must leave the shelf exactly as it found it.
-         * The rule is `report_of`'s, said in the same order — a token only
-         * refuses when both sides have one and they differ. */
-        if !launch_matches(held.get(&term)?.launch.as_deref(), launch_token) {
-            return None;
-        }
-        let standing = held.remove(&term)?;
-        drop(held);
+        let standing = {
+            let mut held = self
+                .waiting
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let queue = held.get_mut(&term)?;
+            /* The identity gate, and it is a LOOK before it is a take: a knock
+             * from another launch must leave the shelf exactly as it found it.
+             * The rule is `report_of`'s, said in the same order — a token only
+             * refuses when both sides have one and they differ. */
+            let pos = queue
+                .iter()
+                .position(|entry| launch_matches(entry.launch.as_deref(), launch_token))?;
+            let entry = queue.remove(pos)?;
+            if queue.is_empty() {
+                held.remove(&term);
+            }
+            entry
+        };
         if moment == PointerMoment::TurnEnding {
             self.continued
                 .lock()
@@ -187,10 +191,16 @@ impl PointerMailbox for Shelf {
          * is an acknowledgement either way: only the ledger's own
          * `check`/`--ack` retires mail. */
         let notice = standing.notice.clone();
+        let offer_key = (term, standing.run.clone(), standing.address.clone());
+        let last_key = (standing.run.clone(), standing.address.clone());
         self.offered
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(term, (standing, crate::standing_clock::now()));
+            .insert(offer_key, (standing, crate::standing_clock::now()));
+        self.last_taken
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(term, last_key);
         Some(notice)
     }
 
@@ -201,16 +211,26 @@ impl PointerMailbox for Shelf {
         let Some(term) = crate::hooks::term_of_pane_key(pane_key) else {
             return;
         };
+        let Some((run, address)) = self
+            .last_taken
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&term)
+        else {
+            return;
+        };
         let taken = self
             .offered
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&term);
+            .remove(&(term, run, address));
         if let Some((standing, _)) = taken {
             self.waiting
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(term, standing);
+                .entry(term)
+                .or_default()
+                .push_front(standing);
             self.continued
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -269,47 +289,55 @@ pub(crate) fn park(
         .waiting
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match held.get(&term) {
-        Some(standing) if standing.notice.id() == notice.id() => false,
-        _ => {
-            let mut offered = shelf()
-                .offered
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            /* The same pointer, already handed to a knock and still young: the
-             * agent has it and is finishing what it was doing. Parking it
-             * again here would take that offer back and put the same
-             * sentence in front of the agent at its very next tool boundary
-             * — measured on 2026-09-22, one working pane was told about one
-             * unread mail 43 times in twenty minutes, once per tool call, and
-             * the window's log said "parked" 43 times with it. The offer
-             * keeps its minute; `collect_stale` hands the mail back to the
-             * road that types once that minute is up. */
-            if let Some((standing, at)) = offered.get(&term)
-                && standing.notice.id() == notice.id()
-                && age(*at) < RENOTIFY_AFTER
-            {
-                return false;
-            }
-            /* A newer watermark supersedes an offer nobody proved. The mail
-             * it names includes everything the old one did, so holding the
-             * old offer open would only delay the road that types. */
-            offered.remove(&term);
-            drop(offered);
-            held.insert(
-                term,
-                Standing {
-                    notice,
-                    run: run.to_string(),
-                    address: address.to_string(),
-                    newest: newest.to_string(),
-                    launch,
-                    since: crate::standing_clock::now(),
-                },
-            );
-            true
-        }
+    let already_waiting = held
+        .get(&term)
+        .and_then(|queue| {
+            queue
+                .iter()
+                .find(|standing| standing.run == run && standing.address == address)
+        })
+        .is_some_and(|standing| standing.notice.id() == notice.id());
+    if already_waiting {
+        return false;
     }
+    let offer_key = (term, run.to_string(), address.to_string());
+    let mut offered = shelf()
+        .offered
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    /* The same pointer, already handed to a knock and still young: the agent
+     * has it and is finishing what it was doing. Only the matching
+     * `(term, run, address)` offer is consulted so a second run on the same
+     * pane neither suppresses nor erases this one. */
+    if let Some((standing, at)) = offered.get(&offer_key)
+        && standing.notice.id() == notice.id()
+        && age(*at) < RENOTIFY_AFTER
+    {
+        return false;
+    }
+    /* A newer watermark supersedes an offer nobody proved. The mail it names
+     * includes everything the old one did, so holding the old offer open would
+     * only delay the road that types. */
+    offered.remove(&offer_key);
+    drop(offered);
+    let next = Standing {
+        notice,
+        run: run.to_string(),
+        address: address.to_string(),
+        newest: newest.to_string(),
+        launch,
+        since: crate::standing_clock::now(),
+    };
+    let queue = held.entry(term).or_default();
+    if let Some(existing) = queue
+        .iter_mut()
+        .find(|standing| standing.run == run && standing.address == address)
+    {
+        *existing = next;
+    } else {
+        queue.push_back(next);
+    }
+    true
 }
 
 /// Whether this term's last turn was CONTINUED by a collected pointer, within
@@ -338,10 +366,10 @@ pub(crate) fn turn_was_continued(term: u32, within: Duration) -> bool {
 }
 
 /// How long after a continuation the window still recognises the `Stop` it
-/// belongs to. The bridge answers the hook and the envelope is already on its
-/// way to the window's own loop; a second is orders of magnitude more than
-/// that hand-off needs and far less than a turn.
-pub(crate) const CONTINUATION_RECOGNITION: Duration = Duration::from_secs(1);
+/// belongs to. Five seconds keeps burst hook_loop processing from misreading
+/// a hook-continued `Stop` as an ended turn while staying far shorter than a
+/// real follow-up turn.
+pub(crate) const CONTINUATION_RECOGNITION: Duration = Duration::from_secs(5);
 
 /// What is on this pane's shelf, and — if it has been there too long — take
 /// it away.
@@ -361,43 +389,37 @@ pub(crate) fn collect_stale(
     newest: &str,
     grace: Duration,
 ) -> Parked {
-    /* About THIS mail, or about none. A shelf entry for an older watermark,
-     * or for another of this pane's inboxes, says nothing about the mail the
-     * pass is asking after — and holding off on its account would be one
-     * address's pointer silencing another's. */
-    let names_this_mail = |standing: &Standing| {
-        standing.run == run && standing.address == address && standing.newest == newest
-    };
     {
         let mut held = shelf()
             .waiting
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match held.get(&term) {
-            Some(standing) if !names_this_mail(standing) => {}
-            Some(standing) if age(standing.since) < grace => return Parked::Fresh,
-            Some(_) => {
-                held.remove(&term);
-                return Parked::Uncollected;
+        if let Some(queue) = held.get_mut(&term)
+            && let Some(pos) = queue
+                .iter()
+                .position(|standing| standing.run == run && standing.address == address)
+            && queue[pos].newest == newest
+        {
+            if age(queue[pos].since) < grace {
+                return Parked::Fresh;
             }
-            None => {}
+            queue.remove(pos);
+            if queue.is_empty() {
+                held.remove(&term);
+            }
+            return Parked::Uncollected;
         }
     }
-    /* Nothing is waiting, but something may be OFFERED — handed to a hook
-     * whose answer this process cannot watch land. While that offer is young
-     * the agent is very likely acting on it, and saying the same thing into
-     * its composer would be the window stuttering. Once the bound passes with
-     * the mail still pending, the offer was not a delivery, and the road that
-     * types owns it again. */
+    let offer_key = (term, run.to_string(), address.to_string());
     let mut offered = shelf()
         .offered
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match offered.get(&term) {
-        Some((standing, _)) if !names_this_mail(standing) => Parked::Empty,
+    match offered.get(&offer_key) {
+        Some((standing, _)) if standing.newest != newest => Parked::Empty,
         Some((_, at)) if age(*at) < RENOTIFY_AFTER => Parked::Fresh,
         Some(_) => {
-            offered.remove(&term);
+            offered.remove(&offer_key);
             Parked::CollectedUnread
         }
         None => Parked::Empty,
@@ -419,14 +441,17 @@ pub(crate) const RENOTIFY_AFTER: Duration = Duration::from_secs(60);
 /// that much earlier — a test's hand on the one clock it cannot stand past.
 #[cfg(test)]
 pub(crate) fn age_parked(term: u32, by: Duration) {
-    if let Some(standing) = shelf()
+    if let Some(queue) = shelf()
         .waiting
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get_mut(&term)
-        && let Some(earlier) = standing.since.checked_sub(by)
     {
-        standing.since = earlier;
+        for standing in queue.iter_mut() {
+            if let Some(earlier) = standing.since.checked_sub(by) {
+                standing.since = earlier;
+            }
+        }
     }
 }
 
@@ -434,14 +459,17 @@ pub(crate) fn age_parked(term: u32, by: Duration) {
 /// offered that much earlier — [`age_parked`]'s twin for the offer's minute.
 #[cfg(test)]
 pub(crate) fn age_offered(term: u32, by: Duration) {
-    if let Some((_, at)) = shelf()
+    for ((offered_term, _, _), (_, at)) in shelf()
         .offered
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get_mut(&term)
-        && let Some(earlier) = at.checked_sub(by)
+        .iter_mut()
     {
-        *at = earlier;
+        if *offered_term == term
+            && let Some(earlier) = at.checked_sub(by)
+        {
+            *at = earlier;
+        }
     }
 }
 
@@ -454,6 +482,11 @@ pub(crate) fn forget_term(term: u32) {
         .remove(&term);
     shelf()
         .offered
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|(offered_term, _, _), _| *offered_term != term);
+    shelf()
+        .last_taken
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(&term);
@@ -508,7 +541,7 @@ mod tests {
             .waiting
             .lock()
             .expect("a fresh shelf")
-            .insert(41, standing(notice("m-1", 2)));
+            .insert(41, VecDeque::from([standing(notice("m-1", 2))]));
 
         let collected = shelf.take("term-41", "launch-1", PointerMoment::TurnEnding);
         assert_eq!(
@@ -532,7 +565,7 @@ mod tests {
             .waiting
             .lock()
             .expect("a fresh shelf")
-            .insert(42, standing(notice("m-1", 1)));
+            .insert(42, VecDeque::from([standing(notice("m-1", 1))]));
 
         assert!(
             shelf
@@ -631,7 +664,7 @@ mod tests {
             .waiting
             .lock()
             .expect("a fresh shelf")
-            .insert(44, standing(notice("m-1", 1)));
+            .insert(44, VecDeque::from([standing(notice("m-1", 1))]));
 
         // Taken, and now merely offered — not written off.
         assert!(
@@ -691,8 +724,9 @@ mod tests {
         // Age it past the bound by hand: the clock is the point, not the wait.
         {
             let mut offered = shelf().offered.lock().expect("the offers");
-            let (standing, _) = offered.remove(&4_403).expect("the offer");
-            offered.insert(4_403, (standing, Instant::now() - RENOTIFY_AFTER));
+            let key = (4_403, "run-1".to_string(), "run:run-1".to_string());
+            let (standing, _) = offered.remove(&key).expect("the offer");
+            offered.insert(key, (standing, Instant::now() - RENOTIFY_AFTER));
         }
         /* Collected, and still unread: not the hook road failing, and not
          * to be reported as one (t-14585). */
@@ -775,5 +809,111 @@ mod tests {
             "newer mail did not replace the offer"
         );
         forget_term(TERM);
+    }
+
+    #[test]
+    fn pointers_from_two_runs_on_one_pane_do_not_clobber_each_other() {
+        const TERM: u32 = 9_462;
+        forget_term(TERM);
+        let notice_a = PointerNotice::new("run-a", "run:run-a", "m-a1", 1).expect("a");
+        let notice_b = PointerNotice::new("run-b", "run:run-b", "m-b1", 1).expect("b");
+        let id_a = notice_a.id().clone();
+        let id_b = notice_b.id().clone();
+        assert!(park(TERM, "run-a", "run:run-a", "m-a1", None, notice_a));
+        assert!(park(TERM, "run-b", "run:run-b", "m-b1", None, notice_b));
+        assert!(!park(
+            TERM,
+            "run-a",
+            "run:run-a",
+            "m-a1",
+            None,
+            PointerNotice::new("run-a", "run:run-a", "m-a1", 1).expect("a2"),
+        ));
+
+        let first = shelf()
+            .take(
+                &crate::hooks::pane_key_of(TERM),
+                "",
+                PointerMoment::ToolBoundary,
+            )
+            .expect("first run pointer");
+        assert_eq!(first.id(), &id_a);
+        let second = shelf()
+            .take(
+                &crate::hooks::pane_key_of(TERM),
+                "",
+                PointerMoment::ToolBoundary,
+            )
+            .expect("second run pointer must not be clobbered");
+        assert_eq!(second.id(), &id_b);
+        assert_eq!(
+            collect_stale(TERM, "run-a", "run:run-a", "m-a1", HOOK_COLLECTION_GRACE),
+            Parked::Fresh
+        );
+        assert_eq!(
+            collect_stale(TERM, "run-b", "run:run-b", "m-b1", HOOK_COLLECTION_GRACE),
+            Parked::Fresh
+        );
+        forget_term(TERM);
+    }
+
+    #[test]
+    fn restore_returns_only_the_last_taken_run_without_disturbing_other_offers() {
+        const TERM: u32 = 9_463;
+        forget_term(TERM);
+        let shelf = Shelf::default();
+        let make = |run: &str, address: &str, msg: &str| Standing {
+            notice: PointerNotice::new(run, address, msg, 1).expect("notice"),
+            run: run.to_string(),
+            address: address.to_string(),
+            newest: msg.to_string(),
+            launch: Some("launch-1".to_string()),
+            since: Instant::now(),
+        };
+        let standing_a = make("run-a", "run:run-a", "m-a");
+        let standing_b = make("run-b", "run:run-b", "m-b");
+        let id_a = standing_a.notice.id().clone();
+        let id_b = standing_b.notice.id().clone();
+        shelf
+            .waiting
+            .lock()
+            .expect("waiting")
+            .insert(TERM, VecDeque::from([standing_a, standing_b]));
+
+        let key = format!("term-{TERM}");
+        assert_eq!(
+            shelf
+                .take(&key, "launch-1", PointerMoment::ToolBoundary)
+                .expect("take a")
+                .id(),
+            &id_a
+        );
+        assert_eq!(
+            shelf
+                .take(&key, "launch-1", PointerMoment::TurnEnding)
+                .expect("take b")
+                .id(),
+            &id_b
+        );
+        shelf.restore(&key);
+        assert!(shelf.offered.lock().expect("offers").contains_key(&(
+            TERM,
+            "run-a".to_string(),
+            "run:run-a".to_string()
+        )));
+        assert!(
+            !shelf
+                .continued
+                .lock()
+                .expect("continued")
+                .contains_key(&TERM)
+        );
+        assert_eq!(
+            shelf
+                .take(&key, "launch-1", PointerMoment::SessionStarting)
+                .expect("restored b")
+                .id(),
+            &id_b
+        );
     }
 }
