@@ -173,6 +173,10 @@ pub trait ToolExecutor {
     /// Reset evidence scoped to one user turn; internal continuations keep it.
     fn begin_user_turn(&mut self) {}
 
+    /// A finished call, before hooks add text to its result. The host can
+    /// report successful skill loads with the provider's original call id.
+    fn note_successful_tool(&self, _call_id: &str, _tool: &str, _output: &str) {}
+
     /// Server-pinned working directory used by Bash when input has no cwd.
     fn execution_cwd(&self) -> Option<&Path> { None }
 

@@ -78,37 +78,14 @@ impl Evidence {
             + self.path.as_ref().map_or(0, |p| p.as_os_str().len())
     }
 }
-/// Both adapters produce only explicit, timestamped load/read evidence. An
-/// Available Skills index without a load timestamp proves availability only.
-trait EvidenceAdapter {
-    fn available(&self) -> bool {
-        true
-    }
-    fn read(&self, policy: &Policy) -> Vec<Evidence>;
-}
-struct HookRingAdapter<'a>(&'a Path);
-impl EvidenceAdapter for HookRingAdapter<'_> {
-    fn read(&self, policy: &Policy) -> Vec<Evidence> {
-        read_bounded(self.0, policy.max_evidence_bytes)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<Evidence>>(&s).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .take(policy.max_usage_events)
-            .collect()
-    }
-}
-/// zo::skill_sources never persists the prompt index; --prompt-input is a
-/// budget/availability report. Keep this adapter explicit and unavailable until
-/// zo ships timestamped load evidence. Never infer use from availability.
-struct ZoIndexAdapter;
-impl EvidenceAdapter for ZoIndexAdapter {
-    fn available(&self) -> bool {
-        false
-    }
-    fn read(&self, _policy: &Policy) -> Vec<Evidence> {
-        Vec::new()
-    }
+fn read_usage(path: &Path, policy: &Policy) -> Vec<Evidence> {
+    read_bounded(path, policy.max_evidence_bytes)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<Evidence>>(&s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .take(policy.max_usage_events)
+        .collect()
 }
 
 #[derive(Debug, Default)]
@@ -159,7 +136,7 @@ impl Runtime {
             self.usage.clear();
             self.plans.clear();
             self.ingest(
-                HookRingAdapter(&context.data.join(USAGE_FILE)).read(&context.policy),
+                read_usage(&context.data.join(USAGE_FILE), &context.policy),
                 &context.policy,
                 now,
             );
@@ -173,7 +150,6 @@ impl Runtime {
             self.plans.truncate(context.policy.max_plans);
             self.loaded_data = Some(context.data.clone());
         }
-        self.ingest(ZoIndexAdapter.read(&context.policy), &context.policy, now);
         self.ingest([], &context.policy, now);
     }
     fn scan(
@@ -341,11 +317,7 @@ pub(crate) fn list(context: Context, force: bool) -> Report {
         reads,
         capped,
         evidence_count: held.usage.len(),
-        evidence_scope: if ZoIndexAdapter.available() {
-            "hooks-and-zo"
-        } else {
-            "hooks-only"
-        },
+        evidence_scope: "hooks-and-zo",
         retained_evidence_bytes: held.usage.iter().map(Evidence::retained_bytes).sum(),
         plans: held.plans.iter().cloned().collect(),
     }
@@ -651,34 +623,73 @@ pub(crate) fn note_hook(
     ) {
         return;
     }
-    let Some(mut evidence) = hook_evidence(envelope, now_epoch_ms()) else {
+    let Some(evidence) = hook_evidence(envelope, now_epoch_ms()) else {
         return;
     };
     let Ok(context) = Context::from_state(state) else {
         return;
     };
+    record_evidence(&context, evidence);
+}
+
+fn record_evidence(context: &Context, mut evidence: Evidence) {
     if let Some(path) = &evidence.path
-        && checked_file(&context, path).is_err()
+        && checked_file(context, path).is_err()
     {
         return;
     }
-    let data = &context.data;
-    evidence.source = data.join(USAGE_FILE).to_string_lossy().into_owned();
-    let policy = context.policy;
+    let file = context.data.join(USAGE_FILE);
+    evidence.source = file.to_string_lossy().into_owned();
     let mut held = runtime();
-    if held.loaded_data.as_deref() != Some(data) {
-        held.ingest(
-            HookRingAdapter(&data.join(USAGE_FILE)).read(&policy),
-            &policy,
-            now_epoch_ms(),
-        );
-        held.loaded_data = Some(data.to_path_buf());
-    }
-    held.ingest([evidence], &policy, now_epoch_ms());
-    if let Err(error) = save_json(&data.join(USAGE_FILE), &held.usage) {
+    held.load_evidence(context);
+    held.ingest([evidence], &context.policy, now_epoch_ms());
+    if let Err(error) = save_json(&file, &held.usage) {
         eprintln!("skills usage: {error}");
     }
 }
+
+/// A batch load has one provider call id and a separate count for each name.
+/// A read's path may be spelled differently by the hook and event channel.
+fn zo_usage_id(session: &str, call: &str, name: Option<&str>) -> String {
+    let name = name.unwrap_or_default().to_ascii_lowercase();
+    skill::path_id(Path::new(&format!("zo\0{session}\0{call}\0{name}")))
+}
+
+pub(crate) fn note_zo_frame(state: &AppState, owner: ZoChannelOwner, frame: &serde_json::Value) {
+    if let Some(evidence) = zo_evidence(owner, frame)
+        && let Ok(context) = Context::from_state(state)
+    {
+        record_evidence(&context, evidence);
+    }
+}
+
+fn zo_evidence(owner: ZoChannelOwner, frame: &serde_json::Value) -> Option<Evidence> {
+    if frame["type"] != "skill_usage" {
+        return None;
+    }
+    let text = |key: &str| frame.get(key)?.as_str().filter(|s| !s.trim().is_empty());
+    let (name, path) = match (text("name"), text("path")) {
+        (Some(name), None) => (name, None),
+        (None, Some(path)) => {
+            let file = Path::new(path);
+            if !file.is_absolute() || file.file_name()? != skill::SKILL_FILE {
+                return None;
+            }
+            (file.parent()?.file_name()?.to_str()?, Some(file.to_owned()))
+        }
+        _ => return None,
+    };
+    Some(Evidence {
+        id: zo_usage_id(text("session")?, text("tool_call_id")?, text("name")),
+        name: name.to_owned(),
+        path,
+        agent: AgentKind::Zo.slug().into(),
+        pane: zo_integration_runtime::owner_key(owner),
+        at_ms: frame["at_ms"].as_i64()?,
+        source: String::new(),
+    })
+}
+
 fn hook_evidence(envelope: &zerocode_core::hook::HookEnvelope, now: i64) -> Option<Evidence> {
     let value: serde_json::Value = serde_json::from_str(&envelope.payload).ok()?;
     let tool = value
@@ -708,11 +719,18 @@ fn hook_evidence(envelope: &zerocode_core::hook::HookEnvelope, now: i64) -> Opti
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| now.to_string());
-    Some(Evidence {
-        id: skill::path_id(Path::new(&format!(
+    let id = if envelope.agent == AgentKind::Zo
+        && let Some(session) = value["session_id"].as_str()
+    {
+        zo_usage_id(session, &call, path.is_none().then_some(name.as_str()))
+    } else {
+        skill::path_id(Path::new(&format!(
             "{}:{}:{call}",
             envelope.pane_key, envelope.launch_token
-        ))),
+        )))
+    };
+    Some(Evidence {
+        id,
         name,
         path,
         agent: envelope.agent.slug().into(),
@@ -751,11 +769,101 @@ pub(crate) fn reveal_skill(context: Context, path: String) -> Result<(), String>
 mod tests {
     use super::*;
     #[test]
-    fn evidence_adapters_count_hooks_not_availability_and_bound_the_window() {
+    fn skills_list_reports_zo_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = Context {
+            home: dir.path().join("home"),
+            repos: Vec::new(),
+            data: dir.path().join("data"),
+            policy: Policy::default(),
+            launched: Vec::new(),
+        };
+        let skills = context.home.join(".zo/skills");
+        for name in ["review", "design"] {
+            let dir = skills.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(skill::SKILL_FILE),
+                format!("---\nname: {name}\n---\n"),
+            )
+            .unwrap();
+        }
+        let at = now_epoch_ms() - 100;
+        let frame = |call: &str, field: &str, value: &str| {
+            json!({
+                "type":"skill_usage", "session":"session-1", "tool_call_id":call,
+                "at_ms":at, (field):value,
+            })
+        };
+        let owner = ZoChannelOwner::Term(8);
+        let read = skills.join("design/SKILL.md");
+        let outside = context.home.join("SKILL.md");
+        std::fs::write(&outside, "# Outside").unwrap();
+        for event in [
+            frame("direct", "name", "review"),
+            frame("batch", "name", "review"),
+            frame("batch", "name", "design"),
+            frame("read", "path", read.to_str().unwrap()),
+            frame("outside", "path", outside.to_str().unwrap()),
+        ] {
+            for _ in 0..2 {
+                record_evidence(&context, zo_evidence(owner, &event).unwrap());
+            }
+        }
+        // An older zo can also report the same Read through its built-in hook.
+        let envelope = serde_json::from_value(json!({"agent":"zo","pane_key":"term-8",
+            "payload":json!({"session_id":"session-1","tool_name":"Read","tool_use_id":"read",
+                "tool_input":{"file_path":read}}).to_string()}))
+        .unwrap();
+        record_evidence(&context, hook_evidence(&envelope, at + 1).unwrap());
+        let stored = read_usage(&context.data.join(USAGE_FILE), &context.policy);
+        assert_eq!(stored.len(), 4);
+        assert!(
+            stored
+                .iter()
+                .all(|e| e.agent == "zo" && e.pane == "term-8" && e.at_ms == at)
+        );
+        let report = list(context, false);
+        assert_eq!(report.evidence_scope, "hooks-and-zo");
+        assert_eq!(report.evidence_count, 4);
+        for name in ["review", "design"] {
+            let family = report
+                .families
+                .iter()
+                .find(|family| family.name == name)
+                .unwrap();
+            assert_eq!(family.usage.count_7d, 2);
+            assert_eq!(family.usage.agents, ["zo"]);
+            assert_eq!(family.usage.last_used_ms, Some(at));
+        }
+    }
+
+    #[test]
+    fn old_and_new_zo_frame_readers_ignore_unrelated_events() {
+        let skill = json!({"type":"skill_usage", "session":"s", "tool_call_id":"call",
+            "at_ms":50, "name":"review"});
+        // Older windows classify additional frame types as ordinary JSON and
+        // their lifecycle handler simply has no action for an unknown type.
+        assert_eq!(
+            zerocode_harness::classify(&skill.to_string()).unwrap(),
+            zerocode_harness::Incoming::Frame(skill.clone())
+        );
+        assert!(zo_channel_report(&skill).is_none());
+        let turn = json!({"type":"turn","phase":"start"});
+        assert!(zo_evidence(ZoChannelOwner::Term(8), &turn).is_none());
+        assert!(zo_channel_report(&turn).is_some());
+        assert!(
+            zo_evidence(
+                ZoChannelOwner::Term(8),
+                &json!({"type":"tool_call","name":"Skill","summary":"Skill review"})
+            )
+            .is_none()
+        );
+    }
+    #[test]
+    fn persisted_hooks_are_deduplicated_and_expire() {
         let dir = tempfile::tempdir().unwrap();
         let policy = Policy::overlay(&json!({"max_usage_events":1,"usage_window_ms":100}));
-        assert!(!ZoIndexAdapter.available());
-        assert!(ZoIndexAdapter.read(&policy).is_empty());
         let rows = vec![Evidence {
             id: "call-1".into(),
             name: "loaded".into(),
@@ -768,7 +876,7 @@ mod tests {
         let ring = dir.path().join("ring.json");
         save_json(&ring, &rows).unwrap();
         let mut runtime = Runtime::default();
-        runtime.ingest(HookRingAdapter(&ring).read(&policy), &policy, 150);
+        runtime.ingest(read_usage(&ring, &policy), &policy, 150);
         runtime.ingest(rows, &policy, 150);
         assert_eq!(runtime.usage.len(), 1);
         runtime.ingest([], &policy, 250);

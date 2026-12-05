@@ -40,18 +40,13 @@ fn skills_runtime_is_the_only_discovery_and_install_owner() {
 }
 
 #[test]
-fn skills_usage_has_two_adapters_and_a_real_hook_ingress() {
+fn skill_usage_arrives_from_hooks_and_the_live_zo_subscriber() {
     let runtime = include_str!("../../src/skills_runtime.rs");
     let pane = include_str!("../../src/pane_runtime.rs");
-    assert!(runtime.contains("trait EvidenceAdapter"));
-    assert!(runtime.contains("impl EvidenceAdapter for HookRingAdapter"));
-    assert!(runtime.contains("impl EvidenceAdapter for ZoIndexAdapter"));
-    assert!(runtime.contains("hooks-only"));
+    let shell = include_str!("../../src/shell_runtime.rs");
     assert!(pane.contains("skills_runtime::note_hook"));
-    assert!(
-        !runtime.contains("skills-index.json"),
-        "do not invent a zo usage producer"
-    );
+    let subscriber = block_after(shell, "fn spawn_subscriber(");
+    assert!(subscriber.contains("skills_runtime::note_zo_frame"));
     assert!(
         runtime.contains("policy.max_usage_events")
             && runtime.contains("policy.max_evidence_bytes")

@@ -257,6 +257,12 @@ pub(crate) fn check_disallowed_tools(
 }
 
 impl ToolExecutor for CliToolExecutor {
+    fn note_successful_tool(&self, call_id: &str, tool: &str, output: &str) {
+        if let Some(channel) = crate::ide::events::channel() {
+            channel.publish_skill_usage(call_id, tool, output);
+        }
+    }
+
     fn execution_cwd(&self) -> Option<&std::path::Path> {
         self.tool_registry.context().cwd.as_deref()
     }
