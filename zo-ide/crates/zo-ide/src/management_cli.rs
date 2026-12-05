@@ -405,6 +405,7 @@ mod hook_review {
 
     #[test]
     fn help_explains_execution_and_output() {
+        let _lock = crate::test_env_lock();
         let help = hooks(&["--help".into()], Path::new("."))
             .unwrap()
             .to_ascii_lowercase();
