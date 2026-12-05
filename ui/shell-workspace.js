@@ -2852,6 +2852,12 @@ const ADD_PROJECT_NAME_DEBOUNCE_MS = 120;
 
 function setAddProject(on, step = "start") {
   if (!on) {
+    if (addProjectPathTimer !== null) {
+      clearTimeout(addProjectPathTimer);
+      addProjectPathTimer = null;
+    }
+    addProjectPathAsk += 1;
+    addProjectPathKind = null;
     hideModal(addProjectScrim);
     return;
   }
@@ -2872,6 +2878,14 @@ function setAddProject(on, step = "start") {
 
 function showAddProjectStep(step) {
   addProjectStepNow = step;
+  if (step !== "start") {
+    if (addProjectPathTimer !== null) {
+      clearTimeout(addProjectPathTimer);
+      addProjectPathTimer = null;
+    }
+    addProjectPathAsk += 1;
+    addProjectPathKind = null;
+  }
   el("addproj-start").hidden = step !== "start";
   el("addproj-clone-step").hidden = step !== "clone";
   el("addproj-create-step").hidden = step !== "create";
@@ -3089,20 +3103,22 @@ async function readAddProjectPath() {
   if (!looksLikePath(query)) {
     addProjectPathKind = null;
     paintAddProjectHub();
-    return;
+    return false;
   }
   // `path_kinds` stats the path as written, so a `~` is read first the way
   // the backend's placing reads it.
   const target = expandHomePath(query, await readHomeFolder());
+  if (asked !== addProjectPathAsk || addProjectScrim.hidden || addProjectStepNow !== "start") return false;
   let kind = null;
   try {
     [kind] = (await invoke("path_kinds", { paths: [target] })) ?? [];
   } catch {
     kind = null;
   }
-  if (asked !== addProjectPathAsk) return;
+  if (asked !== addProjectPathAsk || addProjectScrim.hidden || addProjectStepNow !== "start") return false;
   addProjectPathKind = kind ? { path: query, target, kind } : null;
   paintAddProjectHub();
+  return true;
 }
 
 /* A typed folder split at its last separator into the place it goes in and its
@@ -3499,7 +3515,9 @@ el("addproj-q").addEventListener("keydown", async (event) => {
         clearTimeout(addProjectPathTimer);
         addProjectPathTimer = null;
       }
-      await readAddProjectPath();
+      const settled = await readAddProjectPath();
+      if (!settled || addProjectScrim.hidden || addProjectStepNow !== "start") return;
+      if (el("addproj-q").value.trim() !== query) return;
       const nextRows = addProjectRows();
       actOnAddProjectRow(nextRows[addProjectRowIndex] ?? nextRows[0]);
     }
@@ -4251,12 +4269,41 @@ function paintProjectUnseated(seatless) {
   }
 }
 
+function dressProjectHeader(row, project) {
+  const folded = closedProjects.has(project.path);
+  const foldedKey = String(folded);
+  row.setAttribute("aria-expanded", folded ? "false" : "true");
+  if (row.dataset.folded !== foldedKey) {
+    row.dataset.folded = foldedKey;
+    row.querySelector(".proj-avatar").innerHTML = icon(folded ? "folder" : "folder-open");
+    row.querySelector(".project-twist").innerHTML = icon("chevron", !folded);
+  }
+  const name = row.querySelector(".proj-name");
+  if (name.textContent !== project.name) name.textContent = project.name;
+  dressProjectUnseated(row, project);
+  dressProjectWaiting(row, project);
+  row.dataset.tip = project.path;
+
+  const mark = row.querySelector(".proj-mark");
+  const marked = project.mark_color ?? null;
+  mark.hidden = !marked;
+  if (marked) mark.style.setProperty("--repo-mark", marked);
+  else mark.style.removeProperty("--repo-mark");
+
+  for (const button of row.querySelectorAll(".project-source-btn")) {
+    const source = button.dataset.source;
+    button.hidden = !SUPPORTED_TASK_SOURCES.has(source) || hiddenTaskSources.has(source);
+  }
+  row.draggable = sidebarProjectOrder === "default" && listedProjects().length > 1;
+}
+
 function makeProjectHeader(project) {
   const row = document.createElement("div");
   row.className = "proj-row";
   row.dataset.projectPath = project.path;
   const folded = closedProjects.has(project.path);
   row.setAttribute("aria-expanded", folded ? "false" : "true");
+  row.dataset.folded = String(folded);
   row.innerHTML =
     // The repository's mark: a folder that opens with the row. Orca's own
     // glyph never changes with the fold (`getRepoLucideIcon` ends in
@@ -4292,21 +4339,11 @@ function makeProjectHeader(project) {
   row.querySelector(".project-twist").innerHTML = icon("chevron", !folded);
   row.dataset.tip = project.path;
 
-  /* The mark, and ONLY when this repository has one.
-   *
-   * Orca resolves an absent colour to the neutral grey before it draws
-   * (`resolveRepoBadgeColor`), which puts a grey square on every repository
-   * nobody has marked. We do not carry that: a mark on all eleven rows is
-   * eleven marks that mean nothing, and the one that means something then has
-   * to be read against them. An unmarked repository draws no square at all,
-   * which is also what makes the picker's "no mark" cell a real answer.
-   *
-   * The colour rides in as an inline custom property — the backend's data, set
-   * the way a tab's `--lane` is, with nothing injected into the document. */
   const mark = row.querySelector(".proj-mark");
   const marked = project.mark_color ?? null;
   mark.hidden = !marked;
   if (marked) mark.style.setProperty("--repo-mark", marked);
+  else mark.style.removeProperty("--repo-mark");
 
   // Brand names, so the label is the name itself rather than a translation
   // of it — the same reason the Task screen's own tabs (below) write "Jira"
@@ -4380,35 +4417,40 @@ function makeProjectHeader(project) {
   // makes the order the person arranged the order every window boots into.
   if (sidebarProjectOrder === "default" && listedProjects().length > 1) {
     row.draggable = true;
-    row.addEventListener("dragstart", (event) => {
-      event.dataTransfer.setData("application/x-zerocode-project", project.path);
-      event.dataTransfer.effectAllowed = "move";
-      row.classList.add("is-dragging");
-    });
-    row.addEventListener("dragend", () => row.classList.remove("is-dragging"));
-    row.addEventListener("dragover", (event) => {
-      if (!event.dataTransfer.types.includes("application/x-zerocode-project")) return;
-      event.preventDefault();
-      event.dataTransfer.dropEffect = "move";
-      // Which side of this header the drop would land on — the original's
-      // drop indicator, told by the pointer's half.
-      const bounds = row.getBoundingClientRect();
-      const below = event.clientY > bounds.top + bounds.height / 2;
-      row.classList.toggle("is-drop-below", below);
-      row.classList.toggle("is-drop-above", !below);
-    });
-    row.addEventListener("dragleave", () => {
-      row.classList.remove("is-drop-below", "is-drop-above");
-    });
-    row.addEventListener("drop", (event) => {
-      const moved = event.dataTransfer.getData("application/x-zerocode-project");
-      const below = row.classList.contains("is-drop-below");
-      row.classList.remove("is-drop-below", "is-drop-above");
-      if (!moved || moved === project.path) return;
-      event.preventDefault();
-      void reorderProjects(moved, project.path, below);
-    });
   }
+  row.addEventListener("dragstart", (event) => {
+    if (!row.draggable) {
+      event.preventDefault();
+      return;
+    }
+    event.dataTransfer.setData("application/x-zerocode-project", project.path);
+    event.dataTransfer.effectAllowed = "move";
+    row.classList.add("is-dragging");
+  });
+  row.addEventListener("dragend", () => row.classList.remove("is-dragging"));
+  row.addEventListener("dragover", (event) => {
+    if (!row.draggable || !event.dataTransfer.types.includes("application/x-zerocode-project")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    // Which side of this header the drop would land on — the original's
+    // drop indicator, told by the pointer's half.
+    const bounds = row.getBoundingClientRect();
+    const below = event.clientY > bounds.top + bounds.height / 2;
+    row.classList.toggle("is-drop-below", below);
+    row.classList.toggle("is-drop-above", !below);
+  });
+  row.addEventListener("dragleave", () => {
+    row.classList.remove("is-drop-below", "is-drop-above");
+  });
+  row.addEventListener("drop", (event) => {
+    if (!row.draggable) return;
+    const moved = event.dataTransfer.getData("application/x-zerocode-project");
+    const below = row.classList.contains("is-drop-below");
+    row.classList.remove("is-drop-below", "is-drop-above");
+    if (!moved || moved === project.path) return;
+    event.preventDefault();
+    void reorderProjects(moved, project.path, below);
+  });
   return row;
 }
 
@@ -5143,11 +5185,14 @@ function spinWorktreeDots(now) {
   }, stepMs - (now % stepMs));
 }
 
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && (sidebarScroller ?? document).querySelector(".wt-dot.is-working, .team-dot.is-working")) {
+function resumeWorktreeSpinIfVisible() {
+  if (document.hidden || (folded.sidebar && !rails.sidebar)) return;
+  if ((sidebarScroller ?? document).querySelector(".wt-dot.is-working, .team-dot.is-working")) {
     wakeWorktreeSpin();
   }
-});
+}
+
+document.addEventListener("visibilitychange", resumeWorktreeSpinIfVisible);
 
 /* The step the turning dots stand on now, by the document's clock — the same
  * sum the loop does on its frame's time. A dot that starts working, or one a
@@ -6688,7 +6733,7 @@ let treeNameSeq = 0;
  * says neither (an item that is "shut" with nothing inside reads as a fold that hides something). */
 function treeParent(node, header, children, expanded) {
   const name = header.querySelector(".proj-name");
-  name.id = `proj-name-${++treeNameSeq}`;
+  if (!name.id) name.id = `proj-name-${++treeNameSeq}`;
   node.setAttribute("role", "treeitem");
   node.setAttribute("aria-labelledby", name.id);
   if (expanded === null) node.removeAttribute("aria-expanded");
@@ -6702,6 +6747,8 @@ function treeParent(node, header, children, expanded) {
  * row, whose handler is the one the person's pointer reaches. A real pointer press has `detail` ≥ 1 and keeps
  * landing where it was aimed: the gaps of a card are not a button. */
 function forwardTreeItemPress(node, row) {
+  if (node.__treePressWired) return;
+  node.__treePressWired = true;
   node.addEventListener("click", (event) => {
     if (event.target !== node || event.detail !== 0) return;
     row.dispatchEvent(new MouseEvent("click", {
@@ -6880,6 +6927,9 @@ async function refreshWorktrees() {
     : t("worktree.gitOnly", "Git 프로젝트에서만 워크트리를 만들 수 있습니다");
   if (el("nav-tasks").dataset.tip !== tasksTip) el("nav-tasks").dataset.tip = tasksTip;
   if (activeProject) paintProjectName(activeProject.name);
+  } finally {
+    endWorktreeAgentRowsPass(ownsAgentCache);
+  }
 
   // The repositories the 표시 menu left checked. Ungrouped rows cannot hide
   // behind a fold — with no headers there is nothing to fold — so the flat
@@ -6905,6 +6955,8 @@ async function refreshWorktrees() {
     if (said(fetched) !== said(sidebarReviewStates)) reviewGeneration += 1;
     sidebarReviewStates = fetched;
   }
+  const ownsRenderCache = beginWorktreeAgentRowsPass();
+  try {
   // 상태나 PR로 묶을 때에는 그룹이 목록을 정한다 — 접힌 그룹의 행은 눈에도
   // 없고 ⌘1…9에도 없어야 한 목록이다.
   const laneGroups = [...workspaceStateGroups(), ...workspacePrGroups()];
@@ -6999,12 +7051,23 @@ async function refreshWorktrees() {
   // stands for follow it while it is open.
   const restingList = listed.filter((project) => resting.has(project.path));
   const working = listed.filter((project) => !resting.has(project.path));
+  const existingProjects = new Map();
+  if (sidebarGroupBy === "repo") {
+    for (const child of worktreeList.children) {
+      if (child.classList?.contains("proj") && child.dataset.projectPath) {
+        existingProjects.set(child.dataset.projectPath, child);
+      }
+    }
+  }
   const drawnProjects = [...working, ...(restingProjectsOpen ? restingList : [])];
   for (const [at, project] of (sidebarGroupBy === "repo" ? drawnProjects : []).entries()) {
     if (at === working.length) nextNodes.push(restingProjectsRow(restingList));
-    const projectNode = document.createElement("div");
-    projectNode.className = "proj";
-    projectNode.dataset.projectPath = project.path;
+    const reusedNode = existingProjects.get(project.path);
+    const projectNode = reusedNode ?? document.createElement("div");
+    if (!reusedNode) {
+      projectNode.className = "proj";
+      projectNode.dataset.projectPath = project.path;
+    }
     const children = document.createElement("div");
     children.className = "proj-children";
     // What this project shows, which is not always what it holds: the hide
@@ -7030,15 +7093,30 @@ async function refreshWorktrees() {
     if (card) children.appendChild(card);
     children.appendChild(list);
     if (finished) children.appendChild(finished);
-    const projectHeader = makeProjectHeader(project);
+    const prevHeader = reusedNode?.firstElementChild?.classList?.contains("proj-row")
+      ? reusedNode.firstElementChild
+      : null;
+    const projectHeader = prevHeader ?? makeProjectHeader(project);
+    if (prevHeader) dressProjectHeader(projectHeader, project);
     // Nothing under it (every checkout filtered away) and not shut by the person: neither open nor shut.
     treeParent(projectNode, projectHeader, children, closedProjects.has(project.path) ? false : (children.hidden ? null : true));
-    projectNode.append(projectHeader, children);
+    if (reusedNode) {
+      const oldChildren = reusedNode.querySelector(":scope > .proj-children");
+      if (oldChildren) oldChildren.replaceWith(children);
+      else projectNode.append(projectHeader, children);
+    } else {
+      projectNode.append(projectHeader, children);
+    }
     nextNodes.push(projectNode);
   }
   if (restingList.length > 0 && !restingProjectsOpen) nextNodes.push(restingProjectsRow(restingList));
 
-  worktreeList.replaceChildren(...nextNodes);
+  const sameTopOrder =
+    worktreeList.children.length === nextNodes.length
+    && nextNodes.every((node, index) => worktreeList.children[index] === node);
+  if (!sameTopOrder) {
+    worktreeList.replaceChildren(...nextNodes);
+  }
   // 절이 모두 판에 앉은 다음에야 창을 잰다 — 범위는 실제 자리에서 나온다.
   const rebuiltWindows = renderSidebarWindows();
 
@@ -7064,7 +7142,7 @@ async function refreshWorktrees() {
   scheduleWorkspaceBoardPaint();
   return allWorktrees;
   } finally {
-    endWorktreeAgentRowsPass(ownsAgentCache);
+    endWorktreeAgentRowsPass(ownsRenderCache);
   }
 }
 
@@ -8234,9 +8312,9 @@ sidebarTeam.addEventListener("click", (event) => {
   }
   const node = event.target.closest?.(".team-row");
   if (!node || !sidebarTeam.contains(node) || !node.__entry) return;
+  const entry = node.__entry;
   if (event.detail > 1 && entry.kind === "group") return;
   sidebarTeamFocus = node.dataset.teamKey;
-  const entry = node.__entry;
   if (entry.kind === "group") {
     if (!teamGroupOpen.delete(entry.key)) teamGroupOpen.add(entry.key);
     paintSidebarTeam();
@@ -10318,8 +10396,8 @@ worktreeList.addEventListener("dblclick", (event) => {
   closedProjects.delete(projectPath);
   handFoldedProjects.delete(projectPath);
   const candidates = shownWorktrees(project);
-  const primary = candidates.find((one) => one.path === activeWorktreePath)
-    ?? candidates.find((one) => one.is_main)
+  const primary = candidates.find((one) => one.is_main)
+    ?? project.worktrees?.find((one) => one.is_main)
     ?? candidates[0]
     ?? project.worktrees?.[0];
   if (primary) {

@@ -493,6 +493,7 @@ function dressRails() {
     railSheetShown = shown;
     syncBrowserPanes();
   }
+  if (typeof resumeWorktreeSpinIfVisible === "function") resumeWorktreeSpinIfVisible();
 }
 
 /* The rail's tabs stand in a column and each says whether its panel is open. */

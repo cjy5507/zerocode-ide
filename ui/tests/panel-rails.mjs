@@ -801,6 +801,35 @@ export async function testPanelRails({ browser, origin, ok, faults }) {
     await testWideRouteDoor(page, ok);
     await testGroupHeads(page, ok);
     await testOffSwitch(page, ok);
+
+    /* Unfolding the sidebar restarts working-dot spin even without visibilitychange (REVIEW-nav item 8). */
+    /* Unfolding the sidebar restarts working-dot spin even without visibilitychange (REVIEW-nav item 8). */
+    await width(page, 1440);
+    await settle(page);
+    const spin = await page.evaluate(async () => {
+      const [term] = [...paneAgents.keys()];
+      if (term !== undefined) {
+        for (const handler of window.__LISTENERS__["hook:agent"] ?? []) {
+          handler({ payload: { term, state: "working", agent: "claude", session: `s-${term}` } });
+        }
+        await window.__PAINTED__();
+      }
+      setPanelFolded("sidebar", true);
+      await new Promise((done) => setTimeout(done, 160));
+      const pausedFrame = typeof worktreeSpinFrame === "number" ? worktreeSpinFrame : -1;
+      setPanelFolded("sidebar", false);
+      await new Promise((done) => setTimeout(done, 90));
+      const class1 = document.querySelector("#worktrees .wt-dot.is-working")?.className ?? "";
+      await new Promise((done) => setTimeout(done, 120));
+      const class2 = document.querySelector("#worktrees .wt-dot.is-working")?.className ?? "";
+      const resumedFrame = typeof worktreeSpinFrame === "number" ? worktreeSpinFrame : 0;
+      return { hasWorkingDot: Boolean(class1), pausedFrame, resumedFrame, class1, class2 };
+    });
+    ok(
+      "unfolding the sidebar restarts the working-dot spin loop without waiting for visibilitychange",
+      spin.hasWorkingDot && spin.pausedFrame === 0 && spin.resumedFrame !== 0 && spin.class1 !== spin.class2,
+      JSON.stringify(spin),
+    );
   } finally {
     await page.close();
   }

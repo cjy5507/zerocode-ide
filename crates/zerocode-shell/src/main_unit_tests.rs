@@ -21690,6 +21690,31 @@ fn a_panel_presumed_lost_is_settled_lost_when_the_next_ask_replaces_it_and_not_a
 }
 
 #[test]
+fn standing_helper_for_raise_gates_stale_cancelled_settled_and_lost_helpers() {
+    let mut desk = FolderPanelDesk::new();
+    let opened = Instant::now();
+    assert_eq!(desk.ask(opened), FolderPanelAsk::Fresh { generation: 1 });
+    let (cancel, _rx) = tokio::sync::oneshot::channel();
+    desk.attach_helper(1, HelperHandle::new(4242, cancel));
+
+    assert!(desk.standing_helper_for_raise(1, 4242, opened + FOLDER_PANEL_RAISE_DELAY));
+    assert!(!desk.standing_helper_for_raise(2, 4242, opened + FOLDER_PANEL_RAISE_DELAY));
+    assert!(!desk.standing_helper_for_raise(1, 9999, opened + FOLDER_PANEL_RAISE_DELAY));
+    assert!(!desk.standing_helper_for_raise(1, 4242, opened + FOLDER_PANEL_PRESUMED_LOST));
+
+    assert!(desk.cancel_helper());
+    assert!(!desk.standing_helper_for_raise(1, 4242, opened + FOLDER_PANEL_RAISE_DELAY));
+
+    let mut settled_desk = FolderPanelDesk::new();
+    assert_eq!(settled_desk.ask(opened), FolderPanelAsk::Fresh { generation: 1 });
+    let (cancel2, _rx2) = tokio::sync::oneshot::channel();
+    settled_desk.attach_helper(1, HelperHandle::new(5151, cancel2));
+    assert!(settled_desk.standing_helper_for_raise(1, 5151, opened + Duration::from_secs(1)));
+    assert!(settled_desk.settle(1, FolderPanelHow::Answered, opened + Duration::from_secs(2)).is_some());
+    assert!(!settled_desk.standing_helper_for_raise(1, 5151, opened + Duration::from_secs(2)));
+}
+
+#[test]
 fn the_folder_panel_clock_is_ordered() {
     // The receipt behind the panel's task is judged before the panel is
     // overdue, and a panel is overdue long before it is presumed lost. A

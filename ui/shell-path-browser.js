@@ -113,6 +113,7 @@ function openPathBrowser({ mode = "folder", start = null, multiple = mode === "a
     // Only the newest ask may paint: a slow folder answering after the
     // person already went elsewhere must not overwrite where they are.
     generation: 0,
+    listGen: 0,
     systemAsk: null,
     nativeFirst: system,
     start,
@@ -327,6 +328,7 @@ function paintPathBrowserRows(rows) {
   const held = pathBrowser;
   if (!held) return;
   held.rows = rows;
+  held.listGen = (held.listGen ?? 0) + 1;
   held.highlight = -1;
   pbList.scrollTop = 0;
   renderPathBrowserWindow();
@@ -351,30 +353,49 @@ function renderPathBrowserWindow() {
   const last = Math.min(total, first + 3 * span);
   const template = el("pb-row-template").content.firstElementChild;
   const attach = held.mode === "attach";
-  const fragment = document.createDocumentFragment();
+  const gen = String(held.listGen ?? 0);
+  const existing = new Map();
+  if (pbRows.dataset.listGen === gen) {
+    for (const child of pbRows.children) {
+      if (child.dataset.path) existing.set(child.dataset.path, child);
+    }
+  }
+  const nextNodes = [];
   for (let index = first; index < last; index += 1) {
     const row = held.rows[index];
-    const node = template.cloneNode(true);
+    let node = existing.get(row.path);
+    if (!node) {
+      node = template.cloneNode(true);
+      node.dataset.path = row.path;
+      node.querySelector(".qo-row-icon use").setAttribute("href", `#i-${PB_GLYPH[row.kind] ?? "file"}`);
+      node.querySelector(".qo-label").textContent = row.name;
+      node.querySelector(".qo-hint").textContent = row.hint;
+    }
     node.id = `pb-row-${index}`;
     node.dataset.index = String(index);
-    node.dataset.path = row.path;
     node.style.transform = `translateY(${index * height}px)`;
     node.setAttribute("aria-posinset", String(index + 1));
     node.setAttribute("aria-setsize", String(total));
-    if (row.isDir) node.classList.add("is-dir");
+    node.classList.toggle("is-dir", Boolean(row.isDir));
     const highlighted = index === held.highlight;
     node.classList.toggle("is-sel", highlighted);
     node.setAttribute("aria-selected", String(highlighted));
     const picked = attach && held.picked.has(row.path);
     node.classList.toggle("is-picked", picked);
-    node.querySelector(".pb-check").hidden = !attach;
-    node.querySelector(".pb-check").setAttribute("aria-pressed", String(picked));
-    node.querySelector(".qo-row-icon use").setAttribute("href", `#i-${PB_GLYPH[row.kind] ?? "file"}`);
-    node.querySelector(".qo-label").textContent = row.name;
-    node.querySelector(".qo-hint").textContent = row.hint;
-    fragment.appendChild(node);
+    const check = node.querySelector(".pb-check");
+    check.hidden = !attach;
+    check.setAttribute("aria-pressed", String(picked));
+    nextNodes.push(node);
   }
-  pbRows.replaceChildren(fragment);
+  const keep = new Set(nextNodes);
+  for (const child of [...pbRows.children]) {
+    if (!keep.has(child)) child.remove();
+  }
+  for (let i = 0; i < nextNodes.length; i += 1) {
+    const node = nextNodes[i];
+    if (pbRows.children[i] !== node) pbRows.insertBefore(node, pbRows.children[i] ?? null);
+  }
+  pbRows.dataset.listGen = gen;
   announcePathBrowserRow();
 }
 
@@ -628,7 +649,7 @@ pbList.addEventListener("click", (event) => {
   const index = Number(node.dataset.index);
   if (event.detail <= 1) highlightPathBrowserRow(index);
   if (event.target.closest(".pb-check")) {
-    togglePathBrowserPick(index);
+    if (event.detail <= 1) togglePathBrowserPick(index);
     return;
   }
   const row = pathBrowser?.rows[index];

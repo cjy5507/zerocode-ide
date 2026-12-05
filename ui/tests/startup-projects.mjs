@@ -52,6 +52,51 @@ export async function testStartupProjects(browser, origin, ok) {
     await page.waitForSelector('.proj[data-project-path="/restart/idle"] .wt-row');
     ok("a late live restore can reveal a project the person has not folded manually, once the pointer leaves the list",
       heldUnderPointer && await page.locator('.proj[data-project-path="/restart/idle"] .proj-children').isVisible());
+
+    // Header dblclick contract (REVIEW-nav item 5): first click keeps header DOM intact across refreshWorktrees(),
+    // and dblclick opens the project's main worktree rather than a secondary active worktree.
+    const dblHeader = await page.evaluate(async () => {
+      const mainPath = "/restart/multi";
+      const featPath = "/restart/multi-wt";
+      const catalog = [
+        {
+          name: "multi",
+          path: mainPath,
+          worktrees: [
+            { path: mainPath, branch: "main", is_main: true, is_folder: false, active: false },
+            { path: featPath, branch: "feat", is_main: false, is_folder: false, active: true },
+          ],
+        },
+      ];
+      window.__ANSWER__.project_catalog = () => catalog;
+      const selected = [];
+      const priorSelect = window.__ANSWER__.set_active_worktree;
+      window.__ANSWER__.set_active_worktree = (args) => {
+        selected.push(args?.path);
+        for (const wt of catalog[0].worktrees) wt.active = wt.path === args?.path;
+        return priorSelect ? priorSelect(args) : "main";
+      };
+      sidebarGroupBy = "repo";
+      closedProjects.clear();
+      await refreshWorktrees();
+      const headerBefore = document.querySelector(`.proj-row[data-project-path="${mainPath}"]`);
+      headerBefore?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+      await new Promise((done) => setTimeout(done, 80));
+      const sameNodeAfterFirstClick = Boolean(headerBefore?.isConnected)
+        && document.querySelector(`.proj-row[data-project-path="${mainPath}"]`) === headerBefore;
+      headerBefore?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 2 }));
+      headerBefore?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+      await new Promise((done) => setTimeout(done, 80));
+      if (priorSelect) window.__ANSWER__.set_active_worktree = priorSelect;
+      else delete window.__ANSWER__.set_active_worktree;
+      return { sameNodeAfterFirstClick, activatedPath: selected[0] ?? activeWorktreePath, mainPath };
+    });
+    ok(
+      "project header keeps its DOM node across the first click and opens the main worktree on dblclick",
+      dblHeader.sameNodeAfterFirstClick && dblHeader.activatedPath === dblHeader.mainPath,
+      JSON.stringify(dblHeader),
+    );
+
     ok("startup project folding raises no browser errors", faults.length === 0, faults.join("\n"));
   } finally { await page.close(); }
 }

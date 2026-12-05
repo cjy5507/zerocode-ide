@@ -138,6 +138,10 @@ async function refreshInbox() {
     scheduleInbox();
     return;
   }
+  if (asked !== activeWorktreePath) {
+    scheduleInbox();
+    return;
+  }
   const next = answer && Array.isArray(answer.items) && answer.counts
     ? { ...answer, elsewhere: Array.isArray(answer.elsewhere) ? answer.elsewhere : [] }
     : INBOX_NONE;

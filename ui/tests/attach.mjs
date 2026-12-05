@@ -524,6 +524,62 @@ export async function testComposerAttach(page, ok, limits) {
     seen.glyphs = H.glyphs();
     seen.paths = H.chips().map((chip) => chip.dataset.path);
     seen.wantPaths = [joinBrowsePath(seen.at, "one.md"), joinBrowsePath(seen.at, "sub")];
+    await H.clearChips();
+
+    // REVIEW-nav item 6: (a) partially visible edge folder keeps row DOM node after scrollTop adjustment so dblclick enters it;
+    // (b) rapid detail:1 + detail:2 click on .pb-check keeps node connected and toggles only once.
+    let edge;
+    {
+      const longEntries = [
+        ...Array.from({ length: 30 }, (_, i) => ({ name: `dir-${String(i).padStart(2, "0")}`, is_dir: true })),
+        { name: "pick.md", is_dir: false },
+      ];
+      let currentPath = "";
+      window.__ANSWER__.browse_dir = ({ path }) => {
+        currentPath = path;
+        if (path.endsWith("/many")) return { path, parent: start, entries: longEntries, total: longEntries.length, truncated: false };
+        return { path, parent: joinBrowsePath(start, "many"), entries: [], total: 0, truncated: false };
+      };
+      const askedEdge = openPathBrowser({ mode: "attach", start: joinBrowsePath(start, "many") });
+      await H.settle(120);
+      const listEl = el("pb-list");
+      const visible = [...el("pb-rows").children];
+      // Find a partially clipped row at the bottom edge of pb-list so clicking it changes scrollTop.
+      const listRect = listEl.getBoundingClientRect();
+      const clipped = visible.find((row) => {
+        const r = row.getBoundingClientRect();
+        return row.classList.contains("is-dir") && r.top < listRect.bottom && r.bottom > listRect.bottom - 1;
+      }) ?? visible[Math.min(visible.length - 1, 8)];
+      const pickedName = clipped?.dataset.path;
+      const checkIndex = longEntries.length - 1;
+      listEl.scrollTop = 0;
+      clipped?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+      await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+      const stayedConnected = Boolean(clipped?.isConnected);
+      clipped?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 2 }));
+      clipped?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+      await H.settle(120);
+      const enteredClipped = currentPath === pickedName;
+
+      // Test .pb-check double-click in attach mode on the last file entry
+      await enterPathBrowserFolder(joinBrowsePath(start, "many"));
+      await H.settle(100);
+      movePathBrowser(checkIndex - (pathBrowser?.highlight ?? -1));
+      await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+      const fileRow = el("pb-rows").querySelector(`.pb-row[data-index="${checkIndex}"]`);
+      const checkBtn = fileRow?.querySelector(".pb-check");
+      checkBtn?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+      await new Promise((done) => requestAnimationFrame(done));
+      const checkStayedConnected = Boolean(checkBtn?.isConnected);
+      checkBtn?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 2 }));
+      const finalPressed = checkBtn?.getAttribute("aria-pressed");
+      el("pb-cancel").click();
+      await askedEdge;
+      await H.settle(100);
+      edge = { stayedConnected, enteredClipped, pickedName, currentPath, checkStayedConnected, finalPressed };
+    }
+    seen.edge = edge;
+
     delete window.__ANSWER__.browse_dir;
     delete window.__ANSWER__.browse_places;
     await H.clearChips();
@@ -536,7 +592,11 @@ export async function testComposerAttach(page, ok, limits) {
       browser.browserGone &&
       JSON.stringify(browser.names) === JSON.stringify(["one.md", "sub"]) &&
       JSON.stringify(browser.glyphs) === JSON.stringify(["#i-file", "#i-folder"]) &&
-      JSON.stringify(browser.paths) === JSON.stringify(browser.wantPaths),
+      JSON.stringify(browser.paths) === JSON.stringify(browser.wantPaths) &&
+      browser.edge?.stayedConnected === true &&
+      browser.edge?.enteredClipped === true &&
+      browser.edge?.checkStayedConnected === true &&
+      browser.edge?.finalPressed === "true",
     JSON.stringify(browser),
   );
 
