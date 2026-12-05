@@ -3504,6 +3504,9 @@ where
         // The seats beside a result know a call by the tool that ran: the one
         // a wrapper carried, when the model called through it.
         let told_name = ToldCall::of(&p.tool_name, &p.effective_input).name.into_owned();
+        if !is_error {
+            self.tool_executor.note_successful_tool(&p.tool_use_id, &told_name, &output);
+        }
         // The files its own tool wrote, before any hook speaks (t-132606).
         self.note_file_writes(&told_name, &output, is_error);
         // The patch review seat reads the tool's own envelope, so it is kept

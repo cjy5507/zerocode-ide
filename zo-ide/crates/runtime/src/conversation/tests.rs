@@ -22713,6 +22713,34 @@ impl crate::permission::PermissionPrompter for CountedLastingAllow {
     }
 }
 
+#[tokio::test]
+async fn a_wrapped_skill_load_reports_the_successful_inner_call_once() {
+    #[derive(Default)]
+    struct Executor(Mutex<Vec<(String, String, String)>>);
+    impl ToolExecutor for Executor {
+        fn execute(&mut self, _tool: &str, _input: &str) -> Result<String, ToolError> {
+            Ok(r#"{"skills":[{"skill":"review"}]}"#.to_string())
+        }
+        fn note_successful_tool(&self, call: &str, tool: &str, output: &str) {
+            self.0.lock().unwrap().push((call.into(), tool.into(), output.into()));
+        }
+    }
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        OneCall { name: "CapabilityInvoke", called: false,
+            input: r#"{"name":"skill_load","input":{"names":["review"]}}"#.into() },
+        Executor::default(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".into()],
+    );
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    runtime.run_turn_streaming_with_images("load review", Vec::new(), tx,
+        Arc::new(CountedLastingAllow(Arc::new(Mutex::new(0))))).await.unwrap();
+    let calls = runtime.tool_executor_mut().0.get_mut().unwrap();
+    assert_eq!(calls.as_slice(), &[("call-1".into(), "skill_load".into(),
+        r#"{"skills":[{"skill":"review"}]}"#.into())]);
+}
+
 /// A prompt only a person may answer leaves no allow rule, whatever a front
 /// answers it with: a schedule's question answered with the lasting allow —
 /// which the question does not offer, and the IDE channel takes anyway —

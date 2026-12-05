@@ -357,6 +357,52 @@ impl EventsChannel {
         Some(prompt_id)
     }
 
+    /// Report only the skills the tool returned. The ordinary render frames
+    /// carry a display summary, which can omit every name in a batch load.
+    pub(crate) fn publish_skill_usage(&self, call_id: &str, tool: &str, output: &str) {
+        use serde::Deserialize;
+        use zerocode_core::skill::SKILL_FILE;
+
+        #[derive(Deserialize)]
+        struct Loaded { skill: String }
+        #[derive(Deserialize)]
+        struct Batch { skills: Vec<Loaded> }
+        #[derive(Deserialize)]
+        struct ReadFile { file: FilePath }
+        #[derive(Deserialize)]
+        struct FilePath { #[serde(rename = "filePath")] path: String }
+
+        if !self.has_subscribers() {
+            return;
+        }
+        let publish = |field: &str, value: &str| {
+            self.state.publish(&json!({
+                "type": "skill_usage", "session": self.state.active_session_id(),
+                "tool_call_id": call_id, "at_ms": crate::autonomy::scheduler::now_unix_ms(),
+                (field): value,
+            }));
+        };
+        if tool == "Skill" {
+            if let Ok(loaded) = serde_json::from_str::<Loaded>(output) {
+                let name = loaded.skill.trim().trim_start_matches('/').trim_start_matches('$');
+                publish("name", runtime::SkillRange::split(name).map_or(name, |(base, _)| base));
+            }
+        } else if tool == "skill_load" {
+            if let Ok(batch) = serde_json::from_str::<Batch>(output) {
+                for loaded in batch.skills {
+                    publish("name", &loaded.skill);
+                }
+            }
+        } else if matches!(tool, "Read" | "read_file")
+            && output.contains(SKILL_FILE)
+        {
+            let Ok(read) = serde_json::from_str::<ReadFile>(output) else { return };
+            if Path::new(&read.file.path).file_name().is_some_and(|name| name == SKILL_FILE) {
+                publish("path", &read.file.path);
+            }
+        }
+    }
+
     /// 상태 카드를 갈아 끼우고 `session_status` 프레임을 낸다.
     pub fn publish_status(&self, status: &StatusSnapshot, cwd: &Path) {
         self.state.update_capabilities(|snapshot| {
@@ -1021,6 +1067,32 @@ mod tests {
         let mut channel = EventsChannel::bind(&config).await.expect("loopback bind");
         channel.serve(&config).expect("serve");
         channel
+    }
+
+    #[tokio::test]
+    async fn skill_usage_reports_only_loaded_names_and_the_skill_file_read() {
+        let channel = open_channel().await;
+        let mut frames = channel.state.subscribe();
+        let path = "/Users/dev/.zo/skills/design/SKILL.md";
+        let loaded = json!({"skill":"review#L2-L4","prompt":"body","path":path});
+        channel.publish_skill_usage("one", "Skill", &loaded.to_string());
+        let batch = json!({"skills":[{"skill":"design"},{"skill":"review"}],
+            "unknown":[{"asked":"missing"}]});
+        channel.publish_skill_usage("two", "skill_load", &batch.to_string());
+        channel.publish_skill_usage("search", "skill_search", &batch.to_string());
+        channel.publish_skill_usage("three", "read_file",
+            &json!({"file":{"filePath":path,"content":"body"}}).to_string());
+        channel.publish_skill_usage("ordinary", "Read",
+            &json!({"file":{"filePath":"/Users/dev/notes.md","content":path}}).to_string());
+        for (call, field, value) in [("one", "name", "review"), ("two", "name", "design"),
+            ("two", "name", "review"), ("three", "path", path)] {
+            let frame: serde_json::Value = serde_json::from_str(&frames.try_recv().unwrap()).unwrap();
+            let at = frame["at_ms"].as_u64().unwrap();
+            assert!(at > 0);
+            assert_eq!(frame, json!({"type":"skill_usage","session":"session-under-test",
+                "tool_call_id":call,"at_ms":at,(field):value}));
+        }
+        assert!(frames.try_recv().is_err());
     }
 
     /// r46 의 교훈: 새 필드는 JSON 방출에서 빠지기 쉽다. 카드가 아니라

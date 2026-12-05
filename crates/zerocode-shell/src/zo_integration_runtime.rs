@@ -534,7 +534,7 @@ pub(crate) struct Integrations {
     records: HashMap<String, Integration>,
 }
 
-fn owner_key(owner: ZoChannelOwner) -> String {
+pub(super) fn owner_key(owner: ZoChannelOwner) -> String {
     match owner {
         ZoChannelOwner::Term(id) => format!("term-{id}"),
         ZoChannelOwner::Lane(id) => id.to_string(),

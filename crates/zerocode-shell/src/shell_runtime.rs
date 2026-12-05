@@ -1634,6 +1634,7 @@ pub(super) fn spawn_subscriber(
                                 &channel,
                             );
                         }
+                        skills_runtime::note_zo_frame(&emitter.state::<AppState>(), owner, &frame);
                         note_zo_session_frame(&emitter, &session, &frame);
                         let _ = emitter.emit(
                             "session:frame",
