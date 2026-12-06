@@ -227,7 +227,7 @@ form-bench-test:
     node tools/computer-bench/form-scenes/test-drive.mjs
 
 # Release builds use a deliberately small frontend tree. Keeping this separate
-# from ui/ means browser fixtures and prototypes remain available to developers
+# from ui/ means browser fixtures remain available to developers
 # without being embedded in the desktop binary.
 ui-dist:
     npm run build:ui-dist
@@ -475,11 +475,6 @@ pre-handin suites='':
 
 fmt-check:
     cargo fmt --all --check
-
-# 디자인 프로토타입을 연다. 토큰 파일을 직접 링크하므로
-# ui/tokens.css를 고치면 그대로 반영된다.
-prototype:
-    open ui/prototype/index.html
 
 # 창 패키지의 실행 파일을 모두 먼저 짓는다: 설치판처럼 `zerocode-mirror` ·
 # `zerocode-pick`이 창 옆에 있어야 판 도우미 · 미러 · 파일 선택이 선다.
