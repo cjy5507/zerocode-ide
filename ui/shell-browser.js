@@ -1344,7 +1344,8 @@ function paintBrowserWorkspace(host, tab) {
   const address = tab.url && tab.url !== BROWSER_BLANK_URL ? tab.url : "";
   url.hidden = !address;
   writeTextContent(url, address);
-  url.title = tab.url ?? "";
+  if (address) url.dataset.tip = address;
+  else delete url.dataset.tip;
   host.querySelector(".browser-workspace-bar").setAttribute("aria-busy", String(!!tab.workspacePending));
   host.querySelector(".browser-workspace-watch").hidden = tab.workspaceViewing === true;
   host.querySelector(".browser-workspace-collapse").hidden = tab.workspaceViewing !== true;
