@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { chromium, createWindowServer, openWindowTestPage } from "./window-boot.mjs";
 
-/* The title bar's tab strip under many tabs (t-17078).
+/* The pane's tab strip under many tabs (t-17078).
  *
  * The person's report (2026-09-30): 「헤더 쪽 탭이 늘어날수록 화면이 깨지는
  * 버그」. Measured before the fix: the bar is a grid item whose floor was its
@@ -53,6 +53,9 @@ function measure() {
   }
   const root = getComputedStyle(document.documentElement);
   const token = (name) => root.getPropertyValue(name).trim();
+  const bar = box(el("titlebar"));
+  const drag = box(el("titlebar-drag"));
+  const stripBox = box(strip);
   const right = box(document.querySelector(".titlebar-right"));
   const label = nodes[0].querySelector(".tab-label");
   const nameOf = (node) => node.querySelector(".tab-label");
@@ -64,8 +67,14 @@ function measure() {
   const addShown = getComputedStyle(add).display !== "none";
   return {
     tabs: nodes.length,
-    barHeight: Math.round(box(document.querySelector(".titlebar")).height),
-    barWidth: Math.round(box(document.querySelector(".titlebar")).width),
+    barHeight: Math.round(bar.height),
+    barWidth: Math.round(bar.width),
+    dragWidth: drag.width,
+    stripHeight: Math.round(stripBox.height),
+    titlebarHeight: parseFloat(token("--titlebar-height")),
+    tabstripHeight: parseFloat(token("--tabstrip-height")),
+    belowTitlebar: Math.abs(stripBox.top - bar.bottom) < 1,
+    firstInPane: el("pane-0").firstElementChild === strip,
     rightWidth: Math.round(right.width),
     // 1.1.191: a plain terminal in front wears the 「대화 | 터미널」 switch at home in the title bar's right
     // controls, so their width is judged against a front of the same kind.
@@ -139,9 +148,10 @@ export async function testTabstripOverflow(browser, origin, ok) {
           base ??= m;
           rightBase[m.toggleHome] ??= m;
           const tag = `${theme}, ${count} tabs, ${width}px`;
-          ok(`the title bar stays one row inside the window (${tag})`,
-            m.barHeight === base.barHeight && m.barWidth === width && m.pageWidth <= width &&
-              m.stageTop === base.stageTop,
+          ok(`the titlebar and the primary pane's tab strip stay in separate rows (${tag})`,
+            m.barHeight === m.titlebarHeight && m.dragWidth >= 24 &&
+              m.barWidth === width && m.pageWidth <= width && m.stageTop === base.stageTop &&
+              m.firstInPane && m.belowTitlebar && m.stripHeight === m.tabstripHeight,
             JSON.stringify(m));
           ok(`the controls on the right keep their width on screen (${tag})`,
             m.rightInside && m.rightWidth === rightBase[m.toggleHome].rightWidth, JSON.stringify(m));
@@ -207,13 +217,14 @@ export async function testTabstripOverflow(browser, origin, ok) {
         // the list's middle, so it and its left neighbour are both in reach.
         setActiveTab(all[30].dataset.tab);
         const it = all[30].getBoundingClientRect();
+        const prev0 = all[30].previousElementSibling.getBoundingClientRect();
         const view = list.getBoundingClientRect();
-        list.scrollLeft += it.left + it.width / 2 - (view.left + view.width / 2);
+        list.scrollLeft += prev0.left - (view.left + 28);
         const node = strip.querySelector(".tab.is-active");
         const prev = node.previousElementSibling;
         const a = node.getBoundingClientRect();
         const b = prev.getBoundingClientRect();
-        return { id: node.dataset.tab, was: [...strip.querySelectorAll(".tab")].indexOf(node), from: [a.left + a.width / 2, a.top + a.height / 2], to: [b.left + b.width / 4, b.top + b.height / 2] };
+        return { id: node.dataset.tab, was: [...strip.querySelectorAll(".tab")].indexOf(node), from: [a.left + a.width / 2, a.top + a.height / 2], to: [Math.max(b.left + b.width / 4, view.left + 8), b.top + b.height / 2] };
       });
       await page.mouse.move(...drag.from);
       await page.mouse.down();
@@ -252,6 +263,47 @@ export async function testTabstripOverflow(browser, origin, ok) {
       });
       ok(`a tab that waits on you out of sight rings the tab menu, and stops once it is in view (${theme})`,
         away.waiting && away.far && away.ring && away.tip !== "이 판의 탭 모두" && !away.near && !away.ringNear, JSON.stringify(away));
+
+      const workIds = await page.evaluate(async () => {
+        window.__ANSWER__.open_browser_pane = ({ label }) => label;
+        window.__ANSWER__.browser_place = () => null;
+        window.__ANSWER__.browser_zoom = () => null;
+        window.__ANSWER__.get_browser_workspaces = () => [];
+        window.__ANSWER__.set_browser_open_tabs = ({ tabs: records }) => ({ browser: { ...browserPrefs, open_tabs: records } });
+        const ids = [];
+        for (let i = 0; i < 14; i++) {
+          const label = `browser-${900 + i}`;
+          await openBrowserTab(`https://example.com/workspace/${i}`, { label, agentWorkspace: true, focus: false });
+          ids.push(`browser:${label}`);
+        }
+        // Leave one quiet workspace in the strip so it can fold even with the others hidden.
+        watchBrowserWorkspace(tabs.find((tab) => tab.id === ids[0]));
+        pinTab(tabs.find((tab) => tab.id === ids[1]));
+        setActiveTab(ids[2]);
+        return ids;
+      });
+      for (const width of WIDTHS) {
+        await page.setViewportSize({ width, height: 860 });
+        await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+        const mixed = await page.evaluate((ids) => {
+          const nodes = [...el("tabstrip").querySelectorAll(".tab")];
+          const watched = nodes.find((node) => node.dataset.tab === ids[0]);
+          const badge = watched?.querySelector(".browser-workspace-tab-badge");
+          return {
+            stripIds: ids.filter((id) => nodes.some((node) => node.dataset.tab === id)),
+            foldedBadgeHidden: watched?.hasAttribute("data-folded") && !!badge && getComputedStyle(badge).display === "none",
+            overflow: nodes.filter((node) => node.scrollWidth > node.clientWidth + 1)
+              .map((node) => ({ id: node.dataset.tab, scroll: node.scrollWidth, client: node.clientWidth })),
+          };
+        }, workIds);
+        const tag = `${theme}, ${workIds.length} work-browser tabs, ${width}px`;
+        ok(`only the watched, pinned and front work-browser tabs enter the strip (${tag})`,
+          JSON.stringify(mixed.stripIds) === JSON.stringify(workIds.slice(0, 3)), JSON.stringify(mixed.stripIds));
+        if (width > 1000) {
+          ok(`a crowded work-browser tab hides its badge when folded (${tag})`, mixed.foldedBadgeHidden, JSON.stringify(mixed));
+        }
+        ok(`each rendered tab contains its contents (${tag})`, mixed.overflow.length === 0, JSON.stringify(mixed.overflow));
+      }
       const loops = await page.evaluate(() => window.__resizeLoops);
       ok(`folding a crowded strip never loops its resize observer (${theme})`, loops.length === 0, JSON.stringify(loops));
       ok(`the crowded strip raises no browser errors (${theme})`, faults.length === 0, faults.join("\n"));

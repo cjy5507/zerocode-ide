@@ -81,6 +81,7 @@ export async function testInbox(browser, origin, standBackend, ok) {
       const state = window.__INBOX__;
       if (name === "board_inbox") {
         state.asks += 1;
+        if (state.failRead) return Promise.reject("the inbox could not be read");
         // A test that holds the answers resolves each one itself, in the order it chooses.
         if (state.held) return new Promise((resolve) => state.held.push(resolve));
         return Promise.resolve(JSON.parse(JSON.stringify(state.snapshot)));
@@ -235,9 +236,10 @@ export async function testInbox(browser, origin, standBackend, ok) {
     return [...view.querySelectorAll(".inbox-row")].map((row) => ({
       word: row.querySelector(".inbox-kind").textContent,
       shape: Boolean(row.querySelector(".inbox-kind svg, .inbox-kind[data-shape]")),
+      sr: row.querySelector(".inbox-kind").classList.contains("sr"),
     }));
   });
-  ok("a blocked row says 막힘 in words and in a shape", blockedMark.every((mark) => mark.word === "막힘" && mark.shape), JSON.stringify(blockedMark));
+  ok("a blocked row keeps 막힘 for screen readers without a visible pill", blockedMark.every((mark) => mark.word === "막힘" && mark.shape && mark.sr), JSON.stringify(blockedMark));
 
   // A blocked pane gets one door: open the pane. Allow and deny are never pressed from here.
   const blockedPane = await page.evaluate(() => {
@@ -655,9 +657,8 @@ export async function testInbox(browser, origin, standBackend, ok) {
   ok("「안 읽음만」 keeps only the unread letters", unreadOnly.on === "true" && unreadOnly.shown.every((one) => one === "true") && unreadOnly.shown.length < unreadOnly.all, JSON.stringify(unreadOnly));
 
   // The page's own order and hands (p-eaa214091ab4c42a): kinds stand under their heads with
-  // what waits first, questions longest-waiting first, day-old notices fold under one line,
-  // 「모두 확인」 is the batch ack over every batch standing, 「다음 편지」 and a sent answer
-  // land on the next letter, and j/k/e walk the page without a mouse. Empty tabs lose a shade.
+  // what waits first, and questions longest-waiting first. The fold limits navigation and
+  // bulk ack. Keyboard movement changes selection, while e and Enter act on that selection.
   const ux = await page.evaluate(async () => {
     const view = document.querySelector(".inbox-view:not([hidden])");
     const MIN = 60_000, DAY = 86_400_000, now = Date.now();
@@ -667,56 +668,153 @@ export async function testInbox(browser, origin, standBackend, ok) {
       at_ms: now - ago, seat: true,
       letter: { run: "run-a", id, kind: "question", from: "pane:team-a/%7", worker: "w-2043", task_id: "t-1", task: "일", body, created_ms: now - ago, delivery: "delivered", delivery_id: `d-${id}`, batch: 1, notices: 1 },
     });
-    const n = (id, ago, batch) => ({
+    const n = (id, ago, delivery, batch = 1) => ({
       id: `run-a/${id}`, tab: "notice", what: "went_quiet", run: "run-a", project: "acme-web",
       at_ms: now - ago, seat: true,
-      letter: { run: "run-a", id, kind: "went_quiet", from: "pane:team-a/%8", worker: "w-1", task_id: "t-2", task: "일", body: "", created_ms: now - ago, delivery: "delivered", delivery_id: batch, batch: 1, notices: 1 },
+      letter: { run: "run-a", id, kind: "went_quiet", from: "pane:team-a/%8", worker: "w-1", task_id: "t-2", task: "일", body: "", created_ms: now - ago, delivery: "delivered", delivery_id: delivery, batch, notices: 1 },
     });
+    const b = (id, delivery, batch) => {
+      const one = n(id, 30 * MIN, delivery, batch);
+      return { ...one, tab: "blocked", what: "quota_walled", letter: { ...one.letter, kind: "quota_walled" } };
+    };
     base.snapshot = {
-      items: [q("m-qa", 5 * MIN, "짧은 질문"), q("m-qb", 3 * 60 * MIN, "오래 기다린 질문"), n("m-na", 30 * MIN, "d-na"), n("m-nb", 2 * DAY, "d-nb")],
-      counts: { all: 4, question: 2, handoff: 0, blocked: 0, notice: 2, waiting: 2 },
+      items: [q("m-qa", 5 * MIN, "짧은 질문"), q("m-qb", 3 * 60 * MIN, "오래 기다린 질문"),
+        b("m-block", "d-block", 1), b("m-mixed-block", "d-mixed", 2),
+        n("m-nb", 2 * DAY, "d-nb"), n("m-na", 30 * MIN, "d-na"), n("m-nc", 5 * MIN, "d-nc"),
+        n("m-mixed-notice", 2 * MIN, "d-mixed", 2)],
+      counts: { all: 8, question: 2, handoff: 0, blocked: 2, notice: 4, waiting: 4 },
     };
     await refreshInbox();
     base.calls.length = 0;
-    view.querySelector('.inbox-tab[data-inbox-tab="all"]').click();
+    const tab = (name) => view.querySelector(`.inbox-tab[data-inbox-tab="${name}"]`).click();
     const rows = () => [...view.querySelectorAll(".inbox-row")].map((r) => r.dataset.id);
+    const selected = () => view.querySelector('.inbox-row[aria-selected="true"]');
+    const position = () => view.querySelector(".inbox-pos").textContent;
+    const next = () => view.querySelector('[data-inbox-act="next"]');
+    const key = (key) => (selected() ?? view).dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    const acks = () => base.calls.filter((call) => call.name === "desk_ack").map((call) => call.args.delivery);
+    tab("all");
     const ids = rows();
     const groups = [...view.querySelectorAll(".inbox-group")].map((g) => g.querySelector(".inbox-group-word").textContent);
     const foldBtn = view.querySelector(".inbox-fold-btn");
     const foldText = foldBtn?.textContent ?? "";
-    foldBtn?.click();
-    const afterUnfold = rows();
     const emptyTabs = [...view.querySelectorAll(".inbox-tab")].filter((b) => b.dataset.empty === "true").map((b) => b.dataset.inboxTab);
     view.querySelector('.inbox-row[data-id="run-a/m-qb"]').click();
-    const pos = view.querySelector(".inbox-pos")?.textContent ?? "";
-    const nextWords = view.querySelector(".inbox-next-words")?.textContent ?? "";
-    view.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
-    const afterJ = view.querySelector('.inbox-row[aria-selected="true"]')?.dataset.id;
-    view.dispatchEvent(new KeyboardEvent("keydown", { key: "k", bubbles: true }));
-    const afterK = view.querySelector('.inbox-row[aria-selected="true"]')?.dataset.id;
-    view.querySelector('.inbox-row[data-id="run-a/m-na"]').click();
-    view.dispatchEvent(new KeyboardEvent("keydown", { key: "e", bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const eAcks = base.calls.filter((call) => call.name === "desk_ack").map((call) => call.args.delivery);
-    base.calls.length = 0;
-    view.querySelector('.inbox-tab[data-inbox-tab="notice"]').click();
+    next()?.click();
+    const afterNext = selected()?.dataset.id;
+    tab("notice");
+    const first = { id: selected()?.dataset.id, pos: position() };
+    key("j");
+    const afterJ = { id: selected()?.dataset.id, focused: selected() === document.activeElement, unread: selected()?.dataset.unread };
+    key("j");
+    const atEnd = { id: selected()?.dataset.id, nextHidden: next().hidden, pos: position() };
+    key("j");
+    const afterEnd = selected()?.dataset.id;
+    key("k");
+    key("k");
+    const afterK = { id: selected()?.dataset.id, focused: selected() === document.activeElement, unread: selected()?.dataset.unread };
+    const beforeE = acks();
+    key("e");
+    const eAcks = acks().slice(beforeE.length);
+    tab("all");
+    const beforeBulk = acks().length;
     view.querySelector("[data-inbox-ackall]")?.click();
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const allAcks = base.calls.filter((call) => call.name === "desk_ack").map((call) => call.args.delivery);
-    view.querySelector('.inbox-tab[data-inbox-tab="question"]').click();
-    view.querySelector('[data-inbox-act="next"]')?.click();
-    const afterNext = view.querySelector('.inbox-row[aria-selected="true"]')?.dataset.id;
-    return { ids, groups, foldText, afterUnfold, emptyTabs, pos, nextWords, afterJ, afterK, eAcks, allAcks, afterNext };
+    const allAcks = acks().slice(beforeBulk);
+    view.querySelector(".inbox-fold-btn")?.click();
+    const afterUnfold = rows();
+    tab("notice");
+    key("k");
+    return { ids, groups, foldText, afterUnfold, emptyTabs, first, atEnd, afterEnd, afterJ, afterK, beforeE, eAcks, allAcks, afterNext, beforeEnter: acks().length };
   });
-  ok("「전체」 walks the kinds under their heads — 질문 first, 알림 last", ux.groups.join(",") === "질문,알림", JSON.stringify(ux.groups));
+  ok("「전체」 walks the kinds under their heads — 질문 first, 알림 last", ux.groups.join(",") === "질문,막힘,알림", JSON.stringify(ux.groups));
   ok("questions stand longest-waiting first", ux.ids[0] === "run-a/m-qb" && ux.ids[1] === "run-a/m-qa", JSON.stringify(ux.ids));
-  ok("a notice past a day folds under one line until pressed", ux.ids.length === 3 && ux.foldText.includes("이전 알림 1개") && ux.afterUnfold.length === 4, JSON.stringify(ux));
-  ok("empty kind tabs lose a shade, not their place", ux.emptyTabs.includes("handoff") && ux.emptyTabs.includes("blocked"), JSON.stringify(ux.emptyTabs));
-  ok("the preview says where the letter stands and what follows", ux.pos.startsWith("편지 1/") && ux.nextWords.includes("짧은 질문"), JSON.stringify(ux));
-  ok("j and k walk the letters without a mouse", ux.afterJ === "run-a/m-qa" && ux.afterK === "run-a/m-qb", JSON.stringify(ux));
+  ok("a notice past a day folds under one line until pressed", ux.ids.length === 7 && ux.foldText.includes("이전 알림 1개") && ux.afterUnfold.length === 8, JSON.stringify(ux));
+  ok("empty kind tabs lose a shade, not their place", ux.emptyTabs.includes("handoff") && !ux.emptyTabs.includes("blocked"), JSON.stringify(ux.emptyTabs));
+  ok("selection, position and Next use only visible notices",
+    ux.first.id === "run-a/m-na" && ux.first.pos === "편지 1/3" && ux.atEnd.id === "run-a/m-mixed-notice"
+      && ux.atEnd.nextHidden && ux.atEnd.pos === "편지 3/3" && ux.afterEnd === ux.atEnd.id, JSON.stringify(ux));
+  ok("j and k move focus without marking a letter read or acknowledging it",
+    ux.afterJ.id === "run-a/m-nc" && ux.afterK.id === "run-a/m-na" && ux.afterJ.focused && ux.afterK.focused
+      && ux.afterJ.unread === "true" && ux.afterK.unread === "true" && ux.beforeE.length === 0, JSON.stringify(ux));
   ok("e presses the selected letter's 「확인」 as its button would", ux.eAcks.length === 1 && ux.eAcks[0] === "d-na", JSON.stringify(ux.eAcks));
-  ok("「모두 확인」 sends the batch ack for every batch still standing", ux.allAcks.length === 1 && ux.allAcks[0] === "d-nb", JSON.stringify(ux.allAcks));
+  ok("「모두 확인」 skips folded notices, blocked letters and mixed deliveries", ux.allAcks.length === 1 && ux.allAcks[0] === "d-nc", JSON.stringify(ux.allAcks));
   ok("「다음 편지」 lands on the letter after this one", ux.afterNext === "run-a/m-qa", JSON.stringify(ux.afterNext));
+  await page.keyboard.press("Enter");
+  const enter = await page.evaluate((before) => {
+    const row = document.querySelector('.inbox-view:not([hidden]) .inbox-row[aria-selected="true"]');
+    const acks = window.__INBOX__.calls.filter((call) => call.name === "desk_ack").slice(before);
+    return { id: row?.dataset.id, unread: row?.dataset.unread, acks: acks.map((call) => call.args.delivery) };
+  }, ux.beforeEnter);
+  ok("Enter opens and reads the row selected by k", enter.id === "run-a/m-nb" && enter.unread === "false" && enter.acks.join(",") === "d-nb", JSON.stringify(enter));
+
+  const emptyStates = await page.evaluate(async () => {
+    const view = document.querySelector(".inbox-view:not([hidden])");
+    const state = window.__INBOX__;
+    const nonempty = state.snapshot;
+    const tab = (name) => view.querySelector(`.inbox-tab[data-inbox-tab="${name}"]`).click();
+    const empty = () => view.querySelector(".inbox-list .inbox-empty-message")?.textContent ?? "";
+    const retry = () => view.querySelector('[data-inbox-act="retry"]');
+    const unread = view.querySelector(".inbox-unread-switch");
+    tab("handoff");
+    const filtered = empty();
+    unread.click();
+    const unreadFiltered = empty();
+    unread.click();
+    tab("notice");
+    state.failRead = true;
+    await refreshInbox();
+    const error = {
+      text: empty(), retry: retry()?.checkVisibility(), rows: view.querySelectorAll(".inbox-row").length,
+      preview: view.querySelector(".inbox-detail").checkVisibility(),
+    };
+    const asks = state.asks;
+    state.failRead = false;
+    state.snapshot = { items: [], counts: { all: 0, question: 0, handoff: 0, blocked: 0, notice: 0, waiting: 0 } };
+    retry()?.click();
+    await new Promise((done) => requestAnimationFrame(done));
+    const recovered = { text: empty(), retry: retry()?.checkVisibility(), asks: state.asks - asks };
+    state.snapshot = nonempty;
+    await refreshInbox();
+    return { filtered, unreadFiltered, error, recovered };
+  });
+  ok("an empty category does not claim there are no unread letters when the switch is off",
+    emptyStates.filtered === "현재 분류에 편지가 없습니다." && emptyStates.unreadFiltered === "안 읽은 편지가 없습니다.", JSON.stringify(emptyStates));
+  ok("a failed read clears stale rows and preview and offers a retry",
+    emptyStates.error.text.includes("읽지 못했습니다") && emptyStates.error.retry && emptyStates.error.rows === 0 && !emptyStates.error.preview, JSON.stringify(emptyStates));
+  ok("retrying a failed read can recover to the all-clear message",
+    emptyStates.recovered.asks > 0 && emptyStates.recovered.text.includes("지금 당신을 기다리는 것이 없습니다") && !emptyStates.recovered.retry, JSON.stringify(emptyStates));
+
+  const narrow = await page.evaluate(() => {
+    const view = document.querySelector(".inbox-view:not([hidden])");
+    view.style.width = "520px";
+    view.style.height = "420px";
+    view.querySelector('.inbox-tab[data-inbox-tab="all"]').click();
+    view.querySelector('.inbox-row[data-id="run-a/m-qb"]').click();
+    const reading = view.querySelector(".inbox-detail-reading");
+    const body = reading.querySelector(".inbox-pv-body");
+    body.hidden = false;
+    body.textContent = "편지 내용\n".repeat(100);
+    const list = view.querySelector(".inbox-list");
+    const preview = view.querySelector(".inbox-preview");
+    const actions = view.querySelector(".inbox-actions");
+    const previewRect = preview.getBoundingClientRect();
+    const actionRect = actions.getBoundingClientRect();
+    const seen = {
+      stacked: list.getBoundingClientRect().bottom <= previewRect.top,
+      outerScroll: getComputedStyle(view).overflowY,
+      listScroll: getComputedStyle(list).overflowY,
+      readingScroll: getComputedStyle(reading).overflowY,
+      readingOverflows: reading.clientHeight > 0 && reading.scrollHeight > reading.clientHeight,
+      actionsFit: actionRect.height > 0 && actionRect.top >= previewRect.top && actionRect.bottom <= previewRect.bottom,
+    };
+    view.style.removeProperty("width");
+    view.style.removeProperty("height");
+    paintInboxViews();
+    return seen;
+  });
+  ok("a narrow Inbox scrolls the list and reading area separately and keeps actions in view",
+    narrow.stacked && narrow.outerScroll === "hidden" && narrow.listScroll === "auto" && narrow.readingScroll === "auto"
+      && narrow.readingOverflows && narrow.actionsFit, JSON.stringify(narrow));
 
   // The 「주의 필요」 chord opens the page on its 막힘 tab (draft Q2: absorbed, not kept beside it).
   const chord = await page.evaluate(() => {
@@ -770,5 +868,107 @@ export async function testInbox(browser, origin, standBackend, ok) {
     return { away, back: activeTabId };
   });
   ok("the status bar's 「답할 일」 opens the inbox from wherever the window stood", owedDoor.away !== "inbox" && owedDoor.back === "inbox", JSON.stringify(owedDoor));
+
+  const readFixture = (suffix) => {
+    const now = Date.now();
+    const { items, counts } = inboxFixture(now);
+    const notice = items.find((one) => one.id === "run-a/m-n1");
+    items.push({ ...notice, id: "run-a/m-old", at_ms: now - 2 * 86_400_000 });
+    return {
+      items: items.map((one) => ({ ...one, id: `${one.id}-${suffix}` })),
+      counts: { ...counts, all: counts.all + 1, notice: counts.notice + 1 },
+    };
+  };
+  await page.reload();
+  await page.waitForFunction(() => typeof BOUND !== "undefined" && BOUND.size > 0);
+  await setSnapshot(readFixture("bulk"));
+  const readAll = await page.evaluate(() => {
+    document.getElementById("nav-inbox").click();
+    const view = document.querySelector(".inbox-view:not([hidden])");
+    const tab = (name) => view.querySelector(`.inbox-tab[data-inbox-tab="${name}"]`).click();
+    const rows = () => [...view.querySelectorAll(".inbox-row")];
+    window.__INBOX__.calls.length = 0;
+    tab("notice");
+    const button = view.querySelector(".inbox-read-all");
+    const before = !button.disabled && rows().some((row) => row.dataset.unread === "true");
+    button.click();
+    const after = rows().map((row) => row.dataset.unread);
+    const disabled = button.disabled;
+    view.querySelector(".inbox-fold-btn").click();
+    const folded = rows().find((row) => row.dataset.id === "run-a/m-old-bulk")?.dataset.unread;
+    tab("question");
+    return { before, after, disabled, folded, otherTab: rows().every((row) => row.dataset.unread === "true"),
+      acks: window.__INBOX__.calls.filter((call) => call.name === "desk_ack").length };
+  });
+  ok("Mark all read marks visible rows locally and then disables itself",
+    readAll.before && readAll.after.length === 3 && readAll.after.every((state) => state === "false") && readAll.disabled && readAll.acks === 0,
+    JSON.stringify(readAll));
+  ok("Mark all read skips folded notices and other tabs", readAll.folded === "true" && readAll.otherTab, JSON.stringify(readAll));
+
+  await setSnapshot(readFixture("auto"));
+  const autoRead = await page.evaluate(() => {
+    const view = document.querySelector(".inbox-view:not([hidden])");
+    const tab = (name) => view.querySelector(`.inbox-tab[data-inbox-tab="${name}"]`).click();
+    const row = () => view.querySelector('.inbox-row[aria-selected="true"]');
+    const selection = () => [row()?.dataset.id, row()?.dataset.unread];
+    const key = (key) => row().dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    const toggle = view.querySelector(".inbox-auto-read-switch");
+    const unread = view.querySelector(".inbox-unread-switch");
+    window.__INBOX__.calls.length = 0;
+    tab("notice");
+    key("j");
+    const before = { checked: toggle.getAttribute("aria-checked"), row: selection() };
+    toggle.click();
+    const enabled = { checked: toggle.getAttribute("aria-checked"), row: selection() };
+    key("j");
+    const forward = selection();
+    key("k");
+    key("k");
+    const back = selection();
+    tab("question");
+    const initial = selection();
+    key("ArrowDown");
+    const arrow = selection();
+    unread.click();
+    paintInboxViews();
+    const filtered = { rows: [...view.querySelectorAll(".inbox-row")].map((row) => row.dataset.unread),
+      preview: view.querySelector(".inbox-detail").checkVisibility() };
+    return { before, enabled, forward, back, initial, arrow, filtered,
+      saved: localStorage.getItem("zerocode.inbox.autoRead"),
+      acks: window.__INBOX__.calls.filter((call) => call.name === "desk_ack").length };
+  });
+  ok("Auto-read starts off and enabling it immediately reads the current preview",
+    autoRead.before.checked === "false" && autoRead.before.row.join() === "run-a/m-n3-auto,true"
+      && autoRead.enabled.checked === "true" && autoRead.enabled.row.join() === "run-a/m-n3-auto,false", JSON.stringify(autoRead));
+  ok("Auto-read marks rows previewed with j and k without acknowledging their batch",
+    autoRead.forward.join() === "landing:run-a:2-auto,false" && autoRead.back.join() === "run-a/m-n1-auto,false"
+      && autoRead.acks === 0, JSON.stringify(autoRead));
+  ok("Auto-read marks the initial preview and the next arrow selection",
+    autoRead.initial.join() === "run-b/m-q3-auto,false" && autoRead.arrow.join() === "run-a/m-q2-auto,false", JSON.stringify(autoRead));
+  ok("Auto-read keeps the preview without reading the rest of the unread list",
+    autoRead.filtered.preview && autoRead.filtered.rows.join() === "true", JSON.stringify(autoRead));
+
+  await page.reload();
+  await page.waitForFunction(() => typeof BOUND !== "undefined" && BOUND.size > 0);
+  await setSnapshot(readFixture("auto"));
+  const reloaded = await page.evaluate(async () => {
+    document.getElementById("nav-inbox").click();
+    const view = document.querySelector(".inbox-view:not([hidden])");
+    const toggle = view.querySelector(".inbox-auto-read-switch");
+    const button = view.querySelector(".inbox-read-all");
+    const checked = toggle.getAttribute("aria-checked");
+    toggle.click();
+    await setLocale("es", { refresh: false, persist: false });
+    view.style.width = "320px";
+    const tools = view.querySelector(".inbox-tools");
+    const bounds = tools.getBoundingClientRect();
+    const fits = [...tools.children].every((child) => child.getBoundingClientRect().right <= bounds.right);
+    return { checked, off: localStorage.getItem("zerocode.inbox.autoRead"), fits,
+      label: toggle.getAttribute("aria-label"), text: button.textContent };
+  });
+  ok("Auto-read survives a reload and saves the off state",
+    autoRead.saved === "true" && reloaded.checked === "true" && reloaded.off === "false", JSON.stringify(reloaded));
+  ok("the Spanish Inbox controls fit a 320 px view",
+    reloaded.fits && reloaded.label === "Lectura automática" && reloaded.text === "Marcar todo como leído", JSON.stringify(reloaded));
   await page.close();
 }

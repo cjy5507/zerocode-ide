@@ -1181,6 +1181,13 @@ function buildBrowserWorkspaceBar() {
   status.className = "browser-workspace-status";
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
+  // 점은 바깥 요소의 ::before, 글은 안쪽 span — 글만 한 줄로 줄어든다.
+  const statusWords = document.createElement("span");
+  statusWords.className = "browser-workspace-status-words";
+  status.appendChild(statusWords);
+  const url = document.createElement("span");
+  url.className = "browser-workspace-url";
+  url.hidden = true;
   // What the bar says while the person's stop stands (t-62872).
   const stopNote = document.createElement("span");
   stopNote.className = "browser-workspace-stop-note";
@@ -1228,7 +1235,7 @@ function buildBrowserWorkspaceBar() {
   retry.type = "button";
   retry.className = "btn browser-workspace-retry";
   actions.appendChild(retry);
-  bar.append(status, stopNote, regrant, owner, previewNote, actions);
+  bar.append(status, url, stopNote, regrant, owner, previewNote, actions);
   return bar;
 }
 
@@ -1337,17 +1344,21 @@ function paintBrowserWorkspace(host, tab) {
     return;
   }
   const statusEl = host.querySelector(".browser-workspace-status");
-  writeTextContent(statusEl, browserWorkspaceWords(tab));
-  if (statusEl) {
-    const mode = tab.workspace?.mode;
-    statusEl.dataset.mode = tab.workspaceError
-      ? "error"
-      : mode === "agent"
-        ? "agent"
-        : mode === "human"
-          ? "human"
-          : "paused";
-  }
+  writeTextContent(statusEl.querySelector(".browser-workspace-status-words"), browserWorkspaceWords(tab));
+  const mode = tab.workspace?.mode;
+  statusEl.dataset.mode = tab.workspaceError
+    ? "error"
+    : mode === "agent"
+      ? "agent"
+      : mode === "human"
+        ? "human"
+        : "paused";
+  const url = host.querySelector(".browser-workspace-url");
+  const address = tab.url && tab.url !== BROWSER_BLANK_URL ? tab.url : "";
+  url.hidden = !address;
+  writeTextContent(url, address);
+  if (address) url.dataset.tip = address;
+  else delete url.dataset.tip;
   host.querySelector(".browser-workspace-bar").setAttribute("aria-busy", String(!!tab.workspacePending));
   host.querySelector(".browser-workspace-watch").hidden = tab.workspaceViewing === true;
   host.querySelector(".browser-workspace-collapse").hidden = tab.workspaceViewing !== true;
@@ -1564,23 +1575,6 @@ function paintBrowserWorkspaceChrome() {
     writeTextContent(launcher, shown ? t("browser.workspace.collapseAction", "원래 창으로 접기")
       : t("browser.workspace.launcher", "옆에 작업 보기 · {{n}}개", { n: managed.length }));
     launcher.setAttribute("aria-expanded", String(shown));
-  }
-  if (managed.length > 0) {
-    const tabNodes = new Map();
-    for (const node of document.querySelectorAll(".tab[data-tab]")) {
-      tabNodes.set(node.dataset.tab, node);
-    }
-    for (const tab of managed) {
-      const node = tabNodes.get(tab.id);
-      if (!node) continue;
-      let badge = node.querySelector(".browser-workspace-tab-badge");
-      if (!badge) {
-        badge = document.createElement("span");
-        badge.className = "browser-workspace-tab-badge";
-        node.querySelector(".tab-label")?.before(badge);
-      }
-      writeTextContent(badge, t("browser.workspace.badge", "작업"));
-    }
   }
   // Every change of theirs is painted here: the person's stop walks what it
   // still owes them (t-62872), and the band and the work screen panel say

@@ -11,9 +11,7 @@ pub(crate) fn set_shortcut_visibility(
     name: String,
     visible: bool,
 ) -> Result<SettingsSnapshot, String> {
-    if !SHORTCUTS.contains(&name.as_str()) {
-        return Err(format!("{name}는 이 창에 있는 줄이 아닙니다"));
-    }
+    validate_shortcut_row(&name)?;
     commit_setting(
         &app,
         &webview,

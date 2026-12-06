@@ -515,16 +515,6 @@
    * depth and blur, not the palette; opaque mode and glass mode now read as
    * the same material. */
   --glass-veil: rgb(10 10 10 / 94%);
-  /* THE FLOATING SURFACE, at Orca's own recipe rather than near it.
-   *
-   * `DialogContent` is `bg-[rgba(23,23,23,0.96)] backdrop-blur-2xl`
-   * (`dialog-BT-jXU9a.js:45`), and Popover, DropdownMenu, ContextMenu and
-   * Command all repeat it. Two things were off by a step each: the veil was
-   * 38/88% — a LIGHTER panel at LOWER opacity, so a dialog read as a grey
-   * card rather than as the card surface with a thickness — and the blur was
-   * 22px where `backdrop-blur-2xl` is **40**. Under 40px the room behind the
-   * glass stops being legible shapes and becomes colour, which is the whole
-   * difference between a translucent panel and a frosted one. */
   --glass-veil-raised: rgb(10 10 10 / 97%);
   /* No `saturate()`. It was doing real work under a 22px blur, and it is the
    * one part of this material Orca does not have — the utility is not in the
@@ -1373,10 +1363,7 @@
   --ring: #778596;
   --ring-width: 3px;
 
-  /* macOS frameless window: the top strip is draggable and must clear the
-   * traffic lights. 36px is the height Orca's own shell uses for this strip
-   * (measured: `h-[36px]`), which is the smallest that still centres the
-   * lights without a second bar's worth of chrome. */
+  /* The macOS drag strip clears the traffic lights horizontally. */
   --titlebar-height: 36px;
   --traffic-light-inset: 78px;
 
@@ -2386,7 +2373,7 @@
   /* 얼굴(4:3) · 제목 · 배지와 만든 이와 시각의 한 줄, 글자는 12px부터(t-36910). 배지가 얼굴 위에서 그
      아래 줄로 내려왔다(2026-11-06, 그림의 제목 자리를 가리지 않게) — 만든 이 · 시각과 한 줄이라 높이는 그대로
      두 줄이 1280×860 첫 화면에 온전히 선다. 안쪽 12×2 · 사이 8×2 · 제목 20 · 아래 줄 28 = 88 + 얼굴. */
-  --artifact-card-height: 240;
+  --artifact-card-height: 222;
   /* 얼굴 없는 카드(보고서 · 증거 · 기타): 배지 24 · 제목 두 줄 40 · 결론 두 줄 36 · 만든 이와 시각 16 ·
      사이 8×4 · 안쪽 12×2 · 테두리 2 = 174 → 176(2026-11-06). */
   --artifact-card-plain-height: 176;
@@ -3091,13 +3078,6 @@
   --chat-font-ui: var(--font-ui-choice, -apple-system), -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui,
     "Apple SD Gothic Neo", sans-serif;
 
-  /* A tool turn is two rows — what was called, and what it answered — and
-   * they belong to each other, so the gap between them is tighter than the
-   * gap between turns. It was written as a bare `2px` in the rule, which is
-   * the one thing `the_helper_page_speaks_from_its_catalogs_and_paints_from
-   * _its_tokens` exists to catch, and it had been red on `main` for it. */
-  --chat-tool-gap: 2px;
-
   /* What a row folds (t-6323 A1), read off the extension's webview
    * (2.1.280): a tool body's row stops at 60px and its last 10px fade out
    * (`toolBodyRowContent`: max-height 60px, mask 50px → 60px); a diff's box
@@ -3330,8 +3310,6 @@
    * and the translucent panel are the same colour — turning the blur off
    * changes the depth, never the palette. */
   --glass-veil: rgb(255 255 255 / 62%);
-  /* Orca's `bg-background/96` — the light half of the same declaration whose
-   * dark half is `rgba(23,23,23,0.96)`. */
   --glass-veil-raised: rgb(255 255 255 / 96%);
   --glass-blur: blur(40px);
   /* `border-black/14`. Ink rather than white here for the obvious reason: on

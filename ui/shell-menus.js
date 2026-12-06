@@ -378,9 +378,8 @@ dismissable(
     closeTabCreate(named ? `dismiss@${named}` : "dismiss");
   },
   ".tab-new",
-  // ＋ 곁 몇 px의 빗나간 재누름은 바깥이 아니다 (여섯 번째 실종, 일지의
-  // `dismiss@div#tabstrip.tabstrip`). 드래그 가드와 같은 슬하(GRIP_MISS_SLOP)를
-  // dismiss 판정에도 준다 — 판은 서 있고, 그 클릭은 아무것도 아니게 된다.
+  // The pane's strip is not a window drag surface, but a near miss beside its
+  // ＋ still isn't an outside click. Keep the palette open on that press.
   (event) => {
     const strip = event?.target instanceof Element && event.target.id === "tabstrip"
       ? event.target
