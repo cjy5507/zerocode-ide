@@ -291,18 +291,17 @@ pub(crate) use settings::{
     set_computer_confirm, set_computer_generator_road, set_computer_input_policy,
     set_computer_live_reflex, set_computer_share_required, set_confirm_close_pinned,
     set_conversation_timeline_view, set_ctrl_tab_order_mode, set_default_task_source,
-    set_diff_side_by_side, set_emulator_real_phone, set_harness_settings, set_hidden_shortcuts,
-    set_hidden_task_sources, set_hide_agent_scratch_workspaces, set_hide_automation_workspaces,
+    set_diff_side_by_side, set_emulator_real_phone, set_harness_settings,
+    set_hide_agent_scratch_workspaces, set_hide_automation_workspaces,
     set_hide_default_branch_workspaces, set_hide_detached_head_workspaces,
     set_hide_sleeping_workspaces, set_keep_default_branch_awake, set_keybinding,
-    set_new_chat_engine, set_panel_width, set_panel_widths, set_shortcut_visibility,
-    set_sidebar_view, set_skip_close_terminal_with_running_process_confirm,
-    set_skip_delete_automation_confirm, set_skip_delete_worktree_confirm,
-    set_source_control_view_mode, set_status_bar_usage_mode, set_task_source_visibility,
-    set_terminal_command, set_usage_analytics_enabled, set_usage_percentage_display,
-    set_vault_session_limit, set_workspace_board_column_width, set_worktree_card_property,
-    sleep_terminal_tab, stage_layouts, standing_pane_worktrees, terminal_command,
-    write_primary_selection,
+    set_new_chat_engine, set_panel_width, set_shortcut_visibility, set_sidebar_view,
+    set_skip_close_terminal_with_running_process_confirm, set_skip_delete_automation_confirm,
+    set_skip_delete_worktree_confirm, set_source_control_view_mode, set_status_bar_usage_mode,
+    set_task_source_visibility, set_terminal_command, set_usage_analytics_enabled,
+    set_usage_percentage_display, set_vault_session_limit, set_workspace_board_column_width,
+    set_worktree_card_property, sleep_terminal_tab, stage_layouts, standing_pane_worktrees,
+    terminal_command, write_primary_selection,
 };
 
 pub(crate) use session::{
@@ -337,8 +336,7 @@ pub(crate) use library::{
 };
 pub(crate) use skills::{
     computer_use_skill_report, install_bundled_skill, list_skills, orchestration_report,
-    reveal_skill, skill_bundle_parse, skill_detail, skill_install_plan, skill_reveal, skills_list,
-    skills_rescan,
+    skill_detail, skill_install_plan, skill_reveal, skills_list, skills_rescan,
 };
 
 pub(crate) use session::{crash_bundle, crash_open_log, set_crash_watchdog};

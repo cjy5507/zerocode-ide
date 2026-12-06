@@ -4376,20 +4376,6 @@ svg.wt-agent-dot {
   color: var(--ink-mist);
 }
 
-
-/* What a folded project is not showing: a report, not a destination. */
-.wt-hidden {
-  width: 100%;
-  min-height: 28px;
-  padding-inline: var(--nav-inset);
-  border: 0;
-  background: none;
-  color: var(--ink-mist);
-  font-size: var(--text-2xs);
-  font-weight: 400;
-  text-align: left;
-}
-
 /* The spec that becomes a worktree. Monospace because it is usually pasted
  * from a terminal or an issue, and both keep their shape here. */
 .wt-spec {
@@ -6109,7 +6095,6 @@ svg.wt-agent-dot {
   min-width: 0;
   align-items: center;
   gap: 10px;
-  min-width: 0;
   color: var(--ink-chalk);
 }
 
@@ -6945,15 +6930,6 @@ svg.wt-agent-dot {
   z-index: 31;
 }
 
-/* One grid owns the tracks so every row's columns line up — no per-row
- * min-height or padding fudging. */
-.ledger-grid {
-  display: grid;
-  grid-template-columns: var(--rail-width) auto minmax(0, 1fr) auto auto;
-  align-items: center;
-  column-gap: var(--space-2);
-}
-
 /* These ARE peers — every session in the list is the same kind of thing — so
  * this is where the ledger's hairline belongs, and the only place in the
  * panel that still draws one per row. */
@@ -6970,7 +6946,6 @@ svg.wt-agent-dot {
   align-items: center;
   min-height: var(--row-height);
   font-size: var(--text-2xs);
-  line-height: 1;
   padding: var(--space-1) 0;
   border-bottom: var(--rule-width) solid var(--edge-rule);
   line-height: var(--leading-ui);
@@ -7974,7 +7949,7 @@ svg.wt-agent-dot {
   width: 22px;
   height: 22px;
   border: 0;
-  border-radius: var(--corner-soft, 6px);
+  border-radius: 6px;
   background: transparent;
   color: var(--ink-mist);
   cursor: pointer;
@@ -31562,7 +31537,7 @@ progress:indeterminate::-webkit-progress-bar {
   object-fit: contain;
   border: var(--rule-width) solid var(--edge-rule);
   border-radius: var(--radius-edge);
-  background: var(--ground-recess, transparent);
+  background: transparent;
 }
 
 .auto-run-shot figcaption,
@@ -32221,7 +32196,6 @@ select {
    * `padding` shorthand out-specifies this one (a class beats a tag), and it
    * has to reserve the same width rather than a second guess at it. */
   --select-room: calc(var(--space-1) + 16px + var(--space-1));
-  appearance: none;
   background-image: var(--chevron-down);
   background-repeat: no-repeat;
   background-position: right var(--space-1) center;
@@ -32681,17 +32655,6 @@ select {
   padding: 0 var(--space-4);
   font-size: var(--text-2xs);
   line-height: var(--leading-body);
-  color: var(--ink-mist);
-}
-
-/* The fold that hides dormant sessions. It is a row like the worktrees above
- * it, so the tree reads as one list rather than a list and an appendix. */
-.dormant-twist {
-  width: 100%;
-  border: 0;
-  background: none;
-  text-align: left;
-  font: inherit;
   color: var(--ink-mist);
 }
 
@@ -38097,10 +38060,10 @@ input[type="search"]::-webkit-search-cancel-button {
 }
 
 .agent-graph-edge.is-dependency {
-  stroke: var(--accent-core, var(--signal-ready));
+  stroke: var(--signal-ready);
   stroke-dasharray: 7 3;
   marker-end: url(#agent-graph-arrow);
-  color: var(--accent-core, var(--signal-ready));
+  color: var(--signal-ready);
 }
 
 .agent-graph-overlay-label {
@@ -38357,7 +38320,7 @@ input[type="search"]::-webkit-search-cancel-button {
     color-mix(in srgb, var(--workspace-board-amber) 60%, var(--workspace-board-rose)) 80%, var(--ink-chalk));
   --agent-orbit-unread: var(--signal-you);
   /* 의존의 관은 카드 그림의 의존 선과 같은 잉크다 — 한 관계를 두 색으로 말하지 않게. */
-  --agent-orbit-dependency: var(--accent-core, var(--signal-ready));
+  --agent-orbit-dependency: var(--signal-ready);
   --agent-orbit-spark: var(--ink-chalk);
   --agent-orbit-select: var(--ink-chalk);
   /* 바닥·판·로봇의 무채와 빛. 바닥은 판의 우물 색이다. */
@@ -45770,7 +45733,7 @@ button.board-build-failure-part:focus-visible {
 }
 
 .agent-inspector-breadcrumb .agent-inspector-lineage {
-  color: var(--accent-ink, var(--ink-chalk));
+  color: var(--ink-chalk);
 }
 
 .agent-inspector-body {
@@ -46239,7 +46202,7 @@ button.board-build-failure-part:focus-visible {
     background: var(--workbench-ambient-crown), var(--surface-deck);
     box-shadow: var(--shadow-node-raised);
     transform: translateX(101%);
-    transition: transform var(--motion-panel, var(--motion-dialog)) var(--ease-standard);
+    transition: transform var(--motion-dialog) var(--ease-standard);
   }
 
   .file-view.is-inspector-open .agent-inspector {
@@ -54170,7 +54133,7 @@ h4.knowledge-inspector-head::after {
 
 .knowledge-inspector-row:hover,
 .knowledge-inspector-row:focus-visible {
-  color: var(--accent-ink, var(--ink-chalk));
+  color: var(--ink-chalk);
   text-decoration: underline;
   outline: none;
 }

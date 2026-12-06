@@ -16,7 +16,7 @@ const SOURCE = join(ROOT, "ui");
 const DIST = join(SOURCE, "dist");
 
 // Production web assets, and only production web assets. Keep this list
-// explicit: copying ui/ recursively also ships browser fixtures, prototypes,
+// explicit: copying ui/ recursively also ships browser fixtures,
 // build scripts and local filesystem debris inside the desktop binary.
 const FILES = Object.freeze([
   "favicon.ico",

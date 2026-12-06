@@ -14244,13 +14244,6 @@ mod tests {
             "the section label is off the rail or off Orca's measured h-8:\n{title}"
         );
 
-        // The report at the end of a folded repository is a row as well.
-        let hidden = block_after_css(styles, ".wt-hidden {");
-        assert!(
-            hidden.contains("padding-inline: var(--nav-inset)"),
-            "the folded-repository report hangs off the rail:\n{hidden}"
-        );
-
         for (selector, level) in [
             (".proj-children {", "workspaces under a repository"),
             (".wt-children:not(:empty) {", "agents under a workspace"),

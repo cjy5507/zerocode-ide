@@ -47,19 +47,6 @@ pub(crate) async fn skill_install_plan(
     .await
     .map_err(|e| e.to_string())?
 }
-// Off the main thread like its neighbours: its context reads the settings
-// repository, the recent projects and the accounts store (t-67102).
-#[tauri::command(async)]
-pub(crate) fn skill_bundle_parse(
-    state: State<'_, AppState>,
-    output: String,
-) -> Result<zerocode_core::skill::BundleListing, String> {
-    let _crumb = crate::crumbs::Command::enter("skill_bundle_parse");
-    Ok(skills_runtime::parse_bundle(
-        Context::from_state(&state)?,
-        &output,
-    ))
-}
 #[tauri::command(async)]
 pub(crate) fn skill_reveal(state: State<'_, AppState>, path: String) -> Result<(), String> {
     skills_runtime::reveal_skill(Context::from_state(&state)?, path)
@@ -101,8 +88,4 @@ pub(crate) async fn install_bundled_skill(
     tauri::async_runtime::spawn_blocking(move || skills_runtime::install_bundled(context, name))
         .await
         .map_err(|e| e.to_string())?
-}
-#[tauri::command(async)]
-pub(crate) fn reveal_skill(state: State<'_, AppState>, path: String) -> Result<(), String> {
-    skills_runtime::reveal_skill(Context::from_state(&state)?, path)
 }
