@@ -15,7 +15,7 @@ const PREVIEW_LINE_LIMIT: usize = 3;
 
 /// The key that pulls the last queued message back into the composer — the
 /// preview's hint and the `?` card both name it.
-pub const EDIT_BINDING: &str = "⌥ + ↑";
+pub use super::keymap::KEY_EDIT_QUEUED as EDIT_BINDING;
 
 /// Inputs which have not become committed user turns yet.
 #[derive(Debug)]
