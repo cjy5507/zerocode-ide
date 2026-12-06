@@ -15,10 +15,9 @@ description: >-
 
 You are drawing part of a macOS control room whose one job is answering
 **"지금 누가 나를 필요로 하는가?"** without the user rolling their eyes.
-Every rule below serves that sentence; the full argument lives in
-`docs/design/direction.md`, and most rules are enforced by tests in
-`crates/zerocode-shell/src/main.rs` — when a rule names its gate, breaking
-the rule breaks the build, so read the gate before negotiating with it.
+Every rule below serves that sentence. Tests in
+`crates/zerocode-shell/tests/source_contracts/main.rs` enforce most rules.
+When a rule names a test, read the test before changing the rule.
 
 **Where values live.** `ui/tokens.css` is the machine-readable original —
 never restate a hex, a shadow, or a duration anywhere else, this file
@@ -47,8 +46,8 @@ creation surfaces. Hosted artifacts follow `artifact-design`.
 ## The connected workbench
 
 The same brief extends that expression to the knowledge graph, the task board
-(and its relation graph) and the workspace board — four maps of one bench
-(`docs/design/direction.md` §2-b). The rules that keep it one system:
+(and its relation graph) and the workspace board — four maps of one bench.
+The rules that keep it one system:
 
 - **A purpose hue names a view.** `--workbench-hue-knowledge`,
   `--workbench-hue-tasks`, `--workbench-hue-workspaces` and
@@ -137,9 +136,8 @@ The same brief extends that expression to the knowledge graph, the task board
 - `node ui/tests/window.mjs` exercises the drawn window; add your surface's
   contract there the way neighboring tests do — measured assertions on
   computed style, not screenshots.
-- The visual checklist (dark/light, five lane states, permission modal,
-  320px-wide, 320px-tall and split-pane reflow, reduced motion) is in
-  `docs/design/direction.md` §5.
+- Visual checklist: dark/light, five lane states, permission modal,
+  320px-wide, 320px-tall and split-pane reflow, reduced motion.
 
 ## What this direction refuses
 

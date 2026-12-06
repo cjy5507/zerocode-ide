@@ -63,12 +63,8 @@ Each line is the short form of a paragraph below or in a reference file.
    `--spec-file`, `--question-file`, `--resolution-file`, `--reason-file`,
    `--why-file`),
    written with a quoted heredoc. No backtick, `$(…)` or `$VAR` inside an inline
-   double-quoted text: the shell runs it before the verb sees a word. A file
-   argument works only on a v1.1.102 or newer window (`--why-file` only on one
-   newer than v1.1.112); an older window takes `--prompt-file` and `--body-file`
-   as unknown arguments and quietly makes an empty worker or an empty letter. To
-   check, look for `--prompt-file` (or the flag you need) in the `everyVerb`
-   line of `zerocode-orc help`. A retry (the same `--retry-request`)
+   double-quoted text: the shell runs it before the verb sees a word.
+   A retry (the same `--retry-request`)
    reads the file again, so do not delete the file before the answer has come.
 2. **Every verb that changes anything needs `--retry-request <name>`**, the
    same name on a retry and a new one for a new request.

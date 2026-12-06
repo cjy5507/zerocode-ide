@@ -65,6 +65,18 @@ of results), put `wait-for --app <app> --ocr --text <those words>` between the
 presses and send the whole path as one batch: it stops at the first step that
 fails and says which, and only then do you look again.
 
+**Opening an app takes no pointer.** Batch the phone's search
+(`press-key --key cmd+3`), a `wait`, and one `press-key` per letter of the app's
+name. Name the mirroring app in each key step. Keys go by position, so on a
+Korean keyboard `weather` comes out in Hangul and 날씨 is `s k f shift+t l`.
+End the batch there and look with `observe --app <app> --ocr --settle`.
+
+**Use `press-key --key Return` only when the top hit's label is exactly the
+app's name.** A top hit can be a settings switch, and Return would flip it.
+`wait-for` also reads the words you typed, so it cannot confirm the top hit.
+`cmd+1` goes back towards the home screen. Read the screen before pressing it
+a second time. Presses by words inside an app still need `--foreground`.
+
 Text for a mirrored iPhone (`type-text --app "iPhone Mirroring"`) goes as the
 keys of the phone's own keyboard, in the background: the phone takes key
 positions, not characters. Korean, English, digits and the US punctuation keys
