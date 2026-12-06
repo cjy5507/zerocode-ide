@@ -487,9 +487,10 @@ pub(crate) fn is_deferred_tool(name: &str) -> bool {
 /// sentence of its own after the deferred line, not one more name at the end
 /// of it: named there, last of some sixty, three real-model runs never called
 /// it (t-146919 `v2-rest/real-run/`). Only such a session is sent it.
-pub const ADVISOR_HOOK: &str = "The person set an advisor model: before committing to a non-trivial design, \
-     when stuck after an approach fails, or before finalizing risky/multi-file changes, \
-     run CapabilityInvoke({name:\"Advisor\",input:{}}) — a stronger model reads this whole conversation and advises. \
+pub const ADVISOR_HOOK: &str = "The person set an advisor model: before committing to a non-trivial or unfamiliar design, \
+     touching hidden state transitions, finalizing risky/multi-file changes, or when stuck after an approach fails, \
+     run CapabilityInvoke({name:\"Advisor\",input:{}}) — a stronger model reads this whole conversation and advises on \
+     non-breaking UX/DX/AX tradeoffs and proven patterns. \
      Skip it for simple lookups, status checks, or single-command verifications.";
 
 /// Whether a session's prompt names `Advisor` in its deferred-tool line —
