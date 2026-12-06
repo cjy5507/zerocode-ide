@@ -70,7 +70,7 @@ Every model uses the same observation rule. A successful managed-tab
 The backend issues it only if owner, mode, and revision still match at read
 completion. JSON carries the root key. Plain output ends with a backend
 `workspaceRevision: <u64>` line outside the page's untrusted-content fence.
-A managed-tab mutation (`click`, `type`, `fill`, `scroll`, `goto`, `close`,
+A managed-tab mutation (`click`, `type`, `press`, `fill`, `upload`, `scroll`, `goto`, `close`,
 `find`) sent without `--workspace-revision` uses the revision of your own
 last look at that tab, never another agent's. Before your first look it is
 refused `workspace_observation_required`; once the tab moved past your look
