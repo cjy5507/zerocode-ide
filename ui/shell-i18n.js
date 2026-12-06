@@ -41,6 +41,8 @@ const THEMES = [
 
 const CATALOG = {
   ko: {
+    "inbox.autoRead": "자동 읽음",
+    "inbox.readAll": "모두 읽음",
     "inbox.emptyFiltered": "현재 분류에 편지가 없습니다.",
     "inbox.readError": "받은 편지함을 읽지 못했습니다.",
     "inbox.retry": "다시 시도",

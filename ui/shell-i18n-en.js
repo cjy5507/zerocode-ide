@@ -4184,6 +4184,8 @@ registerI18nCatalog("en", {
     "inbox.tab.blocked": "Blocked",
     "inbox.tab.notice": "Notices",
     "inbox.unreadOnly": "Unread only",
+    "inbox.autoRead": "Auto-read",
+    "inbox.readAll": "Mark all read",
     "inbox.list.label": "Letters",
     "inbox.fact.project": "Project",
     "inbox.fact.task": "Task",

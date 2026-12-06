@@ -3929,6 +3929,8 @@ registerI18nCatalog("ja", {
     "inbox.tab.blocked": "停止中",
     "inbox.tab.notice": "通知",
     "inbox.unreadOnly": "未読のみ",
+    "inbox.autoRead": "自動既読",
+    "inbox.readAll": "すべて既読",
     "inbox.list.label": "手紙の一覧",
     "inbox.fact.project": "プロジェクト",
     "inbox.fact.task": "タスク",

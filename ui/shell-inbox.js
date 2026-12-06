@@ -60,6 +60,7 @@ const INBOX_NONE = Object.freeze({ items: [], counts: { all: 0, question: 0, han
 /* Where the letters the person opened are kept, so a restart does not light every dot
  * again. Per-viewer convenience only: the page is right without it. */
 const INBOX_READ_KEY = "zerocode.inbox.read";
+const INBOX_AUTO_READ_KEY = "zerocode.inbox.autoRead";
 const INBOX_READ_MAX = 500;
 
 let inboxSnapshot = INBOX_NONE;
@@ -68,8 +69,8 @@ let inboxReadFailed = false;
 let inboxRefreshTimer = 0;
 /* The number of the newest `board_inbox` ask: an answer to an older ask is not drawn (nav-195 review #3). */
 let inboxAskSeq = 0;
-/* What the person chose: the tab, the switch and the letter shown. Kept across repaints. */
-const inboxChoice = { tab: "all", unreadOnly: false, selected: null, oldNotices: false };
+/* What the person chose: the tab, the switches and the letter shown. Kept across repaints. */
+const inboxChoice = { tab: "all", unreadOnly: false, autoRead: loadInboxAutoRead(), selected: null, oldNotices: false };
 /* The letters opened (`id`s) — unread is the absence of the id. */
 const inboxRead = new Set();
 /* Written answers and reasons to close without one (per letter), and pressed passes and acks
@@ -105,6 +106,22 @@ function saveInboxRead() {
     localStorage.setItem(INBOX_READ_KEY, JSON.stringify([...inboxRead].slice(-INBOX_READ_MAX)));
   } catch {
     // Same as above: the page does not depend on remembering.
+  }
+}
+
+function loadInboxAutoRead() {
+  try {
+    return localStorage.getItem(INBOX_AUTO_READ_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function saveInboxAutoRead() {
+  try {
+    localStorage.setItem(INBOX_AUTO_READ_KEY, String(inboxChoice.autoRead));
+  } catch {
+    // The switch still works for this window.
   }
 }
 
@@ -242,6 +259,8 @@ function inboxNode(tag, className, ...children) {
 const INBOX_LABELS = Object.freeze({
   all: { key: "inbox.tab.all", word: "전체" },
   unreadOnly: { key: "inbox.unreadOnly", word: "안 읽음만" },
+  autoRead: { key: "inbox.autoRead", word: "자동 읽음" },
+  readAll: { key: "inbox.readAll", word: "모두 읽음" },
   title: { key: "inbox.title", word: "받은 편지함" },
   project: { key: "inbox.fact.project", word: "프로젝트" },
   task: { key: "inbox.fact.task", word: "과업" },
@@ -306,14 +325,28 @@ function buildInboxView() {
   unreadSwitch.dataset.i18nAria = "inbox.unreadOnly";
   unread.append(unreadSwitch, inboxWord(INBOX_LABELS.unreadOnly));
 
+  const autoRead = inboxNode("label", "inbox-auto-read");
+  const autoReadSwitch = inboxNode("button", "auto-row-toggle inbox-auto-read-switch");
+  autoReadSwitch.type = "button";
+  autoReadSwitch.setAttribute("role", "switch");
+  autoReadSwitch.setAttribute("aria-label", t(INBOX_LABELS.autoRead.key, INBOX_LABELS.autoRead.word));
+  autoReadSwitch.dataset.i18nAria = INBOX_LABELS.autoRead.key;
+  autoRead.dataset.personOnly = "";
+  autoRead.append(autoReadSwitch, inboxWord(INBOX_LABELS.autoRead));
+
+  const readAll = inboxWord(INBOX_LABELS.readAll, "button", "btn inbox-read-all");
+  readAll.type = "button";
+  readAll.dataset.personOnly = "";
+
   const head = inboxNode("header", "inbox-head",
     inboxWord(INBOX_LABELS.title, "h1", "inbox-title"),
-    inboxNode("div", "inbox-tools", tabsGroup, unread));
+    inboxNode("div", "inbox-tools", tabsGroup, unread, autoRead, readAll));
 
   const list = inboxNode("ol", "inbox-list");
   // A row opens its letter, and a read leaves the ledger's ack (`ackInboxBatch`): an agent pressing in the
   // window must not read for the person, so the rows carry the mark the desk's whole panel carries (t-74825).
   list.dataset.personOnly = "";
+  list.tabIndex = -1;
   list.setAttribute("role", "listbox");
   list.setAttribute("aria-label", t("inbox.list.label", "편지 목록"));
   list.dataset.i18nAria = "inbox.list.label";
@@ -372,6 +405,17 @@ function wireInboxView(host) {
     inboxChoice.unreadOnly = !inboxChoice.unreadOnly;
     paintInboxViews();
   });
+  host.querySelector(".inbox-auto-read-switch").addEventListener("click", () => {
+    inboxChoice.autoRead = !inboxChoice.autoRead;
+    saveInboxAutoRead();
+    if (inboxChoice.autoRead) markInboxRead(inboxSelectedItem());
+    paintInboxViews();
+  });
+  host.querySelector(".inbox-read-all").addEventListener("click", () => {
+    for (const item of inboxVisibleItems().shown) inboxRead.add(item.id);
+    saveInboxRead();
+    paintInboxViews();
+  });
   const list = host.querySelector(".inbox-list");
   list.addEventListener("click", (event) => {
     if (event.target.closest('[data-inbox-act="retry"]')) {
@@ -395,9 +439,14 @@ function wireInboxView(host) {
   // Arrow keys walk the list; Enter and Space on a row are its click.
   list.addEventListener("keydown", (event) => {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const step = event.key === "ArrowDown" ? 1 : -1;
+    if (inboxChoice.autoRead) {
+      if (moveInboxSelection(host, step)) event.preventDefault();
+      return;
+    }
     const rows = [...list.querySelectorAll(".inbox-row")];
     const at = rows.indexOf(document.activeElement);
-    const next = rows[at + (event.key === "ArrowDown" ? 1 : -1)];
+    const next = rows[at + step];
     if (!next) return;
     event.preventDefault();
     next.focus();
@@ -433,7 +482,7 @@ function wireInboxView(host) {
   preview.addEventListener("click", (event) => {
     const button = event.target.closest("[data-inbox-act]");
     if (!button) return;
-    const { shown } = inboxVisibleItems();
+    const { shown } = inboxVisibleItems(Date.now(), inboxChoice.autoRead);
     const item = inboxSelectedItem(shown);
     if (!item) return;
     const act = button.dataset.inboxAct;
@@ -447,21 +496,20 @@ function wireInboxView(host) {
     } else if (act === "open-pane") openInboxPane(item);
     else if (act === "open-board") openBoard();
   });
-  /* j/k move the selection without reading. Enter on the focused row clicks its button,
-   * and e presses the selected letter's 「확인」. */
+  /* j/k preview a letter; Enter clicks the focused row and e presses the selected letter's 「확인」. */
   host.addEventListener("keydown", (event) => {
     if (event.target.closest("input, textarea") || event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.isComposing) return;
     if (event.key === "j" || event.key === "k") {
-      const step = event.key === "j" ? 1 : -1;
-      const { shown } = inboxVisibleItems();
-      const at = shown.findIndex((one) => one.id === inboxChoice.selected);
-      const next = at < 0 ? (step === 1 ? shown[0] : shown.at(-1)) : shown[at + step];
-      if (!next) return;
-      event.preventDefault();
-      inboxChoice.selected = next.id;
-      paintInboxViews();
-      inboxRows.get(host)?.get(next.id)?.firstElementChild.focus();
+      if (moveInboxSelection(host, event.key === "j" ? 1 : -1)) event.preventDefault();
+      return;
+    }
+    if (event.key === "Enter" && !event.target.closest("button, a")) {
+      const item = inboxSelectedItem();
+      if (item) {
+        event.preventDefault();
+        openInboxItem(item);
+      }
       return;
     }
     if (event.key === "e") {
@@ -474,9 +522,25 @@ function wireInboxView(host) {
   });
 }
 
+function moveInboxSelection(host, step) {
+  const { shown } = inboxVisibleItems(Date.now(), inboxChoice.autoRead);
+  if (shown.length === 0) return false;
+  const at = shown.findIndex((item) => item.id === inboxChoice.selected);
+  const next = at < 0 ? (step === 1 ? shown[0] : shown.at(-1)) : (shown[at + step] ?? shown[at]);
+  if (!next) return false;
+  if (inboxChoice.selected !== next.id) {
+    inboxChoice.selected = next.id;
+    paintInboxViews();
+  }
+  const held = inboxRows.get(host)?.get(next.id);
+  const row = held?.matches?.(".inbox-row") ? held : held?.querySelector?.(".inbox-row");
+  (row?.isConnected ? row : host.querySelector(".inbox-list")).focus();
+  return true;
+}
+
 /* ---- what a letter says ---- */
 
-function inboxSelectedItem(shown = inboxVisibleItems().shown) {
+function inboxSelectedItem(shown = inboxVisibleItems(Date.now(), inboxChoice.autoRead).shown) {
   return shown.find((item) => item.id === inboxChoice.selected) ?? null;
 }
 
@@ -547,14 +611,20 @@ function inboxUnread(item) {
   return !inboxRead.has(item.id);
 }
 
+function markInboxRead(item) {
+  if (!item || !inboxUnread(item)) return;
+  inboxRead.add(item.id);
+  saveInboxRead();
+}
+
 /* ---- the paint ---- */
 
-function inboxVisibleItems(now = Date.now()) {
+function inboxVisibleItems(now = Date.now(), keepPreview = false) {
   const shown = [];
   let foldedCount = 0;
   for (const item of inboxSnapshot.items) {
     if (inboxChoice.tab !== "all" && item.tab !== inboxChoice.tab) continue;
-    if (inboxChoice.unreadOnly && !inboxUnread(item)) continue;
+    if (inboxChoice.unreadOnly && !inboxUnread(item) && !(keepPreview && item.id === inboxChoice.selected)) continue;
     if (!inboxChoice.oldNotices && item.tab === "notice" && item.at_ms > 0 && now - item.at_ms > INBOX_NOTICE_OLD_MS) {
       foldedCount += 1;
     } else {
@@ -583,7 +653,7 @@ function inboxOrderItems(items) {
 
 /* The letter after the selected one in the order the list walks — where 「다음 편지」 and a
  * sent answer land the person. */
-function inboxNextItem(shown = inboxVisibleItems().shown) {
+function inboxNextItem(shown = inboxVisibleItems(Date.now(), inboxChoice.autoRead).shown) {
   const at = shown.findIndex((one) => one.id === inboxChoice.selected);
   return at === -1 ? null : shown[at + 1] ?? null;
 }
@@ -690,11 +760,16 @@ function paintInboxView(view) {
     writeTextContent(button.querySelector(".inbox-tab-count"), String(counts[tab] ?? 0));
   }
   writeAttribute(view.querySelector(".inbox-unread-switch"), "aria-checked", String(inboxChoice.unreadOnly));
+  writeAttribute(view.querySelector(".inbox-auto-read-switch"), "aria-checked", String(inboxChoice.autoRead));
 
-  const { shown, foldedCount } = inboxVisibleItems(now);
-  const selectedAt = shown.findIndex((item) => item.id === inboxChoice.selected);
+  const { shown: previews, foldedCount } = inboxVisibleItems(now, inboxChoice.autoRead);
+  const selectedAt = previews.findIndex((item) => item.id === inboxChoice.selected);
   const at = selectedAt < 0 ? 0 : selectedAt;
-  inboxChoice.selected = shown[at]?.id ?? null;
+  inboxChoice.selected = previews[at]?.id ?? null;
+  if (inboxChoice.autoRead) markInboxRead(previews[at]);
+  // Keep the current preview when its row leaves the unread list, so paint never reads the next letter.
+  const shown = inboxChoice.autoRead && inboxChoice.unreadOnly ? previews.filter(inboxUnread) : previews;
+  writeDisabled(view.querySelector(".inbox-read-all"), !shown.some(inboxUnread));
   const list = view.querySelector(".inbox-list");
   const nodes = [];
   const usedChrome = new Set();
@@ -768,7 +843,7 @@ function paintInboxView(view) {
   if (held) for (const id of held.keys()) if (!standing.has(id)) held.delete(id);
   const chrome = inboxChrome.get(view);
   if (chrome) for (const key of chrome.keys()) if (!usedChrome.has(key)) chrome.delete(key);
-  paintInboxPreview(view, shown, at, now);
+  paintInboxPreview(view, previews, at, now);
 }
 
 function inboxPressed(key) {
@@ -903,8 +978,7 @@ function paintInboxPreview(view, shown, at, now) {
 function openInboxItem(item) {
   inboxChoice.selected = item.id;
   if (inboxUnread(item)) {
-    inboxRead.add(item.id);
-    saveInboxRead();
+    markInboxRead(item);
     if (item.what === "pane_finished") {
       void invoke("clear_finish_mark", { pane: item.pane.pane }).catch(() => false).then(() => refreshInbox());
     }

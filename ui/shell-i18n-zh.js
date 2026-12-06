@@ -3929,6 +3929,8 @@ registerI18nCatalog("zh", {
     "inbox.tab.blocked": "卡住",
     "inbox.tab.notice": "通知",
     "inbox.unreadOnly": "仅未读",
+    "inbox.autoRead": "自动已读",
+    "inbox.readAll": "全部已读",
     "inbox.list.label": "信件列表",
     "inbox.fact.project": "项目",
     "inbox.fact.task": "任务",

@@ -23516,7 +23516,7 @@ mod tests {
     }
 
     /// The words the inbox page asks the catalog for.
-    const INBOX_KEYS: [&str; 53] = [
+    const INBOX_KEYS: [&str; 55] = [
         "inbox.title",
         "inbox.tabs.label",
         "inbox.tab.all",
@@ -23525,6 +23525,8 @@ mod tests {
         "inbox.tab.blocked",
         "inbox.tab.notice",
         "inbox.unreadOnly",
+        "inbox.autoRead",
+        "inbox.readAll",
         "inbox.list.label",
         "inbox.fact.project",
         "inbox.fact.task",

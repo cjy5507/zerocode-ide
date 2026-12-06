@@ -2908,6 +2908,7 @@
   --chat-dot-halo: 3px;
   --chat-gutter: 30px;
   --chat-row-pad: 8px;
+  --chat-rail-x: 12px;
   --chat-rail-dot-x: 9px;
   --chat-rail-dot-y: 7px;
   /* Round, as T3 Code's and the Claude app's send are (2026-11-08); the
@@ -2992,6 +2993,7 @@
    * is (`stickyHeader`); the row no longer sticks (t-81786 P3-17), so the
    * names say whose row it is. */
   --chat-person-pad-top: 14px;
+  --chat-person-pad-bottom: 12px;
   --chat-status-h: 1.85em;
   --chat-status-in: 300ms;
   /* A step is one line (t-15682): a 30px row whose state dot stands centred in
@@ -3065,6 +3067,7 @@
   --chat-step-size: max(var(--text-xs), calc(var(--chat-prose-size) - 1px));
   --chat-step-size-narrow: max(var(--text-xs), calc(var(--chat-read-size-narrow) - 1px));
   --chat-copy-size: 20px;
+  --chat-copy-pad: 2px;
   --chat-composer-pad-y: 10px;
   --chat-composer-pad-x: 14px;
   --chat-composer-max-h: 200px;

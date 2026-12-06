@@ -3929,6 +3929,8 @@ registerI18nCatalog("es", {
     "inbox.tab.blocked": "Bloqueado",
     "inbox.tab.notice": "Avisos",
     "inbox.unreadOnly": "Solo sin leer",
+    "inbox.autoRead": "Lectura automática",
+    "inbox.readAll": "Marcar todo como leído",
     "inbox.list.label": "Cartas",
     "inbox.fact.project": "Proyecto",
     "inbox.fact.task": "Tarea",

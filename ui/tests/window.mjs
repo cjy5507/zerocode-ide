@@ -42896,6 +42896,7 @@ const booted = await popoutPage.evaluate(() => {
     tabs: document.querySelectorAll("#tabstrip .tab").length,
     // The chrome is folded, including the button that would open this window.
     titlebar: hidden(".titlebar"),
+    tabstrip: hidden("#tabstrip"),
     threads: hidden(".threads"),
     files: hidden(".files"),
     statusbar: hidden(".statusbar"),
@@ -42914,6 +42915,7 @@ ok(
     booted.badge === 0 &&
     booted.tabs === 0 &&
     booted.titlebar &&
+    booted.tabstrip &&
     booted.threads &&
     booted.files &&
     booted.statusbar &&

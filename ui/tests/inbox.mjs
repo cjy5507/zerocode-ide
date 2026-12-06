@@ -868,5 +868,107 @@ export async function testInbox(browser, origin, standBackend, ok) {
     return { away, back: activeTabId };
   });
   ok("the status bar's 「답할 일」 opens the inbox from wherever the window stood", owedDoor.away !== "inbox" && owedDoor.back === "inbox", JSON.stringify(owedDoor));
+
+  const readFixture = (suffix) => {
+    const now = Date.now();
+    const { items, counts } = inboxFixture(now);
+    const notice = items.find((one) => one.id === "run-a/m-n1");
+    items.push({ ...notice, id: "run-a/m-old", at_ms: now - 2 * 86_400_000 });
+    return {
+      items: items.map((one) => ({ ...one, id: `${one.id}-${suffix}` })),
+      counts: { ...counts, all: counts.all + 1, notice: counts.notice + 1 },
+    };
+  };
+  await page.reload();
+  await page.waitForFunction(() => typeof BOUND !== "undefined" && BOUND.size > 0);
+  await setSnapshot(readFixture("bulk"));
+  const readAll = await page.evaluate(() => {
+    document.getElementById("nav-inbox").click();
+    const view = document.querySelector(".inbox-view:not([hidden])");
+    const tab = (name) => view.querySelector(`.inbox-tab[data-inbox-tab="${name}"]`).click();
+    const rows = () => [...view.querySelectorAll(".inbox-row")];
+    window.__INBOX__.calls.length = 0;
+    tab("notice");
+    const button = view.querySelector(".inbox-read-all");
+    const before = !button.disabled && rows().some((row) => row.dataset.unread === "true");
+    button.click();
+    const after = rows().map((row) => row.dataset.unread);
+    const disabled = button.disabled;
+    view.querySelector(".inbox-fold-btn").click();
+    const folded = rows().find((row) => row.dataset.id === "run-a/m-old-bulk")?.dataset.unread;
+    tab("question");
+    return { before, after, disabled, folded, otherTab: rows().every((row) => row.dataset.unread === "true"),
+      acks: window.__INBOX__.calls.filter((call) => call.name === "desk_ack").length };
+  });
+  ok("Mark all read marks visible rows locally and then disables itself",
+    readAll.before && readAll.after.length === 3 && readAll.after.every((state) => state === "false") && readAll.disabled && readAll.acks === 0,
+    JSON.stringify(readAll));
+  ok("Mark all read skips folded notices and other tabs", readAll.folded === "true" && readAll.otherTab, JSON.stringify(readAll));
+
+  await setSnapshot(readFixture("auto"));
+  const autoRead = await page.evaluate(() => {
+    const view = document.querySelector(".inbox-view:not([hidden])");
+    const tab = (name) => view.querySelector(`.inbox-tab[data-inbox-tab="${name}"]`).click();
+    const row = () => view.querySelector('.inbox-row[aria-selected="true"]');
+    const selection = () => [row()?.dataset.id, row()?.dataset.unread];
+    const key = (key) => row().dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    const toggle = view.querySelector(".inbox-auto-read-switch");
+    const unread = view.querySelector(".inbox-unread-switch");
+    window.__INBOX__.calls.length = 0;
+    tab("notice");
+    key("j");
+    const before = { checked: toggle.getAttribute("aria-checked"), row: selection() };
+    toggle.click();
+    const enabled = { checked: toggle.getAttribute("aria-checked"), row: selection() };
+    key("j");
+    const forward = selection();
+    key("k");
+    key("k");
+    const back = selection();
+    tab("question");
+    const initial = selection();
+    key("ArrowDown");
+    const arrow = selection();
+    unread.click();
+    paintInboxViews();
+    const filtered = { rows: [...view.querySelectorAll(".inbox-row")].map((row) => row.dataset.unread),
+      preview: view.querySelector(".inbox-detail").checkVisibility() };
+    return { before, enabled, forward, back, initial, arrow, filtered,
+      saved: localStorage.getItem("zerocode.inbox.autoRead"),
+      acks: window.__INBOX__.calls.filter((call) => call.name === "desk_ack").length };
+  });
+  ok("Auto-read starts off and enabling it immediately reads the current preview",
+    autoRead.before.checked === "false" && autoRead.before.row.join() === "run-a/m-n3-auto,true"
+      && autoRead.enabled.checked === "true" && autoRead.enabled.row.join() === "run-a/m-n3-auto,false", JSON.stringify(autoRead));
+  ok("Auto-read marks rows previewed with j and k without acknowledging their batch",
+    autoRead.forward.join() === "landing:run-a:2-auto,false" && autoRead.back.join() === "run-a/m-n1-auto,false"
+      && autoRead.acks === 0, JSON.stringify(autoRead));
+  ok("Auto-read marks the initial preview and the next arrow selection",
+    autoRead.initial.join() === "run-b/m-q3-auto,false" && autoRead.arrow.join() === "run-a/m-q2-auto,false", JSON.stringify(autoRead));
+  ok("Auto-read keeps the preview without reading the rest of the unread list",
+    autoRead.filtered.preview && autoRead.filtered.rows.join() === "true", JSON.stringify(autoRead));
+
+  await page.reload();
+  await page.waitForFunction(() => typeof BOUND !== "undefined" && BOUND.size > 0);
+  await setSnapshot(readFixture("auto"));
+  const reloaded = await page.evaluate(async () => {
+    document.getElementById("nav-inbox").click();
+    const view = document.querySelector(".inbox-view:not([hidden])");
+    const toggle = view.querySelector(".inbox-auto-read-switch");
+    const button = view.querySelector(".inbox-read-all");
+    const checked = toggle.getAttribute("aria-checked");
+    toggle.click();
+    await setLocale("es", { refresh: false, persist: false });
+    view.style.width = "320px";
+    const tools = view.querySelector(".inbox-tools");
+    const bounds = tools.getBoundingClientRect();
+    const fits = [...tools.children].every((child) => child.getBoundingClientRect().right <= bounds.right);
+    return { checked, off: localStorage.getItem("zerocode.inbox.autoRead"), fits,
+      label: toggle.getAttribute("aria-label"), text: button.textContent };
+  });
+  ok("Auto-read survives a reload and saves the off state",
+    autoRead.saved === "true" && reloaded.checked === "true" && reloaded.off === "false", JSON.stringify(reloaded));
+  ok("the Spanish Inbox controls fit a 320 px view",
+    reloaded.fits && reloaded.label === "Lectura automática" && reloaded.text === "Marcar todo como leído", JSON.stringify(reloaded));
   await page.close();
 }
