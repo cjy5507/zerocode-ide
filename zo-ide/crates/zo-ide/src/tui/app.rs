@@ -1415,12 +1415,10 @@ fn turn_outcome_line(
             };
             (glyphs.tool_failed, style, super::strings::TURN_STOPPED_IN)
         }
-        TurnEndKind::Completed if failed > 0 => (
-            super::strings::TOOL_FAILED,
-            Style::new().fg(super::palette::TOOL_FAIL).bold(),
-            super::strings::TURN_ENDED_IN,
-        ),
-        TurnEndKind::Completed if not_run > 0 || interrupted > 0 => (
+        // A turn that ran to its end is not a failed turn: `✗` stays with
+        // the one that ended with an error, and a step left failed says so
+        // in its own red `· 1 failed` below (t-159215).
+        TurnEndKind::Completed if failed > 0 || not_run > 0 || interrupted > 0 => (
             glyphs.tool_failed,
             Style::new().fg(super::palette::NOTICE_WARN).bold(),
             super::strings::TURN_ENDED_IN,
