@@ -118,7 +118,7 @@ vault's one-page map, current with the week's topics and connections, and
 create it if it is missing.
 
 The deterministic half of this list is a table, not a reading: in a ZeroCode
-checkout `just vault-lint` (the `zerocode vault-lint` command) prints index
+repository checkout, `just vault-lint` prints index
 gaps, links to missing pages, orphans, pages without `source`/`ingested_at`,
 prose links no relation key declares, and raw items nothing ingested, over the
 vault `ZEROCODE_SECOND_BRAIN` names, and exits non-zero while a finding
@@ -126,8 +126,8 @@ stands. It also counts pages whose `type` names none of the six kinds — a
 reading, not a finding: `zerocode vault-types` prints the kind it would give
 each (a dry run), and `--write` adds the key as the first frontmatter line,
 keeps any `type` someone wrote, never touches `raw/`, and leaves one line
-in `wiki/log.md`. The window's vault health card paints the same table. Start the
-review from it when it is available; the prose half — contradictions to
+in `wiki/log.md`. Outside a checkout, start the review from the window's vault
+health card. It shows the same table. The prose half — contradictions to
 weigh, pages to merge, what to read next — is yours.
 
 When the ZeroCode window has the weekly review switched on, this section runs
