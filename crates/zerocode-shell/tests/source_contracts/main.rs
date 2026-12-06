@@ -23486,12 +23486,19 @@ mod tests {
         );
 
         let i18n = crate::support::I18N_CATALOGS;
-        for key in INBOX_KEYS {
-            assert_eq!(
-                i18n.matches(&format!("\"{key}\"")).count(),
-                4,
-                "{key} must be in en/ja/zh/es"
-            );
+        for (locale, catalog) in [
+            ("en", include_str!("../../../../ui/shell-i18n-en.js")),
+            ("ja", include_str!("../../../../ui/shell-i18n-ja.js")),
+            ("zh", include_str!("../../../../ui/shell-i18n-zh.js")),
+            ("es", include_str!("../../../../ui/shell-i18n-es.js")),
+        ] {
+            for key in INBOX_KEYS {
+                assert_eq!(
+                    catalog.matches(&format!("\"{key}\"")).count(),
+                    1,
+                    "{key} must be in {locale} exactly once"
+                );
+            }
         }
         assert_eq!(
             i18n.matches("\"waiting.").count(),
@@ -23513,7 +23520,7 @@ mod tests {
     }
 
     /// The words the inbox page asks the catalog for.
-    const INBOX_KEYS: [&str; 46] = [
+    const INBOX_KEYS: [&str; 53] = [
         "inbox.title",
         "inbox.tabs.label",
         "inbox.tab.all",
@@ -23529,7 +23536,6 @@ mod tests {
         "inbox.reply.label",
         "inbox.reply.placeholder",
         "inbox.pick",
-        "inbox.sum",
         "inbox.landing",
         "inbox.pane.blocked",
         "inbox.pane.question",
@@ -23538,12 +23544,20 @@ mod tests {
         "inbox.read",
         "inbox.empty",
         "inbox.emptyUnread",
+        "inbox.emptyFiltered",
+        "inbox.readError",
+        "inbox.retry",
         "inbox.confirm",
         "inbox.openPane",
         "inbox.openBoard",
         "inbox.note.question",
         "inbox.note.handoff",
+        "inbox.note.handoffWithdrawn",
         "inbox.note.blocked",
+        "inbox.ackAll",
+        "inbox.notices.older",
+        "inbox.position",
+        "inbox.next",
         "inbox.close.label",
         "inbox.close.placeholder",
         "inbox.close.send",
@@ -23639,8 +23653,8 @@ mod tests {
     /// Rust's single reading (`board_inbox` → `orchestration::inbox::project_inbox`,
     /// counted by `inbox_of`),
     /// and the page draws the numbers it is given. It does not ask the desk or
-    /// the panes a second time, and it does not count its own rows into a tab,
-    /// the sidebar or the summary line. Answers, passes and acks leave by the
+    /// the panes a second time, and it does not count its own rows into a tab
+    /// or the sidebar. Answers, passes and acks leave by the
     /// ledger's own doors, and a stopped pane is only ever opened — the page
     /// holds no door to allow or deny.
     #[test]
@@ -23682,10 +23696,8 @@ mod tests {
         );
         let view = block_after(&code, "function paintInboxView(");
         assert!(
-            view.contains("counts[tab]")
-                && view.contains("counts.waiting")
-                && view.contains("counts.notice"),
-            "the tabs and the summary are no longer drawn from `counts`:\n{view}"
+            view.contains("counts[tab]"),
+            "the tabs are no longer drawn from `counts`:\n{view}"
         );
         assert!(
             !view.contains("items.length") && !view.contains(".items.filter("),

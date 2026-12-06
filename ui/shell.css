@@ -30505,7 +30505,7 @@ progress:indeterminate::-webkit-progress-bar {
   min-width: 0;
   height: 100%;
   padding: var(--space-5);
-  overflow: auto;
+  overflow: hidden;
   color: var(--ink-chalk);
   background: var(--surface-deck);
   word-break: keep-all;
@@ -30524,19 +30524,10 @@ progress:indeterminate::-webkit-progress-bar {
   gap: var(--space-3) var(--space-4);
 }
 
-.inbox-heading {
-  min-width: 0;
-}
-
 .inbox-title {
+  min-width: 0;
   margin: 0;
   font: var(--type-heading-24);
-}
-
-.inbox-sum {
-  margin: var(--space-1) 0 0;
-  color: var(--ink-mist);
-  font: var(--type-copy-13);
 }
 
 .inbox-tools {
@@ -30569,14 +30560,15 @@ progress:indeterminate::-webkit-progress-bar {
   display: grid;
   flex: 1;
   grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: var(--space-4);
-  min-height: calc(var(--space-6) * 6);
+  min-height: 0;
 }
 
 .inbox-list,
 .inbox-preview {
   min-width: 0;
-  min-height: calc(var(--space-6) * 5);
+  min-height: 0;
   overflow-y: auto;
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-border);
@@ -30680,7 +30672,7 @@ progress:indeterminate::-webkit-progress-bar {
   white-space: nowrap;
 }
 
-.inbox-kind {
+.inbox-pv-kind > .inbox-kind {
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -30697,15 +30689,12 @@ progress:indeterminate::-webkit-progress-bar {
   height: var(--text-xs);
 }
 
-[data-kind="question"] > .inbox-row-body .inbox-kind,
-[data-kind="handoff"] > .inbox-row-body .inbox-kind,
 .inbox-kind[data-kind="question"],
 .inbox-kind[data-kind="handoff"] {
   background: var(--signal-you-ground);
   color: var(--signal-you);
 }
 
-[data-kind="blocked"] > .inbox-row-body .inbox-kind,
 .inbox-kind[data-kind="blocked"] {
   background: color-mix(in srgb, var(--signal-wait) 12%, transparent);
   color: var(--signal-wait-ink);
@@ -30719,7 +30708,16 @@ progress:indeterminate::-webkit-progress-bar {
   text-align: center;
 }
 
-.inbox-detail {
+.inbox-empty-message {
+  margin: 0;
+}
+
+.inbox-empty-message + .btn {
+  margin-top: var(--space-2);
+}
+
+.inbox-detail,
+.inbox-detail-reading {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
@@ -30820,10 +30818,6 @@ progress:indeterminate::-webkit-progress-bar {
   letter-spacing: 0.04em;
 }
 
-.inbox-group-count {
-  font-variant-numeric: tabular-nums;
-}
-
 .inbox-ackall {
   margin-left: auto;
   padding: 0 var(--space-2);
@@ -30859,14 +30853,6 @@ progress:indeterminate::-webkit-progress-bar {
   background: var(--row-hover);
 }
 
-/* The keys the page answers, at the bottom of the list. */
-.inbox-keys {
-  padding: var(--space-2) var(--space-3);
-  border-top: var(--rule-width) solid var(--edge-rule);
-  color: var(--ink-glyph);
-  font: var(--type-label-12);
-}
-
 /* An empty kind's tab keeps its place but loses a shade. */
 .inbox-tab[data-empty="true"] {
   color: var(--ink-glyph);
@@ -30883,35 +30869,36 @@ progress:indeterminate::-webkit-progress-bar {
   font-variant-numeric: tabular-nums;
 }
 
-/* The letter after this one — where 「답 보내기」 leaves the person. */
-.inbox-next {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-md);
-  background: var(--surface-well);
-  box-shadow: var(--shadow-border);
+.inbox-actions [data-inbox-act="next"] {
+  border-color: transparent;
   color: var(--ink-mist);
-  font: var(--type-label-12);
-}
-
-.inbox-next-words {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.inbox-next [data-inbox-act] {
-  flex: none;
 }
 
 @container inbox (max-width: 720px) {
   .inbox-body {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto auto;
+    grid-template-rows: minmax(0, 2fr) minmax(0, 3fr);
+  }
+
+  .inbox-preview {
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .inbox-detail {
+    display: grid;
+    grid-template-rows: minmax(0, 1fr) auto;
+    height: 100%;
+    gap: 0;
+  }
+
+  .inbox-detail-reading {
+    overflow-y: auto;
+    padding: var(--space-3);
+  }
+
+  .inbox-actions {
+    padding: var(--space-2) var(--space-3);
   }
 }
 

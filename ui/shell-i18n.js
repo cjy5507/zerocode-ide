@@ -41,6 +41,9 @@ const THEMES = [
 
 const CATALOG = {
   ko: {
+    "inbox.emptyFiltered": "현재 분류에 편지가 없습니다.",
+    "inbox.readError": "받은 편지함을 읽지 못했습니다.",
+    "inbox.retry": "다시 시도",
     "board.graph.scopeCopy": "누가 시작했고, 어떤 결과를 기다리는지 확인하세요.",
     "board.graph.gestureHint": "카드와 연결선을 눌러보세요",
     "board.orbit.view": "관계 보기",

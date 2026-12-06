@@ -64,6 +64,7 @@ const INBOX_READ_MAX = 500;
 
 let inboxSnapshot = INBOX_NONE;
 let inboxSaid = "";
+let inboxReadFailed = false;
 let inboxRefreshTimer = 0;
 /* The number of the newest `board_inbox` ask: an answer to an older ask is not drawn (nav-195 review #3). */
 let inboxAskSeq = 0;
@@ -90,8 +91,7 @@ const inboxPresses = new Map();
 const inboxViewsWired = new WeakSet();
 /* A view's row nodes by letter id: kept and re-ordered, never rebuilt. */
 const inboxRows = new WeakMap();
-/* A view's chrome nodes (kind group heads, the old-notices fold, the key line) by their own
- * key: same keeping rule as the letter rows. */
+/* A view's group heads, fold and empty state, kept by key like the letter rows. */
 const inboxChrome = new WeakMap();
 
 try {
@@ -143,14 +143,23 @@ async function refreshInbox() {
     scheduleInbox();
     return;
   }
-  const next = answer && Array.isArray(answer.items) && answer.counts
-    ? { ...answer, elsewhere: Array.isArray(answer.elsewhere) ? answer.elsewhere : [] }
-    : INBOX_NONE;
+  const failed = !Array.isArray(answer?.items) || !answer.counts;
+  const next = failed ? INBOX_NONE
+    : { ...answer, elsewhere: Array.isArray(answer.elsewhere) ? answer.elsewhere : [] };
   const said = JSON.stringify(next);
-  if (said === inboxSaid) return;
+  if (said === inboxSaid && failed === inboxReadFailed) return;
   inboxSaid = said;
+  inboxReadFailed = failed;
   inboxSnapshot = next;
-  const standing = new Set(next.items.map((item) => item.id));
+  // A failed read cannot tell us which drafts, read marks or retry names are obsolete.
+  if (!failed) pruneInboxMemory(next.items);
+  paintInboxBadge();
+  paintProjectWaiting(next.elsewhere);
+  paintInboxViews();
+}
+
+function pruneInboxMemory(items) {
+  const standing = new Set(items.map((item) => item.id));
   let moved = false;
   for (const id of inboxRead) {
     if (!standing.has(id)) {
@@ -161,16 +170,13 @@ async function refreshInbox() {
   for (const drafts of [inboxDrafts, inboxCloses]) {
     for (const id of drafts.keys()) if (!standing.has(id)) drafts.delete(id);
   }
-  const deliveries = new Set(next.items.map((item) => inboxBatchKey(item)).filter(Boolean));
+  const deliveries = new Set(items.map((item) => inboxBatchKey(item)).filter(Boolean));
   for (const key of inboxPresses.keys()) {
     if (key.startsWith("ack:") ? !deliveries.has(key.slice(4)) : !standing.has(key.slice(key.indexOf(":") + 1))) {
       inboxPresses.delete(key);
     }
   }
   if (moved) saveInboxRead();
-  paintInboxBadge();
-  paintProjectWaiting(next.elsewhere);
-  paintInboxViews();
 }
 
 listen("ledger:changed", () => scheduleInbox());
@@ -301,7 +307,7 @@ function buildInboxView() {
   unread.append(unreadSwitch, inboxWord(INBOX_LABELS.unreadOnly));
 
   const head = inboxNode("header", "inbox-head",
-    inboxNode("div", "inbox-heading", inboxWord(INBOX_LABELS.title, "h1", "inbox-title"), inboxNode("p", "inbox-sum")),
+    inboxWord(INBOX_LABELS.title, "h1", "inbox-title"),
     inboxNode("div", "inbox-tools", tabsGroup, unread));
 
   const list = inboxNode("ol", "inbox-list");
@@ -327,7 +333,7 @@ function buildInboxView() {
   const reply = inboxNode("div", "inbox-reply", field, inboxNode("p", "inbox-error"));
   const actions = inboxNode("div", "inbox-actions",
     inboxButton("reply", "btn btn--primary"), inboxButton("pass", "btn btn--primary"),
-    inboxButton("ack", "btn btn--primary"), inboxButton("open-pane"), inboxButton("open-board"));
+    inboxButton("ack", "btn btn--primary"), inboxButton("open-pane"), inboxButton("open-board"), inboxButton("next"));
   // A question nobody will answer closes without an answer, on one line of why (t-83281).
   const reason = inboxNode("input", "settings-input inbox-close-field");
   reason.type = "text";
@@ -343,9 +349,9 @@ function buildInboxView() {
   reply.dataset.personOnly = "";
   actions.dataset.personOnly = "";
   close.dataset.personOnly = "";
-  const next = inboxNode("div", "inbox-next", inboxNode("span", "inbox-next-words"), inboxButton("next"));
-  const detail = inboxNode("div", "inbox-detail", kind, inboxNode("h2", "inbox-pv-title"), facts,
-    inboxNode("p", "inbox-pv-body"), reply, actions, close, inboxNode("p", "inbox-note"), next);
+  const reading = inboxNode("div", "inbox-detail-reading", kind, inboxNode("h2", "inbox-pv-title"), facts,
+    inboxNode("p", "inbox-pv-body"), reply, close, inboxNode("p", "inbox-note"));
+  const detail = inboxNode("div", "inbox-detail", reading, actions);
   const preview = inboxNode("article", "inbox-preview", inboxWord(INBOX_LABELS.pick, "p", "inbox-empty"), detail);
   preview.setAttribute("aria-live", "polite");
 
@@ -368,19 +374,22 @@ function wireInboxView(host) {
   });
   const list = host.querySelector(".inbox-list");
   list.addEventListener("click", (event) => {
+    if (event.target.closest('[data-inbox-act="retry"]')) {
+      void refreshInbox();
+      return;
+    }
     if (event.target.closest("[data-inbox-fold]")) {
       inboxChoice.oldNotices = !inboxChoice.oldNotices;
       paintInboxViews();
       return;
     }
-    if (event.target.closest("[data-inbox-ackall]")) {
-      for (const item of inboxVisible()) {
-        if (inboxCanAck(item) && !inboxPressed(`ack:${inboxBatchKey(item)}`).done) void ackInboxBatch(item, true);
-      }
+    const ackAll = event.target.closest("[data-inbox-ackall]");
+    if (ackAll) {
+      for (const item of inboxBulkNotices(inboxVisibleItems().shown)) void ackInboxBatch(item, true);
       return;
     }
     const row = event.target.closest(".inbox-row");
-    const item = row && inboxSnapshot.items.find((one) => one.id === row.dataset.id);
+    const item = row && inboxVisibleItems().shown.find((one) => one.id === row.dataset.id);
     if (item) openInboxItem(item);
   });
   // Arrow keys walk the list; Enter and Space on a row are its click.
@@ -423,7 +432,9 @@ function wireInboxView(host) {
   });
   preview.addEventListener("click", (event) => {
     const button = event.target.closest("[data-inbox-act]");
-    const item = button && inboxSelectedItem();
+    if (!button) return;
+    const { shown } = inboxVisibleItems();
+    const item = inboxSelectedItem(shown);
     if (!item) return;
     const act = button.dataset.inboxAct;
     if (act === "reply") void sendInboxReply(item);
@@ -431,28 +442,26 @@ function wireInboxView(host) {
     else if (act === "pass") void passInboxHandoff(item);
     else if (act === "ack") void ackInboxBatch(item, true);
     else if (act === "next") {
-      const following = inboxNextItem();
+      const following = inboxNextItem(shown);
       if (following) openInboxItem(following);
-    }
-    else if (act === "open-pane") openInboxPane(item);
+    } else if (act === "open-pane") openInboxPane(item);
     else if (act === "open-board") openBoard();
   });
-  /* j/k walk the letters of the page (not only when the list holds focus), e presses the
-   * selected letter's 「확인」 the way its button would, and ⌘Enter in the answer field already
-   * sends. Typing into a field is never a walk. */
+  /* j/k move the selection without reading. Enter on the focused row clicks its button,
+   * and e presses the selected letter's 「확인」. */
   host.addEventListener("keydown", (event) => {
     if (event.target.closest("input, textarea") || event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.isComposing) return;
     if (event.key === "j" || event.key === "k") {
       const step = event.key === "j" ? 1 : -1;
-      const now = Date.now();
-      const items = inboxOrdered(inboxVisible()).filter((item) => inboxChoice.oldNotices
-        || item.tab !== "notice" || item.at_ms <= 0 || now - item.at_ms <= INBOX_NOTICE_OLD_MS);
-      const at = items.findIndex((one) => one.id === inboxChoice.selected);
-      const next = items[at + step] ?? items[at === -1 ? (step === 1 ? 0 : items.length - 1) : at];
-      if (!next || next.id === inboxChoice.selected) return;
+      const { shown } = inboxVisibleItems();
+      const at = shown.findIndex((one) => one.id === inboxChoice.selected);
+      const next = at < 0 ? (step === 1 ? shown[0] : shown.at(-1)) : shown[at + step];
+      if (!next) return;
       event.preventDefault();
-      openInboxItem(next);
+      inboxChoice.selected = next.id;
+      paintInboxViews();
+      inboxRows.get(host)?.get(next.id)?.firstElementChild.focus();
       return;
     }
     if (event.key === "e") {
@@ -467,8 +476,8 @@ function wireInboxView(host) {
 
 /* ---- what a letter says ---- */
 
-function inboxSelectedItem() {
-  return inboxSnapshot.items.find((item) => item.id === inboxChoice.selected) ?? null;
+function inboxSelectedItem(shown = inboxVisibleItems().shown) {
+  return shown.find((item) => item.id === inboxChoice.selected) ?? null;
 }
 
 /* The words written for a letter — an answer in `inboxDrafts`, a reason to close in `inboxCloses` —
@@ -540,18 +549,28 @@ function inboxUnread(item) {
 
 /* ---- the paint ---- */
 
-function inboxVisible() {
-  return inboxSnapshot.items.filter((item) =>
-    (inboxChoice.tab === "all" || item.tab === inboxChoice.tab) && (!inboxChoice.unreadOnly || inboxUnread(item)));
+function inboxVisibleItems(now = Date.now()) {
+  const shown = [];
+  let foldedCount = 0;
+  for (const item of inboxSnapshot.items) {
+    if (inboxChoice.tab !== "all" && item.tab !== inboxChoice.tab) continue;
+    if (inboxChoice.unreadOnly && !inboxUnread(item)) continue;
+    if (!inboxChoice.oldNotices && item.tab === "notice" && item.at_ms > 0 && now - item.at_ms > INBOX_NOTICE_OLD_MS) {
+      foldedCount += 1;
+    } else {
+      shown.push(item);
+    }
+  }
+  return { shown: inboxOrderItems(shown), foldedCount };
 }
 
 /* The order the list walks: `all` reads the kinds in INBOX_KIND_ORDER (what waits first,
  * notices last), and within a kind the questions stand longest-waiting first — 「지금 누가
  * 나를 얼마나 오래 기다리는가」 is the page's own sort. The sort is stable, so the desk's
  * order holds everywhere else. */
-function inboxOrdered(items) {
+function inboxOrderItems(items) {
   const all = inboxChoice.tab === "all";
-  return [...items].sort((a, b) => {
+  return items.sort((a, b) => {
     if (all) {
       const ka = INBOX_KIND_ORDER[a.tab] ?? 9;
       const kb = INBOX_KIND_ORDER[b.tab] ?? 9;
@@ -564,12 +583,9 @@ function inboxOrdered(items) {
 
 /* The letter after the selected one in the order the list walks — where 「다음 편지」 and a
  * sent answer land the person. */
-function inboxNextItem() {
-  const now = Date.now();
-  const items = inboxOrdered(inboxVisible()).filter((item) => inboxChoice.oldNotices
-    || item.tab !== "notice" || item.at_ms <= 0 || now - item.at_ms <= INBOX_NOTICE_OLD_MS);
-  const at = items.findIndex((one) => one.id === inboxChoice.selected);
-  return at === -1 ? null : items[at + 1] ?? null;
+function inboxNextItem(shown = inboxVisibleItems().shown) {
+  const at = shown.findIndex((one) => one.id === inboxChoice.selected);
+  return at === -1 ? null : shown[at + 1] ?? null;
 }
 
 /* Whether this letter's 「확인」 can run: a delivered letter of a batch, not a question, on a
@@ -578,8 +594,25 @@ function inboxCanAck(item) {
   return Boolean(item.letter) && item.what !== "question" && item.seat === true && !isPopout && inboxBatchKey(item) !== "";
 }
 
-/* A node of list chrome (a kind's group head, the old-notices fold, the key line) kept by
- * its own key, as the letter rows are kept by theirs. */
+/* An ack covers the whole delivery. Skip it if any letter is blocked, folded or filtered out. */
+function inboxBulkNotices(shown) {
+  const batches = new Map();
+  for (const item of shown) {
+    if (item.tab !== "notice" || !inboxCanAck(item)) continue;
+    const key = inboxBatchKey(item);
+    const batch = batches.get(key);
+    if (batch) batch.count += 1;
+    else batches.set(key, { item, count: 1 });
+  }
+  const eligible = [];
+  for (const [key, { item, count }] of batches) {
+    const ack = inboxPresses.get(`ack:${key}`);
+    if (count === item.letter.batch && !ack?.sending && !ack?.done) eligible.push(item);
+  }
+  return eligible;
+}
+
+/* Keep each list decoration by key, as the letter rows are kept by theirs. */
 function inboxChromeNode(view, key, make) {
   let held = inboxChrome.get(view);
   if (!held) {
@@ -602,7 +635,7 @@ function inboxRowNode(view, item) {
   }
   let li = held.get(item.id);
   if (!li) {
-    const kind = inboxNode("span", "inbox-kind", inboxGlyph(INBOX_KINDS[item.tab].icon), inboxNode("span", "inbox-kind-word"));
+    const kind = inboxNode("span", "inbox-kind sr", inboxGlyph(INBOX_KINDS[item.tab].icon), inboxNode("span", "inbox-kind-word"));
     const row = inboxNode("button", "inbox-row",
       inboxNode("span", "inbox-dot"),
       inboxNode("div", "inbox-row-body",
@@ -649,8 +682,6 @@ function paintInboxView(view) {
   const counts = inboxSnapshot.counts;
   const now = Date.now();
   const minute = Math.floor(now / 60_000);
-  writeTextContent(view.querySelector(".inbox-sum"),
-    t("inbox.sum", "지금 당신을 기다리는 일 {{count}}개 · 알림 {{notices}}개", { count: counts.waiting, notices: counts.notice }));
   for (const button of view.querySelectorAll(".inbox-tab")) {
     const tab = button.dataset.inboxTab;
     writeAttribute(button, "aria-pressed", String(tab === inboxChoice.tab));
@@ -660,36 +691,26 @@ function paintInboxView(view) {
   }
   writeAttribute(view.querySelector(".inbox-unread-switch"), "aria-checked", String(inboxChoice.unreadOnly));
 
-  const items = inboxOrdered(inboxVisible());
-  if (!items.some((item) => item.id === inboxChoice.selected)) inboxChoice.selected = items[0]?.id ?? null;
+  const { shown, foldedCount } = inboxVisibleItems(now);
+  const selectedAt = shown.findIndex((item) => item.id === inboxChoice.selected);
+  const at = selectedAt < 0 ? 0 : selectedAt;
+  inboxChoice.selected = shown[at]?.id ?? null;
   const list = view.querySelector(".inbox-list");
   const nodes = [];
   const usedChrome = new Set();
-  /* Letters of one kind stand under the kind's head; the head says the kind and how many
-   * stand there, and the notice head also holds 「모두 확인」 — the ledger's batch ack over
-   * every batch standing, the same command the letter's own 「확인」 sends. Notices past a
-   * day fold under one line (the desk's own fold) until the line is pressed. */
-  const folded = [];
-  const shown = [];
-  for (const item of items) {
-    if (item.tab === "notice" && item.at_ms > 0 && now - item.at_ms > INBOX_NOTICE_OLD_MS && !inboxChoice.oldNotices) folded.push(item);
-    else shown.push(item);
-  }
   let lastTab = null;
   for (const item of shown) {
     if (item.tab !== lastTab) {
       lastTab = item.tab;
       const kind = INBOX_KINDS[item.tab];
       const head = inboxChromeNode(view, `group:${item.tab}`, () => {
-        const li = inboxNode("li", "inbox-group", inboxNode("span", "inbox-group-word"), inboxNode("span", "inbox-group-count"));
+        const li = inboxNode("li", "inbox-group", inboxNode("span", "inbox-group-word"));
         li.setAttribute("role", "presentation");
         return li;
       });
       usedChrome.add(`group:${item.tab}`);
       head.dataset.kind = item.tab;
       writeTextContent(head.querySelector(".inbox-group-word"), t(kind.key, kind.word));
-      // The head's number is Rust's `counts` too — the page never recounts the rows it draws.
-      writeTextContent(head.querySelector(".inbox-group-count"), String(counts[item.tab] ?? 0));
       if (item.tab === "notice") {
         let ackAll = head.querySelector("[data-inbox-ackall]");
         if (!ackAll) {
@@ -698,9 +719,7 @@ function paintInboxView(view) {
           ackAll.dataset.inboxAckall = "";
           head.append(ackAll);
         }
-        const batches = new Set();
-        for (const one of items) if (one.tab === "notice" && inboxCanAck(one)) batches.add(inboxBatchKey(one));
-        writeHidden(ackAll, batches.size === 0);
+        writeHidden(ackAll, inboxBulkNotices(shown).length === 0);
         writeTextContent(ackAll, t("inbox.ackAll", "모두 확인"));
       }
       nodes.push(head);
@@ -709,7 +728,7 @@ function paintInboxView(view) {
     paintInboxRow(li, item, item.id === inboxChoice.selected, now, minute);
     nodes.push(li);
   }
-  if (folded.length > 0 && !inboxChoice.oldNotices) {
+  if (foldedCount > 0) {
     const fold = inboxChromeNode(view, "fold:notice", () => {
       const button = inboxNode("button", "inbox-fold-btn");
       button.type = "button";
@@ -720,24 +739,27 @@ function paintInboxView(view) {
     });
     usedChrome.add("fold:notice");
     const btn = fold.firstElementChild;
-    writeTextContent(btn, t("inbox.notices.older", "이전 알림 {{count}}개 — 펼치기", { count: folded.length }));
+    writeTextContent(btn, t("inbox.notices.older", "이전 알림 {{count}}개 — 펼치기", { count: foldedCount }));
     writeAttribute(btn, "aria-expanded", "false");
     nodes.push(fold);
   }
-  const keys = inboxChromeNode(view, "keys", () => {
-    const li = inboxNode("li", "inbox-keys");
-    li.setAttribute("role", "presentation");
-    li.dataset.i18n = "inbox.keys";
-    return li;
-  });
-  usedChrome.add("keys");
-  writeTextContent(keys, t("inbox.keys", "j/k 편지 오가기 · e 확인 · {{chord}} 답 보내기", { chord: chordLabel("mod+enter") }));
-  if (shown.length > 0) nodes.push(keys);
   if (nodes.length === 0) {
-    const none = inboxNode("li", "inbox-empty");
-    none.textContent = counts.all === 0
-      ? t("inbox.empty", "받은 편지함이 비었습니다 — 지금 당신을 기다리는 것이 없습니다.")
-      : t("inbox.emptyUnread", "안 읽은 편지가 없습니다.");
+    const none = inboxChromeNode(view, "empty", () => {
+      const message = inboxNode("p", "inbox-empty-message");
+      message.setAttribute("role", "status");
+      const li = inboxNode("li", "inbox-empty", message, inboxButton("retry"));
+      li.setAttribute("role", "presentation");
+      return li;
+    });
+    const words = inboxReadFailed ? t("inbox.readError", "받은 편지함을 읽지 못했습니다.")
+      : counts.all === 0 ? t("inbox.empty", "받은 편지함이 비었습니다 — 지금 당신을 기다리는 것이 없습니다.")
+      : inboxChoice.unreadOnly ? t("inbox.emptyUnread", "안 읽은 편지가 없습니다.")
+      : t("inbox.emptyFiltered", "현재 분류에 편지가 없습니다.");
+    writeTextContent(none.firstElementChild, words);
+    const retry = none.lastElementChild;
+    writeTextContent(retry, t("inbox.retry", "다시 시도"));
+    writeHidden(retry, !inboxReadFailed);
+    usedChrome.add("empty");
     nodes.push(none);
   }
   reconcileElementOrder(list, nodes);
@@ -746,19 +768,20 @@ function paintInboxView(view) {
   if (held) for (const id of held.keys()) if (!standing.has(id)) held.delete(id);
   const chrome = inboxChrome.get(view);
   if (chrome) for (const key of chrome.keys()) if (!usedChrome.has(key)) chrome.delete(key);
-  paintInboxPreview(view, inboxSelectedItem(), now);
+  paintInboxPreview(view, shown, at, now);
 }
 
 function inboxPressed(key) {
   return inboxPresses.get(key) ?? { sending: false, done: false, error: "", retry: null, said: "" };
 }
 
-function paintInboxPreview(view, item, now) {
+function paintInboxPreview(view, shown, at, now) {
+  const item = shown[at];
   const preview = view.querySelector(".inbox-preview");
   const detail = preview.querySelector(".inbox-detail");
-  writeHidden(preview.querySelector(".inbox-empty"), item !== null);
-  writeHidden(detail, item === null);
-  if (item === null) return;
+  writeHidden(preview.querySelector(".inbox-empty"), Boolean(item) || inboxReadFailed);
+  writeHidden(detail, !item);
+  if (!item) return;
   const kind = INBOX_KINDS[item.tab];
   const chip = detail.querySelector(".inbox-pv-kind .inbox-kind");
   if (!chip.firstElementChild) chip.append(inboxGlyph(kind.icon), inboxNode("span", "inbox-kind-word"));
@@ -768,13 +791,9 @@ function paintInboxPreview(view, item, now) {
   writeTextContent(detail.querySelector(".inbox-pv-kind .inbox-age"), item.at_ms > 0 ? inboxAge(item.at_ms, now) : "");
   const title = inboxTitle(item);
   writeTextContent(detail.querySelector(".inbox-pv-title"), title);
-  /* Where the letter stands in the order the list walks, and what follows it — 「답 보내기」
-   * lands on the next letter, so the one after is named before the send. */
-  const walked = inboxOrdered(inboxVisible());
-  const at = walked.findIndex((one) => one.id === item.id);
   const pos = detail.querySelector(".inbox-pos");
-  writeTextContent(pos, at !== -1 && walked.length > 1 ? t("inbox.position", "편지 {{at}}/{{total}}", { at: at + 1, total: walked.length }) : "");
-  writeHidden(pos, at === -1 || walked.length <= 1);
+  writeTextContent(pos, shown.length > 1 ? t("inbox.position", "편지 {{at}}/{{total}}", { at: at + 1, total: shown.length }) : "");
+  writeHidden(pos, shown.length <= 1);
   // A fact the letter does not carry (a pane has no task) takes no line.
   for (const [name, value] of [["project", item.project], ["task", inboxTaskName(item)], ["from", inboxFrom(item)]]) {
     const fact = detail.querySelector(`.inbox-fact-${name}`);
@@ -872,14 +891,9 @@ function paintInboxPreview(view, item, now) {
   writeTextContent(note, said);
   writeHidden(note, said === "");
 
-  const next = detail.querySelector(".inbox-next");
-  const following = inboxNextItem();
-  writeHidden(next, following === null);
-  if (following) {
-    writeTextContent(next.querySelector(".inbox-next-words"),
-      t("inbox.nextWords", "다음: {{title}}", { title: inboxTitle(following) }));
-    writeTextContent(next.querySelector("[data-inbox-act]"), t("inbox.next", "다음 편지 →"));
-  }
+  const next = act("next");
+  writeHidden(next, at + 1 >= shown.length);
+  writeTextContent(next, t("inbox.next", "다음 편지 →"));
 }
 
 /* ---- the hands ---- */
