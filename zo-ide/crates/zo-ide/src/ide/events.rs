@@ -482,17 +482,18 @@ impl EventsChannel {
     /// 프로세스가 끝날 때까지 자란다. 은퇴 프레임을 **먼저** 보내고 나서
     /// 턴 종료를 알린다 — 창이 모달을 내린 뒤에 턴이 끝난 것을 본다.
     pub fn end_turn(&self, turn_id: u64, outcome: TurnOutcome, error: Option<&str>) {
-        self.end_turn_leaving(turn_id, outcome, error, 0);
+        self.end_turn_leaving(turn_id, outcome, error, 0, 0);
     }
 
-    /// [`Self::end_turn`] for a turn that left `background` pieces of its own
-    /// work running (t-158340) — the frame says how many.
+    /// [`Self::end_turn`] for a turn that left `shells` and `helpers` of its
+    /// own running (t-158340) — the frame says how many in all.
     pub fn end_turn_leaving(
         &self,
         turn_id: u64,
         outcome: TurnOutcome,
         error: Option<&str>,
-        background: usize,
+        shells: usize,
+        helpers: usize,
     ) {
         for prompt_id in self.state.drain_prompts() {
             self.state
@@ -502,10 +503,22 @@ impl EventsChannel {
                 ));
         }
         self.state.end_turn();
+        self.state.told_shells(shells);
         self.state.publish_snapshot(
             FRAME_TURN,
-            &channel::wire::TurnFrame::ended(turn_id, outcome, error).leaving(background),
+            &channel::wire::TurnFrame::ended(turn_id, outcome, error).leaving(shells + helpers),
         );
+    }
+
+    /// Tell the window that fewer of the shells the last turn left running
+    /// still run (t-158340): one ended, or was stopped by hand, and no turn
+    /// came after it to say so. Asked on every idle wake, with the count as
+    /// it is; says nothing when none has ended.
+    pub fn shells_left(&self, running: usize) {
+        if self.state.fewer_shells(running) {
+            self.state
+                .publish(&channel::wire::BackgroundFrame::new(running));
+        }
     }
 
     /// 이 프롬프트에 IDE 가 답할 때까지 기다린다. 프롬프트가 은퇴하면
@@ -1478,6 +1491,40 @@ mod tests {
         );
         // 은퇴한 뒤에는 기다림이 매달리지 않고 곧장 끝난다.
         assert_eq!(events.answer(prompt_id).await, None);
+    }
+
+    /// A shell the last turn left running that ends, or is stopped by hand,
+    /// with no turn after it is told to the window (t-158340): the window
+    /// holds that turn's end until the last one is gone, and no turn frame
+    /// would ever say so. Only fewer is news, and a turn that left no shell
+    /// has none to tell of.
+    #[tokio::test]
+    async fn a_shell_that_ends_between_turns_is_told_to_the_window() {
+        let events = open_channel().await;
+        let mut frames = events.state.subscribe();
+        let mut told = || -> Vec<u64> {
+            let mut shells = Vec::new();
+            while let Ok(line) = frames.try_recv() {
+                let frame: serde_json::Value = serde_json::from_str(&line).expect("a frame");
+                if frame["type"] == "background" {
+                    shells.push(frame["shells"].as_u64().expect("a count"));
+                }
+            }
+            shells
+        };
+        let turn = events.begin_turn();
+        events.end_turn_leaving(turn, TurnOutcome::Completed, None, 2, 1);
+        events.shells_left(2);
+        assert_eq!(told(), Vec::<u64>::new());
+        events.shells_left(1);
+        events.shells_left(1);
+        events.shells_left(0);
+        events.shells_left(0);
+        assert_eq!(told(), vec![1, 0]);
+        let turn = events.begin_turn();
+        events.end_turn_leaving(turn, TurnOutcome::Failed, Some("boom"), 0, 1);
+        events.shells_left(0);
+        assert_eq!(told(), Vec::<u64>::new());
     }
 
     /// One TCP subscriber on the real channel, reading frames line by line.

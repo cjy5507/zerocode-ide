@@ -6779,6 +6779,12 @@ impl App {
                 self.ui.draw();
             }
             self.ui.show_runtime_notices();
+            // A shell the last turn left running that ended since, with no
+            // turn after it to say so: the window holds that turn's end for
+            // it (t-158340). The pulse wakes this loop a beat after it ends.
+            if let Some(channel) = crate::ide::events::channel() {
+                channel.shells_left(self.ui.background_shells.load());
+            }
             let next_wakeup = self.session().next_autonomy_wakeup();
             tokio::select! {
                 biased;
@@ -8651,14 +8657,15 @@ impl App {
         // What the turn leaves running, said on its end frame and its `Stop`:
         // a pane whose shell or helper still works is not at rest (t-158340).
         // The helpers are a scan of the session's folder, so only a turn
-        // somebody listens to pays for it.
-        let shells = ui.background_shells.load();
+        // somebody listens to pays for it. A turn that failed or was cut
+        // short leaves no shell to wait on: it ended for the person.
+        let shells = crate::session::turn_scaffold::shells_to_wait_on(cancelled, outcome.is_err(), ui.background_shells.load());
         let helpers = if ui.reporter.is_some() || turn_scaffold.ide.is_some() {
             crate::session::subagent_progress::background_tasks_for_session(&ui.registry, &session_id)
         } else {
             Vec::new()
         };
-        turn_scaffold.leaves_running(shells + helpers.len());
+        turn_scaffold.leaves_running(shells, helpers.len());
         turn_scaffold.finish(&outcome);
         // Keep the watcher's last owned snapshot for an Alt+A viewer that is
         // still open as the foreground turn ends. The next explicit open does

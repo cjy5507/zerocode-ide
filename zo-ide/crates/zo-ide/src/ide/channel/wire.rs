@@ -122,6 +122,8 @@ pub const FRAME_SESSION_STATUS: &str = "session_status";
 pub const FRAME_SUBAGENTS: &str = "subagents";
 /// Latest public capability snapshot.
 pub const FRAME_SESSION_CAPABILITIES: &str = "session_capabilities";
+/// Fewer of the shells the last turn left running still run (t-158340).
+pub const FRAME_BACKGROUND: &str = "background";
 /// 프롬프트가 은퇴했다는 프레임의 `type` — 패인이 먼저 답했을 때 IDE 모달을
 /// 내리라는 신호다. 하네스는 모르는 `type` 을 그대로 통과시키므로
 /// (`lib.rs` "Forward compatibility") 하네스 변경 없이 붙는다.
@@ -233,6 +235,29 @@ impl<'a> TurnFrame<'a> {
         Self {
             background: (background > 0).then_some(background),
             ..self
+        }
+    }
+}
+
+/// How many of the shells the last turn left running still run, told when
+/// fewer do than the window last heard (t-158340): one ended, or was stopped
+/// by hand, with no turn after it — which no turn frame would ever say, and
+/// the window holds that turn's end until the last of them is gone.
+#[derive(Debug, Clone, Serialize)]
+pub struct BackgroundFrame {
+    /// 언제나 [`FRAME_BACKGROUND`].
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    /// The shells still running.
+    pub shells: usize,
+}
+
+impl BackgroundFrame {
+    #[must_use]
+    pub fn new(shells: usize) -> Self {
+        Self {
+            kind: FRAME_BACKGROUND,
+            shells,
         }
     }
 }

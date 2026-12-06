@@ -73,9 +73,10 @@ pub(crate) struct TurnScaffold<'channel> {
     held_notice: Option<String>,
     /// Shares the runtime's receipt for the latest mid-turn window notice.
     notices: Option<runtime::WindowNotices>,
-    /// The background work the turn leaves running, for its end frame
+    /// The shells and helpers the turn leaves running, for its end frame
     /// ([`Self::leaves_running`], t-158340).
-    background: usize,
+    shells: usize,
+    helpers: usize,
 }
 
 /// `run_turn` 에 넘길 재료 한 벌. 한 턴에 한 번만 존재한다 — 소유로 넘겨야
@@ -137,7 +138,8 @@ impl TurnScaffold<'_> {
             }),
             held_notice: None,
             notices: session.runtime.try_runtime().map(runtime::ConversationRuntime::window_notices),
-            background: 0,
+            shells: 0,
+            helpers: 0,
         };
         (scaffold, block_rx)
     }
@@ -265,15 +267,23 @@ impl TurnScaffold<'_> {
             Ok(_) if self.cancelled() => (TurnOutcome::Cancelled, None),
             Ok(_) => (TurnOutcome::Completed, None),
         };
-        channel.end_turn_leaving(turn_id, result, error.as_deref(), self.background);
+        channel.end_turn_leaving(turn_id, result, error.as_deref(), self.shells, self.helpers);
     }
 
-    /// The turn leaves `background` pieces of its own work running — shells
-    /// and helpers. Told before [`Self::finish`], which puts it on the end
-    /// frame so the window does not draw the pane at rest (t-158340).
-    pub(crate) fn leaves_running(&mut self, background: usize) {
-        self.background = background;
+    /// The turn leaves `shells` and `helpers` of its own running. Told before
+    /// [`Self::finish`], which puts them on the end frame so the window does
+    /// not draw the pane at rest (t-158340).
+    pub(crate) fn leaves_running(&mut self, shells: usize, helpers: usize) {
+        self.shells = shells;
+        self.helpers = helpers;
     }
+}
+
+/// The shells a turn leaves the window to wait on (t-158340): those still
+/// running when it completed, none when it failed or was cut short — such a
+/// turn ended for the person, and its `Stop` must not hold the pane at work.
+pub(crate) fn shells_to_wait_on(cancelled: bool, failed: bool, running: usize) -> usize {
+    if cancelled || failed { 0 } else { running }
 }
 
 impl TurnLaunch {
@@ -422,7 +432,8 @@ mod tests {
             pump,
             launch: None,
             held_notice: None,
-            background: 0,
+            shells: 0,
+            helpers: 0,
         }
     }
 
@@ -498,12 +509,22 @@ mod tests {
 
     /// The background work a turn leaves is held for its end frame
     /// (t-158340), and a scaffold told nothing leaves nothing.
+    /// A turn that failed or was cut short leaves no shell for the window to
+    /// wait on (t-158340): its end and its `Stop` say none, so the pane is not
+    /// drawn back at work after the end was told.
+    #[test]
+    fn only_a_completed_turn_leaves_shells_to_wait_on() {
+        assert_eq!(super::shells_to_wait_on(false, false, 2), 2);
+        assert_eq!(super::shells_to_wait_on(true, false, 2), 0);
+        assert_eq!(super::shells_to_wait_on(false, true, 2), 0);
+    }
+
     #[tokio::test]
     async fn a_scaffold_carries_the_background_work_its_turn_leaves() {
         let mut scaffold = test_scaffold(None);
-        assert_eq!(scaffold.background, 0);
-        scaffold.leaves_running(3);
-        assert_eq!(scaffold.background, 3);
+        assert_eq!((scaffold.shells, scaffold.helpers), (0, 0));
+        scaffold.leaves_running(2, 1);
+        assert_eq!((scaffold.shells, scaffold.helpers), (2, 1));
         scaffold.finish(&Ok(()));
     }
 
