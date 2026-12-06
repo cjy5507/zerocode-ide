@@ -296,7 +296,13 @@ const COUNTRIES: &[(&str, &[&str])] = &[
 ];
 
 fn same(left: &str, right: &str) -> bool {
-    left.trim().to_lowercase() == right.trim().to_lowercase()
+    let left = left.trim();
+    let right = right.trim();
+    if left.is_ascii() && right.is_ascii() {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left.to_lowercase() == right.to_lowercase()
+    }
 }
 
 /// 저장된 나라 값(코드든 이름이든)의 같은 나라 표기들 — 두 글자 코드가 맨 앞,

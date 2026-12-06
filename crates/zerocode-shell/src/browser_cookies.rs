@@ -233,45 +233,70 @@ fn strip_hmac(decrypted: Vec<u8>) -> Vec<u8> {
     }
 }
 
-fn encryption_version(encrypted: &[u8]) -> Option<String> {
-    if encrypted.len() < 3 {
-        return None;
+fn encryption_version(encrypted: &[u8]) -> Option<[u8; 3]> {
+    let head: [u8; 3] = encrypted.get(..3)?.try_into().ok()?;
+    (head[0] == b'v' && head[1].is_ascii_digit() && head[2].is_ascii_digit()).then_some(head)
+}
+
+/// 키를 한 번만 확장해 두고 여러 쿠키 값을 복호화할 때 재사용하는 복호기.
+pub enum CookieDecryptor {
+    Gcm(Option<Box<aes_gcm::Aes256Gcm>>),
+    Cbc {
+        v10: [u8; DERIVED_KEY_LEN],
+        v11: Option<[u8; DERIVED_KEY_LEN]>,
+    },
+}
+
+impl CookieDecryptor {
+    #[must_use]
+    pub fn new(keys: &EncryptionKeys) -> Self {
+        use aes_gcm::KeyInit;
+        match keys {
+            EncryptionKeys::Gcm { key } => {
+                Self::Gcm(aes_gcm::Aes256Gcm::new_from_slice(key).ok().map(Box::new))
+            }
+            EncryptionKeys::Cbc { v10, v11 } => Self::Cbc {
+                v10: *v10,
+                v11: *v11,
+            },
+        }
     }
-    let head = &encrypted[..3];
-    if head[0] == b'v' && head[1].is_ascii_digit() && head[2].is_ascii_digit() {
-        Some(String::from_utf8_lossy(head).into_owned())
-    } else {
-        None
+
+    #[must_use]
+    pub fn decrypt(&self, encrypted: &[u8]) -> DecryptOutcome {
+        let Some(version) = encryption_version(encrypted) else {
+            return DecryptOutcome::Failed;
+        };
+        if &version == b"v20" {
+            return DecryptOutcome::AppBound;
+        }
+        let payload = &encrypted[3..];
+        if payload.is_empty() {
+            return DecryptOutcome::Failed;
+        }
+        match self {
+            Self::Gcm(Some(cipher)) => decrypt_gcm_with_cipher(payload, cipher),
+            Self::Gcm(None) => DecryptOutcome::Failed,
+            Self::Cbc { v10, v11 } => {
+                let key = match &version {
+                    b"v10" => Some(v10),
+                    b"v11" => v11.as_ref(),
+                    _ => None,
+                };
+                match key {
+                    Some(key) => decrypt_cbc(payload, key),
+                    None => DecryptOutcome::Failed,
+                }
+            }
+        }
     }
 }
 
 /// 한 값의 복호 (`decryptCookieValueRaw`, `:1173-1231`). 접두가 버전이
 /// 아니면 실패이고, 실패는 조용한 빈 문자열이 아니라 실패다.
+#[cfg(test)]
 pub fn decrypt_cookie_value(encrypted: &[u8], keys: &EncryptionKeys) -> DecryptOutcome {
-    let Some(version) = encryption_version(encrypted) else {
-        return DecryptOutcome::Failed;
-    };
-    if version == "v20" {
-        return DecryptOutcome::AppBound;
-    }
-    let payload = &encrypted[3..];
-    if payload.is_empty() {
-        return DecryptOutcome::Failed;
-    }
-    match keys {
-        EncryptionKeys::Gcm { key } => decrypt_gcm(payload, key),
-        EncryptionKeys::Cbc { v10, v11 } => {
-            let key = match version.as_str() {
-                "v10" => Some(v10),
-                "v11" => v11.as_ref(),
-                _ => None,
-            };
-            match key {
-                Some(key) => decrypt_cbc(payload, key),
-                None => DecryptOutcome::Failed,
-            }
-        }
-    }
+    CookieDecryptor::new(keys).decrypt(encrypted)
 }
 
 fn decrypt_cbc(ciphertext: &[u8], key: &[u8; DERIVED_KEY_LEN]) -> DecryptOutcome {
@@ -284,15 +309,11 @@ fn decrypt_cbc(ciphertext: &[u8], key: &[u8; DERIVED_KEY_LEN]) -> DecryptOutcome
     }
 }
 
-fn decrypt_gcm(payload: &[u8], key: &[u8; 32]) -> DecryptOutcome {
-    use aes_gcm::KeyInit;
+fn decrypt_gcm_with_cipher(payload: &[u8], cipher: &aes_gcm::Aes256Gcm) -> DecryptOutcome {
     use aes_gcm::aead::Aead;
     if payload.len() < GCM_NONCE_LEN + GCM_TAG_LEN {
         return DecryptOutcome::Failed;
     }
-    let Ok(cipher) = aes_gcm::Aes256Gcm::new_from_slice(key) else {
-        return DecryptOutcome::Failed;
-    };
     let Ok(nonce) = aes_gcm::Nonce::try_from(&payload[..GCM_NONCE_LEN]) else {
         return DecryptOutcome::Failed;
     };

@@ -13,6 +13,7 @@ pub(crate) use form::{automate_fields, automate_fill, eval_script};
 pub(crate) const BROWSER_CALLBACK_DEADLINE: Duration = Duration::from_secs(5);
 const BROWSER_CALLBACK_CAP: usize = 256_000;
 const BROWSER_READ_CAP: usize = 20_000;
+pub(crate) const BROWSER_READ_FULL_CAP: usize = 80_000;
 const BROWSER_DOM_CAP: usize = 20_000;
 pub(crate) const BROWSER_TITLE_CAP: usize = 500;
 const BROWSER_URL_CAP: usize = 2_000;
@@ -2569,12 +2570,8 @@ impl AdmittedPopup {
 
 #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
 pub(crate) fn chromium_guest_scripts() -> Vec<String> {
-    // BROWSER_CLOAK_JS strips Tauri globals injected only into Wry panes;
-    // CEF panes never carry Tauri's host scripts.
-    vec![
-        browser_guest_script(BROWSER_RING_JS),
-        browser_guest_script(BROWSER_MENU_JS),
-    ]
+    // BROWSER_CLOAK_JS is Wry-only; CEF handles context menus natively via BrowserContextMenuHandler.
+    vec![browser_guest_script(BROWSER_RING_JS)]
 }
 
 /// The gate `on_before_popup` asks. The address walks the same `browsable` every
@@ -4070,10 +4067,29 @@ pub(crate) async fn automate_read(
     label: &str,
     selector: Option<&str>,
 ) -> Result<BrowserReadReport, String> {
+    let pane = browser_pane_of(app, state, label)?;
+    read_pane_with_cap(&pane, selector, BROWSER_READ_CAP).await
+}
+
+pub(crate) async fn automate_read_with_cap(
+    app: &AppHandle,
+    state: &AppState,
+    label: &str,
+    selector: Option<&str>,
+    cap: usize,
+) -> Result<BrowserReadReport, String> {
+    let pane = browser_pane_of(app, state, label)?;
+    read_pane_with_cap(&pane, selector, cap).await
+}
+
+async fn read_pane_with_cap(
+    pane: &BrowserPane,
+    selector: Option<&str>,
+    cap: usize,
+) -> Result<BrowserReadReport, String> {
     if let Some(selector) = selector {
         checked_selector(selector)?;
     }
-    let pane = browser_pane_of(app, state, label)?;
     let script = automation_script(
         &serde_json::json!({ "selector": selector }),
         &format!(
@@ -4087,21 +4103,32 @@ const visibleText = typeof element.innerText === "string" ? element.innerText : 
 return zcEncode({{ ok: true, value: {{
   title: String(document.title || "").slice(0, {BROWSER_TITLE_CAP}),
   url: zcSafeUrl(location.href).slice(0, {BROWSER_URL_CAP}),
-  text: String(visibleText || "").slice(0, {BROWSER_READ_CAP}),
+  text: String(visibleText || "").slice(0, {cap}),
   dom: request.selector === null ? null : zcDom(element).slice(0, {BROWSER_DOM_CAP})
 }} }});
 "#
         ),
     );
-    let reply = page_json(&pane, script, BROWSER_CALLBACK_DEADLINE).await?;
-    parse_read_reply(reply)
+    let reply = page_json(pane, script, BROWSER_CALLBACK_DEADLINE).await?;
+    if cap == BROWSER_READ_CAP {
+        parse_read_reply(reply)
+    } else {
+        parse_read_reply_with_cap(reply, cap)
+    }
 }
 
 pub(crate) fn parse_read_reply(reply: serde_json::Value) -> Result<BrowserReadReport, String> {
-    parse_read_value(page_value(reply)?)
+    parse_read_value(page_value(reply)?, BROWSER_READ_CAP)
 }
 
-fn parse_read_value(value: serde_json::Value) -> Result<BrowserReadReport, String> {
+pub(crate) fn parse_read_reply_with_cap(
+    reply: serde_json::Value,
+    cap: usize,
+) -> Result<BrowserReadReport, String> {
+    parse_read_value(page_value(reply)?, cap)
+}
+
+fn parse_read_value(value: serde_json::Value, read_cap: usize) -> Result<BrowserReadReport, String> {
     let field = |name: &str, cap: usize| {
         value
             .get(name)
@@ -4116,7 +4143,7 @@ fn parse_read_value(value: serde_json::Value) -> Result<BrowserReadReport, Strin
     Ok(BrowserReadReport {
         title: field("title", BROWSER_TITLE_CAP),
         url: scrub_url_credentials(&field("url", BROWSER_URL_CAP)),
-        text: field("text", BROWSER_READ_CAP),
+        text: field("text", read_cap),
         dom,
     })
 }
@@ -5003,6 +5030,76 @@ pub(crate) async fn automate_marks(
         |pane| async move { read_look(&pane, label).await },
     )
     .await
+}
+
+/// Chromium(CEF) CDP `Accessibility.getFullAXTree`로 페이지 접근성 트리를
+/// 읽어 간결한 들여쓰기 텍스트로 반환한다 (`zerocode-browser marks <label> --ax`).
+#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+pub(crate) async fn automate_marks_ax(
+    app: &AppHandle,
+    state: &AppState,
+    label: &str,
+) -> Result<zerocode_core::agent_browser::AxTreeSummary, String> {
+    let held = take_held_settle(label);
+    let pane = browser_pane_of(app, state, label).map_err(|why| match held {
+        Some(_) => format!("{why} ({})", settle_unheard_fact()),
+        None => why,
+    })?;
+    let settle = match held {
+        Some(held) => Some(settle_after_press(&pane, &held.epoch, held.since).await),
+        None => None,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    pane.devtools_json(
+        "Accessibility.getFullAXTree",
+        serde_json::json!({}),
+        move |raw| {
+            let _ = tx.send(raw);
+        },
+    )
+    .map_err(|why| match &settle {
+        Some(settle) => format!("{why} ({})", settle_facts(settle)),
+        None => why,
+    })?;
+    let raw = tokio::time::timeout(BROWSER_CALLBACK_DEADLINE, rx)
+        .await
+        .map_err(|_| PAGE_TIMED_OUT.to_string())?
+        .map_err(|_| PAGE_GONE.to_string())
+        .map_err(|why| match &settle {
+            Some(settle) => format!("{why} ({})", settle_facts(settle)),
+            None => why,
+        })?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+        format!("Accessibility.getFullAXTree 응답을 읽지 못했습니다: {error}")
+    })?;
+    if let Some(error) = parsed.get("error") {
+        let message = error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Accessibility.getFullAXTree 호출에 실패했습니다");
+        return Err(message.to_string());
+    }
+    let nodes = parsed
+        .get("nodes")
+        .or_else(|| parsed.pointer("/result/nodes"))
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| parsed.as_array())
+        .ok_or_else(|| "Accessibility.getFullAXTree 결과에 nodes가 없습니다".to_string())?;
+    Ok(zerocode_core::agent_browser::format_ax_tree(
+        nodes,
+        zerocode_core::agent_browser::BROWSER_AX_TREE_CAP,
+    ))
+}
+
+#[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+pub(crate) async fn automate_marks_ax(
+    _app: &AppHandle,
+    _state: &AppState,
+    label: &str,
+) -> Result<zerocode_core::agent_browser::AxTreeSummary, String> {
+    Err(format!(
+        "Accessibility tree snapshot (`marks --ax`) requires the Chromium (CEF) browser engine; use `zerocode-browser marks {label}` or `zerocode-browser fields {label}` on this build"
+    ))
 }
 
 /// A look that first finishes the settle the pane's last press left for
@@ -5906,16 +6003,24 @@ pub(crate) async fn browser_menu_take(
 ) -> Result<Option<serde_json::Value>, String> {
     from_the_main_webview(&webview)?;
     let pane = browser_pane_of(&app, &state, &label)?;
-    let parsed = page_json(
-        &pane,
-        &browser_guest_script(
-            "(() => { const state = window.__GUEST_STATE__; const m = state?.menu; \
-             if (state) state.menu = null; return JSON.stringify(m || null); })()",
-        ),
-        BROWSER_CALLBACK_DEADLINE,
-    )
-    .await?;
-    Ok(if parsed.is_null() { None } else { Some(parsed) })
+    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    {
+        let _ = pane;
+        Ok(Some(serde_json::json!({ "nativePush": true })))
+    }
+    #[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+    {
+        let parsed = page_json(
+            &pane,
+            &browser_guest_script(
+                "(() => { const state = window.__GUEST_STATE__; const m = state?.menu; \
+                 if (state) state.menu = null; return JSON.stringify(m || null); })()",
+            ),
+            BROWSER_CALLBACK_DEADLINE,
+        )
+        .await?;
+        Ok(if parsed.is_null() { None } else { Some(parsed) })
+    }
 }
 
 #[tauri::command(async)]

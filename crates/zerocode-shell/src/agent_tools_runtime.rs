@@ -9418,6 +9418,27 @@ pub(super) fn door_refused(argv: &[String], error: &str) -> zerocode_hookd::Team
                 },
             })
         )),
+        None if answers_json(argv) => {
+            let (code, message) = error
+                .split_once(": ")
+                .filter(|(prefix, _)| {
+                    !prefix.is_empty()
+                        && prefix
+                            .bytes()
+                            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+                })
+                .unwrap_or(("browser_refused", error));
+            browser_refused(format!(
+                "{}\n",
+                json!({
+                    "ok": false,
+                    "error": {
+                        "code": code,
+                        "message": message,
+                    },
+                })
+            ))
+        }
         _ => browser_refused(format!("zerocode-browser: {error}\n")),
     }
 }
@@ -10012,12 +10033,21 @@ async fn dispatch_browser_command(
                 Ok(read) => read,
                 Err(why) => return browser_refused(format!("zerocode-browser: {why}\n")),
             };
-            let answered =
-                cmd::browser::automate_read(app, &state, &read.label, read.selector.as_deref())
-                    .await
-                    .inspect(|report| {
-                        computer_use::surface_execution::record_browser_read(&read.label, report);
-                    });
+            let answered = if read.full {
+                cmd::browser::automate_read_with_cap(
+                    app,
+                    &state,
+                    &read.label,
+                    read.selector.as_deref(),
+                    cmd::browser::BROWSER_READ_FULL_CAP,
+                )
+                .await
+            } else {
+                cmd::browser::automate_read(app, &state, &read.label, read.selector.as_deref()).await
+            }
+            .inspect(|report| {
+                computer_use::surface_execution::record_browser_read(&read.label, report);
+            });
             match answered {
                 Ok(report) => {
                     // A page read whole is the raw inbox's input (t-43992):
@@ -10246,8 +10276,25 @@ async fn dispatch_browser_command(
         ("marks", _) => {
             let command = match zerocode_core::agent_browser::parse_marks(argv) {
                 Ok(command) => command,
-                Err(why) => return browser_refused(format!("zerocode-browser: {why}\n")),
+                Err(why) => return door_refused(argv, &why),
             };
+            if command.ax {
+                return match cmd::browser::automate_marks_ax(app, &state, &command.label).await {
+                    Ok(ax) if command.json => browser_said(format!(
+                        "{}\n",
+                        json!({
+                            "ok": true,
+                            "label": command.label,
+                            "axTree": ax.text,
+                            "nodeCount": ax.node_count,
+                            "truncated": ax.truncated,
+                            zerocode_core::untrusted::JSON_FLAG: true,
+                        })
+                    )),
+                    Ok(ax) => page_said(&command.label, ax.text),
+                    Err(why) => door_refused(argv, &why),
+                };
+            }
             match cmd::browser::automate_marks(app, &state, &command.label).await {
                 // The labels are the page's own words. The legend is fenced
                 // like `read`; the `--json` answer carries the fence's flag
@@ -10257,7 +10304,7 @@ async fn dispatch_browser_command(
                     browser_said(format!("{}\n", cmd::browser::marks_json(&marks)))
                 }
                 Ok(marks) => page_said(&command.label, cmd::browser::marks_lines(&marks)),
-                Err(why) => browser_refused(format!("zerocode-browser: {why}\n")),
+                Err(why) => door_refused(argv, &why),
             }
         }
         // `fields <label> [--json]` reads every field a page draws; `fill
