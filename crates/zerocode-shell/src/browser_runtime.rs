@@ -943,7 +943,10 @@ pub(super) const GRAB_HARVEST_JS: &str = r##"(() => {
 /// the link under the pointer, the selection, the address. Installed on
 /// every main-document load rather than armed, because a right-click is
 /// not a mode the person turns on.
-#[cfg_attr(all(target_os = "macos", feature = "chromium-browser"), allow(dead_code))]
+#[cfg_attr(
+    all(target_os = "macos", feature = "chromium-browser"),
+    allow(dead_code)
+)]
 pub(super) const BROWSER_MENU_JS: &str = r##"(() => {
   const state = window.__GUEST_STATE__;
   if (!state) return "missing";

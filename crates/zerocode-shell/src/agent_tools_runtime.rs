@@ -9423,9 +9423,9 @@ pub(super) fn door_refused(argv: &[String], error: &str) -> zerocode_hookd::Team
                 .split_once(": ")
                 .filter(|(prefix, _)| {
                     !prefix.is_empty()
-                        && prefix
-                            .bytes()
-                            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+                        && prefix.bytes().all(|byte| {
+                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+                        })
                 })
                 .unwrap_or(("browser_refused", error));
             browser_refused(format!(
@@ -10043,7 +10043,8 @@ async fn dispatch_browser_command(
                 )
                 .await
             } else {
-                cmd::browser::automate_read(app, &state, &read.label, read.selector.as_deref()).await
+                cmd::browser::automate_read(app, &state, &read.label, read.selector.as_deref())
+                    .await
             }
             .inspect(|report| {
                 computer_use::surface_execution::record_browser_read(&read.label, report);

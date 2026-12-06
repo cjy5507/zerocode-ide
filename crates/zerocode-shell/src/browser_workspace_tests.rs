@@ -709,7 +709,6 @@ mod own_look_regressions {
     }
 }
 
-
 #[cfg(test)]
 mod review_regressions {
     use super::super::*;

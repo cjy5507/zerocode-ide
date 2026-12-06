@@ -2008,7 +2008,6 @@ impl Drop for Transition {
     }
 }
 
-
 #[cfg(test)]
 #[path = "browser_workspace_tests.rs"]
 mod workspace_tests;

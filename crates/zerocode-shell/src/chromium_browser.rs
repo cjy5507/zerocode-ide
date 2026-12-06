@@ -180,7 +180,10 @@ fn helper_path() -> Result<PathBuf, String> {
                 .ancestors()
                 .skip(1)
                 .take(4)
-                .map(|dir| dir.join("crates/zerocode-shell/bin/chromium/Frameworks").join(HELPER_APP))
+                .map(|dir| {
+                    dir.join("crates/zerocode-shell/bin/chromium/Frameworks")
+                        .join(HELPER_APP)
+                })
                 .find(|path| path.is_file())
         })
         .ok_or_else(|| {
@@ -243,7 +246,10 @@ impl PumpScheduler {
                     || (OPEN_BROWSERS.load(Ordering::Acquire) == 0
                         && !EXIT_PENDING.load(Ordering::Acquire))
                 {
-                    state = self.wake.wait(state).unwrap_or_else(|error| error.into_inner());
+                    state = self
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(|error| error.into_inner());
                     continue;
                 }
                 let (next, _) = self

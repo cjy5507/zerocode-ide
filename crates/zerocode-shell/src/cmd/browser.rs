@@ -4128,7 +4128,10 @@ pub(crate) fn parse_read_reply_with_cap(
     parse_read_value(page_value(reply)?, cap)
 }
 
-fn parse_read_value(value: serde_json::Value, read_cap: usize) -> Result<BrowserReadReport, String> {
+fn parse_read_value(
+    value: serde_json::Value,
+    read_cap: usize,
+) -> Result<BrowserReadReport, String> {
     let field = |name: &str, cap: usize| {
         value
             .get(name)
@@ -5069,9 +5072,8 @@ pub(crate) async fn automate_marks_ax(
             Some(settle) => format!("{why} ({})", settle_facts(settle)),
             None => why,
         })?;
-    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
-        format!("Accessibility.getFullAXTree 응답을 읽지 못했습니다: {error}")
-    })?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|error| format!("Accessibility.getFullAXTree 응답을 읽지 못했습니다: {error}"))?;
     if let Some(error) = parsed.get("error") {
         let message = error
             .get("message")

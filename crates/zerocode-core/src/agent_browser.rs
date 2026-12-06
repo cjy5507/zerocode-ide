@@ -552,8 +552,10 @@ fn ax_single_line(raw: &str, max_chars: usize) -> String {
 }
 
 fn ax_is_noise_role(role: &str, name: &str) -> bool {
-    matches!(role, "" | "none" | "generic" | "InlineTextBox" | "LineBreak")
-        || (role == "StaticText" && name.is_empty())
+    matches!(
+        role,
+        "" | "none" | "generic" | "InlineTextBox" | "LineBreak"
+    ) || (role == "StaticText" && name.is_empty())
 }
 
 fn ax_property_flag(node: &serde_json::Value, key: &str) -> Option<String> {
@@ -622,12 +624,7 @@ fn append_ax_node_line(
         }
     }
     for flag_key in [
-        "focused",
-        "disabled",
-        "checked",
-        "expanded",
-        "selected",
-        "required",
+        "focused", "disabled", "checked", "expanded", "selected", "required",
     ] {
         if let Some(flag) = ax_property_flag(node, flag_key) {
             line.push_str(" [");
@@ -700,14 +697,7 @@ pub fn format_ax_tree(nodes: &[serde_json::Value], cap: usize) -> AxTreeSummary 
                     && let Some(&child_idx) = by_id.get(cid)
                 {
                     visit(
-                        child_idx,
-                        next_depth,
-                        nodes,
-                        by_id,
-                        visited,
-                        cap,
-                        out,
-                        node_count,
+                        child_idx, next_depth, nodes, by_id, visited, cap, out, node_count,
                         truncated,
                     );
                     if *truncated {
