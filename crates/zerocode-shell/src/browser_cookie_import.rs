@@ -855,7 +855,7 @@ pub fn save_staged_cookies(
     cookies: &[ValidatedCookie],
 ) -> Result<(), String> {
     let text = serde_json::to_vec(cookies).map_err(|error| error.to_string())?;
-    std::fs::write(staging_file(config_root, profile_id), text)
+    crate::durable_file::replace_bytes(&staging_file(config_root, profile_id), &text)
         .map_err(|error| error.to_string())?;
     // 스테이징을 새로 쓴 사실을 곁파일에 적는다 — 이미 도는 주입이 마무리할
     // 때 이 표가 달라졌으면 그 스테이징은 자기 것이 아니다(`StagingSlot`).

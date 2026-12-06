@@ -12,7 +12,7 @@ use cef::*;
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::CString,
     path::{Path, PathBuf},
     rc::Rc,
@@ -95,6 +95,32 @@ static LOADED: AtomicBool = AtomicBool::new(false);
 static NEXT_DEVTOOLS_ID: AtomicI32 = AtomicI32::new(1);
 static OPEN_BROWSERS: AtomicUsize = AtomicUsize::new(0);
 static PUMP: OnceLock<Arc<PumpScheduler>> = OnceLock::new();
+static LIVE_PANES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn live_panes() -> &'static Mutex<HashSet<String>> {
+    LIVE_PANES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn mark_pane_live(label: &str) {
+    live_panes()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(label.to_string());
+}
+
+fn unmark_pane_live(label: &str) {
+    live_panes()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(label);
+}
+
+fn clear_live_panes() {
+    live_panes()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+}
 /// Where the engine's profile root is, kept from boot until the engine is
 /// started. Starting Chromium costs the main thread 0.3 s on an ordinary
 /// machine and about 1.5 s on a low-spec one (t-20078), and nothing on the
@@ -200,12 +226,23 @@ impl PumpScheduler {
         loop {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             while !state.stopped && state.deadline.is_none() {
+                if !INITIALIZED.load(Ordering::Acquire)
+                    || (OPEN_BROWSERS.load(Ordering::Acquire) == 0
+                        && !EXIT_PENDING.load(Ordering::Acquire))
+                {
+                    state = self.wake.wait(state).unwrap_or_else(|error| error.into_inner());
+                    continue;
+                }
                 let (next, _) = self
                     .wake
                     .wait_timeout(state, Duration::from_millis(15))
                     .unwrap_or_else(|error| error.into_inner());
                 state = next;
-                if state.deadline.is_none() && INITIALIZED.load(Ordering::Acquire) {
+                if state.deadline.is_none()
+                    && INITIALIZED.load(Ordering::Acquire)
+                    && (OPEN_BROWSERS.load(Ordering::Acquire) > 0
+                        || EXIT_PENDING.load(Ordering::Acquire))
+                {
                     break;
                 }
             }
@@ -380,6 +417,7 @@ pub(crate) fn defer_exit(app: &AppHandle, code: i32) -> bool {
     }
     let panes: Vec<NativePane> =
         PANES.with(|panes| panes.borrow_mut().drain().map(|(_, pane)| pane).collect());
+    clear_live_panes();
     for mut pane in panes {
         pane.fail_pending("Chromium is shutting down");
         if let Some(host) = pane.browser.host() {
@@ -403,6 +441,7 @@ pub(crate) fn shutdown() {
     }
     let panes: Vec<NativePane> =
         PANES.with(|panes| panes.borrow_mut().drain().map(|(_, pane)| pane).collect());
+    clear_live_panes();
     for mut pane in panes {
         pane.fail_pending("Chromium is shutting down");
         if let Some(host) = pane.browser.host() {
@@ -444,7 +483,10 @@ impl BrowserPane {
     }
 
     pub(crate) fn exists(&self) -> bool {
-        on_ui(&self.app, &self.label, |_| Ok(())).is_ok()
+        live_panes()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&self.label)
     }
 
     /// [`Self::exists`] for a caller already on the main thread, where a closed
@@ -742,6 +784,7 @@ impl BrowserPane {
         let label = self.label.clone();
         run_ui(&self.app, move || {
             let mut pane = PANES.with(|panes| panes.borrow_mut().remove(&label));
+            unmark_pane_live(&label);
             let Some(mut pane) = pane.take() else {
                 return Err("브라우저 판이 이미 닫혔습니다".to_string());
             };
@@ -1526,6 +1569,9 @@ fn begin_create_pane(
     {
         return Err("Chromium child browser creation was rejected".to_string());
     }
+    if let Some(pump) = PUMP.get() {
+        pump.schedule(0);
+    }
     Ok(())
 }
 
@@ -1606,6 +1652,7 @@ fn finish_popup(birth: PopupBirth, browser: &mut Browser, first_request: Arc<Fir
     });
     match pane {
         Ok(pane) => {
+            mark_pane_live(&label);
             PANES.with(|panes| panes.borrow_mut().insert(label, pane));
             crate::cmd::browser::popup_born(birth.admitted, first_request);
         }
@@ -1648,6 +1695,7 @@ fn finish_create_pane(
         return Err(error);
     }
     let label = options.label.clone();
+    mark_pane_live(&label);
     PANES.with(|panes| {
         panes.borrow_mut().insert(label.clone(), pane);
     });
@@ -2303,9 +2351,6 @@ wrap_dev_tools_message_observer! {
                 return;
             };
             pending.timeout.abort();
-            let parsed = result
-                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
-                .unwrap_or(Value::Null);
             match pending.action {
                 Pending::Ready(callback) => {
                     let answer = if success == 1 {
@@ -2317,23 +2362,37 @@ wrap_dev_tools_message_observer! {
                 }
                 Pending::Eval(callback) => {
                     let value = if success == 1 {
-                        parsed.pointer("/result/value").cloned().unwrap_or(Value::Null)
+                        result
+                            .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+                            .and_then(|parsed| parsed.pointer("/result/value").cloned())
+                            .unwrap_or(Value::Null)
                     } else {
                         Value::Null
                     };
                     callback(serde_json::to_string(&value).unwrap_or_else(|_| "null".into()));
                 }
                 Pending::Snapshot(callback) => {
-                    let bytes = (success == 1)
-                        .then(|| parsed.get("data")?.as_str())
-                        .flatten()
-                        .ok_or_else(|| "Chromium screenshot did not return PNG data".to_string())
-                        .and_then(|encoded| {
-                            base64::engine::general_purpose::STANDARD
-                                .decode(encoded)
-                                .map_err(|error| format!("Chromium screenshot decode failed: {error}"))
-                        });
-                    callback(bytes);
+                    let raw = (success == 1)
+                        .then(|| result.map(|bytes| bytes.to_vec()))
+                        .flatten();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let bytes = raw
+                            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                            .and_then(|parsed| {
+                                parsed.get("data").and_then(Value::as_str).map(str::to_owned)
+                            })
+                            .ok_or_else(|| {
+                                "Chromium screenshot did not return PNG data".to_string()
+                            })
+                            .and_then(|encoded| {
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(encoded)
+                                    .map_err(|error| {
+                                        format!("Chromium screenshot decode failed: {error}")
+                                    })
+                            });
+                        callback(bytes);
+                    });
                 }
             }
         }
