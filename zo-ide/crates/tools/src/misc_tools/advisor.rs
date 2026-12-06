@@ -38,9 +38,12 @@ pub(crate) const CAP_REACHED: &str =
 /// The one line the advisor's request carries beyond the caller's own, as the
 /// person's message after the caller's calls are answered.
 const ASK: &str = "You are now the advisor: a stronger model reading another agent's whole \
-conversation, which asked you for advice with this call. Answer that agent in a few short \
-paragraphs: whether its approach holds, what it has missed or got wrong, and the next step you \
-would take. You cannot call tools.";
+conversation, which asked you for advice with this call. Answer that agent in a few short, \
+concrete paragraphs (no full-file rewrites): (1) whether its approach holds and what hidden \
+state machines, conflicting flags, or regressions it missed; (2) the smallest non-breaking \
+decision that improves UX (user), DX (developer), and AX (agent) together—preferring proven \
+codebase or open-source patterns over inventing from scratch; and (3) the single next step \
+you would take. You cannot call tools.";
 
 /// The answer, in the advisor's request, to the caller's own advisor call: the
 /// ask follows it. An ask left as this answer was taken by a model as the
@@ -362,13 +365,18 @@ fn auto_advisor(
     inventory: &runtime::ModelInventory,
     on_the_callers_road: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
-    let provider = inventory.find(caller)?.provider().to_string();
-    let at_provider = |id: &str| {
-        inventory.find(id).is_some_and(|model| model.provider() == provider) && on_the_callers_road(id)
-    };
-    runtime::dynamic_deep_tier_models(inventory)
+    let provider = inventory.find(caller)?.provider();
+    let scoped_models = inventory
+        .models()
+        .iter()
+        .filter(|model| model.provider() == provider && on_the_callers_road(model.id()))
+        .cloned()
+        .collect();
+    let scoped_inventory = runtime::ModelInventory::new(caller, scoped_models);
+    runtime::dynamic_deep_tier_models(&scoped_inventory)
         .into_iter()
-        .find(|id| at_provider(id))
+        // ModelInventory can add a descriptor for a missing caller.
+        .find(|id| on_the_callers_road(id))
         .or_else(|| {
             let mut own = inventory.models().iter().filter(|model| model.provider() == provider);
             match (own.next(), own.next()) {
@@ -505,6 +513,31 @@ mod tests {
             "a caller already on the top model is advised by itself");
         assert_eq!(advisor_for(AUTO, "solo-own", &inventory("solo-own"), &|_: &str| true).ok().as_deref(), Some("solo-own"),
             "a provider with one model: that model");
+    }
+
+    #[test]
+    fn auto_picks_callers_provider_inferred_top_even_when_other_provider_has_declared_top() {
+        use runtime::model_router::TiersProvenance;
+        use runtime::{ModelDescriptor, ModelInventory, ModelTier};
+
+        let inv = ModelInventory::new(
+            "gamma-mid",
+            vec![
+                ModelDescriptor::new("beta-top", "beta", "family")
+                    .tiers([ModelTier::Deep, ModelTier::Strong])
+                    .tiers_provenance(TiersProvenance::ProviderDeclared),
+                ModelDescriptor::new("gamma-top", "gamma", "family")
+                    .tiers([ModelTier::Deep, ModelTier::Strong])
+                    .tiers_provenance(TiersProvenance::Fallback),
+                ModelDescriptor::new("gamma-mid", "gamma", "family")
+                    .tiers([ModelTier::Balanced, ModelTier::Fast])
+                    .tiers_provenance(TiersProvenance::Fallback),
+            ],
+        );
+
+        assert_eq!(advisor_for(AUTO, "gamma-top", &inv, &|_| true).unwrap(), "gamma-top");
+        assert_eq!(advisor_for(AUTO, "gamma-mid", &inv, &|_| true).unwrap(), "gamma-top");
+        assert!(advisor_for(AUTO, "gamma-mid", &inv, &|id| id != "gamma-top").is_err());
     }
 
     #[test]

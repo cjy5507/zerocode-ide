@@ -1752,6 +1752,8 @@ impl PlainSession {
             runtime::Attendance::Attended
         };
         inner.set_attendance(attendance);
+        // Pipe output is the caller's answer, even though this host streams.
+        inner.set_streaming_promise_check_enabled(!self.headless);
         // And for the parts of the process with no runtime to ask — the
         // caps a spawned helper is given on its own thread.
         runtime::declare_attendance(attendance);

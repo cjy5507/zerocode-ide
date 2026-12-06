@@ -92,11 +92,27 @@ impl AutoCompactCause {
 /// model's real window, because those answer "will this be rejected", not "what
 /// does this cost".
 pub(super) fn auto_compaction_window(context_window: u64) -> u64 {
+    auto_compaction_window_override()
+        .unwrap_or_else(|| context_window.min(CLAUDE_CODE_AUTO_COMPACT_WINDOW_TOKENS))
+}
+
+fn auto_compaction_window_override() -> Option<u64> {
     std::env::var(AUTO_COMPACT_WINDOW_ENV_VAR)
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .filter(|window| *window > 0)
-        .unwrap_or_else(|| context_window.min(CLAUDE_CODE_AUTO_COMPACT_WINDOW_TOKENS))
+}
+
+/// Leave room for generated tokens on smaller windows without moving the
+/// calibrated tiers for windows of 200,000 tokens or more.
+pub(super) fn auto_compaction_window_for_model(context_window: u64, model: Option<&str>) -> u64 {
+    let Some(model) = model.filter(|_| (1..200_000).contains(&context_window)) else {
+        return auto_compaction_window(context_window);
+    };
+    auto_compaction_window_override().unwrap_or_else(|| {
+        let output_reserve = u64::from(::api::max_tokens_for_model(model)).min(context_window / 4);
+        context_window.saturating_sub(output_reserve).max(context_window / 2)
+    })
 }
 
 /// Preserved-tail token budget as a share of the context window, and its
@@ -159,8 +175,8 @@ pub(super) fn compaction_model_override(context_model: Option<&str>) -> Option<S
 
 /// Model-family context policy for compaction hygiene.
 ///
-/// Full compaction is deliberately LATE for every family (80–85% of the
-/// window). Claude Code operates at ~83.5% before compacting; an earlier
+/// Full compaction normally waits until 80–85% of the compaction window.
+/// Claude Code operates at ~83.5% before compacting; an earlier
 /// experiment here ran Claude at 45% on the claim that "tool-use payloads
 /// become unreliable well before the nominal ceiling", but that claim never
 /// had measurements behind it (introduced in `9318e6e8` with no data), and on
@@ -173,12 +189,14 @@ pub(super) fn compaction_model_override(context_model: Option<&str>) -> Option<S
 /// the price of a longer steady-state prefix, which re-reads at cached rates
 /// while every compaction invalidates that cache wholesale. Claude sits at 80%
 /// (slightly under CC's ~83.5%) to keep headroom for the earlier hygiene tiers
-/// plus the post-threshold turn in flight; other families keep the legacy 85%.
+/// plus the post-threshold turn in flight. Gemini uses 72% of the capped
+/// window so a 1M-token session compacts near Gemini CLI's 50% of the real
+/// window. Other families keep the legacy 85%.
 /// An explicit `CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS` env override or the
 /// settings `autoCompactThresholdPercent` key replaces the family default.
 ///
 /// These percentages are calibrated for a ~200k window and are NOT extrapolated
-/// past 650k: see [`auto_compaction_window`], which caps the window the
+/// past 650k: see [`auto_compaction_window_for_model`], which caps the window the
 /// percentages apply to, and the measurement showing that a cached prefix is
 /// about half the bill rather than something the cache absorbs for free.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,10 +245,10 @@ impl ContextPolicy {
         }
         if model.contains("gemini") {
             return Self {
-                microcompact: 60,
-                state_distill: 62,
-                precompaction: 65,
-                full_compaction: AUTO_COMPACTION_CONTEXT_WINDOW_PERCENT,
+                microcompact: 52,
+                state_distill: 60,
+                precompaction: 66,
+                full_compaction: 72,
             };
         }
         if model.contains("gpt") || model.contains("codex") {
@@ -587,9 +605,8 @@ fn window_or_fallback(window: u64) -> u64 {
 /// The absolute input-token count at which full auto-compaction fires for
 /// `model` on `context_window` — the same env-or-policy resolution the
 /// conversation loop enforces. Exposed so the HUD context gauge can measure
-/// pressure against the real compaction ceiling (80% of the window for the
-/// Claude family, 85% otherwise) instead of the nominal window, where the bar
-/// sat green while the session silently compacted. Reflects the model-family
+/// pressure against the model's full compaction tier instead of the nominal
+/// window, where the bar sat green while the session silently compacted. Reflects the model-family
 /// default plus the env override only; a live runtime's
 /// `auto_compaction_input_tokens_threshold()` accessor is the full truth
 /// (it also folds in the settings `autoCompactThresholdPercent` override),
@@ -597,7 +614,7 @@ fn window_or_fallback(window: u64) -> u64 {
 #[must_use]
 pub fn auto_compaction_threshold_for_model(model: Option<&str>, context_window: u64) -> u32 {
     auto_compaction_threshold_from_env_or_policy(
-        auto_compaction_window(context_window),
+        auto_compaction_window_for_model(context_window, model),
         ContextPolicy::for_model(model),
     )
 }
@@ -1098,7 +1115,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         // The ladder's tiers come from the compaction window. When that is
         // not the model's window, the ladder is a share of it and a row below
         // names it; `In use` stays a share of the model's window.
-        let compaction_window = Some(auto_compaction_window(self.context_window))
+        let compaction_window = Some(self.auto_compaction_window())
             .filter(|&compaction| compaction > 0 && compaction != window);
         let ladder_window = compaction_window.unwrap_or(window);
         let used = self.effective_context_tokens();
@@ -1205,13 +1222,19 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         &self,
         context_tokens: u64,
     ) -> Option<CompactionConfig> {
-        if self.request_reaches_hard_context_ceiling(context_tokens) {
+        if self.should_auto_compact_for_tokens(context_tokens) {
             return self.compaction_config_if_possible();
         }
-        if context_tokens < u64::from(self.auto_compaction_input_tokens_threshold) {
-            return None;
+        None
+    }
+
+    fn should_auto_compact_for_tokens(&self, context_tokens: u64) -> bool {
+        if self.last_compaction_stayed_over_auto() {
+            return context_tokens >= self.hard_context_ceiling_tokens()
+                || context_tokens > self.request_context_budget();
         }
-        self.compaction_config_if_possible()
+        self.request_reaches_hard_context_ceiling(context_tokens)
+            || context_tokens >= u64::from(self.auto_compaction_input_tokens_threshold)
     }
 
     fn context_window_for_guards(&self) -> u64 {
@@ -1272,9 +1295,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     pub(super) fn auto_compaction_config_if_preflight_ready(&mut self) -> Option<CompactionConfig> {
         let context_tokens = self.preflight_context_tokens();
         if self.auto_compaction_enabled {
-            if self.request_reaches_hard_context_ceiling(context_tokens)
-                || context_tokens >= u64::from(self.auto_compaction_input_tokens_threshold)
-            {
+            if self.should_auto_compact_for_tokens(context_tokens) {
                 return self.compaction_config_if_possible();
             }
             // Microcompact-thrash escape (same rationale as the post-turn gate):
@@ -1319,13 +1340,19 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// Compacting at Warn again would land on the same floor — system prompt,
     /// summary and kept tail — and summarize every turn for nothing: on a 32k
     /// window Warn and Auto compact sit a few thousand tokens apart (t-82855,
-    /// review t-83940 P3-1). So only the Warn arm waits for Auto compact; Auto
-    /// compact, the hard ceiling and the microcompact-thrash escape fire as
-    /// before. Compared with the Warn of now, so a window switch needs no
-    /// reset, and a compaction that gets under Warn re-arms it.
+    /// review t-83940 P3-1). Warn waits for Auto compact if the last compaction
+    /// got below Auto. A window switch uses the new threshold, and a compaction
+    /// that gets below Warn re-enables Warn.
     fn last_compaction_stayed_over_warn(&self) -> bool {
         self.post_compaction_context_tokens
             .is_some_and(|floor| floor >= self.precompaction_input_tokens_threshold)
+    }
+
+    /// If Auto could not get below its threshold, wait until the request
+    /// reaches the hard ceiling or exceeds its budget before summarizing again.
+    fn last_compaction_stayed_over_auto(&self) -> bool {
+        self.post_compaction_context_tokens
+            .is_some_and(|floor| floor >= u64::from(self.auto_compaction_input_tokens_threshold))
     }
 
     pub(super) fn maybe_auto_compact(&mut self) -> Option<AutoCompactionEvent> {
@@ -1678,7 +1705,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             .map(|(_, usage)| u64::from(usage.context_tokens()));
         row.estimate_tokens = self.estimated_request_context_tokens();
         row.window_tokens = self.context_window;
-        row.compaction_window_tokens = auto_compaction_window(self.context_window);
+        row.compaction_window_tokens = self.auto_compaction_window();
         row.compaction_window_env = std::env::var_os(AUTO_COMPACT_WINDOW_ENV_VAR).is_some();
         row.threshold_env = std::env::var_os(AUTO_COMPACTION_THRESHOLD_ENV_VAR).is_some();
         row.microcompact_percent = self.context_policy.microcompact;
@@ -1714,7 +1741,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     // The value is clamped to `0..=window` first, so the cast keeps it whole.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn within_compaction_window(&self, tokens: f64) -> u64 {
-        let window = auto_compaction_window(self.context_window_for_guards());
+        let window = window_or_fallback(self.auto_compaction_window());
         tokens.clamp(0.0, token_count(window)) as u64
     }
 
@@ -2192,9 +2219,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             new_prompt.push(reminder);
         }
         self.transient_reminders = new_prompt;
-        // With the reminders above in place, on the figure the next preflight
-        // compares with Warn: no answer is on record since the compaction, so
-        // that is the request estimate.
+        // Count the reminders above in the floor the next turn uses for its
+        // Warn and Auto checks. There is no provider count since compaction.
         self.post_compaction_context_tokens = Some(self.preflight_context_tokens());
         true
     }

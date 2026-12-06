@@ -3654,22 +3654,41 @@ fn gpt_context_policy_preserves_existing_full_compaction_threshold() {
 }
 
 #[test]
-fn gemini_context_policy_uses_midrange_microcompact_without_changing_full_compaction() {
+fn gemini_context_policy_compacts_near_half_of_its_million_token_window() {
     let _env = crate::test_env_lock();
-    let restore = std::env::var("CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS").ok();
-    std::env::remove_var("CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS");
+    let _cleared = compaction_env_cleared();
 
-    // Percentages unchanged (85/60/62); the tiers ride the capped 650k
-    // auto-compaction window, same as every other family on a 1M model.
-    let runtime = runtime_for_context_policy(Some("gemini-3.1-pro-preview"), 1_000_000);
-    assert_eq!(runtime.auto_compaction_input_tokens_threshold(), 552_500);
-    assert_eq!(runtime.microcompact_input_tokens_threshold(), 390_000);
-    assert_eq!(runtime.state_distill_input_tokens_threshold(), 403_000);
+    let runtime = runtime_for_context_policy(Some("gemini-4-neon"), 1_000_000);
+    assert_eq!(runtime.auto_compaction_window(), 650_000);
+    let tiers = ladder_thresholds(&runtime).map(|(_, tokens)| tokens);
+    assert_eq!(tiers, [338_000, 390_000, 429_000, 468_000]);
+    assert!(tiers.windows(2).all(|tier| tier[0] < tier[1]));
+}
 
-    match restore {
-        Some(value) => std::env::set_var("CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS", value),
-        None => std::env::remove_var("CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS"),
-    }
+#[test]
+fn small_context_window_reserves_output_before_compaction() {
+    let _env = crate::test_env_lock();
+    let _cleared = compaction_env_cleared();
+    let model = "claude-opus-4-1";
+    let max_output = u64::from(::api::max_tokens_for_model(model));
+    assert_eq!(max_output, 32_000);
+
+    let mut runtime = runtime_for_context_policy(Some(model), 64_000);
+    assert_eq!(runtime.auto_compaction_window(), 48_000);
+    let full = u64::from(runtime.auto_compaction_input_tokens_threshold());
+    assert_eq!(full, 38_400);
+    assert!(full + 16_000 < runtime.context_window());
+
+    runtime.set_context_window(160_000);
+    assert_eq!(runtime.auto_compaction_window(), 160_000 - max_output);
+    let full = u64::from(runtime.auto_compaction_input_tokens_threshold());
+    assert_eq!(full, 102_400);
+    assert!(full + max_output < runtime.context_window());
+
+    let _window = EnvVarGuard::set("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "70000");
+    runtime.set_context_window(64_000);
+    assert_eq!(runtime.auto_compaction_window(), 70_000);
+    assert_eq!(runtime.auto_compaction_input_tokens_threshold(), 56_000);
 }
 
 #[test]
@@ -3903,8 +3922,8 @@ fn microcompact_threshold_is_separate_from_full_compaction_threshold() {
 
     let runtime = runtime_for_context_policy(Some("gemini-3.1-pro-preview"), 1_000_000);
     assert_eq!(runtime.auto_compaction_input_tokens_threshold(), 900_000);
-    assert_eq!(runtime.microcompact_input_tokens_threshold(), 390_000);
-    assert_eq!(runtime.state_distill_input_tokens_threshold(), 403_000);
+    assert_eq!(runtime.microcompact_input_tokens_threshold(), 338_000);
+    assert_eq!(runtime.state_distill_input_tokens_threshold(), 390_000);
     assert!(
         runtime.microcompact_input_tokens_threshold()
             < runtime.state_distill_input_tokens_threshold()
@@ -18404,7 +18423,7 @@ fn context_breakdown_report_names_a_compaction_window_over_the_models() {
 /// that do not hold the env lock (t-83940 P3-3).
 #[test]
 fn a_compaction_window_under_the_fallback_keeps_warn_under_auto_compact() {
-    use super::compaction::ContextPolicy;
+    use super::compaction::{auto_compaction_window_for_model, ContextPolicy};
     let _env = crate::test_env_lock();
     let _cleared = compaction_env_cleared();
     let check = |runtime: &ConversationRuntime<NoopApiClient, StaticToolExecutor>,
@@ -18417,10 +18436,11 @@ fn a_compaction_window_under_the_fallback_keeps_warn_under_auto_compact() {
             warn < auto,
             "{model:?}, {case} of {small}: Warn {warn} must sit under Auto compact {auto}"
         );
+        let usable = auto_compaction_window_for_model(small, model);
         assert_eq!(
             warn,
-            ContextPolicy::for_model(model).precompaction_threshold(small),
-            "{model:?}, {case}: Warn must be the policy's share of the {small}-token window"
+            ContextPolicy::for_model(model).precompaction_threshold(usable),
+            "{model:?}, {case}: Warn must be the policy's share of the {usable}-token usable window"
         );
     };
     for small in [u64::from(FALLBACK_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD) / 2, 32_768] {
@@ -18549,6 +18569,65 @@ fn a_compaction_that_leaves_the_context_over_warn_is_not_repeated_at_warn() {
         under.auto_compaction_config_if_preflight_ready().is_some(),
         "a compaction down to {floor} leaves Warn {warn} armed at {context}"
     );
+}
+
+#[test]
+fn a_compaction_that_leaves_the_context_over_auto_waits_for_the_hard_ceiling() {
+    let _env = crate::test_env_lock();
+    let _cleared = compaction_env_cleared();
+    let window = 258_000;
+    let mut runtime = runtime_for_context_policy(Some("gemini-2.5-pro"), window);
+    let chars = |tokens: u64| usize::try_from(tokens * 4).expect("text");
+    let auto = u64::from(runtime.auto_compaction_input_tokens_threshold());
+    let ceiling = runtime.hard_context_ceiling_tokens();
+    assert!(ceiling < runtime.request_context_budget());
+    runtime.system_prompt = Arc::from(vec!["s".repeat(chars(auto))]);
+    for index in 0..12 {
+        runtime.session.push_user_text(format!("request {index}")).expect("message");
+    }
+    assert!(runtime.maybe_auto_compact_preflight().is_some(), "the first compaction runs");
+    let floor = runtime.post_compaction_context_tokens.expect("full compaction records its floor");
+    assert!((auto..ceiling).contains(&floor), "premise: compacted floor is {floor} tokens");
+
+    runtime.session.push_user_text("next request").expect("message");
+    let next = runtime.preflight_context_tokens();
+    assert!((floor..ceiling).contains(&next), "premise: next turn is at {next} tokens");
+    assert!(runtime.compaction_config_if_possible().is_some(), "compaction is still possible");
+    assert!(runtime.auto_compaction_config_if_preflight_ready().is_none());
+    assert!(runtime.auto_compaction_config_if_ready().is_none());
+    assert!(runtime.auto_compaction_config_for_tokens(ceiling).is_some());
+
+    runtime.session.push_user_text("n".repeat(chars(ceiling - next + 1))).expect("message");
+    let overflow = runtime.preflight_context_tokens();
+    assert!(overflow > ceiling && overflow < window, "premise: overflow estimate is {overflow} tokens");
+    assert!(runtime.auto_compaction_config_if_preflight_ready().is_some());
+    assert!(runtime.auto_compaction_config_if_ready().is_some());
+}
+
+#[test]
+fn a_compaction_that_leaves_the_context_over_auto_retries_above_the_request_budget() {
+    let _env = crate::test_env_lock();
+    let _cleared = compaction_env_cleared();
+    let mut runtime = runtime_for_context_policy(Some("gemini-2.5-pro"), 32_768);
+    assert_eq!(runtime.request_context_budget(), 24_576);
+    assert_eq!(runtime.hard_context_ceiling_tokens(), 31_129);
+    runtime.post_compaction_context_tokens =
+        Some(u64::from(runtime.auto_compaction_input_tokens_threshold()));
+    for index in 0..12 {
+        runtime.session.push_user_text(format!("request {index}")).expect("message");
+    }
+    assert!(runtime.compaction_config_if_possible().is_some());
+
+    runtime.system_prompt = Arc::from(vec![String::new()]);
+    let baseline = runtime.preflight_context_tokens();
+    for (tokens, should_compact) in [(24_576, false), (24_577, true)] {
+        let chars = usize::try_from((tokens - baseline) * 4).expect("text");
+        runtime.system_prompt = Arc::from(vec!["s".repeat(chars)]);
+        assert_eq!(runtime.preflight_context_tokens(), tokens);
+        assert_eq!(runtime.effective_context_tokens(), tokens);
+        assert_eq!(runtime.auto_compaction_config_if_preflight_ready().is_some(), should_compact);
+        assert_eq!(runtime.auto_compaction_config_if_ready().is_some(), should_compact);
+    }
 }
 
 /// P4: the summary-model override applies only within the session's provider
