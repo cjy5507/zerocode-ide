@@ -391,6 +391,10 @@ async function readLines(page, clip, cell, spans, ink = null) {
  * (column 6) — each the underline alone — with the size of a device pixel. */
 async function readUnderlines(page) {
   const seen = [];
+  const priorViewport = page.viewportSize();
+  if (priorViewport && priorViewport.height < 920) {
+    await page.setViewportSize({ width: priorViewport.width, height: 920 });
+  }
   try {
     for (const size of UNDERLINE_SIZES) {
       const at = await page.evaluate(async ({ WIDE_RIG, size, UNDERLINE_ROWS }) => {
@@ -425,6 +429,9 @@ async function readUnderlines(page) {
       else document.documentElement.style.removeProperty("--term-font-size");
       await rig.settle();
     }, WIDE_RIG);
+    if (priorViewport && priorViewport.height < 920) {
+      await page.setViewportSize(priorViewport);
+    }
   }
   return seen;
 }
