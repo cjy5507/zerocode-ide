@@ -3272,7 +3272,9 @@ fn runtime_context_window_tracks_feature_config_model() {
         &RuntimeFeatureConfig::default().with_model("gpt-5.3-codex-spark"),
     );
     assert_eq!(spark.context_window(), 122_000);
-    assert_eq!(spark.auto_compaction_input_tokens_threshold(), 103_700);
+    // Under 200k the tiers keep a quarter of the window (30.5k, below the
+    // model's output cap) for the reply: 85% of 91.5k, not of 122k.
+    assert_eq!(spark.auto_compaction_input_tokens_threshold(), 77_775);
 
     let sonnet = ConversationRuntime::new_with_features(
         Session::new(),
