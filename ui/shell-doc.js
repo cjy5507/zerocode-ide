@@ -3468,6 +3468,16 @@ function docHrefPlace(href) {
   return hit?.[2] !== undefined ? { path: hit[1], line: Number(hit[2]) } : { path: href.split("#")[0] };
 }
 
+/* Decode percent-encoded bytes in a local destination (a fragment or file path
+ * markdown-it encoded), leaving malformed escapes untouched. */
+function decodeLocalDestination(raw) {
+  try {
+    return decodeURI(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function mdLink(label, href, line = undefined) {
   const where = mdWhere;
   const node = document.createElement("span");
@@ -3483,16 +3493,19 @@ function mdLink(label, href, line = undefined) {
     node.classList.add("md-link--external");
     return node;
   }
-  if (href.startsWith("#")) {
+  const local = decodeLocalDestination(href);
+  node.textContent = label || local;
+  node.dataset.tip = local;
+  if (local.startsWith("#")) {
     node.classList.add("md-link--anchor");
-    actsAsButton(node, () => scrollToDocHeading(where?.page ?? null, href.slice(1)));
+    actsAsButton(node, () => scrollToDocHeading(where?.page ?? null, local.slice(1)));
     return node;
   }
   if (mdInertLinks) {
     node.classList.add("md-link--external");
     return node;
   }
-  const place = docHrefPlace(href);
+  const place = docHrefPlace(local);
   const at = line ?? place.line;
   actsAsButton(node, () => openDocLink(where?.base ?? "", place.path, at));
   return node;
@@ -3605,18 +3618,26 @@ async function findDocLink(tail, opts, refusal) {
 function mdImage(alt, src) {
   const where = mdWhere;
   const outward = /^[a-z][a-z0-9+.-]*:/i.test(src) || src.startsWith("//");
-  if (outward || !where) {
+  if (outward) {
     const stub = document.createElement("span");
     stub.className = "md-image-stub";
     stub.textContent = alt || src;
     stub.dataset.tip = src;
     return stub;
   }
+  const local = decodeLocalDestination(src);
+  if (!where) {
+    const stub = document.createElement("span");
+    stub.className = "md-image-stub";
+    stub.textContent = alt || local;
+    stub.dataset.tip = local;
+    return stub;
+  }
   const node = document.createElement("img");
   node.className = "md-image";
   node.alt = alt;
   node.draggable = false;
-  void inlineDocImage(node, resolveDocPath(where.base, src.split("#")[0]));
+  void inlineDocImage(node, resolveDocPath(where.base, local.split("#")[0]));
   return node;
 }
 

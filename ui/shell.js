@@ -18564,30 +18564,32 @@ function syncStreamingTurns(list, run) {
 }
 
 /* Where the settled part of a streaming answer ends, and never inside the line
- * still being written. The scanner's cut was "the last blank line outside a
- * fence", which is why its lists ended at every blank line: under CommonMark a
- * blank line does not end a list, an item, or a run of indented code. So the
- * cut is the start of the last top-level block the reader finds — every block
- * before it is closed for good and drawn once (Streamdown splits the same way,
- * with a lexer) — and that last block too once a blank line follows it, unless
- * it is one of the kinds a blank line leaves open. Only whole lines are read:
- * a line still being written can look like the start of a block it is not.
+ * still being written. Every top-level block before the last one is closed for
+ * good and drawn once (Streamdown splits the same way, with a lexer). When the
+ * completed lines end on a blank line, we ask the parser whether the last
+ * top-level block can still continue past it by appending one indented probe
+ * line: open lists, indented code, unclosed fences, and open HTML blocks absorb
+ * that line (extending `map[1]` past `lines`), while closed blocks leave it to
+ * start a new block and settle immediately. Only whole lines are read: a line
+ * still being written can look like the start of a block it is not.
  *
  * `text` is the words not yet settled, which begin at a block's start, so a
  * frame reads those alone and never the whole answer (the scanner's cut split
  * every line the answer held, each frame). */
-const MD_OPEN_ACROSS_BLANK = new Set(["bullet_list_open", "ordered_list_open", "code_block"]);
+const MD_CONTINUATION_PROBE = "        probe\n";
 
 function settledCut(text, upTo) {
   const written = text.lastIndexOf("\n", upTo - 1) + 1;
   if (written === 0) return 0;
   const whole = text.slice(0, written);
+  const lines = whole.split("\n").length - 1;
+  const blank = /\n[ \t]*\n$/.test(whole);
   let last = null;
-  for (const token of markdownBlockTokens(whole)) {
-    if (token.level === 0 && token.map !== null && token.nesting !== -1) last = token;
+  for (const token of markdownBlockTokens(blank ? whole + MD_CONTINUATION_PROBE : whole)) {
+    if (token.level === 0 && token.map !== null && token.nesting !== -1 && token.map[0] < lines) last = token;
   }
   if (last === null) return 0;
-  if (/\n[ \t]*\n$/.test(whole) && !MD_OPEN_ACROSS_BLANK.has(last.type)) return written;
+  if (blank && last.map[1] <= lines) return written;
   let offset = 0;
   for (let line = 0; line < last.map[0]; line += 1) offset = whole.indexOf("\n", offset) + 1;
   return offset;
@@ -18605,14 +18607,13 @@ function paintLiveAnswer(row, text, run) {
   });
 }
 
-/* The blocks that closed (a blank line outside a fence, `settledCut`) as
- * markdown, painted once each — a frame draws only the blocks that closed
- * since the last and lays them after the ones before, which is the page one
- * drawing of the settled words makes: a blank line ends every block the
- * renderer knows (t-22095; the whole settled part was drawn again each time
- * it grew). The block still being written as markdown too, repainted with
- * each frame that brought a delta — a paragraph at most, so the repaint is
- * cheap, and never behind what arrived. */
+/* The blocks that closed (`settledCut`: every top-level block before the last,
+ * and the last block too once a blank line leaves the parser unable to extend
+ * it) as markdown, painted once each — a frame draws only the blocks that
+ * closed since the last and lays them after the ones before, which is the page
+ * one drawing of the settled words makes (t-22095; the whole settled part was
+ * drawn again each time it grew). The block still being written is repainted
+ * with each frame that brought a delta — cheap, and never behind what arrived. */
 function paintLiveAnswerNow(row, text, run) {
   const said = row.querySelector(".helper-said");
   let settled = said.querySelector(":scope > .helper-said-settled");

@@ -62,7 +62,8 @@ const STREAMED = [
   "2. 창을 다시 켭니다.", "3. 시간을 봅니다.", "   - 고치기 전: 176 ms", "   - 고친 뒤: 90 ms", "",
   "## 잰 값", "", "| 항목 | 지금 | 고친 뒤 |", "|---|---:|---:|", "| 대화 열기 | 176 ms | 90 ms |", "| 읽는 방식 \x60sync \\| async\x60 | sync | async |", "",
   "> 남은 일:", "> - 시간 제한 낮추기", "> - 다시 재기", "",
-  "배경은 [Rust 문서](https://en.wikipedia.org/wiki/Rust_(programming_language))와 <https://example.com/notes>에 있습니다.",
+  "배경은 [Rust 문서](https://en.wikipedia.org/wiki/Rust_(programming_language))와 <https://example.com/notes>에 있습니다.", "",
+  `${F}rust`, "let a = 1;", "", "let b = 2;", F, "", "끝입니다.",
 ].join("\n");
 
 /* A page function: the structure under `host` — tags and words, a link read as a link whatever element draws it. */
@@ -143,7 +144,8 @@ export async function testMarkdownReader(browser, origin, ok) {
       richLink.count === 2 && richLink.text === "src/session.rs 고침" && richLink.nestedLinks === 0 && richLink.emptyFallback === "./target.md"
         && richLink.shape === "<p>자세한 코드는 <a><code>src/session.rs</code><strong>고침</strong></a> 과 <a>./target.md</a> 에 있습니다.</p>",
       JSON.stringify(richLink));
-    const stream = await page.evaluate((text) => {
+    const reviewFence = [`${F}js`, "const a = 1;", "", "const b = 2;", F, "끝"].join("\n");
+    const stream = await page.evaluate(({ text, reviewFence }) => {
       const list = document.querySelector(".pane-chat .helper-turns");
       const run = list.__run;
       const shape = (host) => { const copy = host.cloneNode(true); copy.querySelectorAll(".helper-code-bar, .helper-code-copy, .helper-code-head, button").forEach((node) => node.remove()); return window.__SHAPE_OF__(copy); };
@@ -161,10 +163,51 @@ export async function testMarkdownReader(browser, origin, ok) {
       }
       const same = shape(row.querySelector(".helper-said")) === once(text);
       row.remove();
-      return { same, apart, settledGrew };
-    }, STREAMED);
-    ok("reader: the same words arriving three characters a frame stand, at every blank line and at their end, as the page one drawing makes — a list goes on past its blank lines, and the blocks that closed are drawn once",
-      stream.same && stream.apart.length === 0 && stream.settledGrew >= 6, JSON.stringify(stream));
+      const blankEnd = reviewFence.indexOf("\n\n") + 2;
+      const splitRow = streamingTurnNode("assistant");
+      list.insertBefore(splitRow, helperListTail(list));
+      paintLiveAnswerNow(splitRow, reviewFence.slice(0, blankEnd), run);
+      const splitMidSame = shape(splitRow.querySelector(".helper-said")) === once(reviewFence.slice(0, blankEnd));
+      paintLiveAnswerNow(splitRow, reviewFence, run);
+      const splitEndSame = shape(splitRow.querySelector(".helper-said")) === once(reviewFence);
+      splitRow.remove();
+      return { same, apart, settledGrew, splitMidSame, splitEndSame };
+    }, { text: STREAMED, reviewFence });
+    ok("reader: the same words arriving three characters a frame stand, at every blank line and at their end, as the page one drawing makes — a list goes on past its blank lines, a fenced code block goes on past its blank lines, and the blocks that closed are drawn once",
+      stream.same && stream.apart.length === 0 && stream.settledGrew >= 6 && stream.splitMidSame && stream.splitEndSame, JSON.stringify(stream));
+    const localHref = await page.evaluate(() => {
+      const host = document.createElement("div");
+      paintMarkdown(host, "## 설치\n\n[열기](설계.md) · [](설계.md) · ![보기](그림.png) · ![](그림.png) · [절](#설치) · [웹](https://example.com/한글) · [프로토콜](//example.com/한글) · [깨짐](./%E0%A4%A.md)");
+      const links = [...host.querySelectorAll(".md-link")];
+      const byText = (said) => links.find((one) => one.textContent === said)?.dataset.tip ?? null;
+      const images = [...host.querySelectorAll(".md-image-stub")];
+      const heading = host.querySelector("h2.md-head");
+      return {
+        file: byText("열기"),
+        emptyLinkText: links[1]?.textContent ?? null,
+        emptyLinkTip: links[1]?.dataset.tip ?? null,
+        image: images[0]?.dataset.tip ?? null,
+        emptyImageText: images[1]?.textContent ?? null,
+        emptyImageTip: images[1]?.dataset.tip ?? null,
+        anchor: byText("절"),
+        headingId: heading?.id ?? null,
+        web: byText("웹"),
+        protoRelative: byText("프로토콜"),
+        broken: byText("깨짐"),
+        directBroken: mdLink("직접", "%E0%A4%A").dataset.tip,
+      };
+    });
+    ok("reader: local Korean file links, images, and heading fragments decode while schemed URLs stay encoded and broken percent-encoding never throws",
+      localHref.file === "설계.md"
+        && localHref.emptyLinkText === "설계.md" && localHref.emptyLinkTip === "설계.md"
+        && localHref.image === "그림.png"
+        && localHref.emptyImageText === "그림.png" && localHref.emptyImageTip === "그림.png"
+        && localHref.anchor === "#설치" && localHref.headingId === "md-설치"
+        && localHref.web === "https://example.com/%ED%95%9C%EA%B8%80"
+        && localHref.protoRelative === "//example.com/%ED%95%9C%EA%B8%80"
+        && localHref.broken === "./%E0%A4%25A.md"
+        && localHref.directBroken === "%E0%A4%A",
+      JSON.stringify(localHref));
     ok("reader: no page errors", faults.length === 0, faults.join("\n"));
   } finally {
     await page.close();
