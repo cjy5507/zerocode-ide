@@ -1063,7 +1063,7 @@ fn an_executor_says_unsent_for_what_it_refused_before_sending() {
 fn every_paused_refusal_names_who_lifts_it() {
     let source = include_str!("../../src/browser_workspace.rs");
     let production = &source[source.find("const WORKSPACE_CAP").unwrap()
-        ..source.find("mod review_regressions").unwrap()];
+        ..source.find("#[cfg(test)]").unwrap_or(source.len())];
     assert!(
         !production.contains("\"workspace_paused"),
         "a paused refusal written by hand carries no resume word"
