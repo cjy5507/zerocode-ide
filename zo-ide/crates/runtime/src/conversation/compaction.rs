@@ -1229,9 +1229,12 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     }
 
     fn should_auto_compact_for_tokens(&self, context_tokens: u64) -> bool {
+        if self.last_compaction_stayed_over_auto() {
+            return context_tokens >= self.hard_context_ceiling_tokens()
+                || context_tokens > self.request_context_budget();
+        }
         self.request_reaches_hard_context_ceiling(context_tokens)
-            || (context_tokens >= u64::from(self.auto_compaction_input_tokens_threshold)
-                && !self.last_compaction_stayed_over_auto())
+            || context_tokens >= u64::from(self.auto_compaction_input_tokens_threshold)
     }
 
     fn context_window_for_guards(&self) -> u64 {
@@ -1345,8 +1348,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             .is_some_and(|floor| floor >= self.precompaction_input_tokens_threshold)
     }
 
-    /// If Auto could not get below its threshold, wait for the 95% hard ceiling
-    /// instead of summarizing again on the next turn.
+    /// If Auto could not get below its threshold, wait until the request
+    /// reaches the hard ceiling or exceeds its budget before summarizing again.
     fn last_compaction_stayed_over_auto(&self) -> bool {
         self.post_compaction_context_tokens
             .is_some_and(|floor| floor >= u64::from(self.auto_compaction_input_tokens_threshold))

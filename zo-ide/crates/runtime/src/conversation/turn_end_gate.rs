@@ -151,6 +151,34 @@ fn last_paragraph(text: &str) -> &str {
         .trim()
 }
 
+const KOREAN_WORK_PROMISE_SUFFIXES: [&str; 50] = [
+    "고치겠습니다", "고칠게요",
+    "수정하겠습니다", "수정할게요",
+    "작성하겠습니다", "작성할게요",
+    "만들겠습니다", "만들게요",
+    "구현하겠습니다", "구현할게요",
+    "실행하겠습니다", "실행할게요",
+    "돌리겠습니다", "돌릴게요",
+    "확인하겠습니다", "확인할게요",
+    "읽겠습니다", "읽을게요",
+    "찾겠습니다", "찾을게요",
+    "적용하겠습니다", "적용할게요",
+    "추가하겠습니다", "추가할게요",
+    "삭제하겠습니다", "삭제할게요",
+    "지우겠습니다", "지울게요",
+    "테스트하겠습니다", "테스트할게요",
+    "발행하겠습니다", "발행할게요",
+    "처리하겠습니다", "처리할게요",
+    "반영하겠습니다", "반영할게요",
+    "개선하겠습니다", "개선할게요",
+    "검증하겠습니다", "검증할게요",
+    "정리하겠습니다", "정리할게요",
+    "교체하겠습니다", "교체할게요",
+    "변경하겠습니다", "변경할게요",
+    "보여드리겠습니다", "보여드릴게요",
+    "진행하겠습니다", "진행할게요",
+];
+
 /// A short reply that ends by promising immediate action, not a report,
 /// refusal, or request for the person to decide what to do next.
 pub(super) fn is_unfulfilled_promise_reply(final_text: &str) -> bool {
@@ -160,10 +188,6 @@ pub(super) fn is_unfulfilled_promise_reply(final_text: &str) -> bool {
         || chars > 420
         || text.contains("```")
         || text.contains(['?', '？'])
-        || ["면 ", "면.", "면,", "시면", "다면", "라면", "때는", "경우"]
-            .iter()
-            .any(|marker| text.contains(marker))
-        || contains_korean_past_tense(text)
     {
         return false;
     }
@@ -196,8 +220,14 @@ pub(super) fn is_unfulfilled_promise_reply(final_text: &str) -> bool {
         .map_or(ending, |(idx, ch)| &ending[idx + ch.len_utf8()..])
         .trim_start();
 
-    // `하겠습니다` also covers verb forms such as `발행하겠습니다`.
-    if ["하겠습니다", "할게요", "진행합니다", "시작합니다", "고치겠습니다", "보여드리겠습니다"]
+    // Bare `면` also ends nouns such as `화면`, so match specific conditionals.
+    if ["시면", "다면", "라면", "되면", "하면", "으면", "거든", "경우", "다음에", "나중에", "추후"]
+        .iter()
+        .any(|marker| clause.contains(marker))
+    {
+        return false;
+    }
+    if KOREAN_WORK_PROMISE_SUFFIXES
         .iter()
         .any(|suffix| clause.ends_with(suffix))
     {
@@ -222,17 +252,6 @@ pub(super) fn is_unfulfilled_promise_reply(final_text: &str) -> bool {
             })
         && !words().any(|word| matches!(word, "done" | "fixed" | "updated" | "passed" | "found"))
         && !["here is", "here's", "here’s"].iter().any(|marker| lower.contains(marker))
-}
-
-fn contains_korean_past_tense(text: &str) -> bool {
-    text.chars().zip(text.chars().skip(1)).any(|(ch, next)| {
-        // In a precomposed Hangul syllable, jongseong index 20 is ㅆ.
-        // Exclude future-tense `겠` (`하겠습니다`, `발행하겠습니다`).
-        ch != '겠'
-            && ('\u{ac00}'..='\u{d7a3}').contains(&ch)
-            && (u32::from(ch) - 0xAC00) % 28 == 20
-            && matches!(next, '습' | '어' | '다' | '고' | '지' | '네' | '음')
-    })
 }
 
 /// Screen a naturally-ending reply. Main sessions can opt into question checks.
@@ -472,19 +491,53 @@ mod tests {
     #[test]
     fn the_gate_leaves_questions_completed_work_and_acknowledgments_untouched() {
         for text in [
-            "어느 쪽으로 할까요? 결정되면 진행하겠습니다.",
+            "네, 참고하겠습니다.",
+            "감사하겠습니다.",
+            "기억하겠습니다.",
+            "주의하겠습니다.",
+            "참고할게요.",
+            "파서는 헤더 읽기부터 시작합니다.",
+            "문제가 없습니다. 다음에 하겠습니다.",
             "완료되었습니다. 다음에 하겠습니다.",
+            "어느 쪽으로 할까요? 결정되면 진행하겠습니다.",
+            "승인하시면 진행하겠습니다.",
+            "괜찮으시면 고치겠습니다.",
             "I'll keep that in mind.",
+            "Let me explain...",
+            "The build is green. I'll leave cleanup for later.",
+            "Should I use A or B? I'll wait for your choice.",
         ] {
             assert_eq!(screen_turn_ending(text, false, true, 0, 0), None, "{text}");
         }
     }
 
     #[test]
+    fn the_gate_flags_immediate_concrete_promises_in_the_final_clause() {
+        for text in [
+            "이제 파일을 고치겠습니다.",
+            "설정에 오류가 있습니다. 바로 고치겠습니다.",
+            "문제가 있어서 수정하겠습니다.",
+            "화면 레이아웃을 바로 고치겠습니다.",
+            "이해했습니다. 이제 파일을 고치겠습니다.",
+            "I'll update the config now.",
+            "I'll run the formatter now.",
+        ] {
+            assert_eq!(
+                screen_turn_ending(text, false, true, 0, 0),
+                Some(TurnEndingIssue::UnfulfilledPromise),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn short_immediate_promises_match_in_english_and_korean() {
         for text in [
-            "지금 시작합니다!",
             "먼저 파일을 수정할게요.\" ",
+            "파서를 수정했습니다. 다음으로 테스트를 실행하겠습니다.",
+            "파일을 고쳤고 다음 단계로 진행하겠습니다.",
+            "옵션을 변경하면 됩니다。 지금 설정을 적용할게요.",
+            "나중에 할 일은 남았습니다\n먼저 이 파일을 읽을게요.",
             "Understood. I'LL check main.rs.",
             "I will patch this now.",
             "Let me inspect the fixture.",
@@ -499,7 +552,6 @@ mod tests {
         for text in [
             "The parser accepts UTF-8.",
             "I found the issue. I'll check the logs next.",
-            "파서를 수정했습니다. 다음으로 테스트를 실행하겠습니다.",
             "I can't open the file. I'll check later.",
             "파일을 열 권한이 없습니다. 다른 파일을 확인하겠습니다.",
             "I will check the logs now?",
@@ -510,7 +562,12 @@ mod tests {
             "Let me know if you want me to proceed.",
             "원하시면 그 파일을 수정하겠습니다.",
             "결정되면 그 파일을 수정하겠습니다.",
-            "파일을 고쳤고 다음 단계로 진행하겠습니다.",
+            "결정되면 진행하겠습니다.",
+            "다음에 파일을 수정하겠습니다.",
+            "나중에 파일을 삭제할게요.",
+            "추후 확인하겠습니다.",
+            "하겠습니다.",
+            "지금 시작합니다!",
             "I'll address that later.",
             "Going to run the formatter now.",
         ] {

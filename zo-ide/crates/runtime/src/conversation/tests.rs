@@ -18575,11 +18575,12 @@ fn a_compaction_that_leaves_the_context_over_warn_is_not_repeated_at_warn() {
 fn a_compaction_that_leaves_the_context_over_auto_waits_for_the_hard_ceiling() {
     let _env = crate::test_env_lock();
     let _cleared = compaction_env_cleared();
-    let window = 32_768;
+    let window = 258_000;
     let mut runtime = runtime_for_context_policy(Some("gemini-2.5-pro"), window);
     let chars = |tokens: u64| usize::try_from(tokens * 4).expect("text");
     let auto = u64::from(runtime.auto_compaction_input_tokens_threshold());
     let ceiling = runtime.hard_context_ceiling_tokens();
+    assert!(ceiling < runtime.request_context_budget());
     runtime.system_prompt = Arc::from(vec!["s".repeat(chars(auto))]);
     for index in 0..12 {
         runtime.session.push_user_text(format!("request {index}")).expect("message");
@@ -18590,16 +18591,43 @@ fn a_compaction_that_leaves_the_context_over_auto_waits_for_the_hard_ceiling() {
 
     runtime.session.push_user_text("next request").expect("message");
     let next = runtime.preflight_context_tokens();
-    assert!((floor..=ceiling).contains(&next), "premise: next turn is at {next} tokens");
+    assert!((floor..ceiling).contains(&next), "premise: next turn is at {next} tokens");
     assert!(runtime.compaction_config_if_possible().is_some(), "compaction is still possible");
     assert!(runtime.auto_compaction_config_if_preflight_ready().is_none());
     assert!(runtime.auto_compaction_config_if_ready().is_none());
+    assert!(runtime.auto_compaction_config_for_tokens(ceiling).is_some());
 
     runtime.session.push_user_text("n".repeat(chars(ceiling - next + 1))).expect("message");
     let overflow = runtime.preflight_context_tokens();
     assert!(overflow > ceiling && overflow < window, "premise: overflow estimate is {overflow} tokens");
     assert!(runtime.auto_compaction_config_if_preflight_ready().is_some());
     assert!(runtime.auto_compaction_config_if_ready().is_some());
+}
+
+#[test]
+fn a_compaction_that_leaves_the_context_over_auto_retries_above_the_request_budget() {
+    let _env = crate::test_env_lock();
+    let _cleared = compaction_env_cleared();
+    let mut runtime = runtime_for_context_policy(Some("gemini-2.5-pro"), 32_768);
+    assert_eq!(runtime.request_context_budget(), 24_576);
+    assert_eq!(runtime.hard_context_ceiling_tokens(), 31_129);
+    runtime.post_compaction_context_tokens =
+        Some(u64::from(runtime.auto_compaction_input_tokens_threshold()));
+    for index in 0..12 {
+        runtime.session.push_user_text(format!("request {index}")).expect("message");
+    }
+    assert!(runtime.compaction_config_if_possible().is_some());
+
+    runtime.system_prompt = Arc::from(vec![String::new()]);
+    let baseline = runtime.preflight_context_tokens();
+    for (tokens, should_compact) in [(24_576, false), (24_577, true)] {
+        let chars = usize::try_from((tokens - baseline) * 4).expect("text");
+        runtime.system_prompt = Arc::from(vec!["s".repeat(chars)]);
+        assert_eq!(runtime.preflight_context_tokens(), tokens);
+        assert_eq!(runtime.effective_context_tokens(), tokens);
+        assert_eq!(runtime.auto_compaction_config_if_preflight_ready().is_some(), should_compact);
+        assert_eq!(runtime.auto_compaction_config_if_ready().is_some(), should_compact);
+    }
 }
 
 /// P4: the summary-model override applies only within the session's provider

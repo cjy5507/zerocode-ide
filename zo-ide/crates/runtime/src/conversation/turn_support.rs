@@ -647,7 +647,7 @@ where
         )))
     }
 
-    fn request_context_budget(&self) -> u64 {
+    pub(super) fn request_context_budget(&self) -> u64 {
         self.context_window.saturating_sub(DEFAULT_MAX_OUTPUT_TOKENS)
     }
 
