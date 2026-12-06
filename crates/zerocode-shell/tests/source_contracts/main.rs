@@ -9110,8 +9110,11 @@ mod tests {
             "a bare click on a terminal URL lost its action popover"
         );
         assert!(
-            block_after(window, "function mdLink(label, href, line = undefined) {")
-                .contains("routeHttpLink(href, event)"),
+            block_after(
+                window,
+                "function mdLink(label, href, line = undefined, encoded = false) {"
+            )
+            .contains("routeHttpLink(href, event)"),
             "Markdown URLs bypass Browser Link Routing"
         );
         let editor = block_after(window, "function editorExtensions(tab) {");
@@ -14785,7 +14788,10 @@ mod tests {
         // A link that leaves the project is drawn as text. An `<a href>` in a
         // webview navigates the window away from the application, which is
         // not a thing a viewer should be able to do to you.
-        let link = block_after(window, "function mdLink(label, href, line = undefined) {");
+        let link = block_after(
+            window,
+            "function mdLink(label, href, line = undefined, encoded = false) {",
+        );
         assert!(
             !link.contains("\"a\""),
             "a markdown link is an anchor, which would navigate the app \

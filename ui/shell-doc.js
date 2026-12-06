@@ -3478,7 +3478,7 @@ function decodeLocalDestination(raw) {
   }
 }
 
-function mdLink(label, href, line = undefined) {
+function mdLink(label, href, line = undefined, encoded = false) {
   const where = mdWhere;
   const node = document.createElement("span");
   node.className = "md-link";
@@ -3493,7 +3493,7 @@ function mdLink(label, href, line = undefined) {
     node.classList.add("md-link--external");
     return node;
   }
-  const local = decodeLocalDestination(href);
+  const local = encoded ? decodeLocalDestination(href) : href;
   node.textContent = label || local;
   node.dataset.tip = local;
   if (local.startsWith("#")) {
@@ -3618,26 +3618,19 @@ async function findDocLink(tail, opts, refusal) {
 function mdImage(alt, src) {
   const where = mdWhere;
   const outward = /^[a-z][a-z0-9+.-]*:/i.test(src) || src.startsWith("//");
-  if (outward) {
+  const target = outward ? src : decodeLocalDestination(src);
+  if (outward || !where) {
     const stub = document.createElement("span");
     stub.className = "md-image-stub";
-    stub.textContent = alt || src;
-    stub.dataset.tip = src;
-    return stub;
-  }
-  const local = decodeLocalDestination(src);
-  if (!where) {
-    const stub = document.createElement("span");
-    stub.className = "md-image-stub";
-    stub.textContent = alt || local;
-    stub.dataset.tip = local;
+    stub.textContent = alt || target;
+    stub.dataset.tip = target;
     return stub;
   }
   const node = document.createElement("img");
   node.className = "md-image";
   node.alt = alt;
   node.draggable = false;
-  void inlineDocImage(node, resolveDocPath(where.base, local.split("#")[0]));
+  void inlineDocImage(node, resolveDocPath(where.base, target.split("#")[0]));
   return node;
 }
 
@@ -3922,7 +3915,7 @@ function paintInlineTokens(into, tokens) {
             formatted = true;
           }
         }
-        const link = mdLink(label, token.attrGet("href") ?? "");
+        const link = mdLink(label, token.attrGet("href") ?? "", undefined, true);
         if (formatted && label !== "") {
           const outerProse = mdProse;
           mdProse = null;

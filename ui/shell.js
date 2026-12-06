@@ -18567,31 +18567,36 @@ function syncStreamingTurns(list, run) {
  * still being written. Every top-level block before the last one is closed for
  * good and drawn once (Streamdown splits the same way, with a lexer). When the
  * completed lines end on a blank line, we ask the parser whether the last
- * top-level block can still continue past it by appending one indented probe
- * line: open lists, indented code, unclosed fences, and open HTML blocks absorb
- * that line (extending `map[1]` past `lines`), while closed blocks leave it to
- * start a new block and settle immediately. Only whole lines are read: a line
- * still being written can look like the start of a block it is not.
+ * top-level block can still continue past it by re-appending that block's own
+ * first line: lists take it as a next item, indented code as code, and unclosed
+ * fences or open HTML blocks as body (extending `map[1]` past `lines`), while
+ * closed blocks leave it to start a new block and settle immediately. Only
+ * whole lines are read: a line still being written can look like the start of a
+ * block it is not.
  *
  * `text` is the words not yet settled, which begin at a block's start, so a
  * frame reads those alone and never the whole answer (the scanner's cut split
  * every line the answer held, each frame). */
-const MD_CONTINUATION_PROBE = "        probe\n";
-
 function settledCut(text, upTo) {
   const written = text.lastIndexOf("\n", upTo - 1) + 1;
   if (written === 0) return 0;
   const whole = text.slice(0, written);
-  const lines = whole.split("\n").length - 1;
-  const blank = /\n[ \t]*\n$/.test(whole);
   let last = null;
-  for (const token of markdownBlockTokens(blank ? whole + MD_CONTINUATION_PROBE : whole)) {
-    if (token.level === 0 && token.map !== null && token.nesting !== -1 && token.map[0] < lines) last = token;
+  for (const token of markdownBlockTokens(whole)) {
+    if (token.level === 0 && token.map !== null && token.nesting !== -1) last = token;
   }
   if (last === null) return 0;
-  if (blank && last.map[1] <= lines) return written;
   let offset = 0;
   for (let line = 0; line < last.map[0]; line += 1) offset = whole.indexOf("\n", offset) + 1;
+  if (/\n[ \t]*\n$/.test(whole)) {
+    const lines = whole.split("\n").length - 1;
+    const probe = whole.slice(offset, whole.indexOf("\n", offset) + 1);
+    let probed = null;
+    for (const token of markdownBlockTokens(whole + probe)) {
+      if (token.level === 0 && token.map !== null && token.nesting !== -1 && token.map[0] < lines) probed = token;
+    }
+    if (probed !== null && probed.map[1] <= lines) return written;
+  }
   return offset;
 }
 

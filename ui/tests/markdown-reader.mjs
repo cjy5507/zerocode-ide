@@ -175,6 +175,33 @@ export async function testMarkdownReader(browser, origin, ok) {
     }, { text: STREAMED, reviewFence });
     ok("reader: the same words arriving three characters a frame stand, at every blank line and at their end, as the page one drawing makes — a list goes on past its blank lines, a fenced code block goes on past its blank lines, and the blocks that closed are drawn once",
       stream.same && stream.apart.length === 0 && stream.settledGrew >= 6 && stream.splitMidSame && stream.splitEndSame, JSON.stringify(stream));
+    const listSplits = [
+      ["wide-indent-para", "1234.    x\n\n         y"],
+      ["wide-indent-next", "1234.    x\n\n1. y"],
+      ["empty-item-next", "1.\n\n1. y"],
+    ];
+    const listStream = await page.evaluate((cases) => {
+      const list = document.querySelector(".pane-chat .helper-turns");
+      const run = list.__run;
+      const shape = (host) => { const copy = host.cloneNode(true); copy.querySelectorAll(".helper-code-bar, .helper-code-copy, .helper-code-head, button").forEach((node) => node.remove()); return window.__SHAPE_OF__(copy); };
+      const once = (words) => { const host = document.createElement("div"); paintHelperProse(host, words, helperBase(run), { clip: false }); return shape(host); };
+      return cases.map(([name, sample]) => {
+        const blankEnd = sample.indexOf("\n\n") + 2;
+        const splitRow = streamingTurnNode("assistant");
+        list.insertBefore(splitRow, helperListTail(list));
+        paintLiveAnswerNow(splitRow, sample.slice(0, blankEnd), run);
+        const midGot = shape(splitRow.querySelector(".helper-said"));
+        const midWant = once(sample.slice(0, blankEnd));
+        paintLiveAnswerNow(splitRow, sample, run);
+        const endGot = shape(splitRow.querySelector(".helper-said"));
+        const endWant = once(sample);
+        splitRow.remove();
+        return { name, midSame: midGot === midWant, endSame: endGot === endWant, endGot, endWant };
+      });
+    }, listSplits);
+    ok("reader: an ordered list stays open past a blank line whether the next frame indents nine spaces, starts a next item, or follows an empty item",
+      listStream.every((one) => one.midSame && one.endSame),
+      JSON.stringify(listStream));
     const localHref = await page.evaluate(() => {
       const host = document.createElement("div");
       paintMarkdown(host, "## 설치\n\n[열기](설계.md) · [](설계.md) · ![보기](그림.png) · ![](그림.png) · [절](#설치) · [웹](https://example.com/한글) · [프로토콜](//example.com/한글) · [깨짐](./%E0%A4%A.md)");
@@ -194,7 +221,7 @@ export async function testMarkdownReader(browser, origin, ok) {
         web: byText("웹"),
         protoRelative: byText("프로토콜"),
         broken: byText("깨짐"),
-        directBroken: mdLink("직접", "%E0%A4%A").dataset.tip,
+        directBroken: mdLink("직접", "%E0%A4%A", undefined, true).dataset.tip,
       };
     });
     ok("reader: local Korean file links, images, and heading fragments decode while schemed URLs stay encoded and broken percent-encoding never throws",
@@ -208,6 +235,40 @@ export async function testMarkdownReader(browser, origin, ok) {
         && localHref.broken === "./%E0%A4%25A.md"
         && localHref.directBroken === "%E0%A4%A",
       JSON.stringify(localHref));
+    const literalPath = await page.evaluate(async () => {
+      const base = "/w/repo";
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      const prevKinds = window.__ANSWER__.path_kinds;
+      const realOpenPath = openPath;
+      const opened = [];
+      window.__ANSWER__.path_kinds = ({ paths }) => paths.map((one) => (one === `${base}/draft%20v1.md` ? "file" : "missing"));
+      openPath = (path, opts) => { opened.push({ path, line: opts?.line ?? null }); };
+      try {
+        paintHelperProse(host, "본문 ./draft%20v1.md:7 과 `./draft%20v1.md:7` 을 확인하세요.", base, { colour: true });
+        await new Promise((done) => setTimeout(done, 40));
+        const bare = host.querySelector(".helper-link:not(.is-chip)");
+        const chip = host.querySelector(".helper-link.is-chip");
+        bare?.click();
+        chip?.click();
+        return {
+          bareTip: bare?.dataset.tip ?? null,
+          chipTip: chip?.dataset.tip ?? null,
+          opened,
+        };
+      } finally {
+        openPath = realOpenPath;
+        if (prevKinds === undefined) delete window.__ANSWER__.path_kinds;
+        else window.__ANSWER__.path_kinds = prevKinds;
+        host.remove();
+      }
+    });
+    ok("reader: literal percent-encoded file paths in conversation prose and inline code keep their exact filename and line number when clicked",
+      literalPath.bareTip === "./draft%20v1.md"
+        && literalPath.chipTip === "./draft%20v1.md"
+        && literalPath.opened.length === 2
+        && literalPath.opened.every((one) => one.path === "/w/repo/draft%20v1.md" && one.line === 7),
+      JSON.stringify(literalPath));
     ok("reader: no page errors", faults.length === 0, faults.join("\n"));
   } finally {
     await page.close();
