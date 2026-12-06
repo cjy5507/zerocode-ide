@@ -703,7 +703,7 @@ function browserWorkspaceStopTools(tab) {
 function paintBrowserWorkspaceTab(tab) {
   const host = groups.get(tab.pane)?.browserView;
   if (host?._browserTab === tab && !host.hidden) paintBrowserView(tab);
-  syncBrowserPanes();
+  else syncBrowserPanes();
   browserMenuPoll.sync();
 }
 
@@ -1652,11 +1652,6 @@ function buildBrowserView() {
   host.hidden = true;
   const bar = document.createElement("div");
   bar.className = "browser-toolbar";
-  // The KEY rides on the element, not just the words it produced now. This
-  // view is built during load, before a stored language has been applied, so
-  // the words baked in here are the Korean fallback — `applyLocale` is what
-  // puts the chosen language on them, and it can only find an element that
-  // says which key it wears.
   // The words arrive as a data row — `{ key, name }`, the same shape the
   // theme picker carries its names in. The KEY has to ride on the element,
   // not just the sentence it produced: this view is built during load, before
@@ -1960,7 +1955,6 @@ function wireBrowserHost(host) {
     tab.navFailure.paused = !tab.navFailure.paused;
     cancelBrowserRetry(tab);
     paintBrowserView(tab);
-    syncBrowserPanes();
   });
   host.querySelector(".browser-back").addEventListener("click", () => {
     const tab = held();
@@ -4436,14 +4430,14 @@ async function startBrowserMarkup(tab) {
     node: null,
   };
   if (stillShowing(tab)) paintBrowserView(tab);
-  syncBrowserPanes();
+  else syncBrowserPanes();
 }
 
 function closeBrowserMarkup(tab) {
   if (!tab.marking) return;
   tab.marking = null;
   if (stillShowing(tab)) paintBrowserView(tab);
-  syncBrowserPanes();
+  else syncBrowserPanes();
 }
 
 /* 확정 레이어에 shapes를, 화면 캔버스에 확정+진행을 — 실측 renderCommittedLayer
@@ -4874,7 +4868,7 @@ async function copyBrowserMarkup(tab) {
     });
     toast(
       t("browser.markup.copied", "마크업을 복사했습니다 — 에이전트에 붙여넣으세요 ({{keys}})", {
-        keys: "⌘V",
+        keys: chordLabel("mod+v"),
       }),
     );
     closeBrowserMarkup(tab);
@@ -5039,9 +5033,13 @@ function paintBrowserView(tab) {
   // 서면 판이 스스로 내려앉는다.
   const dlbar = host.querySelector(".browser-dlbar");
   const downloadsHeld = browserDownloads.get(tab.label) ?? [];
-  dlbar.replaceChildren();
-  dlbar.hidden = downloadsHeld.length === 0;
-  for (const row of downloadsHeld) dlbar.appendChild(browserDownloadRow(tab, row));
+  const dlKey = `${tab.label}:${downloadsHeld.map((row) => `${row.state}|${row.file}|${row.path}|${row.url}`).join(";")}`;
+  if (dlbar.dataset.key !== dlKey) {
+    dlbar.dataset.key = dlKey;
+    dlbar.replaceChildren();
+    dlbar.hidden = downloadsHeld.length === 0;
+    for (const row of downloadsHeld) dlbar.appendChild(browserDownloadRow(tab, row));
+  }
   paintBrowserFillBar(host.querySelector(".browser-fillbar"), tab);
   // 마크업(B02 ②): 편집기가 판의 자리(.browser-body)에 선다 — 판은
   // syncBrowserPanes가 marking을 보고 눕힌다. 캔버스 상태는 세션 소유라
@@ -5893,6 +5891,7 @@ dismissable(profilePop, closeProfilePop, ".browser-menu");
 const cookieImportPop = document.createElement("div");
 cookieImportPop.className = "note-pop tc-pop cookie-import-pop";
 cookieImportPop.id = "cookie-import-pop";
+cookieImportPop.setAttribute("role", "dialog");
 cookieImportPop.hidden = true;
 document.body.appendChild(cookieImportPop);
 
@@ -6439,6 +6438,7 @@ function paintBrowserBookmarks(strip, tab) {
  * them. */
 function syncBrowserPanes() {
   const covered = browserCovered();
+  const yard = stage.getBoundingClientRect();
   for (const tab of tabs) {
     if (tab.kind !== "browser") continue;
     const host = groupOf(tab.pane)?.browserView;
@@ -6468,7 +6468,6 @@ function syncBrowserPanes() {
     const raw = body?.getBoundingClientRect();
     // 무대 밖은 없다: 어떤 낡은 좌표도 무대 사각형을 넘어 칠하지 못한다 —
     // 넘친 판은 파일 레일을 덮는 흰 면이 됐다(라이브 보고 2026-08-14 #64).
-    const yard = stage.getBoundingClientRect();
     const fenced = raw
       ? {
           x: Math.max(raw.x, yard.x),
@@ -6966,7 +6965,7 @@ async function retryBrowserFailure(tab, { manual = false } = {}) {
     if (tab.navFailure !== failure || !tabs.includes(tab)) return;
     tab.loading = false;
     if (stillShowing(tab)) paintBrowserView(tab);
-    syncBrowserPanes();
+    else syncBrowserPanes();
   }
 }
 
@@ -7023,7 +7022,7 @@ listen("browser:nav", (event) => {
   if (!tab.loading) rememberBrowserOpenTabs();
   renderTabs();
   if (stillShowing(tab)) paintBrowserView(tab);
-  syncBrowserPanes();
+  else syncBrowserPanes();
 });
 
 /* 한 프로필의 주입이 끝났다 — 설정 카드의 「적용 대기」와 「N개 적용」이
@@ -7102,6 +7101,7 @@ listen("browser:download", (event) => {
       : t("browser.dl.failed", "다운로드 실패");
     toast(`${row.file} — ${words}`, said.state === "finished" ? "done" : "halt");
   }
+  if (!home && !rows.some((one) => one.state === "started")) browserDownloads.delete(said.label);
   for (const tab of [home, row?.also ? tabOf(row.also) : null]) {
     if (tab && stillShowing(tab)) paintBrowserView(tab);
   }
@@ -7270,9 +7270,9 @@ listen("browser:agent-viewport", (event) => {
   const known = typeof asked === "string"
     && (BROWSER_VIEWPORT_PRESETS.some((one) => one.id === asked) || customViewportOf(asked) !== null);
   tab.viewport = known ? asked : null;
-  syncBrowserPanes();
   rememberBrowserOpenTabs();
   if (stillShowing(tab)) paintBrowserView(tab);
+  else syncBrowserPanes();
 });
 
 /* The overlays' own doors stay untouched: watching the `hidden` attribute on
@@ -7295,7 +7295,7 @@ for (const page of ["space-view", "settings-view", "auto-view"]) {
 // 보고 hidden을 놓은 뒤, 아무도 다시 세우지 않았다).
 // `el("sidebar-menu")`로 직접: 이 등록은 선언 순서상 `sidebarMenu` 상수보다
 // 먼저 달리고, TDZ는 관찰자를 세우기도 전에 창을 눕힌다.
-for (const float of [notePop, tabCreatePop, profilePop, el("sidebar-menu")]) {
+for (const float of [notePop, tabCreatePop, profilePop, cookieImportPop, el("sidebar-menu")]) {
   if (float) browserOverlayWatch.observe(float, { attributes: true, attributeFilter: ["hidden"] });
 }
 browserOverlayWatch.observe(termFloat, { attributes: true, attributeFilter: ["hidden"] });
@@ -7312,7 +7312,14 @@ document.addEventListener("visibilitychange", () => syncBrowserPanes());
 document.addEventListener(
   "pointerdown",
   () => {
-    if (tabs.some((tab) => tab.kind === "browser")) {
+    if (
+      tabs.some(
+        (tab) =>
+          tab.kind === "browser" &&
+          tab.worktree === activeWorktreePath &&
+          activeTabIn(tab.pane)?.id === tab.id,
+      )
+    ) {
       void invoke("focus_main").catch(() => {});
     }
   },

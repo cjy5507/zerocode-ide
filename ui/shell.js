@@ -23733,6 +23733,7 @@ window.__LEAKCHECK__ = () => ({
   // 브라우저 판이 마지막으로 들은 자리 — 탭이 갈 때 `dropTab`이 지운다.
   browserSaid: browserSaid.size,
   browserEarly: browserEarly.size,
+  browserDownloads: browserDownloads.size,
   mouseModes: mouseModes.size,
   watchedTerms: watchedTerms.size,
   // 탭·판·무대.
