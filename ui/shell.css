@@ -4376,20 +4376,6 @@ svg.wt-agent-dot {
   color: var(--ink-mist);
 }
 
-
-/* What a folded project is not showing: a report, not a destination. */
-.wt-hidden {
-  width: 100%;
-  min-height: 28px;
-  padding-inline: var(--nav-inset);
-  border: 0;
-  background: none;
-  color: var(--ink-mist);
-  font-size: var(--text-2xs);
-  font-weight: 400;
-  text-align: left;
-}
-
 /* The spec that becomes a worktree. Monospace because it is usually pasted
  * from a terminal or an issue, and both keep their shape here. */
 .wt-spec {
