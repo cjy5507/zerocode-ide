@@ -145,7 +145,12 @@ export async function testMarkdownReader(browser, origin, ok) {
         && richLink.shape === "<p>자세한 코드는 <a><code>src/session.rs</code><strong>고침</strong></a> 과 <a>./target.md</a> 에 있습니다.</p>",
       JSON.stringify(richLink));
     const reviewFence = [`${F}js`, "const a = 1;", "", "const b = 2;", F, "끝"].join("\n");
-    const stream = await page.evaluate(({ text, reviewFence }) => {
+    const listSplits = [
+      ["wide-indent-para", "1234.    x\n\n         y"],
+      ["wide-indent-next", "1234.    x\n\n1. y"],
+      ["empty-item-next", "1.\n\n1. y"],
+    ];
+    const { stream, listStream } = await page.evaluate(({ text, reviewFence, listSplits }) => {
       const list = document.querySelector(".pane-chat .helper-turns");
       const run = list.__run;
       const shape = (host) => { const copy = host.cloneNode(true); copy.querySelectorAll(".helper-code-bar, .helper-code-copy, .helper-code-head, button").forEach((node) => node.remove()); return window.__SHAPE_OF__(copy); };
@@ -171,34 +176,23 @@ export async function testMarkdownReader(browser, origin, ok) {
       paintLiveAnswerNow(splitRow, reviewFence, run);
       const splitEndSame = shape(splitRow.querySelector(".helper-said")) === once(reviewFence);
       splitRow.remove();
-      return { same, apart, settledGrew, splitMidSame, splitEndSame };
-    }, { text: STREAMED, reviewFence });
-    ok("reader: the same words arriving three characters a frame stand, at every blank line and at their end, as the page one drawing makes — a list goes on past its blank lines, a fenced code block goes on past its blank lines, and the blocks that closed are drawn once",
-      stream.same && stream.apart.length === 0 && stream.settledGrew >= 6 && stream.splitMidSame && stream.splitEndSame, JSON.stringify(stream));
-    const listSplits = [
-      ["wide-indent-para", "1234.    x\n\n         y"],
-      ["wide-indent-next", "1234.    x\n\n1. y"],
-      ["empty-item-next", "1.\n\n1. y"],
-    ];
-    const listStream = await page.evaluate((cases) => {
-      const list = document.querySelector(".pane-chat .helper-turns");
-      const run = list.__run;
-      const shape = (host) => { const copy = host.cloneNode(true); copy.querySelectorAll(".helper-code-bar, .helper-code-copy, .helper-code-head, button").forEach((node) => node.remove()); return window.__SHAPE_OF__(copy); };
-      const once = (words) => { const host = document.createElement("div"); paintHelperProse(host, words, helperBase(run), { clip: false }); return shape(host); };
-      return cases.map(([name, sample]) => {
-        const blankEnd = sample.indexOf("\n\n") + 2;
-        const splitRow = streamingTurnNode("assistant");
-        list.insertBefore(splitRow, helperListTail(list));
-        paintLiveAnswerNow(splitRow, sample.slice(0, blankEnd), run);
-        const midGot = shape(splitRow.querySelector(".helper-said"));
-        const midWant = once(sample.slice(0, blankEnd));
-        paintLiveAnswerNow(splitRow, sample, run);
-        const endGot = shape(splitRow.querySelector(".helper-said"));
+      const listStream = listSplits.map(([name, sample]) => {
+        const splitAt = sample.indexOf("\n\n") + 2;
+        const caseRow = streamingTurnNode("assistant");
+        list.insertBefore(caseRow, helperListTail(list));
+        paintLiveAnswerNow(caseRow, sample.slice(0, splitAt), run);
+        const midGot = shape(caseRow.querySelector(".helper-said"));
+        const midWant = once(sample.slice(0, splitAt));
+        paintLiveAnswerNow(caseRow, sample, run);
+        const endGot = shape(caseRow.querySelector(".helper-said"));
         const endWant = once(sample);
-        splitRow.remove();
+        caseRow.remove();
         return { name, midSame: midGot === midWant, endSame: endGot === endWant, endGot, endWant };
       });
-    }, listSplits);
+      return { stream: { same, apart, settledGrew, splitMidSame, splitEndSame }, listStream };
+    }, { text: STREAMED, reviewFence, listSplits });
+    ok("reader: the same words arriving three characters a frame stand, at every blank line and at their end, as the page one drawing makes — a list goes on past its blank lines, a fenced code block goes on past its blank lines, and the blocks that closed are drawn once",
+      stream.same && stream.apart.length === 0 && stream.settledGrew >= 6 && stream.splitMidSame && stream.splitEndSame, JSON.stringify(stream));
     ok("reader: an ordered list stays open past a blank line whether the next frame indents nine spaces, starts a next item, or follows an empty item",
       listStream.every((one) => one.midSame && one.endSame),
       JSON.stringify(listStream));

@@ -18563,6 +18563,18 @@ function syncStreamingTurns(list, run) {
   for (const stale of rows) if (!claimed.has(stale)) removeStreamingRow(stale, run);
 }
 
+/* The last top-level block token in `tokens`, optionally starting before `beforeLine`. */
+function lastTopLevelBlock(tokens, beforeLine) {
+  let last = null;
+  for (const token of tokens) {
+    if (token.level === 0 && token.map !== null && token.nesting !== -1
+      && (beforeLine === undefined || token.map[0] < beforeLine)) {
+      last = token;
+    }
+  }
+  return last;
+}
+
 /* Where the settled part of a streaming answer ends, and never inside the line
  * still being written. Every top-level block before the last one is closed for
  * good and drawn once (Streamdown splits the same way, with a lexer). When the
@@ -18581,20 +18593,14 @@ function settledCut(text, upTo) {
   const written = text.lastIndexOf("\n", upTo - 1) + 1;
   if (written === 0) return 0;
   const whole = text.slice(0, written);
-  let last = null;
-  for (const token of markdownBlockTokens(whole)) {
-    if (token.level === 0 && token.map !== null && token.nesting !== -1) last = token;
-  }
+  const last = lastTopLevelBlock(markdownBlockTokens(whole));
   if (last === null) return 0;
   let offset = 0;
   for (let line = 0; line < last.map[0]; line += 1) offset = whole.indexOf("\n", offset) + 1;
   if (/\n[ \t]*\n$/.test(whole)) {
     const lines = whole.split("\n").length - 1;
     const probe = whole.slice(offset, whole.indexOf("\n", offset) + 1);
-    let probed = null;
-    for (const token of markdownBlockTokens(whole + probe)) {
-      if (token.level === 0 && token.map !== null && token.nesting !== -1 && token.map[0] < lines) probed = token;
-    }
+    const probed = lastTopLevelBlock(markdownBlockTokens(whole + probe), lines);
     if (probed !== null && probed.map[1] <= lines) return written;
   }
   return offset;
