@@ -151,9 +151,11 @@ export async function testBrowserToolbar(browser, origin, ok) {
     // The markup's text-size popover opens from the right of its toolbar: it hangs from its own button's right edge
     // and is never wider than the split pane leaves. Its wrapper is not the toolbar's last span — a divider follows
     // it — so a rule keyed to the last one never applied, and its cap was the window's width (review 199 ⑤).
+    // Where the toolbar wraps and the button begins a row, that edge leaves no room on its left: the popover moves
+    // inside the pane, and its first and last sizes can both be pressed (review 199-fixes A5).
     const { page, faults } = await standBrowser(browser, origin, NARROW_WINDOW, { beside: true });
     try {
-      const popover = await page.evaluate(async () => {
+      await page.evaluate(async () => {
         window.__ANSWER__.browser_snapshot = () =>
           "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
         const host = groupOf(tabs.find((one) => one.label === "browser-930").pane).browserView;
@@ -161,23 +163,58 @@ export async function testBrowserToolbar(browser, origin, ok) {
         for (let turn = 0; turn < 100 && !host.querySelector(".browser-markup-fontsize"); turn += 1) {
           await new Promise((done) => setTimeout(done, 20));
         }
+      });
+      // The popover opened where the pane stands now (closed first if it was open), and where it fell.
+      const opened = () => page.evaluate(() => {
+        const host = groupOf(tabs.find((one) => one.label === "browser-930").pane).browserView;
         const door = host.querySelector(".browser-markup-fontsize");
-        door.click();
         const wrap = door.parentElement;
         const pop = wrap.querySelector(".browser-markup-pop");
+        if (!pop.hidden) door.click();
+        door.click();
+        const pane = host.getBoundingClientRect();
+        const box = pop.getBoundingClientRect();
+        const sizes = [...pop.querySelectorAll(".browser-markup-size")];
+        const pressable = (one) => {
+          const at = one.getBoundingClientRect();
+          const hit = document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2);
+          return at.left >= pane.left && at.right <= pane.right && !!hit && one.contains(hit);
+        };
+        const token = (name) => parseFloat(getComputedStyle(document.documentElement).getPropertyValue(name));
         return {
-          pane: host.getBoundingClientRect().width,
-          gutter: parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--space-5")),
+          pane: pane.width,
+          paneLeft: pane.left,
+          paneRight: pane.right,
+          gutter: token("--space-5"),
+          edge: token("--space-3"),
           open: !pop.hidden,
+          rowStart: wrap.getBoundingClientRect().top > wrap.previousElementSibling.getBoundingClientRect().top + 1,
           wrapRight: wrap.getBoundingClientRect().right,
-          popRight: pop.getBoundingClientRect().right,
+          popLeft: box.left,
+          popRight: box.right,
+          popWidth: box.width,
           cap: parseFloat(getComputedStyle(pop).maxWidth),
+          first: pressable(sizes[0]),
+          last: pressable(sizes.at(-1)),
         };
       });
-      ok("the markup's text-size popover hangs from its button's right edge and is no wider than the split pane leaves",
-        popover.open && Math.abs(popover.popRight - popover.wrapRight) <= 1
-          && popover.cap <= popover.pane - popover.gutter,
-        JSON.stringify(popover));
+      const inside = (one) => one.open && one.popLeft >= one.paneLeft && one.popRight <= one.paneRight;
+      const split = await opened();
+      const room = split.wrapRight - split.popWidth >= split.paneLeft + split.edge;
+      ok("the markup's text-size popover hangs from its button's right edge where the pane leaves room, stays in the pane, and is no wider than the split pane leaves",
+        inside(split) && (!room || Math.abs(split.popRight - split.wrapRight) <= 1)
+          && split.cap <= split.pane - split.gutter,
+        JSON.stringify({ room, ...split }));
+      let start = null;
+      for (let width = NARROW_WINDOW.width - 8; width >= 480 && !start; width -= 8) {
+        await page.setViewportSize({ width, height: NARROW_WINDOW.height });
+        await settled(page);
+        const one = await opened();
+        if (one.rowStart) start = { width, ...one };
+      }
+      ok("where the toolbar wraps and the text-size button begins a row, the popover moves inside the pane: its first and last sizes can both be pressed",
+        !!start && inside(start) && start.first && start.last,
+        JSON.stringify(start));
       ok("the markup popover raises no page errors", faults.length === 0, faults.join("\n"));
     } finally { await page.close(); }
   }

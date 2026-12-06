@@ -334,6 +334,18 @@ function markupPlacePendingText(tab, point) {
   requestAnimationFrame(() => field.focus());
 }
 
+/* 팝오버는 제 단추의 오른쪽 끝에 매달린다. 좁은 판에서 막대가 접혀 단추가 줄 처음에 오면 그 자리는 판 밖이라,
+ * 그때만 판(독) 안으로 옮긴다. 가장자리 여백은 폭 상한(100cqi - --space-5)의 한쪽 몫인 --space-3. */
+function keepMarkupPopInPane(pop) {
+  pop.style.translate = "";
+  const pane = pop.closest(".browser-markup-dock")?.getBoundingClientRect();
+  if (!pane) return;
+  const box = pop.getBoundingClientRect();
+  const edge = Number.parseFloat(getComputedStyle(pop).getPropertyValue("--space-3")) || 0;
+  const shift = Math.max(pane.left + edge - box.left, Math.min(0, pane.right - edge - box.right));
+  if (shift !== 0) pop.style.translate = `${shift}px 0`;
+}
+
 function buildMarkupEditor(tab) {
   const held = tab.marking;
   const root = document.createElement("div");
@@ -504,6 +516,7 @@ function buildMarkupEditor(tab) {
   sizeDoor.addEventListener("click", () => {
     sizePop.hidden = !sizePop.hidden;
     stylePop.hidden = true;
+    if (!sizePop.hidden) keepMarkupPopInPane(sizePop);
   });
   sizeWrap.append(sizeDoor, sizePop);
   bar.appendChild(sizeWrap);

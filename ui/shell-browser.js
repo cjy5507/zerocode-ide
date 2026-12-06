@@ -3980,7 +3980,8 @@ function paintBrowserBookmarks(strip, tab) {
  * them. */
 function syncBrowserPanes() {
   const covered = browserCovered();
-  const yard = stage.getBoundingClientRect();
+  // 무대 사각형은 처음 보이는 판에서 한 번만 잰다 — 브라우저 판이 없는 탭 전환은 레이아웃을 강제하지 않는다.
+  let yard = null;
   for (const tab of tabs) {
     if (tab.kind !== "browser") continue;
     const host = groupOf(tab.pane)?.browserView;
@@ -4008,6 +4009,7 @@ function syncBrowserPanes() {
         ? host.querySelector(".browser-body")
         : null;
     const raw = body?.getBoundingClientRect();
+    if (raw) yard ??= stage.getBoundingClientRect();
     // 무대 밖은 없다: 어떤 낡은 좌표도 무대 사각형을 넘어 칠하지 못한다 —
     // 넘친 판은 파일 레일을 덮는 흰 면이 됐다(라이브 보고 2026-08-14 #64).
     const fenced = raw

@@ -5138,7 +5138,7 @@ pub(crate) async fn automate_marks_ax(
     ))
 }
 
-/// The valued fields of an AX tree that the page door's secret rule clears
+/// The fields of an AX tree that the page door's secret rule clears
 /// (`zcSecretField`, t-158182): each one's element read by CDP
 /// `DOM.describeNode`, which tracks nothing, and judged by
 /// [`zerocode_core::agent_browser::described_plain`]. All are asked at once
@@ -5150,7 +5150,7 @@ async fn plain_ax_fields(
     nodes: &[serde_json::Value],
 ) -> std::collections::HashSet<i64> {
     const FIELDS_ASKED: usize = 256;
-    let asked: Vec<_> = zerocode_core::agent_browser::ax_valued_fields(nodes)
+    let asked: Vec<_> = zerocode_core::agent_browser::ax_fields(nodes)
         .into_iter()
         .take(FIELDS_ASKED)
         .filter_map(|id| {
