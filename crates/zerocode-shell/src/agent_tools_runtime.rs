@@ -2487,6 +2487,16 @@ impl agent_teams::Host for TeamWindow {
         quiet_since_output(last_output, worker_started_ms, now_ms)
     }
 
+    fn background_running(&self, term: TermId) -> bool {
+        crate::hooks::other_background_work(term)
+            || self
+                .app
+                .state::<AppState>()
+                .subagents()
+                .get(&term)
+                .is_some_and(|rows| crate::hooks::any_helper_running(rows))
+    }
+
     fn decline_quiet_since(
         &self,
         term: TermId,

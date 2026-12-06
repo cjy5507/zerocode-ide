@@ -122,6 +122,8 @@ pub const FRAME_SESSION_STATUS: &str = "session_status";
 pub const FRAME_SUBAGENTS: &str = "subagents";
 /// Latest public capability snapshot.
 pub const FRAME_SESSION_CAPABILITIES: &str = "session_capabilities";
+/// Fewer of the shells the last turn left running still run (t-158340).
+pub const FRAME_BACKGROUND: &str = "background";
 /// 프롬프트가 은퇴했다는 프레임의 `type` — 패인이 먼저 답했을 때 IDE 모달을
 /// 내리라는 신호다. 하네스는 모르는 `type` 을 그대로 통과시키므로
 /// (`lib.rs` "Forward compatibility") 하네스 변경 없이 붙는다.
@@ -180,6 +182,12 @@ pub struct TurnFrame<'a> {
     /// frame of a person's turn is what it always was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<&'a str>,
+    /// How much of its own background work — `run_in_background` shells and
+    /// background helpers — a turn left running when it ended (t-158340).
+    /// Absent when none, so the frame of a turn that left nothing is what it
+    /// always was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<usize>,
 }
 
 impl<'a> TurnFrame<'a> {
@@ -193,6 +201,7 @@ impl<'a> TurnFrame<'a> {
             outcome: None,
             error: None,
             origin: None,
+            background: None,
         }
     }
 
@@ -215,6 +224,40 @@ impl<'a> TurnFrame<'a> {
             outcome: Some(outcome),
             error,
             origin: None,
+            background: None,
+        }
+    }
+
+    /// The end of a turn that left `background` pieces of its own work
+    /// running; `0` says nothing.
+    #[must_use]
+    pub fn leaving(self, background: usize) -> Self {
+        Self {
+            background: (background > 0).then_some(background),
+            ..self
+        }
+    }
+}
+
+/// How many of the shells the last turn left running still run, told when
+/// fewer do than the window last heard (t-158340): one ended, or was stopped
+/// by hand, with no turn after it — which no turn frame would ever say, and
+/// the window holds that turn's end until the last of them is gone.
+#[derive(Debug, Clone, Serialize)]
+pub struct BackgroundFrame {
+    /// 언제나 [`FRAME_BACKGROUND`].
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    /// The shells still running.
+    pub shells: usize,
+}
+
+impl BackgroundFrame {
+    #[must_use]
+    pub fn new(shells: usize) -> Self {
+        Self {
+            kind: FRAME_BACKGROUND,
+            shells,
         }
     }
 }
@@ -357,6 +400,24 @@ mod tests {
         let resolved =
             serde_json::to_value(PromptResolvedFrame::new(9, ResolvedBy::Dismissed)).expect("ok");
         assert_eq!(resolved["by"], serde_json::json!("dismissed"));
+    }
+
+    /// A turn that ends with its own background work still running says how
+    /// much (t-158340): the window holds such a pane at work instead of
+    /// drawing it at rest. A turn that leaves nothing says nothing, so its
+    /// frame is what it always was.
+    #[test]
+    fn a_turn_end_names_the_background_work_it_leaves_running() {
+        let leaving = serde_json::to_value(TurnFrame::ended(4, TurnOutcome::Completed, None).leaving(2))
+            .expect("serialize");
+        assert_eq!(leaving["background"], serde_json::json!(2));
+        for quiet in [
+            TurnFrame::ended(4, TurnOutcome::Completed, None),
+            TurnFrame::ended(4, TurnOutcome::Completed, None).leaving(0),
+        ] {
+            let quiet = serde_json::to_value(quiet).expect("serialize");
+            assert!(quiet.get("background").is_none(), "{quiet}");
+        }
     }
 
     #[test]

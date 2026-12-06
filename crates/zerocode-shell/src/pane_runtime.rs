@@ -275,12 +275,80 @@ pub(super) fn publish_pane_subagents(app: &AppHandle, term: TermId, rows: Vec<ho
     let emptied = !hooks::any_helper_running(&rows);
     let _ = app.emit("hook:subagent", PaneSubagents { term, rows });
     if emptied {
+        // Nor any shell its agent last told running, nor a build line job
+        // that will tell this worker its end (t-158340): the end lands when
+        // the LAST of them ends, in whatever order they end.
+        if parked_end_waits(app, term) {
+            return;
+        }
         let parked = app.state::<AppState>().pending_done().remove(&term);
         if let Some((worktree, held)) = parked {
             note_pane_state(app, Some(&worktree), &held);
             ring_for_pane(app, &worktree, &held);
         }
     }
+}
+
+/// Whether the Done parked for `term`, with no helper of its running, waits
+/// still on other work of its own (t-158340). `false` when nothing is parked.
+fn parked_end_waits(app: &AppHandle, term: TermId) -> bool {
+    let interrupted = app
+        .state::<AppState>()
+        .pending_done()
+        .get(&term)
+        .map(|(_, held)| held.interrupted);
+    interrupted.is_some_and(|interrupted| {
+        parked_done_waits(term, false, worker_waits_on_line(app, term), interrupted)
+    })
+}
+
+/// Whether a parked Done waits still: on a running helper, on background
+/// work its agent last told running ([`hooks::other_background_work`] — the
+/// roll call of its `Stop`, a zo `background` frame since), or on a build
+/// line job that will tell this worker its end. The gate that parked it
+/// ([`zerocode_core::hook::done_is_held`]), asked again of what is open now.
+pub(super) fn parked_done_waits(
+    term: TermId,
+    helpers_running: bool,
+    line_waits: bool,
+    interrupted: bool,
+) -> bool {
+    zerocode_core::hook::done_is_held(
+        helpers_running,
+        hooks::other_background_work(term) || line_waits,
+        interrupted,
+    )
+}
+
+/// Ask every parked Done again (t-158340), for the ends no event brings: a
+/// build line job that ended, a shell stopped with no turn after it. One
+/// that waits on nothing any more lands through the roster's one door, as
+/// the last helper's stop lands it; a pane whose account is moving keeps its
+/// park for a later round, as [`publish_owed_rosters`] keeps its roster.
+pub(super) fn settle_parked_dones(app: &AppHandle) {
+    let parked: Vec<TermId> = app
+        .state::<AppState>()
+        .pending_done()
+        .keys()
+        .copied()
+        .collect();
+    for term in parked {
+        settle_parked_done(app, term);
+    }
+}
+
+/// [`settle_parked_dones`] for one pane — also asked the moment a zo pane
+/// says fewer of its shells run.
+pub(super) fn settle_parked_done(app: &AppHandle, term: TermId) {
+    let state = app.state::<AppState>();
+    if state.shell_runtime().pane_holds.holds(term) {
+        return;
+    }
+    let rows = state.subagents().get(&term).cloned().unwrap_or_default();
+    if hooks::any_helper_running(&rows) || parked_end_waits(app, term) {
+        return;
+    }
+    publish_pane_subagents(app, term, rows);
 }
 
 /// `envelope` addressed to its pane ([`hooks::daemon_envelope`], t-94962),
@@ -1419,8 +1487,44 @@ pub(super) fn pane_still_working(
         .subagents()
         .get(&term)
         .is_some_and(|rows| !rows.is_empty());
-    let inventory_busy = zerocode_core::hook::payload_names_live_background_work(payload);
+    // A build line job that will tell this worker its end is work it left
+    // going too (t-158340): the lead's own account, so it bends to an
+    // interrupt as the payload's inventory does.
+    let inventory_busy = zerocode_core::hook::payload_names_live_background_work(payload)
+        || worker_waits_on_line(app, term);
     zerocode_core::hook::done_is_held(roster_busy, inventory_busy, interrupted)
+}
+
+/// Whether the ledger worker in `term` waits on a build line job that will
+/// tell it its end (t-158340) — whatever its agent. A pane of nobody's worker
+/// waits on nothing here.
+pub(super) fn worker_waits_on_line(app: &AppHandle, term: TermId) -> bool {
+    let env = app.state::<AppState>().team_envs().get(&term).cloned();
+    env.is_some_and(|env| {
+        env_waits_on_line(
+            &env,
+            &crate::orchestration::line_waiters(
+                zerocode_core::line::zo_home().map(|home| zerocode_core::line::Line::at(&home)),
+            ),
+        )
+    })
+}
+
+/// Whether the worker a pane's launch environment names (`ZEROCODE_WORKER`,
+/// [`crate::agent_teams::worker_identity_env`]) is one of `waiters`, the
+/// addresses open line jobs will tell their ends to.
+pub(super) fn env_waits_on_line(
+    env: &[(String, String)],
+    waiters: &std::collections::HashSet<String>,
+) -> bool {
+    env.iter()
+        .find(|(key, _)| key == "ZEROCODE_WORKER")
+        .is_some_and(|(_, worker)| {
+            waiters.contains(&format!(
+                "{}{worker}",
+                zerocode_core::orchestration::WORKER_ADDRESS_PREFIX
+            ))
+        })
 }
 
 /// Record what a pane's agent last said about itself, and tell every window.
@@ -4452,6 +4556,8 @@ pub(super) fn pump_loop(app: &AppHandle) {
             // pane nobody launched one in. One gate, two questions, so the
             // kernel is asked about a pane once per turn of this clock.
             sweep_arrived_agents(app);
+            // And a held end whose last piece of work ended with no event.
+            settle_parked_dones(app);
         }
         // Written down, each with its age and what the pane was doing — the
         // 08:5x timeout left no line at all (t-47952). And words parked

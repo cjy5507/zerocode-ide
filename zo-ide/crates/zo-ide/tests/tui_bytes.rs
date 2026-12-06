@@ -893,6 +893,7 @@ fn the_second_footer_row_writes_bold_keys_dim_words_and_an_amber_count() {
             mode: HintMode::Empty,
             warnings: 3,
             running_agents: 0,
+            running_shells: 0,
         },
         80,
     );
@@ -921,6 +922,7 @@ fn the_second_footer_row_writes_bold_keys_dim_words_and_an_amber_count() {
             mode: HintMode::Overlay,
             warnings: 3,
             running_agents: 0,
+            running_shells: 0,
         },
         80,
     );

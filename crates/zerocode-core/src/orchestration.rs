@@ -5302,6 +5302,11 @@ struct QuietEpisode {
     turns: usize,
     notified_through: usize,
     last_notified_ms: Option<i64>,
+    /// Whether a notice of this episode told the coordinator the worker
+    /// stopped: any but one that said it waits on its own long-running
+    /// work (t-158340). That one names work still open, not a stall, so the
+    /// silence after that work ends is still owed its one notice.
+    stall_told: bool,
 }
 
 /// The current report-free interval for one dispatch, reconstructed from the
@@ -5350,6 +5355,7 @@ fn quiet_episode(run: &Run, worker_id: &str, dispatch_id: &str) -> Option<QuietE
             turns: 0,
             notified_through: 0,
             last_notified_ms: None,
+            stall_told: false,
         });
         if let Some(turn_ms) = turn_ms {
             held.last_turn_ms = turn_ms;
@@ -5358,9 +5364,18 @@ fn quiet_episode(run: &Run, worker_id: &str, dispatch_id: &str) -> Option<QuietE
         if notified {
             held.notified_through = held.turns;
             held.last_notified_ms = Some(message.created_ms);
+            held.stall_told |= !waits_on_its_own_work(&body);
         }
     }
     episode
+}
+
+/// Whether a quiet notice said its worker waits on its own long-running work
+/// — a shell its turn left running, a build line job that will tell it its
+/// end (t-158340) — rather than that it stopped.
+fn waits_on_its_own_work(body: &serde_json::Value) -> bool {
+    body["reason"] == STALL_JUDGED_REASON
+        && body["cause"] == crate::stall_cause::Cause::LongRunningTool.word()
 }
 
 /// Message ids named for a headline: the first few, and how many more.
@@ -13075,9 +13090,11 @@ impl Ledger {
              * the desk while the silence goes on (`quiet_notice_stands`),
              * so a reminder repeats a fact the coordinator already holds;
              * the worker's own next word closes the episode, and the
-             * silence after it is news again. */
+             * silence after it is news again. A notice that it waited on
+             * its own work is no notice that it stalled (t-158340): once
+             * that work ends, a silence that goes on is told once. */
             let episode = quiet_episode(run, &worker.id, &dispatch.id);
-            if episode.is_some_and(|held| held.last_notified_ms.is_some()) {
+            if episode.is_some_and(|held| held.stall_told) {
                 return None;
             }
             let started = episode.map_or(*stalled_since_ms, |held| held.first_turn_ms);

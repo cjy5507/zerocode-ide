@@ -268,6 +268,9 @@ pub struct ChannelState {
     mcp_bridge: Mutex<Option<McpBridge>>,
     /// Whose helpers `helper.stop` may stop, once the roster relay is up.
     helper_owner: Mutex<Option<HelperOwner>>,
+    /// How many of the shells the last turn left running the window was last
+    /// told still run (t-158340).
+    shells_told: Mutex<usize>,
 }
 
 impl ChannelState {
@@ -300,7 +303,27 @@ impl ChannelState {
             child_fanout: Mutex::new(None),
             mcp_bridge: Mutex::new(None),
             helper_owner: Mutex::new(None),
+            shells_told: Mutex::new(0),
         }
+    }
+
+    /// A turn ended leaving `running` shells of its own running, and its end
+    /// frame says so (t-158340).
+    pub fn told_shells(&self, running: usize) {
+        *self.shells_told.lock().unwrap_or_else(PoisonError::into_inner) = running;
+    }
+
+    /// Whether fewer of the shells the last turn left running still run than
+    /// the window was last told — and if so, `running` is what it is told
+    /// now. Only a turn's end raises the count; between turns it only falls.
+    #[must_use]
+    pub fn fewer_shells(&self, running: usize) -> bool {
+        let mut told = self.shells_told.lock().unwrap_or_else(PoisonError::into_inner);
+        let fewer = running < *told;
+        if fewer {
+            *told = running;
+        }
+        fewer
     }
 
     /// Declare this pane a teammate: an idle steer opens the next turn, and

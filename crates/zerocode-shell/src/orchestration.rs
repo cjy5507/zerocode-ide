@@ -7710,6 +7710,43 @@ struct Stalled {
     /// Whether it waits on an answer it asked for — a silence the ledger keeps
     /// out of `went_quiet`, and so one nobody asks Jev about either.
     awaiting_reply: bool,
+    /// Whether it waits on work of its own (t-158340): its pane last told
+    /// background work still running, or an open build line job will tell
+    /// it its end. Counted from what is open now — once the last of it ends
+    /// the silence is a silence again. Told as waiting, not as stalled, and
+    /// asked of nobody.
+    waiting: bool,
+}
+
+/// The addresses the build line's open jobs will tell their ends to
+/// (t-158340): a worker one of them names waits on it. Read again only when
+/// the line moved, as [`line_ends`] reads it.
+pub(crate) fn line_waiters(
+    line: Option<zerocode_core::line::Line>,
+) -> std::collections::HashSet<String> {
+    type Seen = Option<((PathBuf, u64), std::collections::HashSet<String>)>;
+    static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
+    let Some(line) = line else {
+        return std::collections::HashSet::new();
+    };
+    let stamp = (line.root().to_path_buf(), line.stamp());
+    let mut seen = SEEN
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|held| held.into_inner());
+    if let Some((at, waiters)) = seen.as_ref()
+        && *at == stamp
+    {
+        return waiters.clone();
+    }
+    let waiters: std::collections::HashSet<String> = line
+        .jobs()
+        .into_iter()
+        .filter(|job| !job.state.ended())
+        .filter_map(|job| job.notify)
+        .collect();
+    *seen = Some((stamp, waiters.clone()));
+    waiters
 }
 
 /// Ask the window which active worker panes have truly stalled, then let the
@@ -7811,6 +7848,7 @@ fn notify_stalled_workers(host: &dyn Host, now_ms: i64) {
     let teams = crate::agent_teams::teams();
     let seats = index_team_seats(&teams);
     drop(teams);
+    let line_waiters = line_waiters(host.build_line());
     let stalled: Vec<Stalled> = ledger
         .runs()
         .iter()
@@ -7861,6 +7899,12 @@ fn notify_stalled_workers(host: &dyn Host, now_ms: i64) {
                     task: dispatch.task.clone(),
                     checkout: worker.checkout.clone(),
                     awaiting_reply: run.awaiting_reply(&worker.id),
+                    waiting: host.background_running(term)
+                        || line_waiters.contains(&format!(
+                            "{}{}",
+                            zerocode_core::orchestration::WORKER_ADDRESS_PREFIX,
+                            worker.id
+                        )),
                 })
             })
         })
@@ -7886,9 +7930,10 @@ fn notify_stalled_workers(host: &dyn Host, now_ms: i64) {
         &held.stalls,
         stalled
             .iter()
-            .filter(|one| !one.walled_already)
+            .filter(|one| !one.walled_already && !one.waiting)
             .map(|one| (one.worker.clone(), one.dispatch.clone(), one.since_ms)),
     );
+    let mut waiting: Vec<zerocode_core::orchestration::StallJudged> = Vec::new();
     let mut quiet: Vec<(String, i64)> = Vec::new();
     let mut walled: Vec<zerocode_core::orchestration::QuotaWallWitness> = Vec::new();
     let mut declined: Vec<zerocode_core::orchestration::ClassifierDeclineWitness> = Vec::new();
@@ -8043,6 +8088,15 @@ fn notify_stalled_workers(host: &dyn Host, now_ms: i64) {
         });
         match transient {
             Some(marker) => stopped.push((one, marker)),
+            // What it waits on is the window's fact, not a guess (t-158340).
+            None if one.waiting => waiting.push(zerocode_core::orchestration::StallJudged {
+                worker: one.worker,
+                stalled_since_ms: one.since_ms,
+                cause: zerocode_core::stall_cause::Cause::LongRunningTool
+                    .word()
+                    .to_string(),
+                confidence: 1.0,
+            }),
             None => {
                 if !wall_words && !one.awaiting_reply {
                     unmarked.push(stall_cause::Silence {
@@ -8087,7 +8141,8 @@ fn notify_stalled_workers(host: &dyn Host, now_ms: i64) {
             moved |= notified;
         }
     }
-    for readings in judged.chunks(zerocode_core::orchestration::MAX_LIST) {
+    waiting.extend(judged);
+    for readings in waiting.chunks(zerocode_core::orchestration::MAX_LIST) {
         if let Ok((told, _)) = held.actor.stall_causes(readings.to_vec(), now_ms) {
             moved |= told;
         }
@@ -9234,6 +9289,7 @@ pub(crate) fn tick(host: &dyn Host, overrides: &[(String, LaunchOverride)], now_
 /// pane answers again or the wall's own window runs out.
 /// One native notice's admission or final result. Mail remains in the inbox
 /// until `check`; these observations describe only its fixed notification.
+#[derive(Clone)]
 struct NoticeDelivery {
     run: String,
     address: String,
@@ -9241,6 +9297,18 @@ struct NoticeDelivery {
     term: u32,
     offered: crate::orchestration_notify::PointerOffer,
     notice_only: bool,
+    notice: zerocode_hookd::session_notify::PointerNotice,
+}
+
+/// The notices whose admission the black box holds and whose end it does
+/// not yet, one a terminal (t-158340). The beat that told `deferred` is the
+/// only one that would tell the end, and only if it offers the same notice
+/// again — which it does not once the pane's turn has taken the mail. Read
+/// after every pass ([`settle_owed_notices`]), so each `deferred` line is
+/// followed by exactly one end.
+fn notice_ends_owed() -> &'static Mutex<std::collections::HashMap<u32, NoticeDelivery>> {
+    static OWED: OnceLock<Mutex<std::collections::HashMap<u32, NoticeDelivery>>> = OnceLock::new();
+    OWED.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
 fn notice_without_composer(
@@ -9285,24 +9353,14 @@ fn notice_without_composer(
             term,
             offered,
             notice_only,
+            notice,
         }),
     )
 }
 
-fn tell_notice_delivery(host: &dyn Host, delivery: NoticeDelivery, now_ms: i64) {
-    use crate::orchestration_notify::PointerOffer;
-    let status = match delivery.offered {
-        PointerOffer::NativePending => "deferred",
-        PointerOffer::Confirmed => "accepted",
-        PointerOffer::NativeFailed(_) => "failed",
-        PointerOffer::PtyFallback(_) => return,
-    };
-    if delivery.offered == PointerOffer::Confirmed {
-        if delivery.notice_only {
-            note_delivered(&delivery.run, &delivery.address, &delivery.newest);
-        }
-        host.mail_waiting_cleared(delivery.term);
-    }
+/// One line in the black box for a notice at a terminal: its admission, or
+/// one end ([`tell_notice_delivery`], [`settle_owed_notices`]).
+fn note_notice(delivery: &NoticeDelivery, status: &str) -> String {
     let body = format!(
         "message {} to {}: native notice {status} at terminal {}. \
         The inbox keeps the message until its agent reads it with `check`.",
@@ -9311,6 +9369,56 @@ fn tell_notice_delivery(host: &dyn Host, delivery: NoticeDelivery, now_ms: i64) 
     if let Some(root) = BLACKBOX.get() {
         crate::note_window_event(root, &format!("orchestration: {body}"));
     }
+    body
+}
+
+fn tell_notice_delivery(host: &dyn Host, delivery: NoticeDelivery, now_ms: i64) {
+    use crate::orchestration_notify::PointerOffer;
+    let status = match delivery.offered {
+        PointerOffer::NativePending => "deferred",
+        PointerOffer::Confirmed => "accepted",
+        PointerOffer::NativeFailed(_) => "failed",
+        // Only an end read off the hub comes here this way: a beat that
+        // offers falls back to the composer before it tells anything.
+        PointerOffer::PtyFallback(_) => "handed to the composer",
+    };
+    if delivery.offered == PointerOffer::Confirmed {
+        if delivery.notice_only {
+            note_delivered(&delivery.run, &delivery.address, &delivery.newest);
+        }
+        host.mail_waiting_cleared(delivery.term);
+    }
+    // One end a notice (t-158340): the end of an admission still owed, or
+    // else the end of a retry after its end was told — said as the retry it
+    // is, never as a second first end.
+    let (owed_end, replaced) = {
+        let mut owed = notice_ends_owed()
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        if delivery.offered == PointerOffer::NativePending {
+            let newest = delivery.newest.clone();
+            let replaced = owed
+                .insert(delivery.term, delivery.clone())
+                .filter(|before| before.newest != newest);
+            (true, replaced)
+        } else {
+            let owed_end = owed
+                .get(&delivery.term)
+                .is_some_and(|held| held.newest == delivery.newest);
+            if owed_end {
+                owed.remove(&delivery.term);
+            }
+            (owed_end, None)
+        }
+    };
+    if let Some(before) = replaced {
+        note_notice(&before, "replaced");
+    }
+    let body = if owed_end {
+        note_notice(&delivery, status)
+    } else {
+        note_notice(&delivery, &format!("{status} on a retry"))
+    };
     // Routine admission and acceptance stay in the black box; only failures
     // need the sender's attention and another agent turn.
     if matches!(delivery.offered, PointerOffer::NativeFailed(_))
@@ -9324,6 +9432,41 @@ fn tell_notice_delivery(host: &dyn Host, delivery: NoticeDelivery, now_ms: i64) 
             &format!("notice:{}:{}:{status}", delivery.newest, delivery.term),
             now_ms,
         );
+    }
+}
+
+/// Tell the end of every notice whose admission was told and that no beat
+/// told the end of this pass (t-158340) — `told` holds the terminals this
+/// pass told something about. A notice still on its way stays owed; every
+/// other gets its one end, with its cause.
+fn settle_owed_notices(host: &dyn Host, told: &std::collections::HashSet<u32>, now_ms: i64) {
+    use crate::orchestration_notify::NoticeEnd;
+    let owed: Vec<NoticeDelivery> = notice_ends_owed()
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .values()
+        .filter(|one| !told.contains(&one.term))
+        .cloned()
+        .collect();
+    for one in owed {
+        let cause = match crate::orchestration_notify::settle(one.term, &one.notice) {
+            NoticeEnd::Open => continue,
+            NoticeEnd::Ended(offered) => {
+                tell_notice_delivery(host, NoticeDelivery { offered, ..one }, now_ms);
+                continue;
+            }
+            // Its answer never came and its retry was due with nobody to
+            // make it; a beat that finds the mail still waiting tries again,
+            // and that end is told as the retry's.
+            NoticeEnd::Unconfirmed => "unconfirmed",
+            NoticeEnd::Replaced => "replaced",
+            NoticeEnd::Closed => "closed with its route",
+        };
+        notice_ends_owed()
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .remove(&one.term);
+        note_notice(&one, cause);
     }
 }
 
@@ -10408,9 +10551,11 @@ fn point_at_waiting_mail(host: &dyn Host, now_ms: i64) {
     for one in continuing {
         project_scope::continue_seat(&held, &one, now_ms);
     }
+    let told: std::collections::HashSet<u32> = notices.iter().map(|one| one.term).collect();
     for delivery in notices {
         tell_notice_delivery(host, delivery, now_ms);
     }
+    settle_owed_notices(host, &told, now_ms);
     for told in unsaid {
         tell_unpointed(
             host,
