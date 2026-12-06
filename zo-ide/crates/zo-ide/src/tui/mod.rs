@@ -68,6 +68,7 @@ pub mod ground;
 pub mod highlight;
 pub mod holdback;
 pub mod input;
+pub mod keymap;
 pub mod markdown;
 pub mod mention;
 pub mod rerank;

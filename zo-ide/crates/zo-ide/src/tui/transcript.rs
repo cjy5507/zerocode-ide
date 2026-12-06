@@ -472,9 +472,8 @@ impl Transcript {
 
 /// Codex's fixed transcript binding (`ctrl+t`), available during a task.
 pub(crate) fn is_open_key(key: &KeyEvent) -> bool {
-    key.modifiers.contains(KeyModifiers::CONTROL)
-        && !key.modifiers.contains(KeyModifiers::ALT)
-        && matches!(key.code, KeyCode::Char(ch) if ch.eq_ignore_ascii_case(&'t'))
+    use super::keymap::{match_shortcut, Action};
+    match_shortcut(key, false, false) == Some(Action::OpenTranscript)
 }
 
 /// One replay item to wrapped lines, marked the way the live cell marks it so

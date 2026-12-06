@@ -20,18 +20,82 @@ pub const START_HEADING: &str = "What should we do?";
 /// The head of the start page's list (`newChat.recent` in the window).
 pub const START_CONTINUE: &str = "Continue a conversation";
 /// The keys the start page names, each with what it opens.
-pub const START_TIPS: [(&str, &str); 4] =
-    [("/", "commands"), ("@", "files"), ("shift+tab", "permissions"), ("?", "shortcuts")];
+pub const START_TIPS: [(&str, &str); 4] = [
+    (super::keymap::KEY_SLASH, "commands"),
+    (super::keymap::KEY_MENTION, "files"),
+    (super::keymap::KEY_PERMISSIONS, "permissions"),
+    (super::keymap::KEY_SHORTCUTS, "shortcuts"),
+];
+
+pub const SHORTCUTS_TITLE: &str = "Keyboard shortcuts";
+pub const SHORTCUTS_RESIZE: &str = "… resize to see all";
+pub const SHORTCUTS_COMPOSE: &str = "Compose";
+pub const SHORTCUTS_SESSION: &str = "Session";
+pub const SHORTCUTS_TRANSCRIPT: &str = "Transcript (open first)";
+pub const SHORTCUTS_GUIDE: &str = "/ to search commands · /result tool evidence · /harness session setup · Esc close";
+pub const SHORTCUT_COMMANDS: &str = "Commands";
+pub const SHORTCUT_MENTION: &str = "Mention files";
+pub const SHORTCUT_HISTORY: &str = "History";
+pub const SHORTCUT_TRANSCRIPT: &str = "Open transcript";
+pub const SHORTCUT_VIEW: &str = "Turns / full view";
+pub const SHORTCUT_LIVE_DETAILS: &str = "Toggle live details";
+pub const SHORTCUT_AGENTS: &str = "Agents";
+pub const SHORTCUT_AGENTS_EMPTY: &str = "Agents (empty prompt)";
+pub const SHORTCUT_WARNINGS: &str = "Warnings";
+pub const SHORTCUT_PERMISSIONS: &str = "Cycle permissions";
+pub const SHORTCUT_QUEUE: &str = "Queue message";
+pub const SHORTCUT_EDIT_QUEUED: &str = "Edit last queued message";
+pub const SHORTCUT_PASTE_IMAGE: &str = "Paste image";
+pub const SHORTCUT_SHOW: &str = "Show shortcuts";
+pub const SHORTCUT_QUIT: &str = "Quit";
+pub const SHORTCUT_INTERRUPT: &str = "Interrupt";
+pub const SHORTCUT_REDRAW: &str = "Redraw screen";
+pub const SHORTCUT_STASH: &str = "Stash / restore draft";
+pub const SHORTCUT_COPY: &str = "Copy last answer";
+pub const SHORTCUT_EFFORT_DOWN: &str = "Lower effort";
+pub const SHORTCUT_EFFORT_UP: &str = "Raise effort";
+pub const SHORTCUT_THINKING: &str = "Cycle thinking";
+pub const SHORTCUT_FIND: &str = "Search saved history";
+pub const SHORTCUT_DIFF: &str = "Review changes";
+pub const SHORTCUT_REWIND: &str = "Recover a turn";
+pub const SHORTCUT_SCROLL: &str = "Scroll";
+pub const SHORTCUT_TRANSCRIPT_ENDS: &str = "Top / latest";
+
+pub const RUNNING_STOP: &str = " stop";
+pub const RUNNING_DETAILS: &str = " details";
+pub const RUNNING_FOLD: &str = " fold";
+pub const RUNNING_TRANSCRIPT: &str = " transcript";
+pub const RUNNING_SHORTCUTS: &str = " shortcuts";
+pub const DRAFT_STASHED: &str = "Draft stashed";
+pub const DRAFT_RESTORED: &str = "Draft restored";
+pub const DRAFT_STASH_EMPTY: &str = "No draft to stash or restore";
+
+pub(super) fn effort_change_failed(error: &impl std::fmt::Display) -> String {
+    format!("effort change failed: {error}")
+}
+
+pub(super) fn permission_change_notice(active: &str, required: &str, show_hint: bool) -> String {
+    use super::keymap::KEY_PERMISSIONS;
+    if show_hint {
+        format!("{active} · {KEY_PERMISSIONS} to change · needs {required}")
+    } else {
+        format!("{active} · needs {required}")
+    }
+}
 
 /// A plan update and a helper's report, as the fold counts them.
 pub const STEP_PLAN: &str = "Plan";
 pub const STEP_AGENT: &str = "Agent";
 pub const COUNTED_FILES: &str = "files";
 pub const COUNTED_PATTERNS: &str = "patterns";
-pub const KEY_VIEW: &str = "ctrl+o";
 pub const TO_EXPAND: &str = " to expand";
-pub const VIEW_TURNS: &str = "turns view · work stays under each message · ctrl+o shows details";
-pub const VIEW_FULL: &str = "full view · every step has its row · ctrl+o shows the compact view";
+pub(super) fn conversation_view_note(view: super::style::ConversationView) -> String {
+    use super::keymap::KEY_VIEW;
+    match view {
+        super::style::ConversationView::Turns => format!("turns view · work stays under each message · {KEY_VIEW} shows details"),
+        super::style::ConversationView::Full => format!("full view · every step has its row · {KEY_VIEW} shows the compact view"),
+    }
+}
 
 /// Before the checks named on the row a turn ends on.
 pub const VERIFIED_BY: &str = "verified by";

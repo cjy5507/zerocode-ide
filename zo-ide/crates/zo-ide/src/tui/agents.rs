@@ -507,14 +507,13 @@ impl Overview {
 }
 
 /// How the footers and the `?` card write the `is_open_key` chord.
-pub const OPEN_KEY_LABEL: &str = "alt+a";
+pub use super::keymap::KEY_AGENTS as OPEN_KEY_LABEL;
 
 /// Codex's fixed Open Agents binding (`alt+a`). Control is explicitly excluded
 /// so a combined chord cannot steal Ctrl+A from composer home navigation.
 pub(crate) fn is_open_key(key: &KeyEvent) -> bool {
-    key.modifiers.contains(KeyModifiers::ALT)
-        && !key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char(ch) if ch.eq_ignore_ascii_case(&'a'))
+    use super::keymap::{match_shortcut, Action};
+    match_shortcut(key, false, false) == Some(Action::OpenAgents)
 }
 
 fn execution_badge(agent: &SubagentProgress) -> &'static str {
