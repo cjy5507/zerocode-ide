@@ -1106,11 +1106,3 @@ pub(super) fn open_in_application_by_name(_name: &str, _target: &Path) -> Result
             .to_string(),
     )
 }
-
-/* ---- the review each board card is on (1-g78a) -----------------------------
- *
- * Orca's dashboard card wears a ReviewPill, and its snapshot builder fills it
- * from a per-worktree GitHub PR cache (`hostedReviewInfoFromGitHubPRInfo`).
- * The board asks for a set of checkouts at once and joins the answer against
- * its cards by the checkout's own path — the one identity a card's workspace
- * has that a person cannot rename. */

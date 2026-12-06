@@ -1273,9 +1273,9 @@ pub(crate) fn create_browser_profile(
     // a store identifier is exactly 16, so the file is read the same way.
     let mut bytes = [0u8; 16];
     {
-        use std::io::Read;
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut urandom| urandom.read_exact(&mut bytes))
+        use rand::TryRng as _;
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut bytes)
             .map_err(|error| format!("프로필 id를 만들 수 없습니다: {error}"))?;
     }
     let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -1469,8 +1469,8 @@ pub(crate) async fn import_browser_cookies(
     tauri::async_runtime::spawn_blocking(move || {
         let home = dirs::home_dir().ok_or_else(|| "홈 디렉터리가 없습니다".to_string())?;
         let source_profile = profile.as_deref().unwrap_or("Default");
-        let scratch =
-            std::env::temp_dir().join(format!("zerocode-profile-import-{}", std::process::id()));
+        let scratch_dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let scratch = scratch_dir.path();
         let outcome = match family.as_str() {
             "safari" => {
                 let path = browser_cookie_import::cookie_database_path("safari", "", &home)
@@ -1481,9 +1481,9 @@ pub(crate) async fn import_browser_cookies(
                 let source =
                     browser_cookie_import::cookie_database_path("firefox", source_profile, &home)
                         .ok_or_else(|| "Firefox 쿠키 파일이 없습니다".to_string())?;
-                let copy = browser_cookie_import::snapshot_sqlite(&source, &scratch)?;
+                let copy = browser_cookie_import::snapshot_sqlite(&source, scratch)?;
                 let read = browser_cookie_import::read_firefox_cookies(&copy);
-                let _ = std::fs::remove_dir_all(&scratch);
+                let _ = std::fs::remove_dir_all(scratch);
                 read?
             }
             _ => {
@@ -1495,9 +1495,9 @@ pub(crate) async fn import_browser_cookies(
                 // (`needsSourceKey`), 평문-전용 Chromium DB는 실제로 없다시피
                 // 해서 여기서는 단순한 쪽을 골랐다.
                 let keys = browser_cookie_import::obtain_keys(&family)?;
-                let copy = browser_cookie_import::snapshot_sqlite(&source, &scratch)?;
+                let copy = browser_cookie_import::snapshot_sqlite(&source, scratch)?;
                 let read = browser_cookie_import::read_chromium_cookies(&copy, &keys);
-                let _ = std::fs::remove_dir_all(&scratch);
+                let _ = std::fs::remove_dir_all(scratch);
                 read?
             }
         };
@@ -1520,7 +1520,7 @@ pub(crate) async fn import_browser_cookies(
                         &family,
                         source_profile,
                         &home,
-                        &scratch,
+                        scratch,
                     ),
                     &config_root,
                     &target,
@@ -2569,12 +2569,12 @@ impl AdmittedPopup {
 
 #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
 pub(crate) fn chromium_guest_scripts() -> Vec<String> {
-    let mut scripts: Vec<String> = BROWSER_GUEST_SCRIPTS
-        .iter()
-        .map(|script| browser_guest_script(script))
-        .collect();
-    scripts.push(browser_guest_script(BROWSER_MENU_JS));
-    scripts
+    // BROWSER_CLOAK_JS strips Tauri globals injected only into Wry panes;
+    // CEF panes never carry Tauri's host scripts.
+    vec![
+        browser_guest_script(BROWSER_RING_JS),
+        browser_guest_script(BROWSER_MENU_JS),
+    ]
 }
 
 /// The gate `on_before_popup` asks. The address walks the same `browsable` every
@@ -3492,28 +3492,6 @@ pub(crate) fn browser_zoom(
 
 /// Scroll the page — to a selector's middle, to the top or the bottom, or
 /// by a delta — and answer where it stands afterwards.
-#[tauri::command]
-pub(crate) async fn browser_scroll(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    label: String,
-    target: String,
-    expected_revision: Option<u64>,
-) -> Result<(i64, i64), String> {
-    from_the_main_webview(&webview)?;
-    let operation =
-        super::browser_workspace::begin_person_control(&app, &state, &label, expected_revision)?;
-    let result = async {
-        let target = zerocode_core::agent_browser::parse_scroll(&target)?;
-        automate_scroll(&app, &state, &label, &target)
-            .await
-            .map_err(String::from)
-    }
-    .await;
-    super::browser_workspace::finish_person_control(operation, result)
-}
-
 pub(crate) async fn automate_scroll(
     app: &AppHandle,
     state: &AppState,
@@ -3677,18 +3655,6 @@ pub(crate) fn diagnose_facts_script() -> String {
 
 /// Why a page is not working, as facts: the record by the clock, the ring's
 /// counts, the page's words. The verdict is `browser_diagnose::diagnosis`.
-#[tauri::command]
-pub(crate) async fn browser_diagnose(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    label: String,
-) -> Result<Diagnosis, String> {
-    from_the_main_webview(&webview)?;
-    let facts = automate_diagnose(&app, &state, &label).await?;
-    Ok(diagnosis(&facts))
-}
-
 pub(crate) async fn automate_diagnose(
     app: &AppHandle,
     state: &AppState,
@@ -3980,21 +3946,6 @@ pub(crate) fn parse_ring_take(value: serde_json::Value, cap: usize) -> Result<Ri
 }
 
 /// The page's console rows after `since`, at the asked level.
-#[tauri::command]
-pub(crate) async fn browser_console(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    label: String,
-    since: Option<u64>,
-    level: Option<String>,
-) -> Result<RingTake, String> {
-    from_the_main_webview(&webview)?;
-    let since = since.unwrap_or(0);
-    let level = level.unwrap_or_else(|| "all".to_string());
-    automate_console(&app, &state, &label, since, &level).await
-}
-
 pub(crate) async fn automate_console(
     app: &AppHandle,
     state: &AppState,
@@ -4012,20 +3963,6 @@ pub(crate) async fn automate_console(
 
 /// The page's request rows after `since` — fetch, XHR and every resource
 /// the timeline saw. Never a header, never a body.
-#[tauri::command]
-pub(crate) async fn browser_network(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    label: String,
-    since: Option<u64>,
-    failed_only: Option<bool>,
-) -> Result<RingTake, String> {
-    from_the_main_webview(&webview)?;
-    let (since, failed) = (since.unwrap_or(0), failed_only.unwrap_or(false));
-    automate_network(&app, &state, &label, since, failed).await
-}
-
 pub(crate) async fn automate_network(
     app: &AppHandle,
     state: &AppState,
@@ -4127,18 +4064,6 @@ pub(crate) fn network_lines(take: &RingTake) -> String {
 /// Read visible text from the document or a selector. A selector read also
 /// returns a reduced DOM copy; it never returns live form values or arbitrary
 /// attributes from the logged-in page.
-#[tauri::command]
-pub(crate) async fn browser_read(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    label: String,
-    selector: Option<String>,
-) -> Result<BrowserReadReport, String> {
-    from_the_main_webview(&webview)?;
-    automate_read(&app, &state, &label, selector.as_deref()).await
-}
-
 pub(crate) async fn automate_read(
     app: &AppHandle,
     state: &AppState,
@@ -4197,27 +4122,6 @@ fn parse_read_value(value: serde_json::Value) -> Result<BrowserReadReport, Strin
 }
 
 /// Activate the first visible element matching a CSS selector.
-#[tauri::command]
-pub(crate) async fn browser_click(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    label: String,
-    selector: String,
-    expected_revision: Option<u64>,
-) -> Result<BrowserInputReport, String> {
-    from_the_main_webview(&webview)?;
-    let operation =
-        super::browser_workspace::begin_person_control(&app, &state, &label, expected_revision)?;
-    let result = async {
-        automate_click(&app, &state, &label, &selector)
-            .await
-            .map_err(String::from)
-    }
-    .await;
-    super::browser_workspace::finish_person_control(operation, result)
-}
-
 pub(crate) async fn automate_click(
     app: &AppHandle,
     state: &AppState,
@@ -5691,28 +5595,6 @@ pub(crate) fn overlay_last_marks(label: &str, png: &[u8]) -> Result<Vec<u8>, Str
 /// text back over IPC. WebKit's editing command is preferred because it keeps
 /// the native undo/input path; the fallback uses the native value setter and
 /// beforeinput/input events used by controlled web forms.
-#[tauri::command]
-pub(crate) async fn browser_type(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    label: String,
-    selector: String,
-    text: String,
-    expected_revision: Option<u64>,
-) -> Result<BrowserInputReport, String> {
-    from_the_main_webview(&webview)?;
-    let operation =
-        super::browser_workspace::begin_person_control(&app, &state, &label, expected_revision)?;
-    let result = async {
-        automate_type(&app, &state, &label, &selector, &text, TypeRoad::Keys)
-            .await
-            .map_err(String::from)
-    }
-    .await;
-    super::browser_workspace::finish_person_control(operation, result)
-}
-
 pub(crate) async fn automate_type(
     app: &AppHandle,
     state: &AppState,
@@ -5831,7 +5713,7 @@ if (input && String(element.type).toLowerCase() === "file") return zcFail("eleme
 if ((input || area) && element.maxLength >= 0 && request.text.length > element.maxLength) {
   return zcFail("text_too_long");
 }
-const secureField = zcSecretField(element) || (typeof zcSecretSet === "function" && zcSecretSet(request).has(element));
+const secureField = zcSecretField(element) || ((input || select) && typeof zcSecretSet === "function" && zcSecretSet(request).has(element));
 if (request.road === "keys" && secureField) {
   return zcEncode({ ok: true, value: { method: "held", secureField } });
 }
@@ -5903,19 +5785,6 @@ return zcEncode({ ok: true, value: { method, secureField } });
 /// is deliberate: WKWebView's `evaluateJavaScript` callback does not await a
 /// Promise, so Rust owns the clock and the timeout instead of leaving an
 /// unbounded timer behind in the logged-in page.
-#[tauri::command]
-pub(crate) async fn browser_wait(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    label: String,
-    selector: String,
-    timeout_ms: Option<u64>,
-) -> Result<(), String> {
-    from_the_main_webview(&webview)?;
-    automate_wait(&app, &state, &label, &selector, timeout_ms).await
-}
-
 pub(crate) async fn automate_wait(
     app: &AppHandle,
     state: &AppState,

@@ -28,10 +28,7 @@ fn every_main_page_mutator_checks_revision_and_keeps_its_operation_until_complet
         "browser_find",
         "browser_find_clear",
         "browser_zoom",
-        "browser_scroll",
         "browser_eval",
-        "browser_click",
-        "browser_type",
         "browser_grab_arm",
         "browser_grab_disarm",
     ] {
