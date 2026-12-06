@@ -921,7 +921,7 @@ impl<W: Write> Painter<W> {
         }
     }
 
-    fn invalidate(&mut self) {
+    pub(super) fn invalidate(&mut self) {
         self.rendered.clear();
         self.rendered
             .resize(self.rows as usize, Self::unknown_row());

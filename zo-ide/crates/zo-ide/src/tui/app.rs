@@ -46,12 +46,13 @@ use super::ansi::{Line, Style};
 use super::cells::{self, MarkdownStream};
 use super::clipboard_paste::paste_image_to_temp_png;
 use super::chunking::COMMIT_TICK;
-use super::composer::{Composer, Submission};
+use super::composer::{Composer, StashAction, Submission};
 use super::effort_effect::EffortTier;
 use super::fast;
 use super::folds::{FoldIds, FoldMode};
 use super::input::TerminalEvents;
-use super::footer_hints::{EnterKey, FooterHints, HintMode, SHORTCUTS_CHAR, WARNINGS_FUNCTION_KEY};
+use super::footer_hints::{EnterKey, FooterHints, HintMode};
+use super::keymap::{self, Action};
 use super::models;
 use super::model_menu::{self, ModelMenu};
 use crate::session::model_setup::{ModelSetup, SelectionScope};
@@ -516,8 +517,8 @@ struct ThemeEntry {
 /// 턴 직후에 돌린다 — 사용자에게는 codex 와 같은 순간에 반응하고 결과가 다음
 /// 턴부터 적용된다.
 enum Deferred {
-    /// `/model` 피커가 턴 중에 확정한 모델 + effort.
-    Choice(ModelSetup),
+    /// Model or effort changes take effect on the next turn.
+    Choice(Choice),
     /// `/fast` 피커가 즉시 표시한 serving-tier 전환.
     Fast(bool),
     /// `/permissions` 피커가 즉시 표시한 permission-mode 전환.
@@ -529,6 +530,11 @@ enum Deferred {
     },
     /// `/resume` 피커가 턴 중에 고른 세션 id.
     Resume(String),
+}
+
+enum Choice {
+    Model(ModelSetup),
+    Effort(Effort),
 }
 
 /// 한 키가 남긴 일.
@@ -550,6 +556,8 @@ enum KeyOutcome {
     /// `ctrl+o`: the conversation's other view. The session's saved turns are
     /// drawn again, so [`App`] does it.
     TurnView,
+    Redraw,
+    StepEffort(i8),
 }
 
 /// What stands in the footer's place for a while — codex's bottom-pane views
@@ -755,6 +763,7 @@ struct Ui {
     /// Compact tool rows or full detail. The look's choice
     /// when the session opens; `ctrl+o` turns it.
     view: super::style::ConversationView,
+    live_details: bool,
     /// A finished thinking block stands as one row
     /// ([`thinking::one_line`]) — the marks look's first step of `/thinking`.
     thinking_line: bool,
@@ -808,6 +817,7 @@ struct Ui {
     /// 도구 본문부터 놓는다 — 세는 값을 따로 들고 다니는 이유는 매 도구마다
     /// 목록 전체를 다시 재면 O(n²) 이기 때문이다.
     transcript_bytes: usize,
+    transcript_evict_cursor: usize,
     /// 자동완성 팝업에서 고른 줄. 팝업 자체는 컴포저 원문에서 매번 다시
     /// 만든다 — 상태로 남길 것은 커서뿐이다.
     popup_selected: usize,
@@ -1506,7 +1516,8 @@ fn fit_outcome_and_roles(
 /// Reserve the left-hand verdict before fitting the view hint and shortcuts.
 fn fit_end_actions(mut spans: Vec<super::ansi::Span>, width: usize, actions: &[&str], compact: bool, calls: usize) -> Line {
     use super::ansi::Span;
-    use super::strings::{KEY_VIEW, TO_EXPAND};
+    use super::keymap::KEY_VIEW;
+    use super::strings::TO_EXPAND;
     const LABEL_GAP: usize = 2;
     const BETWEEN_ACTIONS: &str = " · ";
     let left_width: usize = spans.iter().map(Span::width).sum();
@@ -1552,14 +1563,6 @@ fn fit_end_actions(mut spans: Vec<super::ansi::Span>, width: usize, actions: &[&
 // ============================================================================
 // 화면
 // ============================================================================
-
-/// codex binds image paste to **ctrl+v** and **ctrl+alt+v** only
-/// (`keymap.rs`: `fixed.paste_image` → `ctrl(V)`, `ctrl_alt(V)`). Alt alone is
-/// deliberately not one of them: on macOS Option+V is how a person types `√`,
-/// and stealing it would make an ordinary character unreachable.
-fn is_paste_image_key(key: &KeyEvent, ch: char) -> bool {
-    key.modifiers.contains(KeyModifiers::CONTROL) && ch.eq_ignore_ascii_case(&'v')
-}
 
 /// One helper's live row inside its spawn cell — Claude Code's
 /// `⎿ Running… 12 tool uses · 30s`, carrying the activity zo already polls.
@@ -1815,7 +1818,7 @@ fn parse_submitted_plan(body: &ToolResultBody) -> Option<(String, Option<String>
 const DROPPED_BODY: &str =
     "(output dropped to bound memory — the session transcript on disk still has it)";
 
-/// 항목 하나를 트랜스크립트 저장소에 적고, 예산을 넘으면 **오래된 도구
+/// 항목 하나를 트랜스크립트 저장소에 적고, 예산을 넘으면 **오래된 도구·생각
 /// 본문부터** 놓는다.
 ///
 /// 자유 함수인 것은 정책을 혼자 시험하기 위해서다 — 이 규칙이 틀리면 긴
@@ -1824,12 +1827,14 @@ const DROPPED_BODY: &str =
 fn record_transcript_item(
     items: &mut Vec<transcript::Entry>,
     bytes: &mut usize,
+    cursor: &mut usize,
     item: ReplayItem,
     budget: usize,
 ) {
     record_transcript_entry(
         items,
         bytes,
+        cursor,
         transcript::Entry::Replay(item),
         budget,
     );
@@ -1838,27 +1843,21 @@ fn record_transcript_item(
 fn record_transcript_entry(
     items: &mut Vec<transcript::Entry>,
     bytes: &mut usize,
+    cursor: &mut usize,
     item: transcript::Entry,
     budget: usize,
 ) {
     *bytes = bytes.saturating_add(item.retained_bytes());
     items.push(item);
-    // 사용자 프롬프트와 답변은 작고 목록의 뼈대라 남긴다. 부피는 도구
-    // 본문이고, 사람이 이 화면을 여는 건 거의 언제나 방금 일어난 일을
-    // 보려는 것이므로 앞에서부터 놓는다.
-    let mut index = 0;
-    while *bytes > budget && index < items.len() {
-        if let transcript::Entry::Replay(ReplayItem::ToolCall {
-            output: Some(body), ..
-        }) = &mut items[index]
-        {
-            if body != DROPPED_BODY {
-                let freed = body.len().saturating_sub(DROPPED_BODY.len());
-                DROPPED_BODY.clone_into(body);
-                *bytes = bytes.saturating_sub(freed);
-            }
+    while *bytes > budget {
+        let Some(entry) = items.get_mut(*cursor) else { break };
+        *cursor += 1;
+        let (transcript::Entry::Replay(ReplayItem::ToolCall { output: Some(body), .. })
+            | transcript::Entry::Reasoning(body)) = entry else { continue };
+        if body.len() > DROPPED_BODY.len() {
+            *bytes -= body.len() - DROPPED_BODY.len();
+            *body = DROPPED_BODY.to_string();
         }
-        index += 1;
     }
 }
 
@@ -2375,6 +2374,7 @@ impl Ui {
         }
         self.transcript_items = Arc::default();
         self.transcript_bytes = 0;
+        self.transcript_evict_cursor = 0;
         self.transcript_answer.clear();
         self.transcript_reasoning = None;
         self.segment = Segment::None;
@@ -2397,8 +2397,10 @@ impl Ui {
     fn reset_conversation(&mut self) {
         self.cancel_theme_picker();
         self.overlay = None;
+        self.live_details = false;
         self.transcript_items = Arc::default();
         self.transcript_bytes = 0;
+        self.transcript_evict_cursor = 0;
         self.transcript_answer.clear();
         self.transcript_reasoning = None;
         self.last_answer.clear();
@@ -2468,7 +2470,7 @@ impl Ui {
     /// 두 번째 값은 "꼬리가 칸을 쥐었는가" — 그때 codex 는 Working 줄을
     /// 감춘다(`sync_active_stream_tail` → `hide_status_indicator`).
     fn active_cell(&self, width: usize) -> (Vec<Line>, bool) {
-        if self.compact_turns() {
+        if self.compact_turns() && !self.live_details {
             if let Some(cell) = self.tool_cell.as_ref().filter(|cell| cell.uses_turns_live_rows()) {
                 let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
                 return (cell.turns_live_rows(width, elapsed, self.history_tail == HistoryTail::ToolCell), false);
@@ -3340,7 +3342,7 @@ impl Ui {
                 if self.swallow_late_osc_reply(key) {
                     return KeyOutcome::Nothing;
                 }
-                if self.session_opening.is_some() && (key.code == KeyCode::Esc || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))) {
+                if self.session_opening.is_some() && (key.code == KeyCode::Esc || keymap::match_shortcut(key, false, false) == Some(Action::InterruptOrQuit)) {
                     return KeyOutcome::CancelOpening;
                 }
                 if self.session_opening.is_some() && key.code == KeyCode::Enter && self.transcript().is_none() {
@@ -3537,18 +3539,9 @@ impl Ui {
         }
     }
 
-    #[allow(clippy::too_many_lines)] // 평평한 키 match — 한 arm 씩.
     fn idle_key(&mut self, key: KeyEvent) -> KeyOutcome {
-        if self.shortcut_overlay_key(&key) {
-            return KeyOutcome::Nothing;
-        }
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        if alt
-            && key.code == KeyCode::Up
-            && self.popup().is_none()
-            && self.pending_input.edit_latest_queued(&mut self.composer)
-        {
+        let action = keymap::match_shortcut(&key, false, self.composer.is_empty());
+        if self.shortcut_overlay_key(&key, action) || self.edit_latest_queued(action) {
             return KeyOutcome::Nothing;
         }
         if let Some(outcome) = self.start_page_key(&key) {
@@ -3561,51 +3554,52 @@ impl Ui {
             MentionKey::Consumed => return KeyOutcome::Nothing,
             MentionKey::Submit | MentionKey::Passed => {}
         }
-        match key.code {
-            _ if transcript::is_open_key(&key) => {
+        match action {
+            Some(Action::OpenTranscript) => {
                 self.open_transcript();
                 KeyOutcome::Nothing
             }
-            _ if agents::is_open_key(&key) || self.left_opens_agents(&key) => {
-                KeyOutcome::OpenAgents
-            }
-            KeyCode::F(WARNINGS_FUNCTION_KEY) => {
-                if self.popup().is_none() && !self.mentions.is_open() {
-                    self.open_warnings();
-                }
+            Some(Action::OpenAgents) => KeyOutcome::OpenAgents,
+            Some(Action::OpenAgentsFromEmptyPrompt) if self.composer_popups_closed() => KeyOutcome::OpenAgents,
+            Some(Action::InterruptOrQuit) => {
+                self.idle_interrupt();
                 KeyOutcome::Nothing
             }
-            KeyCode::Char(ch) if is_paste_image_key(&key, ch) => {
-                self.paste_image();
-                KeyOutcome::Nothing
-            }
-            KeyCode::Char('c') if control => {
-                let now = Instant::now();
-                if self.startup_blocks_quit(now) {
-                    return KeyOutcome::Nothing;
-                }
-                if !self.composer.is_empty() {
-                    self.composer.clear();
-                    self.last_interrupt = None;
-                    return KeyOutcome::Nothing;
-                }
-                if self
-                    .last_interrupt
-                    .is_some_and(|last| now.duration_since(last) <= DOUBLE_INTERRUPT_WINDOW)
-                {
-                    self.exit = Some(ExitReason::UserExit);
-                    return KeyOutcome::Nothing;
-                }
-                self.last_interrupt = Some(now);
-                KeyOutcome::Nothing
-            }
+            Some(Action::ToggleView) => KeyOutcome::TurnView,
+            Some(Action::RedrawScreen) => KeyOutcome::Redraw,
+            Some(Action::CyclePermissions) => KeyOutcome::Permission(self.next_permission_mode()),
+            Some(Action::StepEffortDown) => KeyOutcome::StepEffort(-1),
+            Some(Action::StepEffortUp) => KeyOutcome::StepEffort(1),
+            _ if self.apply_composer_shortcut(action) => KeyOutcome::Nothing,
+            _ => self.composer_key(key),
+        }
+    }
+
+    fn idle_interrupt(&mut self) {
+        let now = Instant::now();
+        if self.startup_blocks_quit(now) {
+            return;
+        }
+        if !self.composer.is_empty() {
+            self.composer.clear();
+            self.last_interrupt = None;
+        } else if self.last_interrupt.is_some_and(|last| now.duration_since(last) <= DOUBLE_INTERRUPT_WINDOW) {
+            self.exit = Some(ExitReason::UserExit);
+        } else {
+            self.last_interrupt = Some(now);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // 평평한 키 match — 한 arm 씩.
+    fn composer_key(&mut self, key: KeyEvent) -> KeyOutcome {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
             KeyCode::Char('d') if control => {
                 if !self.startup_blocks_quit(Instant::now()) && self.composer.is_empty() {
                     self.exit = Some(ExitReason::UserExit);
                 }
                 KeyOutcome::Nothing
             }
-            KeyCode::Char('o') if control => KeyOutcome::TurnView,
             KeyCode::Char('u') if control => {
                 self.composer.kill_to_start();
                 KeyOutcome::Nothing
@@ -3636,10 +3630,6 @@ impl Ui {
                 let _ = self.complete_from_popup();
                 KeyOutcome::Nothing
             }
-            // codex binds the permission cycle to Shift+Tab and advertises it
-            // in the footer as `(shift+tab to cycle)`. crossterm reports it as
-            // `BackTab`, with the SHIFT modifier folded into the code.
-            KeyCode::BackTab => KeyOutcome::Permission(self.next_permission_mode()),
             KeyCode::Enter => {
                 self.last_interrupt = None;
                 // 팝업이 떠 있으면 고른 항목이 제출된다 — codex 도 `/mo` 에
@@ -3744,6 +3734,7 @@ impl Ui {
         record_transcript_item(
             Arc::make_mut(&mut self.transcript_items),
             &mut self.transcript_bytes,
+            &mut self.transcript_evict_cursor,
             item,
             Self::TRANSCRIPT_BYTE_BUDGET,
         );
@@ -3753,6 +3744,7 @@ impl Ui {
         record_transcript_entry(
             Arc::make_mut(&mut self.transcript_items),
             &mut self.transcript_bytes,
+            &mut self.transcript_evict_cursor,
             transcript::Entry::Reasoning(reasoning),
             Self::TRANSCRIPT_BYTE_BUDGET,
         );
@@ -3849,8 +3841,8 @@ impl Ui {
     /// While a turn runs, a draft's row says what Enter and Tab do to it
     /// (`running_key`: Enter adds text to the turn, runs a `/command`, or —
     /// for a draft with an image — queues it as Tab does), and a quiet row
-    /// under it names the transcript keys. An empty prompt keeps the short
-    /// hint: Enter and Tab do nothing there.
+    /// under it names the transcript keys. An empty prompt names the running
+    /// controls instead.
     fn footer_hints(&self) -> FooterHints {
         let running = self.turn_running();
         let overlay = matches!(self.footer_view(), Some(FooterView::Shortcuts));
@@ -3859,7 +3851,7 @@ impl Ui {
         } else if self.quit_reminder_until().is_some() {
             HintMode::QuitReminder
         } else if self.composer.is_empty() {
-            HintMode::Empty
+            if running { HintMode::Running { live_details: self.live_details } } else { HintMode::Empty }
         } else if running && self.composer_has_input() {
             HintMode::Queue(self.enter_key_during_turn())
         } else {
@@ -3916,16 +3908,12 @@ impl Ui {
     /// not) on a prompt with nothing in it opens or closes it and is eaten,
     /// and so is the esc that closed it — before an interrupt could read it.
     /// Every other key goes on to do its own work.
-    fn shortcut_overlay_key(&mut self, key: &KeyEvent) -> bool {
+    fn shortcut_overlay_key(&mut self, key: &KeyEvent, action: Option<Action>) -> bool {
         let open = matches!(self.footer_view(), Some(FooterView::Shortcuts));
         if open {
             self.overlay = None;
         }
-        let toggle = key.code == KeyCode::Char(SHORTCUTS_CHAR)
-            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
-            && self.composer.is_empty()
-            && self.popup().is_none()
-            && !self.mentions.is_open();
+        let toggle = action == Some(Action::ShowShortcuts) && self.composer_popups_closed();
         if toggle {
             if !open {
                 self.set_overlay(ViewportOverlay::Footer(FooterView::Shortcuts));
@@ -3935,23 +3923,44 @@ impl Ui {
         open && key.code == KeyCode::Esc
     }
 
-    /// Codex `agents_navigation_available`: a plain ← on a prompt with
-    /// nothing in it and no popup up.
-    fn left_opens_agents(&self, key: &KeyEvent) -> bool {
-        key.code == KeyCode::Left
-            && key.modifiers.is_empty()
-            && self.composer.is_empty()
-            && self.popup().is_none()
-            && !self.mentions.is_open()
+    fn composer_popups_closed(&self) -> bool {
+        self.popup().is_none() && !self.mentions.is_open()
     }
 
-    /// A key a running turn does not claim is the composer's, as when idle;
-    /// the agents overview idle hands to the App opens here on this turn's
-    /// rows, as Alt+A does mid-turn.
-    fn turn_composer_key(&mut self, key: KeyEvent) {
-        if matches!(self.idle_key(key), KeyOutcome::OpenAgents) {
-            self.open_agents(self.subagent_progress.clone());
+    fn edit_latest_queued(&mut self, action: Option<Action>) -> bool {
+        action == Some(Action::EditLastQueued)
+            && self.popup().is_none()
+            && self.pending_input.edit_latest_queued(&mut self.composer)
+    }
+
+    fn apply_composer_shortcut(&mut self, action: Option<Action>) -> bool {
+        match action {
+            Some(Action::OpenWarnings) => {
+                if self.composer_popups_closed() {
+                    self.open_warnings();
+                }
+            }
+            Some(Action::PasteImage) => self.paste_image(),
+            Some(Action::StashDraft) => self.stash_or_restore_draft(),
+            Some(Action::CopyLastAnswer) => {
+                if self.composer.is_empty() {
+                    self.copy_last_answer();
+                }
+            }
+            Some(Action::CycleThinking) => self.toggle_thinking(),
+            _ => return false,
         }
+        true
+    }
+
+    fn stash_or_restore_draft(&mut self) {
+        let word = match self.composer.stash_or_restore() {
+            StashAction::Stashed => super::strings::DRAFT_STASHED,
+            StashAction::Restored => super::strings::DRAFT_RESTORED,
+            StashAction::Empty => super::strings::DRAFT_STASH_EMPTY,
+        };
+        self.popup_selected = 0;
+        self.note(SystemLevel::Info, word);
     }
 
     /// F2 and `/warnings`: the viewer on the warnings as they stand now.
@@ -4032,16 +4041,37 @@ impl Ui {
     ///
     /// 엔진은 여기서 안 바뀐다. 진행 중인 요청은 이미 자기 파라미터로 떠났고
     /// codex 도 in-flight 요청은 못 바꾼다 — 화면은 지금, 엔진은 턴 경계다.
-    fn show_choice(&mut self, model: &str, effort: Effort) {
-        self.sync_model_display(model);
+    fn show_choice(&mut self, model: Option<&str>, effort: Effort) {
+        if let Some(model) = model {
+            self.sync_model_display(model);
+        }
         self.effort = effort.canonical().to_string();
         self.active_effort = None;
         self.effort_tier = EffortTier::from_effort(effort);
     }
 
+    fn next_effort(&self, delta: i8) -> Option<Effort> {
+        let current = Effort::from_token(&self.effort)?;
+        let at = Effort::ALL.iter().position(|effort| *effort == current)?;
+        Effort::ALL.get(at.checked_add_signed(isize::from(delta))?).copied()
+    }
+
+    fn step_effort(&mut self, delta: i8) {
+        let Some(effort) = self.next_effort(delta) else { return };
+        self.show_choice(None, effort);
+        if let Some(Deferred::Choice(Choice::Effort(queued))) = self.deferred.last_mut() {
+            *queued = effort;
+        } else {
+            self.deferred.push(Deferred::Choice(Choice::Effort(effort)));
+        }
+    }
+
     fn queue_deferred_choice(&mut self, mut setup: ModelSetup) {
+        if setup.chose_lead {
+            self.deferred.retain(|work| !matches!(work, Deferred::Choice(Choice::Effort(_))));
+        }
         if let Some(existing) = self.deferred.iter_mut().find_map(|work| match work {
-            Deferred::Choice(choice) => Some(choice),
+            Deferred::Choice(Choice::Model(choice)) => Some(choice),
             _ => None,
         }) {
             setup.chose_lead |= existing.chose_lead;
@@ -4049,7 +4079,7 @@ impl Ui {
             setup.chose_advisor |= existing.chose_advisor;
             *existing = setup;
         } else {
-            self.deferred.push(Deferred::Choice(setup));
+            self.deferred.push(Deferred::Choice(Choice::Model(setup)));
         }
     }
 
@@ -5169,7 +5199,7 @@ impl Ui {
     fn choose_during_turn(&mut self, key: KeyEvent) {
         if let KeyOutcome::Chosen(setup) = self.picker_key(key) {
             if setup.chose_lead {
-                self.show_choice(&setup.model, setup.effort);
+                self.show_choice(Some(&setup.model), setup.effort);
             }
             self.helper_model.clone_from(&setup.helper);
             self.advisor_model.clone_from(&setup.advisor);
@@ -5183,7 +5213,7 @@ impl Ui {
     /// Split out of [`Self::turn_event`] so the event dispatch stays readable:
     /// the other arms are two lines each and this one carries every mid-turn
     /// binding.
-    fn turn_overlay_key(&mut self, key: &KeyEvent) -> bool {
+    fn turn_overlay_key(&mut self, key: &KeyEvent, action: Option<Action>) -> bool {
         if self.transcript().is_some() {
             self.transcript_key(*key);
             return true;
@@ -5231,7 +5261,7 @@ impl Ui {
             return true;
         }
         // The card closes on any key, and esc closing it is not an interrupt.
-        self.shortcut_overlay_key(key)
+        self.shortcut_overlay_key(key, action)
     }
 
     fn turn_key(&mut self, key: &KeyEvent, turn: &TurnScaffold, exit_after: &mut bool) -> bool {
@@ -5241,29 +5271,23 @@ impl Ui {
         if self.swallow_late_osc_reply(key) {
             return true;
         }
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let esc = key.code == KeyCode::Esc;
-        let ctrl_c = control && key.code == KeyCode::Char('c');
         if self.parked.is_some() {
             self.parked_key(*key);
             return true;
         }
-        if self.turn_overlay_key(key) {
+        let action = keymap::match_shortcut(key, true, self.composer.is_empty());
+        if self.turn_overlay_key(key, action) {
             return true;
         }
-        if transcript::is_open_key(key) {
+        if action == Some(Action::OpenTranscript) {
             self.open_transcript();
             return true;
         }
-        if agents::is_open_key(key) {
+        if action == Some(Action::OpenAgents) {
             self.open_agents(self.subagent_progress.clone());
             return true;
         }
-        if key.code == KeyCode::Up
-            && key.modifiers.contains(KeyModifiers::ALT)
-            && self.popup().is_none()
-            && self.pending_input.edit_latest_queued(&mut self.composer)
-        {
+        if self.edit_latest_queued(action) {
             return true;
         }
         // The `@` popup consumes its keys — Esc closes it before it could
@@ -5276,7 +5300,8 @@ impl Ui {
             }
             MentionKey::Passed => {}
         }
-        if esc || ctrl_c {
+        let esc = key.code == KeyCode::Esc;
+        if esc || action == Some(Action::InterruptOrQuit) {
             if esc && self.pending_input.has_pending_steers() {
                 self.pending_input.interrupt_and_submit_steers();
                 turn.interrupt_to_send();
@@ -5286,28 +5311,30 @@ impl Ui {
             self.note(SystemLevel::Info, "interrupted");
             return true;
         }
-        if let KeyCode::Char(ch) = key.code {
-            if is_paste_image_key(key, ch) {
-                self.paste_image();
-                return true;
-            }
-        }
-        // Shift+Tab cycles mid-turn too. That is the whole point of the
-        // key for an unattended run: a turn that is already asking for
-        // approvals is exactly when a person wants to widen the mode.
-        if key.code == KeyCode::BackTab {
-            self.take_permission_mode_mid_turn(self.next_permission_mode());
-            return true;
-        }
-        if key.code == KeyCode::Tab && self.popup().is_none() {
-            self.queue_composer_input();
+        if self.apply_turn_shortcut(action) {
             return true;
         }
         if key.code == KeyCode::Enter {
             self.submit_composer_during_turn(turn, exit_after);
-            return true;
+        } else {
+            let _ = self.composer_key(*key);
         }
-        self.turn_composer_key(*key);
+        true
+    }
+
+    fn apply_turn_shortcut(&mut self, action: Option<Action>) -> bool {
+        match action {
+            Some(Action::OpenAgentsFromEmptyPrompt) if self.composer_popups_closed() => {
+                self.open_agents(self.subagent_progress.clone());
+            }
+            Some(Action::CyclePermissions) => self.take_permission_mode_mid_turn(self.next_permission_mode()),
+            Some(Action::QueueMessage) if self.popup().is_none() => self.queue_composer_input(),
+            Some(Action::ToggleView) => self.live_details = !self.live_details,
+            Some(Action::RedrawScreen) => self.painter.invalidate(),
+            Some(Action::StepEffortDown) => self.step_effort(-1),
+            Some(Action::StepEffortUp) => self.step_effort(1),
+            _ => return self.apply_composer_shortcut(action),
+        }
         true
     }
 
@@ -5512,7 +5539,7 @@ impl Ui {
         match models::parse_model_slash_arg(arg) {
             Ok(parsed) => {
                 if let Some(effort) = parsed.effort {
-                    self.show_choice(&parsed.model, effort);
+                    self.show_choice(Some(&parsed.model), effort);
                 } else {
                     self.sync_model_display(&parsed.model);
                 }
@@ -5703,7 +5730,7 @@ impl Ui {
                 // call runs on another, and names the one that answered when
                 // it does (review t-147804, 11).
                 if let ToolKind::Advisor { model } = &mut kind {
-                    let changing = self.deferred.iter().any(|work| matches!(work, Deferred::Choice(setup) if setup.chose_advisor));
+                    let changing = self.deferred.iter().any(|work| matches!(work, Deferred::Choice(Choice::Model(setup)) if setup.chose_advisor));
                     *model = self.advisor_model.as_ref().filter(|_| !changing)
                         .map(|choice| super::strings::model_with_effort(&choice.model, choice.effort.as_deref()));
                 }
@@ -5892,8 +5919,7 @@ impl Ui {
                 if let Some((active, required, notice)) = mode_skip {
                     // The full reason is already in the transcript. In this view the
                     // call keeps the reason, and the first such call carries the key.
-                    let hint = if self.turn_tally.mode_hint_shown { "" } else { " · shift+tab to change" };
-                    outcome.output = format!("{active}{hint} · needs {required}");
+                    outcome.output = super::strings::permission_change_notice(active, required, !self.turn_tally.mode_hint_shown);
                     self.turn_tally.mode_hint_shown = true;
                     self.displayed_mode_notice = Some((id.0.saturating_add(1), notice));
                 }
@@ -6633,6 +6659,7 @@ impl App {
                 helpers_available: session.helpers_available(),
                 start: None,
                 view: super::style::current().view,
+                live_details: false,
                 thinking_line: super::style::current().thinking_line,
                 thinking_said: String::new(),
                 thinking_row: thinking::HeldRow::default(),
@@ -6650,6 +6677,7 @@ impl App {
                 transcript_answer: String::new(),
                 transcript_reasoning: None,
                 transcript_bytes: 0,
+                transcript_evict_cursor: 0,
                 last_answer: String::new(),
                 popup_selected: 0,
                 mentions: Mentions::default(),
@@ -6792,6 +6820,12 @@ impl App {
                             KeyOutcome::ReviewChanges(index) => self.open_recorded_changes(Some(index)),
                             KeyOutcome::CancelOpening => self.cancel_opening(),
                             KeyOutcome::TurnView => self.turn_view(),
+                            KeyOutcome::Redraw => self.ui.painter.invalidate(),
+                            KeyOutcome::StepEffort(delta) => {
+                                if let Some(effort) = self.ui.next_effort(delta) {
+                                    self.apply_effort(effort);
+                                }
+                            }
                             KeyOutcome::Nothing => {}
                         }
                         self.after_idle_event(&mut events).await;
@@ -7231,13 +7265,10 @@ impl App {
     /// draws them; nothing of the session itself changes.
     fn turn_view(&mut self) {
         self.ui.view = self.ui.view.other();
-        let word = match self.ui.view {
-            super::style::ConversationView::Turns => super::strings::VIEW_TURNS,
-            super::style::ConversationView::Full => super::strings::VIEW_FULL,
-        };
+        let word = super::strings::conversation_view_note(self.ui.view);
         if self.ui.start.is_some() {
             // An empty conversation has nothing to redraw; the page stays.
-            self.ui.hold_start_note(SystemLevel::Info, word);
+            self.ui.hold_start_note(SystemLevel::Info, &word);
             return;
         }
         self.ui.flush_history();
@@ -7245,7 +7276,7 @@ impl App {
         self.ui.forget_drawn();
         self.session_card();
         self.replay_history();
-        self.ui.note(SystemLevel::Info, word);
+        self.ui.note(SystemLevel::Info, &word);
     }
 
     /// A theme chosen over the one the conversation was drawn in
@@ -7685,15 +7716,10 @@ impl App {
             return;
         }
         if let Some(effort) = parsed.effort {
-            if let Err(error) = self.session_mut().set_effort(effort) {
-                self.ui
-                    .note(SystemLevel::Error, &format!("effort change failed: {error}"));
-                return;
+            if self.apply_effort(effort) {
+                let text = format!("model → {} · effort → {}", self.ui.model, effort.canonical());
+                self.ui.note(SystemLevel::Info, &text);
             }
-            self.sync_effort_display(effort);
-            self.persist_or_warn();
-            let text = format!("model → {} · effort → {}", self.ui.model, effort.canonical());
-            self.ui.note(SystemLevel::Info, &text);
         } else {
             let text = format!("model → {}", self.ui.model);
             self.ui.note(SystemLevel::Info, &text);
@@ -7740,7 +7766,8 @@ impl App {
     fn drain_deferred(&mut self) {
         for work in std::mem::take(&mut self.ui.deferred) {
             match work {
-                Deferred::Choice(setup) => self.apply_setup(&setup),
+                Deferred::Choice(Choice::Model(setup)) => self.apply_setup(&setup),
+                Deferred::Choice(Choice::Effort(effort)) => { self.apply_effort(effort); }
                 Deferred::Fast(enabled) => self.set_fast_mode(enabled),
                 Deferred::Permission(mode) => self.apply_permission_mode(mode),
                 Deferred::Slash { command, arg } => self.run_slash(command, &arg),
@@ -7861,6 +7888,21 @@ impl App {
         self.ui.effort_tier = EffortTier::from_effort(effort);
     }
 
+    fn apply_effort(&mut self, effort: Effort) -> bool {
+        let result = self.session_mut().set_effort(effort);
+        self.ui.show_choice(None, effort);
+        match result {
+            Ok(()) => {
+                self.persist_or_warn();
+                true
+            }
+            Err(error) => {
+                self.ui.note(SystemLevel::Error, &super::strings::effort_change_failed(&error));
+                false
+            }
+        }
+    }
+
     /// Apply the draft once at a turn boundary and always read the runtime's
     /// final selection back, including after a settings-write failure.
     fn apply_setup(&mut self, setup: &ModelSetup) {
@@ -7869,7 +7911,7 @@ impl App {
             self.ui.note(SystemLevel::Error, &format!("model selection: {error}"));
         } else {
             if setup.chose_lead {
-                self.ui.show_choice(&setup.model, setup.effort);
+                self.ui.show_choice(Some(&setup.model), setup.effort);
             }
             self.ui.note(SystemLevel::Info, &setup.summary());
         }
@@ -9188,6 +9230,7 @@ fn test_ui() -> Ui {
         helpers_available: true,
         start: None,
         view: super::style::ConversationView::Full,
+        live_details: false,
         thinking_line: false,
         thinking_said: String::new(),
         thinking_row: thinking::HeldRow::default(),
@@ -9205,6 +9248,7 @@ fn test_ui() -> Ui {
         transcript_reasoning: None,
         last_answer: String::new(),
         transcript_bytes: 0,
+        transcript_evict_cursor: 0,
         popup_selected: 0,
         mentions: Mentions::default(),
         skill_catalog: None,
@@ -11155,6 +11199,58 @@ mod tests {
         ui
     }
 
+    #[test]
+    fn live_details_expand_and_fold_only_the_active_work() {
+        use super::{keymap, Action, KeyCode, KeyEvent, KeyModifiers};
+        use crate::tui::{style::ConversationView, test_screen::TestScreen};
+        let mut ui = marks_turn();
+        ui.view = ConversationView::Turns;
+        let mut screen = TestScreen::new(80, 24);
+        ui.user_cell("Check both files.");
+        let ids = BlockIdGen::default();
+        for (id, path) in [("first", "src/one.rs"), ("second", "src/two.rs")] {
+            ui.block(tool_call(&ids, id, "read_file", &json!({ "path": path })));
+        }
+
+        let compact = painted(&mut ui, &mut screen);
+        assert!(compact.iter().any(|row| row.contains("Read 2 files")), "{compact:#?}");
+        assert!(compact.iter().any(|row| row.contains("ctrl+o details")), "{compact:#?}");
+        let scrollback = screen.scrollback.len();
+        let toggle = keymap::match_shortcut(&KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL), true, true);
+        assert_eq!(toggle, Some(Action::ToggleView));
+        assert!(ui.apply_turn_shortcut(toggle));
+        let expanded = painted(&mut ui, &mut screen);
+        for word in ["src/one.rs", "src/two.rs", "ctrl+o fold", "Check both files."] {
+            assert!(expanded.iter().any(|row| row.contains(word)), "{word}: {expanded:#?}");
+        }
+        assert_eq!(screen.scrollback.len(), scrollback);
+        assert_eq!(ui.view, ConversationView::Turns);
+        assert!(ui.apply_turn_shortcut(toggle));
+        assert_eq!(painted(&mut ui, &mut screen), compact);
+        assert!(ui.apply_turn_shortcut(toggle));
+        ui.reset_conversation();
+        assert!(!ui.live_details);
+    }
+
+    #[test]
+    fn effort_steps_show_the_next_value_before_the_turn_ends() {
+        use super::{keymap, Choice, Deferred, Effort, KeyCode, KeyEvent, KeyModifiers, KeyOutcome};
+        let mut ui = test_ui();
+        ui.show_choice(None, Effort::Medium);
+        let up = KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT);
+        assert!(matches!(ui.idle_key(up), KeyOutcome::StepEffort(1)));
+        assert_eq!(ui.next_effort(1), Some(Effort::High));
+        assert!(ui.apply_turn_shortcut(keymap::match_shortcut(&up, true, true)));
+        assert_eq!(ui.footer_effort(), Effort::High.canonical());
+
+        let down = KeyEvent::new(KeyCode::Char('≤'), KeyModifiers::NONE);
+        assert!(ui.apply_turn_shortcut(keymap::match_shortcut(&down, true, true)));
+        assert_eq!(ui.footer_effort(), Effort::Medium.canonical());
+        assert!(matches!(ui.deferred.as_slice(), [Deferred::Choice(Choice::Effort(Effort::Medium))]));
+        ui.show_choice(None, Effort::Off);
+        assert!(ui.next_effort(-1).is_none());
+    }
+
     /// The working row stands aside from the frame the answer's first cell is
     /// drawn, not from its first piece. A piece that draws nothing — an empty
     /// one, blank space, the label held back at a block's start, a number
@@ -12632,10 +12728,11 @@ mod tests {
         const BUDGET: usize = 64 * 1024;
         let mut items = Vec::new();
         let mut bytes = 0;
+        let mut cursor = 0;
         let unbounded: usize = (0..400).map(|n| transcript::item_bytes(&tool(n, 4096))).sum();
 
         for n in 0..400 {
-            record_transcript_item(&mut items, &mut bytes, tool(n, 4096), BUDGET);
+            record_transcript_item(&mut items, &mut bytes, &mut cursor, tool(n, 4096), BUDGET);
             assert!(
                 bytes <= BUDGET.max(transcript::item_bytes(&tool(n, 4096))),
                 "the store must never sit above its budget (at {n}: {bytes})"
@@ -12657,8 +12754,9 @@ mod tests {
         const BUDGET: usize = 32 * 1024;
         let mut items = Vec::new();
         let mut bytes = 0;
+        let mut cursor = 0;
         for n in 0..200 {
-            record_transcript_item(&mut items, &mut bytes, tool(n, 4096), BUDGET);
+            record_transcript_item(&mut items, &mut bytes, &mut cursor, tool(n, 4096), BUDGET);
         }
 
         let last = match &items[199] {
@@ -12674,29 +12772,58 @@ mod tests {
         );
         let first = match &items[0] {
             transcript::Entry::Replay(ReplayItem::ToolCall { output, .. }) => {
-                output.clone().expect("body")
+                output.as_ref().expect("body")
             }
             _ => panic!("tool call"),
         };
         assert_eq!(first, DROPPED_BODY, "the oldest body was the one released");
+        assert!(first.capacity() < last.len() / 2, "the original allocation was retained");
     }
 
-    /// A dropped body is released once. Re-walking the list must not keep
-    /// subtracting for entries already dropped, or the counter drifts below the
-    /// truth and the store silently grows again.
     #[test]
-    fn dropping_the_same_body_twice_does_not_double_count() {
+    fn repeated_eviction_advances_past_retained_prompts_and_counts_each_body_once() {
         const BUDGET: usize = 8 * 1024;
+        const BODY_BYTES: usize = 5 * 1024;
+        const PUSHES: usize = 32;
         let mut items = Vec::new();
         let mut bytes = 0;
-        for n in 0..60 {
-            record_transcript_item(&mut items, &mut bytes, tool(n, 4096), BUDGET);
+        let mut cursor = 0;
+        record_transcript_item(&mut items, &mut bytes, &mut cursor, ReplayItem::User("Keep this prompt.".to_string()), BUDGET);
+        let mut previous = 0;
+        for n in 0..PUSHES {
+            record_transcript_item(&mut items, &mut bytes, &mut cursor, tool(n, BODY_BYTES), BUDGET);
+            if n != 0 {
+                assert!(cursor > previous && cursor < items.len());
+            }
+            assert!(bytes <= BUDGET);
+            previous = cursor;
         }
+        assert_eq!(cursor, items.len() - 1, "the last body still fits");
+        assert!(matches!(&items[0], transcript::Entry::Replay(ReplayItem::User(text)) if text == "Keep this prompt."));
         let live: usize = items.iter().map(transcript::Entry::retained_bytes).sum();
         assert_eq!(
             bytes, live,
             "the running counter must equal what the list actually holds"
         );
+    }
+
+    #[test]
+    fn large_reasoning_bodies_release_their_bytes_and_capacity() {
+        const BUDGET: usize = 8 * 1024;
+        const BODY_BYTES: usize = BUDGET / 2 + 1;
+        let mut ui = test_ui();
+        ui.record_reasoning_transcript("x".repeat(BODY_BYTES));
+        ui.record_reasoning_transcript("y".repeat(BODY_BYTES));
+        let items = std::sync::Arc::make_mut(&mut ui.transcript_items);
+        super::record_transcript_entry(items, &mut ui.transcript_bytes, &mut ui.transcript_evict_cursor,
+            transcript::Entry::Reasoning("z".repeat(BODY_BYTES)), BUDGET);
+        assert!(ui.transcript_bytes <= BUDGET);
+        assert_eq!(ui.transcript_evict_cursor, 2);
+        assert!(matches!(&items[0], transcript::Entry::Reasoning(body) if body == DROPPED_BODY && body.capacity() < BODY_BYTES / 2));
+        assert!(matches!(&items[2], transcript::Entry::Reasoning(body) if body.len() == BODY_BYTES));
+        ui.reset_conversation();
+        assert_eq!(ui.transcript_evict_cursor, 0);
+        assert_eq!(ui.transcript_bytes, 0);
     }
 
     /// A changed or unexpected tool output must fall back to the ordinary tool
@@ -14247,7 +14374,7 @@ mod tests {
         let history: Vec<String> = ui.pending_history.iter().map(Line::plain).collect();
         assert!(history.iter().any(|row| row.contains("Advisor(sample/top max)")), "{history:#?}");
 
-        ui.deferred.push(super::Deferred::Choice(crate::session::model_setup::ModelSetup {
+        ui.deferred.push(super::Deferred::Choice(super::Choice::Model(crate::session::model_setup::ModelSetup {
             chose_lead: false,
             chose_helper: false,
             model: ui.model.clone(),
@@ -14256,7 +14383,7 @@ mod tests {
             scope: ui.selection_scope,
             chose_advisor: true,
             advisor: Some(tools::HelperModel { model: "sample/other".to_string(), effort: None }),
-        }));
+        })));
         ui.advisor_model = Some(tools::HelperModel { model: "sample/other".to_string(), effort: None });
         announce(&mut ui, "advice-2");
         assert!(
@@ -14276,7 +14403,7 @@ mod tests {
         };
         ui.queue_deferred_choice(second);
         let choices: Vec<&crate::session::model_setup::ModelSetup> = ui.deferred.iter().filter_map(|item| match item {
-            super::Deferred::Choice(setup) => Some(setup),
+            super::Deferred::Choice(super::Choice::Model(setup)) => Some(setup),
             _ => None,
         }).collect();
         assert_eq!(choices.len(), 1, "consecutive Deferred::Choice entries coalesce");
@@ -14793,7 +14920,7 @@ mod tests {
 
         ui.effort = "smart".to_string();
         ui.active_effort = Some(api::EffortLevel::Xhigh);
-        ui.show_choice("claude-opus-4-6", crate::effort::Effort::Max);
+        ui.show_choice(Some("sample/top"), crate::effort::Effort::Max);
         assert_eq!(ui.active_effort, None);
 
         ui.active_effort = Some(api::EffortLevel::Xhigh);
@@ -14903,19 +15030,18 @@ mod tests {
     /// otherwise get a clipboard probe instead.
     #[test]
     fn image_paste_needs_control_and_never_alt_alone() {
-        use super::{is_paste_image_key, KeyCode, KeyEvent, KeyModifiers};
+        use super::{keymap, Action, KeyCode, KeyEvent, KeyModifiers};
 
-        let key = |modifiers| KeyEvent::new(KeyCode::Char('v'), modifiers);
-        assert!(is_paste_image_key(&key(KeyModifiers::CONTROL), 'v'));
-        assert!(is_paste_image_key(
-            &key(KeyModifiers::CONTROL | KeyModifiers::ALT),
-            'v'
-        ));
-        assert!(is_paste_image_key(&key(KeyModifiers::CONTROL), 'V'));
-
-        assert!(!is_paste_image_key(&key(KeyModifiers::ALT), 'v'));
-        assert!(!is_paste_image_key(&key(KeyModifiers::NONE), 'v'));
-        assert!(!is_paste_image_key(&key(KeyModifiers::CONTROL), 'c'));
+        let paste = |ch, modifiers| {
+            keymap::match_shortcut(&KeyEvent::new(KeyCode::Char(ch), modifiers), false, true)
+                == Some(Action::PasteImage)
+        };
+        assert!(paste('v', KeyModifiers::CONTROL));
+        assert!(paste('v', KeyModifiers::CONTROL | KeyModifiers::ALT));
+        assert!(paste('V', KeyModifiers::CONTROL));
+        assert!(!paste('v', KeyModifiers::ALT));
+        assert!(!paste('v', KeyModifiers::NONE));
+        assert!(!paste('c', KeyModifiers::CONTROL));
     }
 
     #[test]
@@ -15494,7 +15620,8 @@ mod footer_key_tests {
         let mut ui = test_ui();
         assert!(matches!(ui.idle_key(press(KeyCode::Left)), KeyOutcome::OpenAgents));
         assert!(ui.agents().is_none(), "idle hands the overview to the App");
-        ui.turn_composer_key(press(KeyCode::Left));
+        let action = super::keymap::match_shortcut(&press(KeyCode::Left), true, true);
+        assert!(ui.apply_turn_shortcut(action));
         assert!(ui.agents().is_some(), "mid-turn the screen opens it on this turn's rows");
     }
 
@@ -15532,7 +15659,7 @@ mod footer_key_tests {
     fn esc_closes_the_card_alone_and_any_other_key_closes_it_and_acts() {
         let mut ui = test_ui();
         let _ = ui.idle_key(press(KeyCode::Char('?')));
-        assert!(ui.shortcut_overlay_key(&press(KeyCode::Esc)), "esc is eaten, never an interrupt");
+        assert!(ui.shortcut_overlay_key(&press(KeyCode::Esc), None), "esc is eaten, never an interrupt");
         assert!(!card_open(&ui));
         let _ = ui.idle_key(press(KeyCode::Char('?')));
         ui.status = Some(Status::working(std::time::Duration::ZERO));
@@ -15596,16 +15723,17 @@ mod footer_key_tests {
 
     /// The approved zo design's running footer (t-95970 C1): while a turn
     /// runs, row two says what Enter and Tab do to the draft — the same
-    /// choice `running_key` makes. An empty prompt keeps its short hint, and a host
-    /// notice (opening a saved conversation) is no turn: Enter does not add
+    /// choice `turn_key` makes. A host notice (opening a saved conversation)
+    /// is no turn: Enter does not add
     /// to anything there.
     #[test]
     fn a_running_turn_says_what_enter_and_tab_do() {
-        use crate::tui::footer_hints::{hint_row, EnterKey};
+        use crate::tui::footer_hints::{hint_row, EnterKey, HintMode};
         let row = |ui: &super::Ui| hint_row(ui.footer_hints(), 80).plain();
         let mut ui = test_ui();
         ui.status = Some(Status::working(std::time::Duration::ZERO));
-        assert_eq!(row(&ui), "  ← for agents · ? for shortcuts", "Enter and Tab do nothing on an empty prompt");
+        assert_eq!(ui.footer_hints().mode, HintMode::Running { live_details: false });
+        assert_eq!(row(&ui), "  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts");
 
         ui.composer.insert_str("also check the tests");
         assert_eq!(row(&ui), "  enter to add to this turn · tab to queue next turn");

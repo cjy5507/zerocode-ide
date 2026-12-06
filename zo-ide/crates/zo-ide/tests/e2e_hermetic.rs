@@ -5227,6 +5227,7 @@ async fn e2e_grow_during_a_live_spinner_pins_the_footer_to_the_last_row() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_running_turn_footer_says_what_enter_and_tab_do() {
     const ROWS: u16 = 30;
+    const DRAFT_HINTS: &str = "enter to add to this turn · tab to queue next turn";
     let layout = Layout::new();
     let service = ScriptedAnthropicService::slow_tool("### Done\n\n- slow work settled\n")
         .await
@@ -5246,14 +5247,17 @@ async fn e2e_a_running_turn_footer_says_what_enter_and_tab_do() {
     .expect("spawn zo in PTY");
     run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the slow command\r").expect("send prompt");
-    let at = run.wait_for("sleep 3", TEST_TIMEOUT);
+    run.wait_for("sleep 3", TEST_TIMEOUT);
+    run.wait_for_screen("esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts", usize::from(ROWS), TEST_TIMEOUT);
+    run.send(b"\x0f").expect("expand live details");
+    run.wait_for_screen("esc stop · ctrl+o fold · ctrl+t transcript · ? shortcuts", usize::from(ROWS), TEST_TIMEOUT);
     run.send(b"also check the tests").expect("type a draft mid-turn");
-    run.wait_for_after("enter to add to this turn · tab to queue next turn", at, TEST_TIMEOUT);
+    run.wait_for_screen(DRAFT_HINTS, usize::from(ROWS), TEST_TIMEOUT);
     let live = settled_screen(&run.snapshot_output(), ROWS).visible();
     let last = live.len() - 1;
     assert_eq!(
         live[last].trim_end(),
-        "  enter to add to this turn · tab to queue next turn",
+        format!("  {DRAFT_HINTS}"),
         "{live:#?}"
     );
     assert!(live[last - 1].contains('\u{2570}'), "the hint takes the one row under the field: {live:#?}");

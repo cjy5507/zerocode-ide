@@ -61,6 +61,13 @@ struct LocalImage {
     path: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StashAction {
+    Stashed,
+    Restored,
+    Empty,
+}
+
 const HISTORY_FILE_NAME: &str = "history.jsonl";
 
 /// Codex-compatible global history row. Keeping the same three fields makes
@@ -136,6 +143,8 @@ pub struct Composer {
     /// 훑기 전 원고에 붙어 있던 이미지 — 원고로 돌아오면 [`Self::draft`] 와 함께 되돌린다.
     draft_images: Vec<LocalImage>,
     images: Vec<LocalImage>,
+    stash: Option<(String, Vec<LocalImage>)>,
+    stash_cursor: usize,
     /// 초안이 화면에 다 들어가지 못할 때 상자 위로 밀려난 초안 행의 수. 캐럿이 보이는
     /// 행들 안에서 움직이는 동안은 그대로 두고, 밖으로 나갈 때만 옮긴다 — codex 의
     /// `TextAreaState::scroll` 과 같다. 그리는 길이 `&self` 라 안에서 고쳐야 하고, 어느
@@ -421,6 +430,30 @@ impl Composer {
         self.cursor = 0;
         self.browsing = None;
         self.images.clear();
+    }
+
+    pub fn stash_or_restore(&mut self) -> StashAction {
+        if self.is_empty() && !self.has_images() {
+            let Some((text, images)) = self.stash.take() else {
+                return StashAction::Empty;
+            };
+            self.text = text;
+            self.images = images;
+            self.cursor = self.stash_cursor;
+            self.browsing = None;
+            return StashAction::Restored;
+        }
+
+        self.stash = Some((std::mem::take(&mut self.text), std::mem::take(&mut self.images)));
+        self.stash_cursor = std::mem::take(&mut self.cursor);
+        self.browsing = None;
+        self.scroll.store(0, Ordering::Relaxed);
+        StashAction::Stashed
+    }
+
+    #[must_use]
+    pub const fn has_stash(&self) -> bool {
+        self.stash.is_some()
     }
 
     /// Replace the current draft with a previously queued submission.
@@ -987,6 +1020,30 @@ mod window_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stashed_draft_keeps_its_text_cursor_and_attachments() {
+        use super::{Composer, StashAction};
+        let mut composer = Composer::new();
+        assert_eq!(composer.stash_or_restore(), StashAction::Empty);
+        let path = std::path::PathBuf::from("sample/diagram.png");
+        composer.insert_str("초안 with an image ");
+        composer.attach_image(path.clone());
+        composer.set_cursor("초안".len());
+        let text = composer.text().to_string();
+        let cursor = composer.cursor();
+
+        assert_eq!(composer.stash_or_restore(), StashAction::Stashed);
+        assert!(composer.is_empty() && !composer.has_images() && composer.has_stash());
+        assert_eq!(composer.cursor(), 0);
+        composer.insert_str("temporary words");
+        composer.clear();
+        assert_eq!(composer.stash_or_restore(), StashAction::Restored);
+        assert_eq!(composer.text(), text);
+        assert_eq!(composer.cursor(), cursor);
+        assert_eq!(composer.submit().image_paths, [path]);
+        assert!(!composer.has_stash());
+    }
+
     /// codex `test_current_at_token_*` — the whitespace word under the cursor,
     /// when it starts with `@`; the range covers the sigil, the token does not.
     #[test]

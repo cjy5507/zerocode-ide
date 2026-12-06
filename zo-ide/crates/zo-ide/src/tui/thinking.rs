@@ -177,7 +177,7 @@ fn sentences(text: &str) -> (Option<&str>, &str) {
 
 /// Strip the markdown a reasoning line opens with — `- `, `* `, `1. `, `# `,
 /// `> ` — and the emphasis stars inside it, so the status word is prose.
-fn clean(segment: &str) -> String {
+pub(super) fn clean(segment: &str) -> String {
     let mut rest = segment.trim();
     loop {
         let trimmed = rest

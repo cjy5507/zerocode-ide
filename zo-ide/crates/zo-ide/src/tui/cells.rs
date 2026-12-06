@@ -953,6 +953,7 @@ struct UnfinishedRows {
 /// with no boundary for pages, shows its line when the line ends, as codex
 /// does: the price of a frame stays bounded.
 const UNFINISHED_MAX_SOURCE: usize = 16 * 1024;
+const PENDING_SHRINK_THRESHOLD: usize = 4096;
 
 impl MarkdownStream {
     /// 답변 셀.
@@ -1045,15 +1046,18 @@ impl MarkdownStream {
             return;
         };
         let cut_end = cut + 1;
-        let complete = self.pending[..cut_end].to_string();
+        let start = self.committed.len();
+        self.committed.push_str(&self.pending[..cut_end]);
         self.pending.drain(..cut_end);
-        self.committed.push_str(&complete);
+        if self.pending.is_empty() && self.pending.capacity() > PENDING_SHRINK_THRESHOLD {
+            self.pending.shrink_to(0);
+        }
         // 스캐너는 **커밋되는 그 조각**만 순서대로 받는다 — codex
         // `push_delta` 가 `commit_complete_source()` 의 범위를 그대로 넘기는
         // 자리다. 끝나지 않은 행은 여기 오지 않는다.
-        self.holdback.push_source_chunk(&complete);
-        self.restarts.push_source_chunk(&complete);
-        self.sync_render(Some(&complete));
+        self.holdback.push_source_chunk(&self.committed[start..]);
+        self.restarts.push_source_chunk(&self.committed[start..]);
+        self.sync_render(Some(start));
         self.sync_stable_queue();
     }
 
@@ -1389,7 +1393,14 @@ impl MarkdownStream {
             return Vec::new();
         }
         let block = &self.committed[self.stable_cut..];
-        let pending = close_unfinished_inline_spans(&self.pending);
+        if block.len() + self.pending.len() > UNFINISHED_MAX_SOURCE {
+            return Vec::new();
+        }
+        let pending = trim_unfinished_markdown_link(&self.pending);
+        if pending.trim().is_empty() {
+            return Vec::new();
+        }
+        let pending = close_unfinished_inline_spans(pending);
         if block.len() + pending.len() > UNFINISHED_MAX_SOURCE {
             return Vec::new();
         }
@@ -1552,9 +1563,9 @@ impl MarkdownStream {
 
     /// 확정 접두어는 그대로 두고 **가변 꼬리만** 다시 렌더한다 — 개행이 올
     /// 때마다 여기를 지난다.
-    fn sync_render(&mut self, committed_chunk: Option<&str>) {
-        if let Some(committed_chunk) = committed_chunk {
-            if self.append_open_code_fence(committed_chunk) {
+    fn sync_render(&mut self, chunk_start: Option<usize>) {
+        if let Some(start) = chunk_start {
+            if self.append_open_code_fence(start) {
                 return;
             }
         }
@@ -1578,10 +1589,11 @@ impl MarkdownStream {
         });
     }
 
-    fn append_open_code_fence(&mut self, committed_chunk: &str) -> bool {
+    fn append_open_code_fence(&mut self, start: usize) -> bool {
         let Some(fence) = self.open_code_fence.take() else {
             return false;
         };
+        let committed_chunk = &self.committed[start..];
         if fence.starts_after(self.stable_cut)
             && !fence.has_visible_content(&self.committed)
             && committed_chunk
@@ -1739,6 +1751,79 @@ impl MarkdownStream {
         }
         self.render_mutable_tail();
     }
+}
+
+fn trim_unfinished_markdown_link(pending: &str) -> &str {
+    if !pending.contains("](") {
+        return pending;
+    }
+
+    let mut bytes = pending.bytes().enumerate().peekable();
+    let mut label: Option<(usize, usize)> = None;
+    let mut destination: Option<(usize, usize)> = None;
+    let mut destination_delimiter = None;
+    let mut previous = b'(';
+    let mut code_ticks = 0;
+    while let Some((at, byte)) = bytes.next() {
+        if code_ticks == 0 && byte == b'\\' && bytes.peek().is_some_and(|(_, next)| next.is_ascii_punctuation()) {
+            bytes.next();
+            previous = byte;
+            continue;
+        }
+        if let Some((_, depth)) = &mut destination {
+            match (destination_delimiter, byte) {
+                (Some(end), byte) if end == byte => destination_delimiter = None,
+                (None, b'<') if *depth == 1 && (previous == b'(' || previous.is_ascii_whitespace()) => {
+                    destination_delimiter = Some(b'>');
+                }
+                (None, b'\'' | b'"') if *depth == 1 && previous.is_ascii_whitespace() => {
+                    destination_delimiter = Some(byte);
+                }
+                (None, b'(') => *depth += 1,
+                (None, b')') => {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        destination = None;
+                    }
+                }
+                _ => {}
+            }
+            previous = byte;
+            continue;
+        }
+        if byte == b'`' {
+            let mut run = 1;
+            while bytes.next_if(|&(_, next)| next == b'`').is_some() {
+                run += 1;
+            }
+            if code_ticks == 0 {
+                code_ticks = run;
+            } else if code_ticks == run {
+                code_ticks = 0;
+            }
+            continue;
+        }
+        if code_ticks != 0 {
+            continue;
+        }
+        match byte {
+            b'[' => label.get_or_insert((at, 0)).1 += 1,
+            b']' => {
+                if let Some((start, depth)) = &mut label {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        if bytes.next_if(|&(_, next)| next == b'(').is_some() {
+                            destination = Some((*start, 1));
+                            previous = b'(';
+                        }
+                        label = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    destination.map_or(pending, |(start, _)| &pending[..start])
 }
 
 fn update_inline_delimiter_stack(
@@ -2637,6 +2722,47 @@ mod tests {
             mul_plain.ends_with("a * b") && mul_plain.matches('*').count() == 1,
             "infix 'a * b' should not invent closing *: {mul_plain:?}"
         );
+    }
+
+    #[test]
+    fn an_unfinished_link_is_held_until_its_destination_closes() {
+        let mut stream = MarkdownStream::answer(60).showing_unfinished(true);
+        stream.push("See [docs](https://exam");
+        stream.refresh_unfinished();
+        let preview = plain_tail(&stream).join("\n");
+        assert!(preview.trim_end().ends_with(" See"), "{preview:?}");
+
+        stream.push("ple.com)");
+        stream.refresh_unfinished();
+        let preview = plain_tail(&stream).join("\n");
+        assert!(preview.trim_end().ends_with(" See docs"), "{preview:?}");
+        assert!(stream.tail().iter().flat_map(|line| &line.spans).any(|span| span.text == "docs" && span.style.underline));
+    }
+
+    #[test]
+    fn link_holdback_respects_code_spans_and_balanced_parentheses() {
+        for intact in [
+            "`[a](b`", "``[a](`b``", r"\[label](sample", "[docs](https://example.com/a(b))",
+            "[a](<https://example.com/a(b>)", r#"[a](https://example.com/ "title (")"#,
+        ] {
+            assert_eq!(super::trim_unfinished_markdown_link(intact), intact);
+        }
+        assert_eq!(super::trim_unfinished_markdown_link("문서 [see `x`](https://example.com/a(b)"), "문서 ");
+        let mut stream = MarkdownStream::answer(60).showing_unfinished(true);
+        stream.push("`[a](b`");
+        stream.refresh_unfinished();
+        let preview = plain_tail(&stream).join("\n");
+        assert!(preview.trim_end().ends_with(" [a](b"), "{preview:?}");
+    }
+
+    #[test]
+    fn a_committed_long_line_releases_the_empty_pending_buffer() {
+        let mut stream = MarkdownStream::answer(60);
+        stream.push(&"x".repeat(super::PENDING_SHRINK_THRESHOLD + 1));
+        assert!(stream.pending.capacity() > super::PENDING_SHRINK_THRESHOLD);
+        stream.push("\n");
+        assert!(stream.pending.is_empty());
+        assert!(stream.pending.capacity() <= super::PENDING_SHRINK_THRESHOLD);
     }
 
     /// A stream that was not asked to keeps codex's silence, and thinking is

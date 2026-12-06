@@ -41,6 +41,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::time::{Duration, Instant};
 
+use core_types::helper_run::FACT_SEPARATOR;
 use runtime::message_stream::{
     AgentResultStatus, BashResult, DiffLineKind, DiffView, TodoResultItem, ToolPreview,
     ToolResultBody,
@@ -62,6 +63,8 @@ pub(super) const MAX_GROUPED_CALLS: usize = 32;
 /// 보는 것은 행이므로 여기서는 한 단으로 접는다 — 머리 절반·중간 생략·꼬리
 /// 절반이라는 원본의 모양과 "생략 수는 논리 줄로 센다"는 원본의 계약은 그대로다.
 pub(super) const OUTPUT_MAX_ROWS: usize = 5;
+const ADVISOR_COMPACT_PREVIEW_LINES: usize = 2;
+const MARKDOWN_RULE_MIN_MARKS: usize = 3;
 /// An upstream formatter only reports that it omitted *some* source output.
 /// Count that unknown tail conservatively as one line, in the same elision
 /// grammar the visible-row cap uses, instead of adding a second
@@ -1075,7 +1078,7 @@ impl ToolGroup {
                     rows.push(line.prefixed(Span::raw(super::style::glyphs().result_rest)).truncated(width));
                 }
             } else if matches!(call.kind, ToolKind::Advisor { .. }) {
-                for line in Self::advisor_compact_preview(&done.output, 2) {
+                for line in Self::advisor_compact_preview(&done.output) {
                     rows.push(
                         Line::new(vec![
                             Span::dim(super::style::glyphs().result_rest),
@@ -1112,12 +1115,11 @@ impl ToolGroup {
                     ToolKind::WebFetch { url } => (super::strings::TOOL_FETCH, super::strings::address_shown(url).to_string(), StepKind::Fetch, None),
                     ToolKind::Call { name, detail } => return running_step_row(spinner.clone(), &super::strings::mcp_name_shown(name), detail, StepKind::Other, None, width),
                     ToolKind::Advisor { model } => {
-                        // The model first, as on the full row (review t-147804, 15).
+                        let verb = core_types::tool_names::ADVISOR;
                         let model = model.as_deref().unwrap_or_default();
-                        let called = running_step_row(spinner.clone(), core_types::tool_names::ADVISOR, model, StepKind::Other, None, width);
-                        let room = width.saturating_sub(called.width() + super::turns::RESULT_GAP.len());
-                        let note = Line::from_text(super::strings::ADVISOR_READING.to_string()).truncated(room).plain();
-                        return running_step_row(spinner.clone(), core_types::tool_names::ADVISOR, model, StepKind::Other, Some(&note).filter(|note| !note.is_empty()).map(String::as_str), width);
+                        let room = super::turns::running_step_note_room(&spinner, verb, model, width);
+                        let note = (room > 0).then(|| Line::from_text(super::strings::ADVISOR_READING).truncated(room).plain());
+                        return running_step_row(spinner.clone(), verb, model, StepKind::Advisor, note.as_deref(), width);
                     }
                     ToolKind::Spawn { .. } | ToolKind::Plan(_) | ToolKind::AgentResult { .. } => unreachable!("specialized cell"),
                 };
@@ -1797,33 +1799,62 @@ impl ToolGroup {
                 Line::new(vec![Span::dim(super::strings::ADVISOR_READING)]).truncated(room).spans
             }
             Some(done) if !done.ok => failure_result(done),
-            Some(_) => Vec::new(),
+            Some(done) => Self::advisor_step_summary(done).map(Span::dim).into_iter().collect(),
         };
         let mut out = self.uncut_row(call, core_types::tool_names::ADVISOR, target, result, width, elapsed);
-        if let Some(done) = call.done.as_ref().filter(|done| !done.output.is_empty()) {
-            out.extend(output_block(&done.output, width));
+        if let Some(done) = call.done.as_ref() {
+            let body = if done.ok { Self::advisor_body_without_header(&done.output) } else { &done.output };
+            if !body.is_empty() {
+                out.extend(output_block(body, width));
+            }
         }
         out
     }
 
-    fn advisor_step_summary(done: &Outcome) -> Option<String> {
-        let first = done.output.lines().next()?;
-        first
-            .starts_with("advisor ")
-            .then(|| first.split_once(" · ").map(|(_, stats)| stats.trim().to_string()))
-            .flatten()
-            .filter(|stats| !stats.is_empty())
+    fn advisor_header_prefix_matches(line: &str) -> bool {
+        let head = line.split_once(FACT_SEPARATOR).map_or(line, |(head, _)| head);
+        let mut words = head.split_whitespace();
+        if words.next() != Some(super::strings::ROLE_ADVISOR) {
+            return false;
+        }
+        let _ = words.next();
+        words.next().is_none_or(|effort| crate::effort::Effort::from_token(effort).is_some()) && words.next().is_none()
     }
 
-    fn advisor_compact_preview(output: &str, max_lines: usize) -> Vec<&str> {
-        let mut lines = output.lines();
-        if lines.clone().next().is_some_and(|first| first.starts_with("advisor ")) {
-            let _ = lines.next();
+    fn advisor_body_without_header(output: &str) -> &str {
+        let (header, mut body) = output.split_once('\n').unwrap_or((output, ""));
+        let header = header.trim_end();
+        if !Self::advisor_header_prefix_matches(header)
+            || (!header.contains(FACT_SEPARATOR) && body.lines().next().is_none_or(|line| !line.trim().is_empty()))
+        {
+            return output;
         }
-        lines
+        while let Some((line, rest)) = body.split_once('\n') {
+            if !line.trim().is_empty() {
+                break;
+            }
+            body = rest;
+        }
+        if body.trim().is_empty() { "" } else { body }
+    }
+
+    fn advisor_step_summary(done: &Outcome) -> Option<String> {
+        let first = done.output.lines().next()?;
+        if !Self::advisor_header_prefix_matches(first) {
+            return None;
+        }
+        let (_, stats) = first.split_once(FACT_SEPARATOR)?;
+        let stats = stats.trim();
+        (!stats.is_empty()).then(|| stats.to_string())
+    }
+
+    fn advisor_compact_preview(output: &str) -> Vec<String> {
+        Self::advisor_body_without_header(output).lines()
             .map(str::trim)
+            .filter(|line| !line.starts_with("```") && !line.starts_with("~~~") && !is_preview_rule(line))
+            .map(super::thinking::clean)
             .filter(|line| !line.is_empty())
-            .take(max_lines)
+            .take(ADVISOR_COMPACT_PREVIEW_LINES)
             .collect()
     }
 
@@ -2469,6 +2500,18 @@ fn teaser_line(folded_rows: usize, width: usize) -> Line {
 /// `  └ ` 아래의 출력 미리보기. 비어 있으면 codex 처럼 `(no output)`.
 fn output_block(output: &str, width: usize) -> Vec<Line> {
     output_rows(output, width, &Prefix::tool_output())
+}
+
+fn is_preview_rule(line: &str) -> bool {
+    let Some(marker @ ('-' | '*' | '_')) = line.chars().next() else { return false };
+    let mut count = 0;
+    for ch in line.chars().filter(|ch| !ch.is_whitespace()) {
+        if ch != marker {
+            return false;
+        }
+        count += 1;
+    }
+    count >= MARKDOWN_RULE_MIN_MARKS
 }
 
 /// 같은 미리보기를, 접두어를 골라서.
@@ -3689,10 +3732,13 @@ mod tests {
         let raw = r#"{"advisor":{"model":"sample/top","effort":"high"},"inputTokens":10,"outputTokens":2,"advice":"Check the leap year rule first."}"#;
         let body = format_tool_result_from_raw("Advisor", raw, false);
         assert!(group.complete("a", Outcome::from_result(false, &body, "")));
-        let after = plain(&group.lines(100, Duration::ZERO));
-        assert_eq!(after[0].trim_end(), done("Advisor(sample/top high)"), "{after:?}");
-        assert!(after.iter().any(|line| line.contains("Check the leap year rule first.")), "{after:?}");
-        assert!(after.iter().any(|line| line.contains("advisor sample/top high · 10 in · 2 out")), "who advised, at what cost: {after:?}");
+        let rows = group.lines(100, Duration::ZERO);
+        let after = plain(&rows);
+        assert!(after[0].starts_with(&done("Advisor(sample/top high)")), "{after:?}");
+        assert!(after[0].ends_with("10 in · 2 out"), "{after:?}");
+        assert!(rows[0].spans.iter().any(|span| span.text == "10 in · 2 out" && span.style == super::Style::new().dim()));
+        assert!(after[1].contains("Check the leap year rule first."), "{after:?}");
+        assert!(!after.iter().any(|line| line.contains("advisor sample/top high")), "{after:?}");
         assert!(!after.iter().any(|line| line.contains("inputTokens")), "{after:?}");
         let step = group.steps().into_iter().next().expect("one step");
         assert_eq!(step.target, "sample/top high");
@@ -3711,6 +3757,14 @@ mod tests {
             compact.iter().skip(1).any(|line| line.contains("Check the leap year rule first.")),
             "compact turns view must show a short advice preview: {compact:?}"
         );
+    }
+
+    #[test]
+    fn compact_advice_skips_markdown_structure_and_keeps_clean_prose() {
+        let output = "advisor sample/top high · 10 in · 2 out\r\n \r\n\n---\n * * *\n___\n```text\n```\n~~~\n~~~\n## **Check** `dates`\n> - **Then** verify\nIgnore this third line.";
+        assert_eq!(ToolGroup::advisor_compact_preview(output), ["Check dates", "Then verify"]);
+        assert_eq!(ToolGroup::advisor_body_without_header("advisor sample/top\n\n  Indented."), "  Indented.");
+        assert_eq!(ToolGroup::advisor_body_without_header("advisor suggests this.\n\nMore."), "advisor suggests this.\n\nMore.");
     }
 
     /// A message that delegates three times announces three spawns before any

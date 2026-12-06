@@ -146,11 +146,22 @@ thread_local! {
 /// change its words when the call ends. `note` is what the call says beside
 /// its target while it runs (`+2 lines` of a command's script).
 pub(super) fn running_step_row(spinner: Span, verb: &str, target: &str, kind: StepKind, note: Option<&str>, width: usize) -> Line {
-    let mark = super::style::glyphs().result_first;
-    let indent = mark.len() - mark.trim_start().len();
-    let lead = vec![Span::raw(" ".repeat(indent)), spinner, Span::raw(" ")];
+    let lead = vec![Span::raw(" ".repeat(running_indent())), spinner, Span::raw(SPINNER_GAP)];
     let tail = note.map(|note| vec![Span::dim(format!("{RESULT_GAP}{note}"))]).unwrap_or_default();
     call_row(lead, verb, target, kind, Style::new(), tail, width)
+}
+
+const SPINNER_GAP: &str = " ";
+
+fn running_indent() -> usize {
+    let mark = super::style::glyphs().result_first;
+    mark.len() - mark.trim_start().len()
+}
+
+pub(super) fn running_step_note_room(spinner: &Span, verb: &str, target: &str, width: usize) -> usize {
+    use super::ansi::str_width;
+    let call = if target.is_empty() { 0 } else { CALL_OPEN.len() + str_width(target) + CALL_CLOSE.len() };
+    width.saturating_sub(running_indent() + spinner.width() + SPINNER_GAP.len() + str_width(verb) + call + RESULT_GAP.len())
 }
 
 /// What stands between a call and what it came to, on every row that says

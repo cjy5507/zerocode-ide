@@ -64,11 +64,8 @@ pub const ROOT_PATH: &str = "./";
 pub const FOOTER_INSERT: &str = " insert · ";
 pub const FOOTER_CLOSE: &str = " close · ";
 pub const FOOTER_MODES: &str = " switch search modes";
-pub const KEY_ENTER: &str = "enter";
-pub const KEY_ESC: &str = "esc";
-pub const KEY_LEFT: &str = "←";
+pub use super::keymap::{KEY_ENTER, KEY_ESC, KEY_LEFT, KEY_SLASH};
 pub const KEY_RIGHT: &str = "→";
-pub const KEY_SLASH: &str = "/";
 /// Codex `mentions_v2/footer.rs::search_mode_indicator_line` — between two
 /// mode words.
 pub const MODE_GAP: &str = "  ";

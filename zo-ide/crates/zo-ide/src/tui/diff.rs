@@ -164,7 +164,7 @@ pub(super) fn compact_preview(view: &DiffView, width: usize) -> Vec<Line> {
     let mut rows = hunk_lines(&prefix, width);
     if clipped || rows.len() > ROWS {
         rows.truncate(ROWS - 1);
-        rows.push(Line::new(vec![Span::dim("… "), Span::bold(super::strings::KEY_VIEW), Span::dim(super::strings::TO_EXPAND)]).truncated(width));
+        rows.push(Line::new(vec![Span::dim("… "), Span::bold(super::keymap::KEY_VIEW), Span::dim(super::strings::TO_EXPAND)]).truncated(width));
     }
     rows
 }

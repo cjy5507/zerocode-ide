@@ -6,21 +6,20 @@
 //! ([`super::view::shortcut_card`]) follows where codex prints
 //! `/keymap customize`. A key zo does not have is not on the card.
 
-use super::agents::OPEN_KEY_LABEL;
 use super::ansi::{Line, Span, Style};
-use super::footer_hints::{INDENT, KEY_QUEUE, KEY_WARNINGS};
-use super::mention::{KEY_LEFT, KEY_SLASH};
+use super::footer_hints::INDENT;
+use super::keymap::{self, BINDINGS, KEY_HISTORY, KEY_MENTION, KEY_SCROLL, KEY_SLASH, KEY_TRANSCRIPT_ENDS};
 use super::palette;
-use super::pending_input::EDIT_BINDING;
+use super::strings;
+use crate::slash::Slash;
 
 /// Codex `shortcut_help.rs::COLUMN_GAP`.
 const COLUMN_GAP: usize = 4;
 /// Codex `shortcut_help.rs::Group::lines`: two cells between a key and its
 /// action.
 const KEY_GAP: usize = 2;
-const TITLE: &str = "Keyboard shortcuts";
 /// Codex `shortcut_overlay.rs::render` when the card is taller than its room.
-pub const RESIZE_NOTICE: &str = "… resize to see all";
+pub use strings::SHORTCUTS_RESIZE as RESIZE_NOTICE;
 
 /// The conversation actions offered beside a completed answer, each with the
 /// word the row names it by. Native slash commands, so terminal selection and
@@ -68,43 +67,35 @@ impl Group {
 /// Tab completes the popup rather than sending, so Tab is on the card only
 /// while a turn runs and it queues.
 fn groups(running: bool) -> [Group; 3] {
-    let mut session = Vec::new();
-    if running {
-        session.push((KEY_QUEUE, "Queue message"));
-    }
-    session.extend([
-        ("shift+tab", "Cycle permissions"),
-        (OPEN_KEY_LABEL, "Agents"),
-        (KEY_LEFT, "Agents (empty prompt)"),
-        (EDIT_BINDING, "Edit last queued message"),
-        (KEY_WARNINGS, "Warnings"),
-        ("ctrl+c", if running { "Interrupt" } else { "Quit" }),
-    ]);
+    let entries = |group| {
+        BINDINGS.iter()
+            .filter(move |binding| binding.group == group && binding.available(running))
+            .map(|binding| (binding.key_label, binding.description(running)))
+    };
     [
         Group {
-            title: "Compose",
-            entries: vec![
-                (KEY_SLASH, "Commands"),
-                ("@", "Mention files"),
-                ("ctrl+v", "Paste image"),
-                ("↑ / ↓", "History"),
-            ],
+            title: strings::SHORTCUTS_COMPOSE,
+            entries: [(KEY_SLASH, strings::SHORTCUT_COMMANDS), (KEY_MENTION, strings::SHORTCUT_MENTION)]
+                .into_iter()
+                .chain(entries(keymap::Group::Compose))
+                .chain([(KEY_HISTORY, strings::SHORTCUT_HISTORY)])
+                .collect(),
         },
         Group {
-            title: "Session",
-            entries: session,
+            title: strings::SHORTCUTS_SESSION,
+            entries: entries(keymap::Group::Session).collect(),
         },
         Group {
-            title: "Transcript (open first)",
-            entries: vec![
-                ("ctrl+t", "Open transcript"),
-                (super::strings::KEY_VIEW, "Turns / full view"),
-                ("/find", "Search saved history"),
-                ("/diff", "Review changes"),
-                ("/rewind", "Recover a turn"),
-                ("pgup / pgdn", "Scroll"),
-                ("home / end", "Top / latest"),
-            ],
+            title: strings::SHORTCUTS_TRANSCRIPT,
+            entries: entries(keymap::Group::Transcript)
+                .chain([
+                    (Slash::Find.name(), strings::SHORTCUT_FIND),
+                    (Slash::Diff.name(), strings::SHORTCUT_DIFF),
+                    (Slash::Rewind.name(), strings::SHORTCUT_REWIND),
+                    (KEY_SCROLL, strings::SHORTCUT_SCROLL),
+                    (KEY_TRANSCRIPT_ENDS, strings::SHORTCUT_TRANSCRIPT_ENDS),
+                ])
+                .collect(),
         },
     ]
 }
@@ -114,8 +105,8 @@ fn groups(running: bool) -> [Group; 3] {
 #[must_use]
 pub fn card(width: usize, running: bool) -> Vec<Line> {
     let inner = width.saturating_sub(INDENT.len()).max(1);
-    let mut lines = vec![Line::new(vec![Span::bold(TITLE)]), Line::empty()];
-    lines.push(Line::from_text("/ to search commands · /result tool evidence · /harness session setup · Esc close"));
+    let mut lines = vec![Line::new(vec![Span::bold(strings::SHORTCUTS_TITLE)]), Line::empty()];
+    lines.push(Line::from_text(strings::SHORTCUTS_GUIDE));
     lines.extend(group_lines(groups(running), inner));
     lines.push(Line::empty());
     lines.extend(
@@ -215,12 +206,12 @@ mod tests {
         assert_eq!(rows[1], "");
         assert_eq!(
             rows[3],
-            format!("  {:<25}{:<39}{}", "Compose", "Session", "Transcript (open first)")
+            format!("  {:<33}{:<39}{}", "Compose", "Session", "Transcript (open first)")
         );
         assert_eq!(
             rows[4],
             format!(
-                "  {:<25}{:<39}{}",
+                "  {:<33}{:<39}{}",
                 "/       Commands", "shift+tab  Cycle permissions", "ctrl+t       Open transcript"
             )
         );
@@ -228,13 +219,15 @@ mod tests {
         assert!(rows.iter().any(|row| row.contains("f2         Warnings")), "{rows:#?}");
         assert!(rows.iter().any(|row| row.contains("⌥ + ↑      Edit last queued message")));
         assert!(rows.iter().any(|row| row.contains("ctrl+c     Quit")));
+        assert!(rows.iter().any(|row| row.contains("ctrl+s  Stash / restore draft")));
+        assert!(rows.iter().any(|row| row.contains("alt+.      Raise effort")));
         assert!(!rows.iter().any(|row| row.contains("Queue message")), "idle Tab does not queue");
     }
 
     #[test]
     fn a_narrower_card_takes_two_columns_then_one() {
         let two = plain(&card(80, false));
-        assert_eq!(two[3], format!("  {:<25}{}", "Compose", "Session"));
+        assert_eq!(two[3], format!("  {:<33}{}", "Compose", "Session"));
         assert!(two.iter().any(|row| row.ends_with("Transcript (open first)")));
         let one = plain(&card(40, false));
         assert_eq!(one[3], "  Compose");
@@ -248,6 +241,7 @@ mod tests {
         let rows = plain(&card(130, true));
         assert!(rows.iter().any(|row| row.contains("tab        Queue message")), "{rows:#?}");
         assert!(rows.iter().any(|row| row.contains("ctrl+c     Interrupt")));
+        assert!(rows.iter().any(|row| row.contains("ctrl+o       Toggle live details")));
         assert!(!rows.iter().any(|row| row.contains("ctrl+c     Quit")));
     }
 
