@@ -1415,12 +1415,10 @@ fn turn_outcome_line(
             };
             (glyphs.tool_failed, style, super::strings::TURN_STOPPED_IN)
         }
-        TurnEndKind::Completed if failed > 0 => (
-            super::strings::TOOL_FAILED,
-            Style::new().fg(super::palette::TOOL_FAIL).bold(),
-            super::strings::TURN_ENDED_IN,
-        ),
-        TurnEndKind::Completed if not_run > 0 || interrupted > 0 => (
+        // A turn that ran to its end is not a failed turn: `✗` stays with
+        // the one that ended with an error, and a step left failed says so
+        // in its own red `· 1 failed` below (t-159215).
+        TurnEndKind::Completed if failed > 0 || not_run > 0 || interrupted > 0 => (
             glyphs.tool_failed,
             Style::new().fg(super::palette::NOTICE_WARN).bold(),
             super::strings::TURN_ENDED_IN,
@@ -13742,6 +13740,40 @@ mod tests {
         assert_eq!(agent_turn.plain(), "✓ Done in 30s · agents 2");
     }
 
+    /// A turn that ran to its end is not drawn as a failed turn when one of
+    /// its steps failed and no retry of that same call followed: `✗` stays
+    /// with the turn that ended with an error, and the step's failure stands
+    /// in its own `1 failed` in the failure colour (t-159215).
+    #[test]
+    fn a_completed_turn_with_an_unresolved_failure_keeps_the_cross_for_failed_turns() {
+        use super::{turn_separator, TurnEndKind, TurnTally};
+        use crate::tui::palette;
+
+        let tally = TurnTally { calls: 34, added: 94, removed: 10, overflow_failed: 1, ..TurnTally::default() };
+        let row = |end_kind| turn_separator(120, 255, 0, end_kind, &tally, &[], Some(&[]));
+        let shape = |line: &Line| {
+            line.spans.iter().map(|span| (span.text.clone(), span.style.fg, span.style.bold)).collect::<Vec<_>>()
+        };
+        let ended = row(TurnEndKind::Completed);
+        assert_eq!(
+            shape(&ended),
+            [
+                ("⏺ ".to_string(), Some(palette::NOTICE_WARN), true),
+                ("Ended in 4m 15s · 34 steps · ".to_string(), None, false),
+                ("+94".to_string(), Some(palette::CHANGE_ADDED), false),
+                (" ".to_string(), None, false),
+                ("-10".to_string(), Some(palette::CHANGE_REMOVED), false),
+                (" · 1 failed".to_string(), Some(palette::TOOL_FAIL), false),
+            ]
+        );
+        let errored = row(TurnEndKind::Error);
+        assert!(errored.plain().starts_with("✗ Ended with error in 4m 15s"), "{}", errored.plain());
+        assert_eq!(errored.spans[0].style.fg, Some(palette::TOOL_FAIL));
+        let stopped = row(TurnEndKind::Cancelled);
+        assert!(stopped.plain().starts_with("⏺ Stopped in 4m 15s"), "{}", stopped.plain());
+        assert_eq!(stopped.spans[0].style.fg, Some(palette::TOOL_FAIL));
+    }
+
     /// A turn whose delegated work ran on the helper model the person chose
     /// ends on a row that names the role and its model (v2 PR 3).
     #[test]
@@ -13767,7 +13799,7 @@ mod tests {
         let plain = row.plain();
         assert_eq!(
             plain,
-            "✗ Ended in 14m 05s · 47 steps · +14 -5 · agents 5 · 1 failed · sidekick sample-fast · advisor sample-top"
+            "⏺ Ended in 14m 05s · 47 steps · +14 -5 · agents 5 · 1 failed · sidekick sample-fast · advisor sample-top"
         );
         assert!(
             plain.find("1 failed").expect("failed") < plain.find("advisor sample-top").expect("advisor"),
@@ -14122,8 +14154,8 @@ mod tests {
         let row = ui.turn_summary(5, TurnEndKind::Completed, &["/find", "/diff", "/rewind"]);
         let plain = row.plain();
         assert!(!plain.contains('✓') && !plain.contains("Done in"), "tool failure must not draw green check: {plain}");
-        assert!(plain.starts_with("✗ Ended in 5s · 1 step · 1 failed"), "{plain}");
-        assert_eq!(row.spans[0].style.fg, Some(palette::TOOL_FAIL));
+        assert!(plain.starts_with("⏺ Ended in 5s · 1 step · 1 failed"), "{plain}");
+        assert_eq!(row.spans[0].style.fg, Some(palette::NOTICE_WARN));
         let messages = vec![
             ConversationMessage::user_text("run tests"),
             ConversationMessage::assistant(vec![ContentBlock::Text { text: "Done!".into() }]),
@@ -14142,7 +14174,7 @@ mod tests {
         ui.pending_history.clear();
         ui.redraw_end_row(0);
         let redrawn = ui.pending_history.last().expect("redrawn row").plain();
-        assert!(redrawn.starts_with("✗ Ended in 5s · 1 step · 1 failed"), "{redrawn}");
+        assert!(redrawn.starts_with("⏺ Ended in 5s · 1 step · 1 failed"), "{redrawn}");
         let mut tx = super::super::transcript::Transcript::from_entries(&ui.transcript_items, 100);
         let tx_text = tx.lines(100, 30).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
         assert!(tx_text.contains("└ error ") && tx_text.contains("test parser ... FAILED"), "{tx_text}");
@@ -14193,7 +14225,7 @@ mod tests {
         ui.retire_tool_cell();
         assert!(history(&ui).iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("failed")));
         let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
-        assert!(end.plain().starts_with("✗ Ended in 4s · 2 steps") && end.plain().contains("1 failed"), "{}", end.plain());
+        assert!(end.plain().starts_with("⏺ Ended in 4s · 2 steps") && end.plain().contains("1 failed"), "{}", end.plain());
     }
 
     fn assert_marks_not_run_cancel_and_bg_outcomes() {
@@ -14229,7 +14261,7 @@ mod tests {
         ui.retire_tool_cell();
         assert!(history(&ui).iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("failed")));
         let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
-        assert!(end.plain().starts_with("✗ Ended in 4s · 2 steps · 1 failed"));
+        assert!(end.plain().starts_with("⏺ Ended in 4s · 2 steps · 1 failed"));
 
         // Not executed (permission denied) -> `not run` (amber, NOT green check, NOT red fail).
         let mut ui = test_ui();
@@ -14290,7 +14322,7 @@ mod tests {
             body: "$ cargo test\n[pid 99]\n[stderr] failed\n[exit 1]".into(),
         });
         let bg_end = ui.turn_summary(6, TurnEndKind::Completed, &[]);
-        assert_eq!(bg_end.plain(), "✗ Ended in 6s · 1 step · 1 failed");
+        assert_eq!(bg_end.plain(), "⏺ Ended in 6s · 1 step · 1 failed");
     }
 
     #[test]
