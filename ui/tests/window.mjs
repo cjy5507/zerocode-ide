@@ -117,6 +117,7 @@ import { testTerminalRaster } from "./terminal-raster.mjs";
 import { testTerminalThroughput } from "./terminal-throughput.mjs";
 import { testTerminalPacing } from "./terminal-pacing.mjs";
 import { testTerminalCadence } from "./terminal-cadence.mjs";
+import { testTerminalLinkShimmer } from "./terminal-link-shimmer.mjs";
 import { testDimInk } from "./terminal-dim-ink.mjs";
 import { installHarnessWaits } from "./harness-waits.mjs";
 import { installBoardWaits, testBoardWaits } from "./board-waits.mjs";
@@ -60359,6 +60360,16 @@ suite("term-osc8-links", async ({ browser, origin, ok }) => {
       ]),
       JSON.stringify(wrapped));
     ok("the OSC 8 link checks raised no errors", faults.length === 0, faults.join(" | "));
+  } finally {
+    await page.close();
+  }
+});
+
+suite("terminal-link-shimmer", async ({ browser, origin, ok }) => {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    await testTerminalLinkShimmer(page, ok);
+    ok("the terminal shimmer check raised no errors", faults.length === 0, faults.join(" | "));
   } finally {
     await page.close();
   }

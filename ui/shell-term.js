@@ -2933,6 +2933,36 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
     paintedSelection[index] = selectionKey(selected);
     const was = painted[index];
     const kids = node.childNodes;
+    if (was !== undefined && kids.length === was.length) {
+      const shared = Math.min(was.length, runs.length);
+      let prefix = 0;
+      while (prefix < shared && sameRun(was[prefix], runs[prefix])) prefix += 1;
+      // A shimmer can split or merge early runs without changing the spans
+      // after it. Leave those spans in place so a hovered link keeps its state.
+      let suffix = 0;
+      while (suffix < shared - prefix &&
+        sameRun(was[was.length - 1 - suffix], runs[runs.length - 1 - suffix])) suffix += 1;
+
+      const tailAnchor = suffix > 0 ? kids[kids.length - suffix] : null;
+      const oldMid = was.length - prefix - suffix;
+      const newMid = runs.length - prefix - suffix;
+      const reused = Math.min(oldMid, newMid);
+      for (let i = 0; i < reused; i += 1) {
+        const at = prefix + i;
+        dressRun(kids[at], runs[at], was[at]);
+      }
+      for (let i = oldMid; i < newMid; i += 1) {
+        const made = document.createElement("span");
+        dressRun(made, runs[prefix + i], undefined);
+        node.insertBefore(made, tailAnchor);
+      }
+      for (let i = oldMid - 1; i >= newMid; i -= 1) {
+        kids[prefix + i].remove();
+      }
+      painted[index] = runs;
+      return;
+    }
+
     for (let at = 0; at < runs.length; at += 1) {
       const span = kids[at];
       // Untouched: same text, same dress, and a node already standing there.
