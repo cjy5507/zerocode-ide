@@ -36,6 +36,13 @@ const CLICK_BODY = DOOR.match(/const CLICK_BODY: &str = r#"([\s\S]*?)"#;/)[1];
 // right after the door's own words about the picker.
 const WAIT_BODY = DOOR.match(/could see\. A page whose only visible match stands behind a hidden\n\s*\/\/ twin used to time this wait out with the control on screen\.\n\s*r#"([\s\S]*?)"#,/)[1];
 const TYPE_BODY = DOOR.match(/const TYPE_BODY: &str = r#"([\s\S]*?)"#;/)[1];
+// The read's body is a `format!` string in `read_pane_with_cap`: its Rust
+// names are put in from the same source, and its doubled braces undone.
+const READ_FORMAT = DOOR.match(/async fn read_pane_with_cap\([\s\S]*?r#"([\s\S]*?)"#/)[1];
+const readBody = (cap) => READ_FORMAT
+  .replace(/(?<!\{)\{([A-Za-z_]\w*)\}(?!\})/g, (_, name) => String(name === "cap" ? cap : rustNumber(DOOR, name)))
+  .replaceAll("{{", "{")
+  .replaceAll("}}", "}");
 const JEV = await readFile(resolve(UI, "../crates/zerocode-core/src/jev.rs"), "utf8");
 
 /* Exactly `automation_script`'s shape (browser.rs): helpers, the request, the
@@ -3424,6 +3431,47 @@ await test("marked password code and card values stay out of fields and numbered
       assert(!look.includes('SYNTHETIC_INPUT_ONLY'), 'a marked value escaped a numbered look');
     }
   } finally { await secret.close(); }
+});
+
+/* `read --full` of a long page answers the page's front, says it was cut,
+ * and fits every cap on its way: the body's, the encoder's, and what Rust
+ * takes back (`BROWSER_CALLBACK_CAP`, measured as the engine hands it over —
+ * the encoded answer again as a JSON string, in UTF-8 bytes). A 70,000
+ * character ASCII page was refused whole as `result_too_large` (review 199
+ * ②); a page of short lines and a Korean one are cut the same way. */
+await test("read --full answers a long page's front, marked cut, within every cap on the way", async () => {
+  const fullCap = rustNumber(DOOR, "BROWSER_READ_FULL_CAP");
+  const answerCap = rustNumber(DOOR, "BROWSER_CALLBACK_CAP");
+  const plainCap = rustNumber(DOOR, "BROWSER_READ_CAP");
+  const long = await browser.newPage();
+  try {
+    const pages = {
+      ascii: `<p>${"abcdefghij".repeat(7000)}</p>`,
+      lines: `<pre>${"ab\n".repeat(26000)}</pre>`,
+      korean: `<p>${"가나다라마바사아자차".repeat(7000)}</p>`,
+      short: "<p>a short page</p>",
+    };
+    const seen = {};
+    for (const [name, html] of Object.entries(pages)) {
+      await long.setContent(`<!doctype html><title>${name}</title><body>${html}</body>`);
+      const whole = await long.evaluate(() => document.body.innerText);
+      const raw = await long.evaluate(script({ selector: null }, readBody(fullCap)));
+      const crossed = Buffer.byteLength(JSON.stringify(raw), "utf8");
+      const answer = JSON.parse(raw);
+      assert(answer.ok, `the ${name} page was refused`, answer);
+      const { text, truncated } = answer.value;
+      assert(crossed <= answerCap, `the ${name} answer is over what Rust takes back`, crossed);
+      assert(whole.startsWith(text), `the ${name} answer is not the page's front`, text.slice(0, 40));
+      if (name === "short") {
+        assert(text === whole && truncated === false, "a short page is read whole and not marked cut", answer.value);
+      } else {
+        assert(truncated === true, `the cut ${name} page is not marked cut`, answer.value.truncated);
+        assert(text.length > plainCap, `the ${name} full read is no longer than a plain read`, text.length);
+      }
+      seen[name] = `${text.length}/${whole.length} chars, ${crossed} bytes`;
+    }
+    return JSON.stringify(seen);
+  } finally { await long.close(); }
 });
 
 await browser.close();

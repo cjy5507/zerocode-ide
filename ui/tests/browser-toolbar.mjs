@@ -148,6 +148,40 @@ export async function testBrowserToolbar(browser, origin, ok) {
     } finally { await page.close(); }
   }
   {
+    // The markup's text-size popover opens from the right of its toolbar: it hangs from its own button's right edge
+    // and is never wider than the split pane leaves. Its wrapper is not the toolbar's last span — a divider follows
+    // it — so a rule keyed to the last one never applied, and its cap was the window's width (review 199 ⑤).
+    const { page, faults } = await standBrowser(browser, origin, NARROW_WINDOW, { beside: true });
+    try {
+      const popover = await page.evaluate(async () => {
+        window.__ANSWER__.browser_snapshot = () =>
+          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        const host = groupOf(tabs.find((one) => one.label === "browser-930").pane).browserView;
+        host.querySelector(".browser-btn.browser-markup").click();
+        for (let turn = 0; turn < 100 && !host.querySelector(".browser-markup-fontsize"); turn += 1) {
+          await new Promise((done) => setTimeout(done, 20));
+        }
+        const door = host.querySelector(".browser-markup-fontsize");
+        door.click();
+        const wrap = door.parentElement;
+        const pop = wrap.querySelector(".browser-markup-pop");
+        return {
+          pane: host.getBoundingClientRect().width,
+          gutter: parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--space-5")),
+          open: !pop.hidden,
+          wrapRight: wrap.getBoundingClientRect().right,
+          popRight: pop.getBoundingClientRect().right,
+          cap: parseFloat(getComputedStyle(pop).maxWidth),
+        };
+      });
+      ok("the markup's text-size popover hangs from its button's right edge and is no wider than the split pane leaves",
+        popover.open && Math.abs(popover.popRight - popover.wrapRight) <= 1
+          && popover.cap <= popover.pane - popover.gutter,
+        JSON.stringify(popover));
+      ok("the markup popover raises no page errors", faults.length === 0, faults.join("\n"));
+    } finally { await page.close(); }
+  }
+  {
     // The strips under the toolbar keep their hands inside a narrow pane too. The form-fill strip's own rule says
     // its acts fold under its words at a narrow pane; they stood in one line instead, and at 320px the second
     // address and 「닫기」 were outside the pane (measured 2026-11-25).

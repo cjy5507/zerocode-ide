@@ -52,6 +52,8 @@ pub(crate) struct BrowserReadReport {
     /// A selector read returns a deliberately reduced DOM copy. Live form
     /// values, script bodies and non-whitelisted attributes never cross.
     pub(crate) dom: Option<String>,
+    /// The page's text went on past `text` (t-158182).
+    pub(crate) truncated: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1115,7 +1117,11 @@ const zcSensitive = (name) => {
     "secret", "sessionid", "token", "apikey", "privatekey"]
     .some((word) => folded.includes(word));
 };
-const zcEncode = (answer, cap = 64000) => {
+// The encoder's cap, in the UTF-16 units of its JSON: its answer crosses back
+// to Rust as a JSON string again, at most 3 UTF-8 bytes a unit, inside
+// `BROWSER_CALLBACK_CAP`.
+const zcEncodeCap = 64000;
+const zcEncode = (answer, cap = zcEncodeCap) => {
   try {
     const seen = new WeakSet();
     const encoded = JSON.stringify(answer, function(key, value) {
@@ -4120,12 +4126,25 @@ const selected = request.selector === null
 if (selected.code) return zcFail(selected.code);
 const element = selected.element;
 const visibleText = typeof element.innerText === "string" ? element.innerText : element.textContent;
-return zcEncode({{ ok: true, value: {{
+const whole = String(visibleText || "");
+const value = {{
   title: String(document.title || "").slice(0, {BROWSER_TITLE_CAP}),
   url: zcSafeUrl(location.href).slice(0, {BROWSER_URL_CAP}),
-  text: String(visibleText || "").slice(0, {cap}),
-  dom: request.selector === null ? null : zcDom(element).slice(0, {BROWSER_DOM_CAP})
-}} }});
+  text: "",
+  dom: request.selector === null ? null : zcDom(element).slice(0, {BROWSER_DOM_CAP}),
+  truncated: false
+}};
+// The text is cut to what the encoder sends beside the rest (t-158182): a
+// page longer than that answers its front, said cut, never nothing.
+const room = zcEncodeCap - zcEncode({{ ok: true, value }}).length;
+let text = whole.slice(0, {cap});
+for (let size = JSON.stringify(text).length - 2; size > room && text; size = JSON.stringify(text).length - 2) {{
+  text = text.slice(0, Math.max(0, Math.floor(text.length * room / size)));
+}}
+if (/[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
+value.text = text;
+value.truncated = text.length < whole.length;
+return zcEncode({{ ok: true, value }});
 "#
         ),
     );
@@ -4168,6 +4187,10 @@ fn parse_read_value(
         url: scrub_url_credentials(&field("url", BROWSER_URL_CAP)),
         text: field("text", read_cap),
         dom,
+        truncated: value
+            .get("truncated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -5107,10 +5130,53 @@ pub(crate) async fn automate_marks_ax(
         .and_then(serde_json::Value::as_array)
         .or_else(|| parsed.as_array())
         .ok_or_else(|| "Accessibility.getFullAXTree 결과에 nodes가 없습니다".to_string())?;
+    let plain = plain_ax_fields(&pane, nodes).await;
     Ok(zerocode_core::agent_browser::format_ax_tree(
         nodes,
+        &plain,
         zerocode_core::agent_browser::BROWSER_AX_TREE_CAP,
     ))
+}
+
+/// The valued fields of an AX tree that the page door's secret rule clears
+/// (`zcSecretField`, t-158182): each one's element read by CDP
+/// `DOM.describeNode`, which tracks nothing, and judged by
+/// [`zerocode_core::agent_browser::described_plain`]. All are asked at once
+/// and heard within the door's one wait; a field not described in time, or
+/// past the first 256, stays uncleared — its value unsaid.
+#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+async fn plain_ax_fields(
+    pane: &BrowserPane,
+    nodes: &[serde_json::Value],
+) -> std::collections::HashSet<i64> {
+    const FIELDS_ASKED: usize = 256;
+    let asked: Vec<_> = zerocode_core::agent_browser::ax_valued_fields(nodes)
+        .into_iter()
+        .take(FIELDS_ASKED)
+        .filter_map(|id| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            pane.devtools_json(
+                "DOM.describeNode",
+                serde_json::json!({ "backendNodeId": id }),
+                move |raw| {
+                    let _ = tx.send(raw);
+                },
+            )
+            .ok()
+            .map(|()| (id, rx))
+        })
+        .collect();
+    let until = tokio::time::Instant::now() + BROWSER_CALLBACK_DEADLINE;
+    let mut plain = std::collections::HashSet::new();
+    for (id, heard) in asked {
+        if let Ok(Ok(raw)) = tokio::time::timeout_at(until, heard).await
+            && serde_json::from_str::<serde_json::Value>(&raw)
+                .is_ok_and(|said| zerocode_core::agent_browser::described_plain(&said))
+        {
+            plain.insert(id);
+        }
+    }
+    plain
 }
 
 #[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]

@@ -1062,8 +1062,12 @@ fn an_executor_says_unsent_for_what_it_refused_before_sending() {
 #[test]
 fn every_paused_refusal_names_who_lifts_it() {
     let source = include_str!("../../src/browser_workspace.rs");
+    // To the test module's declaration: the `#[cfg(test)]` helpers before it
+    // are production's file too (t-158182).
     let production = &source[source.find("const WORKSPACE_CAP").unwrap()
-        ..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        ..source
+            .find("#[cfg(test)]\n#[path = \"browser_workspace_tests.rs\"]")
+            .unwrap_or(source.len())];
     assert!(
         !production.contains("\"workspace_paused"),
         "a paused refusal written by hand carries no resume word"

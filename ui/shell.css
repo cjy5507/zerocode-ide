@@ -51287,6 +51287,8 @@ button.board-build-failure-part:focus-visible {
   align-items: center;
   gap: var(--space-2);
   pointer-events: none;
+  /* 팝오버 폭의 기준: 창이 아니라 이 판(분할 판도)의 너비. */
+  container-type: inline-size;
 }
 
 .browser-markup-bar,
@@ -51368,7 +51370,7 @@ button.board-build-failure-part:focus-visible {
   position: absolute;
   bottom: calc(100% + 6px);
   left: 0;
-  max-width: min(260px, calc(100vw - 24px));
+  max-width: min(260px, calc(100cqi - var(--space-5)));
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
@@ -51379,7 +51381,7 @@ button.board-build-failure-part:focus-visible {
   box-shadow: var(--shadow-2);
 }
 
-.browser-markup-pop-wrap:last-of-type .browser-markup-pop {
+.browser-markup-pop-end .browser-markup-pop {
   left: auto;
   right: 0;
 }

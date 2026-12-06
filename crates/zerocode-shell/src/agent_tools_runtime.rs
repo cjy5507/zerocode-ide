@@ -9419,13 +9419,15 @@ pub(super) fn door_refused(argv: &[String], error: &str) -> zerocode_hookd::Team
             })
         )),
         None if answers_json(argv) => {
-            let (code, message) = error
-                .split_once(": ")
-                .filter(|(prefix, _)| {
-                    !prefix.is_empty()
-                        && prefix.bytes().all(|byte| {
-                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
-                        })
+            let (code, message) = page_failure_code(error)
+                .map(|code| (code, error))
+                .or_else(|| {
+                    error.split_once(": ").filter(|(prefix, _)| {
+                        !prefix.is_empty()
+                            && prefix.bytes().all(|byte| {
+                                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+                            })
+                    })
                 })
                 .unwrap_or(("browser_refused", error));
             browser_refused(format!(
@@ -9440,6 +9442,25 @@ pub(super) fn door_refused(argv: &[String], error: &str) -> zerocode_hookd::Team
             ))
         }
         _ => browser_refused(format!("zerocode-browser: {error}\n")),
+    }
+}
+
+/// The code a `--json` refusal carries for the door's own words of a page
+/// that did not answer (t-158182): one that ran out of time or answered
+/// nothing readable is the protocol's `timeout`, one gone under the call
+/// `window_not_found` — what a walk reads as `look_timeout` and `no_window`,
+/// as it reads the same words on a plain line.
+fn page_failure_code(error: &str) -> Option<&'static str> {
+    use crate::cmd::browser::{
+        PAGE_ANSWER_UNREADABLE, PAGE_GONE, PAGE_SEND_FAILED, PAGE_TIMED_OUT,
+    };
+    use zerocode_core::computer_use_protocol::error_code;
+    if [PAGE_TIMED_OUT, PAGE_ANSWER_UNREADABLE].contains(&error) {
+        Some(error_code::TIMEOUT)
+    } else if [PAGE_GONE, PAGE_SEND_FAILED].contains(&error) {
+        Some(error_code::WINDOW_NOT_FOUND)
+    } else {
+        None
     }
 }
 
@@ -9485,9 +9506,14 @@ fn read_words(report: cmd::browser::BrowserReadReport) -> String {
         .dom
         .map(|dom| format!("\nDOM:\n{dom}\n"))
         .unwrap_or_default();
+    let cut = if report.truncated {
+        "(잘림: 본문이 더 깁니다 — 앞부분만 실었습니다)\n"
+    } else {
+        ""
+    };
     format!(
-        "제목: {}\n주소: {}\n\n{}\n{}",
-        report.title, report.url, report.text, detail
+        "제목: {}\n주소: {}\n\n{}\n{}{}",
+        report.title, report.url, report.text, cut, detail
     )
 }
 

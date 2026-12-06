@@ -6737,6 +6737,10 @@ fn a_page_report_is_parsed_without_being_believed() {
         ),
         ("Docs", "https://a/", "body")
     );
+    assert!(!report.truncated);
+    // A page cut to fit the answer says so (t-158182).
+    let cut = r#"{"ok":true,"value":{"title":"","url":"https://a/","text":"front","dom":null,"truncated":true}}"#;
+    assert!(parse(cut).expect("cut page").truncated);
     // Double-wrapped by the engine: still one report.
     let wrapped = serde_json::to_string(honest).expect("wrap");
     assert!(parse(&wrapped).is_ok());
@@ -7032,6 +7036,16 @@ fn browser_type_refuses_a_password_field_and_value_stdin_uses_the_setter_only() 
         let helpers = cmd::browser::BROWSER_AUTOMATION_HELPERS;
         assert!(helpers.contains(word), "the one secret rule lost `{word}`");
     }
+    // `marks --ax` judges a field by the same list, read in Rust
+    // (t-158182): the page's tokens and the core's are one list.
+    let tokens = zerocode_core::agent_browser::SECRET_AUTOCOMPLETE
+        .map(|token| format!("\"{token}\""))
+        .join(", ");
+    assert!(
+        cmd::browser::BROWSER_AUTOMATION_HELPERS
+            .contains(&format!("const zcSecretAutocomplete = [{tokens}];")),
+        "the page's secret tokens are not the core's `SECRET_AUTOCOMPLETE`"
+    );
     let setter_road = TYPE_BODY
         .split("value-setter")
         .next()

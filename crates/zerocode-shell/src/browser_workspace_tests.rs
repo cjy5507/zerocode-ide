@@ -616,11 +616,14 @@ mod own_look_regressions {
     /// — on the command an agent types or the person it waits for.
     #[test]
     fn every_refusal_says_what_to_do_next() {
-        // Spelt in halves: this module stands before the production code,
-        // and the first whole spelling in the file must be the code's own.
+        // Spelt in halves: the first whole spelling in the file must be the
+        // code's own. The production code runs to this module's declaration
+        // — past the `#[cfg(test)]` helpers it holds (t-158182).
         let source = include_str!("browser_workspace.rs");
         let production = &source[source.find(concat!("const ", "WORKSPACE_CAP")).unwrap()
-            ..source.find("#[cfg(test)]").unwrap()];
+            ..source
+                .find("#[cfg(test)]\n#[path = \"browser_workspace_tests.rs\"]")
+                .unwrap()];
         let block = &production[production.find("/* ---- refusals (t-67064)").unwrap()
             ..production.find("/* ---- end of refusals ---- */").unwrap()];
         let outside = production.replace(block, "");

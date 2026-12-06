@@ -473,8 +473,9 @@ function buildMarkupEditor(tab) {
   });
   styleWrap.append(styleDoor, stylePop);
   bar.appendChild(styleWrap);
+  // 글자 크기는 막대의 오른쪽에 서므로 팝오버를 제 단추의 오른쪽 끝에 매단다 — 뒤에 구분선이 와서 마지막 span 규칙은 닿지 않는다.
   const sizeWrap = document.createElement("span");
-  sizeWrap.className = "browser-markup-pop-wrap";
+  sizeWrap.className = "browser-markup-pop-wrap browser-markup-pop-end";
   const sizeDoor = document.createElement("button");
   sizeDoor.type = "button";
   sizeDoor.className = "browser-markup-tool browser-markup-fontsize";

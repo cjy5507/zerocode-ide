@@ -2506,6 +2506,46 @@ fn a_look_that_came_back_with_nothing_says_which_of_four_reasons() {
             "look_refused",
             Some("door_connection_failed"),
         ),
+        // The browser door's own `--json` refusal of the walk's look, as it
+        // answers it (t-158182): a page that did not answer in time is still
+        // a look a second later may see, and a pane gone under it has no
+        // window — the walk reads the JSON's code before any line.
+        (
+            pane(),
+            crate::agent_tools_runtime::door_refused(
+                &pane().look_argv(),
+                crate::cmd::browser::PAGE_TIMED_OUT,
+            ),
+            "look_timeout",
+            None,
+        ),
+        (
+            pane(),
+            crate::agent_tools_runtime::door_refused(
+                &pane().look_argv(),
+                crate::cmd::browser::PAGE_ANSWER_UNREADABLE,
+            ),
+            "look_timeout",
+            None,
+        ),
+        (
+            pane(),
+            crate::agent_tools_runtime::door_refused(
+                &pane().look_argv(),
+                crate::cmd::browser::PAGE_GONE,
+            ),
+            "no_window",
+            None,
+        ),
+        (
+            pane(),
+            crate::agent_tools_runtime::door_refused(
+                &pane().look_argv(),
+                crate::cmd::browser::PAGE_SEND_FAILED,
+            ),
+            "no_window",
+            None,
+        ),
     ];
     let mut read = Vec::new();
     let mut want = Vec::new();
