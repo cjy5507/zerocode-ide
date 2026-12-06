@@ -515,6 +515,7 @@
    * depth and blur, not the palette; opaque mode and glass mode now read as
    * the same material. */
   --glass-veil: rgb(10 10 10 / 94%);
+  --glass-veil-raised: rgb(10 10 10 / 97%);
   /* No `saturate()`. It was doing real work under a 22px blur, and it is the
    * one part of this material Orca does not have — the utility is not in the
    * bundle at all. At 40px there is little chroma left to rescue, and keeping
@@ -1362,11 +1363,9 @@
   --ring: #778596;
   --ring-width: 3px;
 
-  /* macOS frameless window: the top strip is draggable and must clear the
-   * traffic lights. 36px is the height Orca's own shell uses for this strip
-   * (measured: `h-[36px]`), which is the smallest that still centres the
-   * lights without a second bar's worth of chrome. */
-  --titlebar-height: 36px;
+  /* The macOS drag strip clears the traffic lights horizontally. Keep it
+   * compact so the stage has room for whole rows. */
+  --titlebar-height: 28px;
   --traffic-light-inset: 78px;
 
   /* Terminal screen — content, not chrome. The programs inside paint for a
@@ -2375,7 +2374,7 @@
   /* 얼굴(4:3) · 제목 · 배지와 만든 이와 시각의 한 줄, 글자는 12px부터(t-36910). 배지가 얼굴 위에서 그
      아래 줄로 내려왔다(2026-11-06, 그림의 제목 자리를 가리지 않게) — 만든 이 · 시각과 한 줄이라 높이는 그대로
      두 줄이 1280×860 첫 화면에 온전히 선다. 안쪽 12×2 · 사이 8×2 · 제목 20 · 아래 줄 28 = 88 + 얼굴. */
-  --artifact-card-height: 240;
+  --artifact-card-height: 226;
   /* 얼굴 없는 카드(보고서 · 증거 · 기타): 배지 24 · 제목 두 줄 40 · 결론 두 줄 36 · 만든 이와 시각 16 ·
      사이 8×4 · 안쪽 12×2 · 테두리 2 = 174 → 176(2026-11-06). */
   --artifact-card-plain-height: 176;
@@ -3312,6 +3311,7 @@
    * and the translucent panel are the same colour — turning the blur off
    * changes the depth, never the palette. */
   --glass-veil: rgb(255 255 255 / 62%);
+  --glass-veil-raised: rgb(255 255 255 / 96%);
   --glass-blur: blur(40px);
   /* `border-black/14`. Ink rather than white here for the obvious reason: on
    * a white floor the boundary of a floating surface can only be drawn by

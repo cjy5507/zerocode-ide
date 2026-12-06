@@ -5384,7 +5384,11 @@ function renderPane(pane, group) {
   const wanted = paneTabs(group);
   pane.tabCount = wanted.length;
   pane.frontTabId = activeTabIn(group)?.id ?? null;
-  const stripTabs = wanted.filter((tab) => !(tab.kind === "browser" && tab.agentWorkspace) || tab.id === pane.frontTabId || tab.pinned === true || tab.workspaceViewing === true);
+  const workBrowsers = wanted.filter((tab) => tab.kind === "browser" && tab.agentWorkspace).length;
+  const stripTabs = workBrowsers >= 3
+    ? wanted.filter((tab) => !(tab.kind === "browser" && tab.agentWorkspace)
+      || tab.id === pane.frontTabId || tab.pinned === true || tab.workspaceViewing === true)
+    : wanted;
   const seen = new Set();
   for (const [at, tab] of stripTabs.entries()) {
     seen.add(tab.id);

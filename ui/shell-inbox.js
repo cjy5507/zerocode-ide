@@ -496,7 +496,7 @@ function wireInboxView(host) {
     } else if (act === "open-pane") openInboxPane(item);
     else if (act === "open-board") openBoard();
   });
-  /* j/k preview a letter; Enter clicks the focused row and e presses the selected letter's 「확인」. */
+  /* j/k preview a letter; Enter opens it and e presses the selected letter's 「확인」. */
   host.addEventListener("keydown", (event) => {
     if (event.target.closest("input, textarea") || event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.isComposing) return;
@@ -504,7 +504,7 @@ function wireInboxView(host) {
       if (moveInboxSelection(host, event.key === "j" ? 1 : -1)) event.preventDefault();
       return;
     }
-    if (event.key === "Enter" && !event.target.closest("button, a")) {
+    if (event.key === "Enter" && (!event.target.closest("button, a") || event.target.closest(".inbox-row"))) {
       const item = inboxSelectedItem();
       if (item) {
         event.preventDefault();
