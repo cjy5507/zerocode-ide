@@ -4954,6 +4954,19 @@ function paintTabNode(node, tab) {
   const closing = t("tab.close", "탭 닫기");
   if (close && close.getAttribute("aria-label") !== closing) close.setAttribute("aria-label", closing);
   const label = node.querySelector(".tab-label");
+  if (tab.kind === "browser") {
+    let badge = node.querySelector(".browser-workspace-tab-badge");
+    if (tab.agentWorkspace) {
+      if (!badge) {
+        badge = document.createElement("span");
+        badge.className = "browser-workspace-tab-badge";
+        label.before(badge);
+      }
+      writeTextContent(badge, t("browser.workspace.badge", "작업"));
+    } else {
+      badge?.remove();
+    }
+  }
   // A conversation waiting its turn to be woken says which turn (t-20078):
   // the wakes run one at a time and the last of twenty can be minutes away.
   const turn = tab.asleep && tab.wakeOrder
@@ -5355,7 +5368,7 @@ function paintStripEdges(pane) {
   const menu = pane.tabMenu;
   if (menu && menu.classList.contains("is-waiting") !== waiting) {
     menu.classList.toggle("is-waiting", waiting);
-    paintTabMenuWait(menu, list.children.length);
+    paintTabMenuWait(menu, pane.tabCount);
   }
 }
 
@@ -5369,9 +5382,11 @@ function renderPane(pane, group) {
   }
   const held = (pane.tabNodes ??= new Map());
   const wanted = paneTabs(group);
+  pane.tabCount = wanted.length;
   pane.frontTabId = activeTabIn(group)?.id ?? null;
+  const stripTabs = wanted.filter((tab) => !(tab.kind === "browser" && tab.agentWorkspace) || tab.id === pane.frontTabId || tab.pinned === true || tab.workspaceViewing === true);
   const seen = new Set();
-  for (const [at, tab] of wanted.entries()) {
+  for (const [at, tab] of stripTabs.entries()) {
     seen.add(tab.id);
     const shape = tabNodeShape(tab);
     let entry = held.get(tab.id);
@@ -5518,9 +5533,9 @@ function tabDragOver(event) {
   // neighbour's midpoint means it belongs on the other side of it. The strip
   // is the tab's own group's — the global list holds every group's tabs, so
   // the neighbour's place is looked up by who it is, not by where it sits.
-  const strip = groupOf(tabs[from].pane).strip;
+  const list = groupOf(tabs[from].pane).list;
   let to = tabs.length;
-  for (const node of strip.querySelectorAll(".tab")) {
+  for (const node of list.querySelectorAll(".tab[data-tab]")) {
     const box = node.getBoundingClientRect();
     if (event.clientX < box.left + box.width / 2) {
       to = tabs.findIndex((tab) => tab.id === node.dataset.tab);
