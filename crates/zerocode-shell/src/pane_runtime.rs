@@ -275,12 +275,80 @@ pub(super) fn publish_pane_subagents(app: &AppHandle, term: TermId, rows: Vec<ho
     let emptied = !hooks::any_helper_running(&rows);
     let _ = app.emit("hook:subagent", PaneSubagents { term, rows });
     if emptied {
+        // Nor any shell its agent last told running, nor a build line job
+        // that will tell this worker its end (t-158340): the end lands when
+        // the LAST of them ends, in whatever order they end.
+        if parked_end_waits(app, term) {
+            return;
+        }
         let parked = app.state::<AppState>().pending_done().remove(&term);
         if let Some((worktree, held)) = parked {
             note_pane_state(app, Some(&worktree), &held);
             ring_for_pane(app, &worktree, &held);
         }
     }
+}
+
+/// Whether the Done parked for `term`, with no helper of its running, waits
+/// still on other work of its own (t-158340). `false` when nothing is parked.
+fn parked_end_waits(app: &AppHandle, term: TermId) -> bool {
+    let interrupted = app
+        .state::<AppState>()
+        .pending_done()
+        .get(&term)
+        .map(|(_, held)| held.interrupted);
+    interrupted.is_some_and(|interrupted| {
+        parked_done_waits(term, false, worker_waits_on_line(app, term), interrupted)
+    })
+}
+
+/// Whether a parked Done waits still: on a running helper, on background
+/// work its agent last told running ([`hooks::other_background_work`] — the
+/// roll call of its `Stop`, a zo `background` frame since), or on a build
+/// line job that will tell this worker its end. The gate that parked it
+/// ([`zerocode_core::hook::done_is_held`]), asked again of what is open now.
+pub(super) fn parked_done_waits(
+    term: TermId,
+    helpers_running: bool,
+    line_waits: bool,
+    interrupted: bool,
+) -> bool {
+    zerocode_core::hook::done_is_held(
+        helpers_running,
+        hooks::other_background_work(term) || line_waits,
+        interrupted,
+    )
+}
+
+/// Ask every parked Done again (t-158340), for the ends no event brings: a
+/// build line job that ended, a shell stopped with no turn after it. One
+/// that waits on nothing any more lands through the roster's one door, as
+/// the last helper's stop lands it; a pane whose account is moving keeps its
+/// park for a later round, as [`publish_owed_rosters`] keeps its roster.
+pub(super) fn settle_parked_dones(app: &AppHandle) {
+    let parked: Vec<TermId> = app
+        .state::<AppState>()
+        .pending_done()
+        .keys()
+        .copied()
+        .collect();
+    for term in parked {
+        settle_parked_done(app, term);
+    }
+}
+
+/// [`settle_parked_dones`] for one pane — also asked the moment a zo pane
+/// says fewer of its shells run.
+pub(super) fn settle_parked_done(app: &AppHandle, term: TermId) {
+    let state = app.state::<AppState>();
+    if state.shell_runtime().pane_holds.holds(term) {
+        return;
+    }
+    let rows = state.subagents().get(&term).cloned().unwrap_or_default();
+    if hooks::any_helper_running(&rows) || parked_end_waits(app, term) {
+        return;
+    }
+    publish_pane_subagents(app, term, rows);
 }
 
 /// `envelope` addressed to its pane ([`hooks::daemon_envelope`], t-94962),
@@ -4488,6 +4556,8 @@ pub(super) fn pump_loop(app: &AppHandle) {
             // pane nobody launched one in. One gate, two questions, so the
             // kernel is asked about a pane once per turn of this clock.
             sweep_arrived_agents(app);
+            // And a held end whose last piece of work ended with no event.
+            settle_parked_dones(app);
         }
         // Written down, each with its age and what the pane was doing — the
         // 08:5x timeout left no line at all (t-47952). And words parked

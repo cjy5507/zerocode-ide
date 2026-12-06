@@ -7710,9 +7710,11 @@ struct Stalled {
     /// Whether it waits on an answer it asked for — a silence the ledger keeps
     /// out of `went_quiet`, and so one nobody asks Jev about either.
     awaiting_reply: bool,
-    /// Whether it waits on work of its own (t-158340): its pane's turn ended
-    /// with background work still running, or a build line job will tell it
-    /// its end. Told as waiting, not as stalled, and asked of nobody.
+    /// Whether it waits on work of its own (t-158340): its pane last told
+    /// background work still running, or an open build line job will tell
+    /// it its end. Counted from what is open now — once the last of it ends
+    /// the silence is a silence again. Told as waiting, not as stalled, and
+    /// asked of nobody.
     waiting: bool,
 }
 
@@ -7897,7 +7899,7 @@ fn notify_stalled_workers(host: &dyn Host, now_ms: i64) {
                     task: dispatch.task.clone(),
                     checkout: worker.checkout.clone(),
                     awaiting_reply: run.awaiting_reply(&worker.id),
-                    waiting: host.held_by_background(term)
+                    waiting: host.background_running(term)
                         || line_waiters.contains(&format!(
                             "{}{}",
                             zerocode_core::orchestration::WORKER_ADDRESS_PREFIX,
@@ -9287,6 +9289,7 @@ pub(crate) fn tick(host: &dyn Host, overrides: &[(String, LaunchOverride)], now_
 /// pane answers again or the wall's own window runs out.
 /// One native notice's admission or final result. Mail remains in the inbox
 /// until `check`; these observations describe only its fixed notification.
+#[derive(Clone)]
 struct NoticeDelivery {
     run: String,
     address: String,
@@ -9385,7 +9388,37 @@ fn tell_notice_delivery(host: &dyn Host, delivery: NoticeDelivery, now_ms: i64) 
         }
         host.mail_waiting_cleared(delivery.term);
     }
-    let body = note_notice(&delivery, status);
+    // One end a notice (t-158340): the end of an admission still owed, or
+    // else the end of a retry after its end was told — said as the retry it
+    // is, never as a second first end.
+    let (owed_end, replaced) = {
+        let mut owed = notice_ends_owed()
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        if delivery.offered == PointerOffer::NativePending {
+            let newest = delivery.newest.clone();
+            let replaced = owed
+                .insert(delivery.term, delivery.clone())
+                .filter(|before| before.newest != newest);
+            (true, replaced)
+        } else {
+            let owed_end = owed
+                .get(&delivery.term)
+                .is_some_and(|held| held.newest == delivery.newest);
+            if owed_end {
+                owed.remove(&delivery.term);
+            }
+            (owed_end, None)
+        }
+    };
+    if let Some(before) = replaced {
+        note_notice(&before, "replaced");
+    }
+    let body = if owed_end {
+        note_notice(&delivery, status)
+    } else {
+        note_notice(&delivery, &format!("{status} on a retry"))
+    };
     // Routine admission and acceptance stay in the black box; only failures
     // need the sender's attention and another agent turn.
     if matches!(delivery.offered, PointerOffer::NativeFailed(_))
@@ -9400,67 +9433,40 @@ fn tell_notice_delivery(host: &dyn Host, delivery: NoticeDelivery, now_ms: i64) 
             now_ms,
         );
     }
-    let replaced = {
-        let mut owed = notice_ends_owed()
-            .lock()
-            .unwrap_or_else(|held| held.into_inner());
-        if delivery.offered == PointerOffer::NativePending {
-            let newest = delivery.newest.clone();
-            owed.insert(delivery.term, delivery)
-                .filter(|before| before.newest != newest)
-        } else {
-            if owed
-                .get(&delivery.term)
-                .is_some_and(|held| held.newest == delivery.newest)
-            {
-                owed.remove(&delivery.term);
-            }
-            None
-        }
-    };
-    if let Some(before) = replaced {
-        note_notice(&before, "replaced");
-    }
 }
 
 /// Tell the end of every notice whose admission was told and that no beat
 /// told the end of this pass (t-158340) — `told` holds the terminals this
-/// pass told something about. A notice still on its way stays owed.
+/// pass told something about. A notice still on its way stays owed; every
+/// other gets its one end, with its cause.
 fn settle_owed_notices(host: &dyn Host, told: &std::collections::HashSet<u32>, now_ms: i64) {
     use crate::orchestration_notify::NoticeEnd;
-    let owed: Vec<NoticeDelivery> = {
-        let mut held = notice_ends_owed()
-            .lock()
-            .unwrap_or_else(|held| held.into_inner());
-        let terms: Vec<u32> = held
-            .keys()
-            .filter(|term| !told.contains(term))
-            .copied()
-            .collect();
-        terms.iter().filter_map(|term| held.remove(term)).collect()
-    };
+    let owed: Vec<NoticeDelivery> = notice_ends_owed()
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .values()
+        .filter(|one| !told.contains(&one.term))
+        .cloned()
+        .collect();
     for one in owed {
-        match crate::orchestration_notify::settle(one.term, &one.notice) {
-            NoticeEnd::Open => {
-                notice_ends_owed()
-                    .lock()
-                    .unwrap_or_else(|held| held.into_inner())
-                    .entry(one.term)
-                    .or_insert(one);
-            }
+        let cause = match crate::orchestration_notify::settle(one.term, &one.notice) {
+            NoticeEnd::Open => continue,
             NoticeEnd::Ended(offered) => {
                 tell_notice_delivery(host, NoticeDelivery { offered, ..one }, now_ms);
+                continue;
             }
-            NoticeEnd::Unconfirmed => {
-                note_notice(&one, "unconfirmed, and not tried again");
-            }
-            NoticeEnd::Replaced => {
-                note_notice(&one, "replaced");
-            }
-            NoticeEnd::Closed => {
-                note_notice(&one, "closed with its route");
-            }
-        }
+            // Its answer never came and its retry was due with nobody to
+            // make it; a beat that finds the mail still waiting tries again,
+            // and that end is told as the retry's.
+            NoticeEnd::Unconfirmed => "unconfirmed",
+            NoticeEnd::Replaced => "replaced",
+            NoticeEnd::Closed => "closed with its route",
+        };
+        notice_ends_owed()
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .remove(&one.term);
+        note_notice(&one, cause);
     }
 }
 

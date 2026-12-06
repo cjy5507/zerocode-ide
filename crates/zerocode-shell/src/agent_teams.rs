@@ -1087,11 +1087,13 @@ pub trait Host {
         None
     }
 
-    /// Whether this pane's agent ended its turn with its own background work
-    /// still running, the end held back until that work is done (t-158340):
-    /// a silence that waits, not one that stalled.
-    fn held_by_background(&self, _term: u32) -> bool {
-        false
+    /// Whether this pane's agent last told background work of its own still
+    /// running (t-158340) — a shell its turn left going, as the latest roll
+    /// call or zo frame said ([`crate::hooks::other_background_work`]): a
+    /// silence that waits, not one that stalled. What is open now, never
+    /// whether an end was once held back for it.
+    fn background_running(&self, term: u32) -> bool {
+        crate::hooks::other_background_work(term)
     }
 
     /// When this worker pane went quiet, for a classifier decline's reading

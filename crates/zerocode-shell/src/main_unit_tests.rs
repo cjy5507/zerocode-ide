@@ -21169,6 +21169,90 @@ fn a_worker_waits_on_the_line_jobs_that_will_tell_it_their_end() {
     assert!(!env_waits_on_line(&[], &waiters(&["worker:w-9"])));
 }
 
+/// A held end lands when the LAST of what it waits on ends, in whatever order
+/// those end, and with no word from the agent after it (t-158340): a shell
+/// stopped by hand opens no zo turn, and a line job's end may reach nobody.
+/// Only the last helper's stop used to land it — so a helper that ended first
+/// let the end land beside a shell still running, and a stopped shell or an
+/// ended line job held the pane at work until the agent spoke again. Each
+/// word read as the window reads it: the roll call zo's `Stop` carries, zo's
+/// `background` frame since, the line's own records.
+#[test]
+fn a_held_end_lands_when_the_last_of_its_work_ends_whatever_the_order() {
+    let stop = |term: TermId| {
+        let reading = zerocode_core::hook::background_agent_tasks(
+            r#"{"hook_event_name":"Stop","background_tasks":[
+                {"id":"agent-1","type":"subagent","status":"running"},
+                {"type":"shell","status":"running"}]}"#,
+        )
+        .expect("zo's roll call");
+        hooks::note_other_background_work(term, reading.others_running);
+    };
+    let shells_left = |term: TermId, left: u64| {
+        let said = zo_background_shells(&json!({ "type": "background", "shells": left }))
+            .expect("a background frame");
+        hooks::note_other_background_work(term, said > 0);
+    };
+    let waits = |term: TermId, helpers: bool| parked_done_waits(term, helpers, false, false);
+
+    // The last shell is stopped, and no turn follows.
+    stop(81_401);
+    assert!(waits(81_401, false));
+    shells_left(81_401, 0);
+    assert!(!waits(81_401, false), "a stopped last shell left the end held");
+
+    // The helper ends before the shell.
+    stop(81_402);
+    assert!(waits(81_402, true));
+    assert!(waits(81_402, false), "the end landed beside a shell still running");
+    shells_left(81_402, 0);
+    assert!(!waits(81_402, false));
+
+    // The shell ends before the helper.
+    stop(81_403);
+    shells_left(81_403, 1);
+    assert!(waits(81_403, true));
+    shells_left(81_403, 0);
+    assert!(waits(81_403, true), "the end landed beside a helper still running");
+    assert!(!waits(81_403, false));
+
+    // The line job ends and no hook follows: the line's records say so.
+    let worker = crate::agent_teams::worker_identity_env("run-1", "w-9");
+    let folder = tempfile::tempdir().expect("lines of their own");
+    let on_line = |state: &str| {
+        let line = zerocode_core::line::Line::at(&folder.path().join(state));
+        line.make().expect("the line's folders");
+        let job: zerocode_core::line::Job = serde_json::from_value(json!({
+            "id": zerocode_core::line::new_id(1_000, 7),
+            "project": "/repo",
+            "checkout": "/repo",
+            "owner": "t-158340",
+            "cap_secs": 600,
+            "command": ["true"],
+            "notify": "worker:w-9",
+            "state": state,
+            "queued_ms": 5,
+        }))
+        .expect("a record as zo writes it");
+        line.save(&job).expect("the record");
+        env_waits_on_line(&worker, &crate::orchestration::line_waiters(Some(line)))
+    };
+    assert!(parked_done_waits(81_404, false, on_line("running"), false));
+    assert!(
+        !parked_done_waits(81_404, false, on_line("passed"), false),
+        "an ended line job left the end held"
+    );
+
+    // A person's interrupt ends the wait on the lead's own account; a
+    // helper still holds it — the gate's own rule, asked again.
+    stop(81_405);
+    assert!(!parked_done_waits(81_405, false, true, true));
+    assert!(parked_done_waits(81_405, true, false, true));
+    for term in 81_401..=81_405 {
+        hooks::note_other_background_work(term, false);
+    }
+}
+
 /// t-69010: zo ends a turn that errored `failed` with the error beside it,
 /// and that error rides the report to the ledger — a turn that failed is
 /// still a turn that ended, and only `cancelled` is a person's interrupt.

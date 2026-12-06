@@ -1004,6 +1004,15 @@ pub(super) fn zo_push_notice(frame: &serde_json::Value) -> Option<ZoPush> {
     })
 }
 
+/// How many of the shells its last turn left running a zo `background`
+/// frame says still run (t-158340), or `None` for any other frame.
+pub(super) fn zo_background_shells(frame: &serde_json::Value) -> Option<u64> {
+    if frame.get("type").and_then(serde_json::Value::as_str) != Some("background") {
+        return None;
+    }
+    frame.get("shells").and_then(serde_json::Value::as_u64)
+}
+
 /// Fold the Zo event-channel vocabulary into the pane lifecycle vocabulary.
 pub(super) fn zo_channel_report(frame: &serde_json::Value) -> Option<ZoChannelReport> {
     let kind = frame.get("type").and_then(serde_json::Value::as_str);
@@ -1421,6 +1430,16 @@ pub(super) fn note_zo_session_frame(app: &AppHandle, session: &str, frame: &serd
                     None,
                 );
             }
+        }
+        return;
+    }
+    if let Some(shells) = zo_background_shells(frame) {
+        // Fewer of the shells its last turn left running still run, and no
+        // turn came after to say so (t-158340): the end that turn parked
+        // lands once the last of what it waits on is gone.
+        for term in terms {
+            hooks::note_other_background_work(term, shells > 0);
+            settle_parked_done(app, term);
         }
         return;
     }

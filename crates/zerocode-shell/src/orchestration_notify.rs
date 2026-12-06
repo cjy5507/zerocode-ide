@@ -484,8 +484,9 @@ impl SessionNotificationHub {
     /// The end of `notice` at `term` as it stands, read without starting an
     /// attempt: a retry is a beat's to make, because only a beat knows the
     /// mail is still waiting. An end read here is marked reported, so a beat
-    /// that does come back does not tell it twice; an unconfirmed one is
-    /// marked unreported, so a retry a later beat makes is told afresh.
+    /// that does come back does not tell it twice; an unconfirmed one keeps
+    /// its admission marked, so a retry a later beat makes is no fresh
+    /// admission — only its end is told, as a retry's.
     fn settle(&self, term: u32, notice: &PointerNotice) -> NoticeEnd {
         let route = self
             .inner
@@ -528,7 +529,6 @@ impl SessionNotificationHub {
         } else if slot.retry_at.is_some_and(|at| Instant::now() < at) {
             return NoticeEnd::Open;
         } else {
-            slot.reported = None;
             return NoticeEnd::Unconfirmed;
         };
         slot.reported = Some(ended);
@@ -740,6 +740,54 @@ mod tests {
                 usize::from(NOTICE_MAX_ATTEMPTS)
             );
         }
+    }
+
+    /// A notice whose end was told unconfirmed is no fresh admission when a
+    /// later beat tries it again (t-158340): its admission stays marked, so
+    /// the window log holds one admission and one end for it, and the
+    /// retry's own end is the only word after them. Marked unreported, the
+    /// retry was told as a new admission and owed a second end.
+    #[test]
+    fn an_unconfirmed_notice_is_not_admitted_afresh_by_its_retry() {
+        let hub = SessionNotificationHub::with_retry_delay(
+            4,
+            1,
+            Duration::from_secs(1),
+            Duration::from_secs(3600),
+        );
+        let notifier = Arc::new(ScriptedNotifier::new([
+            NotificationOutcome::Unknown,
+            NotificationOutcome::Confirmed,
+        ]));
+        let _lease = hub.register(75_727, notifier, true);
+        let notice = notice("m-1");
+        assert_eq!(
+            hub.offer(75_727, notice.clone()),
+            PointerOffer::NativePending
+        );
+        assert!(hub.changed(75_727, &notice, PointerOffer::NativePending));
+        finish_notice_attempt(&hub);
+        hub.inner
+            .attempts
+            .lock()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap()
+            .retry_at = Some(Instant::now());
+        assert_eq!(hub.settle(75_727, &notice), NoticeEnd::Unconfirmed);
+        // A beat finds the mail still waiting and tries again.
+        assert_eq!(
+            hub.offer(75_727, notice.clone()),
+            PointerOffer::NativePending
+        );
+        assert!(
+            !hub.changed(75_727, &notice, PointerOffer::NativePending),
+            "the retry was told as a fresh admission"
+        );
+        finish_notice_attempt(&hub);
+        assert_eq!(hub.offer(75_727, notice.clone()), PointerOffer::Confirmed);
+        assert!(hub.changed(75_727, &notice, PointerOffer::Confirmed));
     }
 
     #[test]
