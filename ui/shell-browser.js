@@ -1336,7 +1336,18 @@ function paintBrowserWorkspace(host, tab) {
     surface.querySelector("img").removeAttribute("src");
     return;
   }
-  writeTextContent(host.querySelector(".browser-workspace-status"), browserWorkspaceWords(tab));
+  const statusEl = host.querySelector(".browser-workspace-status");
+  writeTextContent(statusEl, browserWorkspaceWords(tab));
+  if (statusEl) {
+    const mode = tab.workspace?.mode;
+    statusEl.dataset.mode = tab.workspaceError
+      ? "error"
+      : mode === "agent"
+        ? "agent"
+        : mode === "human"
+          ? "human"
+          : "paused";
+  }
   host.querySelector(".browser-workspace-bar").setAttribute("aria-busy", String(!!tab.workspacePending));
   host.querySelector(".browser-workspace-watch").hidden = tab.workspaceViewing === true;
   host.querySelector(".browser-workspace-collapse").hidden = tab.workspaceViewing !== true;
@@ -1458,6 +1469,28 @@ function syncBrowserWorkspaceCapture() {
   }, delay);
 }
 
+function isValidWorkspaceFrameDataUrl(frame) {
+  if (typeof frame !== "string" || frame.length > BROWSER_WORKSPACE_FRAME_MAX_BYTES) return false;
+  const head = /^data:image\/(png|jpeg|webp);base64,/.exec(frame);
+  if (!head) return false;
+  const start = head[0].length;
+  if (start >= frame.length) return false;
+  for (let i = start; i < frame.length; i++) {
+    const c = frame.charCodeAt(i);
+    const valid =
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c === 43 ||
+      c === 47 ||
+      c === 61 ||
+      c === 10 ||
+      c === 13;
+    if (!valid) return false;
+  }
+  return true;
+}
+
 async function captureBrowserWorkspace(tab, epoch) {
   if (browserWorkspaceCaptureBusy || epoch !== browserWorkspaceCaptureEpoch || browserWorkspaceWatcher() !== tab) return;
   browserWorkspaceCaptureBusy = true;
@@ -1468,8 +1501,7 @@ async function captureBrowserWorkspace(tab, epoch) {
     browserWorkspaceCaptureAt = performance.now();
     const frame = await invoke("browser_snapshot", { label });
     if (epoch !== browserWorkspaceCaptureEpoch || !browserWorkspaceLive(tab, label) || browserWorkspaceWatcher() !== tab) return;
-    if (typeof frame !== "string" || frame.length > BROWSER_WORKSPACE_FRAME_MAX_BYTES
-      || !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=\r\n]+$/.test(frame)) throw new Error("invalid_frame");
+    if (!isValidWorkspaceFrameDataUrl(frame)) throw new Error("invalid_frame");
     const host = groups.get(tab.pane)?.browserView;
     const image = host?.querySelector(".browser-workspace-frame");
     if (host?._browserTab !== tab || !image) return;
@@ -1533,9 +1565,14 @@ function paintBrowserWorkspaceChrome() {
       : t("browser.workspace.launcher", "옆에 작업 보기 · {{n}}개", { n: managed.length }));
     launcher.setAttribute("aria-expanded", String(shown));
   }
-  for (const tab of managed) {
+  if (managed.length > 0) {
+    const tabNodes = new Map();
     for (const node of document.querySelectorAll(".tab[data-tab]")) {
-      if (node.dataset.tab !== tab.id) continue;
+      tabNodes.set(node.dataset.tab, node);
+    }
+    for (const tab of managed) {
+      const node = tabNodes.get(tab.id);
+      if (!node) continue;
       let badge = node.querySelector(".browser-workspace-tab-badge");
       if (!badge) {
         badge = document.createElement("span");
@@ -1646,6 +1683,8 @@ const browserReadingRowWatch = new ResizeObserver((entries) => {
 /* The browser surface, BUILT rather than found: the markup file is not this
  * window's to edit, and the view is a toolbar and a hole the native page
  * shows through. Same section shape as the markup's own doc views. */
+let browserSuggestIdSeq = 0;
+
 function buildBrowserView() {
   const host = document.createElement("section");
   host.className = "file-view browser-view";
@@ -1680,7 +1719,12 @@ function buildBrowserView() {
   address.type = "text";
   address.spellcheck = false;
   address.dataset.i18nPlaceholder = "browser.address";
+  address.dataset.i18nAria = "browser.address";
   address.placeholder = t("browser.address", "주소를 입력하거나 검색");
+  address.setAttribute("aria-label", address.placeholder);
+  address.setAttribute("role", "combobox");
+  address.setAttribute("aria-autocomplete", "list");
+  address.setAttribute("aria-expanded", "false");
   // 슬롯이 입력의 flex 자리를 대신 쥔다 — 입력이 오버레이로 떠도 이웃
   // 단추가 밀리지 않고, 접힌 뒤에도 최소 폭이 남아 다시 여는 어포던스가
   // 된다(원본 min-w-11 슬롯, BrowserAddressBar.tsx:330-333).
@@ -1729,10 +1773,12 @@ function buildBrowserView() {
   const sendNotes = document.createElement("button");
   sendNotes.type = "button";
   sendNotes.className = "browser-notes-send";
+  sendNotes.dataset.i18n = "browser.annotate.send";
   sendNotes.textContent = t("browser.annotate.send", "에이전트로 보내기");
   const clearNotes = document.createElement("button");
   clearNotes.type = "button";
   clearNotes.className = "browser-notes-clear";
+  clearNotes.dataset.i18n = "browser.annotate.clear";
   clearNotes.textContent = t("browser.annotate.clear", "비우기");
   notes.append(count, sendNotes, clearNotes);
   // 무장 중일 때만 서는 배너 — Orca의 grab 안내줄(실행 화면 #46). 판이
@@ -1745,6 +1791,7 @@ function buildBrowserView() {
   const grabCancel = document.createElement("button");
   grabCancel.type = "button";
   grabCancel.className = "browser-grabbar-cancel";
+  grabCancel.dataset.i18n = "browser.grab.cancel";
   grabCancel.textContent = t("browser.grab.cancel", "취소");
   grabbar.append(grabWords, grabCancel);
   // 페이지 내 찾기(1-g32): 네이티브 판은 창 DOM 위에 뜨므로 그 위에 뜬
@@ -1757,24 +1804,32 @@ function buildBrowserView() {
   findInput.className = "browser-find-input";
   findInput.type = "text";
   findInput.spellcheck = false;
+  findInput.dataset.i18nPlaceholder = "browser.find.placeholder";
+  findInput.dataset.i18nAria = "browser.find.placeholder";
   findInput.placeholder = t("browser.find.placeholder", "페이지에서 찾기");
+  findInput.setAttribute("aria-label", findInput.placeholder);
   const findCount = document.createElement("span");
   findCount.className = "browser-find-count";
   const findPrev = document.createElement("button");
   findPrev.type = "button";
   findPrev.className = "browser-find-prev";
   findPrev.innerHTML = icon("back");
+  findPrev.dataset.i18nTitle = "browser.find.prev";
+  findPrev.dataset.i18nAria = "browser.find.prev";
   findPrev.dataset.tip = t("browser.find.prev", "이전");
   findPrev.setAttribute("aria-label", t("browser.find.prev", "이전"));
   const findNext = document.createElement("button");
   findNext.type = "button";
   findNext.className = "browser-find-next";
   findNext.innerHTML = icon("forward");
+  findNext.dataset.i18nTitle = "browser.find.next";
+  findNext.dataset.i18nAria = "browser.find.next";
   findNext.dataset.tip = t("browser.find.next", "다음");
   findNext.setAttribute("aria-label", t("browser.find.next", "다음"));
   const findClose = document.createElement("button");
   findClose.type = "button";
   findClose.className = "browser-find-close";
+  findClose.dataset.i18n = "browser.find.close";
   findClose.textContent = t("browser.find.close", "닫기");
   // Orca의 구분 막대: 개수와 화살표, 화살표와 닫기 사이에 한 줄씩 선다.
   const findSepA = document.createElement("span");
@@ -1787,7 +1842,10 @@ function buildBrowserView() {
   // 판을 밀어내는 형제로 선다(기록된 이탈, 1-g83).
   const suggest = document.createElement("div");
   suggest.className = "browser-suggest";
+  suggest.id = `browser-suggest-${++browserSuggestIdSeq}`;
+  suggest.setAttribute("role", "listbox");
   suggest.hidden = true;
+  address.setAttribute("aria-controls", suggest.id);
   // 북마크 줄(t-79331 ④): 크롬의 즐겨찾기 바처럼 도구줄 밑에 서고, 같은
   // 네이티브-판 이유로 판을 밀어내는 형제다. 가져온 북마크가 있는 프로필의
   // 판에서만 선다.
@@ -2131,6 +2189,8 @@ function wireBrowserHost(host) {
   let addressDraft = null;
   let suggestAt = -1;
   const closeSuggest = () => {
+    address.setAttribute("aria-expanded", "false");
+    address.removeAttribute("aria-activedescendant");
     if (suggest.hidden) return;
     suggest.hidden = true;
     suggest.replaceChildren();
@@ -2142,8 +2202,15 @@ function wireBrowserHost(host) {
   const markSuggest = () => {
     // Row 0 glows even before any arrow — the typed words in the input are
     // that row's own meaning (BrowserAddressBar.tsx:153-157, 241-242).
+    const rows = suggestRows();
     const lit = Math.max(suggestAt, 0);
-    suggestRows().forEach((row, at) => row.classList.toggle("is-active", at === lit));
+    rows.forEach((row, at) => {
+      const selected = at === lit;
+      row.classList.toggle("is-active", selected);
+      row.setAttribute("aria-selected", String(selected));
+    });
+    if (rows[lit]?.id) address.setAttribute("aria-activedescendant", rows[lit].id);
+    else address.removeAttribute("aria-activedescendant");
   };
   // Selecting a row previews its url into the input; the row without a url
   // is the search row, and picking it is what Enter already does with the
@@ -2181,10 +2248,13 @@ function wireBrowserHost(host) {
     // New letters are the new typed truth — any preview draft is void now.
     addressDraft = null;
     suggestAt = -1;
-    for (const one of rows) {
+    for (const [idx, one] of rows.entries()) {
       const row = document.createElement("button");
       row.type = "button";
       row.className = "browser-suggest-row";
+      row.id = `${suggest.id}-opt-${idx}`;
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", "false");
       row.innerHTML = icon(one.kind === "search" ? "search" : one.kind === "bookmark" ? "bookmark" : "globe");
       if (one.kind === "bookmark") {
         row.dataset.kind = "bookmark";
@@ -2220,6 +2290,7 @@ function wireBrowserHost(host) {
       suggest.appendChild(row);
     }
     suggest.hidden = false;
+    address.setAttribute("aria-expanded", "true");
     markSuggest();
     if (wasHidden) syncBrowserPanes();
   };
@@ -2408,12 +2479,17 @@ function paintBrowserView(tab) {
   // The face is markup, so it is only rebuilt when it CHANGES — a paint per
   // frame rewriting identical SVG would cost layout for nothing.
   const face = tab.loading ? "loader" : "refresh";
+  const reloadKey = tab.loading ? "browser.stop" : "browser.reload";
+  const reloadSaid = tab.loading ? t("browser.stop", "중지") : t("browser.reload", "새로고침");
   if (reload.dataset.face !== face) {
     reload.dataset.face = face;
     reload.innerHTML = icon(face);
-    const said = tab.loading ? t("browser.stop", "중지") : t("browser.reload", "새로고침");
-    reload.dataset.tip = said;
-    reload.setAttribute("aria-label", said);
+  }
+  if (reload.dataset.tip !== reloadSaid || reload.dataset.i18nTitle !== reloadKey) {
+    reload.dataset.i18nTitle = reloadKey;
+    reload.dataset.i18nAria = reloadKey;
+    reload.dataset.tip = reloadSaid;
+    reload.setAttribute("aria-label", reloadSaid);
   }
   reload.classList.toggle("is-loading", tab.loading === true);
   const address = host.querySelector(".browser-address");
@@ -2591,7 +2667,11 @@ const BROWSER_VIEWPORT_PRESETS = [
  * it as the word itself ("500x400"), and it is placed like a preset. */
 function customViewportOf(word) {
   const found = /^(\d{3,4})x(\d{3,4})$/.exec(typeof word === "string" ? word : "");
-  return found ? { id: word, width: Number(found[1]), height: Number(found[2]) } : null;
+  if (!found) return null;
+  const width = Number(found[1]);
+  const height = Number(found[2]);
+  if (width < 100 || width > 4000 || height < 100 || height > 4000) return null;
+  return { id: word, width, height };
 }
 
 function viewportBox(rect, presetId) {
@@ -3287,6 +3367,9 @@ const profileInput = document.createElement("input");
 profileInput.className = "tc-input";
 profileInput.type = "text";
 profileInput.spellcheck = false;
+profileInput.dataset.i18nPlaceholder = "browser.profileName";
+profileInput.dataset.i18nAria = "browser.profileName";
+profileInput.setAttribute("aria-label", t("browser.profileName", "프로필 이름"));
 profilePop.appendChild(profileInput);
 document.body.appendChild(profilePop);
 let profileAsking = null;
@@ -3299,7 +3382,9 @@ function closeProfilePop() {
 function askNewBrowserProfile(at, tab) {
   profileAsking = tab ?? null;
   profileInput.value = "";
-  profileInput.placeholder = t("browser.profileName", "프로필 이름");
+  const label = t("browser.profileName", "프로필 이름");
+  profileInput.placeholder = label;
+  profileInput.setAttribute("aria-label", label);
   showing(profilePop);
   const width = profilePop.getBoundingClientRect().width;
   profilePop.style.left = `${Math.min(Math.max(8, at.left), window.innerWidth - width - 8)}px`;
@@ -3346,12 +3431,21 @@ const cookieImportPop = document.createElement("div");
 cookieImportPop.className = "note-pop tc-pop cookie-import-pop";
 cookieImportPop.id = "cookie-import-pop";
 cookieImportPop.setAttribute("role", "dialog");
+cookieImportPop.setAttribute("aria-live", "polite");
+cookieImportPop.tabIndex = -1;
 cookieImportPop.hidden = true;
 document.body.appendChild(cookieImportPop);
 
 function closeCookieImportPop() {
   closing(cookieImportPop);
 }
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !overlayClosed(cookieImportPop)) {
+    event.preventDefault();
+    closeCookieImportPop();
+  }
+});
 
 async function askCookieImport(box, target) {
   let sources;

@@ -6,6 +6,15 @@
  * 사각형은 네이티브 판의 것이므로 편집기는 판을 눕히고 그 자리에 선다 —
  * 캡처(browser_snapshot)가 먼저, 그 다음 판이 눕는다. */
 const MARKUP_COLORS = ["#ef4444", "#f97316", "#eab308", "#22c55e", "#3b82f6", "#111827", "#ffffff"];
+const MARKUP_COLOR_NAMES = {
+  "#ef4444": "Red (#ef4444)",
+  "#f97316": "Orange (#f97316)",
+  "#eab308": "Yellow (#eab308)",
+  "#22c55e": "Green (#22c55e)",
+  "#3b82f6": "Blue (#3b82f6)",
+  "#111827": "Black (#111827)",
+  "#ffffff": "White (#ffffff)",
+};
 const MARKUP_WIDTHS = [2, 4, 8];
 const MARKUP_FONT_SIZES = [14, 18, 24, 32, 48];
 const MARKUP_DOWNSCALE_STEPS = [1, 0.85, 0.7, 0.55, 0.4, 0.3];
@@ -13,6 +22,14 @@ const MARKUP_HIGHLIGHT_ALPHA = 0.35;
 const MARKUP_ARROW_HEAD_ANGLE = 0.45;
 const MARKUP_TEXT_FONT =
   'ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+
+function markupUiFont() {
+  const custom =
+    typeof getComputedStyle === "function" && document?.documentElement
+      ? getComputedStyle(document.documentElement).getPropertyValue("--font-ui").trim()
+      : "";
+  return custom || MARKUP_TEXT_FONT;
+}
 /* 클립보드 한도(clipboard-image-ddN0rPTV.js): base64 24MiB자 → 원본 18MiB,
  * 그리고 32Mi 픽셀. */
 const MARKUP_MAX_SOURCE_BYTES = Math.floor(((24 * 1024 * 1024) / 4) * 3);
@@ -107,7 +124,7 @@ function markupDrawShape(ctx, shape) {
     );
     ctx.stroke();
   } else if (shape.kind === "text") {
-    ctx.font = `600 ${shape.fontSize}px ${MARKUP_TEXT_FONT}`;
+    ctx.font = `600 ${shape.fontSize}px ${markupUiFont()}`;
     ctx.textBaseline = "top";
     ctx.lineWidth = Math.max(shape.fontSize / 6, 2);
     ctx.strokeStyle = markupHaloColor(shape.color);
@@ -426,7 +443,7 @@ function buildMarkupEditor(tab) {
     one.type = "button";
     one.className = "browser-markup-swatch";
     one.dataset.color = color;
-    one.setAttribute("aria-label", color);
+    one.setAttribute("aria-label", MARKUP_COLOR_NAMES[color] ?? color);
     one.style.backgroundColor = color;
     one.addEventListener("click", () => {
       held.color = color;

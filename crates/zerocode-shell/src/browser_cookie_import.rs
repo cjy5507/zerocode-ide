@@ -397,7 +397,7 @@ pub fn snapshot_sqlite(source: &Path, temp_dir: &Path) -> Result<PathBuf, String
         .ok_or_else(|| "데이터베이스 파일 이름이 없습니다".to_string())?;
     std::fs::create_dir_all(temp_dir).map_err(|error| error.to_string())?;
     let target = temp_dir.join(name);
-    for _ in 0..SNAPSHOT_ATTEMPTS {
+    for attempt in 0..SNAPSHOT_ATTEMPTS {
         let before = file_state(source);
         let before_wal = file_state(&wal_of(source));
         if before.is_none() {
@@ -408,15 +408,14 @@ pub fn snapshot_sqlite(source: &Path, temp_dir: &Path) -> Result<PathBuf, String
         }
         let _ = std::fs::remove_file(&target);
         let _ = std::fs::remove_file(wal_of(&target));
-        if std::fs::copy(source, &target).is_err() {
-            continue;
-        }
         let wal = wal_of(source);
-        if wal.is_file() && std::fs::copy(&wal, wal_of(&target)).is_err() {
-            continue;
-        }
-        if file_state(source) == before && file_state(&wal_of(source)) == before_wal {
+        let copied = std::fs::copy(source, &target).is_ok()
+            && (!wal.is_file() || std::fs::copy(&wal, wal_of(&target)).is_ok());
+        if copied && file_state(source) == before && file_state(&wal_of(source)) == before_wal {
             return Ok(target);
+        }
+        if attempt + 1 < SNAPSHOT_ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(15 * (attempt as u64 + 1)));
         }
     }
     Err(format!(

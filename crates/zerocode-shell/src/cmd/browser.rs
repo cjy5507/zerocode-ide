@@ -627,6 +627,13 @@ pub(crate) async fn settle_known_navigation(
     }
 }
 
+type DeadDisplayTimers = Mutex<HashMap<String, (u64, tauri::async_runtime::JoinHandle<()>)>>;
+
+fn dead_display_timers() -> &'static DeadDisplayTimers {
+    static TIMERS: OnceLock<DeadDisplayTimers> = OnceLock::new();
+    TIMERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// The spinner's clock for one Started: after [`NAV_DEAD_AFTER_SECS`] the
 /// load that generation began is marked and told `dead` once, unless it
 /// finished, failed or a later Started moved the pane on. Display and
@@ -634,8 +641,16 @@ pub(crate) async fn settle_known_navigation(
 pub(crate) fn arm_dead_display(app: &AppHandle, label: &str, generation: u64) {
     let clock_app = app.clone();
     let clock_label = label.to_string();
-    tauri::async_runtime::spawn(async move {
+    let timer_label = clock_label.clone();
+    let handle = tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(NAV_DEAD_AFTER_SECS)).await;
+        if let Ok(mut timers) = dead_display_timers().lock()
+            && timers
+                .get(&clock_label)
+                .is_some_and(|(current, _)| *current == generation)
+        {
+            timers.remove(&clock_label);
+        }
         let state = clock_app.state::<AppState>();
         let marked = state
             .browser_records()
@@ -663,6 +678,11 @@ pub(crate) fn arm_dead_display(app: &AppHandle, label: &str, generation: u64) {
             },
         );
     });
+    if let Ok(mut timers) = dead_display_timers().lock()
+        && let Some((_, prev)) = timers.insert(timer_label, (generation, handle))
+    {
+        prev.abort();
+    }
 }
 
 pub(crate) async fn workspace_page_fence(pane: &BrowserPane) -> Result<(), String> {
