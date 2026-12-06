@@ -170,6 +170,19 @@ fn helper_path() -> Result<PathBuf, String> {
         .parent()
         .map(|dir| dir.join("../Frameworks").join(HELPER_APP))
         .filter(|path| path.is_file())
+        .or_else(|| {
+            std::env::var_os("CEF_HELPER_PATH")
+                .map(PathBuf::from)
+                .filter(|path| path.is_file())
+        })
+        .or_else(|| {
+            executable
+                .ancestors()
+                .skip(1)
+                .take(4)
+                .map(|dir| dir.join("crates/zerocode-shell/bin/chromium/Frameworks").join(HELPER_APP))
+                .find(|path| path.is_file())
+        })
         .ok_or_else(|| {
             "Chromium helper 앱이 Contents/Frameworks에 없습니다. 패키징 검사를 다시 실행하세요."
                 .to_string()
@@ -532,6 +545,21 @@ impl BrowserPane {
                 }),
                 Pending::Eval(callback),
             )
+        })
+    }
+
+    pub(crate) fn devtools_json<F>(
+        &self,
+        method: &'static str,
+        params: Value,
+        callback: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(String) + Send + 'static,
+    {
+        let callback: EvalCallback = Box::new(callback);
+        on_ui(&self.app, &self.label, move |pane| {
+            pane.devtools(method, params, Pending::Json(callback))
         })
     }
 
@@ -1038,6 +1066,7 @@ impl NavigationReply {
 
 enum Pending {
     Eval(EvalCallback),
+    Json(EvalCallback),
     Snapshot(SnapshotCallback),
     Ready(std::sync::mpsc::Sender<Result<(), String>>),
 }
@@ -1045,7 +1074,7 @@ enum Pending {
 impl Pending {
     fn fail(self, reason: &str) {
         match self {
-            Self::Eval(callback) => callback("null".to_string()),
+            Self::Eval(callback) | Self::Json(callback) => callback("null".to_string()),
             Self::Snapshot(callback) => callback(Err(reason.to_string())),
             Self::Ready(callback) => {
                 let _ = callback.send(Err(reason.to_string()));
@@ -1890,12 +1919,59 @@ impl HandlerState {
     }
 }
 
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserContextMenu {
+    label: String,
+    x: i32,
+    y: i32,
+    link_url: String,
+    selection_text: String,
+}
+
+wrap_context_menu_handler! {
+    struct BrowserContextMenuHandler {
+        inner: HandlerState,
+    }
+    impl ContextMenuHandler {
+        fn run_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            _model: Option<&mut MenuModel>,
+            callback: Option<&mut RunContextMenuCallback>,
+        ) -> i32 {
+            if let Some(callback) = callback {
+                callback.cancel();
+            }
+            if let Some(params) = params {
+                let _ = self.inner.app.emit_to(
+                    "main",
+                    "browser:context-menu",
+                    BrowserContextMenu {
+                        label: self.inner.label.clone(),
+                        x: params.xcoord(),
+                        y: params.ycoord(),
+                        link_url: cef_owned_string(params.link_url()),
+                        selection_text: cef_owned_string(params.selection_text()),
+                    },
+                );
+            }
+            1
+        }
+    }
+}
+
 wrap_client! {
     struct BrowserClient {
         inner: HandlerState,
     }
 
     impl Client {
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(BrowserContextMenuHandler::new(self.inner.clone()))
+        }
         fn display_handler(&self) -> Option<DisplayHandler> {
             Some(BrowserDisplayHandler::new(self.inner.clone()))
         }
@@ -2123,6 +2199,9 @@ wrap_life_span_handler! {
                     .ok()
                     .and_then(|mut panes| panes.remove(&self.inner.label))
             });
+            if standing.is_some() {
+                unmark_pane_live(&self.inner.label);
+            }
             if let Some(mut pane) = standing {
                 pane.fail_pending("Chromium pane was closed by its page");
                 // As the window's own close does through `hide`: the keys go back
@@ -2370,6 +2449,17 @@ wrap_dev_tools_message_observer! {
                         Value::Null
                     };
                     callback(serde_json::to_string(&value).unwrap_or_else(|_| "null".into()));
+                }
+                Pending::Json(callback) => {
+                    let body = if success == 1 {
+                        result
+                            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                            .unwrap_or("null")
+                            .to_string()
+                    } else {
+                        "null".to_string()
+                    };
+                    callback(body);
                 }
                 Pending::Snapshot(callback) => {
                     let raw = (success == 1)
