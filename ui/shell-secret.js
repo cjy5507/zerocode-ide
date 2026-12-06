@@ -21,19 +21,11 @@ const SECRET_QUESTION_CHANGED = "question-changed";
 const SECRET_ANSWER_IN_FLIGHT = "answer-in-flight";
 const SECRET_INVALID = "secret-invalid";
 
-/* The catalog key of each kind's title, written out whole so each one is
- * findable by its name (shell-i18n.js holds the four other languages). */
-const SECRET_TITLE_KEYS = Object.freeze({
-  password: "secret.title.password",
-  passphrase: "secret.title.passphrase",
-  pin: "secret.title.pin",
-});
-
-/* The title of each kind, in Korean — the source language. */
+/* Keep each full catalog key with its source title so the key stays findable. */
 const SECRET_TITLES = Object.freeze({
-  password: "비밀번호를 입력해 주세요",
-  passphrase: "암호 문구를 입력해 주세요",
-  pin: "PIN을 입력해 주세요",
+  password: { key: "secret.title.password", text: "비밀번호를 입력해 주세요" },
+  passphrase: { key: "secret.title.passphrase", text: "암호 문구를 입력해 주세요" },
+  pin: { key: "secret.title.pin", text: "PIN을 입력해 주세요" },
 });
 
 /* Questions the person has answered or cancelled, by key. A key carries the
@@ -91,20 +83,23 @@ function refuseSecret(reason) {
 
 registerAskKind("secret", {
   tone: "secret",
-  view: (ask) => ({
-    agent: null,
-    title: t(SECRET_TITLE_KEYS[ask.secretKind] ?? SECRET_TITLE_KEYS.password, SECRET_TITLES[ask.secretKind] ?? SECRET_TITLES.password),
-    // The pane's own question, as the pane printed it — never what was typed.
-    mono: ask.line,
-    why: null,
-    choices: [
-      { label: t("secret.send", "보내기"), tone: "primary", decision: "send" },
-      { label: t("app.cancel", "취소"), tone: "halt-quiet", decision: "cancel" },
-    ],
-    initial: 0,
-    focus: "ask-secret-input",
-    safe: 1,
-  }),
+  view: (ask) => {
+    const titleSpec = SECRET_TITLES[ask.secretKind] ?? SECRET_TITLES.password;
+    return {
+      agent: null,
+      title: t(titleSpec.key, titleSpec.text),
+      // The pane's own question, as the pane printed it — never what was typed.
+      mono: ask.line,
+      why: null,
+      choices: [
+        { label: t("secret.send", "보내기"), tone: "primary", decision: "send" },
+        { label: t("app.cancel", "취소"), tone: "halt-quiet", decision: "cancel" },
+      ],
+      initial: 0,
+      focus: "ask-secret-input",
+      safe: 1,
+    };
+  },
   paint(ask) {
     el("ask-secret").hidden = false;
     // The same ask repainted (a language change) keeps what the hand has typed;

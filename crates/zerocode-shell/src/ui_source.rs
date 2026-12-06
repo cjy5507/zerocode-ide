@@ -57,6 +57,10 @@ pub(crate) const WINDOW_PARTS: &[(&str, &str)] = &[
     ),
     ("shell-term.js", include_str!("../../../ui/shell-term.js")),
     (
+        "shell-secret.js",
+        include_str!("../../../ui/shell-secret.js"),
+    ),
+    (
         "shell-status.js",
         include_str!("../../../ui/shell-status.js"),
     ),
@@ -122,6 +126,10 @@ pub(crate) const WINDOW_PARTS: &[(&str, &str)] = &[
     (
         "shell-computer.js",
         include_str!("../../../ui/shell-computer.js"),
+    ),
+    (
+        "shell-self-act.js",
+        include_str!("../../../ui/shell-self-act.js"),
     ),
     (
         "shell-settings.js",
