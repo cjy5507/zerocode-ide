@@ -184,8 +184,17 @@ const KOREAN_WORK_PROMISE_SUFFIXES: [&str; 50] = [
 pub(super) fn is_unfulfilled_promise_reply(final_text: &str) -> bool {
     let text = final_text.trim();
     let chars = text.chars().take(421).count();
+    let looks_like_report = text.contains("\n\n")
+        || text.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with('#')
+                || trimmed.starts_with("- ")
+                || trimmed.starts_with("* ")
+                || trimmed.starts_with("1. ")
+        });
     if chars == 0
         || chars > 420
+        || looks_like_report
         || text.contains("```")
         || text.contains(['?', '？'])
     {
