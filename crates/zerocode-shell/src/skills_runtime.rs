@@ -740,9 +740,6 @@ fn hook_evidence(envelope: &zerocode_core::hook::HookEnvelope, now: i64) -> Opti
     })
 }
 
-pub(crate) fn parse_bundle(context: Context, output: &str) -> skill::BundleListing {
-    skill::parse_bundle_output(output, &context.policy)
-}
 pub(crate) fn reveal_skill(context: Context, path: String) -> Result<(), String> {
     let real = checked_file(&context, Path::new(&path))?;
     #[cfg(target_os = "macos")]

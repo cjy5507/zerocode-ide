@@ -2,31 +2,6 @@
 
 use crate::*;
 
-/// Remember which shortcut rows were put away.
-///
-/// A name this window does not draw is refused rather than stored: the only
-/// way back is the settings toggle that names the same row, so a row nobody
-/// can name is a row nobody could restore.
-#[tauri::command(async)]
-pub(crate) fn set_hidden_shortcuts(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    rows: Vec<String>,
-) -> Result<SettingsSnapshot, String> {
-    validate_shortcut_rows(&rows)?;
-    commit_setting(
-        &app,
-        &webview,
-        &state,
-        &[setting_key::HIDDEN_SHORTCUTS],
-        move |settings| {
-            settings.hidden_shortcuts = rows;
-            Ok(())
-        },
-    )
-}
-
 /// Change one shortcut row without replacing a stale window's whole list.
 #[tauri::command(async)]
 pub(crate) fn set_shortcut_visibility(
@@ -49,34 +24,6 @@ pub(crate) fn set_shortcut_visibility(
             if !visible {
                 settings.hidden_shortcuts.push(name);
             }
-            Ok(())
-        },
-    )
-}
-
-/// Put a task source away, or bring it back.
-///
-/// Whole list rather than one name, the same shape `set_hidden_shortcuts` has:
-/// the window owns which sources are away and says so, instead of the two
-/// sides keeping separate tallies that can disagree.
-#[tauri::command(async)]
-pub(crate) fn set_hidden_task_sources(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    rows: Vec<String>,
-) -> Result<SettingsSnapshot, String> {
-    let known: Vec<String> = rows
-        .into_iter()
-        .filter(|name| TASK_SOURCES.contains(&name.as_str()))
-        .collect();
-    commit_setting(
-        &app,
-        &webview,
-        &state,
-        &[setting_key::HIDDEN_TASK_SOURCES],
-        move |settings| {
-            settings.hidden_task_sources = known;
             Ok(())
         },
     )
@@ -1102,33 +1049,6 @@ pub(crate) fn set_keybinding(
         &state,
         &[setting_key::KEYBINDINGS],
         move |settings| apply_keybinding(&mut settings.keybindings, action_id, bindings),
-    )
-}
-
-/// Remember how wide the person dragged the two columns.
-///
-/// Clamped rather than refused: a drag cannot produce a width outside the
-/// bounds anyway, so a value that is outside them came from a file somebody
-/// edited — and the useful answer to that is the nearest width this window
-/// can actually lay out, not an error on a panel drag.
-#[tauri::command(async)]
-pub(crate) fn set_panel_widths(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    sidebar: u32,
-    aside: u32,
-) -> Result<SettingsSnapshot, String> {
-    let kept = PanelWidths { sidebar, aside }.clamped();
-    commit_setting(
-        &app,
-        &webview,
-        &state,
-        &[setting_key::PANEL_WIDTHS],
-        move |settings| {
-            settings.panel_widths = kept;
-            Ok(())
-        },
     )
 }
 
