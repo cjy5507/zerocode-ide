@@ -1280,6 +1280,13 @@ impl PlainSession {
         Arc::clone(&self.registry)
     }
 
+    /// How many of this session's `run_in_background` shells run now — a
+    /// handle the idle footer and the turn's end read (t-158340).
+    #[must_use]
+    pub(crate) fn background_shells(&self) -> runtime::task_registry::LiveBackgroundProcessCount {
+        self.tasks.live_background_process_count(Some(&self.handle.id))
+    }
+
     #[must_use]
     pub fn effort(&self) -> Option<Effort> {
         self.effort

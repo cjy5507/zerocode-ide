@@ -110,6 +110,9 @@ pub struct FooterHints {
     pub warnings: usize,
     /// Active background sub-agents while idle; `0` draws no chip.
     pub running_agents: usize,
+    /// `run_in_background` shells still running while idle; `0` draws no
+    /// chip (t-158340).
+    pub running_shells: usize,
 }
 
 /// The second footer row at `width` columns.
@@ -121,7 +124,7 @@ pub struct FooterHints {
 #[must_use]
 pub fn hint_row(hints: FooterHints, width: usize) -> Line {
     let badge = if hints.mode.shows_badge() {
-        right_badges(hints.warnings, hints.running_agents, width)
+        right_badges(hints.warnings, hints.running_agents, hints.running_shells, width)
     } else {
         None
     };
@@ -251,27 +254,53 @@ pub fn agent_badge(running: usize, width: usize) -> Option<Line> {
         .find(|line| line.width() <= budget)
 }
 
-fn right_badges(warnings: usize, running_agents: usize, width: usize) -> Option<Line> {
-    match (
-        agent_badge(running_agents, width),
-        warning_badge(warnings, width),
-    ) {
-        (None, None) => None,
-        (Some(agents), None) => Some(agents),
-        (None, Some(warn)) => Some(warn),
-        (Some(agents), Some(warn)) => {
-            let available = width.saturating_sub(BADGE_RIGHT_MARGIN);
-            let budget = (available / 2).max(BADGE_MIN_BUDGET).min(available);
-            if agents.width() + SEPARATOR.len() + warn.width() <= budget {
-                let mut spans = agents.spans;
-                spans.push(Span::dim(SEPARATOR));
-                spans.extend(warn.spans);
-                Some(Line::new(spans))
-            } else {
-                Some(warn)
-            }
-        }
+/// The idle shells' chip (t-158340): how many `run_in_background` shells of
+/// this session still run after the turn that started them ended.
+#[must_use]
+pub fn shell_badge(running: usize, width: usize) -> Option<Line> {
+    if running == 0 {
+        return None;
     }
+    let available = width.saturating_sub(BADGE_RIGHT_MARGIN);
+    let budget = (available / 2).max(BADGE_MIN_BUDGET).min(available);
+    let cyan = Style::new().fg(super::ansi::Color::CYAN);
+    let noun = if running == 1 { "shell" } else { "shells" };
+    let full = Line::new(vec![
+        Span::new("$ ", cyan),
+        Span::new(format!("{running} {noun} running"), cyan),
+    ]);
+    let bare = Line::new(vec![Span::new("$ ", cyan), Span::new(running.to_string(), cyan)]);
+    [full, bare].into_iter().find(|line| line.width() <= budget)
+}
+
+/// The chips at the right of the row, in order — helpers, shells, warnings —
+/// joined while they fit half the row; past that the later one stands alone,
+/// so a warning is never the one dropped.
+fn right_badges(
+    warnings: usize,
+    running_agents: usize,
+    running_shells: usize,
+    width: usize,
+) -> Option<Line> {
+    let available = width.saturating_sub(BADGE_RIGHT_MARGIN);
+    let budget = (available / 2).max(BADGE_MIN_BUDGET).min(available);
+    [
+        agent_badge(running_agents, width),
+        shell_badge(running_shells, width),
+        warning_badge(warnings, width),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(|left, right| {
+        if left.width() + SEPARATOR.len() + right.width() <= budget {
+            let mut spans = left.spans;
+            spans.push(Span::dim(SEPARATOR));
+            spans.extend(right.spans);
+            Line::new(spans)
+        } else {
+            right
+        }
+    })
 }
 
 #[cfg(test)]
@@ -286,6 +315,7 @@ mod tests {
                 mode,
                 warnings,
                 running_agents: 0,
+                running_shells: 0,
             },
             width,
         )
@@ -349,6 +379,7 @@ mod tests {
                 mode: HintMode::Empty,
                 warnings: 3,
                 running_agents: 0,
+                running_shells: 0,
             },
             80,
         );
@@ -379,11 +410,41 @@ mod tests {
                 mode: HintMode::Empty,
                 warnings: 0,
                 running_agents: 2,
+                running_shells: 0,
             },
             80,
         )
         .plain();
         assert!(plain.ends_with("◇ 2 running · alt+a agents"), "{plain:?}");
         assert_eq!(row(HintMode::Empty, 0, 80), "  ← for agents · ? for shortcuts");
+    }
+
+    /// The idle row says a `run_in_background` shell still runs (t-158340):
+    /// a turn that ended on one looked finished while its test ran for six
+    /// minutes. Beside the helpers' chip when both fit; a warning still wins
+    /// the narrow row.
+    #[test]
+    fn idle_shell_badge_says_background_shells_still_run() {
+        let with = |running_agents, running_shells, warnings, width| {
+            hint_row(
+                FooterHints {
+                    mode: HintMode::Empty,
+                    warnings,
+                    running_agents,
+                    running_shells,
+                },
+                width,
+            )
+            .plain()
+        };
+        let one = with(0, 1, 0, 80);
+        assert!(one.ends_with("$ 1 shell running"), "{one:?}");
+        let two = with(0, 2, 0, 80);
+        assert!(two.ends_with("$ 2 shells running"), "{two:?}");
+        let both = with(1, 2, 0, 120);
+        assert!(both.ends_with("◇ 1 running · alt+a agents · $ 2 shells running"), "{both:?}");
+        let warned = with(0, 1, 2, 40);
+        assert!(warned.ends_with("⚠ 2 · f2"), "{warned:?}");
+        assert_eq!(with(0, 0, 0, 80), "  ← for agents · ? for shortcuts");
     }
 }

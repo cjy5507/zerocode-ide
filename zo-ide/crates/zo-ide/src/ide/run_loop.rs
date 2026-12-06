@@ -1111,6 +1111,15 @@ async fn run_one_turn<W: Write>(
     }
     renderer.finish_turn();
     let cancelled = turn_scaffold.cancelled();
+    // What the turn leaves running rides its end frame and its `Stop`
+    // (t-158340), as the TUI's turns say it.
+    let shells = session.background_shells().load();
+    let helpers = if reporter.is_some() || turn_scaffold.ide.is_some() {
+        crate::session::subagent_progress::background_tasks_for_session(&registry, &session_id)
+    } else {
+        Vec::new()
+    };
+    turn_scaffold.leaves_running(shells + helpers.len());
     turn_scaffold.finish(&outcome);
     if let Err(error) = &outcome {
         // 오류 수준이다 — 렌더러는 Error 만 자르지 않는다. 스트림 실패 사유가
@@ -1119,15 +1128,7 @@ async fn run_one_turn<W: Write>(
     }
     if let Some(reporter) = reporter {
         reporter
-            .stop(
-                &last_assistant,
-                &session_id,
-                &transcript_path,
-                &crate::session::subagent_progress::background_tasks_for_session(
-                    &registry,
-                    &session_id,
-                ),
-            )
+            .stop(&last_assistant, &session_id, &transcript_path, &helpers, shells)
             .await;
     }
     if let Some(saved) = saved_permission {

@@ -2391,7 +2391,10 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
         );
         if passive {
             under.push(footer_row(frame));
-            if frame.hints.warnings > 0 || frame.hints.running_agents > 0 {
+            if frame.hints.warnings > 0
+                || frame.hints.running_agents > 0
+                || frame.hints.running_shells > 0
+            {
                 under.push(super::footer_hints::hint_row(frame.hints, frame.width));
             }
         } else {

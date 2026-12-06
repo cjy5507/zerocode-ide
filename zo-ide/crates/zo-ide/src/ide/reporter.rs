@@ -224,7 +224,22 @@ impl BackgroundTask {
     }
 
     fn array(tasks: &[Self]) -> serde_json::Value {
-        serde_json::Value::Array(tasks.iter().map(Self::to_wire).collect())
+        Self::roll_call(tasks, 0)
+    }
+
+    /// The `Stop` roll call: the running helpers, then one entry for each of
+    /// the session's `run_in_background` shells still running (t-158340).
+    /// A shell is typed `shell` and carries no id — the reader counts it as
+    /// background work beside the helpers and never makes a helper row of it.
+    fn roll_call(tasks: &[Self], shells: usize) -> serde_json::Value {
+        let shell = serde_json::json!({ "type": "shell", "status": "running" });
+        serde_json::Value::Array(
+            tasks
+                .iter()
+                .map(Self::to_wire)
+                .chain(std::iter::repeat_n(shell, shells))
+                .collect(),
+        )
     }
 }
 
@@ -774,6 +789,7 @@ impl HookReporter {
         session_id: &str,
         transcript_path: &str,
         background_tasks: &[BackgroundTask],
+        background_shells: usize,
     ) {
         self.post_and_wait(
             "Stop",
@@ -781,7 +797,7 @@ impl HookReporter {
                 "last_assistant_message": last_assistant_message,
                 "session_id": session_id,
                 "transcript_path": transcript_path,
-                "background_tasks": BackgroundTask::array(background_tasks),
+                "background_tasks": BackgroundTask::roll_call(background_tasks, background_shells),
             }),
         )
         .await;
@@ -1031,6 +1047,32 @@ mod tests {
         let none = BackgroundTask::array(&[]);
         assert_eq!(none, serde_json::json!([]));
         let _ = &reporter;
+    }
+
+    /// zo's own `run_in_background` shells ride the same roll call as entries
+    /// of their own type (t-158340): the window's reader counts any running
+    /// entry that is not a helper as background work and holds the pane's
+    /// `Stop` at working, the way it reads Claude's background shells. They
+    /// carry no id, so they never become helper rows.
+    #[test]
+    fn stop_roll_call_counts_background_shells_beside_helpers() {
+        let helper = BackgroundTask {
+            id: "ag-1".to_string(),
+            agent_type: "Explore".to_string(),
+            description: String::new(),
+            pane: None,
+            last_receipt: None,
+        };
+        let wire = BackgroundTask::roll_call(std::slice::from_ref(&helper), 2);
+        let entries = wire.as_array().expect("array");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["type"], "subagent");
+        for shell in &entries[1..] {
+            assert_eq!(shell["type"], "shell");
+            assert_eq!(shell["status"], "running");
+            assert!(shell.get("id").is_none(), "{shell}");
+        }
+        assert_eq!(BackgroundTask::roll_call(&[], 0), serde_json::json!([]));
     }
 
     /// `hook::model_in_payload` reads `model` off any event and the board keeps

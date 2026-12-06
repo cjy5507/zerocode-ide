@@ -180,6 +180,12 @@ pub struct TurnFrame<'a> {
     /// frame of a person's turn is what it always was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<&'a str>,
+    /// How much of its own background work — `run_in_background` shells and
+    /// background helpers — a turn left running when it ended (t-158340).
+    /// Absent when none, so the frame of a turn that left nothing is what it
+    /// always was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<usize>,
 }
 
 impl<'a> TurnFrame<'a> {
@@ -193,6 +199,7 @@ impl<'a> TurnFrame<'a> {
             outcome: None,
             error: None,
             origin: None,
+            background: None,
         }
     }
 
@@ -215,6 +222,17 @@ impl<'a> TurnFrame<'a> {
             outcome: Some(outcome),
             error,
             origin: None,
+            background: None,
+        }
+    }
+
+    /// The end of a turn that left `background` pieces of its own work
+    /// running; `0` says nothing.
+    #[must_use]
+    pub fn leaving(self, background: usize) -> Self {
+        Self {
+            background: (background > 0).then_some(background),
+            ..self
         }
     }
 }
@@ -357,6 +375,24 @@ mod tests {
         let resolved =
             serde_json::to_value(PromptResolvedFrame::new(9, ResolvedBy::Dismissed)).expect("ok");
         assert_eq!(resolved["by"], serde_json::json!("dismissed"));
+    }
+
+    /// A turn that ends with its own background work still running says how
+    /// much (t-158340): the window holds such a pane at work instead of
+    /// drawing it at rest. A turn that leaves nothing says nothing, so its
+    /// frame is what it always was.
+    #[test]
+    fn a_turn_end_names_the_background_work_it_leaves_running() {
+        let leaving = serde_json::to_value(TurnFrame::ended(4, TurnOutcome::Completed, None).leaving(2))
+            .expect("serialize");
+        assert_eq!(leaving["background"], serde_json::json!(2));
+        for quiet in [
+            TurnFrame::ended(4, TurnOutcome::Completed, None),
+            TurnFrame::ended(4, TurnOutcome::Completed, None).leaving(0),
+        ] {
+            let quiet = serde_json::to_value(quiet).expect("serialize");
+            assert!(quiet.get("background").is_none(), "{quiet}");
+        }
     }
 
     #[test]

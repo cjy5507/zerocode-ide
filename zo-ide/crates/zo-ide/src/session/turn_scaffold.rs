@@ -73,6 +73,9 @@ pub(crate) struct TurnScaffold<'channel> {
     held_notice: Option<String>,
     /// Shares the runtime's receipt for the latest mid-turn window notice.
     notices: Option<runtime::WindowNotices>,
+    /// The background work the turn leaves running, for its end frame
+    /// ([`Self::leaves_running`], t-158340).
+    background: usize,
 }
 
 /// `run_turn` 에 넘길 재료 한 벌. 한 턴에 한 번만 존재한다 — 소유로 넘겨야
@@ -134,6 +137,7 @@ impl TurnScaffold<'_> {
             }),
             held_notice: None,
             notices: session.runtime.try_runtime().map(runtime::ConversationRuntime::window_notices),
+            background: 0,
         };
         (scaffold, block_rx)
     }
@@ -261,7 +265,14 @@ impl TurnScaffold<'_> {
             Ok(_) if self.cancelled() => (TurnOutcome::Cancelled, None),
             Ok(_) => (TurnOutcome::Completed, None),
         };
-        channel.end_turn(turn_id, result, error.as_deref());
+        channel.end_turn_leaving(turn_id, result, error.as_deref(), self.background);
+    }
+
+    /// The turn leaves `background` pieces of its own work running — shells
+    /// and helpers. Told before [`Self::finish`], which puts it on the end
+    /// frame so the window does not draw the pane at rest (t-158340).
+    pub(crate) fn leaves_running(&mut self, background: usize) {
+        self.background = background;
     }
 }
 
@@ -411,7 +422,7 @@ mod tests {
             pump,
             launch: None,
             held_notice: None,
-
+            background: 0,
         }
     }
 
@@ -455,6 +466,45 @@ mod tests {
                 text: "mail".into()
             }]
         );
+    }
+
+    /// A window notice the turn never got to read — the turn ended before its
+    /// next request — is not lost when the turn completes (t-158340): it goes
+    /// back to the channel and opens the next turn, as a cancelled turn's
+    /// does.
+    #[tokio::test]
+    async fn a_completed_turn_restores_the_notice_it_never_read() {
+        use crate::ide::events::{Command, EventsChannel, EventsConfig};
+        let channel = EventsChannel::bind(&EventsConfig {
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            session_id: "fixture".into(),
+            addr_file: None,
+            discovery_file: None,
+        })
+        .await
+        .expect("fixture channel");
+        let mut scaffold = test_scaffold(Some(SteeringQueue::default()));
+        scaffold.ide = Some(&channel);
+        scaffold.steer_notice("mail".into());
+        scaffold.finish(&Ok(()));
+        assert_eq!(
+            channel.take_incoming(),
+            vec![Command::Notice {
+                text: "mail".into()
+            }]
+        );
+    }
+
+    /// The background work a turn leaves is held for its end frame
+    /// (t-158340), and a scaffold told nothing leaves nothing.
+    #[tokio::test]
+    async fn a_scaffold_carries_the_background_work_its_turn_leaves() {
+        let mut scaffold = test_scaffold(None);
+        assert_eq!(scaffold.background, 0);
+        scaffold.leaves_running(3);
+        assert_eq!(scaffold.background, 3);
+        scaffold.finish(&Ok(()));
     }
 
     #[tokio::test]

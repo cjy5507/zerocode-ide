@@ -482,6 +482,18 @@ impl EventsChannel {
     /// 프로세스가 끝날 때까지 자란다. 은퇴 프레임을 **먼저** 보내고 나서
     /// 턴 종료를 알린다 — 창이 모달을 내린 뒤에 턴이 끝난 것을 본다.
     pub fn end_turn(&self, turn_id: u64, outcome: TurnOutcome, error: Option<&str>) {
+        self.end_turn_leaving(turn_id, outcome, error, 0);
+    }
+
+    /// [`Self::end_turn`] for a turn that left `background` pieces of its own
+    /// work running (t-158340) — the frame says how many.
+    pub fn end_turn_leaving(
+        &self,
+        turn_id: u64,
+        outcome: TurnOutcome,
+        error: Option<&str>,
+        background: usize,
+    ) {
         for prompt_id in self.state.drain_prompts() {
             self.state
                 .publish(&channel::wire::PromptResolvedFrame::new(
@@ -492,7 +504,7 @@ impl EventsChannel {
         self.state.end_turn();
         self.state.publish_snapshot(
             FRAME_TURN,
-            &channel::wire::TurnFrame::ended(turn_id, outcome, error),
+            &channel::wire::TurnFrame::ended(turn_id, outcome, error).leaving(background),
         );
     }
 
