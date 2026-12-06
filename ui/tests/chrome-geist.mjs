@@ -534,7 +534,7 @@ async function testNarrowFolds(browser, origin, ok) {
     ok("a wide window shows every tab's name (시안 17)", wide.every((tab) => tab.shown), JSON.stringify(wide));
     ok("a 1001 px window still shows every tab's name — the fold is the window's 1000 px, whatever the title bar's chip says (시안 17)",
       above.every((tab) => tab.shown), JSON.stringify(above));
-    ok("in a 1000 px window the title bar's strip folds the tabs not on stage to their mark, keeping their spoken name; the one on stage keeps its name (시안 17)",
+    ok("in a 1000 px window the pane's strip folds the tabs not on stage to their mark, keeping their spoken name; the one on stage keeps its name (시안 17)",
       narrow.some((tab) => !tab.active) && narrow.filter((tab) => !tab.active).every((tab) => !tab.shown && tab.spoken) &&
         narrow.filter((tab) => tab.active).every((tab) => tab.shown),
       JSON.stringify({ narrow }));

@@ -5496,8 +5496,13 @@ function beginTabDrag(event, id) {
 /* Which leaf the pointer is over, and where in it. */
 function dropTargetAt(x, y) {
   for (const group of stageGroups()) {
-    const rect = groupOf(group).el.getBoundingClientRect();
+    const held = groupOf(group);
+    const rect = held.el.getBoundingClientRect();
     if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) continue;
+    const strip = held.strip?.getBoundingClientRect();
+    if (strip && strip.height > 0 && y <= strip.bottom) {
+      return { group, zone: "center" };
+    }
     return { group, zone: dropZone(rect, x, y) };
   }
   return null;

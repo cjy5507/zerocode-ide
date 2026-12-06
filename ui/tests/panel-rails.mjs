@@ -90,7 +90,7 @@ const readLayout = () => {
     stage: box(document.querySelector(".stage")),
     toggleRight: box(el("toggle-aside")).right,
     outside,
-    // The title bar's tab on stage: what it holds stays in it, and it stands clear of the menu beside it.
+    // The active tab in the primary pane stays clear of the menu beside it.
     tabSpill: (() => {
       const front = document.querySelector("#tabstrip .tab.is-front");
       const menu = document.querySelector("#tabstrip .tab-menu");
@@ -772,9 +772,9 @@ export async function testRailsAtBoot({ browser, origin, ok }) {
       const stood = await page.evaluate((rail) => ({
         rail: el("workbench").classList.contains(rail),
         rows: document.querySelectorAll("#worktrees .proj-row, #worktrees .wt-row").length,
-        tabs: document.querySelectorAll("#tabstrip .tab").length,
+        tabs: document.querySelectorAll("#pane-0 > #tabstrip .tab").length,
       }), rail);
-      ok(`a ${px} px window boots with its rails on: the rail stands, the sidebar has rows, the title bar has tabs, no page error`,
+      ok(`a ${px} px window boots with its rails on: the rail stands, the sidebar has rows, the primary pane has tabs, no page error`,
         settled === true && stood.rail && stood.rows > 0 && stood.tabs > 0 && faults.length === 0,
         JSON.stringify({ settled, ...stood, faults: faults.map((fault) => fault.split("\n")[0]) }));
     } finally {

@@ -372,11 +372,6 @@ kbd {
    * commit that touches what it samples — the standing cost behind t-161
    * (전체 창 간헐 깜박임). */
   user-select: none;
-  /* A grid item's floor is its min-content, and a strip of sixty tabs has a
-   * min-content ten thousand pixels wide: the whole bar grew past the window,
-   * the strip never had anything to scroll, and the controls on the right
-   * left the screen (live report 2026-09-30, 「탭이 늘어날수록 화면이 깨지는
-   * 버그」). The row is as wide as the window; the strip scrolls inside it. */
   min-width: 0;
 }
 
@@ -449,27 +444,10 @@ kbd {
   vertical-align: -2px;
 }
 
-/* The tabs live in this row now. They take the space between the project's
- * name and the controls on the right, and they stretch to the row's full
- * height so a tab is a region of the bar rather than a chip sitting on it —
- * which is how Orca draws `Terminal 1 ×` beside its traffic lights. */
-.titlebar > .tabstrip {
-  /* The room the bar leaves, whatever the tabs inside ask for: a basis of 0,
-   * not the tabs' own width. With `auto` the strip's width followed its
-   * content through the bar's shrink — fold a tab and the strip changed width
-   * in the same frame its observer (`tabStripWatch`) answered, which the
-   * window reported as "ResizeObserver loop completed with undelivered
-   * notifications" (settings harness, 2026-11-12). It also stops a crowded
-   * strip from squeezing the bar's other items. */
+.titlebar-drag {
   flex: 1 1 0;
-  align-self: stretch;
-  min-width: 0;
-  margin-left: var(--space-3);
-  /* The strip's own end is a handle — it carries the drag surface — so a
-   * strip full of tabs still leaves the window something to be held by. */
-  padding-right: var(--space-5);
-  background: none;
-  border-bottom: 0;
+  min-width: 24px;
+  height: 100%;
 }
 
 /* Back and forward through what the right panel has shown. Ghosted, and
@@ -629,8 +607,6 @@ kbd {
 }
 
 .titlebar-right {
-  /* The controls keep their width however many tabs stand beside them —
-   * the strip is what gives way, and it gives way by scrolling. */
   flex: none;
   margin-left: auto;
   display: flex;
@@ -7387,11 +7363,21 @@ svg.wt-agent-dot {
 
 .pane {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template: "tabs" auto "view" minmax(0, 1fr) / minmax(0, 1fr);
   flex: 1 1 0;
   /* Without this a terminal sizing itself from its own width feeds a runaway
    * measurement, the same trap `.terminal--stage` already documents. */
   min-width: 0;
+}
+
+.pane > .tabstrip {
+  grid-area: tabs;
+}
+
+/* Keep the view in its row even when the strip is hidden or the view is
+ * absolutely positioned. A hidden strip leaves the auto row empty. */
+.pane > :not(.tabstrip) {
+  grid-area: view;
 }
 
 /* The other axis. Orca's `resolveDropZone` returns four zones, not two, and
@@ -7469,18 +7455,6 @@ svg.wt-agent-dot {
 
 .stage-grip:focus-visible {
   outline: none;
-}
-
-.pane:has(> .tabstrip[hidden]) {
-  grid-template-rows: minmax(0, 1fr);
-}
-
-/* The stage's own leaf carries no strip — the window's is in the title-bar
- * row — so its content is the only track. Without this the single visible
- * surface lands in the `auto` row and sizes to its content instead of
- * filling the leaf. */
-.pane:not(:has(> .tabstrip)) {
-  grid-template-rows: minmax(0, 1fr);
 }
 
 /* Where a drop would land, while a tab is over an edge. Drawn on the leaf
@@ -8147,7 +8121,8 @@ body.is-dragging-pane {
 .tabstrip {
   display: flex;
   align-items: stretch;
-  min-height: var(--tabstrip-height);
+  min-width: 0;
+  height: var(--tabstrip-height);
   padding-right: var(--space-2);
   background: var(--surface-deck);
   /* A rule on BOTH edges. Orca's strip has `border-t border-border` as well as
@@ -8217,7 +8192,7 @@ body.is-dragging-pane {
    * 1440 px window nine 115 px tabs with one letter of name each. */
   flex: 0 1 auto;
   min-width: var(--tab-min-width);
-  max-width: var(--tab-max-width);
+  max-width: min(var(--tab-max-width), max(var(--tab-min-width), calc(100% - var(--tab-fade) * 2)));
   /* 6px, not 12 (`px-1.5`). At `--space-3` a quarter of an 88px minimum tab
    * was gutter, which is why names truncated here that do not truncate in
    * Orca. */
@@ -8526,7 +8501,6 @@ body.is-dragging-pane {
   display: flex;
   align-items: center;
   gap: 4px;
-  height: var(--tabstrip-height);
   padding: 0 var(--space-2);
   border: 0;
   background: none;
@@ -8588,7 +8562,6 @@ body.is-dragging-pane {
   flex: none;
   align-items: center;
   gap: var(--space-1);
-  height: var(--tabstrip-height);
   padding: 0 var(--space-2);
   border: 0;
   background: none;
@@ -8640,11 +8613,6 @@ body.is-dragging-pane {
     gap: var(--space-2);
   }
 
-  /* The handle at the strip's end gives its room back to the tab on stage. */
-  .titlebar > .tabstrip {
-    padding-right: var(--space-2);
-  }
-
   .titlebar-nav,
   .tab-age {
     display: none;
@@ -8675,7 +8643,8 @@ body.is-dragging-pane {
     flex: 1 1 0;
   }
 
-  .tab.is-front .tab-close {
+  .tab.is-front .tab-close,
+  .tab .browser-workspace-tab-badge {
     display: none;
   }
 

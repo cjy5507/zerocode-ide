@@ -264,17 +264,16 @@ for (const { kind, read } of [
  * 내장 핸들러도 듣는 이름이라, 실기기에서 그쪽이 간헐적으로 살아나면 같은
  * 제스처의 주인이 둘이 된다. 캡처 단계에서 듣는 이유도 같다 — 자식의
  * stopPropagation이 손잡이를 가릴 수 없어야 한다. */
-/* 빗나간 누름은 드래그가 아니다 (여섯 번째 ＋ 실종, 2026-08-26). tabstrip은
- * 드래그 표면이면서 탭과 ＋ 버튼의 마당이라, 컨트롤을 몇 px 빗나간 누름이
- * `start_dragging`으로 창에 넘어가면 그 클릭은 mouseup째로 증발하고 —
- * 아무 일지도 없이 "눌렀는데 안 열려"가 된다 — 350ms 안의 재시도는 아래
- * 시계가 더블클릭으로 읽어 최대화 토글로 빠진다. 대화형 자식의 슬하
- * 몇 px은 흘려보내되, 다음 판독을 위해 어느 컨트롤 곁이었는지 남긴다. */
+/* The tab strip no longer drags the window. Keep the miss margin for the
+ * controls still in the titlebar: if a near miss starts an OS drag, the
+ * webview loses the mouseup and a quick retry can maximize the window. */
 const GRIP_MISS_SLOP = 8;
 function pressBesideControl(grip, x, y) {
-  if (grip.id !== "tabstrip") return null;
-  for (const child of grip.querySelectorAll("button, [role=\"tab\"], input, select, a")) {
+  const titlebar = grip.closest("#titlebar");
+  if (!titlebar) return null;
+  for (const child of titlebar.querySelectorAll("button, [role=\"tab\"], input, select, a")) {
     const box = child.getBoundingClientRect();
+    if (!box.width || !box.height) continue;
     if (
       x >= box.left - GRIP_MISS_SLOP && x <= box.right + GRIP_MISS_SLOP
       && y >= box.top - GRIP_MISS_SLOP && y <= box.bottom + GRIP_MISS_SLOP
@@ -293,7 +292,7 @@ document.addEventListener(
     const beside = pressBesideControl(grip, event.clientX, event.clientY);
     if (beside) {
       void invoke("log_window_error", {
-        message: `tabstrip: bare press ${event.clientX},${event.clientY} beside `
+        message: `titlebar: bare press ${event.clientX},${event.clientY} beside `
           + `${beside.tagName.toLowerCase()}${beside.classList[0] ? `.${beside.classList[0]}` : ""}`
           + " — kept from drag",
       }).catch(() => {});

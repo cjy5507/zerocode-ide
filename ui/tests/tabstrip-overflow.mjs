@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { chromium, createWindowServer, openWindowTestPage } from "./window-boot.mjs";
 
-/* The title bar's tab strip under many tabs (t-17078).
+/* The pane's tab strip under many tabs (t-17078).
  *
  * The person's report (2026-09-30): 「헤더 쪽 탭이 늘어날수록 화면이 깨지는
  * 버그」. Measured before the fix: the bar is a grid item whose floor was its
@@ -53,6 +53,9 @@ function measure() {
   }
   const root = getComputedStyle(document.documentElement);
   const token = (name) => root.getPropertyValue(name).trim();
+  const bar = box(el("titlebar"));
+  const drag = box(el("titlebar-drag"));
+  const stripBox = box(strip);
   const right = box(document.querySelector(".titlebar-right"));
   const label = nodes[0].querySelector(".tab-label");
   const nameOf = (node) => node.querySelector(".tab-label");
@@ -64,8 +67,14 @@ function measure() {
   const addShown = getComputedStyle(add).display !== "none";
   return {
     tabs: nodes.length,
-    barHeight: Math.round(box(document.querySelector(".titlebar")).height),
-    barWidth: Math.round(box(document.querySelector(".titlebar")).width),
+    barHeight: Math.round(bar.height),
+    barWidth: Math.round(bar.width),
+    dragWidth: drag.width,
+    stripHeight: Math.round(stripBox.height),
+    titlebarHeight: parseFloat(token("--titlebar-height")),
+    tabstripHeight: parseFloat(token("--tabstrip-height")),
+    belowTitlebar: Math.abs(stripBox.top - bar.bottom) < 1,
+    firstInPane: el("pane-0").firstElementChild === strip,
     rightWidth: Math.round(right.width),
     // 1.1.191: a plain terminal in front wears the 「대화 | 터미널」 switch at home in the title bar's right
     // controls, so their width is judged against a front of the same kind.
@@ -139,9 +148,10 @@ export async function testTabstripOverflow(browser, origin, ok) {
           base ??= m;
           rightBase[m.toggleHome] ??= m;
           const tag = `${theme}, ${count} tabs, ${width}px`;
-          ok(`the title bar stays one row inside the window (${tag})`,
-            m.barHeight === base.barHeight && m.barWidth === width && m.pageWidth <= width &&
-              m.stageTop === base.stageTop,
+          ok(`the titlebar and the primary pane's tab strip stay in separate rows (${tag})`,
+            m.barHeight === m.titlebarHeight && m.dragWidth >= 24 &&
+              m.barWidth === width && m.pageWidth <= width && m.stageTop === base.stageTop &&
+              m.firstInPane && m.belowTitlebar && m.stripHeight === m.tabstripHeight,
             JSON.stringify(m));
           ok(`the controls on the right keep their width on screen (${tag})`,
             m.rightInside && m.rightWidth === rightBase[m.toggleHome].rightWidth, JSON.stringify(m));
@@ -207,13 +217,14 @@ export async function testTabstripOverflow(browser, origin, ok) {
         // the list's middle, so it and its left neighbour are both in reach.
         setActiveTab(all[30].dataset.tab);
         const it = all[30].getBoundingClientRect();
+        const prev0 = all[30].previousElementSibling.getBoundingClientRect();
         const view = list.getBoundingClientRect();
-        list.scrollLeft += it.left + it.width / 2 - (view.left + view.width / 2);
+        list.scrollLeft += prev0.left - (view.left + 28);
         const node = strip.querySelector(".tab.is-active");
         const prev = node.previousElementSibling;
         const a = node.getBoundingClientRect();
         const b = prev.getBoundingClientRect();
-        return { id: node.dataset.tab, was: [...strip.querySelectorAll(".tab")].indexOf(node), from: [a.left + a.width / 2, a.top + a.height / 2], to: [b.left + b.width / 4, b.top + b.height / 2] };
+        return { id: node.dataset.tab, was: [...strip.querySelectorAll(".tab")].indexOf(node), from: [a.left + a.width / 2, a.top + a.height / 2], to: [Math.max(b.left + b.width / 4, view.left + 8), b.top + b.height / 2] };
       });
       await page.mouse.move(...drag.from);
       await page.mouse.down();

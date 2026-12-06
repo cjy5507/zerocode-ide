@@ -6067,26 +6067,25 @@ mod tests {
         );
     }
 
-    /// The tabs sit in the title-bar row, the way Orca draws them.
-    ///
-    /// Measured side by side (1-b-3): Orca puts `Terminal 1 ×` and `＋` in the
-    /// same row as the traffic lights. Ours had them in a band of their own
-    /// under the titlebar, which is the most visible thing left on that list.
+    /// The primary pane owns its strip, just like each split pane.
     #[test]
-    fn the_tabs_share_the_row_with_the_window_controls() {
+    fn the_primary_pane_owns_its_tab_strip_below_the_titlebar() {
         let markup = include_str!("../../../../ui/index.html");
         let bar = markup_between(markup, "<header class=\"titlebar\"", "</header>");
 
         assert!(
-            bar.contains("id=\"tabstrip\""),
-            "the tab strip is not in the title-bar row:\n{bar}"
+            bar.contains("id=\"titlebar-drag\"") && !bar.contains("id=\"tabstrip\""),
+            "the titlebar must reserve its center for dragging, not tabs:\n{bar}"
         );
-        // And it is not left behind in the leaf as well — two strips drawing
-        // the same tabs is worse than the band it replaced.
         let stage = markup_between(markup, "<main class=\"stage\"", "</main>");
+        let (_, pane) = stage
+            .split_once(r#"<div class="pane" id="pane-0" data-pane="0">"#)
+            .expect("the stage must contain the primary pane");
         assert!(
-            !stage.contains("id=\"tabstrip\""),
-            "the leaf still carries the window's strip too:\n{stage}"
+            pane.trim_start().starts_with(
+                r#"<div class="tabstrip" id="tabstrip"><div class="tab-list" role="tablist""#
+            ),
+            "the tab strip must be the primary pane's first child, without a drag marker"
         );
     }
 
@@ -15886,7 +15885,7 @@ mod tests {
     /// Tauri starts a drag (and toggles maximize on a double click) only when
     /// the mousedown's TARGET carries `data-tauri-drag-region`; the attribute
     /// does not inherit. The header had it, but its children — wordmark,
-    /// project name, nav, tab strip, right cluster — covered the surface, so
+    /// project name, nav, right cluster — covered the surface, so
     /// the visible titlebar was a handle almost nowhere ("해드 잡고 클릭2번하면
     /// 커지고 작아지고 그리고 위에 집고 움직이고"). The attribute now rides
     /// every passive element; buttons and tabs stay without it, which is what
@@ -15894,29 +15893,25 @@ mod tests {
     #[test]
     fn the_titlebar_is_a_handle_everywhere_it_is_not_a_control() {
         let markup = include_str!("../../../../ui/index.html");
+        let bar = markup_between(markup, "<header class=\"titlebar\"", "</header>");
         // Our OWN marker, not `data-tauri-drag-region`: that name is also read
         // by the webview's built-in handler, and two owners of one gesture —
         // each with its own double-click logic — is how the drag worked on
         // some presses and not others. One name, one listener.
         for handle in [
-            r#"<header class="titlebar" data-drag-surface>"#,
+            r#"<header class="titlebar" id="titlebar" data-drag-surface>"#,
             r#"<span class="wordmark" id="titlebar-app-name" data-drag-surface>"#,
             r#"<span class="project" id="project" data-drag-surface>"#,
             r#"<span class="branch" id="branch" data-drag-surface hidden>"#,
             r#"<div class="titlebar-nav" data-drag-surface>"#,
+            r#"<div class="titlebar-drag" id="titlebar-drag" data-drag-surface></div>"#,
             r#"<div class="titlebar-right" data-drag-surface>"#,
         ] {
             assert!(
-                markup.contains(handle),
+                bar.contains(handle),
                 "a passive stretch of the titlebar stopped being a handle: {handle}"
             );
         }
-        assert!(
-            markup.contains(
-                r#"<div class="tabstrip" id="tabstrip" data-drag-surface><div class="tab-list" role="tablist""#
-            ),
-            "the empty run of the tab strip stopped being a handle"
-        );
         assert!(
             !markup.contains("data-tauri-drag-region"),
             "the built-in drag marker is back, so the gesture has two owners again"
@@ -15940,10 +15935,11 @@ mod tests {
         );
         let miss = block_after(window, "function pressBesideControl(grip, x, y) {");
         assert!(
-            miss.contains("grip.id !== \"tabstrip\"")
+            miss.contains(r##"grip.closest("#titlebar")"##)
+                && miss.contains("titlebar.querySelectorAll(")
                 && miss.contains("GRIP_MISS_SLOP")
                 && miss.contains("getBoundingClientRect()"),
-            "the tab strip no longer keeps near-control misses out of the OS drag road:\n{miss}"
+            "the titlebar no longer keeps near-control presses from starting a window drag:\n{miss}"
         );
         let adding = block_after(window, "function addTabButton(pane, group) {");
         assert!(
