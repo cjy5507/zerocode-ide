@@ -52,6 +52,7 @@ import { testArtifactTasks } from "./artifact-tasks.mjs";
 import { testArtifactReopen } from "./artifact-reopen.mjs";
 import { testArtifactDiagrams } from "./artifact-diagrams.mjs";
 import { testMarkdownDiagrams } from "./markdown-diagrams.mjs";
+import { testMarkdownReader } from "./markdown-reader.mjs";
 import { testArtifactStage2 } from "./artifact-stage2.mjs";
 import { testArtifactFlow } from "./artifact-flow.mjs";
 import { testArtifactGeist } from "./artifact-geist.mjs";
@@ -765,6 +766,7 @@ suite("artifact-diagrams", ({ browser, origin, ok }) => testArtifactDiagrams(bro
 // The seven other Markdown views draw their ```mermaid fences too (t-58437): layouts asked two at a
 // time, once a source, the fences on screen first, and a layout already made drawn as the words are.
 suite("markdown-diagrams", ({ browser, origin, ok }) => testMarkdownDiagrams(browser, origin, ok));
+suite("markdown-reader", ({ browser, origin, ok }) => testMarkdownReader(browser, origin, ok));
 suite("artifact-stage2", ({ browser, origin, ok }) => testArtifactStage2(browser, origin, ok));
 // The tab's first view: the flow of the project in view (t-68458, draft p-4958d4720ba9e103 v3).
 suite("artifact-flow", ({ browser, origin, ok }) => testArtifactFlow(browser, origin, ok));
@@ -23161,6 +23163,12 @@ const preview = await page.evaluate(async () => {
     "",
     "![로고](./logo.png)",
     "",
+    "## 설치",
+    "",
+    "[설계](./설계.md) · [절](#설치) · [깨짐](./%E0%A4%A.md)",
+    "",
+    "![그림](./그림.png)",
+    "",
     "[나쁨](javascript:alert(2))",
     "",
   ].join("\n");
@@ -23220,23 +23228,57 @@ const preview = await page.evaluate(async () => {
   seen.imageInlined =
     images.includes("/w/repo/logo.png") &&
     (page?.querySelector("img.md-image")?.src ?? "").startsWith("data:image/png");
+  seen.koreanImageInlined =
+    images.includes("/w/repo/그림.png") &&
+    ([...(page?.querySelectorAll("img.md-image") ?? [])]
+      .find((one) => one.alt === "그림")?.src ?? "").startsWith("data:image/png");
   const linkTo = (said) =>
     [...page.querySelectorAll(".md-link")].find((one) => one.textContent === said);
-  // 알 수 없는 스킴은 문이 아니다 — 글자는 남고 앵커 원소는 없으며, 눌러도
-  // 아무 문(탭)이 열리지 않는다.
+  // 알 수 없는 스킴은 문이 아니다 — 글자는 남고 링크 원소·앵커 원소는 없으며,
+  // 눌러도 아무 문(탭)이 열리지 않는다.
   {
     const wicked = linkTo("나쁨");
     const stoodTabs = tabs.length;
-    wicked?.click();
+    const wickedPara = [...page.querySelectorAll(".md-para")].find((one) =>
+      one.textContent.includes("[나쁨](javascript:alert(2))"),
+    );
+    wickedPara?.click();
     await new Promise((done) => setTimeout(done, 60));
     seen.badSchemeDisarmed =
-      Boolean(wicked) && page.querySelectorAll("a").length === 0 && tabs.length === stoodTabs;
+      wicked === undefined &&
+      Boolean(wickedPara) &&
+      page.querySelectorAll("a").length === 0 &&
+      tabs.length === stoodTabs;
   }
   // 문서 안의 앵커는 탭을 만들지 않는다.
   const stood = tabs.length;
   linkTo("위로")?.click();
   await new Promise((done) => setTimeout(done, 60));
   seen.anchorScrolls = tabs.length === stood && activeTabId === tab?.id;
+  // 한글 제목 조각도 문서 안의 해당 제목으로 스크롤된다.
+  {
+    const scrolled = [];
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (...args) {
+      scrolled.push(this);
+      return origScrollIntoView.apply(this, args);
+    };
+    const stoodKorean = tabs.length;
+    try {
+      linkTo("절")?.click();
+      await new Promise((done) => setTimeout(done, 60));
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
+    const installHead = [...page.querySelectorAll("h2.md-head")].find(
+      (one) => one.textContent === "설치",
+    );
+    seen.koreanAnchorScrolls =
+      installHead?.id === "md-설치" &&
+      scrolled.includes(installHead) &&
+      tabs.length === stoodKorean &&
+      activeTabId === tab?.id;
+  }
   // 문서의 http 일반 클릭은 직행이다 — Link Routing 설정이 목적지를 정하고
   // (기본: 시스템), ⇧⌘클릭은 한 방향 탈출구라 이 역시 시스템이다. 설정이
   // 이 창을 가리키면 같은 일반 클릭이 브라우저 판으로 간다.
@@ -23268,6 +23310,14 @@ const preview = await page.evaluate(async () => {
   seen.neighborOpensInEditor =
     asked.includes("/w/repo/notes/next.md") &&
     tabs.some((one) => one.id === "file:/w/repo/notes/next.md");
+  // 한글 경로의 이웃 문서도 문서의 자리에서 재어 편집기로 열린다.
+  setActiveTab(tab.id);
+  await new Promise((done) => setTimeout(done, 60));
+  linkTo("설계")?.click();
+  await new Promise((done) => setTimeout(done, 200));
+  seen.koreanNeighborOpens =
+    asked.includes("/w/repo/설계.md") &&
+    tabs.some((one) => one.id === "file:/w/repo/설계.md");
   // 그리고 원본으로 돌아가는 문이 판 위에 있다.
   host.querySelector(".mdview-raw").click();
   await new Promise((done) => setTimeout(done, 200));
@@ -23276,6 +23326,7 @@ const preview = await page.evaluate(async () => {
     "mdview:/w/repo/README.md",
     "file:/w/repo/README.md",
     "file:/w/repo/notes/next.md",
+    "file:/w/repo/설계.md",
     "browser:browser-md1",
   ]) {
     closeTab(id);
@@ -23297,8 +23348,9 @@ ok(
   preview.menuOffersPreview && preview.previewTabStands && preview.headingAnchored &&
     preview.scriptStaysText && preview.fenceLabeled && preview.copyCopies &&
     preview.tasksTicked && preview.tableAligned && preview.imageInlined &&
-    preview.badSchemeDisarmed && preview.anchorScrolls && preview.httpLinkRidesTheBrowser &&
-    preview.neighborOpensInEditor && preview.rawReturns,
+    preview.koreanImageInlined && preview.badSchemeDisarmed && preview.anchorScrolls &&
+    preview.koreanAnchorScrolls && preview.httpLinkRidesTheBrowser &&
+    preview.neighborOpensInEditor && preview.koreanNeighborOpens && preview.rawReturns,
   JSON.stringify(preview),
 );
 

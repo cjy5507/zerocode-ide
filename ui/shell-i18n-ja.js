@@ -3045,7 +3045,6 @@ registerI18nCatalog("ja", {
     "board.approve.reasonLabel": "拒否する理由",
     "newChat.heading": "何をしましょうか?",
     "newChat.placeholder": "何でも頼んでください",
-    "newChat.keys": "Enter で送信 · Shift+Enter で改行 · + でファイルを添付",
     "newChat.waiting": "あなたを待っている会話",
     "newChat.suggest": "いまできること",
     "newChat.offer.conflict": "競合 {{n}} 件を解消",

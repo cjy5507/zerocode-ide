@@ -3379,31 +3379,11 @@ async function saveFile(tab) {
  * shows the person the characters `<script>` — which is what a file viewer
  * is supposed to do with them. */
 
-/* Inline runs, in the order they win. Code first: a backtick span suppresses
- * everything inside it, which is the one rule people rely on when they write
- * about markdown in markdown.
- *
- * The backtick is escaped rather than typed. The undefined-call gate blanks
- * string bodies before it scans, and a backtick inside a regex opens a
- * template literal it never sees closed \u2014 a literal one here silently
- * swallows every declaration below this line, and the gate then reports the
- * whole rest of the file as undefined. */
-const MD_INLINE = [
-  "(\\x60+)([\\s\\S]*?)\\1",
-  "\\*\\*([\\s\\S]+?)\\*\\*",
-  "__([\\s\\S]+?)__",
-  "~~([\\s\\S]+?)~~",
-  "\\*([^*\\n]+)\\*",
-  "_([^_\\n]+)_",
-  // 그림과 링크는 한 규칙이다 — 앞의 `!` 하나가 둘을 가른다(1-g36).
-  "(!?)\\[([^\\]]*)\\]\\(([^)\\s]+)[^)]*\\)",
-].join("|");
-
 /* 지금 그리고 있는 문서의 자리(1-g36): 상대 경로를 어디에서 재는지(`base`),
  * 문서 안 앵커가 어느 판을 뒤지는지(`page`).
  *
  * 인자가 아니라 이 자리에 두는 이유는 두 가지다. 그리는 일은 동기적이라 두
- * 문서가 이 자리를 겹쳐 쓸 수 없고, 무엇보다 `paintMarkdown`·`paintInline`·
+ * 문서가 이 자리를 겹쳐 쓸 수 없고, 무엇보다 `paintMarkdown`·`paintInlineTokens`·
  * `mdLink`의 서명은 Rust 문지기가 글자 그대로 붙잡고 있는 것이라 늘릴 수 없다.
  * 나중에 눌릴 손은 만들어질 때 이 자리를 제 것으로 쥔다 — 누를 때는 이미
  * 비어 있다. */
@@ -3469,17 +3449,6 @@ function scrollToDocHeadingId(page, id) {
   }
 }
 
-/* 구분 줄 한 칸이 말하는 정렬 — 아무 말도 없으면 빈 문자열이고, 그 열은
- * 건드리지 않는다. */
-function mdAlign(cell) {
-  const left = cell.startsWith(":");
-  const right = cell.endsWith(":");
-  if (left && right) return "center";
-  if (right) return "right";
-  if (left) return "left";
-  return "";
-}
-
 /* 링크는 이 창의 기존 정책을 탄다 — 스킴이 어느 문인지 정한다.
  *
  * 여전히 `<a href>`가 아니다: 웹뷰 안의 앵커는 앱 자신을 다른 곳으로 실어
@@ -3499,7 +3468,17 @@ function docHrefPlace(href) {
   return hit?.[2] !== undefined ? { path: hit[1], line: Number(hit[2]) } : { path: href.split("#")[0] };
 }
 
-function mdLink(label, href, line = undefined) {
+/* Decode percent-encoded bytes in a local destination (a fragment or file path
+ * markdown-it encoded), leaving malformed escapes untouched. */
+function decodeLocalDestination(raw) {
+  try {
+    return decodeURI(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function mdLink(label, href, line = undefined, encoded = false) {
   const where = mdWhere;
   const node = document.createElement("span");
   node.className = "md-link";
@@ -3514,16 +3493,19 @@ function mdLink(label, href, line = undefined) {
     node.classList.add("md-link--external");
     return node;
   }
-  if (href.startsWith("#")) {
+  const local = encoded ? decodeLocalDestination(href) : href;
+  node.textContent = label || local;
+  node.dataset.tip = local;
+  if (local.startsWith("#")) {
     node.classList.add("md-link--anchor");
-    actsAsButton(node, () => scrollToDocHeading(where?.page ?? null, href.slice(1)));
+    actsAsButton(node, () => scrollToDocHeading(where?.page ?? null, local.slice(1)));
     return node;
   }
   if (mdInertLinks) {
     node.classList.add("md-link--external");
     return node;
   }
-  const place = docHrefPlace(href);
+  const place = docHrefPlace(local);
   const at = line ?? place.line;
   actsAsButton(node, () => openDocLink(where?.base ?? "", place.path, at));
   return node;
@@ -3636,18 +3618,19 @@ async function findDocLink(tail, opts, refusal) {
 function mdImage(alt, src) {
   const where = mdWhere;
   const outward = /^[a-z][a-z0-9+.-]*:/i.test(src) || src.startsWith("//");
+  const target = outward ? src : decodeLocalDestination(src);
   if (outward || !where) {
     const stub = document.createElement("span");
     stub.className = "md-image-stub";
-    stub.textContent = alt || src;
-    stub.dataset.tip = src;
+    stub.textContent = alt || target;
+    stub.dataset.tip = target;
     return stub;
   }
   const node = document.createElement("img");
   node.className = "md-image";
   node.alt = alt;
   node.draggable = false;
-  void inlineDocImage(node, resolveDocPath(where.base, src.split("#")[0]));
+  void inlineDocImage(node, resolveDocPath(where.base, target.split("#")[0]));
   return node;
 }
 
@@ -3667,90 +3650,25 @@ async function inlineDocImage(node, path) {
   node.src = `data:${image.mime};base64,${image.data}`;
 }
 
-/* One line of markdown, as nodes under `into`. */
-function paintInline(into, text) {
-  let at = 0;
-  // A regex of its own, per call. A `/g` regex carries `lastIndex` on the
-  // object, and this function calls itself for the inside of a bold or struck
-  // run \u2014 the nested walk left `lastIndex` at 0 and the outer loop then
-  // resumed from the start of the line and matched the same run forever.
-  const scan = new RegExp(MD_INLINE, "g");
-  for (let hit = scan.exec(text); hit !== null; hit = scan.exec(text)) {
-    if (hit.index > at) into.appendChild(document.createTextNode(text.slice(at, hit.index)));
-    const [, , code, strongStar, strongBar, struck, emStar, emBar, bang, label, href] = hit;
-    if (code !== undefined) {
-      const node = document.createElement("code");
-      node.className = "md-code";
-      node.textContent = code.trim();
-      into.appendChild(node);
-    } else if (href !== undefined) {
-      into.appendChild(bang === "!" ? mdImage(label, href) : mdLink(label, href));
-    } else {
-      const strong = strongStar ?? strongBar;
-      const emphasis = emStar ?? emBar;
-      const node = document.createElement(strong ? "strong" : struck ? "s" : "em");
-      // The inner text is run through again: `**a `b` c**` is bold with code
-      // inside it, and stopping at the first level would print the backticks.
-      paintInline(node, strong ?? struck ?? emphasis);
-      into.appendChild(node);
-    }
-    at = scan.lastIndex;
-  }
-  if (at < text.length) into.appendChild(document.createTextNode(text.slice(at)));
-}
-
-/* The two fences GFM allows. Held as strings for the reason `fenceOf` gives. */
-const MD_FENCES = ["\x60\x60\x60", "~~~"];
-
-/* A row of a GFM table, split on the pipes that are not escaped. */
-function mdCells(line) {
-  return line
-    .replace(/^\s*\|/, "")
-    .replace(/\|\s*$/, "")
-    .split("|")
-    .map((cell) => cell.trim());
-}
-
-/* Which fence this line opens or closes, or `null`.
+/* ---- the markdown reader (2026-12-06, window artifact p-a51d4eba58110837) ----
  *
- * Written as string tests rather than as a regex because the fence characters
- * are backticks, and the undefined-call gate blanks string bodies before it
- * scans — a backtick inside a regex literal opens a template literal it never
- * sees closed, and every declaration after it disappears from the scan. */
-function fenceOf(line) {
-  const trimmed = line.trimStart();
-  for (const fence of MD_FENCES) if (trimmed.startsWith(fence)) return fence;
-  return null;
-}
-
-/* A list item that breaks a paragraph off, as CommonMark reads it: a bullet (`-`, `*` or `+`) or an
- * ordered item that starts at 1 (`1.`, `1)`), indented at most three spaces, with words after its
- * marker. What is not one stays the sentence's own text: 「2024. 한 해」 (an ordered item that starts
- * at any other number), a hyphen that opens a word (`-word`), an item with nothing in it, a line
- * indented four spaces. */
-const MD_LIST_INTERRUPT = /^ {0,3}(?:[-*+]|0*1[.)])[ \t]+\S/;
-
-function opensAListItem(line) {
-  return MD_LIST_INTERRUPT.test(line);
-}
-
-/* Whether this line starts a block, which is where a paragraph stops. */
-function opensABlock(line) {
-  if (fenceOf(line) !== null) return true;
-  const trimmed = line.trimStart();
-  return trimmed.startsWith(">") || /^#{1,6}\s/.test(trimmed) || opensAListItem(line);
-}
-
-function isTableRule(line) {
-  return /^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(line) && line.includes("-");
-}
-
-/* Whether the line at `at` opens a GFM table: a row of pipes with the rule under it. A table breaks
- * a paragraph off the way a list item does, so a sentence and the table on the line under it are two
- * blocks and not one run of words. */
-function opensATable(lines, at) {
-  return lines[at].trimStart().startsWith("|") && isTableRule(lines[at + 1] ?? "");
-}
+ * The words are read by markdown-it (`vendor/markdown.js` — `window.MDIT.parse`
+ * answers its tokens) and drawn here, a node at a time. The scanner this window
+ * wrote for itself drew 219 of CommonMark's 652 examples as the specification
+ * draws them: an underscore inside a name leaned its middle, a blank line ended
+ * a list so the numbers after a code block began again at 1, a cell's escaped
+ * bar split the cell, a quote's list was one line, a bracket inside an address
+ * cut the link. Reading is the parser's now; what a token becomes is still this
+ * window's, with the classes the stylesheet and the passes after it already
+ * read (`md-para`, `md-head`, `md-list`, `md-quote`, `md-block`, `md-table`,
+ * `md-code`, `md-task`). Two of the reader's rules are not the specification's,
+ * on purpose (build-markdown.mjs): a bold run closes before a Korean particle,
+ * and a row of dashes under a sentence is a rule, never a heading.
+ *
+ * Nothing on this path touches the browser's HTML parser. A tag a model wrote
+ * arrives as a token and is drawn as the characters it is; the three that
+ * carry no behaviour (`MD_INERT_TAGS`) and a line break are built as elements. */
+const MD_INERT_TAGS = new Set(["kbd", "sub", "sup"]);
 
 /* A rendered block remembers the source lines it came from. Review notes use
  * that stable source coordinate rather than DOM offsets, which change with
@@ -3762,190 +3680,279 @@ function markMarkdownReviewTarget(node, startLine, endLine = startLine) {
   return node;
 }
 
+/* Whether a block is written with the lines it was born on. A document's page
+ * needs them — its review notes and its selection speak in source lines — and an
+ * answer in a conversation is read by nothing that asks for a line, so its
+ * painter (`paintHelperProse`) turns them off for the length of its own paint:
+ * four attributes a block that nobody reads, on every block of every answer.
+ * Held here, as `mdWhere` is, because painting is synchronous. */
+let mdLineMarks = true;
+
+/* An answer's single-pass state (`paintHelperProse`): collects code fences,
+ * tables, file-chip candidates and mermaid presence while nodes are built, and
+ * turns bare paths and URLs into doors directly so no second DOM walk or
+ * `querySelectorAll` sweep is needed. `null` outside conversation prose. */
+let mdProse = null;
+
+/* The words' tokens, as the vendored reader answers them. */
+function markdownTokens(text) {
+  return window.MDIT.parse(text);
+}
+
+/* Top-level block tokens alone (inline rules skipped), for `settledCut`. */
+function markdownBlockTokens(text) {
+  return window.MDIT.parseBlocks(text);
+}
+
+function mdAppendText(into, text) {
+  if (mdProse !== null) appendHelperProseText(into, text);
+  else into.appendChild(document.createTextNode(text));
+}
+
 function paintMarkdown(body, text) {
-  const lines = text.split("\n");
-  // The open lists, innermost last. Nesting is by indent, the way it is
-  // written — a flat renderer turns a nested checklist into one long list,
-  // which is exactly the structure the person was expressing.
-  let stack = [];
-  let at = 0;
+  paintMarkdownTokens(body, markdownTokens(text));
+}
 
-  const closeLists = (toDepth) => {
-    while (stack.length > toDepth) stack.pop();
-  };
+/* A block's element under `parent`: its class, and — when the reader knows
+ * them — the lines it was born on (1-g43) and its review target. */
+function mdStand(parent, tag, name, token) {
+  const node = document.createElement(tag);
+  const map = mdLineMarks ? token.map : null;
+  if (map) {
+    // The marks `markMarkdownReviewTarget` writes, written once each: this runs for every block of a document.
+    const start = String(map[0] + 1);
+    node.className = name ? name + " md-review-target" : "md-review-target";
+    node.setAttribute("data-line", start);
+    node.setAttribute("data-markdown-start-line", start);
+    node.setAttribute("data-markdown-line", String(Math.max(map[0] + 1, map[1])));
+  } else if (name) {
+    node.className = name;
+  }
+  parent.appendChild(node);
+  return node;
+}
 
-  while (at < lines.length) {
-    const line = lines[at];
-    // 프리뷰의 선택이 원본의 줄을 말할 수 있도록, 블록마다 제 출생 줄을 적어
-    // 둔다(1-g43). 스캐너는 이미 몇 번째 줄에 서 있는지 알고 있으니 값은 공짜다.
-    const born = String(at + 1);
-
-    const closes = fenceOf(line);
-    if (closes !== null) {
-      const startLine = at + 1;
-      const held = [];
-      const language = line.trimStart().slice(closes.length).trim();
-      at += 1;
-      while (at < lines.length && fenceOf(lines[at]) !== closes) {
-        held.push(lines[at]);
-        at += 1;
+/* The tokens from `from` to `to`, as nodes under `body`. The range is a run of
+ * whole top-level blocks: a streaming answer draws the blocks that closed and
+ * the block still being written from one reading each (`paintLiveAnswerNow`). */
+function paintMarkdownTokens(body, tokens, from = 0, to = tokens.length) {
+  const open = [body];
+  let here = body;
+  for (let at = from; at < to; at += 1) {
+    const token = tokens[at];
+    switch (token.type) {
+      case "inline":
+        paintInlineTokens(here, mdTaskMarked(here, token.children));
+        break;
+      case "paragraph_open":
+        // A tight item's words are the item's own: no paragraph stands between them.
+        if (!token.hidden) here = mdStand(here, "p", "md-para", token);
+        open.push(here);
+        break;
+      case "heading_open":
+        here = mdStand(here, token.tag, "md-head", token);
+        open.push(here);
+        break;
+      case "heading_close":
+        // 제목마다 이름표 — 문서 안의 `#`링크가 이걸 보고 찾아온다(1-g36).
+        here.id = mdHeadingId(here.textContent);
+        open.pop();
+        here = open[open.length - 1];
+        break;
+      case "bullet_list_open":
+        here = mdStand(here, "ul", "md-list", token);
+        open.push(here);
+        break;
+      case "ordered_list_open": {
+        here = mdStand(here, "ol", "md-list", token);
+        const start = token.attrGet("start");
+        if (start !== null) here.start = Number(start);
+        open.push(here);
+        break;
       }
-      at += 1;
-      closeLists(0);
-      const block = document.createElement("pre");
-      block.className = "md-block";
-      block.dataset.line = born;
-      if (language) block.dataset.language = language;
-      block.textContent = held.join("\n");
-      body.appendChild(markMarkdownReviewTarget(block, startLine, Math.max(startLine, at)));
-      continue;
-    }
-
-    if (line.trim() === "") {
-      closeLists(0);
-      at += 1;
-      continue;
-    }
-
-    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
-    if (heading) {
-      const lineNumber = at + 1;
-      closeLists(0);
-      const node = document.createElement(`h${heading[1].length}`);
-      node.className = "md-head";
-      node.dataset.line = born;
-      const said = heading[2].replace(/\s+#+\s*$/, "");
-      // 제목마다 이름표 — 문서 안의 `#`링크가 이걸 보고 찾아온다(1-g36).
-      node.id = mdHeadingId(said);
-      paintInline(node, said);
-      body.appendChild(markMarkdownReviewTarget(node, lineNumber));
-      at += 1;
-      continue;
-    }
-
-    if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(line)) {
-      const lineNumber = at + 1;
-      closeLists(0);
-      const rule = document.createElement("hr");
-      rule.dataset.line = born;
-      body.appendChild(markMarkdownReviewTarget(rule, lineNumber));
-      at += 1;
-      continue;
-    }
-
-    // A table is a header row and the rule under it. Without the rule it is
-    // just a line with pipes in it, which is what GFM says too.
-    if (opensATable(lines, at)) {
-      const startLine = at + 1;
-      closeLists(0);
-      const table = document.createElement("table");
-      table.className = "md-table";
-      table.dataset.line = born;
-      // 구분 줄의 콜론이 열의 정렬을 말한다(GFM) — 말하지 않은 열은 그대로 둔다.
-      const aligns = mdCells(lines[at + 1]).map(mdAlign);
-      const head = document.createElement("tr");
-      for (const [column, cell] of mdCells(line).entries()) {
-        const th = document.createElement("th");
-        if (aligns[column]) th.style.textAlign = aligns[column];
-        paintInline(th, cell);
-        head.appendChild(th);
+      case "list_item_open":
+        here = mdStand(here, "li", "", token);
+        open.push(here);
+        break;
+      case "blockquote_open":
+        here = mdStand(here, "blockquote", "md-quote", token);
+        open.push(here);
+        break;
+      case "table_open": {
+        const table = mdStand(here, "table", "md-table", token);
+        if (mdProse !== null) mdProse.tables.push(table);
+        here = table;
+        open.push(here);
+        break;
       }
-      table.appendChild(head);
-      at += 2;
-      while (at < lines.length && lines[at].trimStart().startsWith("|")) {
-        const row = document.createElement("tr");
-        for (const [column, cell] of mdCells(lines[at]).entries()) {
-          const td = document.createElement("td");
-          if (aligns[column]) td.style.textAlign = aligns[column];
-          paintInline(td, cell);
-          row.appendChild(td);
+      case "tr_open":
+        here = here.appendChild(document.createElement("tr"));
+        open.push(here);
+        break;
+      case "th_open":
+      case "td_open": {
+        here = here.appendChild(document.createElement(token.tag));
+        // 구분 줄의 콜론이 열의 정렬을 말한다(GFM) — 말하지 않은 열은 그대로 둔다.
+        const style = token.attrGet("style");
+        if (style !== null) {
+          const align = /text-align:\s*(left|center|right)/.exec(style);
+          if (align) here.style.textAlign = align[1];
         }
-        table.appendChild(row);
-        at += 1;
+        open.push(here);
+        break;
       }
-      body.appendChild(markMarkdownReviewTarget(table, startLine, Math.max(startLine, at)));
-      continue;
+      // Rows stand under the table itself, as the stylesheet reads them.
+      case "thead_open":
+      case "thead_close":
+      case "tbody_open":
+      case "tbody_close":
+        break;
+      case "fence":
+      case "code_block": {
+        const block = mdStand(here, "pre", "md-block", token);
+        // The fence's whole first line: the code bar reads its language and the
+        // file it names from it (`fenceInfoOf` — 「rust title="src/a.rs"」).
+        const said = token.type === "fence" ? token.info.trim() : "";
+        if (said) block.dataset.language = said;
+        const code = token.content;
+        block.textContent = code.endsWith("\n") ? code.slice(0, -1) : code;
+        if (mdProse !== null) {
+          mdProse.fences.push(block);
+          if (said === "mermaid") mdProse.mermaid = true;
+        }
+        break;
+      }
+      case "hr":
+        mdStand(here, "hr", "", token);
+        break;
+      case "html_block": {
+        // A model's markup is words, not a document: it stands as the text it is.
+        const para = mdStand(here, "p", "md-para", token);
+        const raw = token.content.trimEnd();
+        if (mdProse !== null) appendHelperProseText(para, raw);
+        else para.textContent = raw;
+        break;
+      }
+      default:
+        if (token.nesting === -1) {
+          open.pop();
+          here = open[open.length - 1];
+        }
     }
+  }
+}
 
-    const quote = /^\s*>\s?(.*)$/.exec(line);
-    if (quote) {
-      const startLine = at + 1;
-      closeLists(0);
-      const held = [];
-      while (at < lines.length) {
-        const more = /^\s*>\s?(.*)$/.exec(lines[at]);
-        if (more === null) break;
-        held.push(more[1]);
-        at += 1;
-      }
-      const node = document.createElement("blockquote");
-      node.className = "md-quote";
-      node.dataset.line = born;
-      paintInline(node, held.join(" "));
-      body.appendChild(markMarkdownReviewTarget(node, startLine, Math.max(startLine, at)));
-      continue;
-    }
+/* GFM 할 일 상자: 문서가 그린 대로 보이되 눌리지는 않는다 — 여기는 읽는
+ * 자리고, 고치는 자리는 원본이다. An item's first words carry it. */
+function mdTaskMarked(host, tokens) {
+  const first = tokens[0];
+  if (first === undefined || first.type !== "text" || first.content.charCodeAt(0) !== 91 || host.firstChild !== null) return tokens;
+  const item = host.localName === "li" ? host
+    : host.localName === "p" && host.parentElement?.localName === "li" && host === host.parentElement.firstElementChild ? host.parentElement : null;
+  const task = item ? /^\[([ xX])\]\s+/.exec(first.content) : null;
+  if (!task) return tokens;
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.className = "md-task";
+  box.checked = task[1] !== " ";
+  box.disabled = true;
+  host.appendChild(box);
+  return [{ type: "text", content: first.content.slice(task[0].length) }, ...tokens.slice(1)];
+}
 
-    const item = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(line);
-    if (item) {
-      const lineNumber = at + 1;
-      const depth = Math.floor(item[1].replace(/\t/g, "  ").length / 2);
-      const ordered = /\d/.test(item[2]);
-      closeLists(depth + 1);
-      if (stack.length <= depth) {
-        const list = document.createElement(ordered ? "ol" : "ul");
-        list.className = "md-list";
-        list.dataset.line = born;
-        (stack.length > 0 ? stack[stack.length - 1].item : body).appendChild(list);
-        stack.push({ list, item: null });
+/* One run of inline tokens, as nodes under `into`. */
+function paintInlineTokens(into, tokens) {
+  const open = [into];
+  let here = into;
+  for (let at = 0; at < tokens.length; at += 1) {
+    const token = tokens[at];
+    switch (token.type) {
+      case "text":
+        mdAppendText(here, token.content);
+        break;
+      case "code_inline": {
+        const node = document.createElement("code");
+        node.className = "md-code";
+        node.textContent = token.content;
+        here.appendChild(node);
+        if (mdProse !== null && mdProse.chips !== null && helperChipPath(token.content)) mdProse.chips.push(node);
+        break;
       }
-      const holder = stack[stack.length - 1];
-      const node = document.createElement("li");
-      // 줄 하나가 항목 하나다 — 목록 전체가 아니라 이 항목의 줄을 적는다.
-      node.dataset.line = born;
-      // GFM 할 일 상자: 문서가 그린 대로 보이되 눌리지는 않는다 — 여기는 읽는
-      // 자리고, 고치는 자리는 원본이다.
-      const task = /^\[([ xX])\]\s+(.*)$/.exec(item[3]);
-      if (task) {
-        const box = document.createElement("input");
-        box.type = "checkbox";
-        box.className = "md-task";
-        box.checked = task[1] !== " ";
-        box.disabled = true;
-        node.appendChild(box);
+      case "softbreak":
+        here.appendChild(document.createTextNode(" "));
+        break;
+      case "hardbreak":
+        here.appendChild(document.createElement("br"));
+        break;
+      case "strong_open":
+      case "em_open":
+      case "s_open":
+        here = here.appendChild(document.createElement(token.tag));
+        open.push(here);
+        break;
+      case "strong_close":
+      case "em_close":
+      case "s_close":
+        open.pop();
+        here = open[open.length - 1];
+        break;
+      case "link_open": {
+        // The window's link is a door (`mdLink`); inline emphasis or code inside
+        // its label keeps its marks without ever opening a link inside a link.
+        let label = "";
+        let formatted = false;
+        let end = at + 1;
+        for (let depth = 1; end < tokens.length; end += 1) {
+          const inner = tokens[end];
+          if (inner.type === "link_open") depth += 1;
+          else if (inner.type === "link_close" && (depth -= 1) === 0) break;
+          else if (inner.type === "softbreak") label += " ";
+          else if (inner.type === "text") label += inner.content;
+          else if (inner.type === "code_inline") {
+            label += inner.content;
+            formatted = true;
+          } else if (inner.type === "strong_open" || inner.type === "em_open" || inner.type === "s_open" || inner.type === "hardbreak") {
+            formatted = true;
+          }
+        }
+        const link = mdLink(label, token.attrGet("href") ?? "", undefined, true);
+        if (formatted && label !== "") {
+          const outerProse = mdProse;
+          mdProse = null;
+          try {
+            link.textContent = "";
+            paintInlineTokens(link, tokens.slice(at + 1, end));
+          } finally {
+            mdProse = outerProse;
+          }
+        }
+        here.appendChild(link);
+        at = end;
+        break;
       }
-      paintInline(node, task ? task[2] : item[3]);
-      holder.list.appendChild(markMarkdownReviewTarget(node, lineNumber));
-      holder.item = node;
-      at += 1;
-      continue;
+      case "image":
+        // 그림과 링크는 한 규칙이다 — 앞의 `!` 하나가 둘을 가른다(1-g36).
+        here.appendChild(mdImage(token.content, token.attrGet("src") ?? ""));
+        break;
+      case "html_inline": {
+        const tag = /^<(\/?)([a-z][a-z0-9]*)\s*\/?>$/i.exec(token.content);
+        const name = tag ? tag[2].toLowerCase() : "";
+        if (name === "br") {
+          here.appendChild(document.createElement("br"));
+        } else if (MD_INERT_TAGS.has(name) && tag[1] === "") {
+          here = here.appendChild(document.createElement(name));
+          open.push(here);
+        } else if (MD_INERT_TAGS.has(name) && here.localName === name && open.length > 1) {
+          open.pop();
+          here = open[open.length - 1];
+        } else {
+          mdAppendText(here, token.content);
+        }
+        break;
+      }
+      default:
+        if (token.content) mdAppendText(here, token.content);
     }
-
-    // Anything else is a paragraph, running to the next blank line.
-    const startLine = at + 1;
-    const held = [];
-    while (at < lines.length && lines[at].trim() !== "" && !opensABlock(lines[at]) &&
-      !(held.length > 0 && opensATable(lines, at))) {
-      held.push(lines[at].trim());
-      at += 1;
-    }
-    // Nothing was taken, which would mean this line opens a block that no
-    // branch above claimed \u2014 and the loop would sit on it forever. A
-    // renderer pointed at arbitrary files does not get to hang on one.
-    if (held.length === 0) {
-      at += 1;
-      continue;
-    }
-    const node = document.createElement("p");
-    node.className = "md-para";
-    node.dataset.line = born;
-    paintInline(node, held.join(" "));
-    (stack.length > 0 ? stack[stack.length - 1].item ?? body : body).appendChild(
-      markMarkdownReviewTarget(node, startLine, Math.max(startLine, at)),
-    );
-    // A paragraph inside a list item is the item's own, and an item that breaks it off goes on with the
-    // same list; anything else that follows closes the lists itself.
-    if (at >= lines.length || !opensAListItem(lines[at])) stack = [];
   }
 }
 
@@ -4240,7 +4247,8 @@ function paintMarkdownDiagrams(body) {
   for (const fence of body.querySelectorAll('pre.md-block[data-language="mermaid"]:not(.mmd-block > pre)')) {
     const block = document.createElement("div");
     block.className = "mmd-block mmd-block--inline";
-    markMarkdownReviewTarget(block, Number(fence.dataset.markdownStartLine), Number(fence.dataset.markdownLine));
+    // A fence drawn without its lines (an answer's) hands none on.
+    if (fence.dataset.markdownStartLine !== undefined) markMarkdownReviewTarget(block, Number(fence.dataset.markdownStartLine), Number(fence.dataset.markdownLine));
     fence.classList.remove("md-review-target");
     fence.replaceWith(block);
     block.appendChild(fence);
@@ -11319,7 +11327,14 @@ async function paintArtifactPreview(view, row) {
  * 프레임에 놓아 버려서, 그릇에서 고르면 첫 블록들 뒤의 그림이 영영 코드로 남았다. */
 function layArtifactBody(view, md, text) {
   const holder = document.createElement("div");
-  paintMarkdown(holder, text);
+  const marked = mdLineMarks;
+  // The artifact reader takes no source-line review notes (`mdLineMarks`).
+  mdLineMarks = false;
+  try {
+    paintMarkdown(holder, text);
+  } finally {
+    mdLineMarks = marked;
+  }
   splitArtifactCodePaths(holder);
   const tuning = artifactTuning(view);
   const landing = {};

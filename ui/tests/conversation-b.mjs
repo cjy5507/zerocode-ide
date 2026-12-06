@@ -151,7 +151,12 @@ function readPage() {
     readingSize: window.__READING_SIZE__(box(page).width),
     baseMeasure: window.__READING_MEASURE__(0),
     dockMax: dock ? parseFloat(getComputedStyle(dock).maxWidth) : null,
-    fadeMax: parseFloat(getComputedStyle(page, "::after").maxWidth),
+    // The fade is the dock's own (2026-12-06): how far it stands past the dock's box, and whether the page still draws one.
+    fade: (() => {
+      const fade = getComputedStyle(page.querySelector(":scope > .chat-dock"), "::before");
+      return { top: parseFloat(fade.top), right: parseFloat(fade.right), bottom: parseFloat(fade.bottom), left: parseFloat(fade.left), drawn: fade.content !== "none", pageFade: getComputedStyle(page, "::after").content !== "none" };
+    })(),
+    fadeWant: { top: -space(5), side: -parseFloat(getComputedStyle(page).getPropertyValue("--chat-dock-inset")) },
     pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     listOverflow: list.scrollWidth - list.clientWidth,
     columnWidth: Math.round(column.right - column.left),
@@ -207,7 +212,7 @@ function readPage() {
         below: parseFloat(style.marginBottom),
       };
     }),
-    headAir: { above: space(5), below: space(2) },
+    headAir: { above: space(5), below: space(2), section: space(6) },
     // An inline code chip's size (draft C5), beside the terminal's.
     chip: (() => {
       const code = list.querySelector(".helper-turn.is-assistant .helper-said :not(pre) > code");
@@ -328,11 +333,12 @@ export async function testConversationB(browser, origin, ok, { shots = process.e
         // The widest page reads larger than the terminal; the 1440 px window's does not.
         dark(2560).proseSize > dark(2560).termSize && dark(1440).proseSize === dark(1440).termSize,
       JSON.stringify(B_WIDTHS.map((width) => [width, dark(width).pageWidth, dark(width).proseSize, dark(width).readingSize, dark(width).termSize, dark(width).proseLeading, dark(width).columnWidth])));
-    ok("B: a wide page widens its column to the step its width reached — 880, 960, 1040, then at most 1120 px — and the composer and the fade under it follow; under 1000 px the column stays at 760 px (t-81786 P3-16)",
-      all.every((one) => one.measure > 0 && one.dockMax === one.measure && one.fadeMax === one.measure &&
+    ok("B: a wide page widens its column to the step its width reached — 880, 960, 1040, then at most 1120 px — and the composer follows; under 1000 px the column stays at 760 px (t-81786 P3-16). The fade is the dock's own: a step over its top edge, past its sides by its inset and down to the page's foot, and the page draws none (2026-12-06)",
+      all.every((one) => one.measure > 0 && one.dockMax === one.measure &&
+        one.fade.drawn && !one.fade.pageFade && one.fade.top === one.fadeWant.top && one.fade.left === one.fadeWant.side && one.fade.right === one.fadeWant.side && one.fade.bottom === one.fadeWant.side &&
         (one.pageWidth >= 1000 ? Math.abs(one.columnWidth - one.measure) <= 1 : one.columnWidth <= one.baseMeasure)) &&
         new Set(B_WIDTHS.map((width) => dark(width).measure)).size >= 3,
-      JSON.stringify(B_WIDTHS.map((width) => [width, dark(width).pageWidth, dark(width).measure, dark(width).columnWidth, dark(width).dockMax, dark(width).fadeMax])));
+      JSON.stringify(B_WIDTHS.map((width) => [width, dark(width).pageWidth, dark(width).measure, dark(width).columnWidth, dark(width).dockMax, dark(width).fade])));
     ok("B: the empty box's sentence stays on its one line at every width — the whole of it where it fits, its first half on a box too narrow for it, cut short rather than folded under the box",
       all.every((one) => one.say?.fits && one.say.oneLine) &&
         all.some((one) => one.say.words === one.sayShort) && dark(1440).say.words === dark(1440).sayWhole,
@@ -344,12 +350,12 @@ export async function testConversationB(browser, origin, ok, { shots = process.e
     ok("B: the answer, the person's words and a pill are drawn antialiased, as the chat apps draw them (2026-11-08, decision 3 — it replaces draft C1's platform smoothing; the terminal keeps its own)",
       all.every((one) => one.smoothing.length === 3 && one.smoothing.every((value) => value === "antialiased")),
       JSON.stringify(Object.fromEntries(Object.entries(seen).map(([key, one]) => [key, one.smoothing]))));
-    ok("B: a heading in an answer stands at the prose's own size — the terminal's on a 1440 px window — h1 and h2 at weight 700, h3 at 600, with a section's air above and a step under it; not the browser's 32 and 24 px (draft C3, t-82195)",
+    ok("B: a heading in an answer steps by size — 6, 4 and 2 px over the prose for h1, h2 and h3 — at the weight of the window's headings, a wider air over a section's two top levels and a step under each (2026-12-06, window artifact p-a51d4eba58110837; it stepped by weight alone in one size, draft C3, t-82195)",
       dark(1440).proseSize === dark(1440).termSize &&
         all.every((one) => ["h1", "h2", "h3"].every((level) => one.heads.some((head) => head.level === level)) &&
-          one.heads.every((head) => head.size === one.proseSize &&
-            head.weight === (["h1", "h2"].includes(head.level) ? "700" : "600") &&
-            head.above === one.headAir.above && head.below === one.headAir.below)),
+          one.heads.every((head) => head.size === one.proseSize + ({ h1: 6, h2: 4, h3: 2 }[head.level] ?? 0) &&
+            head.weight === "600" &&
+            [["h1", "h2"].includes(head.level) ? one.headAir.section : one.headAir.above, 0].includes(head.above) && head.below === one.headAir.below)),
       JSON.stringify(Object.fromEntries(["dark-390", "dark-1440", "light-2000"].map((key) => [key, [seen[key].proseSize, seen[key].heads, seen[key].headAir]]))));
     ok("B: a rule in an answer is one solid line in the page's divider ink with a section's air above and under it — not the browser's two-tone inset box (draft C4, t-82195)",
       all.every((one) => one.rule !== null && one.rule.top[0] === "solid" && one.rule.top[1] === one.rule.width &&

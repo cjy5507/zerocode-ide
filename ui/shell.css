@@ -1395,6 +1395,33 @@ kbd {
   margin: 0 auto;
 }
 
+/* The same steps the conversation's column takes (2026-12-06): the root's
+ * `--chat-dock-max` is 760px whatever the page's width, so on a wide page the
+ * box began at 760px and continued at 880–1120px. */
+@container newchat (min-width: 1000px) {
+  .newchat-center {
+    width: min(100% - var(--space-6), var(--reading-column-wide-1));
+  }
+}
+
+@container newchat (min-width: 1200px) {
+  .newchat-center {
+    width: min(100% - var(--space-6), var(--reading-column-wide-2));
+  }
+}
+
+@container newchat (min-width: 1400px) {
+  .newchat-center {
+    width: min(100% - var(--space-6), var(--reading-column-wide-3));
+  }
+}
+
+@container newchat (min-width: 1700px) {
+  .newchat-center {
+    width: min(100% - var(--space-6), var(--reading-column-wide-4));
+  }
+}
+
 .newchat-heading {
   margin: 0 0 var(--space-2);
   color: var(--ink-chalk);
@@ -1501,14 +1528,6 @@ kbd {
 .newchat-suggestion:focus-visible {
   background: var(--row-hover);
   color: var(--ink-chalk);
-}
-
-/* The keys the box takes, one quiet line under it. */
-.newchat-keys {
-  margin: 0;
-  color: var(--ink-mist);
-  font: var(--type-label-12);
-  text-align: center;
 }
 
 .newchat-note,
@@ -17980,18 +17999,65 @@ details.worker-command {
   margin-inline: auto;
 }
 
-/* A heading an answer writes steps by weight, not by size (t-82195 C3): the
- * prose's own size — the narrow page's step with it — h1 and h2 bold, the
- * rest semibold. With no rule of its own the conversation drew the browser's
- * 2 and 1.5 times, the largest of the chat panels read for draft C. Its air
- * is `.md-head`'s: a section above, a step under. */
+/* A heading an answer writes steps by size (2026-12-06, window artifact
+ * p-a51d4eba58110837): 6, 4 and 2px over the prose — 20, 18 and 16 on 14px
+ * prose, the steps T3 Code, Open WebUI and assistant-ui each stand on — and
+ * the prose's own size from the fourth level down, all at the weight of the
+ * window's headings. It stepped by weight alone (t-82195 C3, the browser's 2
+ * and 1.5 times having been the largest of the chat panels read then): four
+ * levels in one size, so an answer's sections read as bold sentences. The
+ * steps ride the prose's size, so a wide page's larger words and a size the
+ * person picked carry them. A section's two top levels take a wider air. */
 .is-chat-page .helper-said .md-head {
   font-size: var(--chat-prose-size);
   font-weight: 600;
+  line-height: 1.3;
+}
+
+.is-chat-page .helper-said h1.md-head {
+  font-size: calc(var(--chat-prose-size) + 6px);
+}
+
+.is-chat-page .helper-said h2.md-head {
+  font-size: calc(var(--chat-prose-size) + 4px);
+}
+
+.is-chat-page .helper-said h3.md-head {
+  font-size: calc(var(--chat-prose-size) + 2px);
 }
 
 .is-chat-page .helper-said :is(h1, h2).md-head {
-  font-weight: 700;
+  margin-top: var(--space-6);
+}
+
+.is-chat-page .helper-said .md-head:first-child {
+  margin-top: 0;
+}
+
+/* What stands inside an item or a quote (2026-12-06): the reader keeps a
+ * paragraph, a code block or a list in the item or the quote that holds it,
+ * where the scanner ended the list at the blank line before it. A step between
+ * an item's blocks, a small one between items, and nothing under the last. */
+.is-chat-page .helper-said .md-list > li:not(:first-child) {
+  margin-top: var(--space-1);
+}
+
+.is-chat-page .helper-said li > .md-para,
+.is-chat-page .helper-said .md-quote > .md-para {
+  margin: 0 0 var(--space-2);
+}
+
+.is-chat-page .helper-said li > :is(.helper-code, .md-block) {
+  margin: var(--space-2) 0;
+}
+
+.is-chat-page .helper-said .md-quote > .md-list {
+  margin: 0;
+}
+
+.is-chat-page .helper-said li > :last-child,
+.is-chat-page .helper-said .md-quote > :last-child {
+  margin-bottom: 0;
 }
 
 /* A rule an answer draws (t-82195 C4): one line in the page's divider ink
@@ -20461,7 +20527,8 @@ details[open] > .helper-cap::after {
   right: calc(var(--chat-turn-rail-w) + var(--chat-dock-inset) + var(--chat-beside-room));
   bottom: calc(var(--chat-dock-h) + var(--chat-dock-inset) + var(--space-2));
   left: var(--chat-dock-inset);
-  z-index: 3;
+  /* Over the dock's fade (2026-12-06), which rises a step over the dock's top edge. */
+  z-index: 4;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -20516,21 +20583,19 @@ details[open] > .helper-cap::after {
   height: 1.1em;
 }
 
-/* The list's last stretch fades under the dock, and only there (t-81525
- * C13): the dock's own span — its insets and its measure — and
- * `--chat-dock-fade` tall, where the extension's `messageGradient` laid
- * 150px over the panel's whole width. */
-.worker-view.is-chat-page:has(> .chat-dock)::after {
+/* The list's last stretch fades into the floor over the dock, and nothing
+ * shows under it (2026-12-06, window artifact p-a51d4eba58110837): the fade is
+ * the dock's own — a step of the floor's colour rising over its top edge, the
+ * floor itself behind it and down to the page's foot, and past its sides by its
+ * inset, where a narrow page's words begin. It was the page's (`:has()`, 48px
+ * from the foot): most of it lay behind the dock, so the words met the dock's
+ * edge unfaded and showed again in the gap under it. */
+.is-chat-page > .chat-dock::before {
   content: "";
   position: absolute;
-  right: calc(var(--chat-turn-rail-w) + var(--chat-dock-inset) + var(--chat-beside-room));
-  bottom: 0;
-  left: var(--chat-dock-inset);
-  z-index: 2;
-  max-width: var(--chat-dock-max);
-  margin: 0 auto;
-  height: var(--chat-dock-fade);
-  background: linear-gradient(to bottom, transparent 0%, var(--chat-ground) 100%);
+  inset: calc(var(--space-5) * -1) calc(var(--chat-dock-inset) * -1) calc(var(--chat-dock-inset) * -1);
+  z-index: -1;
+  background: linear-gradient(to bottom, transparent, var(--chat-ground) var(--space-5));
   pointer-events: none;
 }
 
@@ -20842,14 +20907,16 @@ details[open] > .helper-cap::after {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
-  height: var(--chat-pill-height);
+  /* 12px in 24px (2026-12-06): it was 0.85em of the row's 12px — 10.2px, under the
+   * type scale's 11px floor — in 18px. */
+  height: var(--space-5);
   padding: 0 var(--chat-pill-pad-x);
   border: 0;
   border-radius: var(--radius-pill);
   background: var(--chat-pill-bg);
   color: var(--ink-chalk);
   font-family: var(--font-ui);
-  font-size: var(--chat-pill-size);
+  font-size: var(--text-xs);
   line-height: 1;
   white-space: nowrap;
   /* The ink eases too: the agents pill turns to the failure colour when a
@@ -22209,12 +22276,10 @@ button.helper-sib:hover {
 
 /* A wide page widens its column (t-81786 P3-16): at 1000, 1200, 1400 and
  * 1700px it steps to the next `--reading-column-wide-*`, never past the last.
- * The composer's measure and the fade under it read the column again here: a
- * custom property is resolved where it is declared, so the root's
- * `--chat-dock-max` stays the root's 760px. The page's own fade (`::after`)
- * asks the page's width, as the page's children do. */
-.worker-view.is-chat-page > *,
-.worker-view.is-chat-page::after {
+ * The composer's measure reads the column again here: a custom property is
+ * resolved where it is declared, so the root's `--chat-dock-max` stays the
+ * root's 760px. */
+.worker-view.is-chat-page > * {
   --chat-dock-max: var(--reading-column);
 }
 
@@ -22240,29 +22305,25 @@ button.helper-sib:hover {
     --chat-prose-leading: var(--chat-read-leading-wide);
   }
 
-  .worker-view.is-chat-page > *,
-  .worker-view.is-chat-page::after {
+  .worker-view.is-chat-page > * {
     --reading-column: var(--reading-column-wide-1);
   }
 }
 
 @container (min-width: 1200px) {
-  .worker-view.is-chat-page > *,
-  .worker-view.is-chat-page::after {
+  .worker-view.is-chat-page > * {
     --reading-column: var(--reading-column-wide-2);
   }
 }
 
 @container (min-width: 1400px) {
-  .worker-view.is-chat-page > *,
-  .worker-view.is-chat-page::after {
+  .worker-view.is-chat-page > * {
     --reading-column: var(--reading-column-wide-3);
   }
 }
 
 @container (min-width: 1700px) {
-  .worker-view.is-chat-page > *,
-  .worker-view.is-chat-page::after {
+  .worker-view.is-chat-page > * {
     --reading-column: var(--reading-column-wide-4);
   }
 }

@@ -44,6 +44,8 @@ export const requiredRoutes = [
   "/tokens.css",
   "/vendor/cm6-LICENSE",
   "/vendor/cm6.js",
+  "/vendor/markdown-LICENSE",
+  "/vendor/markdown.js",
   "/vendor/three-LICENSE",
   "/vendor/three.js",
 ];
@@ -53,6 +55,7 @@ const forbiddenRoutes = [
   "/prototype/",
   "/tests/",
   "/vendor/build-cm6.mjs",
+  "/vendor/build-markdown.mjs",
   "/vendor/build-three.mjs",
 ];
 

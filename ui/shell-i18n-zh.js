@@ -3045,7 +3045,6 @@ registerI18nCatalog("zh", {
     "board.approve.reasonLabel": "拒绝的理由",
     "newChat.heading": "要做什么?",
     "newChat.placeholder": "说说要做的事",
-    "newChat.keys": "Enter 发送 · Shift+Enter 换行 · + 添加文件",
     "newChat.waiting": "等待你的对话",
     "newChat.suggest": "现在可以做的事",
     "newChat.offer.conflict": "解决 {{n}} 个冲突",

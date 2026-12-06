@@ -3045,7 +3045,6 @@ registerI18nCatalog("es", {
     "board.approve.reasonLabel": "Por qué lo rechazas",
     "newChat.heading": "¿Qué hacemos?",
     "newChat.placeholder": "Pide lo que quieras",
-    "newChat.keys": "Intro para enviar · Mayús+Intro para otra línea · + para adjuntar archivos",
     "newChat.waiting": "Te están esperando",
     "newChat.suggest": "Lo que puedes hacer ahora",
     "newChat.offer.conflict": "Resolver {{n}} conflictos",

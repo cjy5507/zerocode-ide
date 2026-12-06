@@ -18404,9 +18404,6 @@ function buildNewChatView() {
   suggest.dataset.i18nAria = "newChat.suggest";
   suggest.setAttribute("aria-label", t("newChat.suggest", "지금 할 수 있는 일"));
   suggest.hidden = true;
-  // The keys the box takes, said beside it where the placeholder said one of them.
-  const keys = newChatNode("p", "newchat-keys", t("newChat.keys", "Enter 보내기 · Shift+Enter 줄바꿈 · + 파일 첨부"));
-  keys.dataset.i18n = "newChat.keys";
   const note = newChatNode("p", "newchat-note");
   note.hidden = true;
   const refusal = newChatNode("p", "newchat-refusal");
@@ -18416,7 +18413,7 @@ function buildNewChatView() {
   const recentHead = newChatNode("h2", "newchat-recent-head", t("newChat.recent", "이어서 하기"));
   recentHead.dataset.i18n = "newChat.recent";
   recent.append(recentHead, newChatNode("div", "newchat-recent-rows"));
-  center.append(heading, form, under, suggest, keys, note, refusal, recent);
+  center.append(heading, form, under, suggest, note, refusal, recent);
   root.append(center);
   return root;
 }
