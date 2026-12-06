@@ -515,17 +515,6 @@
    * depth and blur, not the palette; opaque mode and glass mode now read as
    * the same material. */
   --glass-veil: rgb(10 10 10 / 94%);
-  /* THE FLOATING SURFACE, at Orca's own recipe rather than near it.
-   *
-   * `DialogContent` is `bg-[rgba(23,23,23,0.96)] backdrop-blur-2xl`
-   * (`dialog-BT-jXU9a.js:45`), and Popover, DropdownMenu, ContextMenu and
-   * Command all repeat it. Two things were off by a step each: the veil was
-   * 38/88% — a LIGHTER panel at LOWER opacity, so a dialog read as a grey
-   * card rather than as the card surface with a thickness — and the blur was
-   * 22px where `backdrop-blur-2xl` is **40**. Under 40px the room behind the
-   * glass stops being legible shapes and becomes colour, which is the whole
-   * difference between a translucent panel and a frosted one. */
-  --glass-veil-raised: rgb(10 10 10 / 97%);
   /* No `saturate()`. It was doing real work under a 22px blur, and it is the
    * one part of this material Orca does not have — the utility is not in the
    * bundle at all. At 40px there is little chroma left to rescue, and keeping
@@ -2919,7 +2908,6 @@
   --chat-dot-halo: 3px;
   --chat-gutter: 30px;
   --chat-row-pad: 8px;
-  --chat-rail-x: 12px;
   --chat-rail-dot-x: 9px;
   --chat-rail-dot-y: 7px;
   /* Round, as T3 Code's and the Claude app's send are (2026-11-08); the
@@ -3004,7 +2992,6 @@
    * is (`stickyHeader`); the row no longer sticks (t-81786 P3-17), so the
    * names say whose row it is. */
   --chat-person-pad-top: 14px;
-  --chat-person-pad-bottom: 12px;
   --chat-status-h: 1.85em;
   --chat-status-in: 300ms;
   /* A step is one line (t-15682): a 30px row whose state dot stands centred in
@@ -3078,7 +3065,6 @@
   --chat-step-size: max(var(--text-xs), calc(var(--chat-prose-size) - 1px));
   --chat-step-size-narrow: max(var(--text-xs), calc(var(--chat-read-size-narrow) - 1px));
   --chat-copy-size: 20px;
-  --chat-copy-pad: 2px;
   --chat-composer-pad-y: 10px;
   --chat-composer-pad-x: 14px;
   --chat-composer-max-h: 200px;
@@ -3090,13 +3076,6 @@
   --chat-radius-small: 4px;
   --chat-font-ui: var(--font-ui-choice, -apple-system), -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui,
     "Apple SD Gothic Neo", sans-serif;
-
-  /* A tool turn is two rows — what was called, and what it answered — and
-   * they belong to each other, so the gap between them is tighter than the
-   * gap between turns. It was written as a bare `2px` in the rule, which is
-   * the one thing `the_helper_page_speaks_from_its_catalogs_and_paints_from
-   * _its_tokens` exists to catch, and it had been red on `main` for it. */
-  --chat-tool-gap: 2px;
 
   /* What a row folds (t-6323 A1), read off the extension's webview
    * (2.1.280): a tool body's row stops at 60px and its last 10px fade out
@@ -3330,9 +3309,6 @@
    * and the translucent panel are the same colour — turning the blur off
    * changes the depth, never the palette. */
   --glass-veil: rgb(255 255 255 / 62%);
-  /* Orca's `bg-background/96` — the light half of the same declaration whose
-   * dark half is `rgba(23,23,23,0.96)`. */
-  --glass-veil-raised: rgb(255 255 255 / 96%);
   --glass-blur: blur(40px);
   /* `border-black/14`. Ink rather than white here for the obvious reason: on
    * a white floor the boundary of a floating surface can only be drawn by

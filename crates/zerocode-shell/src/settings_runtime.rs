@@ -3601,6 +3601,13 @@ pub(super) fn validate_theme(code: &str) -> Result<(), String> {
         .ok_or_else(|| format!("{code}는 이 창이 아는 테마가 아닙니다"))
 }
 
+pub(super) fn validate_shortcut_row(name: &str) -> Result<(), String> {
+    SHORTCUTS
+        .contains(&name)
+        .then_some(())
+        .ok_or_else(|| format!("{name}는 이 창에 있는 줄이 아닙니다"))
+}
+
 pub(super) fn validate_default_agent(
     preference: zerocode_core::DefaultAgentPreference,
 ) -> Result<zerocode_core::DefaultAgentPreference, String> {
