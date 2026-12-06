@@ -803,7 +803,7 @@ suite("board-schedule-week", ({ browser, origin, ok }) => testBoardScheduleWeek(
 suite("autonomy-board", ({ browser, origin, ok }) => testAutonomyBoard(browser, origin, ok));
 suite("connected-workbench", ({ browser, origin, ok }) => testConnectedWorkbench(browser, origin, ok));
 suite("workbench-responsive", ({ browser, origin, ok }) => testWorkbenchResponsive(browser, origin, ok));
-// The title bar's tab strip under sixty tabs at four widths (t-17078).
+// The primary pane's tab strip under sixty tabs at four widths (t-17078).
 suite("tabstrip-overflow", ({ browser, origin, ok }) => testTabstripOverflow(browser, origin, ok));
 suite("csv-find", ({ browser, origin, ok }) => testCsvFind(browser, origin, ok));
 suite("narrow-window", async ({ browser, origin, ok }) => { await testNarrowWindow(browser, origin, ok); });
@@ -29646,9 +29646,7 @@ const stageTree = await page.evaluate(async () => {
   const splitEl = document.querySelector("#stage > .stage-split");
   seen.split = splitEl?.className ?? "";
   seen.groupsAfterSplit = [...document.querySelectorAll("#stage .pane")].length;
-  // The first group's strip may be the titlebar's (group 0, Orca 1-b-3);
-  // the group the split grew carries its own, inside its pane.
-  seen.homeHoldsA = groupOf(stageGroups()[0]).strip.querySelector('.tab[data-tab="doc-a"]') !== null;
+  seen.homeHoldsA = home().querySelector(':scope > .tabstrip .tab[data-tab="doc-a"]') !== null;
   seen.grownHoldsB =
     [...splitEl.querySelectorAll('.pane .tab[data-tab="doc-b"]')].length === 1;
   // 2. Drag A to the BOTTOM edge of B's group: the tree deepens — a vertical
@@ -42898,6 +42896,7 @@ const booted = await popoutPage.evaluate(() => {
     tabs: document.querySelectorAll("#tabstrip .tab").length,
     // The chrome is folded, including the button that would open this window.
     titlebar: hidden(".titlebar"),
+    tabstrip: hidden("#tabstrip"),
     threads: hidden(".threads"),
     files: hidden(".files"),
     statusbar: hidden(".statusbar"),
@@ -42916,6 +42915,7 @@ ok(
     booted.badge === 0 &&
     booted.tabs === 0 &&
     booted.titlebar &&
+    booted.tabstrip &&
     booted.threads &&
     booted.files &&
     booted.statusbar &&
@@ -43104,8 +43104,7 @@ const titleDrag = await page.evaluate(async () => {
   // Two presses inside the interval — a real double-click — maximizes.
   press(1);
   const third = calls();
-  // A control inside that same drag surface keeps the gesture. The tab-strip
-  // plus is the live regression: if its mousedown reaches start_dragging, the
+  // The plus in the pane keeps the gesture. If its mousedown reaches start_dragging, the
   // OS consumes mouseup and neither its click nor the terminal row can run.
   const add = document.querySelector(".tab-new");
   const beforeControl = calls().length;

@@ -95,7 +95,7 @@ export async function testYourTurn(browser, origin, ok) {
       seen.chevron = Boolean(chevron) && getComputedStyle(chevron).display !== "none" && chevron.getBoundingClientRect().width > 0;
       // A shape beside the colour: a ring at nothing, a filled dot when something waits.
       seen.dotFilled = getComputedStyle(node.querySelector(".your-turn-dot")).backgroundColor !== "rgba(0, 0, 0, 0)";
-      seen.leftOfTabs = node.getBoundingClientRect().right <= document.getElementById("tabstrip").getBoundingClientRect().left + 1;
+      seen.aboveTabs = node.getBoundingClientRect().bottom <= document.getElementById("tabstrip").getBoundingClientRect().top + 1;
       seen.listBuilt = (window.__list()?.childElementCount ?? 0);
       return seen;
     });
@@ -103,7 +103,7 @@ export async function testYourTurn(browser, origin, ok) {
       "the chip reads the attention column: absent at nothing, a filled you-blue pill with white words, the count and a chevron when three wait",
       chip.exists && chip.idleHidden && !chip.idleLive && chip.liveShown &&
         chip.live && chip.liveText.endsWith("3") && chip.liveColor === chip.onSolid && chip.liveGround === chip.solid &&
-        chip.chevron && chip.dotFilled && chip.leftOfTabs && chip.listBuilt === 0,
+        chip.chevron && chip.dotFilled && chip.aboveTabs && chip.listBuilt === 0,
       JSON.stringify(chip),
     );
 

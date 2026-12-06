@@ -391,8 +391,15 @@ async function readLines(page, clip, cell, spans, ink = null) {
  * (column 6) — each the underline alone — with the size of a device pixel. */
 async function readUnderlines(page) {
   const seen = [];
+  const priorViewport = page.viewportSize();
+  let resizedForLargeFont = false;
   try {
     for (const size of UNDERLINE_SIZES) {
+      if (size !== null && size >= 24 && priorViewport && priorViewport.height < 920) {
+        await page.setViewportSize({ width: priorViewport.width, height: 920 });
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+        resizedForLargeFont = true;
+      }
       const at = await page.evaluate(async ({ WIDE_RIG, size, UNDERLINE_ROWS }) => {
         const rig = window[WIDE_RIG];
         const root = document.documentElement;
@@ -425,6 +432,10 @@ async function readUnderlines(page) {
       else document.documentElement.style.removeProperty("--term-font-size");
       await rig.settle();
     }, WIDE_RIG);
+    if (resizedForLargeFont && priorViewport) {
+      await page.setViewportSize(priorViewport);
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    }
   }
   return seen;
 }

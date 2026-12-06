@@ -8406,7 +8406,7 @@ fn putting_a_shortcut_row_away_leaves_a_way_back() {
     // And a name this window cannot draw is refused before it is written,
     // or a hand-edited file could hide a row no switch names.
     assert!(
-        !SHORTCUTS.contains(&"nope"),
+        validate_shortcut_row("nope").is_err(),
         "the backend stores a row name this window never draws"
     );
 }
@@ -22687,7 +22687,6 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         "dot-halo",
         "gutter",
         "preview-mark",
-        "tool-gap",
         // The extension's page geometry (2.1.278), one value each.
         "dock-inset",
         "dock-max",
