@@ -910,6 +910,9 @@ struct Ui {
     /// overview and the reporter's background-task list read through.
     /// Rebound with `session_id` at `/new` and `/resume`.
     registry: std::sync::Arc<tools::AgentRegistry>,
+    /// The session's `run_in_background` shells still running — the idle
+    /// footer and the turn's end read it (t-158340). Rebound with `registry`.
+    background_shells: runtime::task_registry::LiveBackgroundProcessCount,
     /// `/status`가 턴 중에도 세션 borrow 없이 읽는 지속 목표 두 행.
     goal: String,
     autonomous: String,
@@ -3865,6 +3868,11 @@ impl Ui {
             } else {
                 0
             },
+            running_shells: if self.status.is_none() {
+                self.background_shells.load()
+            } else {
+                0
+            },
         }
     }
 
@@ -6708,6 +6716,7 @@ impl App {
                 transcript_source: Some(session.handle.path.clone()),
                 session_opening: None,
                 registry: session.registry(),
+                background_shells: session.background_shells(),
                 goal: status.goal,
                 autonomous: status.autonomous,
                 loops: status.loops,
@@ -6798,6 +6807,12 @@ impl App {
                 self.ui.draw();
             }
             self.ui.show_runtime_notices();
+            // A shell the last turn left running that ended since, with no
+            // turn after it to say so: the window holds that turn's end for
+            // it (t-158340). The pulse wakes this loop a beat after it ends.
+            if let Some(channel) = crate::ide::events::channel() {
+                channel.shells_left(self.ui.background_shells.load());
+            }
             let next_wakeup = self.session().next_autonomy_wakeup();
             tokio::select! {
                 biased;
@@ -8010,6 +8025,7 @@ impl App {
                 self.ui.mention_rerank.move_to(&self.ui.session_cwd);
                 self.ui.session_id = self.session().handle.id.clone();
                 self.ui.registry = self.session().registry();
+                self.ui.background_shells = self.session().background_shells();
                 // A new chat is an empty conversation: its page, when the look
                 // has one, and the session it leaves says its last word first.
                 let start_page = super::style::current().start_page;
@@ -8202,6 +8218,7 @@ impl App {
                 self.ui.mention_rerank.move_to(&self.ui.session_cwd);
                 self.ui.session_id = self.session().handle.id.clone();
                 self.ui.registry = self.session().registry();
+                self.ui.background_shells = self.session().background_shells();
                 self.session_card();
                 self.replay_history();
                 // 옛 세션의 요약은 **재생 뒤**에 선다 — codex
@@ -8679,6 +8696,18 @@ impl App {
         ui.status = None;
         ui.active_effort = None;
         ui.publish_working_activity(turn_scaffold.ide);
+        // What the turn leaves running, said on its end frame and its `Stop`:
+        // a pane whose shell or helper still works is not at rest (t-158340).
+        // The helpers are a scan of the session's folder, so only a turn
+        // somebody listens to pays for it. A turn that failed or was cut
+        // short leaves no shell to wait on: it ended for the person.
+        let shells = crate::session::turn_scaffold::shells_to_wait_on(cancelled, outcome.is_err(), ui.background_shells.load());
+        let helpers = if ui.reporter.is_some() || turn_scaffold.ide.is_some() {
+            crate::session::subagent_progress::background_tasks_for_session(&ui.registry, &session_id)
+        } else {
+            Vec::new()
+        };
+        turn_scaffold.leaves_running(shells, helpers.len());
         turn_scaffold.finish(&outcome);
         // Keep the watcher's last owned snapshot for an Alt+A viewer that is
         // still open as the foreground turn ends. The next explicit open does
@@ -8748,15 +8777,7 @@ impl App {
         ui.footer_location = session_location(&ui.session_cwd, &ui.cwd);
         if let Some(reporter) = ui.reporter.as_ref() {
             reporter
-                .stop(
-                    &last_assistant,
-                    &session_id,
-                    &transcript,
-                    &crate::session::subagent_progress::background_tasks_for_session(
-                        &ui.registry,
-                        &session_id,
-                    ),
-                )
+                .stop(&last_assistant, &session_id, &transcript, &helpers, shells)
                 .await;
         }
         if exit_after || lost_session {
@@ -9282,6 +9303,7 @@ fn test_ui() -> Ui {
         transcript_source: None,
         session_opening: None,
         registry: tools::AgentRegistry::at_root_for_tests("session-test", std::path::Path::new("/tmp")),
+        background_shells: runtime::task_registry::LiveBackgroundProcessCount::default(),
         goal: String::new(),
         autonomous: String::new(),
         loops: String::new(),
