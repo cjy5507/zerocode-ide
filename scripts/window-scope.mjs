@@ -64,6 +64,7 @@ export const BROWSER = Object.freeze([
  * stopped loading it would have the window calling something that is not there. */
 export const VENDORED = Object.freeze({
   "vendor/cm6.js": ["CM6"],
+  "vendor/markdown.js": ["MDIT"],
   "vendor/three.js": ["THREE"],
 });
 

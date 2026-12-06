@@ -568,16 +568,14 @@ export async function testNewChatStart(browser, origin, ok) {
 
     const words = await page.evaluate(() => {
       const view = window.__NEW_CHAT_VIEW__();
-      const keys = view.querySelector(".newchat-keys");
       const suggest = view.querySelector(".newchat-suggest");
       return {
-        placeholder: view.querySelector(".newchat-box").placeholder, keys: keys.textContent, keysShown: keys.getClientRects().length > 0,
-        keysAfterUnder: view.querySelector(".newchat-under").compareDocumentPosition(keys) === Node.DOCUMENT_POSITION_FOLLOWING,
+        placeholder: view.querySelector(".newchat-box").placeholder, keys: view.querySelector(".newchat-keys") !== null,
         suggestHidden: suggest.hidden, suggestRoom: suggest.getClientRects().length, suggestName: suggest.getAttribute("aria-label"),
       };
     });
-    ok("start: the box asks in three words and the keys it takes stand on a line under it — only the ones it takes",
-      words.placeholder === "무엇이든 시키세요" && words.keys === "Enter 보내기 · Shift+Enter 줄바꿈 · + 파일 첨부" && words.keysShown && words.keysAfterUnder,
+    ok("start: the box asks in three words and no line of keys stands under it — the conversation's own box has none (2026-12-06, window artifact p-a51d4eba58110837; the line of 2026-11-10 is gone)",
+      words.placeholder === "무엇이든 시키세요" && !words.keys,
       JSON.stringify(words));
     ok("start: with nothing known of the checkout no offer stands, and its row takes no room",
       words.suggestHidden && words.suggestRoom === 0 && words.suggestName === "지금 할 수 있는 일", JSON.stringify(words));
@@ -662,15 +660,11 @@ export async function testNewChatStart(browser, origin, ok) {
           return [...view.querySelectorAll(".newchat-suggestion")].every((pill) => pill.getBoundingClientRect().right <= column.right + 1) &&
             row.height <= 2 * 28 + 8 + 1;
         }),
-        keys: await page.evaluate(() => {
-          const keys = window.__NEW_CHAT_VIEW__().querySelector(".newchat-keys");
-          return keys.getBoundingClientRect().height <= parseFloat(getComputedStyle(keys).lineHeight) + 1;
-        }),
         sideways: await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth),
       };
     }
-    ok("start: at 1024, 1440 and 2560 the chip line, the line under the box and the keys each stay on one line; four offers are one line from 1440 up and two inside the column at 1024; the page does not move sideways",
-      Object.values(lines).every((one) => one.tools && one.under && one.keys && one.offersInside && one.sideways <= 0) &&
+    ok("start: at 1024, 1440 and 2560 the chip line and the line under the box each stay on one line; four offers are one line from 1440 up and two inside the column at 1024; the page does not move sideways",
+      Object.values(lines).every((one) => one.tools && one.under && one.offersInside && one.sideways <= 0) &&
         lines[1440].offers && lines[2560].offers && !lines[1024].offers,
       JSON.stringify(lines));
     ok("start: no page errors", faults.length === 0, faults.join("\n"));

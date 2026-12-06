@@ -52,6 +52,7 @@ import { testArtifactTasks } from "./artifact-tasks.mjs";
 import { testArtifactReopen } from "./artifact-reopen.mjs";
 import { testArtifactDiagrams } from "./artifact-diagrams.mjs";
 import { testMarkdownDiagrams } from "./markdown-diagrams.mjs";
+import { testMarkdownReader } from "./markdown-reader.mjs";
 import { testArtifactStage2 } from "./artifact-stage2.mjs";
 import { testArtifactFlow } from "./artifact-flow.mjs";
 import { testArtifactGeist } from "./artifact-geist.mjs";
@@ -764,6 +765,7 @@ suite("artifact-diagrams", ({ browser, origin, ok }) => testArtifactDiagrams(bro
 // The seven other Markdown views draw their ```mermaid fences too (t-58437): layouts asked two at a
 // time, once a source, the fences on screen first, and a layout already made drawn as the words are.
 suite("markdown-diagrams", ({ browser, origin, ok }) => testMarkdownDiagrams(browser, origin, ok));
+suite("markdown-reader", ({ browser, origin, ok }) => testMarkdownReader(browser, origin, ok));
 suite("artifact-stage2", ({ browser, origin, ok }) => testArtifactStage2(browser, origin, ok));
 // The tab's first view: the flow of the project in view (t-68458, draft p-4958d4720ba9e103 v3).
 suite("artifact-flow", ({ browser, origin, ok }) => testArtifactFlow(browser, origin, ok));

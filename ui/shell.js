@@ -17021,7 +17021,10 @@ function updateHelperStatus(line, run) {
  * and would walk a drawing's labels too. */
 function paintHelperProse(host, text, base, { colour = true, clip = true } = {}) {
   const previous = mdWhere;
+  const marked = mdLineMarks;
   mdWhere = { base, page: null };
+  // An answer's blocks carry no source lines: nothing in a conversation reads them (`mdLineMarks`).
+  mdLineMarks = false;
   try {
     paintMarkdown(host, text);
     // A settled answer's chips ask the disk whether they name a file; the
@@ -17043,6 +17046,7 @@ function paintHelperProse(host, text, base, { colour = true, clip = true } = {})
     host.replaceChildren(para);
   } finally {
     mdWhere = previous;
+    mdLineMarks = marked;
   }
   if (colour) colourCodeIn(host);
 }
@@ -18569,23 +18573,34 @@ function syncStreamingTurns(list, run) {
   for (const stale of rows) if (!claimed.has(stale)) removeStreamingRow(stale, run);
 }
 
-/* Where the settled part of a streaming answer ends: after the last blank
- * line before `upTo` that is not inside a fence, and never inside the line
- * still being written. What lies before it is painted as markdown once and
- * left alone; the rest is the block being written. */
+/* Where the settled part of a streaming answer ends, and never inside the line
+ * still being written. The scanner's cut was "the last blank line outside a
+ * fence", which is why its lists ended at every blank line: under CommonMark a
+ * blank line does not end a list, an item, or a run of indented code. So the
+ * cut is the start of the last top-level block the reader finds — every block
+ * before it is closed for good and drawn once (Streamdown splits the same way,
+ * with a lexer) — and that last block too once a blank line follows it, unless
+ * it is one of the kinds a blank line leaves open. Only whole lines are read:
+ * a line still being written can look like the start of a block it is not.
+ *
+ * `text` is the words not yet settled, which begin at a block's start, so a
+ * frame reads those alone and never the whole answer (the scanner's cut split
+ * every line the answer held, each frame). */
+const MD_OPEN_ACROSS_BLANK = new Set(["bullet_list_open", "ordered_list_open", "code_block"]);
+
 function settledCut(text, upTo) {
-  const lines = text.slice(0, upTo).split("\n");
-  let cut = 0;
-  let fence = null;
-  let offset = 0;
-  for (let at = 0; at < lines.length - 1; at += 1) {
-    const line = lines[at];
-    const mark = fenceOf(line);
-    if (mark !== null) fence = fence === null ? mark : fence === mark ? null : fence;
-    offset += line.length + 1;
-    if (fence === null && line.trim() === "") cut = offset;
+  const written = text.lastIndexOf("\n", upTo - 1) + 1;
+  if (written === 0) return 0;
+  const whole = text.slice(0, written);
+  let last = null;
+  for (const token of markdownTokens(whole)) {
+    if (token.level === 0 && token.map !== null && token.nesting !== -1) last = token;
   }
-  return cut;
+  if (last === null) return 0;
+  if (/\n[ \t]*\n$/.test(whole) && !MD_OPEN_ACROSS_BLANK.has(last.type)) return written;
+  let offset = 0;
+  for (let line = 0; line < last.map[0]; line += 1) offset = whole.indexOf("\n", offset) + 1;
+  return offset;
 }
 
 /* Paint what the agent has said so far into its streaming row, coalesced to
@@ -18623,7 +18638,8 @@ function paintLiveAnswerNow(row, text, run) {
   }
   const list = row.closest(".helper-turns");
   const follow = chatFollows(list);
-  const cut = settledCut(text, text.length);
+  // The words not yet settled begin at a block's start: the cut is asked of those alone.
+  const cut = row.__settledEnd + settledCut(text.slice(row.__settledEnd), text.length - row.__settledEnd);
   if (cut > row.__settledEnd) {
     const closed = document.createDocumentFragment();
     // The answer being written is read as it comes: none of its code folds.

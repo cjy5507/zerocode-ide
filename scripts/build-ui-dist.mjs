@@ -82,6 +82,8 @@ const FILES = Object.freeze([
   "tokens.css",
   "vendor/cm6-LICENSE",
   "vendor/cm6.js",
+  "vendor/markdown-LICENSE",
+  "vendor/markdown.js",
   "vendor/three-LICENSE",
   "vendor/three.js",
 ]);

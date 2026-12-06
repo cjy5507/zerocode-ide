@@ -14728,8 +14728,8 @@ mod tests {
     fn the_markdown_preview_never_parses_what_it_is_shown() {
         let window = window_source();
         for name in [
-            "function paintInline(into, text) {",
-            "function paintMarkdown(body, text) {",
+            "function paintInlineTokens(into, tokens) {",
+            "function paintMarkdownTokens(body, tokens, from = 0, to = tokens.length) {",
             "function paintTable(body, text, tabbed) {",
         ] {
             let body = block_after(window, name);
