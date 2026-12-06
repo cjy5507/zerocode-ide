@@ -63,16 +63,38 @@ const BROUGHT = {
 
 const isTool = (name) => name === "esbuild" || name.startsWith("@esbuild/");
 
-/* The entry: one parser, built the first time a word is read, and the one
- * function the window calls. `html: true` only so a tag arrives as a token of
- * its own; the painter decides what a tag may be and draws the rest as text. */
+/* The entry: two readers, each built the first time it is asked — the full one
+ * for painting (`parse`), and a block-only one (`parseBlocks`, inline rules
+ * off) for `settledCut` while an answer streams, where only top-level block
+ * boundaries are read. `html: true` only so a tag arrives as a token of its
+ * own; the painter decides what a tag may be and draws the rest as text. */
 const ENTRY = String.raw`
 import MarkdownIt from "markdown-it"
 import cjkFriendly from "markdown-it-cjk-friendly"
 let reader = null
-const read = () => new MarkdownIt({ html: true, linkify: false, typographer: false, breaks: false }).use(cjkFriendly).disable("lheading")
-window.MDIT = { parse: (text) => (reader ??= read()).parse(text, {}) }
+let blocks = null
+const make = () => new MarkdownIt({ html: true, linkify: false, typographer: false, breaks: false }).disable("lheading")
+const read = () => {
+  const one = make().use(cjkFriendly)
+  one.core.ruler.disable(["linkify", "replacements", "smartquotes"])
+  return one
+}
+const readBlocks = () => {
+  const one = make()
+  one.core.ruler.disable(["inline", "linkify", "replacements", "smartquotes", "text_join"])
+  return one
+}
+window.MDIT = {
+  parse: (text) => (reader ??= read()).parse(text, {}),
+  parseBlocks: (text) => (blocks ??= readBlocks()).parse(text, {}),
+}
 `;
+
+/* `linkify: false` is fixed above — the window links bare paths and URLs in its
+ * own pass (`appendHelperProseText`) so they open through `mdLink` rather than
+ * `<a href>`. Aliasing `linkify-it` to an empty stub drops 11 KB of unused TLD
+ * tables and skips compiling them when the reader first wakes. */
+const NO_LINKIFY = "export class LinkifyIt {}\n";
 
 const run = (command, args, cwd) => {
   const done = spawnSync(command, args, { cwd, stdio: "inherit" });
@@ -89,6 +111,7 @@ writeFileSync(
   `${JSON.stringify({ name: "zerocode-markdown-build", private: true, type: "module", dependencies: DEPS, overrides: BROUGHT }, null, 2)}\n`,
 );
 writeFileSync(join(WORK, "entry.mjs"), ENTRY);
+writeFileSync(join(WORK, "no-linkify.mjs"), NO_LINKIFY);
 
 console.log(`installing into ${WORK} …`);
 run("npm", ["install", "--no-audit", "--no-fund", "--silent"], WORK);
@@ -116,7 +139,7 @@ if (missing.length) {
 console.log("bundling …");
 run(
   join(WORK, "node_modules", ".bin", "esbuild"),
-  ["entry.mjs", "--bundle", "--format=iife", "--minify", "--legal-comments=none", "--target=safari15", "--metafile=meta.json", `--outfile=${OUT}`],
+  ["entry.mjs", "--bundle", "--alias:linkify-it=./no-linkify.mjs", "--format=iife", "--minify", "--legal-comments=none", "--target=safari15", "--metafile=meta.json", `--outfile=${OUT}`],
   WORK,
 );
 

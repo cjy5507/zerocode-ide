@@ -262,7 +262,7 @@
  {
   "suite": "markdown-reader",
   "ms": 900,
-  "checks": 5
+  "checks": 6
  },
  {
   "suite": "artifact-stage2",

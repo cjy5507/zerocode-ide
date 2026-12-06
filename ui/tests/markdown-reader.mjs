@@ -126,6 +126,23 @@ export async function testMarkdownReader(browser, origin, ok) {
     });
     ok("reader: a tag a model wrote stands as the characters it is — none is built, nothing runs — but for a line break and the three that carry no behaviour",
       tags.built === 0 && tags.said && tags.inert === 2 && !tags.ran, JSON.stringify(tags));
+    const richLink = await page.evaluate(() => {
+      const run = document.querySelector(".pane-chat .helper-turns").__run;
+      const host = document.createElement("div");
+      paintHelperProse(host, "자세한 코드는 [`src/session.rs` **고침**](src/session.rs:42) 과 [](./target.md) 에 있습니다.", helperBase(run), { colour: false });
+      const links = [...host.querySelectorAll(".md-link")];
+      return {
+        count: links.length,
+        text: links[0]?.textContent ?? "",
+        shape: window.__SHAPE_OF__(host),
+        nestedLinks: links[0]?.querySelectorAll(".md-link, .helper-link").length ?? -1,
+        emptyFallback: links[1]?.textContent ?? "",
+      };
+    });
+    ok("reader: inline code and emphasis inside a link's label keep their marks without opening a link inside a link, and an empty label shows its target",
+      richLink.count === 2 && richLink.text === "src/session.rs 고침" && richLink.nestedLinks === 0 && richLink.emptyFallback === "./target.md"
+        && richLink.shape === "<p>자세한 코드는 <a><code>src/session.rs</code><strong>고침</strong></a> 과 <a>./target.md</a> 에 있습니다.</p>",
+      JSON.stringify(richLink));
     const stream = await page.evaluate((text) => {
       const list = document.querySelector(".pane-chat .helper-turns");
       const run = list.__run;

@@ -3674,9 +3674,25 @@ function markMarkdownReviewTarget(node, startLine, endLine = startLine) {
  * Held here, as `mdWhere` is, because painting is synchronous. */
 let mdLineMarks = true;
 
+/* An answer's single-pass state (`paintHelperProse`): collects code fences,
+ * tables, file-chip candidates and mermaid presence while nodes are built, and
+ * turns bare paths and URLs into doors directly so no second DOM walk or
+ * `querySelectorAll` sweep is needed. `null` outside conversation prose. */
+let mdProse = null;
+
 /* The words' tokens, as the vendored reader answers them. */
 function markdownTokens(text) {
   return window.MDIT.parse(text);
+}
+
+/* Top-level block tokens alone (inline rules skipped), for `settledCut`. */
+function markdownBlockTokens(text) {
+  return window.MDIT.parseBlocks(text);
+}
+
+function mdAppendText(into, text) {
+  if (mdProse !== null) appendHelperProseText(into, text);
+  else into.appendChild(document.createTextNode(text));
 }
 
 function paintMarkdown(body, text) {
@@ -3748,10 +3764,13 @@ function paintMarkdownTokens(body, tokens, from = 0, to = tokens.length) {
         here = mdStand(here, "blockquote", "md-quote", token);
         open.push(here);
         break;
-      case "table_open":
-        here = mdStand(here, "table", "md-table", token);
+      case "table_open": {
+        const table = mdStand(here, "table", "md-table", token);
+        if (mdProse !== null) mdProse.tables.push(table);
+        here = table;
         open.push(here);
         break;
+      }
       case "tr_open":
         here = here.appendChild(document.createElement("tr"));
         open.push(here);
@@ -3783,15 +3802,23 @@ function paintMarkdownTokens(body, tokens, from = 0, to = tokens.length) {
         if (said) block.dataset.language = said;
         const code = token.content;
         block.textContent = code.endsWith("\n") ? code.slice(0, -1) : code;
+        if (mdProse !== null) {
+          mdProse.fences.push(block);
+          if (said === "mermaid") mdProse.mermaid = true;
+        }
         break;
       }
       case "hr":
         mdStand(here, "hr", "", token);
         break;
-      case "html_block":
+      case "html_block": {
         // A model's markup is words, not a document: it stands as the text it is.
-        mdStand(here, "p", "md-para", token).textContent = token.content.trimEnd();
+        const para = mdStand(here, "p", "md-para", token);
+        const raw = token.content.trimEnd();
+        if (mdProse !== null) appendHelperProseText(para, raw);
+        else para.textContent = raw;
         break;
+      }
       default:
         if (token.nesting === -1) {
           open.pop();
@@ -3827,13 +3854,14 @@ function paintInlineTokens(into, tokens) {
     const token = tokens[at];
     switch (token.type) {
       case "text":
-        here.appendChild(document.createTextNode(token.content));
+        mdAppendText(here, token.content);
         break;
       case "code_inline": {
         const node = document.createElement("code");
         node.className = "md-code";
         node.textContent = token.content;
         here.appendChild(node);
+        if (mdProse !== null && mdProse.chips !== null && helperChipPath(token.content)) mdProse.chips.push(node);
         break;
       }
       case "softbreak":
@@ -3855,17 +3883,36 @@ function paintInlineTokens(into, tokens) {
         here = open[open.length - 1];
         break;
       case "link_open": {
-        // The window's link is a door with its own words (`mdLink`): the label is read as text.
+        // The window's link is a door (`mdLink`); inline emphasis or code inside
+        // its label keeps its marks without ever opening a link inside a link.
         let label = "";
+        let formatted = false;
         let end = at + 1;
         for (let depth = 1; end < tokens.length; end += 1) {
           const inner = tokens[end];
           if (inner.type === "link_open") depth += 1;
           else if (inner.type === "link_close" && (depth -= 1) === 0) break;
           else if (inner.type === "softbreak") label += " ";
-          else if (inner.type === "text" || inner.type === "code_inline") label += inner.content;
+          else if (inner.type === "text") label += inner.content;
+          else if (inner.type === "code_inline") {
+            label += inner.content;
+            formatted = true;
+          } else if (inner.type === "strong_open" || inner.type === "em_open" || inner.type === "s_open" || inner.type === "hardbreak") {
+            formatted = true;
+          }
         }
-        here.appendChild(mdLink(label, token.attrGet("href") ?? ""));
+        const link = mdLink(label, token.attrGet("href") ?? "");
+        if (formatted && label !== "") {
+          const outerProse = mdProse;
+          mdProse = null;
+          try {
+            link.textContent = "";
+            paintInlineTokens(link, tokens.slice(at + 1, end));
+          } finally {
+            mdProse = outerProse;
+          }
+        }
+        here.appendChild(link);
         at = end;
         break;
       }
@@ -3885,12 +3932,12 @@ function paintInlineTokens(into, tokens) {
           open.pop();
           here = open[open.length - 1];
         } else {
-          here.appendChild(document.createTextNode(token.content));
+          mdAppendText(here, token.content);
         }
         break;
       }
       default:
-        if (token.content) here.appendChild(document.createTextNode(token.content));
+        if (token.content) mdAppendText(here, token.content);
     }
   }
 }
@@ -11266,7 +11313,14 @@ async function paintArtifactPreview(view, row) {
  * 프레임에 놓아 버려서, 그릇에서 고르면 첫 블록들 뒤의 그림이 영영 코드로 남았다. */
 function layArtifactBody(view, md, text) {
   const holder = document.createElement("div");
-  paintMarkdown(holder, text);
+  const marked = mdLineMarks;
+  // The artifact reader takes no source-line review notes (`mdLineMarks`).
+  mdLineMarks = false;
+  try {
+    paintMarkdown(holder, text);
+  } finally {
+    mdLineMarks = marked;
+  }
   splitArtifactCodePaths(holder);
   const tuning = artifactTuning(view);
   const landing = {};

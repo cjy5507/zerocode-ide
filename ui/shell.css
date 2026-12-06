@@ -17700,7 +17700,7 @@ details.worker-command {
  * paragraph, a code block or a list in the item or the quote that holds it,
  * where the scanner ended the list at the blank line before it. A step between
  * an item's blocks, a small one between items, and nothing under the last. */
-.is-chat-page .helper-said .md-list > li + li {
+.is-chat-page .helper-said .md-list > li:not(:first-child) {
   margin-top: var(--space-1);
 }
 

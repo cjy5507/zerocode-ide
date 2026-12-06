@@ -1935,8 +1935,12 @@ const CHAT_CODE_CLIP_LINES = 24;
  * door the person pressed, an answer they watched being written). 「줄바꿈」
  * joins the bar the first time a hand reaches the block (`watchCodeBlocks`). */
 function dressCodeCopies(host, { clip = true } = {}) {
+  const blocks = mdProse !== null ? mdProse.fences : host.querySelectorAll("pre.md-block");
+  if (blocks.length === 0) return;
   const kept = clip ? host.closest?.(".helper-turn")?.__codeOpen ?? null : null;
-  host.querySelectorAll("pre.md-block").forEach((block, at) => {
+  const words = { copy: t("mdview.copy", "복사"), copied: t("worker.copied", "복사됨") };
+  const copyLabel = t("worker.copyCode", "코드 복사");
+  blocks.forEach((block, at) => {
     if (block.parentElement?.classList.contains("helper-code")) return;
     const info = fenceInfoOf(block.dataset.language);
     if (info.language) block.dataset.language = info.language;
@@ -1959,16 +1963,16 @@ function dressCodeCopies(host, { clip = true } = {}) {
     const copy = document.createElement("button");
     copy.type = "button";
     copy.className = "helper-code-copy";
-    const words = { copy: t("mdview.copy", "복사"), copied: t("worker.copied", "복사됨") };
     copy.textContent = words.copy;
     // Named for what it copies; the word it shows is part of that name.
-    copy.setAttribute("aria-label", t("worker.copyCode", "코드 복사"));
+    copy.setAttribute("aria-label", copyLabel);
     copyOnPress(copy, () => block.textContent, words);
     bar.append(language, copy);
     block.replaceWith(frame);
     frame.append(bar, block);
+    if (!clip) return;
     const lines = stepLineCount(block.textContent);
-    if (!clip || lines <= CHAT_CODE_CLIP_LINES) return;
+    if (lines <= CHAT_CODE_CLIP_LINES) return;
     frame.classList.add("is-long");
     frame.__at = at;
     frame.__lines = lines;
@@ -2101,7 +2105,8 @@ function watchCodeBlocks(list) {
  * block the answer lays out, as a code block's frame is (`dressCodeCopies`);
  * the table inside it is still its own scroll box. */
 function dressTables(host) {
-  for (const table of host.querySelectorAll("table.md-table")) {
+  const tables = mdProse !== null ? mdProse.tables : host.querySelectorAll("table.md-table");
+  for (const table of tables) {
     if (table.rows.length === 0 || table.parentElement?.classList.contains("helper-table")) continue;
     const frame = document.createElement("div");
     frame.className = "helper-table";
@@ -2412,10 +2417,10 @@ function codeLanguageOf(info) {
  * for a slice when they are not. Called once the prose stands; a colouring
  * that throws leaves its fence as far as it got and never the prose
  * unpainted — the throw is the page's to see, a moment later. */
-function colourCodeIn(host) {
+function colourCodeIn(host, blocks = null) {
   if (!codeColourable()) return;
   if (!window.CM6) {
-    if (host.querySelector("pre.md-block") === null) return;
+    if (blocks !== null ? blocks.length === 0 : host.querySelector("pre.md-block") === null) return;
     codeColour.pendingHosts ??= new Set();
     codeColour.pendingHosts.add(host);
     void ensureVendorCm6().then(drainPendingCodeColour, () => {});
@@ -2423,7 +2428,7 @@ function colourCodeIn(host) {
   }
   followCodeSelection();
   const clock = codeSliceClock(false);
-  for (const pre of host.querySelectorAll("pre.md-block")) {
+  for (const pre of blocks ?? host.querySelectorAll("pre.md-block")) {
     if (pre.__codeColour !== undefined) continue;
     const words = codeWordsOf(pre);
     const language = words === null ? null : codeLanguageOf(pre.dataset.language);
@@ -3072,7 +3077,12 @@ function stepWhyLine(output) {
 }
 
 function stepLineCount(text) {
-  return text === "" ? 0 : text.replace(/\n+$/, "").split("\n").length;
+  if (text === "") return 0;
+  let end = text.length;
+  while (end > 0 && text.charCodeAt(end - 1) === 10) end -= 1;
+  let lines = 1;
+  for (let at = text.indexOf("\n"); at !== -1 && at < end; at = text.indexOf("\n", at + 1)) lines += 1;
+  return lines;
 }
 
 /* An edit's size as the diff says it: rows added, rows taken out. */

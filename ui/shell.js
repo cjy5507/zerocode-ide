@@ -17022,21 +17022,19 @@ function updateHelperStatus(line, run) {
 function paintHelperProse(host, text, base, { colour = true, clip = true } = {}) {
   const previous = mdWhere;
   const marked = mdLineMarks;
+  const outerProse = mdProse;
+  const prose = { chips: colour ? [] : null, fences: [], tables: [], mermaid: false };
   mdWhere = { base, page: null };
-  // An answer's blocks carry no source lines: nothing in a conversation reads them (`mdLineMarks`).
+  // An answer's blocks carry no source lines (`mdLineMarks`), and its links,
+  // chips, fences and tables are gathered in one pass (`mdProse`).
   mdLineMarks = false;
+  mdProse = prose;
   try {
     paintMarkdown(host, text);
-    // A settled answer's chips ask the disk whether they name a file; the
-    // words still being written are drawn again next frame and ask nothing.
-    linkifyHelperProse(host, { chips: colour });
-    if (colour) paintMarkdownDiagrams(host);
-    // Each code block wears the extension's copy over its corner (A9); a long
-    // one stands folded unless the caller reads it as it comes (`clip`).
-    dressCodeCopies(host, { clip });
-    // A settled table wears its copy at the end of its head row (2026-11-10);
-    // the block still being written is drawn again next frame and wears none.
-    if (colour) dressTables(host);
+    if (prose.chips !== null && prose.chips.length > 0) void doorChipsThatAreFiles(prose.chips, base);
+    if (colour && prose.mermaid) paintMarkdownDiagrams(host);
+    if (prose.fences.length > 0) dressCodeCopies(host, { clip });
+    if (colour && prose.tables.length > 0) dressTables(host);
   } catch {
     // The words still stand as one paragraph, so the prose rules (the column,
     // 「표·코드는 넓게」's measure) reach them as they reach a drawn answer.
@@ -17044,11 +17042,13 @@ function paintHelperProse(host, text, base, { colour = true, clip = true } = {})
     para.className = "md-para";
     para.textContent = text;
     host.replaceChildren(para);
+    prose.fences.length = 0;
   } finally {
     mdWhere = previous;
     mdLineMarks = marked;
+    mdProse = outerProse;
   }
-  if (colour) colourCodeIn(host);
+  if (colour && prose.fences.length > 0) colourCodeIn(host, prose.fences);
 }
 
 /* 답이 이름한 파일과 주소(t-2973) — 「완성했습니다: index.html」의 그 낱말.
@@ -17064,48 +17064,37 @@ const HELPER_LINK_RE = new RegExp(
 );
 const HELPER_LINK_TAIL_RE = /[.,;:!?)]+$/;
 const HELPER_LINK_LINE_RE = /:\d+(?:-\d+)?$/;
+/* Every match of `HELPER_LINK_RE` holds either `/` or `.` followed by an ASCII
+ * extension letter: ~95% of prose text runs hold neither and skip the regex. */
+const HELPER_DOT_EXT_RE = /\.[a-z]/;
 
 /* 한 글의 경로·주소 전부. 전역 정규식 하나를 나눠 쓰므로 `lastIndex`를 매번
  * 0으로 — `matchAll`은 그 값을 물려받아(스펙) 앞 검색이 남긴 자리부터 찾는다:
  * 그래서 두 번째 답부터 링크도 카드도 조용히 사라졌다. */
 function helperLinkHits(text) {
+  if (!text.includes("/") && !HELPER_DOT_EXT_RE.test(text)) return [];
   HELPER_LINK_RE.lastIndex = 0;
   return [...text.matchAll(HELPER_LINK_RE)];
 }
 
-/* 문장 안의 경로·주소를 찾아 문으로 바꾼다. 코드 칩·블록과 이미 문인 것 안은
- * 건드리지 않는다 — 코드는 기계의 글이고, 문 안의 문은 없다. 다만 글 전체가
- * 경로 하나(뒤에 `:줄` 허용)이고 그 파일이 정말 있는 칩은 그 파일로 가는
- * 문이다(시안 C7, t-82196, 검수 r1 P2-4, `doorChipsThatAreFiles`). `chips`가
- * 거짓이면 칩은 묻지 않는다. 명령 칩과 블록 안의 경로는 그대로다. */
-function linkifyHelperProse(host, { chips: askChips = false } = {}) {
-  const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
-  const found = [];
-  const chips = [];
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const held = node.parentElement?.closest("code, pre, .md-link, a");
-    if (held) {
-      if (askChips && held.localName === "code" && held.childNodes.length === 1 &&
-        !held.parentElement.closest("pre, .md-link, a") && helperChipPath(node.data)) chips.push(held);
-      continue;
-    }
-    const hits = helperLinkHits(node.data);
-    if (hits.length) found.push([node, hits]);
+/* Append prose text under `into`, turning bare paths and URLs into doors in
+ * one pass without building and replacing a `Text` node or walking the DOM. */
+function appendHelperProseText(into, text) {
+  if (!text.includes("/") && !HELPER_DOT_EXT_RE.test(text)) {
+    into.appendChild(document.createTextNode(text));
+    return;
   }
-  if (chips.length) void doorChipsThatAreFiles(chips, mdWhere?.base ?? "");
-  for (const [node, hits] of found) {
-    const parts = [];
-    let last = 0;
-    for (const hit of hits) {
-      const said = hit[0].replace(HELPER_LINK_TAIL_RE, "");
-      if (!said) continue;
-      if (hit.index > last) parts.push(node.data.slice(last, hit.index));
-      parts.push(helperLinkNode(said, Boolean(hit[1])));
-      last = hit.index + said.length;
-    }
-    if (last < node.data.length) parts.push(node.data.slice(last));
-    node.replaceWith(...parts);
+  HELPER_LINK_RE.lastIndex = 0;
+  let last = 0;
+  for (let hit = HELPER_LINK_RE.exec(text); hit !== null; hit = HELPER_LINK_RE.exec(text)) {
+    const said = hit[0].replace(HELPER_LINK_TAIL_RE, "");
+    if (!said) continue;
+    if (hit.index > last) into.appendChild(document.createTextNode(text.slice(last, hit.index)));
+    into.appendChild(helperLinkNode(said, Boolean(hit[1])));
+    last = hit.index + said.length;
   }
+  if (last === 0) into.appendChild(document.createTextNode(text));
+  else if (last < text.length) into.appendChild(document.createTextNode(text.slice(last)));
 }
 
 /* 칩의 글이 경로 하나뿐인가 — 칩 전체를 덮는, 빈칸 없는 한 낱말에 슬래시나
@@ -17114,6 +17103,7 @@ function linkifyHelperProse(host, { chips: askChips = false } = {}) {
 const HELPER_CHIP_PATH_RE = /^(?:~\/|\.{1,2}\/|\/)?[\w.@%+~-]+(?:\/[\w.@%+~-]+)*(?::\d+(?:-\d+)?)?$/;
 
 function helperChipPath(words) {
+  if ((!words.includes("/") && !words.includes(".")) || words.includes(" ")) return false;
   return HELPER_CHIP_PATH_RE.test(words) && /[./]/.test(words.replace(HELPER_LINK_LINE_RE, ""));
 }
 
@@ -18593,7 +18583,7 @@ function settledCut(text, upTo) {
   if (written === 0) return 0;
   const whole = text.slice(0, written);
   let last = null;
-  for (const token of markdownTokens(whole)) {
+  for (const token of markdownBlockTokens(whole)) {
     if (token.level === 0 && token.map !== null && token.nesting !== -1) last = token;
   }
   if (last === null) return 0;
@@ -18634,12 +18624,21 @@ function paintLiveAnswerNow(row, text, run) {
     tail.className = "helper-said-tail";
     said.append(settled, tail);
     row.__settledEnd = 0;
+    row.__checkedWritten = 0;
     row.__tailText = "";
   }
   const list = row.closest(".helper-turns");
   const follow = chatFollows(list);
-  // The words not yet settled begin at a block's start: the cut is asked of those alone.
-  const cut = row.__settledEnd + settledCut(text.slice(row.__settledEnd), text.length - row.__settledEnd);
+  // `settledCut` depends only on completed lines (`written`): frames without a
+  // new newline skip it in O(1), and when one arrives only block tokens run.
+  const unsettled = text.slice(row.__settledEnd);
+  const written = unsettled.lastIndexOf("\n") + 1;
+  let cut = row.__settledEnd;
+  if (written !== row.__checkedWritten) {
+    const step = written > 0 ? settledCut(unsettled, written) : 0;
+    cut += step;
+    row.__checkedWritten = written - step;
+  }
   if (cut > row.__settledEnd) {
     const closed = document.createDocumentFragment();
     // The answer being written is read as it comes: none of its code folds.
