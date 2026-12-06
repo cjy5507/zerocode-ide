@@ -570,20 +570,11 @@ impl Span {
 /// style into each span so that ANSI colors reflect line styles (e.g.
 /// blockquotes with green fg)". 표 헤더 행이 그 두 규칙의 실측이다
 /// (`docs/captures/codex-tui-v0.149.1-table.bin`).
-///
-/// [`Line::lead`]·[`Line::trail`] 은 **표시되지 않는 제어 바이트**다. 폭에도
-/// [`Line::plain`] 에도 안 들어가고, 히스토리로 나갈 때만 그 행의 앞뒤에 그대로
-/// 흘러간다 — 접기 마커([`super::folds`], OSC 7788)의 자리다. 뷰포트 그리기는
-/// 매 프레임 다시 쓰는 자리라 마커를 내지 않는다.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Line {
     pub spans: Vec<Span>,
     /// 줄 전체에 깔리는 스타일 — 스팬 스타일이 이것을 `patch` 한다.
     pub style: Style,
-    /// 이 행을 쓰기 직전에 흘릴 제어 바이트.
-    pub lead: Option<Box<str>>,
-    /// 이 행을 쓴 직후에 흘릴 제어 바이트.
-    pub trail: Option<Box<str>>,
     /// The indent a wrapped continuation row of this line starts with — the
     /// list or quote prefix the line sits under, so a long item wraps under
     /// its own text rather than under its marker (codex's `subsequent_indent`).
@@ -617,8 +608,6 @@ impl Line {
         Self {
             spans,
             style: Style::new(),
-            lead: None,
-            trail: None,
             continuation: None,
             origin: None,
             code: false,
@@ -640,20 +629,6 @@ impl Line {
         Self::new(Vec::new())
     }
 
-    /// 앞에 흘릴 제어 바이트를 단다.
-    #[must_use]
-    pub fn with_lead(mut self, control: impl Into<Box<str>>) -> Self {
-        self.lead = Some(control.into());
-        self
-    }
-
-    /// 뒤에 흘릴 제어 바이트를 단다.
-    #[must_use]
-    pub fn with_trail(mut self, control: impl Into<Box<str>>) -> Self {
-        self.trail = Some(control.into());
-        self
-    }
-
     /// Name the indent a wrapped continuation row of this line starts with.
     #[must_use]
     pub fn with_continuation(mut self, indent: Option<Span>) -> Self {
@@ -661,13 +636,9 @@ impl Line {
         self
     }
 
-    /// `source` 가 달고 있던 제어 바이트를 그대로 물려받는다 — 줄을 다시
-    /// 만드는 자리(자르기·접기)에서 마커가 증발하지 않게 하는 이음매다.
     #[must_use]
     fn inheriting(mut self, source: &Self) -> Self {
         self.style = source.style;
-        self.lead.clone_from(&source.lead);
-        self.trail.clone_from(&source.trail);
         self.continuation.clone_from(&source.continuation);
         self
     }
@@ -726,7 +697,7 @@ impl Line {
             return self;
         }
         let budget = width.saturating_sub(1);
-        let (style, lead, trail) = (self.style, self.lead, self.trail);
+        let style = self.style;
         let mut used = 0usize;
         let mut spans: Vec<Span> = Vec::new();
         for span in self.spans {
@@ -750,8 +721,6 @@ impl Line {
         Self {
             spans,
             style,
-            lead,
-            trail,
             continuation: self.continuation,
             origin: None,
             code: self.code,

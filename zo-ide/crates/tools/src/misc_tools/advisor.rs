@@ -365,8 +365,9 @@ fn auto_advisor(
     inventory: &runtime::ModelInventory,
     on_the_callers_road: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
-    let provider = inventory.find(caller)?.provider();
-    let scoped_models = inventory
+    let caller_desc = inventory.find(caller)?;
+    let provider = caller_desc.provider();
+    let scoped_models: Vec<_> = inventory
         .models()
         .iter()
         .filter(|model| model.provider() == provider && on_the_callers_road(model.id()))
@@ -378,11 +379,27 @@ fn auto_advisor(
         // ModelInventory can add a descriptor for a missing caller.
         .find(|id| on_the_callers_road(id))
         .or_else(|| {
-            let mut own = inventory.models().iter().filter(|model| model.provider() == provider);
-            match (own.next(), own.next()) {
-                (Some(only), None) if on_the_callers_road(only.id()) => Some(only.id().to_string()),
-                _ => None,
+            // Never silently step down when this provider already has a Top model
+            // on another login/road — only fall back when the provider has no Top
+            // model at all (e.g., an undeclared flagship codename or solo endpoint).
+            let provider_has_top = inventory
+                .models()
+                .iter()
+                .any(|model| model.provider() == provider && model.band() == runtime::ModelBand::Top);
+            if provider_has_top {
+                return None;
             }
+            scoped_inventory
+                .models()
+                .iter()
+                .filter(|model| {
+                    model.provider() == provider
+                        && on_the_callers_road(model.id())
+                        && model.band() <= caller_desc.band()
+                        && model.band() != runtime::ModelBand::Superseded
+                })
+                .min_by_key(|model| model.band())
+                .map(|model| model.id().to_string())
         })
 }
 
@@ -513,6 +530,30 @@ mod tests {
             "a caller already on the top model is advised by itself");
         assert_eq!(advisor_for(AUTO, "solo-own", &inventory("solo-own"), &|_: &str| true).ok().as_deref(), Some("solo-own"),
             "a provider with one model: that model");
+    }
+
+    #[test]
+    fn auto_falls_back_to_highest_same_provider_model_when_provider_has_no_top_band() {
+        use runtime::{ModelDescriptor, ModelInventory, ModelTier};
+        let inv = ModelInventory::new(
+            "google-new-codename",
+            vec![
+                ModelDescriptor::new("google-new-codename", "google", "family")
+                    .tiers([ModelTier::Balanced, ModelTier::Strong])
+                    .release_rank(40),
+                ModelDescriptor::new("google-small", "google", "family")
+                    .tiers([ModelTier::Fast, ModelTier::Balanced])
+                    .release_rank(36),
+            ],
+        );
+        assert_eq!(
+            advisor_for(AUTO, "google-new-codename", &inv, &|_| true).ok().as_deref(),
+            Some("google-new-codename"),
+        );
+        assert_eq!(
+            advisor_for(AUTO, "google-small", &inv, &|_| true).ok().as_deref(),
+            Some("google-new-codename"),
+        );
     }
 
     #[test]

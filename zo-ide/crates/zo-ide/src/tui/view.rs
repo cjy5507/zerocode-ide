@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use super::ansi::{Color, Line, Role, Span, Style};
 use super::composer::Composer;
-use super::effort_effect::EffortTier;
+use super::composer::EffortTier;
 use super::ground::Ground;
 use super::palette;
 use super::shimmer::{activity_marker, fmt_elapsed_compact, shimmer_spans};
@@ -2536,7 +2536,7 @@ mod tests {
     };
     use crate::tui::ansi::{Color, Line, Style};
     use crate::tui::composer::Composer;
-    use crate::tui::effort_effect::EffortTier;
+    use crate::tui::composer::EffortTier;
 
     /// A word the model's thinking puts on the working row stands its dwell
     /// before the next takes the row: a word offered sooner waits, the last
@@ -4017,7 +4017,7 @@ mod card_tests {
 #[cfg(test)]
 mod footer_mark_tests {
     use super::footer;
-    use crate::tui::effort_effect::EffortTier;
+    use crate::tui::composer::EffortTier;
     use crate::tui::palette;
 
     #[test]

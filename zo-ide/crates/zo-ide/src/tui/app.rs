@@ -45,11 +45,8 @@ use super::tty;
 use super::ansi::{Line, Style};
 use super::cells::{self, MarkdownStream};
 use super::clipboard_paste::paste_image_to_temp_png;
-use super::chunking::COMMIT_TICK;
-use super::composer::{Composer, StashAction, Submission};
-use super::effort_effect::EffortTier;
+use super::composer::{Composer, EffortTier, StashAction, Submission};
 use super::fast;
-use super::folds::{FoldIds, FoldMode};
 use super::input::TerminalEvents;
 use super::footer_hints::{EnterKey, FooterHints, HintMode};
 use super::keymap::{self, Action};
@@ -135,13 +132,6 @@ const DOUBLE_INTERRUPT_WINDOW: Duration = Duration::from_secs(1);
 /// The numbered pickers' footer (`/model`'s two stages, `/permissions`) —
 /// codex `bottom_pane/popup_consts.rs::standard_popup_hint_line`.
 const PICKER_FOOTER: &str = "Press enter to confirm or esc to go back";
-/// 한 프레임에서 따라잡을 커밋 틱의 상한.
-///
-/// codex 는 커밋 애니메이션을 `COMMIT_ANIMATION_TICK`(= `TARGET_FRAME_INTERVAL`
-/// = 8.33ms) 마다 돌린다. 우리 프레임은 [`FRAME_TICK`](32ms) 이라 그 사이에 네
-/// 틱쯤이 밀린다 — 프레임마다 밀린 만큼 따라잡되, 한 프레임이 스크롤백에 쏟는
-/// 양은 여기서 막는다(케이던스를 결정하는 것은 `chunking::Policy` 다).
-const MAX_CATCH_UP_TICKS: u32 = 8;
 
 /// Measure the worktree identity that `ZeroCode` recorded at creation time.
 ///
@@ -197,25 +187,12 @@ fn git_value(cwd: &Path, args: &[&str]) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
-fn run_due_commit_ticks(
-    last_commit: &mut Option<Instant>,
-    frame_now: Instant,
-    mut policy_now: impl FnMut() -> Instant,
-    mut tick: impl FnMut(Instant) -> Vec<Line>,
-) -> Vec<Line> {
-    let last = last_commit.unwrap_or(frame_now);
-    let elapsed = frame_now.saturating_duration_since(last);
-    let ticks = (elapsed.as_nanos() / COMMIT_TICK.as_nanos()).max(1);
-    let ticks = u32::try_from(ticks)
-        .unwrap_or(u32::MAX)
-        .min(MAX_CATCH_UP_TICKS);
-    let mut out = Vec::new();
-    for _ in 0..ticks {
-        out.extend(tick(policy_now()));
-    }
-    *last_commit = Some(last + COMMIT_TICK * ticks);
-    out
-}
+/// Minimum interval between coalesced streaming frame draws (~60 FPS cap).
+const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Max queued `RenderBlock` items absorbed in one `select!` wake before
+/// yielding back so keyboard interrupts (`Esc`) and IDE commands never starve.
+const BLOCK_COALESCE_BATCH: usize = 64;
 
 /// `RenderBlock` 이 TUI 에 닿은 순서를 남기는 opt-in 계측 파일.
 ///
@@ -668,6 +645,8 @@ struct Ui {
     /// `[earlier reasoning]` label — see [`Ui::absorb_passport_label`].
     passport_gate: PassportGate,
     segment: Segment,
+    /// `MarkdownStream::drawn()` count observed at the last `commit_stream()`.
+    segment_drawn: usize,
     /// announce 된 채 결과를 기다리는 호출들.
     tools: HashMap<String, PendingTool>,
     /// Calls already represented by an append-only history cell this turn.
@@ -711,13 +690,6 @@ struct Ui {
     turn_checks: Vec<String>,
     /// The rows this conversation's turns ended on, oldest first ([`EndRow`]).
     end_rows: Vec<EndRow>,
-    /// 접기 마커의 id 발급기 — 세션 안에서 단조 증가한다.
-    folds: FoldIds,
-    /// 접기 본문을 낼지 — `ZeroCode` 패인 안인가 맨 터미널인가. 런치 env 를
-    /// [`App::new`] 가 한 번만 읽어 여기 실어 둔다(렌더러는 env 를 안 본다).
-    fold_mode: FoldMode,
-    /// 마지막으로 돌린 커밋 애니메이션 틱의 시각.
-    last_commit: Option<Instant>,
     /// Whether the newest rows history took were a tool cell's: the next tool
     /// cell joins them without its gap row, so a run of calls with nothing
     /// said between them is one block (t-51389). Any other cell ends the run.
@@ -1878,7 +1850,7 @@ impl Ui {
         self.poll_session_scan();
         // The interrupt hint says what Esc does to running helpers (t-11354).
         self.pending_input
-            .set_running_agents(tools::background_agent_ids_snapshot().len());
+            .set_running_agents(tools::background_agent_count());
         let sample = super::paint_probe::start(
             self.paint_probe.is_some(),
             || pending_blocks() + self.pending_history.len() + match &self.segment {
@@ -1887,9 +1859,8 @@ impl Ui {
             },
             Instant::now,
         );
-        self.reconcile_size();
         let sized = sample.is_some().then(Instant::now);
-        self.commit_stream(Instant::now());
+        self.commit_stream();
         let committed = sample.is_some().then(Instant::now);
         self.paint();
         super::paint_probe::frame(self.paint_probe.as_mut(), sample, sized, committed);
@@ -1970,30 +1941,27 @@ impl Ui {
         }
     }
 
-    /// 커밋 애니메이션 — 확정된 행을 스크롤백으로 흘려보낸다.
-    ///
-    /// codex 는 이것을 `COMMIT_ANIMATION_TICK`(8.33ms) 마다 한 번 돌리고
-    /// (`app.rs`), 한 틱에 몇 행을 뽑을지는 [`super::chunking`] 의 정책이
-    /// 정한다 — Smooth 는 한 행, 백로그가 쌓이면 `CatchUp` 이 한 번에 비운다.
-    /// 우리 프레임은 32ms 라 그 사이 밀린 틱을 여기서 따라잡는다.
-    fn commit_stream(&mut self, now: Instant) {
-        let (Segment::Text(_, stream) | Segment::Reasoning(_, stream)) = &mut self.segment else {
-            self.last_commit = None;
-            return;
+    /// 확정된 행을 스크롤백으로 흘려보내고, 미확정 줄은 프레임당 1회만 렌더한다.
+    fn commit_stream(&mut self) {
+        let is_text = matches!(self.segment, Segment::Text(..));
+        let (now_drawn, out) = match &mut self.segment {
+            Segment::Text(_, stream) | Segment::Reasoning(_, stream) => {
+                stream.refresh_unfinished();
+                let now_drawn = stream.drawn();
+                let out = if stream.is_draining() {
+                    stream.tick()
+                } else {
+                    Vec::new()
+                };
+                (now_drawn, out)
+            }
+            Segment::None => return,
         };
-        // The line still being written is rendered here, once a frame, for
-        // the frame painted next ([`MarkdownStream::refresh_unfinished`]).
-        stream.refresh_unfinished();
-        if !stream.is_draining() {
-            self.last_commit = Some(now);
-            return;
+        if is_text && now_drawn > self.segment_drawn {
+            let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
+            self.words_newest = Some(elapsed);
         }
-        let out = run_due_commit_ticks(
-            &mut self.last_commit,
-            now,
-            Instant::now,
-            |decision_now| stream.tick(decision_now),
-        );
+        self.segment_drawn = now_drawn;
         self.say_stream(&out);
     }
 
@@ -2005,16 +1973,6 @@ impl Ui {
             if self.compact_turns() && matches!(self.segment, Segment::Text(..)) {
                 self.history_tail = HistoryTail::Answer;
             }
-        }
-    }
-
-    /// 스트리밍 큐에 배출 대기 중인 줄이 있는지 여부.
-    /// 참일 때 8.33ms(120 FPS) 고빈도 커밋 애니메이션 티커가 작동한다.
-    #[must_use]
-    pub(crate) fn has_streaming_drain(&self) -> bool {
-        match &self.segment {
-            Segment::Text(_, stream) | Segment::Reasoning(_, stream) => stream.is_draining(),
-            Segment::None => false,
         }
     }
 
@@ -2379,6 +2337,7 @@ impl Ui {
         self.transcript_answer.clear();
         self.transcript_reasoning = None;
         self.segment = Segment::None;
+        self.segment_drawn = 0;
         self.tools.clear();
         self.unseated.clear();
         self.committed_tool_calls.clear();
@@ -2388,7 +2347,6 @@ impl Ui {
         self.turn_tally = TurnTally::default();
         self.turn_checks.clear();
         self.history_tail = HistoryTail::Other;
-        self.last_commit = None;
     }
 
     /// 대화가 갈렸다 — 열려 있던 스트림·도구 셀·상태를 놓는다.
@@ -2409,6 +2367,7 @@ impl Ui {
         self.ctx_tokens = 0;
         self.usage_known = false;
         self.segment = Segment::None;
+        self.segment_drawn = 0;
         self.pending_input.clear();
         self.tools.clear();
         self.unseated.clear();
@@ -2427,7 +2386,6 @@ impl Ui {
         self.published_activity = PublishedActivity::Never;
         self.parked = None;
         self.warnings.clear();
-        self.last_commit = None;
         self.mentions.close();
         self.mention_rerank.disarm();
         self.skill_catalog = None;
@@ -2866,8 +2824,9 @@ impl Ui {
             // With work to lift, the second call also takes back whatever
             // rows the history left under itself.
             self.painter.set_lifted_height(work, height);
-            self.flush_history();
-            self.painter.set_lifted_height(work, height);
+            if self.flush_history() {
+                self.painter.set_lifted_height(work, height);
+            }
             // Nobody working: the rows a mid-turn shrink left under the
             // footer go back above it, and the composer rests on the floor.
             if self.status.is_none() {
@@ -2936,7 +2895,7 @@ impl Ui {
         let mut lines = if compact {
             group.turns_committed_rows(width, self.history_tail == HistoryTail::ToolCell)
         } else {
-            group.committed(width, &mut self.folds, self.fold_mode)
+            group.committed(width)
         };
         if lines.is_empty() { return; }
         if compact {
@@ -3029,12 +2988,13 @@ impl Ui {
         runtime::strip_reasoning_passport_label(&held).to_string()
     }
 
-    fn flush_history(&mut self) {
+    fn flush_history(&mut self) -> bool {
         if self.pending_history.is_empty() {
-            return;
+            return false;
         }
         let lines = std::mem::take(&mut self.pending_history);
         self.painter.insert_history(&lines);
+        true
     }
 
     /// 화면이 바뀌었다 — 아직 안 나간 스트림 부분을 새 폭으로 다시 접는다
@@ -5645,20 +5605,8 @@ impl Ui {
                 let text = self.absorb_passport_label(&text, done);
                 self.transcript_answer.push_str(&text);
                 if let Segment::Text(_, stream) = &mut self.segment {
-                    // The words are the turn's newest once a cell of them is
-                    // drawn: this piece's, painted next, or the block's end,
-                    // which says a line held back. The line being written is
-                    // rendered here for the frame this piece brings, which
-                    // finds it rendered.
-                    let before = stream.drawn();
                     stream.push(&text);
-                    let drew = if done {
-                        stream.written() > before
-                    } else {
-                        stream.refresh_unfinished();
-                        stream.drawn() > before
-                    };
-                    if drew {
+                    if done && stream.written() > self.segment_drawn {
                         let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
                         self.words_newest = Some(elapsed);
                     }
@@ -6125,8 +6073,8 @@ impl Ui {
         // 그대로 둔다(codex 도 활성 칸은 하나지만 도는 exec 을 버리지 않는다).
         self.flush_tool_cell();
         self.segment =
-            Segment::Text(id, MarkdownStream::answer(self.width()).showing_unfinished(true));
-        self.last_commit = None;
+            Segment::Text(id, MarkdownStream::answer(self.width()));
+        self.segment_drawn = 0;
     }
 
     fn open_reasoning(&mut self, id: u64) {
@@ -6136,8 +6084,8 @@ impl Ui {
         self.close_segment();
         self.flush_tool_cell();
         self.segment = Segment::Reasoning(id, MarkdownStream::reasoning(self.width()));
+        self.segment_drawn = 0;
         self.reasoning_started = Some(Instant::now());
-        self.last_commit = None;
     }
 
     fn close_segment(&mut self) {
@@ -6157,7 +6105,7 @@ impl Ui {
                     // A headerless block — Anthropic thinking — commits as a
                     // titled, previewed (or folded) cell; a summary with
                     // codex's own heading keeps codex's cell.
-                    thinking::cell(tail, self.fold_mode, &mut self.folds)
+                    thinking::cell(tail)
                 } else {
                     tail
                 };
@@ -6167,11 +6115,11 @@ impl Ui {
         if matches!(self.segment, Segment::Text(..)) {
             self.say_stream(&tail);
             self.segment = Segment::None;
-            self.last_commit = None;
-            return;
+        self.segment_drawn = 0;
+                return;
         }
         self.segment = Segment::None;
-        self.last_commit = None;
+        self.segment_drawn = 0;
         if let Some(reasoning) = reasoning {
             self.record_reasoning_transcript(reasoning);
         }
@@ -6630,6 +6578,7 @@ impl App {
                 composer,
                 pending_input: PendingInputs::default(),
                 segment: Segment::None,
+                segment_drawn: 0,
                 tools: HashMap::new(),
                 unseated: VecDeque::new(),
                 committed_tool_calls: HashSet::new(),
@@ -6643,9 +6592,6 @@ impl App {
                 displayed_mode_notice: None,
                 turn_checks: Vec::new(),
                 end_rows: Vec::new(),
-                folds: FoldIds::default(),
-                fold_mode: FoldMode::from_env(),
-                last_commit: None,
                 history_tail: HistoryTail::Other,
                 deferred: Vec::new(),
                 pending_history: Vec::new(),
@@ -8473,10 +8419,9 @@ impl App {
             .spawn(session, input.text.clone(), images);
         let mut ticker = tokio::time::interval(FRAME_TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut commit_ticker = tokio::time::interval(COMMIT_TICK);
-        commit_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut size_poll = tokio::time::interval(SIZE_POLL);
         size_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_draw = Instant::now();
         let mut exit_after = false;
         // The terminal is gone — its reads fail, or the stream ended. The
         // turn is cancelled and the session ends after it; the stream is not
@@ -8500,81 +8445,24 @@ impl App {
             tokio::select! {
                 biased;
                 result = &mut turn => break result,
-                Some(block) = block_rx.recv() => {
-                    let is_permission = matches!(&block, RenderBlock::PermissionPrompt(_));
-                    let is_question = matches!(&block, RenderBlock::UserQuestionPrompt(_));
-                    ui.observe(&block, &session_id, &mut last_assistant);
-                    let published = turn_scaffold.publish(&block);
-                    // The turn's clock as the block arrives, not as the last
-                    // frame set it: a sentence that came between frames, or
-                    // waited behind a write to a slow terminal, stands its
-                    // dwell from when the screen took it (I-t146897-5).
-                    ui.tick_status(started.elapsed());
-                    ui.block(block);
-                    ui.tag_parked(published);
-                    ui.publish_working_activity(turn_scaffold.ide);
-                    if autonomous_writes.is_some() && (is_permission || is_question) {
-                        permission_blocked |= is_permission;
-                        question_blocked |= is_question;
-                        if let Some(parked) = ui.parked.take() {
-                            events::retire_prompt(parked.prompt_id, ResolvedBy::Dismissed);
-                            parked.prompt.dismiss();
+                () = TerminationSignals::delivered(&mut self.signals) => {
+                    // The same road as Esc followed by exit: the turn is
+                    // cancelled now and the session ends once it has folded.
+                    turn_scaffold.cancel_turn();
+                    exit_after = true;
+                }
+                // Keyboard input (`Esc`, steer typing) and IDE commands outrank
+                // high-rate token deltas so rapid streaming never starves cancellation.
+                event = events.next(), if !input_lost => {
+                    if let Some(Ok(event)) = event {
+                        if ui.turn_event(&event, &turn_scaffold, &mut exit_after) {
+                            ui.draw_with_queue(|| block_rx.len());
+                            last_draw = Instant::now();
                         }
+                    } else {
+                        input_lost = true;
                         turn_scaffold.cancel_turn();
-                        ui.note(
-                            SystemLevel::Warn,
-                            if is_permission {
-                                "autonomous turn stopped: approval requires a person"
-                            } else {
-                                "autonomous turn stopped: a question requires a person"
-                            },
-                        );
-                    }
-                    ui.draw_with_queue(|| block_rx.len());
-                }
-                progress = subagent_watcher.changed(), if subagent_watcher_open => {
-                    if let Some(progress) = progress {
-                        ui.set_subagent_progress(progress);
-                        ui.publish_working_activity(turn_scaffold.ide);
-                        ui.draw_with_queue(|| block_rx.len());
-                    } else {
-                        subagent_watcher_open = false;
-                    }
-                }
-                changed = route_fact.changed(), if route_fact_open => {
-                    if changed.is_ok() {
-                        let fact = route_fact.borrow_and_update().clone();
-                        ui.set_route_fact(fact);
-                        ui.draw_with_queue(|| block_rx.len());
-                    } else {
-                        // The turn's session is gone with its sender; the
-                        // last fact stands until the row does.
-                        route_fact_open = false;
-                    }
-                }
-                changed = active_effort.changed(), if active_effort_open => {
-                    if changed.is_ok() {
-                        ui.active_effort = *active_effort.borrow_and_update();
-                        ui.draw_with_queue(|| block_rx.len());
-                    } else {
-                        active_effort_open = false;
-                    }
-                }
-                Some(result) = self.file_search_rx.recv() => {
-                    ui.on_file_search_result(result);
-                    ui.draw_with_queue(|| block_rx.len());
-                }
-                Some(answer) = self.mention_rerank_rx.recv() => {
-                    ui.on_mention_rerank(&answer);
-                    ui.draw_with_queue(|| block_rx.len());
-                }
-                Some(answer) = events::wait_answer(turn_scaffold.ide, waiting) => {
-                    // IDE 모달이 먼저 답했다 — 패인의 다이얼로그를 그 답으로 닫는다.
-                    if let Some(parked) = ui.parked.take() {
-                        let resolved = events::resolve_pending(parked.prompt, &answer);
-                        events::retire_prompt(parked.prompt_id, if resolved { ResolvedBy::Ide } else { ResolvedBy::Dismissed });
-                        ui.note(SystemLevel::Info, "answered in the IDE");
-                        ui.draw_with_queue(|| block_rx.len());
+                        exit_after = true;
                     }
                 }
                 command = events::next_command(turn_scaffold.ide) => match command {
@@ -8586,6 +8474,7 @@ impl App {
                         }
                         turn_scaffold.cancel_turn();
                         ui.draw_with_queue(|| block_rx.len());
+                        last_draw = Instant::now();
                     }
                     // The window's notice goes into the running turn as a
                     // steer does, and is reclaimed back onto the channel if
@@ -8603,6 +8492,7 @@ impl App {
                             &crate::status_format::account_switch_notice(&label),
                         );
                         ui.draw_with_queue(|| block_rx.len());
+                        last_draw = Instant::now();
                     }
                     // A release (the parent read an answer) never ends a turn:
                     // the one running is the next word the parent steered in,
@@ -8620,34 +8510,117 @@ impl App {
                         self.close_requested = Some(reason);
                         turn_scaffold.cancel_turn();
                         ui.draw_with_queue(|| block_rx.len());
+                        last_draw = Instant::now();
                     }
                 },
-                event = events.next(), if !input_lost => {
-                    if let Some(Ok(event)) = event {
-                        if ui.turn_event(&event, &turn_scaffold, &mut exit_after) {
-                            ui.draw_with_queue(|| block_rx.len());
-                        }
-                    } else {
-                        input_lost = true;
-                        turn_scaffold.cancel_turn();
-                        exit_after = true;
+                Some(answer) = events::wait_answer(turn_scaffold.ide, waiting) => {
+                    // IDE 모달이 먼저 답했다 — 패인의 다이얼로그를 그 답으로 닫는다.
+                    if let Some(parked) = ui.parked.take() {
+                        let resolved = events::resolve_pending(parked.prompt, &answer);
+                        events::retire_prompt(parked.prompt_id, if resolved { ResolvedBy::Ide } else { ResolvedBy::Dismissed });
+                        ui.note(SystemLevel::Info, "answered in the IDE");
+                        ui.draw_with_queue(|| block_rx.len());
+                        last_draw = Instant::now();
                     }
                 }
-                () = TerminationSignals::delivered(&mut self.signals) => {
-                    // The same road as Esc followed by exit: the turn is
-                    // cancelled now and the session ends once it has folded.
-                    turn_scaffold.cancel_turn();
-                    exit_after = true;
+                Some(first_block) = block_rx.recv() => {
+                    ui.tick_status(started.elapsed());
+                    let mut urgent = false;
+                    let mut processed = 0usize;
+                    let mut next = Some(first_block);
+                    while let Some(block) = next.take() {
+                        let is_permission = matches!(&block, RenderBlock::PermissionPrompt(_));
+                        let is_question = matches!(&block, RenderBlock::UserQuestionPrompt(_));
+                        ui.observe(&block, &session_id, &mut last_assistant);
+                        let published = turn_scaffold.publish(&block);
+                        ui.block(block);
+                        ui.tag_parked(published);
+                        if autonomous_writes.is_some() && (is_permission || is_question) {
+                            permission_blocked |= is_permission;
+                            question_blocked |= is_question;
+                            if let Some(parked) = ui.parked.take() {
+                                events::retire_prompt(parked.prompt_id, ResolvedBy::Dismissed);
+                                parked.prompt.dismiss();
+                            }
+                            turn_scaffold.cancel_turn();
+                            ui.note(
+                                SystemLevel::Warn,
+                                if is_permission {
+                                    "autonomous turn stopped: approval requires a person"
+                                } else {
+                                    "autonomous turn stopped: a question requires a person"
+                                },
+                            );
+                        }
+                        if is_permission || is_question {
+                            urgent = true;
+                            break;
+                        }
+                        processed += 1;
+                        if processed >= BLOCK_COALESCE_BATCH {
+                            break;
+                        }
+                        next = block_rx.try_recv().ok();
+                    }
+                    ui.publish_working_activity(turn_scaffold.ide);
+                    if urgent || last_draw.elapsed() >= STREAM_FRAME_INTERVAL {
+                        ui.draw_with_queue(|| block_rx.len());
+                        last_draw = Instant::now();
+                    }
+                }
+                progress = subagent_watcher.changed(), if subagent_watcher_open => {
+                    if let Some(progress) = progress {
+                        ui.set_subagent_progress(progress);
+                        ui.publish_working_activity(turn_scaffold.ide);
+                        if last_draw.elapsed() >= STREAM_FRAME_INTERVAL {
+                            ui.draw_with_queue(|| block_rx.len());
+                            last_draw = Instant::now();
+                        }
+                    } else {
+                        subagent_watcher_open = false;
+                    }
+                }
+                changed = route_fact.changed(), if route_fact_open => {
+                    if changed.is_ok() {
+                        let fact = route_fact.borrow_and_update().clone();
+                        ui.set_route_fact(fact);
+                        ui.draw_with_queue(|| block_rx.len());
+                        last_draw = Instant::now();
+                    } else {
+                        // The turn's session is gone with its sender; the
+                        // last fact stands until the row does.
+                        route_fact_open = false;
+                    }
+                }
+                changed = active_effort.changed(), if active_effort_open => {
+                    if changed.is_ok() {
+                        ui.active_effort = *active_effort.borrow_and_update();
+                        ui.draw_with_queue(|| block_rx.len());
+                        last_draw = Instant::now();
+                    } else {
+                        active_effort_open = false;
+                    }
+                }
+                Some(result) = self.file_search_rx.recv() => {
+                    ui.on_file_search_result(result);
+                    ui.draw_with_queue(|| block_rx.len());
+                    last_draw = Instant::now();
+                }
+                Some(answer) = self.mention_rerank_rx.recv() => {
+                    ui.on_mention_rerank(&answer);
+                    ui.draw_with_queue(|| block_rx.len());
+                    last_draw = Instant::now();
                 }
                 // 파킹된 프롬프트처럼 프레임이 멈춘 구간에서도 크기는 따라간다.
-                _ = size_poll.tick() => if ui.tend_terminal() { ui.draw_with_queue(|| block_rx.len()); },
-                _ = commit_ticker.tick(), if ui.has_streaming_drain() => {
+                _ = size_poll.tick() => if ui.tend_terminal() {
                     ui.draw_with_queue(|| block_rx.len());
-                }
+                    last_draw = Instant::now();
+                },
                 _ = ticker.tick() => {
                     ui.tick_status(started.elapsed());
                     ui.publish_working_activity(turn_scaffold.ide);
                     ui.draw_with_queue(|| block_rx.len());
+                    last_draw = Instant::now();
                 }
             }
         };
@@ -8824,6 +8797,7 @@ impl App {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut size_poll = tokio::time::interval(SIZE_POLL);
         size_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_draw = Instant::now();
         let mut exit_after = false;
         // As in a turn: a terminal whose reads failed is not polled again.
         let mut input_lost = false;
@@ -8831,14 +8805,27 @@ impl App {
             tokio::select! {
                 biased;
                 joined = &mut job => break joined,
-                Some(block) = block_rx.recv() => {
-                    ui.block(block);
-                    ui.draw_with_queue(|| block_rx.len());
+                () = TerminationSignals::delivered(&mut self.signals) => {
+                    scaffold.cancel_turn();
+                    exit_after = true;
+                }
+                event = events.next(), if !input_lost => {
+                    if let Some(Ok(event)) = event {
+                        if ui.turn_event(&event, &scaffold, &mut exit_after) {
+                            ui.draw_with_queue(|| block_rx.len());
+                            last_draw = Instant::now();
+                        }
+                    } else {
+                        input_lost = true;
+                        scaffold.cancel_turn();
+                        exit_after = true;
+                    }
                 }
                 command = events::next_command(scaffold.ide) => match command {
                     Command::CancelTurn { .. } | Command::Close { .. } => {
                         scaffold.cancel_turn();
                         ui.draw_with_queue(|| block_rx.len());
+                        last_draw = Instant::now();
                     }
                     // Queue steers received during compaction so they run on the
                     // next turn instead of being dropped after `receipt: consumed`.
@@ -8848,6 +8835,7 @@ impl App {
                             image_paths: Vec::new(),
                         });
                         ui.draw_with_queue(|| block_rx.len());
+                        last_draw = Instant::now();
                     }
                     Command::Notice { text } => scaffold.hold_notice(text),
                     Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
@@ -8857,30 +8845,36 @@ impl App {
                             &crate::status_format::account_switch_notice(&label),
                         );
                         ui.draw_with_queue(|| block_rx.len());
+                        last_draw = Instant::now();
                     }
                 },
-                event = events.next(), if !input_lost => {
-                    if let Some(Ok(event)) = event {
-                        if ui.turn_event(&event, &scaffold, &mut exit_after) {
-                            ui.draw_with_queue(|| block_rx.len());
+                Some(first_block) = block_rx.recv() => {
+                    let mut processed = 0usize;
+                    let mut next = Some(first_block);
+                    while let Some(block) = next.take() {
+                        ui.block(block);
+                        processed += 1;
+                        if processed >= BLOCK_COALESCE_BATCH {
+                            break;
                         }
-                    } else {
-                        input_lost = true;
-                        scaffold.cancel_turn();
-                        exit_after = true;
+                        next = block_rx.try_recv().ok();
+                    }
+                    if last_draw.elapsed() >= STREAM_FRAME_INTERVAL {
+                        ui.draw_with_queue(|| block_rx.len());
+                        last_draw = Instant::now();
                     }
                 }
-                () = TerminationSignals::delivered(&mut self.signals) => {
-                    scaffold.cancel_turn();
-                    exit_after = true;
-                }
-                _ = size_poll.tick() => if ui.tend_terminal() { ui.draw_with_queue(|| block_rx.len()); },
+                _ = size_poll.tick() => if ui.tend_terminal() {
+                    ui.draw_with_queue(|| block_rx.len());
+                    last_draw = Instant::now();
+                },
                 _ = ticker.tick() => {
                     if let Some(status) = ui.status.as_mut() {
                         status.set_elapsed(started.elapsed());
                     }
                     ui.publish_working_activity(scaffold.ide);
                     ui.draw_with_queue(|| block_rx.len());
+                    last_draw = Instant::now();
                 }
             }
         };
@@ -9213,6 +9207,7 @@ fn test_ui() -> Ui {
         composer: Composer::new(),
         pending_input: PendingInputs::default(),
         segment: Segment::None,
+        segment_drawn: 0,
         tools: HashMap::new(),
         unseated: VecDeque::new(),
         committed_tool_calls: HashSet::new(),
@@ -9226,9 +9221,6 @@ fn test_ui() -> Ui {
         displayed_mode_notice: None,
         turn_checks: Vec::new(),
         end_rows: Vec::new(),
-        folds: FoldIds::default(),
-        fold_mode: FoldMode::Bare,
-        last_commit: None,
         history_tail: HistoryTail::Other,
         deferred: Vec::new(),
         pending_history: Vec::new(),
@@ -11117,7 +11109,7 @@ mod tests {
     /// fed to a terminal, and what that terminal's rows then read.
     fn painted(ui: &mut super::Ui, screen: &mut crate::tui::test_screen::TestScreen) -> Vec<String> {
         use crate::tui::test_screen::Glyph;
-        ui.commit_stream(std::time::Instant::now());
+        ui.commit_stream();
         let _ = ui.paint_rows();
         screen.feed(&ui.painter.take_frame());
         (0..screen.rows())
@@ -11934,7 +11926,7 @@ mod tests {
         /// One frame: the stream's due rows go to the transcript, and what
         /// the screen then shows is the transcript and the live rows.
         fn frame(ui: &mut super::Ui) -> Vec<String> {
-            ui.commit_stream(std::time::Instant::now());
+            ui.commit_stream();
             let mut rows = history(ui);
             rows.extend(ui.active_cell(80).0.iter().map(Line::plain));
             rows
@@ -13720,14 +13712,6 @@ mod tests {
         );
     }
 
-    /// Shimmer ticks at 32ms (`status_indicator_widget.rs:246`).
-    #[test]
-    fn the_shimmer_and_the_effort_effect_keep_their_own_cadences() {
-        use super::{Duration, FRAME_TICK};
-
-        assert_eq!(FRAME_TICK, Duration::from_millis(32));
-    }
-
     /// A turn that ran agents says how many on the row it ends on; one that
     /// ran none says nothing of them.
     #[test]
@@ -13891,11 +13875,7 @@ mod tests {
         let prose = "word ".repeat(30);
         let mut stream = super::super::cells::MarkdownStream::answer(214);
         stream.push(&format!("{}\n\n---\n\nAfter the rule.\n", prose.trim_end()));
-        let start = std::time::Instant::now();
-        let mut rows = Vec::new();
-        for step in 0..64 {
-            rows.extend(stream.tick(start + Duration::from_millis(step)));
-        }
+        let mut rows = stream.tick();
         rows.extend(stream.finish());
         let mut read = ToolGroup::new(ToolCall::new(
             "a".to_string(),
@@ -14100,11 +14080,12 @@ mod tests {
         use runtime::message_stream::{BashResult, ToolResultBody};
         let ids = BlockIdGen::default();
         let mut ui = test_ui();
+        let result_prefix = crate::tui::style::glyphs().result_first;
         let statuses = [
-            ("refused", "Agent", ToolResultBody::Declined { reason: "Keep this task inline".into() }, ToolOutcomeKind::NotRun, "└ not run Keep this task inline"),
+            ("refused", "Agent", ToolResultBody::Declined { reason: "Keep this task inline".into() }, ToolOutcomeKind::NotRun, format!("{result_prefix}not run Keep this task inline")),
             ("failed", "Bash", ToolResultBody::Bash(BashResult {
                 exit_code: 7, stdout: "Permission audit: this is subprocess output".into(), stderr: String::new(), truncated: false,
-            }), ToolOutcomeKind::Failed, "└ error Permission audit:"),
+            }), ToolOutcomeKind::Failed, format!("{result_prefix}error Permission audit:")),
         ];
         for (id, name, body, expected, label) in statuses {
             ui.block(tool_call(&ids, id, name, &json!({})));
@@ -14112,7 +14093,7 @@ mod tests {
             assert!(matches!(ui.transcript_items.last(), Some(transcript::Entry::Replay(ReplayItem::ToolCall { outcome: Some(kind), .. })) if *kind == expected));
             let mut pager = transcript::Transcript::from_entries(&ui.transcript_items, 100);
             let text = pager.lines(100, 40).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
-            assert!(text.contains(label), "{text}");
+            assert!(text.contains(&label), "{text}");
         }
     }
 
@@ -14177,7 +14158,8 @@ mod tests {
         assert!(redrawn.starts_with("⏺ Ended in 5s · 1 step · 1 failed"), "{redrawn}");
         let mut tx = super::super::transcript::Transcript::from_entries(&ui.transcript_items, 100);
         let tx_text = tx.lines(100, 30).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
-        assert!(tx_text.contains("└ error ") && tx_text.contains("test parser ... FAILED"), "{tx_text}");
+        let result_prefix = crate::tui::style::glyphs().result_first;
+        assert!(tx_text.contains(&format!("{result_prefix}error ")) && tx_text.contains("test parser ... FAILED"), "{tx_text}");
 
         // Same tool/target retry succeeds -> `1 retried`, not `1 failed`.
         let mut ui = test_ui();
@@ -14289,7 +14271,8 @@ mod tests {
         assert!(!end.contains("/find") && !end.contains("/diff") && !end.contains("/rewind"), "{end}");
         let mut tx = super::super::transcript::Transcript::from_entries(&ui.transcript_items, 120);
         let tx_text = tx.lines(120, 30).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
-        assert!(tx_text.contains("└ not run ") && tx_text.contains("Permission audit:"), "{tx_text}");
+        let result_prefix = crate::tui::style::glyphs().result_first;
+        assert!(tx_text.contains(&format!("{result_prefix}not run ")) && tx_text.contains("Permission audit:"), "{tx_text}");
 
         // Cancelled turn with running + unseated tools -> `Stopped in ... · 2 interrupted`.
         let mut ui = test_ui();
@@ -14310,7 +14293,7 @@ mod tests {
         assert_eq!(errored.spans[0].style.fg, Some(palette::TOOL_FAIL));
         let mut tx = super::super::transcript::Transcript::from_entries(&ui.transcript_items, 120);
         let tx_text = tx.lines(120, 30).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
-        assert!(tx_text.contains("└ interrupted ") && tx_text.contains("interrupted before its result"), "{tx_text}");
+        assert!(tx_text.contains(&format!("{result_prefix}interrupted ")) && tx_text.contains("interrupted before its result"), "{tx_text}");
 
         // Failed background bash `AgentResult` mid-turn updates `TurnTally`.
         let mut ui = test_ui();
@@ -15012,36 +14995,6 @@ mod tests {
 
         git(&["checkout", "--quiet", "--detach"]);
         assert_eq!(worktree_context(repository.path()), None);
-    }
-
-    #[test]
-    fn a_late_frame_uses_wall_time_for_every_commit_policy_decision() {
-        use super::{run_due_commit_ticks, COMMIT_TICK, MAX_CATCH_UP_TICKS};
-        use std::time::{Duration, Instant};
-
-        let enqueued_at = Instant::now();
-        let frame_now = enqueued_at + Duration::from_millis(200);
-        let mut last_commit = Some(enqueued_at);
-        let mut oldest_ages = Vec::new();
-        let _: Vec<crate::tui::ansi::Line> = run_due_commit_ticks(
-            &mut last_commit,
-            frame_now,
-            || frame_now,
-            |decision_now| {
-                oldest_ages.push(decision_now.saturating_duration_since(enqueued_at));
-                Vec::new()
-            },
-        );
-
-        assert_eq!(
-            oldest_ages.len(),
-            usize::try_from(MAX_CATCH_UP_TICKS).expect("tick cap fits usize")
-        );
-        assert!(oldest_ages.iter().all(|age| *age == Duration::from_millis(200)));
-        assert_eq!(
-            last_commit,
-            Some(enqueued_at + COMMIT_TICK * MAX_CATCH_UP_TICKS)
-        );
     }
 
     #[test]

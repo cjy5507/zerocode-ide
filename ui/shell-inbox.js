@@ -408,12 +408,21 @@ function wireInboxView(host) {
   host.querySelector(".inbox-auto-read-switch").addEventListener("click", () => {
     inboxChoice.autoRead = !inboxChoice.autoRead;
     saveInboxAutoRead();
-    if (inboxChoice.autoRead) markInboxRead(inboxSelectedItem());
+    if (inboxChoice.autoRead) settleInboxRead(inboxSelectedItem());
     paintInboxViews();
   });
   host.querySelector(".inbox-read-all").addEventListener("click", () => {
-    for (const item of inboxVisibleItems().shown) inboxRead.add(item.id);
-    saveInboxRead();
+    const { shown } = inboxVisibleItems();
+    let changed = false;
+    for (const item of shown) {
+      if (inboxUnread(item)) {
+        inboxRead.add(item.id);
+        changed = true;
+      }
+      if (item.what === "pane_finished") clearInboxFinish(item);
+    }
+    if (changed) saveInboxRead();
+    for (const item of inboxBulkNotices(shown)) void ackInboxBatch(item, false);
     paintInboxViews();
   });
   const list = host.querySelector(".inbox-list");
@@ -617,6 +626,35 @@ function markInboxRead(item) {
   saveInboxRead();
 }
 
+/* Release a finished pane's unread mark once per item id. */
+function clearInboxFinish(item) {
+  if (item?.what !== "pane_finished" || !item.pane?.pane) return;
+  const key = `finish:${item.id}`;
+  const held = inboxPressed(key);
+  if (held.sending || held.done) return;
+  held.sending = true;
+  inboxPresses.set(key, held);
+  void invoke("clear_finish_mark", { pane: item.pane.pane })
+    .then(() => {
+      held.done = true;
+      void refreshInbox();
+    })
+    .catch(() => false)
+    .finally(() => {
+      held.sending = false;
+    });
+}
+
+/* Mark one item read locally and settle its server-side read side effects
+ * (finished-pane clear and full-batch notice ack) when not driven by an agent. */
+function settleInboxRead(item) {
+  if (!item) return;
+  markInboxRead(item);
+  if (handNow() === "agent") return;
+  clearInboxFinish(item);
+  void ackInboxBatch(item, false);
+}
+
 /* ---- the paint ---- */
 
 function inboxVisibleItems(now = Date.now(), keepPreview = false) {
@@ -766,7 +804,7 @@ function paintInboxView(view) {
   const selectedAt = previews.findIndex((item) => item.id === inboxChoice.selected);
   const at = selectedAt < 0 ? 0 : selectedAt;
   inboxChoice.selected = previews[at]?.id ?? null;
-  if (inboxChoice.autoRead) markInboxRead(previews[at]);
+  if (inboxChoice.autoRead) settleInboxRead(previews[at]);
   // Keep the current preview when its row leaves the unread list, so paint never reads the next letter.
   const shown = inboxChoice.autoRead && inboxChoice.unreadOnly ? previews.filter(inboxUnread) : previews;
   writeDisabled(view.querySelector(".inbox-read-all"), !shown.some(inboxUnread));
@@ -977,13 +1015,7 @@ function paintInboxPreview(view, shown, at, now) {
  * ledger's ack leaves when the last letter of its batch has been read. */
 function openInboxItem(item) {
   inboxChoice.selected = item.id;
-  if (inboxUnread(item)) {
-    markInboxRead(item);
-    if (item.what === "pane_finished") {
-      void invoke("clear_finish_mark", { pane: item.pane.pane }).catch(() => false).then(() => refreshInbox());
-    }
-    void ackInboxBatch(item, false);
-  }
+  settleInboxRead(item);
   paintInboxViews();
 }
 

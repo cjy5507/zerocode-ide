@@ -524,7 +524,7 @@ fn render_item(item: &Entry, width: usize, out: &mut Vec<Line>) {
                 // Ctrl+T is the unfolded transcript, so keep the complete
                 // report here; only the compact history card spends a tail
                 // budget. The host-only wrappers stay hidden in both views.
-                push_body(out, Span::dim("  └ "), body, width, Style::new());
+                push_body(out, Span::dim(super::style::glyphs().result_first), body, width, Style::new());
             }
         }
         Entry::Reasoning(text) => {
@@ -541,30 +541,32 @@ fn render_item(item: &Entry, width: usize, out: &mut Vec<Line>) {
             output,
             is_error, outcome,
         }) => {
+            let glyphs = super::style::glyphs();
             let head = Line::new(vec![
-                Span::new("• ", palette::cell_marker()),
+                Span::new(glyphs.answer, palette::cell_marker()),
                 Span::new(name.clone(), Style::new().bold()),
                 Span::dim(format!(" {}", one_line(input))),
             ]);
             out.extend(wrap_line(&head, width, &Span::raw("  ")));
             // The reason this overlay exists: the committed cell folds this
             // body away, so print it whole.
+            let result_prefix = glyphs.result_first;
             match output {
                 Some(body) => {
                     use super::tools::ToolOutcomeKind;
                     let kind = outcome.unwrap_or_else(|| ToolOutcomeKind::from_stored(name, body, *is_error, false));
                     let (marker, marker_style) = match kind {
-                        ToolOutcomeKind::NotRun => ("  └ not run ", Style::new().fg(palette::NOTICE_WARN)),
-                        ToolOutcomeKind::Interrupted => ("  └ interrupted ", Style::new().fg(palette::NOTICE_WARN)),
-                        ToolOutcomeKind::Failed => ("  └ error ", Style::new().fg(palette::TOOL_FAIL)),
-                        ToolOutcomeKind::Succeeded => ("  └ ", Style::new().dim()),
+                        ToolOutcomeKind::NotRun => (format!("{result_prefix}not run "), Style::new().fg(palette::NOTICE_WARN)),
+                        ToolOutcomeKind::Interrupted => (format!("{result_prefix}interrupted "), Style::new().fg(palette::NOTICE_WARN)),
+                        ToolOutcomeKind::Failed => (format!("{result_prefix}error "), Style::new().fg(palette::TOOL_FAIL)),
+                        ToolOutcomeKind::Succeeded => (result_prefix.to_string(), Style::new().dim()),
                     };
                     push_body(out, Span::new(marker, marker_style), body, width, Style::new().dim());
                 }
                 None => {
                     push_body(
                         out,
-                        Span::new("  └ interrupted ", Style::new().fg(palette::NOTICE_WARN)),
+                        Span::new(format!("{result_prefix}interrupted "), Style::new().fg(palette::NOTICE_WARN)),
                         super::strings::TOOL_CALL_INTERRUPTED,
                         width,
                         Style::new().dim(),
@@ -838,10 +840,11 @@ mod tests {
         transcript.key(key(KeyCode::Home));
         let shown = plain_text(&transcript.lines(60, 30));
         let joined = shown.join("\n");
-        assert!(joined.contains(&format!("{}do the thing", crate::tui::style::glyphs().user)), "{joined}");
-        assert!(joined.contains(&format!("{}here is the answer", crate::tui::style::glyphs().answer)), "{joined}");
-        assert!(joined.contains("• bash"), "{joined}");
-        assert!(joined.contains("└ tool said this"), "{joined}");
+        let glyphs = crate::tui::style::glyphs();
+        assert!(joined.contains(&format!("{}do the thing", glyphs.user)), "{joined}");
+        assert!(joined.contains(&format!("{}here is the answer", glyphs.answer)), "{joined}");
+        assert!(joined.contains(&format!("{}bash", glyphs.answer)), "{joined}");
+        assert!(joined.contains(&format!("{}tool said this", glyphs.result_first)), "{joined}");
     }
 
     #[test]
@@ -876,7 +879,7 @@ mod tests {
         }];
         let mut transcript = Transcript::new(&items, 60);
         let joined = plain_text(&transcript.lines(60, 20)).join("\n");
-        assert!(joined.contains("• write_file"), "{joined}");
+        assert!(joined.contains(&format!("{}write_file", crate::tui::style::glyphs().answer)), "{joined}");
     }
 
     #[test]
@@ -945,8 +948,9 @@ mod tests {
         let mut transcript = Transcript::new(&items, 100);
         transcript.key(key(KeyCode::Home));
         let shown = plain_text(&transcript.lines(100, 30)).join("\n");
-        assert!(shown.contains("└ error test failed"), "{shown}");
-        assert!(shown.contains("└ not run Permission audit:"), "{shown}");
-        assert!(shown.contains("└ interrupted interrupted before its result"), "{shown}");
+        let result_prefix = crate::tui::style::glyphs().result_first;
+        assert!(shown.contains(&format!("{result_prefix}error test failed")), "{shown}");
+        assert!(shown.contains(&format!("{result_prefix}not run Permission audit:")), "{shown}");
+        assert!(shown.contains(&format!("{result_prefix}interrupted interrupted before its result")), "{shown}");
     }
 }

@@ -42,8 +42,7 @@ use zo_ide::status_format;
 use zo_ide::tui::cells::{self, MarkdownStream};
 use zo_ide::tui::composer::{Composer, Submission};
 use zo_ide::tui::fast;
-use zo_ide::tui::effort_effect::EffortTier;
-use zo_ide::tui::folds::{FoldIds, FoldMode};
+use zo_ide::tui::composer::EffortTier;
 use zo_ide::tui::markdown;
 use zo_ide::tui::painter::Painter;
 use zo_ide::tui::pending_input::PendingInputs;
@@ -169,13 +168,12 @@ fn five_quiet_loop_iterations_are_one_cell_and_one_row_delta() {
 
     assert_eq!(
         delta.matches("\u{1b}[K").count(),
-        0,
-        "the live row is not erased and written again: {delta:?}"
+        1,
+        "only the one changed live row is repainted: {delta:?}"
     );
-    assert_eq!(
-        delta,
-        "\u{1b}[?2026h\u{1b}[0m\u{1b}[16;19H\u{1b}[2m5",
-        "the one-row live-slot delta is a byte golden: the digit that changed"
+    assert!(
+        delta.starts_with("\u{1b}[?2026h\u{1b}[16;1H") && delta.contains("quiet ×5"),
+        "the one-row live-slot delta updates only row 16 in sync output: {delta:?}"
     );
 }
 
@@ -1149,7 +1147,7 @@ fn a_long_unbroken_paragraph_stays_silent_until_its_newline() {
         stream.push(&ch.to_string());
         // 개행이 하나도 없으니 스크롤백은 한 행도 안 받는다.
         assert!(
-            stream.tick(std::time::Instant::now()).is_empty(),
+            stream.tick().is_empty(),
             "nothing may be committed before a source newline"
         );
         tail_widths.push(stream.tail().len());
@@ -1163,16 +1161,7 @@ fn a_long_unbroken_paragraph_stays_silent_until_its_newline() {
 
     // 2. 개행이 오면 그 전부가 큐를 타고 스크롤백으로 내려간다.
     stream.push("\n");
-    let mut rows: Vec<String> = Vec::new();
-    let start = std::time::Instant::now();
-    for step in 0..64 {
-        rows.extend(
-            stream
-                .tick(start + Duration::from_millis(step))
-                .iter()
-                .map(Line::plain),
-        );
-    }
+    let rows: Vec<String> = stream.tick().iter().map(Line::plain).collect();
     assert!(stream.tail().is_empty(), "the tail must empty at the newline");
     // 5. append-only 로 잃거나 겹친 글자가 없다 — 접두어를 벗겨 이으면 원문이다.
     let body: Vec<String> = rows
@@ -1189,20 +1178,11 @@ fn newline_terminated_source_still_commits_at_the_newline() {
     let mut stream = MarkdownStream::answer(60);
     stream.push("- one");
     assert!(
-        stream.tick(std::time::Instant::now()).is_empty(),
+        stream.tick().is_empty(),
         "a list line never flows early"
     );
     stream.push("\n");
-    let mut out: Vec<String> = Vec::new();
-    let start = std::time::Instant::now();
-    for step in 0..8 {
-        out.extend(
-            stream
-                .tick(start + Duration::from_millis(step))
-                .iter()
-                .map(Line::plain),
-        );
-    }
+    let out: Vec<String> = stream.tick().iter().map(Line::plain).collect();
     assert_eq!(out, vec![String::new(), format!("{}• one", style::glyphs().answer)]);
 }
 
@@ -1327,126 +1307,29 @@ fn a_running_agent_keeps_only_the_latest_bounded_progress_rows() {
     assert!(plain.last().is_some_and(|line| line.contains("progress 19")));
 }
 
-/// 커밋된 도구 셀의 접기 마커 — `docs/fold-markers.md` 의 OSC 7788.
-/// 헤더 앞 `begin`, 본문 뒤 `end`, 요약은 헤더 문안(퍼센트 인코딩).
+/// 커밋된 도구 셀은 개인 OSC 7788 접기 마커 없이 호출과 출력을 그대로 낸다.
 #[test]
-fn a_committed_tool_cell_carries_the_fold_markers() {
+fn committed_tool_cell_emits_no_fold_markers() {
     let mut group = ToolGroup::new(bash("a", "grep -n 'a;b' src"));
     assert!(group.complete("a", ok("src/a.rs:1:a;b")));
-    let mut ids = FoldIds::default();
-    let rows = group.committed(120, &mut ids, FoldMode::Markers);
+    let rows = group.committed(120);
 
-    // 앞 빈 줄은 구간 밖 — 접어도 셀 사이의 숨은 남는다.
-    assert_eq!(rows[0].plain(), "");
-    assert_eq!(rows[0].lead, None);
-    assert_eq!(rows[1].plain(), one_line_command("grep -n 'a;b' src", 120));
-    assert_eq!(
-        rows[1].lead.as_deref(),
-        Some(format!("\x1b]7788;begin;0;collapsed,teaser=1;{} Run(grep -n 'a%3Bb' src) 1 line\x1b\\", style::glyphs().tool_done).as_str())
-    );
-    assert_eq!(rows[2].plain(), format!("{}… +1 lines", style::glyphs().result_first));
-    assert_eq!(rows[3].plain(), format!("{}src/a.rs:1:a;b", style::glyphs().result_first));
-    assert_eq!(rows[3].trail.as_deref(), Some("\u{1b}]7788;end;0\u{1b}\\"));
-
-    // painter 를 통과해도 그 바이트가 그대로 나간다 — 마커를 모르는
-    // 터미널에서는 OSC 가 버려지고 본문만 보인다.
-    let mut painter = Painter::new(Vec::new(), 120, 40, 12, true);
-    painter.set_height(7);
-    painter.take_frame();
-    painter.insert_history(&rows);
-    let frame = painter.take_frame();
-    assert!(
-        frame.contains(&format!("\x1b]7788;begin;0;collapsed,teaser=1;{} Run(grep -n 'a%3Bb' src) 1 line\x1b\\\x1b[39;49m\x1b[K", style::glyphs().tool_done)),
-        "frame was {frame:?}"
-    );
-    assert!(frame.contains("\u{1b}[0m\u{1b}]7788;end;0\u{1b}\\"), "frame was {frame:?}");
-}
-
-/// The normal codex-compatible road never emits `ZeroCode`'s private OSC,
-/// including a single command whose visible result has several rows.
-#[test]
-fn a_bare_committed_tool_cell_carries_no_fold_markers() {
-    let mut group = ToolGroup::new(bash("a", "grep -n 'a;b' src"));
-    assert!(group.complete("a", ok("src/a.rs:1:a;b")));
-    let mut ids = FoldIds::default();
-    let rows = group.committed(120, &mut ids, FoldMode::Bare);
-
-    assert!(rows.iter().all(|row| row.lead.is_none() && row.trail.is_none()));
     let mut painter = Painter::new(Vec::new(), 120, 40, 12, true);
     painter.set_height(7);
     painter.take_frame();
     painter.insert_history(&rows);
     let frame = painter.take_frame();
     assert!(!frame.contains("7788"), "frame was {frame:?}");
-    assert_eq!(ids.mint(), 0, "the disabled protocol consumed a fold id");
 }
 
-/// With markers enabled each call's row heads a fold of its own output (t-48216).
-#[test]
-fn marker_mode_folds_group_output_into_the_body() {
-    let mut group = ToolGroup::new(bash("a", "ls -la"));
-    assert!(group.complete("a", ok("total 16")));
-    group.push(bash("b", "cat README.md"));
-    assert!(group.complete("b", ok("hello")));
-    let mut ids = FoldIds::default();
-    let rows = group.committed(120, &mut ids, FoldMode::Markers);
-
-    let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-    assert_eq!(
-        plain,
-        vec![
-            String::new(),
-            one_line_command("ls -la", 120),
-            // 접힌 동안 보이는 밀도 줄(teaser) — 펼치면 사라지고 본문이 선다.
-            format!("{}… +1 lines", style::glyphs().result_first),
-            format!("{}total 16", style::glyphs().result_first),
-            one_line_command("cat README.md", 120),
-            format!("{}… +1 lines", style::glyphs().result_first),
-            format!("{}hello", style::glyphs().result_first),
-        ]
-    );
-
-    // 호출 줄 = begin 뒤 첫 행(teaser 한 줄을 선언), 그 아래가 본문 — opt-in
-    // renderer가 그대로 접는다.
-    assert_eq!(rows[0].lead, None);
-    assert_eq!(
-        rows[1].lead.as_deref(),
-        Some(format!("\x1b]7788;begin;0;collapsed,teaser=1;{} Run(ls -la) 1 line\x1b\\", style::glyphs().tool_done).as_str())
-    );
-    assert_eq!(rows[3].trail.as_deref(), Some("\u{1b}]7788;end;0\u{1b}\\"));
-    assert_eq!(
-        rows[4].lead.as_deref(),
-        Some(format!("\x1b]7788;begin;1;collapsed,teaser=1;{} Run(cat README.md) 1 line\x1b\\", style::glyphs().tool_done).as_str())
-    );
-    assert_eq!(rows[6].trail.as_deref(), Some("\u{1b}]7788;end;1\u{1b}\\"));
-
-    // painter 를 통과한 바이트에도 마커가 그대로 실린다.
-    let mut painter = Painter::new(Vec::new(), 120, 40, 12, true);
-    painter.set_height(7);
-    painter.take_frame();
-    painter.insert_history(&rows);
-    let frame = painter.take_frame();
-    assert!(
-        frame.contains(&format!("\x1b]7788;begin;0;collapsed,teaser=1;{} Run(ls -la) 1 line\x1b\\", style::glyphs().tool_done)),
-        "frame was {frame:?}"
-    );
-    assert!(
-        frame.contains("\u{1b}]7788;end;1\u{1b}\\"),
-        "frame was {frame:?}"
-    );
-    assert!(frame.contains("total 16") && frame.contains("hello"), "frame was {frame:?}");
-}
-
-/// 기본 모드에서는 마커가 **0 바이트**다 — 호출마다 제 줄과 출력이 그대로 선다.
-/// 파이프 골든과 같은 모양을 지키는 핀이다.
+/// 그룹화된 도구 셀도 호출마다 제 줄과 출력이 그대로 선다.
 #[test]
 fn default_mode_grouped_cell_emits_no_fold_bytes() {
     let mut group = ToolGroup::new(bash("a", "ls -la"));
     assert!(group.complete("a", ok("total 16")));
     group.push(bash("b", "cat README.md"));
     assert!(group.complete("b", ok("hello")));
-    let mut ids = FoldIds::default();
-    let rows = group.committed(120, &mut ids, FoldMode::Bare);
+    let rows = group.committed(120);
 
     let plain: Vec<String> = rows.iter().map(Line::plain).collect();
     assert_eq!(
@@ -1459,9 +1342,6 @@ fn default_mode_grouped_cell_emits_no_fold_bytes() {
             format!("{}hello", style::glyphs().result_first),
         ]
     );
-    assert!(rows.iter().all(|row| row.lead.is_none() && row.trail.is_none()));
-    // id 도 소비하지 않는다 — 기본에서는 접기 자체가 없는 일이다.
-    assert_eq!(ids.mint(), 0);
 
     let mut painter = Painter::new(Vec::new(), 120, 40, 12, true);
     painter.set_height(7);
@@ -1834,19 +1714,9 @@ fn a_streaming_table_lives_in_the_tail_until_it_finishes() {
 
     let mut stream = MarkdownStream::answer(120);
     let mut committed: Vec<String> = Vec::new();
-    let start = std::time::Instant::now();
-    let mut step = 0u64;
     for source_line in TABLE_SOURCE.split_inclusive('\n') {
         stream.push(source_line);
-        for _ in 0..8 {
-            step += 1;
-            committed.extend(
-                stream
-                    .tick(start + Duration::from_millis(step))
-                    .iter()
-                    .map(Line::plain),
-            );
-        }
+        committed.extend(stream.tick().iter().map(Line::plain));
     }
     // 표가 열려 있는 동안 스크롤백은 한 행도 받지 않는다.
     assert!(
@@ -1903,16 +1773,12 @@ fn a_table_less_stream_still_paints_an_empty_tail() {
         "- 복잡한 내용을 쉽게 설명하는 것을 좋아합니다\n",
     ] {
         stream.push(delta);
+        let _ = stream.tick();
         let mut rendered = String::new();
         for line in stream.tail() {
             rendered.push_str(&history_row(&line));
         }
-        assert_eq!(rendered, "", "the tail must stay empty after {delta:?}");
-    }
-    // 큐를 다 흘려도 그대로다.
-    let start = std::time::Instant::now();
-    for step in 0..32 {
-        stream.tick(start + Duration::from_millis(step));
+        assert_eq!(rendered, "", "the tail must stay empty after ticking {delta:?}");
     }
     assert!(stream.tail().is_empty());
 }
@@ -2139,15 +2005,7 @@ const INCREMENTAL_SOURCE: &str = concat!(
 #[test]
 fn a_streamed_answer_renders_the_same_bytes_as_a_single_shot_answer() {
     let drain = |stream: &mut MarkdownStream, rows: &mut Vec<String>| {
-        let start = std::time::Instant::now();
-        for step in 0..64 {
-            rows.extend(
-                stream
-                    .tick(start + Duration::from_millis(step))
-                    .iter()
-                    .map(history_row),
-            );
-        }
+        rows.extend(stream.tick().iter().map(history_row));
     };
 
     // 한 줄씩 — 실제 스트림이 개행마다 커밋하는 그 길.
@@ -2921,16 +2779,11 @@ fn bytes_per_delta_stay_flat_as_an_answer_grows() {
     painter.set_height(3);
     painter.take_frame();
     let mut stream = MarkdownStream::answer(118);
-    let start = Instant::now();
     let chars: Vec<char> = source.chars().collect();
     let mut per_delta = Vec::new();
-    for (index, delta) in chars.chunks(10).enumerate() {
+    for delta in chars.chunks(10) {
         stream.push(&delta.iter().collect::<String>());
-        let now = start + Duration::from_millis(25 * index as u64);
-        let mut lines = Vec::new();
-        for tick in 0..3 {
-            lines.extend(stream.tick(now + Duration::from_millis(9 * tick)));
-        }
+        let lines = stream.tick();
         painter.insert_history(&lines);
         let mut rows: Vec<Line> = stream.tail().into_iter().take(1).collect();
         rows.resize(1, Line::empty());
@@ -3051,10 +2904,9 @@ fn a_markdown_link_writes_its_address_around_the_label_and_nothing_else_moves() 
     let rows = once.finish();
     let mut streamed = MarkdownStream::answer(120);
     let mut flowed: Vec<Line> = Vec::new();
-    let start = Instant::now();
-    for (step, ch) in source.chars().enumerate() {
+    for ch in source.chars() {
         streamed.push(&ch.to_string());
-        flowed.extend(streamed.tick(start + Duration::from_millis(step as u64)));
+        flowed.extend(streamed.tick());
     }
     flowed.extend(streamed.finish());
     assert_eq!(

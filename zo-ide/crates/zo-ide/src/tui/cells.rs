@@ -9,12 +9,10 @@
 //! 활성 셀 칸으로.
 
 use std::collections::VecDeque;
-use std::time::Instant;
 
 use runtime::message_stream::{SystemLevel, TodoResultItem, TodoResultStatus};
 
 use super::ansi::{Color, Line, Span, Style};
-use super::chunking::{DrainPlan, Policy, Snapshot};
 use super::holdback;
 use super::markdown;
 use super::palette;
@@ -148,8 +146,6 @@ fn prefixed_marking(
         // so a mouse selection of it copies the code and nothing before it.
         if flush_code && line.code {
             let mut origin = Line::new(line.spans.clone()).styled(line.style);
-            origin.lead.clone_from(&line.lead);
-            origin.trail.clone_from(&line.trail);
             origin.code = true;
             let origin = std::sync::Arc::new(origin.with_continuation(Some(hanging.clone())));
             for mut row in wrap_line(line, width.max(1), &hanging) {
@@ -209,10 +205,9 @@ fn origin_line(line: &Line, marker: &Span, subsequent: &Span, hanging: &Span) ->
     if !hanging.text.trim().is_empty() {
         continuation.style = hanging.style;
     }
-    let mut origin = Line::new(spans).styled(line.style);
-    origin.lead.clone_from(&line.lead);
-    origin.trail.clone_from(&line.trail);
-    origin.with_continuation(Some(continuation))
+    Line::new(spans)
+        .styled(line.style)
+        .with_continuation(Some(continuation))
 }
 
 /// How many logical lines these rows belong to: rows sharing an origin are
@@ -816,10 +811,8 @@ pub fn card(rows: Vec<Line>, ceiling: usize) -> Vec<Line> {
 /// rendering incomplete markdown blocks that may change meaning when the rest
 /// of the line arrives."
 ///
-/// 개행이 오면 확정 원문을 통째로 다시 렌더하고(`StreamingRender::append`),
-/// 새로 안정된 **표시 행**을 애니메이션 큐에 넣는다. 큐는
-/// [`super::chunking`] 의 케이던스로 빠진다 — Smooth 는 틱마다 한 행,
-/// 백로그가 쌓이면 `CatchUp` 이 한 번에 비운다.
+/// 개행이 오면 확정 원문을 증분 렌더하고, 새로 안정된 **표시 행**을
+/// 큐에 넣어 다음 프레임의 [`Self::tick`] 에서 스크롤백으로 비운다.
 ///
 /// # 꼬리에는 확정된 것만 들어간다
 ///
@@ -884,10 +877,8 @@ pub struct MarkdownStream {
     enqueued: usize,
     /// 스크롤백으로 나간 행 수 — codex `emitted_stable_len`.
     emitted: usize,
-    /// 확정됐지만 아직 안 나간 행들. 넣은 시각을 함께 들고 있어야
-    /// 케이던스 정책이 "가장 오래 기다린 행의 나이" 를 볼 수 있다.
-    queue: VecDeque<(Line, Instant)>,
-    policy: Policy,
+    /// 확정됐지만 아직 스크롤백으로 나가지 않은 행들.
+    queue: VecDeque<Line>,
     width: usize,
     style: Option<Style>,
     started: bool,
@@ -920,22 +911,10 @@ pub struct MarkdownStream {
     /// heading — Anthropic thinking — so the caller commits it as a thinking
     /// cell ([`super::thinking::cell`]) rather than codex's summary cell.
     headerless_thinking: bool,
-    /// Whether the line still being written is drawn as far as it has come
-    /// ([`Self::showing_unfinished`]).
-    unfinished_line: UnfinishedLine,
     /// The unfinished line's rows as [`Self::refresh_unfinished`] last
     /// rendered them, and what they were rendered from: a frame that brings
     /// no new text draws them again unread.
     unfinished: Option<UnfinishedRows>,
-}
-
-/// What a stream does with the line still being written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UnfinishedLine {
-    /// Nothing of it until its newline — codex's silence.
-    Waits,
-    /// It is drawn as far as it has come.
-    Shows,
 }
 
 /// The rows of a line still being written ([`MarkdownStream::refresh_unfinished`]),
@@ -949,10 +928,9 @@ struct UnfinishedRows {
 }
 
 /// The most source — the block being written and its unfinished line — that
-/// is rendered again as the line grows. A block past this, a list or a quote
-/// with no boundary for pages, shows its line when the line ends, as codex
-/// does: the price of a frame stays bounded.
-const UNFINISHED_MAX_SOURCE: usize = 16 * 1024;
+/// is rendered again as the line grows (matching Codex's 8 KiB `ProsePreview`
+/// bound). A block past this shows its line when its newline lands.
+const UNFINISHED_MAX_SOURCE: usize = 8 * 1024;
 const PENDING_SHRINK_THRESHOLD: usize = 4096;
 
 impl MarkdownStream {
@@ -968,7 +946,6 @@ impl MarkdownStream {
             enqueued: 0,
             emitted: 0,
             queue: VecDeque::new(),
-            policy: Policy::default(),
             width: width.max(1),
             style: None,
             started: false,
@@ -984,25 +961,8 @@ impl MarkdownStream {
             kind: MarkdownStreamKind::Answer,
             reasoning_transcript: None,
             headerless_thinking: false,
-            unfinished_line: UnfinishedLine::Waits,
             unfinished: None,
         }
-    }
-
-    /// An answer whose line still being written is drawn as far as it has
-    /// come, when `shows` — the marks look's.
-    ///
-    /// codex draws nothing of a line until its newline, so a paragraph of
-    /// one long line — every paragraph of a Korean answer — stands blank for
-    /// seconds and then lands whole. Here the line's rows stand in the live
-    /// cell from its first word ([`Self::tail`]), rendered as they will be
-    /// when the newline comes, and go into the scrollback in the frame it
-    /// does: rows a person is already reading are not typed out a second
-    /// time ([`Self::tick`]).
-    #[must_use]
-    pub fn showing_unfinished(mut self, shows: bool) -> Self {
-        self.unfinished_line = if shows { UnfinishedLine::Shows } else { UnfinishedLine::Waits };
-        self
     }
 
     /// reasoning 셀 — 본문 전체에 dim+italic 을 덧입힌다.
@@ -1159,29 +1119,9 @@ impl MarkdownStream {
         self.stable_lines + self.stable_pad.len() + 1 + middle.lines.len()
     }
 
-    /// 커밋 애니메이션 한 틱 — 이번에 스크롤백으로 갈 행들.
-    pub fn tick(&mut self, now: Instant) -> Vec<Line> {
-        if self.unfinished_line == UnfinishedLine::Shows {
-            // The rows stood in the live cell while their line was written:
-            // they go into the scrollback as they are, in this frame, where
-            // the cadence below would take them off the screen and type them
-            // back a row a tick.
-            return self.drain(self.queue.len());
-        }
-        let snapshot = Snapshot {
-            queued_lines: self.queue.len(),
-            oldest_age: self
-                .queue
-                .front()
-                .map(|(_, at)| now.saturating_duration_since(*at)),
-        };
-        let plan = self.policy.decide(snapshot, now);
-        self.drain(match plan {
-            DrainPlan::Single => 1,
-            // 대량 백로그 유입 시에도 한 틱에 최대 16행으로 스무딩하여
-            // 터미널 스크롤 점프를 방지하고 8.33ms 고빈도 티커와 조화롭게 수렴한다.
-            DrainPlan::Batch(count) => count.clamp(1, 16),
-        })
+    /// 확정되어 큐에 대기 중인 행을 모두 꺼내 스크롤백으로 넘긴다.
+    pub fn tick(&mut self) -> Vec<Line> {
+        self.drain(self.queue.len())
     }
 
     /// 남은 원문까지 확정하고 큐를 비운다 — codex `finalize_remaining` 은
@@ -1224,7 +1164,6 @@ impl MarkdownStream {
         let out = self.rendered[self.at(self.emitted)..].to_vec();
         self.emitted = self.total_rows();
         self.enqueued = self.total_rows();
-        self.policy.reset();
         self.open_code_fence = None;
         self.open_fence_pad.clear();
         // 표가 열려 있던 채로 끝나도 여기서 전부 커밋된다 — codex
@@ -1258,24 +1197,18 @@ impl MarkdownStream {
     /// 올 때까지 화면은 `Working` 만 보여 준다.
     #[must_use]
     pub fn tail(&self) -> Vec<Line> {
-        if self.unfinished_line == UnfinishedLine::Shows {
-            // Every row that is not in the scrollback yet — a queued row
-            // stays on screen until the tick that hands it over — and then
-            // the line still being written.
-            let from = self.at(self.emitted);
-            let to = if self.is_pending_pipe_header() {
-                self.at(self.enqueued).max(from)
-            } else {
-                self.rendered.len()
-            };
-            let mut tail = self.rendered[from..to].to_vec();
-            tail.extend(self.unfinished_rows().iter().cloned());
-            return tail;
-        }
-        if self.enqueued >= self.total_rows() {
+        if self.kind != MarkdownStreamKind::Answer {
             return Vec::new();
         }
-        self.rendered[self.at(self.enqueued)..].to_vec()
+        let from = self.at(self.emitted);
+        let to = if self.is_pending_pipe_header() {
+            self.at(self.enqueued).max(from)
+        } else {
+            self.rendered.len()
+        };
+        let mut tail = self.rendered[from..to].to_vec();
+        tail.extend(self.unfinished_rows().iter().cloned());
+        tail
     }
 
     fn is_pending_pipe_header(&self) -> bool {
@@ -1358,7 +1291,7 @@ impl MarkdownStream {
     /// fence, a line inside one (its colour is its block's) — nor for a block
     /// past `UNFINISHED_MAX_SOURCE`.
     pub fn refresh_unfinished(&mut self) {
-        if self.unfinished_line == UnfinishedLine::Waits || self.kind != MarkdownStreamKind::Answer {
+        if self.kind != MarkdownStreamKind::Answer {
             return;
         }
         let fresh = self.unfinished.as_ref().is_some_and(|drawn| {
@@ -1441,10 +1374,9 @@ impl MarkdownStream {
         if target < self.enqueued {
             self.queue.clear();
             if self.emitted < target {
-                let now = Instant::now();
                 let (from, to) = (self.at(self.emitted), self.at(target));
                 for line in &self.rendered[from..to] {
-                    self.queue.push_back((line.clone(), now));
+                    self.queue.push_back(line.clone());
                 }
             }
             self.enqueued = target;
@@ -1453,10 +1385,9 @@ impl MarkdownStream {
         if target == self.enqueued {
             return;
         }
-        let now = Instant::now();
         let (from, to) = (self.at(self.enqueued), self.at(target));
         for line in &self.rendered[from..to] {
-            self.queue.push_back((line.clone(), now));
+            self.queue.push_back(line.clone());
         }
         self.enqueued = target;
     }
@@ -1496,7 +1427,7 @@ impl MarkdownStream {
         if take == 0 {
             return Vec::new();
         }
-        let out: Vec<Line> = self.queue.drain(..take).map(|(line, _)| line).collect();
+        let out: Vec<Line> = self.queue.drain(..take).collect();
         self.emitted += out.len();
         self.forget_emitted();
         self.opened(out)
@@ -1979,7 +1910,6 @@ mod tests {
     use super::super::wrap::wrap_line;
     use super::prefixed;
     use std::fmt::Write as _;
-    use std::time::{Duration, Instant};
 
     use runtime::message_stream::{TodoResultItem, TodoResultStatus};
 
@@ -2045,7 +1975,7 @@ mod tests {
         stream.push(md);
         let mut rows: Vec<Line> = Vec::new();
         for _ in 0..200 {
-            rows.extend(stream.tick(Instant::now()));
+            rows.extend(stream.tick());
         }
         rows.extend(stream.finish());
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
@@ -2059,15 +1989,9 @@ mod tests {
         assert!(last - first <= 5, "a few rows, not one per character: {}", plain.join("\n"));
     }
 
-    /// 커밋 틱을 원하는 만큼 돌려 나온 행들을 모은다.
-    fn drain(stream: &mut MarkdownStream, ticks: usize) -> Vec<String> {
-        let start = Instant::now();
-        let mut out = Vec::new();
-        for step in 0..ticks {
-            let now = start + Duration::from_millis(step as u64);
-            out.extend(stream.tick(now).iter().map(Line::plain));
-        }
-        out
+    /// 커밋 큐에 쌓인 행들을 모두 꺼낸다.
+    fn drain(stream: &mut MarkdownStream, _ticks: usize) -> Vec<String> {
+        stream.tick().iter().map(Line::plain).collect()
     }
 
     #[test]
@@ -2232,65 +2156,23 @@ mod tests {
         assert_eq!(rows, vec![String::new(), "  • 저는 개발자입니다".to_string()]);
     }
 
-    /// Smooth 기어는 틱마다 한 행이다 — codex `chunking.rs` 의 기본 케이던스.
+    /// 개행이 오면 한 번의 tick 이 확정된 모든 행을 즉시 스크롤백으로 넘긴다.
     #[test]
-    fn smooth_mode_lets_one_row_out_per_tick() {
+    fn tick_drains_all_committed_rows_at_once() {
         let mut stream = MarkdownStream::answer(12);
-        // 폭 12 → 두 칸 들여쓰기를 뺀 본문 열 칸. 세 행으로 접힌다.
         stream.push("alpha beta gamma delta\n");
-        let start = Instant::now();
-        let first: Vec<String> = stream.tick(start).iter().map(Line::plain).collect();
-        assert_eq!(first, vec![String::new(), first_answer("alpha beta")]);
-        let second: Vec<String> = stream.tick(start).iter().map(Line::plain).collect();
-        assert_eq!(second, vec!["  gamma".to_string()]);
-        let third: Vec<String> = stream.tick(start).iter().map(Line::plain).collect();
-        assert_eq!(third, vec!["  delta".to_string()]);
-        assert!(stream.tick(start).is_empty());
-    }
-
-    /// 개행 없는 문단은 큐에도 꼬리에도 없다 — codex
-    /// `chatwidget/streaming.rs:485` "Unterminated source is buffered by the
-    /// controller and cannot change the visible tail." 그 침묵이 원본의 모양이고
-    /// (4라운드가 여기를 갈라 뒀던 자리), 개행이 오면 한꺼번에 내려온다.
-    #[test]
-    fn an_unterminated_paragraph_is_invisible_until_its_newline() {
-        let mut stream = MarkdownStream::answer(12);
-        stream.push("alpha beta ");
-        assert!(drain(&mut stream, 4).is_empty());
-        assert!(stream.tail().is_empty());
-
-        stream.push("gamma");
-        assert!(stream.tail().is_empty());
-
-        // 개행이 오면 그 줄이 큐를 타고 히스토리로 내려가고 꼬리는 빈다.
-        stream.push("\n");
-        let rows = drain(&mut stream, 8);
+        let all: Vec<String> = stream.tick().iter().map(Line::plain).collect();
         assert_eq!(
-            rows,
+            all,
             vec![
                 String::new(),
                 first_answer("alpha beta"),
                 "  gamma".to_string(),
+                "  delta".to_string(),
             ]
         );
+        assert!(stream.tick().is_empty());
         assert!(stream.tail().is_empty());
-    }
-
-    /// 표가 없는 원문에서 꼬리는 **언제나 빈다** — codex
-    /// `active_tail_budget_lines` 가 `TableHoldbackState::None` 에서 0 을
-    /// 돌려주므로 확정 렌더가 전부 큐로 가고 `enqueued == rendered.len()` 이
-    /// 유지된다. 그래서 활성 셀 칸은 답변 스트림에 쓰이지 않고 `Working` 이
-    /// 그 자리를 지킨다.
-    #[test]
-    fn without_a_table_the_tail_is_always_empty() {
-        let mut stream = MarkdownStream::answer(12);
-        stream.push("alpha beta gamma\n");
-        assert!(stream.tail().is_empty(), "everything is queued");
-        // 큐를 한 틱 비워도 — 꼬리 경계는 `emitted` 가 아니라 `enqueued` 다.
-        assert_eq!(stream.tick(Instant::now()).len(), 2);
-        assert!(stream.tail().is_empty(), "the queue owns the stable region");
-        stream.push("delta");
-        assert!(stream.tail().is_empty(), "delta is still buffered");
     }
 
     /// 표가 열리면 꼬리가 산다 — 이 어휘에서 `active_tail_budget_lines` 가
@@ -2387,7 +2269,7 @@ mod tests {
         stream.push("표 앞 산문 한 줄\n\n");
         stream.push("| a | b |\n");
         stream.push("|---|---|\n");
-        let committed: Vec<String> = stream.tick(Instant::now()).iter().map(Line::plain).collect();
+        let committed: Vec<String> = stream.tick().iter().map(Line::plain).collect();
 
         assert!(
             committed.iter().any(|row| row.contains("표 앞 산문")),
@@ -2413,7 +2295,7 @@ mod tests {
     /// went into the scrollback (`said`) and then the tail.
     fn frame(stream: &mut MarkdownStream, said: &mut Vec<String>) -> Vec<String> {
         stream.refresh_unfinished();
-        said.extend(stream.tick(Instant::now()).iter().map(Line::plain));
+        said.extend(stream.tick().iter().map(Line::plain));
         let mut rows = said.clone();
         rows.extend(stream.tail().iter().map(Line::plain));
         rows
@@ -2429,7 +2311,7 @@ mod tests {
     #[test]
     fn an_unfinished_quoted_rule_waits_for_its_newline() {
         for unfinished in ["> ---", "> > ---", ">---"] {
-            let mut stream = MarkdownStream::answer(80).showing_unfinished(true);
+            let mut stream = MarkdownStream::answer(80);
             stream.push("Before the quote.\n\n");
             stream.push(unfinished);
             stream.refresh_unfinished();
@@ -2445,7 +2327,7 @@ mod tests {
     /// out a row a tick.
     #[test]
     fn a_line_still_being_written_shows_as_far_as_it_has_come() {
-        let mut stream = MarkdownStream::answer(12).showing_unfinished(true);
+        let mut stream = MarkdownStream::answer(12);
         let mut said = Vec::new();
         stream.push("alpha beta ");
         assert_eq!(frame(&mut stream, &mut said), [first_answer("alpha beta").as_str()]);
@@ -2485,7 +2367,7 @@ mod tests {
             ("intro\n\n", long.trim_end()),
         ];
         for (before, line) in cases {
-            let mut stream = MarkdownStream::answer(30).showing_unfinished(true);
+            let mut stream = MarkdownStream::answer(30);
             if !before.is_empty() {
                 stream.push(before);
             }
@@ -2506,7 +2388,7 @@ mod tests {
             assert_eq!(plain_tail(&stream), standing, "{before:?} + {line:?}: the newline moved a row");
         }
         let rows = |line: &str| {
-            let mut stream = MarkdownStream::answer(30).showing_unfinished(true);
+            let mut stream = MarkdownStream::answer(30);
             stream.push("intro\n\n");
             stream.push(line);
             stream.refresh_unfinished();
@@ -2533,7 +2415,7 @@ mod tests {
             ("1. first\n", ["2", ")", " ", "second"]),
             ("", ["1", "0", ".", " ten"]),
         ] {
-            let mut stream = MarkdownStream::answer(40).showing_unfinished(true);
+            let mut stream = MarkdownStream::answer(40);
             let mut said = Vec::new();
             stream.push(before);
             let above = frame(&mut stream, &mut said);
@@ -2578,7 +2460,7 @@ mod tests {
     /// it, in a list and out.
     #[test]
     fn a_number_outside_a_list_is_drawn_as_it_comes() {
-        let mut stream = MarkdownStream::answer(40).showing_unfinished(true);
+        let mut stream = MarkdownStream::answer(40);
         let mut said = Vec::new();
         let mut so_far = String::new();
         for piece in ["2", "0", "2", "6"] {
@@ -2588,7 +2470,7 @@ mod tests {
             assert!(rows.iter().any(|row| row == &first_answer(&so_far)), "{so_far:?} stands as it came: {rows:#?}");
         }
         for (before, line) in [("intro\n\n", "42"), ("> quoted\n", "42"), ("intro\n\n", "    42")] {
-            let mut stream = MarkdownStream::answer(40).showing_unfinished(true);
+            let mut stream = MarkdownStream::answer(40);
             stream.push(before);
             stream.push(line);
             stream.refresh_unfinished();
@@ -2596,7 +2478,7 @@ mod tests {
             assert!(rows.iter().any(|row| row.contains("42")), "{before:?} + {line:?} stands as it came: {rows:#?}");
         }
         for before in ["", "1. one\n"] {
-            let mut stream = MarkdownStream::answer(40).showing_unfinished(true);
+            let mut stream = MarkdownStream::answer(40);
             stream.push(before);
             stream.push("42");
             let said: Vec<String> = stream.finish().iter().map(Line::plain).collect();
@@ -2619,7 +2501,7 @@ mod tests {
             ("intro\n\n", "~~~"),
             ("intro\n\n~~~\ntilde code\n", "more tilde code"),
         ] {
-            let mut stream = MarkdownStream::answer(40).showing_unfinished(true);
+            let mut stream = MarkdownStream::answer(40);
             stream.push(before);
             stream.refresh_unfinished();
             let standing = plain_tail(&stream);
@@ -2631,7 +2513,7 @@ mod tests {
 
     #[test]
     fn an_unfinished_line_styles_open_inline_spans_without_delimiter_flicker() {
-        let mut bold_stream = MarkdownStream::answer(60).showing_unfinished(true);
+        let mut bold_stream = MarkdownStream::answer(60);
         bold_stream.push("Here is **bol");
         bold_stream.refresh_unfinished();
         assert!(
@@ -2666,7 +2548,7 @@ mod tests {
             bold_stream.tail()
         );
 
-        let mut code_stream = MarkdownStream::answer(60).showing_unfinished(true);
+        let mut code_stream = MarkdownStream::answer(60);
         code_stream.push("Here is `cod");
         code_stream.refresh_unfinished();
         assert!(
@@ -2687,7 +2569,7 @@ mod tests {
             code_stream.tail()
         );
 
-        let mut strike_stream = MarkdownStream::answer(60).showing_unfinished(true);
+        let mut strike_stream = MarkdownStream::answer(60);
         strike_stream.push("~~old");
         strike_stream.refresh_unfinished();
         assert!(
@@ -2705,7 +2587,7 @@ mod tests {
             strike_stream.tail()
         );
 
-        let mut list_stream = MarkdownStream::answer(60).showing_unfinished(true);
+        let mut list_stream = MarkdownStream::answer(60);
         list_stream.push("- item");
         list_stream.refresh_unfinished();
         let list_plain = plain_tail(&list_stream).join("\n");
@@ -2714,7 +2596,7 @@ mod tests {
             "list marker should not invent *: {list_plain:?}"
         );
 
-        let mut mul_stream = MarkdownStream::answer(60).showing_unfinished(true);
+        let mut mul_stream = MarkdownStream::answer(60);
         mul_stream.push("a * b");
         mul_stream.refresh_unfinished();
         let mul_plain = plain_tail(&mul_stream).join("\n");
@@ -2726,7 +2608,7 @@ mod tests {
 
     #[test]
     fn an_unfinished_link_is_held_until_its_destination_closes() {
-        let mut stream = MarkdownStream::answer(60).showing_unfinished(true);
+        let mut stream = MarkdownStream::answer(60);
         stream.push("See [docs](https://exam");
         stream.refresh_unfinished();
         let preview = plain_tail(&stream).join("\n");
@@ -2748,7 +2630,7 @@ mod tests {
             assert_eq!(super::trim_unfinished_markdown_link(intact), intact);
         }
         assert_eq!(super::trim_unfinished_markdown_link("문서 [see `x`](https://example.com/a(b)"), "문서 ");
-        let mut stream = MarkdownStream::answer(60).showing_unfinished(true);
+        let mut stream = MarkdownStream::answer(60);
         stream.push("`[a](b`");
         stream.refresh_unfinished();
         let preview = plain_tail(&stream).join("\n");
@@ -2765,16 +2647,11 @@ mod tests {
         assert!(stream.pending.capacity() <= super::PENDING_SHRINK_THRESHOLD);
     }
 
-    /// A stream that was not asked to keeps codex's silence, and thinking is
-    /// never drawn this way: its whole body is pending until it ends.
+    /// Thinking is never drawn in the live tail: its whole body is pending
+    /// until it ends.
     #[test]
-    fn an_unfinished_line_is_drawn_only_where_it_was_asked_for() {
-        let mut as_codex = MarkdownStream::answer(40);
-        as_codex.push("alpha beta");
-        as_codex.refresh_unfinished();
-        assert!(as_codex.tail().is_empty());
-
-        let mut thinking = MarkdownStream::reasoning(40).showing_unfinished(true);
+    fn reasoning_never_draws_an_unfinished_tail() {
+        let mut thinking = MarkdownStream::reasoning(40);
         thinking.push("a thought\nand more of it");
         thinking.refresh_unfinished();
         assert!(thinking.tail().is_empty());
@@ -2785,12 +2662,12 @@ mod tests {
     /// text renders nothing.
     #[test]
     fn a_growing_line_renders_its_own_block_and_nothing_before_it() {
-        let mut stream = MarkdownStream::answer(60).showing_unfinished(true);
+        let mut stream = MarkdownStream::answer(60);
         let paragraph = "A paragraph of the answer that has already been written out in full.\n\n";
         for _ in 0..200 {
             stream.push(paragraph);
         }
-        let _ = stream.tick(Instant::now());
+        let _ = stream.tick();
         let answer = paragraph.len() * 200;
 
         crate::tui::markdown::probe::reset();
@@ -2822,13 +2699,13 @@ mod tests {
     #[test]
     fn char_by_char_stream_shows_no_raw_marks_or_unconfirmed_pipe_header() {
         let input = "앞 글입니다.\n\n```rust\nlet x = 1;\n```\n\n| 입력 | 전 | 후 |\n|---|---|---|\n| 빈 줄 | 1개 | 3개 |\n\n---\n\n끝 글입니다.\n";
-        let mut stream = MarkdownStream::answer(60).showing_unfinished(true);
+        let mut stream = MarkdownStream::answer(60);
         let mut said = Vec::new();
         for ch in input.chars() {
             let mut buf = [0u8; 4];
             stream.push(ch.encode_utf8(&mut buf));
             stream.refresh_unfinished();
-            said.extend(stream.tick(Instant::now()).iter().map(Line::plain));
+            said.extend(stream.tick().iter().map(Line::plain));
             for row in stream.tail() {
                 let plain = row.plain();
                 let trimmed = plain.trim();
@@ -2865,7 +2742,7 @@ mod tests {
 
     #[test]
     fn a_non_table_pipe_line_appears_once_the_next_line_settles_it() {
-        let mut stream = MarkdownStream::answer(60).showing_unfinished(true);
+        let mut stream = MarkdownStream::answer(60);
         stream.push("| 그냥 글 |\n");
         stream.refresh_unfinished();
         assert!(
@@ -2876,7 +2753,7 @@ mod tests {
 
         stream.push("다음 줄입니다.\n");
         stream.refresh_unfinished();
-        let mut visible: Vec<String> = stream.tick(Instant::now()).iter().map(Line::plain).collect();
+        let mut visible: Vec<String> = stream.tick().iter().map(Line::plain).collect();
         visible.extend(plain_tail(&stream));
         assert!(
             visible.iter().any(|row| row.contains("그냥 글")),
@@ -2890,7 +2767,7 @@ mod tests {
 
     #[test]
     fn prose_with_an_inline_pipe_stays_visible_while_streaming() {
-        let mut stream = MarkdownStream::answer(60).showing_unfinished(true);
+        let mut stream = MarkdownStream::answer(60);
         stream.push("값은 a | b 입니다");
         stream.refresh_unfinished();
         assert!(
@@ -2901,7 +2778,7 @@ mod tests {
 
         stream.push("\n");
         stream.refresh_unfinished();
-        let mut visible: Vec<String> = stream.tick(Instant::now()).iter().map(Line::plain).collect();
+        let mut visible: Vec<String> = stream.tick().iter().map(Line::plain).collect();
         visible.extend(plain_tail(&stream));
         assert!(
             visible.iter().any(|row| row.contains("값은 a | b 입니다")),
@@ -3005,10 +2882,12 @@ mod tests {
     #[test]
     fn a_resize_leaves_a_line_that_had_begun_to_go_out_to_the_ring() {
         let mut stream = MarkdownStream::answer(12);
-        stream.push("alpha beta gamma delta\n\nnext one\n");
-        let first: Vec<String> = stream.tick(Instant::now()).iter().map(Line::plain).collect();
-        assert_eq!(first, vec![String::new(), first_answer("alpha beta")]);
+        stream.push("alpha beta gamma delta\n\n");
+        let first: Vec<String> = stream.tick().iter().map(Line::plain).collect();
+        assert_eq!(first[0], "");
+        assert_eq!(first[1], first_answer("alpha beta"));
         stream.set_width(40);
+        stream.push("next one\n");
         let rest = drain(&mut stream, 8);
         assert_eq!(rest, vec![String::new(), "  next one".to_string()]);
     }
@@ -3133,12 +3012,9 @@ mod tests {
     fn stream_and_measure(source: &str, width: usize) -> (usize, usize, usize) {
         crate::tui::markdown::probe::reset();
         let mut stream = MarkdownStream::answer(width);
-        let start = Instant::now();
-        let mut step = 0u64;
         for line in source.split_inclusive('\n') {
             stream.push(line);
-            step += 1;
-            stream.tick(start + Duration::from_millis(step));
+            stream.tick();
         }
         stream.finish();
         crate::tui::markdown::probe::read()
@@ -3423,14 +3299,11 @@ mod tests {
     #[test]
     fn a_width_change_re_emits_only_the_lines_that_never_went_out() {
         let mut stream = MarkdownStream::answer(20);
-        stream.push("alpha beta gamma delta epsilon zeta eta theta\n\nsecond paragraph here\n\n");
-        // The first paragraph is three rows at twenty columns; two of them go
-        // out, then the pane widens before the third does.
-        let first: Vec<String> = stream.tick(Instant::now()).iter().map(Line::plain).collect();
-        let second: Vec<String> = stream.tick(Instant::now()).iter().map(Line::plain).collect();
+        stream.push("alpha beta gamma delta epsilon zeta eta theta\n\n");
+        let first: Vec<String> = stream.tick().iter().map(Line::plain).collect();
         assert!(first.concat().contains("alpha"), "{first:?}");
-        assert!(second.concat().contains("delta") || second.concat().contains("gamma"), "{second:?}");
         stream.set_width(80);
+        stream.push("second paragraph here\n\n");
         let rest: Vec<String> = drain(&mut stream, 8);
         assert!(
             rest.iter().all(|row| !row.contains("alpha")),
@@ -3448,19 +3321,11 @@ mod tests {
 /// on `• ` read as one more row of the same list.
 #[cfg(test)]
 mod answer_cell_tests {
-    use std::time::{Duration, Instant};
-
     use super::MarkdownStream;
     use crate::tui::ansi::Line;
 
-    fn drain(stream: &mut MarkdownStream, ticks: usize) -> Vec<String> {
-        let start = Instant::now();
-        let mut out = Vec::new();
-        for step in 0..ticks {
-            let now = start + Duration::from_millis(step as u64);
-            out.extend(stream.tick(now).iter().map(Line::plain));
-        }
-        out
+    fn drain(stream: &mut MarkdownStream, _ticks: usize) -> Vec<String> {
+        stream.tick().iter().map(Line::plain).collect()
     }
 
     #[test]
@@ -3502,11 +3367,7 @@ mod answer_cell_tests {
     fn answer_rows(source: &str, width: usize) -> Vec<Line> {
         let mut stream = MarkdownStream::answer(width);
         stream.push(source);
-        let start = Instant::now();
-        let mut rows = Vec::new();
-        for step in 0..64 {
-            rows.extend(stream.tick(start + Duration::from_millis(step)));
-        }
+        let mut rows = stream.tick();
         rows.extend(stream.finish());
         rows
     }

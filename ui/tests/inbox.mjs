@@ -873,10 +873,29 @@ export async function testInbox(browser, origin, standBackend, ok) {
     const now = Date.now();
     const { items, counts } = inboxFixture(now);
     const notice = items.find((one) => one.id === "run-a/m-n1");
-    items.push({ ...notice, id: "run-a/m-old", at_ms: now - 2 * 86_400_000 });
+    items.push({
+      ...notice,
+      id: "run-a/m-old",
+      at_ms: now - 2 * 86_400_000,
+      letter: { ...notice.letter, id: "m-old", delivery_id: `d-old-${suffix}`, batch: 1 },
+    });
+    items.push({
+      id: "pane:term:9@1",
+      tab: "notice",
+      what: "pane_finished",
+      run: null,
+      project: "acme-web",
+      at_ms: now - 3 * MINUTE,
+      seat: false,
+      pane: { pane: "term:9", agent: "zo", worktree: "/Users/dev/acme-web", waiting: "done", since_ms: now - 3 * MINUTE },
+    });
     return {
-      items: items.map((one) => ({ ...one, id: `${one.id}-${suffix}` })),
-      counts: { ...counts, all: counts.all + 1, notice: counts.notice + 1 },
+      items: items.map((one) => ({
+        ...one,
+        id: `${one.id}-${suffix}`,
+        ...(one.letter?.delivery_id ? { letter: { ...one.letter, delivery_id: `${one.letter.delivery_id}-${suffix}` } } : {}),
+      })),
+      counts: { ...counts, all: counts.all + 2, notice: counts.notice + 2 },
     };
   };
   await page.reload();
@@ -898,15 +917,21 @@ export async function testInbox(browser, origin, standBackend, ok) {
     const folded = rows().find((row) => row.dataset.id === "run-a/m-old-bulk")?.dataset.unread;
     tab("question");
     return { before, after, disabled, folded, otherTab: rows().every((row) => row.dataset.unread === "true"),
-      acks: window.__INBOX__.calls.filter((call) => call.name === "desk_ack").length };
+      acks: window.__INBOX__.calls.filter((call) => call.name === "desk_ack").map((call) => call.args.delivery),
+      clears: window.__INBOX__.calls.filter((call) => call.name === "clear_finish_mark").map((call) => call.args.pane) };
   });
-  ok("Mark all read marks visible rows locally and then disables itself",
-    readAll.before && readAll.after.length === 3 && readAll.after.every((state) => state === "false") && readAll.disabled && readAll.acks === 0,
+  ok("Mark all read marks visible rows, clears finished panes, acks complete visible notice batches, and disables itself",
+    readAll.before && readAll.after.length === 4 && readAll.after.every((state) => state === "false") && readAll.disabled
+      && JSON.stringify(readAll.acks) === JSON.stringify(["d-n-bulk"])
+      && JSON.stringify(readAll.clears) === JSON.stringify(["term:9"]),
     JSON.stringify(readAll));
   ok("Mark all read skips folded notices and other tabs", readAll.folded === "true" && readAll.otherTab, JSON.stringify(readAll));
 
+  await page.reload();
+  await page.waitForFunction(() => typeof BOUND !== "undefined" && BOUND.size > 0);
   await setSnapshot(readFixture("auto"));
   const autoRead = await page.evaluate(() => {
+    document.getElementById("nav-inbox").click();
     const view = document.querySelector(".inbox-view:not([hidden])");
     const tab = (name) => view.querySelector(`.inbox-tab[data-inbox-tab="${name}"]`).click();
     const row = () => view.querySelector('.inbox-row[aria-selected="true"]');
@@ -920,11 +945,17 @@ export async function testInbox(browser, origin, standBackend, ok) {
     const before = { checked: toggle.getAttribute("aria-checked"), row: selection() };
     toggle.click();
     const enabled = { checked: toggle.getAttribute("aria-checked"), row: selection() };
+    const acksAfterOne = window.__INBOX__.calls.filter((call) => call.name === "desk_ack").length;
     key("j");
     const forward = selection();
+    key("j");
+    const finished = selection();
+    key("k");
     key("k");
     key("k");
     const back = selection();
+    const acksAfterBatch = window.__INBOX__.calls.filter((call) => call.name === "desk_ack").map((call) => call.args.delivery);
+    const clearsAfterAuto = window.__INBOX__.calls.filter((call) => call.name === "clear_finish_mark").map((call) => call.args.pane);
     tab("question");
     const initial = selection();
     key("ArrowDown");
@@ -933,16 +964,20 @@ export async function testInbox(browser, origin, standBackend, ok) {
     paintInboxViews();
     const filtered = { rows: [...view.querySelectorAll(".inbox-row")].map((row) => row.dataset.unread),
       preview: view.querySelector(".inbox-detail").checkVisibility() };
-    return { before, enabled, forward, back, initial, arrow, filtered,
-      saved: localStorage.getItem("zerocode.inbox.autoRead"),
-      acks: window.__INBOX__.calls.filter((call) => call.name === "desk_ack").length };
+    return { before, enabled, acksAfterOne, forward, finished, back, acksAfterBatch, clearsAfterAuto, initial, arrow, filtered,
+      saved: localStorage.getItem("zerocode.inbox.autoRead") };
   });
   ok("Auto-read starts off and enabling it immediately reads the current preview",
     autoRead.before.checked === "false" && autoRead.before.row.join() === "run-a/m-n3-auto,true"
-      && autoRead.enabled.checked === "true" && autoRead.enabled.row.join() === "run-a/m-n3-auto,false", JSON.stringify(autoRead));
-  ok("Auto-read marks rows previewed with j and k without acknowledging their batch",
-    autoRead.forward.join() === "landing:run-a:2-auto,false" && autoRead.back.join() === "run-a/m-n1-auto,false"
-      && autoRead.acks === 0, JSON.stringify(autoRead));
+      && autoRead.enabled.checked === "true" && autoRead.enabled.row.join() === "run-a/m-n3-auto,false"
+      && autoRead.acksAfterOne === 0, JSON.stringify(autoRead));
+  ok("Auto-read clears finished panes and acks a notice batch once all its letters are previewed",
+    autoRead.forward.join() === "landing:run-a:2-auto,false"
+      && autoRead.finished.join() === "pane:term:9@1-auto,false"
+      && autoRead.back.join() === "run-a/m-n1-auto,false"
+      && JSON.stringify(autoRead.acksAfterBatch) === JSON.stringify(["d-n-auto"])
+      && JSON.stringify(autoRead.clearsAfterAuto) === JSON.stringify(["term:9"]),
+    JSON.stringify(autoRead));
   ok("Auto-read marks the initial preview and the next arrow selection",
     autoRead.initial.join() === "run-b/m-q3-auto,false" && autoRead.arrow.join() === "run-a/m-q2-auto,false", JSON.stringify(autoRead));
   ok("Auto-read keeps the preview without reading the rest of the unread list",

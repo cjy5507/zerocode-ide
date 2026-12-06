@@ -30,21 +30,9 @@ fn commit(out: &mut Vec<Line>, mut spans: Vec<Span>, style: Style) {
     out.push(Line::new(spans).styled(style));
 }
 
-/// `line` 을 폭 `width` 로 접는다. 두 번째 줄부터는 `indent` 를 앞에 붙인다.
-///
-/// 줄이 달고 있던 제어 바이트([`Line::lead`]·[`Line::trail`], 접기 마커)는
-/// **접힌 조각들의 바깥 끝**으로 간다 — lead 는 첫 조각 앞, trail 은 마지막
-/// 조각 뒤. 헤더가 두 행으로 접혀도 `begin` 이 첫 행 앞에 그대로 선다.
 #[must_use]
 pub fn wrap_line(line: &Line, width: usize, indent: &Span) -> Vec<Line> {
-    let mut out = wrap_spans(line, width, indent);
-    if let Some(first) = out.first_mut() {
-        first.lead.clone_from(&line.lead);
-    }
-    if let Some(last) = out.last_mut() {
-        last.trail.clone_from(&line.trail);
-    }
-    out
+    wrap_spans(line, width, indent)
 }
 
 fn append_char(spans: &mut Vec<Span>, ch: char, style: Style, link: Option<&Hyperlink>) {
@@ -259,19 +247,6 @@ mod tests {
         let wrapped = wrap_line(&Line::from_text("한글한글한글"), 5, &Span::raw(""));
         let plain: Vec<String> = wrapped.iter().map(Line::plain).collect();
         assert_eq!(plain, vec!["한글", "한글", "한글"]);
-    }
-
-    #[test]
-    fn control_bytes_ride_the_outer_edges_of_a_fold() {
-        let line = Line::from_text("alpha beta gamma")
-            .with_lead("<begin>")
-            .with_trail("<end>");
-        let wrapped = wrap_line(&line, 11, &Span::raw("  "));
-        assert_eq!(wrapped.len(), 2);
-        assert_eq!(wrapped[0].lead.as_deref(), Some("<begin>"));
-        assert_eq!(wrapped[0].trail, None);
-        assert_eq!(wrapped[1].lead, None);
-        assert_eq!(wrapped[1].trail.as_deref(), Some("<end>"));
     }
 
     #[test]

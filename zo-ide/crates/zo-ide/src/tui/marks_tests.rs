@@ -2632,7 +2632,13 @@ fn the_work_wears_the_colour_of_what_it_names() {
     let codes = sgr_before(&early, "✻");
     slot(&codes, "36");
     bold(&codes);
-    let words = |row: &Line| row.spans[2..9].iter().map(|span| span.style).collect::<Vec<_>>();
+    let words = |row: &Line| {
+        row.spans[2..]
+            .iter()
+            .take_while(|span| !span.text.contains('('))
+            .map(|span| (span.text.clone(), span.style))
+            .collect::<Vec<_>>()
+    };
     assert_ne!(words(&early), words(&later), "the words keep the shimmer");
     // The head row's `✻` keeps the caret's role (11-20).
     let head = &boot_card("zo", "1.1.133", "claude-opus-5", "high", "/srv/acme/project", WIDTH)[0];

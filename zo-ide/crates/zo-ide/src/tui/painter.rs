@@ -26,8 +26,7 @@
 use std::collections::VecDeque;
 use std::io::Write;
 
-use super::ansi::{write_plain, write_spans, Line, StyleWriter, RESET};
-use super::rowdiff::{self, RowCells, Run};
+use super::ansi::{write_plain, write_spans, Line, RESET};
 use super::wrap::wrap_line;
 
 /// 프레임 동기화 시작/끝 — 캡처는 프레임마다 이 짝을 낸다.
@@ -70,19 +69,16 @@ struct Row {
     /// **빈 줄을 그렸다**와 구별되지 않는다. 실제 페이로드는 언제나 `ESC[0m ESC[K` 로
     /// 시작하므로 NUL 하나면 족하다.
     payload: String,
-    /// 그 행이 화면에서 만드는 칸들. `None` 이면 칸으로 나눌 수 없거나 모른다 —
-    /// 다음에 바뀌면 통째로 쓴다.
-    cells: Option<RowCells>,
 }
 
 impl Row {
     fn unknown() -> Self {
-        Self { payload: String::from('\u{0}'), cells: None }
+        Self { payload: String::from('\u{0}') }
     }
 
     /// 스크롤이 드러낸 행 — 터미널이 기본 배경의 빈칸으로 채운다.
-    fn blank(cols: usize) -> Self {
-        Self { payload: String::from(BLANK_PAYLOAD), cells: Some(RowCells::blank(cols)) }
+    fn blank() -> Self {
+        Self { payload: String::from(BLANK_PAYLOAD) }
     }
 }
 
@@ -134,25 +130,8 @@ pub struct Painter<W: Write> {
     /// 아래로, [`Self::scroll_screen`] 은 화면 전체를 위로.
     rendered: Vec<Row>,
     /// 뷰포트 행들의 페이로드를 조립하는 자리. 프레임마다·행마다 새로 만들지 않고
-    /// 이 버퍼들을 비워 다시 쓴다 — 32ms 틱은 아무것도 안 바뀌어도 돌고, 그
-    /// 프레임은 뷰포트 행 수만큼 페이로드를 만들어 **전부 버린다**(캐시가
-    /// 스킵하므로). 실측: 40행 화면·뷰포트 16 에서 2,479 ns/프레임.
+    /// 이 버퍼들을 비워 다시 쓴다.
     payloads: Vec<String>,
-    /// 바뀐 행의 새 칸들을 만드는 자리 — 캐시 칸과 맞바꿔 할당을 재사용한다.
-    cells_scratch: RowCells,
-    /// 행 하나에서 다시 써야 할 구간들, 그리고 그것을 시험 삼아 써 보는 자리.
-    runs_scratch: Vec<Run>,
-    trial: String,
-    /// 이 프레임에서 터미널이 켜 둔 스타일. 프레임의 바이트는 모두 리셋으로 끝나므로
-    /// 프레임은 기본 스타일로 시작하고, 바뀐 칸만 쓰면 그 스타일이 프레임 끝까지
-    /// 이어진다 — [`Self::end`] 가 필요할 때만 끈다.
-    sgr: StyleWriter,
-    /// 터미널의 커서가 있다고 아는 자리 `(열, 행)`. 모르면 `None`. [`Self::paint`] 가
-    /// 채우고, [`Self::painted_len`] 이 맞을 때만 믿는다.
-    at: Option<(u16, u16)>,
-    /// [`Self::paint`] 가 이 프레임의 마지막 쓰기였다면 그때 프레임의 길이. 그 뒤
-    /// 다른 무엇이 바이트를 더했거나 프레임이 끝났으면 `at` 는 낡았다.
-    painted_len: Option<usize>,
     caret: Caret,
     frame: String,
     /// Whether this frame's bytes take the cursor anywhere but along the text
@@ -304,12 +283,6 @@ impl<W: Write> Painter<W> {
             // resize 가 키워 줬는데, 이제 거기서 자리를 늘리지 않는다.
             rendered: vec![Row::unknown(); rows as usize],
             payloads: Vec::new(),
-            cells_scratch: RowCells::default(),
-            runs_scratch: Vec::new(),
-            trial: String::new(),
-            sgr: StyleWriter::new(),
-            at: None,
-            painted_len: None,
             caret: Caret::Unknown,
             frame: String::new(),
             moved: false,
@@ -385,17 +358,12 @@ impl<W: Write> Painter<W> {
     /// 프레임을 닫고 흘려보낸다. `cursor` 가 `None` 이면 커서를 숨긴다
     /// (다이얼로그가 떠 있을 때 — 캡처의 신뢰 다이얼로그 프레임이 그렇다).
     pub fn end(&mut self, cursor: Option<(u16, u16)>) {
-        let painted_len = self.painted_len.take();
         if self.frame.len() <= self.opening() && cursor == self.last_cursor {
             self.frame.clear();
             return;
         }
         self.open();
         self.last_cursor = cursor;
-        // 터미널이 이미 아는 것은 다시 보내지 않는다. 스타일은 켜 둔 것이 있을 때만
-        // 끄고, 커서의 모양·보임은 지난 프레임이 놓은 그대로면 두며, 커서 자리는
-        // 마지막에 쓴 글자가 이미 거기서 끝났으면 다시 찾아가지 않는다.
-        let placed = painted_len.filter(|len| *len == self.frame.len()).and(self.at);
         // A caret the terminal is showing is hidden for a frame that takes the
         // cursor to other rows, and shown again once it is back. A terminal that
         // holds no frame (no DEC 2026: Terminal.app) paints whenever it likes,
@@ -404,15 +372,9 @@ impl<W: Write> Painter<W> {
         // takes it nowhere and hides nothing. The frame knows which it is as it
         // is built, and the hiding has its room at the frame's front.
         let hidden_on_the_way = self.caret == Caret::Shown && cursor.is_some() && self.moved;
-        if !self.sgr.is_plain() {
-            self.frame.push_str(RESET);
-            self.sgr.reset();
-        }
         match cursor {
             Some((col, row)) if hidden_on_the_way => {
-                if placed != Some((col, row)) {
-                    cup(&mut self.frame, col, row);
-                }
+                cup(&mut self.frame, col, row);
                 self.frame.push_str(CURSOR_SHOW_AGAIN);
             }
             Some((col, row)) => {
@@ -420,9 +382,7 @@ impl<W: Write> Painter<W> {
                     self.frame.push_str(CURSOR_SHOW);
                     self.caret = Caret::Shown;
                 }
-                if placed != Some((col, row)) {
-                    cup(&mut self.frame, col, row);
-                }
+                cup(&mut self.frame, col, row);
             }
             None => {
                 if self.caret != Caret::Hidden {
@@ -431,7 +391,6 @@ impl<W: Write> Painter<W> {
                 }
             }
         }
-        self.at = cursor;
         self.frame.push_str(SYNC_END);
         let mut payload = std::mem::take(&mut self.frame);
         // A frame that hides nothing gives the room back: the opening moves
@@ -459,10 +418,6 @@ impl<W: Write> Painter<W> {
     /// 테스트 이음매다 — 캡처 대조는 터미널에 실제로 쓰지 않고 **한 프레임의
     /// 바이트**를 봐야 하는데, `end` 는 그걸 쓰고 버린다.
     pub fn take_frame(&mut self) -> String {
-        // The bytes are not going to the terminal: what the pen and the caret were
-        // is what they were before them, and this painter no longer knows it.
-        self.sgr.reset();
-        self.painted_len = None;
         let mut frame = std::mem::take(&mut self.frame);
         if !frame.is_empty() {
             #[cfg(test)]
@@ -741,14 +696,13 @@ impl<W: Write> Painter<W> {
             // knows it, so painting them writes nothing; one block writes
             // every row it takes, as it always did.
             if lift.is_some_and(|lift| lift.apart > 0) {
-                let cols = usize::from(self.cols);
                 for row in self
                     .rendered
                     .iter_mut()
                     .take(usize::from(old_top))
                     .skip(usize::from(self.top))
                 {
-                    *row = Row::blank(cols);
+                    *row = Row::blank();
                 }
             }
         } else {
@@ -1184,18 +1138,10 @@ impl<W: Write> Painter<W> {
         self.known_above = self.known_above.min(self.top - self.gap);
     }
 
-    /// 히스토리 한 행. [`Line::lead`]·[`Line::trail`] 의 제어 바이트는 여기서만
-    /// 흘러간다 — 접기 마커(OSC 7788)는 **스크롤백에 커밋되는 행**의 속성이지
-    /// 매 프레임 다시 그리는 뷰포트 행의 것이 아니다.
+    /// 히스토리 한 행.
     fn history_line(&mut self, line: &Line) {
-        if let Some(lead) = line.lead.as_deref() {
-            self.frame.push_str(lead);
-        }
         let shown = self.render_row(line);
         self.frame.push_str(&shown);
-        if let Some(trail) = line.trail.as_deref() {
-            self.frame.push_str(trail);
-        }
     }
 
     /// One wrapped history row's visual bytes — what the row's commit printed
@@ -1283,33 +1229,20 @@ impl<W: Write> Painter<W> {
     /// 한다 — 넘치면 잘리고 모자라면 빈 줄로 채운다.
     ///
     /// 바뀐 행만 쓴다. 행이 그대로 위나 아래로 밀렸으면(목록·페이저를 한 줄 넘길 때)
-    /// 터미널이 그 행들을 영역 안에서 밀게 하고 새로 드러난 행만 쓴다. 바뀐 행은
-    /// 직전에 쓴 행과 칸 단위로 견주어 다른 구간만 쓴다(`rowdiff`) — 칸으로 나눌 수
-    /// 없거나 직전 모습을 모르는 행, 그리고 그 편이 더 짧은 행만 통째로 쓴다.
+    /// 터미널이 그 행들을 영역 안에서 밀게 하고 새로 드러난 행만 쓴다.
     pub fn paint(&mut self, rows: &[Line]) {
         let theme_revision = super::theme::revision();
         if theme_revision != self.theme_revision {
             self.theme_revision = theme_revision;
             self.invalidate();
         }
-        // 이 프레임에 아무도 쓰지 않았다면 커서는 지난 프레임이 놓은 자리에 있다.
-        self.at = if self.frame.is_empty() { self.last_cursor } else { None };
         self.open();
-        // 프레임이 내는 바이트는 모두 리셋으로 끝나므로 스타일은 기본으로 시작한다.
-        self.sgr.reset();
         let height = usize::from(self.height);
-        // 버퍼들을 self 에서 빌려 나온다 — 안에서 `self.rendered` 를 함께
-        // 빌려야 하므로, 소유를 잠시 옮기는 쪽이 분리 빌림보다 읽기 쉽다.
+        let lift = self.lift;
         let mut payloads = std::mem::take(&mut self.payloads);
         payloads.resize_with(height, String::new);
-        // 루프 밖에 한 번. 안에 두면 행마다 새로 세운다.
-        let blank = Line::empty();
-        let lift = self.lift;
         for (index, payload) in payloads.iter_mut().enumerate() {
             payload.clear();
-            // A row with no line — past the rows handed in, or between a
-            // lifted head's two parts — is the blank payload itself: a lifted
-            // head is mostly such rows, every frame.
             let Some(line) = lifted_row(rows, lift, index) else {
                 payload.push_str(BLANK_PAYLOAD);
                 continue;
@@ -1322,94 +1255,32 @@ impl<W: Write> Painter<W> {
             }
             payload.push_str(RESET);
         }
-        // 이 호출에서 `ESC[0m` 이 나갔는가 — 처음 칸을 쓰는 바이트 앞에 한 번 둔다.
-        // 밖에서 누가 스타일을 켜 둔 채 두었더라도 고쳐 주는 보험이다.
         let mut reset_sent = false;
         if let Some(shift) = self.find_shift(&payloads) {
             self.scroll_rows(shift, &mut reset_sent);
         }
         for (index, payload) in payloads.iter().enumerate() {
-            // 캐시는 화면 절대 행으로 본다 — 뷰포트 안에서 인덱스가 밀렸을
-            // 뿐인 행은 화면의 같은 자리에 이미 옳게 그려져 있다.
             let row = usize::from(self.top) + index;
             let skipped = self.rendered.get(row).is_some_and(|old| old.payload == *payload);
             probe_paint(index, skipped, payload);
             if skipped {
                 continue;
             }
-            let line = lifted_row(rows, lift, index).unwrap_or(&blank);
             #[allow(clippy::cast_possible_truncation)] // height 는 u16 이다.
             let screen_row = self.top + index as u16;
-            self.write_row(row, screen_row, line, payload, &mut reset_sent);
+            self.write_row(row, screen_row, payload);
         }
         self.payloads = payloads;
-        self.painted_len = Some(self.frame.len());
     }
 
-    /// 화면 행 `row`(캐시 색인) 에서 바뀐 것을 쓴다. 옛 모습을 칸으로 알고 새 행도 칸으로
-    /// 나뉘면 다른 구간만 쓰고, 그 편이 통째로 쓰는 것보다 짧을 때만 그렇게 한다.
-    fn write_row(
-        &mut self,
-        row: usize,
-        screen_row: u16,
-        line: &Line,
-        payload: &str,
-        reset_sent: &mut bool,
-    ) {
-        let cols = usize::from(self.cols);
-        let Self { frame, moved, sgr, at, rendered, cells_scratch, runs_scratch, trial, color, .. } = self;
-        let mut cells = std::mem::take(cells_scratch);
-        let modeled = cells.fill(line, cols, *color);
-        let old = rendered
-            .get(row)
-            .and_then(|slot| slot.cells.as_ref())
-            .filter(|old| modeled && old.width() == cols);
-        if let Some(old) = old {
-            trial.clear();
-            let mut pen = sgr.clone();
-            let mut place = *at;
-            if !*reset_sent {
-                trial.push_str(RESET);
-                pen.reset();
-            }
-            let moves = rowdiff::write_diff(trial, &mut pen, &mut place, screen_row, old, &cells, runs_scratch);
-            if trial.len() < payload.len() + cup_len(0, screen_row) {
-                frame.push_str(trial);
-                *moved |= moves;
-                *sgr = pen;
-                *at = place;
-                *reset_sent = true;
-                if let Some(slot) = rendered.get_mut(row) {
-                    slot.payload.clear();
-                    slot.payload.push_str(payload);
-                    if let Some(existing) = slot.cells.as_mut() {
-                        std::mem::swap(existing, &mut cells);
-                    }
-                }
-                *cells_scratch = cells;
-                return;
-            }
-        }
-        *moved = true;
-        cup(frame, 0, screen_row);
-        frame.push_str(payload);
-        // 페이로드는 리셋으로 시작해 리셋으로 끝난다.
-        sgr.reset();
-        *at = None;
-        *reset_sent = true;
-        if let Some(slot) = rendered.get_mut(row) {
+    fn write_row(&mut self, row: usize, screen_row: u16, payload: &str) {
+        self.moved = true;
+        cup(&mut self.frame, 0, screen_row);
+        self.frame.push_str(payload);
+        if let Some(slot) = self.rendered.get_mut(row) {
             slot.payload.clear();
             slot.payload.push_str(payload);
-            if modeled {
-                match slot.cells.as_mut() {
-                    Some(existing) => std::mem::swap(existing, &mut cells),
-                    None => slot.cells = Some(std::mem::take(&mut cells)),
-                }
-            } else {
-                slot.cells = None;
-            }
         }
-        *cells_scratch = cells;
     }
 
     /// 새 프레임의 행들이 옛 행들을 위나 아래로 몇 행 민 것이면, 그 행들을 터미널이
@@ -1504,24 +1375,21 @@ impl<W: Write> Painter<W> {
             }
         }
         self.frame.push_str(SCROLL_REGION_RESET);
-        let cols = usize::from(self.cols);
         let first = usize::from(self.top) + shift.lo;
         if let Some(slots) = self.rendered.get_mut(first..=usize::from(self.top) + shift.hi) {
             let count = slots.len();
             if shift.up {
                 slots.rotate_left(shift.by);
                 for slot in &mut slots[count - shift.by..] {
-                    *slot = Row::blank(cols);
+                    *slot = Row::blank();
                 }
             } else {
                 slots.rotate_right(shift.by);
                 for slot in &mut slots[..shift.by] {
-                    *slot = Row::blank(cols);
+                    *slot = Row::blank();
                 }
             }
         }
-        // 영역 지정은 커서를 처음 자리로 돌려 놓는다.
-        self.at = None;
     }
 
     /// 뷰포트 안 `(col, row)` 상대 좌표를 화면 절대 좌표로. `row` 는 [`Self::paint`] 에
@@ -1557,10 +1425,7 @@ impl<W: Write> Painter<W> {
         self.slack = 0;
         self.rendered.fill(Self::unknown_row());
         self.last_cursor = None;
-        self.sgr.reset();
         self.caret = Caret::Unknown;
-        self.at = None;
-        self.painted_len = None;
         self.popup = None;
         self.history_tail.clear();
         self.last_ring_origin = None;
@@ -1697,13 +1562,6 @@ fn moves_cursor(bytes: &str) -> bool {
         })
 }
 
-/// [`cup`] 이 내는 바이트 수.
-fn cup_len(col: u16, row: u16) -> usize {
-    let digits = |value: u16| value.checked_ilog10().map_or(1, |log| log as usize + 1);
-    // ESC [ <row> ; <col> H
-    4 + digits(row + 1) + digits(col + 1)
-}
-
 /// `ESC[{top};{bottom}r` — codex `SetScrollRegion(Range)` 과 같은 표기다
 /// (Range 의 start/end 를 그대로 쓴다).
 fn set_scroll_region(out: &mut String, top: u16, bottom: u16) {
@@ -1726,10 +1584,6 @@ fn deletes_lines(frame: &str) -> bool {
         .skip(1)
         .any(|rest| rest.trim_start_matches(|ch: char| ch.is_ascii_digit()).starts_with('M'))
 }
-
-#[cfg(test)]
-#[path = "painter_cell_tests.rs"]
-mod cell_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1866,7 +1720,7 @@ mod tests {
         assert!(painter.popup.is_none());
         assert!(painter.history_tail.is_empty());
         assert_eq!(painter.known_above, 0);
-        assert!(painter.rendered.iter().all(|row| row.payload == "\u{0}" && row.cells.is_none()));
+        assert!(painter.rendered.iter().all(|row| row.payload == "\u{0}"));
     }
 
     /// A height change that does not move the viewport's head keeps the rows
@@ -2104,26 +1958,6 @@ mod tests {
         let out = String::from_utf8(std::mem::take(&mut painter.out)).expect("utf-8");
         assert!(out.starts_with("\u{1b}[?2026h"));
         assert!(out.ends_with("\u{1b}[0m\u{1b}[0 q\u{1b}[?25h\u{1b}[4;3H\u{1b}[?2026l"));
-    }
-
-    /// 접기 마커는 히스토리 행에만 실리고 뷰포트 행에는 실리지 않는다.
-    #[test]
-    fn fold_markers_ride_history_rows_only() {
-        let mut painter = painter(24, 10);
-        painter.set_height(3);
-        painter.frame.clear();
-        painter.insert_history(&[Line::from_text("head").with_lead("<b>").with_trail("<e>")]);
-        assert!(
-            painter.frame.contains("<b>\u{1b}[39;49m\u{1b}[Khead"),
-            "frame was {:?}",
-            painter.frame
-        );
-        assert!(painter.frame.ends_with("\u{1b}[39m\u{1b}[49m\u{1b}[0m<e>\u{1b}[r"));
-
-        painter.frame.clear();
-        painter.paint(&[Line::from_text("head").with_lead("<b>")]);
-        assert!(!painter.frame.contains("<b>"), "frame was {:?}", painter.frame);
-        let _ = drain(&mut painter);
     }
 
     #[test]
@@ -3612,11 +3446,9 @@ mod tests {
     }
 }
 
-/// No colour, no attribute, no control bytes of its own: the row is its text.
+/// No colour, no attribute of its own: the row is its text.
 fn is_plain(line: &Line) -> bool {
     line.style == super::ansi::Style::default()
-        && line.lead.is_none()
-        && line.trail.is_none()
         && line.spans.iter().all(|span| span.style == super::ansi::Style::default())
         && line.spans.iter().all(|span| span.link.is_none())
 }
