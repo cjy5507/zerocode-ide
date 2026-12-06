@@ -536,6 +536,12 @@ where
         self.autonomous_surface
     }
 
+    /// Let a streaming host disable promise retries without disabling other
+    /// turn-end checks. Promise checks are enabled by default.
+    pub fn set_streaming_promise_check_enabled(&mut self, enabled: bool) {
+        self.streaming_promise_check_enabled = enabled;
+    }
+
     /// Who can stop the turns this runtime runs — see [`Attendance`]. The
     /// host sets it beside the turn budgets, every turn, for the same reason
     /// it re-arms those: a runtime rebuilt for a model or permission switch

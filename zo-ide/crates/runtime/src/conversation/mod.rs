@@ -950,9 +950,11 @@ pub struct ConversationRuntime<C, T> {
     /// [`ConversationRuntime::agent_notification_inbox`] and re-queues
     /// whatever the turn never folded as follow-up turns.
     agent_notifications: AgentNotificationInbox,
-    /// The host marks headless runs here. The sync loop uses this to decide
-    /// which question policy applies, and the host uses it to set attendance.
+    /// The sync loop uses this to allow question and promise checks on
+    /// autonomous turns. The host also uses it to set attendance.
     autonomous_surface: bool,
+    /// Plain output hosts opt out of promise retries even though they stream.
+    streaming_promise_check_enabled: bool,
     /// How many deep-lane sub-turns (PLAN/EXEC/VERIFY legs) are open on this
     /// runtime. Non-zero while a leg runs; the completion-receipt screen of
     /// the turn-end gate stands down inside one, because a leg's completion is
@@ -1057,12 +1059,11 @@ pub struct ConversationRuntime<C, T> {
     /// finally accumulate across cycles and trip. Reset at turn start.
     full_compactions_this_turn: usize,
     /// The preflight figure right after the last full compaction, on the
-    /// estimate the next preflight starts from. At or over Warn, compacting
-    /// at Warn again lands on the same floor, so the Warn arm waits for Auto
-    /// compact (`last_compaction_stayed_over_warn`). Every full compaction
-    /// rewrites it; a retained compaction (a relevance trim that clears tool
-    /// results and writes no summary) leaves it as it was; a replaced session
-    /// drops it.
+    /// estimate the next preflight starts from. Warn and Auto skip another
+    /// proactive compaction if the floor already met their threshold. Every
+    /// full compaction rewrites it; a retained compaction (a relevance trim
+    /// that clears tool results and writes no summary) leaves it as it was;
+    /// a replaced session drops it.
     post_compaction_context_tokens: Option<u64>,
     /// Cross-turn tally of identical (normalized) tool-call fingerprints. Unlike
     /// [`Self::tool_fingerprint_counts`] this is SESSION-scoped: it is NOT
@@ -2043,6 +2044,7 @@ where
             switch_observer: None,
             agent_notifications: Arc::new(Mutex::new(Vec::new())),
             autonomous_surface: false,
+            streaming_promise_check_enabled: true,
             deep_subturn_depth: 0,
             long_running_tool_names: BTreeSet::new(),
             long_running_predicate: None,
@@ -3231,6 +3233,7 @@ where
                     if let Some(issue) = turn_end_gate::take_turn_end_gate_issue(
                         &final_visible_text,
                         &mut turn_end_gate_reprompts,
+                        self.autonomous_surface,
                         self.autonomous_surface,
                         tool_calls,
                     ) {

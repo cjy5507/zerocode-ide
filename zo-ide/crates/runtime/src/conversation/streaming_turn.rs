@@ -2505,6 +2505,7 @@ where
                         &final_visible_text,
                         &mut turn_end_gate_reprompts,
                         true,
+                        self.streaming_promise_check_enabled,
                         tool_calls,
                     ) {
                         let _ = render_tx

@@ -164,6 +164,14 @@ fn autonomous_session(replies: &[&'static str], batches: &'static [ToolBatch]) -
 }
 
 fn streaming_session(replies: &[&'static str], batches: &'static [ToolBatch]) -> Session {
+    streaming_session_with_promise_check(replies, batches, true)
+}
+
+fn streaming_session_with_promise_check(
+    replies: &[&'static str],
+    batches: &'static [ToolBatch],
+    allow_promise_check: bool,
+) -> Session {
     let mut runtime = ConversationRuntime::new(
         Session::new(),
         Replies::new(replies, batches),
@@ -172,6 +180,7 @@ fn streaming_session(replies: &[&'static str], batches: &'static [ToolBatch]) ->
         vec!["system".to_string()],
     )
     .with_async_api_client(Arc::new(Replies::new(replies, batches)));
+    runtime.set_streaming_promise_check_enabled(allow_promise_check);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -243,6 +252,12 @@ fn an_unfulfilled_promise_is_retried_once_in_both_loops() {
     let expected = Seen { reprompts: vec![TurnEndingIssue::UnfulfilledPromise], replies: 2 };
     assert_eq!(streaming_turn(&[IMMEDIATE_PROMISE]), expected);
     assert_eq!(autonomous_turn(&[IMMEDIATE_PROMISE]), expected);
+}
+
+#[test]
+fn streaming_without_the_promise_check_returns_the_first_reply() {
+    let session = streaming_session_with_promise_check(&[IMMEDIATE_PROMISE], &[], false);
+    assert_eq!(seen(&session), Seen { reprompts: Vec::new(), replies: 1 });
 }
 
 #[test]

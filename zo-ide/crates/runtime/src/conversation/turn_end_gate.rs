@@ -156,13 +156,14 @@ fn last_paragraph(text: &str) -> &str {
 pub(super) fn is_unfulfilled_promise_reply(final_text: &str) -> bool {
     let text = final_text.trim();
     let chars = text.chars().take(421).count();
-    let ending = text.trim_end_matches(|ch: char| {
-        ch.is_whitespace() || matches!(ch, '.' | '!' | '。' | '！' | '"' | '\'' | '”' | '’' | '」' | '』')
-    });
     if chars == 0
         || chars > 420
         || text.contains("```")
-        || ending.trim_end_matches(['*', '`', ')', ']']).ends_with(['?', '？'])
+        || text.contains(['?', '？'])
+        || ["면 ", "면.", "면,", "시면", "다면", "라면", "때는", "경우"]
+            .iter()
+            .any(|marker| text.contains(marker))
+        || contains_korean_past_tense(text)
     {
         return false;
     }
@@ -181,12 +182,15 @@ pub(super) fn is_unfulfilled_promise_reply(final_text: &str) -> bool {
         return false;
     }
 
+    let ending = text.trim_end_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '.' | '!' | '。' | '！' | '"' | '\'' | '”' | '’' | '」' | '』')
+    });
     // A period inside a file name or version is not a sentence break.
     let clause = ending
         .char_indices()
         .rfind(|&(idx, ch)| match ch {
-            '\n' | '。' | '！' | '？' => true,
-            '.' | '!' | '?' => ending[idx + 1..].starts_with(char::is_whitespace),
+            '\n' | '。' | '！' => true,
+            '.' | '!' => ending[idx + 1..].starts_with(char::is_whitespace),
             _ => false,
         })
         .map_or(ending, |(idx, ch)| &ending[idx + ch.len_utf8()..])
@@ -197,24 +201,45 @@ pub(super) fn is_unfulfilled_promise_reply(final_text: &str) -> bool {
         .iter()
         .any(|suffix| clause.ends_with(suffix))
     {
-        return !["했습니다", "됐습니다"].iter().any(|marker| text.contains(marker))
-            && !["주시면", "원하시면"].iter().any(|marker| clause.contains(marker));
+        return true;
     }
 
     let clause = clause.to_ascii_lowercase();
     chars <= 260
-        && !clause.starts_with("let me know")
-        && ["i'll ", "i’ll ", "i will ", "let me ", "going to "]
+        && ["i'll ", "i’ll ", "i will ", "let me "]
             .iter()
-            .any(|prefix| clause.starts_with(prefix))
+            .find_map(|prefix| clause.strip_prefix(prefix))
+            .and_then(|action| {
+                action
+                    .split(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '\'' | '’' | '-' | '_'))
+                    .next()
+            })
+            .is_some_and(|verb| {
+                matches!(verb, "write" | "edit" | "fix" | "update" | "create" | "implement"
+                    | "build" | "run" | "check" | "verify" | "inspect" | "read" | "search" | "apply"
+                    | "publish" | "patch" | "add" | "remove" | "refactor" | "test" | "start" | "open"
+                    | "fetch")
+            })
         && !words().any(|word| matches!(word, "done" | "fixed" | "updated" | "passed" | "found"))
         && !["here is", "here's", "here’s"].iter().any(|marker| lower.contains(marker))
+}
+
+fn contains_korean_past_tense(text: &str) -> bool {
+    text.chars().zip(text.chars().skip(1)).any(|(ch, next)| {
+        // In a precomposed Hangul syllable, jongseong index 20 is ㅆ.
+        // Exclude future-tense `겠` (`하겠습니다`, `발행하겠습니다`).
+        ch != '겠'
+            && ('\u{ac00}'..='\u{d7a3}').contains(&ch)
+            && (u32::from(ch) - 0xAC00) % 28 == 20
+            && matches!(next, '습' | '어' | '다' | '고' | '지' | '네' | '음')
+    })
 }
 
 /// Screen a naturally-ending reply. Main sessions can opt into question checks.
 pub(super) fn screen_turn_ending(
     final_text: &str,
     lint_questions: bool,
+    allow_promise_check: bool,
     tool_calls_this_turn: usize,
     reprompts: usize,
 ) -> Option<TurnEndingIssue> {
@@ -228,7 +253,11 @@ pub(super) fn screen_turn_ending(
     if ends_on_textual_tool_call(final_text) {
         return Some(TurnEndingIssue::TextualToolCall);
     }
-    if tool_calls_this_turn == 0 && reprompts == 0 && is_unfulfilled_promise_reply(final_text) {
+    if allow_promise_check
+        && tool_calls_this_turn == 0
+        && reprompts == 0
+        && is_unfulfilled_promise_reply(final_text)
+    {
         return Some(TurnEndingIssue::UnfulfilledPromise);
     }
     if lint_questions
@@ -297,12 +326,13 @@ where
 
 }
 
-/// Both loops recover textual tool calls and unfulfilled promises. Main
-/// sessions can opt into question checks. All corrections share a turn limit.
+/// Both loops recover textual tool calls. Each surface chooses whether to
+/// check promises and questions. All corrections share a turn limit.
 pub(super) fn take_turn_end_gate_issue(
     final_text: &str,
     reprompts: &mut usize,
     allow_question_check: bool,
+    allow_promise_check: bool,
     tool_calls_this_turn: usize,
 ) -> Option<TurnEndingIssue> {
     let level = env_turn_end_gate_level();
@@ -312,6 +342,7 @@ pub(super) fn take_turn_end_gate_issue(
     let issue = screen_turn_ending(
         final_text,
         allow_question_check && level >= 2,
+        allow_promise_check,
         tool_calls_this_turn,
         *reprompts,
     )?;
@@ -331,7 +362,7 @@ mod tests {
                     (lines 6620-6670) to understand why knowledgeIngest wasn't set properly in \
                     the empty vault scenario.call:default_api:read_file{limit:50,offset:6620,path:ui/shell-doc.js}";
         assert_eq!(
-            screen_turn_ending(text, false, 0, 0),
+            screen_turn_ending(text, false, true, 0, 0),
             Some(TurnEndingIssue::TextualToolCall)
         );
         // Python-flavoured and fenced forms, and a waiting-on-user phrase does
@@ -343,7 +374,7 @@ mod tests {
         ] {
             let text = format!("Looking at the file next.\n\n{tail}");
             assert_eq!(
-                screen_turn_ending(&text, false, 0, 0),
+                screen_turn_ending(&text, false, true, 0, 0),
                 Some(TurnEndingIssue::TextualToolCall),
                 "{tail}"
             );
@@ -355,14 +386,14 @@ mod tests {
     #[test]
     fn a_mention_of_the_namespace_is_not_a_textual_tool_call() {
         assert_eq!(
-            screen_turn_ending("Gemini exposes tools under a default_api namespace.", false, 0, 0),
+            screen_turn_ending("Gemini exposes tools under a default_api namespace.", false, true, 0, 0),
             None
         );
         let quoted_early = format!(
             "Earlier the model wrote `call:default_api:read_file{{}}`.\n\n{}\n\nAll 42 tests pass.",
             "x".repeat(1_000)
         );
-        assert_eq!(screen_turn_ending(&quoted_early, false, 0, 0), None);
+        assert_eq!(screen_turn_ending(&quoted_early, false, true, 0, 0), None);
     }
 
     /// The live case that escaped (2026-09-10, gemini-3.8-flash, turn 244): the
@@ -383,7 +414,7 @@ mod tests {
         let marker_at = text.find("default_api").unwrap();
         assert!(text.len() - marker_at > TEXTUAL_TOOL_CALL_TAIL_BYTES);
         assert_eq!(
-            screen_turn_ending(&text, false, 0, 0),
+            screen_turn_ending(&text, false, true, 0, 0),
             Some(TurnEndingIssue::TextualToolCall)
         );
         // The same far marker followed by prose, or by a code block that is not
@@ -393,22 +424,22 @@ mod tests {
             let quoted = format!(
                 "Earlier it wrote `call:default_api:read_file{{}}`.\n\n{filler}\n\n{ending}"
             );
-            assert_eq!(screen_turn_ending(&quoted, false, 0, 0), None, "{ending}");
+            assert_eq!(screen_turn_ending(&quoted, false, true, 0, 0), None, "{ending}");
         }
     }
 
     #[test]
     fn completed_report_is_not_flagged() {
         let text = "Fixed the tokenizer and reran the tests — all 42 pass.\n\nThe root cause was an off-by-one in the span math.";
-        assert_eq!(screen_turn_ending(text, false, 0, 0), None);
+        assert_eq!(screen_turn_ending(text, false, true, 0, 0), None);
     }
 
     #[test]
     fn question_ending_only_flagged_when_linting_questions() {
         let text = "The migration is ready.\n\nShould I also update the staging config?";
-        assert_eq!(screen_turn_ending(text, false, 0, 0), None);
+        assert_eq!(screen_turn_ending(text, false, true, 0, 0), None);
         assert_eq!(
-            screen_turn_ending(text, true, 0, 0),
+            screen_turn_ending(text, true, true, 0, 0),
             Some(TurnEndingIssue::Question)
         );
     }
@@ -417,7 +448,7 @@ mod tests {
     fn question_lint_sees_through_trailing_markup() {
         let text = "다음 단계로 갈까요?**";
         assert_eq!(
-            screen_turn_ending(text, true, 0, 0),
+            screen_turn_ending(text, true, true, 0, 0),
             Some(TurnEndingIssue::Question)
         );
     }
@@ -425,9 +456,28 @@ mod tests {
     #[test]
     fn an_immediate_promise_is_flagged_only_without_tools_or_a_prior_reprompt() {
         let text = "Geist v6 시안을 바로 작성하고 실브라우저 검증 후 발행하겠습니다.";
-        assert_eq!(screen_turn_ending(text, false, 0, 0), Some(TurnEndingIssue::UnfulfilledPromise));
-        assert_eq!(screen_turn_ending(text, false, 1, 0), None);
-        assert_eq!(screen_turn_ending(text, false, 0, 1), None);
+        assert_eq!(screen_turn_ending(text, false, true, 0, 0), Some(TurnEndingIssue::UnfulfilledPromise));
+        assert_eq!(screen_turn_ending(text, false, true, 1, 0), None);
+        assert_eq!(screen_turn_ending(text, false, true, 0, 1), None);
+    }
+
+    #[test]
+    fn pipe_mode_leaves_an_immediate_promise_untouched() {
+        let text = "Geist v6 시안을 바로 작성하고 실브라우저 검증 후 발행하겠습니다.";
+        let mut reprompts = 0;
+        assert_eq!(take_turn_end_gate_issue(text, &mut reprompts, false, false, 0), None);
+        assert_eq!(reprompts, 0);
+    }
+
+    #[test]
+    fn the_gate_leaves_questions_completed_work_and_acknowledgments_untouched() {
+        for text in [
+            "어느 쪽으로 할까요? 결정되면 진행하겠습니다.",
+            "완료되었습니다. 다음에 하겠습니다.",
+            "I'll keep that in mind.",
+        ] {
+            assert_eq!(screen_turn_ending(text, false, true, 0, 0), None, "{text}");
+        }
     }
 
     #[test]
@@ -438,7 +488,7 @@ mod tests {
             "Understood. I'LL check main.rs.",
             "I will patch this now.",
             "Let me inspect the fixture.",
-            "Going to run the formatter now.",
+            "I’ll run the formatter now.",
         ] {
             assert!(is_unfulfilled_promise_reply(text), "{text}");
         }
@@ -454,10 +504,15 @@ mod tests {
             "파일을 열 권한이 없습니다. 다른 파일을 확인하겠습니다.",
             "I will check the logs now?",
             "I will check the logs now？**",
+            "어느 쪽이 좋을까요？ 진행하겠습니다.",
             "I'll inspect the example.\n```rust\nfn main() {}\n```",
             "I'll explain. The parser accepts UTF-8.",
             "Let me know if you want me to proceed.",
             "원하시면 그 파일을 수정하겠습니다.",
+            "결정되면 그 파일을 수정하겠습니다.",
+            "파일을 고쳤고 다음 단계로 진행하겠습니다.",
+            "I'll address that later.",
+            "Going to run the formatter now.",
         ] {
             assert!(!is_unfulfilled_promise_reply(text), "{text}");
         }
@@ -496,8 +551,8 @@ mod tests {
 
     #[test]
     fn empty_text_is_ignored() {
-        assert_eq!(screen_turn_ending("", true, 0, 0), None);
-        assert_eq!(screen_turn_ending("\n\n", true, 0, 0), None);
+        assert_eq!(screen_turn_ending("", true, true, 0, 0), None);
+        assert_eq!(screen_turn_ending("\n\n", true, true, 0, 0), None);
     }
 }
 

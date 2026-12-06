@@ -1222,13 +1222,16 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         &self,
         context_tokens: u64,
     ) -> Option<CompactionConfig> {
-        if self.request_reaches_hard_context_ceiling(context_tokens) {
+        if self.should_auto_compact_for_tokens(context_tokens) {
             return self.compaction_config_if_possible();
         }
-        if context_tokens < u64::from(self.auto_compaction_input_tokens_threshold) {
-            return None;
-        }
-        self.compaction_config_if_possible()
+        None
+    }
+
+    fn should_auto_compact_for_tokens(&self, context_tokens: u64) -> bool {
+        self.request_reaches_hard_context_ceiling(context_tokens)
+            || (context_tokens >= u64::from(self.auto_compaction_input_tokens_threshold)
+                && !self.last_compaction_stayed_over_auto())
     }
 
     fn context_window_for_guards(&self) -> u64 {
@@ -1289,9 +1292,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     pub(super) fn auto_compaction_config_if_preflight_ready(&mut self) -> Option<CompactionConfig> {
         let context_tokens = self.preflight_context_tokens();
         if self.auto_compaction_enabled {
-            if self.request_reaches_hard_context_ceiling(context_tokens)
-                || context_tokens >= u64::from(self.auto_compaction_input_tokens_threshold)
-            {
+            if self.should_auto_compact_for_tokens(context_tokens) {
                 return self.compaction_config_if_possible();
             }
             // Microcompact-thrash escape (same rationale as the post-turn gate):
@@ -1336,13 +1337,19 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// Compacting at Warn again would land on the same floor — system prompt,
     /// summary and kept tail — and summarize every turn for nothing: on a 32k
     /// window Warn and Auto compact sit a few thousand tokens apart (t-82855,
-    /// review t-83940 P3-1). So only the Warn arm waits for Auto compact; Auto
-    /// compact, the hard ceiling and the microcompact-thrash escape fire as
-    /// before. Compared with the Warn of now, so a window switch needs no
-    /// reset, and a compaction that gets under Warn re-arms it.
+    /// review t-83940 P3-1). Warn waits for Auto compact if the last compaction
+    /// got below Auto. A window switch uses the new threshold, and a compaction
+    /// that gets below Warn re-enables Warn.
     fn last_compaction_stayed_over_warn(&self) -> bool {
         self.post_compaction_context_tokens
             .is_some_and(|floor| floor >= self.precompaction_input_tokens_threshold)
+    }
+
+    /// If Auto could not get below its threshold, wait for the 95% hard ceiling
+    /// instead of summarizing again on the next turn.
+    fn last_compaction_stayed_over_auto(&self) -> bool {
+        self.post_compaction_context_tokens
+            .is_some_and(|floor| floor >= u64::from(self.auto_compaction_input_tokens_threshold))
     }
 
     pub(super) fn maybe_auto_compact(&mut self) -> Option<AutoCompactionEvent> {
@@ -2209,9 +2216,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             new_prompt.push(reminder);
         }
         self.transient_reminders = new_prompt;
-        // With the reminders above in place, on the figure the next preflight
-        // compares with Warn: no answer is on record since the compaction, so
-        // that is the request estimate.
+        // Count the reminders above in the floor the next turn uses for its
+        // Warn and Auto checks. There is no provider count since compaction.
         self.post_compaction_context_tokens = Some(self.preflight_context_tokens());
         true
     }

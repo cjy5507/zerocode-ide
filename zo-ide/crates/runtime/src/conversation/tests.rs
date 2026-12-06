@@ -18507,7 +18507,7 @@ fn a_compaction_that_leaves_the_context_over_warn_is_not_repeated_at_warn() {
         for index in 0..12 {
             runtime
                 .session
-                .push_user_text(format!("request {index}: {}", "m".repeat(160)))
+                .push_user_text(format!("request {index}: {}", "m".repeat(400)))
                 .expect("message");
         }
         let config = runtime.compaction_config_if_possible().expect("twelve requests compact");
@@ -18569,6 +18569,37 @@ fn a_compaction_that_leaves_the_context_over_warn_is_not_repeated_at_warn() {
         under.auto_compaction_config_if_preflight_ready().is_some(),
         "a compaction down to {floor} leaves Warn {warn} armed at {context}"
     );
+}
+
+#[test]
+fn a_compaction_that_leaves_the_context_over_auto_waits_for_the_hard_ceiling() {
+    let _env = crate::test_env_lock();
+    let _cleared = compaction_env_cleared();
+    let window = 32_768;
+    let mut runtime = runtime_for_context_policy(Some("gemini-2.5-pro"), window);
+    let chars = |tokens: u64| usize::try_from(tokens * 4).expect("text");
+    let auto = u64::from(runtime.auto_compaction_input_tokens_threshold());
+    let ceiling = runtime.hard_context_ceiling_tokens();
+    runtime.system_prompt = Arc::from(vec!["s".repeat(chars(auto))]);
+    for index in 0..12 {
+        runtime.session.push_user_text(format!("request {index}")).expect("message");
+    }
+    assert!(runtime.maybe_auto_compact_preflight().is_some(), "the first compaction runs");
+    let floor = runtime.post_compaction_context_tokens.expect("full compaction records its floor");
+    assert!((auto..ceiling).contains(&floor), "premise: compacted floor is {floor} tokens");
+
+    runtime.session.push_user_text("next request").expect("message");
+    let next = runtime.preflight_context_tokens();
+    assert!((floor..=ceiling).contains(&next), "premise: next turn is at {next} tokens");
+    assert!(runtime.compaction_config_if_possible().is_some(), "compaction is still possible");
+    assert!(runtime.auto_compaction_config_if_preflight_ready().is_none());
+    assert!(runtime.auto_compaction_config_if_ready().is_none());
+
+    runtime.session.push_user_text("n".repeat(chars(ceiling - next + 1))).expect("message");
+    let overflow = runtime.preflight_context_tokens();
+    assert!(overflow > ceiling && overflow < window, "premise: overflow estimate is {overflow} tokens");
+    assert!(runtime.auto_compaction_config_if_preflight_ready().is_some());
+    assert!(runtime.auto_compaction_config_if_ready().is_some());
 }
 
 /// P4: the summary-model override applies only within the session's provider
