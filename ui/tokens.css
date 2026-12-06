@@ -1262,6 +1262,8 @@
    * .zoom-in-95). One duration and one curve is why a window feels like one
    * instrument instead of forty widgets. */
   --motion-fast: 150ms;
+  --motion-meter: 300ms;
+  --usage-refresh-period: 1s;
   /* Ambient work indication stays slower and quieter than an attention cue. */
   --worktree-flow-period: 5s;
   --worktree-flow-ink: color-mix(in srgb, var(--ink-mist) 55%, transparent);
