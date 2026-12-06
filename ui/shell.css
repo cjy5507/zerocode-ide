@@ -37598,6 +37598,14 @@ input[type="search"]::-webkit-search-cancel-button {
   padding-block: var(--space-1);
 }
 
+.agent-board.is-orbit .agent-graph-canvas-head {
+  padding-top: var(--space-3);
+}
+
+.agent-board.is-orbit .agent-graph-canvas-foot {
+  padding-block: var(--space-2);
+}
+
 /* 작업 상황판의 머리는 시안 B의 머리 띠처럼 판 바탕 한 장이다(t-70028) — 작업대의 주변광은
  * 관계 탭과 다른 작업대 화면의 것이다. */
 .is-task-board .agent-graph-head {
