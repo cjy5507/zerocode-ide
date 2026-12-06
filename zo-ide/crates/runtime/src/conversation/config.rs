@@ -966,14 +966,13 @@ where
             .microcompact_threshold(self.auto_compaction_window())
     }
 
-    /// The window the compaction tiers are measured against — the model's real
-    /// window capped (or Claude Code's explicit
-    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW`). Deliberately *not* `context_window`:
-    /// see [`super::compaction::auto_compaction_window`] for why riding a
-    /// percentage of a 1M window makes every cache break cost half a million
-    /// tokens. Provider-limit guards keep using the real window.
-    fn auto_compaction_window(&self) -> u64 {
-        super::compaction::auto_compaction_window(self.context_window)
+    /// The window the compaction tiers use, after the large-window cap or
+    /// small-window output reserve. Provider-limit guards use the real window.
+    pub(super) fn auto_compaction_window(&self) -> u64 {
+        super::compaction::auto_compaction_window_for_model(
+            self.context_window,
+            self.context_model.as_deref(),
+        )
     }
 
     #[must_use]

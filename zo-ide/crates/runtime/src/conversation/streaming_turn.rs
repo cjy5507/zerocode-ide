@@ -1044,6 +1044,7 @@ where
         let mut prompt_cache_events = Vec::new();
         let mut iterations = 0;
         let mut tool_calls = 0;
+        let mut tool_failure_streak = super::ToolFailureStreak::default();
         let mut empty_retries = 0;
         let mut empty_recovery_attempted = false;
         let mut truncation_continuations = 0;
@@ -2504,6 +2505,7 @@ where
                         &final_visible_text,
                         &mut turn_end_gate_reprompts,
                         true,
+                        tool_calls,
                     ) {
                         let _ = render_tx
                             .send(RenderBlock::System {
@@ -2917,7 +2919,7 @@ where
                         .await?;
                     }
                 }
-                let result_message = if let Some(precomputed_result) = precomputed.remove(&idx) {
+                let mut result_message = if let Some(precomputed_result) = precomputed.remove(&idx) {
                     if precomputed_result.cancelled {
                         tool_runs.stopped(idx);
                     } else {
@@ -3165,6 +3167,9 @@ where
                     }
                 }
                 };
+                if idx + 1 == prepared.len() {
+                    tool_failure_streak.note_batch(&tool_results[batch_results_from..], &mut result_message);
+                }
                 self.session
                     .push_message(result_message.clone())
                     .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;

@@ -1550,6 +1550,42 @@ fn tool_result_message(
     }
 }
 
+const REPEATED_TOOL_FAILURE_HINT: &str = "<system-reminder>This tool has failed 3 consecutive times. Check its exact schema/arguments or switch approach before retrying.</system-reminder>";
+
+/// Count batches, not parallel calls: any success or different tool breaks
+/// the streak. The hint goes on the third batch's last model-facing result.
+#[derive(Default)]
+struct ToolFailureStreak {
+    tool_name: String,
+    batches: usize,
+}
+
+impl ToolFailureStreak {
+    fn note_batch(&mut self, earlier_results: &[ConversationMessage], last: &mut ConversationMessage) {
+        let [ContentBlock::ToolResult { tool_name, output, is_error: true, .. }] = last.blocks.as_mut_slice() else {
+            self.batches = 0;
+            return;
+        };
+        if !earlier_results.iter().all(|result| {
+            matches!(result.blocks.as_slice(),
+                [ContentBlock::ToolResult { tool_name: name, is_error: true, .. }]
+                    if name.as_str() == tool_name.as_str())
+        }) {
+            self.batches = 0;
+            return;
+        }
+        if self.tool_name != *tool_name {
+            self.tool_name.clone_from(tool_name);
+            self.batches = 0;
+        }
+        self.batches = self.batches.saturating_add(1);
+        if self.batches == 3 {
+            output.push('\n');
+            output.push_str(REPEATED_TOOL_FAILURE_HINT);
+        }
+    }
+}
+
 
 /// The transient channel a fresh runtime starts with.
 ///
@@ -1926,6 +1962,8 @@ where
         let full_compaction_override_percent = feature_config.auto_compact_threshold_percent();
         let context_policy = ContextPolicy::for_model(feature_config.model())
             .with_full_compaction_override(full_compaction_override_percent);
+        let compaction_window =
+            compaction::auto_compaction_window_for_model(context_window, feature_config.model());
         let transient_reminders = resume_compaction_reminders(&session);
         let recalled_memory_slugs = recalled_slugs_from_session(&session);
         let mut hook_runner = HookRunner::from_feature_config(feature_config);
@@ -1972,11 +2010,11 @@ where
             hook_runner,
             pending_session_start_hook_context: std::sync::Mutex::new(None),
             auto_compaction_input_tokens_threshold: auto_compaction_threshold_from_env_or_policy(
-                compaction::auto_compaction_window(context_window),
+                compaction_window,
                 context_policy,
             ),
             precompaction_input_tokens_threshold: precompaction_threshold_from_policy(
-                compaction::auto_compaction_window(context_window),
+                compaction_window,
                 context_policy,
             ),
             context_policy,
@@ -2702,6 +2740,7 @@ where
         let mut prompt_cache_events = Vec::new();
         let mut iterations = 0;
         let mut tool_calls = 0;
+        let mut tool_failure_streak = ToolFailureStreak::default();
         let mut empty_retries = 0;
         let mut empty_recovery_attempted = false;
         let mut truncation_continuations = 0;
@@ -3193,6 +3232,7 @@ where
                         &final_visible_text,
                         &mut turn_end_gate_reprompts,
                         self.autonomous_surface,
+                        tool_calls,
                     ) {
                         eprintln!("[zo] {}", turn_end_gate::turn_end_gate_banner(issue));
                         self.session
@@ -3376,7 +3416,7 @@ where
                         });
                     }
                 }
-                let result_message = match &p.permission_outcome {
+                let mut result_message = match &p.permission_outcome {
                     PermissionOutcome::Allow => {
                         let synthetic_output = self.tool_repetition_preflight(
                             &p.tool_name,
@@ -3551,6 +3591,9 @@ where
                         .with_decline(core_types::session::DeclineKind::NotRun)
                     }
                 };
+                if idx + 1 == prepared.len() {
+                    tool_failure_streak.note_batch(&tool_results[batch_results_from..], &mut result_message);
+                }
                 self.session
                     .push_message(result_message.clone())
                     .map_err(|error| RuntimeError::new(error.to_string()))?;

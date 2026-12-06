@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use super::super::{
     ApiClient, ApiRequest, AssistantEvent, AsyncApiClient, ConversationRuntime, RuntimeError,
-    StaticToolExecutor,
+    StaticToolExecutor, ToolError, REPEATED_TOOL_FAILURE_HINT,
 };
 use super::{turn_end_gate_reminder, TurnEndingIssue};
 use crate::message_stream::types::{BlockId, RenderBlock};
@@ -31,31 +31,44 @@ const EVALUATION_HANDED_BACK: &str = "설계 문서를 평가했습니다.\n\n\
      ## 약점\n1. 2단계의 롤백 절차가 빠져 있습니다.\n2. 성능 목표에 숫자가 없습니다.\n3. 시험 계획이 단위 시험에 머뭅니다.\n\n\
      어느 항목부터 진행할지 정해 주시면 그 범위로 작업하겠습니다.";
 
-/// A reply that ends on a promise nobody else is waiting on.
+/// An evaluation that ends on a promise but already reports substantive work.
 const EVALUATION_THEN_PROMISE: &str = "설계 문서를 평가했습니다.\n\n\
      ## 약점\n1. 2단계의 롤백 절차가 빠져 있습니다.\n2. 성능 목표에 숫자가 없습니다.\n\n\
      다음으로 시험을 실행하겠습니다.";
 
 const QUESTION_ENDING: &str = "The migration is ready.\n\nShould I also update the staging config?";
+const IMMEDIATE_PROMISE: &str = "Geist v6 시안을 바로 작성하고 실브라우저 검증 후 발행하겠습니다.";
 
-/// Answers with `replies` in order, then repeats the last one — a model that
-/// writes the same answer however often it is asked.
+type ToolBatch = &'static [(&'static str, &'static str)];
+
+/// Issues the scripted tool batches, then answers with `replies` in order.
+/// If asked again after the last reply, it repeats that reply.
 struct Replies {
-    replies: Vec<&'static str>,
+    tool_batches: &'static [ToolBatch],
+    texts: Vec<&'static str>,
     calls: AtomicUsize,
 }
 
 impl Replies {
-    fn new(replies: &[&'static str]) -> Self {
+    fn new(replies: &[&'static str], tool_batches: &'static [ToolBatch]) -> Self {
         Self {
-            replies: replies.to_vec(),
+            tool_batches,
+            texts: replies.to_vec(),
             calls: AtomicUsize::new(0),
         }
     }
 
     fn next_events(&self) -> Vec<AssistantEvent> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
-        let text = self.replies[call.min(self.replies.len() - 1)];
+        if let Some(batch) = self.tool_batches.get(call) {
+            return batch.iter().enumerate().map(|(index, &(name, input))| AssistantEvent::ToolUse {
+                id: format!("call-{call}-{index}"),
+                name: name.to_owned(),
+                input: input.to_owned(),
+            }).chain(std::iter::once(AssistantEvent::MessageStop)).collect();
+        }
+        let reply = call - self.tool_batches.len();
+        let text = self.texts[reply.min(self.texts.len() - 1)];
         vec![
             AssistantEvent::TextDelta(text.to_string()),
             AssistantEvent::MessageStop,
@@ -103,6 +116,7 @@ fn seen(session: &Session) -> Seen {
     let issues = [
         TurnEndingIssue::Question,
         TurnEndingIssue::TextualToolCall,
+        TurnEndingIssue::UnfulfilledPromise,
     ];
     let reprompts = session
         .messages
@@ -124,30 +138,40 @@ fn seen(session: &Session) -> Seen {
     Seen { reprompts, replies }
 }
 
-/// The sync loop on an autonomous surface takes the whole gate.
-fn autonomous_turn(replies: &[&'static str]) -> Seen {
+fn fixture_tools() -> StaticToolExecutor {
+    StaticToolExecutor::new()
+        .register("read_file", |input| {
+            if input.contains("ok.txt") {
+                Ok("fixture contents".into())
+            } else {
+                Err(ToolError::new("fixture read failed"))
+            }
+        })
+        .register("glob", |_| Err(ToolError::new("fixture glob failed")))
+}
+
+fn autonomous_session(replies: &[&'static str], batches: &'static [ToolBatch]) -> Session {
     let mut runtime = ConversationRuntime::new(
         Session::new(),
-        Replies::new(replies),
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        Replies::new(replies, batches),
+        fixture_tools(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     );
     runtime.set_autonomous_surface(true);
     runtime.run_turn("평가해 줘", None).expect("turn runs");
-    seen(runtime.session())
+    runtime.session().clone()
 }
 
-/// The streaming loop of an attended session — the surface in the picture.
-fn streaming_turn(replies: &[&'static str]) -> Seen {
+fn streaming_session(replies: &[&'static str], batches: &'static [ToolBatch]) -> Session {
     let mut runtime = ConversationRuntime::new(
         Session::new(),
-        Replies::new(replies),
-        StaticToolExecutor::new(),
+        Replies::new(replies, batches),
+        fixture_tools(),
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     )
-    .with_async_api_client(Arc::new(Replies::new(replies)));
+    .with_async_api_client(Arc::new(Replies::new(replies, batches)));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -163,7 +187,17 @@ fn streaming_turn(replies: &[&'static str]) -> Seen {
             .expect("streaming turn finishes");
         drain.abort();
     });
-    seen(runtime.session())
+    runtime.session().clone()
+}
+
+/// The sync loop on an autonomous surface takes the whole gate.
+fn autonomous_turn(replies: &[&'static str]) -> Seen {
+    seen(&autonomous_session(replies, &[]))
+}
+
+/// The streaming loop of an attended session — the surface in the picture.
+fn streaming_turn(replies: &[&'static str]) -> Seen {
+    seen(&streaming_session(replies, &[]))
 }
 
 /// The picture's turn: an ending that hands the choice back draws no
@@ -178,7 +212,7 @@ fn the_evaluation_handed_back_is_printed_once() {
     assert_eq!(autonomous_turn(&[EVALUATION_HANDED_BACK]), expected);
 }
 
-/// A promise of future work is returned to the person once on either surface.
+/// A report with a promise of future work is returned once on either surface.
 #[test]
 fn a_promise_ending_does_not_repeat_the_answer() {
     let expected = Seen { reprompts: Vec::new(), replies: 1 };
@@ -202,4 +236,48 @@ fn a_repeated_textual_tool_call_stops_at_the_gate_limit() {
     let ending = ["call:default_api:read_file{path:fixture.txt}"];
     assert_eq!(streaming_turn(&ending), expected);
     assert_eq!(autonomous_turn(&ending), expected);
+}
+
+#[test]
+fn an_unfulfilled_promise_is_retried_once_in_both_loops() {
+    let expected = Seen { reprompts: vec![TurnEndingIssue::UnfulfilledPromise], replies: 2 };
+    assert_eq!(streaming_turn(&[IMMEDIATE_PROMISE]), expected);
+    assert_eq!(autonomous_turn(&[IMMEDIATE_PROMISE]), expected);
+}
+
+#[test]
+fn the_same_promise_does_not_reprompt_after_a_tool_call() {
+    const BATCHES: &[ToolBatch] = &[&[("read_file", r#"{"path":"ok.txt"}"#)]];
+    let expected = Seen { reprompts: Vec::new(), replies: 2 };
+    assert_eq!(seen(&streaming_session(&[IMMEDIATE_PROMISE], BATCHES)), expected);
+    assert_eq!(seen(&autonomous_session(&[IMMEDIATE_PROMISE], BATCHES)), expected);
+}
+
+#[test]
+fn failed_batches_get_one_hint_after_three_without_stopping_the_turn() {
+    const BATCHES: &[ToolBatch] = &[
+        &[("read_file", r#"{"path":"missing-a.txt"}"#)],
+        &[("glob", r#"{"pattern":"*.txt"}"#)], // A different tool resets the streak.
+        &[("read_file", r#"{"path":"missing-b.txt"}"#)],
+        &[("read_file", r#"{"path":"ok.txt"}"#)], // A success resets the streak.
+        &[("read_file", r#"{"path":"missing-c.txt"}"#), ("read_file", r#"{"path":"missing-d.txt"}"#)],
+        &[("read_file", r#"{"path":"missing-e.txt"}"#)],
+        &[("read_file", r#"{"path":"missing-f.txt"}"#)], // Third failed batch.
+        &[("read_file", r#"{"path":"missing-g.txt"}"#)],
+    ];
+    let replies = ["The fixture was not available."];
+    for session in [streaming_session(&replies, BATCHES), autonomous_session(&replies, BATCHES)] {
+        let hints: Vec<_> = session.messages.iter().flat_map(|message| &message.blocks)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { tool_use_id, output, is_error, .. }
+                    if output.contains(REPEATED_TOOL_FAILURE_HINT) => Some((tool_use_id.as_str(), output.as_str(), *is_error)),
+                _ => None,
+            }).collect();
+        assert_eq!(hints, [(
+            "call-6-0",
+            concat!("fixture read failed\n", "<system-reminder>This tool has failed 3 consecutive times. Check its exact schema/arguments or switch approach before retrying.</system-reminder>"),
+            true,
+        )]);
+        assert_eq!(seen(&session).replies, BATCHES.len() + 1);
+    }
 }
