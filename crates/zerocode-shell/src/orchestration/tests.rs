@@ -8215,47 +8215,6 @@ fn the_beat_notifies_one_stalled_worker_without_turn_end_nags() {
 fn a_quiet_worker_waiting_on_its_own_work_is_told_as_waiting() {
     use zerocode_core::interrupt::STALE_AFTER_MS;
     use zerocode_core::orchestration::STALL_JUDGED_REASON;
-    struct Waiting {
-        worker_term: u32,
-        working_since: i64,
-        line: Option<zerocode_core::line::Line>,
-    }
-    impl Host for Waiting {
-        fn split(
-            &self,
-            _team: &str,
-            _leader_term: u32,
-            _from_term: u32,
-            _pane: &str,
-            _direction: zerocode_core::agent_teams::Direction,
-            _command: &str,
-            _token: &str,
-        ) -> Option<u32> {
-            None
-        }
-        fn send(&self, _term: u32, _text: &str) -> bool {
-            false
-        }
-        // The window's rule (`agent_tools_runtime.rs`): a fresh `working`
-        // hook answers "not quiet"; a stale one lets the silence through.
-        fn quiet_since(&self, term: u32, _worker_started_ms: i64, now_ms: i64) -> Option<i64> {
-            (term == self.worker_term && now_ms - self.working_since > STALE_AFTER_MS)
-                .then_some(self.working_since)
-        }
-        fn capture(&self, _term: u32) -> Option<String> {
-            Some(String::new())
-        }
-        fn focus(&self, _term: u32) -> bool {
-            false
-        }
-        fn close(&self, _term: u32) {}
-        fn actor_for(&self, term: u32) -> Option<String> {
-            Some(test_actor(term))
-        }
-        fn build_line(&self) -> Option<zerocode_core::line::Line> {
-            self.line.clone()
-        }
-    }
     let folder = tempfile::tempdir().expect("a line of its own");
     for (band, shell, job, waits) in [
         (9_130, true, None, true),
@@ -8298,27 +8257,7 @@ fn a_quiet_worker_waiting_on_its_own_work_is_told_as_waiting() {
         };
         // The held end: the lead is back at its prompt, the pane at work.
         pane_lead_rested(worker_term, 20, false);
-        let bodies = |now_ms: i64| -> Vec<serde_json::Value> {
-            tick(&host, &[], now_ms);
-            let said = run(
-                &host,
-                Vec::new(),
-                &team,
-                zerocode_core::agent_teams::LEADER_PANE,
-                TEST_CAPABILITY,
-                &words("check --peek --types went_quiet"),
-                now_ms + 1,
-            );
-            assert_eq!(said.exit_code, 0, "{}", said.stderr);
-            let said: serde_json::Value = serde_json::from_str(&said.stdout).expect("quiet mail");
-            said["messages"]
-                .as_array()
-                .expect("messages")
-                .iter()
-                .filter_map(|message| serde_json::from_str(message["body"].as_str()?).ok())
-                .filter(|body: &serde_json::Value| body["workerId"] == worker.as_str())
-                .collect()
-        };
+        let bodies = |now_ms: i64| quiet_notices(&host, &team, &worker, now_ms);
         let early = bodies(20 + 180_000);
         let late = bodies(20 + STALE_AFTER_MS + 180_000);
         crate::hooks::note_other_background_work(worker_term, false);
@@ -8354,6 +8293,156 @@ fn a_quiet_worker_waiting_on_its_own_work_is_told_as_waiting() {
             assert_eq!(stalled, 1, "{band}: the silence was not told: {late:?}");
         }
     }
+}
+
+/// The window a worker waiting on its own work sits in (t-158340), as
+/// [`a_quiet_worker_waiting_on_its_own_work_is_told_as_waiting`] and
+/// [`a_silence_after_the_work_it_waited_on_is_told_as_a_stall_once`] use it.
+struct Waiting {
+    worker_term: u32,
+    working_since: i64,
+    line: Option<zerocode_core::line::Line>,
+}
+impl Host for Waiting {
+    fn split(
+        &self,
+        _team: &str,
+        _leader_term: u32,
+        _from_term: u32,
+        _pane: &str,
+        _direction: zerocode_core::agent_teams::Direction,
+        _command: &str,
+        _token: &str,
+    ) -> Option<u32> {
+        None
+    }
+    fn send(&self, _term: u32, _text: &str) -> bool {
+        false
+    }
+    // The window's rule (`agent_tools_runtime.rs`): a fresh `working`
+    // hook answers "not quiet"; a stale one lets the silence through.
+    fn quiet_since(&self, term: u32, _worker_started_ms: i64, now_ms: i64) -> Option<i64> {
+        (term == self.worker_term
+            && now_ms - self.working_since > zerocode_core::interrupt::STALE_AFTER_MS)
+            .then_some(self.working_since)
+    }
+    fn capture(&self, _term: u32) -> Option<String> {
+        Some(String::new())
+    }
+    fn focus(&self, _term: u32) -> bool {
+        false
+    }
+    fn close(&self, _term: u32) {}
+    fn actor_for(&self, term: u32) -> Option<String> {
+        Some(test_actor(term))
+    }
+    fn build_line(&self) -> Option<zerocode_core::line::Line> {
+        self.line.clone()
+    }
+}
+
+/// The coordinator's quiet notices about `worker`, after one beat at `now_ms`.
+fn quiet_notices(host: &dyn Host, team: &str, worker: &str, now_ms: i64) -> Vec<serde_json::Value> {
+    tick(host, &[], now_ms);
+    let said = run(
+        host,
+        Vec::new(),
+        team,
+        zerocode_core::agent_teams::LEADER_PANE,
+        TEST_CAPABILITY,
+        &words("check --peek --types went_quiet"),
+        now_ms + 1,
+    );
+    assert_eq!(said.exit_code, 0, "{}", said.stderr);
+    let said: serde_json::Value = serde_json::from_str(&said.stdout).expect("quiet mail");
+    said["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|message| serde_json::from_str(message["body"].as_str()?).ok())
+        .filter(|body: &serde_json::Value| body["workerId"] == worker)
+        .collect()
+}
+
+/// The notice that a worker waits is no notice that it stalled (t-158340):
+/// the SAME worker, in the SAME ledger, told as waiting on its build line
+/// job, whose job then ends while it stays silent, is told stalled — once.
+/// Before, the waiting notice spent the silence's one notice, and a worker
+/// that never spoke again after its job ended was never told at all.
+#[test]
+fn a_silence_after_the_work_it_waited_on_is_told_as_a_stall_once() {
+    use zerocode_core::interrupt::STALE_AFTER_MS;
+    use zerocode_core::orchestration::STALL_JUDGED_REASON;
+    let (leader, worker_term) = (9_138, 9_139);
+    let _window = the_window();
+    let _beat = one_beat_at_a_time();
+    let team = format!("team-waiting-{leader}");
+    let (run_id, worker, _pane) = a_worker_carrying_work(&team, leader, worker_term);
+    let folder = tempfile::tempdir().expect("a line of its own");
+    let line = zerocode_core::line::Line::at(folder.path());
+    line.make().expect("the line's folders");
+    let id = zerocode_core::line::new_id(clock(), leader);
+    let job_in = |state: &str| -> zerocode_core::line::Job {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "project": "/repo",
+            "checkout": "/repo",
+            "owner": "t-158340",
+            "cap_secs": 600,
+            "command": ["true"],
+            "notify": format!("worker:{worker}"),
+            "notify_run": run_id,
+            "state": state,
+            "queued_ms": 5,
+            "started_ms": 6,
+            "ended_ms": 7,
+        }))
+        .expect("a record as zo writes it")
+    };
+    line.save(&job_in("running")).expect("the record");
+    let host = Waiting {
+        worker_term,
+        working_since: 20,
+        line: Some(line.clone()),
+    };
+    // The held end: the lead is back at its prompt, the pane at work.
+    pane_lead_rested(worker_term, 20, false);
+    let reasons = |notices: &[serde_json::Value], reason: &str| {
+        notices
+            .iter()
+            .filter(|body| body["reason"] == reason)
+            .count()
+    };
+
+    let waiting = quiet_notices(&host, &team, &worker, 20 + STALE_AFTER_MS + 180_000);
+    // The line reads its folder again when its stamp moves, in milliseconds.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    line.save(&job_in("passed")).expect("the job's end");
+    let after = quiet_notices(&host, &team, &worker, 20 + STALE_AFTER_MS + 240_000);
+    let later = quiet_notices(&host, &team, &worker, 20 + STALE_AFTER_MS + 840_000);
+    crate::agent_teams::forget_term(worker_term);
+    crate::agent_teams::forget_term(leader);
+
+    assert_eq!(reasons(&waiting, "stalled"), 0, "{waiting:?}");
+    assert_eq!(reasons(&waiting, STALL_JUDGED_REASON), 1, "{waiting:?}");
+    assert!(
+        waiting
+            .iter()
+            .any(|body| body["reason"] == STALL_JUDGED_REASON
+                && body["cause"] == "long_running_tool"),
+        "{waiting:?}"
+    );
+    assert_eq!(
+        reasons(&after, "stalled"),
+        1,
+        "the job it waited on ended, the worker stayed silent, and nobody was told: {after:?}"
+    );
+    assert_eq!(
+        reasons(&later, "stalled"),
+        1,
+        "the same silence was told twice: {later:?}"
+    );
+    assert_eq!(reasons(&later, STALL_JUDGED_REASON), 1, "{later:?}");
 }
 
 /// A death travels the whole road: a term that exits reaches the
