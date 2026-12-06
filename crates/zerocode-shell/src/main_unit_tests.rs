@@ -21115,6 +21115,60 @@ fn a_cancelled_zo_turn_end_is_an_interrupted_done() {
     );
 }
 
+/// A zo turn that ends with its own background work still running — a
+/// `run_in_background` shell, a background helper — has not ended for the
+/// person (t-158340): the frame says how many, and the window reads that end
+/// as `working`, the way it reads a Claude `Stop` that lists running
+/// background tasks. Read as done, the pane stood at rest for the six minutes
+/// a worker's test ran, and the ledger told its coordinator it went quiet.
+#[test]
+fn a_zo_turn_that_ends_with_background_work_running_is_still_working() {
+    use zerocode_core::hook::HookState;
+    let ended = |outcome: &str, background: serde_json::Value| {
+        zo_channel_report(&json!({
+            "type": "turn", "phase": "end", "turn_id": 5,
+            "outcome": outcome, "background": background,
+        }))
+        .expect("a turn-end report")
+    };
+    let held = ended("completed", json!(1));
+    assert_eq!(
+        (held.state, held.held_by_background),
+        (HookState::Working, true)
+    );
+    for quiet in [json!(0), json!(null)] {
+        let done = ended("completed", quiet.clone());
+        assert_eq!(
+            (done.state, done.held_by_background),
+            (HookState::Done, false),
+            "{quiet}"
+        );
+    }
+    // A person's interrupt and a failure end the turn whatever still runs:
+    // an interrupted lead's account is stale, and a failure is told as one.
+    for outcome in ["cancelled", "failed"] {
+        assert_eq!(ended(outcome, json!(2)).state, HookState::Done, "{outcome}");
+    }
+}
+
+/// A worker that ends its turn with a build line job of its own still to tell
+/// it its end waits on it (t-158340): its pane's launch environment names
+/// the worker, and the line's job names the same `worker:<id>` address. A
+/// person's pane names no worker, and another worker's job is not its.
+#[test]
+fn a_worker_waits_on_the_line_jobs_that_will_tell_it_their_end() {
+    let worker = crate::agent_teams::worker_identity_env("run-1", "w-9");
+    let waiters = |addresses: &[&str]| -> std::collections::HashSet<String> {
+        addresses.iter().map(|one| (*one).to_string()).collect()
+    };
+    assert!(env_waits_on_line(&worker, &waiters(&["worker:w-9"])));
+    assert!(!env_waits_on_line(
+        &worker,
+        &waiters(&["worker:w-90", "run:run-1"])
+    ));
+    assert!(!env_waits_on_line(&[], &waiters(&["worker:w-9"])));
+}
+
 /// t-69010: zo ends a turn that errored `failed` with the error beside it,
 /// and that error rides the report to the ledger — a turn that failed is
 /// still a turn that ended, and only `cancelled` is a person's interrupt.

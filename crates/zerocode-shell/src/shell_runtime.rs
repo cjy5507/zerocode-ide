@@ -968,6 +968,11 @@ pub(super) struct ZoChannelReport {
     /// The error a turn that ended `failed` names (t-69010) — empty when the
     /// frame said it failed and gave no words. `None` for any other frame.
     pub(super) failure: Option<String>,
+    /// A turn that ended with its own background work still running
+    /// (t-158340): reported `working`, because it has not ended for the
+    /// person. zo's `Stop` right after lists that work and parks the end
+    /// (`pane_still_working`), as a Claude `Stop` does.
+    pub(super) held_by_background: bool,
 }
 
 /// A zo pane's `PushNotification` as the channel delivers it (t-2943): the
@@ -1020,18 +1025,31 @@ pub(super) fn zo_channel_report(frame: &serde_json::Value) -> Option<ZoChannelRe
             acknowledges_prompt: frame["origin"] != "notice",
             ask: None,
             failure: None,
+            held_by_background: false,
         }),
-        (Some("turn"), Some("end")) => Some(ZoChannelReport {
-            state: zerocode_core::hook::HookState::Done,
-            event: "zo-turn-end",
-            interrupted: outcome == Some("cancelled"),
-            acknowledges_prompt: false,
-            ask: None,
-            // zo ends a turn that errored `failed` with the error beside it
-            // (`turn_scaffold.rs` `finish`); the window used to read the
-            // outcome only for `cancelled` and drop the rest (t-69010).
-            failure: (outcome == Some("failed")).then(|| text("error").unwrap_or_default()),
-        }),
+        (Some("turn"), Some("end")) => {
+            let held_by_background = outcome == Some("completed")
+                && frame
+                    .get("background")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|running| running > 0);
+            Some(ZoChannelReport {
+                state: if held_by_background {
+                    zerocode_core::hook::HookState::Working
+                } else {
+                    zerocode_core::hook::HookState::Done
+                },
+                event: "zo-turn-end",
+                interrupted: outcome == Some("cancelled"),
+                acknowledges_prompt: false,
+                ask: None,
+                // zo ends a turn that errored `failed` with the error beside it
+                // (`turn_scaffold.rs` `finish`); the window used to read the
+                // outcome only for `cancelled` and drop the rest (t-69010).
+                failure: (outcome == Some("failed")).then(|| text("error").unwrap_or_default()),
+                held_by_background,
+            })
+        }
         (Some("permission_prompt"), _) => Some(ZoChannelReport {
             state: zerocode_core::hook::HookState::NeedsAttention,
             event: "zo-permission-prompt",
@@ -1039,6 +1057,7 @@ pub(super) fn zo_channel_report(frame: &serde_json::Value) -> Option<ZoChannelRe
             acknowledges_prompt: false,
             ask: text("reasoning").or_else(|| text("tool_name")),
             failure: None,
+            held_by_background: false,
         }),
         (Some("user_question_prompt"), _) => Some(ZoChannelReport {
             state: zerocode_core::hook::HookState::NeedsAttention,
@@ -1047,6 +1066,7 @@ pub(super) fn zo_channel_report(frame: &serde_json::Value) -> Option<ZoChannelRe
             acknowledges_prompt: false,
             ask: text("question"),
             failure: None,
+            held_by_background: false,
         }),
         (Some("prompt_resolved"), _) => Some(ZoChannelReport {
             state: zerocode_core::hook::HookState::Working,
@@ -1055,6 +1075,7 @@ pub(super) fn zo_channel_report(frame: &serde_json::Value) -> Option<ZoChannelRe
             acknowledges_prompt: false,
             ask: None,
             failure: None,
+            held_by_background: false,
         }),
         _ => None,
     }
@@ -1423,13 +1444,30 @@ pub(super) fn note_zo_session_frame(app: &AppHandle, session: &str, frame: &serd
                 crate::human_input::took(term);
                 acknowledge_zo_worker_prompt(app, term);
             }
+            // A worker a build line job will tell its end waits on it as on
+            // its own background work (t-158340): the same hold.
+            let held = report.held_by_background
+                || (report.state == zerocode_core::hook::HookState::Done
+                    && !report.interrupted
+                    && report.failure.is_none()
+                    && worker_waits_on_line(app, term));
+            // zo's `Stop` can land before this frame and park the same end;
+            // a second `working` here would read as a new turn.
+            if held && app.state::<AppState>().pending_done().contains_key(&term) {
+                continue;
+            }
+            let state = if held {
+                zerocode_core::hook::HookState::Working
+            } else {
+                report.state
+            };
             // A failed turn's error rides this one report to the ledger,
             // which tells the turn as failed rather than gone quiet.
             crate::orchestration::with_turn_failure(term, report.failure.clone(), || {
                 note_zo_pane_state(
                     app,
                     term,
-                    report.state,
+                    state,
                     report.event,
                     report.interrupted,
                     None,

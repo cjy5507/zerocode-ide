@@ -1419,8 +1419,44 @@ pub(super) fn pane_still_working(
         .subagents()
         .get(&term)
         .is_some_and(|rows| !rows.is_empty());
-    let inventory_busy = zerocode_core::hook::payload_names_live_background_work(payload);
+    // A build line job that will tell this worker its end is work it left
+    // going too (t-158340): the lead's own account, so it bends to an
+    // interrupt as the payload's inventory does.
+    let inventory_busy = zerocode_core::hook::payload_names_live_background_work(payload)
+        || worker_waits_on_line(app, term);
     zerocode_core::hook::done_is_held(roster_busy, inventory_busy, interrupted)
+}
+
+/// Whether the ledger worker in `term` waits on a build line job that will
+/// tell it its end (t-158340) — whatever its agent. A pane of nobody's worker
+/// waits on nothing here.
+pub(super) fn worker_waits_on_line(app: &AppHandle, term: TermId) -> bool {
+    let env = app.state::<AppState>().team_envs().get(&term).cloned();
+    env.is_some_and(|env| {
+        env_waits_on_line(
+            &env,
+            &crate::orchestration::line_waiters(
+                zerocode_core::line::zo_home().map(|home| zerocode_core::line::Line::at(&home)),
+            ),
+        )
+    })
+}
+
+/// Whether the worker a pane's launch environment names (`ZEROCODE_WORKER`,
+/// [`crate::agent_teams::worker_identity_env`]) is one of `waiters`, the
+/// addresses open line jobs will tell their ends to.
+pub(super) fn env_waits_on_line(
+    env: &[(String, String)],
+    waiters: &std::collections::HashSet<String>,
+) -> bool {
+    env.iter()
+        .find(|(key, _)| key == "ZEROCODE_WORKER")
+        .is_some_and(|(_, worker)| {
+            waiters.contains(&format!(
+                "{}{worker}",
+                zerocode_core::orchestration::WORKER_ADDRESS_PREFIX
+            ))
+        })
 }
 
 /// Record what a pane's agent last said about itself, and tell every window.

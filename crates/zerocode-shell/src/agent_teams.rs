@@ -1087,6 +1087,13 @@ pub trait Host {
         None
     }
 
+    /// Whether this pane's agent ended its turn with its own background work
+    /// still running, the end held back until that work is done (t-158340):
+    /// a silence that waits, not one that stalled.
+    fn held_by_background(&self, _term: u32) -> bool {
+        false
+    }
+
     /// When this worker pane went quiet, for a classifier decline's reading
     /// (t-6747): quiet by [`Self::quiet_since`], or — whatever its hook last
     /// said — silent on its pty for at least `hook_outlived_ms`. Claude

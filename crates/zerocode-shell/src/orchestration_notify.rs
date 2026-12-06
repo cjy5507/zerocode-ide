@@ -205,6 +205,23 @@ impl PointerOffer {
     }
 }
 
+/// Where a notice whose admission was told stands when no beat offered it
+/// again (t-158340): the beat that would have read its end found its mail
+/// already taken, and never came back to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoticeEnd {
+    /// Still on its way, or waiting out the delay before a retry.
+    Open,
+    /// It ended: accepted, failed, or handed to the composer.
+    Ended(PointerOffer),
+    /// Its last attempt was not confirmed, and nothing tried again.
+    Unconfirmed,
+    /// A newer notice took its terminal's slot.
+    Replaced,
+    /// Its terminal's route closed before its end was known.
+    Closed,
+}
+
 /// Ownership of one registered terminal route.
 ///
 /// Drop removes only the generation this lease installed. A replacement may
@@ -464,6 +481,60 @@ impl SessionNotificationHub {
             .is_some_and(|route| route.notice_only)
     }
 
+    /// The end of `notice` at `term` as it stands, read without starting an
+    /// attempt: a retry is a beat's to make, because only a beat knows the
+    /// mail is still waiting. An end read here is marked reported, so a beat
+    /// that does come back does not tell it twice; an unconfirmed one is
+    /// marked unreported, so a retry a later beat makes is told afresh.
+    fn settle(&self, term: u32, notice: &PointerNotice) -> NoticeEnd {
+        let route = self
+            .inner
+            .routes
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .get(&term)
+            .cloned();
+        let Some(route) = route else {
+            return NoticeEnd::Closed;
+        };
+        let mut attempts = self
+            .inner
+            .attempts
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        let Some(slot) = attempts
+            .get_mut(&AttemptKey {
+                term,
+                generation: route.generation,
+            })
+            .filter(|slot| slot.notice == *notice.id())
+        else {
+            return NoticeEnd::Replaced;
+        };
+        if let AttemptState::Pending { started_at } = slot.state {
+            if started_at.elapsed() < self.inner.result_deadline {
+                return NoticeEnd::Open;
+            }
+            slot.state = AttemptState::Finished(NotificationOutcome::Unknown);
+            slot.retry_at = Some(Instant::now() + self.inner.retry_delay);
+        }
+        let AttemptState::Finished(outcome) = slot.state else {
+            return NoticeEnd::Open;
+        };
+        let ended = if outcome == NotificationOutcome::Confirmed {
+            PointerOffer::Confirmed
+        } else if !route.notice_only || slot.attempt >= NOTICE_MAX_ATTEMPTS {
+            route.failed(outcome)
+        } else if slot.retry_at.is_some_and(|at| Instant::now() < at) {
+            return NoticeEnd::Open;
+        } else {
+            slot.reported = None;
+            return NoticeEnd::Unconfirmed;
+        };
+        slot.reported = Some(ended);
+        NoticeEnd::Ended(ended)
+    }
+
     fn changed(&self, term: u32, notice: &PointerNotice, offered: PointerOffer) -> bool {
         let generation = self
             .inner
@@ -578,6 +649,12 @@ pub(crate) fn changed(term: u32, notice: &PointerNotice, offered: PointerOffer) 
     GLOBAL_HUB
         .get()
         .is_some_and(|hub| hub.changed(term, notice, offered))
+}
+
+pub(crate) fn settle(term: u32, notice: &PointerNotice) -> NoticeEnd {
+    GLOBAL_HUB
+        .get()
+        .map_or(NoticeEnd::Closed, |hub| hub.settle(term, notice))
 }
 
 /// Forget without initializing an otherwise-unused optional fast path.

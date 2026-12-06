@@ -2487,6 +2487,13 @@ impl agent_teams::Host for TeamWindow {
         quiet_since_output(last_output, worker_started_ms, now_ms)
     }
 
+    fn held_by_background(&self, term: TermId) -> bool {
+        self.app
+            .state::<AppState>()
+            .pending_done()
+            .contains_key(&term)
+    }
+
     fn decline_quiet_since(
         &self,
         term: TermId,
