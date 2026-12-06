@@ -25152,6 +25152,153 @@ ok(
   JSON.stringify(planPanel),
 );
 
+const { page: usageRedesignPage } = await openWindowTestPage(browser, origin, { faults });
+try {
+  const error = "Grok could not refresh plan usage. Run the CLI once so it can refresh its session, then check the plan limits again.";
+  const refresh = await usageRedesignPage.evaluate(async (error) => {
+    const now = Date.now();
+    const bucket = (name, used_percent) => ({
+      name, used_percent, window_minutes: 300, resets_at: now + 210 * 60_000,
+    });
+    let fetching = true;
+    window.__ANSWER__.antigravity_usage = () => ({
+      usage: { provider: "antigravity", status: "ok", updated_at: now,
+        buckets: [bucket("Gemini 2.5 Pro", 82), bucket("Claude & GPT-OSS", 12)] },
+      fetching,
+    });
+    window.__ANSWER__.grok_usage = () => ({
+      usage: { provider: "grok", status: "error", failure_kind: "delegated-refresh-required",
+        error, updated_at: now },
+      fetching: false,
+    });
+    noteCliLoginRows([{ agent: "grok", program: "grok" }]);
+    const anti = usageProvider("antigravity");
+    await Promise.all([refreshProviderUsage(anti, false), refreshProviderUsage(usageProvider("grok"), false)]);
+    setUsageOpen(true);
+    const button = el("usage-refresh");
+    const busy = button.disabled && button.classList.contains("is-refreshing");
+    fetching = false;
+    await refreshProviderUsage(anti, false);
+    await document.fonts.ready;
+    const label = t("usage.refresh", "다시 확인");
+    return { busy, ready: !button.disabled && !button.classList.contains("is-refreshing"),
+      named: button.getAttribute("aria-label") === label && button.dataset.tip === label };
+  }, error);
+  ok("the popover refresh has a name and follows the pending usage read",
+    refresh.busy && refresh.ready && refresh.named, JSON.stringify(refresh));
+
+  const readRoster = async () => {
+    await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+    const panel = el("usage-pop");
+    await Promise.allSettled(panel.getAnimations().map((animation) => animation.finished));
+    const pop = panel.getBoundingClientRect();
+    const body = el("usage-body");
+    const grok = body.querySelector('[data-provider="grok"]');
+    const sub = grok.querySelector(".usage-roster-says--sub");
+    const action = grok.querySelector(".usage-roster-signin");
+    const actionBox = action?.getBoundingClientRect();
+    const text = document.createRange();
+    if (sub) text.selectNodeContents(sub);
+    const lines = [...text.getClientRects()];
+    const metrics = [...body.querySelectorAll('[data-provider="antigravity"] .usage-roster-metric')]
+      .map((metric) => {
+        const label = metric.querySelector(".usage-roster-metric-label");
+        const bar = metric.querySelector(".usage-roster-metric-bar");
+        const tick = bar.querySelector('.usage-pace-tick[aria-hidden="true"]');
+        return { name: label.textContent, labelWidth: label.getBoundingClientRect().width,
+          labelFits: label.scrollWidth <= label.clientWidth, barWidth: bar.getBoundingClientRect().width,
+          tick: tick?.style.left, pace: tick?.dataset.pace, tip: metric.dataset.tip };
+      });
+    return { says: sub?.textContent, action: action?.textContent,
+      expectedAction: t("usage.runOnce", "{{program}} 한 번 실행", { program: "grok" }),
+      subLine: sub?.parentElement === grok && sub?.previousElementSibling === action,
+      wrap: lines.length > 1 && !!actionBox && lines.every((line) =>
+        line.top >= actionBox.bottom && line.left >= pop.left && line.right <= pop.right),
+      fits: pop.left >= 0 && pop.right <= innerWidth && pop.top >= 0 && body.scrollWidth <= body.clientWidth,
+      metrics };
+  };
+  const darkRoster = await usageRedesignPage.evaluate(readRoster);
+  await usageRedesignPage.setViewportSize({ width: 320, height: 320 });
+  await usageRedesignPage.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+  const lightRoster = await usageRedesignPage.evaluate(readRoster);
+  ok("the Grok error wraps below its action without leaving the popover in dark or narrow light windows",
+    [darkRoster, lightRoster].every((roster) => roster.says === error && roster.action === roster.expectedAction &&
+      roster.subLine && roster.wrap && roster.fits), JSON.stringify({ darkRoster, lightRoster }));
+  ok("the popover gives long bucket names room beside wide meters and marks elapsed time",
+    darkRoster.metrics.map((one) => one.name).join(",") === "Gemini 2.5 Pro,Claude & GPT-OSS" &&
+      darkRoster.metrics.map((one) => one.pace).join(",") === "fast,calm" &&
+      darkRoster.metrics.every((one) => one.labelWidth > 100 && one.labelFits && one.barWidth >= 80 &&
+        one.tick === "30%" && one.tip?.startsWith(`${one.name} · `)) &&
+      lightRoster.metrics.every((one) => one.labelFits && one.barWidth >= 80),
+    JSON.stringify({ dark: darkRoster.metrics, narrowLight: lightRoster.metrics }));
+
+  await usageRedesignPage.setViewportSize({ width: 1280, height: 860 });
+  await usageRedesignPage.locator("#usage-details").click();
+  await usageRedesignPage.locator('#settings-usage-strip [data-provider="antigravity"]').click();
+  const details = await usageRedesignPage.evaluate(() => {
+    const strip = el("settings-usage-strip");
+    const plan = el("settings-usage-body");
+    const pills = [...strip.querySelectorAll("button.usage-provider-pill")];
+    const pill = strip.querySelector('[data-provider="antigravity"]');
+    const read = () => ({
+      bucket: plan.querySelector(".usage-row-head .usage-row-label")?.textContent,
+      pace: plan.querySelector(".usage-pace-pill")?.dataset.pace,
+      tip: plan.querySelector(".usage-pace-pill")?.dataset.tip,
+      tick: plan.querySelector(".usage-pace-tick")?.style.left,
+      fill: plan.querySelector(".usage-row-fill")?.style.width,
+      spent: plan.querySelector(".usage-row-foot span")?.textContent,
+      expectedSpent: spokenUsagePercentage(82),
+    });
+    const used = read();
+    const meta = pill.querySelector(".usage-provider-pill-meta");
+    const counts = { input_tokens: 900, output_tokens: 100, cache_read_tokens: 0, cache_write_tokens: 0 };
+    const model = { label: "test-model", ...counts, sessions: 1, turns: 1, estimated_cost_usd: 0 };
+    usageStatsProvider = "claude";
+    usageStatsReports.claude = {
+      summary: { ...model, has_any_data: true, top_model: model.label }, daily: [],
+      model_breakdown: [model, { ...model, label: "small-model", input_tokens: 1, output_tokens: 0 }],
+      project_breakdown: [], recent_sessions: [],
+    };
+    paintUsageStats();
+    const breakdown = [...document.querySelectorAll(".usage-breakdown-row")].map((row) => ({
+      tokens: row.querySelector(".usage-breakdown-tokens").textContent,
+      width: row.querySelector(".usage-breakdown-bar > .usage-breakdown-fill")?.style.width,
+    }));
+    const before = { percent: meta.textContent, tone: meta.dataset.tone };
+    usagePercentageDisplay = "remaining";
+    paintStatsUsage();
+    return { ids: pills.map((one) => one.dataset.provider), selected: el("settings-usage-provider").value,
+      active: pills.filter((one) => one.getAttribute("aria-pressed") === "true").map((one) => one.dataset.provider),
+      focused: document.activeElement === pill, before, used, remaining: read(), breakdown,
+      expectedTokens: [formatTokens(1000), formatTokens(1)] };
+  });
+  ok("the plan pills select the provider and detail meters mirror the tick in remaining mode",
+    details.ids.join(",") === "claude,codex,antigravity,kimi,grok,opencode-go" &&
+      details.selected === "antigravity" && details.active.join(",") === "antigravity" && details.focused &&
+      details.before.percent === "82%" && details.before.tone === "hot" &&
+      details.used.bucket === "Gemini 2.5 Pro" && details.used.pace === "fast" &&
+      details.used.tip?.includes("30%") && details.used.tip.includes("82%") &&
+      details.used.tick === "30%" && details.used.fill === "82%" && details.used.spent === details.used.expectedSpent &&
+      details.remaining.tick === "70%" && details.remaining.fill === "18%" &&
+      details.remaining.spent === details.remaining.expectedSpent, JSON.stringify(details));
+  ok("the analytics breakdown keeps its token labels and gives the smallest usage a visible bar",
+    details.breakdown.length === 2 && details.breakdown[0].width === "100%" && details.breakdown[1].width === "2%" &&
+      details.breakdown.every((row, index) => row.tokens === details.expectedTokens[index]), JSON.stringify(details.breakdown));
+
+  await usageRedesignPage.evaluate(() => {
+    usageStatsProvider = "overview";
+    paintUsageStats();
+  });
+  await usageRedesignPage.locator('.usage-provider-row[role="button"][aria-labelledby="usage-overview-name-claude"]').press("Enter");
+  const opened = await usageRedesignPage.evaluate(() => ({
+    provider: usageStatsProvider, focus: document.activeElement.id,
+  }));
+  ok("the analytics overview opens an enabled provider from the keyboard",
+    opened.provider === "claude" && opened.focus === "usage-stats-provider", JSON.stringify(opened));
+} finally {
+  await usageRedesignPage.close();
+}
+
 const settingsUsage = await page.evaluate(async () => {
   setSettingsOpen(true);
   showSettingsPane("stats");

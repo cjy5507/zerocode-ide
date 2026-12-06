@@ -951,6 +951,47 @@ function usageCountdown(ms) {
   return t("usage.resets", "재설정까지 {{when}}", { when: dur });
 }
 
+function usageWindowReset(window) {
+  return window.resets_at != null
+    ? usageCountdown(window.resets_at - Date.now())
+    : window.reset_description;
+}
+
+function usageWindowPace(window) {
+  if (!Number.isFinite(window?.used_percent) || !(window.window_minutes > 0) || window.resets_at == null) {
+    return null;
+  }
+  const totalMs = window.window_minutes * 60_000;
+  const remainingMs = window.resets_at - Date.now();
+  if (!Number.isFinite(totalMs) || !Number.isFinite(remainingMs) ||
+      remainingMs <= 0 || remainingMs > totalMs * 1.05) return null;
+  const elapsedPct = Math.round(Math.min(100, Math.max(0, ((totalMs - remainingMs) / totalMs) * 100)));
+  const tickPct = usagePercentageDisplay === "used" ? elapsedPct : 100 - elapsedPct;
+  let pace = null;
+  if (elapsedPct >= 5 && elapsedPct <= 98 && window.used_percent > 0) {
+    const delta = window.used_percent - elapsedPct;
+    pace = delta >= 15 ? "fast" : delta <= -15 ? "calm" : "steady";
+  }
+  return { elapsedPct, tickPct, pace };
+}
+
+function usagePaceWord(pace) {
+  if (pace === "fast") return t("usage.paceFast", "빠른 소진");
+  if (pace === "steady") return t("usage.paceSteady", "적정 페이스");
+  if (pace === "calm") return t("usage.paceCalm", "여유");
+  return null;
+}
+
+function appendUsagePaceTick(bar, paceInfo) {
+  if (!paceInfo || paceInfo.tickPct <= 2 || paceInfo.tickPct >= 98) return;
+  const tick = document.createElement("span");
+  tick.className = "usage-pace-tick";
+  tick.setAttribute("aria-hidden", "true");
+  tick.style.left = `${paceInfo.tickPct}%`;
+  if (paceInfo.pace) tick.dataset.pace = paceInfo.pace;
+  bar.appendChild(tick);
+}
+
 /* Which window a row is, when the provider did not name it (`shortLabel`).
  *
  * A length in the catalogs' words, with one exception: the weekly quota is a
@@ -1464,6 +1505,21 @@ function paintUsageRows(host, usage, fetching, mode = "verbose") {
       host.appendChild(box);
       continue;
     }
+    const head = document.createElement("div");
+    head.className = "usage-row-head";
+    head.appendChild(label);
+    const paceInfo = usageWindowPace(section.window);
+    if (paceInfo?.pace) {
+      const pill = document.createElement("span");
+      pill.className = "usage-pace-pill";
+      pill.dataset.pace = paceInfo.pace;
+      pill.textContent = usagePaceWord(paceInfo.pace);
+      pill.dataset.tip = t("usage.paceTip", "재설정 주기의 {{elapsed}}% 경과 · {{used}}% 사용", {
+        elapsed: paceInfo.elapsedPct,
+        used: usagePercentageDisplay === "used" ? displayedPct : 100 - displayedPct,
+      });
+      head.appendChild(pill);
+    }
     const bar = document.createElement("div");
     bar.className = "usage-row-bar";
     const fill = document.createElement("div");
@@ -1471,18 +1527,17 @@ function paintUsageRows(host, usage, fetching, mode = "verbose") {
     fill.style.width = `${displayedPct}%`;
     fill.dataset.tone = usageTone(section.window.used_percent);
     bar.appendChild(fill);
+    appendUsagePaceTick(bar, paceInfo);
     const foot = document.createElement("div");
     foot.className = "usage-row-foot";
     const spent = document.createElement("span");
+    spent.className = "usage-row-spent";
+    spent.dataset.tone = fill.dataset.tone;
     spent.textContent = spokenUsagePercentage(section.window.used_percent);
     const reset = document.createElement("span");
-    if (section.window.resets_at != null) {
-      reset.textContent = usageCountdown(section.window.resets_at - Date.now());
-    } else if (section.window.reset_description) {
-      reset.textContent = section.window.reset_description;
-    }
+    reset.textContent = usageWindowReset(section.window) ?? "";
     foot.append(spent, reset);
-    box.append(label, bar, foot);
+    box.append(head, bar, foot);
     host.appendChild(box);
   }
 }
@@ -1597,8 +1652,13 @@ function usageRosterReset(sections) {
 function paintUsageRosterMetrics(host, sections) {
   host.replaceChildren();
   for (const section of sections) {
+    const paceInfo = usageWindowPace(section.window);
     const metric = document.createElement("span");
     metric.className = "usage-roster-metric";
+    metric.dataset.tip = [
+      section.label, spokenUsagePercentage(section.window.used_percent),
+      usageWindowReset(section.window), usagePaceWord(paceInfo?.pace),
+    ].filter(Boolean).join(" · ");
     const label = document.createElement("span");
     label.className = "usage-roster-metric-label";
     label.textContent = section.label;
@@ -1610,6 +1670,7 @@ function paintUsageRosterMetrics(host, sections) {
     fill.style.width = `${displayed}%`;
     fill.dataset.tone = usageTone(section.window.used_percent);
     bar.appendChild(fill);
+    appendUsagePaceTick(bar, paceInfo);
     const figure = document.createElement("span");
     figure.className = "usage-roster-metric-figure";
     figure.textContent = `${displayed}%`;
@@ -1676,17 +1737,19 @@ function usageRosterRow(provider) {
         head.appendChild(reset);
       }
     }
-  } else {
-    const says = document.createElement("span");
-    says.className = "usage-roster-says";
-    says.textContent = state.says;
-    head.appendChild(says);
   }
-  // 행 전체가 그 공급자의 상세로 가는 문이다 — 원본도 행을 누르면 설정으로
-  // 보낸다(`onOpenProvider`, `:317-324`).
   head.addEventListener("click", () => showUsageDetails(provider.id));
   row.appendChild(head);
 
+  const actions = [];
+  const addAction = (label, run) => {
+    const button = document.createElement("button");
+    button.className = "usage-roster-signin";
+    button.type = "button";
+    button.textContent = label;
+    button.addEventListener("click", run);
+    actions.push(button);
+  };
   // 손은 **확인된 로그아웃**과 **만료된 세션**에만, 그리고 갈 길이 있을 때만
   // 선다 — 기록 자신의 손이거나, 백엔드의 CLI 로그인 표가 이 공급자를 알 때.
   // 만료된 세션의 손은 로그인이 아니라 그 프로그램을 한 번 띄우는 것이고, 그
@@ -1698,34 +1761,33 @@ function usageRosterRow(provider) {
       ? t("usage.runOnce", "{{program}} 한 번 실행", { program: usageProgramName(provider) })
       : null;
   if (offer !== null && signIn) {
-    const enter = document.createElement("button");
-    enter.className = "usage-roster-signin";
-    enter.type = "button";
-    enter.textContent = offer;
-    enter.addEventListener("click", () => signIn());
-    row.appendChild(enter);
+    addAction(offer, () => signIn());
   }
   if (provider.id === "antigravity" && typeof requestAntigravityUsageToggle === "function") {
     if (state.kind === "disabled") {
-      const enable = document.createElement("button");
-      enable.className = "usage-roster-signin";
-      enable.type = "button";
-      enable.textContent = t("usage.antigravityEnable", "사용량 켜기…");
-      enable.addEventListener("click", () => void requestAntigravityUsageToggle(true));
-      row.appendChild(enable);
+      addAction(t("usage.antigravityEnable", "사용량 켜기…"), () => void requestAntigravityUsageToggle(true));
     } else if (typeof antigravityUsageEnabled === "boolean" && antigravityUsageEnabled) {
-      const disable = document.createElement("button");
-      disable.className = "usage-roster-signin";
-      disable.type = "button";
-      disable.textContent = t("usage.antigravityDisable", "사용량 끄기");
-      disable.addEventListener("click", () => void requestAntigravityUsageToggle(false));
-      row.appendChild(disable);
+      addAction(t("usage.antigravityDisable", "사용량 끄기"), () => void requestAntigravityUsageToggle(false));
     }
   }
+  const hasAction = actions.length > 0;
+  if (actions.length > 1) {
+    const group = document.createElement("div");
+    group.className = "usage-roster-actions";
+    group.append(...actions);
+    row.appendChild(group);
+  } else if (hasAction) {
+    row.appendChild(actions[0]);
+  }
 
-  // 상세 모드의 두 번째 줄은 좁은 로스터용 지표다. 전체 폭의 설정 막대를 그대로
-  // 축소하면 행마다 세로 공간이 급격히 늘어나므로, Orca처럼 label + 28×5 bar +
-  // percentage를 한 줄에 놓고 상태 색은 이 상세 면에서만 쓴다.
+  if (state.kind !== "usage") {
+    const says = document.createElement("span");
+    const sub = state.kind === "error" || hasAction;
+    says.className = sub ? "usage-roster-says usage-roster-says--sub" : "usage-roster-says";
+    says.textContent = state.says;
+    (sub ? row : head).appendChild(says);
+  }
+
   if (state.kind === "usage" && statusBarUsageMode === "verbose") {
     const host = document.createElement("div");
     host.className = "usage-roster-body";
@@ -1786,11 +1848,68 @@ function paintUsagePanel() {
   if (el("usage-pop").hidden) return;
   el("usage-name").textContent = t("usage.title", "플랜 사용량");
   el("usage-scope").textContent = t("usage.allAgents", "모든 에이전트");
+  const refresh = el("usage-refresh");
+  const busy = USAGE_PROVIDERS.some((provider) => provider.read().fetching);
+  refresh.classList.toggle("is-refreshing", busy);
+  refresh.disabled = busy;
   paintUsageRoster(el("usage-body"));
   paintUsageUpdated(el("usage-foot"), newestUsageReading());
 }
 
 let settingsUsageProvider = USAGE_PROVIDERS[0].id;
+
+function paintUsageProviderStrip(selected) {
+  const strip = el("settings-usage-strip");
+  for (const provider of USAGE_PROVIDERS) {
+    let pill = strip.querySelector(`[data-provider="${provider.id}"]`);
+    if (!pill) {
+      pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = "usage-provider-pill";
+      pill.dataset.provider = provider.id;
+      const ico = document.createElement("span");
+      ico.className = "usage-provider-pill-ico";
+      ico.setAttribute("aria-hidden", "true");
+      const name = document.createElement("span");
+      name.className = "usage-provider-pill-name";
+      name.textContent = provider.name;
+      const meta = document.createElement("span");
+      meta.className = "usage-provider-pill-meta";
+      meta.setAttribute("aria-hidden", "true");
+      pill.append(ico, name, meta);
+      pill.addEventListener("click", () => {
+        settingsUsageProvider = provider.id;
+        paintStatsUsage();
+      });
+      strip.appendChild(pill);
+    }
+    const active = provider.id === selected.id;
+    pill.classList.toggle("is-active", active);
+    pill.setAttribute("aria-pressed", String(active));
+
+    const ico = pill.firstElementChild;
+    const domain = usageProviderDomain(provider);
+    if (ico.dataset.domain !== domain) {
+      ico.replaceChildren(usageProviderIcon(provider, false));
+      ico.dataset.domain = domain;
+    }
+    const meta = pill.lastElementChild;
+    const { usage, fetching } = provider.read();
+    const tight = tightestUsage(usage);
+    if (tight) {
+      const used = tight.window.used_percent;
+      meta.textContent = `${displayedUsagePercentage(used)}%`;
+      meta.dataset.tone = usageTone(used);
+      pill.dataset.tip = spokenUsagePercentage(used);
+    } else {
+      const state = usageRosterState(usage, fetching, []);
+      meta.textContent = state.kind === "error" || state.kind === "sign-in" ? "•" : "—";
+      delete meta.dataset.tone;
+      pill.dataset.tip = state.says;
+    }
+    pill.setAttribute("aria-description", pill.dataset.tip);
+  }
+}
 
 function paintStatsUsage() {
   const select = el("settings-usage-provider");
@@ -1804,6 +1923,7 @@ function paintStatsUsage() {
     }));
   }
   select.value = selected.id;
+  paintUsageProviderStrip(selected);
   const { usage, fetching } = selected.read();
   paintUsageRows(el("settings-usage-body"), usage, fetching);
   paintUsageUpdated(el("settings-usage-foot"), usage);
@@ -2428,7 +2548,9 @@ function usageStatsBreakdown(standing, title, topLabel, topValue, rows) {
 
   const list = document.createElement("div");
   list.className = "usage-breakdown";
-  for (const row of rows.slice(0, 5)) {
+  const shown = rows.slice(0, 5);
+  const heaviest = Math.max(1, ...shown.map((row) => standing.rowTokens(row)));
+  for (const row of shown) {
     const line = document.createElement("div");
     line.className = "usage-breakdown-row";
     const top = document.createElement("div");
@@ -2436,17 +2558,25 @@ function usageStatsBreakdown(standing, title, topLabel, topValue, rows) {
     const label = document.createElement("span");
     label.className = "usage-breakdown-label";
     label.textContent = row.label;
-    const tokens = document.createElement("span");
-    tokens.className = "usage-breakdown-tokens";
-    tokens.textContent = formatTokens(standing.rowTokens(row));
-    top.append(label, tokens);
+    const tokens = standing.rowTokens(row);
+    const figure = document.createElement("span");
+    figure.className = "usage-breakdown-tokens";
+    figure.textContent = formatTokens(tokens);
+    top.append(label, figure);
+    const bar = document.createElement("div");
+    bar.className = "usage-breakdown-bar";
+    bar.setAttribute("aria-hidden", "true");
+    const fill = document.createElement("div");
+    fill.className = "usage-breakdown-fill";
+    fill.style.width = tokens > 0 ? `${Math.max(2, (tokens / heaviest) * 100)}%` : "0%";
+    bar.appendChild(fill);
     const foot = document.createElement("div");
     foot.className = "usage-breakdown-foot";
     const sessions = t("stats.sessionsCount", "세션 {{n}}개", { n: row.sessions });
     const turns = standing.rowActivity(row);
     const cost = formatUsageCost(row.estimated_cost_usd, row.unpriced_requests);
     foot.textContent = `${sessions} · ${turns} · ${cost}`;
-    line.append(top, foot);
+    line.append(top, bar, foot);
     list.appendChild(line);
   }
   section.appendChild(list);
@@ -2480,8 +2610,9 @@ function usageStatsSessions(standing, rows, summary) {
   ];
   const thead = document.createElement("thead");
   const headRow = document.createElement("tr");
-  for (const heading of headings) {
+  for (const [index, heading] of headings.entries()) {
     const cell = document.createElement("th");
+    if (index >= 3) cell.className = "usage-table-num";
     cell.textContent = heading;
     headRow.appendChild(cell);
   }
@@ -2499,13 +2630,16 @@ function usageStatsSessions(standing, rows, summary) {
           minute: "2-digit",
         });
     const unknown = t("stats.unknownModel", "알 수 없음");
-    for (const value of [
+    const values = [
       spokenWhen,
       row.project_label,
       row.model ?? unknown,
       ...columns.map((column) => column.of(row)),
-    ]) {
+    ];
+    for (const [index, value] of values.entries()) {
       const cell = document.createElement("td");
+      if (index >= 3) cell.className = "usage-table-num";
+      else if (index === 2) cell.className = "usage-table-model";
       cell.textContent = value;
       line.appendChild(cell);
     }
@@ -2761,16 +2895,29 @@ function overviewProviderRow(provider, totalTokens) {
 
   const top = document.createElement("div");
   top.className = "usage-provider-top";
+  const ico = document.createElement("span");
+  ico.className = "usage-provider-ico";
+  ico.setAttribute("aria-hidden", "true");
+  ico.appendChild(usageProviderIcon({ id: provider.id, name: provider.label }, false));
   const name = document.createElement("h5");
   name.className = "usage-provider-name";
   name.textContent = provider.label;
+  if (provider.enabled) {
+    name.id = `usage-overview-name-${provider.id}`;
+    row.setAttribute("aria-labelledby", name.id);
+    row.dataset.clickable = "true";
+    actsAsButton(row, () => {
+      pickUsageStatsProvider(provider.id);
+      el("usage-stats-provider").focus();
+    });
+  }
   const badge = document.createElement("span");
   badge.className = "usage-provider-badge";
   badge.dataset.standing = provider.enabled ? "on" : "off";
   badge.textContent = provider.enabled
     ? t("stats.standingOn", "켜짐")
     : t("stats.standingOff", "꺼짐");
-  top.append(name, badge);
+  top.append(ico, name, badge);
   if (!provider.enabled) {
     // The way back, where the person is looking at what they are missing.
     const turnOn = document.createElement("button");
@@ -3615,6 +3762,12 @@ function refreshCodexUsage(force) {
   return refreshProviderUsage(usageProvider("codex"), force);
 }
 
+function positionUsagePanel(pop) {
+  const at = el("sb-usage-roster").getBoundingClientRect();
+  const maxLeft = Math.max(8, window.innerWidth - pop.offsetWidth - 8);
+  pop.style.left = `${Math.min(Math.max(8, at.left), maxLeft)}px`;
+}
+
 function setUsageOpen(on, id = usagePanelProvider) {
   const pop = el("usage-pop");
   usagePanelProvider = id;
@@ -3629,10 +3782,12 @@ function setUsageOpen(on, id = usagePanelProvider) {
   // under the pointer.
   for (const provider of usageRosterProviders()) refreshProviderUsage(provider, false);
   paintUsagePanel();
-  const at = el("sb-usage-roster").getBoundingClientRect();
-  pop.style.left = `${Math.max(8, at.left)}px`;
+  positionUsagePanel(pop);
 }
 
+window.addEventListener("resize", () => {
+  if (usagePanelOpen) positionUsagePanel(el("usage-pop"));
+});
 el("sb-usage-roster").addEventListener("click", () =>
   setUsageOpen(el("usage-pop").hidden),
 );
@@ -3649,7 +3804,7 @@ el("settings-usage-provider").addEventListener("change", (event) => {
 el("settings-usage-refresh").addEventListener("click", () =>
   refreshProviderUsage(usageProvider(settingsUsageProvider), true),
 );
-paintStatsUsage();
+document.addEventListener("DOMContentLoaded", paintStatsUsage, { once: true });
 
 /* ---- when the gauges are asked -----------------------------------------
  *
