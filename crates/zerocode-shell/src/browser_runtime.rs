@@ -943,6 +943,10 @@ pub(super) const GRAB_HARVEST_JS: &str = r##"(() => {
 /// the link under the pointer, the selection, the address. Installed on
 /// every main-document load rather than armed, because a right-click is
 /// not a mode the person turns on.
+#[cfg_attr(
+    all(target_os = "macos", feature = "chromium-browser"),
+    allow(dead_code)
+)]
 pub(super) const BROWSER_MENU_JS: &str = r##"(() => {
   const state = window.__GUEST_STATE__;
   if (!state) return "missing";
@@ -1106,11 +1110,3 @@ pub(super) fn open_in_application_by_name(_name: &str, _target: &Path) -> Result
             .to_string(),
     )
 }
-
-/* ---- the review each board card is on (1-g78a) -----------------------------
- *
- * Orca's dashboard card wears a ReviewPill, and its snapshot builder fills it
- * from a per-worktree GitHub PR cache (`hostedReviewInfoFromGitHubPRInfo`).
- * The board asks for a set of checkouts at once and joins the answer against
- * its cards by the checkout's own path — the one identity a card's workspace
- * has that a person cannot rename. */

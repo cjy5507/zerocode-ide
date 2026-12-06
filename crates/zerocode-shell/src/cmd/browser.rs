@@ -13,6 +13,7 @@ pub(crate) use form::{automate_fields, automate_fill, eval_script};
 pub(crate) const BROWSER_CALLBACK_DEADLINE: Duration = Duration::from_secs(5);
 const BROWSER_CALLBACK_CAP: usize = 256_000;
 const BROWSER_READ_CAP: usize = 20_000;
+pub(crate) const BROWSER_READ_FULL_CAP: usize = 80_000;
 const BROWSER_DOM_CAP: usize = 20_000;
 pub(crate) const BROWSER_TITLE_CAP: usize = 500;
 const BROWSER_URL_CAP: usize = 2_000;
@@ -51,6 +52,8 @@ pub(crate) struct BrowserReadReport {
     /// A selector read returns a deliberately reduced DOM copy. Live form
     /// values, script bodies and non-whitelisted attributes never cross.
     pub(crate) dom: Option<String>,
+    /// The page's text went on past `text` (t-158182).
+    pub(crate) truncated: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -626,6 +629,13 @@ pub(crate) async fn settle_known_navigation(
     }
 }
 
+type DeadDisplayTimers = Mutex<HashMap<String, (u64, tauri::async_runtime::JoinHandle<()>)>>;
+
+fn dead_display_timers() -> &'static DeadDisplayTimers {
+    static TIMERS: OnceLock<DeadDisplayTimers> = OnceLock::new();
+    TIMERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// The spinner's clock for one Started: after [`NAV_DEAD_AFTER_SECS`] the
 /// load that generation began is marked and told `dead` once, unless it
 /// finished, failed or a later Started moved the pane on. Display and
@@ -633,8 +643,16 @@ pub(crate) async fn settle_known_navigation(
 pub(crate) fn arm_dead_display(app: &AppHandle, label: &str, generation: u64) {
     let clock_app = app.clone();
     let clock_label = label.to_string();
-    tauri::async_runtime::spawn(async move {
+    let timer_label = clock_label.clone();
+    let handle = tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(NAV_DEAD_AFTER_SECS)).await;
+        if let Ok(mut timers) = dead_display_timers().lock()
+            && timers
+                .get(&clock_label)
+                .is_some_and(|(current, _)| *current == generation)
+        {
+            timers.remove(&clock_label);
+        }
         let state = clock_app.state::<AppState>();
         let marked = state
             .browser_records()
@@ -662,6 +680,11 @@ pub(crate) fn arm_dead_display(app: &AppHandle, label: &str, generation: u64) {
             },
         );
     });
+    if let Ok(mut timers) = dead_display_timers().lock()
+        && let Some((_, prev)) = timers.insert(timer_label, (generation, handle))
+    {
+        prev.abort();
+    }
 }
 
 pub(crate) async fn workspace_page_fence(pane: &BrowserPane) -> Result<(), String> {
@@ -1094,7 +1117,11 @@ const zcSensitive = (name) => {
     "secret", "sessionid", "token", "apikey", "privatekey"]
     .some((word) => folded.includes(word));
 };
-const zcEncode = (answer, cap = 64000) => {
+// The encoder's cap, in the UTF-16 units of its JSON: its answer crosses back
+// to Rust as a JSON string again, at most 3 UTF-8 bytes a unit, inside
+// `BROWSER_CALLBACK_CAP`.
+const zcEncodeCap = 64000;
+const zcEncode = (answer, cap = zcEncodeCap) => {
   try {
     const seen = new WeakSet();
     const encoded = JSON.stringify(answer, function(key, value) {
@@ -1273,9 +1300,9 @@ pub(crate) fn create_browser_profile(
     // a store identifier is exactly 16, so the file is read the same way.
     let mut bytes = [0u8; 16];
     {
-        use std::io::Read;
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut urandom| urandom.read_exact(&mut bytes))
+        use rand::TryRng as _;
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut bytes)
             .map_err(|error| format!("프로필 id를 만들 수 없습니다: {error}"))?;
     }
     let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -1469,8 +1496,8 @@ pub(crate) async fn import_browser_cookies(
     tauri::async_runtime::spawn_blocking(move || {
         let home = dirs::home_dir().ok_or_else(|| "홈 디렉터리가 없습니다".to_string())?;
         let source_profile = profile.as_deref().unwrap_or("Default");
-        let scratch =
-            std::env::temp_dir().join(format!("zerocode-profile-import-{}", std::process::id()));
+        let scratch_dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let scratch = scratch_dir.path();
         let outcome = match family.as_str() {
             "safari" => {
                 let path = browser_cookie_import::cookie_database_path("safari", "", &home)
@@ -1481,9 +1508,9 @@ pub(crate) async fn import_browser_cookies(
                 let source =
                     browser_cookie_import::cookie_database_path("firefox", source_profile, &home)
                         .ok_or_else(|| "Firefox 쿠키 파일이 없습니다".to_string())?;
-                let copy = browser_cookie_import::snapshot_sqlite(&source, &scratch)?;
+                let copy = browser_cookie_import::snapshot_sqlite(&source, scratch)?;
                 let read = browser_cookie_import::read_firefox_cookies(&copy);
-                let _ = std::fs::remove_dir_all(&scratch);
+                let _ = std::fs::remove_dir_all(scratch);
                 read?
             }
             _ => {
@@ -1495,9 +1522,9 @@ pub(crate) async fn import_browser_cookies(
                 // (`needsSourceKey`), 평문-전용 Chromium DB는 실제로 없다시피
                 // 해서 여기서는 단순한 쪽을 골랐다.
                 let keys = browser_cookie_import::obtain_keys(&family)?;
-                let copy = browser_cookie_import::snapshot_sqlite(&source, &scratch)?;
+                let copy = browser_cookie_import::snapshot_sqlite(&source, scratch)?;
                 let read = browser_cookie_import::read_chromium_cookies(&copy, &keys);
-                let _ = std::fs::remove_dir_all(&scratch);
+                let _ = std::fs::remove_dir_all(scratch);
                 read?
             }
         };
@@ -1520,7 +1547,7 @@ pub(crate) async fn import_browser_cookies(
                         &family,
                         source_profile,
                         &home,
-                        &scratch,
+                        scratch,
                     ),
                     &config_root,
                     &target,
@@ -2569,12 +2596,8 @@ impl AdmittedPopup {
 
 #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
 pub(crate) fn chromium_guest_scripts() -> Vec<String> {
-    let mut scripts: Vec<String> = BROWSER_GUEST_SCRIPTS
-        .iter()
-        .map(|script| browser_guest_script(script))
-        .collect();
-    scripts.push(browser_guest_script(BROWSER_MENU_JS));
-    scripts
+    // BROWSER_CLOAK_JS is Wry-only; CEF handles context menus natively via BrowserContextMenuHandler.
+    vec![browser_guest_script(BROWSER_RING_JS)]
 }
 
 /// The gate `on_before_popup` asks. The address walks the same `browsable` every
@@ -3492,28 +3515,6 @@ pub(crate) fn browser_zoom(
 
 /// Scroll the page — to a selector's middle, to the top or the bottom, or
 /// by a delta — and answer where it stands afterwards.
-#[tauri::command]
-pub(crate) async fn browser_scroll(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    label: String,
-    target: String,
-    expected_revision: Option<u64>,
-) -> Result<(i64, i64), String> {
-    from_the_main_webview(&webview)?;
-    let operation =
-        super::browser_workspace::begin_person_control(&app, &state, &label, expected_revision)?;
-    let result = async {
-        let target = zerocode_core::agent_browser::parse_scroll(&target)?;
-        automate_scroll(&app, &state, &label, &target)
-            .await
-            .map_err(String::from)
-    }
-    .await;
-    super::browser_workspace::finish_person_control(operation, result)
-}
-
 pub(crate) async fn automate_scroll(
     app: &AppHandle,
     state: &AppState,
@@ -3677,18 +3678,6 @@ pub(crate) fn diagnose_facts_script() -> String {
 
 /// Why a page is not working, as facts: the record by the clock, the ring's
 /// counts, the page's words. The verdict is `browser_diagnose::diagnosis`.
-#[tauri::command]
-pub(crate) async fn browser_diagnose(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    label: String,
-) -> Result<Diagnosis, String> {
-    from_the_main_webview(&webview)?;
-    let facts = automate_diagnose(&app, &state, &label).await?;
-    Ok(diagnosis(&facts))
-}
-
 pub(crate) async fn automate_diagnose(
     app: &AppHandle,
     state: &AppState,
@@ -3980,21 +3969,6 @@ pub(crate) fn parse_ring_take(value: serde_json::Value, cap: usize) -> Result<Ri
 }
 
 /// The page's console rows after `since`, at the asked level.
-#[tauri::command]
-pub(crate) async fn browser_console(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    label: String,
-    since: Option<u64>,
-    level: Option<String>,
-) -> Result<RingTake, String> {
-    from_the_main_webview(&webview)?;
-    let since = since.unwrap_or(0);
-    let level = level.unwrap_or_else(|| "all".to_string());
-    automate_console(&app, &state, &label, since, &level).await
-}
-
 pub(crate) async fn automate_console(
     app: &AppHandle,
     state: &AppState,
@@ -4012,20 +3986,6 @@ pub(crate) async fn automate_console(
 
 /// The page's request rows after `since` — fetch, XHR and every resource
 /// the timeline saw. Never a header, never a body.
-#[tauri::command]
-pub(crate) async fn browser_network(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    label: String,
-    since: Option<u64>,
-    failed_only: Option<bool>,
-) -> Result<RingTake, String> {
-    from_the_main_webview(&webview)?;
-    let (since, failed) = (since.unwrap_or(0), failed_only.unwrap_or(false));
-    automate_network(&app, &state, &label, since, failed).await
-}
-
 pub(crate) async fn automate_network(
     app: &AppHandle,
     state: &AppState,
@@ -4127,28 +4087,35 @@ pub(crate) fn network_lines(take: &RingTake) -> String {
 /// Read visible text from the document or a selector. A selector read also
 /// returns a reduced DOM copy; it never returns live form values or arbitrary
 /// attributes from the logged-in page.
-#[tauri::command]
-pub(crate) async fn browser_read(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    label: String,
-    selector: Option<String>,
-) -> Result<BrowserReadReport, String> {
-    from_the_main_webview(&webview)?;
-    automate_read(&app, &state, &label, selector.as_deref()).await
-}
-
 pub(crate) async fn automate_read(
     app: &AppHandle,
     state: &AppState,
     label: &str,
     selector: Option<&str>,
 ) -> Result<BrowserReadReport, String> {
+    let pane = browser_pane_of(app, state, label)?;
+    read_pane_with_cap(&pane, selector, BROWSER_READ_CAP).await
+}
+
+pub(crate) async fn automate_read_with_cap(
+    app: &AppHandle,
+    state: &AppState,
+    label: &str,
+    selector: Option<&str>,
+    cap: usize,
+) -> Result<BrowserReadReport, String> {
+    let pane = browser_pane_of(app, state, label)?;
+    read_pane_with_cap(&pane, selector, cap).await
+}
+
+async fn read_pane_with_cap(
+    pane: &BrowserPane,
+    selector: Option<&str>,
+    cap: usize,
+) -> Result<BrowserReadReport, String> {
     if let Some(selector) = selector {
         checked_selector(selector)?;
     }
-    let pane = browser_pane_of(app, state, label)?;
     let script = automation_script(
         &serde_json::json!({ "selector": selector }),
         &format!(
@@ -4159,24 +4126,51 @@ const selected = request.selector === null
 if (selected.code) return zcFail(selected.code);
 const element = selected.element;
 const visibleText = typeof element.innerText === "string" ? element.innerText : element.textContent;
-return zcEncode({{ ok: true, value: {{
+const whole = String(visibleText || "");
+const value = {{
   title: String(document.title || "").slice(0, {BROWSER_TITLE_CAP}),
   url: zcSafeUrl(location.href).slice(0, {BROWSER_URL_CAP}),
-  text: String(visibleText || "").slice(0, {BROWSER_READ_CAP}),
-  dom: request.selector === null ? null : zcDom(element).slice(0, {BROWSER_DOM_CAP})
-}} }});
+  text: "",
+  dom: request.selector === null ? null : zcDom(element).slice(0, {BROWSER_DOM_CAP}),
+  truncated: false
+}};
+// The text is cut to what the encoder sends beside the rest (t-158182): a
+// page longer than that answers its front, said cut, never nothing.
+const room = zcEncodeCap - zcEncode({{ ok: true, value }}).length;
+let text = whole.slice(0, {cap});
+for (let size = JSON.stringify(text).length - 2; size > room && text; size = JSON.stringify(text).length - 2) {{
+  text = text.slice(0, Math.max(0, Math.floor(text.length * room / size)));
+}}
+if (/[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
+value.text = text;
+value.truncated = text.length < whole.length;
+return zcEncode({{ ok: true, value }});
 "#
         ),
     );
-    let reply = page_json(&pane, script, BROWSER_CALLBACK_DEADLINE).await?;
-    parse_read_reply(reply)
+    let reply = page_json(pane, script, BROWSER_CALLBACK_DEADLINE).await?;
+    if cap == BROWSER_READ_CAP {
+        parse_read_reply(reply)
+    } else {
+        parse_read_reply_with_cap(reply, cap)
+    }
 }
 
 pub(crate) fn parse_read_reply(reply: serde_json::Value) -> Result<BrowserReadReport, String> {
-    parse_read_value(page_value(reply)?)
+    parse_read_value(page_value(reply)?, BROWSER_READ_CAP)
 }
 
-fn parse_read_value(value: serde_json::Value) -> Result<BrowserReadReport, String> {
+pub(crate) fn parse_read_reply_with_cap(
+    reply: serde_json::Value,
+    cap: usize,
+) -> Result<BrowserReadReport, String> {
+    parse_read_value(page_value(reply)?, cap)
+}
+
+fn parse_read_value(
+    value: serde_json::Value,
+    read_cap: usize,
+) -> Result<BrowserReadReport, String> {
     let field = |name: &str, cap: usize| {
         value
             .get(name)
@@ -4191,33 +4185,16 @@ fn parse_read_value(value: serde_json::Value) -> Result<BrowserReadReport, Strin
     Ok(BrowserReadReport {
         title: field("title", BROWSER_TITLE_CAP),
         url: scrub_url_credentials(&field("url", BROWSER_URL_CAP)),
-        text: field("text", BROWSER_READ_CAP),
+        text: field("text", read_cap),
         dom,
+        truncated: value
+            .get("truncated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
 /// Activate the first visible element matching a CSS selector.
-#[tauri::command]
-pub(crate) async fn browser_click(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    label: String,
-    selector: String,
-    expected_revision: Option<u64>,
-) -> Result<BrowserInputReport, String> {
-    from_the_main_webview(&webview)?;
-    let operation =
-        super::browser_workspace::begin_person_control(&app, &state, &label, expected_revision)?;
-    let result = async {
-        automate_click(&app, &state, &label, &selector)
-            .await
-            .map_err(String::from)
-    }
-    .await;
-    super::browser_workspace::finish_person_control(operation, result)
-}
-
 pub(crate) async fn automate_click(
     app: &AppHandle,
     state: &AppState,
@@ -5101,6 +5078,118 @@ pub(crate) async fn automate_marks(
     .await
 }
 
+/// Chromium(CEF) CDP `Accessibility.getFullAXTree`로 페이지 접근성 트리를
+/// 읽어 간결한 들여쓰기 텍스트로 반환한다 (`zerocode-browser marks <label> --ax`).
+#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+pub(crate) async fn automate_marks_ax(
+    app: &AppHandle,
+    state: &AppState,
+    label: &str,
+) -> Result<zerocode_core::agent_browser::AxTreeSummary, String> {
+    let held = take_held_settle(label);
+    let pane = browser_pane_of(app, state, label).map_err(|why| match held {
+        Some(_) => format!("{why} ({})", settle_unheard_fact()),
+        None => why,
+    })?;
+    let settle = match held {
+        Some(held) => Some(settle_after_press(&pane, &held.epoch, held.since).await),
+        None => None,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    pane.devtools_json(
+        "Accessibility.getFullAXTree",
+        serde_json::json!({}),
+        move |raw| {
+            let _ = tx.send(raw);
+        },
+    )
+    .map_err(|why| match &settle {
+        Some(settle) => format!("{why} ({})", settle_facts(settle)),
+        None => why,
+    })?;
+    let raw = tokio::time::timeout(BROWSER_CALLBACK_DEADLINE, rx)
+        .await
+        .map_err(|_| PAGE_TIMED_OUT.to_string())?
+        .map_err(|_| PAGE_GONE.to_string())
+        .map_err(|why| match &settle {
+            Some(settle) => format!("{why} ({})", settle_facts(settle)),
+            None => why,
+        })?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|error| format!("Accessibility.getFullAXTree 응답을 읽지 못했습니다: {error}"))?;
+    if let Some(error) = parsed.get("error") {
+        let message = error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Accessibility.getFullAXTree 호출에 실패했습니다");
+        return Err(message.to_string());
+    }
+    let nodes = parsed
+        .get("nodes")
+        .or_else(|| parsed.pointer("/result/nodes"))
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| parsed.as_array())
+        .ok_or_else(|| "Accessibility.getFullAXTree 결과에 nodes가 없습니다".to_string())?;
+    let plain = plain_ax_fields(&pane, nodes).await;
+    Ok(zerocode_core::agent_browser::format_ax_tree(
+        nodes,
+        &plain,
+        zerocode_core::agent_browser::BROWSER_AX_TREE_CAP,
+    ))
+}
+
+/// The fields of an AX tree that the page door's secret rule clears
+/// (`zcSecretField`, t-158182): each one's element read by CDP
+/// `DOM.describeNode`, which tracks nothing, and judged by
+/// [`zerocode_core::agent_browser::described_plain`]. All are asked at once
+/// and heard within the door's one wait; a field not described in time, or
+/// past the first 256, stays uncleared — its value unsaid.
+#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+async fn plain_ax_fields(
+    pane: &BrowserPane,
+    nodes: &[serde_json::Value],
+) -> std::collections::HashSet<i64> {
+    const FIELDS_ASKED: usize = 256;
+    let asked: Vec<_> = zerocode_core::agent_browser::ax_fields(nodes)
+        .into_iter()
+        .take(FIELDS_ASKED)
+        .filter_map(|id| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            pane.devtools_json(
+                "DOM.describeNode",
+                serde_json::json!({ "backendNodeId": id }),
+                move |raw| {
+                    let _ = tx.send(raw);
+                },
+            )
+            .ok()
+            .map(|()| (id, rx))
+        })
+        .collect();
+    let until = tokio::time::Instant::now() + BROWSER_CALLBACK_DEADLINE;
+    let mut plain = std::collections::HashSet::new();
+    for (id, heard) in asked {
+        if let Ok(Ok(raw)) = tokio::time::timeout_at(until, heard).await
+            && serde_json::from_str::<serde_json::Value>(&raw)
+                .is_ok_and(|said| zerocode_core::agent_browser::described_plain(&said))
+        {
+            plain.insert(id);
+        }
+    }
+    plain
+}
+
+#[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+pub(crate) async fn automate_marks_ax(
+    _app: &AppHandle,
+    _state: &AppState,
+    label: &str,
+) -> Result<zerocode_core::agent_browser::AxTreeSummary, String> {
+    Err(format!(
+        "Accessibility tree snapshot (`marks --ax`) requires the Chromium (CEF) browser engine; use `zerocode-browser marks {label}` or `zerocode-browser fields {label}` on this build"
+    ))
+}
+
 /// A look that first finishes the settle the pane's last press left for
 /// later (`--settle-later`, t-9712): the held settle is taken — once — and
 /// ended by `settle` on the pane, by the one settle road, before `read` reads
@@ -5691,28 +5780,6 @@ pub(crate) fn overlay_last_marks(label: &str, png: &[u8]) -> Result<Vec<u8>, Str
 /// text back over IPC. WebKit's editing command is preferred because it keeps
 /// the native undo/input path; the fallback uses the native value setter and
 /// beforeinput/input events used by controlled web forms.
-#[tauri::command]
-pub(crate) async fn browser_type(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    label: String,
-    selector: String,
-    text: String,
-    expected_revision: Option<u64>,
-) -> Result<BrowserInputReport, String> {
-    from_the_main_webview(&webview)?;
-    let operation =
-        super::browser_workspace::begin_person_control(&app, &state, &label, expected_revision)?;
-    let result = async {
-        automate_type(&app, &state, &label, &selector, &text, TypeRoad::Keys)
-            .await
-            .map_err(String::from)
-    }
-    .await;
-    super::browser_workspace::finish_person_control(operation, result)
-}
-
 pub(crate) async fn automate_type(
     app: &AppHandle,
     state: &AppState,
@@ -5831,7 +5898,7 @@ if (input && String(element.type).toLowerCase() === "file") return zcFail("eleme
 if ((input || area) && element.maxLength >= 0 && request.text.length > element.maxLength) {
   return zcFail("text_too_long");
 }
-const secureField = zcSecretField(element) || (typeof zcSecretSet === "function" && zcSecretSet(request).has(element));
+const secureField = zcSecretField(element) || ((input || select) && typeof zcSecretSet === "function" && zcSecretSet(request).has(element));
 if (request.road === "keys" && secureField) {
   return zcEncode({ ok: true, value: { method: "held", secureField } });
 }
@@ -5903,19 +5970,6 @@ return zcEncode({ ok: true, value: { method, secureField } });
 /// is deliberate: WKWebView's `evaluateJavaScript` callback does not await a
 /// Promise, so Rust owns the clock and the timeout instead of leaving an
 /// unbounded timer behind in the logged-in page.
-#[tauri::command]
-pub(crate) async fn browser_wait(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    label: String,
-    selector: String,
-    timeout_ms: Option<u64>,
-) -> Result<(), String> {
-    from_the_main_webview(&webview)?;
-    automate_wait(&app, &state, &label, &selector, timeout_ms).await
-}
-
 pub(crate) async fn automate_wait(
     app: &AppHandle,
     state: &AppState,
@@ -6037,16 +6091,24 @@ pub(crate) async fn browser_menu_take(
 ) -> Result<Option<serde_json::Value>, String> {
     from_the_main_webview(&webview)?;
     let pane = browser_pane_of(&app, &state, &label)?;
-    let parsed = page_json(
-        &pane,
-        &browser_guest_script(
-            "(() => { const state = window.__GUEST_STATE__; const m = state?.menu; \
-             if (state) state.menu = null; return JSON.stringify(m || null); })()",
-        ),
-        BROWSER_CALLBACK_DEADLINE,
-    )
-    .await?;
-    Ok(if parsed.is_null() { None } else { Some(parsed) })
+    #[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+    {
+        let _ = pane;
+        Ok(Some(serde_json::json!({ "nativePush": true })))
+    }
+    #[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+    {
+        let parsed = page_json(
+            &pane,
+            &browser_guest_script(
+                "(() => { const state = window.__GUEST_STATE__; const m = state?.menu; \
+                 if (state) state.menu = null; return JSON.stringify(m || null); })()",
+            ),
+            BROWSER_CALLBACK_DEADLINE,
+        )
+        .await?;
+        Ok(if parsed.is_null() { None } else { Some(parsed) })
+    }
 }
 
 #[tauri::command(async)]

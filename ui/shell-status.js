@@ -6341,6 +6341,13 @@ function dropTab(id, { closed = false, nativeClosed = false } = {}) {
     if (browserGrab !== null && browserGrab.label === removed.label) stopBrowserGrab(false);
     if (!nativeClosed) invoke("close_browser_pane", { label: removed.label }).catch(() => {});
     cancelBrowserRetry(removed);
+    if (removed.findTimer) {
+      clearTimeout(removed.findTimer);
+      removed.findTimer = null;
+    }
+    if (!(browserDownloads.get(removed.label) ?? []).some((row) => row.state === "started")) {
+      browserDownloads.delete(removed.label);
+    }
     browserSaid.delete(removed.label);
     browserEarly.delete(removed.label);
     browserAnnotations.delete(removed.label);

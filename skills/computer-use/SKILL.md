@@ -279,35 +279,35 @@ For a website, open and inspect the page through the pane ZeroCode owns:
 zerocode-browser open <https-url>
 zerocode-browser list
 zerocode-browser tabs
-zerocode-browser close <pane-label> --workspace-revision <revision>
-zerocode-browser goto <pane-label> <url> --workspace-revision <revision>
+zerocode-browser close <pane-label>
+zerocode-browser goto <pane-label> <url>
 zerocode-browser read <pane-label> [css]
 zerocode-browser eval <pane-label> <expr>
 zerocode-browser eval <pane-label> --value-stdin       # the expression from stdin (a script that fills a form: see below)
-zerocode-browser click <pane-label> <css> --workspace-revision <revision>
+zerocode-browser click <pane-label> <css>
 zerocode-browser marks <pane-label> [--json]            # number the controls a person could hit (picture: screenshot --marks)
-zerocode-browser click <pane-label> --mark <n> --workspace-revision <revision> # use the last marks' revision and pinned number
-zerocode-browser click <pane-label> --mark <n> --settle-later --workspace-revision <revision> # the next marks finishes the settle
-zerocode-browser type <pane-label> <css> <text> --workspace-revision <revision>
-zerocode-browser type <pane-label> <css> --workspace-revision <revision> --value-stdin # the value stays on stdin
-zerocode-browser press <pane-label> <key> [css] --workspace-revision <revision> # one key, press-key's names (enter, tab, escape, left, shift+tab, cmdorctrl+a, a character), to the focus or to css focused first
-zerocode-browser click <pane-label> --at <x>,<y> --workspace-revision <revision> # a point of the pane's screenshot, in its pixels: a canvas grid's cell
+zerocode-browser click <pane-label> --mark <n>          # use the last marks' revision and pinned number
+zerocode-browser click <pane-label> --mark <n> --settle-later # the next marks finishes the settle
+zerocode-browser type <pane-label> <css> <text>
+zerocode-browser type <pane-label> <css> --value-stdin # the value stays on stdin
+zerocode-browser press <pane-label> <key> [css]         # one key, press-key's names (enter, tab, escape, left, shift+tab, cmdorctrl+a, a character), to the focus or to css focused first
+zerocode-browser click <pane-label> --at <x>,<y>        # a point of the pane's screenshot, in its pixels: a canvas grid's cell
 zerocode-browser wait <pane-label> <css> [timeout-ms]
 zerocode-browser screenshot <pane-label> [--out <path>] [--json] [--marks]
 zerocode-browser console <pane-label> [--since N] [--level error|warn|all]
 zerocode-browser network <pane-label> [--since N] [--failed]
 zerocode-browser viewport <pane-label> <preset|WxH|default>
-zerocode-browser scroll <pane-label> <css|top|bottom|page-up|page-down|dx,dy> --workspace-revision <revision>
-zerocode-browser find <pane-label> <text> --workspace-revision <revision>
+zerocode-browser scroll <pane-label> <css|top|bottom|page-up|page-down|dx,dy>
+zerocode-browser find <pane-label> <text>
 zerocode-browser diagnose <pane-label> [--json]
 zerocode-browser fields <pane-label> [--json]           # every field of the page's forms at once: handle, kind, words, value, choices, required; and the buttons
-zerocode-browser fill <pane-label> --workspace-revision <revision> --value-stdin # stdin: {"<handle>": value, …}
-zerocode-browser upload <pane-label> <css> [--drop] <absolute-path>... --workspace-revision <revision> # local files into a file input or, with --drop, a drop area
+zerocode-browser fill <pane-label> --value-stdin        # stdin: {"<handle>": value, …}
+zerocode-browser upload <pane-label> <css> [--drop] <absolute-path>... # local files into a file input or, with --drop, a drop area
 ```
 
 Rules for every browser verb (the long form is `browser-tabs.md`; forms are `web-forms.md`):
 
-- A mutation (`click`, `type`, `fill`, `scroll`, `goto`, `close`, `find`) follows a look at the same tab (`read`, `marks`, `fields` or `screenshot`); a refusal that names `zerocode-browser marks <label>` means look again, then resend.
+- A mutation (`click`, `type`, `press`, `fill`, `upload`, `scroll`, `goto`, `close`, `find`) follows a look at the same tab (`read`, `marks`, `fields` or `screenshot`); omit `--workspace-revision` by default (your own last look's revision is bound automatically; pass `--workspace-revision <u64>` only when pinning to one earlier look). A refusal that names `zerocode-browser marks <label>` means look again, then resend.
 - The person can pause a tab or take it by hand. `workspace_paused` says who lifts it (`resume=observe`: look at the tab again and continue; `resume=person`: stop and tell the person); `workspace_person_controlled`: stop, tell the person where you are, and wait for their 「다시 맡기기」. Never bypass a refusal with another surface.
 - Managed working tabs refuse arbitrary `eval`; use `read`, `marks`, `fields`, `fill` and the other known browser commands.
 - A secret field is never written by `fill` and its value never goes into a fill or an eval: type it from stdin (`type <label> <handle> --value-stdin`) or hand it to the person.

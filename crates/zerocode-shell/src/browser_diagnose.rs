@@ -143,7 +143,7 @@ pub(super) fn diagnosis(facts: &PageFacts) -> Diagnosis {
             verdict: Verdict::Dead,
             said: format!(
                 "서버가 답하지 않았습니다 — {} 에 Started 뒤 {secs}초 동안 Finished 없음 \
-                 (wry 가 아니라 시계의 판정, {NAV_DEAD_AFTER_SECS}초 규칙)",
+                 (엔진 응답이 아니라 시계의 판정, {NAV_DEAD_AFTER_SECS}초 규칙)",
                 facts.url
             ),
         };

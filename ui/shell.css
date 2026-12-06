@@ -12204,7 +12204,7 @@ body.is-dragging-pane {
   pointer-events: none;
   z-index: 90;
   opacity: 1;
-  transition: opacity 0.3s ease;
+  transition: opacity var(--motion-fast) var(--ease-standard);
 }
 
 .zoom-overlay.is-leaving {
@@ -12300,6 +12300,7 @@ body.is-dragging-pane {
 
 .browser-dl {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
@@ -20322,7 +20323,7 @@ details[open] > .helper-cap::after {
 .coordinator-panel .perm-actions { flex-wrap: wrap; }
 .browser-failure[hidden] { display: none; }
 .browser-failure h2 { margin: 0; font-size: var(--text-lg); }
-.browser-failure p { margin: 0; max-width: 100%; overflow-wrap: anywhere; font-size: var(--text-sm); color: var(--ink-label); }
+.browser-failure p { margin: 0; max-width: 100%; word-break: keep-all; overflow-wrap: break-word; font-size: var(--text-sm); color: var(--ink-label); }
 .browser-failure-url { font-family: var(--font-mono); }
 .browser-failure-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-3); }
 .worker-delivery { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; padding: var(--space-3); color: var(--ink-label); font-size: var(--text-xs); line-height: 1.5; }
@@ -24229,6 +24230,7 @@ button.integration-context-action:hover {
 
 .browser-profile-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-3);
   padding: var(--space-3);
@@ -24238,8 +24240,8 @@ button.integration-context-action:hover {
   /* 카드 자체가 "새 탭 기본으로" 단추다(role=button) — 원본 BrowserProfileRow. */
   cursor: pointer;
   transition:
-    border-color 120ms ease,
-    background 120ms ease;
+    border-color var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard);
 }
 
 .browser-profile-row:hover:not(.is-active) {
@@ -24247,7 +24249,7 @@ button.integration-context-action:hover {
 }
 
 .browser-profile-row:focus-visible {
-  outline: var(--rule-width) solid var(--ring);
+  outline: 2px solid var(--ink-chalk);
   outline-offset: 2px;
 }
 
@@ -24329,7 +24331,7 @@ button.integration-context-action:hover {
 }
 
 .browser-profile-del {
-  transition: color var(--motion-fast) ease;
+  transition: color var(--motion-fast) var(--ease-standard);
 }
 
 .browser-profile-del:hover {
@@ -24379,7 +24381,7 @@ button.integration-context-action:hover {
 }
 
 .browser-ua-del {
-  transition: color var(--motion-fast) ease;
+  transition: color var(--motion-fast) var(--ease-standard);
 }
 
 .browser-ua-del:hover {
@@ -24415,7 +24417,7 @@ button.integration-context-action:hover {
   width: 100%;
 }
 
-@media (max-width: 760px) {
+@container settings (max-width: 619px) {
   .browser-ua-row,
   .browser-ua-add {
     grid-template-columns: 1fr;
@@ -50759,8 +50761,8 @@ button.board-build-failure-part:focus-visible {
   color: var(--ink-mist);
   cursor: pointer;
   transition:
-    background 120ms ease,
-    color 120ms ease;
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
 }
 
 .browser-btn:hover:not(:disabled) {
@@ -50773,6 +50775,11 @@ button.board-build-failure-part:focus-visible {
   cursor: default;
 }
 
+:root[data-theme="light"] .browser-btn:disabled {
+  opacity: 1;
+  color: var(--ink-disabled);
+}
+
 .browser-btn .icon {
   width: 14px;
   height: 14px;
@@ -50782,6 +50789,11 @@ button.board-build-failure-part:focus-visible {
  * 것을 그대로 쓴다: 이 창의 "돌고 있다" 어휘는 하나다. */
 .browser-btn.is-loading .icon {
   animation: worktree-spin 700ms linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .browser-btn.is-loading .icon {
+    animation: none;
+  }
 }
 
 /* 잡기(디자인 모드)가 무장한 동안 그 판의 단추는 켜져 있음을 반전으로 말한다 —
@@ -50807,6 +50819,7 @@ button.board-build-failure-part:focus-visible {
 .browser-findbar,
 .doc-findbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   padding: 4px var(--space-2);
@@ -50854,8 +50867,8 @@ button.board-build-failure-part:focus-visible {
   padding: 2px 6px;
   cursor: pointer;
   transition:
-    background 120ms ease,
-    color 120ms ease;
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
 }
 .browser-find-prev:hover,
 .browser-find-next:hover,
@@ -51090,6 +51103,7 @@ button.board-build-failure-part:focus-visible {
 
 .browser-grabbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   padding: 4px var(--space-2);
@@ -51114,8 +51128,8 @@ button.board-build-failure-part:focus-visible {
   padding: 2px 8px;
   cursor: pointer;
   transition:
-    background 120ms ease,
-    color 120ms ease;
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
 }
 
 .browser-grabbar-cancel:hover {
@@ -51138,8 +51152,8 @@ button.board-build-failure-part:focus-visible {
   padding: 2px 8px;
   cursor: pointer;
   transition:
-    background 120ms ease,
-    color 120ms ease;
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
 }
 
 .browser-notes-send {
@@ -51162,7 +51176,8 @@ button.board-build-failure-part:focus-visible {
   border-radius: 999px;
   background: var(--ink-chalk);
   color: var(--surface-abyss);
-  font-size: 10px;
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
   line-height: 14px;
   text-align: center;
   cursor: pointer;
@@ -51218,6 +51233,10 @@ button.board-build-failure-part:focus-visible {
   z-index: 30;
   box-shadow: var(--shadow-overlay-bar);
 }
+.browser-address.is-overlaying:focus-visible {
+  outline: 2px solid var(--ink-chalk);
+  outline-offset: 1px;
+}
 
 .browser-address {
   flex: 1;
@@ -51265,7 +51284,8 @@ button.board-build-failure-part:focus-visible {
   color: var(--ink-label);
   font-size: var(--text-xs);
   line-height: 1.6;
-  overflow-wrap: anywhere;
+  word-break: keep-all;
+  overflow-wrap: break-word;
 }
 
 .browser-agent-close-note[hidden] {
@@ -51274,14 +51294,46 @@ button.board-build-failure-part:focus-visible {
 
 /* 막대의 첫 말: 지금 누가 쥐었는가. 제목 줄이 떠난 뒤로 이 글이 막대의 머리다(2026-11-25). */
 .browser-workspace-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
   flex: 0 1 auto;
   min-width: 0;
   font-size: var(--text-xs);
   font-weight: 600;
   color: var(--ink-chalk);
+}
+
+/* 글은 안쪽 span에서 한 줄로 줄어든다 — 점(::before)과 글이 폭을 따로 받는다. */
+.browser-workspace-status-words {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.browser-workspace-status[data-mode]::before {
+  content: "";
+  width: var(--status-dot);
+  height: var(--status-dot);
+  border-radius: 50%;
+  flex: none;
+}
+
+.browser-workspace-status[data-mode="agent"]::before {
+  background: var(--signal-ready);
+}
+
+.browser-workspace-status[data-mode="paused"]::before {
+  box-shadow: inset 0 0 0 var(--status-dot-ring) var(--signal-wait);
+}
+
+.browser-workspace-status[data-mode="human"]::before {
+  box-shadow: inset 0 0 0 var(--rule-width) var(--edge-mark);
+}
+
+.browser-workspace-status[data-mode="error"]::before {
+  background: var(--signal-halt);
 }
 
 .browser-workspace-url {
@@ -51315,7 +51367,17 @@ button.board-build-failure-part:focus-visible {
   padding: var(--space-1) var(--space-2);
   font-size: var(--text-xs);
   white-space: normal;
-  overflow-wrap: anywhere;
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+
+.browser-workspace-bar .btn[aria-pressed="true"],
+:root[data-theme="light"] .browser-workspace-bar .btn[aria-pressed="true"]:disabled {
+  opacity: 1;
+  background: var(--surface-raised);
+  border-color: var(--ink-chalk);
+  color: var(--ink-chalk);
+  font-weight: 600;
 }
 
 /* 좁은 판에서는 배정 줄과 조작 단추가 다음 줄로 넘어갈 수 있다. */
@@ -51333,7 +51395,8 @@ button.board-build-failure-part:focus-visible {
 .browser-workspace-owner-name {
   flex: 1 1 160px;
   min-width: 0;
-  overflow-wrap: anywhere;
+  word-break: keep-all;
+  overflow-wrap: break-word;
 }
 
 .browser-workspace-owner-select {
@@ -51356,7 +51419,8 @@ button.board-build-failure-part:focus-visible {
   min-width: 0;
   font-size: var(--text-xs);
   line-height: 1.6;
-  overflow-wrap: anywhere;
+  word-break: keep-all;
+  overflow-wrap: break-word;
   color: var(--ink-label);
 }
 
@@ -51381,7 +51445,7 @@ button.board-build-failure-part:focus-visible {
   line-height: 1.6;
   color: var(--ink-chalk);
   word-break: keep-all;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .browser-view.is-browser-workspace:not(.is-browser-workspace-human) .browser-toolbar {
@@ -51578,10 +51642,14 @@ button.board-build-failure-part:focus-visible {
   outline: none;
   background: none;
   padding: 0;
-  font-family:
-    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-family: var(--font-ui);
   font-weight: 600;
   line-height: 1.1;
+}
+
+.browser-markup-text:focus-visible {
+  outline: 2px solid var(--ink-chalk);
+  outline-offset: 1px;
 }
 
 .browser-markup-dock {
@@ -51593,13 +51661,17 @@ button.board-build-failure-part:focus-visible {
   align-items: center;
   gap: var(--space-2);
   pointer-events: none;
+  /* 팝오버 폭의 기준: 창이 아니라 이 판(분할 판도)의 너비. */
+  container-type: inline-size;
 }
 
 .browser-markup-bar,
 .browser-markup-confirm {
   pointer-events: auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  max-width: calc(100% - var(--space-4));
   gap: 4px;
   border: var(--rule-width) solid var(--edge-rule);
   border-radius: var(--radius);
@@ -51659,7 +51731,7 @@ button.board-build-failure-part:focus-visible {
   gap: 4px;
   display: inline-flex;
   align-items: center;
-  font-size: 11px;
+  font-size: var(--text-2xs);
   font-variant-numeric: tabular-nums;
 }
 
@@ -51672,6 +51744,7 @@ button.board-build-failure-part:focus-visible {
   position: absolute;
   bottom: calc(100% + 6px);
   left: 0;
+  max-width: min(260px, calc(100cqi - var(--space-5)));
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
@@ -51680,6 +51753,11 @@ button.board-build-failure-part:focus-visible {
   background: var(--surface-abyss);
   padding: var(--space-2);
   box-shadow: var(--shadow-2);
+}
+
+.browser-markup-pop-end .browser-markup-pop {
+  left: auto;
+  right: 0;
 }
 
 .browser-markup-swatches {
@@ -51692,7 +51770,7 @@ button.board-build-failure-part:focus-visible {
   width: 24px;
   height: 24px;
   border-radius: 999px;
-  border: var(--rule-width) solid var(--edge-rule);
+  border: var(--rule-width) solid var(--edge-mark);
   cursor: pointer;
 }
 
@@ -51719,7 +51797,7 @@ button.board-build-failure-part:focus-visible {
   background: none;
   color: var(--ink-chalk);
   font: inherit;
-  font-size: 11px;
+  font-size: var(--text-2xs);
   font-variant-numeric: tabular-nums;
   cursor: pointer;
 }
@@ -51758,7 +51836,7 @@ button.board-build-failure-part:focus-visible {
   background: var(--surface-well);
   color: var(--ink-chalk);
   font: inherit;
-  font-size: 11px;
+  font-size: var(--text-2xs);
   cursor: pointer;
 }
 

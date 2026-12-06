@@ -95,6 +95,15 @@ pub(crate) const WINDOW_PARTS: &[(&str, &str)] = &[
         include_str!("../../../ui/shell-browser.js"),
     ),
     (
+        "shell-emulator.js",
+        include_str!("../../../ui/shell-emulator.js"),
+    ),
+    (
+        "shell-browser-markup.js",
+        include_str!("../../../ui/shell-browser-markup.js"),
+    ),
+    ("shell-menus.js", include_str!("../../../ui/shell-menus.js")),
+    (
         "shell-workspace.js",
         include_str!("../../../ui/shell-workspace.js"),
     ),

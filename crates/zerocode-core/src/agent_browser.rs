@@ -22,6 +22,8 @@
 //! a separately launched Chrome is a different browser and a different
 //! capability.
 
+use std::collections::{HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 
 use crate::agent_teams::{ARGV_SEPARATOR, SHIM_DEADLINE_SECONDS};
@@ -382,10 +384,11 @@ pub const BROWSER_VERBS: [BrowserVerb; 22] = [
     act_verb("scroll", 2, 2, BROWSER_CALLBACK_DEADLINE_MS),
     changes_page(check_verb("find", 2, 2, BROWSER_CALLBACK_DEADLINE_MS)),
     verb("diagnose", 1, 2, BROWSER_CALLBACK_DEADLINE_MS),
-    // `marks <label> [--json]` numbers the controls a person could hit; the
-    // picture with the numbers on it is `screenshot --marks` (the line stays,
-    // the frame follows).
-    verb("marks", 1, 2, BROWSER_CALLBACK_DEADLINE_MS),
+    // `marks <label> [--ax] [--json]` numbers the controls a person could hit
+    // or reads the native Chromium Accessibility Tree (`--ax`); the picture
+    // with the numbers on it is `screenshot --marks` (the line stays, the frame
+    // follows).
+    verb("marks", 1, 3, BROWSER_CALLBACK_DEADLINE_MS),
     // `fields <label> [--json]` reads every field a page draws, in one look
     // (t-37883); `fill <label> <bundle>` (or `--value <bundle>`, the stdin
     // road) writes a bundle of handle → value and reads each back, trying
@@ -495,17 +498,422 @@ pub const BROWSER_MARKABLE: &[&str] = &[
 /// script carries a number of its own.
 pub const BROWSER_MARK_TOLERANCE_PX: f64 = 2.0;
 
-/// `marks <label> [--json]`.
+/// The flag that asks `marks` for the browser's Accessibility Tree snapshot.
+pub const MARKS_AX_FLAG: &str = "--ax";
+/// Character cap for formatted `marks --ax` Accessibility Tree output.
+pub const BROWSER_AX_TREE_CAP: usize = 32_000;
+
+/// `marks <label> [--ax] [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarksCommand {
     pub label: String,
     pub json: bool,
+    pub ax: bool,
 }
 
-/// Parse the marks read.
+/// Parse the marks read: accepts `--ax` and `--json` in any order after `<label>`,
+/// refusing duplicate or unknown flags.
 pub fn parse_marks(argv: &[String]) -> Result<MarksCommand, String> {
-    let (label, json) = label_and_json(argv, "marks")?;
-    Ok(MarksCommand { label, json })
+    let label = labelled(argv, "marks")?;
+    let mut json = false;
+    let mut ax = false;
+    for word in argv.iter().skip(2) {
+        match word.as_str() {
+            "--json" if !json => json = true,
+            flag if flag == MARKS_AX_FLAG && !ax => ax = true,
+            flag => return Err(format!("unknown or repeated marks option `{flag}`")),
+        }
+    }
+    Ok(MarksCommand { label, json, ax })
+}
+
+/// Formatted CDP `Accessibility.getFullAXTree` output returned by `marks --ax`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxTreeSummary {
+    pub text: String,
+    pub node_count: usize,
+    pub truncated: bool,
+}
+
+fn ax_str(value: &serde_json::Value) -> Option<&str> {
+    value.get("value").and_then(serde_json::Value::as_str)
+}
+
+/// The `autocomplete` tokens that make a field secret: the page door's
+/// `zcSecretAutocomplete` (`cmd/browser.rs`), one list — a test holds the
+/// two equal.
+pub const SECRET_AUTOCOMPLETE: [&str; 8] = [
+    "current-password",
+    "new-password",
+    "one-time-code",
+    "cc-number",
+    "cc-csc",
+    "cc-exp",
+    "cc-exp-month",
+    "cc-exp-year",
+];
+
+/// A node's value as the AX tree says it — a field's contents.
+fn ax_value(node: &serde_json::Value) -> Option<&str> {
+    node.get("value")
+        .and_then(ax_str)
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn ax_backend_id(node: &serde_json::Value) -> Option<i64> {
+    node.get("backendDOMNodeId")
+        .and_then(serde_json::Value::as_i64)
+}
+
+/// The AX roles of a field a person types or picks into.
+const AX_FIELD_ROLES: [&str; 8] = [
+    "textbox",
+    "searchbox",
+    "spinbutton",
+    "combobox",
+    "ComboBoxGrouping",
+    "ComboBoxMenuButton",
+    "TextFieldWithComboBox",
+    "listbox",
+];
+
+/// Whether a node is a field (review A1 of t-158182): by its role, or by a
+/// value of any kind — a number, or a contenteditable's words — so a field
+/// with no value whose contents stand only as the text under it is one too.
+fn ax_field(node: &serde_json::Value) -> bool {
+    let role = node.get("role").and_then(ax_str).unwrap_or("");
+    let valued = node
+        .get("value")
+        .and_then(|value| value.get("value"))
+        .is_some_and(|value| match value {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(said) => !said.trim().is_empty(),
+            _ => true,
+        });
+    AX_FIELD_ROLES.contains(&role) || valued
+}
+
+/// The elements behind an AX tree's fields (t-158182): the ones `marks --ax`
+/// asks the page about before it says what any holds.
+#[must_use]
+pub fn ax_fields(nodes: &[serde_json::Value]) -> Vec<i64> {
+    nodes
+        .iter()
+        .filter(|node| ax_field(node))
+        .filter_map(ax_backend_id)
+        .collect()
+}
+
+/// Whether CDP `DOM.describeNode`'s answer is an element the page door's
+/// secret rule (`zcSecretField`) clears: not an `<input type=password>`,
+/// and no secret `autocomplete` token. An answer that names no element, or
+/// whose attributes did not come, clears nothing.
+#[must_use]
+pub fn described_plain(described: &serde_json::Value) -> bool {
+    let Some(node) = described.get("node") else {
+        return false;
+    };
+    let Some(name) = node.get("nodeName").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let Some(attributes) = node.get("attributes").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    let attributes: Vec<&str> = attributes
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let attribute = |wanted: &str| {
+        attributes
+            .chunks(2)
+            .find(|pair| pair[0].eq_ignore_ascii_case(wanted))
+            .and_then(|pair| pair.get(1))
+            .map(|value| value.to_ascii_lowercase())
+    };
+    let password = name.eq_ignore_ascii_case("input")
+        && attribute("type").is_some_and(|kind| kind.trim() == "password");
+    let marked = attribute("autocomplete").is_some_and(|marks| {
+        marks
+            .split_whitespace()
+            .any(|mark| SECRET_AUTOCOMPLETE.contains(&mark))
+    });
+    !password && !marked
+}
+
+fn ax_single_line(raw: &str, max_chars: usize) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (idx, ch) in collapsed.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn ax_is_noise_role(role: &str, name: &str) -> bool {
+    matches!(
+        role,
+        "" | "none" | "generic" | "InlineTextBox" | "LineBreak"
+    ) || (role == "StaticText" && name.is_empty())
+}
+
+fn ax_property_flag(node: &serde_json::Value, key: &str) -> Option<String> {
+    let props = node.get("properties")?.as_array()?;
+    for prop in props {
+        if prop.get("name").and_then(serde_json::Value::as_str) != Some(key) {
+            continue;
+        }
+        let val = prop.get("value")?.get("value")?;
+        if val == &serde_json::Value::Bool(true) {
+            return Some(key.to_string());
+        }
+        if let Some(s) = val.as_str()
+            && matches!(s, "true" | "mixed")
+        {
+            return Some(if s == "mixed" {
+                format!("{key}=mixed")
+            } else {
+                key.to_string()
+            });
+        }
+    }
+    None
+}
+
+fn append_ax_node_line(
+    node: &serde_json::Value,
+    depth: usize,
+    plain: &HashSet<i64>,
+    cap: usize,
+    out: &mut String,
+    node_count: &mut usize,
+    truncated: &mut bool,
+) -> Option<bool> {
+    if *truncated {
+        return None;
+    }
+    let ignored = node
+        .get("ignored")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let role = node.get("role").and_then(ax_str).unwrap_or("");
+    let raw_name = node.get("name").and_then(ax_str).unwrap_or("");
+    let clean_name = ax_single_line(raw_name, 160);
+    if ignored || ax_is_noise_role(role, &clean_name) {
+        return Some(false);
+    }
+    let mut line = String::new();
+    for _ in 0..depth.min(24) {
+        line.push_str("  ");
+    }
+    line.push_str("- ");
+    line.push_str(role);
+    if !clean_name.is_empty() {
+        let escaped = clean_name.replace('"', "\\\"");
+        line.push_str(" \"");
+        line.push_str(&escaped);
+        line.push('"');
+    }
+    if let Some(raw_val) = ax_value(node)
+        && ax_backend_id(node).is_some_and(|id| plain.contains(&id))
+    {
+        let clean_val = ax_single_line(raw_val, 80);
+        if !clean_val.is_empty() && clean_val != clean_name {
+            let escaped = clean_val.replace('"', "\\\"");
+            line.push_str(" [value=\"");
+            line.push_str(&escaped);
+            line.push_str("\"]");
+        }
+    }
+    for flag_key in [
+        "focused", "disabled", "checked", "expanded", "selected", "required",
+    ] {
+        if let Some(flag) = ax_property_flag(node, flag_key) {
+            line.push_str(" [");
+            line.push_str(&flag);
+            line.push(']');
+        }
+    }
+    let needed = line.len() + usize::from(!out.is_empty());
+    if out.len() + needed > cap {
+        *truncated = true;
+        return None;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&line);
+    *node_count += 1;
+    Some(true)
+}
+
+/// Format a CDP `Accessibility.getFullAXTree` node slice into compact, indented lines,
+/// pruning ignored and pure-layout nodes while bounding output to `cap` bytes.
+/// A field says its value, and the text under it (its own contents), only
+/// when its element is in `plain` — cleared by the page door's secret rule
+/// ([`described_plain`], t-158182); any other field says its name alone.
+#[must_use]
+pub fn format_ax_tree(
+    nodes: &[serde_json::Value],
+    plain: &HashSet<i64>,
+    cap: usize,
+) -> AxTreeSummary {
+    let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+    let mut is_child: HashSet<&str> = HashSet::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if let Some(id) = node.get("nodeId").and_then(serde_json::Value::as_str) {
+            by_id.insert(id, idx);
+        }
+        if let Some(children) = node.get("childIds").and_then(serde_json::Value::as_array) {
+            for child in children {
+                if let Some(cid) = child.as_str() {
+                    is_child.insert(cid);
+                }
+            }
+        }
+    }
+
+    let mut out = String::new();
+    let mut node_count = 0usize;
+    let mut truncated = false;
+    let mut visited: HashSet<usize> = HashSet::with_capacity(nodes.len());
+    // What an uncleared field holds is never visited: its subtree is
+    // counted as seen before the walk, the walk's last pass too.
+    let children = |node: &serde_json::Value| -> Vec<usize> {
+        node.get("childIds")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|child| by_id.get(child.as_str()?).copied())
+            .collect()
+    };
+    for node in nodes
+        .iter()
+        .filter(|node| ax_field(node) && !ax_backend_id(node).is_some_and(|id| plain.contains(&id)))
+    {
+        let mut under = children(node);
+        while let Some(idx) = under.pop() {
+            if visited.insert(idx) {
+                under.extend(children(&nodes[idx]));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        idx: usize,
+        depth: usize,
+        nodes: &[serde_json::Value],
+        by_id: &HashMap<&str, usize>,
+        visited: &mut HashSet<usize>,
+        plain: &HashSet<i64>,
+        cap: usize,
+        out: &mut String,
+        node_count: &mut usize,
+        truncated: &mut bool,
+    ) {
+        if *truncated || !visited.insert(idx) {
+            return;
+        }
+        let node = &nodes[idx];
+        let next_depth =
+            match append_ax_node_line(node, depth, plain, cap, out, node_count, truncated) {
+                Some(true) => depth + 1,
+                Some(false) => depth,
+                None => return,
+            };
+        if let Some(children) = node.get("childIds").and_then(serde_json::Value::as_array) {
+            for child in children {
+                if let Some(cid) = child.as_str()
+                    && let Some(&child_idx) = by_id.get(cid)
+                {
+                    visit(
+                        child_idx, next_depth, nodes, by_id, visited, plain, cap, out, node_count,
+                        truncated,
+                    );
+                    if *truncated {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    if !by_id.is_empty() {
+        for (idx, node) in nodes.iter().enumerate() {
+            let id = node.get("nodeId").and_then(serde_json::Value::as_str);
+            if id.is_none_or(|id| !is_child.contains(id)) {
+                visit(
+                    idx,
+                    0,
+                    nodes,
+                    &by_id,
+                    &mut visited,
+                    plain,
+                    cap,
+                    &mut out,
+                    &mut node_count,
+                    &mut truncated,
+                );
+                if truncated {
+                    break;
+                }
+            }
+        }
+        if !truncated && visited.len() < nodes.len() {
+            for idx in 0..nodes.len() {
+                if !visited.contains(&idx) {
+                    visit(
+                        idx,
+                        0,
+                        nodes,
+                        &by_id,
+                        &mut visited,
+                        plain,
+                        cap,
+                        &mut out,
+                        &mut node_count,
+                        &mut truncated,
+                    );
+                    if truncated {
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        for node in nodes {
+            if append_ax_node_line(
+                node,
+                0,
+                plain,
+                cap,
+                &mut out,
+                &mut node_count,
+                &mut truncated,
+            )
+            .is_none()
+            {
+                break;
+            }
+        }
+    }
+
+    if truncated {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("... (truncated)");
+    }
+    AxTreeSummary {
+        text: out,
+        node_count,
+        truncated,
+    }
 }
 
 /// `fields <label> [--json]`.
@@ -1786,8 +2194,8 @@ pub fn usage() -> String {
         "                                             요소가 보일 때까지 대기 (최대 7000ms)",
         "  zerocode-browser screenshot <label> [--out <path>] [--json] [--marks]",
         "                                             보이는 내장 브라우저를 PNG 파일로 저장 (--marks: 마지막 marks 번호를 얹음)",
-        "  zerocode-browser marks <label> [--json]",
-        "                                             뷰포트에서 누를 수 있는 컨트롤에 번호 매김 — 사진은 screenshot --marks",
+        "  zerocode-browser marks <label> [--ax] [--json]",
+        "                                             뷰포트에서 누를 수 있는 컨트롤에 번호 매김 (--ax: Chromium Accessibility Tree 요약, 사진은 screenshot --marks)",
         "  zerocode-browser fields <label> [--json]",
         "                                             양식의 모든 칸을 한 번에: 손잡이·종류·라벨·값·선택지·필수, 그리고 버튼 (화면 밖·같은 출처 틀 안의 칸도)",
         "  zerocode-browser fill <label> --value-stdin",
@@ -2707,6 +3115,8 @@ printf 'ok\n200'
             &["diagnose", "b", "--json"],
             &["marks", "b"],
             &["marks", "b", "--json"],
+            &["marks", "b", "--ax"],
+            &["marks", "b", "--ax", "--json"],
             &["click", "b", "--mark", "3"],
             &["click", "b", "--mark", "3", BROWSER_SETTLE_LATER_FLAG],
         ] {
@@ -2722,7 +3132,7 @@ printf 'ok\n200'
             &["type", "b", "#amount"],
             &["click", "b"],
             &["marks"],
-            &["marks", "b", "x", "y"],
+            &["marks", "b", "x", "y", "z"],
             &["click", "b", "--mark", "3", BROWSER_SETTLE_LATER_FLAG, "x"],
         ] {
             assert!(arity_ok(&argv(refused)).is_err(), "{refused:?}");
@@ -2755,7 +3165,7 @@ printf 'ok\n200'
     #[test]
     fn the_browser_table_counts_marks_and_a_click_by_mark() {
         let marks = browser_verb("marks").expect("marks is a verb");
-        assert_eq!(marks.arity, Arity { min: 1, max: 2 });
+        assert_eq!(marks.arity, Arity { min: 1, max: 3 });
         assert_eq!(marks.hold_ms, BROWSER_CALLBACK_DEADLINE_MS);
         assert!(!marks.check && !marks.acts);
         assert!(VERBS.contains(&"marks"));
@@ -2770,13 +3180,31 @@ printf 'ok\n200'
             parse_marks(&argv(&["marks", "browser-1"])),
             Ok(MarksCommand {
                 label: "browser-1".into(),
-                json: false
+                json: false,
+                ax: false,
             })
         );
         assert_eq!(
-            parse_marks(&argv(&["marks", "browser-1", "--json"])).map(|c| c.json),
-            Ok(true)
+            parse_marks(&argv(&["marks", "browser-1", "--json"])).map(|c| (c.json, c.ax)),
+            Ok((true, false))
         );
+        assert_eq!(
+            parse_marks(&argv(&["marks", "browser-1", "--ax", "--json"])),
+            Ok(MarksCommand {
+                label: "browser-1".into(),
+                json: true,
+                ax: true,
+            })
+        );
+        assert_eq!(
+            parse_marks(&argv(&["marks", "browser-1", "--json", "--ax"])),
+            Ok(MarksCommand {
+                label: "browser-1".into(),
+                json: true,
+                ax: true,
+            })
+        );
+        assert!(parse_marks(&argv(&["marks", "b", "--ax", "--ax"])).is_err());
         assert!(parse_marks(&argv(&["marks"])).is_err());
         assert!(parse_marks(&argv(&["marks", "b", "--nope"])).is_err());
 
@@ -3401,5 +3829,276 @@ printf 'ok\n200'
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn format_ax_tree_prunes_noise_preserves_hierarchy_and_truncates() {
+        let nodes = vec![
+            serde_json::json!({
+                "nodeId": "1",
+                "ignored": false,
+                "role": { "value": "RootWebArea" },
+                "name": { "value": "Checkout\nPage" },
+                "childIds": ["2", "3", "4"]
+            }),
+            serde_json::json!({
+                "nodeId": "2",
+                "ignored": true,
+                "role": { "value": "button" },
+                "name": { "value": "Hidden" }
+            }),
+            serde_json::json!({
+                "nodeId": "3",
+                "ignored": false,
+                "role": { "value": "generic" },
+                "name": { "value": "" },
+                "childIds": ["5"]
+            }),
+            serde_json::json!({
+                "nodeId": "4",
+                "ignored": false,
+                "role": { "value": "StaticText" },
+                "name": { "value": "   " }
+            }),
+            serde_json::json!({
+                "nodeId": "5",
+                "ignored": false,
+                "role": { "value": "button" },
+                "name": { "value": "Pay Now" },
+                "properties": [
+                    { "name": "disabled", "value": { "type": "boolean", "value": true } }
+                ]
+            }),
+        ];
+        let summary = format_ax_tree(&nodes, &HashSet::new(), 4096);
+        assert!(!summary.truncated);
+        assert_eq!(summary.node_count, 2);
+        assert_eq!(
+            summary.text,
+            "- RootWebArea \"Checkout Page\"\n  - button \"Pay Now\" [disabled]"
+        );
+
+        let capped = format_ax_tree(&nodes, &HashSet::new(), 30);
+        assert!(capped.truncated);
+        assert!(capped.text.ends_with("... (truncated)"));
+    }
+
+    /// `marks --ax` says a field's value — and the text under it, the field's
+    /// own contents — only of a field whose element the page door's secret
+    /// rule cleared (t-158182): a one-time code, a card month and a field
+    /// nobody could judge say their names and nothing they hold. The nodes
+    /// are Chromium's own shape (`Accessibility.getFullAXTree`, read
+    /// 2026-12-06): a text field's value stands again as a `StaticText`
+    /// under it.
+    #[test]
+    fn an_ax_field_says_its_value_only_when_its_element_was_cleared() {
+        let node = |id: &str, role: &str, name: &str, rest: serde_json::Value| {
+            let mut node = serde_json::json!({
+                "nodeId": id,
+                "ignored": false,
+                "role": { "type": "role", "value": role },
+                "name": { "type": "computedString", "value": name },
+            });
+            node.as_object_mut()
+                .unwrap()
+                .extend(rest.as_object().unwrap().clone());
+            node
+        };
+        let value = |said: &str| serde_json::json!({ "type": "string", "value": said });
+        let nodes = vec![
+            node(
+                "1",
+                "RootWebArea",
+                "ax",
+                serde_json::json!({ "childIds": ["2", "5", "8", "12"] }),
+            ),
+            node(
+                "2",
+                "textbox",
+                "Name",
+                serde_json::json!({ "value": value("Ada Lovelace"), "backendDOMNodeId": 8, "childIds": ["3"] }),
+            ),
+            node("3", "generic", "", serde_json::json!({ "childIds": ["4"] })),
+            node("4", "StaticText", "Ada Lovelace", serde_json::json!({})),
+            node(
+                "5",
+                "textbox",
+                "Code",
+                serde_json::json!({ "value": value("481516"), "backendDOMNodeId": 11, "childIds": ["6"] }),
+            ),
+            node("6", "generic", "", serde_json::json!({ "childIds": ["7"] })),
+            node("7", "StaticText", "481516", serde_json::json!({})),
+            node(
+                "8",
+                "combobox",
+                "Month",
+                serde_json::json!({ "value": value("07"), "backendDOMNodeId": 17, "childIds": ["9"] }),
+            ),
+            node(
+                "9",
+                "MenuListPopup",
+                "",
+                serde_json::json!({ "childIds": ["10", "11"] }),
+            ),
+            node("10", "option", "01", serde_json::json!({})),
+            node(
+                "11",
+                "option",
+                "07",
+                serde_json::json!({ "properties": [
+                { "name": "selected", "value": { "type": "boolean", "value": true } }
+            ] }),
+            ),
+            node(
+                "12",
+                "textbox",
+                "Note",
+                serde_json::json!({ "value": value("remember milk"), "childIds": ["13"] }),
+            ),
+            node("13", "StaticText", "remember milk", serde_json::json!({})),
+        ];
+        let said = format_ax_tree(&nodes, &HashSet::from([8]), 4096).text;
+        for line in [
+            "- textbox \"Name\" [value=\"Ada Lovelace\"]",
+            "- StaticText \"Ada Lovelace\"",
+            "- textbox \"Code\"",
+            "- combobox \"Month\"",
+            "- textbox \"Note\"",
+        ] {
+            assert!(said.contains(line), "{line} in {said}");
+        }
+        for held in ["481516", "07", "remember milk", "[selected]"] {
+            assert!(!said.contains(held), "{held} in {said}");
+        }
+    }
+
+    /// A field is known by its role, whatever its value holds (review A1 of
+    /// t-158182): a secret field whose value is a number, and one with no
+    /// value whose contents stand only as the text under it, say their names
+    /// and nothing they hold — in the words and in the `--json` answer, which
+    /// carries the same text. Cleared, the same fields say their contents.
+    #[test]
+    fn a_field_is_known_by_its_role_whatever_its_value_holds() {
+        let node = |id: &str, role: &str, name: &str, rest: serde_json::Value| {
+            let mut node = serde_json::json!({
+                "nodeId": id,
+                "ignored": false,
+                "role": { "type": "role", "value": role },
+                "name": { "type": "computedString", "value": name },
+            });
+            node.as_object_mut()
+                .unwrap()
+                .extend(rest.as_object().unwrap().clone());
+            node
+        };
+        let nodes = vec![
+            node(
+                "1",
+                "RootWebArea",
+                "ax",
+                serde_json::json!({ "childIds": ["2", "5", "8"] }),
+            ),
+            node(
+                "2",
+                "spinbutton",
+                "Code",
+                serde_json::json!({ "value": { "type": "integer", "value": 481_516 }, "backendDOMNodeId": 11, "childIds": ["3"] }),
+            ),
+            node("3", "generic", "", serde_json::json!({ "childIds": ["4"] })),
+            node("4", "StaticText", "481516", serde_json::json!({})),
+            node(
+                "5",
+                "textbox",
+                "Card",
+                serde_json::json!({ "backendDOMNodeId": 12, "childIds": ["6"] }),
+            ),
+            node("6", "generic", "", serde_json::json!({ "childIds": ["7"] })),
+            node(
+                "7",
+                "StaticText",
+                "4111 1111 1111 1111",
+                serde_json::json!({}),
+            ),
+            node(
+                "8",
+                "textbox",
+                "Name",
+                serde_json::json!({ "value": { "type": "string", "value": "Ada" }, "backendDOMNodeId": 8, "childIds": ["9"] }),
+            ),
+            node("9", "StaticText", "Ada", serde_json::json!({})),
+        ];
+        let summary = format_ax_tree(&nodes, &HashSet::from([8]), 4096);
+        let json = serde_json::to_string(&summary).unwrap();
+        for line in [
+            "- spinbutton \"Code\"",
+            "- textbox \"Card\"",
+            "- textbox \"Name\" [value=\"Ada\"]",
+        ] {
+            assert!(summary.text.contains(line), "{line} in {}", summary.text);
+        }
+        for held in ["481516", "4111"] {
+            assert!(!summary.text.contains(held), "{held} in {}", summary.text);
+            assert!(!json.contains(held), "{held} in {json}");
+        }
+        let cleared = format_ax_tree(&nodes, &HashSet::from([8, 11, 12]), 4096).text;
+        for said in ["481516", "4111 1111 1111 1111"] {
+            assert!(cleared.contains(said), "{said} in {cleared}");
+        }
+        // And every one of the three is asked about: the page is described
+        // field by field, valued or not.
+        assert_eq!(ax_fields(&nodes), vec![11, 12, 8]);
+    }
+
+    /// The page door's secret rule, read off `DOM.describeNode`'s answer in
+    /// the shapes Chromium gave it (2026-12-06): a password input and any
+    /// element marked with a secret `autocomplete` token are not cleared,
+    /// whatever their case or the other tokens beside; a plain input, a
+    /// textarea and a contenteditable are; an answer with no element clears
+    /// nothing. The `value` attribute is never what is judged.
+    #[test]
+    fn a_described_element_is_cleared_by_the_page_doors_secret_rule() {
+        let described = |name: &str, attributes: &[&str]| serde_json::json!({ "node": { "nodeName": name, "attributes": attributes } });
+        for (name, attributes) in [
+            (
+                "INPUT",
+                &["id", "pw", "type", "password", "value", "hunter22"][..],
+            ),
+            ("INPUT", &["type", "PASSWORD"][..]),
+            (
+                "INPUT",
+                &["autocomplete", "one-time-code", "value", "481516"][..],
+            ),
+            ("SELECT", &["autocomplete", "section-pay CC-EXP-MONTH"][..]),
+            ("INPUT", &["autocomplete", "billing cc-number"][..]),
+        ] {
+            assert!(
+                !described_plain(&described(name, attributes)),
+                "{name} {attributes:?}"
+            );
+        }
+        for (name, attributes) in [
+            ("INPUT", &["id", "plain", "value", "one-time-code"][..]),
+            ("TEXTAREA", &["id", "note"][..]),
+            ("DIV", &["contenteditable", "", "type", "password"][..]),
+            ("INPUT", &["autocomplete", "email"][..]),
+        ] {
+            assert!(
+                described_plain(&described(name, attributes)),
+                "{name} {attributes:?}"
+            );
+        }
+        assert!(!described_plain(&serde_json::Value::Null));
+        assert!(!described_plain(&serde_json::json!({ "node": {} })));
+        // An element whose attributes did not come is not judged, so not
+        // cleared (review A1): its type and autocomplete are not known.
+        assert!(!described_plain(
+            &serde_json::json!({ "node": { "nodeName": "INPUT" } })
+        ));
+        assert!(!described_plain(
+            &serde_json::json!({ "node": { "nodeName": "INPUT", "attributes": null } })
+        ));
+        assert!(described_plain(
+            &serde_json::json!({ "node": { "nodeName": "TEXTAREA", "attributes": [] } })
+        ));
     }
 }

@@ -114,18 +114,16 @@ pub(crate) fn note_window_focus(app: &AppHandle, label: &str, focused: bool) {
         FocusAction::ScheduleLow { generation } => {
             let app = app.clone();
             let label = label.to_string();
-            let _ = std::thread::Builder::new()
-                .name("webview-memory-low".into())
-                .spawn(move || {
-                    std::thread::sleep(IDLE_LOW_GRACE);
-                    let due = gate()
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .take_due_low(&label, generation);
-                    if due {
-                        apply_target(&app, &label, true);
-                    }
-                });
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(IDLE_LOW_GRACE).await;
+                let due = gate()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take_due_low(&label, generation);
+                if due {
+                    apply_target(&app, &label, true);
+                }
+            });
         }
     }
 }

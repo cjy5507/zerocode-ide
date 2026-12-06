@@ -397,7 +397,7 @@ pub fn snapshot_sqlite(source: &Path, temp_dir: &Path) -> Result<PathBuf, String
         .ok_or_else(|| "데이터베이스 파일 이름이 없습니다".to_string())?;
     std::fs::create_dir_all(temp_dir).map_err(|error| error.to_string())?;
     let target = temp_dir.join(name);
-    for _ in 0..SNAPSHOT_ATTEMPTS {
+    for attempt in 0..SNAPSHOT_ATTEMPTS {
         let before = file_state(source);
         let before_wal = file_state(&wal_of(source));
         if before.is_none() {
@@ -408,15 +408,14 @@ pub fn snapshot_sqlite(source: &Path, temp_dir: &Path) -> Result<PathBuf, String
         }
         let _ = std::fs::remove_file(&target);
         let _ = std::fs::remove_file(wal_of(&target));
-        if std::fs::copy(source, &target).is_err() {
-            continue;
-        }
         let wal = wal_of(source);
-        if wal.is_file() && std::fs::copy(&wal, wal_of(&target)).is_err() {
-            continue;
-        }
-        if file_state(source) == before && file_state(&wal_of(source)) == before_wal {
+        let copied = std::fs::copy(source, &target).is_ok()
+            && (!wal.is_file() || std::fs::copy(&wal, wal_of(&target)).is_ok());
+        if copied && file_state(source) == before && file_state(&wal_of(source)) == before_wal {
             return Ok(target);
+        }
+        if attempt + 1 < SNAPSHOT_ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(15 * (attempt as u64 + 1)));
         }
     }
     Err(format!(
@@ -474,6 +473,7 @@ pub fn read_chromium_cookies(
         "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, \
          is_httponly, samesite, '' FROM cookies ORDER BY rowid"
     };
+    let decryptor = browser_cookies::CookieDecryptor::new(keys);
     let mut statement = db.prepare(select).map_err(|error| error.to_string())?;
     let mut out = CookieReadOutcome::default();
     let rows = statement
@@ -521,7 +521,7 @@ pub fn read_chromium_cookies(
         let value = if encrypted.is_empty() {
             plain_value
         } else {
-            match browser_cookies::decrypt_cookie_value(&encrypted, keys) {
+            match decryptor.decrypt(&encrypted) {
                 DecryptOutcome::Plain(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                 DecryptOutcome::AppBound => {
                     out.app_bound += 1;
@@ -773,13 +773,14 @@ pub fn obtain_keys(family: &str) -> Result<EncryptionKeys, String> {
     })
 }
 
-/// Windows: `Local State`의 DPAPI 봉인 키를 PowerShell로 푼다 — stdin으로
-/// 건네 주입을 막는 원본의 길 그대로 (`getWindowsEncryptionKey`,
-/// `:1053-1105`).
+/// Windows: `Local State`의 DPAPI 봉인 키를 Win32 `CryptUnprotectData`로
+/// 직접 푼다 (자식 프로세스 스폰 없음).
 #[cfg(target_os = "windows")]
 pub fn obtain_keys(family: &str) -> Result<EncryptionKeys, String> {
     use base64::Engine as _;
-    use std::io::Write as _;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptUnprotectData};
+
     let def = CHROMIUM_BROWSERS
         .iter()
         .find(|def| def.family == family)
@@ -800,39 +801,27 @@ pub fn obtain_keys(family: &str) -> Result<EncryptionKeys, String> {
     let Some(dpapi_payload) = sealed.strip_prefix(b"DPAPI") else {
         return Err("키가 DPAPI 봉인이 아닙니다".into());
     };
-    let script = concat!(
-        "try { Add-Type -AssemblyName System.Security.Cryptography.ProtectedData -ErrorAction Stop }",
-        "catch { try { Add-Type -AssemblyName System.Security -ErrorAction Stop } catch {} };",
-        "$in=[Convert]::FromBase64String([Console]::In.ReadLine());",
-        "$out=[System.Security.Cryptography.ProtectedData]::Unprotect($in,$null,",
-        "[System.Security.Cryptography.DataProtectionScope]::CurrentUser);",
-        "[Convert]::ToBase64String($out)",
-    );
-    let mut child = crate::proc::quiet_command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    let line = format!(
-        "{}\n",
-        base64::engine::general_purpose::STANDARD.encode(dpapi_payload)
-    );
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| "powershell stdin".to_string())?
-        .write_all(line.as_bytes())
-        .map_err(|error| error.to_string())?;
-    let output = child
-        .wait_with_output()
-        .map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        return Err("DPAPI 복호에 실패했습니다".into());
+    let in_len = u32::try_from(dpapi_payload.len())
+        .map_err(|_| "DPAPI 페이로드 길이가 초과했습니다".to_string())?;
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: in_len,
+        pbData: dpapi_payload.as_ptr().cast_mut(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `in_blob` points to live immutable slice `dpapi_payload` for the duration of the call,
+    // and `out_blob` receives a heap buffer allocated by DPAPI that we free with `LocalFree`.
+    unsafe { CryptUnprotectData(&in_blob, None, None, None, None, 0, &mut out_blob) }
+        .map_err(|_| "DPAPI 복호에 실패했습니다".to_string())?;
+    if out_blob.pbData.is_null() {
+        return Err("DPAPI 복호 결과가 비어 있습니다".to_string());
     }
-    let key_bytes = base64::engine::general_purpose::STANDARD
-        .decode(String::from_utf8_lossy(&output.stdout).trim())
-        .map_err(|error| error.to_string())?;
+    let key_bytes = unsafe {
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let copied = slice.to_vec();
+        std::ptr::write_bytes(out_blob.pbData, 0, out_blob.cbData as usize);
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData.cast())));
+        copied
+    };
     let key: [u8; 32] = key_bytes
         .try_into()
         .map_err(|_| "키 길이가 32바이트가 아닙니다".to_string())?;
@@ -855,7 +844,7 @@ pub fn save_staged_cookies(
     cookies: &[ValidatedCookie],
 ) -> Result<(), String> {
     let text = serde_json::to_vec(cookies).map_err(|error| error.to_string())?;
-    std::fs::write(staging_file(config_root, profile_id), text)
+    crate::durable_file::replace_bytes(&staging_file(config_root, profile_id), &text)
         .map_err(|error| error.to_string())?;
     // 스테이징을 새로 쓴 사실을 곁파일에 적는다 — 이미 도는 주입이 마무리할
     // 때 이 표가 달라졌으면 그 스테이징은 자기 것이 아니다(`StagingSlot`).

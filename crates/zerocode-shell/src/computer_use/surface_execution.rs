@@ -1147,6 +1147,7 @@ mod tests {
             url: "https://example.test/".into(),
             text: page.into(),
             dom: None,
+            truncated: false,
         }
     }
 

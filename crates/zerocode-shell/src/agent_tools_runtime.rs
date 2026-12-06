@@ -9418,7 +9418,49 @@ pub(super) fn door_refused(argv: &[String], error: &str) -> zerocode_hookd::Team
                 },
             })
         )),
+        None if answers_json(argv) => {
+            let (code, message) = page_failure_code(error)
+                .map(|code| (code, error))
+                .or_else(|| {
+                    error.split_once(": ").filter(|(prefix, _)| {
+                        !prefix.is_empty()
+                            && prefix.bytes().all(|byte| {
+                                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+                            })
+                    })
+                })
+                .unwrap_or(("browser_refused", error));
+            browser_refused(format!(
+                "{}\n",
+                json!({
+                    "ok": false,
+                    "error": {
+                        "code": code,
+                        "message": message,
+                    },
+                })
+            ))
+        }
         _ => browser_refused(format!("zerocode-browser: {error}\n")),
+    }
+}
+
+/// The code a `--json` refusal carries for the door's own words of a page
+/// that did not answer (t-158182): one that ran out of time or answered
+/// nothing readable is the protocol's `timeout`, one gone under the call
+/// `window_not_found` — what a walk reads as `look_timeout` and `no_window`,
+/// as it reads the same words on a plain line.
+fn page_failure_code(error: &str) -> Option<&'static str> {
+    use crate::cmd::browser::{
+        PAGE_ANSWER_UNREADABLE, PAGE_GONE, PAGE_SEND_FAILED, PAGE_TIMED_OUT,
+    };
+    use zerocode_core::computer_use_protocol::error_code;
+    if [PAGE_TIMED_OUT, PAGE_ANSWER_UNREADABLE].contains(&error) {
+        Some(error_code::TIMEOUT)
+    } else if [PAGE_GONE, PAGE_SEND_FAILED].contains(&error) {
+        Some(error_code::WINDOW_NOT_FOUND)
+    } else {
+        None
     }
 }
 
@@ -9464,9 +9506,14 @@ fn read_words(report: cmd::browser::BrowserReadReport) -> String {
         .dom
         .map(|dom| format!("\nDOM:\n{dom}\n"))
         .unwrap_or_default();
+    let cut = if report.truncated {
+        "(잘림: 본문이 더 깁니다 — 앞부분만 실었습니다)\n"
+    } else {
+        ""
+    };
     format!(
-        "제목: {}\n주소: {}\n\n{}\n{}",
-        report.title, report.url, report.text, detail
+        "제목: {}\n주소: {}\n\n{}\n{}{}",
+        report.title, report.url, report.text, cut, detail
     )
 }
 
@@ -10012,12 +10059,22 @@ async fn dispatch_browser_command(
                 Ok(read) => read,
                 Err(why) => return browser_refused(format!("zerocode-browser: {why}\n")),
             };
-            let answered =
+            let answered = if read.full {
+                cmd::browser::automate_read_with_cap(
+                    app,
+                    &state,
+                    &read.label,
+                    read.selector.as_deref(),
+                    cmd::browser::BROWSER_READ_FULL_CAP,
+                )
+                .await
+            } else {
                 cmd::browser::automate_read(app, &state, &read.label, read.selector.as_deref())
                     .await
-                    .inspect(|report| {
-                        computer_use::surface_execution::record_browser_read(&read.label, report);
-                    });
+            }
+            .inspect(|report| {
+                computer_use::surface_execution::record_browser_read(&read.label, report);
+            });
             match answered {
                 Ok(report) => {
                     // A page read whole is the raw inbox's input (t-43992):
@@ -10246,8 +10303,25 @@ async fn dispatch_browser_command(
         ("marks", _) => {
             let command = match zerocode_core::agent_browser::parse_marks(argv) {
                 Ok(command) => command,
-                Err(why) => return browser_refused(format!("zerocode-browser: {why}\n")),
+                Err(why) => return door_refused(argv, &why),
             };
+            if command.ax {
+                return match cmd::browser::automate_marks_ax(app, &state, &command.label).await {
+                    Ok(ax) if command.json => browser_said(format!(
+                        "{}\n",
+                        json!({
+                            "ok": true,
+                            "label": command.label,
+                            "axTree": ax.text,
+                            "nodeCount": ax.node_count,
+                            "truncated": ax.truncated,
+                            zerocode_core::untrusted::JSON_FLAG: true,
+                        })
+                    )),
+                    Ok(ax) => page_said(&command.label, ax.text),
+                    Err(why) => door_refused(argv, &why),
+                };
+            }
             match cmd::browser::automate_marks(app, &state, &command.label).await {
                 // The labels are the page's own words. The legend is fenced
                 // like `read`; the `--json` answer carries the fence's flag
@@ -10257,7 +10331,7 @@ async fn dispatch_browser_command(
                     browser_said(format!("{}\n", cmd::browser::marks_json(&marks)))
                 }
                 Ok(marks) => page_said(&command.label, cmd::browser::marks_lines(&marks)),
-                Err(why) => browser_refused(format!("zerocode-browser: {why}\n")),
+                Err(why) => door_refused(argv, &why),
             }
         }
         // `fields <label> [--json]` reads every field a page draws; `fill

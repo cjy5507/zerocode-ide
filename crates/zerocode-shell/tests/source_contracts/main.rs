@@ -9811,10 +9811,6 @@ mod tests {
             "fn browser_find(",
             "fn browser_find_clear(",
             "fn browser_zoom(",
-            "fn browser_console(",
-            "fn browser_network(",
-            "fn browser_scroll(",
-            "fn browser_diagnose(",
             "fn close_browser_pane(",
         ] {
             assert!(
@@ -11109,15 +11105,7 @@ mod tests {
         let module = include_str!("../../src/cmd/mod.rs");
         for (command, executor) in [
             ("browser_eval", "automate_eval"),
-            ("browser_read", "automate_read"),
-            ("browser_click", "automate_click"),
-            ("browser_type", "automate_type"),
-            ("browser_wait", "automate_wait"),
-            ("browser_console", "automate_console"),
-            ("browser_network", "automate_network"),
-            ("browser_scroll", "automate_scroll"),
             ("browser_find", "automate_find"),
-            ("browser_diagnose", "automate_diagnose"),
         ] {
             assert!(
                 shell.contains(&format!("\n            {command},")),
@@ -11133,6 +11121,19 @@ mod tests {
                     && tauri.contains(&format!("{executor}(&app, &state")),
                 "{command} bypasses main-webview auth or its shared executor:\n{tauri}"
             );
+        }
+        for executor in [
+            "automate_eval",
+            "automate_read",
+            "automate_click",
+            "automate_type",
+            "automate_wait",
+            "automate_console",
+            "automate_network",
+            "automate_scroll",
+            "automate_find",
+            "automate_diagnose",
+        ] {
             let execution = block_after(browser, &format!("async fn {executor}("));
             assert!(
                 execution.contains("browser_pane_of(app, state, label)?")
