@@ -91,3 +91,9 @@ harness = false
 [[bench]]
 name = "hand_in"
 harness = false
+
+# Phase 1 Bots Core performance and memory plateau harness: warm prompt-cache
+# compilation latency, lock table cycle leaks, and 20-routine sweep throughput.
+[[bench]]
+name = "bots_core"
+harness = false

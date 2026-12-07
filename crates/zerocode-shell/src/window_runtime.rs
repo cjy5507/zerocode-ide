@@ -1006,6 +1006,9 @@ pub(super) fn close_popout_with_main(app: &AppHandle) {
         if let Some(popout) = handle.get_webview_window(BOARD_POPOUT_LABEL) {
             let _ = popout.close();
         }
+        if let Some(bots) = handle.get_webview_window(crate::cmd::bots::BOTS_WINDOW_LABEL) {
+            let _ = bots.destroy();
+        }
     });
 }
 

@@ -1,0 +1,119 @@
+//! Pure domain model, persistent memory compiler, bounded peer-relay FSM, and
+//! routine scheduler for ZeroCode Bots.
+//!
+//! Nothing in `zerocode_core::bots` touches the filesystem, clocks, environment
+//! variables, or OS processes: every rule operates on plain values and explicit
+//! timestamps so every invariant is unit-tested deterministically.
+//!
+//! Wire & disk naming follows the crate-wide rule: **`snake_case` everywhere**.
+
+pub mod memory;
+pub mod model;
+pub mod relay;
+pub mod routine;
+
+pub use memory::{
+    CompiledTurnContext, MAX_MEMORY_BYTES, MAX_ROLE_BYTES, MemoryDocument, RoleDocument,
+    SECTION_DECISIONS, SECTION_FACTS, SECTION_OPEN_THREADS, TurnContextCursor,
+    compile_turn_context,
+};
+pub use model::{
+    BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotWireKind,
+    ChannelMessage, ChannelMessageKind, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN, MAX_BOTS,
+};
+pub use relay::{
+    DEFAULT_RESOURCE_LEASE_MS, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS, MAX_RESOURCE_LOCKS,
+    RelayDecision, RelayDenyReason, RelayGuardState, ResourceKey, ResourceLease, ResourceLockTable,
+    TurnHand, WINDING_DOWN_DIRECTIVE,
+};
+pub use routine::{
+    FATIGUE_FAILURE_LIMIT, MAX_ACTIVE_ROUTINES, MAX_ROUTINES_TOTAL, MIN_INTERVAL_MS, RoutineRecord,
+    RoutineScheduler, RoutineSpec, RoutineTickAction,
+};
+
+/// On-disk schema version for `bots/registry.json`.
+pub const SCHEMA_VERSION: u32 = 1;
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Domain errors for ZeroCode Bots pure logic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotsError {
+    InvalidBotId(String),
+    InvalidBotName(String),
+    InvalidBindingModel(String),
+    DuplicateBotId(String),
+    BotNotFound(String),
+    RegistryCapExceeded { max: usize },
+    UnsupportedSchemaVersion(u32),
+    RoleDocumentEmpty,
+    RoleDocumentTooLarge { actual: usize, max: usize },
+    HumanHandRequired,
+    ResourceConflict { holder_bot_id: String },
+    ResourceNotHeld,
+    ResourceLockCapExceeded { max: usize },
+    InvalidRoutineId(String),
+    DuplicateRoutineId(String),
+    RoutineNotFound(String),
+    RoutineIntervalTooShort { actual_ms: i64, min_ms: i64 },
+    ActiveRoutineCapExceeded { max: usize },
+    TotalRoutineCapExceeded { max: usize },
+}
+
+impl std::fmt::Display for BotsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidBotId(id) => write!(f, "invalid bot id `{id}`"),
+            Self::InvalidBotName(name) => write!(f, "invalid bot name `{name}`"),
+            Self::InvalidBindingModel(model) => write!(f, "invalid binding model `{model}`"),
+            Self::DuplicateBotId(id) => write!(f, "duplicate bot id `{id}`"),
+            Self::BotNotFound(id) => write!(f, "bot not found `{id}`"),
+            Self::RegistryCapExceeded { max } => {
+                write!(f, "bot registry capacity exceeded (max {max})")
+            }
+            Self::UnsupportedSchemaVersion(ver) => {
+                write!(f, "unsupported bots schema version `{ver}`")
+            }
+            Self::RoleDocumentEmpty => f.write_str("ROLE.md cannot be empty"),
+            Self::RoleDocumentTooLarge { actual, max } => {
+                write!(f, "ROLE.md size {actual} exceeds limit {max} bytes")
+            }
+            Self::HumanHandRequired => {
+                f.write_str("this action requires direct human input (TurnHand::Person)")
+            }
+            Self::ResourceConflict { holder_bot_id } => {
+                write!(f, "resource already leased by bot `{holder_bot_id}`")
+            }
+            Self::ResourceNotHeld => f.write_str("resource lease not held by caller"),
+            Self::ResourceLockCapExceeded { max } => {
+                write!(f, "resource lock table capacity exceeded (max {max})")
+            }
+            Self::InvalidRoutineId(id) => write!(f, "invalid routine id `{id}`"),
+            Self::DuplicateRoutineId(id) => write!(f, "duplicate routine id `{id}`"),
+            Self::RoutineNotFound(id) => write!(f, "routine not found `{id}`"),
+            Self::RoutineIntervalTooShort { actual_ms, min_ms } => {
+                write!(
+                    f,
+                    "routine interval {actual_ms}ms is below minimum {min_ms}ms"
+                )
+            }
+            Self::ActiveRoutineCapExceeded { max } => {
+                write!(f, "active routine capacity exceeded (max {max})")
+            }
+            Self::TotalRoutineCapExceeded { max } => {
+                write!(f, "total routine capacity exceeded (max {max})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BotsError {}
+
+/// Deterministic 64-bit FNV-1a hash (pinned algorithm, compiler-independent).
+#[must_use]
+pub(crate) fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(FNV_OFFSET_BASIS, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
+    })
+}

@@ -8544,4 +8544,8 @@ registerI18nCatalog("en", {
     "jev.stat.dayOpen": "{{sent}} / no limit",
     "jev.connection.failed": "No answer came back — {{why}}",
     "jev.connection.toFormat": "Change the judgment format",
+    "bots.navTitle": "Bots Workspace",
+    "bots.navLabel": "Bots",
+    "bots.windowTitle": "ZeroCode Bots",
+    "bots.openFailed": "Could not open Bots window.",
   });

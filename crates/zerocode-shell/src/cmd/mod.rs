@@ -8,6 +8,13 @@ pub(crate) mod api_routers;
 pub(crate) mod appearance;
 pub(crate) mod artifacts;
 pub(crate) mod board;
+pub(crate) mod bots;
+pub(crate) use bots::{
+    bots_bootstrap, bots_channel_page, bots_create, bots_delete, bots_peer_reply, bots_read_docs,
+    bots_resolve_approval, bots_routine_delete, bots_routine_resume, bots_routine_save,
+    bots_routine_toggle, bots_save_docs, bots_send_message, bots_take_control, bots_update,
+    focus_ide_window, open_bots_window,
+};
 pub(crate) mod build_buttons;
 pub(crate) mod build_order;
 pub(crate) mod console;

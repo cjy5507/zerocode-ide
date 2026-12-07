@@ -300,7 +300,7 @@ fn the_switch_that_takes_the_desk_guard_down_is_reached_by_the_persons_hand_alon
         "a browser pane is let onto the app's own scheme:\n{browsable}"
     );
     let capabilities = repository().join("crates/zerocode-shell/capabilities");
-    let granted: Vec<String> = std::fs::read_dir(&capabilities)
+    let mut granted: Vec<String> = std::fs::read_dir(&capabilities)
         .expect("the capabilities folder")
         .map(|entry| {
             entry
@@ -311,9 +311,10 @@ fn the_switch_that_takes_the_desk_guard_down_is_reached_by_the_persons_hand_alon
         })
         .filter(|name| name.ends_with(".json"))
         .collect();
+    granted.sort();
     assert_eq!(
         granted,
-        ["default.json"],
+        ["bots.json", "default.json"],
         "a second capability file may grant what this one withholds: read it here first"
     );
     let capability = file("crates/zerocode-shell/capabilities/default.json");
@@ -327,5 +328,12 @@ fn the_switch_that_takes_the_desk_guard_down_is_reached_by_the_persons_hand_alon
         capability.contains("\"webviews\": [\"main\", \"board-popout\"]")
             && !capability.contains("\"windows\":"),
         "the capability no longer names the window's own two documents"
+    );
+    let bots_cap = file("crates/zerocode-shell/capabilities/bots.json");
+    assert!(
+        !bots_cap.contains("\"remote\":")
+            && bots_cap.contains("\"webviews\": [\"bots\"]")
+            && !bots_cap.contains("\"windows\":"),
+        "bots.json must bind strictly to the `bots` webview with no remote or windows grants"
     );
 }

@@ -81,6 +81,8 @@ mod artifact_webkit;
 mod automation_runtime;
 mod awake;
 mod boot_timeline;
+mod bots_runtime;
+mod bots_store;
 mod browser_cookie_import;
 mod browser_cookies;
 mod browser_country_names;
@@ -296,8 +298,11 @@ use cmd::{
     antigravity_save_current_account, antigravity_usage, api_router_keys_kept, api_router_presets,
     api_router_providers, apply_antigravity_account_switch, apply_ghostty_import, apply_ui_zoom,
     archive_trust_standing, automation_born_worktrees, board_builds, board_columns, board_desk,
-    board_inbox, board_settle, board_snapshot, boot_after_restart, boot_report, browse_dir,
-    browse_places, browser_address_candidates, browser_address_fill, browser_bookmarks,
+    board_inbox, board_settle, board_snapshot, boot_after_restart, boot_report, bots_bootstrap,
+    bots_channel_page, bots_create, bots_delete, bots_peer_reply, bots_read_docs,
+    bots_resolve_approval, bots_routine_delete, bots_routine_resume, bots_routine_save,
+    bots_routine_toggle, bots_save_docs, bots_send_message, bots_take_control, bots_update,
+    browse_dir, browse_places, browser_address_candidates, browser_address_fill, browser_bookmarks,
     browser_devtools, browser_entry_fill, browser_eval, browser_find, browser_find_clear,
     browser_grab_arm, browser_grab_disarm, browser_grab_take, browser_history, browser_menu_take,
     browser_navigate, browser_place, browser_profiles, browser_reload, browser_snapshot,
@@ -325,25 +330,25 @@ use cmd::{
     developer_permission_statuses, discard_paths, dismiss_external_worktree_prompt,
     emulator_real_phone_said, enable_automation, end_all_terminal_sessions, end_terminal_session,
     file_diff, file_version, floating_workspace_seat, flow_delete, flow_list, flow_register,
-    flow_set, focus_lane, focus_main, fs_create, fs_duplicate, fs_move, fs_open_default, fs_redo,
-    fs_rename, fs_reveal, fs_trash, fs_undo, gate_lane, generate_branch_name,
-    generate_commit_message, generate_pull_request, get_browser_workspaces, git_history,
-    github_assignable_users, github_comment_work_item, github_disconnect, github_login_intent,
-    github_merge_pr, github_pr_file_diff, github_preset_query, github_review_states,
-    github_select_account, github_set_reviewers, github_set_work_item_open, github_status,
-    github_test_connection, github_web_login_cancel, github_web_login_start, github_web_urls,
-    github_work_item_detail, github_work_items, gitlab_comment_item, gitlab_inline_comment,
-    gitlab_item_detail, gitlab_job_trace, gitlab_merge_mr, gitlab_mr_review, gitlab_pipeline_jobs,
-    gitlab_project_members, gitlab_retry_job, gitlab_set_item_open, gitlab_set_mr_reviewers,
-    gitlab_status, gitlab_todos, gitlab_token_login, gitlab_update_mr, gitlab_work_items,
-    google_account, google_login_finish, google_login_start, google_logout, grok_usage,
-    harness_status, hooks_report, hosted_review_eligibility, idle_sleep_policy, image_diff,
-    import_browser_cookies, import_cookie_file, import_external_worktrees, install_bundled_skill,
-    install_hooks, jev_day, jev_review, jev_review_outcome, jev_summary, judge_worker_room,
-    judgment_models, key_input, kimi_usage, lane_fold, lane_lines, lane_scroll, launch_agent_tab,
-    launch_plan_for_action, launch_recipes, leave_cancel, leave_hold, leave_now, leave_when_idle,
-    ledger_agents, library_look, library_mcp_on_first_call, library_paste_add, library_paste_read,
-    library_pause, library_report, library_server_agent, library_server_check,
+    flow_set, focus_ide_window, focus_lane, focus_main, fs_create, fs_duplicate, fs_move,
+    fs_open_default, fs_redo, fs_rename, fs_reveal, fs_trash, fs_undo, gate_lane,
+    generate_branch_name, generate_commit_message, generate_pull_request, get_browser_workspaces,
+    git_history, github_assignable_users, github_comment_work_item, github_disconnect,
+    github_login_intent, github_merge_pr, github_pr_file_diff, github_preset_query,
+    github_review_states, github_select_account, github_set_reviewers, github_set_work_item_open,
+    github_status, github_test_connection, github_web_login_cancel, github_web_login_start,
+    github_web_urls, github_work_item_detail, github_work_items, gitlab_comment_item,
+    gitlab_inline_comment, gitlab_item_detail, gitlab_job_trace, gitlab_merge_mr, gitlab_mr_review,
+    gitlab_pipeline_jobs, gitlab_project_members, gitlab_retry_job, gitlab_set_item_open,
+    gitlab_set_mr_reviewers, gitlab_status, gitlab_todos, gitlab_token_login, gitlab_update_mr,
+    gitlab_work_items, google_account, google_login_finish, google_login_start, google_logout,
+    grok_usage, harness_status, hooks_report, hosted_review_eligibility, idle_sleep_policy,
+    image_diff, import_browser_cookies, import_cookie_file, import_external_worktrees,
+    install_bundled_skill, install_hooks, jev_day, jev_review, jev_review_outcome, jev_summary,
+    judge_worker_room, judgment_models, key_input, kimi_usage, lane_fold, lane_lines, lane_scroll,
+    launch_agent_tab, launch_plan_for_action, launch_recipes, leave_cancel, leave_hold, leave_now,
+    leave_when_idle, ledger_agents, library_look, library_mcp_on_first_call, library_paste_add,
+    library_paste_read, library_pause, library_report, library_server_agent, library_server_check,
     library_server_choose, library_server_login, library_server_remove, library_server_save,
     library_server_share, library_server_switch, library_skill_align, library_skill_choose,
     library_skill_create, library_skill_import, library_skill_list, library_skill_remove,
@@ -359,30 +364,31 @@ use cmd::{
     managed_judgment_status, managed_judgment_stop, managed_judgment_switch_model,
     mark_default_tabs_applied, mark_first_run_seen, mark_onboarding, merge_and_remove_worktree,
     mirror_ready, model_connections, mouse_input, note_webview_error, note_worker_room_change,
-    note_worker_room_seen, notification_probe, open_board_popout, open_browser_pane,
-    open_commit_remote, open_computer_use_permission, open_developer_permission_settings,
-    open_download, open_lane, open_mirror_term, open_path_in_application, open_project,
-    open_remote_workspace_terminal, open_ssh_terminal, open_term_tab, open_term_tab_in,
-    open_terminal, open_url, open_workspace_in_application, opencode_usage, opencode_usage_stats,
-    orchestration_accuracy, orchestration_report, pane_activities, pane_agents, pane_effort,
-    pane_effort_press, pane_image, pane_layouts, pane_log, pane_sessions, pane_subagents,
-    paste_input, patch_browser_link_routing, patch_browser_user_agents, patch_editing_prefs,
-    patch_floating_workspace, patch_left_sidebar_appearance, patch_open_in_applications,
-    patch_terminal_prefs, patch_update_prefs, patch_workspace_board_items,
-    patch_workspace_board_status, patch_workspace_creation_prefs, path_kinds, paths_exist,
-    plan_project_folder, plan_worktree, pr_check_details, pr_checks, preflight_judgment_provider,
-    preview_ghostty_import, preview_warp_terminal_themes, probe_remote_workspace, probe_ssh_host,
-    process_memory, project_catalog, project_kind, project_scripts, pull_request_seed,
-    quota_wall_handover, quota_wall_retry, read_image_file, read_primary_selection, read_text_file,
-    recall_folder_panel, record_archive_trust, record_repo_trust, refresh_summon_lineup,
-    release_status, release_untitled_markdown, relogin_claude_account, relogin_codex_account,
-    relogin_codex_login, remember_judgment_applied, remember_model_connection_check,
-    remember_model_judgment_check, remembered_model_connection_checks, remote_servers,
-    remote_workspaces, remove_antigravity_account, remove_api_router, remove_claude_account,
-    remove_codex_account, remove_project, remove_remote_server, remove_remote_workspace,
-    remove_ssh_host, remove_type_value_key, remove_typesafe_key, remove_worktree, render_mermaid,
-    reopen_onboarding, reorder_projects, repo_trust_standing, report_terminal_colors,
-    request_developer_permission, reset_agent_launch, reset_computer_use_permissions, resize_lane,
+    note_worker_room_seen, notification_probe, open_board_popout, open_bots_window,
+    open_browser_pane, open_commit_remote, open_computer_use_permission,
+    open_developer_permission_settings, open_download, open_lane, open_mirror_term,
+    open_path_in_application, open_project, open_remote_workspace_terminal, open_ssh_terminal,
+    open_term_tab, open_term_tab_in, open_terminal, open_url, open_workspace_in_application,
+    opencode_usage, opencode_usage_stats, orchestration_accuracy, orchestration_report,
+    pane_activities, pane_agents, pane_effort, pane_effort_press, pane_image, pane_layouts,
+    pane_log, pane_sessions, pane_subagents, paste_input, patch_browser_link_routing,
+    patch_browser_user_agents, patch_editing_prefs, patch_floating_workspace,
+    patch_left_sidebar_appearance, patch_open_in_applications, patch_terminal_prefs,
+    patch_update_prefs, patch_workspace_board_items, patch_workspace_board_status,
+    patch_workspace_creation_prefs, path_kinds, paths_exist, plan_project_folder, plan_worktree,
+    pr_check_details, pr_checks, preflight_judgment_provider, preview_ghostty_import,
+    preview_warp_terminal_themes, probe_remote_workspace, probe_ssh_host, process_memory,
+    project_catalog, project_kind, project_scripts, pull_request_seed, quota_wall_handover,
+    quota_wall_retry, read_image_file, read_primary_selection, read_text_file, recall_folder_panel,
+    record_archive_trust, record_repo_trust, refresh_summon_lineup, release_status,
+    release_untitled_markdown, relogin_claude_account, relogin_codex_account, relogin_codex_login,
+    remember_judgment_applied, remember_model_connection_check, remember_model_judgment_check,
+    remembered_model_connection_checks, remote_servers, remote_workspaces,
+    remove_antigravity_account, remove_api_router, remove_claude_account, remove_codex_account,
+    remove_project, remove_remote_server, remove_remote_workspace, remove_ssh_host,
+    remove_type_value_key, remove_typesafe_key, remove_worktree, render_mermaid, reopen_onboarding,
+    reorder_projects, repo_trust_standing, report_terminal_colors, request_developer_permission,
+    reset_agent_launch, reset_computer_use_permissions, resize_lane,
     resolve_claude_account_identity, resolve_mr_base, resolve_pr_base, resource_snapshot,
     respond_permission, resume_line, resume_session, resume_vault_session, reveal_board_agent,
     reveal_run_evidence, reveal_vault_session, run_automation, save_agent_launch,
@@ -1407,6 +1413,7 @@ struct ShellRuntime {
     /// tokens stay behind this native-credential boundary.
     remote_servers: remote_servers::RemoteServerService,
     icon_cache: Arc<icon::IconCache>,
+    bots: bots_runtime::BotsRuntime,
 }
 
 /// The checkout the file surfaces are showing, and the repository that owns it.
@@ -1517,6 +1524,10 @@ impl ShellRuntime {
 
     fn icon_cache(&self) -> &Arc<icon::IconCache> {
         &self.icon_cache
+    }
+
+    fn bots(&self) -> &bots_runtime::BotsRuntime {
+        &self.bots
     }
 
     fn watched_terms(&self) -> &zerocode_pty::WatchedTerms {
@@ -1958,6 +1969,7 @@ trait ShellStateExt {
     fn ssh_hosts(&self) -> &ssh_hosts::SshHostService;
     fn remote_servers(&self) -> &remote_servers::RemoteServerService;
     fn icon_cache(&self) -> &Arc<icon::IconCache>;
+    fn bots(&self) -> &bots_runtime::BotsRuntime;
     fn watched_terms(&self) -> &zerocode_pty::WatchedTerms;
     fn catalog_owners(&self) -> MutexGuard<'_, HashMap<String, (Orchestrator, Worktree)>>;
     fn previewed_terms(&self) -> MutexGuard<'_, HashMap<String, HashSet<TermId>>>;
@@ -2090,6 +2102,10 @@ impl ShellStateExt for AppState {
 
     fn icon_cache(&self) -> &Arc<icon::IconCache> {
         self.shell_runtime().icon_cache()
+    }
+
+    fn bots(&self) -> &bots_runtime::BotsRuntime {
+        self.shell_runtime().bots()
     }
 
     fn watched_terms(&self) -> &zerocode_pty::WatchedTerms {
@@ -2622,6 +2638,7 @@ fn build_app_state(paths: app_paths::AppPaths, root: PathBuf) -> AppState {
         ssh_link_epochs: Mutex::new(HashMap::new()),
         remote_servers,
         icon_cache: Arc::new(icon::IconCache::default()),
+        bots: bots_runtime::BotsRuntime::default(),
     };
     let state = AppState::new(local_data_root, settings, jira, linear);
     state.install_shell_extension(runtime);
@@ -3351,6 +3368,23 @@ fn main() -> ExitCode {
             wire_stop,
             set_dock_badge,
             open_board_popout,
+            open_bots_window,
+            focus_ide_window,
+            bots_bootstrap,
+            bots_create,
+            bots_update,
+            bots_delete,
+            bots_read_docs,
+            bots_save_docs,
+            bots_channel_page,
+            bots_send_message,
+            bots_peer_reply,
+            bots_resolve_approval,
+            bots_take_control,
+            bots_routine_save,
+            bots_routine_resume,
+            bots_routine_toggle,
+            bots_routine_delete,
             ack_board_agent,
             reveal_board_agent,
             set_watched_terms,
@@ -3878,6 +3912,7 @@ fn main() -> ExitCode {
             )), handle.clone());
             artifact_runtime::note_retention_days(retention_days);
             automation_runtime::adopt_stored_evidence(&local_data_root);
+            cmd::bots::spawn_bots_routine_loop(handle.clone());
             // 판의 첫 1초 (t-5645): the device somebody opened last is woken
             // now, before a pane asks for it, and the watch that shuts an
             // unwatched device down starts. Both spawn their own threads —

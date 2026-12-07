@@ -28,6 +28,7 @@ pub mod ask;
 pub mod atomic_file;
 pub mod automation;
 pub mod board;
+pub mod bots;
 pub mod branching;
 pub mod browser_form;
 pub mod build_failures;

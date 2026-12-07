@@ -1,0 +1,471 @@
+//! Bounded bot-to-bot peer relay state machine and auto-expiring exclusive
+//! resource lock table.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::BotsError;
+
+/// Maximum consecutive peer-bot replies allowed per direct human prompt.
+pub const MAX_PEER_REPLIES: u8 = 2;
+/// Maximum Unicode scalar characters permitted in a single peer relay message.
+pub const MAX_PEER_REPLY_CHARS: usize = 2_000;
+/// Default exclusive resource lease TTL (`120s`) so a crashed bot cannot wedge a resource.
+pub const DEFAULT_RESOURCE_LEASE_MS: i64 = 120_000;
+/// Maximum simultaneously held locks in [`ResourceLockTable`].
+pub const MAX_RESOURCE_LOCKS: usize = 64;
+/// Directive injected on the final (`is_winding_down = true`) peer reply turn.
+pub const WINDING_DOWN_DIRECTIVE: &str =
+    "Final peer reply in this chain. Be concise and conclude. Do not thank.";
+
+/// Actor class initiating or renewing a conversation turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnHand {
+    Person,
+    Bot,
+    Routine,
+}
+
+/// Reason a peer-to-peer bot reply was rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayDenyReason {
+    BudgetExhausted,
+    DeadlineExpired,
+    SelfReply,
+    MessageTooLong,
+    NonBotSpeaker,
+    ChainNotStarted,
+}
+
+/// Result of asking [`RelayGuardState`] whether a bot may speak next in a peer chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayDecision {
+    Allow {
+        reply_index: u8,
+        is_winding_down: bool,
+        deadline_ms: i64,
+        system_hint: Option<&'static str>,
+    },
+    Deny(RelayDenyReason),
+}
+
+/// Tracks the per-human-turn peer relay budget so bots cannot bounce infinitely.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayGuardState {
+    pub generation: u64,
+    pub replies_used: u8,
+    pub deadline_ms: Option<i64>,
+    pub last_speaker_bot_id: Option<String>,
+}
+
+impl RelayGuardState {
+    /// Resets the relay chain budget. Only [`TurnHand::Person`] is accepted so bots
+    /// and routines can never self-renew their own peer conversation allowance.
+    ///
+    /// # Errors
+    /// Returns [`BotsError::HumanHandRequired`] when `hand != TurnHand::Person`.
+    pub fn renew_by_person(
+        &mut self,
+        hand: TurnHand,
+        now_ms: i64,
+        chain_budget_ms: i64,
+    ) -> Result<u64, BotsError> {
+        if hand != TurnHand::Person {
+            return Err(BotsError::HumanHandRequired);
+        }
+        self.generation = self.generation.saturating_add(1);
+        self.replies_used = 0;
+        self.deadline_ms = Some(now_ms.saturating_add(chain_budget_ms.max(0)));
+        self.last_speaker_bot_id = None;
+        Ok(self.generation)
+    }
+
+    /// Evaluates whether `speaker_bot_id` may reply next without consuming relay budget.
+    #[must_use]
+    pub fn peek_peer_reply(
+        &self,
+        speaker_bot_id: &str,
+        hand: TurnHand,
+        text: &str,
+        now_ms: i64,
+    ) -> RelayDecision {
+        if hand != TurnHand::Bot {
+            return RelayDecision::Deny(RelayDenyReason::NonBotSpeaker);
+        }
+        let Some(deadline_ms) = self.deadline_ms else {
+            return RelayDecision::Deny(RelayDenyReason::ChainNotStarted);
+        };
+        if now_ms >= deadline_ms {
+            return RelayDecision::Deny(RelayDenyReason::DeadlineExpired);
+        }
+        if self
+            .last_speaker_bot_id
+            .as_deref()
+            .is_some_and(|prev| prev == speaker_bot_id)
+        {
+            return RelayDecision::Deny(RelayDenyReason::SelfReply);
+        }
+        if text.chars().count() > MAX_PEER_REPLY_CHARS {
+            return RelayDecision::Deny(RelayDenyReason::MessageTooLong);
+        }
+        if self.replies_used >= MAX_PEER_REPLIES {
+            return RelayDecision::Deny(RelayDenyReason::BudgetExhausted);
+        }
+
+        let next = self.replies_used.saturating_add(1);
+        let is_winding_down = next == MAX_PEER_REPLIES;
+
+        RelayDecision::Allow {
+            reply_index: next,
+            is_winding_down,
+            deadline_ms,
+            system_hint: is_winding_down.then_some(WINDING_DOWN_DIRECTIVE),
+        }
+    }
+
+    /// Evaluates and records a bot peer-reply turn if all safety guards hold.
+    pub fn request_peer_reply(
+        &mut self,
+        speaker_bot_id: &str,
+        hand: TurnHand,
+        text: &str,
+        now_ms: i64,
+    ) -> RelayDecision {
+        let decision = self.peek_peer_reply(speaker_bot_id, hand, text, now_ms);
+        if let RelayDecision::Allow { reply_index, .. } = decision {
+            self.replies_used = reply_index;
+            self.last_speaker_bot_id = Some(speaker_bot_id.to_string());
+        }
+        decision
+    }
+}
+
+/// Exclusive resource key preventing concurrent browser/workspace mutations across bots.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceKey {
+    BrowserProfile(String),
+    WorkspacePath(String),
+}
+
+/// Active lease record inside [`ResourceLockTable`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceLease {
+    pub holder_bot_id: String,
+    pub acquired_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+/// Bounded lease table automatically evicting expired leases before acquisition checks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResourceLockTable {
+    locks: BTreeMap<ResourceKey, ResourceLease>,
+}
+
+impl ResourceLockTable {
+    /// Removes all leases whose `expires_at_ms <= now_ms` and returns the count removed.
+    pub fn evict_expired(&mut self, now_ms: i64) -> usize {
+        let before = self.locks.len();
+        self.locks.retain(|_, lease| lease.expires_at_ms > now_ms);
+        before.saturating_sub(self.locks.len())
+    }
+
+    /// Current number of un-evicted leases (call `evict_expired` or check `holder` for freshness).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.locks.len()
+    }
+
+    /// Returns `true` when no leases remain in the table.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.locks.is_empty()
+    }
+
+    /// Returns the active holder bot ID if the resource has an unexpired lease at `now_ms`.
+    #[must_use]
+    pub fn holder(&self, key: &ResourceKey, now_ms: i64) -> Option<&str> {
+        self.locks
+            .get(key)
+            .filter(|lease| lease.expires_at_ms > now_ms)
+            .map(|lease| lease.holder_bot_id.as_str())
+    }
+
+    /// Acquires (or re-entrantly extends for the same `holder_bot_id`) an exclusive lease.
+    ///
+    /// # Errors
+    /// Returns [`BotsError::ResourceConflict`] if another bot holds an active lease, or
+    /// [`BotsError::ResourceLockCapExceeded`] if the table is already at capacity.
+    pub fn acquire(
+        &mut self,
+        key: ResourceKey,
+        holder_bot_id: &str,
+        now_ms: i64,
+        lease_ms: i64,
+    ) -> Result<ResourceLease, BotsError> {
+        self.evict_expired(now_ms);
+        let ttl = if lease_ms > 0 {
+            lease_ms
+        } else {
+            DEFAULT_RESOURCE_LEASE_MS
+        };
+        let expires_at_ms = now_ms.saturating_add(ttl);
+
+        if let Some(existing) = self.locks.get_mut(&key) {
+            if existing.holder_bot_id != holder_bot_id {
+                return Err(BotsError::ResourceConflict {
+                    holder_bot_id: existing.holder_bot_id.clone(),
+                });
+            }
+            existing.expires_at_ms = expires_at_ms;
+            return Ok(existing.clone());
+        }
+
+        if self.locks.len() >= MAX_RESOURCE_LOCKS {
+            return Err(BotsError::ResourceLockCapExceeded {
+                max: MAX_RESOURCE_LOCKS,
+            });
+        }
+
+        let lease = ResourceLease {
+            holder_bot_id: holder_bot_id.to_string(),
+            acquired_at_ms: now_ms,
+            expires_at_ms,
+        };
+        self.locks.insert(key, lease.clone());
+        Ok(lease)
+    }
+
+    /// Renews an existing unexpired lease held by `holder_bot_id`.
+    ///
+    /// # Errors
+    /// Returns [`BotsError::ResourceNotHeld`] or [`BotsError::ResourceConflict`].
+    pub fn renew(
+        &mut self,
+        key: &ResourceKey,
+        holder_bot_id: &str,
+        now_ms: i64,
+        lease_ms: i64,
+    ) -> Result<ResourceLease, BotsError> {
+        self.evict_expired(now_ms);
+        let Some(existing) = self.locks.get_mut(key) else {
+            return Err(BotsError::ResourceNotHeld);
+        };
+        if existing.holder_bot_id != holder_bot_id {
+            return Err(BotsError::ResourceConflict {
+                holder_bot_id: existing.holder_bot_id.clone(),
+            });
+        }
+        let ttl = if lease_ms > 0 {
+            lease_ms
+        } else {
+            DEFAULT_RESOURCE_LEASE_MS
+        };
+        existing.expires_at_ms = now_ms.saturating_add(ttl);
+        Ok(existing.clone())
+    }
+
+    /// Releases an existing lease held by `holder_bot_id`.
+    ///
+    /// # Errors
+    /// Returns [`BotsError::ResourceNotHeld`] or [`BotsError::ResourceConflict`].
+    pub fn release(&mut self, key: &ResourceKey, holder_bot_id: &str) -> Result<(), BotsError> {
+        let Some(existing) = self.locks.get(key) else {
+            return Err(BotsError::ResourceNotHeld);
+        };
+        if existing.holder_bot_id != holder_bot_id {
+            return Err(BotsError::ResourceConflict {
+                holder_bot_id: existing.holder_bot_id.clone(),
+            });
+        }
+        self.locks.remove(key);
+        Ok(())
+    }
+
+    /// Immediately frees every lease currently held by `holder_bot_id` (e.g., when a bot
+    /// turn crashes or finishes) without waiting for lease expiry, returning the count freed.
+    pub fn release_all_for_bot(&mut self, holder_bot_id: &str) -> usize {
+        let before = self.locks.len();
+        self.locks
+            .retain(|_, lease| lease.holder_bot_id != holder_bot_id);
+        before.saturating_sub(self.locks.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_person_may_renew_relay_budget() {
+        let mut guard = RelayGuardState::default();
+        assert_eq!(
+            guard.renew_by_person(TurnHand::Bot, 1_000, 60_000),
+            Err(BotsError::HumanHandRequired)
+        );
+        assert_eq!(
+            guard.renew_by_person(TurnHand::Routine, 1_000, 60_000),
+            Err(BotsError::HumanHandRequired)
+        );
+        assert_eq!(guard.generation, 0);
+        assert_eq!(guard.deadline_ms, None);
+
+        assert_eq!(
+            guard.renew_by_person(TurnHand::Person, 1_000, 60_000),
+            Ok(1)
+        );
+        assert_eq!(guard.deadline_ms, Some(61_000));
+    }
+
+    #[test]
+    fn peer_relay_enforces_limit_winding_down_self_reply_deadline_and_chars() {
+        let mut guard = RelayGuardState::default();
+        assert_eq!(
+            guard.request_peer_reply("bot-a", TurnHand::Bot, "hi", 1_000),
+            RelayDecision::Deny(RelayDenyReason::ChainNotStarted)
+        );
+
+        guard
+            .renew_by_person(TurnHand::Person, 1_000, 30_000)
+            .expect("person renew");
+
+        // Non-bot speakers cannot use peer relay.
+        assert_eq!(
+            guard.request_peer_reply("bot-a", TurnHand::Person, "hi", 2_000),
+            RelayDecision::Deny(RelayDenyReason::NonBotSpeaker)
+        );
+
+        // Oversized Korean char message (> 2000 chars) rejected.
+        let too_long = "가".repeat(MAX_PEER_REPLY_CHARS + 1);
+        assert_eq!(
+            guard.request_peer_reply("bot-a", TurnHand::Bot, &too_long, 2_000),
+            RelayDecision::Deny(RelayDenyReason::MessageTooLong)
+        );
+
+        // Reply #1 allowed, not winding down yet.
+        assert_eq!(
+            guard.request_peer_reply("bot-a", TurnHand::Bot, "Checked the spec.", 2_000),
+            RelayDecision::Allow {
+                reply_index: 1,
+                is_winding_down: false,
+                deadline_ms: 31_000,
+                system_hint: None,
+            }
+        );
+
+        // Same bot back-to-back denied.
+        assert_eq!(
+            guard.request_peer_reply("bot-a", TurnHand::Bot, "Following up myself.", 2_500),
+            RelayDecision::Deny(RelayDenyReason::SelfReply)
+        );
+
+        // Reply #2 triggers winding-down directive.
+        assert_eq!(
+            guard.request_peer_reply("bot-b", TurnHand::Bot, "Verified bench numbers.", 3_000),
+            RelayDecision::Allow {
+                reply_index: 2,
+                is_winding_down: true,
+                deadline_ms: 31_000,
+                system_hint: Some(WINDING_DOWN_DIRECTIVE),
+            }
+        );
+
+        // Reply #3 denied (budget exhausted).
+        assert_eq!(
+            guard.request_peer_reply("bot-a", TurnHand::Bot, "One more!", 4_000),
+            RelayDecision::Deny(RelayDenyReason::BudgetExhausted)
+        );
+
+        // Renew and check deadline expiry.
+        guard
+            .renew_by_person(TurnHand::Person, 10_000, 5_000)
+            .expect("renew");
+        assert_eq!(
+            guard.peek_peer_reply("bot-a", TurnHand::Bot, "Speculatively check", 11_000),
+            RelayDecision::Allow {
+                reply_index: 1,
+                is_winding_down: false,
+                deadline_ms: 15_000,
+                system_hint: None,
+            }
+        );
+        // Peeking never consumes budget or records last_speaker_bot_id.
+        assert_eq!(guard.replies_used, 0);
+        assert_eq!(guard.last_speaker_bot_id, None);
+        assert_eq!(
+            guard.request_peer_reply("bot-a", TurnHand::Bot, "Late reply", 15_000),
+            RelayDecision::Deny(RelayDenyReason::DeadlineExpired)
+        );
+    }
+
+    #[test]
+    fn resource_lock_table_conflicts_releases_expires_and_caps() {
+        let mut table = ResourceLockTable::default();
+        let browser = ResourceKey::BrowserProfile("default".to_string());
+
+        table
+            .acquire(browser.clone(), "bot-a", 1_000, 5_000)
+            .expect("bot-a acquires");
+        assert_eq!(table.holder(&browser, 2_000), Some("bot-a"));
+
+        assert_eq!(
+            table.acquire(browser.clone(), "bot-b", 2_000, 5_000),
+            Err(BotsError::ResourceConflict {
+                holder_bot_id: "bot-a".to_string(),
+            })
+        );
+
+        // Simulate bot-a crash: after expires_at_ms (6_000), bot-b cleanly recovers the lock.
+        table
+            .acquire(browser.clone(), "bot-b", 6_000, 5_000)
+            .expect("bot-b acquires after lease expiry");
+        assert_eq!(table.holder(&browser, 7_000), Some("bot-b"));
+
+        table.release(&browser, "bot-b").expect("release ok");
+        assert_eq!(table.holder(&browser, 7_000), None);
+
+        // Cap enforcement.
+        for idx in 0..MAX_RESOURCE_LOCKS {
+            table
+                .acquire(
+                    ResourceKey::WorkspacePath(format!("/Users/dev/repo-{idx}")),
+                    "bot-a",
+                    10_000,
+                    60_000,
+                )
+                .expect("within lock cap");
+        }
+        assert_eq!(
+            table.acquire(
+                ResourceKey::WorkspacePath("/Users/dev/overflow".to_string()),
+                "bot-a",
+                10_000,
+                60_000,
+            ),
+            Err(BotsError::ResourceLockCapExceeded {
+                max: MAX_RESOURCE_LOCKS,
+            })
+        );
+
+        // Releasing all locks for bot-a keeps bot-other's locks intact.
+        let mut multi = ResourceLockTable::default();
+        let k1 = ResourceKey::BrowserProfile("p1".to_string());
+        let k2 = ResourceKey::WorkspacePath("/Users/dev/w1".to_string());
+        let k3 = ResourceKey::BrowserProfile("p2".to_string());
+        multi
+            .acquire(k1.clone(), "bot-a", 1_000, 60_000)
+            .expect("k1");
+        multi
+            .acquire(k2.clone(), "bot-a", 1_000, 60_000)
+            .expect("k2");
+        multi
+            .acquire(k3.clone(), "bot-other", 1_000, 60_000)
+            .expect("k3");
+        assert_eq!(multi.release_all_for_bot("bot-a"), 2);
+        assert_eq!(multi.len(), 1);
+        assert_eq!(multi.holder(&k3, 1_500), Some("bot-other"));
+    }
+}

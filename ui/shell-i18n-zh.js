@@ -8543,4 +8543,8 @@ registerI18nCatalog("zh", {
     "jev.stat.dayOpen": "{{sent}} / 无上限",
     "jev.connection.failed": "没有收到回答 — {{why}}",
     "jev.connection.toFormat": "更改判断响应格式",
+    "bots.navTitle": "机器人工作区",
+    "bots.navLabel": "机器人",
+    "bots.windowTitle": "ZeroCode 机器人",
+    "bots.openFailed": "无法打开机器人窗口。",
   });

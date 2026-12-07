@@ -8544,4 +8544,8 @@ registerI18nCatalog("ja", {
     "jev.stat.dayOpen": "{{sent}} / 上限なし",
     "jev.connection.failed": "回答を受け取れませんでした — {{why}}",
     "jev.connection.toFormat": "判断の応答形式を変更",
+    "bots.navTitle": "ボットワークスペース",
+    "bots.navLabel": "ボット",
+    "bots.windowTitle": "ZeroCode ボット",
+    "bots.openFailed": "ボットウィンドウを開けませんでした。",
   });
