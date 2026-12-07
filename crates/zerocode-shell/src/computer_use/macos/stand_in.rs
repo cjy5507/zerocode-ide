@@ -39,6 +39,7 @@ const CHORD: &str = zerocode_core::computer_use::STOP_REASON_HOTKEY;
 pub(crate) struct Shape {
     pub(crate) protocol: u64,
     pub(crate) budget: Value,
+    pub(crate) granted_at_start: Option<(bool, bool)>,
 }
 
 impl Shape {
@@ -47,6 +48,7 @@ impl Shape {
         Self {
             protocol: COMPUTER_USE_PROTOCOL_VERSION,
             budget: Value::Object(guard_table()),
+            granted_at_start: None,
         }
     }
 }
@@ -445,12 +447,21 @@ fn serve(stream: &UnixStream, shared: &Shared) {
 /// The helper's answer to one authenticated request.
 fn answer(method: &str, params: &Value, shared: &Shared) -> Result<Value, String> {
     match method {
-        "handshake" => Ok(json!({
-            "platform": "darwin",
-            "provider": "zerocode-computer-use-macos",
-            "protocolVersion": shared.shape.protocol,
-            "supports": { "desktop": { "guard": { "budget": shared.shape.budget } } },
-        })),
+        "handshake" => {
+            let mut reply = json!({
+                "platform": "darwin",
+                "provider": "zerocode-computer-use-macos",
+                "protocolVersion": shared.shape.protocol,
+                "supports": { "desktop": { "guard": { "budget": shared.shape.budget } } },
+            });
+            if let Some((accessibility, screenshots)) = shared.shape.granted_at_start {
+                reply["grantedAtStart"] = json!({
+                    "accessibility": accessibility,
+                    "screenshots": screenshots,
+                });
+            }
+            Ok(reply)
+        }
         "status" => Ok(shared.stop().status()),
         "stopWatch" => {
             let wait = params
@@ -976,106 +987,139 @@ mod tests {
             super::super::rows_moved(&mut read, &granted),
             "granted again is a row that moved"
         );
-        assert!(!super::super::rows_moved(&mut read, &granted),);
+        assert!(!super::super::rows_moved(&mut read, &granted));
     }
 
     #[test]
-    fn initial_row_seed_records_definitive_tcc_rows_and_preserves_change_detection() {
-        use super::super::tcc::RowRead;
-        use zerocode_core::computer_use::{ComputerPermissionStatus, ComputerPermissionUnreadable};
-
-        assert_eq!(
-            super::super::definitive_status_from_tcc(RowRead::Allows {
-                pin: None,
-                satisfied: true,
-            }),
-            Some(ComputerPermissionStatus::Granted)
-        );
-        assert_eq!(
-            super::super::definitive_status_from_tcc(RowRead::Allows {
-                pin: None,
-                satisfied: false,
-            }),
-            Some(ComputerPermissionStatus::NotGranted)
-        );
-        assert_eq!(
-            super::super::definitive_status_from_tcc(RowRead::Refused),
-            Some(ComputerPermissionStatus::NotGranted)
-        );
-        assert_eq!(
-            super::super::definitive_status_from_tcc(RowRead::Unreadable(
-                ComputerPermissionUnreadable::NoFullDiskAccess,
-            )),
-            None
-        );
+    fn rows_memory_distinguishes_cold_reset_pending_and_known_states() {
+        use super::super::{RowsMemory, parse_handshake_granted_at_start};
+        use zerocode_core::computer_use::{ComputerPermissionId, ComputerPermissionStatus};
 
         let granted = rows_with_screenshots(ComputerPermissionStatus::Granted);
         let denied = rows_with_screenshots(ComputerPermissionStatus::NotGranted);
+        let granted_pairs: Vec<_> = granted.iter().map(|r| (r.id, r.status)).collect();
+        let denied_pairs: Vec<_> = denied.iter().map(|r| (r.id, r.status)).collect();
 
-        let mut read = None;
-        assert!(
-            !super::super::seed_rows_read_with(&mut read, None),
-            "unreadable local TCC rows must leave ROWS_READ as None"
+        assert_eq!(
+            parse_handshake_granted_at_start(&json!({
+                "grantedAtStart": { "accessibility": true, "screenshots": false }
+            })),
+            Some(vec![
+                (
+                    ComputerPermissionId::Accessibility,
+                    ComputerPermissionStatus::Granted
+                ),
+                (
+                    ComputerPermissionId::Screenshots,
+                    ComputerPermissionStatus::NotGranted
+                ),
+            ])
         );
-        assert!(read.is_none());
+        assert_eq!(parse_handshake_granted_at_start(&json!({})), None);
 
-        assert!(
-            super::super::seed_rows_read_with(&mut read, Some(&granted)),
-            "definitive rows seed empty ROWS_READ"
-        );
-        assert!(
-            !super::super::seed_rows_read_with(&mut read, Some(&denied)),
-            "seeding must not overwrite an existing reading"
-        );
-        assert!(
-            !super::super::rows_moved(&mut read, &granted),
-            "matching reading after initial seed must report moved == false"
-        );
-        assert!(
-            super::super::rows_moved(&mut read, &denied),
-            "changed reading after initial seed must report moved == true"
-        );
+        // Cold with no standing session -> never restarts, records Known.
+        let mut mem = RowsMemory::Cold;
+        assert!(!mem.settle(&granted, None));
+        assert_eq!(mem, RowsMemory::Known(granted_pairs.clone()));
+
+        // Cold with standing helper matching grantedAtStart -> keeps helper alive.
+        let mut mem = RowsMemory::Cold;
+        assert!(!mem.settle(&granted, Some(Some(&granted_pairs))));
+        assert_eq!(mem, RowsMemory::Known(granted_pairs.clone()));
+
+        // Cold with standing helper whose grantedAtStart differs -> restarts helper.
+        let mut mem = RowsMemory::Cold;
+        assert!(mem.settle(&granted, Some(Some(&denied_pairs))));
+        assert_eq!(mem, RowsMemory::Known(granted_pairs.clone()));
+
+        // Cold with legacy standing helper (no grantedAtStart) -> fail-safe restart.
+        let mut mem = RowsMemory::Cold;
+        assert!(mem.settle(&granted, Some(None)));
+        assert_eq!(mem, RowsMemory::Known(granted_pairs.clone()));
+
+        // ResetPending -> unconditionally restarts even when grantedAtStart matches.
+        let mut mem = RowsMemory::ResetPending;
+        assert!(mem.settle(&granted, Some(Some(&granted_pairs))));
+        assert_eq!(mem, RowsMemory::Known(granted_pairs.clone()));
+
+        // Known -> steady stays alive, change restarts.
+        assert!(!mem.settle(&granted, Some(Some(&granted_pairs))));
+        assert!(mem.settle(&denied, Some(Some(&granted_pairs))));
+        assert_eq!(mem, RowsMemory::Known(denied_pairs));
     }
 
     #[test]
-    fn a_session_seeded_on_start_survives_matching_reading_and_restarts_on_change() {
+    fn cold_first_probe_keeps_matching_helper_and_restarts_mismatched_helper() {
+        use super::super::RowsMemory;
         use zerocode_core::computer_use::ComputerPermissionStatus;
         let _hand = crate::tests::computer_desktop_wait::ONE_HAND
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let granted = rows_with_screenshots(ComputerPermissionStatus::Granted);
-        let denied = rows_with_screenshots(ComputerPermissionStatus::NotGranted);
 
-        super::super::forget_rows_read();
-        {
-            let mut held = super::super::ROWS_READ
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            assert!(super::super::seed_rows_read_with(&mut held, Some(&denied)));
-        }
-
-        let helper = StandIn::start(TOKEN, Shape::matching());
+        // 1) Cold start with helper already holding both grants -> first probe keeps it alive.
+        *super::super::ROWS_READ
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = RowsMemory::Cold;
+        let helper = StandIn::start(
+            TOKEN,
+            Shape {
+                granted_at_start: Some((true, true)),
+                ..Shape::matching()
+            },
+        );
         let Connected(session) = helper.connect_window(TOKEN).expect("connected");
         let session = Arc::new(session);
         *crate::computer_use::held_client()
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&session));
 
-        // Same status as seeded on helper start -> session survives.
-        probe_reads(&denied);
-        assert_eq!(super::super::permission_status().permissions, denied);
-        assert!(crate::computer_use::session_stands());
+        probe_reads(&granted);
+        assert_eq!(super::super::permission_status().permissions, granted);
+        assert!(
+            crate::computer_use::session_stands(),
+            "first probe on cold start must keep a helper whose grantedAtStart already matches"
+        );
         assert_eq!(
             helper.wait_heard("terminate", 1, Duration::from_millis(300)),
             0
         );
 
-        // Status changes to granted -> helper is restarted to observe the new grant.
-        probe_reads(&granted);
+        // ResetPending (forget_rows_read) must still restart even when grantedAtStart matched.
+        super::super::forget_rows_read();
         assert_eq!(super::super::permission_status().permissions, granted);
         assert!(!crate::computer_use::session_stands());
         assert_eq!(helper.wait_heard("terminate", 1, Duration::from_secs(2)), 1);
         drop(session);
+
+        // 2) Cold start with helper missing screenshots -> first probe with granted restarts it.
+        *super::super::ROWS_READ
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = RowsMemory::Cold;
+        let denied_helper = StandIn::start(
+            TOKEN,
+            Shape {
+                granted_at_start: Some((true, false)),
+                ..Shape::matching()
+            },
+        );
+        let Connected(denied_session) = denied_helper.connect_window(TOKEN).expect("connected");
+        let denied_session = Arc::new(denied_session);
+        *crate::computer_use::held_client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&denied_session));
+
+        probe_reads(&granted);
+        assert_eq!(super::super::permission_status().permissions, granted);
+        assert!(
+            !crate::computer_use::session_stands(),
+            "first probe on cold start must restart a helper that started without screenshots"
+        );
+        assert_eq!(
+            denied_helper.wait_heard("terminate", 1, Duration::from_secs(2)),
+            1
+        );
+        drop(denied_session);
     }
 
     /// A living helper that takes no connection is busy for a while and

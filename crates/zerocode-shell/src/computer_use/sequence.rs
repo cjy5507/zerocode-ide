@@ -24,7 +24,7 @@ use super::ComputerUseError;
 /// What acts with no app share: the shared pointer and keyboard.
 const DESKTOP: &str = "desktop";
 /// How long a request waits for a sequence in its app before it is told so.
-const TURN_WAIT: Duration = Duration::from_secs(30);
+pub const TURN_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Default)]
 pub struct SequenceGate {
@@ -83,6 +83,7 @@ impl SequenceGate {
 
     /// Wait for the request's turn in the places [`places_of`] named.
     /// `None`: it needs none.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn enter(
         &self,
         command: &ComputerCommand,
@@ -91,7 +92,7 @@ impl SequenceGate {
         self.enter_within(command, names, TURN_WAIT).await
     }
 
-    async fn enter_within(
+    pub async fn enter_within(
         &self,
         command: &ComputerCommand,
         names: &BTreeSet<String>,
@@ -99,6 +100,7 @@ impl SequenceGate {
     ) -> Result<Option<SequenceLease>, ComputerUseError> {
         let mut lease = SequenceLease::default();
         let mut longest = Duration::ZERO;
+        let deadline = tokio::time::Instant::now() + wait;
         let mut note = |lease: &mut SequenceLease, target: &str, since: std::time::Instant| {
             let took = since.elapsed();
             if took > longest {
@@ -111,7 +113,7 @@ impl SequenceGate {
             // Taken in one order, so two sequences cannot hold each other up.
             for target in names {
                 let since = std::time::Instant::now();
-                let held = tokio::time::timeout(wait, self.gate(target).write_owned())
+                let held = tokio::time::timeout_at(deadline, self.gate(target).write_owned())
                     .await
                     .map_err(|_| busy(target))?;
                 note(&mut lease, target, since);
@@ -128,13 +130,13 @@ impl SequenceGate {
         };
         let since = std::time::Instant::now();
         if reads_then_presses(command) {
-            let alone = tokio::time::timeout(wait, self.gate(target).write_owned())
+            let alone = tokio::time::timeout_at(deadline, self.gate(target).write_owned())
                 .await
                 .map_err(|_| busy(target))?;
             note(&mut lease, target, since);
             lease._exclusive.push(alone);
         } else {
-            let shared = tokio::time::timeout(wait, self.gate(target).read_owned())
+            let shared = tokio::time::timeout_at(deadline, self.gate(target).read_owned())
                 .await
                 .map_err(|_| busy(target))?;
             note(&mut lease, target, since);

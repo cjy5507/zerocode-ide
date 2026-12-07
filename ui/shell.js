@@ -23162,6 +23162,7 @@ let tourSpent = false;
 const TOUR_REMEASURE_MS = 500;
 let tourWatch = [];
 let tourAsking = false;
+let pendingTourId = null;
 
 function tourCopy(id, at) {
   const said = {
@@ -23353,27 +23354,56 @@ function closeTour() {
  * 판정은 백엔드가 한다. 창은 자기가 아는 사실만 실어 보내고 그 답을 따른다;
  * 거절 사유는 이름으로 돌아오므로 "왜 안 뜨지"에 답할 수 있다. */
 function askForTour(id) {
-  if (isPopout || tourAsking) return Promise.resolve();
+  if (isPopout) return Promise.resolve();
   const steps = TOURS[id];
   if (!steps) return Promise.resolve();
+  if (tourAsking) {
+    pendingTourId = id;
+    return Promise.resolve();
+  }
   tourAsking = true;
-  return invoke("tour_decision", {
-    ask: {
-      id,
-      here: true,
-      ready: projectsRead,
-      modalOpen: anySurfaceCovers(),
-      activeTour: activeTour !== null,
-      spentThisSession: tourSpent,
-      hasTarget: tourTargetOf(steps[0]) !== null,
-    },
-  })
+  let decided;
+  try {
+    decided = invoke("tour_decision", {
+      ask: {
+        id,
+        here: true,
+        ready: projectsRead,
+        modalOpen: anySurfaceCovers(),
+        activeTour: activeTour !== null,
+        spentThisSession: tourSpent,
+        hasTarget: tourTargetOf(steps[0]) !== null,
+      },
+    });
+  } catch {
+    tourAsking = false;
+    const next = pendingTourId;
+    pendingTourId = null;
+    if (next && next !== id && activeTour === null && !tourSpent) {
+      return askForTour(next);
+    }
+    return Promise.resolve();
+  }
+  return Promise.resolve(decided)
     .then((why) => {
-      if ((why === null || why === undefined) && activeTour === null && !tourSpent) startTour(id);
+      if (
+        (why === null || why === undefined)
+        && activeTour === null
+        && !tourSpent
+        && !anySurfaceCovers()
+        && tourTargetOf(steps[0]) !== null
+      ) {
+        startTour(id);
+      }
     })
     .catch(() => {})
     .finally(() => {
       tourAsking = false;
+      const next = pendingTourId;
+      pendingTourId = null;
+      if (next && next !== id && activeTour === null && !tourSpent) {
+        void askForTour(next);
+      }
     });
 }
 

@@ -407,6 +407,78 @@ pub fn session_stands() -> bool {
         .is_some()
 }
 
+/// The permission states the standing helper reported at its startup handshake,
+/// or `None` if no session stands (outer `None`) or the standing helper did not
+/// report startup grants (`Some(None)`).
+#[cfg(target_os = "macos")]
+pub(super) fn standing_session_grants() -> Option<
+    Option<
+        Vec<(
+            zerocode_core::computer_use::ComputerPermissionId,
+            zerocode_core::computer_use::ComputerPermissionStatus,
+        )>,
+    >,
+> {
+    held_client()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|session| session.granted_at_start().map(ToOwned::to_owned))
+}
+
+struct RequestScope {
+    received_at: std::time::Instant,
+    deadline_ms: u64,
+    caller_alive: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+thread_local! {
+    static REQUEST_SCOPE: std::cell::RefCell<Option<RequestScope>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct RequestScopeGuard(Option<RequestScope>);
+
+impl Drop for RequestScopeGuard {
+    fn drop(&mut self) {
+        REQUEST_SCOPE.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
+}
+
+pub(crate) fn enter_request_scope(
+    received_at: std::time::Instant,
+    deadline_ms: u64,
+    caller_alive: impl Fn() -> bool + Send + Sync + 'static,
+) -> RequestScopeGuard {
+    let next = RequestScope {
+        received_at,
+        deadline_ms,
+        caller_alive: Arc::new(caller_alive),
+    };
+    let prev = REQUEST_SCOPE.with(|slot| slot.borrow_mut().replace(next));
+    RequestScopeGuard(prev)
+}
+
+#[must_use]
+pub(crate) fn caller_disconnected() -> bool {
+    REQUEST_SCOPE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|scope| !(scope.caller_alive)())
+    })
+}
+
+#[must_use]
+pub(crate) fn remaining_request_ms() -> Option<u64> {
+    REQUEST_SCOPE.with(|slot| {
+        slot.borrow().as_ref().map(|scope| {
+            let elapsed_ms =
+                u64::try_from(scope.received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            scope.deadline_ms.saturating_sub(elapsed_ms)
+        })
+    })
+}
+
 /// Whether a provider session stands, never waiting behind a request in
 /// flight (t-62469 B2): a request that holds the session is a session
 /// standing. An agent's stop asks it before its signal, and the signal is

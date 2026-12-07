@@ -13,17 +13,26 @@ function extractFn(src, name) {
 
 const fns = [
   "stopAntigravityLoginPoll",
+  "maybePollAntigravityLogin",
   "pollAntigravityLogin",
   "startAntigravityLogin",
+  "completeAntigravityLogin",
+  "cancelAntigravityLogin",
   "setSettingsOpen",
 ].map((name) => extractFn(settingsSrc, name));
 
-function makeContext({ docHidden = false, settingsHidden = false } = {}) {
+const visibilityListenerSrc = settingsSrc.match(
+  /^document\.addEventListener\("visibilitychange", \(\) => \{.*?^\}\);/ms,
+)?.[0];
+assert.ok(visibilityListenerSrc, "visibilitychange listener must exist in ui/shell-settings.js");
+
+function makeContext({ docHidden = false, settingsHidden = false, customInvoke = null } = {}) {
   const invokes = [];
   const intervals = [];
   let nextTimerId = 1;
   const cleared = [];
   const elements = new Map();
+  const visibilityListeners = [];
   const el = (id) => {
     if (!elements.has(id)) {
       elements.set(id, {
@@ -43,12 +52,21 @@ function makeContext({ docHidden = false, settingsHidden = false } = {}) {
     contains() { return false; },
     focus() {},
   };
-  const document = { hidden: docHidden, activeElement: null };
+  const document = {
+    hidden: docHidden,
+    get visibilityState() { return this.hidden ? "hidden" : "visible"; },
+    activeElement: null,
+    addEventListener(type, cb) {
+      if (type === "visibilitychange") visibilityListeners.push(cb);
+    },
+  };
 
   const context = vm.createContext({
     HTMLElement: class {},
+    Promise,
     document,
     settingsView,
+    autoView: { hidden: true },
     termFloat: { hidden: true },
     keySink: { focus() {} },
     PANE_OF: {},
@@ -59,6 +77,8 @@ function makeContext({ docHidden = false, settingsHidden = false } = {}) {
     termScrollbackCanonical: null,
     settingsKeysForcePaint: false,
     antigravityLoginPollTimer: null,
+    antigravityLoginPollInFlight: false,
+    antigravityLoginSeq: 0,
     antigravityLoginState: null,
     antigravityUsageEnabled: false,
     el,
@@ -67,6 +87,7 @@ function makeContext({ docHidden = false, settingsHidden = false } = {}) {
     paintAntigravityAccounts() {},
     refreshAntigravityAccounts: async () => {},
     refreshProviderUsage: async () => {},
+    refreshAutomations: async () => {},
     usageProvider: (id) => id,
     closePalette() {},
     setAutoOpen() {},
@@ -81,15 +102,19 @@ function makeContext({ docHidden = false, settingsHidden = false } = {}) {
     syncSettingsKeepsPlace() {},
     leaveDesignPage() {},
     paintNavCurrent() {},
-    invoke: async (cmd, args) => {
+    invoke: (cmd, args) => {
       invokes.push({ cmd, args });
+      if (customInvoke) return customInvoke(cmd, args);
       if (cmd === "antigravity_login_start") {
-        return { phase: "waiting", flow_id: "flow-1" };
+        return Promise.resolve({ phase: "waiting", flow_id: "flow-1" });
       }
       if (cmd === "antigravity_login_status") {
-        return { phase: "waiting", flow_id: "flow-1" };
+        return Promise.resolve({ phase: "waiting", flow_id: "flow-1" });
       }
-      return null;
+      if (cmd === "antigravity_login_cancel") {
+        return Promise.resolve({ phase: "cancelled" });
+      }
+      return Promise.resolve(null);
     },
     setInterval: (cb, ms) => {
       const id = nextTimerId++;
@@ -104,7 +129,8 @@ function makeContext({ docHidden = false, settingsHidden = false } = {}) {
   });
 
   for (const fn of fns) vm.runInContext(fn, context);
-  return { context, invokes, intervals, cleared, document, settingsView };
+  vm.runInContext(visibilityListenerSrc, context);
+  return { context, invokes, intervals, cleared, document, settingsView, visibilityListeners };
 }
 
 test("antigravityLoginPollTimer skips polling while document or settingsView is hidden without cancelling session", async () => {
@@ -118,19 +144,16 @@ test("antigravityLoginPollTimer skips polling while document or settingsView is 
   assert.equal(intervals[0].ms, 800);
   const pollCount = () => invokes.filter((c) => c.cmd === "antigravity_login_status").length;
 
-  // Visible: interval fires poll.
   intervals[0].cb();
   await Promise.resolve();
   assert.equal(pollCount(), 1, "polls while visible");
 
-  // Settings closed: interval skips poll and keeps timer alive.
   settingsView.hidden = true;
   intervals[0].cb();
   await Promise.resolve();
   assert.equal(pollCount(), 1, "skips poll while settingsView.hidden is true");
   assert.equal(cleared.length, 0, "does not clear timer while settings are hidden");
 
-  // Document hidden while settings open: interval skips poll.
   settingsView.hidden = false;
   document.hidden = true;
   intervals[0].cb();
@@ -139,8 +162,8 @@ test("antigravityLoginPollTimer skips polling while document or settingsView is 
   assert.equal(cleared.length, 0, "does not clear timer while document is hidden");
 });
 
-test("reopening settings immediately polls antigravity login status when a poll timer is active", async () => {
-  const { context, invokes, settingsView } = makeContext({
+test("reopening settings polls only when transitioning from closed and document is visible", async () => {
+  const { context, invokes, document, settingsView } = makeContext({
     docHidden: false,
     settingsHidden: false,
   });
@@ -148,27 +171,85 @@ test("reopening settings immediately polls antigravity login status when a poll 
   await context.startAntigravityLogin();
   const pollCount = () => invokes.filter((c) => c.cmd === "antigravity_login_status").length;
 
-  context.setSettingsOpen(false);
-  assert.equal(settingsView.hidden, true);
-  assert.equal(pollCount(), 0);
+  // Already open -> setSettingsOpen(true) does not trigger a redundant poll.
+  context.setSettingsOpen(true);
+  await Promise.resolve();
+  assert.equal(pollCount(), 0, "calling setSettingsOpen(true) while already open skips poll");
 
+  // Closed, then reopened while document is hidden -> skips poll.
+  context.setSettingsOpen(false);
+  document.hidden = true;
+  context.setSettingsOpen(true);
+  await Promise.resolve();
+  assert.equal(pollCount(), 0, "reopening settings while document.hidden is true skips poll");
+
+  // Closed, then reopened while document is visible -> polls once.
+  context.setSettingsOpen(false);
+  document.hidden = false;
   context.setSettingsOpen(true);
   await Promise.resolve();
   assert.equal(settingsView.hidden, false);
-  assert.equal(pollCount(), 1, "reopening settings triggers an immediate login status poll");
+  assert.equal(pollCount(), 1, "reopening settings while visible triggers an immediate poll");
 });
 
-test("opening settings does not poll antigravity login status when no login flow is active", async () => {
-  const { context, invokes } = makeContext({
+test("visibilitychange back to visible polls immediately when settings are open and timer is active", async () => {
+  const { context, invokes, document, visibilityListeners } = makeContext({
     docHidden: false,
-    settingsHidden: true,
+    settingsHidden: false,
   });
 
-  context.setSettingsOpen(true);
+  await context.startAntigravityLogin();
+  const pollCount = () => invokes.filter((c) => c.cmd === "antigravity_login_status").length;
+
+  document.hidden = true;
+  for (const cb of visibilityListeners) cb();
+  await Promise.resolve();
+  assert.equal(pollCount(), 0, "becoming hidden does not poll");
+
+  document.hidden = false;
+  for (const cb of visibilityListeners) cb();
+  await Promise.resolve();
+  assert.equal(pollCount(), 1, "returning to visible polls immediately when settings are open");
+});
+
+test("in-flight poll deduplicates concurrent ticks and late out-of-order response cannot overwrite cancel/complete", async () => {
+  const deferredStatuses = [];
+  const { context, invokes, intervals } = makeContext({
+    docHidden: false,
+    settingsHidden: false,
+    customInvoke: (cmd) => {
+      if (cmd === "antigravity_login_start") {
+        return Promise.resolve({ phase: "waiting", flow_id: "flow-1" });
+      }
+      if (cmd === "antigravity_login_status") {
+        return new Promise((resolve) => deferredStatuses.push(resolve));
+      }
+      if (cmd === "antigravity_login_cancel") {
+        return Promise.resolve({ phase: "cancelled" });
+      }
+      return Promise.resolve(null);
+    },
+  });
+
+  await context.startAntigravityLogin();
+  const pollCount = () => invokes.filter((c) => c.cmd === "antigravity_login_status").length;
+
+  // First tick starts a status poll; second tick while in flight must NOT send a duplicate IPC.
+  intervals[0].cb();
+  intervals[0].cb();
+  assert.equal(pollCount(), 1, "in-flight poll suppresses duplicate concurrent status IPC");
+
+  // User cancels login while the earlier status poll is still pending.
+  await context.cancelAntigravityLogin();
+  assert.equal(context.antigravityLoginState.phase, "cancelled");
+
+  // Late response from the superseded poll arrives claiming "waiting".
+  deferredStatuses[0]({ phase: "waiting", flow_id: "flow-1" });
+  await Promise.resolve();
   await Promise.resolve();
   assert.equal(
-    invokes.filter((c) => c.cmd === "antigravity_login_status").length,
-    0,
-    "no poll when antigravityLoginPollTimer is null",
+    context.antigravityLoginState.phase,
+    "cancelled",
+    "stale status response from prior generation must not overwrite cancelled state",
   );
 });

@@ -1767,6 +1767,10 @@ final class Provider {
             "provider": providerName,
             "providerVersion": providerVersion,
             "protocolVersion": providerProtocolVersion,
+            "grantedAtStart": [
+                "accessibility": accessibilityTrusted(),
+                "screenshots": screenCaptureTrusted(),
+            ],
             "supports": [
                 "apps": [
                     "list": true,
@@ -6303,29 +6307,44 @@ private enum Input {
     static func pasteText(_ text: String, pid: pid_t) throws {
         // Whatever watches the clipboard sees the write, so it comes after asking.
         try RequestContext.current.askThePersonIfFirst()
-        let pasteboard = NSPasteboard.general
-        let previousItems: [NSPasteboardItem] = pasteboard.pasteboardItems?.map { item in
-            let copy = NSPasteboardItem()
-            for type in item.types {
-                if let data = item.data(forType: type) {
-                    copy.setData(data, forType: type)
-                }
-            }
-            return copy
-        } ?? []
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        let writtenChangeCount = pasteboard.changeCount
-        defer {
-            if ClipboardRestorePolicy.shouldRestore(writtenChangeCount: writtenChangeCount, currentChangeCount: pasteboard.changeCount) {
+        final class SystemClipboardPasteboard: ClipboardPasteboard {
+            private let pasteboard: NSPasteboard
+            init(_ pasteboard: NSPasteboard) { self.pasteboard = pasteboard }
+            var changeCount: Int { pasteboard.changeCount }
+            func writeOwnedText(_ text: String, ownerType: String, ownerToken: String) -> Bool {
+                let item = NSPasteboardItem()
+                item.setString(text, forType: .string)
+                item.setString(ownerToken, forType: NSPasteboard.PasteboardType(ownerType))
                 pasteboard.clearContents()
-                if !previousItems.isEmpty {
-                    pasteboard.writeObjects(previousItems)
-                }
+                return pasteboard.writeObjects([item])
+            }
+            func currentOwnerToken(forType ownerType: String) -> String? {
+                pasteboard.string(forType: NSPasteboard.PasteboardType(ownerType))
+            }
+            func snapshotItems() -> [NSPasteboardItem] {
+                pasteboard.pasteboardItems?.map { item in
+                    let copy = NSPasteboardItem()
+                    for type in item.types {
+                        if let data = item.data(forType: type) { copy.setData(data, forType: type) }
+                    }
+                    return copy
+                } ?? []
+            }
+            func restoreItems(_ items: [NSPasteboardItem]) {
+                pasteboard.clearContents()
+                if !items.isEmpty { _ = pasteboard.writeObjects(items) }
             }
         }
-        try pressKey("cmd+v", pid: pid)
-        Thread.sleep(forTimeInterval: pasteSettleSeconds)
+        try ClipboardRestorePolicy.withTemporaryText(
+            text,
+            pasteboard: SystemClipboardPasteboard(NSPasteboard.general),
+            onWriteFailure: {
+                ProviderError.coded("accessibility_error", "failed to write text to clipboard")
+            }
+        ) {
+            try pressKey("cmd+v", pid: pid)
+            Thread.sleep(forTimeInterval: pasteSettleSeconds)
+        }
     }
 
     /// A mouse event for one process, made with the combined session state

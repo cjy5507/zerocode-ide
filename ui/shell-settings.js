@@ -6866,6 +6866,8 @@ let switchingAntigravityAccount = null;
 let savingCurrentAntigravity = false;
 let antigravityLoginState = null;
 let antigravityLoginPollTimer = null;
+let antigravityLoginPollInFlight = false;
+let antigravityLoginSeq = 0;
 let applyingAntigravitySwitch = false;
 
 function antigravityUsageRow(id) {
@@ -7191,19 +7193,39 @@ async function removeAntigravityAccount(row) {
 }
 
 function stopAntigravityLoginPoll() {
+  antigravityLoginSeq += 1;
+  antigravityLoginPollInFlight = false;
   if (antigravityLoginPollTimer !== null) {
     clearInterval(antigravityLoginPollTimer);
     antigravityLoginPollTimer = null;
   }
 }
 
+function maybePollAntigravityLogin() {
+  if (
+    antigravityLoginPollTimer === null
+    || antigravityLoginPollInFlight
+    || document.hidden
+    || settingsView.hidden
+  ) {
+    return;
+  }
+  void pollAntigravityLogin();
+}
+
 async function pollAntigravityLogin() {
+  if (antigravityLoginPollInFlight) return;
+  const seq = antigravityLoginSeq;
+  antigravityLoginPollInFlight = true;
   let state;
   try {
     state = await invoke("antigravity_login_status");
   } catch {
     return;
+  } finally {
+    if (seq === antigravityLoginSeq) antigravityLoginPollInFlight = false;
   }
+  if (seq !== antigravityLoginSeq) return;
   antigravityLoginState = state;
   paintAntigravityAccounts();
   const phase = state?.phase ?? "idle";
@@ -7227,10 +7249,7 @@ async function startAntigravityLogin() {
     return;
   }
   paintAntigravityAccounts();
-  antigravityLoginPollTimer = setInterval(() => {
-    if (document.hidden || settingsView.hidden) return;
-    void pollAntigravityLogin();
-  }, 800);
+  antigravityLoginPollTimer = setInterval(() => maybePollAntigravityLogin(), 800);
 }
 
 async function completeAntigravityLogin() {
@@ -7239,6 +7258,12 @@ async function completeAntigravityLogin() {
   if (!flowId || !pasted) return;
   try {
     antigravityLoginState = await invoke("antigravity_login_complete", { flowId, pasted }, { hand: handNow() });
+    antigravityLoginSeq += 1;
+    antigravityLoginPollInFlight = false;
+    const phase = antigravityLoginState?.phase ?? "idle";
+    if (!["starting", "waiting", "verifying"].includes(phase)) {
+      stopAntigravityLoginPoll();
+    }
   } catch (error) {
     showError(String(error));
   }
@@ -11536,8 +11561,8 @@ function setSettingsOpen(on, focus = null) {
   settingsSection = on ? focus : null;
   settingsView.hidden = !on;
   syncSettingsKeepsPlace();
-  if (on && antigravityLoginPollTimer !== null) {
-    void pollAntigravityLogin();
+  if (on && !wasOpen) {
+    maybePollAntigravityLogin();
   }
   if (!on) {
     leaveDesignPage();
@@ -14451,6 +14476,7 @@ window.addEventListener("focus", () => {
 });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && !autoView.hidden) void refreshAutomations();
+  if (!document.hidden) maybePollAntigravityLogin();
 });
 for (const button of document.querySelectorAll("[data-auto-filter]")) {
   button.addEventListener("click", () => {

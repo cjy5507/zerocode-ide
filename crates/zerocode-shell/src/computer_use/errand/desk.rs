@@ -1315,6 +1315,9 @@ where
     }
 
     fn left_ms(&mut self) -> u64 {
+        if crate::computer_use::caller_disconnected() {
+            return 0;
+        }
         let spent = self
             .spent_ms
             .saturating_add(u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX));

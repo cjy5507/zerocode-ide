@@ -136,6 +136,7 @@ pub(super) struct Session {
     helper_pid: Option<libc::pid_t>,
     directory: PathBuf,
     supports_background: bool,
+    granted_at_start: Option<Vec<(ComputerPermissionId, ComputerPermissionStatus)>>,
 }
 
 /// What a launch leaves for the connection (t-66753 C): the helper's private
@@ -420,6 +421,10 @@ impl ProviderSession for Session {
         self.helper_pid
     }
 
+    fn granted_at_start(&self) -> Option<&[(ComputerPermissionId, ComputerPermissionStatus)]> {
+        self.granted_at_start.as_deref()
+    }
+
     fn start() -> Result<Self, ComputerUseError> {
         Self::connect(launch()?)
     }
@@ -669,6 +674,7 @@ impl Session {
             helper_pid,
             directory,
             supports_background: false,
+            granted_at_start: None,
         };
         let handshake = client
             .request("handshake", json!({}))
@@ -688,6 +694,7 @@ impl Session {
         validate_guard_budget(&handshake)?;
         client.supports_background =
             handshake.pointer("/supports/actions/background") == Some(&Value::Bool(true));
+        client.granted_at_start = parse_handshake_granted_at_start(&handshake);
         if handshake.pointer("/supports/windows/shareControlPanel") == Some(&Value::Bool(true)) {
             remember_panel(&socket, &client.token);
             sync_share_panel(&super::share::state());
@@ -695,7 +702,6 @@ impl Session {
         // The person's chord reaches the window as the helper hears it
         // (t-66753 B), not at the window's next command.
         client.watching = StopWatch::start(&socket, &client.token);
-        seed_rows_read_if_empty();
         Ok(client)
     }
 }
@@ -932,9 +938,67 @@ pub(super) fn permission_status() -> ComputerPermissionReport {
     }
 }
 
+/// What the window remembers about permission rows since launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RowsMemory {
+    /// No permission probe has succeeded since the window launched.
+    Cold,
+    /// The person opened System Settings or reset a TCC row (`t-109717`): the
+    /// next successful probe must unconditionally cycle any standing helper.
+    ResetPending,
+    /// The last completed permission probe reading.
+    Known(Vec<(ComputerPermissionId, ComputerPermissionStatus)>),
+}
+
+impl RowsMemory {
+    /// Update memory with `rows` and report whether a standing helper session
+    /// should be shut down so a fresh helper observes the current permissions.
+    ///
+    /// `standing_grants` is `None` when no session stands, `Some(None)` when a
+    /// standing helper did not report `grantedAtStart` at handshake (fail-safe
+    /// restart), and `Some(Some(at_start))` when it reported its startup grants.
+    fn settle(
+        &mut self,
+        rows: &[ComputerPermissionState],
+        standing_grants: Option<Option<&[(ComputerPermissionId, ComputerPermissionStatus)]>>,
+    ) -> bool {
+        let now_pairs: Vec<_> = rows.iter().map(|row| (row.id, row.status)).collect();
+        let prev = std::mem::replace(self, Self::Known(now_pairs.clone()));
+        match prev {
+            Self::Cold => match standing_grants {
+                None => false,
+                Some(Some(at_start)) => at_start != now_pairs.as_slice(),
+                Some(None) => true,
+            },
+            Self::ResetPending => true,
+            Self::Known(prior) => prior != now_pairs,
+        }
+    }
+}
+
 /// The rows as the window last read them: what a helper started since counts on.
-static ROWS_READ: std::sync::Mutex<Option<Vec<(ComputerPermissionId, ComputerPermissionStatus)>>> =
-    std::sync::Mutex::new(None);
+static ROWS_READ: std::sync::Mutex<RowsMemory> = std::sync::Mutex::new(RowsMemory::Cold);
+
+/// Parse the helper's startup `grantedAtStart` handshake map into ordered
+/// permission pairs matching `permission_probe`.
+fn parse_handshake_granted_at_start(
+    handshake: &Value,
+) -> Option<Vec<(ComputerPermissionId, ComputerPermissionStatus)>> {
+    let obj = handshake.get("grantedAtStart")?.as_object()?;
+    let accessibility = obj.get("accessibility")?.as_bool()?;
+    let screenshots = obj.get("screenshots")?.as_bool()?;
+    let status = |ok: bool| {
+        if ok {
+            ComputerPermissionStatus::Granted
+        } else {
+            ComputerPermissionStatus::NotGranted
+        }
+    };
+    Some(vec![
+        (ComputerPermissionId::Accessibility, status(accessibility)),
+        (ComputerPermissionId::Screenshots, status(screenshots)),
+    ])
+}
 
 /// A granted ScreenCapture row is only observed by a new helper process, so
 /// a reading that moved a row ends the session, and the next call starts a
@@ -943,12 +1007,12 @@ static ROWS_READ: std::sync::Mutex<Option<Vec<(ComputerPermissionId, ComputerPer
 /// and ending a session sends its helper away with every act it carries
 /// (t-109675).
 fn settle_session_for(rows: &[ComputerPermissionState]) {
-    let moved = rows_moved(
-        &mut ROWS_READ
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-        rows,
-    );
+    let standing_grants = super::standing_session_grants();
+    let standing_ref = standing_grants.as_ref().map(|inner| inner.as_deref());
+    let moved = ROWS_READ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .settle(rows, standing_ref);
     if moved {
         super::shutdown();
     }
@@ -957,6 +1021,7 @@ fn settle_session_for(rows: &[ComputerPermissionState]) {
 /// Whether `rows` differ from the ones `read` last, which they replace. The
 /// first reading has none to compare with and counts as moved: nothing says
 /// what a helper that already stands started under.
+#[cfg_attr(not(test), allow(dead_code))]
 fn rows_moved(
     read: &mut Option<Vec<(ComputerPermissionId, ComputerPermissionStatus)>>,
     rows: &[ComputerPermissionState],
@@ -976,74 +1041,7 @@ fn rows_moved(
 fn forget_rows_read() {
     *ROWS_READ
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-}
-
-/// Convert a local TCC database row reading into a definitive status; returns
-/// `None` when the database or signature could not be read.
-fn definitive_status_from_tcc(read: tcc::RowRead) -> Option<ComputerPermissionStatus> {
-    match tcc::verdict(None, read).0 {
-        zerocode_core::computer_use::ComputerPermissionGrant::Granted => {
-            Some(ComputerPermissionStatus::Granted)
-        }
-        zerocode_core::computer_use::ComputerPermissionGrant::Denied
-        | zerocode_core::computer_use::ComputerPermissionGrant::Stale => {
-            Some(ComputerPermissionStatus::NotGranted)
-        }
-        zerocode_core::computer_use::ComputerPermissionGrant::Unreadable => None,
-    }
-}
-
-/// Read the helper's judged permission rows directly from the local TCC store
-/// without launching a probe process. Returns `None` unless every target row
-/// reads as a definitive grant or denial.
-fn read_local_tcc_permissions() -> Option<Vec<ComputerPermissionState>> {
-    let helper = helper_app_path()?;
-    let mut rows = Vec::with_capacity(2);
-    for id in [
-        ComputerPermissionId::Accessibility,
-        ComputerPermissionId::Screenshots,
-    ] {
-        let target = permission_target(id).ok()?;
-        let (_, _, read) = tcc_reads(&target, &helper)
-            .into_iter()
-            .find(|(judged, _, _)| *judged)?;
-        let status = definitive_status_from_tcc(read)?;
-        rows.push(ComputerPermissionState { id, status });
-    }
-    Some(rows)
-}
-
-/// Record `rows` as the initial reading only when `read` is still `None`.
-fn seed_rows_read_with(
-    read: &mut Option<Vec<(ComputerPermissionId, ComputerPermissionStatus)>>,
-    rows: Option<&[ComputerPermissionState]>,
-) -> bool {
-    if read.is_some() {
-        return false;
-    }
-    let Some(rows) = rows else {
-        return false;
-    };
-    *read = Some(rows.iter().map(|row| (row.id, row.status)).collect());
-    true
-}
-
-/// Seed `ROWS_READ` when a helper starts with no prior reading so the first
-/// matching `permission_status()` check does not restart a healthy helper.
-fn seed_rows_read_if_empty() {
-    let needs_seed = ROWS_READ
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_none();
-    if !needs_seed {
-        return;
-    }
-    let rows = read_local_tcc_permissions();
-    let mut held = ROWS_READ
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    seed_rows_read_with(&mut held, rows.as_deref());
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = RowsMemory::ResetPending;
 }
 
 fn permission_status_macos() -> Result<ComputerPermissionReport, ComputerUseError> {

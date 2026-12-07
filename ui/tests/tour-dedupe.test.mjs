@@ -14,10 +14,12 @@ function extractFn(src, name) {
 const fns = ["watchTour", "startTour", "closeTour", "askForTour"].map((name) =>
   extractFn(shellSrc, name),
 );
-const stateDecls = shellSrc.match(/^let activeTour = null;.*?^let tourWatch = \[\];(?:\nlet tourAsking = false;)?/ms)?.[0];
+const stateDecls = shellSrc.match(
+  /^let activeTour = null;.*?^let pendingTourId = null;/ms,
+)?.[0];
 assert.ok(stateDecls, "tour state declarations must exist in ui/shell.js");
 
-function makeContext() {
+function makeContext({ visibleTargets = new Set(["board-columns", "tasks-list"]), modalOpen = false, throwOnInvoke = false } = {}) {
   const listeners = { resize: new Set(), scroll: new Set() };
   const activeTimers = new Set();
   let nextTimerId = 1;
@@ -25,6 +27,8 @@ function makeContext() {
   const startedIds = [];
   const seenCalls = [];
   const elements = new Map();
+  let modal = modalOpen;
+  let shouldThrow = throwOnInvoke;
   const el = (id) => {
     if (!elements.has(id)) {
       elements.set(id, { hidden: true, focus() {} });
@@ -62,8 +66,8 @@ function makeContext() {
       tasks: [{ target: "tasks-list", place: "bottom" }],
     },
     el,
-    anySurfaceCovers: () => false,
-    tourTargetOf: () => ({}),
+    anySurfaceCovers: () => modal,
+    tourTargetOf: (step) => (visibleTargets.has(step.target) ? { target: step.target } : null),
     markFirstRunSeen: (kind, id) => {
       seenCalls.push({ kind, id });
       return Promise.resolve();
@@ -73,6 +77,10 @@ function makeContext() {
     },
     invoke: (cmd, payload) => {
       assert.equal(cmd, "tour_decision");
+      if (shouldThrow) {
+        shouldThrow = false;
+        throw new Error("sync invoke failure");
+      }
       return new Promise((resolve, reject) => {
         pendingDecisions.push({ payload, resolve, reject });
       });
@@ -90,7 +98,16 @@ function makeContext() {
     context,
   );
 
-  return { context, listeners, activeTimers, pendingDecisions, startedIds, seenCalls };
+  return {
+    context,
+    listeners,
+    activeTimers,
+    pendingDecisions,
+    startedIds,
+    seenCalls,
+    visibleTargets,
+    setModal(v) { modal = v; },
+  };
 }
 
 test("watchTour tears down previous listeners and timer before registering new ones", () => {
@@ -112,7 +129,7 @@ test("watchTour tears down previous listeners and timer before registering new o
   assert.equal(activeTimers.size, 0);
 });
 
-test("concurrent askForTour calls issue only one tour_decision IPC and open the tour once", async () => {
+test("concurrent askForTour calls for the same screen issue only one IPC and open once", async () => {
   const { context, pendingDecisions, startedIds, seenCalls } = makeContext();
 
   const p1 = context.askForTour("board");
@@ -122,29 +139,70 @@ test("concurrent askForTour calls issue only one tour_decision IPC and open the 
 
   pendingDecisions[0].resolve(null);
   await Promise.all([p1, p2]);
+  await Promise.resolve();
 
+  assert.equal(pendingDecisions.length, 1, "same screen pending id must not replay");
   assert.deepEqual(startedIds, ["board"]);
   assert.equal(seenCalls.length, 1);
 });
 
-test("askForTour does not open a tour if tourSpent or activeTour became true while IPC was in flight", async () => {
-  const { context, pendingDecisions, startedIds } = makeContext();
+test("switching screens while askForTour is in flight preserves the newer screen request and rechecks visibility", async () => {
+  const { context, pendingDecisions, startedIds, visibleTargets } = makeContext();
 
+  // User opens board -> askForTour("board") is in flight.
   const p1 = context.askForTour("board");
   assert.equal(pendingDecisions.length, 1);
+  assert.equal(pendingDecisions[0].payload.ask.id, "board");
 
-  // Another path spent the session tour while the IPC was pending.
-  context.__setTourSpent(true);
+  // User switches to tasks before board decision returns; board target is no longer visible.
+  visibleTargets.delete("board-columns");
+  const p2 = context.askForTour("tasks");
+  assert.equal(pendingDecisions.length, 1, "tasks request queues behind in-flight board IPC");
+
+  // Even if board is allowed, its anchor is gone so it must not open or burn tourSpent;
+  // finally must then dispatch the queued tasks request.
+  pendingDecisions[0].resolve(null);
+  await Promise.all([p1, p2]);
+  await Promise.resolve();
+
+  assert.deepEqual(startedIds, [], "board tour must not open once its target left the screen");
+  assert.equal(pendingDecisions.length, 2, "queued tasks tour request must run after board settles");
+  assert.equal(pendingDecisions[1].payload.ask.id, "tasks");
+
+  pendingDecisions[1].resolve(null);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(startedIds, ["tasks"], "tasks tour opens once its own decision resolves");
+});
+
+test("askForTour recovers from synchronous throw and async rejection without wedging tourAsking", async () => {
+  const { context, pendingDecisions, startedIds } = makeContext({ throwOnInvoke: true });
+
+  // Sync throw inside invoke must not leave tourAsking stuck true.
+  await context.askForTour("board");
+  assert.equal(pendingDecisions.length, 0);
+
+  // Subsequent call works and rejects asynchronously -> still resets guard.
+  const p2 = context.askForTour("board");
+  assert.equal(pendingDecisions.length, 1);
+  pendingDecisions[0].reject(new Error("ipc down"));
+  await p2;
+
+  // Next call after async rejection still runs cleanly.
+  const p3 = context.askForTour("tasks");
+  assert.equal(pendingDecisions.length, 2);
+  pendingDecisions[1].resolve(null);
+  await p3;
+  assert.deepEqual(startedIds, ["tasks"]);
+});
+
+test("askForTour skips opening if a modal opened while IPC was in flight", async () => {
+  const { context, pendingDecisions, startedIds, setModal } = makeContext();
+
+  const p1 = context.askForTour("board");
+  setModal(true);
   pendingDecisions[0].resolve(null);
   await p1;
 
-  assert.deepEqual(startedIds, [], "stale IPC resolution must not open a tour after tourSpent");
-
-  // Guard resets after settlement so a later call can ask again.
-  context.__setTourSpent(false);
-  const p2 = context.askForTour("tasks");
-  assert.equal(pendingDecisions.length, 2, "tourAsking resets after settlement");
-  pendingDecisions[1].resolve("Seen");
-  await p2;
-  assert.deepEqual(startedIds, []);
+  assert.deepEqual(startedIds, [], "tour must not open over a modal that appeared during IPC");
 });
