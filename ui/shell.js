@@ -23352,14 +23352,13 @@ function closeTour() {
 /* 이 투어가 가리킬 화면이 실제로 맨 앞에 열려 있고 앵커가 보이는가. */
 function tourSurfaceReady(id) {
   if (anySurfaceCovers()) return false;
-  const autoView = el("auto-view");
   const spaceView = el("space-view");
+  if (spaceView && !spaceView.hidden) return false;
+  const autoView = el("auto-view");
   if (id === "automations") {
     if (!autoView || autoView.hidden) return false;
-    if (spaceView && !spaceView.hidden) return false;
   } else {
     if (autoView && !autoView.hidden) return false;
-    if (spaceView && !spaceView.hidden) return false;
   }
   const steps = TOURS[id];
   return Boolean(steps && tourTargetOf(steps[0]) !== null);

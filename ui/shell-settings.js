@@ -7241,8 +7241,7 @@ async function pollAntigravityLogin() {
 
 async function startAntigravityLogin() {
   stopAntigravityLoginPoll();
-  const seq = ++antigravityLoginSeq;
-  antigravityLoginPollInFlight = false;
+  const seq = antigravityLoginSeq;
   el("antigravity-login-code").value = "";
   let state;
   try {
@@ -7285,8 +7284,7 @@ async function completeAntigravityLogin() {
 
 async function cancelAntigravityLogin() {
   stopAntigravityLoginPoll();
-  const seq = ++antigravityLoginSeq;
-  antigravityLoginPollInFlight = false;
+  const seq = antigravityLoginSeq;
   let state;
   try {
     state = await invoke("antigravity_login_cancel", undefined, { hand: handNow() });

@@ -252,7 +252,7 @@ final class ClipboardRestorePolicyTests: XCTestCase {
         XCTAssertEqual(stolenBoard.items.map(\.string), ["user-copy"])
     }
 
-    func testPasteTextRoutesThroughClipboardRestorePolicyAndHandshakeExportsSettledGrantedAtStart() throws {
+    func testPasteTextRoutesThroughClipboardRestorePolicyAndHandshakeExportsImmediateGrantedAtStart() throws {
         let source = try helperSource()
         XCTAssertTrue(
             source.contains("ClipboardRestorePolicy.withTemporaryText("),
@@ -267,8 +267,9 @@ final class ClipboardRestorePolicyTests: XCTestCase {
             "providerHandshake must report grantedAtStart permissions"
         )
         XCTAssertTrue(
-            source.contains("PermissionTrustSettling.settle("),
-            "providerHandshake must settle startup trust before reporting grantedAtStart"
+            source.contains("\"accessibility\": accessibilityTrusted()")
+                && source.contains("\"screenshots\": screenCaptureTrusted()"),
+            "providerHandshake must report immediate startup trust without blocking on settling"
         )
     }
 }

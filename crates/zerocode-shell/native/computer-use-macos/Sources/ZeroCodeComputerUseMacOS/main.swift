@@ -1768,8 +1768,8 @@ final class Provider {
             "providerVersion": providerVersion,
             "protocolVersion": providerProtocolVersion,
             "grantedAtStart": [
-                "accessibility": PermissionTrustSettling.settle(timeoutMs: 300, intervalMs: 50, probe: accessibilityTrusted).settled,
-                "screenshots": PermissionTrustSettling.settle(timeoutMs: 300, intervalMs: 50, probe: screenCaptureTrusted).settled,
+                "accessibility": accessibilityTrusted(),
+                "screenshots": screenCaptureTrusted(),
             ],
             "supports": [
                 "apps": [

@@ -1042,12 +1042,13 @@ mod tests {
         assert!(mem.settle(&granted, Some(Some(&granted_pairs))));
         assert_eq!(mem, RowsMemory::Known(granted_pairs.clone()));
 
-        // Known -> steady matching stays alive; even if probe rows match prior,
-        // a standing helper that started under different grants must restart.
+        // Known -> compares only prior vs current probe reading; a differing
+        // startup grantedAtStart snapshot must NOT cause repeated restarts when
+        // consecutive probes agree (B-2).
         assert!(!mem.settle(&granted, Some(Some(&granted_pairs))));
         assert!(
-            mem.settle(&granted, Some(Some(&denied_pairs))),
-            "Known state must still restart a standing helper whose grantedAtStart differs"
+            !mem.settle(&granted, Some(Some(&denied_pairs))),
+            "Known state must not restart a helper when probe rows did not move"
         );
         assert!(mem.settle(&denied, Some(Some(&granted_pairs))));
         assert_eq!(mem, RowsMemory::Known(denied_pairs));
@@ -1088,10 +1089,16 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&second_session));
 
+        let epoch_before_stale = crate::computer_use::session_epoch();
         crate::computer_use::shutdown_session(first_token);
         assert!(
             crate::computer_use::session_stands(),
             "stale session token must not shut down a newer replacement helper"
+        );
+        assert_eq!(
+            crate::computer_use::session_epoch(),
+            epoch_before_stale,
+            "stale session token must not advance SESSION_EPOCH"
         );
         assert_eq!(
             second.wait_heard("terminate", 1, Duration::from_millis(300)),
@@ -1100,11 +1107,55 @@ mod tests {
 
         let (second_token, _) =
             crate::computer_use::standing_session_snapshot().expect("second snapshot");
+        let epoch_before_match = crate::computer_use::session_epoch();
         crate::computer_use::shutdown_session(second_token);
         assert!(!crate::computer_use::session_stands());
+        assert_eq!(
+            crate::computer_use::session_epoch(),
+            epoch_before_match + 1,
+            "matching shutdown_session must clean up via discard_session and advance SESSION_EPOCH"
+        );
         assert_eq!(second.wait_heard("terminate", 1, Duration::from_secs(2)), 1);
         drop(first_session);
         drop(second_session);
+    }
+
+    #[test]
+    fn disconnected_caller_after_wire_acquire_writes_nothing_and_returns_not_delivered() {
+        use crate::computer_use::session::{ProviderSession as _, SessionFailure};
+        use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code};
+
+        let helper = StandIn::start(TOKEN, Shape::matching());
+        let Connected(session) = helper.connect_window(TOKEN).expect("connected");
+
+        // Caller disconnects before wire.request runs for an acting method:
+        // Session::request must return the wire to idle, write zero bytes, and
+        // return ACTION_TIMEOUT + NOT_DELIVERED.
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let alive_for_scope = Arc::clone(&alive);
+        let _scope = crate::computer_use::enter_request_scope(Instant::now(), 5_000, move || {
+            alive_for_scope.load(std::sync::atomic::Ordering::SeqCst)
+        });
+        let err = match session.request("click", json!({"x": 10, "y": 10})) {
+            Err(SessionFailure::Provider(err)) => err,
+            other => panic!("expected Provider(ACTION_TIMEOUT), got {other:?}"),
+        };
+        assert_eq!(err.code, error_code::ACTION_TIMEOUT);
+        assert_eq!(err.delivery.as_deref(), Some(NOT_DELIVERED));
+        assert_eq!(
+            helper.wait_heard("click", 1, Duration::from_millis(200)),
+            0,
+            "disconnected acting request must write zero bytes to the helper wire"
+        );
+
+        // Read methods are not blocked by the acting-only guard, and the wire
+        // returned to idle stays healthy for reuse.
+        let status = session
+            .request("status", json!({}))
+            .expect("read method should still succeed on the returned wire");
+        assert!(status.is_object());
+        drop(_scope);
+        drop(session);
     }
 
     #[test]

@@ -113,7 +113,7 @@ static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static CLIENT: OnceLock<Mutex<Option<Arc<platform::Session>>>> = OnceLock::new();
 static SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-fn session_epoch() -> u64 {
+pub(super) fn session_epoch() -> u64 {
     SESSION_EPOCH.load(Ordering::Acquire)
 }
 
@@ -307,7 +307,7 @@ fn listed_windows(app: &str) -> Result<Value, ComputerUseError> {
 
 /// Whether a helper method changes something, so that its answer must say
 /// whether it landed.
-fn acts_on_something(method: &str) -> bool {
+pub(super) fn acts_on_something(method: &str) -> bool {
     use zerocode_core::computer_use::ComputerMethod;
     ComputerMethod::ALL
         .iter()
@@ -443,14 +443,12 @@ pub(super) fn shutdown_session(token: StandingSessionToken) {
         let mut held = client
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if held
+        if let Some(session) = held
             .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &token.0))
-            && let Some(session) = held.take()
+            .filter(|current| Arc::ptr_eq(current, &token.0))
         {
-            drop(held);
             session.dismiss();
-            drop(session);
+            discard_session(&mut held);
         }
     }
 }

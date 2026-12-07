@@ -3403,15 +3403,20 @@ pub(super) async fn browser_loop(
     }
 }
 
-/// Milliseconds left on `deadline_ms` since the request arrived at `received_at`.
-fn remaining_deadline_ms(deadline_ms: u64, received_at: std::time::Instant) -> u64 {
-    let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+/// Milliseconds left on `deadline_ms` since the request arrived at `received_at`,
+/// or the full `deadline_ms` when the caller has no bridge arrival clock.
+fn remaining_deadline_ms(deadline_ms: u64, received_at: Option<std::time::Instant>) -> u64 {
+    let Some(at) = received_at else {
+        return deadline_ms;
+    };
+    let elapsed_ms = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
     deadline_ms.saturating_sub(elapsed_ms)
 }
 
-/// Whether the arrival deadline has already elapsed.
-fn computer_request_expired(deadline_ms: u64, received_at: std::time::Instant) -> bool {
-    received_at.elapsed() >= std::time::Duration::from_millis(deadline_ms)
+/// Whether a bridge arrival deadline has already elapsed. Local callers with
+/// `received_at == None` start their verb budget when execution begins.
+fn computer_request_expired(deadline_ms: u64, received_at: Option<std::time::Instant>) -> bool {
+    received_at.is_some_and(|at| at.elapsed() >= std::time::Duration::from_millis(deadline_ms))
 }
 
 /// Structured timeout refusal emitted when a request's arrival deadline elapsed
@@ -3437,7 +3442,7 @@ async fn run_guarded_single_step(
     reply: tokio::sync::oneshot::Sender<zerocode_hookd::TeamAnswer>,
     json: bool,
     deadline_ms: u64,
-    received_at: std::time::Instant,
+    received_at: Option<std::time::Instant>,
     waited: std::time::Duration,
     behind: Option<String>,
     on_expired: impl FnOnce(&zerocode_hookd::TeamAnswer) + Send + 'static,
@@ -3479,8 +3484,9 @@ async fn run_guarded_single_step(
             }
             return;
         }
+        let started_at = received_at.unwrap_or_else(std::time::Instant::now);
         let scope_reply = std::sync::Arc::clone(&worker_reply);
-        let _scope = computer_use::enter_request_scope(received_at, deadline_ms, move || {
+        let _scope = computer_use::enter_request_scope(started_at, deadline_ms, move || {
             scope_reply
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3582,30 +3588,39 @@ pub(super) async fn computer_loop(
                 }
                 let names = if computer_use::sequence::takes_a_turn(command.method) {
                     let (asked, root) = (command.clone(), local_data_root.clone());
-                    let places_budget = std::time::Duration::from_millis(remaining_deadline_ms(
-                        deadline_ms,
-                        received_at,
-                    ));
-                    let places = tokio::select! {
-                        biased;
-                        () = reply.closed() => return,
-                        resolved = tauri::async_runtime::spawn_blocking(move || {
-                            computer_use::sequence::places_of(&asked, &root)
-                        }) => resolved.unwrap_or_default(),
-                        () = tokio::time::sleep(places_budget) => {
-                            let answer = refused_at_the_door(command)
-                                .unwrap_or_else(|| expired_computer_answer(json, deadline_ms));
-                            leave_step(
-                                &steering,
-                                &local_data_root,
-                                evidence.as_deref(),
-                                &argv,
-                                &argv,
-                                &answer,
-                                None,
-                            );
-                            let _ = reply.send(answer);
-                            return;
+                    let places = if received_at.is_some() {
+                        let places_budget = std::time::Duration::from_millis(
+                            remaining_deadline_ms(deadline_ms, received_at),
+                        );
+                        tokio::select! {
+                            biased;
+                            () = reply.closed() => return,
+                            resolved = tauri::async_runtime::spawn_blocking(move || {
+                                computer_use::sequence::places_of(&asked, &root)
+                            }) => resolved.unwrap_or_default(),
+                            () = tokio::time::sleep(places_budget) => {
+                                let answer = refused_at_the_door(command)
+                                    .unwrap_or_else(|| expired_computer_answer(json, deadline_ms));
+                                leave_step(
+                                    &steering,
+                                    &local_data_root,
+                                    evidence.as_deref(),
+                                    &argv,
+                                    &argv,
+                                    &answer,
+                                    None,
+                                );
+                                let _ = reply.send(answer);
+                                return;
+                            }
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            () = reply.closed() => return,
+                            resolved = tauri::async_runtime::spawn_blocking(move || {
+                                computer_use::sequence::places_of(&asked, &root)
+                            }) => resolved.unwrap_or_default(),
                         }
                     };
                     last_steps = places.last_steps;
@@ -3631,11 +3646,10 @@ pub(super) async fn computer_loop(
                     let _ = reply.send(answer);
                     return;
                 }
-                let wait_budget = std::time::Duration::from_millis(remaining_deadline_ms(
-                    deadline_ms,
-                    received_at,
-                ))
-                .min(computer_use::sequence::TURN_WAIT);
+                let wait_budget = received_at.map_or(computer_use::sequence::TURN_WAIT, |at| {
+                    std::time::Duration::from_millis(remaining_deadline_ms(deadline_ms, Some(at)))
+                        .min(computer_use::sequence::TURN_WAIT)
+                });
                 let entered = tokio::select! {
                     biased;
                     () = reply.closed() => return,
@@ -3690,15 +3704,23 @@ pub(super) async fn computer_loop(
                 .as_ref()
                 .is_some_and(|command| evidence_runtime::reads_the_log(command.method))
             {
-                let wait_left = std::time::Duration::from_millis(remaining_deadline_ms(
-                    deadline_ms,
-                    received_at,
-                ));
-                let log_ready = tokio::select! {
-                    biased;
-                    () = reply.closed() => return,
-                    () = evidence_runtime::written() => true,
-                    () = tokio::time::sleep(wait_left) => false,
+                let log_ready = if received_at.is_some() {
+                    let wait_left = std::time::Duration::from_millis(remaining_deadline_ms(
+                        deadline_ms,
+                        received_at,
+                    ));
+                    tokio::select! {
+                        biased;
+                        () = reply.closed() => return,
+                        () = evidence_runtime::written() => true,
+                        () = tokio::time::sleep(wait_left) => false,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = reply.closed() => return,
+                        () = evidence_runtime::written() => true,
+                    }
                 };
                 if reply.is_closed() {
                     return;
@@ -3789,9 +3811,10 @@ pub(super) async fn computer_loop(
                     }
                     let full_deadline_ms = deadline_ms;
                     let deadline_ms = remaining_deadline_ms(full_deadline_ms, received_at);
+                    let started_at = received_at.unwrap_or_else(std::time::Instant::now);
                     let scope_reply = std::sync::Arc::clone(&worker_reply);
                     let _scope = computer_use::enter_request_scope(
-                        received_at,
+                        started_at,
                         full_deadline_ms,
                         move || {
                             scope_reply
@@ -11293,7 +11316,7 @@ mod tests {
                 let names = names.clone();
                 async move {
                     let _lease = gate.enter(&wait_cmd, &names).await.expect("waiter lease");
-                    super::remaining_deadline_ms(5_000, received_at)
+                    super::remaining_deadline_ms(5_000, Some(received_at))
                 }
             });
 
@@ -11304,6 +11327,77 @@ mod tests {
             assert!(
                 left <= 4_960,
                 "remaining deadline must subtract sequence wait time, got {left} ms"
+            );
+        });
+    }
+
+    #[test]
+    fn unclocked_local_request_keeps_full_budget_after_sequence_wait() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let gate = super::computer_use::sequence::SequenceGate::default();
+            let hold_cmd = zerocode_core::computer_use::ComputerCommand {
+                method: zerocode_core::computer_use::ComputerMethod::Batch,
+                params: serde_json::json!({}),
+                json: true,
+            };
+            let wait_cmd = zerocode_core::computer_use::ComputerCommand {
+                method: zerocode_core::computer_use::ComputerMethod::Click,
+                params: serde_json::json!({"app": "Notes", "x": 10, "y": 10}),
+                json: true,
+            };
+            let names: std::collections::BTreeSet<String> = ["notes".into()].into_iter().collect();
+
+            let holder = gate.enter(&hold_cmd, &names).await.expect("holder lease");
+            let (reply, caller) = tokio::sync::oneshot::channel();
+            let observed_left = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let expired_records = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let waiter = tokio::spawn({
+                let gate = gate.clone();
+                let names = names.clone();
+                let observed_left = std::sync::Arc::clone(&observed_left);
+                let expired_records = std::sync::Arc::clone(&expired_records);
+                async move {
+                    let lease = gate.enter(&wait_cmd, &names).await.expect("waiter lease");
+                    assert_eq!(super::remaining_deadline_ms(30, None), 30);
+                    assert!(!super::computer_request_expired(30, None));
+                    super::run_guarded_single_step(
+                        lease,
+                        reply,
+                        true,
+                        30,
+                        None,
+                        std::time::Duration::ZERO,
+                        None,
+                        move |_| {
+                            expired_records.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        },
+                        move || {
+                            let left = super::computer_use::remaining_request_ms().unwrap_or(0);
+                            observed_left.store(left, std::sync::atomic::Ordering::SeqCst);
+                            super::computer_said("ran-local-flow")
+                        },
+                    )
+                    .await;
+                }
+            });
+
+            // Hold longer than the 30ms verb budget; an unclocked local Flow
+            // request must not expire during lock wait and must start with its
+            // full budget once execution begins.
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            drop(holder);
+            waiter.await.expect("waiter task");
+            let answer = caller.await.expect("local flow reply");
+            assert_eq!(answer.exit_code, 0);
+            assert_eq!(answer.stdout, "ran-local-flow");
+            assert_eq!(expired_records.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(
+                observed_left.load(std::sync::atomic::Ordering::SeqCst) > 0,
+                "local request must receive a fresh budget once execution starts"
             );
         });
     }
@@ -11345,7 +11439,7 @@ mod tests {
                         reply,
                         true,
                         5_000,
-                        received_at,
+                        Some(received_at),
                         std::time::Duration::ZERO,
                         None,
                         move |_| {
@@ -11414,7 +11508,7 @@ mod tests {
                         reply,
                         true,
                         30,
-                        received_at,
+                        Some(received_at),
                         std::time::Duration::ZERO,
                         None,
                         move |_| {

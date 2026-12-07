@@ -132,7 +132,7 @@ async fn execute(
             cwd: Some(cwd),
             evidence: None,
             pane: None,
-            received_at: std::time::Instant::now(),
+            received_at: None,
             answer,
         })
         .map_err(|_| "the Computer Use bridge is no longer listening".to_string())?;

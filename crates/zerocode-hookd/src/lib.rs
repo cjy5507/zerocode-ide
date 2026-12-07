@@ -492,8 +492,11 @@ pub struct ComputerRequest {
     /// when its door names one (the emulator door does, so the mirror an
     /// agent opens is seated in that pane's checkout).
     pub pane: Option<String>,
-    /// When the bridge received this command and started its deadline clock.
-    pub received_at: std::time::Instant,
+    /// When the bridge received this command and started its deadline clock,
+    /// or `None` for local window callers (manual/scheduled Flows) that wait
+    /// without a bridge arrival timer and receive the verb's full budget once
+    /// execution starts.
+    pub received_at: Option<std::time::Instant>,
     pub answer: tokio::sync::oneshot::Sender<TeamAnswer>,
 }
 
@@ -1486,7 +1489,7 @@ async fn receive_computer_command(State(state): State<BridgeState>, request: Req
     // The one ladder: a handoff or a press the person is asked about waits
     // as long as the person may take, not the machine's deadline.
     let deadline_ms = zerocode_core::computer_use::computer_deadline_ms(&argv);
-    let received_at = std::time::Instant::now();
+    let received_at = Some(std::time::Instant::now());
     if state
         .computer
         .send(ComputerRequest {
@@ -3260,8 +3263,11 @@ mod prompt_knowledge_tests {
         ));
         let received = computer_rx.recv().await.expect("computer request");
         let after = std::time::Instant::now();
+        let stamped = received
+            .received_at
+            .expect("bridge request must stamp received_at");
         assert!(
-            received.received_at >= before && received.received_at <= after,
+            stamped >= before && stamped <= after,
             "received_at must capture arrival time at the bridge"
         );
         let _ = received.answer.send(crate::TeamAnswer {

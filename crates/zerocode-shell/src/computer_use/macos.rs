@@ -441,6 +441,26 @@ impl ProviderSession for Session {
             Err(NoWire::Busy) => return Err(SessionFailure::Provider(helper_took_no_connection())),
             Err(NoWire::Broken(error)) => return Err(SessionFailure::Transport(error)),
         };
+        if super::acts_on_something(method)
+            && (super::caller_disconnected() || super::request_expired())
+        {
+            let mut idle = self
+                .idle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if idle.len() < MAX_IDLE_WIRES {
+                idle.push(wire);
+            }
+            return Err(SessionFailure::Provider(
+                ComputerUseError::new(
+                    error_code::ACTION_TIMEOUT,
+                    "request deadline elapsed or caller disconnected before sending input; nothing was sent",
+                )
+                .with_delivery(Some(
+                    zerocode_core::computer_use_protocol::NOT_DELIVERED,
+                )),
+            ));
+        }
         let answer = wire.request(method, params);
         // A wire that broke, or whose reply no longer lines up, is not reused.
         if !matches!(answer, Err(SessionFailure::Transport(_))) {
@@ -971,12 +991,7 @@ impl RowsMemory {
                 Some(None) => true,
             },
             Self::ResetPending => true,
-            Self::Known(prior) => {
-                prior != now_pairs
-                    || standing_grants
-                        .flatten()
-                        .is_some_and(|at_start| at_start != now_pairs.as_slice())
-            }
+            Self::Known(prior) => prior != now_pairs,
         }
     }
 }
