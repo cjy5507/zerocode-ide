@@ -1323,21 +1323,18 @@ struct HelperRecordActivity {
 /// The largest record read. zo's own reader refuses anything bigger
 /// (`MAX_MANIFEST_BYTES`): one that size is not a record, and a frame must not
 /// wait on a file that is not one.
-const HELPER_RECORD_CAP: u64 = 256 * 1024;
+pub(super) const HELPER_RECORD_CAP: u64 = 256 * 1024;
 
 /// The record beside a helper's transcript, when there is one that can be
 /// read: `<id>.json` in the transcript's own directory, a regular file no
-/// bigger than [`HELPER_RECORD_CAP`]. The transcript is the one
-/// [`helper_transcript_named`] held to this helper's id, so the record is the
-/// helper's own; a symlink, a directory or a pipe where it should be is not a
-/// record, and reading a pipe would stall the frame that asked.
+/// bigger than [`HELPER_RECORD_CAP`], read by [`read_beside`] like every file a
+/// vendor keeps there. The transcript is the one [`helper_transcript_named`]
+/// held to this helper's id, so the record is the helper's own; a symlink, a
+/// directory or a pipe where it should be is not a record, and reading a pipe
+/// would stall the frame that asked.
 fn helper_record_beside(transcript: &Path, id: &str) -> Option<HelperRecord> {
     let path = transcript.with_file_name(format!("{id}.json"));
-    let stat = std::fs::symlink_metadata(&path).ok()?;
-    if !stat.is_file() || stat.len() > HELPER_RECORD_CAP {
-        return None;
-    }
-    serde_json::from_slice(&std::fs::read(&path).ok()?).ok()
+    serde_json::from_str(&read_beside(&path, HELPER_RECORD_CAP)?).ok()
 }
 
 /// The helper's own transcript, as the vendor named it — and only when the
@@ -2971,11 +2968,13 @@ impl SubagentLog {
     }
 }
 
-/// The two facts Claude Code writes next to a helper's transcript
-/// (`agent-<id>.meta.json`): what KIND of helper it is (`agentType`) and the
-/// short line its parent gave the job (`description`). Both are the vendor's
-/// own words, passed through as text; a helper whose vendor writes no such
-/// file has none, and the page then says nothing of either.
+/// The two facts a vendor keeps next to a helper's transcript: what KIND of
+/// helper it is and the short line its parent gave the job (`description`).
+/// Claude Code writes them in `agent-<id>.meta.json` (the kind as
+/// `agentType`); zo keeps them in its record of the helper, `<id>.json` (the
+/// kind as `subagentType`). Both are the vendor's own words, passed through as
+/// text; a helper whose vendor keeps no such file has none, and the page then
+/// says nothing of either.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub(super) struct HelperAbout {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3075,40 +3074,58 @@ pub(super) fn find_subagent_transcript(root: &Path, id: &str, depth: u8) -> Opti
         .find_map(|folder| find_subagent_transcript(&folder, id, depth - 1))
 }
 
-/// What the vendor says a helper is, read from the file it writes beside the
-/// helper's transcript — `agent-<id>.meta.json` next to `agent-<id>.jsonl`.
+/// What the vendor says a helper is, read from the file it keeps beside the
+/// helper's transcript — Claude Code's `agent-<id>.meta.json` next to
+/// `agent-<id>.jsonl`, or zo's record `<id>.json` next to `<id>.session.jsonl`
+/// (the record [`helper_record_beside`] reads the helper's model from).
 ///
 /// The path is derived from the transcript this window already found for a
-/// validated helper id, never from anything the page names. The file is opened
-/// the way the window opens every file it owns (`durable_file::open_plain_file`):
-/// without following a link in the last place, without blocking on a pipe or a
-/// device, and with the opened handle checked against the path before and after,
-/// so a file swapped for something else between the look and the read answers
-/// nothing instead of being read. Only the first [`HELPER_ABOUT_BYTES`] of that
-/// handle are read; a missing, larger, broken or odd file answers nothing, and
-/// the page then shows no kind and no line, which is the truth.
+/// validated helper id, never from anything the page names, and the file is
+/// read by [`read_beside`]: a missing, larger, broken or odd file answers
+/// nothing, and the page then shows no kind and no line, which is the truth.
 pub(super) fn helper_about(transcript: &Path) -> Option<HelperAbout> {
     let name = transcript.file_name()?.to_str()?;
-    let id = name.strip_prefix("agent-")?.strip_suffix(".jsonl")?;
+    let (id, beside, kind, bound) = match name.strip_suffix(".session.jsonl") {
+        Some(id) => (id, format!("{id}.json"), "subagentType", HELPER_RECORD_CAP),
+        None => {
+            let id = name.strip_prefix("agent-")?.strip_suffix(".jsonl")?;
+            let beside = format!("agent-{id}.meta.json");
+            (id, beside, "agentType", HELPER_ABOUT_BYTES)
+        }
+    };
     if !is_subagent_id(id) {
         return None;
     }
-    let beside = transcript.with_file_name(format!("agent-{id}.meta.json"));
-    let file = crate::durable_file::open_plain_file(&beside).ok()?;
+    let text = read_beside(&transcript.with_file_name(beside), bound)?;
+    helper_about_in(&text, kind)
+}
+
+/// The text of a small file a vendor keeps beside a helper's transcript.
+///
+/// Opened the way the window opens every file it owns
+/// (`durable_file::open_plain_file`): without following a link in the last
+/// place, without blocking on a pipe or a device, and with the opened handle
+/// checked against the path before and after, so a file swapped for something
+/// else between the look and the read answers nothing instead of being read.
+/// Only the first `bound` bytes of that handle are read, and a file whose
+/// handle is larger is not read at all.
+fn read_beside(beside: &Path, bound: u64) -> Option<String> {
+    let file = crate::durable_file::open_plain_file(beside).ok()?;
     // The size of the file that was opened, not of the path it was found by.
-    if file.metadata().ok()?.len() > HELPER_ABOUT_BYTES {
+    if file.metadata().ok()?.len() > bound {
         return None;
     }
     let mut text = String::new();
-    let mut bounded = std::io::Read::take(file, HELPER_ABOUT_BYTES);
+    let mut bounded = std::io::Read::take(file, bound);
     std::io::Read::read_to_string(&mut bounded, &mut text).ok()?;
-    helper_about_in(&text)
+    Some(text)
 }
 
-/// The two words out of the sidecar's text: strings only, whitespace folded to
-/// single spaces, control characters dropped, each cut to its length. Anything
-/// else in the file — and a file that is not an object — is not read.
-pub(super) fn helper_about_in(text: &str) -> Option<HelperAbout> {
+/// The two words out of the file's text — the kind under the vendor's own key
+/// (`kind`) and the line under `description`: strings only, whitespace folded
+/// to single spaces, control characters dropped, each cut to its length.
+/// Anything else in the file — and a file that is not an object — is not read.
+pub(super) fn helper_about_in(text: &str, kind: &str) -> Option<HelperAbout> {
     let file: serde_json::Value = serde_json::from_str(text).ok()?;
     let word = |key: &str, chars: usize| -> Option<String> {
         let said: String = file
@@ -3126,7 +3143,7 @@ pub(super) fn helper_about_in(text: &str) -> Option<HelperAbout> {
         (!said.is_empty()).then_some(said)
     };
     let about = HelperAbout {
-        agent_type: word("agentType", HELPER_ABOUT_TYPE_CHARS),
+        agent_type: word(kind, HELPER_ABOUT_TYPE_CHARS),
         description: word("description", HELPER_ABOUT_LINE_CHARS),
     };
     (about.agent_type.is_some() || about.description.is_some()).then_some(about)

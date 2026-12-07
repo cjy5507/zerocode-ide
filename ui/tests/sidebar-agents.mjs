@@ -362,6 +362,82 @@ export async function testSidebarAgents({ browser, origin, ok, faults }) {
       JSON.stringify(presses),
     );
 
+    /* zo's helpers, in the left list and on the page each one's row opens (t-164368). zo keeps
+     * what a helper is in its own record beside the helper's transcript (`subagentType`,
+     * `description`); the backend answers those two words as `about`, the way it answers the file
+     * Claude Code writes beside its helper's (`a_zo_helpers_record_gives_its_kind_and_its_line_from_
+     * beside_its_transcript`). zo names a helper by the line it was given — `debugger·<name>` for one
+     * of a kind — so the page says the kind and the line each once: no badge beside a name that
+     * opens with the kind, no title that is the name again. */
+    const zoKind = await page.evaluate(async () => {
+      const tell = (name, payload) => {
+        for (const handler of window.__LISTENERS__[name] ?? []) handler({ payload });
+      };
+      const term = await openTermTab({ placement: "tab" });
+      const owner = tabOfTerm(term);
+      const path = owner.worktree;
+      const drawn = () => [...(document.querySelector(`.wt-agents[data-worktree-path="${CSS.escape(path)}"]`)
+        ?.querySelectorAll(".wt-agent") ?? [])];
+      paneAgents.set(term, "zo");
+      tell("hook:agent", { term, state: "working", agent: "zo", session: "zo-kind" });
+      // The rows zo's `subagents` frame stands for its helpers: a label, the model, a count.
+      tell("hook:subagent", { term, rows: [
+        { id: "agent-1796662940617528", name: "debugger·Fix parser", state: "running", tool_calls: 3, model: "sample-model" },
+        { id: "agent-1796662940617529", name: "survey the parser tree", state: "running", tool_calls: 7, model: "sample-model" },
+      ] });
+      await focusAgentPane(path, owner.id, term, "zo");
+      await window.__PAINTED__();
+      const about = {
+        "agent-1796662940617528": { agent_type: "debugger", description: "Find where the lexer drops a token" },
+        "agent-1796662940617529": { agent_type: "general-purpose", description: "survey the parser tree" },
+      };
+      window.__ANSWER__.subagent_log = (args) => ({
+        found: true,
+        next: 2,
+        turns: [
+          { role: "user", text: "The lexer drops the last token of a line. Read-only research. Report back in Korean." },
+          { role: "assistant", text: "Reading the lexer." },
+        ],
+        about: about[args.id],
+      });
+      const rows = drawn();
+      const seen = { rows: rows.map((node) => node.textContent), pages: {} };
+      seen.underLead = ["agent-1796662940617528", "agent-1796662940617529"]
+        .every((id) => rows.findIndex((node) => node.dataset.sub === id) > 0);
+      for (const id of Object.keys(about)) {
+        drawn().find((node) => node.dataset.sub === id)?.click();
+        await new Promise((done) => setTimeout(done, 120));
+        await pollHelperPages();
+        await window.__PAINTED__();
+        const head = document.querySelector("#worker-view .helper-head");
+        const role = head?.querySelector(".helper-role") ?? null;
+        seen.pages[id] = {
+          opened: activeTabId === `helper:${term}:${id}`,
+          name: head?.querySelector(".worker-name")?.textContent ?? null,
+          role: role && !role.hidden ? role.textContent : null,
+          title: document.querySelector("#worker-view .helper-brief-title")?.textContent ?? null,
+        };
+      }
+      delete window.__ANSWER__.subagent_log;
+      tell("hook:subagent", { term, rows: [] });
+      tell("term:exited", { term });
+      window.__PANES__ = [];
+      for (const tab of [...tabs]) dropTab(tab.id);
+      for (const at of [...termViews.keys()]) dropTermView(at);
+      return seen;
+    });
+    const ofKind = zoKind.pages["agent-1796662940617528"] ?? {};
+    const general = zoKind.pages["agent-1796662940617529"] ?? {};
+    ok(
+      "zo's helpers stand in the left list under their lead, and each one's page says its kind and the line it was given once: the line under a name that opens with the kind, the kind beside a name that is the line",
+      zoKind.underLead &&
+        ofKind.opened && ofKind.name === "debugger·Fix parser" && ofKind.role === null &&
+        ofKind.title === "Find where the lexer drops a token" &&
+        general.opened && general.name === "survey the parser tree" && general.role === "general-purpose" &&
+        general.title === null,
+      JSON.stringify(zoKind),
+    );
+
     /* The keyboard reaches the same rows. Up and down move between the
      * agent rows of one card — they used to fall through to the list below
      * and move the whole window to another workspace — Home and End go to

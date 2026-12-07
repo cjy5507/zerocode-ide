@@ -88,6 +88,10 @@ pub struct Status {
     /// and a later offer takes its place.
     header_waiting: Option<String>,
     pub details: Vec<String>,
+    /// Whether `details` hold each running helper's own row. The run list
+    /// under the footer then leaves the helpers out: one helper is said in
+    /// one place (t-164368).
+    pub names_helpers: bool,
     pub details_max_lines: usize,
     inline_message: Option<String>,
     /// The runtime's latest housekeeping word (a context trim, the
@@ -255,6 +259,7 @@ impl Status {
             header_since: Duration::ZERO,
             header_waiting: None,
             details: Vec::new(),
+            names_helpers: false,
             details_max_lines: STATUS_DETAILS_DEFAULT_MAX_LINES,
             inline_message: None,
             housekeeping: None,
@@ -508,6 +513,7 @@ impl Status {
         details: impl IntoIterator<Item = String>,
         capitalization: StatusDetailsCapitalization,
     ) {
+        self.names_helpers = false;
         self.details = details
             .into_iter()
             .filter_map(|detail| {
@@ -2299,7 +2305,8 @@ fn build_bottom_pane(frame: &Frame<'_>, focus: Color) -> (Vec<Line>, Option<(u16
     // The bottom pane first — its height decides how many rows the active
     // cell above it may take (`clip_active`).
     let mut rows: Vec<Line> = Vec::new();
-    if let Some(status) = frame.status.filter(|_| !frame.tail_owns_slot) {
+    let status = frame.status.filter(|_| !frame.tail_owns_slot);
+    if let Some(status) = status {
         rows.push(Line::empty());
         rows.push(status.line(frame.width));
         rows.extend(status.detail_lines(frame.width));
@@ -2318,8 +2325,20 @@ fn build_bottom_pane(frame: &Frame<'_>, focus: Color) -> (Vec<Line>, Option<(u16
     // 컴포저 아래의 줄들을 먼저 짓는다 — 컴포저는 화면이 줄 수 있는 높이에서 자기 위아래의
     // 줄들을 뺀 만큼만 쓰고, 초안이 그보다 길면 상자 안에서 스크롤한다. painter 가 화면 밑을
     // 자르게 두면 긴 초안의 끝, 곧 캐럿이 그려지지 않는다(t-17194).
+    //
+    // One running helper is said in one place (t-164368). While its own row
+    // stands under `Working`, which says more than a row of the run list (its
+    // model, how long it has said nothing, a worker in a tab of its own), the
+    // list names only the shells.
+    let shells: Vec<LiveTaskRow>;
+    let tasks = if status.is_some_and(|status| status.names_helpers) {
+        shells = frame.live_tasks.iter().filter(|task| task.kind == LiveTaskKind::Shell).cloned().collect();
+        &shells[..]
+    } else {
+        frame.live_tasks
+    };
     let core_above = rows.len() + composer_offset;
-    let under = rows_under_the_composer(frame, focus, core_above);
+    let under = rows_under_the_composer(frame, focus, core_above, tasks);
     let room = frame
         .max_height
         .saturating_sub(core_above + under.len());
@@ -2436,18 +2455,18 @@ fn footer_live_task_row(
 /// Height and column widths are derived dynamically from the remaining viewport
 /// height (`row_budget`) and the actual task labels/terminal width so the
 /// composer and active stream keep full quality at every pane size.
-fn footer_live_roster(frame: &Frame<'_>, row_budget: usize) -> Vec<Line> {
+fn footer_live_roster(frame: &Frame<'_>, tasks: &[LiveTaskRow], row_budget: usize) -> Vec<Line> {
     // Need at least 3 rows for: blank separator + `● main` header + 1 task row.
-    if frame.live_tasks.is_empty() || row_budget < 3 {
+    if tasks.is_empty() || row_budget < 3 {
         return Vec::new();
     }
     let width = frame.width;
     let task_slots = row_budget.saturating_sub(2);
-    let needs_overflow = frame.live_tasks.len() > task_slots;
+    let needs_overflow = tasks.len() > task_slots;
     let shown = if needs_overflow {
         task_slots.saturating_sub(1)
     } else {
-        frame.live_tasks.len()
+        tasks.len()
     };
     if shown == 0 {
         return Vec::new();
@@ -2456,7 +2475,7 @@ fn footer_live_roster(frame: &Frame<'_>, row_budget: usize) -> Vec<Line> {
     // Derive the label column dynamically from visible labels, capped to a
     // quarter of the pane width so detail + elapsed stay readable.
     let label_cap = (width / 4).max(1);
-    let clean_labels: Vec<String> = frame.live_tasks[..shown]
+    let clean_labels: Vec<String> = tasks[..shown]
         .iter()
         .map(|task| match task.kind {
             LiveTaskKind::Agent => crate::util::ansi::sanitize_inline(&task.label),
@@ -2499,12 +2518,12 @@ fn footer_live_roster(frame: &Frame<'_>, row_budget: usize) -> Vec<Line> {
     }
     rows.push(Line::new(head_spans).truncated(width));
 
-    for (task, clean_label) in frame.live_tasks[..shown].iter().zip(clean_labels.iter()) {
+    for (task, clean_label) in tasks[..shown].iter().zip(clean_labels.iter()) {
         rows.push(footer_live_task_row(task, clean_label, label_cols, width));
     }
 
     if needs_overflow {
-        let extra = frame.live_tasks.len() - shown;
+        let extra = tasks.len() - shown;
         rows.push(
             Line::new(vec![
                 Span::raw("  "),
@@ -2541,8 +2560,8 @@ fn custom_footer(custom: &str, permission: Option<&str>, width: usize) -> Line {
     Line::new(spans).truncated(width)
 }
 
-/// 컴포저 아래의 줄들 — 빈 줄 하나, 그리고 팝업이나(없으면) 푸터.
-fn rows_under_the_composer(frame: &Frame<'_>, focus: Color, core_above: usize) -> Vec<Line> {
+/// 컴포저 아래의 줄들 — 빈 줄 하나, 그리고 팝업이나(없으면) 푸터. 실행 목록은 `tasks`를 적는다.
+fn rows_under_the_composer(frame: &Frame<'_>, focus: Color, core_above: usize, tasks: &[LiveTaskRow]) -> Vec<Line> {
     let mut under: Vec<Line> = vec![Line::empty()];
     // 팝업은 푸터 자리에 앉는다 — 캡처의 `/model` 프레임이 그 자리에서
     // 모델·cwd 줄을 밀어냈다. 둘째 줄도 함께 밀려난다.
@@ -2575,7 +2594,7 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color, core_above: usize) -
                 | super::footer_hints::HintMode::Queue(_)
         ) {
             let budget = roster_budget(under.len());
-            under.extend(footer_live_roster(frame, budget));
+            under.extend(footer_live_roster(frame, tasks, budget));
         }
     }
     under
@@ -3121,6 +3140,79 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n\n");
             let _ = std::fs::write(path, out);
+        }
+    }
+
+    /// One running helper is said in one place (t-164368). While its own row
+    /// stands under `Working` the run list under the footer names only the
+    /// shells, in a tall pane as in a short one; with no such row on the
+    /// screen (the turn is over, or the answer being written hides `Working`)
+    /// the list names the helpers.
+    #[test]
+    fn a_helper_with_its_row_under_working_is_not_named_again_in_the_run_list() {
+        use super::{LiveTaskKind, LiveTaskRow};
+        use crate::tui::footer_hints::HintMode;
+
+        let task = |kind, label: &str, detail: &str| LiveTaskRow {
+            kind,
+            label: label.into(),
+            detail: detail.into(),
+            elapsed: Duration::from_secs(9),
+            tool_calls: (kind == LiveTaskKind::Agent).then_some(3),
+            quiet: false,
+        };
+        let live = [
+            task(LiveTaskKind::Agent, "scout", "Read · src/lib.rs"),
+            task(LiveTaskKind::Agent, "review", "Bash · cargo test"),
+            task(LiveTaskKind::Shell, "shell", "npm run dev"),
+        ];
+        let mut status = Status::working(Duration::from_secs(12));
+        // As the app sets it: a row for every detail (`refresh_status_details`).
+        status.set_details_max_lines(4);
+        status.set_details(
+            [
+                "agents 2 · running 2 · done 1",
+                "scout · 3 tool uses · 9s · Read · lib.rs",
+                "review · 3 tool uses · 9s · Bash · cargo",
+                "✓ survey",
+            ]
+            .map(String::from),
+            StatusDetailsCapitalization::Preserve,
+        );
+        status.names_helpers = true;
+        let composer = Composer::new();
+        let painted = |status: Option<&Status>, tail_owns_slot: bool, height: usize| {
+            let mut f = frame(&composer, status);
+            f.width = 80;
+            f.max_rows = height;
+            f.max_height = height;
+            if status.is_some() {
+                f.hints.mode = HintMode::Running { live_details: false };
+            }
+            f.tail_owns_slot = tail_owns_slot;
+            f.live_tasks = &live;
+            build(&f).0.iter().map(Line::plain).collect::<Vec<_>>()
+        };
+        let said = |rows: &[String], word: &str| rows.iter().filter(|row| row.contains(word)).count();
+        let has = |rows: &[String], words: &str| rows.iter().any(|row| row.contains(words));
+
+        for height in [40, 28] {
+            let rows = painted(Some(&status), false, height);
+            assert!(has(&rows, "⎿ scout · 3 tool uses") && has(&rows, "⎿ review · 3 tool uses"), "{rows:#?}");
+            assert!(has(&rows, "⎿ agents 2 · running 2") && has(&rows, "⎿ ✓ survey"), "{rows:#?}");
+            assert!(has(&rows, "$ shell") && !has(&rows, "○ "), "the list names the shell only: {rows:#?}");
+            for helper in ["scout", "review"] {
+                assert_eq!(said(&rows, helper), 1, "{helper} is said once at {height} rows: {rows:#?}");
+            }
+        }
+
+        let after_the_turn = painted(None, false, 40);
+        let while_words_come = painted(Some(&status), true, 40);
+        for (rows, when) in [(&after_the_turn, "after the turn"), (&while_words_come, "while the answer is written")] {
+            assert!(has(rows, "○ scout") && has(rows, "○ review") && has(rows, "$ shell"), "{when}: {rows:#?}");
+            for helper in ["scout", "review"] {
+                assert_eq!(said(rows, helper), 1, "{helper} is said once {when}: {rows:#?}");
+            }
         }
     }
 

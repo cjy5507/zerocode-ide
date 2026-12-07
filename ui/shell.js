@@ -19732,11 +19732,15 @@ function updateHelperPageHead(head, run, owner) {
 }
 
 /* The helper's kind, in the vendor's own word (`agentType` out of the file Claude Code writes
- * beside the helper's transcript — nothing is translated or guessed), beside the name. A helper
- * whose name already is that word, or whose vendor wrote none, wears no badge. */
+ * beside the helper's transcript, `subagentType` out of zo's record of the helper — nothing is
+ * translated or guessed), beside the name. A helper whose name already says that word — is it, or
+ * opens with it the way zo names a helper of a kind, `debugger·Fix parser` — or whose vendor wrote
+ * none, wears no badge. */
 function updateHelperPageRole(badge, run) {
   const kind = run.helper?.about?.type ?? "";
-  const shown = kind !== "" && kind.toLowerCase() !== String(run.name ?? "").trim().toLowerCase();
+  const name = String(run.name ?? "").trim().toLowerCase();
+  const word = kind.toLowerCase();
+  const shown = kind !== "" && name !== word && !name.startsWith(`${word}·`);
   writeHidden(badge, !shown);
   writeTextContent(badge, shown ? kind : "");
   if (shown) writeAttribute(badge, "aria-label", t("helper.role.label", "도우미 종류: {{kind}}", { kind }));
@@ -19942,9 +19946,12 @@ function helperPageBriefBuild(card, run, parts) {
   }
   const rows = [label];
   // The short line the parent gave the job, in the vendor's words, above the
-  // instruction's own: a person's name for the work, when the vendor kept one.
+  // instruction's own: a person's name for the work, when the vendor kept one
+  // and the helper's name does not already say it — zo names a helper by that
+  // line, `survey the parser`, or `debugger·Fix parser` for one of a kind.
   const given = run.helper.about?.line ?? "";
-  if (given !== "") {
+  const named = String(run.name ?? "").trim();
+  if (given !== "" && named !== given && named !== `${run.helper.about?.type ?? ""}·${given}`) {
     const title = document.createElement("p");
     title.className = "helper-brief-title";
     title.textContent = given;

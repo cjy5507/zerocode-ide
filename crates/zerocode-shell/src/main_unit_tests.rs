@@ -30583,6 +30583,7 @@ fn a_helpers_sidecar_gives_its_kind_and_its_line_and_nothing_else() {
     let both = helper_about_in(
         r#"{"agentType":"Explore","description":"Map the vault structure","toolUseId":"toolu_01",
             "spawnDepth":1,"requestNonInteractive":true,"model":"sonnet"}"#,
+        "agentType",
     )
     .expect("a file with both words says both");
     assert_eq!(both.agent_type.as_deref(), Some("Explore"));
@@ -30590,7 +30591,7 @@ fn a_helpers_sidecar_gives_its_kind_and_its_line_and_nothing_else() {
 
     // One word is enough to say something; none is nothing.
     assert_eq!(
-        helper_about_in(r#"{"description":"Only a line"}"#),
+        helper_about_in(r#"{"description":"Only a line"}"#, "agentType"),
         Some(HelperAbout { agent_type: None, description: Some("Only a line".into()) })
     );
     for silent in [
@@ -30602,21 +30603,25 @@ fn a_helpers_sidecar_gives_its_kind_and_its_line_and_nothing_else() {
         r#"not json at all"#,
         "",
     ] {
-        assert_eq!(helper_about_in(silent), None, "`{silent}` said something");
+        assert_eq!(helper_about_in(silent, "agentType"), None, "`{silent}` said something");
     }
 
     // Folded to one line, control characters dropped, each cut to its length.
     let odd = helper_about_in(
         "{\"agentType\":\"  Gen\\u0000eral\\n purpose \",\"description\":\"two\\nlines\\t and\\u001b[31m escapes\"}",
+        "agentType",
     )
     .expect("an odd value still has words");
     assert_eq!(odd.agent_type.as_deref(), Some("General purpose"));
     assert_eq!(odd.description.as_deref(), Some("two lines and[31m escapes"));
-    let long = helper_about_in(&format!(
-        r#"{{"agentType":"{}","description":"{}"}}"#,
-        "t".repeat(500),
-        "한".repeat(500)
-    ))
+    let long = helper_about_in(
+        &format!(
+            r#"{{"agentType":"{}","description":"{}"}}"#,
+            "t".repeat(500),
+            "한".repeat(500)
+        ),
+        "agentType",
+    )
     .expect("long words are cut, not dropped");
     assert_eq!(long.agent_type.map(|word| word.chars().count()), Some(64));
     assert_eq!(long.description.map(|word| word.chars().count()), Some(200));
@@ -30656,8 +30661,9 @@ fn a_helpers_sidecar_is_read_from_beside_its_transcript_only() {
     std::fs::write(&beside, padded(bound + 1)).expect("a sidecar past the bound");
     assert_eq!(helper_about(&transcript), None);
 
-    // A transcript that is not `agent-<id>.jsonl` (zo's `<id>.session.jsonl`),
-    // or whose id is not the vendor's alphabet, has no sidecar to look for.
+    // Claude Code's sidecar name is not looked for beside zo's `<id>.session.jsonl`
+    // (zo's own record is, below), and a transcript whose id is not the vendor's
+    // alphabet has no sidecar to look for.
     std::fs::write(&beside, plan).expect("the sidecar again");
     let zo = dir.path().join("ab12.session.jsonl");
     std::fs::write(&zo, "{}\n").expect("zo's transcript");
@@ -30686,6 +30692,87 @@ fn a_helpers_sidecar_is_read_from_beside_its_transcript_only() {
         std::fs::remove_file(&beside).expect("the link goes");
         // A pipe in its place must not hold the read: the opener refuses it at once.
         let name = std::ffi::CString::new(beside.to_str().expect("a path")).expect("no NUL");
+        // SAFETY: `name` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+        assert_eq!(helper_about(&transcript), None, "a pipe was read");
+    }
+}
+
+/// A zo helper says what it is from the record zo keeps beside its transcript —
+/// `<id>.json` next to `<id>.session.jsonl`, the file the window already reads
+/// the helper's model from — so its page wears the kind and the line a Claude
+/// Code helper's does. zo writes the two words as `subagentType` and
+/// `description`; nothing new is asked of zo, so a record an older zo wrote is
+/// read the same way. The bound is zo's own reader's (`HELPER_RECORD_CAP`), and
+/// the record is opened the way the sidecar is: a link, a directory or a pipe
+/// answers nothing.
+#[test]
+fn a_zo_helpers_record_gives_its_kind_and_its_line_from_beside_its_transcript() {
+    let dir = tempfile::tempdir().expect("a zo session's agent store");
+    let transcript = dir.path().join("agent-1796662940617528.session.jsonl");
+    std::fs::write(&transcript, "{}\n").expect("the helper's transcript");
+    let record = dir.path().join("agent-1796662940617528.json");
+    // The shape zo writes (`AgentOutput`), keys it does not need included.
+    let written = serde_json::json!({
+        "agentId": "agent-1796662940617528",
+        "parentSessionId": "session-1",
+        "toolCallId": "toolu_01",
+        "name": "fix-parser",
+        "label": "debugger·Fix parser",
+        "description": "Fix the parser bug the lexer hides",
+        "subagentType": "debugger",
+        "model": "sample-model",
+        "status": "running",
+        "outputFile": "/store/agent-1796662940617528.md",
+        "manifestFile": "/store/agent-1796662940617528.json",
+        "createdAt": "1796662940",
+        "outputTail": "reading the lexer",
+        "toolCalls": 3,
+        "activity": {"effectiveEffort": "high"}
+    });
+    std::fs::write(&record, written.to_string()).expect("zo's record");
+    let about = helper_about(&transcript).expect("zo's record beside the transcript");
+    assert_eq!(about.agent_type.as_deref(), Some("debugger"));
+    assert_eq!(about.description.as_deref(), Some("Fix the parser bug the lexer hides"));
+
+    // A record from before zo named a kind still has its line.
+    std::fs::write(
+        &record,
+        r#"{"agentId":"agent-1796662940617528","name":"a","description":"Survey the tree","subagentType":null,"status":"completed"}"#,
+    )
+    .expect("an older record");
+    assert_eq!(
+        helper_about(&transcript),
+        Some(HelperAbout { agent_type: None, description: Some("Survey the tree".into()) })
+    );
+    // Claude Code's word for the kind is not zo's: a zo record is read by zo's keys.
+    std::fs::write(&record, r#"{"agentType":"Explore"}"#).expect("a record with another vendor's key");
+    assert_eq!(helper_about(&transcript), None);
+
+    // zo's bound, on the file that is opened.
+    let bound = usize::try_from(HELPER_RECORD_CAP).expect("a bound that fits");
+    let small = r#"{"description":"Survey the tree"}"#;
+    let padded = |size: usize| format!("{small}{}", " ".repeat(size - small.len()));
+    std::fs::write(&record, padded(bound)).expect("a record at the bound");
+    assert!(helper_about(&transcript).is_some(), "a record at the bound was refused");
+    std::fs::write(&record, padded(bound + 1)).expect("a record past the bound");
+    assert_eq!(helper_about(&transcript), None);
+
+    // The id is still the vendor's alphabet, and nothing but a plain file is read.
+    assert_eq!(helper_about(&dir.path().join("a.b.session.jsonl")), None);
+    std::fs::remove_file(&record).expect("the record goes");
+    std::fs::create_dir(&record).expect("a directory in its place");
+    assert_eq!(helper_about(&transcript), None);
+    std::fs::remove_dir(&record).expect("the directory goes");
+    #[cfg(unix)]
+    {
+        let elsewhere = tempfile::tempdir().expect("somewhere else");
+        let target = elsewhere.path().join("other.json");
+        std::fs::write(&target, small).expect("a good record elsewhere");
+        std::os::unix::fs::symlink(&target, &record).expect("a link in its place");
+        assert_eq!(helper_about(&transcript), None, "a link out of the store was followed");
+        std::fs::remove_file(&record).expect("the link goes");
+        let name = std::ffi::CString::new(record.to_str().expect("a path")).expect("no NUL");
         // SAFETY: `name` is a NUL-terminated path that outlives the call.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
         assert_eq!(helper_about(&transcript), None, "a pipe was read");
