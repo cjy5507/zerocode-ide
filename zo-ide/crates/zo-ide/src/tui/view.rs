@@ -3038,6 +3038,7 @@ mod tests {
 
     #[test]
     fn idle_and_running_footer_screen_capture_keeps_composer_row_fixed() {
+        use super::{LiveTaskKind, LiveTaskRow};
         use crate::tui::footer_hints::HintMode;
 
         let render_plain = |f: &Frame<'_>| build(f).0.iter().map(Line::plain).collect::<Vec<_>>();

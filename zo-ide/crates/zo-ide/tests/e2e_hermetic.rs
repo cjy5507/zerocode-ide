@@ -5260,7 +5260,10 @@ async fn e2e_a_running_turn_footer_says_what_enter_and_tab_do() {
         format!("  {DRAFT_HINTS}"),
         "{live:#?}"
     );
-    assert!(live[last - 1].contains('\u{2570}'), "the hint takes the one row under the field: {live:#?}");
+    assert!(
+        live[last - 2].contains('\u{2570}'),
+        "the model row and hint row stand under the field: {live:#?}"
+    );
 
     run.wait_for_history_row("slow work settled", TEST_TIMEOUT);
     wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
@@ -11560,8 +11563,9 @@ async fn footer_keys_open_their_views(rows: u16, cols: u16) {
     let idle = screen(&run, "idle");
     let last = idle.len() - 1;
     let mode = format!("{} Full Access", style::glyphs().permission_mark);
-    assert!(idle[last].trim_start().starts_with(&mode), "{idle:#?}");
-    assert!(idle[last - 1].trim_start().starts_with('╰'), "the footer is directly under the field: {idle:#?}");
+    assert!(idle[last - 1].trim_start().starts_with(&mode), "{idle:#?}");
+    assert_eq!(idle[last].trim_end(), "  ← for agents · ? for shortcuts", "{idle:#?}");
+    assert!(idle[last - 2].trim_start().starts_with('╰'), "the two footer rows stand under the field: {idle:#?}");
 
     let at = run.output_len();
     run.send(b"?").expect("open the card");

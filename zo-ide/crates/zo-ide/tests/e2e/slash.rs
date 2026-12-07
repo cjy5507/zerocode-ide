@@ -86,8 +86,14 @@ async fn e2e_plan_off_approves_the_plan_the_card_shows() {
     wait_until_quiet(&run, Duration::from_millis(250), TEST_TIMEOUT);
     let footer_row_one = |run: &PtyRun| {
         let visible = settled_screen(&run.snapshot_output(), ROWS).visible();
-        let footer = footer_last_row(&visible).expect("the footer is on screen");
-        visible[footer].clone()
+        let border = visible
+            .iter()
+            .rposition(|row| {
+                let row = row.trim();
+                row.starts_with('╰') && row.ends_with('╯')
+            })
+            .expect("the composer border is on screen");
+        visible.get(border + 1).cloned().expect("footer row one is below the composer")
     };
     assert!(footer_row_one(&run).contains("Plan mode"), "read-only shows plan mode");
 
