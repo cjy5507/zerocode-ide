@@ -37320,4 +37320,63 @@ mod bot_turns {
             "an error the CLI went on past failed the turn"
         );
     }
+
+    /// A line that only calls a tool says nothing where the answer goes.
+    /// After the CLI's own error it leaves that error the newest words of the
+    /// assistant, and the turn that ends there answered nothing, though its
+    /// `result` says it did not fail. The answer the CLI gives once the tool
+    /// is back is the bot's (review 1.1.200, round 5, item 1).
+    #[test]
+    fn a_tool_call_after_a_claude_error_answers_nothing() {
+        use crate::quota_wall::tests::CLAUDE_LOGIN_RECORD;
+
+        let line = |role: &str, content: serde_json::Value| {
+            serde_json::json!({
+                "type": role, "parent_tool_use_id": null, "session_id": "s",
+                "message": {"role": role, "content": content},
+            })
+            .to_string()
+        };
+        let call = line(
+            "assistant",
+            serde_json::json!([{
+                "type": "tool_use", "id": "toolu_1", "name": "Read",
+                "input": {"file_path": "README.md"},
+            }]),
+        );
+        let ended = claude_turn_answer(&[
+            CLAUDE_LOGIN_RECORD.to_string(),
+            call.clone(),
+            claude_turn_end(false, ""),
+        ]);
+        let words =
+            ended.expect_err("the CLI's own error before a tool call was kept as the bot's answer");
+        assert!(
+            words.contains(CLAUDE_LOGIN_WORDS),
+            "the person's own press no longer hears what the turn failed with: {words}"
+        );
+
+        let read = line(
+            "user",
+            serde_json::json!([{
+                "type": "tool_result", "tool_use_id": "toolu_1", "content": "# Readme",
+            }]),
+        );
+        let answer = "The build is green.";
+        let said = line(
+            "assistant",
+            serde_json::json!([{"type": "text", "text": answer}]),
+        );
+        assert_eq!(
+            claude_turn_answer(&[
+                CLAUDE_LOGIN_RECORD.to_string(),
+                call,
+                read,
+                said,
+                claude_turn_end(false, answer),
+            ]),
+            Ok(answer.to_string()),
+            "an error the CLI went on past, through a tool, failed the turn"
+        );
+    }
 }

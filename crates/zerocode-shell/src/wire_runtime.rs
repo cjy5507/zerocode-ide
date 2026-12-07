@@ -4819,6 +4819,60 @@ mod tests {
         );
     }
 
+    /// A Claude CLI that answers a prompt with its own error where the answer
+    /// goes, and leaves before any `result` — its output closes on the error
+    /// — gave no answer. Its turn, read the way a bot's turn reads it, fails
+    /// with those words, which only the person's own press hears (review
+    /// 1.1.200, round 5, item 1). The stand-in is a CLI whose login expired.
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_error_the_output_closed_on_is_no_answer() {
+        use crate::quota_wall::tests::CLAUDE_LOGIN_RECORD;
+
+        let (here, cli) = fake_wire_cli(&format!(
+            "read -r prompt\ncat <<'RECORD'\n{CLAUDE_LOGIN_RECORD}\nRECORD"
+        ));
+        let wires = WireRuntime::default();
+        let session = wires
+            .start(
+                "claude",
+                &cli,
+                here.path(),
+                "test",
+                None,
+                None,
+                &[],
+                &[],
+                quiet_news(),
+            )
+            .expect("the wire stands");
+        session
+            .send("Is the build green?")
+            .expect("the prompt goes");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !session
+            .state
+            .lock()
+            .is_ok_and(|state| matches!(state.status, "ended" | "failed"))
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let log = log_of(&session, 0).expect("the wire's log");
+        wires.stop(session.id).expect("the wire stops");
+        assert!(
+            matches!(log.status, "ended" | "failed"),
+            "the stand-in left and its wire never ended: {}",
+            log.status
+        );
+        let words = crate::cmd::bots::wire_turn_answer("bot-c", log.status, &log.turns)
+            .expect_err("the CLI's own error, its output closed on, was kept as the bot's answer");
+        assert!(
+            words.contains("Login expired · Please run /login"),
+            "the person's own press no longer hears what the turn failed with: {words}"
+        );
+    }
+
     /// One conversation, one process, wires included (152): a wire holding a
     /// conversation is found by it — not from the pane that handed it over —
     /// and a pane that reports it ends the wire once, whose page then says
