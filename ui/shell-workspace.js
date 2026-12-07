@@ -18017,6 +18017,15 @@ function chatListGroups(now = Date.now()) {
   return groups;
 }
 
+function chatRowSeenToken(row) {
+  return `${row.key}${CHAT_LIST_SEP}${row.at}`;
+}
+
+function isChatRowFocused(row) {
+  return (row.term !== null && row.term === focusedTerm) ||
+    (row.kind === "wire" && Boolean(row.tabId) && row.tabId === activeTabId);
+}
+
 function syncTodayUnread(todayRows) {
   if (todayRows.length === 0) {
     chatListSeenDone.clear();
@@ -18025,7 +18034,7 @@ function syncTodayUnread(todayRows) {
   }
   chatListScratchTokens.clear();
   for (const row of todayRows) {
-    const token = `${row.key}${CHAT_LIST_SEP}${row.at}`;
+    const token = chatRowSeenToken(row);
     row.seenToken = token;
     chatListScratchTokens.add(token);
   }
@@ -18050,7 +18059,7 @@ function syncTodayUnread(todayRows) {
   chatListScratchTokens.clear();
   let unread = false;
   for (const row of todayRows) {
-    if (row.term !== null && row.term === focusedTerm) chatListSeenDone.add(row.seenToken);
+    if (isChatRowFocused(row)) chatListSeenDone.add(row.seenToken);
     else if (!chatListSeenDone.has(row.seenToken)) unread = true;
   }
   return unread;
@@ -18058,7 +18067,7 @@ function syncTodayUnread(todayRows) {
 
 function openChatRow(row) {
   if (!row) return;
-  if (row.seenToken) chatListSeenDone.add(row.seenToken);
+  if (row.seenToken || row.said === "done") chatListSeenDone.add(row.seenToken ?? chatRowSeenToken(row));
   if (row.kind === "wire") {
     if (row.tabWorktree && row.tabWorktree !== activeWorktreePath) {
       void activateWorktree(row.tabWorktree).then((moved) => moved && setActiveTab(row.tabId));
@@ -18098,7 +18107,7 @@ function paintChatList() {
   const groups = chatListGroups();
   const todayUnread = syncTodayUnread(groups.get("today"));
   const standingParts = [locale, ...chatListOpen];
-  const drawingParts = [todayUnread ? "u1" : "u0", String(focusedTerm ?? "")];
+  const drawingParts = [todayUnread ? "u1" : "u0", String(focusedTerm ?? ""), String(activeTabId ?? "")];
   let totalCount = 0;
   for (const [name, rows] of groups) {
     standingParts.push(name, String(rows.length));
@@ -18285,7 +18294,7 @@ function standChatRow(held, row) {
     node.__tipWord = row.word;
     node.__tipTitle = row.title;
   }
-  writeClass(node, "is-here", row.term !== null && row.term === focusedTerm);
+  writeClass(node, "is-here", isChatRowFocused(row));
   return node;
 }
 
@@ -18334,7 +18343,7 @@ function chatRowNode(row) {
   if (row.term !== null) node.dataset.term = String(row.term);
   node.dataset.said = row.said;
   if (row.waitKind) node.dataset.waitKind = row.waitKind;
-  if (row.term !== null && row.term === focusedTerm) node.classList.add("is-here");
+  if (isChatRowFocused(row)) node.classList.add("is-here");
   node.__row = row;
   const open = document.createElement("button");
   open.type = "button";
