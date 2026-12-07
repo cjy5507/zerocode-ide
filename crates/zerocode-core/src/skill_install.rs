@@ -1820,12 +1820,18 @@ mod tests {
         assert!(!taken_out.exists());
     }
 
-    /// The seed writes only where nothing stands: a copy somebody edited is
-    /// kept to the byte, and an earlier release's copy waits for the
-    /// person's press of 「고쳐 쓰기」 (t-55424) — the seed never rewrites. Both
-    /// places count as seen, so a later look does not come back to them.
+    /// The seed writes where nothing stands and brings a copy of an earlier
+    /// release that nobody touched up to this build's text; a copy somebody
+    /// edited is kept to the byte. Both places count as seen.
+    ///
+    /// Until 2026-12-08 an earlier release's copy waited for the person's
+    /// press of 「고쳐 쓰기」 (t-55424), so a skill text a release changed
+    /// never reached a machine that had it installed. That day the
+    /// coordinator chose that the seed writes it (t-164361, m-164437), after
+    /// the person's standing word 「항상 최신 릴리즈에 새로 받는 사람들도
+    /// 적용되야해」.
     #[test]
-    fn a_seed_writes_only_where_nothing_stands() {
+    fn a_seed_brings_a_copy_nobody_touched_up_to_date_and_keeps_an_edited_one() {
         let home = tempfile::tempdir().unwrap();
         let current = bundled_skill("second-brain").unwrap().content;
         let mine = format!("{current}\n- 내 볼트는 ~/Notes 다.\n");
@@ -1844,16 +1850,83 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(stale.join(SKILL_FILE)).unwrap(),
-            SECOND_BRAIN_9F3B7DBCE
+            current
         );
         let second_brain: Vec<(&str, InstallState)> = outcomes
             .iter()
             .filter(|outcome| outcome.path.ends_with("second-brain/SKILL.md"))
             .map(|outcome| (outcome.agent.as_str(), outcome.state))
             .collect();
-        assert_eq!(second_brain, vec![("zo", InstallState::Written)]);
+        assert_eq!(
+            second_brain,
+            vec![
+                ("codex", InstallState::Written),
+                ("zo", InstallState::Written)
+            ]
+        );
         assert!(seeded.contains(&edited.join(SKILL_FILE)));
         assert!(seeded.contains(&stale.join(SKILL_FILE)));
+        // A later look finds nothing left to write.
+        assert!(seed_bundled_skills(home.path(), &[], &agents, &mut seeded).is_empty());
+    }
+
+    /// What a person did to a copy stays (t-164361): a reference file taken
+    /// out of a current copy is not put back, and a copy of an earlier
+    /// release that holds a file of theirs is not rewritten. The seed brings
+    /// a copy up to date only when every file in it is a text a release of
+    /// ours shipped; 「고쳐 쓰기」 is still the person's road for the rest.
+    #[test]
+    fn a_seed_leaves_a_copy_a_person_changed() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = detected(&[("claude", "Claude"), ("codex", "Codex")]);
+        let mut seeded = BTreeSet::new();
+        seed_bundled_skills(home.path(), &[], &agents, &mut seeded);
+        // Claude's orchestration copy loses its verb list...
+        let trimmed = claude_skill_dir(home.path());
+        std::fs::remove_file(trimmed.join(VERBS)).unwrap();
+        // ...and Codex's second-brain copy is an earlier release's, with the
+        // person's own note beside it.
+        let noted = home.path().join(".codex/skills/second-brain");
+        std::fs::write(noted.join(SKILL_FILE), SECOND_BRAIN_9F3B7DBCE).unwrap();
+        std::fs::write(noted.join("my-notes.md"), "- 내 볼트는 ~/Notes 다.\n").unwrap();
+
+        let outcomes = seed_bundled_skills(home.path(), &[], &agents, &mut seeded);
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        assert!(!trimmed.join(VERBS).exists());
+        assert_eq!(
+            std::fs::read_to_string(noted.join(SKILL_FILE)).unwrap(),
+            SECOND_BRAIN_9F3B7DBCE
+        );
+    }
+
+    /// An earlier release's reference file in a copy nobody touched is
+    /// brought up to date by the seed too, though the `SKILL.md` beside it
+    /// is current (t-164361).
+    #[test]
+    fn a_seed_brings_an_earlier_reference_file_up_to_date() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = detected(&[("claude", "Claude")]);
+        let mut seeded = BTreeSet::new();
+        seed_bundled_skills(home.path(), &[], &agents, &mut seeded);
+        let dir = claude_skill_dir(home.path());
+        std::fs::write(dir.join(VERBS), VERBS_5DDD03741).unwrap();
+
+        let outcomes = seed_bundled_skills(home.path(), &[], &agents, &mut seeded);
+        let carried = bundled_skill("orchestration")
+            .unwrap()
+            .files
+            .iter()
+            .find(|(name, _)| *name == VERBS)
+            .map(|(_, text)| *text)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(VERBS)).unwrap(), carried);
+        assert_eq!(
+            outcomes
+                .iter()
+                .map(|outcome| (outcome.agent.as_str(), outcome.state))
+                .collect::<Vec<_>>(),
+            vec![("claude", InstallState::Written)]
+        );
     }
 
     /// An agent the window finds later — installed after the first run — is
