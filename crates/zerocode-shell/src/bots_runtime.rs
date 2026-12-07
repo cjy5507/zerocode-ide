@@ -14,7 +14,8 @@ use zerocode_core::bots::relay::DEFAULT_RESOURCE_LEASE_MS;
 use zerocode_core::bots::{
     BotMood, BotProvider, BotRuntimeBinding, BotSpec, BotsError, ChannelMessage,
     ChannelMessageKind, RelayDecision, RelayDenyReason, RelayGuardState, ResourceKey,
-    ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec, RoutineTickAction, TurnHand,
+    ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec, RoutineTickAction,
+    TurnFailure, TurnHand,
 };
 
 pub(crate) const MAX_PENDING_APPROVALS: usize = 64;
@@ -349,7 +350,7 @@ impl BotsRuntime {
     pub(crate) fn record_routine_outcome(
         &self,
         id: &str,
-        outcome: Result<(), &str>,
+        outcome: Result<(), TurnFailure>,
     ) -> Result<Vec<RoutineRecord>, BotsError> {
         let mut state = self.lock_state();
         let _ = state.routines.record_outcome(id, outcome)?;
@@ -517,14 +518,20 @@ pub(crate) fn format_channel_history(
             format!("@{}", msg.sender_id)
         };
         // A handoff keeps no words of its own (`reply_kind`), and a failed turn
-        // keeps only why; the bots still read what happened.
+        // only its fixed reason, read here as a fixed sentence — never the text
+        // its line holds (round 3, item 5); the bots still read what happened.
         let clean_text = match msg.kind {
             ChannelMessageKind::SystemHandoff => {
                 "(the user took direct control of this turn)".to_string()
             }
-            ChannelMessageKind::TurnFailed => {
-                format!("(its turn did not run: {})", msg.text.replace('\n', " "))
-            }
+            ChannelMessageKind::TurnFailed => match TurnFailure::from_word(&msg.text) {
+                TurnFailure::Account => "(its turn did not run: the account it is bound to \
+                     was not confirmed as the one in use)"
+                    .to_string(),
+                TurnFailure::Run => {
+                    "(its turn did not run: its CLI did not start or did not answer)".to_string()
+                }
+            },
             _ => msg.text.replace('\n', " "),
         };
         lines.push(format!("{speaker}: {clean_text}"));

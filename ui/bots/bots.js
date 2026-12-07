@@ -291,7 +291,11 @@
       const textDiv = document.createElement("div");
       textDiv.className = "bots-msg-text";
       textDiv.textContent =
-        msg.kind === "system_handoff" ? t("bots.handoffNote", "사용자가 직접 제어를 넘겨받았습니다.") : msg.text;
+        msg.kind === "system_handoff"
+          ? t("bots.handoffNote", "사용자가 직접 제어를 넘겨받았습니다.")
+          : msg.kind === "turn_failed"
+            ? turnFailedNote(msg.text)
+            : msg.text;
       body.append(head, textDiv);
       node.append(avatarBox, body);
     },
@@ -311,6 +315,15 @@
       }
     },
   });
+
+  /* A turn that did not run keeps its fixed reason alone (`account`, `run`), and the window says it in the person's
+   * language — never the text its row holds, which an older build filled with the CLI's diagnostic (review 1.1.200,
+   * round 3, item 5). */
+  function turnFailedNote(reason) {
+    return reason === "account"
+      ? t("bots.turnFailedAccount", "이 차례는 돌지 않았습니다. 봇에 묶인 계정이 지금 쓰는 계정으로 확인되지 않았습니다.")
+      : t("bots.turnFailedRun", "이 차례는 돌지 않았습니다. 봇의 CLI가 시작하지 못했거나 답하지 않았습니다.");
+  }
 
   function wireLabel(provider) {
     switch (provider) {

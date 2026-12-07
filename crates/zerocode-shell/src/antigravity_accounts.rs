@@ -832,10 +832,10 @@ pub(crate) fn active_account(store: &AntigravityAccountStore) -> Option<&Antigra
 /// Refuse a turn that would run as an account other than `bound` — a bot
 /// bound to it (review 1.1.200, round 2, item 1). `agy` runs as whoever is
 /// signed into its one slot, so `bound` must be the selected account AND the
-/// login Settings calls current, read the same way and without a keychain
-/// prompt ([`current_login_view`]). A login that changed since ZeroCode last
-/// read it is nobody known, and refuses too: a guess would run someone else's
-/// account, and Settings reads it in one press.
+/// login `agy` holds when the turn starts, read then, the way Settings reads
+/// it — never the login read last ([`live_login`], round 3, item 1). A login
+/// nobody can tell is nobody known, and refuses too: a guess would run
+/// someone else's account.
 pub(crate) fn require_signed_in_as(config_root: &Path, bound: &str) -> Result<(), String> {
     require_signed_in_as_with(
         config_root,
@@ -855,32 +855,81 @@ pub(crate) fn require_signed_in_as_with(
     now_ms: i64,
     lookup_userinfo: &UserinfoLookup,
 ) -> Result<(), String> {
-    let _ = (now_ms, lookup_userinfo);
     let store = read_store(config_root);
     let selected = active_account(&store).map(|account| account.id.as_str());
-    let current = current_login_view(&store, slot);
-    if selected == Some(bound) && current.account_id.as_deref() == Some(bound) {
-        return Ok(());
-    }
     let why = if selected != Some(bound) {
         format!(
             "선택된 계정: {}",
             selected.map_or("없음".to_string(), |id| format!("`{id}`"))
         )
-    } else if !current.signed_in {
-        "agy는 로그아웃 상태입니다.".to_string()
-    } else if current.unread {
-        "agy 로그인이 ZeroCode가 마지막으로 읽은 뒤 바뀌어 누구인지 모릅니다. \
-         설정의 Antigravity 계정에서 현재 로그인을 읽어 주세요."
-            .to_string()
-    } else if let Some(other) = current.account_id.as_deref() {
-        format!("agy에 로그인된 계정: `{other}`")
     } else {
-        "agy에 로그인된 계정은 ZeroCode에 저장되지 않은 계정입니다.".to_string()
+        match live_login(config_root, &store, slot, now_ms, lookup_userinfo) {
+            Ok(current) if current.account_id.as_deref() == Some(bound) => return Ok(()),
+            Err(error) => format!("agy 로그인을 읽지 못했습니다 ({error})."),
+            Ok(current) if !current.signed_in => "agy는 로그아웃 상태입니다.".to_string(),
+            Ok(current) if current.unread => "agy 로그인이 ZeroCode가 마지막으로 읽은 뒤 바뀌어 \
+                 누구인지 모릅니다. 설정의 Antigravity 계정에서 현재 로그인을 읽어 주세요."
+                .to_string(),
+            Ok(current) => match current.account_id {
+                Some(other) => format!("agy에 로그인된 계정: `{other}`"),
+                None => "agy에 로그인된 계정은 ZeroCode에 저장되지 않은 계정입니다.".to_string(),
+            },
+        }
     };
     Err(format!(
         "Antigravity 봇 차례를 거절했습니다. 묶인 계정: `{bound}`. {why}"
     ))
+}
+
+/// Who `agy` is signed in as right now, for a turn about to run as them:
+/// read the way Settings reads it ([`read_current_with`]), never the login
+/// read last — Windows' and Linux's stores and macOS's token file mark no
+/// change (review 1.1.200, round 3, item 1). A macOS keychain item is read by
+/// its attributes alone ([`keychain_login`]); one whose attributes cannot be
+/// read is nobody known.
+fn live_login(
+    config_root: &Path,
+    store: &AntigravityAccountStore,
+    slot: &dyn NativeSlot,
+    now_ms: i64,
+    lookup_userinfo: &UserinfoLookup,
+) -> Result<CurrentAgyLogin, String> {
+    match slot.revision()? {
+        Some(revision) => Ok(keychain_login(store, &revision)),
+        None => read_current_with(config_root, slot, now_ms, lookup_userinfo),
+    }
+}
+
+/// Who a macOS keychain item says `agy` is signed in as, by its attributes
+/// alone: the login ZeroCode last read from it while the item is unchanged,
+/// and nobody known once it has changed. Telling who would take its secret,
+/// and reading that can prompt for the keychain password, which only the
+/// person's own press in Settings may do.
+fn keychain_login(store: &AntigravityAccountStore, revision: &KeychainRevision) -> CurrentAgyLogin {
+    let Some(verified) = store
+        .verified_login
+        .as_ref()
+        .filter(|verified| verified_login_matches(verified, revision))
+    else {
+        return CurrentAgyLogin {
+            signed_in: true,
+            unread: true,
+            email: None,
+            account_id: None,
+            saved: false,
+        };
+    };
+    let saved = verified
+        .account_id
+        .as_deref()
+        .is_some_and(|id| store.accounts.iter().any(|a| a.id == id));
+    CurrentAgyLogin {
+        signed_in: true,
+        unread: false,
+        email: verified.email.clone(),
+        account_id: verified.account_id.clone(),
+        saved,
+    }
 }
 
 pub(crate) fn build_report_with(
@@ -933,28 +982,7 @@ fn current_login_view(store: &AntigravityAccountStore, slot: &dyn NativeSlot) ->
     if cfg!(target_os = "macos")
         && let Ok(Some(revision)) = slot.revision()
     {
-        if let Some(verified) = store.verified_login.as_ref()
-            && verified_login_matches(verified, &revision)
-        {
-            let saved = verified
-                .account_id
-                .as_deref()
-                .is_some_and(|id| store.accounts.iter().any(|a| a.id == id));
-            return CurrentAgyLogin {
-                signed_in: true,
-                unread: false,
-                email: verified.email.clone(),
-                account_id: verified.account_id.clone(),
-                saved,
-            };
-        }
-        return CurrentAgyLogin {
-            signed_in: true,
-            unread: true,
-            email: None,
-            account_id: None,
-            saved: false,
-        };
+        return keychain_login(store, &revision);
     }
     // Non-macOS stores (file/Linux/Windows) do not trigger a keychain password dialog,
     // or fallback to cached verified_login when locked.

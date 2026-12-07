@@ -8613,4 +8613,6 @@ registerI18nCatalog("en", {
     "bots.wireHintAcp": "ACP (--acp): 1 shared process per profile across sessions",
     "bots.wireHintAgy": "Antigravity: serialized via NativeSlotSwap lock",
     "bots.handoffNote": "The user took direct control.",
+    "bots.turnFailedAccount": "This turn did not run. The account the bot is bound to was not confirmed as the one in use.",
+    "bots.turnFailedRun": "This turn did not run. The bot's CLI did not start or did not answer.",
   });

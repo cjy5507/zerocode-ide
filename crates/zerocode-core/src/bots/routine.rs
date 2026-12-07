@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{BotsError, TurnHand};
+use super::{BotsError, TurnFailure, TurnHand};
 
 /// Minimum allowed cadence for recurring routines (15 minutes).
 pub const MIN_INTERVAL_MS: i64 = 15 * 60 * 1_000;
@@ -39,9 +39,10 @@ pub struct RoutineRecord {
     pub consecutive_failures: u8,
     #[serde(default)]
     pub paused_for_fatigue: bool,
-    /// Why the last run failed, in one line; gone once a run succeeds.
+    /// Why the last run failed — its fixed reason, never the words it
+    /// failed with; gone once a run succeeds.
     #[serde(default)]
-    pub last_failure: Option<String>,
+    pub last_failure: Option<TurnFailure>,
 }
 
 /// Action emitted by [`RoutineScheduler::sweep`] when a due routine should execute once.
@@ -152,7 +153,7 @@ impl RoutineScheduler {
     }
 
     /// Records completion outcome for `id`: `Ok(())` when the run went through,
-    /// `Err(reason)` when it failed. Returns `Ok(true)` if the routine was newly
+    /// `Err(failure)` when it failed. Returns `Ok(true)` if the routine was newly
     /// paused for fatigue upon reaching [`FATIGUE_FAILURE_LIMIT`].
     ///
     /// # Errors
@@ -160,21 +161,17 @@ impl RoutineScheduler {
     pub fn record_outcome(
         &mut self,
         id: &str,
-        outcome: Result<(), &str>,
+        outcome: Result<(), TurnFailure>,
     ) -> Result<bool, BotsError> {
         let Some(record) = self.routines.iter_mut().find(|r| r.spec.id == id) else {
             return Err(BotsError::RoutineNotFound(id.to_string()));
         };
-        let Err(reason) = outcome else {
+        let Err(failure) = outcome else {
             record.consecutive_failures = 0;
             record.last_failure = None;
             return Ok(false);
         };
-        record.last_failure = reason
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map(str::to_string);
+        record.last_failure = Some(failure);
         record.consecutive_failures = record.consecutive_failures.saturating_add(1);
         if !record.paused_for_fatigue && record.consecutive_failures >= FATIGUE_FAILURE_LIMIT {
             record.paused_for_fatigue = true;
@@ -319,7 +316,7 @@ mod tests {
         for _ in 0..5 {
             assert!(
                 !sched
-                    .record_outcome("r-flaky", Err("flaked"))
+                    .record_outcome("r-flaky", Err(TurnFailure::Run))
                     .expect("record fail")
             );
         }
@@ -328,7 +325,7 @@ mod tests {
 
         for attempt in 1..=FATIGUE_FAILURE_LIMIT {
             let newly_paused = sched
-                .record_outcome("r-flaky", Err("flaked"))
+                .record_outcome("r-flaky", Err(TurnFailure::Run))
                 .expect("record fail");
             assert_eq!(newly_paused, attempt == FATIGUE_FAILURE_LIMIT);
         }
@@ -406,26 +403,25 @@ mod tests {
     }
 
     /// A routine runs with nobody watching, so its record keeps why its last run
-    /// failed — a bot refused for its account says which — one line of it, until
-    /// a run goes through (review 1.1.200, round 2, item 5).
+    /// failed — a bot refused for its account says so — as its fixed reason,
+    /// never the words it failed with, until a run goes through (review
+    /// 1.1.200, round 2, item 5; round 3, item 5).
     #[test]
     fn a_failed_run_keeps_why_until_a_run_succeeds() {
         let mut sched = RoutineScheduler::default();
         sched
             .register(sample_routine("r-bound", true, MIN_INTERVAL_MS), 0)
             .expect("register ok");
-        let reason =
-            "bot `bot-01` is bound to account `codex-b`, which is not the selected Codex account";
 
         sched
-            .record_outcome("r-bound", Err(&format!("{reason}\nmore detail")))
+            .record_outcome("r-bound", Err(TurnFailure::Account))
             .expect("record fail");
         let record = &sched.list()[0];
         assert_eq!(record.consecutive_failures, 1);
         assert_eq!(
-            record.last_failure.as_deref(),
-            Some(reason),
-            "a failed run kept no reason, or more than one line of it"
+            record.last_failure,
+            Some(TurnFailure::Account),
+            "a failed run kept no reason"
         );
 
         sched.record_outcome("r-bound", Ok(())).expect("record ok");

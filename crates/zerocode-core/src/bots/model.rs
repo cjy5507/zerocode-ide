@@ -245,7 +245,8 @@ pub enum ChannelMessageKind {
     ApprovalRequest,
     ApprovalResolution,
     SystemHandoff,
-    /// A collaboration turn that did not run: its text is why, not the bot's words.
+    /// A collaboration turn that did not run: its text is why — its fixed
+    /// reason's word ([`TurnFailure::word`]) — not the bot's words.
     TurnFailed,
 }
 
@@ -271,6 +272,18 @@ impl TurnFailure {
         match self {
             Self::Account => "account",
             Self::Run => "run",
+        }
+    }
+
+    /// Read back from a `TurnFailed` line: any other text — a diagnostic an
+    /// older build kept there included — reads as [`Self::Run`], never as
+    /// itself.
+    #[must_use]
+    pub fn from_word(word: &str) -> Self {
+        if word == Self::Account.word() {
+            Self::Account
+        } else {
+            Self::Run
         }
     }
 }
@@ -312,6 +325,24 @@ mod tests {
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_000,
         }
+    }
+
+    /// A failed turn's word is the name its reason is saved under, and any
+    /// other text a room holds — an older build's diagnostic — reads as a
+    /// run that failed, never as itself (review 1.1.200, round 3, item 5).
+    #[test]
+    fn a_turn_failure_reads_back_from_its_word_and_from_nothing_else() {
+        for failure in [TurnFailure::Account, TurnFailure::Run] {
+            assert_eq!(
+                serde_json::to_string(&failure).expect("serialize"),
+                format!("\"{}\"", failure.word())
+            );
+            assert_eq!(TurnFailure::from_word(failure.word()), failure);
+        }
+        assert_eq!(
+            TurnFailure::from_word("agy exited with status 1: account"),
+            TurnFailure::Run
+        );
     }
 
     #[test]

@@ -8613,4 +8613,6 @@ registerI18nCatalog("ja", {
     "bots.wireHintAcp": "ACP (--acp): 1プロセスで複数セッション共有",
     "bots.wireHintAgy": "Antigravity: NativeSlotSwap ロックで直列化",
     "bots.handoffNote": "ユーザーが直接操作を引き継ぎました。",
+    "bots.turnFailedAccount": "このターンは実行されませんでした。ボットに紐づくアカウントが、いま使っているアカウントだと確認できませんでした。",
+    "bots.turnFailedRun": "このターンは実行されませんでした。ボットの CLI が起動しなかったか、応答しませんでした。",
   });

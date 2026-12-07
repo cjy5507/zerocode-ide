@@ -8619,4 +8619,6 @@ registerI18nCatalog("es", {
     "bots.wireHintAcp": "ACP (--acp): 1 proceso compartido por perfil",
     "bots.wireHintAgy": "Antigravity: serializado con bloqueo NativeSlotSwap",
     "bots.handoffNote": "El usuario tomó el control directo.",
+    "bots.turnFailedAccount": "Este turno no se ejecutó. No se confirmó que la cuenta vinculada al bot sea la que está en uso.",
+    "bots.turnFailedRun": "Este turno no se ejecutó. La CLI del bot no se inició o no respondió.",
   });

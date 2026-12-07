@@ -608,18 +608,33 @@ impl From<String> for TurnError {
     }
 }
 
+/// The reason a turn that did not run leaves where others read it. The
+/// window's log notes which way it failed and no more: a log stays on disk
+/// and travels in reports and diagnostic bundles, and the words a turn failed
+/// with may name an account or carry a token.
+fn reason_kept(local_data_root: &Path, bot_id: &str, error: TurnError) -> TurnFailure {
+    crate::note_window_event(
+        local_data_root,
+        &format!(
+            "bots: the turn of `{bot_id}` did not run ({})",
+            error.failure.word()
+        ),
+    );
+    error.failure
+}
+
 /// The line a collaboration turn that did not run leaves in the room, said by
-/// that bot: of kind `TurnFailed`, holding why.
+/// that bot: of kind `TurnFailed`, holding its fixed reason's word.
 pub(crate) fn failed_turn_line(
     local_data_root: &Path,
     bot_id: &str,
     error: TurnError,
 ) -> (ChannelMessageKind, String) {
-    let _ = (local_data_root, bot_id, error.failure);
-    (ChannelMessageKind::TurnFailed, error.detail)
+    let failure = reason_kept(local_data_root, bot_id, error);
+    (ChannelMessageKind::TurnFailed, failure.word().to_string())
 }
 
-/// A routine run that did not go through: its record keeps why.
+/// A routine run that did not go through: its record keeps its fixed reason.
 pub(crate) fn record_routine_failure(
     runtime: &BotsRuntime,
     local_data_root: &Path,
@@ -627,8 +642,8 @@ pub(crate) fn record_routine_failure(
     bot_id: &str,
     error: TurnError,
 ) {
-    let _ = (local_data_root, bot_id);
-    let _ = runtime.record_routine_outcome(routine_id, Err(error.detail.as_str()));
+    let failure = reason_kept(local_data_root, bot_id, error);
+    let _ = runtime.record_routine_outcome(routine_id, Err(failure));
 }
 
 /// The environment a bot's wire turn launches with: every pane's

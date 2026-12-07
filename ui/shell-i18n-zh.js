@@ -8612,4 +8612,6 @@ registerI18nCatalog("zh", {
     "bots.wireHintAcp": "ACP (--acp)：单进程多会话复用",
     "bots.wireHintAgy": "Antigravity：通过 NativeSlotSwap 串行保护锁执行",
     "bots.handoffNote": "用户已接管直接控制。",
+    "bots.turnFailedAccount": "本轮未运行。无法确认机器人绑定的账号就是当前使用的账号。",
+    "bots.turnFailedRun": "本轮未运行。机器人的 CLI 未能启动或没有响应。",
   });
