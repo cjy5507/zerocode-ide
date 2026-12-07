@@ -212,6 +212,10 @@ pub(crate) struct WireState {
     next_seq: u64,
     /// `starting` · `working` · `asking` · `idle` · `failed` · `ended`.
     pub(crate) status: &'static str,
+    /// The CLI's output closed: the session stays in the status its CLI
+    /// left it in — `ended`, or `failed` for a turn that failed as it left
+    /// — and moves no more ([`WireState::becomes`], review 1.1.200, round 6).
+    cli_gone: bool,
     /// Claude: the newest words where the answer goes — an assistant line
     /// that says something, not one that only calls a tool — were the CLI's
     /// own error ([`claude_api_error`]). The turn that ends on them failed
@@ -391,12 +395,15 @@ pub(crate) enum Outgoing {
 }
 
 impl WireState {
-    /// Move the session to `status` — never out of `ended` (152). A wire
-    /// whose CLI is gone stays ended, whatever comes after: the handshake's
-    /// `idle` (the session is in the map, and so can be ended, before its
-    /// handshake is done), a line the reader still held, a send.
+    /// Move the session to `status` — never out of `ended` (152), and never
+    /// once its CLI's output closed ([`WireState::cli_gone`]): the `failed`
+    /// a CLI left its session in is as final as `ended` (review 1.1.200,
+    /// round 6). A wire whose CLI is gone stays where it ended, whatever
+    /// comes after: the handshake's `idle` (the session is in the map, and so
+    /// can be ended, before its handshake is done), a line the reader still
+    /// held, a send.
     fn becomes(&mut self, status: &'static str) {
-        if self.status != "ended" {
+        if self.status != "ended" && !self.cli_gone {
             self.status = status;
         }
     }
@@ -2853,6 +2860,9 @@ impl WireRuntime {
                     // error (review 1.1.200, round 5, item 1).
                     let failed = state.status == "failed";
                     state.turn_ended(failed, "ended");
+                    // Where it ended, it stays: a send to the CLI that left
+                    // stands it up no more (review 1.1.200, round 6).
+                    state.cli_gone = true;
                 }
                 // A request nobody will answer fails now, not at its timeout.
                 if let Ok(mut replies) = reader.replies.lock() {
