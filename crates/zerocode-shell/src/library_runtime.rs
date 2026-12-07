@@ -15,6 +15,8 @@
 //! into an agent's own skills folder, the person's `~/.claude/skills` among
 //! them, that no press asks for — and, by the same rule, the team an agent is
 //! given where it reads subagents machine-wide ([`seed_team`], t-148144).
+//! The skills' seed also brings a copy an earlier release wrote, which
+//! nobody touched since, up to this build (t-164361).
 //!
 //! What it never does: write the person's own Claude home (`~/.claude`,
 //! `~/.claude.json` — read only, `accounts`) but for that seed; write a list
@@ -2164,12 +2166,13 @@ fn inputs_stamp(ctx: &Context) -> Option<u64> {
 }
 
 /// Put the skills this build carries where an installed agent reads skills
-/// and nothing stands yet ([`skills_runtime::seed_bundled`], t-113689), so a
-/// fresh install has them without a press, before the look that follows
-/// takes them where it keeps skills — and each present agent's team
-/// ([`seed_team`]). Under the look's own lock, so it never runs beside a look
-/// a page action started, and not while the person has paused the keeper.
-/// Whether it wrote anything.
+/// and nothing stands yet, or bring a copy an earlier release wrote and
+/// nobody touched since up to this build ([`skills_runtime::seed_bundled`],
+/// t-113689, t-164361), so a fresh install has them without a press, before
+/// the look that follows takes them where it keeps skills — and each present
+/// agent's team ([`seed_team`]). Under the look's own lock, so it never runs
+/// beside a look a page action started, and not while the person has paused
+/// the keeper. Whether it wrote anything.
 fn seed_bundled_skills(ctx: &Context, state: &AppState) -> bool {
     let launched = skills_runtime::window_agent_homes(state.config_root(), state.local_data_root());
     let agents = skills_runtime::installed_agents();
