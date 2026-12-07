@@ -3,10 +3,10 @@
 #
 # The public source repository carries releases only: one squashed commit per
 # release, each the tree of the private repository's release tag with the
-# design notes (`docs/`, `zo-ide/docs/`) left out, judged clean by the
-# personal-data scan, and parented on the previous public release commit —
-# never a development commit, never the private history (the person's order,
-# 2026-09-21: "깃 히스토리도 릴리즈만 올리고 기존 거 다 삭제").
+# design notes (`docs/`, `zo-ide/docs/`) and the CI workflows left out, judged
+# clean by the personal-data scan, and parented on the previous public release
+# commit — never a development commit, never the private history (the person's
+# order, 2026-09-21: "깃 히스토리도 릴리즈만 올리고 기존 거 다 삭제").
 #
 #   --replace-history   the first snapshot: start an orphan lineage and force
 #                       the public `main` over whatever stood there (backed up
@@ -25,8 +25,17 @@ TAG=; REPLACE=0; DRY=0
 PUBLIC_REMOTE=${PUBLIC_SOURCE_REMOTE:-https://github.com/cjy5507/zerocode.git}
 PUBLIC_BRANCH=${PUBLIC_SOURCE_BRANCH:-main}
 # Folders the public tree never carries. One table; the snapshot and the
-# refusal message read the same list.
-EXCLUDED_DIRS=(docs zo-ide/docs)
+# refusal message read the same list. The workflows run where the source is
+# developed: in the public repository they re-ran its CI on the same tree, on
+# the macOS runners the development repository's own runs wait for (150 runs
+# in 2026-11-13..12-06, one green, 631 runner hours).
+EXCLUDED_DIRS=(docs zo-ide/docs .github/workflows)
+# The snapshot lists them, one a line, in this file at its top: a test that
+# reads a file in one of them (the workflow) is skipped there, saying why, and
+# stays red where the file is merely missing, as the development repository
+# never has the list (tools/release/tests/public_snapshot.py,
+# scripts/package-verification.test.mjs).
+LEFT_OUT=.public-snapshot
 SNAPSHOT_TRAILER="Public-Snapshot-Of"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -54,9 +63,11 @@ mkdir -p "$TREE"
 
 # ------------------------------------------------------------ the snapshot --
 # `git archive` hands over exactly the tag's tracked tree — no untracked file
-# of this checkout, no build output — and the excluded folders are cut from it.
+# of this checkout, no build output — and the excluded folders are cut from it
+# and listed in it.
 git archive --format=tar "$SOURCE_SHA" | tar -x -C "$TREE" || { echo "publish-source: archive of $TAG failed" >&2; exit 3; }
 for dir in "${EXCLUDED_DIRS[@]}"; do rm -rf "${TREE:?}/$dir"; done
+printf '%s\n' "${EXCLUDED_DIRS[@]}" > "$TREE/$LEFT_OUT"
 
 # ------------------------------------------------------- the public lineage --
 PUB=$WORK/public

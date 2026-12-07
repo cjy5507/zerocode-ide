@@ -18,6 +18,7 @@ from pathlib import Path
 
 import receipt_fixture
 from posix_shell import BASH, posix
+from public_snapshot import unless_left_out
 
 REPO = Path(__file__).resolve().parents[3]
 SCRIPT = REPO / "tools" / "release" / "ci-solo-judge.sh"
@@ -314,6 +315,7 @@ class CiSoloJudge(unittest.TestCase):
                 self.assertEqual(lines[1:], [f"ci-solo-judge end red — solo root {name} run 1 rc=1"])
                 self.assertFalse(self.output.exists(), "a red leg names no count")
 
+    @unless_left_out(REPO, REPO / ".github" / "workflows" / "verify.yml")   # the workflow the script reads by default
     def test_the_judge_step_gets_what_the_job_leaves_after_the_steps_behind_it(self):
         now = int(time.time())
         # The job's limit is read from the workflow that runs it, by its job id; verify.yml when nothing names one.

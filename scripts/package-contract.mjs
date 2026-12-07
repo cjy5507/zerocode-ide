@@ -218,21 +218,13 @@ async function main() {
     process.stdout.write(`${artifactUploadName(platform, field, identity.productName)}\n`);
     return;
   }
-  if (flag === "--identity-field") {
-    if (!field) throw new Error("identity field is required");
-    const identity = await packageIdentity();
-    const value = field.split(".").reduce((held, key) => held?.[key], identity);
-    if (typeof value !== "string") throw new Error(`identity field is not a string: ${field}`);
-    process.stdout.write(`${value}\n`);
-    return;
-  }
   const contract = await packageContract(platform);
   if (!flag) {
     process.stdout.write(`${JSON.stringify(contract)}\n`);
     return;
   }
   if (flag !== "--field" || !field) {
-    throw new Error("usage: node scripts/package-contract.mjs <macos|windows> [--field path|--identity-field path|--artifact-name tag]");
+    throw new Error("usage: node scripts/package-contract.mjs <macos|windows> [--field path|--artifact-name tag]");
   }
   const value = field.split(".").reduce((held, key) => held?.[key], contract);
   if (typeof value !== "string") throw new Error(`contract field is not a string: ${field}`);

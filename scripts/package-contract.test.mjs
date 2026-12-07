@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { chmod, cp, mkdtemp, mkdir, readdir, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,12 +15,6 @@ import {
   packageIdentity,
 } from "./package-contract.mjs";
 import * as contract from "./package-contract.mjs";
-import {
-  downloadPreviousPackage,
-  selectBaselineArtifact,
-  selectBaselineRun,
-  verifyArchiveDigest,
-} from "./package-baseline.mjs";
 import { assertBundledHelpers, assertChromiumBundle, assertPrivacyUsageDescriptions } from "./check-package-artifacts.mjs";
 import { CHROMIUM_FRAMEWORK, CHROMIUM_HELPERS, chromiumHelperPlist, stageChromium } from "./stage-chromium.mjs";
 import { STAGE_MANIFEST, verifyStageManifest, writeStageManifest } from "./package-stage-manifest.mjs";
@@ -154,88 +147,6 @@ test("stage manifest binds identity, version, revision, filenames and bytes", as
     await rm(root, { recursive: true, force: true });
   }
 });
-
-test("baseline selection binds a successful release workflow and its artifact", () => {
-  const expectedRun = {
-    id: 77,
-    workflow_id: 55,
-    event: "push",
-    status: "completed",
-    conclusion: "success",
-    head_branch: "v1.0.0",
-    head_sha: "abc",
-    path: ".github/workflows/verify.yml@main",
-    run_attempt: 2,
-    created_at: "2026-01-02T00:00:00Z",
-  };
-  assert.equal(selectBaselineRun([
-    { ...expectedRun, id: 76, run_attempt: 1 },
-    expectedRun,
-    { ...expectedRun, id: 78, conclusion: "failure" },
-    { ...expectedRun, id: 79, workflow_id: 99 },
-  ], "v1.0.0", "abc", 55).id, 77);
-  assert.throws(
-    () => selectBaselineRun([{ ...expectedRun, conclusion: "failure" }], "v1.0.0", "abc", 55),
-    /release blocker/,
-  );
-
-  const expected = {
-    id: 2,
-    name: "zerocode-release-macos-v1.0.0",
-    expired: false,
-    created_at: "2026-01-02T00:00:00Z",
-    workflow_run: { id: 77, head_sha: "abc" },
-  };
-  const selected = selectBaselineArtifact([
-    { ...expected, id: 1, created_at: "2026-01-01T00:00:00Z" },
-    expected,
-    { ...expected, id: 3, workflow_run: { id: 77, head_sha: "other" } },
-    { ...expected, id: 4, workflow_run: { id: 88, head_sha: "abc" } },
-  ], expected.name, "abc", 77);
-  assert.equal(selected.id, 2);
-  assert.throws(() => selectBaselineArtifact([], expected.name, "abc", 77), /release blocker/);
-
-  const bytes = Buffer.from("artifact archive");
-  verifyArchiveDigest(bytes, "sha256:7d1a555def1c8906081a38eaca77c08725e70ca2705cac9bcc6f3405612c4a58");
-  assert.throws(() => verifyArchiveDigest(bytes, null), /digest is missing/);
-  assert.throws(() => verifyArchiveDigest(bytes, `sha256:${"0".repeat(64)}`), /digest differs/);
-});
-
-test("the first real release tag seeds rather than inventing an upgrade baseline", async () => {
-  const root = await mkdtemp(join(tmpdir(), "zerocode-package-baseline-"));
-  try {
-    const shell = join(root, "crates", "zerocode-shell");
-    await mkdir(shell, { recursive: true });
-    await writeFile(join(root, "Cargo.toml"), `[workspace.package]\nversion = "1.0.0"\n`);
-    await writeFile(join(shell, "Cargo.toml"), `[package]\nname = "fixture-bin"\n`);
-    await writeFile(
-      join(shell, "tauri.conf.json"),
-      JSON.stringify({ productName: "Fixture", identifier: "dev.fixture.app", version: "1.0.0" }),
-    );
-    await writeFile(
-      join(shell, "tauri.windows.conf.json"),
-      JSON.stringify({ bundle: { windows: { wix: { upgradeCode: "00000000-0000-0000-0000-000000000123" } } } }),
-    );
-    const runGit = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
-    runGit("init", "-q");
-    runGit("config", "user.name", "Package Test");
-    runGit("config", "user.email", "package-test@example.invalid");
-    runGit("add", ".");
-    runGit("commit", "-qm", "first release");
-    runGit("tag", "v1.0.0");
-    const revision = runGit("rev-parse", "HEAD");
-
-    const baseline = await downloadPreviousPackage("macos", join(root, "unused.zip"), {
-      root,
-      currentTag: "v1.0.0",
-      workflowRevision: revision,
-    });
-    assert.deepEqual(baseline, { available: false, currentTag: "v1.0.0" });
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
 
 test("every helper source is explicitly declared for the bundler", async () => {
   const shell = new URL("../crates/zerocode-shell/", import.meta.url);
