@@ -408,21 +408,12 @@ function wireInboxView(host) {
   host.querySelector(".inbox-auto-read-switch").addEventListener("click", () => {
     inboxChoice.autoRead = !inboxChoice.autoRead;
     saveInboxAutoRead();
-    if (inboxChoice.autoRead) settleInboxRead(inboxSelectedItem());
+    if (inboxChoice.autoRead) markInboxRead(inboxSelectedItem());
     paintInboxViews();
   });
   host.querySelector(".inbox-read-all").addEventListener("click", () => {
     const { shown } = inboxVisibleItems();
-    let changed = false;
-    for (const item of shown) {
-      if (inboxUnread(item)) {
-        inboxRead.add(item.id);
-        changed = true;
-      }
-      if (item.what === "pane_finished") clearInboxFinish(item);
-    }
-    if (changed) saveInboxRead();
-    for (const item of inboxBulkNotices(shown)) void ackInboxBatch(item, false);
+    settleInboxItems(shown);
     paintInboxViews();
   });
   const list = host.querySelector(".inbox-list");
@@ -539,6 +530,7 @@ function moveInboxSelection(host, step) {
   if (!next) return false;
   if (inboxChoice.selected !== next.id) {
     inboxChoice.selected = next.id;
+    if (inboxChoice.autoRead) settleInboxRead(next);
     paintInboxViews();
   }
   const held = inboxRows.get(host)?.get(next.id);
@@ -645,14 +637,29 @@ function clearInboxFinish(item) {
     });
 }
 
-/* Mark one item read locally and settle its server-side read side effects
- * (finished-pane clear and full-batch notice ack) when not driven by an agent. */
+/* Mark one or more items read locally and settle their server-side read side
+ * effects (finished-pane clear and full-batch notice ack) when not driven by
+ * an agent. Shared by single-row open/selection and 「모두 읽음」. */
+function settleInboxItems(items) {
+  let changed = false;
+  for (const item of items) {
+    if (item && inboxUnread(item)) {
+      inboxRead.add(item.id);
+      changed = true;
+    }
+  }
+  if (changed) saveInboxRead();
+  if (handNow() === "agent") return;
+  for (const item of items) {
+    if (!item) continue;
+    clearInboxFinish(item);
+    void ackInboxBatch(item, false);
+  }
+}
+
 function settleInboxRead(item) {
   if (!item) return;
-  markInboxRead(item);
-  if (handNow() === "agent") return;
-  clearInboxFinish(item);
-  void ackInboxBatch(item, false);
+  settleInboxItems([item]);
 }
 
 /* ---- the paint ---- */
@@ -804,7 +811,7 @@ function paintInboxView(view) {
   const selectedAt = previews.findIndex((item) => item.id === inboxChoice.selected);
   const at = selectedAt < 0 ? 0 : selectedAt;
   inboxChoice.selected = previews[at]?.id ?? null;
-  if (inboxChoice.autoRead) settleInboxRead(previews[at]);
+  if (inboxChoice.autoRead) markInboxRead(previews[at]);
   // Keep the current preview when its row leaves the unread list, so paint never reads the next letter.
   const shown = inboxChoice.autoRead && inboxChoice.unreadOnly ? previews.filter(inboxUnread) : previews;
   writeDisabled(view.querySelector(".inbox-read-all"), !shown.some(inboxUnread));

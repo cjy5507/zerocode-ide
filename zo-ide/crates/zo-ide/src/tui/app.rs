@@ -1208,7 +1208,7 @@ enum OpenOutcomeKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OpenOutcome {
-    key: RetryKey,
+    keys: Vec<RetryKey>,
     kind: OpenOutcomeKind,
     count: usize,
     /// Core write fingerprint for `Edit` failures so context-adjusted retries
@@ -1249,14 +1249,14 @@ impl TurnTally {
 
     fn record_open(
         &mut self,
-        key: Option<RetryKey>,
+        keys: &[RetryKey],
         kind: OpenOutcomeKind,
         edit_writes: Option<&str>,
         read_precondition: bool,
     ) {
-        if let Some(key) = key {
+        if !keys.is_empty() {
             for slot in &mut self.open {
-                if slot.key == key
+                if slot.keys == keys
                     && slot.kind == kind
                     && slot.read_precondition == read_precondition
                     && slot.edit_writes.as_deref() == edit_writes
@@ -1267,7 +1267,7 @@ impl TurnTally {
             }
             if self.open.len() < MAX_OPEN_OUTCOMES {
                 self.open.push(OpenOutcome {
-                    key,
+                    keys: keys.to_vec(),
                     kind,
                     count: 1,
                     edit_writes: edit_writes.map(ToOwned::to_owned),
@@ -1316,7 +1316,7 @@ impl TurnTally {
                 if !self.open.is_empty() && !keys.is_empty() {
                     let before_len = self.open.len();
                     self.open.retain(|entry| {
-                        if !keys.contains(&entry.key) {
+                        if !entry.keys.iter().any(|k| keys.contains(k)) {
                             return true;
                         }
                         if entry.read_precondition {
@@ -1333,21 +1333,21 @@ impl TurnTally {
                 }
             }
             ToolOutcomeKind::Failed => {
-                self.record_open(keys.first().copied(), OpenOutcomeKind::Failed, edit_writes, read_precondition);
+                self.record_open(keys, OpenOutcomeKind::Failed, edit_writes, read_precondition);
             }
             ToolOutcomeKind::NotRun => {
-                self.record_open(keys.first().copied(), OpenOutcomeKind::NotRun, edit_writes, false);
+                self.record_open(keys, OpenOutcomeKind::NotRun, edit_writes, false);
             }
             ToolOutcomeKind::Interrupted => {
-                self.record_open(keys.first().copied(), OpenOutcomeKind::Interrupted, edit_writes, false);
+                self.record_open(keys, OpenOutcomeKind::Interrupted, edit_writes, false);
             }
         }
         self.retried > before
     }
 
-    fn note_interrupted(&mut self, key: Option<RetryKey>) {
+    fn note_interrupted(&mut self, keys: &[RetryKey]) {
         self.calls += 1;
-        self.record_open(key, OpenOutcomeKind::Interrupted, None, false);
+        self.record_open(keys, OpenOutcomeKind::Interrupted, None, false);
     }
 
     fn unresolved_count(&self, kind: OpenOutcomeKind) -> usize {
@@ -1898,6 +1898,7 @@ impl Ui {
             },
             Instant::now,
         );
+        self.reconcile_size();
         let sized = sample.is_some().then(Instant::now);
         self.commit_stream();
         let committed = sample.is_some().then(Instant::now);
@@ -5371,14 +5372,7 @@ impl Ui {
             }
             Some(Action::CyclePermissions) => self.take_permission_mode_mid_turn(self.next_permission_mode()),
             Some(Action::QueueMessage) if self.popup().is_none() => self.queue_composer_input(),
-            Some(Action::ToggleView) => {
-                if self.compact_turns() {
-                    self.live_details = !self.live_details;
-                } else {
-                    self.view = super::style::ConversationView::Turns;
-                    self.live_details = false;
-                }
-            }
+            Some(Action::ToggleView) => self.live_details = !self.live_details,
             Some(Action::RedrawScreen) => self.painter.invalidate(),
             Some(Action::StepEffortDown) => self.step_effort(-1),
             Some(Action::StepEffortUp) => self.step_effort(1),
@@ -6376,7 +6370,7 @@ impl Ui {
         }
         let interrupted = cell.mark_failed_calls();
         for (id, kind) in interrupted {
-            self.turn_tally.note_interrupted(RetryKey::from_tool_kind(&kind));
+            self.turn_tally.note_interrupted(&RetryKey::keys_for_tool_kind(&kind));
             if let Some(pending) = self.tools.remove(&id) {
                 self.record_transcript(ReplayItem::ToolCall {
                     name: pending.name,
@@ -6407,7 +6401,7 @@ impl Ui {
             }
             if let Some(pending) = self.tools.remove(&id) {
                 self.turn_tally
-                    .note_interrupted(RetryKey::from_tool_kind(&pending.kind));
+                    .note_interrupted(&RetryKey::keys_for_tool_kind(&pending.kind));
                 self.record_transcript(ReplayItem::ToolCall {
                     name: pending.name,
                     input: pending.detail,
@@ -6422,7 +6416,7 @@ impl Ui {
                 continue;
             }
             self.turn_tally
-                .note_interrupted(RetryKey::from_tool_kind(&pending.kind));
+                .note_interrupted(&RetryKey::keys_for_tool_kind(&pending.kind));
             self.record_transcript(ReplayItem::ToolCall {
                 name: pending.name,
                 input: pending.detail,
@@ -11872,9 +11866,7 @@ mod tests {
         }
         ui.status = None;
         ui.history(&[Line::empty(), ui.turn_summary(5, super::TurnEndKind::Completed, &[])]);
-        // Ending the turn retires the second running hint row under the model
-        // footer, shifting the composer down by one row while keeping the gap.
-        assert_eq!(geometry(&painted(&mut ui, &mut screen)), (base.0 + 1, base.1), "turn ended");
+        assert_eq!(geometry(&painted(&mut ui, &mut screen)), base, "turn ended");
     }
 
     #[test]
@@ -14146,6 +14138,85 @@ mod tests {
         assert_eq!(capped.open.len(), 0);
         assert_eq!(capped.retried, MAX_OPEN_OUTCOMES);
         assert_eq!(capped.unresolved_failed(), 4, "overflow failures stay conservatively unresolved");
+    }
+
+    #[test]
+    fn retry_key_keeps_command_targets_generic_input_and_compound_segments() {
+        use super::TurnEndKind;
+        use crate::tui::tools::{Outcome, ToolKind};
+        use runtime::message_stream::{BashResult, ToolResultBody};
+
+        let ids = BlockIdGen::default();
+        let run_bash = |ui: &mut super::Ui, id: &str, cmd: &str, exit_code: i32| {
+            ui.block(tool_call(&ids, id, "bash", &json!({"command": cmd})));
+            ui.block(RenderBlock::ToolResult {
+                id: ids.next(),
+                tool_call_id: ToolCallId(id.into()),
+                is_error: false,
+                body: ToolResultBody::Bash(BashResult {
+                    exit_code,
+                    stdout: if exit_code == 0 { "ok".into() } else { String::new() },
+                    stderr: if exit_code == 0 { String::new() } else { "err".into() },
+                    truncated: false,
+                }),
+            });
+        };
+
+        // 1. Different script targets under `npm run` must not cancel each other.
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        run_bash(&mut ui, "lint", "npm run lint", 1);
+        run_bash(&mut ui, "build", "npm run build", 0);
+        let end = ui.turn_summary(4, TurnEndKind::Completed, &[]).plain();
+        assert!(end.contains("· 1 failed"), "npm run build must not erase npm run lint failure: {end}");
+        assert!(!end.contains("retried"), "{end}");
+
+        // 2. Compound failure `cargo build && cargo test` followed by `cargo test` alone resolves it.
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        run_bash(&mut ui, "both", "cargo build && cargo test", 101);
+        run_bash(&mut ui, "test-only", "cargo test", 0);
+        let end = ui.turn_summary(4, TurnEndKind::Completed, &[]).plain();
+        assert!(end.contains("· 1 retried"), "cargo test retry should resolve failed cargo build && cargo test: {end}");
+        assert!(!end.contains("failed"), "{end}");
+
+        // 3. Different package targets (`-p runtime` vs `-p tools`) and paths (`inbox.mjs` vs `window.mjs`).
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        run_bash(&mut ui, "p1", "cargo test -p runtime", 101);
+        run_bash(&mut ui, "p2", "cargo test -p tools", 0);
+        run_bash(&mut ui, "n1", "node ui/tests/inbox.mjs", 1);
+        run_bash(&mut ui, "n2", "node ui/tests/window.mjs", 0);
+        let end = ui.turn_summary(4, TurnEndKind::Completed, &[]).plain();
+        assert!(end.contains("· 2 failed"), "different package/path targets must stay failed: {end}");
+        assert!(!end.contains("retried"), "{end}");
+
+        // 4. Generic/MCP tool calls keep their input detail in the retry key.
+        let mut tally = super::TurnTally::default();
+        let fail = Outcome { ok: false, declined: false, not_run: false, output: "err".into(), stderr: String::new(), change: None, exit_code: None };
+        let ok = Outcome { ok: true, declined: false, not_run: false, output: "ok".into(), stderr: String::new(), change: None, exit_code: None };
+        let call_a = ToolKind::Call { name: "mcp__db__query".into(), detail: "SELECT 1".into() };
+        let call_b = ToolKind::Call { name: "mcp__db__query".into(), detail: "SELECT 2".into() };
+        tally.note_outcome_for_kind(Some(&call_a), &fail);
+        tally.note_outcome_for_kind(Some(&call_b), &ok);
+        assert_eq!(tally.unresolved_failed(), 1, "different generic tool input must not clear failure");
+        assert_eq!(tally.retried, 0);
+        tally.note_outcome_for_kind(Some(&call_a), &ok);
+        assert_eq!(tally.unresolved_failed(), 0, "same generic tool input must resolve failure");
+        assert_eq!(tally.retried, 1);
+    }
+
+    #[test]
+    fn ctrl_o_during_turn_toggles_live_details_without_changing_conversation_view() {
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Full;
+        ui.live_details = false;
+        assert!(ui.apply_turn_shortcut(Some(super::Action::ToggleView)));
+        assert_eq!(ui.view, super::super::style::ConversationView::Full);
+        assert!(ui.live_details);
+        assert!(ui.apply_turn_shortcut(Some(super::Action::ToggleView)));
+        assert_eq!(ui.view, super::super::style::ConversationView::Full);
+        assert!(!ui.live_details);
     }
 
     /// Honest marks terminal outcomes end-to-end through `Ui::block`, `turns`

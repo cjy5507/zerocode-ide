@@ -6811,6 +6811,40 @@ const commitEnter = await page.evaluate(async () => {
   sink.dispatchEvent(new CompositionEvent("compositionend", { data: "무", bubbles: true }));
   seen.noStray = order.at(-1) === "text:무";
 
+  // Ctrl chord over an open Hangul composition: the composing syllable must
+  // leave for the pty BEFORE the Ctrl key byte (never reversed into Ctrl+U
+  // followed by a stray "하"), in both WebKit and Order-B commit orders.
+  const ctrlOrderStart = order.length;
+  sink.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+  sink.value = "하";
+  sink.dispatchEvent(new CompositionEvent("compositionupdate", { data: "하", bubbles: true }));
+  sink.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "Process", code: "KeyU", keyCode: 229, ctrlKey: true, isComposing: true, bubbles: true, cancelable: true,
+  }));
+  sink.dispatchEvent(new CompositionEvent("compositionend", { data: "하", bubbles: true }));
+  seen.ctrlOrderA = order.slice(ctrlOrderStart).join(",");
+
+  const ctrlOrderBStart = order.length;
+  sink.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+  sink.value = "한";
+  sink.dispatchEvent(new CompositionEvent("compositionupdate", { data: "한", bubbles: true }));
+  sink.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "Process", code: "KeyC", keyCode: 229, ctrlKey: true, isComposing: true, bubbles: true, cancelable: true,
+  }));
+  sink.value = "";
+  sink.dispatchEvent(new CompositionEvent("compositionend", { data: "한", bubbles: true }));
+  sink.value = "한";
+  sink.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  seen.ctrlOrderB = order.slice(ctrlOrderBStart).join(",");
+
+  // Next composition after a Ctrl-flushed composition still commits normally.
+  const ctrlAfterStart = order.length;
+  sink.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+  sink.value = "하";
+  sink.dispatchEvent(new CompositionEvent("compositionupdate", { data: "하", bubbles: true }));
+  sink.dispatchEvent(new CompositionEvent("compositionend", { data: "하", bubbles: true }));
+  seen.ctrlAfter = order.slice(ctrlAfterStart).join(",");
+
   delete window.__ANSWER__.term_text;
   delete window.__ANSWER__.term_key;
   for (const listener of window.__LISTENERS__["term:exited"] ?? []) {
@@ -6828,6 +6862,13 @@ ok(
 ok(
   "a modified or orphaned commit-Enter never fires: Shift stays the IME's, and blur disarms the memory",
   commitEnter.shiftStaysIme && commitEnter.noStray,
+  JSON.stringify(commitEnter),
+);
+ok(
+  "a Ctrl chord during an open Hangul composition emits the composed syllable before the Ctrl key without duplicating it",
+  commitEnter.ctrlOrderA === "text:하,key:u" &&
+    commitEnter.ctrlOrderB === "text:한,key:c" &&
+    commitEnter.ctrlAfter === "text:하",
   JSON.stringify(commitEnter),
 );
 

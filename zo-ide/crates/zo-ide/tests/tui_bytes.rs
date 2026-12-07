@@ -168,12 +168,13 @@ fn five_quiet_loop_iterations_are_one_cell_and_one_row_delta() {
 
     assert_eq!(
         delta.matches("\u{1b}[K").count(),
-        1,
-        "only the one changed live row is repainted: {delta:?}"
+        0,
+        "the live row is not erased and written again: {delta:?}"
     );
-    assert!(
-        delta.starts_with("\u{1b}[?2026h\u{1b}[16;1H") && delta.contains("quiet ×5"),
-        "the one-row live-slot delta updates only row 16 in sync output: {delta:?}"
+    assert_eq!(
+        delta,
+        "\u{1b}[?2026h\u{1b}[0m\u{1b}[16;19H\u{1b}[2m5",
+        "the one-row live-slot delta is a byte golden: the digit that changed"
     );
 }
 

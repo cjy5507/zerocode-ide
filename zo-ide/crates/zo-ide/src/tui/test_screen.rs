@@ -9,7 +9,7 @@
 //!
 //! 넓은 글자는 xterm 처럼 두 칸을 쓴다. 한 칸만 덮어쓰면 남은 반쪽이 비워진다.
 
-use super::ansi::{char_width, Color, Style};
+use super::ansi::{char_width, Color, Line, Span, Style};
 
 /// 한 칸이 담은 것.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +92,16 @@ impl TestScreen {
     /// 한 행의 모양 — 서로 다른 바이트로 그린 두 화면을 비교하는 값.
     pub(super) fn looks(&self, row: usize) -> Vec<(Glyph, Style)> {
         self.grid[row].iter().map(|cell| cell.looks()).collect()
+    }
+
+    /// 터미널의 커서 (열, 행), 0 기준.
+    pub(super) fn cursor(&self) -> (usize, usize) {
+        (self.col, self.row)
+    }
+
+    /// Whether the caret is drawn.
+    pub(super) const fn cursor_shown(&self) -> bool {
+        self.cursor_shown
     }
 
     pub(super) fn feed(&mut self, bytes: &str) {
@@ -346,6 +356,90 @@ impl TestScreen {
             self.row -= 1;
         }
     }
+}
+
+// ----------------------------------------------------------------------
+// 무작위 행 — 시험이 같은 재료로 행을 만들고 살짝 바꾼다.
+// ----------------------------------------------------------------------
+
+/// 씨앗이 같으면 같은 수열이 나오는 난수 — 시험이 재현되어야 한다.
+pub(super) struct Lcg(pub(super) u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        self.0 >> 33
+    }
+
+    /// `0..bound` 의 한 수.
+    pub(super) fn below(&mut self, bound: usize) -> usize {
+        usize::try_from(self.next()).unwrap_or(0) % bound
+    }
+}
+
+/// 좁은 글자, 넓은 글자, 상자 선, 공백 — 행이 실제로 담는 것들.
+const WORDS: [&str; 12] =
+    ["abc", "hello", "•", "│", "한글", "日本語", "x", " ", "  ", "→", "the quick", "0123"];
+
+fn style_of(pick: usize) -> Style {
+    let rgb = |red: u8| Style::new().fg(Color::Rgb(red, 20, 30)).bold();
+    match pick {
+        0 | 1 => Style::new(),
+        2 => Style::new().dim(),
+        3 => Style::new().bold(),
+        4 => rgb(10),
+        5 => rgb(11),
+        6 => Style::new().bg(Color::Rgb(40, 40, 40)),
+        7 => Style::new().underline(),
+        8 => Style::new().italic().fg(Color::CYAN),
+        9 => Style::new().fg(Color::Base(2)).bg(Color::Rgb(40, 40, 40)),
+        _ => Style::new().strike().dim(),
+    }
+}
+
+fn word(random: &mut Lcg) -> Span {
+    Span::new(WORDS[random.below(WORDS.len())], style_of(random.below(11)))
+}
+
+/// 폭이 `cols` 를 넘지 않는 무작위 한 줄.
+pub(super) fn random_line(random: &mut Lcg, cols: usize) -> Line {
+    let mut spans: Vec<Span> = Vec::new();
+    for _ in 0..random.below(8) {
+        spans.push(word(random));
+        if Line::new(spans.clone()).width() > cols {
+            spans.pop();
+            break;
+        }
+    }
+    Line::new(spans)
+}
+
+/// 줄의 몇 군데를 바꾼다 — 한 스팬의 스타일이나 글자, 스팬 하나를 지우거나 끼운다.
+pub(super) fn mutate(line: &Line, random: &mut Lcg, cols: usize) -> Line {
+    let mut spans = line.spans.clone();
+    for _ in 0..=random.below(3) {
+        match random.below(4) {
+            0 if !spans.is_empty() => {
+                let at = random.below(spans.len());
+                spans[at].style = style_of(random.below(11));
+            }
+            1 if !spans.is_empty() => {
+                let at = random.below(spans.len());
+                spans[at].text = WORDS[random.below(WORDS.len())].to_string();
+            }
+            2 if !spans.is_empty() => {
+                spans.remove(random.below(spans.len()));
+            }
+            _ => {
+                let at = random.below(spans.len() + 1);
+                spans.insert(at, word(random));
+            }
+        }
+    }
+    while Line::new(spans.clone()).width() > cols {
+        spans.pop();
+    }
+    Line::new(spans)
 }
 
 #[cfg(test)]

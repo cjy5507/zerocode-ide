@@ -629,12 +629,13 @@ impl RetryKey {
             .join("\n")
     }
 
-    /// Extract normalized core command signatures (`prog` + optional subcommand)
-    /// from a possibly multi-line or wrapper-prefixed shell command.
+    /// Extract normalized core command signatures (program, target positionals
+    /// such as script names/paths, and target flags such as `-p`/`--test`) from
+    /// a possibly multi-line or wrapper-prefixed shell command.
     ///
     /// This lets iterative build/test retries that tweak flags, `cd`, `export`,
     /// `bash -c`, or `wrapper ... -- <cmd>` resolve their own earlier failure
-    /// without letting an unrelated command clear it.
+    /// without letting an unrelated target or command clear it.
     fn command_signatures(command: &str) -> Vec<String> {
         let mut out = Vec::new();
         Self::collect_command_signatures(command, 0, &mut out);
@@ -642,11 +643,6 @@ impl RetryKey {
     }
 
     fn collect_command_signatures(command: &str, depth: usize, out: &mut Vec<String>) {
-        const SHELL_BOILERPLATE: &[&str] = &[
-            "cd", "export", "set", "unset", "trap", "echo", "printf", "true", "false",
-            "mkdir", "rm", "sleep", "if", "then", "else", "elif", "fi", "for", "do",
-            "done", "while", "case", "esac", "in",
-        ];
         if depth > 2 || out.len() >= 8 {
             return;
         }
@@ -660,34 +656,13 @@ impl RetryKey {
                 if seg.is_empty() || seg.starts_with('#') {
                     continue;
                 }
-                // Unwrap `... -- <inner>` wrapper invocations (e.g. queue/runner wrappers).
-                let effective = seg
-                    .split_once(" -- ")
-                    .map(|(_, rest)| rest.trim())
-                    .filter(|rest| !rest.is_empty() && !rest.starts_with('-'))
-                    .unwrap_or(seg);
-                // Unwrap `bash -c '...'` / `sh -c '...'` inline scripts once.
+                let effective = unwrap_wrapper_prefix(seg);
                 if let Some(inner) = unwrap_shell_dash_c(effective) {
                     Self::collect_command_signatures(inner, depth + 1, out);
                     continue;
                 }
-                let mut tokens = effective
-                    .split_whitespace()
-                    .skip_while(|tok| is_env_assignment(tok) || *tok == "env");
-                let Some(prog) = tokens.next() else {
+                let Some(sig) = normalize_command_signature(effective) else {
                     continue;
-                };
-                let prog_clean = prog.trim_matches(|ch| matches!(ch, '\'' | '"' | '(' | ')'));
-                let prog_name = prog_clean.rsplit('/').next().unwrap_or(prog_clean);
-                if prog_name.is_empty() || SHELL_BOILERPLATE.contains(&prog_name) {
-                    continue;
-                }
-                let sub = tokens
-                    .find(|tok| !tok.starts_with('-') && !is_env_assignment(tok))
-                    .map(|tok| tok.trim_matches(|ch| matches!(ch, '\'' | '"' | '(' | ')')));
-                let sig = match sub {
-                    Some(sub) if !sub.is_empty() => format!("{prog_name} {sub}"),
-                    _ => prog_name.to_string(),
                 };
                 if !out.contains(&sig) {
                     out.push(sig);
@@ -791,7 +766,7 @@ impl RetryKey {
                 if shown.eq_ignore_ascii_case("tool") && detail.trim().is_empty() {
                     return None;
                 }
-                Some(Self::hash_parts(12, &[shown.trim()]))
+                Some(Self::hash_parts(12, &[shown.trim(), detail.trim()]))
             }
             // No input: two pieces of advice are never the same call.
             ToolKind::Advisor { .. } => None,
@@ -807,6 +782,183 @@ fn is_env_assignment(token: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn canonical_target_flag(flag: &str) -> Option<&'static str> {
+    match flag {
+        "-p" | "--package" => Some("-p"),
+        "--bin" => Some("--bin"),
+        "--test" => Some("--test"),
+        "--example" => Some("--example"),
+        "--bench" => Some("--bench"),
+        "--manifest-path" => Some("--manifest-path"),
+        "--filter" => Some("--filter"),
+        "-w" => Some("-w"),
+        "-m" | "--module" => Some("-m"),
+        "-f" | "--file" => Some("-f"),
+        "-C" | "--cwd" => Some("-C"),
+        "--prefix" => Some("--prefix"),
+        "--project" => Some("--project"),
+        "--script" => Some("--script"),
+        _ => None,
+    }
+}
+
+fn is_skipped_value_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-j" | "--jobs"
+            | "--color"
+            | "--format"
+            | "--message-format"
+            | "--target-dir"
+            | "-D"
+            | "-W"
+            | "-A"
+            | "-F"
+            | "--features"
+            | "--profile"
+            | "--out-dir"
+            | "--owner"
+            | "--notify"
+            | "--what"
+            | "--cap"
+            | "--retry-request"
+    )
+}
+
+fn unwrap_wrapper_prefix(seg: &str) -> &str {
+    const WRAPPERS: &[&str] = &[
+        "zo", "sudo", "env", "timeout", "nice", "nohup", "time", "script", "caffeinate", "exec",
+        "command", "docker", "podman", "kubectl", "ssh", "nix", "flox", "direnv", "mise", "asdf",
+        "volta", "uv", "poetry", "pipenv", "bundle", "npx", "pnpx", "bunx",
+    ];
+    let Some((prefix, rest)) = seg.split_once(" -- ") else {
+        return seg;
+    };
+    let rest = rest.trim();
+    if rest.is_empty() || rest.starts_with('-') {
+        return seg;
+    }
+    if unwrap_shell_dash_c(rest).is_some() {
+        return rest;
+    }
+    let head = prefix
+        .split_whitespace()
+        .find(|tok| !is_env_assignment(tok))
+        .map(|tok| tok.trim_matches(|ch| matches!(ch, '\'' | '"' | '(' | ')')))
+        .map(|tok| tok.rsplit('/').next().unwrap_or(tok));
+    if head.is_some_and(|name| WRAPPERS.contains(&name)) {
+        rest
+    } else {
+        seg
+    }
+}
+
+fn split_shell_tokens(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {
+                if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn normalize_sig_arg(arg: &str) -> String {
+    let clean = arg.trim_matches(|ch| matches!(ch, '\'' | '"' | '(' | ')'));
+    if clean.contains('/') || clean.starts_with('.') {
+        RetryKey::normalize_path(clean)
+    } else {
+        clean.to_string()
+    }
+}
+
+fn normalize_command_signature(segment: &str) -> Option<String> {
+    const SHELL_BOILERPLATE: &[&str] = &[
+        "cd", "export", "set", "unset", "trap", "echo", "printf", "true", "false",
+        "mkdir", "rm", "sleep", "if", "then", "else", "elif", "fi", "for", "do",
+        "done", "while", "case", "esac", "in",
+    ];
+    let tokens = split_shell_tokens(segment);
+    let mut iter = tokens
+        .iter()
+        .skip_while(|tok| is_env_assignment(tok) || tok.as_str() == "env");
+    let prog = iter.next()?;
+    let prog_clean = prog.trim_matches(|ch| matches!(ch, '\'' | '"' | '(' | ')'));
+    let prog_name = prog_clean.rsplit('/').next().unwrap_or(prog_clean);
+    if prog_name.is_empty() || SHELL_BOILERPLATE.contains(&prog_name) {
+        return None;
+    }
+
+    let mut positionals: Vec<String> = Vec::new();
+    let mut target_flags: Vec<String> = Vec::new();
+    while let Some(tok) = iter.next() {
+        if tok == "--" {
+            continue;
+        }
+        if let Some((flag, val)) = tok.split_once('=') {
+            if let Some(canon) = canonical_target_flag(flag).or_else(|| (flag == "--workspace").then_some("-w")) {
+                let norm = normalize_sig_arg(val);
+                if !norm.is_empty() {
+                    target_flags.push(format!("{canon}={norm}"));
+                }
+            }
+            continue;
+        }
+        if let Some(canon) = canonical_target_flag(tok) {
+            if let Some(next) = iter.next() {
+                let norm = normalize_sig_arg(next);
+                if !norm.is_empty() {
+                    target_flags.push(format!("{canon}={norm}"));
+                }
+            }
+            continue;
+        }
+        if is_skipped_value_flag(tok) {
+            let _ = iter.next();
+            continue;
+        }
+        if tok.starts_with('-') || is_env_assignment(tok) {
+            continue;
+        }
+        if positionals.len() < 2 {
+            let norm = normalize_sig_arg(tok);
+            if !norm.is_empty() {
+                positionals.push(norm);
+            }
+        }
+    }
+
+    target_flags.sort();
+    target_flags.dedup();
+    let mut parts = Vec::with_capacity(1 + positionals.len() + target_flags.len());
+    parts.push(prog_name.to_string());
+    parts.extend(positionals);
+    parts.extend(target_flags);
+    Some(parts.join(" "))
 }
 
 /// Split a shell line on unquoted `&&`, `||`, and `;` separators.
