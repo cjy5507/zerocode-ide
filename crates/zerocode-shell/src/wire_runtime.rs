@@ -212,9 +212,11 @@ pub(crate) struct WireState {
     next_seq: u64,
     /// `starting` · `working` · `asking` · `idle` · `failed` · `ended`.
     pub(crate) status: &'static str,
-    /// Claude: the newest assistant line was the CLI's own error where the
-    /// answer goes ([`claude_api_error`]). The turn that ends on it failed,
-    /// whatever its `result` says (review 1.1.200, round 4, item 1).
+    /// Claude: the newest words where the answer goes — an assistant line
+    /// that says something, not one that only calls a tool — were the CLI's
+    /// own error ([`claude_api_error`]). The turn that ends on them failed
+    /// ([`WireState::turn_ended`]), whatever its `result` says and whether
+    /// one comes (review 1.1.200, rounds 4 and 5, item 1).
     answered_with_error: bool,
     pub(crate) asks: Vec<WireAsk>,
     /// The tool THIS agent asks plan approval with, taken from the catalog
@@ -397,6 +399,20 @@ impl WireState {
         if self.status != "ended" {
             self.status = status;
         }
+    }
+
+    /// A turn ended — its `result` came (`failed` when it said so), or the
+    /// CLI's output closed first — and the session moves to `then`, unless
+    /// the turn failed: by its own word, or because its answer is the CLI's
+    /// own error, whichever way it ended (review 1.1.200, rounds 4 and 5,
+    /// item 1). The one place a turn is told failed by what it answered.
+    fn turn_ended(&mut self, failed: bool, then: &'static str) {
+        let answered_with_error = std::mem::take(&mut self.answered_with_error);
+        self.becomes(if failed || answered_with_error {
+            "failed"
+        } else {
+            then
+        });
     }
 
     fn push(&mut self, turn: TranscriptTurn) {
@@ -1532,14 +1548,22 @@ fn claude_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoi
             // first, as a file's do, and the wire keeps the images (A8).
             let line = message.to_string();
             let read = zerocode_core::transcript::elide_payloads(line.as_bytes(), 0);
+            let mut answered = false;
             for mut turn in zerocode_core::transcript::turns_in(&String::from_utf8_lossy(&read)) {
                 if turn.role != "user" {
+                    answered |= turn.role == "assistant";
                     state.hold_images(&line, &mut turn);
                     state.push(turn);
                 }
             }
             if kind == Some("assistant") {
-                state.answered_with_error = claude_api_error(message);
+                // Only words where the answer goes say what the turn
+                // answered: a line that only calls a tool, or only thinks,
+                // leaves the words before it the newest (review 1.1.200,
+                // round 5, item 1).
+                if answered {
+                    state.answered_with_error = claude_api_error(message);
+                }
                 state.live.clear();
             }
         }
@@ -1576,12 +1600,7 @@ fn claude_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoi
                     .map_or_else(|| text_of(message.get("subtype")), str::to_string);
                 state.say("system", words);
             }
-            let answered_with_error = std::mem::take(&mut state.answered_with_error);
-            state.becomes(if failed || answered_with_error {
-                "failed"
-            } else {
-                "idle"
-            });
+            state.turn_ended(failed, "idle");
         }
         _ => {}
     }
@@ -2829,9 +2848,11 @@ impl WireRuntime {
                     state.flush_live();
                     // The helpers ran inside the process that just left.
                     state.tasks.clear();
-                    if state.status != "failed" {
-                        state.status = "ended";
-                    }
+                    // A session that failed stays failed as its CLI leaves,
+                    // and so does a turn whose output closed on the CLI's own
+                    // error (review 1.1.200, round 5, item 1).
+                    let failed = state.status == "failed";
+                    state.turn_ended(failed, "ended");
                 }
                 // A request nobody will answer fails now, not at its timeout.
                 if let Ok(mut replies) = reader.replies.lock() {

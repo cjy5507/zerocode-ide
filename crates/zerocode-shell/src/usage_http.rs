@@ -121,7 +121,7 @@ pub(crate) fn get_text(
     headers: &[(&str, &str)],
     now_ms: i64,
 ) -> Result<String, Failure> {
-    let mut request = client()?.get(url);
+    let mut request = client(reqwest::redirect::Policy::default())?.get(url);
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
@@ -200,11 +200,12 @@ fn send_reading<T>(
     .and_then(read)
 }
 
-/// A client with this road's budget, or the failure that stopped it being
-/// built.
-fn client() -> Result<reqwest::Client, Failure> {
+/// A client with this road's budget that follows `redirects`, or the failure
+/// that stopped it being built.
+fn client(redirects: reqwest::redirect::Policy) -> Result<reqwest::Client, Failure> {
     reqwest::Client::builder()
         .timeout(API_TIMEOUT)
+        .redirect(redirects)
         .build()
         .map_err(|error| Failure::transport(&error.to_string()))
 }
@@ -215,7 +216,7 @@ pub(crate) fn get_json(
     headers: &[(&str, &str)],
     now_ms: i64,
 ) -> Result<serde_json::Value, Failure> {
-    let mut request = client()?.get(url);
+    let mut request = client(reqwest::redirect::Policy::default())?.get(url);
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
@@ -227,12 +228,17 @@ pub(crate) fn get_json(
 /// The third shape this area needs and the only one that is not a bearer
 /// asking a product API: OAuth token endpoints speak
 /// `application/x-www-form-urlencoded`, so a refresh comes through here.
+///
+/// It follows no redirect. The form carries a refresh token or a sign-in
+/// code and the client's secret, and a 307 or a 308 would send it on, whole,
+/// to wherever the answer points: here a redirect is a failure like any
+/// answer that is not a success (review 1.1.200, round 5, item 2).
 pub(crate) fn post_form(
     url: &str,
     form: String,
     now_ms: i64,
 ) -> Result<serde_json::Value, Failure> {
-    let request = client()?
+    let request = client(reqwest::redirect::Policy::none())?
         .post(url)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(form);
