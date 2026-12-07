@@ -326,30 +326,32 @@ pub fn bundled_copies(
             if copies.iter().any(|copy| copy.path == path) {
                 continue;
             }
-            let state = match std::fs::read(&path) {
-                Ok(bytes) => match copy_state(skill, &bytes) {
-                    // Our text with a reference file gone or an earlier
-                    // release's is an incomplete install, and an install
-                    // completes it.
-                    CopyState::Current if !references_to_write(skill, &dir).is_empty() => {
-                        CopyState::Stale
-                    }
-                    state => state,
-                },
-                Err(error) if error.kind() == io::ErrorKind::NotFound => CopyState::Missing,
-                // A plain file where the skill's folder should stand, or a
-                // copy that cannot be read: not ours to touch either way.
-                Err(_) => CopyState::Edited,
-            };
             copies.push(SkillCopy {
                 agent: agent.clone(),
                 label: label.clone(),
                 path,
-                state,
+                state: copy_in(skill, &dir),
             });
         }
     }
     Ok(copies)
+}
+
+/// What the copy of `skill` in the folder `dir` is.
+fn copy_in(skill: &BundledSkill, dir: &Path) -> CopyState {
+    match std::fs::read(dir.join(SKILL_FILE)) {
+        Ok(bytes) => match copy_state(skill, &bytes) {
+            // Our text with a reference file gone or an earlier
+            // release's is an incomplete install, and an install
+            // completes it.
+            CopyState::Current if !references_to_write(skill, dir).is_empty() => CopyState::Stale,
+            state => state,
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => CopyState::Missing,
+        // A plain file where the skill's folder should stand, or a
+        // copy that cannot be read: not ours to touch either way.
+        Err(_) => CopyState::Edited,
+    }
 }
 
 /// Install one bundled skill for every detected agent, in every root it
@@ -401,7 +403,9 @@ fn install_bundled_into(
                 continue;
             }
             outcomes.push(match &root.link_to {
-                Some(store) => install_linked(skill, agent, label, &root.dir, store, &mut stored),
+                Some(store) => {
+                    install_linked(skill, agent, label, &root.dir, store, only, &mut stored)
+                }
                 None => install_one(skill, agent, label, &root.dir),
             });
         }
@@ -425,6 +429,14 @@ fn install_bundled_into(
 /// 「고쳐 쓰기」 too (t-55424); that day the coordinator chose that the seed
 /// writes it (t-164361). Writes follow [`install_bundled_skill`]'s roads,
 /// the store's links included.
+///
+/// A place is judged by the folder it is (t-164704, the review of
+/// t-164361). The common store's copy, which every link of ours shows, is
+/// judged as a place of its own, and a link's road writes it only when it
+/// is due; a place that reaches the store's folder — a link of ours, the
+/// window's Claude home — is due only when the store's copy is due too. A
+/// skill folder that is a link to anywhere else is somebody's, and the seed
+/// never writes through it.
 pub fn seed_bundled_skills(
     home: &Path,
     launched: &[(String, PathBuf)],
@@ -436,18 +448,32 @@ pub fn seed_bundled_skills(
         let Ok(copies) = bundled_copies(skill.name, home, launched, detected) else {
             continue;
         };
-        let due: BTreeSet<PathBuf> = copies
+        let due_at = |dir: &Path, state: CopyState, place: &Path| match state {
+            CopyState::Missing => !seeded.contains(place),
+            CopyState::Stale => untouched_earlier_release(skill, dir),
+            CopyState::Current | CopyState::Edited => false,
+        };
+        let store = standing_store(&discovery_sources(home, &[])).map(|store| {
+            let dir = store.join(skill.name);
+            let place = dir.join(SKILL_FILE);
+            let due = !live_link(&dir) && due_at(&dir, copy_in(skill, &dir), &place);
+            (dir, place, due)
+        });
+        let mut due: BTreeSet<PathBuf> = copies
             .iter()
-            .filter(|copy| match copy.state {
-                CopyState::Missing => !seeded.contains(&copy.path),
-                CopyState::Stale => copy
-                    .path
-                    .parent()
-                    .is_some_and(|dir| untouched_earlier_release(skill, dir)),
-                CopyState::Current | CopyState::Edited => false,
+            .filter(|copy| {
+                copy.path.parent().is_some_and(|dir| match &store {
+                    Some((in_store, _, store_due)) if same_folder(dir, in_store) => {
+                        *store_due && due_at(dir, copy.state, &copy.path)
+                    }
+                    _ => !live_link(dir) && due_at(dir, copy.state, &copy.path),
+                })
             })
             .map(|copy| copy.path.clone())
             .collect();
+        if let Some((_, place, true)) = store {
+            due.insert(place);
+        }
         seeded.extend(copies.into_iter().map(|copy| copy.path));
         if due.is_empty() {
             continue;
@@ -482,9 +508,12 @@ fn untouched_earlier_release(skill: &BundledSkill, dir: &Path) -> bool {
 ///
 /// The store takes the skill first (once per install, `stored`), by the copy
 /// rule: a store whose copy is somebody's text keeps it, and the link shows
-/// the agent that text — the one every other agent reads. A store that
-/// cannot hold the skill leaves the agent a copy of its own instead. What
-/// already stands in `root`:
+/// the agent that text — the one every other agent reads. A seed (`only`)
+/// writes the store's copy only when its own place is due
+/// ([`seed_bundled_skills`]), so one a person changed stays as it is though
+/// this agent's copy is due (t-164704). A store that cannot hold the skill
+/// leaves the agent a copy of its own instead. What already stands in
+/// `root`:
 ///
 /// - the store's own folder (the window's Claude home is a link to the
 ///   store, so its skills are the store's): what the store's install did;
@@ -510,11 +539,25 @@ fn install_linked(
     label: &str,
     root: &Path,
     store: &Path,
+    only: Option<&BTreeSet<PathBuf>>,
     stored: &mut Option<SkillInstallOutcome>,
 ) -> SkillInstallOutcome {
     let in_store = store.join(skill.name);
     let store_did = stored
-        .get_or_insert_with(|| install_one(skill, agent, label, store))
+        .get_or_insert_with(|| {
+            let place = in_store.join(SKILL_FILE);
+            if only.is_some_and(|only| !only.contains(&place)) {
+                SkillInstallOutcome {
+                    agent: agent.to_string(),
+                    label: label.to_string(),
+                    path: place,
+                    state: InstallState::Kept,
+                    detail: "공통 저장소의 사본을 그대로 두었습니다".to_string(),
+                }
+            } else {
+                install_one(skill, agent, label, store)
+            }
+        })
         .clone();
     if !in_store.join(SKILL_FILE).is_file() {
         return install_one(skill, agent, label, root);
@@ -716,6 +759,14 @@ fn same_folder(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
+}
+
+/// Whether `dir` is itself a link that reaches something. On Windows a
+/// junction is one too: `std` reads every name-surrogate reparse point, a
+/// symbolic link or a junction, as a link (`FileType::is_symlink`, Rust
+/// 1.94), and `canonicalize` resolves both.
+fn live_link(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) && dir.exists()
 }
 
 /// Exchange two names in one step: each then names what the other did.
