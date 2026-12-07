@@ -480,10 +480,20 @@ pub(crate) fn needs_refresh(held: &Credentials, now_ms: i64) -> bool {
 /// the only thing the account roads may read out of a credentials file is who
 /// logged in (`an_account_switch_clears_what_would_override_it_and_read...`).
 pub(crate) fn usable_token(held: &Credentials, now_ms: i64) -> Option<String> {
+    usable_token_with(held, now_ms, &refreshed_access_token)
+}
+
+/// [`usable_token`], renewing through `refresh`: the road agy's login, too,
+/// asks Google who it is by (review 1.1.200, round 4, item 2).
+pub(crate) fn usable_token_with(
+    held: &Credentials,
+    now_ms: i64,
+    refresh: &Refresher,
+) -> Option<String> {
     if !needs_refresh(held, now_ms) {
         return Some(held.access_token.clone());
     }
-    refreshed_access_token(held.refresh_token.as_deref()?, now_ms).ok()
+    refresh(held.refresh_token.as_deref()?, now_ms).ok()
 }
 
 /// Who this login belongs to, asked ONCE — at sign-in — and cached by the

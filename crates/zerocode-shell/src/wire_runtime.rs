@@ -212,6 +212,10 @@ pub(crate) struct WireState {
     next_seq: u64,
     /// `starting` · `working` · `asking` · `idle` · `failed` · `ended`.
     pub(crate) status: &'static str,
+    /// Claude: the newest assistant line was the CLI's own error where the
+    /// answer goes ([`claude_api_error`]). The turn that ends on it failed,
+    /// whatever its `result` says (review 1.1.200, round 4, item 1).
+    answered_with_error: bool,
     pub(crate) asks: Vec<WireAsk>,
     /// The tool THIS agent asks plan approval with, taken from the catalog
     /// when the session started (`AgentVoice::plan_tool`). Kept beside the
@@ -1535,6 +1539,7 @@ fn claude_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoi
                 }
             }
             if kind == Some("assistant") {
+                state.answered_with_error = claude_api_error(message);
                 state.live.clear();
             }
         }
@@ -1571,11 +1576,25 @@ fn claude_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoi
                     .map_or_else(|| text_of(message.get("subtype")), str::to_string);
                 state.say("system", words);
             }
-            state.becomes(if failed { "failed" } else { "idle" });
+            let answered_with_error = std::mem::take(&mut state.answered_with_error);
+            state.becomes(if failed || answered_with_error {
+                "failed"
+            } else {
+                "idle"
+            });
         }
         _ => {}
     }
     out
+}
+
+/// Whether a Claude line is the CLI's own error where the answer goes — an
+/// expired login, a refused request. The stream marks it
+/// `is_api_error_message`, the transcript `isApiErrorMessage`.
+fn claude_api_error(message: &serde_json::Value) -> bool {
+    ["is_api_error_message", "isApiErrorMessage"]
+        .iter()
+        .any(|key| message.get(key).and_then(serde_json::Value::as_bool) == Some(true))
 }
 
 /// Claude Code's helper frames (2.1.280, read off a live `-p` stream on

@@ -970,19 +970,30 @@ fn execute_bot_turn_on_wire(
 }
 
 /// What a wire turn that ended answered: the newest words of the assistant.
+/// A turn that failed answered nothing, though the CLI's own error stands
+/// where the answer goes (review 1.1.200, round 4, item 1): its words are
+/// what the turn failed with, which only the person's own press hears.
 pub(crate) fn wire_turn_answer(
     bot_id: &str,
     status: &str,
     turns: &[zerocode_core::transcript::TranscriptTurn],
 ) -> Result<String, String> {
-    turns
-        .iter()
-        .rev()
-        .find(|turn| turn.role == "assistant" && !turn.text.trim().is_empty())
-        .map(|turn| turn.text.trim().to_string())
-        .ok_or_else(|| {
-            format!("bot `{bot_id}` turn finished (`{status}`) without an assistant reply")
-        })
+    let newest = |roles: &[&str]| {
+        turns
+            .iter()
+            .rev()
+            .find(|turn| roles.contains(&turn.role.as_str()) && !turn.text.trim().is_empty())
+            .map(|turn| turn.text.trim().to_string())
+    };
+    if status == "failed" {
+        return Err(match newest(&["system", "assistant"]) {
+            Some(words) => format!("bot `{bot_id}` turn failed: {words}"),
+            None => format!("bot `{bot_id}` turn failed"),
+        });
+    }
+    newest(&["assistant"]).ok_or_else(|| {
+        format!("bot `{bot_id}` turn finished (`{status}`) without an assistant reply")
+    })
 }
 
 /// The transcript kind a turn's reply is kept as. A turn answers with words

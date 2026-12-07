@@ -795,13 +795,28 @@ fn resolve_credential_identity(
     raw_secret: &str,
     now_ms: i64,
     lookup_userinfo: &UserinfoLookup,
-    _refresh: &google_login::Refresher,
+    refresh: &google_login::Refresher,
 ) -> Result<ResolvedIdentity, String> {
     let parsed = parse_native_credential(raw_secret).map_err(str::to_string)?;
     let mut subject = parsed.subject.clone();
     let mut email = parsed.email.clone();
+    // A login with no ID token says who it is only to Google, which refuses a
+    // spent access token: ask with one renewed on the Google card's road
+    // (review 1.1.200, round 4, item 2). The renewed token is not kept.
     if email.is_none()
-        && let Ok((remote_sub, remote_email)) = lookup_userinfo(&parsed.access_token, now_ms)
+        && let Some(bearer) = google_login::usable_token_with(
+            &google_login::Credentials {
+                access_token: parsed.access_token.clone(),
+                refresh_token: parsed.refresh_token.clone(),
+                expires_at: parsed
+                    .expires_at_ms
+                    .and_then(|ms| u64::try_from(ms / 1_000).ok()),
+                scopes: Vec::new(),
+            },
+            now_ms,
+            refresh,
+        )
+        && let Ok((remote_sub, remote_email)) = lookup_userinfo(&bearer, now_ms)
     {
         if subject.is_none() {
             subject = remote_sub;
