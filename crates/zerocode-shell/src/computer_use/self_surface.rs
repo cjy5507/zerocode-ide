@@ -244,6 +244,11 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_take_control",
     "bots_routine_resume",
     "bots_routine_delete",
+    // A turn a relay starts, and a routine stood up or switched on to run with
+    // nobody watching (review 1.1.200, item 5).
+    "bots_peer_reply",
+    "bots_routine_save",
+    "bots_routine_toggle",
 ];
 
 /// Commands whose names touch a key, a secret, a token, a password, a

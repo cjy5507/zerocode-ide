@@ -5,24 +5,35 @@
  * - Pause background animations on document.hidden
  */
 (function () {
-  const { bt, applyDom } = window.BOTS_I18N;
+  const { applyDom } = window.BOTS_I18N;
   const { SHAPES, PALETTES, renderAvatar } = window.BOT_CHARACTERS;
 
-  const THEME_STORAGE_KEY = "zerocode-bots-theme";
-
-  function resolveInitialTheme() {
-    try {
-      const saved = window.localStorage?.getItem(THEME_STORAGE_KEY);
-      if (saved === "light" || saved === "dark") return saved;
-    } catch {
-      // Ignore storage restrictions in headless/sandbox contexts.
-    }
-    if (window.matchMedia?.("(prefers-color-scheme: light)").matches) return "light";
-    return document.documentElement.dataset.theme || "dark";
+  /* The person's ZeroCode theme and language (`settings_snapshot`): read when the window opens and again each
+   * time it comes back to the front, so the window keeps no theme or language of its own (review 1.1.200,
+   * item 7). `system` is the machine's, as in the main window (`applyTheme`, `localeCatalogCode`). */
+  const asksForLight = window.matchMedia("(prefers-color-scheme: light)");
+  let themeChoice = "system";
+  function applyTheme() {
+    const light = themeChoice === "light" || (themeChoice === "system" && asksForLight.matches);
+    document.documentElement.dataset.theme = light ? "light" : "dark";
   }
+  asksForLight.addEventListener("change", () => {
+    if (themeChoice === "system") applyTheme();
+  });
 
-  const initialTheme = resolveInitialTheme();
-  document.documentElement.dataset.theme = initialTheme;
+  /* Answers whether the language on screen changed. `locale` and `systemLocale` are the catalogs' own
+   * (`../shell-i18n.js`), which `t()` reads. */
+  async function followPersonSettings() {
+    const settings = await invokeCmd("settings_snapshot");
+    themeChoice = settings?.theme ?? "system";
+    applyTheme();
+    const before = activeLocaleCode();
+    systemLocale = settings?.system_locale ?? "ko";
+    locale = settings?.locale ?? "system";
+    await ensureLocaleCatalog(locale);
+    document.documentElement.lang = activeLocaleCode();
+    return activeLocaleCode() !== before;
+  }
 
   const state = {
     registry: { schema_version: 1, bots: [] },
@@ -46,7 +57,6 @@
     isPickingFolder: false,
     dirtyWhileHidden: false,
     liveStream: null,
-    theme: initialTheme,
   };
 
   let armedDeleteBotId = null;
@@ -132,6 +142,7 @@
     formAccount: document.getElementById("form-account"),
     formModel: document.getElementById("form-model"),
     formEffort: document.getElementById("form-effort"),
+    formEffortField: document.getElementById("form-effort-field"),
     formWorkspacePath: document.getElementById("form-workspace-path"),
     btnFolderDisplay: document.getElementById("btn-folder-display"),
     btnPickWorkspace: document.getElementById("btn-pick-workspace"),
@@ -215,7 +226,7 @@
     const btn = document.getElementById("btn-delete-bot");
     if (btn) {
       delete btn.dataset.armed;
-      btn.textContent = bt("deleteBot");
+      btn.textContent = t("bots.deleteBot", "봇 삭제");
     }
   }
 
@@ -259,7 +270,7 @@
       const senderStrong = document.createElement("strong");
       senderStrong.textContent =
         msg.kind === "human"
-          ? bt("youLabel")
+          ? t("bots.youLabel", "나")
           : state.registry.bots.find((b) => b.id === msg.sender_id)?.name || msg.sender_id;
       const timeSpan = document.createElement("span");
       timeSpan.className = "bots-msg-time";
@@ -272,13 +283,14 @@
       if (msg.kind === "peer_relay") {
         const badge = document.createElement("span");
         badge.className = "bots-pill";
-        badge.textContent = bt("relayCountFmt", { n: msg._relay_index || state.peerRepliesUsed || 1 });
+        badge.textContent = t("bots.relayCountFmt", "릴레이 {{n}}/2", { n: msg._relay_index || state.peerRepliesUsed || 1 });
         head.append(badge);
       }
 
       const textDiv = document.createElement("div");
       textDiv.className = "bots-msg-text";
-      textDiv.textContent = msg.text;
+      textDiv.textContent =
+        msg.kind === "system_handoff" ? t("bots.handoffNote", "사용자가 직접 제어를 넘겨받았습니다.") : msg.text;
       body.append(head, textDiv);
       node.append(avatarBox, body);
     },
@@ -411,7 +423,7 @@
     }
     state.peerRepliesUsed = 0;
     state.liveStream = null;
-    dom.relayPill.textContent = bt("relayHint");
+    dom.relayPill.textContent = t("bots.relayHint", "봇 간 연쇄 응답 최대 2회 제한");
     syncLiveStreamBanner();
     renderChannels();
     try {
@@ -431,14 +443,14 @@
 
   function renderStageBanner() {
     const bot = activeBot();
-    dom.budgetPill.textContent = bt("budgetFmt", {
+    dom.budgetPill.textContent = t("bots.budgetFmt", "{{active}}/{{max}} 활성 · 유휴 {{idle}} 프로세스", {
       active: state.runtimeBudget.active_processes,
       max: state.runtimeBudget.max_processes,
       idle: state.runtimeBudget.idle_processes,
     });
 
     if (!bot) {
-      dom.activeName.textContent = bt("newBot");
+      dom.activeName.textContent = t("bots.newBot", "+ 새 봇 만들기");
       dom.activeWire.textContent = "-";
       dom.activeAccount.textContent = "-";
       dom.activeSummary.textContent = "";
@@ -478,15 +490,15 @@
       const actions = document.createElement("div");
       actions.className = "bots-approval-actions";
 
-      for (const [decision, labelKey, cls] of [
-        ["allow", "allow", "bots-btn bots-btn-primary"],
-        ["deny", "deny", "bots-btn bots-btn-danger"],
-        ["take_control", "takeControl", "bots-btn bots-btn-you"],
+      for (const [decision, label, cls] of [
+        ["allow", t("bots.allow", "허용"), "bots-btn bots-btn-primary"],
+        ["deny", t("bots.deny", "거절"), "bots-btn bots-btn-danger"],
+        ["take_control", t("bots.takeControl", "직접 제어"), "bots-btn bots-btn-you"],
       ]) {
         const b = document.createElement("button");
         b.type = "button";
         b.className = cls;
-        b.textContent = bt(labelKey);
+        b.textContent = label;
         b.addEventListener("click", async (ev) => {
           try {
             const updated = await invokePerson(
@@ -535,7 +547,7 @@
       if (r.paused_for_fatigue) {
         const badge = document.createElement("span");
         badge.className = "bots-routine-badge";
-        badge.textContent = bt("fatiguePaused");
+        badge.textContent = t("bots.fatiguePaused", "연속 실패로 정지됨");
         li.appendChild(badge);
       }
 
@@ -546,7 +558,7 @@
         const resumeBtn = document.createElement("button");
         resumeBtn.type = "button";
         resumeBtn.className = "bots-btn bots-btn-secondary";
-        resumeBtn.textContent = bt("resumeRoutine");
+        resumeBtn.textContent = t("bots.resumeRoutine", "피로 일시정지 해제");
         resumeBtn.addEventListener("click", async (ev) => {
           setRoutineFeedback("");
           try {
@@ -566,14 +578,18 @@
       const toggleBtn = document.createElement("button");
       toggleBtn.type = "button";
       toggleBtn.className = "bots-btn bots-btn-secondary";
-      toggleBtn.textContent = bt(r.spec.enabled ? "pauseRoutine" : "enableRoutine");
-      toggleBtn.addEventListener("click", async () => {
+      toggleBtn.textContent = r.spec.enabled ? t("bots.pauseRoutine", "중지") : t("bots.enableRoutine", "활성화");
+      toggleBtn.addEventListener("click", async (ev) => {
         setRoutineFeedback("");
         try {
-          state.routines = await invokeCmd("bots_routine_toggle", {
-            routine_id: r.spec.id,
-            enabled: !r.spec.enabled,
-          });
+          state.routines = await invokePerson(
+            "bots_routine_toggle",
+            {
+              routine_id: r.spec.id,
+              enabled: !r.spec.enabled,
+            },
+            ev,
+          );
           renderRoutines();
         } catch (err) {
           setRoutineFeedback(String(err));
@@ -583,7 +599,7 @@
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "bots-btn bots-btn-danger";
-      delBtn.textContent = bt("deleteRoutine");
+      delBtn.textContent = t("bots.deleteRoutine", "삭제");
       delBtn.addEventListener("click", async (ev) => {
         setRoutineFeedback("");
         try {
@@ -658,21 +674,22 @@
 
   function refreshModalCascade() {
     const provider = dom.formProvider.value;
-    const hintKey =
+    // Codex takes no effort from a bot's turn (its wire sets the model only): no field to set one (review 1.1.200, item 6).
+    dom.formEffortField.hidden = provider === "codex";
+    dom.modalWireHint.textContent =
       provider === "codex"
-        ? "wireHintCodex"
+        ? t("bots.wireHintCodex", "Codex app-server: 계정/워크스페이스당 1 프로세스 멀티플렉싱 + turn/steer 지원")
         : provider === "claude"
-          ? "wireHintClaude"
+          ? t("bots.wireHintClaude", "Claude stream-json: 유휴 0 프로세스 · 온디맨드 --resume · 중간 개입 지원")
           : provider === "acp"
-            ? "wireHintAcp"
-            : "wireHintAgy";
-    dom.modalWireHint.textContent = bt(hintKey);
+            ? t("bots.wireHintAcp", "ACP (--acp): 프로필당 1 프로세스 다중 세션 공유 (Gemini/외부 봇)")
+            : t("bots.wireHintAgy", "Antigravity: 단일 슬롯 보호 락 (NativeSlotSwap 직렬화)");
 
     const matchingAccounts = state.accounts.filter((a) => a.provider === provider);
     const accFrag = document.createDocumentFragment();
     const defaultOpt = document.createElement("option");
     defaultOpt.value = "";
-    defaultOpt.textContent = bt("systemDefaultAccount");
+    defaultOpt.textContent = t("bots.systemDefaultAccount", "시스템 / 기본값");
     accFrag.appendChild(defaultOpt);
     for (const a of matchingAccounts) {
       const opt = document.createElement("option");
@@ -720,10 +737,10 @@
     if (dom.formWorkspacePath) dom.formWorkspacePath.value = clean;
     if (dom.btnFolderDisplay) {
       dom.btnFolderDisplay.classList.toggle("is-empty", !clean);
-      dom.btnFolderDisplay.title = clean || bt("noFolderSelected");
+      dom.btnFolderDisplay.title = clean || t("bots.noFolderSelected", "선택된 폴더 없음 (기본 경로 사용)");
     }
     if (dom.workspaceFolderName) {
-      dom.workspaceFolderName.textContent = clean ? folderBasename(clean) : bt("noFolderSelected");
+      dom.workspaceFolderName.textContent = clean ? folderBasename(clean) : t("bots.noFolderSelected", "선택된 폴더 없음 (기본 경로 사용)");
     }
     if (dom.workspaceFolderPath) {
       dom.workspaceFolderPath.textContent = clean;
@@ -731,8 +748,10 @@
     }
     if (dom.btnPickWorkspace) {
       dom.btnPickWorkspace.textContent = state.isPickingFolder
-        ? bt("pickingFolder")
-        : bt(clean ? "changeFolder" : "openFolder");
+        ? t("bots.pickingFolder", "폴더 선택 중…")
+        : clean
+          ? t("bots.changeFolder", "변경…")
+          : t("bots.openFolder", "폴더 열기…");
     }
     if (dom.btnClearWorkspace) {
       dom.btnClearWorkspace.hidden = !clean;
@@ -749,7 +768,7 @@
     dom.btnPickWorkspace?.setAttribute("aria-busy", "true");
     dom.btnFolderDisplay?.setAttribute("aria-busy", "true");
     if (dom.folderPickingStrip) dom.folderPickingStrip.hidden = false;
-    if (dom.btnPickWorkspace) dom.btnPickWorkspace.textContent = bt("pickingFolder");
+    if (dom.btnPickWorkspace) dom.btnPickWorkspace.textContent = t("bots.pickingFolder", "폴더 선택 중…");
     try {
       const start = dom.formWorkspacePath?.value.trim() || null;
       const chosen = await invokeCmd("choose_project", { start });
@@ -771,7 +790,7 @@
     state.editingBotId = bot ? bot.id : null;
     setModalError("");
     populateModalPickers();
-    dom.modalTitle.textContent = bt(bot ? "editBotTitle" : "createBotTitle");
+    dom.modalTitle.textContent = bot ? t("bots.editBotTitle", "봇 설정 수정") : t("bots.createBotTitle", "새 봇 만들기");
     dom.formId.value = bot ? bot.id : "";
     dom.formId.disabled = Boolean(bot);
     dom.formName.value = bot ? bot.name : "";
@@ -895,14 +914,12 @@
       void invokeCmd("focus_ide_window");
     });
 
-    document.getElementById("btn-theme").addEventListener("click", () => {
-      state.theme = state.theme === "dark" ? "light" : "dark";
-      document.documentElement.dataset.theme = state.theme;
-      try {
-        window.localStorage?.setItem(THEME_STORAGE_KEY, state.theme);
-      } catch {
-        // Ignore storage restrictions.
-      }
+    window.addEventListener("focus", () => {
+      void followPersonSettings()
+        .then((changed) => {
+          if (changed) repaintWords();
+        })
+        .catch(() => {});
     });
 
     document.getElementById("btn-toggle-rail").addEventListener("click", () => {
@@ -950,7 +967,7 @@
       state.isSending = true;
       if (dom.btnSend) {
         dom.btnSend.disabled = true;
-        dom.btnSend.textContent = bt("sendingLabel");
+        dom.btnSend.textContent = t("bots.sendingLabel", "전송 중...");
       }
       dom.composerInput.value = "";
       state.peerRepliesUsed = 0;
@@ -973,7 +990,7 @@
           syncLiveStreamBanner();
           if (out?.human_message) appendMessageIfNew(out.human_message);
           if (out?.bot_message) appendMessageIfNew(out.bot_message);
-          dom.relayPill.textContent = bt("relayHint");
+          dom.relayPill.textContent = t("bots.relayHint", "봇 간 연쇄 응답 최대 2회 제한");
         }
         dom.compileInfo.textContent = `${out.binding_mode} · ${
           out.dynamic_memory_sent ? "delta sent" : "cache-warm"
@@ -990,7 +1007,7 @@
         state.isSending = false;
         if (dom.btnSend) {
           dom.btnSend.disabled = false;
-          dom.btnSend.textContent = bt("sendBtn");
+          dom.btnSend.textContent = t("bots.sendBtn", "전송");
         }
       }
     }
@@ -1022,7 +1039,7 @@
           provider: dom.formProvider.value,
           account_id: dom.formAccount.value || null,
           model: dom.formModel.value,
-          effort: dom.formEffort.value || null,
+          effort: dom.formEffortField.hidden ? null : dom.formEffort.value || null,
         },
         workspace_path: dom.formWorkspacePath?.value.trim() || null,
         role_md: `# ${dom.formName.value.trim()}\n${dom.formSummary.value.trim()}\n`,
@@ -1045,7 +1062,7 @@
       await sendComposerMessage(ev);
     });
 
-    dom.btnPeerRelay.addEventListener("click", async () => {
+    dom.btnPeerRelay.addEventListener("click", async (ev) => {
       const bots = state.registry.bots;
       if (bots.length < 2) return;
       const targetChannelId = state.activeChannelId;
@@ -1053,11 +1070,15 @@
       const peer = bots[(state.peerRepliesUsed + (current === bots[0] ? 1 : 0)) % bots.length];
       let res;
       try {
-        res = await invokeCmd("bots_peer_reply", {
-          channel_id: targetChannelId,
-          speaker_bot_id: peer.id,
-          text: "",
-        });
+        res = await invokePerson(
+          "bots_peer_reply",
+          {
+            channel_id: targetChannelId,
+            speaker_bot_id: peer.id,
+            text: "",
+          },
+          ev,
+        );
       } catch (err) {
         if (state.activeChannelId === targetChannelId) {
           dom.relayPill.textContent = String(err);
@@ -1070,10 +1091,10 @@
         res.message._relay_index = state.peerRepliesUsed;
         appendMessageIfNew(res.message);
         dom.relayPill.textContent = res.is_winding_down
-          ? bt("windingDown")
-          : bt("relayCountFmt", { n: state.peerRepliesUsed });
+          ? t("bots.windingDown", "마무리 2/2")
+          : t("bots.relayCountFmt", "릴레이 {{n}}/2", { n: state.peerRepliesUsed });
       } else if (res.deny_reason) {
-        dom.relayPill.textContent = `${bt("relayHint")} (${res.deny_reason})`;
+        dom.relayPill.textContent = `${t("bots.relayHint", "봇 간 연쇄 응답 최대 2회 제한")} (${res.deny_reason})`;
       }
     });
 
@@ -1118,7 +1139,7 @@
         dom.roleDoc.value = saved.role_md;
         dom.memoryDoc.value = saved.memory_md;
         updateDocByteLabels();
-        dom.inspectorFeedback.textContent = bt("docsSaved");
+        dom.inspectorFeedback.textContent = t("bots.docsSaved", "ROLE.md · MEMORY.md 원자적 저장 완료");
       } catch (err) {
         dom.inspectorFeedback.textContent = String(err);
       }
@@ -1131,7 +1152,7 @@
       if (armedDeleteBotId !== bot.id) {
         armedDeleteBotId = bot.id;
         btn.dataset.armed = "true";
-        btn.textContent = bt("confirmDeleteBot");
+        btn.textContent = t("bots.confirmDeleteBot", "정말 삭제? (다시 클릭)");
         if (deleteArmTimer) clearTimeout(deleteArmTimer);
         deleteArmTimer = setTimeout(disarmDeleteButton, 4000);
         return;
@@ -1165,7 +1186,7 @@
         enabled: true,
       };
       try {
-        state.routines = await invokeCmd("bots_routine_save", { spec });
+        state.routines = await invokePerson("bots_routine_save", { spec }, ev);
         document.getElementById("routine-prompt").value = "";
         renderRoutines();
       } catch (err) {
@@ -1174,8 +1195,23 @@
     });
   }
 
-  async function boot() {
+  /* The words drawn from data rather than markup, again in the language now in force. */
+  function repaintWords() {
     applyDom();
+    renderStageBanner();
+    renderApprovals();
+    renderRoutines();
+    if (!dom.modal.hidden) {
+      dom.modalTitle.textContent = state.editingBotId
+        ? t("bots.editBotTitle", "봇 설정 수정")
+        : t("bots.createBotTitle", "새 봇 만들기");
+      setModalWorkspacePath(dom.formWorkspacePath.value);
+    }
+    vlist.clearCache();
+    vlist.refreshNow();
+  }
+
+  async function boot() {
     populateModalPickers();
     wireEvents();
 
@@ -1184,7 +1220,11 @@
       await listener("bots:delta", (event) => handleDelta(event.payload || event));
     }
 
-    const snap = await invokeCmd("bots_bootstrap");
+    const [snap] = await Promise.all([
+      invokeCmd("bots_bootstrap"),
+      followPersonSettings().catch(() => false),
+    ]);
+    applyDom();
     state.registry = snap.registry || { schema_version: 1, bots: [] };
     state.accounts = snap.accounts || [];
     state.lineup = snap.lineup || {};

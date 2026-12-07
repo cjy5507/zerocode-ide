@@ -64,6 +64,16 @@ fn bot_dir(config_root: &Path, bot_id: &str) -> Result<PathBuf, String> {
     Ok(bots_root(config_root).join(BOTS_SUBDIR).join(bot_id))
 }
 
+/// The folder a bot runs in when the person chose none: an empty one of its
+/// own beside its docs (`bots/bots/<id>/workspace`), removed with the bot.
+/// Never the window's config folder itself, which holds the account logins
+/// and the shared Claude home (review 1.1.200, item 1).
+pub(crate) fn bot_workspace_dir(config_root: &Path, bot_id: &str) -> Result<PathBuf, String> {
+    let dir = bot_dir(config_root, bot_id)?.join("workspace");
+    ensure_dir(&dir)?;
+    Ok(dir)
+}
+
 fn channel_path(config_root: &Path, channel_id: &str) -> Result<PathBuf, String> {
     validate_bot_id(channel_id).map_err(|err| err.to_string())?;
     Ok(bots_root(config_root)

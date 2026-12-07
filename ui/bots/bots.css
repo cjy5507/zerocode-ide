@@ -781,6 +781,10 @@ body {
   gap: 4px;
 }
 
+.bots-field[hidden] {
+  display: none;
+}
+
 .bots-folder-picker {
   display: flex;
   align-items: center;
@@ -897,6 +901,7 @@ body {
   width: 100%;
   height: 100%;
   display: block;
+  color: var(--bot-face-ink);
 }
 
 .bot-avatar-ring {

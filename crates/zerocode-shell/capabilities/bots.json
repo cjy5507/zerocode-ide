@@ -2,12 +2,5 @@
   "identifier": "bots",
   "description": "ZeroCode Bots warm secondary window capability. Named strictly to the `bots` webview label so browser panes or untrusted web content never inherit backend IPC grants.",
   "webviews": ["bots"],
-  "permissions": [
-    "core:default",
-    "notification:default",
-    "clipboard-manager:allow-read-text",
-    "clipboard-manager:allow-write-text",
-    "core:window:allow-start-dragging",
-    "core:window:allow-internal-toggle-maximize"
-  ]
+  "permissions": ["core:default"]
 }

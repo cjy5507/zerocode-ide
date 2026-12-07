@@ -19,9 +19,9 @@ use crate::bots_runtime::{
     clamp_bounds_to_primary_monitor, format_channel_history, parse_mentioned_bot_ids,
 };
 use crate::bots_store::{
-    BotDocsPayload, ChannelPage, append_channel_message, ensure_bot_docs, list_channels,
-    load_registry, load_routines, read_bot_docs, read_channel_page, remove_bot_dir, save_bot_docs,
-    save_cursor, save_registry, save_routines,
+    BotDocsPayload, ChannelPage, append_channel_message, bot_workspace_dir, ensure_bot_docs,
+    list_channels, load_registry, load_routines, read_bot_docs, read_channel_page, remove_bot_dir,
+    save_bot_docs, save_cursor, save_registry, save_routines,
 };
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
 use crate::*;
@@ -297,7 +297,7 @@ pub(crate) fn open_bots_window(
 /// Brings the primary IDE `"main"` window to the foreground in `< 16ms`.
 #[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn focus_ide_window(app: AppHandle) -> Result<(), String> {
-    let Some(main) = app.get_webview_window("main") else {
+    let Some(main) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
         return Err("main IDE window is not open".to_string());
     };
     let _ = main.unminimize();
@@ -513,42 +513,62 @@ fn wire_agent_for_provider(provider: BotProvider) -> Result<&'static str, String
     }
 }
 
+/// The folder a bot's turn runs in: the one the person chose, or else an
+/// empty folder of the bot's own (`bot_workspace_dir`) — never the window's
+/// config folder, a bot saved with an empty folder included.
 fn bot_cwd(config_root: &Path, bot: &BotSpec) -> Result<PathBuf, String> {
-    Ok(bot
+    match bot
         .workspace_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map_or_else(|| config_root.to_path_buf(), PathBuf::from))
+    {
+        Some(chosen) => Ok(PathBuf::from(chosen)),
+        None => bot_workspace_dir(config_root, &bot.id),
+    }
 }
 
-fn refuse_unselected_account(_config_root: &Path, _bot: &BotSpec) -> Result<(), String> {
-    Ok(())
-}
-
-fn bot_launch_env(
-    config_root: &Path,
-    bot: &BotSpec,
-    agent: &str,
-) -> Result<Vec<(String, String)>, String> {
-    if let Some(account_id) = bot
+/// A bot bound to an account runs only while the window has that account
+/// selected, on the launch every other pane gets (`account_env_for`). It never
+/// selects one itself — Antigravity's login slot is one for the whole machine —
+/// nor launches from an account's own store around the shared runtime home,
+/// whose rotated tokens would then go stale behind the person's back
+/// (review 1.1.200, items 2 and 3).
+fn refuse_unselected_account(config_root: &Path, bot: &BotSpec) -> Result<(), String> {
+    let Some(bound) = bot
         .binding
         .account_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        match bot.binding.provider {
-            BotProvider::Claude => {
-                return crate::accounts::launch_env_for_account(config_root, agent, account_id);
-            }
-            BotProvider::Codex => {
-                return crate::codex_accounts::launch_env_for_account(config_root, account_id);
-            }
-            _ => {}
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(());
+    };
+    let selected = match bot.binding.provider {
+        BotProvider::Claude => {
+            let store = crate::accounts::read_store(config_root);
+            zerocode_core::active_account(&store.accounts, &store.selection)
+                .map(|account| account.id.clone())
         }
+        BotProvider::Codex => {
+            let store = crate::codex_accounts::read_store(config_root);
+            zerocode_core::codex_account::active_account(&store.accounts, &store.selection)
+                .map(|account| account.id.clone())
+        }
+        BotProvider::Antigravity => {
+            let store = crate::antigravity_accounts::read_store(config_root);
+            crate::antigravity_accounts::active_account(&store).map(|account| account.id.clone())
+        }
+        BotProvider::Acp => None,
+    };
+    if selected.as_deref() == Some(bound) {
+        return Ok(());
     }
-    account_env_for(config_root, agent)
+    Err(format!(
+        "bot `{}` is bound to account `{bound}`, which is not the selected {:?} account; \
+         select it in ZeroCode or bind the bot to the selected one",
+        bot.id, bot.binding.provider
+    ))
 }
 
 fn pick_wire_option(ask: &wire_runtime::WireAsk, allow: bool) -> Option<String> {
@@ -612,19 +632,10 @@ fn execute_antigravity_turn(
         .antigravity_slot()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(account_id) = bot
-        .binding
-        .account_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        crate::antigravity_accounts::select_account(state.config_root(), account_id)?;
-    }
-
     let path = shell_path::launch_path();
-    let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), "agy")
-        .ok_or_else(|| "Antigravity CLI (`agy`) was not found on PATH".to_string())?;
+    let binary = agent_program("antigravity")
+        .and_then(|program| zerocode_core::agent::resolve_on_path(path.as_deref(), &program))
+        .ok_or_else(|| "the Antigravity CLI was not found on PATH".to_string())?;
     let cwd = bot_cwd(state.config_root(), bot)?;
     let mut command = crate::proc::quiet_command_on_path(&binary, path);
     command
@@ -681,7 +692,7 @@ fn execute_bot_turn_on_wire(
     let path = shell_path::launch_path();
     let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), &name)
         .ok_or_else(|| format!("{name} was not found on PATH"))?;
-    let launch_env = bot_launch_env(state.config_root(), bot, agent)?;
+    let launch_env = account_env_for(state.config_root(), agent)?;
     let cwd = bot_cwd(state.config_root(), bot)?;
 
     let model_opt = (!bot.binding.model.trim().is_empty() && bot.binding.model != "auto")
@@ -828,7 +839,8 @@ fn execute_bot_turn_on_wire(
                 }
                 Ok("take_control") => {
                     let _ = session.interrupt();
-                    return Ok("[Take Control] 사용자가 직접 제어를 인계받았습니다.".to_string());
+                    // No words of the bot's: the transcript keeps a handoff (`reply_kind`).
+                    return Ok(String::new());
                 }
                 _ => {
                     let _ = session.interrupt();
@@ -856,6 +868,18 @@ fn execute_bot_turn_on_wire(
             return Err(format!("bot `{}` wire turn timed out after 120s", bot.id));
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The transcript kind a turn's reply is kept as. A turn answers with words
+/// or fails — except one the person took over, which ends with none
+/// (`execute_bot_turn_on_wire`): that is kept as a handoff, and the window
+/// says it in the person's language (review 1.1.200, j).
+fn reply_kind(reply: &str, said: ChannelMessageKind) -> ChannelMessageKind {
+    if reply.is_empty() {
+        ChannelMessageKind::SystemHandoff
+    } else {
+        said
     }
 }
 
@@ -991,7 +1015,7 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                                 seq: next_message_seq(now_ms),
                                 channel_id: action.channel_id.clone(),
                                 sender_id: bot.id.clone(),
-                                kind: ChannelMessageKind::Bot,
+                                kind: reply_kind(&reply, ChannelMessageKind::Bot),
                                 text: reply,
                                 reply_to_seq: None,
                                 created_at_ms: now_ms,
@@ -1028,10 +1052,13 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
         });
 }
 
-#[tauri::command(async, rename_all = "snake_case")]
-pub(crate) fn bots_send_message(
+/// A bot's turn runs for minutes — a 120 s wire turn, up to 300 s more for each
+/// approval, two collaboration turns after it — so it runs on the blocking
+/// pool, as the usage reads do (`cmd/usage.rs`), and never holds one of the
+/// async runtime's few threads (review 1.1.200, item 4).
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn bots_send_message(
     app: AppHandle,
-    state: State<'_, AppState>,
     hand: Hand<'_>,
     channel_id: String,
     bot_id: String,
@@ -1039,6 +1066,30 @@ pub(crate) fn bots_send_message(
     force_reanchor: Option<bool>,
 ) -> Result<SendTurnOutcome, String> {
     let verified_hand = turn_hand_of(hand);
+    tauri::async_runtime::spawn_blocking(move || {
+        send_message_turn(
+            app.clone(),
+            app.state::<AppState>(),
+            verified_hand,
+            channel_id,
+            bot_id,
+            text,
+            force_reanchor,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn send_message_turn(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    verified_hand: TurnHand,
+    channel_id: String,
+    bot_id: String,
+    text: String,
+    force_reanchor: Option<bool>,
+) -> Result<SendTurnOutcome, String> {
     if verified_hand != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
@@ -1090,7 +1141,7 @@ pub(crate) fn bots_send_message(
         seq: next_message_seq(reply_now),
         channel_id: channel_id.clone(),
         sender_id: bot.id.clone(),
-        kind: ChannelMessageKind::Bot,
+        kind: reply_kind(&reply_text, ChannelMessageKind::Bot),
         text: reply_text.clone(),
         reply_to_seq: Some(human_msg.seq),
         created_at_ms: reply_now,
@@ -1179,7 +1230,7 @@ pub(crate) fn bots_send_message(
             seq: next_message_seq(epoch_ms_now()),
             channel_id: channel_id.clone(),
             sender_id: peer_bot.id.clone(),
-            kind: ChannelMessageKind::PeerRelay,
+            kind: reply_kind(&peer_reply, ChannelMessageKind::PeerRelay),
             text: peer_reply,
             reply_to_seq: Some(bot_msg.seq),
             created_at_ms: epoch_ms_now(),
@@ -1212,8 +1263,34 @@ pub(crate) fn bots_send_message(
     })
 }
 
-#[tauri::command(async, rename_all = "snake_case")]
-pub(crate) fn bots_peer_reply(
+/// A relay turn starts a CLI on the person's accounts: the person's hand
+/// presses it (review 1.1.200, item 5), and it runs on the blocking pool as
+/// `bots_send_message` does (item 4).
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn bots_peer_reply(
+    app: AppHandle,
+    hand: Hand<'_>,
+    channel_id: String,
+    speaker_bot_id: String,
+    text: String,
+) -> Result<PeerReplyOutcome, String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        peer_reply_turn(
+            app.clone(),
+            app.state::<AppState>(),
+            channel_id,
+            speaker_bot_id,
+            text,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn peer_reply_turn(
     app: AppHandle,
     state: State<'_, AppState>,
     channel_id: String,
@@ -1294,7 +1371,7 @@ pub(crate) fn bots_peer_reply(
                 seq: next_message_seq(epoch_ms_now()),
                 channel_id: channel_id.clone(),
                 sender_id: speaker_bot_id.clone(),
-                kind: ChannelMessageKind::PeerRelay,
+                kind: reply_kind(&final_text, ChannelMessageKind::PeerRelay),
                 text: final_text,
                 reply_to_seq: None,
                 created_at_ms: epoch_ms_now(),
@@ -1395,8 +1472,12 @@ pub(crate) fn bots_take_control(
 #[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_routine_save(
     state: State<'_, AppState>,
+    hand: Hand<'_>,
     spec: RoutineSpec,
 ) -> Result<Vec<RoutineRecord>, String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
     if let Ok(disk_routines) = load_routines(state.config_root()) {
         state.bots().hydrate_routines_if_empty(disk_routines);
     }
@@ -1434,9 +1515,13 @@ pub(crate) fn bots_routine_resume(
 #[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_routine_toggle(
     state: State<'_, AppState>,
+    hand: Hand<'_>,
     routine_id: String,
     enabled: bool,
 ) -> Result<Vec<RoutineRecord>, String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
     if let Ok(disk_routines) = load_routines(state.config_root()) {
         state.bots().hydrate_routines_if_empty(disk_routines);
     }

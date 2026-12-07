@@ -840,28 +840,6 @@ fn launch_env_with(config_root: &Path, carry: impl FnOnce(&Path)) -> Vec<(String
     env
 }
 
-/// Returns isolated `CODEX_HOME` env vars targeting a specific managed Codex account ID.
-pub fn launch_env_for_account(
-    config_root: &Path,
-    account_id: &str,
-) -> Result<Vec<(String, String)>, String> {
-    let store = read_store(config_root);
-    let account = store
-        .accounts
-        .iter()
-        .find(|acc| acc.id == account_id)
-        .ok_or_else(|| format!("Codex account `{account_id}` not found"))?;
-    let home = PathBuf::from(&account.home_dir);
-    if !signed_in(&home) {
-        return Err(format!("Codex account `{account_id}` is not signed in"));
-    }
-    carry_settings_into(&home);
-    Ok(vec![(
-        zerocode_core::codex_account::HOME_VAR.to_string(),
-        account.home_dir.clone(),
-    )])
-}
-
 /// The same variable for a LOOK rather than a launch (t-76598): the window's
 /// own `zo models` read names the home a zo pane is given, and writes
 /// nothing — it runs on the model list's clock, not on a person's launch.
@@ -1347,13 +1325,5 @@ mod tests {
             token1,
             "runtime auth was not updated to c1"
         );
-    }
-
-    #[test]
-    fn launch_env_for_account_rejects_unknown_account() {
-        let config = tempfile::tempdir().expect("temp config");
-        let err = launch_env_for_account(config.path(), "missing-codex")
-            .expect_err("unknown Codex account must error");
-        assert!(err.contains("missing-codex"));
     }
 }

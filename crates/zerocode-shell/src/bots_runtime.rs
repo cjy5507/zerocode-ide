@@ -516,7 +516,12 @@ pub(crate) fn format_channel_history(
         } else {
             format!("@{}", msg.sender_id)
         };
-        let clean_text = msg.text.replace('\n', " ");
+        // A handoff keeps no words of its own (`reply_kind`); the bots still read what happened.
+        let clean_text = if msg.kind == ChannelMessageKind::SystemHandoff {
+            "(the user took direct control of this turn)".to_string()
+        } else {
+            msg.text.replace('\n', " ")
+        };
         lines.push(format!("{speaker}: {clean_text}"));
     }
 

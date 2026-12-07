@@ -877,7 +877,7 @@ kbd {
   /* The layer's own inset, now that the column has none: `gap-0.5 px-2 pt-2
    * pb-1` (SidebarNav.tsx:106). The bottom is the shallow side because the
    * header below brings its own `mt-2`. */
-  gap: 2px;
+  gap: var(--nav-mark-gap);
   padding: var(--space-2) var(--space-2) var(--space-1);
 }
 
@@ -991,11 +991,15 @@ kbd {
  * in each button for a screen reader, clipped and not removed, and the tooltip
  * says them. Folded, never erased: every destination is one press away. */
 :root[data-chat-list="on"] .nav-rows {
-  /* As many columns as marks stand (`fitNavMarks`), 24px a mark at least, not
-   * the narrow fold's 28: nine destinations stand on one line in the default
-   * 280px column and split evenly over two only narrower. Tracks for every
-   * width that fits left those past the last mark empty. */
-  grid-template-columns: repeat(var(--nav-mark-columns, auto-fill), minmax(var(--space-5), 1fr));
+  /* As many columns as marks stand (`fitNavMarks`), 24px a mark with its gap
+   * at least — the pitch WCAG 2.5.8 asks of a target smaller than 24px — not
+   * the narrow fold's 28: all eleven destinations stand on one line in the
+   * default 280px column and split evenly over two only narrower. Tracks for
+   * every width that fits left those past the last mark empty. */
+  grid-template-columns: repeat(
+    var(--nav-mark-columns, auto-fill),
+    minmax(calc(var(--space-5) - var(--nav-mark-gap)), 1fr)
+  );
 }
 
 :root[data-chat-list="on"] .nav-rows > .nav-search,
