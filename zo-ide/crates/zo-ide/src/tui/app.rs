@@ -14191,10 +14191,11 @@ mod tests {
         assert!(end.contains("· 2 failed"), "different package/path targets must stay failed: {end}");
         assert!(!end.contains("retried"), "{end}");
 
-        // 4. Third+ positional targets under runner wrappers stay distinct.
+        // 4. Third+ positional targets and targets after `--` stay distinct.
         for (fail_cmd, ok_cmd) in [
             ("uv run pytest tests/a.py", "uv run pytest tests/b.py"),
             ("npx playwright test a.spec", "npx playwright test b.spec"),
+            ("cargo test -- test_a", "cargo test -- test_b"),
         ] {
             let mut ui = test_ui();
             ui.view = super::super::style::ConversationView::Turns;

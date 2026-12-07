@@ -883,10 +883,8 @@ fn normalize_command_signature(segment: &str) -> Option<String> {
 
     let mut positionals: Vec<String> = Vec::new();
     let mut target_flags: Vec<String> = Vec::new();
-    let mut after_double_dash = false;
     while let Some(tok) = iter.next() {
         if tok == "--" {
-            after_double_dash = true;
             continue;
         }
         if let Some((flag, val)) = tok.split_once('=') {
@@ -914,11 +912,9 @@ fn normalize_command_signature(segment: &str) -> Option<String> {
         if tok.starts_with('-') || is_env_assignment(tok) {
             continue;
         }
-        if !after_double_dash {
-            let norm = normalize_sig_arg(tok);
-            if !norm.is_empty() {
-                positionals.push(norm);
-            }
+        let norm = normalize_sig_arg(tok);
+        if !norm.is_empty() {
+            positionals.push(norm);
         }
     }
 
