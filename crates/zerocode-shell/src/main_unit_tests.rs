@@ -37120,4 +37120,114 @@ mod bot_turns {
             "the refusal does not name the bound account: {refused}"
         );
     }
+
+    /// A turn that did not run leaves no word of what it failed with where
+    /// others read it — a routine's record, the room, the history the next
+    /// bots are given, the window's log — for a CLI's diagnostic may name an
+    /// account or carry a token. Each keeps which way the turn failed; the
+    /// words reach only the person's own press (review 1.1.200, round 3,
+    /// item 5).
+    #[test]
+    fn a_turn_that_did_not_run_leaves_no_diagnostic_where_others_read_it() {
+        use crate::bots_runtime::{BotsRuntime, format_channel_history};
+        use crate::bots_store::{
+            append_channel_message, load_routines, read_channel_page, save_routines,
+        };
+        use crate::cmd::bots::{TurnError, failed_turn_line, record_routine_failure};
+        use zerocode_core::bots::{ChannelMessage, MIN_INTERVAL_MS, RoutineSpec};
+
+        let root = tempfile::tempdir().expect("temp root");
+        let (config, local) = (root.path().join("config"), root.path().join("local"));
+        std::fs::create_dir_all(&local).expect("the window's local folder");
+        let (account, token) = (
+            "person.private@example.org",
+            "ya29.a0-fake-token-0123456789",
+        );
+        let diagnostic = || {
+            format!(
+                "agy exited with status 1: signed in as {account}\nAuthorization: Bearer {token}"
+            )
+        };
+
+        // A routine's record, as the routine file keeps it.
+        let runtime = BotsRuntime::default();
+        runtime
+            .register_routine(
+                RoutineSpec {
+                    id: "r-night".to_string(),
+                    bot_id: "bot-a".to_string(),
+                    channel_id: "ch-main".to_string(),
+                    prompt: "Check the build".to_string(),
+                    interval_ms: MIN_INTERVAL_MS,
+                    enabled: true,
+                },
+                0,
+            )
+            .expect("a routine");
+        record_routine_failure(
+            &runtime,
+            &local,
+            "r-night",
+            "bot-a",
+            TurnError::account(diagnostic()),
+        );
+        save_routines(&config, &runtime.routines_scheduler_snapshot()).expect("the routine file");
+        let record =
+            serde_json::to_string(&load_routines(&config).expect("the routine file reads"))
+                .expect("the record");
+
+        // The room, and the history the next bots read out of it.
+        let (kind, text) = failed_turn_line(&local, "bot-b", TurnError::from(diagnostic()));
+        append_channel_message(
+            &config,
+            &ChannelMessage {
+                seq: 1,
+                channel_id: "ch-main".to_string(),
+                sender_id: "bot-b".to_string(),
+                kind,
+                text,
+                reply_to_seq: None,
+                created_at_ms: 1,
+            },
+        )
+        .expect("the room");
+        let page = read_channel_page(&config, "ch-main", None, 24).expect("the room reads");
+        let room = serde_json::to_string(&page.messages).expect("the room's lines");
+        let history = format_channel_history(
+            "ch-main",
+            &page.messages,
+            &[bot("bot-b", BotProvider::Antigravity, None, None)],
+            12_288,
+        );
+
+        let log = std::fs::read_to_string(local.join(crate::system_runtime::WINDOW_LOG))
+            .unwrap_or_default();
+        for (place, kept) in [
+            ("routine's record", &record),
+            ("room", &room),
+            ("bots' history", &history),
+            ("window's log", &log),
+        ] {
+            for secret in [account, token] {
+                assert!(
+                    !kept.contains(secret),
+                    "the {place} keeps the words the turn failed with ({secret}): {kept}"
+                );
+            }
+        }
+        // Which way each turn failed stays.
+        assert!(
+            record.contains("\"last_failure\":\"account\""),
+            "the routine's record lost why its run failed: {record}"
+        );
+        assert!(
+            history.contains("(its turn did not run"),
+            "the bots no longer read that the turn did not run: {history}"
+        );
+        assert!(
+            log.contains("`bot-a` did not run (account)")
+                && log.contains("`bot-b` did not run (run)"),
+            "the window's log does not say which way each turn failed: {log}"
+        );
+    }
 }

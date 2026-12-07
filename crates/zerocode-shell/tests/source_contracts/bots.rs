@@ -15,6 +15,7 @@ const SELF_SURFACE: &str = include_str!("../../src/computer_use/self_surface.rs"
 const SETTINGS_RUNTIME: &str = include_str!("../../src/settings_runtime.rs");
 const ACCOUNTS: &str = include_str!("../../src/accounts.rs");
 const CODEX_ACCOUNTS: &str = include_str!("../../src/codex_accounts.rs");
+const AGY_ACCOUNTS: &str = include_str!("../../src/antigravity_accounts.rs");
 const SHELL_I18N_CATALOGS: &str = super::support::I18N_CATALOGS;
 
 /// What the Bots window runs only by the person's own hand: a turn that
@@ -199,7 +200,8 @@ fn an_antigravity_turn_checks_the_login_it_runs_as_after_the_wait() {
 /// A collaboration turn runs as its bot is saved when that turn comes — the
 /// first answer may have run for minutes while the person cleared the bot's
 /// folder or changed its account — and a turn that did not run says why in
-/// the room (review 1.1.200, round 2, items 5 and 6).
+/// the room, by the line `failed_turn_line` makes (review 1.1.200, round 2,
+/// items 5 and 6; round 3, item 5).
 #[test]
 fn collaboration_turns_read_the_saved_bot_and_say_why_one_did_not_run() {
     let code = shipped_bots_cmd();
@@ -216,22 +218,67 @@ fn collaboration_turns_read_the_saved_bot_and_say_why_one_did_not_run() {
         "a collaboration turn reads its saved bot only after it ran"
     );
     assert!(
-        collaboration.contains("ChannelMessageKind::TurnFailed"),
-        "a collaboration turn that did not run leaves no reason in the room"
+        collaboration.contains("failed_turn_line("),
+        "a collaboration turn that did not run leaves no reason in the room, or one \
+         `failed_turn_line` did not make"
     );
 }
 
 /// A routine runs with nobody watching: a run that failed keeps why in the
-/// routine's record (review 1.1.200, round 2, item 5).
+/// routine's record — a bot that is gone and a turn that did not run alike —
+/// by `record_routine_failure` (review 1.1.200, round 2, item 5; round 3,
+/// item 5).
 #[test]
 fn a_routine_run_that_failed_keeps_why() {
     let code = shipped_bots_cmd();
     let routines = block_after(&code, "fn spawn_bots_routine_loop(");
     assert!(
-        !routines.contains("Err(\"\")")
-            && routines.contains("Err(error) =>")
-            && routines.contains("Err(error.as_str())"),
-        "a routine run that failed is recorded without its reason"
+        routines.matches("record_routine_failure(").count() == 2
+            && routines.matches("record_routine_outcome(").count() == 1
+            && routines.contains("record_routine_outcome(&action.routine_id, Ok(()))"),
+        "a routine run that failed is recorded without its reason, or around \
+         `record_routine_failure`"
+    );
+}
+
+/// The words a turn failed with — a CLI's diagnostic may name an account or
+/// carry a token — reach only the person's own press, as its error: a send
+/// and a relay. A routine's record, the room, the bots' history and the
+/// window's log keep the turn's fixed reason (review 1.1.200, round 3, item 5).
+#[test]
+fn only_the_persons_own_press_hears_what_a_turn_failed_with() {
+    let code = shipped_bots_cmd();
+    for press in ["fn send_message_turn(", "fn peer_reply_turn("] {
+        assert!(
+            block_after(&code, press).contains(".map_err(|error| error.detail)"),
+            "`{press}` no longer gives the person the words their turn failed with"
+        );
+    }
+    assert_eq!(
+        code.matches(".detail").count(),
+        2,
+        "the words a turn failed with are read somewhere other than the person's own press"
+    );
+}
+
+/// A bot's turn reads who `agy` is signed in as the way Settings' own read
+/// does (`read_current_with`) — one road, not a second copy of it — and
+/// never takes the login read last for it, as Settings' card may
+/// (`current_login_view`) (review 1.1.200, round 3, item 1).
+#[test]
+fn an_antigravity_turn_reads_the_login_the_way_settings_does() {
+    let shipped = AGY_ACCOUNTS
+        .split_once("#[cfg(test)]\nmod tests")
+        .map_or(AGY_ACCOUNTS, |(head, _)| head);
+    let code = strip_rust_comments(shipped);
+    let check = block_after(&code, "fn require_signed_in_as_with(");
+    assert!(
+        check.contains("live_login(") && !check.contains("current_login_view("),
+        "a bot's turn takes the login read last for the one agy holds"
+    );
+    assert!(
+        block_after(&code, "fn live_login(").contains("read_current_with("),
+        "a bot's turn reads agy's login on a road of its own, not Settings' (`read_current_with`)"
     );
 }
 

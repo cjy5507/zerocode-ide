@@ -785,27 +785,43 @@ mod tests {
         assert!(tight.contains("Agreed with @bot-research"));
     }
 
-    /// A collaboration turn that did not run is kept with its reason, and the
-    /// bots read it as that — never as words the bot said (review 1.1.200,
-    /// round 2, item 5).
+    /// A collaboration turn that did not run is kept with its fixed reason,
+    /// and the bots read it as that — never as words the bot said, and never
+    /// as the text its line holds, which an older build filled with the CLI's
+    /// diagnostic (review 1.1.200, round 2, item 5; round 3, item 5).
     #[test]
     fn format_channel_history_reads_a_failed_turn_as_its_reason() {
         let bots = vec![make_bot("bot-reviewer", BotProvider::Codex, "p2")];
-        let msgs = vec![ChannelMessage {
-            seq: 1,
+        let failed = |seq: u64, text: &str| ChannelMessage {
+            seq,
             channel_id: "ch-main".to_string(),
             sender_id: "bot-reviewer".to_string(),
             kind: ChannelMessageKind::TurnFailed,
-            text: "bot `bot-reviewer` is bound to account `codex-b`".to_string(),
+            text: text.to_string(),
             reply_to_seq: None,
             created_at_ms: 1_000,
-        }];
+        };
+        let msgs = vec![
+            failed(1, zerocode_core::bots::TurnFailure::Account.word()),
+            failed(
+                2,
+                "agy exited with status 1: signed in as person.private@example.org",
+            ),
+        ];
         let history = format_channel_history("ch-main", &msgs, &bots, 12_288);
         assert!(
             history.contains(
-                "@bot-reviewer (bot-reviewer): (its turn did not run: bot `bot-reviewer` is bound to account `codex-b`)"
+                "@bot-reviewer (bot-reviewer): (its turn did not run: the account it is bound to \
+                 was not confirmed as the one in use)"
             ),
-            "a failed turn reads as the bot's own words: {history}"
+            "a failed turn reads as the bot's own words, or loses why: {history}"
+        );
+        assert!(
+            history.contains(
+                "@bot-reviewer (bot-reviewer): (its turn did not run: its CLI did not start or \
+                 did not answer)"
+            ) && !history.contains("person.private@example.org"),
+            "a failed turn's line is read out as it is written: {history}"
         );
     }
 

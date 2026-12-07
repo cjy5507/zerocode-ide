@@ -784,6 +784,51 @@ async function main() {
     );
   expect(handoffSaid, "issue j: a handoff row must say, in the person's language, that the person took control");
 
+  // Round 3, item 5 (12-08): a turn that did not run keeps its fixed reason alone, and the window says it in the
+  // person's language — never the text its row holds, which an older build filled with the CLI's diagnostic.
+  await page.evaluate(() => {
+    const now = Date.now() + 2000;
+    const said = ["account", "agy exited with status 1: signed in as person.private@example.org"];
+    said.forEach((text, at) => {
+      window.__TEST_STATE__.deltaListener({
+        kind: "peer_turn_failed",
+        channel_id: "ch-main",
+        bot_id: "bot-research",
+        mood: "failed",
+        message: {
+          seq: now + at,
+          channel_id: "ch-main",
+          sender_id: "bot-research",
+          kind: "turn_failed",
+          text,
+          reply_to_seq: null,
+          created_at_ms: now + at,
+        },
+      });
+    });
+  });
+  const failedSaid = await page
+    .waitForFunction(
+      () => {
+        const rows = [...document.querySelectorAll(".bots-msg-text")].map((node) => node.textContent);
+        return (
+          rows.includes("이 차례는 돌지 않았습니다. 봇에 묶인 계정이 지금 쓰는 계정으로 확인되지 않았습니다.") &&
+          rows.includes("이 차례는 돌지 않았습니다. 봇의 CLI가 시작하지 못했거나 답하지 않았습니다.") &&
+          !rows.some((row) => row.includes("person.private@example.org"))
+        );
+      },
+      null,
+      { timeout: 3000 },
+    )
+    .then(
+      () => true,
+      () => false,
+    );
+  expect(
+    failedSaid,
+    "round 3, item 5: a turn that did not run must be said by the window from its reason, never by the text its row holds",
+  );
+
   // Dark and light screenshots, each in the person's setting: the window has no theme switch of its own.
   await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
   expect(await wears("dark", "ko"), "bots-dark screenshot must be dark theme");

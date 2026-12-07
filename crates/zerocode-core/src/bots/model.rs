@@ -249,6 +249,32 @@ pub enum ChannelMessageKind {
     TurnFailed,
 }
 
+/// Why a bot's turn did not run, as a routine's record, the room and the
+/// bots' history keep it: one of a few fixed reasons the window words in the
+/// person's language — never the words the turn failed with, since a CLI's
+/// diagnostic may name an account or carry a token (review 1.1.200, round 3,
+/// item 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnFailure {
+    /// The account the bot is bound to was not confirmed as the one its CLI
+    /// would run as.
+    Account,
+    /// Anything else: the CLI did not start, failed, timed out or gave no answer.
+    Run,
+}
+
+impl TurnFailure {
+    /// The word a room keeps for it: the text of a `TurnFailed` line.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Account => "account",
+            Self::Run => "run",
+        }
+    }
+}
+
 /// Single persisted event inside a channel transcript (`channels/<id>.jsonl`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelMessage {

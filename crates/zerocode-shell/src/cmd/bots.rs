@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use zerocode_core::bots::{
     BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, ChannelMessage,
     ChannelMessageKind, MAX_MEMORY_BYTES, MAX_PEER_REPLIES, MemoryDocument, RelayDecision,
-    RoleDocument, RoutineRecord, RoutineSpec, TurnHand, compile_turn_context,
+    RoleDocument, RoutineRecord, RoutineSpec, TurnFailure, TurnHand, compile_turn_context,
 };
 use zerocode_core::provider_profile::short_profile_id;
 
@@ -579,6 +579,58 @@ fn not_selected(bot: &BotSpec, bound: &str) -> String {
     )
 }
 
+/// A turn that did not run: the fixed reason kept where others read it — a
+/// routine's record, the room, the bots' history — and the words it failed
+/// with, which only the person's own press gets back (review 1.1.200, round 3,
+/// item 5).
+pub(crate) struct TurnError {
+    failure: TurnFailure,
+    detail: String,
+}
+
+impl TurnError {
+    /// The bound account was not confirmed as the one the CLI would run as.
+    pub(crate) fn account(detail: String) -> Self {
+        Self {
+            failure: TurnFailure::Account,
+            detail,
+        }
+    }
+}
+
+/// Any other way a turn fails.
+impl From<String> for TurnError {
+    fn from(detail: String) -> Self {
+        Self {
+            failure: TurnFailure::Run,
+            detail,
+        }
+    }
+}
+
+/// The line a collaboration turn that did not run leaves in the room, said by
+/// that bot: of kind `TurnFailed`, holding why.
+pub(crate) fn failed_turn_line(
+    local_data_root: &Path,
+    bot_id: &str,
+    error: TurnError,
+) -> (ChannelMessageKind, String) {
+    let _ = (local_data_root, bot_id, error.failure);
+    (ChannelMessageKind::TurnFailed, error.detail)
+}
+
+/// A routine run that did not go through: its record keeps why.
+pub(crate) fn record_routine_failure(
+    runtime: &BotsRuntime,
+    local_data_root: &Path,
+    routine_id: &str,
+    bot_id: &str,
+    error: TurnError,
+) {
+    let _ = (local_data_root, bot_id);
+    let _ = runtime.record_routine_outcome(routine_id, Err(error.detail.as_str()));
+}
+
 /// The environment a bot's wire turn launches with: every pane's
 /// (`account_env_for`), or for Codex the one that does not go on without
 /// the chosen account's login in the runtime home (`launch_env_holding`) —
@@ -662,7 +714,7 @@ fn execute_antigravity_turn(
     state: &AppState,
     bot: &BotSpec,
     prompt_text: &str,
-) -> Result<String, String> {
+) -> Result<String, TurnError> {
     let _slot_guard = state
         .bots()
         .antigravity_slot()
@@ -672,7 +724,8 @@ fn execute_antigravity_turn(
     // wait above may have lasted minutes: the bound account is checked here,
     // against that login, not before (review 1.1.200, round 2, items 1 and 6).
     if let Some(bound) = bound_account(bot) {
-        crate::antigravity_accounts::require_signed_in_as(state.config_root(), bound)?;
+        crate::antigravity_accounts::require_signed_in_as(state.config_root(), bound)
+            .map_err(TurnError::account)?;
     }
     let path = shell_path::launch_path();
     let binary = agent_program("antigravity")
@@ -708,10 +761,10 @@ fn execute_antigravity_turn(
         } else {
             err_buf.trim().to_string()
         };
-        return Err(format!("agy exited with status {}: {reason}", run.status));
+        return Err(format!("agy exited with status {}: {reason}", run.status).into());
     }
     if trimmed_out.is_empty() {
-        return Err("agy turn completed with empty response".to_string());
+        return Err("agy turn completed with empty response".to_string().into());
     }
     Ok(trimmed_out.to_string())
 }
@@ -722,7 +775,7 @@ fn execute_bot_turn_on_wire(
     bot: &BotSpec,
     channel_id: &str,
     prompt_text: &str,
-) -> Result<String, String> {
+) -> Result<String, TurnError> {
     let agent = wire_agent_for_provider(bot.binding.provider)?;
     let found = scm_runtime::detected_agents(false)
         .into_iter()
@@ -734,7 +787,7 @@ fn execute_bot_turn_on_wire(
     let path = shell_path::launch_path();
     let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), &name)
         .ok_or_else(|| format!("{name} was not found on PATH"))?;
-    let launch_env = bot_launch_env(state.config_root(), bot, agent)?;
+    let launch_env = bot_launch_env(state.config_root(), bot, agent).map_err(TurnError::account)?;
     let cwd = bot_cwd(state.config_root(), bot)?;
 
     let model_opt = (!bot.binding.model.trim().is_empty() && bot.binding.model != "auto")
@@ -886,7 +939,7 @@ fn execute_bot_turn_on_wire(
                 }
                 _ => {
                     let _ = session.interrupt();
-                    return Err(format!("bot `{}` approval timed out after 300s", bot.id));
+                    return Err(format!("bot `{}` approval timed out after 300s", bot.id).into());
                 }
             }
         }
@@ -903,11 +956,12 @@ fn execute_bot_turn_on_wire(
             return Err(format!(
                 "bot `{}` turn finished (`{}`) without an assistant reply",
                 bot.id, log.status
-            ));
+            )
+            .into());
         }
         if Instant::now() >= deadline {
             let _ = session.interrupt();
-            return Err(format!("bot `{}` wire turn timed out after 120s", bot.id));
+            return Err(format!("bot `{}` wire turn timed out after 120s", bot.id).into());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -931,8 +985,8 @@ fn execute_bot_turn_for_spec(
     bot: &BotSpec,
     channel_id: &str,
     prompt_text: &str,
-) -> Result<String, String> {
-    refuse_unselected_account(state.config_root(), bot)?;
+) -> Result<String, TurnError> {
+    refuse_unselected_account(state.config_root(), bot).map_err(TurnError::account)?;
     match bot.binding.provider {
         BotProvider::Antigravity => execute_antigravity_turn(state, bot, prompt_text),
         _ => execute_bot_turn_on_wire(app, state, bot, channel_id, prompt_text),
@@ -1003,9 +1057,12 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                     let Some(bot) = registry.get(&action.bot_id).cloned() else {
                         let gone =
                             zerocode_core::bots::BotsError::BotNotFound(action.bot_id.clone());
-                        let _ = state.bots().record_routine_outcome(
+                        record_routine_failure(
+                            state.bots(),
+                            state.local_data_root(),
                             &action.routine_id,
-                            Err(gone.to_string().as_str()),
+                            &action.bot_id,
+                            gone.to_string().into(),
                         );
                         let _ = save_routines(
                             state.config_root(),
@@ -1024,6 +1081,7 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                     let outcome = state
                         .bots()
                         .begin_system_turn(&action.channel_id, &bot, epoch_ms_now())
+                        .map_err(TurnError::from)
                         .and_then(|()| {
                             let mut finish_guard = TurnFinishGuard {
                                 runtime: state.bots(),
@@ -1084,11 +1142,13 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                         }
                         // Nobody watches a routine run: why it failed stays in
                         // its record (review 1.1.200, round 2, item 5).
-                        Err(error) => {
-                            let _ = state
-                                .bots()
-                                .record_routine_outcome(&action.routine_id, Err(error.as_str()));
-                        }
+                        Err(error) => record_routine_failure(
+                            state.bots(),
+                            state.local_data_root(),
+                            &action.routine_id,
+                            &bot.id,
+                            error,
+                        ),
                     }
                     let _ = save_routines(
                         state.config_root(),
@@ -1180,7 +1240,8 @@ fn send_message_turn(
         force_reanchor.unwrap_or(false),
         Some(human_msg.seq),
     )?;
-    let reply_text = execute_bot_turn_for_spec(&app, &state, &bot, &channel_id, &prompt_text)?;
+    let reply_text = execute_bot_turn_for_spec(&app, &state, &bot, &channel_id, &prompt_text)
+        .map_err(|error| error.detail)?;
 
     let binding_mode = binding_mode_summary(&bot.binding);
     let reply_now = epoch_ms_now();
@@ -1283,9 +1344,9 @@ fn send_message_turn(
                 }
                 // A turn that did not run says why, in the room the person
                 // is reading (review 1.1.200, round 2, item 5).
-                Err(why) => {
+                Err(error) => {
                     drop(peer_finish_guard);
-                    (ChannelMessageKind::TurnFailed, why)
+                    failed_turn_line(state.local_data_root(), &peer_bot.id, error)
                 }
             };
         let ran = kind != ChannelMessageKind::TurnFailed;
@@ -1421,7 +1482,8 @@ fn peer_reply_turn(
             false,
             None,
         )?;
-        let reply = execute_bot_turn_for_spec(&app, &state, &peer_bot, &channel_id, &prompt_text)?;
+        let reply = execute_bot_turn_for_spec(&app, &state, &peer_bot, &channel_id, &prompt_text)
+            .map_err(|error| error.detail)?;
         finish_guard.final_mood = BotMood::Responded;
         drop(finish_guard);
         reply

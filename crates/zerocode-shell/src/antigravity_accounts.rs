@@ -837,16 +837,25 @@ pub(crate) fn active_account(store: &AntigravityAccountStore) -> Option<&Antigra
 /// read it is nobody known, and refuses too: a guess would run someone else's
 /// account, and Settings reads it in one press.
 pub(crate) fn require_signed_in_as(config_root: &Path, bound: &str) -> Result<(), String> {
-    require_signed_in_as_with(config_root, &OsNativeSlot, bound)
+    require_signed_in_as_with(
+        config_root,
+        &OsNativeSlot,
+        bound,
+        crate::usage_runtime::epoch_ms_now(),
+        &fetch_userinfo_email,
+    )
 }
 
-/// [`require_signed_in_as`] with the native slot handed in, so a test never
-/// reaches the machine's own.
+/// [`require_signed_in_as`] with the native slot and the identity lookup
+/// handed in, so a test never reaches the machine's own or the network.
 pub(crate) fn require_signed_in_as_with(
     config_root: &Path,
     slot: &dyn NativeSlot,
     bound: &str,
+    now_ms: i64,
+    lookup_userinfo: &UserinfoLookup,
 ) -> Result<(), String> {
+    let _ = (now_ms, lookup_userinfo);
     let store = read_store(config_root);
     let selected = active_account(&store).map(|account| account.id.as_str());
     let current = current_login_view(&store, slot);
@@ -1524,6 +1533,19 @@ mod tests {
         )>,
         /// A write leaves the entry unsettled until it has been read once (macOS `mdat` is 1 s).
         lagging: bool,
+        attributes: Attributes,
+    }
+
+    /// What the store answers when asked for its keychain item's attributes.
+    #[derive(Clone, Copy)]
+    enum Attributes {
+        /// A macOS keychain item: every write changes them.
+        Item,
+        /// No keychain item — Windows' and Linux's stores, macOS's token file:
+        /// nothing marks a login that changed.
+        None,
+        /// A keychain item whose attributes cannot be read.
+        Unreadable,
     }
 
     impl FakeNativeSlot {
@@ -1534,9 +1556,17 @@ mod tests {
             }
         }
 
+        fn with_attributes(attributes: Attributes, secret: Option<&str>) -> Self {
+            Self {
+                attributes,
+                ..Self::new(secret)
+            }
+        }
+
         fn new(secret: Option<&str>) -> Self {
             Self {
                 lagging: false,
+                attributes: Attributes::Item,
                 state: Mutex::new((
                     if secret.is_some() {
                         AgyCredentialPresence::Present
@@ -1562,6 +1592,11 @@ mod tests {
         }
 
         fn revision(&self) -> Result<Option<KeychainRevision>, String> {
+            match self.attributes {
+                Attributes::Item => {}
+                Attributes::None => return Ok(None),
+                Attributes::Unreadable => return Err("the keychain did not answer".to_string()),
+            }
             let mut guard = self.state.lock().unwrap();
             let seen = guard.2.clone();
             if let Some(rev) = guard.2.as_mut() {
@@ -1706,20 +1741,18 @@ mod tests {
         let lookup_b = |_: &str, _: i64| Ok((Some("sub-b".into()), Some("b@example.com".into())));
         let b = save_current_with(dir.path(), &slot, &vault, 2000, &lookup_b).unwrap();
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
-        require_signed_in_as_with(dir.path(), &slot, &a.id)
+        require_signed_in_as_with(dir.path(), &slot, &a.id, 2500, &lookup_a)
             .expect("A is selected and agy is signed in as A");
 
         // `agy` signed in as B outside ZeroCode; A stays selected.
         slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
             .unwrap();
-        if cfg!(target_os = "macos") {
-            // The keychain item changed since ZeroCode last read it: whose it
-            // is cannot be told without a keychain prompt, so the turn waits.
-            assert!(
-                require_signed_in_as_with(dir.path(), &slot, &a.id).is_err(),
-                "a turn bound to A ran on a login nobody has read since it changed"
-            );
-        }
+        // The keychain item changed since ZeroCode last read it: whose it is
+        // cannot be told without a keychain prompt, so the turn waits.
+        assert!(
+            require_signed_in_as_with(dir.path(), &slot, &a.id, 2800, &lookup_b).is_err(),
+            "a turn bound to A ran on a login nobody has read since it changed"
+        );
         // Read in Settings, the login is B's.
         read_current_with(dir.path(), &slot, 3000, &lookup_b).unwrap();
         assert_eq!(
@@ -1727,7 +1760,7 @@ mod tests {
             Some(a.id.clone()),
             "reading the current login changed the selection"
         );
-        let refused = require_signed_in_as_with(dir.path(), &slot, &a.id)
+        let refused = require_signed_in_as_with(dir.path(), &slot, &a.id, 3500, &lookup_b)
             .expect_err("a turn bound to A ran while agy is signed in as B");
         assert!(
             refused.contains(&b.id),
@@ -1737,8 +1770,65 @@ mod tests {
         // Signed out of agy altogether.
         let signed_out = FakeNativeSlot::new(None);
         assert!(
-            require_signed_in_as_with(dir.path(), &signed_out, &a.id).is_err(),
+            require_signed_in_as_with(dir.path(), &signed_out, &a.id, 4000, &lookup_a).is_err(),
             "a turn bound to A ran while agy is signed out"
+        );
+    }
+
+    /// A turn reads who `agy` is signed in as when it starts, the way Settings
+    /// reads it, and never takes the login read last for it: Windows' and
+    /// Linux's stores, and macOS's token file, mark no change, and a keychain
+    /// whose attributes cannot be read tells nobody (review 1.1.200, round 3,
+    /// item 1).
+    #[test]
+    fn a_bound_turn_reads_the_login_agy_holds_now_on_every_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = vault_with_store(Arc::new(MemorySecretStore::default()));
+        let slot = FakeNativeSlot::with_attributes(
+            Attributes::None,
+            Some(&credential_json("tok-a", "ref-a")),
+        );
+        let lookup = |access: &str, _: i64| -> Result<(Option<String>, Option<String>), String> {
+            Ok(if access == "tok-a" {
+                (Some("sub-a".into()), Some("a@example.com".into()))
+            } else {
+                (Some("sub-b".into()), Some("b@example.com".into()))
+            })
+        };
+        let a = save_current_with(dir.path(), &slot, &vault, 1000, &lookup).unwrap();
+        slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
+            .unwrap();
+        let b = save_current_with(dir.path(), &slot, &vault, 2000, &lookup).unwrap();
+        select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
+        require_signed_in_as_with(dir.path(), &slot, &a.id, 3000, &lookup)
+            .expect("A is selected and agy is signed in as A");
+
+        // `agy` signed in as B outside ZeroCode, and nobody read it in Settings.
+        slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
+            .unwrap();
+        let refused = require_signed_in_as_with(dir.path(), &slot, &a.id, 4000, &lookup)
+            .expect_err(
+                "a turn bound to A ran as B: the login read last stood in for the one agy holds",
+            );
+        assert!(
+            refused.contains(&b.id),
+            "the refusal does not say whose login agy holds: {refused}"
+        );
+
+        // Signed back in as A, the turn runs again: read, not remembered.
+        slot.write_secret(&credential_json("tok-a", "ref-a"))
+            .unwrap();
+        require_signed_in_as_with(dir.path(), &slot, &a.id, 5000, &lookup)
+            .expect("agy is signed in as A again");
+
+        // A keychain whose attributes cannot be read tells nobody.
+        let unreadable = FakeNativeSlot::with_attributes(
+            Attributes::Unreadable,
+            Some(&credential_json("tok-a", "ref-a")),
+        );
+        assert!(
+            require_signed_in_as_with(dir.path(), &unreadable, &a.id, 6000, &lookup).is_err(),
+            "a turn bound to A ran on a keychain nobody could read, as the login read last"
         );
     }
 }
