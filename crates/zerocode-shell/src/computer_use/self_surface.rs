@@ -243,6 +243,7 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_resolve_approval",
     "bots_take_control",
     "bots_routine_resume",
+    "bots_routine_delete",
 ];
 
 /// Commands whose names touch a key, a secret, a token, a password, a

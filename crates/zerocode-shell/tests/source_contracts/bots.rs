@@ -19,6 +19,7 @@ fn person_only_bots_commands_carry_hand_and_check_person() {
         "pub(crate) fn bots_resolve_approval(",
         "pub(crate) fn bots_take_control(",
         "pub(crate) fn bots_routine_resume(",
+        "pub(crate) fn bots_routine_delete(",
     ] {
         let body = block_after(&code, command);
         assert!(
@@ -30,6 +31,22 @@ fn person_only_bots_commands_carry_hand_and_check_person() {
             "`{command}` must convert `hand` via `turn_hand_of(hand)`"
         );
     }
+}
+
+#[test]
+fn all_bots_tauri_commands_use_snake_case_ipc_args() {
+    let mut attrs = 0_usize;
+    for line in BOTS_CMD.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#[tauri::command") {
+            attrs += 1;
+            assert!(
+                trimmed.contains(r#"rename_all = "snake_case""#),
+                "every #[tauri::command] in cmd/bots.rs must use rename_all = \"snake_case\": found `{trimmed}`"
+            );
+        }
+    }
+    assert!(attrs >= 15, "expected all bots commands to be checked");
 }
 
 #[test]

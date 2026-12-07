@@ -189,6 +189,40 @@ impl RoutineScheduler {
         record.next_run_ms = now_ms.saturating_add(record.spec.interval_ms);
         Ok(())
     }
+
+    /// Removes routine `id` from the scheduler.
+    ///
+    /// # Errors
+    /// Returns [`BotsError::RoutineNotFound`] if `id` does not exist.
+    pub fn remove(&mut self, id: &str) -> Result<(), BotsError> {
+        let Some(pos) = self.routines.iter().position(|r| r.spec.id == id) else {
+            return Err(BotsError::RoutineNotFound(id.to_string()));
+        };
+        self.routines.remove(pos);
+        Ok(())
+    }
+
+    /// Enables or disables routine `id`, enforcing [`MAX_ACTIVE_ROUTINES`] when enabling.
+    ///
+    /// # Errors
+    /// Returns [`BotsError::RoutineNotFound`] or [`BotsError::ActiveRoutineCapExceeded`].
+    pub fn set_enabled(&mut self, id: &str, enabled: bool, now_ms: i64) -> Result<(), BotsError> {
+        let Some(pos) = self.routines.iter().position(|r| r.spec.id == id) else {
+            return Err(BotsError::RoutineNotFound(id.to_string()));
+        };
+        if enabled && !self.routines[pos].spec.enabled && self.active_count() >= MAX_ACTIVE_ROUTINES
+        {
+            return Err(BotsError::ActiveRoutineCapExceeded {
+                max: MAX_ACTIVE_ROUTINES,
+            });
+        }
+        let record = &mut self.routines[pos];
+        if enabled && !record.spec.enabled {
+            record.next_run_ms = now_ms.saturating_add(record.spec.interval_ms);
+        }
+        record.spec.enabled = enabled;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -305,5 +339,48 @@ mod tests {
         assert_eq!(sched.list()[0].next_run_ms, i64::MAX);
         // Reaching i64::MAX never causes infinite repeat firing.
         assert!(sched.sweep(i64::MAX).is_empty());
+    }
+
+    #[test]
+    fn toggle_and_remove_enforce_active_cap_and_missing_id() {
+        let mut sched = RoutineScheduler::default();
+        for idx in 0..MAX_ACTIVE_ROUTINES {
+            sched
+                .register(
+                    sample_routine(&format!("r-{idx:02}"), true, MIN_INTERVAL_MS),
+                    1_000,
+                )
+                .expect("active");
+        }
+        sched
+            .register(sample_routine("r-extra", false, MIN_INTERVAL_MS), 1_000)
+            .expect("disabled extra");
+
+        // Re-enabling while at MAX_ACTIVE_ROUTINES fails.
+        assert_eq!(
+            sched.set_enabled("r-extra", true, 2_000),
+            Err(BotsError::ActiveRoutineCapExceeded {
+                max: MAX_ACTIVE_ROUTINES
+            })
+        );
+
+        // Disabling one frees a slot for r-extra.
+        sched.set_enabled("r-00", false, 2_000).expect("disable");
+        assert!(
+            sched
+                .sweep(2_000 + MIN_INTERVAL_MS * 2)
+                .iter()
+                .all(|a| a.routine_id != "r-00")
+        );
+        sched
+            .set_enabled("r-extra", true, 2_500)
+            .expect("enable extra");
+
+        // Remove works and returns RoutineNotFound when missing.
+        sched.remove("r-extra").expect("remove extra");
+        assert_eq!(
+            sched.remove("r-extra"),
+            Err(BotsError::RoutineNotFound("r-extra".to_string()))
+        );
     }
 }

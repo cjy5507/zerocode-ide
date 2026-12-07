@@ -175,9 +175,25 @@ async function main() {
             status: "pending",
           },
         ],
-        routines: [],
+        routines: [
+          {
+            spec: {
+              id: "r-init-1",
+              bot_id: "bot-research",
+              channel_id: "ch-main",
+              prompt: "Check flaky CI build",
+              interval_ms: 900000,
+              enabled: true,
+            },
+            next_run_ms: 1700000900000,
+            last_run_ms: 1700000000000,
+            consecutive_failures: 10,
+            paused_for_fatigue: true,
+          },
+        ],
         runtime_budget: { active_processes: 0, max_processes: 3, idle_processes: 0, active_turns: 0 },
       },
+      sendDelayMs: 0,
     };
 
     window.__TEST_STATE__ = state;
@@ -216,6 +232,9 @@ async function main() {
             return payload;
           }
           case "bots_create": {
+            if (args.draft.id === "dup-bot") {
+              throw new Error("duplicate bot id `dup-bot`");
+            }
             state.createdPayloads.push(args.draft);
             const created = { ...args.draft, created_at_ms: Date.now(), updated_at_ms: Date.now() };
             state.docs[created.id] = {
@@ -229,6 +248,9 @@ async function main() {
             return created;
           }
           case "bots_send_message": {
+            if (state.sendDelayMs > 0) {
+              await new Promise((r) => setTimeout(r, state.sendDelayMs));
+            }
             state.relayCount = 0;
             const now = Date.now();
             const botMsg = {
@@ -321,6 +343,39 @@ async function main() {
             return args.active ? "waiting" : "idle";
           case "bots_resolve_approval":
             return { id: args.approval_id, bot_id: "bot-research", channel_id: "ch-main", tool: "browser", summary: "ok", created_at_ms: Date.now(), status: args.decision };
+          case "bots_routine_save": {
+            const rec = {
+              spec: args.spec,
+              next_run_ms: Date.now() + args.spec.interval_ms,
+              last_run_ms: null,
+              consecutive_failures: 0,
+              paused_for_fatigue: false,
+            };
+            state.bootstrap.routines.push(rec);
+            return structuredClone(state.bootstrap.routines);
+          }
+          case "bots_routine_toggle": {
+            state.bootstrap.routines = state.bootstrap.routines.map((r) =>
+              r.spec.id === args.routine_id
+                ? { ...r, spec: { ...r.spec, enabled: args.enabled } }
+                : r,
+            );
+            return structuredClone(state.bootstrap.routines);
+          }
+          case "bots_routine_resume": {
+            state.bootstrap.routines = state.bootstrap.routines.map((r) =>
+              r.spec.id === args.routine_id
+                ? { ...r, paused_for_fatigue: false, consecutive_failures: 0 }
+                : r,
+            );
+            return structuredClone(state.bootstrap.routines);
+          }
+          case "bots_routine_delete": {
+            state.bootstrap.routines = state.bootstrap.routines.filter(
+              (r) => r.spec.id !== args.routine_id,
+            );
+            return structuredClone(state.bootstrap.routines);
+          }
           case "focus_ide_window":
             return null;
           default:
@@ -338,6 +393,16 @@ async function main() {
 
   // Test 2: Create Bot Modal with Account + Model->Effort Cascade + Cute Avatar + Escape close
   await page.click("#btn-new-bot");
+  const providerOpts = await page.evaluate(() =>
+    Array.from(document.querySelectorAll("#form-provider option")).map((o) => o.value),
+  );
+  assert(!providerOpts.includes("acp"), `create modal should not offer unbacked acp provider: ${JSON.stringify(providerOpts)}`);
+  await page.selectOption("#form-provider", "antigravity");
+  const agyModels = await page.evaluate(() =>
+    Array.from(document.querySelectorAll("#form-model option")).map((o) => o.value),
+  );
+  assert(!agyModels.includes("gpt-6.2-astra"), `antigravity must not fall back to codex models: ${JSON.stringify(agyModels)}`);
+
   await page.selectOption("#form-provider", "codex");
   await page.selectOption("#form-model", "gpt-6.2-astra");
   const effortsFirst = await page.evaluate(() =>
@@ -375,6 +440,14 @@ async function main() {
   assert(modalHiddenAfterEsc === true, "Escape should close bot modal");
 
   await page.click("#btn-new-bot");
+  await page.fill("#form-bot-id", "dup-bot");
+  await page.fill("#form-bot-name", "Duplicate Test");
+  await page.fill("#form-bot-summary", "Triggers error.");
+  await page.click("#btn-submit-bot");
+  await page.waitForFunction(() => !document.getElementById("modal-error").hidden);
+  const modalErrText = await page.textContent("#modal-error");
+  assert(modalErrText.includes("duplicate bot id"), `expected inline modal error, got ${modalErrText}`);
+
   await page.fill("#form-bot-id", "bot-architect");
   await page.fill("#form-bot-name", "Architect Bot");
   await page.fill("#form-bot-summary", "Keeps architecture deep and fast.");
@@ -427,6 +500,68 @@ async function main() {
   await page.click('.bots-channel-btn[data-channel-id="ch-main"]');
   await page.waitForFunction(() => document.querySelector(".bots-msg-text")?.textContent?.includes("warm dual-window mode"));
 
+  // Test cross-channel isolation: delta for #arch-review while viewing #ch-main must not leak into stage/banner
+  const countBeforeOtherDelta = await page.evaluate(() => window.__BOTS_DEBUG__.getMessageCount());
+  await page.evaluate(() => {
+    window.__TEST_STATE__.deltaListener({
+      kind: "turn_streaming",
+      channel_id: "arch-review",
+      bot_id: "bot-reviewer",
+      mood: "working",
+      live_text: "Background room streaming",
+    });
+    window.__TEST_STATE__.deltaListener({
+      kind: "turn_completed",
+      channel_id: "arch-review",
+      bot_id: "bot-reviewer",
+      mood: "responded",
+      message: {
+        seq: 88888,
+        channel_id: "arch-review",
+        sender_id: "bot-reviewer",
+        kind: "bot",
+        text: "Should stay in arch-review only.",
+        created_at_ms: Date.now(),
+      },
+    });
+  });
+  await page.waitForTimeout(80);
+  const leakCheck = await page.evaluate(() => ({
+    msgCount: window.__BOTS_DEBUG__.getMessageCount(),
+    bannerHidden: document.getElementById("live-stream-banner").hidden,
+  }));
+  assert(
+    leakCheck.msgCount === countBeforeOtherDelta && leakCheck.bannerHidden === true,
+    `cross-channel delta leaked into active room: ${JSON.stringify({ countBeforeOtherDelta, leakCheck })}`,
+  );
+
+  // Test composer in-flight double-submit lock
+  await page.evaluate(() => { window.__TEST_STATE__.sendDelayMs = 140; });
+  const sendsBeforeLock = await page.evaluate(() => window.__TEST_STATE__.counts.bots_send_message || 0);
+  await page.fill("#composer-input", "Locked turn once");
+  await page.click("#btn-send");
+  const whileSending = await page.evaluate(() => {
+    document.getElementById("composer-input").value = "Duplicate attempt";
+    document.getElementById("composer-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    return {
+      btnDisabled: document.getElementById("btn-send").disabled,
+      callsNow: window.__TEST_STATE__.counts.bots_send_message || 0,
+    };
+  });
+  assert(whileSending.btnDisabled === true && whileSending.callsNow === sendsBeforeLock + 1, `double-submit lock failed: ${JSON.stringify(whileSending)}`);
+  await page.waitForFunction(() => document.getElementById("btn-send").disabled === false);
+  await page.evaluate(() => { window.__TEST_STATE__.sendDelayMs = 0; });
+
+  // Test routine fatigue badge, pause/enable toggle, resume, and delete (person-only)
+  const fatigueVisible = await page.evaluate(() => Boolean(document.querySelector(".bots-routine-badge")));
+  assert(fatigueVisible, "fatiguePaused badge should render on fatigued routine");
+  await page.click(".bots-routine-card .bots-routine-actions button:nth-child(2)");
+  await page.waitForFunction(() => document.querySelector(".bots-routine-card")?.classList.contains("is-disabled"));
+  await page.click(".bots-routine-card .bots-routine-actions button:nth-child(1)");
+  await page.waitForFunction(() => !document.querySelector(".bots-routine-card")?.classList.contains("is-fatigued"));
+  await page.click(".bots-routine-card .bots-routine-actions .bots-btn-danger");
+  await page.waitForFunction(() => document.querySelectorAll("#routines-list > li").length === 0);
+
   await page.click("#btn-take-control");
   const takePressed = await page.getAttribute("#btn-take-control", "aria-pressed");
   assert(takePressed === "true", "Take Control toggle should press");
@@ -439,7 +574,9 @@ async function main() {
   const handRecords = await page.evaluate(() => window.__TEST_STATE__.personHeadersSeen);
   assert(
     handRecords.some((r) => r.cmd === "bots_send_message" && r.hand === "person") &&
-      handRecords.some((r) => r.cmd === "bots_take_control" && r.hand === "person"),
+      handRecords.some((r) => r.cmd === "bots_take_control" && r.hand === "person") &&
+      handRecords.some((r) => r.cmd === "bots_routine_resume" && r.hand === "person") &&
+      handRecords.some((r) => r.cmd === "bots_routine_delete" && r.hand === "person"),
     "person-only commands must carry zerocode-hand=person",
   );
 

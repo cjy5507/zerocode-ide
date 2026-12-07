@@ -230,7 +230,7 @@ fn collect_lineup() -> HashMap<String, Vec<BotLineupModel>> {
 }
 
 /// Opens or focuses the warm `"bots"` secondary window (`< 16ms` switch when warm).
-#[tauri::command(async)]
+#[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn open_bots_window(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -295,7 +295,7 @@ pub(crate) fn open_bots_window(
 }
 
 /// Brings the primary IDE `"main"` window to the foreground in `< 16ms`.
-#[tauri::command(async)]
+#[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn focus_ide_window(app: AppHandle) -> Result<(), String> {
     let Some(main) = app.get_webview_window("main") else {
         return Err("main IDE window is not open".to_string());
@@ -307,7 +307,7 @@ pub(crate) fn focus_ide_window(app: AppHandle) -> Result<(), String> {
 
 /// Single-IPC bootstrap returning registry, accounts, live models, recent transcript,
 /// moods, approvals, routines, and worker process budget without waterfall requests.
-#[tauri::command(async)]
+#[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_bootstrap(state: State<'_, AppState>) -> Result<BotsBootstrapPayload, String> {
     let registry = load_registry(state.config_root())?;
     if let Ok(disk_routines) = load_routines(state.config_root()) {
@@ -329,7 +329,7 @@ pub(crate) fn bots_bootstrap(state: State<'_, AppState>) -> Result<BotsBootstrap
     })
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_create(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -368,7 +368,7 @@ pub(crate) fn bots_create(
     Ok(spec)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_update(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -411,7 +411,7 @@ pub(crate) fn bots_update(
     Ok(spec)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_delete(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -444,7 +444,7 @@ pub(crate) fn bots_delete(
     Ok(())
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_read_docs(
     state: State<'_, AppState>,
     bot_id: String,
@@ -452,7 +452,7 @@ pub(crate) fn bots_read_docs(
     read_bot_docs(state.config_root(), &bot_id)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_save_docs(
     state: State<'_, AppState>,
     bot_id: String,
@@ -462,7 +462,7 @@ pub(crate) fn bots_save_docs(
     save_bot_docs(state.config_root(), &bot_id, &role_md, &memory_md)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_channel_page(
     state: State<'_, AppState>,
     channel_id: String,
@@ -504,7 +504,9 @@ fn wire_agent_for_provider(provider: BotProvider) -> Result<&'static str, String
     match provider {
         BotProvider::Codex => Ok("codex"),
         BotProvider::Claude => Ok("claude"),
-        BotProvider::Acp => Ok("gemini"),
+        BotProvider::Acp => Err(
+            "ACP wire provider is not yet backed by a cataloged ACP CLI in ZeroCode".to_string(),
+        ),
         other => Err(format!(
             "provider `{other:?}` does not have an interactive wire adapter configured yet",
         )),
@@ -601,6 +603,11 @@ fn execute_antigravity_turn(
     bot: &BotSpec,
     prompt_text: &str,
 ) -> Result<String, String> {
+    let _slot_guard = state
+        .bots()
+        .antigravity_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(account_id) = bot
         .binding
         .account_id
@@ -689,10 +696,6 @@ fn execute_bot_turn_on_wire(
     };
 
     let wires = &state.shell_runtime().wires;
-    let app_for_news = app.clone();
-    let bot_id_for_news = bot.id.clone();
-    let channel_for_news = channel_id.to_string();
-    let budget_snapshot = state.bots().budget_snapshot();
     let session = wires.start(
         agent,
         &binary,
@@ -703,22 +706,7 @@ fn execute_bot_turn_on_wire(
         &tuning,
         &launch_env,
         wire_runtime::WireNews {
-            changed: Box::new(move |_| {
-                let _ = app_for_news.emit_to(
-                    BOTS_WINDOW_LABEL,
-                    BOTS_DELTA_EVENT,
-                    BotDeltaEvent {
-                        kind: "turn_streaming",
-                        bot_id: Some(bot_id_for_news.clone()),
-                        channel_id: Some(channel_for_news.clone()),
-                        mood: Some(BotMood::Working),
-                        live_text: None,
-                        message: None,
-                        approval: None,
-                        runtime_budget: budget_snapshot.clone(),
-                    },
-                );
-            }),
+            changed: Box::new(|_| {}),
             acted: Box::new(|_, _| {}),
         },
     )?;
@@ -734,6 +722,21 @@ fn execute_bot_turn_on_wire(
         let _ = session.set_model(model);
     }
     session.send(prompt_text)?;
+    emit_bots_delta(
+        app,
+        state,
+        BotDeltaEvent {
+            kind: "turn_streaming",
+            bot_id: Some(bot.id.clone()),
+            channel_id: Some(channel_id.to_string()),
+            mood: Some(BotMood::Working),
+            live_text: None,
+            message: None,
+            approval: None,
+            runtime_budget: state.bots().budget_snapshot(),
+        },
+        true,
+    );
 
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut saw_active = false;
@@ -930,6 +933,10 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                         let _ = state
                             .bots()
                             .record_routine_outcome(&action.routine_id, false);
+                        let _ = save_routines(
+                            state.config_root(),
+                            &state.bots().routines_scheduler_snapshot(),
+                        );
                         continue;
                     };
                     let scheduled = state
@@ -940,24 +947,34 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                     let prompt_raw = scheduled
                         .map(|r| r.spec.prompt)
                         .unwrap_or_else(|| "Run scheduled check".to_string());
-                    let outcome = compile_prompt_for_bot(
-                        state.config_root(),
-                        &action.channel_id,
-                        &registry.bots,
-                        &bot.id,
-                        &prompt_raw,
-                        false,
-                        None,
-                    )
-                    .and_then(|(prompt_text, _, _)| {
-                        execute_bot_turn_for_spec(
-                            &app,
-                            &state,
-                            &bot,
-                            &action.channel_id,
-                            &prompt_text,
-                        )
-                    });
+                    let outcome = state
+                        .bots()
+                        .begin_system_turn(&action.channel_id, &bot, epoch_ms_now())
+                        .and_then(|()| {
+                            let mut finish_guard = TurnFinishGuard {
+                                runtime: state.bots(),
+                                bot_id: bot.id.clone(),
+                                final_mood: BotMood::Failed,
+                            };
+                            let (prompt_text, _, _) = compile_prompt_for_bot(
+                                state.config_root(),
+                                &action.channel_id,
+                                &registry.bots,
+                                &bot.id,
+                                &prompt_raw,
+                                false,
+                                None,
+                            )?;
+                            let reply = execute_bot_turn_for_spec(
+                                &app,
+                                &state,
+                                &bot,
+                                &action.channel_id,
+                                &prompt_text,
+                            )?;
+                            finish_guard.final_mood = BotMood::Responded;
+                            Ok(reply)
+                        });
 
                     match outcome {
                         Ok(reply) => {
@@ -1006,7 +1023,7 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
         });
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_send_message(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1038,18 +1055,6 @@ pub(crate) fn bots_send_message(
         runtime: state.bots(),
         bot_id: bot_id.clone(),
         final_mood: BotMood::Failed,
-    };
-
-    let _slot_guard = if bot.binding.provider.requires_slot_serialization() {
-        Some(
-            state
-                .bots()
-                .antigravity_slot()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    } else {
-        None
     };
 
     let human_msg = ChannelMessage {
@@ -1112,14 +1117,24 @@ pub(crate) fn bots_send_message(
         let Some(peer_bot) = registry.get(&peer_id).cloned() else {
             continue;
         };
-        let relay_now = epoch_ms_now();
         let seed_preview: String = reply_text.chars().take(240).collect();
         let RelayDecision::Allow { system_hint, .. } =
             state
                 .bots()
-                .request_peer_reply(&channel_id, &peer_bot.id, &seed_preview, relay_now)
+                .peek_peer_reply(&channel_id, &peer_bot.id, &seed_preview, epoch_ms_now())
         else {
             break;
+        };
+        let Ok(()) = state
+            .bots()
+            .begin_system_turn(&channel_id, &peer_bot, epoch_ms_now())
+        else {
+            continue;
+        };
+        let mut peer_finish_guard = TurnFinishGuard {
+            runtime: state.bots(),
+            bot_id: peer_bot.id.clone(),
+            final_mood: BotMood::Failed,
         };
         let mut peer_input = format!(
             "[COLLABORATION FROM @{bot_id}]\nUser instruction: {trimmed}\n@{bot_id} wrote: {reply_text}"
@@ -1143,6 +1158,17 @@ pub(crate) fn bots_send_message(
             execute_bot_turn_for_spec(&app, &state, &peer_bot, &channel_id, &peer_prompt)
         else {
             continue;
+        };
+        peer_finish_guard.final_mood = BotMood::Responded;
+        drop(peer_finish_guard);
+
+        let RelayDecision::Allow { .. } = state.bots().request_peer_reply(
+            &channel_id,
+            &peer_bot.id,
+            &seed_preview,
+            epoch_ms_now(),
+        ) else {
+            break;
         };
         let peer_msg = ChannelMessage {
             seq: next_message_seq(epoch_ms_now()),
@@ -1181,7 +1207,7 @@ pub(crate) fn bots_send_message(
     })
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_peer_reply(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1191,46 +1217,74 @@ pub(crate) fn bots_peer_reply(
 ) -> Result<PeerReplyOutcome, String> {
     let now_ms = epoch_ms_now();
     let probe_text = if text.trim().is_empty() {
-        "Peer collaboration reply"
+        "Peer collaboration reply".to_string()
     } else {
-        text.trim()
+        text.trim().to_string()
     };
+
+    let final_text = if text.trim().is_empty() {
+        let system_hint =
+            match state
+                .bots()
+                .peek_peer_reply(&channel_id, &speaker_bot_id, &probe_text, now_ms)
+            {
+                RelayDecision::Allow { system_hint, .. } => system_hint,
+                RelayDecision::Deny(reason) => {
+                    return Ok(PeerReplyOutcome {
+                        allowed: false,
+                        reply_index: None,
+                        is_winding_down: false,
+                        message: None,
+                        deny_reason: Some(format!("{reason:?}")),
+                    });
+                }
+            };
+        let registry = load_registry(state.config_root())?;
+        let peer_bot = registry
+            .get(&speaker_bot_id)
+            .cloned()
+            .ok_or_else(|| format!("bot `{speaker_bot_id}` not found"))?;
+        state
+            .bots()
+            .begin_system_turn(&channel_id, &peer_bot, epoch_ms_now())?;
+        let mut finish_guard = TurnFinishGuard {
+            runtime: state.bots(),
+            bot_id: peer_bot.id.clone(),
+            final_mood: BotMood::Failed,
+        };
+        let mut ask_text =
+            "Respond naturally in the ongoing shared session above, building concisely on what the user and peer bots just said."
+                .to_string();
+        if let Some(hint) = system_hint {
+            ask_text.push_str("\n\n[RELAY LIMIT]\n");
+            ask_text.push_str(hint);
+        }
+        let (prompt_text, _, _) = compile_prompt_for_bot(
+            state.config_root(),
+            &channel_id,
+            &registry.bots,
+            &peer_bot.id,
+            &ask_text,
+            false,
+            None,
+        )?;
+        let reply = execute_bot_turn_for_spec(&app, &state, &peer_bot, &channel_id, &prompt_text)?;
+        finish_guard.final_mood = BotMood::Responded;
+        drop(finish_guard);
+        reply
+    } else {
+        text
+    };
+
     match state
         .bots()
-        .request_peer_reply(&channel_id, &speaker_bot_id, probe_text, now_ms)
+        .request_peer_reply(&channel_id, &speaker_bot_id, &probe_text, epoch_ms_now())
     {
         RelayDecision::Allow {
             reply_index,
             is_winding_down,
-            system_hint,
             ..
         } => {
-            let final_text = if text.trim().is_empty() {
-                let registry = load_registry(state.config_root())?;
-                let peer_bot = registry
-                    .get(&speaker_bot_id)
-                    .cloned()
-                    .ok_or_else(|| format!("bot `{speaker_bot_id}` not found"))?;
-                let mut ask_text =
-                    "Respond naturally in the ongoing shared session above, building concisely on what the user and peer bots just said."
-                        .to_string();
-                if let Some(hint) = system_hint {
-                    ask_text.push_str("\n\n[RELAY LIMIT]\n");
-                    ask_text.push_str(hint);
-                }
-                let (prompt_text, _, _) = compile_prompt_for_bot(
-                    state.config_root(),
-                    &channel_id,
-                    &registry.bots,
-                    &peer_bot.id,
-                    &ask_text,
-                    false,
-                    None,
-                )?;
-                execute_bot_turn_for_spec(&app, &state, &peer_bot, &channel_id, &prompt_text)?
-            } else {
-                text
-            };
             let msg = ChannelMessage {
                 seq: next_message_seq(epoch_ms_now()),
                 channel_id: channel_id.clone(),
@@ -1274,45 +1328,7 @@ pub(crate) fn bots_peer_reply(
     }
 }
 
-#[tauri::command(async)]
-pub(crate) fn bots_request_approval(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    bot_id: String,
-    channel_id: String,
-    tool: String,
-    summary: String,
-) -> BotApproval {
-    let now_ms = epoch_ms_now();
-    let approval = BotApproval {
-        id: format!("appr-{}", next_message_seq(now_ms)),
-        bot_id: bot_id.clone(),
-        channel_id: channel_id.clone(),
-        tool,
-        summary,
-        created_at_ms: now_ms,
-        status: "pending".to_string(),
-    };
-    state.bots().enqueue_approval(approval.clone());
-    emit_bots_delta(
-        &app,
-        &state,
-        BotDeltaEvent {
-            kind: "approval_requested",
-            bot_id: Some(bot_id),
-            channel_id: Some(channel_id),
-            mood: Some(BotMood::Waiting),
-            live_text: None,
-            message: None,
-            approval: Some(approval.clone()),
-            runtime_budget: state.bots().budget_snapshot(),
-        },
-        true,
-    );
-    approval
-}
-
-#[tauri::command(async)]
+#[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_resolve_approval(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1341,7 +1357,7 @@ pub(crate) fn bots_resolve_approval(
     Ok(resolved)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_take_control(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1371,7 +1387,7 @@ pub(crate) fn bots_take_control(
     Ok(mood)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_routine_save(
     state: State<'_, AppState>,
     spec: RoutineSpec,
@@ -1390,7 +1406,7 @@ pub(crate) fn bots_routine_save(
     Ok(updated)
 }
 
-#[tauri::command(async)]
+#[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_routine_resume(
     state: State<'_, AppState>,
     hand: Hand<'_>,
@@ -1402,6 +1418,49 @@ pub(crate) fn bots_routine_resume(
     let updated = state
         .bots()
         .resume_routine_from_fatigue(&routine_id, turn_hand_of(hand), epoch_ms_now())
+        .map_err(|err| err.to_string())?;
+    save_routines(
+        state.config_root(),
+        &state.bots().routines_scheduler_snapshot(),
+    )?;
+    Ok(updated)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_routine_toggle(
+    state: State<'_, AppState>,
+    routine_id: String,
+    enabled: bool,
+) -> Result<Vec<RoutineRecord>, String> {
+    if let Ok(disk_routines) = load_routines(state.config_root()) {
+        state.bots().hydrate_routines_if_empty(disk_routines);
+    }
+    let updated = state
+        .bots()
+        .set_routine_enabled(&routine_id, enabled, epoch_ms_now())
+        .map_err(|err| err.to_string())?;
+    save_routines(
+        state.config_root(),
+        &state.bots().routines_scheduler_snapshot(),
+    )?;
+    Ok(updated)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_routine_delete(
+    state: State<'_, AppState>,
+    hand: Hand<'_>,
+    routine_id: String,
+) -> Result<Vec<RoutineRecord>, String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    if let Ok(disk_routines) = load_routines(state.config_root()) {
+        state.bots().hydrate_routines_if_empty(disk_routines);
+    }
+    let updated = state
+        .bots()
+        .remove_routine(&routine_id)
         .map_err(|err| err.to_string())?;
     save_routines(
         state.config_root(),

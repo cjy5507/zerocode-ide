@@ -13,8 +13,8 @@ use serde::Serialize;
 use zerocode_core::bots::relay::DEFAULT_RESOURCE_LEASE_MS;
 use zerocode_core::bots::{
     BotMood, BotProvider, BotRuntimeBinding, BotSpec, BotsError, ChannelMessage,
-    ChannelMessageKind, RelayDecision, RelayGuardState, ResourceKey, ResourceLockTable,
-    RoutineRecord, RoutineScheduler, RoutineSpec, RoutineTickAction, TurnHand,
+    ChannelMessageKind, RelayDecision, RelayDenyReason, RelayGuardState, ResourceKey,
+    ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec, RoutineTickAction, TurnHand,
 };
 
 pub(crate) const MAX_PENDING_APPROVALS: usize = 64;
@@ -148,42 +148,7 @@ impl BotsRuntime {
         now_ms: i64,
     ) -> Result<u64, String> {
         let mut state = self.lock_state();
-        let max_procs = worker_process_budget();
-        let mux_key = multiplex_key_for(bot);
-        if !state.active_turns.contains_key(&bot.id) {
-            let current_procs = count_active_processes(&state.active_turns);
-            let shares_existing = mux_key.as_ref().is_some_and(|key| {
-                state
-                    .active_turns
-                    .values()
-                    .any(|turn| turn.multiplex_key.as_deref() == Some(key.as_str()))
-            });
-            if !shares_existing && current_procs >= max_procs {
-                return Err(format!(
-                    "worker process budget reached ({current_procs}/{max_procs})"
-                ));
-            }
-        }
-
-        let acquired_workspace_lock = if let Some(ws) = bot
-            .workspace_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            state
-                .locks
-                .acquire(
-                    ResourceKey::WorkspacePath(ws.to_string()),
-                    &bot.id,
-                    now_ms,
-                    DEFAULT_RESOURCE_LEASE_MS,
-                )
-                .map_err(|err| err.to_string())?;
-            true
-        } else {
-            false
-        };
+        let (mux_key, acquired_workspace_lock) = acquire_turn_slot_locked(&mut state, bot, now_ms)?;
 
         let relay = state.relays.entry(channel_id.to_string()).or_default();
         let generation = match relay.renew_by_person(hand, now_ms, DEFAULT_CHAIN_BUDGET_MS) {
@@ -196,18 +161,22 @@ impl BotsRuntime {
             }
         };
 
-        state.active_turns.insert(
-            bot.id.clone(),
-            ActiveBotTurn {
-                bot_id: bot.id.clone(),
-                channel_id: channel_id.to_string(),
-                multiplex_key: mux_key,
-                started_at_ms: now_ms,
-                human_takeover: false,
-            },
-        );
-        state.moods.insert(bot.id.clone(), BotMood::Working);
+        record_active_turn_locked(&mut state, channel_id, bot, mux_key, now_ms);
         Ok(generation)
+    }
+
+    /// Starts a system-driven turn (peer relay or scheduled routine) under worker budget
+    /// and exclusive `workspace_path` lease protection without resetting the human relay chain.
+    pub(crate) fn begin_system_turn(
+        &self,
+        channel_id: &str,
+        bot: &BotSpec,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        let mut state = self.lock_state();
+        let (mux_key, _) = acquire_turn_slot_locked(&mut state, bot, now_ms)?;
+        record_active_turn_locked(&mut state, channel_id, bot, mux_key, now_ms);
+        Ok(())
     }
 
     /// Marks a turn complete/failed and immediately frees all held resource locks for `bot_id`.
@@ -216,6 +185,21 @@ impl BotsRuntime {
         state.active_turns.remove(bot_id);
         state.locks.release_all_for_bot(bot_id);
         state.moods.insert(bot_id.to_string(), final_mood);
+    }
+
+    /// Checks whether a peer-to-peer reply turn is allowed without consuming relay budget.
+    pub(crate) fn peek_peer_reply(
+        &self,
+        channel_id: &str,
+        speaker_bot_id: &str,
+        text: &str,
+        now_ms: i64,
+    ) -> RelayDecision {
+        let state = self.lock_state();
+        state.relays.get(channel_id).map_or(
+            RelayDecision::Deny(RelayDenyReason::ChainNotStarted),
+            |relay| relay.peek_peer_reply(speaker_bot_id, TurnHand::Bot, text, now_ms),
+        )
     }
 
     /// Evaluates a peer-to-peer reply turn inside `channel_id`.
@@ -268,12 +252,6 @@ impl BotsRuntime {
             }
         }
         Ok(mood)
-    }
-
-    /// Pushes a bounded pending approval card (evicting oldest resolved entries if full).
-    pub(crate) fn enqueue_approval(&self, approval: BotApproval) {
-        let mut state = self.lock_state();
-        enqueue_approval_locked(&mut state, approval);
     }
 
     /// Registers an approval card and returns a oneshot-like receiver woken when the user decides.
@@ -377,6 +355,89 @@ impl BotsRuntime {
         let _ = state.routines.record_outcome(id, succeeded)?;
         Ok(state.routines.list().to_vec())
     }
+
+    pub(crate) fn set_routine_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        now_ms: i64,
+    ) -> Result<Vec<RoutineRecord>, BotsError> {
+        let mut state = self.lock_state();
+        state.routines.set_enabled(id, enabled, now_ms)?;
+        Ok(state.routines.list().to_vec())
+    }
+
+    pub(crate) fn remove_routine(&self, id: &str) -> Result<Vec<RoutineRecord>, BotsError> {
+        let mut state = self.lock_state();
+        state.routines.remove(id)?;
+        Ok(state.routines.list().to_vec())
+    }
+}
+
+fn acquire_turn_slot_locked(
+    state: &mut BotsRuntimeState,
+    bot: &BotSpec,
+    now_ms: i64,
+) -> Result<(Option<String>, bool), String> {
+    if state.active_turns.contains_key(&bot.id) {
+        return Err(format!("bot `{}` already has a turn in progress", bot.id));
+    }
+    let max_procs = worker_process_budget();
+    let mux_key = multiplex_key_for(bot);
+    let current_procs = count_active_processes(&state.active_turns);
+    let shares_existing = mux_key.as_ref().is_some_and(|key| {
+        state
+            .active_turns
+            .values()
+            .any(|turn| turn.multiplex_key.as_deref() == Some(key.as_str()))
+    });
+    if !shares_existing && current_procs >= max_procs {
+        return Err(format!(
+            "worker process budget reached ({current_procs}/{max_procs})"
+        ));
+    }
+
+    let acquired_workspace_lock = if let Some(ws) = bot
+        .workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        state
+            .locks
+            .acquire(
+                ResourceKey::WorkspacePath(ws.to_string()),
+                &bot.id,
+                now_ms,
+                DEFAULT_RESOURCE_LEASE_MS,
+            )
+            .map_err(|err| err.to_string())?;
+        true
+    } else {
+        false
+    };
+
+    Ok((mux_key, acquired_workspace_lock))
+}
+
+fn record_active_turn_locked(
+    state: &mut BotsRuntimeState,
+    channel_id: &str,
+    bot: &BotSpec,
+    multiplex_key: Option<String>,
+    now_ms: i64,
+) {
+    state.active_turns.insert(
+        bot.id.clone(),
+        ActiveBotTurn {
+            bot_id: bot.id.clone(),
+            channel_id: channel_id.to_string(),
+            multiplex_key,
+            started_at_ms: now_ms,
+            human_takeover: false,
+        },
+    );
+    state.moods.insert(bot.id.clone(), BotMood::Working);
 }
 
 fn enqueue_approval_locked(state: &mut BotsRuntimeState, approval: BotApproval) {
@@ -588,15 +649,21 @@ mod tests {
                 .is_err()
         );
 
-        rt.enqueue_approval(BotApproval {
-            id: "appr-1".to_string(),
-            bot_id: "claude-1".to_string(),
-            channel_id: "ch-main".to_string(),
-            tool: "browser".to_string(),
-            summary: "Sign in required".to_string(),
-            created_at_ms: 2_000,
-            status: "pending".to_string(),
-        });
+        {
+            let mut state = rt.lock_state();
+            enqueue_approval_locked(
+                &mut state,
+                BotApproval {
+                    id: "appr-1".to_string(),
+                    bot_id: "claude-1".to_string(),
+                    channel_id: "ch-main".to_string(),
+                    tool: "browser".to_string(),
+                    summary: "Sign in required".to_string(),
+                    created_at_ms: 2_000,
+                    status: "pending".to_string(),
+                },
+            );
+        }
         assert!(
             rt.resolve_approval(TurnHand::Bot, "appr-1", "allow")
                 .is_err()
@@ -723,5 +790,63 @@ mod tests {
             (360.0, 480.0),
         );
         assert_eq!(shifted, (0.0, 100.0, 1_160.0, 760.0));
+    }
+
+    #[test]
+    fn system_turn_enforces_workspace_lock_and_peek_preserves_relay_budget() {
+        let rt = BotsRuntime::default();
+        let mut bot_a = make_bot("bot-a", BotProvider::Claude, "p1");
+        bot_a.workspace_path = Some("/Users/dev/shared-repo".to_string());
+        let mut bot_b = make_bot("bot-b", BotProvider::Codex, "p2");
+        bot_b.workspace_path = Some("/Users/dev/shared-repo".to_string());
+
+        rt.begin_human_turn(TurnHand::Person, "ch-main", &bot_a, 1_000)
+            .expect("human turn starts");
+        // Concurrent system turn in same workspace is serialized/rejected.
+        assert!(rt.begin_system_turn("ch-main", &bot_b, 1_100).is_err());
+        rt.finish_turn("bot-a", BotMood::Responded);
+
+        // Peeking peer relay never consumes the 2-reply allowance.
+        assert!(matches!(
+            rt.peek_peer_reply("ch-main", "bot-b", "Checking diff", 1_200),
+            RelayDecision::Allow { reply_index: 1, .. }
+        ));
+        assert!(matches!(
+            rt.request_peer_reply("ch-main", "bot-b", "Checking diff", 1_300),
+            RelayDecision::Allow { reply_index: 1, .. }
+        ));
+
+        rt.begin_system_turn("ch-main", &bot_b, 1_400)
+            .expect("system turn acquires workspace lock once free");
+        rt.finish_turn("bot-b", BotMood::Responded);
+    }
+
+    #[test]
+    fn runtime_routine_toggle_and_remove_update_list() {
+        let rt = BotsRuntime::default();
+        let spec = RoutineSpec {
+            id: "r-daily".to_string(),
+            bot_id: "bot-a".to_string(),
+            channel_id: "ch-main".to_string(),
+            prompt: "Audit build".to_string(),
+            interval_ms: 15 * 60 * 1_000,
+            enabled: true,
+        };
+        let list = rt.register_routine(spec, 1_000).expect("register");
+        assert_eq!(list.len(), 1);
+        assert!(list[0].spec.enabled);
+
+        let disabled = rt
+            .set_routine_enabled("r-daily", false, 2_000)
+            .expect("disable");
+        assert!(!disabled[0].spec.enabled);
+
+        let enabled = rt
+            .set_routine_enabled("r-daily", true, 3_000)
+            .expect("enable");
+        assert!(enabled[0].spec.enabled);
+
+        let after_remove = rt.remove_routine("r-daily").expect("remove");
+        assert!(after_remove.is_empty());
     }
 }

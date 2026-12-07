@@ -169,6 +169,11 @@ body {
   background: var(--row-hover);
 }
 
+.bots-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .bots-workspace {
   display: grid;
   grid-template-columns: 260px minmax(0, 1fr) 320px;
@@ -355,9 +360,9 @@ body {
 
 .bots-routine-card {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
   padding: 6px 8px;
   border-radius: 6px;
   border: 1px solid var(--edge-rule);
@@ -367,6 +372,32 @@ body {
 
 .bots-routine-card.is-fatigued {
   border-color: var(--signal-wait);
+}
+
+.bots-routine-card.is-disabled {
+  opacity: 0.68;
+}
+
+.bots-routine-badge {
+  display: inline-block;
+  align-self: flex-start;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  background: var(--surface-panel);
+  color: var(--signal-wait);
+  border: 1px solid var(--signal-wait);
+}
+
+.bots-routine-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.bots-routine-actions .bots-btn {
+  padding: 3px 7px;
+  font-size: 11px;
 }
 
 .bots-routine-form {
@@ -631,6 +662,10 @@ body {
 .bots-field-hint {
   font-size: 11px;
   color: var(--ink-label);
+}
+
+.bots-error-text {
+  color: var(--signal-halt);
 }
 
 /* Modal */

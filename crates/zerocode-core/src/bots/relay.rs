@@ -83,9 +83,10 @@ impl RelayGuardState {
         Ok(self.generation)
     }
 
-    /// Evaluates and records a bot peer-reply turn if all safety guards hold.
-    pub fn request_peer_reply(
-        &mut self,
+    /// Evaluates whether `speaker_bot_id` may reply next without consuming relay budget.
+    #[must_use]
+    pub fn peek_peer_reply(
+        &self,
         speaker_bot_id: &str,
         hand: TurnHand,
         text: &str,
@@ -115,8 +116,6 @@ impl RelayGuardState {
         }
 
         let next = self.replies_used.saturating_add(1);
-        self.replies_used = next;
-        self.last_speaker_bot_id = Some(speaker_bot_id.to_string());
         let is_winding_down = next == MAX_PEER_REPLIES;
 
         RelayDecision::Allow {
@@ -125,6 +124,22 @@ impl RelayGuardState {
             deadline_ms,
             system_hint: is_winding_down.then_some(WINDING_DOWN_DIRECTIVE),
         }
+    }
+
+    /// Evaluates and records a bot peer-reply turn if all safety guards hold.
+    pub fn request_peer_reply(
+        &mut self,
+        speaker_bot_id: &str,
+        hand: TurnHand,
+        text: &str,
+        now_ms: i64,
+    ) -> RelayDecision {
+        let decision = self.peek_peer_reply(speaker_bot_id, hand, text, now_ms);
+        if let RelayDecision::Allow { reply_index, .. } = decision {
+            self.replies_used = reply_index;
+            self.last_speaker_bot_id = Some(speaker_bot_id.to_string());
+        }
+        decision
     }
 }
 
@@ -368,6 +383,18 @@ mod tests {
         guard
             .renew_by_person(TurnHand::Person, 10_000, 5_000)
             .expect("renew");
+        assert_eq!(
+            guard.peek_peer_reply("bot-a", TurnHand::Bot, "Speculatively check", 11_000),
+            RelayDecision::Allow {
+                reply_index: 1,
+                is_winding_down: false,
+                deadline_ms: 15_000,
+                system_hint: None,
+            }
+        );
+        // Peeking never consumes budget or records last_speaker_bot_id.
+        assert_eq!(guard.replies_used, 0);
+        assert_eq!(guard.last_speaker_bot_id, None);
         assert_eq!(
             guard.request_peer_reply("bot-a", TurnHand::Bot, "Late reply", 15_000),
             RelayDecision::Deny(RelayDenyReason::DeadlineExpired)

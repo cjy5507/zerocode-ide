@@ -42,6 +42,7 @@
     editingBotId: null,
     takeoverByBot: new Set(),
     peerRepliesUsed: 0,
+    isSending: false,
     theme: initialTheme,
   };
 
@@ -100,6 +101,7 @@
     liveStreamText: document.getElementById("live-stream-text"),
     composerForm: document.getElementById("composer-form"),
     composerInput: document.getElementById("composer-input"),
+    btnSend: document.getElementById("btn-send"),
     reanchorCheck: document.getElementById("chk-force-reanchor"),
     compileInfo: document.getElementById("last-compile-info"),
     roleDoc: document.getElementById("doc-role-md"),
@@ -107,12 +109,14 @@
     roleBytes: document.getElementById("role-bytes-label"),
     memoryBytes: document.getElementById("memory-bytes-label"),
     inspectorFeedback: document.getElementById("inspector-feedback"),
+    routineFeedback: document.getElementById("routine-feedback"),
     btnTakeControl: document.getElementById("btn-take-control"),
     btnPeerRelay: document.getElementById("btn-peer-relay"),
     modal: document.getElementById("bot-modal"),
     modalTitle: document.getElementById("modal-title"),
     modalPreview: document.getElementById("modal-avatar-preview"),
     modalWireHint: document.getElementById("modal-wire-hint"),
+    modalError: document.getElementById("modal-error"),
     form: document.getElementById("bot-form"),
     formShape: document.getElementById("form-shape"),
     formPalette: document.getElementById("form-palette"),
@@ -231,7 +235,7 @@
       const senderStrong = document.createElement("strong");
       senderStrong.textContent =
         msg.kind === "human"
-          ? "You"
+          ? bt("youLabel")
           : state.registry.bots.find((b) => b.id === msg.sender_id)?.name || msg.sender_id;
       const timeSpan = document.createElement("span");
       timeSpan.className = "bots-msg-time";
@@ -370,15 +374,22 @@
     }
     state.peerRepliesUsed = 0;
     dom.relayPill.textContent = bt("relayHint");
+    dom.liveStreamBanner.hidden = true;
+    dom.liveStreamText.textContent = "";
     renderChannels();
-    const page = await invokeCmd("bots_channel_page", {
-      channel_id: channelId,
-      before_offset: null,
-      limit: 60,
-    });
-    state.nextBeforeOffset = page?.next_before_offset ?? null;
-    state.hasMore = Boolean(page?.has_more);
-    resetMessages(page?.messages || []);
+    try {
+      const page = await invokeCmd("bots_channel_page", {
+        channel_id: channelId,
+        before_offset: null,
+        limit: 60,
+      });
+      if (state.activeChannelId !== channelId) return;
+      state.nextBeforeOffset = page?.next_before_offset ?? null;
+      state.hasMore = Boolean(page?.has_more);
+      resetMessages(page?.messages || []);
+    } catch (err) {
+      dom.compileInfo.textContent = String(err);
+    }
   }
 
   function renderStageBanner() {
@@ -440,17 +451,21 @@
         b.className = cls;
         b.textContent = bt(labelKey);
         b.addEventListener("click", async (ev) => {
-          const updated = await invokePerson(
-            "bots_resolve_approval",
-            { approval_id: appr.id, decision },
-            ev,
-          );
-          const idx = state.approvals.findIndex((x) => x.id === appr.id);
-          if (idx >= 0) state.approvals[idx] = updated;
-          if (decision === "take_control") state.takeoverByBot.add(appr.bot_id);
-          renderApprovals();
-          renderBotsRail();
-          renderStageBanner();
+          try {
+            const updated = await invokePerson(
+              "bots_resolve_approval",
+              { approval_id: appr.id, decision },
+              ev,
+            );
+            const idx = state.approvals.findIndex((x) => x.id === appr.id);
+            if (idx >= 0) state.approvals[idx] = updated;
+            if (decision === "take_control") state.takeoverByBot.add(appr.bot_id);
+            renderApprovals();
+            renderBotsRail();
+            renderStageBanner();
+          } catch (err) {
+            dom.compileInfo.textContent = String(err);
+          }
         });
         actions.appendChild(b);
       }
@@ -460,32 +475,94 @@
     dom.approvalsStrip.replaceChildren(frag);
   }
 
+  function setRoutineFeedback(message = "") {
+    if (!dom.routineFeedback) return;
+    dom.routineFeedback.textContent = message;
+    dom.routineFeedback.hidden = !message;
+  }
+
   function renderRoutines() {
     const enabledCount = state.routines.filter((r) => r.spec.enabled).length;
     dom.routinesCount.textContent = `${enabledCount}/20`;
     const frag = document.createDocumentFragment();
     for (const r of state.routines) {
       const li = document.createElement("li");
-      li.className = r.paused_for_fatigue ? "bots-routine-card is-fatigued" : "bots-routine-card";
+      li.className = "bots-routine-card";
+      if (r.paused_for_fatigue) li.classList.add("is-fatigued");
+      if (!r.spec.enabled) li.classList.add("is-disabled");
       const info = document.createElement("div");
       const mins = Math.round(r.spec.interval_ms / 60000);
       info.textContent = `${r.spec.prompt} (${mins}m)`;
       li.appendChild(info);
+
       if (r.paused_for_fatigue) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "bots-btn bots-btn-secondary";
-        btn.textContent = bt("resumeRoutine");
-        btn.addEventListener("click", async (ev) => {
+        const badge = document.createElement("span");
+        badge.className = "bots-routine-badge";
+        badge.textContent = bt("fatiguePaused");
+        li.appendChild(badge);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "bots-routine-actions";
+
+      if (r.paused_for_fatigue) {
+        const resumeBtn = document.createElement("button");
+        resumeBtn.type = "button";
+        resumeBtn.className = "bots-btn bots-btn-secondary";
+        resumeBtn.textContent = bt("resumeRoutine");
+        resumeBtn.addEventListener("click", async (ev) => {
+          setRoutineFeedback("");
+          try {
+            state.routines = await invokePerson(
+              "bots_routine_resume",
+              { routine_id: r.spec.id },
+              ev,
+            );
+            renderRoutines();
+          } catch (err) {
+            setRoutineFeedback(String(err));
+          }
+        });
+        actions.appendChild(resumeBtn);
+      }
+
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "bots-btn bots-btn-secondary";
+      toggleBtn.textContent = bt(r.spec.enabled ? "pauseRoutine" : "enableRoutine");
+      toggleBtn.addEventListener("click", async () => {
+        setRoutineFeedback("");
+        try {
+          state.routines = await invokeCmd("bots_routine_toggle", {
+            routine_id: r.spec.id,
+            enabled: !r.spec.enabled,
+          });
+          renderRoutines();
+        } catch (err) {
+          setRoutineFeedback(String(err));
+        }
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "bots-btn bots-btn-danger";
+      delBtn.textContent = bt("deleteRoutine");
+      delBtn.addEventListener("click", async (ev) => {
+        setRoutineFeedback("");
+        try {
           state.routines = await invokePerson(
-            "bots_routine_resume",
+            "bots_routine_delete",
             { routine_id: r.spec.id },
             ev,
           );
           renderRoutines();
-        });
-        li.appendChild(btn);
-      }
+        } catch (err) {
+          setRoutineFeedback(String(err));
+        }
+      });
+
+      actions.append(toggleBtn, delBtn);
+      li.appendChild(actions);
       frag.appendChild(li);
     }
     dom.routinesList.replaceChildren(frag);
@@ -513,7 +590,6 @@
     dom.formProvider.innerHTML = [
       ["codex", "Codex (app-server mux)"],
       ["claude", "Claude (stream-json)"],
-      ["acp", "ACP (Gemini / external)"],
       ["antigravity", "Antigravity (slot-locked)"],
     ]
       .map(([v, label]) => `<option value="${v}">${label}</option>`)
@@ -521,8 +597,10 @@
   }
 
   function modelsForProvider(provider) {
-    const lineupKey = provider === "antigravity" ? "antigravity" : provider;
-    return state.lineup[lineupKey] || state.lineup.codex || [{ id: "auto", efforts: ["medium", "high"] }];
+    const rows = state.lineup?.[provider];
+    return Array.isArray(rows) && rows.length
+      ? rows
+      : [{ id: "auto", efforts: ["medium", "high"] }];
   }
 
   function refreshEffortOptions() {
@@ -530,7 +608,14 @@
     const models = modelsForProvider(dom.formProvider.value);
     const picked = models.find((m) => m.id === dom.formModel.value) || models[0];
     const efforts = picked?.efforts?.length ? picked.efforts : ["low", "medium", "high"];
-    dom.formEffort.innerHTML = efforts.map((e) => `<option value="${e}">${e}</option>`).join("");
+    const frag = document.createDocumentFragment();
+    for (const e of efforts) {
+      const opt = document.createElement("option");
+      opt.value = e;
+      opt.textContent = e;
+      frag.appendChild(opt);
+    }
+    dom.formEffort.replaceChildren(frag);
     if (prev && efforts.includes(prev)) dom.formEffort.value = prev;
   }
 
@@ -547,15 +632,28 @@
     dom.modalWireHint.textContent = bt(hintKey);
 
     const matchingAccounts = state.accounts.filter((a) => a.provider === provider);
-    const accOpts = ['<option value="">System / Default</option>'].concat(
-      matchingAccounts.map(
-        (a) => `<option value="${a.id}">${a.label} (${a.short_id})</option>`,
-      ),
-    );
-    dom.formAccount.innerHTML = accOpts.join("");
+    const accFrag = document.createDocumentFragment();
+    const defaultOpt = document.createElement("option");
+    defaultOpt.value = "";
+    defaultOpt.textContent = bt("systemDefaultAccount");
+    accFrag.appendChild(defaultOpt);
+    for (const a of matchingAccounts) {
+      const opt = document.createElement("option");
+      opt.value = a.id;
+      opt.textContent = `${a.label} (${a.short_id})`;
+      accFrag.appendChild(opt);
+    }
+    dom.formAccount.replaceChildren(accFrag);
 
     const models = modelsForProvider(provider);
-    dom.formModel.innerHTML = models.map((m) => `<option value="${m.id}">${m.id}</option>`).join("");
+    const modelFrag = document.createDocumentFragment();
+    for (const m of models) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.id;
+      modelFrag.appendChild(opt);
+    }
+    dom.formModel.replaceChildren(modelFrag);
     refreshEffortOptions();
   }
 
@@ -567,8 +665,16 @@
     );
   }
 
+  function setModalError(message = "") {
+    if (!dom.modalError) return;
+    dom.modalError.textContent = message;
+    dom.modalError.hidden = !message;
+  }
+
   function openBotModal(bot = null) {
     state.editingBotId = bot ? bot.id : null;
+    setModalError("");
+    populateModalPickers();
     dom.modalTitle.textContent = bt(bot ? "editBotTitle" : "createBotTitle");
     dom.formId.value = bot ? bot.id : "";
     dom.formId.disabled = Boolean(bot);
@@ -576,10 +682,22 @@
     dom.formSummary.value = bot ? bot.summary : "";
     dom.formShape.value = bot?.appearance?.shape || "bloub";
     dom.formPalette.value = bot?.appearance?.palette || "emerald";
+    if (bot?.binding?.provider === "acp") {
+      const legacyOpt = document.createElement("option");
+      legacyOpt.value = "acp";
+      legacyOpt.textContent = "ACP (legacy)";
+      dom.formProvider.appendChild(legacyOpt);
+    }
     dom.formProvider.value = bot?.binding?.provider || "codex";
     refreshModalCascade();
     if (bot?.binding?.account_id) dom.formAccount.value = bot.binding.account_id;
     if (bot?.binding?.model) {
+      if (!Array.from(dom.formModel.options).some((o) => o.value === bot.binding.model)) {
+        const extra = document.createElement("option");
+        extra.value = bot.binding.model;
+        extra.textContent = bot.binding.model;
+        dom.formModel.appendChild(extra);
+      }
       dom.formModel.value = bot.binding.model;
       refreshEffortOptions();
     }
@@ -593,6 +711,7 @@
   function closeModal() {
     dom.modal.hidden = true;
     state.editingBotId = null;
+    setModalError("");
   }
 
   let pendingDeltaRaf = false;
@@ -603,31 +722,38 @@
     pendingDeltaRaf = true;
     requestAnimationFrame(() => {
       pendingDeltaRaf = false;
+      let channelsChanged = false;
       while (queuedDeltas.length) {
         const ev = queuedDeltas.shift();
         if (ev.runtime_budget) state.runtimeBudget = ev.runtime_budget;
         if (ev.bot_id && ev.mood) state.moods[ev.bot_id] = ev.mood;
+        if (ev.channel_id && !state.channels.includes(ev.channel_id)) {
+          state.channels.push(ev.channel_id);
+          channelsChanged = true;
+        }
         if (ev.approval) {
           const idx = state.approvals.findIndex((a) => a.id === ev.approval.id);
           if (idx >= 0) state.approvals[idx] = ev.approval;
           else state.approvals.push(ev.approval);
         }
-        if (ev.kind === "turn_streaming" && ev.live_text) {
+        const sameChannel = !ev.channel_id || ev.channel_id === state.activeChannelId;
+        if (ev.kind === "turn_streaming" && ev.live_text && ev.channel_id === state.activeChannelId) {
           const senderName =
             state.registry.bots.find((b) => b.id === ev.bot_id)?.name || ev.bot_id || "Bot";
           dom.liveStreamSender.textContent = senderName;
           dom.liveStreamText.textContent = ev.live_text;
           dom.liveStreamBanner.hidden = false;
         }
-        if (ev.kind === "turn_completed" || ev.kind === "take_control") {
+        if ((ev.kind === "turn_completed" || ev.kind === "take_control") && sameChannel) {
           dom.liveStreamBanner.hidden = true;
           dom.liveStreamText.textContent = "";
         }
-        if (ev.message) {
+        if (ev.message && ev.message.channel_id === state.activeChannelId) {
           appendMessageIfNew(ev.message);
         }
       }
       renderBotsRail();
+      if (channelsChanged) renderChannels();
       renderStageBanner();
       renderApprovals();
     });
@@ -680,9 +806,16 @@
       }
     });
     async function sendComposerMessage(triggerEvent) {
+      if (state.isSending) return;
       const bot = activeBot();
       const text = dom.composerInput.value.trim();
       if (!bot || !text) return;
+      const targetChannelId = state.activeChannelId;
+      state.isSending = true;
+      if (dom.btnSend) {
+        dom.btnSend.disabled = true;
+        dom.btnSend.textContent = bt("sendingLabel");
+      }
       dom.composerInput.value = "";
       state.peerRepliesUsed = 0;
       const forceReanchor = dom.reanchorCheck.checked;
@@ -691,28 +824,39 @@
         out = await invokePerson(
           "bots_send_message",
           {
-            channel_id: state.activeChannelId,
+            channel_id: targetChannelId,
             bot_id: bot.id,
             text,
             force_reanchor: forceReanchor,
           },
           triggerEvent,
         );
+        dom.reanchorCheck.checked = false;
+        if (state.activeChannelId === targetChannelId) {
+          dom.liveStreamBanner.hidden = true;
+          dom.liveStreamText.textContent = "";
+          if (out?.human_message) appendMessageIfNew(out.human_message);
+          if (out?.bot_message) appendMessageIfNew(out.bot_message);
+          dom.relayPill.textContent = bt("relayHint");
+        }
+        dom.compileInfo.textContent = `${out.binding_mode} · ${
+          out.dynamic_memory_sent ? "delta sent" : "cache-warm"
+        }`;
+        renderStageBanner();
       } catch (err) {
-        dom.liveStreamBanner.hidden = true;
-        dom.composerInput.value = text;
+        if (state.activeChannelId === targetChannelId) {
+          dom.liveStreamBanner.hidden = true;
+          dom.liveStreamText.textContent = "";
+          if (!dom.composerInput.value) dom.composerInput.value = text;
+        }
         dom.compileInfo.textContent = String(err);
-        return;
+      } finally {
+        state.isSending = false;
+        if (dom.btnSend) {
+          dom.btnSend.disabled = false;
+          dom.btnSend.textContent = bt("sendBtn");
+        }
       }
-      dom.liveStreamBanner.hidden = true;
-      dom.reanchorCheck.checked = false;
-      if (out?.human_message) appendMessageIfNew(out.human_message);
-      if (out?.bot_message) appendMessageIfNew(out.bot_message);
-      dom.compileInfo.textContent = `${out.binding_mode} · ${
-        out.dynamic_memory_sent ? "delta sent" : "cache-warm"
-      }`;
-      dom.relayPill.textContent = bt("relayHint");
-      renderStageBanner();
     }
 
     dom.composerInput.addEventListener("keydown", (ev) => {
@@ -728,6 +872,7 @@
 
     dom.form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      setModalError("");
       const draft = {
         id: dom.formId.value.trim(),
         name: dom.formName.value.trim(),
@@ -747,12 +892,16 @@
         role_md: `# ${dom.formName.value.trim()}\n${dom.formSummary.value.trim()}\n`,
       };
       const cmd = state.editingBotId ? "bots_update" : "bots_create";
-      const saved = await invokeCmd(cmd, { draft });
-      const idx = state.registry.bots.findIndex((b) => b.id === saved.id);
-      if (idx >= 0) state.registry.bots[idx] = saved;
-      else state.registry.bots.push(saved);
-      closeModal();
-      await selectBot(saved.id);
+      try {
+        const saved = await invokeCmd(cmd, { draft });
+        const idx = state.registry.bots.findIndex((b) => b.id === saved.id);
+        if (idx >= 0) state.registry.bots[idx] = saved;
+        else state.registry.bots.push(saved);
+        closeModal();
+        await selectBot(saved.id);
+      } catch (err) {
+        setModalError(String(err));
+      }
     });
 
     dom.composerForm.addEventListener("submit", async (ev) => {
@@ -763,19 +912,23 @@
     dom.btnPeerRelay.addEventListener("click", async () => {
       const bots = state.registry.bots;
       if (bots.length < 2) return;
+      const targetChannelId = state.activeChannelId;
       const current = activeBot();
       const peer = bots[(state.peerRepliesUsed + (current === bots[0] ? 1 : 0)) % bots.length];
       let res;
       try {
         res = await invokeCmd("bots_peer_reply", {
-          channel_id: state.activeChannelId,
+          channel_id: targetChannelId,
           speaker_bot_id: peer.id,
           text: "",
         });
       } catch (err) {
-        dom.relayPill.textContent = String(err);
+        if (state.activeChannelId === targetChannelId) {
+          dom.relayPill.textContent = String(err);
+        }
         return;
       }
+      if (state.activeChannelId !== targetChannelId) return;
       if (res.allowed && res.message) {
         state.peerRepliesUsed = res.reply_index || state.peerRepliesUsed + 1;
         res.message._relay_index = state.peerRepliesUsed;
@@ -802,12 +955,16 @@
       const bot = activeBot();
       if (!bot) return;
       const next = !state.takeoverByBot.has(bot.id);
-      const mood = await invokePerson("bots_take_control", { bot_id: bot.id, active: next }, ev);
-      if (next) state.takeoverByBot.add(bot.id);
-      else state.takeoverByBot.delete(bot.id);
-      state.moods[bot.id] = mood;
-      renderBotsRail();
-      renderStageBanner();
+      try {
+        const mood = await invokePerson("bots_take_control", { bot_id: bot.id, active: next }, ev);
+        if (next) state.takeoverByBot.add(bot.id);
+        else state.takeoverByBot.delete(bot.id);
+        state.moods[bot.id] = mood;
+        renderBotsRail();
+        renderStageBanner();
+      } catch (err) {
+        dom.compileInfo.textContent = String(err);
+      }
     });
 
     dom.roleDoc.addEventListener("input", updateDocByteLabels);
@@ -816,15 +973,19 @@
     document.getElementById("btn-save-docs").addEventListener("click", async () => {
       const bot = activeBot();
       if (!bot) return;
-      const saved = await invokeCmd("bots_save_docs", {
-        bot_id: bot.id,
-        role_md: dom.roleDoc.value,
-        memory_md: dom.memoryDoc.value,
-      });
-      dom.roleDoc.value = saved.role_md;
-      dom.memoryDoc.value = saved.memory_md;
-      updateDocByteLabels();
-      dom.inspectorFeedback.textContent = bt("docsSaved");
+      try {
+        const saved = await invokeCmd("bots_save_docs", {
+          bot_id: bot.id,
+          role_md: dom.roleDoc.value,
+          memory_md: dom.memoryDoc.value,
+        });
+        dom.roleDoc.value = saved.role_md;
+        dom.memoryDoc.value = saved.memory_md;
+        updateDocByteLabels();
+        dom.inspectorFeedback.textContent = bt("docsSaved");
+      } catch (err) {
+        dom.inspectorFeedback.textContent = String(err);
+      }
     });
 
     document.getElementById("btn-delete-bot").addEventListener("click", async (ev) => {
@@ -840,16 +1001,21 @@
         return;
       }
       disarmDeleteButton();
-      await invokePerson("bots_delete", { bot_id: bot.id }, ev);
-      state.registry.bots = state.registry.bots.filter((b) => b.id !== bot.id);
-      state.activeBotId = state.registry.bots[0]?.id || null;
-      renderBotsRail();
-      if (state.activeBotId) await selectBot(state.activeBotId);
-      else renderStageBanner();
+      try {
+        await invokePerson("bots_delete", { bot_id: bot.id }, ev);
+        state.registry.bots = state.registry.bots.filter((b) => b.id !== bot.id);
+        state.activeBotId = state.registry.bots[0]?.id || null;
+        renderBotsRail();
+        if (state.activeBotId) await selectBot(state.activeBotId);
+        else renderStageBanner();
+      } catch (err) {
+        dom.inspectorFeedback.textContent = String(err);
+      }
     });
 
     document.getElementById("routine-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      setRoutineFeedback("");
       const bot = activeBot();
       const prompt = document.getElementById("routine-prompt").value.trim();
       const mins = Number(document.getElementById("routine-minutes").value || 15);
@@ -862,9 +1028,13 @@
         interval_ms: Math.max(15, mins) * 60 * 1000,
         enabled: true,
       };
-      state.routines = await invokeCmd("bots_routine_save", { spec });
-      document.getElementById("routine-prompt").value = "";
-      renderRoutines();
+      try {
+        state.routines = await invokeCmd("bots_routine_save", { spec });
+        document.getElementById("routine-prompt").value = "";
+        renderRoutines();
+      } catch (err) {
+        setRoutineFeedback(String(err));
+      }
     });
   }
 
