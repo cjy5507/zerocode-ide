@@ -684,13 +684,29 @@
         <path d="M12 18h.01" />
         <path d="M16 18h.01" />
       </symbol>
-      <symbol id="i-bot" viewBox="0 0 24 24"><!-- lucide bot -->
-        <path d="M12 8V4H8" />
-        <rect width="16" height="12" x="4" y="8" rx="2" />
-        <path d="M2 14h2" />
-        <path d="M20 14h2" />
-        <path d="M15 13v2" />
-        <path d="M9 13v2" />
+      <symbol id="i-nav-automations" viewBox="0 0 24 24">
+        <path d="M12 21a8 8 0 1 1 6.4-3.2" />
+        <path d="M12 8v4l2.5 1.5" />
+        <path d="M20 14l-2 4h3l-2 4" />
+      </symbol>
+      <symbol id="i-nav-artifacts" viewBox="0 0 24 24">
+        <path d="M12 3 3 8l9 5 9-5-9-5Z" />
+        <path d="m3 12.5 9 5 9-5" />
+        <path d="m3 17 9 5 9-5" />
+      </symbol>
+      <symbol id="i-nav-knowledge" viewBox="0 0 24 24">
+        <circle cx="12" cy="5.5" r="2.5" />
+        <circle cx="6" cy="17.5" r="2.5" />
+        <circle cx="18" cy="17.5" r="2.5" />
+        <path d="m10.6 7.6-3.2 7.8" />
+        <path d="m13.4 7.6 3.2 7.8" />
+        <path d="M8.5 17.5h7" />
+      </symbol>
+      <symbol id="i-nav-agents" viewBox="0 0 24 24">
+        <rect width="7" height="9" x="3" y="3" rx="1.5" />
+        <rect width="7" height="5" x="14" y="3" rx="1.5" />
+        <rect width="7" height="9" x="14" y="12" rx="1.5" />
+        <rect width="7" height="5" x="3" y="16" rx="1.5" />
       </symbol>
       <symbol id="i-arrow-left" viewBox="0 0 24 24"><!-- lucide arrow-left -->
         <path d="m12 19-7-7 7-7" />
@@ -1227,7 +1243,7 @@
                screen, and a title naming a key that lands somewhere else is
                worse than a title naming no key. -->
           <button class="nav-row" id="nav-automations" type="button" data-i18n-title="view.automationsTitle" data-tip="자동화 — 예약된 작업" hidden>
-            <svg class="icon" aria-hidden="true"><use href="#i-calendar-clock"></use></svg>
+            <svg class="icon" aria-hidden="true"><use href="#i-nav-automations"></use></svg>
             <span data-i18n="sidebar.automations">자동화</span>
           </button>
           <!-- The vault's door. Orca hangs this off the right sidebar; here it is
@@ -1245,7 +1261,7 @@
                런·작업·워커·워크트리로 잇는다. 보관함 옆에 서는 것은 둘 다
                「지나간 것을 열어 읽는」 표면이기 때문이다. -->
           <button class="nav-row" id="nav-artifacts" type="button" data-i18n-title="view.artifactsTitle" data-tip="아티팩트 — 에이전트가 만든 것">
-            <svg class="icon" aria-hidden="true"><use href="#i-ft-file-box"></use></svg>
+            <svg class="icon" aria-hidden="true"><use href="#i-nav-artifacts"></use></svg>
             <span data-i18n="sidebar.artifacts">아티팩트</span>
           </button>
           <!-- 세컨드 브레인 볼트의 지식 그래프. 볼트가 설정되어 있을 때만 서고
@@ -1259,7 +1275,7 @@
           </button>
           <button class="nav-row" id="nav-knowledge" type="button" hidden
                   data-i18n-title="view.knowledgeTitle" data-tip="세컨드 브레인 지식 그래프">
-            <svg class="icon" aria-hidden="true"><use href="#i-waypoints"></use></svg>
+            <svg class="icon" aria-hidden="true"><use href="#i-nav-knowledge"></use></svg>
             <span data-i18n="sidebar.knowledge">지식 그래프</span>
           </button>
           <!-- The three doors that used to stand in the footer as bare icons
@@ -1270,16 +1286,16 @@
                The board keeps the door's old name — fourteen tests knock on
                `nav-board` and the id is the door, not the seat. -->
           <button class="nav-row" id="nav-agents" type="button" aria-pressed="false" data-i18n-title="board.tasks.heading" data-tip="작업 상황판">
-            <svg class="icon" aria-hidden="true"><use href="#i-orbit"></use></svg>
+            <svg class="icon" aria-hidden="true"><use href="#i-nav-agents"></use></svg>
             <span data-i18n="board.tasks.heading">작업 상황판</span>
             <span class="nav-badge" id="board-badge" hidden></span>
           </button>
           <button class="nav-row" id="nav-jev" type="button" aria-pressed="false" data-i18n-title="jev.tab" data-tip="의사결정 모델">
-            <svg class="icon" aria-hidden="true"><use href="#i-gauge"></use></svg>
+            <svg class="icon" aria-hidden="true"><use href="#i-brain"></use></svg>
             <span data-i18n="jev.tab">의사결정 모델</span>
           </button>
           <button class="nav-row" id="nav-board" type="button" aria-pressed="false" data-i18n-title="workspaceBoard.label" data-tip="워크스페이스 보드">
-            <svg class="icon" aria-hidden="true"><use href="#i-kanban"></use></svg>
+            <svg class="icon" aria-hidden="true"><use href="#i-folder-kanban"></use></svg>
             <span data-i18n="sidebar.workspaceBoard">워크스페이스 보드</span>
           </button>
         </nav>

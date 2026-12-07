@@ -353,15 +353,63 @@
           </div>
 
           <div class="bots-field">
-            <label class="bots-label" for="form-workspace-path" data-i18n="workspacePathLabel">
+            <label class="bots-label" for="btn-pick-workspace" data-i18n="workspacePathLabel">
               작업 폴더 / Git 워크트리 (선택)
             </label>
-            <input
-              id="form-workspace-path"
-              class="bots-input"
-              placeholder="/Users/dev/project (비워두면 기본 경로)"
-              data-i18n-placeholder="workspacePathPlaceholder"
-            />
+            <input type="hidden" id="form-workspace-path" value="" />
+            <div class="bots-folder-picker">
+              <button type="button" class="bots-folder-display" id="btn-folder-display">
+                <svg class="bots-folder-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M1.75 3.5A1.25 1.25 0 0 1 3 2.25h3.1l1.3 1.5H13A1.25 1.25 0 0 1 14.25 5v7.25A1.25 1.25 0 0 1 13 13.5H3a1.25 1.25 0 0 1-1.25-1.25V3.5Z"
+                    stroke="currentColor"
+                    stroke-width="1.25"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+                <span class="bots-folder-meta">
+                  <span class="bots-folder-name" id="workspace-folder-name" data-i18n="noFolderSelected">
+                    선택된 폴더 없음 (기본 경로 사용)
+                  </span>
+                  <span class="bots-folder-path" id="workspace-folder-path" hidden></span>
+                </span>
+              </button>
+              <button
+                type="button"
+                class="bots-btn bots-btn-secondary"
+                id="btn-pick-workspace"
+                data-i18n="openFolder"
+              >
+                폴더 열기…
+              </button>
+              <button
+                type="button"
+                class="bots-btn bots-btn-ghost"
+                id="btn-clear-workspace"
+                data-i18n="clearFolder"
+                hidden
+              >
+                해제
+              </button>
+            </div>
+            <div class="bots-folder-actions" id="folder-picking-strip" hidden>
+              <button
+                type="button"
+                class="bots-btn bots-btn-ghost"
+                id="btn-recall-folder"
+                data-i18n="bringFolderPanel"
+              >
+                창 앞으로
+              </button>
+              <button
+                type="button"
+                class="bots-btn bots-btn-ghost"
+                id="btn-cancel-folder"
+                data-i18n="cancelFolderPanel"
+              >
+                선택 취소
+              </button>
+            </div>
           </div>
 
           <div class="bots-field-hint" id="modal-wire-hint"></div>

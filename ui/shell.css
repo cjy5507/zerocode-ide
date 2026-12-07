@@ -1008,6 +1008,25 @@ kbd {
   position: relative;
   justify-content: center;
   padding-inline: 0;
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+:root[data-chat-list="on"] .nav-row .icon {
+  color: var(--ink-mist);
+  transition:
+    color var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-standard);
+}
+
+:root[data-chat-list="on"] .nav-row:is(:hover, :focus-visible, [aria-pressed="true"], [aria-current="page"]) .icon {
+  color: var(--ink-chalk);
+}
+
+:root[data-chat-list="on"] .nav-row[aria-pressed="true"] {
+  background: var(--row-active);
+  color: var(--ink-chalk);
 }
 
 :root[data-chat-list="on"] .nav-row > span:not(.nav-badge, .nav-new) {

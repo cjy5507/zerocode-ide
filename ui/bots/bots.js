@@ -43,11 +43,16 @@
     takeoverByBot: new Set(),
     peerRepliesUsed: 0,
     isSending: false,
+    isPickingFolder: false,
+    dirtyWhileHidden: false,
+    liveStream: null,
     theme: initialTheme,
   };
 
   let armedDeleteBotId = null;
   let deleteArmTimer = null;
+  let lastRailSig = "";
+  let lastMentionSig = "";
 
   function getInvoker() {
     if (window.__BOTS_BRIDGE__?.invoke) return window.__BOTS_BRIDGE__.invoke;
@@ -128,6 +133,14 @@
     formModel: document.getElementById("form-model"),
     formEffort: document.getElementById("form-effort"),
     formWorkspacePath: document.getElementById("form-workspace-path"),
+    btnFolderDisplay: document.getElementById("btn-folder-display"),
+    btnPickWorkspace: document.getElementById("btn-pick-workspace"),
+    btnClearWorkspace: document.getElementById("btn-clear-workspace"),
+    folderPickingStrip: document.getElementById("folder-picking-strip"),
+    btnRecallFolder: document.getElementById("btn-recall-folder"),
+    btnCancelFolder: document.getElementById("btn-cancel-folder"),
+    workspaceFolderName: document.getElementById("workspace-folder-name"),
+    workspaceFolderPath: document.getElementById("workspace-folder-path"),
   };
 
   function utf8Len(text) {
@@ -164,6 +177,11 @@
     if (msg.seq != null) {
       if (state.seenSeqs.has(msg.seq)) return false;
       state.seenSeqs.add(msg.seq);
+    }
+    if (document.hidden) {
+      state.messages.push(msg);
+      state.dirtyWhileHidden = true;
+      return true;
     }
     state.messages.push(msg);
     vlist.appendItem(msg);
@@ -205,6 +223,12 @@
     viewport: dom.viewport,
     spacer: dom.spacer,
     itemsHost: dom.itemsHost,
+    getRowKey(msg) {
+      if (msg.kind === "human") return `${msg.seq}:human:${msg.text?.length || 0}`;
+      const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
+      const mood = state.moods[msg.sender_id] || sender?.appearance?.mood || "idle";
+      return `${msg.seq}:${sender?.name || msg.sender_id}:${sender?.appearance?.shape || "bloub"}:${sender?.appearance?.palette || "emerald"}:${mood}:${msg._relay_index || ""}`;
+    },
     renderRow(node, msg) {
       const kindClass =
         msg.kind === "human"
@@ -291,9 +315,19 @@
   }
 
   function renderBotsRail() {
-    dom.botsCount.textContent = String(state.registry.bots.length);
     const active = activeBot();
     state.activeBotId = active ? active.id : null;
+    const sig =
+      `${state.activeBotId || ""}|` +
+      state.registry.bots
+        .map((b) => {
+          const mood = state.moods[b.id] || b.appearance?.mood || "idle";
+          return `${b.id}:${b.name}:${b.binding.provider}:${b.binding.model}:${b.appearance?.shape || ""}:${b.appearance?.palette || ""}:${mood}`;
+        })
+        .join(";");
+    if (sig === lastRailSig) return;
+    lastRailSig = sig;
+    dom.botsCount.textContent = String(state.registry.bots.length);
     const frag = document.createDocumentFragment();
     for (const bot of state.registry.bots) {
       const li = document.createElement("li");
@@ -330,6 +364,9 @@
 
   function renderMentionChips() {
     if (!dom.mentionChips) return;
+    const mentionSig = state.registry.bots.map((b) => b.id).join(",");
+    if (mentionSig === lastMentionSig) return;
+    lastMentionSig = mentionSig;
     const frag = document.createDocumentFragment();
     for (const bot of state.registry.bots) {
       const chip = document.createElement("button");
@@ -373,9 +410,9 @@
       state.channels.push(channelId);
     }
     state.peerRepliesUsed = 0;
+    state.liveStream = null;
     dom.relayPill.textContent = bt("relayHint");
-    dom.liveStreamBanner.hidden = true;
-    dom.liveStreamText.textContent = "";
+    syncLiveStreamBanner();
     renderChannels();
     try {
       const page = await invokeCmd("bots_channel_page", {
@@ -671,6 +708,65 @@
     dom.modalError.hidden = !message;
   }
 
+  function folderBasename(path) {
+    const trimmed = (path || "").trim().replace(/[\\/]+$/, "");
+    if (!trimmed) return "";
+    const parts = trimmed.split(/[\\/]/).filter(Boolean);
+    return parts.at(-1) || trimmed;
+  }
+
+  function setModalWorkspacePath(path = "") {
+    const clean = (path || "").trim();
+    if (dom.formWorkspacePath) dom.formWorkspacePath.value = clean;
+    if (dom.btnFolderDisplay) {
+      dom.btnFolderDisplay.classList.toggle("is-empty", !clean);
+      dom.btnFolderDisplay.title = clean || bt("noFolderSelected");
+    }
+    if (dom.workspaceFolderName) {
+      dom.workspaceFolderName.textContent = clean ? folderBasename(clean) : bt("noFolderSelected");
+    }
+    if (dom.workspaceFolderPath) {
+      dom.workspaceFolderPath.textContent = clean;
+      dom.workspaceFolderPath.hidden = !clean;
+    }
+    if (dom.btnPickWorkspace) {
+      dom.btnPickWorkspace.textContent = state.isPickingFolder
+        ? bt("pickingFolder")
+        : bt(clean ? "changeFolder" : "openFolder");
+    }
+    if (dom.btnClearWorkspace) {
+      dom.btnClearWorkspace.hidden = !clean;
+    }
+  }
+
+  async function pickWorkspaceFolder() {
+    if (state.isPickingFolder) {
+      void invokeCmd("recall_folder_panel").catch(() => {});
+      return;
+    }
+    setModalError("");
+    state.isPickingFolder = true;
+    dom.btnPickWorkspace?.setAttribute("aria-busy", "true");
+    dom.btnFolderDisplay?.setAttribute("aria-busy", "true");
+    if (dom.folderPickingStrip) dom.folderPickingStrip.hidden = false;
+    if (dom.btnPickWorkspace) dom.btnPickWorkspace.textContent = bt("pickingFolder");
+    try {
+      const start = dom.formWorkspacePath?.value.trim() || null;
+      const chosen = await invokeCmd("choose_project", { start });
+      if (typeof chosen === "string" && chosen.trim()) {
+        setModalWorkspacePath(chosen.trim());
+      }
+    } catch (err) {
+      setModalError(String(err));
+    } finally {
+      state.isPickingFolder = false;
+      dom.btnPickWorkspace?.removeAttribute("aria-busy");
+      dom.btnFolderDisplay?.removeAttribute("aria-busy");
+      if (dom.folderPickingStrip) dom.folderPickingStrip.hidden = true;
+      setModalWorkspacePath(dom.formWorkspacePath?.value || "");
+    }
+  }
+
   function openBotModal(bot = null) {
     state.editingBotId = bot ? bot.id : null;
     setModalError("");
@@ -702,16 +798,32 @@
       refreshEffortOptions();
     }
     if (bot?.binding?.effort) dom.formEffort.value = bot.binding.effort;
-    if (dom.formWorkspacePath) dom.formWorkspacePath.value = bot?.workspace_path || "";
+    setModalWorkspacePath(bot?.workspace_path || "");
     updateModalAvatar();
     dom.modal.hidden = false;
     (bot ? dom.formName : dom.formId).focus();
   }
 
   function closeModal() {
+    if (state.isPickingFolder) {
+      state.isPickingFolder = false;
+      void invokeCmd("cancel_folder_panel").catch(() => {});
+    }
     dom.modal.hidden = true;
     state.editingBotId = null;
     setModalError("");
+  }
+
+  function syncLiveStreamBanner() {
+    if (!dom.liveStreamBanner) return;
+    if (state.liveStream) {
+      dom.liveStreamSender.textContent = state.liveStream.sender;
+      dom.liveStreamText.textContent = state.liveStream.text;
+      dom.liveStreamBanner.hidden = false;
+    } else {
+      dom.liveStreamBanner.hidden = true;
+      dom.liveStreamText.textContent = "";
+    }
   }
 
   let pendingDeltaRaf = false;
@@ -740,18 +852,20 @@
         if (ev.kind === "turn_streaming" && ev.live_text && ev.channel_id === state.activeChannelId) {
           const senderName =
             state.registry.bots.find((b) => b.id === ev.bot_id)?.name || ev.bot_id || "Bot";
-          dom.liveStreamSender.textContent = senderName;
-          dom.liveStreamText.textContent = ev.live_text;
-          dom.liveStreamBanner.hidden = false;
+          state.liveStream = { sender: senderName, text: ev.live_text };
         }
         if ((ev.kind === "turn_completed" || ev.kind === "take_control") && sameChannel) {
-          dom.liveStreamBanner.hidden = true;
-          dom.liveStreamText.textContent = "";
+          state.liveStream = null;
         }
         if (ev.message && ev.message.channel_id === state.activeChannelId) {
           appendMessageIfNew(ev.message);
         }
       }
+      if (document.hidden) {
+        state.dirtyWhileHidden = true;
+        return;
+      }
+      syncLiveStreamBanner();
       renderBotsRail();
       if (channelsChanged) renderChannels();
       renderStageBanner();
@@ -762,6 +876,19 @@
   function wireEvents() {
     document.addEventListener("visibilitychange", () => {
       document.documentElement.dataset.windowHidden = String(document.hidden);
+      if (!document.hidden && state.dirtyWhileHidden) {
+        state.dirtyWhileHidden = false;
+        dom.empty.hidden = state.messages.length > 0;
+        vlist.setItems(state.messages, { scrollToBottom: false });
+        syncLiveStreamBanner();
+        renderBotsRail();
+        renderChannels();
+        renderStageBanner();
+        renderApprovals();
+      }
+    });
+    window.addEventListener("pagehide", () => {
+      vlist.destroy();
     });
 
     document.getElementById("btn-focus-ide").addEventListener("click", () => {
@@ -797,6 +924,15 @@
     });
     document.getElementById("btn-close-modal").addEventListener("click", closeModal);
     document.getElementById("btn-cancel-modal").addEventListener("click", closeModal);
+    dom.btnFolderDisplay?.addEventListener("click", () => void pickWorkspaceFolder());
+    dom.btnPickWorkspace?.addEventListener("click", () => void pickWorkspaceFolder());
+    dom.btnClearWorkspace?.addEventListener("click", () => setModalWorkspacePath(""));
+    dom.btnRecallFolder?.addEventListener("click", () => {
+      void invokeCmd("recall_folder_panel").catch(() => {});
+    });
+    dom.btnCancelFolder?.addEventListener("click", () => {
+      void invokeCmd("cancel_folder_panel").catch(() => {});
+    });
     dom.modal.addEventListener("click", (ev) => {
       if (ev.target === dom.modal) closeModal();
     });
@@ -833,8 +969,8 @@
         );
         dom.reanchorCheck.checked = false;
         if (state.activeChannelId === targetChannelId) {
-          dom.liveStreamBanner.hidden = true;
-          dom.liveStreamText.textContent = "";
+          state.liveStream = null;
+          syncLiveStreamBanner();
           if (out?.human_message) appendMessageIfNew(out.human_message);
           if (out?.bot_message) appendMessageIfNew(out.bot_message);
           dom.relayPill.textContent = bt("relayHint");
@@ -845,8 +981,8 @@
         renderStageBanner();
       } catch (err) {
         if (state.activeChannelId === targetChannelId) {
-          dom.liveStreamBanner.hidden = true;
-          dom.liveStreamText.textContent = "";
+          state.liveStream = null;
+          syncLiveStreamBanner();
           if (!dom.composerInput.value) dom.composerInput.value = text;
         }
         dom.compileInfo.textContent = String(err);

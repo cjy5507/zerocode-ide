@@ -52,18 +52,32 @@ window.BOT_CHARACTERS = (function () {
     return '<circle class="bot-eye" cx="13.5" cy="18" r="2" fill="#0a0a0a"/><circle class="bot-eye" cx="22.5" cy="18" r="2" fill="#0a0a0a"/><path d="M15 23h6" stroke="#0a0a0a" stroke-width="1.8" fill="none" stroke-linecap="round"/>';
   }
 
+  const svgCache = new Map();
+
   function renderAvatar(el, appearance, large = false) {
     const shape = appearance?.shape || "bloub";
     const palette = PALETTES.some((p) => p.id === appearance?.palette) ? appearance.palette : "emerald";
     const mood = appearance?.mood || "idle";
-    const gradRef = `url(#bot-grad-${palette})`;
+    const cls = large ? "bot-avatar is-lg" : "bot-avatar";
+    const cacheKey = `${shape}:${palette}:${mood}`;
 
-    el.className = large ? "bot-avatar is-lg" : "bot-avatar";
+    if (el.dataset.avatarKey === cacheKey && el.className === cls) {
+      return;
+    }
+    el.className = cls;
+    el.dataset.avatarKey = cacheKey;
     el.setAttribute("data-mood", mood);
     el.setAttribute("aria-hidden", "true");
-    el.innerHTML =
-      '<span class="bot-avatar-ring"></span>' +
-      `<svg viewBox="0 0 36 36"><g fill="${gradRef}">${bodyPath(shape)}</g>${faceMarkup(mood)}</svg>`;
+
+    let markup = svgCache.get(cacheKey);
+    if (!markup) {
+      const gradRef = `url(#bot-grad-${palette})`;
+      markup =
+        '<span class="bot-avatar-ring"></span>' +
+        `<svg viewBox="0 0 36 36"><g fill="${gradRef}">${bodyPath(shape)}</g>${faceMarkup(mood)}</svg>`;
+      svgCache.set(cacheKey, markup);
+    }
+    el.innerHTML = markup;
   }
 
   return { SHAPES, PALETTES, renderAvatar };

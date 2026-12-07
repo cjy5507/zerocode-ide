@@ -376,6 +376,25 @@ async function main() {
             );
             return structuredClone(state.bootstrap.routines);
           }
+          case "choose_project": {
+            state.chooseProjectStarts = state.chooseProjectStarts || [];
+            state.chooseProjectStarts.push(args.start ?? null);
+            if (state.holdChooseProject) {
+              return new Promise((resolve) => {
+                state.resolveChooseProject = resolve;
+              });
+            }
+            return "/Users/dev/acme";
+          }
+          case "recall_folder_panel":
+            return true;
+          case "cancel_folder_panel":
+            if (state.resolveChooseProject) {
+              const r = state.resolveChooseProject;
+              state.resolveChooseProject = null;
+              r(null);
+            }
+            return true;
           case "focus_ide_window":
             return null;
           default:
@@ -430,7 +449,19 @@ async function main() {
   await page.selectOption("#form-account", "profile-a1");
   await page.selectOption("#form-model", "gpt-6.2-astra");
   await page.selectOption("#form-effort", "high");
-  await page.fill("#form-workspace-path", "/Users/dev/acme");
+  await page.click("#btn-pick-workspace");
+  await page.waitForFunction(() => document.getElementById("workspace-folder-name")?.textContent === "acme");
+  const folderDisplayState = await page.evaluate(() => ({
+    name: document.getElementById("workspace-folder-name")?.textContent,
+    path: document.getElementById("workspace-folder-path")?.textContent,
+    clearHidden: document.getElementById("btn-clear-workspace")?.hidden,
+  }));
+  assert(
+    folderDisplayState.name === "acme" &&
+      folderDisplayState.path === "/Users/dev/acme" &&
+      folderDisplayState.clearHidden === false,
+    `folder picker display mismatch: ${JSON.stringify(folderDisplayState)}`,
+  );
   await page.waitForTimeout(100);
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-modal-1440.png"), fullPage: false });
 
@@ -457,11 +488,35 @@ async function main() {
   await page.selectOption("#form-account", "profile-a1");
   await page.selectOption("#form-model", "gpt-6.2-astra");
   await page.selectOption("#form-effort", "high");
-  await page.fill("#form-workspace-path", "/Users/dev/acme");
+  await page.click("#btn-pick-workspace");
+  await page.waitForFunction(() => document.getElementById("workspace-folder-name")?.textContent === "acme");
+  await page.click("#btn-clear-workspace");
+  const clearedHidden = await page.evaluate(() => document.getElementById("btn-clear-workspace")?.hidden);
+  assert(clearedHidden === true, "clear button should hide after clearing selected folder");
+
+  // While choose_project dialog is open, #folder-picking-strip shows recall & cancel controls.
+  await page.evaluate(() => { window.__TEST_STATE__.holdChooseProject = true; });
+  await page.click("#btn-pick-workspace");
+  await page.waitForFunction(() => document.getElementById("folder-picking-strip")?.hidden === false);
+  await page.click("#btn-recall-folder");
+  await page.click("#btn-cancel-folder");
+  await page.waitForFunction(() => document.getElementById("folder-picking-strip")?.hidden === true);
+  await page.evaluate(() => { window.__TEST_STATE__.holdChooseProject = false; });
+
+  await page.click("#btn-folder-display");
+  await page.waitForFunction(() => document.getElementById("workspace-folder-name")?.textContent === "acme");
   await page.click("#btn-submit-bot");
   await page.waitForSelector(".bots-list > li:nth-child(3) .bots-item");
 
   const created = await page.evaluate(() => window.__TEST_STATE__.createdPayloads[0]);
+  const countsAfterModal = await page.evaluate(() => window.__TEST_STATE__.counts);
+  const pickCount = countsAfterModal.choose_project || 0;
+  assert(
+    pickCount >= 3 &&
+      (countsAfterModal.recall_folder_panel || 0) >= 1 &&
+      (countsAfterModal.cancel_folder_panel || 0) >= 1,
+    `expected choose_project + recall/cancel panel calls, got ${JSON.stringify(countsAfterModal)}`,
+  );
   assert(created.binding.account_id === "profile-a1", "snake_case account_id must persist");
   assert(created.binding.model === "gpt-6.2-astra", "selected model must persist");
   assert(created.workspace_path === "/Users/dev/acme", "workspace_path must persist");
@@ -623,15 +678,20 @@ async function main() {
 
     vp.scrollTop = 0;
     await waitFrame();
+    const firstBeforeNoop = document.querySelector("#transcript-items > article");
+    vp.dispatchEvent(new Event("scroll"));
+    await waitFrame();
+    const firstAfterNoop = document.querySelector("#transcript-items > article");
+    const sameNodeOnNoop = Boolean(firstBeforeNoop && firstBeforeNoop === firstAfterNoop);
     const topCount = window.__BOTS_DEBUG__.getMountedMessageCount();
     const elapsedMs = performance.now() - t0;
 
-    return { bottomCount, midCount, topCount, domMsgNodes: document.querySelectorAll(".bot-msg, .bots-msg").length, elapsedMs };
+    return { bottomCount, midCount, topCount, domMsgNodes: document.querySelectorAll(".bot-msg, .bots-msg").length, sameNodeOnNoop, elapsedMs };
   });
 
   assert(
-    virtStats.bottomCount <= 120 && virtStats.midCount <= 120 && virtStats.topCount <= 120 && virtStats.domMsgNodes <= 120,
-    `DOM node cap exceeded 120 at 10,000 msgs: ${JSON.stringify(virtStats)}`,
+    virtStats.bottomCount <= 120 && virtStats.midCount <= 120 && virtStats.topCount <= 120 && virtStats.domMsgNodes <= 120 && virtStats.sameNodeOnNoop,
+    `DOM node cap / noop reuse check failed at 10,000 msgs: ${JSON.stringify(virtStats)}`,
   );
 
   // Test 5: Responsive 390px mobile overflow check + main & rail drawer screenshots

@@ -117,6 +117,7 @@ body {
 .bots-textarea:focus-visible,
 .bots-code-area:focus-visible,
 .bots-item:focus-visible,
+.bots-folder-display:focus-visible,
 .bots-transcript-viewport:focus-visible {
   outline: 2px solid var(--ink-chalk);
   outline-offset: 2px;
@@ -189,6 +190,7 @@ body {
   overflow-y: auto;
   background: var(--nav-plane);
   border-right: 1px solid var(--edge-rule);
+  contain: layout style;
 }
 
 .bots-inspector {
@@ -519,6 +521,7 @@ body {
   border-radius: 6px;
   border: 1px solid var(--edge-rule);
   background: var(--surface-deck);
+  contain: layout style;
   transition: border-color var(--motion-fast) var(--ease-standard);
 }
 
@@ -776,6 +779,96 @@ body {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.bots-folder-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bots-folder-display {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  min-height: 36px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--edge-rule);
+  background: var(--surface-well);
+  color: var(--ink-chalk);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+
+.bots-folder-display:hover {
+  background: var(--row-hover);
+  border-color: var(--edge-mark);
+}
+
+.bots-folder-display.is-empty .bots-folder-name {
+  color: var(--ink-label);
+  font-weight: 400;
+}
+
+.bots-folder-icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: var(--ink-mist);
+}
+
+.bots-folder-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.bots-folder-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-chalk);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bots-folder-path {
+  font-size: 11px;
+  font-family: "Geist Mono", ui-monospace, monospace;
+  color: var(--ink-mist);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bots-folder-picker .bots-btn {
+  flex-shrink: 0;
+}
+
+.bots-folder-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.bots-folder-actions[hidden] {
+  display: none;
+}
+
+.bots-folder-actions .bots-btn {
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: 11px;
 }
 
 .bots-label {

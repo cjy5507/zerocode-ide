@@ -6,6 +6,7 @@ window.createBotsVirtualList = function createBotsVirtualList({
   spacer,
   itemsHost,
   renderRow,
+  getRowKey = (msg) => String(msg.seq),
   onReachTop,
   estimatedHeight = 84,
   overscan = 6,
@@ -18,6 +19,7 @@ window.createBotsVirtualList = function createBotsVirtualList({
   let rafPending = false;
   let topLoading = false;
   let renderedNodes = new Map();
+  let lastVisibleKey = "";
 
   const ro =
     typeof ResizeObserver === "function"
@@ -72,8 +74,12 @@ window.createBotsVirtualList = function createBotsVirtualList({
     const scrollTop = viewport.scrollTop;
 
     if (items.length === 0) {
+      lastVisibleKey = "";
       itemsHost.style.transform = "translateY(0px)";
-      for (const node of renderedNodes.values()) node.remove();
+      for (const node of renderedNodes.values()) {
+        if (ro) ro.unobserve(node);
+        node.remove();
+      }
       renderedNodes.clear();
       return;
     }
@@ -88,33 +94,41 @@ window.createBotsVirtualList = function createBotsVirtualList({
 
     itemsHost.style.transform = `translateY(${offsets[first]}px)`;
 
+    const visibleKey = `${first}:${last}:${items[first]?.seq ?? ""}:${items[last - 1]?.seq ?? ""}`;
     const activeSeqs = new Set();
-    const frag = document.createDocumentFragment();
+    const needsReorder = visibleKey !== lastVisibleKey;
+    const frag = needsReorder ? document.createDocumentFragment() : null;
+
     for (let i = first; i < last; i += 1) {
       const msg = items[i];
+      const rowKey = String(getRowKey(msg));
       activeSeqs.add(msg.seq);
       let node = renderedNodes.get(msg.seq);
       if (!node) {
         node = document.createElement("article");
         node.dataset.seq = String(msg.seq);
+        node.dataset.renderKey = rowKey;
         renderRow(node, msg);
         renderedNodes.set(msg.seq, node);
         if (ro) ro.observe(node);
-      } else {
+      } else if (node.dataset.renderKey !== rowKey) {
+        node.dataset.renderKey = rowKey;
         renderRow(node, msg);
       }
-      frag.appendChild(node);
+      if (frag) frag.appendChild(node);
     }
 
-    for (const [seq, node] of renderedNodes.entries()) {
-      if (!activeSeqs.has(seq)) {
-        if (ro) ro.unobserve(node);
-        node.remove();
-        renderedNodes.delete(seq);
+    if (needsReorder) {
+      lastVisibleKey = visibleKey;
+      for (const [seq, node] of renderedNodes.entries()) {
+        if (!activeSeqs.has(seq)) {
+          if (ro) ro.unobserve(node);
+          node.remove();
+          renderedNodes.delete(seq);
+        }
       }
+      itemsHost.replaceChildren(frag);
     }
-
-    itemsHost.replaceChildren(frag);
   }
 
   function scheduleRender() {
@@ -137,6 +151,15 @@ window.createBotsVirtualList = function createBotsVirtualList({
 
   function setItems(nextItems, { scrollToBottom = false } = {}) {
     items = Array.isArray(nextItems) ? nextItems.slice() : [];
+    lastVisibleKey = "";
+    if (heights.size > items.length) {
+      const retained = new Map();
+      for (const msg of items) {
+        const h = heights.get(msg.seq);
+        if (h !== undefined) retained.set(msg.seq, h);
+      }
+      heights = retained;
+    }
     recomputeOffsets();
     if (scrollToBottom || stickBottom) {
       viewport.scrollTop = Math.max(0, totalHeight - viewport.clientHeight);
@@ -163,11 +186,28 @@ window.createBotsVirtualList = function createBotsVirtualList({
     renderNow();
   }
 
+  function clearCache() {
+    heights.clear();
+    lastVisibleKey = "";
+    for (const node of renderedNodes.values()) {
+      if (ro) ro.unobserve(node);
+      node.remove();
+    }
+    renderedNodes.clear();
+  }
+
+  function destroy() {
+    if (ro) ro.disconnect();
+    clearCache();
+  }
+
   return {
     setItems,
     appendItem,
     prependItems,
     refreshNow: renderNow,
+    clearCache,
+    destroy,
     getMountedCount: () => renderedNodes.size,
   };
 };
