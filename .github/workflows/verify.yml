@@ -193,54 +193,12 @@ jobs:
           VERIFY: ${{ steps.verify.outcome }}
           JUDGE: ${{ steps.judge.outcome }}
 
-  # Whether a change reaches zo-ide, so that the job below runs only then.
-  # tools/release/zo-ide-touched.py reads what zo-ide reads, anew each run:
-  # zo-ide itself, the crates its manifests name by path, the files their
-  # sources include, this workflow. A tag, a new branch, a base the history
-  # lacks, or a look that fails all run zo-ide.
-  changes:
-    timeout-minutes: 10
-    runs-on: ubuntu-latest
-    outputs:
-      zo_ide: ${{ steps.look.outputs.zo_ide }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-
-      - id: look
-        shell: bash
-        env:
-          EVENT: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          # A push is never filtered: a push that lands while the one before it
-          # is still running cancels that run (concurrency), and this run's
-          # before..HEAD would miss what the cancelled push changed. Only a
-          # pull request, whose base is fixed, is filtered.
-          case "$EVENT:$REF" in
-            pull_request:*) base=$BASE ;;
-            *) base= ;;
-          esac
-          if [ -z "$base" ] || [ -z "${base//0/}" ]; then
-            answer=true
-          else
-            answer=$(python3 tools/release/zo-ide-touched.py "$base" HEAD) || answer=true
-          fi
-          echo "zo-ide: $answer (base ${base:-none})"
-          echo "zo_ide=$answer" >> "$GITHUB_OUTPUT"
-
   # zo-ide/ is its own Cargo workspace: the root manifest lists its members
   # explicitly and does not include it, so the job above never compiles the
   # zo CLI. Same contract as the root gate — if this and `just verify` ever
   # drift, the zo-ide justfile is the one that is right. Its e2e suite is
   # mock-based and touches no network.
   zo-ide-verify:
-    needs: changes
-    # Skipped only when the look above finished and found nothing zo-ide
-    # reads changed; a look that failed runs it.
-    if: ${{ !cancelled() && needs.changes.outputs.zo_ide != 'false' }}
     # 2026-10-01..10-10 finished jobs peaked at 70.5 min; allow 50% headroom.
     timeout-minutes: 110
     strategy:
@@ -359,10 +317,10 @@ jobs:
             fixtures/quality-baseline/out/*/Q*/evidence/*
 
   # The package includes zo from its separate workspace. Wait for all
-  # results, including an intentional unchanged-PR skip, before authorizing
-  # the package job. A failed or unknown result never permits it.
+  # results before authorizing the package job. A failed or unknown
+  # result never permits it.
   package-verification:
-    needs: [verify, changes, zo-ide-verify, quality-baseline]
+    needs: [verify, zo-ide-verify, quality-baseline]
     if: ${{ always() && !cancelled() }}
     timeout-minutes: 10
     runs-on: ubuntu-latest
@@ -374,10 +332,8 @@ jobs:
       - run: node scripts/package-verification.mjs
         env:
           ROOT_RESULT: ${{ needs.verify.result }}
-          CHANGES_RESULT: ${{ needs.changes.result }}
           ZO_RESULT: ${{ needs['zo-ide-verify'].result }}
           QUALITY_RESULT: ${{ needs['quality-baseline'].result }}
-          ZO_REQUIRED: ${{ needs.changes.outputs.zo_ide }}
           EVENT_NAME: ${{ github.event_name }}
           VERIFY_OUTPUTS: ${{ toJSON(needs.verify.outputs) }}
           ZO_OUTPUTS: ${{ toJSON(needs['zo-ide-verify'].outputs) }}

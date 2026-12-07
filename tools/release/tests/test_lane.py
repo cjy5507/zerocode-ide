@@ -582,7 +582,7 @@ class Syntax(LaneCase):
 
     def test_ci_jobs_bound_a_stalled_gate_with_headroom(self):
         workflow = (REPO / ".github" / "workflows" / "verify.yml").read_text()
-        for job, minutes in (("verify", 135), ("changes", 10), ("zo-ide-verify", 110), ("quality-baseline", 25)):
+        for job, minutes in (("verify", 135), ("zo-ide-verify", 110), ("quality-baseline", 25)):
             with self.subTest(job=job):
                 block = re.search(
                     r"^  " + re.escape(job) + r":\n(.*?)(?=^  [a-z][a-z0-9-]*:|\Z)",

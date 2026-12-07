@@ -17,7 +17,6 @@ test("the package job waits for every workspace it bundles", async () => {
   const waited = predecessors("package-smoke");
   assert(waited.has("verify"), "package-smoke must wait for the root workspace");
   assert(waited.has("zo-ide-verify"), "package-smoke must wait for the bundled zo workspace");
-  assert(waited.has("changes"), "package-smoke must know whether zo verification was deliberately skipped");
   assert(waited.has("quality-baseline"), "package-smoke must wait for independently judged workflow completion");
   assert.equal(jobs["quality-baseline"]["continue-on-error"] ?? false, false);
 });
@@ -32,27 +31,30 @@ test("the workflow runs on main pushes and pull requests only", async () => {
   }
 });
 
-const passed = { root: "success", changes: "success", zo: "success", quality: "success", required: "true", event: "push" };
-
-test("package policy permits passed gates and deliberate unchanged PR skips", () => {
-  assert.doesNotThrow(() => requirePackageVerification(passed));
-  assert.doesNotThrow(() => requirePackageVerification({ ...passed, event: "pull_request", required: "false", zo: "skipped" }));
+// zo's job starts with the run. A filter skipped it on a pull request that left zo alone: in 1 of 32 pull request
+// runs in 2026-11-12..12-06 (a push was never filtered), and it held every run's zo job back 24 s (median).
+test("zo verification starts with the run, and nothing skips it", async () => {
+  const { jobs } = parse(await readFile(new URL("../.github/workflows/verify.yml", import.meta.url), "utf8"));
+  assert.equal(jobs["zo-ide-verify"].needs, undefined);
+  assert.equal(jobs["zo-ide-verify"].if, undefined);
 });
 
-test("failed, cancelled, missing and accidental skips cannot authorize a package", () => {
-  for (const status of ["failure", "cancelled", "skipped", "pending", undefined]) {
-    assert.throws(() => requirePackageVerification({ ...passed, root: status }));
-    assert.throws(() => requirePackageVerification({ ...passed, changes: status }));
-    assert.throws(() => requirePackageVerification({ ...passed, zo: status }));
-    assert.throws(() => requirePackageVerification({ ...passed, quality: status }));
+const passed = { root: "success", zo: "success", quality: "success", event: "push" };
+
+test("package policy permits passed gates on a push and on a pull request", () => {
+  assert.doesNotThrow(() => requirePackageVerification(passed));
+  assert.doesNotThrow(() => requirePackageVerification({ ...passed, event: "pull_request" }));
+});
+
+test("failed, cancelled, missing and skipped results cannot authorize a package", () => {
+  for (const event of ["push", "pull_request"]) {
+    for (const status of ["failure", "cancelled", "skipped", "pending", undefined]) {
+      assert.throws(() => requirePackageVerification({ ...passed, event, root: status }));
+      assert.throws(() => requirePackageVerification({ ...passed, event, zo: status }));
+      assert.throws(() => requirePackageVerification({ ...passed, event, quality: status }));
+    }
   }
-  for (const event of ["push", undefined]) {
-    assert.throws(() => requirePackageVerification({ ...passed, event, required: "false", zo: "skipped" }));
-  }
-  for (const required of [undefined, "", "unknown"]) {
-    assert.throws(() => requirePackageVerification({ ...passed, required }));
-  }
-  assert.throws(() => requirePackageVerification({ ...passed, event: "pull_request", required: "false", zo: "failure" }));
+  assert.throws(() => requirePackageVerification({ ...passed, event: undefined }), /package event is unknown/);
 });
 
 test("the package verifier consumes every dependency result in the workflow", async () => {
@@ -62,10 +64,8 @@ test("the package verifier consumes every dependency result in the workflow", as
   assert(step, "the workflow must execute the tested package policy");
   assert.deepEqual(step.env, {
     ROOT_RESULT: "${{ needs.verify.result }}",
-    CHANGES_RESULT: "${{ needs.changes.result }}",
     ZO_RESULT: "${{ needs['zo-ide-verify'].result }}",
     QUALITY_RESULT: "${{ needs['quality-baseline'].result }}",
-    ZO_REQUIRED: "${{ needs.changes.outputs.zo_ide }}",
     EVENT_NAME: "${{ github.event_name }}",
     VERIFY_OUTPUTS: "${{ toJSON(needs.verify.outputs) }}",
     ZO_OUTPUTS: "${{ toJSON(needs['zo-ide-verify'].outputs) }}",
@@ -87,18 +87,15 @@ test("the run judges no more unlisted red names solo than the release lane does"
   assert.throws(() => laneMaxSoloJudged("SOLO_RUNS=3\n"), /names no MAX_SOLO_JUDGED/);
 });
 
-// zo-ide-verify is skipped on a PR that leaves zo alone, and what GitHub hands on as a skipped job's outputs — `{}`
-// or `null` — no document says (t-137362): `null` passes for a skipped job only, and nothing else that is not an object.
-test("only a skipped test job may hand on no outputs", () => {
+// A test job that ran hands on an object of counts; what is not an object, `null` too (t-137362), is red.
+test("a test job's outputs are an object", () => {
   const zo = (json, result) => () =>
     requireSoloJudgedWithinBound({ outputs: [{ json: "{}", result: "success" }, { json, result }], max: 4 });
-  assert.doesNotThrow(zo("null", "skipped"));
-  assert.doesNotThrow(zo("{}", "skipped"));
+  assert.doesNotThrow(zo("{}", "success"));
   assert.throws(zo("null", "success"), /a success test job's outputs are not an object: null/);
-  for (const result of ["skipped", "success"]) {
-    assert.throws(zo("", result), SyntaxError);
-    for (const json of ["[]", "[\"1\"]", "3", "\"3\""]) assert.throws(zo(json, result), /outputs are not an object/);
-  }
+  assert.throws(zo("null", "skipped"), /a skipped test job's outputs are not an object: null/);
+  assert.throws(zo("", "success"), SyntaxError);
+  for (const json of ["[]", "[\"1\"]", "3", "\"3\""]) assert.throws(zo(json, "success"), /outputs are not an object/);
 });
 
 /* A red verify step passes only through a solo judgment that ran and passed (t-137236). A job whose verify step
