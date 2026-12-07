@@ -189,10 +189,14 @@ pub fn discovery_sources(home: &Path, repos: &[PathBuf]) -> Vec<SkillSource> {
             &["agent-skills"],
             Some("omp"),
         ),
+        // Ours: agy reads `~/.gemini/config/skills` (the personal folder
+        // antigravity.google/docs/customization-discovery names for the App
+        // and the CLI), and never Orca's `~/.gemini/antigravity/skills` —
+        // agy 1.5.25 measured against a fake API, 2026-12-08.
         SkillSource::new(
             "home-antigravity",
             "Antigravity home",
-            at(&[".gemini", "antigravity", "skills"]),
+            at(&[".gemini", "config", "skills"]),
             SourceKind::Home,
             &["agent-skills"],
             Some("antigravity"),

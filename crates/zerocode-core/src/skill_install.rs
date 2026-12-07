@@ -1725,7 +1725,7 @@ mod tests {
         assert_eq!(
             copies[3].path,
             home.path()
-                .join(".gemini/antigravity/skills/second-brain")
+                .join(".gemini/config/skills/second-brain")
                 .join(SKILL_FILE)
         );
         // Reading writes nothing.
@@ -1947,7 +1947,7 @@ mod tests {
             ("claude", ".claude/skills"),
             ("codex", ".codex/skills"),
             ("zo", ".zo/skills"),
-            ("antigravity", ".gemini/antigravity/skills"),
+            ("antigravity", ".gemini/config/skills"),
             ("kimi", ".agents/skills"),
             ("grok", ".grok/skills"),
         ];
@@ -2157,7 +2157,7 @@ mod tests {
             assert!(is_link(&dir), "{linked} holds no link");
             assert_eq!(std::fs::read_link(&dir).unwrap(), in_store);
         }
-        for copied in [".kiro/skills", ".gemini/antigravity/skills"] {
+        for copied in [".kiro/skills", ".gemini/config/skills"] {
             let dir = home.path().join(copied).join(skill.name);
             assert!(dir.is_dir() && !is_link(&dir), "{copied} holds no copy");
             assert_eq!(
@@ -2579,7 +2579,7 @@ mod tests {
             ".claude/skills",
             ".zo/skills",
             ".kiro/skills",
-            ".gemini/antigravity/skills",
+            ".gemini/config/skills",
         ];
         for skill in BUNDLED_SKILLS {
             for root in roots {
@@ -2603,7 +2603,7 @@ mod tests {
                     skill.name
                 );
             }
-            for copied in [".kiro/skills", ".gemini/antigravity/skills"] {
+            for copied in [".kiro/skills", ".gemini/config/skills"] {
                 let dir = home.path().join(copied).join(skill.name);
                 assert!(!is_link(&dir));
                 assert_eq!(
