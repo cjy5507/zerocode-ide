@@ -3375,7 +3375,13 @@ pub(super) fn emit_settings_changed(app: &AppHandle, origin: &str, revision: u64
         revision,
         keys: keys.iter().map(|key| (*key).to_string()).collect(),
     };
-    for label in [MAIN_WINDOW_LABEL, BOARD_POPOUT_LABEL] {
+    // The Bots window wears the person's theme and language too, shown or
+    // hidden (review 1.1.200, item 7).
+    for label in [
+        MAIN_WINDOW_LABEL,
+        BOARD_POPOUT_LABEL,
+        crate::cmd::bots::BOTS_WINDOW_LABEL,
+    ] {
         if label != origin && app.get_webview_window(label).is_some() {
             let _ = app.emit_to(label, SETTINGS_CHANGED_EVENT, &event);
         }

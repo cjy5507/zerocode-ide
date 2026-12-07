@@ -8,9 +8,10 @@
   const { applyDom } = window.BOTS_I18N;
   const { SHAPES, PALETTES, renderAvatar } = window.BOT_CHARACTERS;
 
-  /* The person's ZeroCode theme and language (`settings_snapshot`): read when the window opens and again each
-   * time it comes back to the front, so the window keeps no theme or language of its own (review 1.1.200,
-   * item 7). `system` is the machine's, as in the main window (`applyTheme`, `localeCatalogCode`). */
+  /* The person's ZeroCode theme and language (`settings_snapshot`): read when the window opens and again the
+   * moment the person changes one in another ZeroCode window (`settings:changed`, shown or hidden), so the window
+   * keeps no theme or language of its own (review 1.1.200, item 7). `system` is the machine's, as in the main
+   * window (`applyTheme`, `localeCatalogCode`). */
   const asksForLight = window.matchMedia("(prefers-color-scheme: light)");
   let themeChoice = "system";
   function applyTheme() {
@@ -914,14 +915,6 @@
       void invokeCmd("focus_ide_window");
     });
 
-    window.addEventListener("focus", () => {
-      void followPersonSettings()
-        .then((changed) => {
-          if (changed) repaintWords();
-        })
-        .catch(() => {});
-    });
-
     document.getElementById("btn-toggle-rail").addEventListener("click", () => {
       dom.rail.classList.toggle("is-open");
     });
@@ -1218,6 +1211,13 @@
     const listener = getListener();
     if (listener) {
       await listener("bots:delta", (event) => handleDelta(event.payload || event));
+      await listener("settings:changed", () => {
+        void followPersonSettings()
+          .then((changed) => {
+            if (changed) repaintWords();
+          })
+          .catch(() => {});
+      });
     }
 
     const [snap] = await Promise.all([
