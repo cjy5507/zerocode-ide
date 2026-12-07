@@ -156,6 +156,7 @@ fn frame<'a>(
         cwd: "/tmp/x",
         context_left: None,
         context_used_tokens: None,
+        live_tasks: &[],
         plan_mode: false,
         goal_status: None,
         loop_status: None,

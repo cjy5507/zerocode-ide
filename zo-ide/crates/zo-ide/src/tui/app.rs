@@ -2736,6 +2736,39 @@ impl Ui {
             self.painter.max_height()
         };
         let (footer_model, model_note) = self.footer_model();
+        let shell_count = self.background_shells.load();
+        let live_tasks: Vec<view::LiveTaskRow> = if self.subagent_progress.is_empty() && shell_count == 0 {
+            Vec::new()
+        } else {
+            let mut tasks: Vec<view::LiveTaskRow> = self
+                .subagent_progress
+                .iter()
+                .map(|agent| view::LiveTaskRow {
+                    kind: view::LiveTaskKind::Agent,
+                    label: agent.label.clone(),
+                    detail: agent.activity.clone(),
+                    elapsed: agent.elapsed,
+                    tool_calls: Some(agent.tool_calls),
+                    quiet: agent.may_be_stuck(),
+                })
+                .collect();
+            if shell_count > 0 {
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                for shell in self.background_shells.snapshot() {
+                    tasks.push(view::LiveTaskRow {
+                        kind: view::LiveTaskKind::Shell,
+                        label: "shell".to_string(),
+                        detail: shell.label,
+                        elapsed: Duration::from_secs(now_unix.saturating_sub(shell.started_epoch)),
+                        tool_calls: None,
+                        quiet: false,
+                    });
+                }
+            }
+            tasks
+        };
         if let Some(status_line) = self.status_line.as_ref() {
             status_line.start_once(|| self.status_line_facts());
         }
@@ -2773,6 +2806,7 @@ impl Ui {
             cwd: &self.footer_location,
             context_left,
             context_used_tokens,
+            live_tasks: &live_tasks,
             plan_mode: self.permission_mode == PermissionMode::ReadOnly,
             goal_status: goal::footer_status_from_snapshot(&self.goal, &self.autonomous),
             loop_status: (self.loops != "none").then_some(self.loops.as_str()),
@@ -6917,7 +6951,11 @@ impl App {
                 // 돌고 있는 것이 있으면 초당 한 번, 없으면 [`IDLE_TEND`] 마다 pty 에
                 // 직접 묻는다([`Ui::reconcile_size`]). 이 팔의 몸은 비어 있다: 깨어난
                 // 반복의 머리가 [`Ui::tend_terminal`] 을 부른다.
-                () = pulse.next(Some(IDLE_TEND)) => {}
+                () = pulse.next(Some(IDLE_TEND)) => {
+                    if self.ui.background_shells.load() > 0 || !self.ui.subagent_progress.is_empty() {
+                        self.ui.draw();
+                    }
+                }
             }
         };
 
@@ -14978,6 +15016,7 @@ mod tests {
             cwd: "/test",
             context_left: None,
             context_used_tokens: None,
+            live_tasks: &[],
             plan_mode: false,
             goal_status: None,
             loop_status: None,

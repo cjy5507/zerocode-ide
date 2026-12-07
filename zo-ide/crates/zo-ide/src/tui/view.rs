@@ -2002,6 +2002,24 @@ pub fn footer_location(cwd: &str, worktree_context: Option<&str>) -> String {
     }
 }
 
+/// Kind of live background entry rendered below the footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveTaskKind {
+    Agent,
+    Shell,
+}
+
+/// One live background agent or shell rendered in the footer's task list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTaskRow {
+    pub kind: LiveTaskKind,
+    pub label: String,
+    pub detail: String,
+    pub elapsed: Duration,
+    pub tool_calls: Option<u64>,
+    pub quiet: bool,
+}
+
 /// 뷰포트 한 프레임의 재료.
 pub struct Frame<'a> {
     pub composer: &'a Composer,
@@ -2078,6 +2096,7 @@ pub struct Frame<'a> {
     pub cwd: &'a str,
     pub context_left: Option<u8>,
     pub context_used_tokens: Option<u64>,
+    pub live_tasks: &'a [LiveTaskRow],
     pub plan_mode: bool,
     pub goal_status: Option<crate::goal::GoalFooterStatus>,
     pub loop_status: Option<&'a str>,
@@ -2284,15 +2303,6 @@ fn build_bottom_pane(frame: &Frame<'_>, focus: Color) -> (Vec<Line>, Option<(u16
         rows.push(Line::empty());
         rows.push(status.line(frame.width));
         rows.extend(status.detail_lines(frame.width));
-    } else if frame.shortcuts.is_none()
-        && (frame.hints.running_shells > 0 || frame.hints.running_agents > 0)
-    {
-        rows.push(Line::empty());
-        rows.push(background_activity_line(
-            frame.hints.running_shells,
-            frame.hints.running_agents,
-            frame.width,
-        ));
     }
     let status_rows = rows.len();
     let mut below: Vec<Line> = vec![Line::empty()];
@@ -2352,34 +2362,101 @@ fn build_bottom_pane(frame: &Frame<'_>, focus: Color) -> (Vec<Line>, Option<(u16
     (head, Some((col, composer_row + row)), work_rows)
 }
 
-/// Visible idle-state banner above the composer whenever background shells or
-/// agents are still running after the turn ended, so the screen clearly reads
-/// as active rather than stalled.
-fn background_activity_line(running_shells: usize, running_agents: usize, width: usize) -> Line {
-    let mut parts: Vec<String> = Vec::new();
-    if running_shells > 0 {
-        let noun = if running_shells == 1 { "shell" } else { "shells" };
-        parts.push(format!("{running_shells} {noun}"));
-    }
-    if running_agents > 0 {
-        let noun = if running_agents == 1 { "agent" } else { "agents" };
-        parts.push(format!("{running_agents} {noun}"));
-    }
-    let hint = if running_agents > 0 {
-        "waiting for completion · alt+a agents"
+const MAX_FOOTER_LIVE_TASKS: usize = 5;
+
+fn format_task_elapsed(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs >= 3_600 {
+        format!("{}h {}m", secs / 3_600, (secs % 3_600) / 60)
+    } else if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
     } else {
-        "waiting for completion"
-    };
-    let cyan = Style::new().fg(Color::CYAN);
-    let mut spans = vec![
-        Span::new(format!("{} ", super::style::glyphs().working), cyan),
-        Span::new("Running in background", cyan.bold()),
-        Span::dim(format!(" ({} · {hint})", parts.join(" · "))),
-    ];
-    if width == 0 {
-        spans.clear();
+        format!("{secs}s")
     }
-    Line::new(spans).truncated(width)
+}
+
+/// Live roster of running subagents and background shells under `● main`,
+/// placed right below the footer so background work is visibly active.
+fn footer_live_roster(frame: &Frame<'_>) -> Vec<Line> {
+    if frame.live_tasks.is_empty() {
+        return Vec::new();
+    }
+    let width = frame.width;
+    let mut rows = Vec::with_capacity(frame.live_tasks.len().min(MAX_FOOTER_LIVE_TASKS) + 3);
+    rows.push(Line::empty());
+
+    // Header row: `  ● main` with live turn state on the right.
+    let main_right = frame
+        .status
+        .map(|s| format!("working {}", format_task_elapsed(s.elapsed)))
+        .unwrap_or_else(|| "idle · waiting on background".to_string());
+    let main_left = vec![
+        Span::raw("  "),
+        Span::new("● ", Style::new().fg(Color::GREEN)),
+        Span::bold("main"),
+    ];
+    let left_w: usize = main_left.iter().map(Span::width).sum();
+    let right_w = main_right.chars().count();
+    let mut head_spans = main_left;
+    if width > left_w + right_w + 2 {
+        head_spans.push(Span::raw(" ".repeat(width - left_w - right_w)));
+        head_spans.push(Span::dim(main_right));
+    }
+    rows.push(Line::new(head_spans).truncated(width));
+
+    for task in frame.live_tasks.iter().take(MAX_FOOTER_LIVE_TASKS) {
+        let (glyph, glyph_style, label) = match task.kind {
+            LiveTaskKind::Agent => ("○ ", Style::new().fg(Color::CYAN), task.label.as_str()),
+            LiveTaskKind::Shell => ("$ ", Style::new().fg(palette::NOTICE_WARN), "shell"),
+        };
+        let elapsed = format_task_elapsed(task.elapsed);
+        let right_text = match (task.kind, task.tool_calls, task.quiet) {
+            (LiveTaskKind::Agent, _, true) => format!("{elapsed} · quiet"),
+            (LiveTaskKind::Agent, Some(calls), false) if calls > 0 => {
+                let noun = if calls == 1 { "tool" } else { "tools" };
+                format!("{elapsed} · {calls} {noun}")
+            }
+            (LiveTaskKind::Agent, _, false) => elapsed,
+            (LiveTaskKind::Shell, _, _) => format!("{elapsed} · running"),
+        };
+        let right_style = if task.quiet {
+            Style::new().fg(palette::NOTICE_WARN)
+        } else {
+            Style::new().dim()
+        };
+        let prefix = format!("  {glyph}{label:<9} ");
+        let prefix_w = Line::from_text(&prefix).width();
+        let right_w = Line::from_text(&right_text).width();
+        let detail_budget = width.saturating_sub(prefix_w + right_w + 2);
+        let detail = Line::from_text(task.detail.trim()).truncated(detail_budget);
+        let detail_w = detail.width();
+
+        let mut spans = vec![
+            Span::raw("  "),
+            Span::new(glyph, glyph_style),
+            Span::new(format!("{label:<9} "), Style::new().dim()),
+        ];
+        spans.extend(detail.spans);
+        let used_w = prefix_w + detail_w;
+        if width > used_w + right_w {
+            spans.push(Span::raw(" ".repeat(width - used_w - right_w)));
+            spans.push(Span::new(right_text, right_style));
+        }
+        rows.push(Line::new(spans).truncated(width));
+    }
+
+    if frame.live_tasks.len() > MAX_FOOTER_LIVE_TASKS {
+        let extra = frame.live_tasks.len() - MAX_FOOTER_LIVE_TASKS;
+        rows.push(
+            Line::new(vec![
+                Span::raw("  "),
+                Span::dim(format!("… +{extra} more · alt+a agents")),
+            ])
+            .truncated(width),
+        );
+    }
+
+    rows
 }
 
 /// A session that may run anything says so first, in the warn tint
@@ -2426,13 +2503,16 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
                 {
                     under.push(super::footer_hints::hint_row(frame.hints, frame.width));
                 }
+                under.extend(footer_live_roster(frame));
             }
             // Keep the model/permission/effort/context row visible throughout a
-            // running turn; live key hints stand on row two beneath it.
+            // running turn; live key hints stand on row two beneath it, followed
+            // by any running subagents/background shells.
             super::footer_hints::HintMode::Running { .. }
             | super::footer_hints::HintMode::Queue(_) => {
                 under.push(footer_row(frame));
                 under.push(super::footer_hints::hint_row(frame.hints, frame.width));
+                under.extend(footer_live_roster(frame));
             }
             super::footer_hints::HintMode::Overlay
             | super::footer_hints::HintMode::QuitReminder => {
@@ -2685,6 +2765,7 @@ mod tests {
             cwd: "/tmp/x",
             context_left: None,
             context_used_tokens: None,
+            live_tasks: &[],
             plan_mode: false,
             goal_status: None,
             loop_status: None,
@@ -2780,19 +2861,41 @@ mod tests {
         assert_eq!(rows[rows.len() - 2], idle[last], "the model row is untouched");
 
         // Agents or shells running behind an idle prompt keep their chip on the
-        // second footer row AND announce live background activity above the box.
+        // second footer row, and render the live `● main` roster below the footer
+        // when `live_tasks` are supplied.
         let mut running = frame(&composer, None);
         running.hints.running_agents = 2;
         let rows = plain(&running);
         assert!(rows[rows.len() - 1].ends_with("◇ 2 running · alt+a agents"), "{rows:#?}");
         assert_eq!(rows[rows.len() - 2], idle[last], "the model row is untouched");
-        assert!(rows.iter().any(|row| row.contains("Running in background (2 agents")), "{rows:#?}");
 
-        let mut shell_bg = frame(&composer, None);
-        shell_bg.hints.running_shells = 1;
-        let rows = plain(&shell_bg);
-        assert!(rows[rows.len() - 1].ends_with("$ 1 shell running"), "{rows:#?}");
-        assert!(rows.iter().any(|row| row.contains("Running in background (1 shell · waiting for completion)")), "{rows:#?}");
+        let live = [
+            super::LiveTaskRow {
+                kind: super::LiveTaskKind::Agent,
+                label: "Explore".to_string(),
+                detail: "Dockerfile 도구 설치 라인 검색 중".to_string(),
+                elapsed: Duration::from_secs(309),
+                tool_calls: Some(14),
+                quiet: false,
+            },
+            super::LiveTaskRow {
+                kind: super::LiveTaskKind::Shell,
+                label: "shell".to_string(),
+                detail: "cargo test -p zo-ide".to_string(),
+                elapsed: Duration::from_secs(72),
+                tool_calls: None,
+                quiet: false,
+            },
+        ];
+        let mut roster_frame = frame(&composer, None);
+        roster_frame.width = 90;
+        roster_frame.hints.running_agents = 1;
+        roster_frame.hints.running_shells = 1;
+        roster_frame.live_tasks = &live;
+        let rows = plain(&roster_frame);
+        assert!(rows.iter().any(|row| row.contains("● main") && row.contains("idle · waiting on background")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("○ Explore") && row.contains("5m 9s · 14 tools")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("$ shell") && row.contains("cargo test -p zo-ide") && row.contains("1m 12s · running")), "{rows:#?}");
 
         let mut status = Status::working(Duration::from_secs(3));
         let mut running_empty = frame(&composer, Some(&status));
