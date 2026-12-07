@@ -23161,6 +23161,8 @@ let tourSpent = false;
  * checks add layout work without making the pointer visibly steadier. */
 const TOUR_REMEASURE_MS = 500;
 let tourWatch = [];
+let tourAsking = false;
+let pendingTourId = null;
 
 function tourCopy(id, at) {
   const said = {
@@ -23310,6 +23312,8 @@ function paintTour() {
 /* 자리를 다시 재게 하는 것들. 스크롤과 리사이즈는 앵커를 움직이고, 화면이
  * 접히거나 펴지는 것은 앵커를 없애거나 되살린다. */
 function watchTour() {
+  for (const drop of tourWatch) drop();
+  tourWatch = [];
   const again = () => paintTour();
   window.addEventListener("resize", again);
   window.addEventListener("scroll", again, true);
@@ -23345,6 +23349,21 @@ function closeTour() {
   el("tour-ring").hidden = true;
 }
 
+/* 이 투어가 가리킬 화면이 실제로 맨 앞에 열려 있고 앵커가 보이는가. */
+function tourSurfaceReady(id) {
+  if (anySurfaceCovers()) return false;
+  const spaceView = el("space-view");
+  if (spaceView && !spaceView.hidden) return false;
+  const autoView = el("auto-view");
+  if (id === "automations") {
+    if (!autoView || autoView.hidden) return false;
+  } else {
+    if (autoView && !autoView.hidden) return false;
+  }
+  const steps = TOURS[id];
+  return Boolean(steps && tourTargetOf(steps[0]) !== null);
+}
+
 /* 이 화면이 그 투어의 자리가 됐다 — 띄울까?
  *
  * 판정은 백엔드가 한다. 창은 자기가 아는 사실만 실어 보내고 그 답을 따른다;
@@ -23353,21 +23372,53 @@ function askForTour(id) {
   if (isPopout) return Promise.resolve();
   const steps = TOURS[id];
   if (!steps) return Promise.resolve();
-  return invoke("tour_decision", {
-    ask: {
-      id,
-      here: true,
-      ready: projectsRead,
-      modalOpen: anySurfaceCovers(),
-      activeTour: activeTour !== null,
-      spentThisSession: tourSpent,
-      hasTarget: tourTargetOf(steps[0]) !== null,
-    },
-  })
+  if (tourAsking) {
+    pendingTourId = id;
+    return Promise.resolve();
+  }
+  tourAsking = true;
+  let decided;
+  try {
+    decided = invoke("tour_decision", {
+      ask: {
+        id,
+        here: true,
+        ready: projectsRead,
+        modalOpen: anySurfaceCovers(),
+        activeTour: activeTour !== null,
+        spentThisSession: tourSpent,
+        hasTarget: tourSurfaceReady(id),
+      },
+    });
+  } catch {
+    tourAsking = false;
+    const next = pendingTourId;
+    pendingTourId = null;
+    if (next && next !== id && activeTour === null && !tourSpent) {
+      return askForTour(next);
+    }
+    return Promise.resolve();
+  }
+  return Promise.resolve(decided)
     .then((why) => {
-      if (why === null || why === undefined) startTour(id);
+      if (
+        (why === null || why === undefined)
+        && activeTour === null
+        && !tourSpent
+        && tourSurfaceReady(id)
+      ) {
+        startTour(id);
+      }
     })
-    .catch(() => {});
+    .catch(() => {})
+    .finally(() => {
+      tourAsking = false;
+      const next = pendingTourId;
+      pendingTourId = null;
+      if (next && next !== id && activeTour === null && !tourSpent) {
+        void askForTour(next);
+      }
+    });
 }
 
 el("tour-x").addEventListener("click", () => closeTour());

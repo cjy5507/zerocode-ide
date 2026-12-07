@@ -492,14 +492,38 @@ pub fn wait(receiver: &mpsc::Receiver<Reply>, timeout: Duration) -> Decision {
 /// when the card had a line for one.
 #[must_use]
 pub fn wait_handed(receiver: &mpsc::Receiver<Reply>, timeout: Duration) -> Handed {
-    match receiver.recv_timeout(timeout) {
-        Ok(Reply::Said(true)) => Handed::said(Decision::Allowed),
-        Ok(Reply::Said(false)) => Handed::said(Decision::Refused),
-        Ok(Reply::Code(code)) => Handed {
-            decision: Decision::Allowed,
-            code: Some(code),
-        },
-        Err(_) => Handed::said(Decision::TimedOut),
+    const POLL: Duration = Duration::from_millis(50);
+    let effective =
+        crate::computer_use::remaining_request_duration().map_or(timeout, |left| timeout.min(left));
+    let deadline = std::time::Instant::now() + effective;
+    loop {
+        if crate::computer_use::caller_disconnected() || crate::computer_use::request_expired() {
+            return Handed::said(Decision::TimedOut);
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return match receiver.try_recv() {
+                Ok(Reply::Said(true)) => Handed::said(Decision::Allowed),
+                Ok(Reply::Said(false)) => Handed::said(Decision::Refused),
+                Ok(Reply::Code(code)) => Handed {
+                    decision: Decision::Allowed,
+                    code: Some(code),
+                },
+                Err(_) => Handed::said(Decision::TimedOut),
+            };
+        }
+        match receiver.recv_timeout(left.min(POLL)) {
+            Ok(Reply::Said(true)) => return Handed::said(Decision::Allowed),
+            Ok(Reply::Said(false)) => return Handed::said(Decision::Refused),
+            Ok(Reply::Code(code)) => {
+                return Handed {
+                    decision: Decision::Allowed,
+                    code: Some(code),
+                };
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Handed::said(Decision::TimedOut),
+        }
     }
 }
 
@@ -518,12 +542,19 @@ pub fn close(id: &str) {
 /// is a refusal — a press is never let through on silence.
 #[must_use]
 pub fn ask(kind: ConfirmKind, label: &str, verb: &str) -> Decision {
+    if crate::computer_use::caller_disconnected() || crate::computer_use::request_expired() {
+        return Decision::TimedOut;
+    }
+    let timeout_ms = crate::computer_use::remaining_request_ms()
+        .map_or(COMPUTER_CONFIRM_TIMEOUT_MS, |left| {
+            COMPUTER_CONFIRM_TIMEOUT_MS.min(left)
+        });
     let ask = Ask {
         id: next_id(),
         kind,
         label: label.to_string(),
         verb: verb.to_string(),
-        timeout_ms: COMPUTER_CONFIRM_TIMEOUT_MS,
+        timeout_ms,
     };
     ASKER.get().map_or(Decision::Refused, |asker| asker(&ask))
 }

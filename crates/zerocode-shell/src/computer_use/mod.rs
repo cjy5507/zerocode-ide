@@ -113,7 +113,7 @@ static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static CLIENT: OnceLock<Mutex<Option<Arc<platform::Session>>>> = OnceLock::new();
 static SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-fn session_epoch() -> u64 {
+pub(super) fn session_epoch() -> u64 {
     SESSION_EPOCH.load(Ordering::Acquire)
 }
 
@@ -307,7 +307,7 @@ fn listed_windows(app: &str) -> Result<Value, ComputerUseError> {
 
 /// Whether a helper method changes something, so that its answer must say
 /// whether it landed.
-fn acts_on_something(method: &str) -> bool {
+pub(super) fn acts_on_something(method: &str) -> bool {
     use zerocode_core::computer_use::ComputerMethod;
     ComputerMethod::ALL
         .iter()
@@ -405,6 +405,240 @@ pub fn session_stands() -> bool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_some()
+}
+
+/// Opaque handle to a specific standing session instance so a permission
+/// settlement only shuts down the exact session generation it inspected.
+#[cfg(target_os = "macos")]
+pub(super) struct StandingSessionToken(Arc<platform::Session>);
+
+#[cfg(target_os = "macos")]
+pub(super) type GrantedAtStart = Vec<(
+    zerocode_core::computer_use::ComputerPermissionId,
+    zerocode_core::computer_use::ComputerPermissionStatus,
+)>;
+
+/// Snapshot the standing helper instance and the grants it reported at startup
+/// handshake, or `None` if no session stands.
+#[cfg(target_os = "macos")]
+pub(super) fn standing_session_snapshot() -> Option<(StandingSessionToken, Option<GrantedAtStart>)>
+{
+    held_client()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|session| {
+            (
+                StandingSessionToken(Arc::clone(session)),
+                session.granted_at_start().map(ToOwned::to_owned),
+            )
+        })
+}
+
+/// Shut down the standing session only if it is still the exact instance
+/// captured by `token`, avoiding killing a newer replacement helper.
+#[cfg(target_os = "macos")]
+pub(super) fn shutdown_session(token: StandingSessionToken) {
+    if let Some(client) = CLIENT.get() {
+        let mut held = client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = held
+            .as_ref()
+            .filter(|current| Arc::ptr_eq(current, &token.0))
+        {
+            session.dismiss();
+            discard_session(&mut held);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct CapturedRequestScope {
+    deadline_at: std::time::Instant,
+    caller_alive: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+thread_local! {
+    static REQUEST_SCOPE: std::cell::RefCell<Option<CapturedRequestScope>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+tokio::task_local! {
+    /// Request scope carried strictly across async one-time code entry
+    /// (`LiveTyper::browser` and `LiveTyper::emulator`), so normal browser and
+    /// emulator calls never observe it.
+    static CODE_ENTRY_SCOPE: CapturedRequestScope;
+}
+
+impl CapturedRequestScope {
+    #[must_use]
+    pub(crate) fn is_ended(&self) -> bool {
+        !(self.caller_alive)()
+            || self
+                .deadline_at
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+    }
+}
+
+pub(crate) const ENDED_BEFORE_INPUT_REASON: &str =
+    "request deadline elapsed or caller disconnected before sending input; nothing was sent";
+
+#[must_use]
+pub(crate) fn ended_before_input() -> ComputerUseError {
+    ComputerUseError::new(
+        zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT,
+        ENDED_BEFORE_INPUT_REASON,
+    )
+    .with_delivery(Some(zerocode_core::computer_use_protocol::NOT_DELIVERED))
+}
+
+pub(crate) async fn with_code_entry_scope<T>(
+    scope: Option<CapturedRequestScope>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    match scope {
+        Some(scope) => CODE_ENTRY_SCOPE.scope(scope, future).await,
+        None => future.await,
+    }
+}
+
+#[must_use]
+pub(crate) fn current_code_entry_scope() -> Option<CapturedRequestScope> {
+    CODE_ENTRY_SCOPE.try_with(Clone::clone).ok()
+}
+
+#[must_use]
+pub(crate) fn code_entry_ended() -> bool {
+    CODE_ENTRY_SCOPE
+        .try_with(CapturedRequestScope::is_ended)
+        .unwrap_or(false)
+}
+
+#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[derive(Clone)]
+pub(crate) struct CodeEntrySend {
+    scope: Option<CapturedRequestScope>,
+    state: Arc<std::sync::atomic::AtomicU8>,
+}
+
+#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+impl CodeEntrySend {
+    const WAITING: u8 = 0;
+    const STARTED: u8 = 1;
+    const CANCELLED: u8 = 2;
+
+    #[must_use]
+    pub(crate) fn current() -> Self {
+        Self::with(current_code_entry_scope())
+    }
+
+    #[must_use]
+    pub(crate) fn with(scope: Option<CapturedRequestScope>) -> Self {
+        Self {
+            scope,
+            state: Arc::new(std::sync::atomic::AtomicU8::new(Self::WAITING)),
+        }
+    }
+
+    pub(crate) fn start(&self) -> Result<(), String> {
+        let Some(scope) = self.scope.as_ref() else {
+            return Ok(());
+        };
+        if scope.is_ended()
+            || self
+                .state
+                .compare_exchange(
+                    Self::WAITING,
+                    Self::STARTED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+        {
+            return Err(ENDED_BEFORE_INPUT_REASON.to_string());
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub(crate) fn cancel(&self) -> bool {
+        self.scope.is_some()
+            && self
+                .state
+                .compare_exchange(
+                    Self::WAITING,
+                    Self::CANCELLED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+    }
+}
+
+pub(crate) struct RequestScopeGuard(Option<CapturedRequestScope>);
+
+impl Drop for RequestScopeGuard {
+    fn drop(&mut self) {
+        REQUEST_SCOPE.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
+}
+
+pub(crate) fn enter_request_scope(
+    received_at: std::time::Instant,
+    deadline_ms: u64,
+    caller_alive: impl Fn() -> bool + Send + Sync + 'static,
+) -> RequestScopeGuard {
+    let deadline_at = received_at
+        .checked_add(std::time::Duration::from_millis(deadline_ms))
+        .unwrap_or(received_at);
+    let next = CapturedRequestScope {
+        deadline_at,
+        caller_alive: Arc::new(caller_alive),
+    };
+    let prev = REQUEST_SCOPE.with(|slot| slot.borrow_mut().replace(next));
+    RequestScopeGuard(prev)
+}
+
+#[must_use]
+pub(crate) fn capture_request_scope() -> Option<CapturedRequestScope> {
+    REQUEST_SCOPE.with(|slot| slot.borrow().clone())
+}
+
+pub(crate) fn enter_captured_request_scope(scope: &CapturedRequestScope) -> RequestScopeGuard {
+    let prev = REQUEST_SCOPE.with(|slot| slot.borrow_mut().replace(scope.clone()));
+    RequestScopeGuard(prev)
+}
+
+#[must_use]
+pub(crate) fn caller_disconnected() -> bool {
+    REQUEST_SCOPE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|scope| !(scope.caller_alive)())
+    })
+}
+
+#[must_use]
+pub(crate) fn remaining_request_duration() -> Option<std::time::Duration> {
+    REQUEST_SCOPE.with(|slot| {
+        slot.borrow().as_ref().map(|scope| {
+            scope
+                .deadline_at
+                .saturating_duration_since(std::time::Instant::now())
+        })
+    })
+}
+
+#[must_use]
+pub(crate) fn remaining_request_ms() -> Option<u64> {
+    remaining_request_duration().map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[must_use]
+pub(crate) fn request_expired() -> bool {
+    remaining_request_duration().is_some_and(|d| d.is_zero())
 }
 
 /// Whether a provider session stands, never waiting behind a request in

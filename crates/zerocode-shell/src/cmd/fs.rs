@@ -1126,12 +1126,6 @@ pub(crate) fn resume_vault_session(
 }
 
 #[tauri::command]
-pub(crate) fn orchestration_runtime_state() -> Result<std::sync::Arc<serde_json::Value>, String> {
-    let _crumb = crate::crumbs::Command::enter("orchestration_runtime_state");
-    orchestration::runtime_report()
-}
-
-#[tauri::command]
 pub(crate) async fn computer_use_permission_status()
 -> Result<zerocode_core::computer_use::ComputerPermissionReport, String> {
     tauri::async_runtime::spawn_blocking(computer_use::permission_status)

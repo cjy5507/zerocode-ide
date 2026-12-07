@@ -58,8 +58,10 @@ pub(crate) const OBSERVE_REPAINTED_PIXEL_DELTA: u8 = 0;
 /// change can be placed there; how many acts the window had answered when it
 /// was taken; and the last look before an act no diff has answered yet —
 /// what the diff after that act counts from, whatever was looked at between.
+#[derive(Clone)]
 struct LastFrame {
-    png: Vec<u8>,
+    seq: u64,
+    png: std::sync::Arc<Vec<u8>>,
     frame: ShotFrame,
     acts: u64,
     before_act: Option<Box<LastFrame>>,
@@ -129,7 +131,102 @@ impl<T> Kept<T> {
     }
 }
 
-static LAST: Mutex<Kept<LastFrame>> = Mutex::new(Kept::new(OBSERVE_FRAMES_MAX));
+const OBSERVE_SEQ_MAX: usize = 256;
+
+enum CommitOutcome {
+    Committed,
+    Stale,
+    BaselineMoved { latest: Option<LastFrame> },
+}
+
+struct FrameLedger {
+    frames: Kept<LastFrame>,
+    seqs: Kept<u64>,
+}
+
+impl FrameLedger {
+    const fn new() -> Self {
+        Self {
+            frames: Kept::new(OBSERVE_FRAMES_MAX),
+            seqs: Kept::new(OBSERVE_SEQ_MAX),
+        }
+    }
+
+    fn peek_before(&self, key: &str, seq: u64) -> Option<LastFrame> {
+        self.frames.get(key).filter(|held| held.seq < seq).cloned()
+    }
+
+    fn commit(
+        &mut self,
+        key: String,
+        seq: u64,
+        png: std::sync::Arc<Vec<u8>>,
+        frame: ShotFrame,
+        acts: u64,
+        clear_before_act: bool,
+    ) -> bool {
+        matches!(
+            self.commit_checked(key, seq, png, frame, acts, clear_before_act, None),
+            CommitOutcome::Committed
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_checked(
+        &mut self,
+        key: String,
+        seq: u64,
+        png: std::sync::Arc<Vec<u8>>,
+        frame: ShotFrame,
+        acts: u64,
+        clear_before_act: bool,
+        expected_baseline_seq: Option<Option<u64>>,
+    ) -> CommitOutcome {
+        if self.seqs.get(&key).is_some_and(|&current| current >= seq) {
+            return CommitOutcome::Stale;
+        }
+        let previous = self.frames.get(&key).cloned();
+        let baseline_moved = expected_baseline_seq
+            .is_some_and(|expected| previous.as_ref().map(|f| f.seq) != expected);
+        let before_act = if clear_before_act {
+            None
+        } else {
+            previous.clone().and_then(|held| held.before(acts))
+        };
+        self.seqs.keep(key.clone(), seq);
+        self.frames.keep(
+            key,
+            LastFrame {
+                seq,
+                png,
+                frame,
+                acts,
+                before_act,
+            },
+        );
+        if baseline_moved {
+            CommitOutcome::BaselineMoved { latest: previous }
+        } else {
+            CommitOutcome::Committed
+        }
+    }
+
+    fn invalidate_if_not_older(&mut self, key: &str, seq: u64) -> bool {
+        if self.seqs.get(key).is_some_and(|&current| current >= seq) {
+            return false;
+        }
+        self.seqs.keep(key.to_owned(), seq);
+        self.frames.take(key);
+        true
+    }
+}
+
+static LAST: Mutex<FrameLedger> = Mutex::new(FrameLedger::new());
+static NEXT_LAST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_seq() -> u64 {
+    NEXT_LAST_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 /// How a pane's newest look saw the screen, as the work screen panel tells it
 /// (t-59372).
@@ -171,6 +268,7 @@ struct OwnedLook {
 /// numbered in the order they were taken.
 struct Owned {
     looks: Vec<OwnedLook>,
+    latest_source_seq: Kept<u64>,
     seq: u64,
 }
 
@@ -180,6 +278,7 @@ const OWNED_PANES_MAX: usize = 64;
 
 static OWNED: Mutex<Owned> = Mutex::new(Owned {
     looks: Vec::new(),
+    latest_source_seq: Kept::new(OBSERVE_SEQ_MAX),
     seq: 0,
 });
 
@@ -220,7 +319,7 @@ pub(crate) fn owned_look(pane: &str, scope: &str) -> Option<Value> {
 /// pane's newest, so it is never shown as that. The window is told it went
 /// (t-62872), under its assignment and by a newer number the door has no
 /// look for, so a panel still showing it asks, gets nothing and lets it go.
-fn own(seen: impl FnOnce() -> Seen) {
+fn own(source_seq: u64, seen: impl FnOnce() -> Seen) {
     let Some(pane) = crate::run_evidence::actor_pane() else {
         return;
     };
@@ -241,11 +340,20 @@ fn own(seen: impl FnOnce() -> Seen) {
         }
         return;
     };
-    let seen = seen();
+    let owned_key = format!("{pane}\0{scope}");
     let seq = {
         let mut owned = OWNED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if owned
+            .latest_source_seq
+            .get(&owned_key)
+            .is_some_and(|&latest| source_seq <= latest)
+        {
+            return;
+        }
+        let seen = seen();
+        owned.latest_source_seq.keep(owned_key, source_seq);
         owned.seq += 1;
         let seq = owned.seq;
         owned.looks.retain(|look| look.pane != pane);
@@ -342,24 +450,68 @@ fn resolved_key(params: &Map<String, Value>, frame: &Value) -> Option<String> {
     Some(viewers(params, format!("app:{who}/window:id:{window}")))
 }
 
+#[cfg(test)]
 fn take_last(key: &str) -> Option<LastFrame> {
     LAST.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .frames
         .take(key)
+}
+
+fn peek_last_before(key: &str, seq: u64) -> Option<LastFrame> {
+    LAST.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .peek_before(key, seq)
 }
 
 /// How many acts the window had answered when `key`'s last look was taken.
 fn held_acts(key: &str) -> Option<u64> {
     LAST.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .frames
         .get(key)
         .map(|held| held.acts)
 }
 
-fn keep(key: String, frame: LastFrame) {
+fn commit_last_checked(
+    key: String,
+    seq: u64,
+    png: std::sync::Arc<Vec<u8>>,
+    frame: ShotFrame,
+    acts: u64,
+    clear_before_act: bool,
+    expected_baseline_seq: Option<Option<u64>>,
+) -> CommitOutcome {
     LAST.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .keep(key, frame);
+        .commit_checked(
+            key,
+            seq,
+            png,
+            frame,
+            acts,
+            clear_before_act,
+            expected_baseline_seq,
+        )
+}
+
+fn commit_last(
+    key: String,
+    seq: u64,
+    png: std::sync::Arc<Vec<u8>>,
+    frame: ShotFrame,
+    acts: u64,
+    clear_before_act: bool,
+) -> bool {
+    LAST.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .commit(key, seq, png, frame, acts, clear_before_act)
+}
+
+fn invalidate_last_if_not_older(key: &str, seq: u64) -> bool {
+    LAST.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .invalidate_if_not_older(key, seq)
 }
 
 /// How many acts the window has answered, and when the last one was — what
@@ -468,23 +620,33 @@ fn changes_where_repainted(
 /// diff after an act still counts from the last look before it. A
 /// full-resolution shot is not the picture `observe` takes there, so it is
 /// not the one to diff.
-pub fn remember(params: &Map<String, Value>, answer: &Value, png: Vec<u8>) {
-    own(|| Seen::picture(&png));
+/// Keep a `screenshot` command's frame as the baseline for a following
+/// `observe --diff` on the same place, using a sequence minted before capture.
+pub fn remember_at(seq: u64, params: &Map<String, Value>, answer: &Value, png: Vec<u8>) {
     if params.contains_key("app") || params.get("fullRes").and_then(Value::as_bool) == Some(true) {
+        own(seq, || Seen::picture(&png));
         return;
     }
     let key = frame_key(params);
     let (acts, _) = last_act();
-    let before_act = take_last(&key).and_then(|held| held.before(acts));
-    keep(
+    let png = std::sync::Arc::new(png);
+    if commit_last(
         key,
-        LastFrame {
-            png,
-            frame: placement(answer),
-            acts,
-            before_act,
-        },
-    );
+        seq,
+        std::sync::Arc::clone(&png),
+        placement(answer),
+        acts,
+        false,
+    ) {
+        own(seq, || Seen::picture(&png));
+    }
+}
+
+/// Keep a `screenshot` command's frame as the baseline for a following
+/// `observe --diff` on the same place.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn remember(params: &Map<String, Value>, answer: &Value, png: Vec<u8>) {
+    remember_at(next_seq(), params, answer, png);
 }
 
 thread_local! {
@@ -644,6 +806,7 @@ fn structured_look(
     mut ask: Map<String, Value>,
     call: &mut dyn FnMut(&str, Value) -> Result<Value, ComputerUseError>,
     epoch: u64,
+    seq: u64,
 ) -> Result<Option<Value>, ComputerUseError> {
     let began = std::time::Instant::now();
     ask.insert("noScreenshot".into(), true.into());
@@ -651,7 +814,7 @@ fn structured_look(
         ask.insert(ELEMENT_FRAMES_KEY.into(), true.into());
     }
     let frame = call("getAppState", Value::Object(ask))?;
-    tree_look(params, &frame, epoch, began, "app-structured")
+    tree_look(params, &frame, epoch, seq, began, "app-structured")
 }
 
 /// An app's look answered from its tree alone — asked so, or read without a
@@ -661,6 +824,7 @@ fn tree_look(
     params: &Map<String, Value>,
     frame: &Value,
     epoch: u64,
+    seq: u64,
     began: std::time::Instant,
     road: &str,
 ) -> Result<Option<Value>, ComputerUseError> {
@@ -679,7 +843,7 @@ fn tree_look(
         }
         None
     };
-    take_last(&key);
+    let invalidated = invalidate_last_if_not_older(&key, seq);
     note_line(&serde_json::json!({
         "n": LOOKS.fetch_add(1, Ordering::Relaxed) + 1,
         "atEpochMs": crate::now_epoch_ms(),
@@ -688,7 +852,9 @@ fn tree_look(
         "diff": false,
         "imageBytes": 0,
     }));
-    own(|| Seen::Tree);
+    if invalidated {
+        own(seq, || Seen::Tree);
+    }
     Ok(Some(serde_json::json!({
         "app": frame.pointer("/snapshot/app"),
         "screenshot": null,
@@ -713,6 +879,7 @@ fn pictureless_look(
     params: &Map<String, Value>,
     frame: &Value,
     epoch: u64,
+    seq: u64,
     began: std::time::Instant,
 ) -> Result<Value, ComputerUseError> {
     const ROAD: &str = "app-tree-only";
@@ -720,13 +887,13 @@ fn pictureless_look(
         .get("screenshotStatus")
         .cloned()
         .unwrap_or(Value::Null);
-    let mut answer = if let Some(answer) = tree_look(params, frame, epoch, began, ROAD)? {
+    let mut answer = if let Some(answer) = tree_look(params, frame, epoch, seq, began, ROAD)? {
         answer
     } else {
         // Marks were asked, and neither the tree nor a picture gives any.
         let mut unmarked = params.clone();
         unmarked.remove("marks");
-        let mut answer = tree_look(&unmarked, frame, epoch, began, ROAD)?.unwrap_or_default();
+        let mut answer = tree_look(&unmarked, frame, epoch, seq, began, ROAD)?.unwrap_or_default();
         answer["marks"] = serde_json::json!({ "unavailable": why.clone() });
         answer
     };
@@ -749,6 +916,7 @@ fn look(
     wait: Option<&mut dyn FnMut(std::time::Duration)>,
 ) -> Result<Value, ComputerUseError> {
     let began = std::time::Instant::now();
+    let seq = next_seq();
     // The stop the look began under, read before the helper is asked
     // anything: its marks are pressed only while no stop came after it.
     let epoch = super::guard::stop_generation();
@@ -774,7 +942,7 @@ fn look(
         && !diffing
         && params.get("ocr") != Some(&Value::Bool(true))
         && params.get("settle") != Some(&Value::Bool(true))
-        && let Some(answer) = structured_look(params, ask.clone(), call, epoch)?
+        && let Some(answer) = structured_look(params, ask.clone(), call, epoch, seq)?
     {
         return Ok(answer);
     }
@@ -843,7 +1011,7 @@ fn look(
         && frame.get("snapshot").is_some()
         && super::screenshot_png(&frame).is_none()
     {
-        return pictureless_look(params, &frame, epoch, began);
+        return pictureless_look(params, &frame, epoch, seq, began);
     }
     let png = super::screenshot_png(&frame).ok_or_else(|| {
         ComputerUseError::new(
@@ -878,14 +1046,22 @@ fn look(
     } else {
         key
     };
-    // Taken out once the picture and its text are had: a look the helper
-    // refused leaves the place's last look where it was.
-    let held = take_last(&key);
+    // Cloned non-destructively once the picture and its text are had: another
+    // overlapping look still sees the baseline, and an older look finishing
+    // late cannot overwrite a newer committed frame or read a future baseline.
+    let held = peek_last_before(&key, seq);
+    #[cfg(test)]
+    AFTER_BASELINE_READ.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+    let expected_baseline_seq = diffing.then(|| held.as_ref().map(|h| h.seq));
     let frame_seq = (road == Road::Eye)
         .then(|| frame.get(SEQ_KEY).and_then(Value::as_u64))
         .flatten();
     let mut by = None;
-    let (changed, share) = if diffing {
+    let (mut changed, mut share) = if diffing {
         // A diff is only honest against a look at the same place: a frame of
         // another window or another scale is not "what changed".
         let baseline = held
@@ -938,21 +1114,54 @@ fn look(
     // The diff's baseline is always the clean frame, never the marked one; a
     // look that answers no diff keeps the last look before an act for the
     // diff after it, and a diff answers that act.
-    let before_act = if diffing {
-        None
-    } else {
-        held.and_then(|held| held.before(acts))
-    };
-    own(|| Seen::picture(&png));
-    keep(
+    let png = std::sync::Arc::new(png);
+    match commit_last_checked(
         key.clone(),
-        LastFrame {
-            png,
-            frame: placed,
-            acts,
-            before_act,
-        },
-    );
+        seq,
+        std::sync::Arc::clone(&png),
+        placed,
+        acts,
+        diffing,
+        expected_baseline_seq,
+    ) {
+        CommitOutcome::Committed => {
+            own(seq, || Seen::picture(&png));
+        }
+        CommitOutcome::BaselineMoved { latest } => {
+            own(seq, || Seen::picture(&png));
+            if diffing {
+                let fresh = latest
+                    .as_ref()
+                    .map(LastFrame::baseline)
+                    .filter(|held| held.frame == placed);
+                match clean.as_ref().and_then(|after| {
+                    let before = decode_png(&fresh?.png)?;
+                    Some(answered_diff(
+                        &diff(&before, after, OBSERVE_DIFF_PIXEL_DELTA),
+                        placed,
+                    ))
+                }) {
+                    Some((regions, new_share)) => {
+                        changed = Value::Array(regions);
+                        share = Some(new_share);
+                    }
+                    None => {
+                        changed = Value::Null;
+                        share = None;
+                    }
+                }
+            }
+        }
+        CommitOutcome::Stale => {
+            // A newer observation already superseded this look; do not publish
+            // its stale preview or report a diff for an act this look did not
+            // consume in LAST.
+            if diffing {
+                changed = Value::Null;
+                share = None;
+            }
+        }
+    }
     let mut answer = serde_json::json!({
         "screenshot": frame.get("screenshot").cloned().unwrap_or(Value::Null),
         "origin": { "x": placed.origin().0, "y": placed.origin().1 },
@@ -1046,6 +1255,12 @@ mod structured_tests;
 
 #[cfg(test)]
 mod owned_tests;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_BASELINE_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
 
 #[cfg(test)]
 mod tests {
@@ -1184,16 +1399,17 @@ mod tests {
     fn frames_are_kept_per_key_and_the_oldest_key_leaves_first() {
         let mut frames = Kept::new(OBSERVE_FRAMES_MAX);
         let held = |tag: u8| LastFrame {
-            png: vec![tag],
+            seq: u64::from(tag),
+            png: std::sync::Arc::new(vec![tag]),
             frame: ShotFrame::new((0.0, 0.0), 1.0).unwrap(),
             acts: 0,
             before_act: None,
         };
         frames.keep("a".into(), held(1));
         frames.keep("b".into(), held(2));
-        assert_eq!(frames.take("a").map(|f| f.png), Some(vec![1]));
+        assert_eq!(frames.take("a").map(|f| (*f.png).clone()), Some(vec![1]));
         assert!(frames.take("a").is_none(), "taking consumes the frame");
-        assert_eq!(frames.take("b").map(|f| f.png), Some(vec![2]));
+        assert_eq!(frames.take("b").map(|f| (*f.png).clone()), Some(vec![2]));
         for tag in 0..=OBSERVE_FRAMES_MAX {
             frames.keep(format!("k{tag}"), held(u8::try_from(tag).unwrap()));
         }
@@ -1205,7 +1421,7 @@ mod tests {
         frames.keep("same".into(), held(7));
         frames.keep("same".into(), held(8));
         assert_eq!(
-            frames.take("same").map(|f| f.png),
+            frames.take("same").map(|f| (*f.png).clone()),
             Some(vec![8]),
             "a key keeps only its latest frame"
         );
@@ -1922,6 +2138,208 @@ mod tests {
         }
         eprintln!("t-15517 scenes: {counted:?}, wrong {}", wrong.len());
         assert!(wrong.is_empty(), "{} wrong words: {wrong:#?}", wrong.len());
+    }
+
+    #[test]
+    fn in_flight_look_keeps_baseline_and_stale_diff_does_not_duplicate_act_report() {
+        let viewer = "t-161253-overlap-r2";
+        let params = diff_look(viewer);
+        let key = frame_key(&params);
+        let baseline_png = png(8, 8, |_, _| [10, 10, 10, 255]);
+        let changed_png = png(8, 8, |_, _| [240, 240, 240, 255]);
+        let memory = super::super::eye::Memory::new();
+
+        // 1) Seed baseline before an act.
+        let mut seed_call = |method: &str, _: Value| -> Result<Value, ComputerUseError> {
+            match method {
+                "eyeFrame" => Ok(answered(&baseline_png, (8, 8), (0.0, 0.0), 1.0)),
+                other => Err(ComputerUseError::new(
+                    error_code::UNSUPPORTED_CAPABILITY,
+                    format!("unexpected: {other}"),
+                )),
+            }
+        };
+        observe_with(&params, &memory, &mut seed_call, &mut |_| {}).unwrap();
+        assert!(held_acts(&key).is_some(), "baseline seeded");
+
+        // 2) Record an act, then run a diff look whose post-baseline hook
+        // injects a newer non-diff look (preserving before_act in LAST).
+        super::super::guard::note_action("click", crate::now_epoch_ms());
+
+        let hook_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let baseline_still_present = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_ran_clone = std::sync::Arc::clone(&hook_ran);
+        let baseline_clone = std::sync::Arc::clone(&baseline_still_present);
+        let key_clone = key.clone();
+        let newer_png = changed_png.clone();
+        AFTER_BASELINE_READ.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                hook_ran_clone.store(true, Ordering::SeqCst);
+                baseline_clone.store(held_acts(&key_clone).is_some(), Ordering::SeqCst);
+                let mut shot = Map::new();
+                shot.insert("viewer".into(), viewer.into());
+                let shot_answer = answered(&newer_png, (8, 8), (0.0, 0.0), 1.0);
+                remember(&shot, &shot_answer, newer_png.clone());
+            }));
+        });
+
+        let mut overlapping_call = |method: &str, _: Value| -> Result<Value, ComputerUseError> {
+            match method {
+                "eyeFrame" => Ok(answered(&changed_png, (8, 8), (0.0, 0.0), 1.0)),
+                other => Err(ComputerUseError::new(
+                    error_code::UNSUPPORTED_CAPABILITY,
+                    format!("unexpected: {other}"),
+                )),
+            }
+        };
+        let stale_answer = observe_with(&params, &memory, &mut overlapping_call, &mut |_| {});
+        AFTER_BASELINE_READ.with(|slot| *slot.borrow_mut() = None);
+        let stale_answer = stale_answer.unwrap();
+
+        assert!(
+            hook_ran.load(Ordering::SeqCst),
+            "post-baseline hook must run between peek_last_before and commit"
+        );
+        assert!(
+            baseline_still_present.load(Ordering::SeqCst),
+            "reading baseline must be non-destructive while look is in flight"
+        );
+        assert!(
+            stale_answer["changed"].is_null(),
+            "stale diff whose commit was superseded must return changed: null instead of duplicating the act diff"
+        );
+
+        // 3) The next diff look consumes the preserved pre-act baseline ONCE.
+        let mut next_call = |method: &str, _: Value| -> Result<Value, ComputerUseError> {
+            match method {
+                "eyeFrame" | "screenshotDesktop" => {
+                    Ok(answered(&changed_png, (8, 8), (0.0, 0.0), 1.0))
+                }
+                other => Err(ComputerUseError::new(
+                    error_code::UNSUPPORTED_CAPABILITY,
+                    format!("unexpected: {other}"),
+                )),
+            }
+        };
+        let next_answer = observe_with(&params, &memory, &mut next_call, &mut |_| {}).unwrap();
+        assert!(
+            next_answer["changed"]
+                .as_array()
+                .is_some_and(|regions| !regions.is_empty()),
+            "the subsequent diff look must report the act's change once"
+        );
+    }
+
+    #[test]
+    fn owned_look_rejects_older_source_seq_panel_updates() {
+        let pane = "pane-t-161253-seq";
+        let scope = "scope-t-161253-seq";
+        let _acting = crate::run_evidence::acting_for(crate::run_evidence::Actor {
+            pane: Some(pane.into()),
+            task: None,
+            scope: Some(scope.into()),
+        });
+        let older_png = png(4, 4, |_, _| [10, 10, 10, 255]);
+        let newer_png = png(4, 4, |_, _| [220, 220, 220, 255]);
+        let older_seq = next_seq();
+        let newer_seq = next_seq();
+
+        own(newer_seq, || Seen::picture(&newer_png));
+        let first_panel = owned_look(pane, scope).expect("newer panel published");
+
+        // Older look finishing late must NOT overwrite the newer panel preview.
+        own(older_seq, || Seen::picture(&older_png));
+        let after_stale = owned_look(pane, scope).expect("panel still present");
+        assert_eq!(
+            after_stale["seq"], first_panel["seq"],
+            "stale source_seq must not bump or overwrite OwnedLook"
+        );
+        assert_eq!(
+            after_stale["png"], first_panel["png"],
+            "stale source_seq must not replace newer panel image"
+        );
+    }
+
+    #[test]
+    fn frame_ledger_rejects_stale_commits_across_eviction_and_tree_invalidation() {
+        let mut ledger = FrameLedger::new();
+        let unit = ShotFrame::new((0.0, 0.0), 1.0).unwrap();
+
+        // Commit seq 20 for key "k", then reject stale seq 10 and equal seq 20.
+        assert!(ledger.commit("k".into(), 20, std::sync::Arc::new(vec![2]), unit, 0, false));
+        assert!(
+            !ledger.commit("k".into(), 10, std::sync::Arc::new(vec![1]), unit, 0, false),
+            "stale seq must not overwrite newer seq"
+        );
+        assert!(
+            !ledger.commit("k".into(), 20, std::sync::Arc::new(vec![9]), unit, 0, false),
+            "equal seq must not overwrite existing commit"
+        );
+        assert!(
+            ledger.peek_before("k", 15).is_none(),
+            "older observation must never read a future baseline"
+        );
+        assert_eq!(
+            ledger.peek_before("k", 25).map(|f| f.seq),
+            Some(20),
+            "newer observation reads prior baseline non-destructively"
+        );
+
+        // Evict "k" from the 8-entry frame cache with 8 other keys; LAST_SEQ
+        // (cap 256) still remembers seq 20 and rejects a late seq 15 commit.
+        for i in 0..OBSERVE_FRAMES_MAX {
+            assert!(ledger.commit(
+                format!("other-{i}"),
+                30 + i as u64,
+                std::sync::Arc::new(vec![i as u8]),
+                unit,
+                0,
+                false
+            ));
+        }
+        assert!(ledger.frames.get("k").is_none(), "k evicted from frame LRU");
+        assert!(
+            !ledger.commit("k".into(), 15, std::sync::Arc::new(vec![5]), unit, 0, false),
+            "stale seq must remain rejected even after key was evicted from LAST frames"
+        );
+
+        // Newer tree_look invalidation (seq 50) clears the frame and blocks
+        // an older picture commit (seq 45), while a stale tree_look (seq 40)
+        // cannot wipe a newer picture commit (seq 60).
+        assert!(ledger.commit(
+            "tree-key".into(),
+            40,
+            std::sync::Arc::new(vec![4]),
+            unit,
+            0,
+            false
+        ));
+        assert!(ledger.invalidate_if_not_older("tree-key", 50));
+        assert!(ledger.frames.get("tree-key").is_none());
+        assert!(
+            !ledger.commit(
+                "tree-key".into(),
+                45,
+                std::sync::Arc::new(vec![45]),
+                unit,
+                0,
+                false
+            ),
+            "older picture finishing after newer tree_look must not resurrect frame"
+        );
+        assert!(ledger.commit(
+            "tree-key".into(),
+            60,
+            std::sync::Arc::new(vec![60]),
+            unit,
+            0,
+            false
+        ));
+        assert!(
+            !ledger.invalidate_if_not_older("tree-key", 55),
+            "stale tree_look finishing after newer picture must not wipe newer frame"
+        );
+        assert_eq!(ledger.frames.get("tree-key").map(|f| f.seq), Some(60));
     }
 
     /// What the fix adds to a look, at the look's real size (the built-in

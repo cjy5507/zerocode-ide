@@ -45,6 +45,7 @@ struct Fake {
     in_press: AtomicUsize,
     most_in_press: AtomicUsize,
     sessions: AtomicUsize,
+    forget_on_keys: AtomicBool,
     /// The session the runner knows.
     session: Mutex<Option<String>>,
     /// What `/wda/locked` answers instead of true or false, for a runner that
@@ -155,6 +156,9 @@ impl Fake {
         }
         if let Some(rest) = path.strip_prefix("/session/") {
             let (id, rest) = rest.split_once('/').unwrap_or((rest, ""));
+            if rest == "wda/keys" && self.forget_on_keys.swap(false, Ordering::SeqCst) {
+                *self.session.lock().unwrap() = None;
+            }
             if self.session.lock().unwrap().as_deref() != Some(id) {
                 return (404, json!({ "value": { "error": "invalid session id" } }));
             }
@@ -2254,4 +2258,32 @@ fn a_runner_started_beside_an_open_pipe_keeps_none_of_it_alone() {
         "the runner kept the write end of a pipe it was never given: the pipe's reader saw no end while the runner lived, and waited {waited:?} more after the runner was stopped"
     );
     assert_eq!(said, b"done\n");
+}
+
+#[test]
+fn a_code_whose_request_ended_while_the_session_reopened_is_not_sent_again() {
+    use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code};
+
+    let bench = phone_on_a_fake();
+    bench.fake.set_tree(screen(vec![sized(
+        "Button", "Go", 10.0, 10.0, 100.0, 100.0,
+    )]));
+    run(tree(&bench.handle)).expect("a tree");
+    let opened = bench.fake.sessions.load(Ordering::SeqCst);
+    bench.fake.forget_on_keys.store(true, Ordering::SeqCst);
+    let fake = Arc::clone(&bench.fake);
+    let _guard =
+        crate::computer_use::enter_request_scope(std::time::Instant::now(), 30_000, move || {
+            fake.sessions.load(Ordering::SeqCst) == opened
+        });
+    let scope = crate::computer_use::capture_request_scope();
+    let error = run(crate::computer_use::with_code_entry_scope(
+        scope,
+        text(&bench.handle, "123456"),
+    ))
+    .expect_err("an ended request sends no code");
+    assert_eq!(error.code, error_code::ACTION_TIMEOUT);
+    assert_eq!(error.delivery.as_deref(), Some(NOT_DELIVERED));
+    assert!(bench.fake.typed.lock().unwrap().is_empty());
+    assert_eq!(bench.fake.sessions.load(Ordering::SeqCst), opened + 1);
 }

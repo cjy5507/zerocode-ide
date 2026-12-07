@@ -1073,6 +1073,7 @@ fn start_flow_run(
         cwd: Some(root.display().to_string()),
         evidence,
         pane: None,
+        received_at: None,
         answer,
     });
     let walker = app.clone();

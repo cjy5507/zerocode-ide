@@ -2919,7 +2919,11 @@ pub(crate) async fn android_text(
 
 pub(crate) async fn android_text_direct(serial: String, text: String) -> Result<(), String> {
     let road = text_road(&text)?;
+    let code_scope = crate::computer_use::current_code_entry_scope();
     tauri::async_runtime::spawn_blocking(move || {
+        let _scope = code_scope
+            .as_ref()
+            .map(crate::computer_use::enter_captured_request_scope);
         let (sdk, control) = android_control(&serial)?;
         let _input = control.input()?;
         let ran = type_line(&sdk, &serial, &road, false)?;
@@ -2971,6 +2975,9 @@ fn type_line(
                 "[ -f {on_device} ] || exit {DEX_MISSING}; CLASSPATH={on_device} app_process / {INSERT_CLASS} {encoded}"
             ),
         };
+        if crate::computer_use::caller_disconnected() || crate::computer_use::request_expired() {
+            return Err(crate::computer_use::ENDED_BEFORE_INPUT_REASON.to_string());
+        }
         let output = phone::adb_command(&sdk.adb, serial, &["shell", line.as_str()])
             .map_err(|refused| refused.message)?
             .output()

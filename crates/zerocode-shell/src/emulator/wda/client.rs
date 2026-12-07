@@ -21,7 +21,11 @@ pub(super) enum CallError {
     /// The runner's session is gone; no gesture was made.
     NoSession,
     /// The runner answered with an error.
-    Refused { status: u16, word: String },
+    Refused {
+        status: u16,
+        word: String,
+    },
+    Ended,
 }
 
 /// A call with no answer, and why, down to the system's own word: 「error sending
@@ -176,6 +180,9 @@ impl Wda {
                 Some(session) => session,
                 None => self.open_session().await?,
             };
+            if !get && crate::computer_use::code_entry_ended() {
+                return Err(CallError::Ended);
+            }
             match self
                 .call(get, &format!("/session/{session}{path}"), body)
                 .await

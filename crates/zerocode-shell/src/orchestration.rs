@@ -3555,6 +3555,9 @@ pub(crate) fn runtime_report() -> Result<Arc<serde_json::Value>, String> {
     Ok(cached_report(&held, image.revision(), &ledger))
 }
 
+#[allow(dead_code)]
+const _KEEP_RUNTIME_REPORT: fn() -> Result<Arc<serde_json::Value>, String> = runtime_report;
+
 /// Put a booted runtime where every road finds it.
 fn install_runtime(actor: RuntimeActor, overrides: LiveOverrides, usage: UsageSource) {
     *runtime_cell()

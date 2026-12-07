@@ -38,6 +38,19 @@ pub(super) trait ProviderSession: Sized + Send + Sync {
     fn helper_pid(&self) -> Option<i32> {
         None
     }
+    /// The permission states this running helper observed at startup handshake,
+    /// when reported by the platform helper.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn granted_at_start(
+        &self,
+    ) -> Option<
+        &[(
+            zerocode_core::computer_use::ComputerPermissionId,
+            zerocode_core::computer_use::ComputerPermissionStatus,
+        )],
+    > {
+        None
+    }
     /// Send the helper away now, where the platform runs one: asked by the
     /// window when it discards this session, while requests may still hold it.
     fn dismiss(&self) {}

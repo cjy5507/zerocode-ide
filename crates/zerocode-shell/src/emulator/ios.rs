@@ -1920,8 +1920,15 @@ pub(crate) async fn ios_text_direct(udid: String, text: String) -> Result<(), St
     if !sendable_text(&text) {
         return Err(UNSENDABLE_TEXT.to_string());
     }
+    let code_scope = crate::computer_use::current_code_entry_scope();
     tauri::async_runtime::spawn_blocking(move || {
+        let _scope = code_scope
+            .as_ref()
+            .map(crate::computer_use::enter_captured_request_scope);
         let control = ios_control(&udid)?;
+        if crate::computer_use::caller_disconnected() || crate::computer_use::request_expired() {
+            return Err(crate::computer_use::ENDED_BEFORE_INPUT_REASON.to_string());
+        }
         #[cfg(target_os = "macos")]
         run_ios_input(&udid, super::ios_hid::InputRequest::Text { text })?;
         #[cfg(not(target_os = "macos"))]

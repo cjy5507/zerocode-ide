@@ -75,16 +75,15 @@ fn structured_marks_need_one_tree_and_no_pixels() {
 fn structured_marks_revoke_the_pixel_diff_baseline() {
     let request = params("structured-baseline");
     let resolved = resolved_key(&request, &frame()).unwrap();
-    keep(
+    commit_last(
         resolved.clone(),
-        LastFrame {
-            png: vec![1, 2, 3],
-            frame: ShotFrame::UNIT,
-            acts: 0,
-            before_act: None,
-        },
+        next_seq(),
+        std::sync::Arc::new(vec![1, 2, 3]),
+        ShotFrame::UNIT,
+        0,
+        false,
     );
-    let answer = structured_look(&request, Map::new(), &mut |_, _| Ok(frame()), 0)
+    let answer = structured_look(&request, Map::new(), &mut |_, _| Ok(frame()), 0, next_seq())
         .unwrap()
         .unwrap();
     assert!(answer["changed"].is_null());

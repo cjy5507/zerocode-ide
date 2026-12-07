@@ -270,6 +270,20 @@ pub(crate) const PAGE_ANSWER_UNREADABLE: &str = "브라우저 판의 답을 읽�
 /// The pane took the script and dropped its answer — it closed under it.
 pub(crate) const PAGE_GONE: &str = "브라우저 판이 답하지 않았습니다";
 
+#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+fn page_send_error(error: &str) -> String {
+    if error == crate::computer_use::ENDED_BEFORE_INPUT_REASON {
+        error.to_string()
+    } else {
+        PAGE_SEND_FAILED.to_string()
+    }
+}
+
+#[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+fn page_send_error<E>(_error: &E) -> String {
+    PAGE_SEND_FAILED.to_string()
+}
+
 /// The one JS -> Rust round trip used throughout this module.
 ///
 /// `eval_with_callback` serializes the JS result once; scripts here normally
@@ -295,7 +309,7 @@ async fn page_json(
     // Some platform errors can carry the evaluated script. An eval or type
     // payload can itself contain a credential, so this boundary speaks only
     // a fixed failure and never formats the engine error.
-    .map_err(|_| PAGE_SEND_FAILED.to_string())?;
+    .map_err(|error| page_send_error(&error))?;
     let raw = tokio::time::timeout(deadline, heard)
         .await
         .map_err(|_| PAGE_TIMED_OUT.to_string())?
@@ -5776,6 +5790,28 @@ pub(crate) fn overlay_last_marks(label: &str, png: &[u8]) -> Result<Vec<u8>, Str
         .ok_or_else(|| "마크를 얹은 PNG를 인코딩할 수 없습니다".to_string())
 }
 
+async fn send_type_script<F, Fut>(
+    script: String,
+    send: F,
+) -> Result<serde_json::Value, BrowserRefusal>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, String>>,
+{
+    if crate::computer_use::code_entry_ended() {
+        return Err(BrowserRefusal::Unsent(
+            crate::computer_use::ENDED_BEFORE_INPUT_REASON.to_string(),
+        ));
+    }
+    send(script).await.map_err(|error| {
+        if error == crate::computer_use::ENDED_BEFORE_INPUT_REASON {
+            BrowserRefusal::Unsent(error)
+        } else {
+            BrowserRefusal::Sent(error)
+        }
+    })
+}
+
 /// Replace the editable element's contents without ever echoing the supplied
 /// text back over IPC. WebKit's editing command is preferred because it keeps
 /// the native undo/input path; the fallback uses the native value setter and
@@ -5812,7 +5848,10 @@ pub(crate) async fn automate_type(
                 held.extend(asked.clone());
             }
             let script = form::form_script(&held, TYPE_BODY);
-            let reply = page_json(&pane, script, BROWSER_CALLBACK_DEADLINE).await?;
+            let reply = send_type_script(script, |script| {
+                page_json(&pane, script, BROWSER_CALLBACK_DEADLINE)
+            })
+            .await?;
             let value = input_value(reply)?;
             if value
                 .get("secureField")
@@ -6301,5 +6340,119 @@ mod popup_tests {
             !take_popup_label("browser-popup-test"),
             "a second claim must not adopt"
         );
+    }
+
+    #[test]
+    fn browser_code_entry_skips_page_script_when_request_ended_and_sends_when_alive() {
+        use super::{BrowserRefusal, send_type_script};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let alive_check = std::sync::Arc::clone(&alive);
+        let _guard =
+            crate::computer_use::enter_request_scope(std::time::Instant::now(), 5_000, move || {
+                alive_check.load(std::sync::atomic::Ordering::SeqCst)
+            });
+        let scope = crate::computer_use::capture_request_scope();
+
+        // 1) Disconnected caller under code-entry scope -> 0 script sends, Unsent refusal.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_inner = std::sync::Arc::clone(&calls);
+        let refusal = rt
+            .block_on(crate::computer_use::with_code_entry_scope(
+                scope.clone(),
+                send_type_script("script".to_string(), move |_script| async move {
+                    calls_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(serde_json::json!({ "ok": true }))
+                }),
+            ))
+            .expect_err("ended code-entry request must not send script to browser page");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            matches!(refusal, BrowserRefusal::Unsent(ref msg) if msg == crate::computer_use::ENDED_BEFORE_INPUT_REASON),
+            "expected BrowserRefusal::Unsent with ended-before-input reason, got {refusal:?}"
+        );
+
+        // 2) Live caller under code-entry scope -> sends script once as before.
+        alive.store(true, std::sync::atomic::Ordering::SeqCst);
+        let calls_live = std::sync::Arc::clone(&calls);
+        let ok = rt
+            .block_on(crate::computer_use::with_code_entry_scope(
+                scope,
+                send_type_script("script".to_string(), move |_script| async move {
+                    calls_live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(serde_json::json!({ "ok": true }))
+                }),
+            ))
+            .expect("live code-entry request must still send page script");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(ok["ok"], true);
+
+        // 3) Callers without a code-entry scope remain unchanged even if thread-local scope is disconnected.
+        alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        let calls_plain = std::sync::Arc::clone(&calls);
+        rt.block_on(send_type_script(
+            "script".to_string(),
+            move |_script| async move {
+                calls_plain.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(serde_json::json!({ "ok": true }))
+            },
+        ))
+        .expect("non-code-entry browser calls must not be gated by code-entry scope");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_page_send_skipped_for_an_ended_code_entry_is_unsent_and_another_failure_is_sent() {
+        use super::{BrowserRefusal, send_type_script};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let skipped = rt
+            .block_on(send_type_script("script".to_string(), |_script| async {
+                Err(crate::computer_use::ENDED_BEFORE_INPUT_REASON.to_string())
+            }))
+            .expect_err("a skipped send is a refusal");
+        assert!(
+            matches!(skipped, BrowserRefusal::Unsent(ref msg) if msg == crate::computer_use::ENDED_BEFORE_INPUT_REASON),
+            "expected Unsent, got {skipped:?}"
+        );
+        let failed = rt
+            .block_on(send_type_script("script".to_string(), |_script| async {
+                Err("the page did not answer".to_string())
+            }))
+            .expect_err("a failed send is a refusal");
+        assert!(
+            matches!(failed, BrowserRefusal::Sent(ref msg) if msg == "the page did not answer"),
+            "expected Sent, got {failed:?}"
+        );
+
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let alive_check = std::sync::Arc::clone(&alive);
+        let _guard =
+            crate::computer_use::enter_request_scope(std::time::Instant::now(), 5_000, move || {
+                alive_check.load(std::sync::atomic::Ordering::SeqCst)
+            });
+        let scope = crate::computer_use::capture_request_scope();
+        let ended = crate::computer_use::ENDED_BEFORE_INPUT_REASON.to_string();
+        let unscoped = crate::computer_use::CodeEntrySend::with(None);
+        assert_eq!(unscoped.start(), Ok(()));
+        assert!(!unscoped.cancel());
+        let started = crate::computer_use::CodeEntrySend::with(scope.clone());
+        assert_eq!(started.start(), Ok(()));
+        assert!(!started.cancel(), "a send that began stays uncertain");
+        let waited_out = crate::computer_use::CodeEntrySend::with(scope.clone());
+        assert!(waited_out.cancel(), "a send still waiting is withdrawn");
+        assert_eq!(waited_out.clone().start(), Err(ended.clone()));
+        alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        let after_end = crate::computer_use::CodeEntrySend::with(scope);
+        assert_eq!(after_end.start(), Err(ended));
+        assert!(after_end.cancel());
     }
 }

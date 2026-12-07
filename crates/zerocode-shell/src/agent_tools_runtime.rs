@@ -3403,6 +3403,118 @@ pub(super) async fn browser_loop(
     }
 }
 
+/// Milliseconds left on `deadline_ms` since the request arrived at `received_at`,
+/// or the full `deadline_ms` when the caller has no bridge arrival clock.
+fn remaining_deadline_ms(deadline_ms: u64, received_at: Option<std::time::Instant>) -> u64 {
+    let Some(at) = received_at else {
+        return deadline_ms;
+    };
+    let elapsed_ms = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    deadline_ms.saturating_sub(elapsed_ms)
+}
+
+/// Whether a bridge arrival deadline has already elapsed. Local callers with
+/// `received_at == None` start their verb budget when execution begins.
+fn computer_request_expired(deadline_ms: u64, received_at: Option<std::time::Instant>) -> bool {
+    received_at.is_some_and(|at| at.elapsed() >= std::time::Duration::from_millis(deadline_ms))
+}
+
+/// Structured timeout refusal emitted when a request's arrival deadline elapsed
+/// before execution began while its caller is still waiting for a reply.
+fn expired_computer_answer(json: bool, deadline_ms: u64) -> zerocode_hookd::TeamAnswer {
+    computer_cli_error(
+        json,
+        zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT,
+        &format!(
+            "request deadline ({deadline_ms} ms) elapsed before execution began; nothing was sent"
+        ),
+    )
+}
+
+/// Run one single-command step on the blocking pool once its turn arrives:
+/// silently abort if the caller closed `reply`, send a structured timeout
+/// refusal (and record evidence via `on_expired`) if the arrival deadline
+/// elapsed while the caller is still waiting, and answer with `computer_refused`
+/// if the blocking task fails to join.
+#[allow(clippy::too_many_arguments)]
+async fn run_guarded_single_step(
+    sequence: Option<computer_use::sequence::SequenceLease>,
+    reply: tokio::sync::oneshot::Sender<zerocode_hookd::TeamAnswer>,
+    json: bool,
+    deadline_ms: u64,
+    received_at: Option<std::time::Instant>,
+    waited: std::time::Duration,
+    behind: Option<String>,
+    on_expired: impl FnOnce(&zerocode_hookd::TeamAnswer) + Send + 'static,
+    step: impl FnOnce() -> zerocode_hookd::TeamAnswer + Send + 'static,
+) {
+    if reply.is_closed() {
+        return;
+    }
+    if computer_request_expired(deadline_ms, received_at) {
+        let answer = expired_computer_answer(json, deadline_ms);
+        on_expired(&answer);
+        let _ = reply.send(answer);
+        return;
+    }
+    let reply_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(reply)));
+    let worker_reply = std::sync::Arc::clone(&reply_slot);
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        let _sequence = sequence;
+        let is_closed = |slot: &std::sync::Mutex<
+            Option<tokio::sync::oneshot::Sender<zerocode_hookd::TeamAnswer>>,
+        >| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_none_or(tokio::sync::oneshot::Sender::is_closed)
+        };
+        if is_closed(&worker_reply) {
+            return;
+        }
+        if computer_request_expired(deadline_ms, received_at) {
+            let answer = expired_computer_answer(json, deadline_ms);
+            on_expired(&answer);
+            if let Some(tx) = worker_reply
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = tx.send(answer);
+            }
+            return;
+        }
+        let started_at = received_at.unwrap_or_else(std::time::Instant::now);
+        let scope_reply = std::sync::Arc::clone(&worker_reply);
+        let _scope = computer_use::enter_request_scope(started_at, deadline_ms, move || {
+            scope_reply
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|tx| !tx.is_closed())
+        });
+        let answer = step();
+        let answer = computer_use::sequence::noting_the_wait(answer, waited, behind.as_deref());
+        if let Some(tx) = worker_reply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = tx.send(answer);
+        }
+    })
+    .await;
+    if let Err(join) = joined
+        && let Some(tx) = reply_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        && !tx.is_closed()
+    {
+        let _ = tx.send(computer_refused(format!("computer task failed: {join}")));
+    }
+}
+
 /// Dispatch launched-agent Computer Use requests while keeping the native
 /// provider and its element-index cache in this window process.
 pub(super) async fn computer_loop(
@@ -3420,6 +3532,7 @@ pub(super) async fn computer_loop(
         let steering = app.clone();
         let sequences = sequences.clone();
         tauri::async_runtime::spawn(async move {
+            let received_at = request.received_at;
             if request.answer.is_closed() {
                 return;
             }
@@ -3436,64 +3549,199 @@ pub(super) async fn computer_loop(
             // left for the parse to refuse.
             let argv =
                 zerocode_core::computer_use::flags_apart(&request.argv).unwrap_or(request.argv);
+            let deadline_ms = zerocode_core::computer_use::computer_deadline_ms(&argv);
             let local_data_root = steering.state::<AppState>().local_data_root().to_path_buf();
             computer_use::evidence::set_root(&local_data_root);
             // A verb that reads or writes the step log waits for the steps
             // already answered to be written: the writer is behind the
             // answers by a settle and a frame.
             let parsed = zerocode_core::computer_use::parse_command(&argv).ok();
+            let json = parsed.as_ref().map_or_else(
+                || argv.iter().any(|arg| arg == "--json"),
+                |command| command.json,
+            );
+            let mut reply = request.answer;
+            let evidence = request.evidence;
             // This guard outlives spawn_blocking and every walked step. The
             // provider mutex alone covered only one step of a batch.
             // A batch's apps are let go one by one as it is done with each (B4):
             // the step after which it never acts in them again, asked with the names.
             let mut last_steps = std::collections::HashMap::new();
             let _sequence = if let Some(command) = parsed.as_ref() {
+                if reply.is_closed() {
+                    return;
+                }
+                if computer_request_expired(deadline_ms, received_at) {
+                    let answer = refused_at_the_door(command)
+                        .unwrap_or_else(|| expired_computer_answer(json, deadline_ms));
+                    leave_step(
+                        &steering,
+                        &local_data_root,
+                        evidence.as_deref(),
+                        &argv,
+                        &argv,
+                        &answer,
+                        None,
+                    );
+                    let _ = reply.send(answer);
+                    return;
+                }
                 let names = if computer_use::sequence::takes_a_turn(command.method) {
                     let (asked, root) = (command.clone(), local_data_root.clone());
-                    let places = tauri::async_runtime::spawn_blocking(move || {
-                        computer_use::sequence::places_of(&asked, &root)
-                    })
-                    .await
-                    .unwrap_or_default();
+                    let places = if received_at.is_some() {
+                        let places_budget = std::time::Duration::from_millis(
+                            remaining_deadline_ms(deadline_ms, received_at),
+                        );
+                        tokio::select! {
+                            biased;
+                            () = reply.closed() => return,
+                            resolved = tauri::async_runtime::spawn_blocking(move || {
+                                computer_use::sequence::places_of(&asked, &root)
+                            }) => resolved.unwrap_or_default(),
+                            () = tokio::time::sleep(places_budget) => {
+                                let answer = refused_at_the_door(command)
+                                    .unwrap_or_else(|| expired_computer_answer(json, deadline_ms));
+                                leave_step(
+                                    &steering,
+                                    &local_data_root,
+                                    evidence.as_deref(),
+                                    &argv,
+                                    &argv,
+                                    &answer,
+                                    None,
+                                );
+                                let _ = reply.send(answer);
+                                return;
+                            }
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            () = reply.closed() => return,
+                            resolved = tauri::async_runtime::spawn_blocking(move || {
+                                computer_use::sequence::places_of(&asked, &root)
+                            }) => resolved.unwrap_or_default(),
+                        }
+                    };
                     last_steps = places.last_steps;
                     places.names
                 } else {
                     std::collections::BTreeSet::new()
                 };
-                match sequences.enter(command, &names).await {
+                if reply.is_closed() {
+                    return;
+                }
+                if computer_request_expired(deadline_ms, received_at) {
+                    let answer = refused_at_the_door(command)
+                        .unwrap_or_else(|| expired_computer_answer(json, deadline_ms));
+                    leave_step(
+                        &steering,
+                        &local_data_root,
+                        evidence.as_deref(),
+                        &argv,
+                        &argv,
+                        &answer,
+                        None,
+                    );
+                    let _ = reply.send(answer);
+                    return;
+                }
+                let wait_budget = received_at.map_or(computer_use::sequence::TURN_WAIT, |at| {
+                    std::time::Duration::from_millis(remaining_deadline_ms(deadline_ms, Some(at)))
+                        .min(computer_use::sequence::TURN_WAIT)
+                });
+                let entered = tokio::select! {
+                    biased;
+                    () = reply.closed() => return,
+                    res = sequences.enter_within(command, &names, wait_budget) => res,
+                };
+                match entered {
                     Ok(owner) => owner,
                     Err(error) => {
                         // Preserve a person's stop/confirmation over contention,
                         // and preserve the same evidence road as other refusals.
                         let answer = refused_at_the_door(command).unwrap_or_else(|| {
-                            computer_cli_error(command.json, &error.code, &error.message)
+                            if computer_request_expired(deadline_ms, received_at) {
+                                expired_computer_answer(command.json, deadline_ms)
+                            } else {
+                                computer_cli_error(command.json, &error.code, &error.message)
+                            }
                         });
                         leave_step(
                             &steering,
                             &local_data_root,
-                            request.evidence.as_deref(),
+                            evidence.as_deref(),
                             &argv,
                             &argv,
                             &answer,
                             None,
                         );
-                        let _ = request.answer.send(answer);
+                        let _ = reply.send(answer);
                         return;
                     }
                 }
             } else {
                 None
             };
+            if reply.is_closed() {
+                return;
+            }
+            if computer_request_expired(deadline_ms, received_at) {
+                let answer = expired_computer_answer(json, deadline_ms);
+                leave_step(
+                    &steering,
+                    &local_data_root,
+                    evidence.as_deref(),
+                    &argv,
+                    &argv,
+                    &answer,
+                    None,
+                );
+                let _ = reply.send(answer);
+                return;
+            }
             if parsed
                 .as_ref()
                 .is_some_and(|command| evidence_runtime::reads_the_log(command.method))
             {
-                evidence_runtime::written().await;
+                let log_ready = if received_at.is_some() {
+                    let wait_left = std::time::Duration::from_millis(remaining_deadline_ms(
+                        deadline_ms,
+                        received_at,
+                    ));
+                    tokio::select! {
+                        biased;
+                        () = reply.closed() => return,
+                        () = evidence_runtime::written() => true,
+                        () = tokio::time::sleep(wait_left) => false,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = reply.closed() => return,
+                        () = evidence_runtime::written() => true,
+                    }
+                };
+                if reply.is_closed() {
+                    return;
+                }
+                if !log_ready || computer_request_expired(deadline_ms, received_at) {
+                    let answer = expired_computer_answer(json, deadline_ms);
+                    leave_step(
+                        &steering,
+                        &local_data_root,
+                        evidence.as_deref(),
+                        &argv,
+                        &argv,
+                        &answer,
+                        None,
+                    );
+                    let _ = reply.send(answer);
+                    return;
+                }
             }
-            let evidence = request.evidence;
             let cwd = request.cwd;
             let pane = request.pane;
-            let reply = request.answer;
             // How long this request stood behind another agent's work for its
             // turn, said in its answer when a person would notice the wait.
             let (waited, behind) = _sequence
@@ -3524,9 +3772,58 @@ pub(super) async fn computer_loop(
             {
                 use computer_use::confirm::Asking;
                 let (app, root) = (steering.clone(), local_data_root.clone());
-                let deadline_ms = zerocode_core::computer_use::computer_deadline_ms(&argv);
-                let _ = tauri::async_runtime::spawn_blocking(move || {
+                let reply_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(reply)));
+                let worker_reply = std::sync::Arc::clone(&reply_slot);
+                let joined = tauri::async_runtime::spawn_blocking(move || {
                     let mut sequence = _sequence;
+                    let reply_closed = || {
+                        worker_reply
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_ref()
+                            .is_none_or(tokio::sync::oneshot::Sender::is_closed)
+                    };
+                    let send_reply = |answer: zerocode_hookd::TeamAnswer| {
+                        if let Some(tx) = worker_reply
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take()
+                        {
+                            let _ = tx.send(answer);
+                        }
+                    };
+                    if reply_closed() {
+                        return;
+                    }
+                    if computer_request_expired(deadline_ms, received_at) {
+                        let answer = expired_computer_answer(command.json, deadline_ms);
+                        leave_step(
+                            &app,
+                            &root,
+                            evidence.as_deref(),
+                            &argv,
+                            &argv,
+                            &answer,
+                            None,
+                        );
+                        send_reply(answer);
+                        return;
+                    }
+                    let full_deadline_ms = deadline_ms;
+                    let deadline_ms = remaining_deadline_ms(full_deadline_ms, received_at);
+                    let started_at = received_at.unwrap_or_else(std::time::Instant::now);
+                    let scope_reply = std::sync::Arc::clone(&worker_reply);
+                    let _scope = computer_use::enter_request_scope(
+                        started_at,
+                        full_deadline_ms,
+                        move || {
+                            scope_reply
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .as_ref()
+                                .is_some_and(|tx| !tx.is_closed())
+                        },
+                    );
                     let _acting = run_evidence::acting_for(actor);
                     let _input_policy = computer_use::input_policy::enter_with(|| {
                         crate::settings_runtime::computer_input_policy(
@@ -3544,7 +3841,7 @@ pub(super) async fn computer_loop(
                             &answer,
                             None,
                         );
-                        let _ = reply.send(answer);
+                        send_reply(answer);
                         return;
                     }
                     if let Err(error) = computer_use::input_policy::current().prepare(&mut command)
@@ -3559,7 +3856,7 @@ pub(super) async fn computer_loop(
                             &answer,
                             None,
                         );
-                        let _ = reply.send(answer);
+                        send_reply(answer);
                         return;
                     }
                     let answer = if command.method
@@ -3572,7 +3869,7 @@ pub(super) async fn computer_loop(
                             cwd.as_deref(),
                             &command,
                             deadline_ms,
-                            &|| !reply.is_closed(),
+                            &|| !reply_closed(),
                         )
                     } else if command.method == zerocode_core::computer_use::ComputerMethod::Batch {
                         run_batch(
@@ -3600,7 +3897,7 @@ pub(super) async fn computer_loop(
                                     None,
                                 )
                             },
-                            || !reply.is_closed(),
+                            || !reply_closed(),
                             |n| {
                                 // Done with these apps: another agent's turn there now.
                                 if let Some(lease) = sequence.as_mut() {
@@ -3750,14 +4047,23 @@ pub(super) async fn computer_loop(
                                 cwd.as_deref().map(Path::new),
                                 roads,
                                 desk,
-                                || !reply.is_closed(),
+                                || !reply_closed(),
                                 rescue,
                             )
                         }
                     };
-                    let _ = reply.send(answer);
+                    send_reply(answer);
                 })
                 .await;
+                if let Err(join) = joined
+                    && let Some(tx) = reply_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    && !tx.is_closed()
+                {
+                    let _ = tx.send(computer_refused(format!("computer task failed: {join}")));
+                }
                 return;
             }
             // A verdict — and `evidence`, which reads and verifies the same
@@ -3827,21 +4133,46 @@ pub(super) async fn computer_loop(
             } else {
                 let (app, root, desktop) =
                     (steering.clone(), local_data_root.clone(), argv.clone());
-                tauri::async_runtime::spawn_blocking(move || {
-                    let _sequence = _sequence;
-                    let _acting = run_evidence::acting_for(actor);
-                    desktop_step(
-                        &app,
-                        &root,
-                        evidence.as_deref(),
-                        &desktop,
-                        &desktop,
-                        computer_use::confirm::Asking::Person,
-                        cwd.as_deref().map(Path::new),
-                    )
-                })
-                .await
-                .unwrap_or_else(|join| computer_refused(format!("computer task failed: {join}")))
+                let (exp_app, exp_root, exp_argv, exp_evidence) = (
+                    steering.clone(),
+                    local_data_root.clone(),
+                    argv.clone(),
+                    evidence.clone(),
+                );
+                run_guarded_single_step(
+                    _sequence,
+                    reply,
+                    json,
+                    deadline_ms,
+                    received_at,
+                    waited,
+                    behind,
+                    move |answer| {
+                        leave_step(
+                            &exp_app,
+                            &exp_root,
+                            exp_evidence.as_deref(),
+                            &exp_argv,
+                            &exp_argv,
+                            answer,
+                            None,
+                        );
+                    },
+                    move || {
+                        let _acting = run_evidence::acting_for(actor);
+                        desktop_step(
+                            &app,
+                            &root,
+                            evidence.as_deref(),
+                            &desktop,
+                            &desktop,
+                            computer_use::confirm::Asking::Person,
+                            cwd.as_deref().map(Path::new),
+                        )
+                    },
+                )
+                .await;
+                return;
             };
             let answer = computer_use::sequence::noting_the_wait(answer, waited, behind.as_deref());
             let _ = reply.send(answer);
@@ -4303,13 +4634,17 @@ fn run_parallel(
 
     let actor = run_evidence::actor();
     let policy = computer_use::input_policy::capture();
+    let request_scope = computer_use::capture_request_scope();
     // The bridge waits `deadline_ms` for the whole request, so a group that
     // waited for a place has what is left of that time, not a deadline of its
     // own: counted from its own start it would run past the bridge, and the
     // answer of every group would be lost with it (t-109578).
     let began = std::time::Instant::now();
     let left_ms = || {
-        deadline_ms.saturating_sub(u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX))
+        let elapsed = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let local_left = deadline_ms.saturating_sub(elapsed);
+        computer_use::remaining_request_ms()
+            .map_or(local_left, |scope_left| local_left.min(scope_left))
     };
     let answers: Vec<zerocode_hookd::TeamAnswer> = at_most_at_once(
         &parallel_steps(command),
@@ -4318,6 +4653,9 @@ fn run_parallel(
             (
                 actor.clone().map(run_evidence::acting_for),
                 computer_use::input_policy::enter_captured(policy),
+                request_scope
+                    .as_ref()
+                    .map(computer_use::enter_captured_request_scope),
             )
         },
         |steps| {
@@ -4333,6 +4671,12 @@ fn run_parallel(
                 )
             };
             if parallel_group_is_a_look(steps) {
+                if !caller_waits() {
+                    return computer_refused(
+                        zerocode_core::computer_use::batch_answer(Vec::new(), 1, 0, true)
+                            .to_string(),
+                    );
+                }
                 return look_group(&steps[0], left_ms(), step);
             }
             let batch = ComputerCommand {
@@ -4984,7 +5328,16 @@ pub(super) fn run_goal(
         rescue: rescue.is_some(),
         act_line: crate::systemone::act_line(judge.wire(), seat),
     };
-    let mut world = desk::GoalWorld::new(&mut road, aim, page, word("until"), deadline_ms, 0)
+    let live_deadline_ms =
+        computer_use::remaining_request_ms().map_or(deadline_ms, |left| deadline_ms.min(left));
+    if live_deadline_ms == 0 || computer_use::caller_disconnected() {
+        return computer_cli_error(
+            command.json,
+            zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT,
+            "request deadline elapsed or caller disconnected before walk began; nothing was sent",
+        );
+    }
+    let mut world = desk::GoalWorld::new(&mut road, aim, page, word("until"), live_deadline_ms, 0)
         .background(command.params.get("background") == Some(&serde_json::Value::Bool(true)))
         .may_borrow_desktop(
             command.params.get("mayBorrowDesktop") == Some(&serde_json::Value::Bool(true)),
@@ -5723,6 +6076,27 @@ pub(crate) async fn answer_emulator_off_window(
     }
 }
 
+async fn android_text_after_serial<F, Fut, G, GFut>(
+    lookup_serial: F,
+    send_text: G,
+) -> Result<(), zerocode_core::computer_use_protocol::ProviderError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+    G: FnOnce(String) -> GFut,
+    GFut: std::future::Future<Output = Result<(), String>>,
+{
+    let serial = lookup_serial()
+        .await
+        .map_err(crate::emulator::marks::backend_error)?;
+    if computer_use::code_entry_ended() {
+        return Err(computer_use::ended_before_input());
+    }
+    send_text(serial)
+        .await
+        .map_err(crate::emulator::marks::backend_error)
+}
+
 /// The four gestures a lone command and a batch's step share — tap, swipe,
 /// text and button — down whichever road the device takes: a real Android
 /// phone's adb, a real iPhone's runner, or the emulator this window paints.
@@ -5782,6 +6156,14 @@ async fn gesture_result(
         }
         (EmulatorPlatform::Ios, EmulatorMethod::Text) => ios_text_direct(device, text).await,
         (EmulatorPlatform::Ios, EmulatorMethod::Button) => ios_button_direct(device, name).await,
+        (EmulatorPlatform::Android, EmulatorMethod::Text) => {
+            android_text_after_serial(
+                || active_android_serial(&device),
+                |serial| android_text_direct(serial, text),
+            )
+            .await?;
+            return Ok(json!({ "performed": true }));
+        }
         (EmulatorPlatform::Android, method) => {
             let serial = active_android_serial(&device)
                 .await
@@ -5791,7 +6173,6 @@ async fn gesture_result(
                 EmulatorMethod::Swipe => {
                     android_swipe_direct(serial, from.0, from.1, to.0, to.1, command.ms).await
                 }
-                EmulatorMethod::Text => android_text_direct(serial, text).await,
                 EmulatorMethod::Button => android_button_direct(serial, name).await,
                 _ => return Err(not_a_gesture()),
             }
@@ -7342,6 +7723,12 @@ fn input_answered(
     if answer.exit_code == 0 {
         return Ok(());
     }
+    if answer
+        .stderr
+        .contains(computer_use::ENDED_BEFORE_INPUT_REASON)
+    {
+        return Err(computer_use::ended_before_input());
+    }
     Err(computer_use::ComputerUseError::new(
         "input_failed",
         answer.stderr.trim().to_string(),
@@ -7375,20 +7762,42 @@ impl computer_use::enter::Typer for LiveTyper<'_> {
         workspace_revision: Option<u64>,
     ) -> Result<(), computer_use::ComputerUseError> {
         let app = self.window()?;
-        input_answered(&tauri::async_runtime::block_on(answer_browser_command(
-            app,
-            words,
-            self.pane.as_deref(),
-            workspace_revision,
-            &mut None,
-        )))
+        let scope = computer_use::capture_request_scope();
+        if scope
+            .as_ref()
+            .is_some_and(computer_use::CapturedRequestScope::is_ended)
+        {
+            return Err(computer_use::ended_before_input());
+        }
+        input_answered(&tauri::async_runtime::block_on(
+            computer_use::with_code_entry_scope(
+                scope,
+                answer_browser_command(
+                    app,
+                    words,
+                    self.pane.as_deref(),
+                    workspace_revision,
+                    &mut None,
+                ),
+            ),
+        ))
     }
 
     fn emulator(&mut self, words: &[String]) -> Result<(), computer_use::ComputerUseError> {
         let app = self.window()?;
-        input_answered(&tauri::async_runtime::block_on(answer_emulator_command(
-            app, words, None, None,
-        )))
+        let scope = computer_use::capture_request_scope();
+        if scope
+            .as_ref()
+            .is_some_and(computer_use::CapturedRequestScope::is_ended)
+        {
+            return Err(computer_use::ended_before_input());
+        }
+        input_answered(&tauri::async_runtime::block_on(
+            computer_use::with_code_entry_scope(
+                scope,
+                answer_emulator_command(app, words, None, None),
+            ),
+        ))
     }
 }
 
@@ -7490,6 +7899,8 @@ pub(super) fn answer_computer_command_with(
     };
     let surface_context = computer_use::surface_execution::begin(command.method);
     let waiting = Waiting::new(&SessionHelper, permission_window);
+    let screenshot_seq =
+        (command.method == ComputerMethod::Screenshot).then(computer_use::observe::next_seq);
     let result = if command.method == ComputerMethod::Stop {
         Ok(agents_stop(&SessionHelper, permission_window))
     } else if command.method == ComputerMethod::Resume {
@@ -7684,34 +8095,53 @@ pub(super) fn answer_computer_command_with(
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
         let (waited, capped) = zerocode_core::computer_use::desktop_wait_ms(asked);
-        let settles = command
-            .params
-            .get(zerocode_core::computer_use::WAIT_SETTLE_FLAG)
-            .and_then(serde_json::Value::as_bool)
-            == Some(true);
-        let waited_out = match settles
-            .then(|| {
-                computer_use::eye::wait_settled_desktop(
-                    waited,
-                    &mut |method, params| waiting.call(method, params),
-                    &mut |pause| waiting.pause(pause),
-                )
-            })
-            .flatten()
+        if computer_use::caller_disconnected() || computer_use::request_expired() {
+            Err(computer_use::ComputerUseError::new(
+                zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT,
+                "request deadline elapsed or caller disconnected before wait began",
+            ))
+        } else if let Some(left) = computer_use::remaining_request_ms()
+            && waited > left
         {
-            Some(settled) => serde_json::json!({
-                "waitedMs": settled["waitedMs"],
-                "askedMs": waited,
-                "capped": capped,
-                "settled": settled["settled"],
-            }),
-            None => {
-                waiting.pause(std::time::Duration::from_millis(waited));
-                serde_json::json!({ "waitedMs": waited, "capped": capped })
-            }
-        };
-        // A stop that ended the pause is the wait's answer (t-66760).
-        waiting.stopped().map(|()| waited_out)
+            Err(computer_use::ComputerUseError::new(
+                zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT,
+                format!(
+                    "requested wait ({waited} ms) exceeds remaining request deadline ({left} ms)"
+                ),
+            ))
+        } else {
+            let settles = command
+                .params
+                .get(zerocode_core::computer_use::WAIT_SETTLE_FLAG)
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            let wait_began = std::time::Instant::now();
+            let waited_out = match settles
+                .then(|| {
+                    computer_use::eye::wait_settled_desktop(
+                        waited,
+                        &mut |method, params| waiting.call(method, params),
+                        &mut |pause| waiting.pause(pause),
+                    )
+                })
+                .flatten()
+            {
+                Some(settled) => serde_json::json!({
+                    "waitedMs": settled["waitedMs"],
+                    "askedMs": waited,
+                    "capped": capped,
+                    "settled": settled["settled"],
+                }),
+                None => {
+                    let spent = u64::try_from(wait_began.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let remaining = waited.saturating_sub(spent);
+                    waiting.pause(std::time::Duration::from_millis(remaining));
+                    serde_json::json!({ "waitedMs": waited, "capped": capped })
+                }
+            };
+            // A stop or caller disconnect / deadline expiry that ended the pause is the wait's answer (t-66760).
+            waiting.stopped().map(|()| waited_out)
+        }
     } else if command.method == ComputerMethod::Click
         && command
             .params
@@ -7773,7 +8203,8 @@ pub(super) fn answer_computer_command_with(
             if command.method == ComputerMethod::Screenshot
                 && let Some(png) = png
             {
-                computer_use::observe::remember(
+                computer_use::observe::remember_at(
+                    screenshot_seq.unwrap_or_else(computer_use::observe::next_seq),
                     &command.params.as_object().cloned().unwrap_or_default(),
                     &result,
                     png,
@@ -8107,6 +8538,12 @@ pub(super) fn call_with_confirmation_asker(
             zerocode_core::computer_use::keyboard_guard();
     }
     computer_use::input_policy::ensure_current()?;
+    if computer_use::caller_disconnected() || computer_use::request_expired() {
+        return Err(computer_use::ComputerUseError::new(
+            error_code::ACTION_TIMEOUT,
+            "request deadline elapsed or caller disconnected before sending input; nothing was sent",
+        ));
+    }
     match call(method, params.clone()) {
         Err(error)
             if error.code == error_code::CONFIRMATION_REQUIRED && asking == Asking::Person =>
@@ -8116,6 +8553,12 @@ pub(super) fn call_with_confirmation_asker(
             };
             match ask(kind, &label, verb.verb_name()) {
                 Decision::Allowed => {
+                    if computer_use::caller_disconnected() || computer_use::request_expired() {
+                        return Err(computer_use::ComputerUseError::new(
+                            error_code::ACTION_TIMEOUT,
+                            "request deadline elapsed or caller disconnected after approval; nothing was sent",
+                        ));
+                    }
                     params["confirmed"] = serde_json::Value::Bool(true);
                     params["confirmedTarget"] = serde_json::Value::String(label);
                     #[cfg(target_os = "macos")]
@@ -9048,6 +9491,12 @@ impl<'a> Waiting<'a> {
     /// the wait was asked — the helper asked first when its turn has come.
     pub(super) fn stopped(&self) -> Result<(), computer_use::ComputerUseError> {
         computer_use::input_policy::ensure_current()?;
+        if computer_use::caller_disconnected() || computer_use::request_expired() {
+            return Err(computer_use::ComputerUseError::new(
+                zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT,
+                "request deadline elapsed or caller disconnected during wait",
+            ));
+        }
         let pace = std::time::Duration::from_millis(
             zerocode_core::computer_use::COMPUTER_WAIT_FOR_POLL_MS,
         );
@@ -10893,6 +11342,590 @@ mod tests {
                 "hooks.rs: worker_shim_dir( × 2",
             ],
             "the worker-only open shim dir reached a launch road outside the worker split"
+        );
+    }
+
+    #[test]
+    fn waiting_behind_sequence_lock_reduces_remaining_deadline() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let gate = super::computer_use::sequence::SequenceGate::default();
+            let hold_cmd = zerocode_core::computer_use::ComputerCommand {
+                method: zerocode_core::computer_use::ComputerMethod::Batch,
+                params: serde_json::json!({}),
+                json: true,
+            };
+            let wait_cmd = zerocode_core::computer_use::ComputerCommand {
+                method: zerocode_core::computer_use::ComputerMethod::Click,
+                params: serde_json::json!({"app": "Notes", "x": 10, "y": 10}),
+                json: true,
+            };
+            let names: std::collections::BTreeSet<String> = ["notes".into()].into_iter().collect();
+
+            let holder = gate.enter(&hold_cmd, &names).await.expect("holder lease");
+            let received_at = std::time::Instant::now();
+            let waiter = tokio::spawn({
+                let gate = gate.clone();
+                let names = names.clone();
+                async move {
+                    let _lease = gate.enter(&wait_cmd, &names).await.expect("waiter lease");
+                    super::remaining_deadline_ms(5_000, Some(received_at))
+                }
+            });
+
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            drop(holder);
+
+            let left = waiter.await.expect("waiter task");
+            assert!(
+                left <= 4_960,
+                "remaining deadline must subtract sequence wait time, got {left} ms"
+            );
+        });
+    }
+
+    #[test]
+    fn unclocked_local_request_keeps_full_budget_after_sequence_wait() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let gate = super::computer_use::sequence::SequenceGate::default();
+            let hold_cmd = zerocode_core::computer_use::ComputerCommand {
+                method: zerocode_core::computer_use::ComputerMethod::Batch,
+                params: serde_json::json!({}),
+                json: true,
+            };
+            let wait_cmd = zerocode_core::computer_use::ComputerCommand {
+                method: zerocode_core::computer_use::ComputerMethod::Click,
+                params: serde_json::json!({"app": "Notes", "x": 10, "y": 10}),
+                json: true,
+            };
+            let names: std::collections::BTreeSet<String> = ["notes".into()].into_iter().collect();
+
+            let holder = gate.enter(&hold_cmd, &names).await.expect("holder lease");
+            let (reply, caller) = tokio::sync::oneshot::channel();
+            let observed_left = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let expired_records = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let waiter = tokio::spawn({
+                let gate = gate.clone();
+                let names = names.clone();
+                let observed_left = std::sync::Arc::clone(&observed_left);
+                let expired_records = std::sync::Arc::clone(&expired_records);
+                async move {
+                    let lease = gate.enter(&wait_cmd, &names).await.expect("waiter lease");
+                    assert_eq!(super::remaining_deadline_ms(30, None), 30);
+                    assert!(!super::computer_request_expired(30, None));
+                    super::run_guarded_single_step(
+                        lease,
+                        reply,
+                        true,
+                        30,
+                        None,
+                        std::time::Duration::ZERO,
+                        None,
+                        move |_| {
+                            expired_records.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        },
+                        move || {
+                            let left = super::computer_use::remaining_request_ms().unwrap_or(0);
+                            observed_left.store(left, std::sync::atomic::Ordering::SeqCst);
+                            super::computer_said("ran-local-flow")
+                        },
+                    )
+                    .await;
+                }
+            });
+
+            // Hold longer than the 30ms verb budget; an unclocked local Flow
+            // request must not expire during lock wait and must start with its
+            // full budget once execution begins.
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            drop(holder);
+            waiter.await.expect("waiter task");
+            let answer = caller.await.expect("local flow reply");
+            assert_eq!(answer.exit_code, 0);
+            assert_eq!(answer.stdout, "ran-local-flow");
+            assert_eq!(expired_records.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(
+                observed_left.load(std::sync::atomic::Ordering::SeqCst) > 0,
+                "local request must receive a fresh budget once execution starts"
+            );
+        });
+    }
+
+    #[test]
+    fn closed_reply_after_sequence_wait_skips_desktop_step() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let gate = super::computer_use::sequence::SequenceGate::default();
+            let hold_cmd = zerocode_core::computer_use::ComputerCommand {
+                method: zerocode_core::computer_use::ComputerMethod::Batch,
+                params: serde_json::json!({}),
+                json: true,
+            };
+            let wait_cmd = zerocode_core::computer_use::ComputerCommand {
+                method: zerocode_core::computer_use::ComputerMethod::Click,
+                params: serde_json::json!({"app": "Notes", "x": 10, "y": 10}),
+                json: true,
+            };
+            let names: std::collections::BTreeSet<String> = ["notes".into()].into_iter().collect();
+
+            let holder = gate.enter(&hold_cmd, &names).await.expect("holder lease");
+            let (reply, caller) = tokio::sync::oneshot::channel();
+            let received_at = std::time::Instant::now();
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let expired_records = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let waiter = tokio::spawn({
+                let gate = gate.clone();
+                let names = names.clone();
+                let calls = std::sync::Arc::clone(&calls);
+                let expired_records = std::sync::Arc::clone(&expired_records);
+                async move {
+                    let lease = gate.enter(&wait_cmd, &names).await.expect("waiter lease");
+                    super::run_guarded_single_step(
+                        lease,
+                        reply,
+                        true,
+                        5_000,
+                        Some(received_at),
+                        std::time::Duration::ZERO,
+                        None,
+                        move |_| {
+                            expired_records.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        },
+                        move || {
+                            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            super::computer_said("ran")
+                        },
+                    )
+                    .await;
+                }
+            });
+
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            drop(caller);
+            drop(holder);
+            waiter.await.expect("waiter task");
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "a request whose caller closed while waiting must never invoke desktop_step"
+            );
+            assert_eq!(
+                expired_records.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "a closed caller must abort silently without recording an expiry refusal"
+            );
+        });
+    }
+
+    #[test]
+    fn expired_deadline_after_sequence_wait_sends_structured_timeout_without_running_step() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let gate = super::computer_use::sequence::SequenceGate::default();
+            let hold_cmd = zerocode_core::computer_use::ComputerCommand {
+                method: zerocode_core::computer_use::ComputerMethod::Batch,
+                params: serde_json::json!({}),
+                json: true,
+            };
+            let wait_cmd = zerocode_core::computer_use::ComputerCommand {
+                method: zerocode_core::computer_use::ComputerMethod::Click,
+                params: serde_json::json!({"app": "Notes", "x": 10, "y": 10}),
+                json: true,
+            };
+            let names: std::collections::BTreeSet<String> = ["notes".into()].into_iter().collect();
+
+            let holder = gate.enter(&hold_cmd, &names).await.expect("holder lease");
+            let (reply, caller) = tokio::sync::oneshot::channel();
+            let received_at = std::time::Instant::now();
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let expired_records = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let waiter = tokio::spawn({
+                let gate = gate.clone();
+                let names = names.clone();
+                let calls = std::sync::Arc::clone(&calls);
+                let expired_records = std::sync::Arc::clone(&expired_records);
+                async move {
+                    let lease = gate.enter(&wait_cmd, &names).await.expect("waiter lease");
+                    super::run_guarded_single_step(
+                        lease,
+                        reply,
+                        true,
+                        30,
+                        Some(received_at),
+                        std::time::Duration::ZERO,
+                        None,
+                        move |_| {
+                            expired_records.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        },
+                        move || {
+                            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            super::computer_said("ran")
+                        },
+                    )
+                    .await;
+                }
+            });
+
+            tokio::time::sleep(std::time::Duration::from_millis(55)).await;
+            drop(holder);
+            waiter.await.expect("waiter task");
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "a request whose arrival deadline elapsed during wait must not invoke desktop_step"
+            );
+            assert_eq!(
+                expired_records.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "expired request must record its refusal through the evidence callback"
+            );
+            let answer = caller
+                .await
+                .expect("waiting caller must receive structured timeout");
+            assert_ne!(answer.exit_code, 0);
+            let parsed: serde_json::Value =
+                serde_json::from_str(&answer.stderr).expect("json timeout envelope");
+            assert_eq!(
+                parsed
+                    .pointer("/error/code")
+                    .and_then(serde_json::Value::as_str),
+                Some(zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT)
+            );
+            assert_eq!(
+                parsed
+                    .pointer("/error/delivery")
+                    .and_then(serde_json::Value::as_str),
+                Some("not_delivered")
+            );
+        });
+    }
+
+    #[test]
+    fn closing_caller_during_sequence_wait_cancels_enter_immediately() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let gate = super::computer_use::sequence::SequenceGate::default();
+            let hold_cmd = zerocode_core::computer_use::ComputerCommand {
+                method: zerocode_core::computer_use::ComputerMethod::Batch,
+                params: serde_json::json!({}),
+                json: true,
+            };
+            let wait_cmd = zerocode_core::computer_use::ComputerCommand {
+                method: zerocode_core::computer_use::ComputerMethod::Click,
+                params: serde_json::json!({"app": "Notes", "x": 10, "y": 10}),
+                json: true,
+            };
+            let names: std::collections::BTreeSet<String> = ["notes".into()].into_iter().collect();
+
+            let _holder = gate.enter(&hold_cmd, &names).await.expect("holder lease");
+            let (mut reply, caller) = tokio::sync::oneshot::channel::<zerocode_hookd::TeamAnswer>();
+            let started = std::time::Instant::now();
+            let waiter = tokio::spawn({
+                let gate = gate.clone();
+                let names = names.clone();
+                async move {
+                    tokio::select! {
+                        biased;
+                        () = reply.closed() => "cancelled",
+                        _ = gate.enter_within(&wait_cmd, &names, std::time::Duration::from_secs(30)) => "entered",
+                    }
+                }
+            });
+
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            drop(caller);
+            let outcome = tokio::time::timeout(std::time::Duration::from_millis(500), waiter)
+                .await
+                .expect("waiter must exit promptly when caller closes")
+                .expect("waiter join");
+            assert_eq!(outcome, "cancelled");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "sequence wait must cancel immediately instead of waiting for TURN_WAIT"
+            );
+        });
+    }
+
+    #[test]
+    fn request_scope_clamps_wait_budget_and_reports_caller_disconnect() {
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let check_alive = std::sync::Arc::clone(&alive);
+        let started = std::time::Instant::now();
+        let _scope = super::computer_use::enter_request_scope(started, 80, move || {
+            check_alive.load(std::sync::atomic::Ordering::Acquire)
+        });
+        assert!(!super::computer_use::caller_disconnected());
+        let left = super::computer_use::remaining_request_ms().expect("budget");
+        assert!(left <= 80);
+
+        alive.store(false, std::sync::atomic::Ordering::Release);
+        assert!(super::computer_use::caller_disconnected());
+    }
+
+    #[test]
+    fn confirm_wait_exits_promptly_when_caller_disconnects_and_late_approval_sends_no_input() {
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let check_alive = std::sync::Arc::clone(&alive);
+        let _scope = super::computer_use::enter_request_scope(
+            std::time::Instant::now(),
+            30_000,
+            move || check_alive.load(std::sync::atomic::Ordering::Acquire),
+        );
+        let (_tx, rx) = std::sync::mpsc::channel::<super::computer_use::confirm::Reply>();
+        let dropper = std::sync::Arc::clone(&alive);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            dropper.store(false, std::sync::atomic::Ordering::Release);
+        });
+        let started = std::time::Instant::now();
+        let handed =
+            super::computer_use::confirm::wait_handed(&rx, std::time::Duration::from_secs(120));
+        handle.join().expect("dropper thread");
+        assert_eq!(
+            handed.decision,
+            super::computer_use::confirm::Decision::TimedOut,
+            "confirm wait must abort when caller disconnects"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "confirm wait must wake promptly instead of waiting 120s"
+        );
+
+        // Even if an asker returns Allowed right as the caller disconnected,
+        // call_with_the_persons_last_step must refuse before sending input.
+        let cmd = zerocode_core::computer_use::ComputerCommand {
+            method: zerocode_core::computer_use::ComputerMethod::Click,
+            params: serde_json::json!({"x": 10, "y": 10, "confirming": "destructive", "label": "Delete"}),
+            json: true,
+        };
+        let mut calls = 0usize;
+        let err = super::call_with_confirmation_asker(
+            &cmd,
+            super::computer_use::confirm::Asking::Person,
+            &mut |_, _| {
+                calls += 1;
+                Ok(serde_json::json!({}))
+            },
+            &mut |_, _, _| super::computer_use::confirm::Decision::Allowed,
+        )
+        .expect_err("disconnected caller must block input even after Allowed");
+        assert_eq!(calls, 0, "must not invoke helper after caller disconnected");
+        assert_eq!(
+            err.code,
+            zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn card_code_entry_aborts_before_browser_and_emulator_input_when_request_ended() {
+        use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code};
+        use zerocode_core::handoff_code::{EnterInto, OneTimeCode};
+
+        struct CountingTyper {
+            browser_calls: usize,
+            emulator_calls: usize,
+        }
+        impl super::computer_use::enter::Typer for CountingTyper {
+            fn computer(
+                &mut self,
+                _: &zerocode_core::computer_use::ComputerCommand,
+            ) -> Result<serde_json::Value, super::computer_use::ComputerUseError> {
+                unreachable!("computer path not exercised here")
+            }
+            fn browser(
+                &mut self,
+                _: &[String],
+                _: Option<u64>,
+            ) -> Result<(), super::computer_use::ComputerUseError> {
+                self.browser_calls += 1;
+                Ok(())
+            }
+            fn emulator(
+                &mut self,
+                _: &[String],
+            ) -> Result<(), super::computer_use::ComputerUseError> {
+                self.emulator_calls += 1;
+                Ok(())
+            }
+        }
+
+        let browser_into = EnterInto::from_words(&[
+            "browser".into(),
+            "type".into(),
+            "tab-1".into(),
+            "#otp".into(),
+        ])
+        .expect("browser into");
+        let emulator_into = EnterInto::from_words(&[
+            "emulator".into(),
+            "text".into(),
+            "--platform".into(),
+            "android".into(),
+            "--device".into(),
+            "Pixel_9".into(),
+        ])
+        .expect("emulator into");
+
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let alive_for_scope = std::sync::Arc::clone(&alive);
+        let _scope =
+            super::computer_use::enter_request_scope(std::time::Instant::now(), 5_000, move || {
+                alive_for_scope.load(std::sync::atomic::Ordering::SeqCst)
+            });
+
+        let mut typer = CountingTyper {
+            browser_calls: 0,
+            emulator_calls: 0,
+        };
+        let browser_err = super::computer_use::enter::enter(
+            "verification code",
+            OneTimeCode::parse("123456").expect("code"),
+            &browser_into,
+            &mut typer,
+        )
+        .expect_err("disconnected caller must drop code before browser input");
+        assert_eq!(typer.browser_calls, 0);
+        assert_eq!(browser_err.code, error_code::ACTION_TIMEOUT);
+        assert_eq!(browser_err.delivery.as_deref(), Some(NOT_DELIVERED));
+
+        let emulator_err = super::computer_use::enter::enter(
+            "verification code",
+            OneTimeCode::parse("654321").expect("code"),
+            &emulator_into,
+            &mut typer,
+        )
+        .expect_err("disconnected caller must drop code before emulator input");
+        assert_eq!(typer.emulator_calls, 0);
+        assert_eq!(emulator_err.code, error_code::ACTION_TIMEOUT);
+        assert_eq!(emulator_err.delivery.as_deref(), Some(NOT_DELIVERED));
+
+        // Live caller continues to deliver both browser and emulator codes.
+        alive.store(true, std::sync::atomic::Ordering::SeqCst);
+        super::computer_use::enter::enter(
+            "verification code",
+            OneTimeCode::parse("123456").expect("code"),
+            &browser_into,
+            &mut typer,
+        )
+        .expect("live caller should deliver browser code");
+        super::computer_use::enter::enter(
+            "verification code",
+            OneTimeCode::parse("654321").expect("code"),
+            &emulator_into,
+            &mut typer,
+        )
+        .expect("live caller should deliver emulator code");
+        assert_eq!(typer.browser_calls, 1);
+        assert_eq!(typer.emulator_calls, 1);
+    }
+
+    #[test]
+    fn emulator_code_entry_disconnect_during_device_lookup_skips_input_and_returns_not_delivered() {
+        use zerocode_core::computer_use::EmulatorMethod;
+        use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<()>();
+        let reply_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(reply_tx)));
+        let check_slot = std::sync::Arc::clone(&reply_slot);
+        let _guard =
+            super::computer_use::enter_request_scope(std::time::Instant::now(), 5_000, move || {
+                check_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(|tx| !tx.is_closed())
+            });
+        let scope = super::computer_use::capture_request_scope();
+
+        let send_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let send_calls_inner = std::sync::Arc::clone(&send_calls);
+        let err = rt
+            .block_on(super::computer_use::with_code_entry_scope(
+                scope,
+                super::android_text_after_serial(
+                    move || async move {
+                        // Close caller response channel while device lookup is in flight,
+                        // then finish lookup cleanly.
+                        drop(reply_rx);
+                        Ok("emulator-5554".to_string())
+                    },
+                    move |_serial| async move {
+                        send_calls_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    },
+                ),
+            ))
+            .expect_err("closing caller during lookup must abort before ADB input");
+        assert_eq!(send_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(err.code, error_code::ACTION_TIMEOUT);
+        assert_eq!(err.delivery.as_deref(), Some(NOT_DELIVERED));
+
+        // Ensure emulator_answer -> input_answered preserves action_timeout + not_delivered.
+        let team_answer = super::emulator_answer(EmulatorMethod::Text, true, Err(err));
+        let surfaced = super::input_answered(&team_answer)
+            .expect_err("input_answered must preserve ended-before-input refusal");
+        assert_eq!(surfaced.code, error_code::ACTION_TIMEOUT);
+        assert_eq!(surfaced.delivery.as_deref(), Some(NOT_DELIVERED));
+
+        // While the caller remains connected, device lookup proceeds to send input once.
+        let (live_tx, _live_rx) = tokio::sync::oneshot::channel::<()>();
+        let live_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(live_tx)));
+        let live_check = std::sync::Arc::clone(&live_slot);
+        let _live_guard =
+            super::computer_use::enter_request_scope(std::time::Instant::now(), 5_000, move || {
+                live_check
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(|tx| !tx.is_closed())
+            });
+        let live_scope = super::computer_use::capture_request_scope();
+        let sent_serial = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let sent_serial_inner = std::sync::Arc::clone(&sent_serial);
+        let live_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let live_calls_inner = std::sync::Arc::clone(&live_calls);
+        rt.block_on(super::computer_use::with_code_entry_scope(
+            live_scope,
+            super::android_text_after_serial(
+                || async { Ok("emulator-5554".to_string()) },
+                move |serial| async move {
+                    live_calls_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    *sent_serial_inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(serial);
+                    Ok(())
+                },
+            ),
+        ))
+        .expect("live caller should deliver emulator code");
+        assert_eq!(live_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            sent_serial
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_deref(),
+            Some("emulator-5554")
         );
     }
 }

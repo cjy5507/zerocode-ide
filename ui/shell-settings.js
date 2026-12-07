@@ -6866,6 +6866,8 @@ let switchingAntigravityAccount = null;
 let savingCurrentAntigravity = false;
 let antigravityLoginState = null;
 let antigravityLoginPollTimer = null;
+let antigravityLoginPollInFlight = false;
+let antigravityLoginSeq = 0;
 let applyingAntigravitySwitch = false;
 
 function antigravityUsageRow(id) {
@@ -7191,19 +7193,39 @@ async function removeAntigravityAccount(row) {
 }
 
 function stopAntigravityLoginPoll() {
+  antigravityLoginSeq += 1;
+  antigravityLoginPollInFlight = false;
   if (antigravityLoginPollTimer !== null) {
     clearInterval(antigravityLoginPollTimer);
     antigravityLoginPollTimer = null;
   }
 }
 
+function maybePollAntigravityLogin() {
+  if (
+    antigravityLoginPollTimer === null
+    || antigravityLoginPollInFlight
+    || document.hidden
+    || settingsView.hidden
+  ) {
+    return;
+  }
+  void pollAntigravityLogin();
+}
+
 async function pollAntigravityLogin() {
+  if (antigravityLoginPollInFlight) return;
+  const seq = antigravityLoginSeq;
+  antigravityLoginPollInFlight = true;
   let state;
   try {
     state = await invoke("antigravity_login_status");
   } catch {
     return;
+  } finally {
+    if (seq === antigravityLoginSeq) antigravityLoginPollInFlight = false;
   }
+  if (seq !== antigravityLoginSeq) return;
   antigravityLoginState = state;
   paintAntigravityAccounts();
   const phase = state?.phase ?? "idle";
@@ -7219,37 +7241,62 @@ async function pollAntigravityLogin() {
 
 async function startAntigravityLogin() {
   stopAntigravityLoginPoll();
+  const seq = antigravityLoginSeq;
   el("antigravity-login-code").value = "";
+  let state;
   try {
-    antigravityLoginState = await invoke("antigravity_login_start", undefined, { hand: handNow() });
+    state = await invoke("antigravity_login_start", undefined, { hand: handNow() });
   } catch (error) {
+    if (seq !== antigravityLoginSeq) return;
     showError(String(error));
     return;
   }
+  if (seq !== antigravityLoginSeq) return;
+  antigravityLoginState = state;
   paintAntigravityAccounts();
-  antigravityLoginPollTimer = setInterval(() => void pollAntigravityLogin(), 800);
+  if (antigravityLoginPollTimer !== null) clearInterval(antigravityLoginPollTimer);
+  antigravityLoginPollTimer = setInterval(() => maybePollAntigravityLogin(), 800);
 }
 
 async function completeAntigravityLogin() {
   const flowId = antigravityLoginState?.flow_id;
   const pasted = el("antigravity-login-code").value.trim();
   if (!flowId || !pasted) return;
+  const seq = ++antigravityLoginSeq;
+  antigravityLoginPollInFlight = false;
+  let state;
   try {
-    antigravityLoginState = await invoke("antigravity_login_complete", { flowId, pasted }, { hand: handNow() });
+    state = await invoke("antigravity_login_complete", { flowId, pasted }, { hand: handNow() });
   } catch (error) {
+    if (seq !== antigravityLoginSeq) return;
     showError(String(error));
+    paintAntigravityAccounts();
+    return;
+  }
+  if (seq !== antigravityLoginSeq) return;
+  antigravityLoginState = state;
+  const phase = antigravityLoginState?.phase ?? "idle";
+  if (!["starting", "waiting", "verifying"].includes(phase)) {
+    stopAntigravityLoginPoll();
   }
   paintAntigravityAccounts();
 }
 
 async function cancelAntigravityLogin() {
   stopAntigravityLoginPoll();
+  const seq = antigravityLoginSeq;
+  let state;
   try {
-    antigravityLoginState = await invoke("antigravity_login_cancel", undefined, { hand: handNow() });
+    state = await invoke("antigravity_login_cancel", undefined, { hand: handNow() });
   } catch (error) {
+    if (seq !== antigravityLoginSeq) return;
     showError(String(error));
     antigravityLoginState = null;
+    paintAntigravityAccounts();
+    return;
   }
+  if (seq !== antigravityLoginSeq) return;
+  antigravityLoginState = state;
   paintAntigravityAccounts();
 }
 
@@ -11533,6 +11580,9 @@ function setSettingsOpen(on, focus = null) {
   settingsSection = on ? focus : null;
   settingsView.hidden = !on;
   syncSettingsKeepsPlace();
+  if (on && !wasOpen) {
+    maybePollAntigravityLogin();
+  }
   if (!on) {
     leaveDesignPage();
     // Release dynamic shortcut & router-model table DOM while Settings is closed.
@@ -14445,6 +14495,7 @@ window.addEventListener("focus", () => {
 });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && !autoView.hidden) void refreshAutomations();
+  if (!document.hidden) maybePollAntigravityLogin();
 });
 for (const button of document.querySelectorAll("[data-auto-filter]")) {
   button.addEventListener("click", () => {
@@ -15022,12 +15073,14 @@ function setAutoOpen(on) {
     // The Flows a job can run, and the names the 예약 side says them by.
     void refreshFlows();
     recordNavVisit("automations");
-    void askForTour("automations");
   } else if (!autoView.hidden && !crossingPages && activeWorktreePath) {
     recordNavVisit(activeWorktreePath);
   }
   autoView.hidden = !on;
   autoClock.sync();
+  if (on) {
+    void askForTour("automations");
+  }
   if (!on) {
     closeAutoForm();
     autoAllRuns = [];
