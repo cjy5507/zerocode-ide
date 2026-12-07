@@ -3136,6 +3136,28 @@ fn compact_skill_summaries_stay_in_budget_when_names_alone_overflow() {
     assert!(super::estimated_tokens(&section) <= super::SKILL_INDEX_BUDGET_TOKENS);
 }
 
+/// The tool road keeps every name and gives the descriptions the room the
+/// names leave, as Codex shares its skills budget, instead of 64 characters
+/// whatever the catalog. 2026-12-08 (t-164356): on the person's 18 skills the
+/// 64 characters used 519 of the 900 tokens and cut the words that say when
+/// to load `design` (`ui/shell.css`) and `andrej-karpathy-skill` ("surface
+/// assumptions"); those two were most of what the first response still missed.
+#[test]
+fn the_tool_road_gives_descriptions_the_room_the_names_leave() {
+    // Each description runs past 400 characters; `word10` starts after its 87th.
+    let skills = skill_catalog(18, 60);
+    let section = super::render_skills_tools(&skills);
+    assert!(!section.contains(super::SKILLS_INDEX_FOLD_MARK), "every name keeps its line:\n{section}");
+    assert!(super::estimated_tokens(&section) <= super::SKILL_INDEX_BUDGET_TOKENS);
+    for i in 0..18 {
+        let line = section
+            .lines()
+            .find(|line| line.contains(&format!("`skill-{i:02}`")))
+            .unwrap_or_default();
+        assert!(line.contains("word10 "), "skill {i} is cut where 64 characters cut it: {line}");
+    }
+}
+
 /// The tool road names two deferred tools, and a deferred tool whose input the
 /// model was never shown costs a lookup turn before its first use. The
 /// section therefore writes both calls out, and never sends the model to
