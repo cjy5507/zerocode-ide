@@ -540,7 +540,9 @@ impl BrowserPane {
     {
         let script = script.into();
         let callback: EvalCallback = Box::new(callback);
+        let code_scope = crate::computer_use::current_code_entry_scope();
         on_ui(&self.app, &self.label, move |pane| {
+            crate::computer_use::code_entry_may_send(code_scope.as_ref())?;
             pane.devtools(
                 "Runtime.evaluate",
                 json!({

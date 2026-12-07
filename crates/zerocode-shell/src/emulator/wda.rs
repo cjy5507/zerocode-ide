@@ -630,6 +630,7 @@ fn call_error(error: CallError) -> ProviderError {
             "emulator_error",
             format!("the phone's runner refused this ({status} {word})"),
         ),
+        CallError::Ended => crate::computer_use::ended_before_input(),
     }
 }
 
@@ -1071,6 +1072,9 @@ pub(crate) async fn text(handle: &str, text: &str) -> Result<Value, ProviderErro
         return Err(crate::computer_use::ended_before_input());
     }
     if let Err(error) = wda.keys(text).await {
+        if matches!(error, CallError::Ended) {
+            return Err(crate::computer_use::ended_before_input());
+        }
         return Err(after_failed_act(&phone, &mut wda, error).await);
     }
     Ok(acted())

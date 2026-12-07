@@ -516,6 +516,14 @@ pub(crate) fn code_entry_ended() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
+pub(crate) fn code_entry_may_send(scope: Option<&CapturedRequestScope>) -> Result<(), String> {
+    if scope.is_some_and(CapturedRequestScope::is_ended) {
+        return Err(ENDED_BEFORE_INPUT_REASON.to_string());
+    }
+    Ok(())
+}
+
 pub(crate) struct RequestScopeGuard(Option<CapturedRequestScope>);
 
 impl Drop for RequestScopeGuard {

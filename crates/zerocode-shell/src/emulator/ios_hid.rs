@@ -469,14 +469,20 @@ enum AskFailure {
     /// The helper had the request — it may have acted before failing, or it
     /// refused. Not asked again.
     Failed(String),
+    Ended,
 }
 
 impl AskFailure {
     fn into_message(self) -> String {
         match self {
             Self::Unsent(message) | Self::Failed(message) => message,
+            Self::Ended => crate::computer_use::ENDED_BEFORE_INPUT_REASON.to_string(),
         }
     }
+}
+
+fn ended_before_write() -> bool {
+    crate::computer_use::caller_disconnected() || crate::computer_use::request_expired()
 }
 
 impl InputClient {
@@ -669,6 +675,9 @@ impl InputClient {
         let mut line = serde_json::to_vec(&WireRequest { id, request })
             .map_err(|error| AskFailure::Failed(error.to_string()))?;
         line.push(b'\n');
+        if ended_before_write() {
+            return Err(AskFailure::Ended);
+        }
         if let Err(error) = state
             .stdin
             .write_all(&line)
@@ -1555,6 +1564,24 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn a_request_that_ended_is_not_written_to_the_helper() {
+        assert!(!ended_before_write());
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let alive_check = Arc::clone(&alive);
+        let _scope =
+            crate::computer_use::enter_request_scope(std::time::Instant::now(), 5_000, move || {
+                alive_check.load(Ordering::SeqCst)
+            });
+        assert!(!ended_before_write());
+        alive.store(false, Ordering::SeqCst);
+        assert!(ended_before_write());
+        assert_eq!(
+            AskFailure::Ended.into_message(),
+            crate::computer_use::ENDED_BEFORE_INPUT_REASON
+        );
+    }
 
     #[test]
     fn helper_is_content_addressed_and_executable() {

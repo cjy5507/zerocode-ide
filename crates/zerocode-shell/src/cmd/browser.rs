@@ -270,6 +270,20 @@ pub(crate) const PAGE_ANSWER_UNREADABLE: &str = "브라우저 판의 답을 읽�
 /// The pane took the script and dropped its answer — it closed under it.
 pub(crate) const PAGE_GONE: &str = "브라우저 판이 답하지 않았습니다";
 
+#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+fn page_send_error(error: &str) -> String {
+    if error == crate::computer_use::ENDED_BEFORE_INPUT_REASON {
+        error.to_string()
+    } else {
+        PAGE_SEND_FAILED.to_string()
+    }
+}
+
+#[cfg(not(all(target_os = "macos", feature = "chromium-browser")))]
+fn page_send_error<E>(_error: &E) -> String {
+    PAGE_SEND_FAILED.to_string()
+}
+
 /// The one JS -> Rust round trip used throughout this module.
 ///
 /// `eval_with_callback` serializes the JS result once; scripts here normally
@@ -295,7 +309,7 @@ async fn page_json(
     // Some platform errors can carry the evaluated script. An eval or type
     // payload can itself contain a credential, so this boundary speaks only
     // a fixed failure and never formats the engine error.
-    .map_err(|_| PAGE_SEND_FAILED.to_string())?;
+    .map_err(|error| page_send_error(&error))?;
     let raw = tokio::time::timeout(deadline, heard)
         .await
         .map_err(|_| PAGE_TIMED_OUT.to_string())?
@@ -5789,7 +5803,13 @@ where
             crate::computer_use::ENDED_BEFORE_INPUT_REASON.to_string(),
         ));
     }
-    send(script).await.map_err(BrowserRefusal::Sent)
+    send(script).await.map_err(|error| {
+        if error == crate::computer_use::ENDED_BEFORE_INPUT_REASON {
+            BrowserRefusal::Unsent(error)
+        } else {
+            BrowserRefusal::Sent(error)
+        }
+    })
 }
 
 /// Replace the editable element's contents without ever echoing the supplied
@@ -6384,5 +6404,51 @@ mod popup_tests {
         ))
         .expect("non-code-entry browser calls must not be gated by code-entry scope");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_page_send_skipped_for_an_ended_code_entry_is_unsent_and_another_failure_is_sent() {
+        use super::{BrowserRefusal, send_type_script};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let skipped = rt
+            .block_on(send_type_script("script".to_string(), |_script| async {
+                Err(crate::computer_use::ENDED_BEFORE_INPUT_REASON.to_string())
+            }))
+            .expect_err("a skipped send is a refusal");
+        assert!(
+            matches!(skipped, BrowserRefusal::Unsent(ref msg) if msg == crate::computer_use::ENDED_BEFORE_INPUT_REASON),
+            "expected Unsent, got {skipped:?}"
+        );
+        let failed = rt
+            .block_on(send_type_script("script".to_string(), |_script| async {
+                Err("the page did not answer".to_string())
+            }))
+            .expect_err("a failed send is a refusal");
+        assert!(
+            matches!(failed, BrowserRefusal::Sent(ref msg) if msg == "the page did not answer"),
+            "expected Sent, got {failed:?}"
+        );
+
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let alive_check = std::sync::Arc::clone(&alive);
+        let _guard =
+            crate::computer_use::enter_request_scope(std::time::Instant::now(), 5_000, move || {
+                alive_check.load(std::sync::atomic::Ordering::SeqCst)
+            });
+        let scope = crate::computer_use::capture_request_scope();
+        assert_eq!(crate::computer_use::code_entry_may_send(None), Ok(()));
+        assert_eq!(
+            crate::computer_use::code_entry_may_send(scope.as_ref()),
+            Ok(())
+        );
+        alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            crate::computer_use::code_entry_may_send(scope.as_ref()),
+            Err(crate::computer_use::ENDED_BEFORE_INPUT_REASON.to_string())
+        );
     }
 }
