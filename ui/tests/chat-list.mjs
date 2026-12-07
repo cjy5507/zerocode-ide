@@ -193,17 +193,92 @@ export async function testChatList(browser, origin, ok) {
     ok("chat-list: a conversation put away leaves with five seconds to take it back, and comes back when its state moves",
       away.gone && away.toast && away.back && away.stays && away.returns, JSON.stringify(away));
 
+    const regressions = await page.evaluate(() => {
+      const { waiting } = window.__TERMS__;
+      const todayHead = document.querySelector('.chat-group[data-group="today"] .chat-group-head');
+      const unreadOnBoot = todayHead?.classList.contains("has-unread") ?? null;
+
+      // 1. Paused pane belongs to waiting (not working) with paused label.
+      hookStates.set(waiting, "paused");
+      paintChatList();
+      const pausedRow = document.querySelector(`.chat-group[data-group="waiting"] .chat-row[data-term="${waiting}"]`);
+      const pausedOk = Boolean(pausedRow) &&
+        !document.querySelector(`.chat-group[data-group="working"] .chat-row[data-term="${waiting}"]`) &&
+        pausedRow.dataset.waitKind === "paused" &&
+        pausedRow.querySelector(".chat-row-word")?.textContent === "일시 정지";
+
+      // 2. Non-term attention card and failed wire session surface in waiting with failed label.
+      const prevCards = attentionCards;
+      attentionCards = [
+        ...prevCards,
+        {
+          pane: "board:review-1",
+          agent: "claude",
+          state: "failed",
+          heading: "리뷰 실패",
+          worktree: activeWorktreePath,
+          changed_at: Date.now() - 2_000,
+        },
+      ];
+      const wireTab = {
+        id: "wire-fail-test-tab",
+        kind: "worker",
+        worktree: activeWorktreePath,
+        worker: {
+          wire: "wire-fail-test",
+          session: "wire-fail-test",
+          agent: "codex",
+          cwd: activeWorktreePath,
+          firstLine: "와이어 실패",
+          startedAt: Date.now() - 1_000,
+          wireLog: { status: "failed" },
+        },
+      };
+      tabs.push(wireTab);
+      paintChatList();
+      const waitingTitles = [...document.querySelectorAll('.chat-group[data-group="waiting"] .chat-row')]
+        .map((row) => ({
+          title: row.querySelector(".chat-row-title")?.textContent ?? "",
+          waitKind: row.dataset.waitKind ?? "",
+          word: row.querySelector(".chat-row-word")?.textContent ?? "",
+        }));
+      const nonTermOk = waitingTitles.some((one) => one.title === "리뷰 실패" && one.waitKind === "failed" && one.word === "실패");
+      const failedWireOk = waitingTitles.some((one) => one.title === "와이어 실패" && one.waitKind === "failed" && one.word === "실패");
+      attentionCards = prevCards;
+      tabs.splice(tabs.indexOf(wireTab), 1);
+
+      // 3. Unfocused transition to done lights folded 「오늘 끝남」 unread dot, bounded by live today rows.
+      hookStates.set(waiting, "done");
+      hookStamps.set(waiting, Date.now());
+      // Seed a dead term note to verify closed-tab pruning in the same pass.
+      chatListNotes.away.set("term:999999", "waiting");
+      paintChatList();
+      const headAfterDone = document.querySelector('.chat-group[data-group="today"] .chat-group-head');
+      const unreadOnFinish = (headAfterDone?.classList.contains("has-unread") ?? false) &&
+        headAfterDone?.getAttribute("data-unread") === "true";
+      const deadPruned = !chatListNotes.away.has("term:999999");
+      const seenBounded = chatListSeenDone.size <= 2;
+
+      return { unreadOnBoot, pausedOk, nonTermOk, failedWireOk, unreadOnFinish, deadPruned, seenBounded };
+    });
+    ok("chat-list: paused panes, failed wire sessions, non-term cards, unread dot, and bounded/pruned memory behave accurately",
+      regressions.unreadOnBoot === false && regressions.pausedOk && regressions.nonTermOk && regressions.failedWireOk &&
+        regressions.unreadOnFinish && regressions.deadPruned && regressions.seenBounded,
+      JSON.stringify(regressions));
+
     const opened = await page.evaluate(async () => {
       const term = window.__TERMS__.ended;
-      document.querySelector('.chat-group[data-group="today"] .chat-group-head').click();
+      const head = document.querySelector('.chat-group[data-group="today"] .chat-group-head');
+      head.click();
       await new Promise((done) => setTimeout(done, 20));
+      const clearedAfterOpen = !head.classList.contains("has-unread") && head.getAttribute("data-unread") === "false";
       const row = document.querySelector(`.chat-row[data-term="${term}"] .chat-row-open`);
       row?.click();
       await new Promise((done) => setTimeout(done, 50));
-      return { found: Boolean(row), active: activeTabId, want: tabOfTerm(term)?.id };
+      return { found: Boolean(row), active: activeTabId, want: tabOfTerm(term)?.id, clearedAfterOpen };
     });
-    ok("chat-list: 「오늘 끝남」 opens on a press, and a row brings its conversation's tab forward",
-      opened.found && opened.active === opened.want, JSON.stringify(opened));
+    ok("chat-list: 「오늘 끝남」 opens on a press, clears the unread dot, and a row brings its conversation's tab forward",
+      opened.found && opened.clearedAfterOpen && opened.active === opened.want, JSON.stringify(opened));
 
     const back = await page.evaluate(() => {
       chatListSidebar = false;

@@ -17731,6 +17731,17 @@ const CHAT_LIST_GROUPS = [
 ];
 const CHAT_LIST_STORE = "zerocode.chatList";
 const CHAT_LIST_UNDO_MS = 5000;
+const CHAT_LIST_NOTE_LIMIT = 200;
+const CHAT_LIST_SEP = "\x1f";
+const CHAT_LIST_TERM_PREFIX = "term:";
+const CHAT_WAIT_PERMISSION = { key: "chatList.waitPermission", word: "허락 기다림" };
+const CHAT_WAIT_LABELS = {
+  permission: CHAT_WAIT_PERMISSION,
+  approval: CHAT_WAIT_PERMISSION,
+  question: { key: "chatList.waitAnswer", word: "답 기다림" },
+  failed: { key: "yourTurn.kindFailed", word: "실패" },
+  paused: { key: "board.autonomy.paused", word: "일시 정지" },
+};
 /* The groups that stand open; 「오늘 끝남」 starts folded, as in the draft. */
 const chatListOpen = new Set(["pinned", "waiting", "working"]);
 let chatListDrawn = "";
@@ -17743,14 +17754,46 @@ let chatListStanding = "";
  * where they stand (2026-11-10, the navigation bar's flicker review, #10:
  * every repaint built the whole list anew, its time words in its signature). */
 const chatListNodes = new Map();
+/* Finished today rows the person has already seen (opened, focused, or visible
+ * when 「오늘 끝남」 stood open); pruned to live today rows every paint. */
+const chatListSeenDone = new Set();
+let chatListSeenBooted = false;
+const chatListScratchTokens = new Set();
+const chatListScratchKeys = new Set();
+let chatListDayStart = 0;
+let chatListDayEnd = 0;
+let agentRowIndexSource = null;
+let agentRowIndexLen = -1;
+const agentRowIndex = new Map();
+
+function agentRowById(id) {
+  if (!id) return null;
+  if (agentRowIndexSource !== agentRows || agentRowIndexLen !== agentRows.length) {
+    agentRowIndex.clear();
+    for (const row of agentRows) if (row?.id) agentRowIndex.set(row.id, row);
+    agentRowIndexSource = agentRows;
+    agentRowIndexLen = agentRows.length;
+  }
+  return agentRowIndex.get(id) ?? null;
+}
+
+function trimCollection(col, limit) {
+  if (col.size <= limit) return false;
+  for (const key of col.keys()) {
+    col.delete(key);
+    if (col.size <= limit) break;
+  }
+  return true;
+}
 
 function readChatListNotes() {
   try {
     const held = JSON.parse(localStorage.getItem(CHAT_LIST_STORE) ?? "{}");
-    return {
-      pinned: new Set(Array.isArray(held.pinned) ? held.pinned.filter((key) => typeof key === "string") : []),
-      away: new Map(Object.entries(held.away ?? {}).filter(([, state]) => typeof state === "string")),
-    };
+    const pinned = new Set(Array.isArray(held.pinned) ? held.pinned.filter((key) => typeof key === "string") : []);
+    const away = new Map(Object.entries(held.away ?? {}).filter(([, state]) => typeof state === "string"));
+    trimCollection(pinned, CHAT_LIST_NOTE_LIMIT);
+    trimCollection(away, CHAT_LIST_NOTE_LIMIT);
+    return { pinned, away };
   } catch {
     return { pinned: new Set(), away: new Map() };
   }
@@ -17759,6 +17802,8 @@ function readChatListNotes() {
 const chatListNotes = readChatListNotes();
 
 function keepChatListNotes() {
+  trimCollection(chatListNotes.pinned, CHAT_LIST_NOTE_LIMIT);
+  trimCollection(chatListNotes.away, CHAT_LIST_NOTE_LIMIT);
   try {
     localStorage.setItem(CHAT_LIST_STORE, JSON.stringify({
       pinned: [...chatListNotes.pinned],
@@ -17769,44 +17814,115 @@ function keepChatListNotes() {
   }
 }
 
+function pruneChatListNotes(liveTerms, hasTabs) {
+  let dropped = false;
+  if (hasTabs) {
+    for (const col of [chatListNotes.away, chatListNotes.pinned]) {
+      for (const key of col.keys()) {
+        if (!key.startsWith(CHAT_LIST_TERM_PREFIX)) continue;
+        const term = Number(key.slice(CHAT_LIST_TERM_PREFIX.length));
+        if (Number.isInteger(term) && !liveTerms.has(term)) {
+          col.delete(key);
+          dropped = true;
+        }
+      }
+    }
+  }
+  if (trimCollection(chatListNotes.away, CHAT_LIST_NOTE_LIMIT)) dropped = true;
+  if (trimCollection(chatListNotes.pinned, CHAT_LIST_NOTE_LIMIT)) dropped = true;
+  return dropped;
+}
+
 /* A conversation's name for those notes: its session, which outlives the pane
  * and the window; a pane that has no session yet goes by its shell. */
 function chatListKey(term) {
   const session = paneSessions.get(term)?.session?.id;
-  return session ? `session:${session}` : `term:${term}`;
+  return session ? `session:${session}` : `${CHAT_LIST_TERM_PREFIX}${term}`;
+}
+
+function localDayBounds(now) {
+  if (now >= chatListDayStart && now < chatListDayEnd) return [chatListDayStart, chatListDayEnd];
+  const ref = new Date(now);
+  chatListDayStart = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate()).getTime();
+  chatListDayEnd = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate() + 1).getTime();
+  return [chatListDayStart, chatListDayEnd];
 }
 
 function sameLocalDay(at, now) {
-  const one = new Date(at);
-  const two = new Date(now);
-  return one.getFullYear() === two.getFullYear() && one.getMonth() === two.getMonth() && one.getDate() === two.getDate();
+  const [start, end] = localDayBounds(now);
+  return at >= start && at < end;
 }
 
-/* What a waiting row waits for, in the turn's own kind: a permission, an
- * answer, or the person in general (a pane at `needs-attention` with no card). */
-function chatListWaitWord(card) {
-  const kind = card ? yourTurnKind(card) : "";
-  if (kind === "permission") return t("chatList.waitPermission", "허락 기다림");
-  if (kind === "question") return t("chatList.waitAnswer", "답 기다림");
-  return t("chatList.waitYou", "나를 기다림");
+/* What a waiting row waits for, in the turn's own kind: permission, question,
+ * paused autonomy, failure, or the person in general. */
+function chatListWaitWord(waitKind) {
+  const entry = CHAT_WAIT_LABELS[waitKind];
+  return entry ? t(entry.key, entry.word) : t("chatList.waitYou", "나를 기다림");
 }
 
-/* The rows, grouped. Pure apart from the notes it may drop: a row put away
- * whose state has moved comes back, and its note goes. */
+function resolveChatPlace(path, fallbackBranchToBasename = false, cache = null) {
+  const cacheKey = cache ? `${fallbackBranchToBasename ? "1" : "0"}${CHAT_LIST_SEP}${path ?? ""}` : "";
+  if (cache && cache.has(cacheKey)) return cache.get(cacheKey);
+  const project = projectOfWorktree(path);
+  const worktree = worktreeAt(path);
+  const place = {
+    project: project?.name ?? (path ? basename(path) : ""),
+    mark: project?.mark_color ?? "",
+    branch: worktree ? worktreeDisplayName(worktree) : (fallbackBranchToBasename && path ? basename(path) : ""),
+  };
+  if (cache) cache.set(cacheKey, place);
+  return place;
+}
+
+function resolveChatGroup(key, said, at, dayBounds) {
+  if (chatListNotes.pinned.has(key)) return "pinned";
+  if (said === "waiting") return "waiting";
+  if (said === "working") return "working";
+  return at >= dayBounds[0] && at < dayBounds[1] ? "today" : "";
+}
+
+function placeChatRow(groups, dayBounds, entry, noteState) {
+  if (chatListNotes.away.has(entry.key)) {
+    if (chatListNotes.away.get(entry.key) === entry.said) return false;
+    chatListNotes.away.delete(entry.key);
+    noteState.dropped = true;
+  }
+  const group = resolveChatGroup(entry.key, entry.said, entry.at, dayBounds);
+  if (!group) return false;
+  groups.get(group).push(entry);
+  return true;
+}
+
+/* The rows, grouped. Pure apart from stale away/closed notes it prunes: a row
+ * put away whose state has moved comes back, and its note goes. */
 function chatListGroups(now = Date.now()) {
-  const groups = new Map(CHAT_LIST_GROUPS.map((group) => [group.name, []]));
+  const groups = new Map();
+  for (const group of CHAT_LIST_GROUPS) groups.set(group.name, []);
   const paths = new Set();
-  for (const tab of tabs) if (tab.kind === "term" && tab.worktree) paths.add(tab.worktree);
+  const liveTerms = new Set();
+  const wireTabs = [];
+  for (const tab of tabs) {
+    if (tab.kind === "term") {
+      if (tab.worktree) paths.add(tab.worktree);
+      for (const term of paneLeaves(tab.layout)) liveTerms.add(term);
+    } else if (tab.kind === "worker" && tab.worker?.wire) {
+      wireTabs.push(tab);
+    }
+  }
+  const noteState = { dropped: pruneChatListNotes(liveTerms, tabs.length > 0) };
+  const turns = yourTurns(now);
   const asks = new Map();
-  for (const card of yourTurns(now)) {
-    const pane = typeof card.pane === "string" && card.pane.startsWith("term:") ? Number(card.pane.slice(5)) : NaN;
+  for (const card of turns) {
+    const pane = typeof card.pane === "string" && card.pane.startsWith(CHAT_LIST_TERM_PREFIX)
+      ? Number(card.pane.slice(CHAT_LIST_TERM_PREFIX.length))
+      : NaN;
     if (Number.isInteger(pane) && !asks.has(pane)) asks.set(pane, card);
   }
-  let dropped = false;
+  const dayBounds = localDayBounds(now);
+  const placeCache = new Map();
   const placed = new Set();
   for (const path of paths) {
-    const project = projectOfWorktree(path);
-    const worktree = worktreeAt(path);
+    const place = resolveChatPlace(path, true, placeCache);
     for (const row of worktreeAgentRows(path)) {
       if (row.depth !== 0 || row.sub || row.crew || row.history || row.work || row.detached || row.term === null) continue;
       const facts = paneLedger.get(row.term);
@@ -17814,117 +17930,148 @@ function chatListGroups(now = Date.now()) {
       // 「당신 차례」 rows this group replaces listed it then, and so does this.
       if (facts && ledgerHoldsTask(facts) && !asks.has(row.term)) continue;
       const state = agentRowState(row);
-      const key = chatListKey(row.term);
-      const pinned = chatListNotes.pinned.has(key);
       const card = asks.get(row.term) ?? null;
-      const waiting = state === "needs-attention" || card !== null;
+      const paused = state === "paused";
+      const waiting = state === "needs-attention" || paused || card !== null;
+      const waitKind = card ? yourTurnKind(card) : paused ? "paused" : state === "needs-attention" ? "waiting" : "";
       const said = waiting ? "waiting" : state;
-      if (chatListNotes.away.has(key)) {
-        if (chatListNotes.away.get(key) === said) continue;
-        chatListNotes.away.delete(key);
-        dropped = true;
-      }
       const at = agentRowAt(row, now);
-      let group;
-      if (pinned) group = "pinned";
-      else if (waiting) group = "waiting";
-      else if (state === "working" || state === "paused") group = "working";
-      else if (sameLocalDay(at, now)) group = "today";
-      else continue;
-      groups.get(group).push({
+      placeChatRow(groups, dayBounds, {
+        kind: "term",
         term: row.term,
-        key,
+        key: chatListKey(row.term),
         said,
+        waitKind,
         at,
         title: agentRowPrimary(row, state),
         agent: row.agent ?? "",
-        project: project?.name ?? basename(path),
-        mark: project?.mark_color ?? "",
-        branch: worktree ? worktreeDisplayName(worktree) : basename(path),
-        word: waiting ? chatListWaitWord(card) : shortAgo(at, now),
+        project: place.project,
+        mark: place.mark,
+        branch: place.branch,
+        word: waiting ? chatListWaitWord(waitKind) : shortAgo(at, now),
         card,
-      });
+      }, noteState);
       if (card) placed.add(yourTurnKey(card));
     }
   }
   // A conversation on the wire (a GUI session, stage 3) is a tab with no pane:
   // its state is its log's (`wireLog.status`), its name the first thing the
   // person said, and its row brings its tab forward.
-  for (const tab of tabs) {
-    const run = tab.kind === "worker" ? tab.worker : null;
-    if (!run?.wire) continue;
+  for (const tab of wireTabs) {
+    const run = tab.worker;
     const log = run.wireLog ?? {};
-    const key = `wire:${run.session ?? run.wire}`;
     const asking = log.status === "asking" || (log.asks?.length ?? 0) > 0;
-    const said = asking ? "waiting" : log.status === "working" || log.status === "starting" ? "working" : "done";
-    if (chatListNotes.away.has(key)) {
-      if (chatListNotes.away.get(key) === said) continue;
-      chatListNotes.away.delete(key);
-      dropped = true;
-    }
+    const failed = log.status === "failed";
+    const said = asking || failed ? "waiting" : log.status === "working" || log.status === "starting" ? "working" : "done";
+    const ask = asking ? (log.asks?.[0] ?? null) : null;
+    const waitKind = asking ? (ask?.kind || "waiting") : failed ? "failed" : "";
     const at = said === "done" ? run.endedAt ?? run.startedAt ?? now : run.startedAt ?? now;
-    let group;
-    if (chatListNotes.pinned.has(key)) group = "pinned";
-    else if (said === "waiting") group = "waiting";
-    else if (said === "working") group = "working";
-    else if (sameLocalDay(at, now)) group = "today";
-    else continue;
-    const first = run.helper?.turns?.find((turn) => turn.role === "user")?.text?.trim() ?? "";
-    const project = projectOfWorktree(run.cwd);
-    const worktree = worktreeAt(run.cwd);
-    const ask = log.asks?.[0] ?? null;
-    groups.get(group).push({
+    const first = run.firstLine ? "" : (run.helper?.turns?.find((turn) => turn.role === "user")?.text?.trim() ?? "");
+    const place = resolveChatPlace(run.cwd, false, placeCache);
+    placeChatRow(groups, dayBounds, {
+      kind: "wire",
       term: null,
-      key,
+      tabId: tab.id,
+      tabWorktree: tab.worktree ?? "",
+      key: `wire:${run.session ?? run.wire}`,
       said,
+      waitKind,
       at,
       title: run.firstLine || first.split("\n", 1)[0] || run.name || agentName(run.agent),
       agent: run.agent ?? "",
-      project: project?.name ?? (run.cwd ? basename(run.cwd) : ""),
-      mark: project?.mark_color ?? "",
-      branch: worktree ? worktreeDisplayName(worktree) : "",
-      word: said === "waiting"
-        ? (ask?.kind === "approval" ? t("chatList.waitPermission", "허락 기다림") : ask?.kind === "question" ? t("chatList.waitAnswer", "답 기다림") : t("chatList.waitYou", "나를 기다림"))
-        : shortAgo(at, now),
+      project: place.project,
+      mark: place.mark,
+      branch: place.branch,
+      word: said === "waiting" ? chatListWaitWord(waitKind) : shortAgo(at, now),
       card: null,
-      open: () => {
-        if (tab.worktree && tab.worktree !== activeWorktreePath) {
-          void activateWorktree(tab.worktree).then((moved) => moved && setActiveTab(tab.id));
-        } else {
-          setActiveTab(tab.id);
-        }
-      },
-    });
+    }, noteState);
   }
-  // A turn whose pane stands in no tab here — a pane put away, or one the board
-  // alone knows — still waits for the person, and its row opens it the way the
-  // turn's own door does (`openTurnConversation`).
-  for (const card of asks.values()) {
-    if (placed.has(yourTurnKey(card))) continue;
-    const key = `turn:${yourTurnKey(card)}`;
-    if (chatListNotes.away.get(key) === "waiting") continue;
-    const project = projectOfWorktree(card.worktree);
-    const worktree = worktreeAt(card.worktree);
-    groups.get(chatListNotes.pinned.has(key) ? "pinned" : "waiting").push({
+  // Any turn whose pane stands in no tab here — a detached/board turn, or a
+  // pane without an open tab — still waits for the person.
+  for (const card of turns) {
+    const turnKey = yourTurnKey(card);
+    if (placed.has(turnKey)) continue;
+    placed.add(turnKey);
+    const waitKind = yourTurnKind(card);
+    const place = resolveChatPlace(card.worktree, false, placeCache);
+    placeChatRow(groups, dayBounds, {
+      kind: "turn",
       term: null,
-      key,
+      key: `turn:${turnKey}`,
       said: "waiting",
+      waitKind,
       at: card.changed_at || card.at || now,
       title: card.heading || agentName(card.agent),
       agent: card.agent ?? "",
-      project: project?.name ?? (card.worktree ? basename(card.worktree) : ""),
-      mark: project?.mark_color ?? "",
-      branch: worktree ? worktreeDisplayName(worktree) : "",
-      word: chatListWaitWord(card),
+      project: place.project,
+      mark: place.mark,
+      branch: place.branch,
+      word: chatListWaitWord(waitKind),
       card,
-      open: () => openTurnConversation(card),
-    });
+    }, noteState);
   }
-  if (dropped) keepChatListNotes();
+  if (noteState.dropped) keepChatListNotes();
   // The longest wait first: it is the one most owed. The rest, newest first.
   groups.get("waiting").sort((one, two) => one.at - two.at);
   for (const name of ["pinned", "working", "today"]) groups.get(name).sort((one, two) => two.at - one.at);
   return groups;
+}
+
+function syncTodayUnread(todayRows) {
+  if (todayRows.length === 0) {
+    chatListSeenDone.clear();
+    if (!chatListSeenBooted && tabs.length > 0) chatListSeenBooted = true;
+    return false;
+  }
+  chatListScratchTokens.clear();
+  for (const row of todayRows) {
+    const token = `${row.key}${CHAT_LIST_SEP}${row.at}`;
+    row.seenToken = token;
+    chatListScratchTokens.add(token);
+  }
+  for (const token of chatListSeenDone) {
+    if (!chatListScratchTokens.has(token)) chatListSeenDone.delete(token);
+  }
+  if (!chatListSeenBooted) {
+    if (tabs.length === 0) {
+      chatListScratchTokens.clear();
+      return false;
+    }
+    chatListSeenBooted = true;
+    for (const token of chatListScratchTokens) chatListSeenDone.add(token);
+    chatListScratchTokens.clear();
+    return false;
+  }
+  if (chatListOpen.has("today")) {
+    for (const token of chatListScratchTokens) chatListSeenDone.add(token);
+    chatListScratchTokens.clear();
+    return false;
+  }
+  chatListScratchTokens.clear();
+  let unread = false;
+  for (const row of todayRows) {
+    if (row.term !== null && row.term === focusedTerm) chatListSeenDone.add(row.seenToken);
+    else if (!chatListSeenDone.has(row.seenToken)) unread = true;
+  }
+  return unread;
+}
+
+function openChatRow(row) {
+  if (!row) return;
+  if (row.seenToken) chatListSeenDone.add(row.seenToken);
+  if (row.kind === "wire") {
+    if (row.tabWorktree && row.tabWorktree !== activeWorktreePath) {
+      void activateWorktree(row.tabWorktree).then((moved) => moved && setActiveTab(row.tabId));
+    } else {
+      setActiveTab(row.tabId);
+    }
+    return;
+  }
+  if (row.kind === "turn") {
+    openTurnConversation(row.card);
+    return;
+  }
+  if (row.term !== null) void openPaneFromBoard(row.term);
 }
 
 function chatListShown() {
@@ -17938,6 +18085,8 @@ function paintChatList() {
   writeHidden(host, !shown);
   if (!shown) {
     releaseChatListHeld();
+    chatListSeenDone.clear();
+    chatListSeenBooted = false;
     if (chatListDrawn !== "") {
       el("chat-list-groups").replaceChildren();
       chatListNodes.clear();
@@ -17947,12 +18096,22 @@ function paintChatList() {
     return;
   }
   const groups = chatListGroups();
-  const standing = JSON.stringify([
-    locale,
-    [...chatListOpen],
-    [...groups].map(([name, rows]) => [name, rows.map(chatRowShape)]),
-  ]);
-  const drawing = JSON.stringify([standing, focusedTerm, [...groups.values()].map((rows) => rows.map((row) => row.word))]);
+  const todayUnread = syncTodayUnread(groups.get("today"));
+  const standingParts = [locale, ...chatListOpen];
+  const drawingParts = [todayUnread ? "u1" : "u0", String(focusedTerm ?? "")];
+  let totalCount = 0;
+  for (const [name, rows] of groups) {
+    standingParts.push(name, String(rows.length));
+    totalCount += rows.length;
+    if (!chatListOpen.has(name)) continue;
+    for (const row of rows) {
+      row.shape = chatRowShape(row);
+      standingParts.push(row.shape);
+      drawingParts.push(row.word, row.title);
+    }
+  }
+  const standing = standingParts.join(CHAT_LIST_SEP);
+  const drawing = `${standing}${CHAT_LIST_SEP}${drawingParts.join(CHAT_LIST_SEP)}`;
   if (drawing === chatListDrawn) return;
   chatListDrawn = drawing;
   const moves = standing !== chatListStanding;
@@ -17965,11 +18124,11 @@ function paintChatList() {
         chatListNodes.delete(group.name);
         continue;
       }
-      parts.push(standChatGroup(group, rows));
+      parts.push(standChatGroup(group, rows, group.name === "today" ? todayUnread : false));
     }
     reconcileElementOrder(el("chat-list-groups"), parts);
   };
-  // A time word or the pane in front moves no row: the rows are put in place and no layout is read.
+  // A time word, title, unread dot, or focused pane moves no row: update in place without reading layout.
   if (!moves) {
     paint();
     return;
@@ -17977,7 +18136,7 @@ function paintChatList() {
   // The list heads the column over the branch list's scroller: the branch rows in view stay where they stand.
   holdSidebarRowsOver(() => {
     paint();
-    holdChatListHeight(host, [...groups.values()].reduce((sum, rows) => sum + rows.length, 0));
+    holdChatListHeight(host, totalCount);
   });
 }
 
@@ -17997,6 +18156,7 @@ let chatListHeld = 0;
 let chatListNatural = 0;
 // How many conversations the list counted at the last paint, the folded groups' with the open ones'.
 let chatListCount = 0;
+let chatListLeaveArmed = false;
 
 function holdChatListHeight(host, count) {
   const top = host.getBoundingClientRect().top;
@@ -18026,7 +18186,13 @@ function releaseChatListHeld() {
 function releaseChatListHeldAway() {
   const column = document.querySelector("aside.threads");
   if (column?.matches(":hover")) {
-    column.addEventListener("pointerleave", () => releaseChatListHeldAway(), { once: true });
+    if (!chatListLeaveArmed) {
+      chatListLeaveArmed = true;
+      column.addEventListener("pointerleave", () => {
+        chatListLeaveArmed = false;
+        releaseChatListHeldAway();
+      }, { once: true });
+    }
     return;
   }
   releaseChatListHeld();
@@ -18041,18 +18207,28 @@ document.getElementById("chat-list")?.addEventListener("click", releaseChatListH
  * row carries what its last answer refused. The title is a word: an agent names its terminal again every few seconds,
  * and built, the row's hover and transition began again each time (v1.1.149, 「왼쪽 네비 판이 계속 깜박」). */
 function chatRowShape(row) {
-  const permission = row.card && yourTurnKind(row.card) === "permission";
-  return JSON.stringify([
-    locale, row.term, row.key, row.said, row.agent, row.project, row.mark, row.branch,
-    chatListNotes.pinned.has(row.key), row.card ? yourTurnKey(row.card) : "",
+  const permission = Boolean(row.card && row.waitKind === "permission");
+  return [
+    locale,
+    row.kind ?? "term",
+    row.term ?? "",
+    row.key,
+    row.said,
+    row.waitKind ?? "",
+    row.agent,
+    row.project,
+    row.mark,
+    row.branch,
+    chatListNotes.pinned.has(row.key) ? "1" : "0",
+    row.card ? yourTurnKey(row.card) : "",
     permission ? yourTurnDraft(row.card).refusal ?? "" : "",
-  ]);
+  ].join(CHAT_LIST_SEP);
 }
 
 /* A group as it stands: its head in place, its count and its fold written,
  * its rows put in order by their keys. A group built in another language is
  * built again — its head's words are its own. */
-function standChatGroup(group, rows) {
+function standChatGroup(group, rows, unread = false) {
   let held = chatListNodes.get(group.name);
   if (!held || held.locale !== locale) {
     held = chatListGroupNode(group);
@@ -18060,6 +18236,10 @@ function standChatGroup(group, rows) {
   }
   const open = chatListOpen.has(group.name);
   writeAttribute(held.head, "aria-expanded", String(open));
+  if (group.name === "today") {
+    writeClass(held.head, "has-unread", unread);
+    writeAttribute(held.head, "data-unread", unread ? "true" : "false");
+  }
   writeTextContent(held.count, String(rows.length));
   if (!open) {
     held.list?.remove();
@@ -18073,30 +18253,39 @@ function standChatGroup(group, rows) {
     held.list.setAttribute("role", "list");
     held.node.append(held.list);
   }
-  const keys = new Set(rows.map((row) => row.key));
-  for (const key of [...held.rows.keys()]) if (!keys.has(key)) held.rows.delete(key);
-  reconcileElementOrder(held.list, rows.map((row) => standChatRow(held.rows, row)));
+  chatListScratchKeys.clear();
+  const ordered = [];
+  for (const row of rows) chatListScratchKeys.add(row.key);
+  for (const key of held.rows.keys()) if (!chatListScratchKeys.has(key)) held.rows.delete(key);
+  chatListScratchKeys.clear();
+  for (const row of rows) ordered.push(standChatRow(held.rows, row));
+  reconcileElementOrder(held.list, ordered);
   return held.node;
 }
 
 /* A row as it stands: built again only when its shape moved, its time words
  * and the 「here」 mark written in place. */
 function standChatRow(held, row) {
-  const shape = chatRowShape(row);
+  const shape = row.shape ?? chatRowShape(row);
   let node = held.get(row.key);
   if (!node || node.__shape !== shape) {
     node = chatRowNode(row);
     node.__shape = shape;
     held.set(row.key, node);
   }
+  node.__row = row;
   writeTextContent(node.__word, row.word);
   writeTextContent(node.__title, row.title);
-  const tip = chatRowTip(row);
-  if (node.__open.dataset.tip !== tip) {
-    node.__open.dataset.tip = tip;
-    node.__open.setAttribute("aria-label", tip);
+  if (node.__tipWord !== row.word || node.__tipTitle !== row.title) {
+    const tip = chatRowTip(row);
+    if (node.__open.dataset.tip !== tip) {
+      node.__open.dataset.tip = tip;
+      node.__open.setAttribute("aria-label", tip);
+    }
+    node.__tipWord = row.word;
+    node.__tipTitle = row.title;
   }
-  writeClass(node, "is-here", row.term === focusedTerm);
+  writeClass(node, "is-here", row.term !== null && row.term === focusedTerm);
   return node;
 }
 
@@ -18144,7 +18333,9 @@ function chatRowNode(row) {
   node.setAttribute("role", "listitem");
   if (row.term !== null) node.dataset.term = String(row.term);
   node.dataset.said = row.said;
-  if (row.term === focusedTerm) node.classList.add("is-here");
+  if (row.waitKind) node.dataset.waitKind = row.waitKind;
+  if (row.term !== null && row.term === focusedTerm) node.classList.add("is-here");
+  node.__row = row;
   const open = document.createElement("button");
   open.type = "button";
   open.className = "chat-row-open";
@@ -18152,7 +18343,7 @@ function chatRowNode(row) {
   mono.className = "chat-row-mono";
   mono.setAttribute("aria-hidden", "true");
   if (row.agent) {
-    const reg = agentRows.find((one) => one.id === row.agent);
+    const reg = agentRowById(row.agent);
     mono.append(agentIcon(reg ?? { id: row.agent, name: agentName(row.agent), favicon_domain: "" }));
   } else {
     mono.textContent = row.project ? initialsOf(row.project) : "";
@@ -18180,10 +18371,9 @@ function chatRowNode(row) {
   node.__word = word;
   node.__title = title;
   node.__open = open;
-  open.addEventListener("click", () => {
-    if (row.open) row.open();
-    else void openPaneFromBoard(row.term);
-  });
+  node.__tipWord = row.word;
+  node.__tipTitle = row.title;
+  open.addEventListener("click", () => openChatRow(node.__row));
   node.append(open);
   const pinned = chatListNotes.pinned.has(row.key);
   const pin = document.createElement("button");
@@ -18193,16 +18383,21 @@ function chatRowNode(row) {
   pin.setAttribute("aria-pressed", String(pinned));
   labelButton(pin, pinned ? t("chatList.unpin", "고정 풀기") : t("chatList.pin", "고정"));
   pin.append(iconNode("pin"));
-  pin.addEventListener("click", () => setChatPinned(row.key, !pinned));
+  pin.addEventListener("click", () => {
+    const cur = node.__row;
+    if (cur) setChatPinned(cur.key, !chatListNotes.pinned.has(cur.key));
+  });
   const away = document.createElement("button");
   away.type = "button";
   away.tabIndex = -1;
   away.className = "chat-row-act chat-row-away";
   labelButton(away, t("chatList.putAway", "목록에서 치우기"));
   away.append(iconNode("check"));
-  away.addEventListener("click", () => putChatAway(row));
+  away.addEventListener("click", () => {
+    if (node.__row) putChatAway(node.__row);
+  });
   node.append(pin, away);
-  if (row.card && yourTurnKind(row.card) === "permission") {
+  if (row.card && row.waitKind === "permission") {
     const draft = yourTurnDraft(row.card);
     const acts = document.createElement("span");
     acts.className = "chat-row-asks your-turn-row-acts";
@@ -18831,7 +19026,7 @@ async function newChatEfforts(agent) {
  * work, or settled. */
 function newChatRowState(row) {
   if (row.said === "waiting") return "waiting";
-  return row.said === "working" || row.said === "paused" ? "working" : "done";
+  return row.said === "working" ? "working" : "done";
 }
 
 /* The conversations already going — the sidebar list's own rows — waiting
@@ -18870,7 +19065,7 @@ function paintNewChatRecent(section) {
     const mark = state === "done" ? iconNode("check") : newChatNode("span");
     mark.classList.add("newchat-recent-mark");
     mark.dataset.state = state;
-    const reg = row.agent ? agentRows.find((one) => one.id === row.agent) : null;
+    const reg = agentRowById(row.agent);
     const face = row.agent ? agentIcon(reg ?? { id: row.agent, name: agentName(row.agent), favicon_domain: "" }) : newChatNode("span");
     face.classList.add("newchat-recent-face");
     const title = newChatNode("span", "newchat-recent-title", row.title);
@@ -18881,10 +19076,7 @@ function paintNewChatRecent(section) {
     const named = state === "done" ? `${t("newChat.ended", "끝남")} · ${row.word}` : said;
     node.setAttribute("aria-label", `${row.title} — ${named}`);
     node.append(mark, face, title, where, word);
-    node.addEventListener("click", () => {
-      if (row.open) row.open();
-      else void openPaneFromBoard(row.term);
-    });
+    node.addEventListener("click", () => openChatRow(row));
     return node;
   }));
 }
