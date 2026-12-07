@@ -282,6 +282,40 @@ fn an_antigravity_turn_reads_the_login_the_way_settings_does() {
     );
 }
 
+/// A bot's wire turn takes its answer from `wire_turn_answer`, which tells a
+/// turn that failed — the CLI's own error where the answer goes included —
+/// from one that answered (review 1.1.200, round 4, item 5).
+#[test]
+fn a_bots_wire_turn_takes_its_answer_where_a_failed_turn_is_told() {
+    let code = shipped_bots_cmd();
+    assert!(
+        block_after(&code, "fn execute_bot_turn_on_wire(").contains("wire_turn_answer("),
+        "a bot's wire turn reads its answer on a road of its own, not `wire_turn_answer`"
+    );
+}
+
+/// agy's login is asked who it is with a bearer from the Google card's own
+/// road (`google_login::usable_token_with`), which renews a spent access
+/// token, and a bot's turn renews through Google itself (review 1.1.200,
+/// round 4, item 1).
+#[test]
+fn an_agy_login_is_asked_who_it_is_with_a_token_the_google_card_renews() {
+    let shipped = AGY_ACCOUNTS
+        .split_once("#[cfg(test)]\nmod tests")
+        .map_or(AGY_ACCOUNTS, |(head, _)| head);
+    let code = strip_rust_comments(shipped);
+    assert!(
+        block_after(&code, "fn resolve_credential_identity(")
+            .contains("google_login::usable_token_with("),
+        "agy's login is asked who it is with a token nothing renews, or renewed on a road of its own"
+    );
+    assert!(
+        block_after(&code, "pub(crate) fn require_signed_in_as(")
+            .contains("&google_login::refreshed_access_token"),
+        "a bot's turn renews agy's spent token with something other than Google"
+    );
+}
+
 /// The person's theme and language reach the Bots window the moment they
 /// change in another ZeroCode window, shown or hidden, as they reach the main
 /// window and the board's: it wears them, never a set of its own (review
