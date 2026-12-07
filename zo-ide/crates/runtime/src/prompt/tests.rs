@@ -3190,6 +3190,34 @@ fn a_rendered_prompt_carries_one_road_or_the_other_and_never_both() {
     }
 }
 
+/// Both roads have the model check the request against the listed skills
+/// before its first tool call or answer, and load one that matches before
+/// anything else. Measured 2026-12-08 on the installed 1.1.199 (t-164356),
+/// first response only: with the old words DeepSeek V4 Flash loaded the
+/// matching skill for 21 and 20 of 54 requests, most of the rest opening with
+/// `bash` to look around; with these words in the system prompt, 47 of 54,
+/// and none of 12 requests that match no skill loaded one.
+#[test]
+fn both_roads_have_a_matching_skill_loaded_before_any_other_step() {
+    for road in [super::SkillsIndexRoad::Index, super::SkillsIndexRoad::Tools] {
+        let prompt = SystemPromptBuilder::new()
+            .with_project_context(ProjectContext {
+                cwd: PathBuf::from("/tmp/p"),
+                skills_index: skill_catalog(6, 6),
+                skills_index_road: road,
+                ..ProjectContext::default()
+            })
+            .render();
+        for words in [
+            "Before your first tool call or answer in each turn, check the user's original request or explicitly delegated task against these skills.",
+            "If one matches it by meaning, in any language, call `Skill` with that name first; do not explore the workspace to decide.",
+            "If none matches, go ahead without one.",
+        ] {
+            assert!(prompt.contains(words), "{road:?} is missing {words:?}");
+        }
+    }
+}
+
 /// How the model is told to ask (t-95970 C6e): one specific question per
 /// decision, up to four in one call, concrete options with what each
 /// changes, a recommended one first, questions that stand on their own with
