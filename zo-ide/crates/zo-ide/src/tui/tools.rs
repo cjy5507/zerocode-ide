@@ -855,38 +855,6 @@ fn unwrap_wrapper_prefix(seg: &str) -> &str {
     }
 }
 
-fn split_shell_tokens(input: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => {
-                if ch == '\\' {
-                    if let Some(next) = chars.next() {
-                        current.push(next);
-                    }
-                } else {
-                    current.push(ch);
-                }
-            }
-            None if ch == '\'' || ch == '"' => quote = Some(ch),
-            None if ch.is_whitespace() => {
-                if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
-                }
-            }
-            None => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
-}
-
 fn normalize_sig_arg(arg: &str) -> String {
     let clean = arg.trim_matches(|ch| matches!(ch, '\'' | '"' | '(' | ')'));
     if clean.contains('/') || clean.starts_with('.') {
@@ -902,7 +870,7 @@ fn normalize_command_signature(segment: &str) -> Option<String> {
         "mkdir", "rm", "sleep", "if", "then", "else", "elif", "fi", "for", "do",
         "done", "while", "case", "esac", "in",
     ];
-    let tokens = split_shell_tokens(segment);
+    let tokens: Vec<String> = shlex::Shlex::new(segment).collect();
     let mut iter = tokens
         .iter()
         .skip_while(|tok| is_env_assignment(tok) || tok.as_str() == "env");
@@ -915,8 +883,10 @@ fn normalize_command_signature(segment: &str) -> Option<String> {
 
     let mut positionals: Vec<String> = Vec::new();
     let mut target_flags: Vec<String> = Vec::new();
+    let mut after_double_dash = false;
     while let Some(tok) = iter.next() {
         if tok == "--" {
+            after_double_dash = true;
             continue;
         }
         if let Some((flag, val)) = tok.split_once('=') {
@@ -944,7 +914,7 @@ fn normalize_command_signature(segment: &str) -> Option<String> {
         if tok.starts_with('-') || is_env_assignment(tok) {
             continue;
         }
-        if positionals.len() < 2 {
+        if !after_double_dash {
             let norm = normalize_sig_arg(tok);
             if !norm.is_empty() {
                 positionals.push(norm);

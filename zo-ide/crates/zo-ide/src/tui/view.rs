@@ -3040,26 +3040,87 @@ mod tests {
     fn idle_and_running_footer_screen_capture_keeps_composer_row_fixed() {
         use crate::tui::footer_hints::HintMode;
 
-        let composer = Composer::new();
-        let mut idle_frame = frame(&composer, None);
-        idle_frame.width = 80;
-        let idle_rows: Vec<String> = build(&idle_frame).0.iter().map(Line::plain).collect();
+        let render_plain = |f: &Frame<'_>| build(f).0.iter().map(Line::plain).collect::<Vec<_>>();
+        let empty = Composer::new();
+        let mut draft = Composer::new();
+        draft.insert_str("review items 5 and 10");
+
+        let mut s1 = frame(&empty, None);
+        s1.width = 80;
+        let r1 = render_plain(&s1);
+
+        let mut s2 = frame(&draft, None);
+        s2.width = 80;
+        s2.hints.mode = HintMode::Draft;
+        let r2 = render_plain(&s2);
 
         let status = Status::working(Duration::from_secs(7));
-        let mut turn_frame = frame(&composer, Some(&status));
-        turn_frame.width = 80;
-        turn_frame.hints.mode = HintMode::Running { live_details: false };
-        let turn_rows: Vec<String> = build(&turn_frame).0.iter().map(Line::plain).collect();
+        let mut s3 = frame(&empty, Some(&status));
+        s3.width = 80;
+        s3.hints.mode = HintMode::Running { live_details: false };
+        let r3 = render_plain(&s3);
 
-        let idle_bottom_border = idle_rows.iter().rposition(|r| r.starts_with('╰')).expect("idle border");
-        let turn_bottom_border = turn_rows.iter().rposition(|r| r.starts_with('╰')).expect("turn border");
-        let idle_under = &idle_rows[idle_bottom_border..];
-        let turn_under = &turn_rows[turn_bottom_border..];
-        assert_eq!(idle_under.len(), 3, "border + 2 footer rows when idle: {idle_under:#?}");
-        assert_eq!(turn_under.len(), 3, "border + 2 footer rows during turn: {turn_under:#?}");
-        assert_eq!(idle_under[1], turn_under[1], "model row stays identical across idle and turn");
-        println!("--- IDLE COMPOSER + FOOTER ---\n{}", idle_rows[2..].join("\n"));
-        println!("--- TURN COMPOSER + FOOTER ---\n{}", turn_rows[1..].join("\n"));
+        let live = vec![
+            LiveTaskRow {
+                kind: LiveTaskKind::Agent,
+                label: "Explore".into(),
+                detail: "scanning retry key targets".into(),
+                elapsed: Duration::from_secs(309),
+                tool_calls: Some(14),
+                quiet: false,
+            },
+            LiveTaskRow {
+                kind: LiveTaskKind::Agent,
+                label: "Reviewer".into(),
+                detail: "checking footer layout".into(),
+                elapsed: Duration::from_secs(92),
+                tool_calls: Some(4),
+                quiet: true,
+            },
+            LiveTaskRow {
+                kind: LiveTaskKind::Shell,
+                label: "shell".into(),
+                detail: "cargo test -p zo-ide --lib tui::".into(),
+                elapsed: Duration::from_secs(72),
+                tool_calls: None,
+                quiet: false,
+            },
+        ];
+        let mut s4 = frame(&empty, Some(&status));
+        s4.width = 80;
+        s4.max_height = 36;
+        s4.hints.mode = HintMode::Running { live_details: false };
+        s4.hints.running_agents = 2;
+        s4.hints.running_shells = 1;
+        s4.live_tasks = &live;
+        let r4 = render_plain(&s4);
+
+        let mut s5 = s4;
+        s5.max_height = 14;
+        let r5 = render_plain(&s5);
+
+        for (name, rows) in [("idle", &r1), ("draft", &r2), ("turn", &r3), ("short", &r5)] {
+            let border = rows.iter().rposition(|r| r.starts_with('╰')).expect(name);
+            assert_eq!(rows[border..].len(), 3, "{name}: border + 2 footer rows: {rows:#?}");
+            assert_eq!(rows[border + 1], "  claude-opus-5 high · /tmp/x", "{name}");
+        }
+        assert!(r4.iter().any(|r| r.contains("● main")) && r4.iter().any(|r| r.contains("○ Explore")));
+        assert!(!r5.iter().any(|r| r.contains("● main")), "short pane hides roster: {r5:#?}");
+
+        if let Ok(path) = std::env::var("ZO_DUMP_SCENES") {
+            let out = [
+                ("SCENE 1: IDLE", &r1[2..]),
+                ("SCENE 2: DRAFT", &r2[2..]),
+                ("SCENE 3: TURN", &r3[1..]),
+                ("SCENE 4: TURN + ROSTER", &r4[1..]),
+                ("SCENE 5: SHORT PANE (ROSTER HIDDEN)", &r5[1..]),
+            ]
+            .into_iter()
+            .map(|(title, slice)| format!("=== {title} ===\n{}", slice.join("\n")))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+            let _ = std::fs::write(path, out);
+        }
     }
 
     #[test]

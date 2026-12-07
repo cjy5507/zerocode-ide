@@ -14191,7 +14191,21 @@ mod tests {
         assert!(end.contains("· 2 failed"), "different package/path targets must stay failed: {end}");
         assert!(!end.contains("retried"), "{end}");
 
-        // 4. Generic/MCP tool calls keep their input detail in the retry key.
+        // 4. Third+ positional targets under runner wrappers stay distinct.
+        for (fail_cmd, ok_cmd) in [
+            ("uv run pytest tests/a.py", "uv run pytest tests/b.py"),
+            ("npx playwright test a.spec", "npx playwright test b.spec"),
+        ] {
+            let mut ui = test_ui();
+            ui.view = super::super::style::ConversationView::Turns;
+            run_bash(&mut ui, "r1", fail_cmd, 1);
+            run_bash(&mut ui, "r2", ok_cmd, 0);
+            let end = ui.turn_summary(4, TurnEndKind::Completed, &[]).plain();
+            assert!(end.contains("· 1 failed"), "{ok_cmd} must not erase {fail_cmd} failure: {end}");
+            assert!(!end.contains("retried"), "{end}");
+        }
+
+        // 5. Generic/MCP tool calls keep their input detail in the retry key.
         let mut tally = super::TurnTally::default();
         let fail = Outcome { ok: false, declined: false, not_run: false, output: "err".into(), stderr: String::new(), change: None, exit_code: None };
         let ok = Outcome { ok: true, declined: false, not_run: false, output: "ok".into(), stderr: String::new(), change: None, exit_code: None };
