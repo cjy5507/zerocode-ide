@@ -79,6 +79,7 @@ tools-test:
     macos "win-check cross-compiles from a Mac (cargo-xwin, Homebrew llvm)" tools/release/tests/test_win_check.py; \
     t tools/release/tests/test_bump.py; \
     t tools/release/tests/test_pii_scan.py; \
+    macos "the release lane publishes the source snapshot from this Mac" tools/release/tests/test_publish_source.py; \
     macos "signs with macOS codesign and the login keychain" tools/signing/tests/test_signing.py; \
     macos "signs a macOS .app bundle (codesign, Mach-O)" tools/signing/tests/test_sign_app_bundle.py; \
     macos "renders a launchd plist" tools/scoreboard/tests/test_scoreboard_launchd.py; \
