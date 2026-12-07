@@ -6440,15 +6440,19 @@ mod popup_tests {
                 alive_check.load(std::sync::atomic::Ordering::SeqCst)
             });
         let scope = crate::computer_use::capture_request_scope();
-        assert_eq!(crate::computer_use::code_entry_may_send(None), Ok(()));
-        assert_eq!(
-            crate::computer_use::code_entry_may_send(scope.as_ref()),
-            Ok(())
-        );
+        let ended = crate::computer_use::ENDED_BEFORE_INPUT_REASON.to_string();
+        let unscoped = crate::computer_use::CodeEntrySend::with(None);
+        assert_eq!(unscoped.start(), Ok(()));
+        assert!(!unscoped.cancel());
+        let started = crate::computer_use::CodeEntrySend::with(scope.clone());
+        assert_eq!(started.start(), Ok(()));
+        assert!(!started.cancel(), "a send that began stays uncertain");
+        let waited_out = crate::computer_use::CodeEntrySend::with(scope.clone());
+        assert!(waited_out.cancel(), "a send still waiting is withdrawn");
+        assert_eq!(waited_out.clone().start(), Err(ended.clone()));
         alive.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(
-            crate::computer_use::code_entry_may_send(scope.as_ref()),
-            Err(crate::computer_use::ENDED_BEFORE_INPUT_REASON.to_string())
-        );
+        let after_end = crate::computer_use::CodeEntrySend::with(scope);
+        assert_eq!(after_end.start(), Err(ended));
+        assert!(after_end.cancel());
     }
 }

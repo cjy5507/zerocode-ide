@@ -516,12 +516,65 @@ pub(crate) fn code_entry_ended() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(any(all(target_os = "macos", feature = "chromium-browser"), test))]
-pub(crate) fn code_entry_may_send(scope: Option<&CapturedRequestScope>) -> Result<(), String> {
-    if scope.is_some_and(CapturedRequestScope::is_ended) {
-        return Err(ENDED_BEFORE_INPUT_REASON.to_string());
+#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+#[derive(Clone)]
+pub(crate) struct CodeEntrySend {
+    scope: Option<CapturedRequestScope>,
+    state: Arc<std::sync::atomic::AtomicU8>,
+}
+
+#[cfg(all(target_os = "macos", feature = "chromium-browser"))]
+impl CodeEntrySend {
+    const WAITING: u8 = 0;
+    const STARTED: u8 = 1;
+    const CANCELLED: u8 = 2;
+
+    #[must_use]
+    pub(crate) fn current() -> Self {
+        Self::with(current_code_entry_scope())
     }
-    Ok(())
+
+    #[must_use]
+    pub(crate) fn with(scope: Option<CapturedRequestScope>) -> Self {
+        Self {
+            scope,
+            state: Arc::new(std::sync::atomic::AtomicU8::new(Self::WAITING)),
+        }
+    }
+
+    pub(crate) fn start(&self) -> Result<(), String> {
+        let Some(scope) = self.scope.as_ref() else {
+            return Ok(());
+        };
+        if scope.is_ended()
+            || self
+                .state
+                .compare_exchange(
+                    Self::WAITING,
+                    Self::STARTED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+        {
+            return Err(ENDED_BEFORE_INPUT_REASON.to_string());
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub(crate) fn cancel(&self) -> bool {
+        self.scope.is_some()
+            && self
+                .state
+                .compare_exchange(
+                    Self::WAITING,
+                    Self::CANCELLED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+    }
 }
 
 pub(crate) struct RequestScopeGuard(Option<CapturedRequestScope>);

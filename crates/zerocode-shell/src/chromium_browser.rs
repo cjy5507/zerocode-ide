@@ -540,9 +540,10 @@ impl BrowserPane {
     {
         let script = script.into();
         let callback: EvalCallback = Box::new(callback);
-        let code_scope = crate::computer_use::current_code_entry_scope();
+        let send = crate::computer_use::CodeEntrySend::current();
+        let on_main = send.clone();
         on_ui(&self.app, &self.label, move |pane| {
-            crate::computer_use::code_entry_may_send(code_scope.as_ref())?;
+            on_main.start()?;
             pane.devtools(
                 "Runtime.evaluate",
                 json!({
@@ -553,6 +554,13 @@ impl BrowserPane {
                 }),
                 Pending::Eval(callback),
             )
+        })
+        .map_err(|error| {
+            if send.cancel() {
+                crate::computer_use::ENDED_BEFORE_INPUT_REASON.to_string()
+            } else {
+                error
+            }
         })
     }
 
