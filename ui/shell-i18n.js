@@ -343,7 +343,7 @@ const CATALOG = {
     "bots.navTitle": "봇 워크스페이스",
     "bots.navLabel": "봇",
     "bots.windowTitle": "ZeroCode 봇",
-    "bots.openFailed": "봇 창을 열지 못했습니다."
+    "bots.openFailed": "봇 창을 열지 못했습니다: {{error}}"
 },
 };
 
@@ -360,6 +360,10 @@ const I18N_CATALOG_FILES = Object.freeze({
   es: "./shell-i18n-es.js",
 });
 const catalogLoads = new Map();
+/* The files sit beside this script. A page in a folder of its own — the Bots
+ * window, `bots/index.html`, loads this as `../shell-i18n.js` — finds them
+ * from this script's address, not from its own. */
+const I18N_SCRIPT_URL = document.currentScript?.src || document.baseURI;
 
 /* A locale file's only call. It puts its object where readers have always
  * found it, so the rest of the window does not care whether the words were in
@@ -385,7 +389,7 @@ function ensureCatalog(code) {
       if (!arrived) catalogLoads.delete(code);
       resolve(arrived);
     };
-    script.src = I18N_CATALOG_FILES[code];
+    script.src = new URL(I18N_CATALOG_FILES[code], I18N_SCRIPT_URL).href;
     script.onload = () => finish(catalogLoaded(code));
     script.onerror = () => finish(false);
     document.head.appendChild(script);

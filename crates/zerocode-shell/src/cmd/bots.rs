@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use zerocode_core::bots::{
     BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, ChannelMessage,
     ChannelMessageKind, MAX_MEMORY_BYTES, MAX_PEER_REPLIES, MemoryDocument, RelayDecision,
-    RoleDocument, RoutineRecord, RoutineSpec, TurnHand, compile_turn_context,
+    RoleDocument, RoutineRecord, RoutineSpec, TurnFailure, TurnHand, compile_turn_context,
 };
 use zerocode_core::provider_profile::short_profile_id;
 
@@ -19,9 +19,9 @@ use crate::bots_runtime::{
     clamp_bounds_to_primary_monitor, format_channel_history, parse_mentioned_bot_ids,
 };
 use crate::bots_store::{
-    BotDocsPayload, ChannelPage, append_channel_message, ensure_bot_docs, list_channels,
-    load_registry, load_routines, read_bot_docs, read_channel_page, remove_bot_dir, save_bot_docs,
-    save_cursor, save_registry, save_routines,
+    BotDocsPayload, ChannelPage, append_channel_message, bot_workspace_dir, ensure_bot_docs,
+    list_channels, load_registry, load_routines, read_bot_docs, read_channel_page, remove_bot_dir,
+    save_bot_docs, save_cursor, save_registry, save_routines,
 };
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
 use crate::*;
@@ -297,7 +297,7 @@ pub(crate) fn open_bots_window(
 /// Brings the primary IDE `"main"` window to the foreground in `< 16ms`.
 #[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn focus_ide_window(app: AppHandle) -> Result<(), String> {
-    let Some(main) = app.get_webview_window("main") else {
+    let Some(main) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
         return Err("main IDE window is not open".to_string());
     };
     let _ = main.unminimize();
@@ -513,38 +513,165 @@ fn wire_agent_for_provider(provider: BotProvider) -> Result<&'static str, String
     }
 }
 
-fn bot_cwd(state: &AppState, bot: &BotSpec) -> PathBuf {
-    bot.workspace_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| state.config_root(), Path::new)
-        .to_path_buf()
-}
-
-fn bot_launch_env(
-    config_root: &Path,
-    bot: &BotSpec,
-    agent: &str,
-) -> Result<Vec<(String, String)>, String> {
-    if let Some(account_id) = bot
-        .binding
-        .account_id
+/// The folder a bot's turn runs in: the one the person chose, or else an
+/// empty folder of the bot's own (`bot_workspace_dir`) — never the window's
+/// config folder, a bot saved with an empty folder included.
+pub(crate) fn bot_cwd(config_root: &Path, bot: &BotSpec) -> Result<PathBuf, String> {
+    match bot
+        .workspace_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        match bot.binding.provider {
-            BotProvider::Claude => {
-                return crate::accounts::launch_env_for_account(config_root, agent, account_id);
-            }
-            BotProvider::Codex => {
-                return crate::codex_accounts::launch_env_for_account(config_root, account_id);
-            }
-            _ => {}
+        Some(chosen) => Ok(PathBuf::from(chosen)),
+        None => bot_workspace_dir(config_root, &bot.id),
+    }
+}
+
+/// A bot bound to an account runs only while the window has that account
+/// selected, on the launch every other pane gets (`account_env_for`). It never
+/// selects one itself — Antigravity's login slot is one for the whole machine —
+/// nor launches from an account's own store around the shared runtime home,
+/// whose rotated tokens would then go stale behind the person's back
+/// (review 1.1.200, items 2 and 3).
+pub(crate) fn refuse_unselected_account(config_root: &Path, bot: &BotSpec) -> Result<(), String> {
+    let Some(bound) = bound_account(bot) else {
+        return Ok(());
+    };
+    let selected = match bot.binding.provider {
+        BotProvider::Claude => {
+            let store = crate::accounts::read_store(config_root);
+            zerocode_core::active_account(&store.accounts, &store.selection)
+                .map(|account| account.id.clone())
+        }
+        BotProvider::Codex => {
+            let store = crate::codex_accounts::read_store(config_root);
+            zerocode_core::codex_account::active_account(&store.accounts, &store.selection)
+                .map(|account| account.id.clone())
+        }
+        BotProvider::Antigravity => {
+            let store = crate::antigravity_accounts::read_store(config_root);
+            crate::antigravity_accounts::active_account(&store).map(|account| account.id.clone())
+        }
+        BotProvider::Acp => None,
+    };
+    if selected.as_deref() == Some(bound) {
+        return Ok(());
+    }
+    Err(not_selected(bot, bound))
+}
+
+/// The account a bot is bound to, if any.
+fn bound_account(bot: &BotSpec) -> Option<&str> {
+    bot.binding
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+/// Why a bot bound to `bound` does not run: another account is selected.
+fn not_selected(bot: &BotSpec, bound: &str) -> String {
+    format!(
+        "bot `{}` is bound to account `{bound}`, which is not the selected {:?} account; \
+         select it in ZeroCode or bind the bot to the selected one",
+        bot.id, bot.binding.provider
+    )
+}
+
+/// A turn that did not run: the fixed reason kept where others read it — a
+/// routine's record, the room, the bots' history — and the words it failed
+/// with, which only the person's own press gets back (review 1.1.200, round 3,
+/// item 5).
+pub(crate) struct TurnError {
+    failure: TurnFailure,
+    detail: String,
+}
+
+impl TurnError {
+    /// The bound account was not confirmed as the one the CLI would run as.
+    pub(crate) fn account(detail: String) -> Self {
+        Self {
+            failure: TurnFailure::Account,
+            detail,
         }
     }
-    account_env_for(config_root, agent)
+}
+
+/// Any other way a turn fails.
+impl From<String> for TurnError {
+    fn from(detail: String) -> Self {
+        Self {
+            failure: TurnFailure::Run,
+            detail,
+        }
+    }
+}
+
+/// The reason a turn that did not run leaves where others read it. The
+/// window's log notes which way it failed and no more: a log stays on disk
+/// and travels in reports and diagnostic bundles, and the words a turn failed
+/// with may name an account or carry a token.
+fn reason_kept(local_data_root: &Path, bot_id: &str, error: TurnError) -> TurnFailure {
+    crate::note_window_event(
+        local_data_root,
+        &format!(
+            "bots: the turn of `{bot_id}` did not run ({})",
+            error.failure.word()
+        ),
+    );
+    error.failure
+}
+
+/// The line a collaboration turn that did not run leaves in the room, said by
+/// that bot: of kind `TurnFailed`, holding its fixed reason's word.
+pub(crate) fn failed_turn_line(
+    local_data_root: &Path,
+    bot_id: &str,
+    error: TurnError,
+) -> (ChannelMessageKind, String) {
+    let failure = reason_kept(local_data_root, bot_id, error);
+    (ChannelMessageKind::TurnFailed, failure.word().to_string())
+}
+
+/// A routine run that did not go through: its record keeps its fixed reason.
+pub(crate) fn record_routine_failure(
+    runtime: &BotsRuntime,
+    local_data_root: &Path,
+    routine_id: &str,
+    bot_id: &str,
+    error: TurnError,
+) {
+    let failure = reason_kept(local_data_root, bot_id, error);
+    let _ = runtime.record_routine_outcome(routine_id, Err(failure));
+}
+
+/// The environment a bot's wire turn launches with: every pane's
+/// (`account_env_for`), or for Codex the one that does not go on without
+/// the chosen account's login in the runtime home (`launch_env_holding`) —
+/// and only when the account it runs as is the one the bot is bound to.
+/// The person may choose another between [`refuse_unselected_account`] and
+/// here; the launch is checked against the account its own environment
+/// names, not against a second read of the selection (review 1.1.200,
+/// round 2, items 2, 3 and 6).
+pub(crate) fn bot_launch_env(
+    config_root: &Path,
+    bot: &BotSpec,
+    agent: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let (runs_as, env) = match bot.binding.provider {
+        BotProvider::Codex => crate::codex_accounts::launch_env_holding(config_root)?,
+        _ => {
+            let env = account_env_for(config_root, agent)?;
+            let runs_as =
+                crate::accounts::account_row_of_env(config_root, &env).map(|account| account.id);
+            (runs_as, env)
+        }
+    };
+    match bound_account(bot) {
+        Some(bound) if runs_as.as_deref() != Some(bound) => Err(not_selected(bot, bound)),
+        _ => Ok(env),
+    }
 }
 
 fn pick_wire_option(ask: &wire_runtime::WireAsk, allow: bool) -> Option<String> {
@@ -602,26 +729,24 @@ fn execute_antigravity_turn(
     state: &AppState,
     bot: &BotSpec,
     prompt_text: &str,
-) -> Result<String, String> {
+) -> Result<String, TurnError> {
     let _slot_guard = state
         .bots()
         .antigravity_slot()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(account_id) = bot
-        .binding
-        .account_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        crate::antigravity_accounts::select_account(state.config_root(), account_id)?;
+    // `agy` runs as whoever holds its one login slot when it starts, and the
+    // wait above may have lasted minutes: the bound account is checked here,
+    // against that login, not before (review 1.1.200, round 2, items 1 and 6).
+    if let Some(bound) = bound_account(bot) {
+        crate::antigravity_accounts::require_signed_in_as(state.config_root(), bound)
+            .map_err(TurnError::account)?;
     }
-
     let path = shell_path::launch_path();
-    let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), "agy")
-        .ok_or_else(|| "Antigravity CLI (`agy`) was not found on PATH".to_string())?;
-    let cwd = bot_cwd(state, bot);
+    let binary = agent_program("antigravity")
+        .and_then(|program| zerocode_core::agent::resolve_on_path(path.as_deref(), &program))
+        .ok_or_else(|| "the Antigravity CLI was not found on PATH".to_string())?;
+    let cwd = bot_cwd(state.config_root(), bot)?;
     let mut command = crate::proc::quiet_command_on_path(&binary, path);
     command
         .args(["--output-format", "text", "--print-timeout", "120s"])
@@ -651,10 +776,10 @@ fn execute_antigravity_turn(
         } else {
             err_buf.trim().to_string()
         };
-        return Err(format!("agy exited with status {}: {reason}", run.status));
+        return Err(format!("agy exited with status {}: {reason}", run.status).into());
     }
     if trimmed_out.is_empty() {
-        return Err("agy turn completed with empty response".to_string());
+        return Err("agy turn completed with empty response".to_string().into());
     }
     Ok(trimmed_out.to_string())
 }
@@ -665,7 +790,7 @@ fn execute_bot_turn_on_wire(
     bot: &BotSpec,
     channel_id: &str,
     prompt_text: &str,
-) -> Result<String, String> {
+) -> Result<String, TurnError> {
     let agent = wire_agent_for_provider(bot.binding.provider)?;
     let found = scm_runtime::detected_agents(false)
         .into_iter()
@@ -677,8 +802,8 @@ fn execute_bot_turn_on_wire(
     let path = shell_path::launch_path();
     let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), &name)
         .ok_or_else(|| format!("{name} was not found on PATH"))?;
-    let launch_env = bot_launch_env(state.config_root(), bot, agent)?;
-    let cwd = bot_cwd(state, bot);
+    let launch_env = bot_launch_env(state.config_root(), bot, agent).map_err(TurnError::account)?;
+    let cwd = bot_cwd(state.config_root(), bot)?;
 
     let model_opt = (!bot.binding.model.trim().is_empty() && bot.binding.model != "auto")
         .then_some(bot.binding.model.as_str());
@@ -824,34 +949,62 @@ fn execute_bot_turn_on_wire(
                 }
                 Ok("take_control") => {
                     let _ = session.interrupt();
-                    return Ok("[Take Control] 사용자가 직접 제어를 인계받았습니다.".to_string());
+                    // No words of the bot's: the transcript keeps a handoff (`reply_kind`).
+                    return Ok(String::new());
                 }
                 _ => {
                     let _ = session.interrupt();
-                    return Err(format!("bot `{}` approval timed out after 300s", bot.id));
+                    return Err(format!("bot `{}` approval timed out after 300s", bot.id).into());
                 }
             }
         }
         if matches!(log.status, "failed" | "ended") || (saw_active && log.status == "idle") {
-            if let Some(reply) = log
-                .turns
-                .iter()
-                .rev()
-                .find(|turn| turn.role == "assistant" && !turn.text.trim().is_empty())
-                .map(|turn| turn.text.trim().to_string())
-            {
-                return Ok(reply);
-            }
-            return Err(format!(
-                "bot `{}` turn finished (`{}`) without an assistant reply",
-                bot.id, log.status
-            ));
+            return wire_turn_answer(&bot.id, log.status, &log.turns).map_err(TurnError::from);
         }
         if Instant::now() >= deadline {
             let _ = session.interrupt();
-            return Err(format!("bot `{}` wire turn timed out after 120s", bot.id));
+            return Err(format!("bot `{}` wire turn timed out after 120s", bot.id).into());
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What a wire turn that ended answered: the newest words of the assistant.
+/// A turn that failed answered nothing, though the CLI's own error stands
+/// where the answer goes (review 1.1.200, round 4, item 1): its words are
+/// what the turn failed with, which only the person's own press hears.
+pub(crate) fn wire_turn_answer(
+    bot_id: &str,
+    status: &str,
+    turns: &[zerocode_core::transcript::TranscriptTurn],
+) -> Result<String, String> {
+    let newest = |roles: &[&str]| {
+        turns
+            .iter()
+            .rev()
+            .find(|turn| roles.contains(&turn.role.as_str()) && !turn.text.trim().is_empty())
+            .map(|turn| turn.text.trim().to_string())
+    };
+    if status == "failed" {
+        return Err(match newest(&["system", "assistant"]) {
+            Some(words) => format!("bot `{bot_id}` turn failed: {words}"),
+            None => format!("bot `{bot_id}` turn failed"),
+        });
+    }
+    newest(&["assistant"]).ok_or_else(|| {
+        format!("bot `{bot_id}` turn finished (`{status}`) without an assistant reply")
+    })
+}
+
+/// The transcript kind a turn's reply is kept as. A turn answers with words
+/// or fails — except one the person took over, which ends with none
+/// (`execute_bot_turn_on_wire`): that is kept as a handoff, and the window
+/// says it in the person's language (review 1.1.200, j).
+fn reply_kind(reply: &str, said: ChannelMessageKind) -> ChannelMessageKind {
+    if reply.is_empty() {
+        ChannelMessageKind::SystemHandoff
+    } else {
+        said
     }
 }
 
@@ -861,7 +1014,8 @@ fn execute_bot_turn_for_spec(
     bot: &BotSpec,
     channel_id: &str,
     prompt_text: &str,
-) -> Result<String, String> {
+) -> Result<String, TurnError> {
+    refuse_unselected_account(state.config_root(), bot).map_err(TurnError::account)?;
     match bot.binding.provider {
         BotProvider::Antigravity => execute_antigravity_turn(state, bot, prompt_text),
         _ => execute_bot_turn_on_wire(app, state, bot, channel_id, prompt_text),
@@ -930,9 +1084,15 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                 };
                 for action in due {
                     let Some(bot) = registry.get(&action.bot_id).cloned() else {
-                        let _ = state
-                            .bots()
-                            .record_routine_outcome(&action.routine_id, false);
+                        let gone =
+                            zerocode_core::bots::BotsError::BotNotFound(action.bot_id.clone());
+                        record_routine_failure(
+                            state.bots(),
+                            state.local_data_root(),
+                            &action.routine_id,
+                            &action.bot_id,
+                            gone.to_string().into(),
+                        );
                         let _ = save_routines(
                             state.config_root(),
                             &state.bots().routines_scheduler_snapshot(),
@@ -950,6 +1110,7 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                     let outcome = state
                         .bots()
                         .begin_system_turn(&action.channel_id, &bot, epoch_ms_now())
+                        .map_err(TurnError::from)
                         .and_then(|()| {
                             let mut finish_guard = TurnFinishGuard {
                                 runtime: state.bots(),
@@ -980,13 +1141,13 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                         Ok(reply) => {
                             let _ = state
                                 .bots()
-                                .record_routine_outcome(&action.routine_id, true);
+                                .record_routine_outcome(&action.routine_id, Ok(()));
                             let now_ms = epoch_ms_now();
                             let msg = ChannelMessage {
                                 seq: next_message_seq(now_ms),
                                 channel_id: action.channel_id.clone(),
                                 sender_id: bot.id.clone(),
-                                kind: ChannelMessageKind::Bot,
+                                kind: reply_kind(&reply, ChannelMessageKind::Bot),
                                 text: reply,
                                 reply_to_seq: None,
                                 created_at_ms: now_ms,
@@ -1008,11 +1169,15 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                                 true,
                             );
                         }
-                        Err(_) => {
-                            let _ = state
-                                .bots()
-                                .record_routine_outcome(&action.routine_id, false);
-                        }
+                        // Nobody watches a routine run: why it failed stays in
+                        // its record (review 1.1.200, round 2, item 5).
+                        Err(error) => record_routine_failure(
+                            state.bots(),
+                            state.local_data_root(),
+                            &action.routine_id,
+                            &bot.id,
+                            error,
+                        ),
                     }
                     let _ = save_routines(
                         state.config_root(),
@@ -1023,10 +1188,13 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
         });
 }
 
-#[tauri::command(async, rename_all = "snake_case")]
-pub(crate) fn bots_send_message(
+/// A bot's turn runs for minutes — a 120 s wire turn, up to 300 s more for each
+/// approval, two collaboration turns after it — so it runs on the blocking
+/// pool, as the usage reads do (`cmd/usage.rs`), and never holds one of the
+/// async runtime's few threads (review 1.1.200, item 4).
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn bots_send_message(
     app: AppHandle,
-    state: State<'_, AppState>,
     hand: Hand<'_>,
     channel_id: String,
     bot_id: String,
@@ -1034,6 +1202,30 @@ pub(crate) fn bots_send_message(
     force_reanchor: Option<bool>,
 ) -> Result<SendTurnOutcome, String> {
     let verified_hand = turn_hand_of(hand);
+    tauri::async_runtime::spawn_blocking(move || {
+        send_message_turn(
+            app.clone(),
+            app.state::<AppState>(),
+            verified_hand,
+            channel_id,
+            bot_id,
+            text,
+            force_reanchor,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn send_message_turn(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    verified_hand: TurnHand,
+    channel_id: String,
+    bot_id: String,
+    text: String,
+    force_reanchor: Option<bool>,
+) -> Result<SendTurnOutcome, String> {
     if verified_hand != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
@@ -1077,7 +1269,8 @@ pub(crate) fn bots_send_message(
         force_reanchor.unwrap_or(false),
         Some(human_msg.seq),
     )?;
-    let reply_text = execute_bot_turn_for_spec(&app, &state, &bot, &channel_id, &prompt_text)?;
+    let reply_text = execute_bot_turn_for_spec(&app, &state, &bot, &channel_id, &prompt_text)
+        .map_err(|error| error.detail)?;
 
     let binding_mode = binding_mode_summary(&bot.binding);
     let reply_now = epoch_ms_now();
@@ -1085,7 +1278,7 @@ pub(crate) fn bots_send_message(
         seq: next_message_seq(reply_now),
         channel_id: channel_id.clone(),
         sender_id: bot.id.clone(),
-        kind: ChannelMessageKind::Bot,
+        kind: reply_kind(&reply_text, ChannelMessageKind::Bot),
         text: reply_text.clone(),
         reply_to_seq: Some(human_msg.seq),
         created_at_ms: reply_now,
@@ -1114,7 +1307,13 @@ pub(crate) fn bots_send_message(
     let combined_mentions = format!("{trimmed}\n{reply_text}");
     let mentioned = parse_mentioned_bot_ids(&combined_mentions, &registry.bots, &bot_id);
     for peer_id in mentioned.into_iter().take(usize::from(MAX_PEER_REPLIES)) {
-        let Some(peer_bot) = registry.get(&peer_id).cloned() else {
+        // The answer before this turn may have run for minutes: the peer runs
+        // as it is saved now — its folder, its account — not as the list read
+        // before the first answer (review 1.1.200, round 2, item 6).
+        let Ok(saved) = load_registry(state.config_root()) else {
+            continue;
+        };
+        let Some(peer_bot) = saved.get(&peer_id).cloned() else {
             continue;
         };
         let seed_preview: String = reply_text.chars().take(240).collect();
@@ -1146,7 +1345,7 @@ pub(crate) fn bots_send_message(
         let Ok((peer_prompt, _, _)) = compile_prompt_for_bot(
             state.config_root(),
             &channel_id,
-            &registry.bots,
+            &saved.bots,
             &peer_bot.id,
             &peer_input,
             false,
@@ -1154,28 +1353,38 @@ pub(crate) fn bots_send_message(
         ) else {
             continue;
         };
-        let Ok(peer_reply) =
-            execute_bot_turn_for_spec(&app, &state, &peer_bot, &channel_id, &peer_prompt)
-        else {
-            continue;
-        };
-        peer_finish_guard.final_mood = BotMood::Responded;
-        drop(peer_finish_guard);
-
-        let RelayDecision::Allow { .. } = state.bots().request_peer_reply(
-            &channel_id,
-            &peer_bot.id,
-            &seed_preview,
-            epoch_ms_now(),
-        ) else {
-            break;
-        };
+        let (kind, text) =
+            match execute_bot_turn_for_spec(&app, &state, &peer_bot, &channel_id, &peer_prompt) {
+                Ok(peer_reply) => {
+                    peer_finish_guard.final_mood = BotMood::Responded;
+                    drop(peer_finish_guard);
+                    let RelayDecision::Allow { .. } = state.bots().request_peer_reply(
+                        &channel_id,
+                        &peer_bot.id,
+                        &seed_preview,
+                        epoch_ms_now(),
+                    ) else {
+                        break;
+                    };
+                    (
+                        reply_kind(&peer_reply, ChannelMessageKind::PeerRelay),
+                        peer_reply,
+                    )
+                }
+                // A turn that did not run says why, in the room the person
+                // is reading (review 1.1.200, round 2, item 5).
+                Err(error) => {
+                    drop(peer_finish_guard);
+                    failed_turn_line(state.local_data_root(), &peer_bot.id, error)
+                }
+            };
+        let ran = kind != ChannelMessageKind::TurnFailed;
         let peer_msg = ChannelMessage {
             seq: next_message_seq(epoch_ms_now()),
             channel_id: channel_id.clone(),
             sender_id: peer_bot.id.clone(),
-            kind: ChannelMessageKind::PeerRelay,
-            text: peer_reply,
+            kind,
+            text,
             reply_to_seq: Some(bot_msg.seq),
             created_at_ms: epoch_ms_now(),
         };
@@ -1184,10 +1393,18 @@ pub(crate) fn bots_send_message(
                 &app,
                 &state,
                 BotDeltaEvent {
-                    kind: "peer_reply",
+                    kind: if ran {
+                        "peer_reply"
+                    } else {
+                        "peer_turn_failed"
+                    },
                     bot_id: Some(peer_bot.id),
                     channel_id: Some(channel_id.clone()),
-                    mood: Some(BotMood::Responded),
+                    mood: Some(if ran {
+                        BotMood::Responded
+                    } else {
+                        BotMood::Failed
+                    }),
                     live_text: None,
                     message: Some(peer_msg),
                     approval: None,
@@ -1207,8 +1424,34 @@ pub(crate) fn bots_send_message(
     })
 }
 
-#[tauri::command(async, rename_all = "snake_case")]
-pub(crate) fn bots_peer_reply(
+/// A relay turn starts a CLI on the person's accounts: the person's hand
+/// presses it (review 1.1.200, item 5), and it runs on the blocking pool as
+/// `bots_send_message` does (item 4).
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn bots_peer_reply(
+    app: AppHandle,
+    hand: Hand<'_>,
+    channel_id: String,
+    speaker_bot_id: String,
+    text: String,
+) -> Result<PeerReplyOutcome, String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        peer_reply_turn(
+            app.clone(),
+            app.state::<AppState>(),
+            channel_id,
+            speaker_bot_id,
+            text,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn peer_reply_turn(
     app: AppHandle,
     state: State<'_, AppState>,
     channel_id: String,
@@ -1268,7 +1511,8 @@ pub(crate) fn bots_peer_reply(
             false,
             None,
         )?;
-        let reply = execute_bot_turn_for_spec(&app, &state, &peer_bot, &channel_id, &prompt_text)?;
+        let reply = execute_bot_turn_for_spec(&app, &state, &peer_bot, &channel_id, &prompt_text)
+            .map_err(|error| error.detail)?;
         finish_guard.final_mood = BotMood::Responded;
         drop(finish_guard);
         reply
@@ -1289,7 +1533,7 @@ pub(crate) fn bots_peer_reply(
                 seq: next_message_seq(epoch_ms_now()),
                 channel_id: channel_id.clone(),
                 sender_id: speaker_bot_id.clone(),
-                kind: ChannelMessageKind::PeerRelay,
+                kind: reply_kind(&final_text, ChannelMessageKind::PeerRelay),
                 text: final_text,
                 reply_to_seq: None,
                 created_at_ms: epoch_ms_now(),
@@ -1390,8 +1634,12 @@ pub(crate) fn bots_take_control(
 #[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_routine_save(
     state: State<'_, AppState>,
+    hand: Hand<'_>,
     spec: RoutineSpec,
 ) -> Result<Vec<RoutineRecord>, String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
     if let Ok(disk_routines) = load_routines(state.config_root()) {
         state.bots().hydrate_routines_if_empty(disk_routines);
     }
@@ -1429,9 +1677,13 @@ pub(crate) fn bots_routine_resume(
 #[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_routine_toggle(
     state: State<'_, AppState>,
+    hand: Hand<'_>,
     routine_id: String,
     enabled: bool,
 ) -> Result<Vec<RoutineRecord>, String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
     if let Ok(disk_routines) = load_routines(state.config_root()) {
         state.bots().hydrate_routines_if_empty(disk_routines);
     }

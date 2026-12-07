@@ -38,18 +38,18 @@ window.BOT_CHARACTERS = (function () {
 
   function faceMarkup(mood) {
     if (mood === "asleep") {
-      return '<path d="M11 19q2.5 2 5 0M20 19q2.5 2 5 0" stroke="#0a0a0a" stroke-width="2" fill="none" stroke-linecap="round"/>';
+      return '<path d="M11 19q2.5 2 5 0M20 19q2.5 2 5 0" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/>';
     }
     if (mood === "failed") {
-      return '<path d="m11 16 4 4m0-4-4 4M21 16l4 4m0-4-4 4" stroke="#0a0a0a" stroke-width="2" stroke-linecap="round"/><path d="M14 24q4-2.5 8 0" stroke="#0a0a0a" stroke-width="1.8" fill="none" stroke-linecap="round"/>';
+      return '<path d="m11 16 4 4m0-4-4 4M21 16l4 4m0-4-4 4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M14 24q4-2.5 8 0" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round"/>';
     }
     if (mood === "responded") {
-      return '<circle class="bot-eye" cx="13.5" cy="18" r="2" fill="#0a0a0a"/><circle class="bot-eye" cx="22.5" cy="18" r="2" fill="#0a0a0a"/><path d="M14 22.5q4 3.5 8 0" stroke="#0a0a0a" stroke-width="1.8" fill="none" stroke-linecap="round"/>';
+      return '<circle class="bot-eye" cx="13.5" cy="18" r="2" fill="currentColor"/><circle class="bot-eye" cx="22.5" cy="18" r="2" fill="currentColor"/><path d="M14 22.5q4 3.5 8 0" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round"/>';
     }
     if (mood === "waiting") {
-      return '<circle class="bot-eye" cx="13.5" cy="18" r="2.2" fill="#0a0a0a"/><circle class="bot-eye" cx="22.5" cy="18" r="2.2" fill="#0a0a0a"/><circle cx="18" cy="23.5" r="1.6" fill="#0a0a0a"/>';
+      return '<circle class="bot-eye" cx="13.5" cy="18" r="2.2" fill="currentColor"/><circle class="bot-eye" cx="22.5" cy="18" r="2.2" fill="currentColor"/><circle cx="18" cy="23.5" r="1.6" fill="currentColor"/>';
     }
-    return '<circle class="bot-eye" cx="13.5" cy="18" r="2" fill="#0a0a0a"/><circle class="bot-eye" cx="22.5" cy="18" r="2" fill="#0a0a0a"/><path d="M15 23h6" stroke="#0a0a0a" stroke-width="1.8" fill="none" stroke-linecap="round"/>';
+    return '<circle class="bot-eye" cx="13.5" cy="18" r="2" fill="currentColor"/><circle class="bot-eye" cx="22.5" cy="18" r="2" fill="currentColor"/><path d="M15 23h6" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round"/>';
   }
 
   const svgCache = new Map();

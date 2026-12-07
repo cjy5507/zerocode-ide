@@ -1,27 +1,77 @@
 //! Source-level architecture and security contracts for ZeroCode Bots.
 
 use super::quiet_children::code_only;
-use super::support::block_after;
+use super::support::{block_after, catalog_block, strip_comments, strip_rust_comments};
 
 const BOTS_CMD: &str = include_str!("../../src/cmd/bots.rs");
 const BOTS_RUNTIME: &str = include_str!("../../src/bots_runtime.rs");
 const BOTS_CAP: &str = include_str!("../../capabilities/bots.json");
 const RELAY_CORE: &str = include_str!("../../../zerocode-core/src/bots/relay.rs");
 const BOTS_I18N: &str = include_str!("../../../../ui/bots/bots-i18n.js");
+const BOTS_JS: &str = include_str!("../../../../ui/bots/bots.js");
+const BOTS_HTML: &str = include_str!("../../../../ui/bots/index.html");
+const BOT_CHARACTERS: &str = include_str!("../../../../ui/bots/characters.js");
+const SELF_SURFACE: &str = include_str!("../../src/computer_use/self_surface.rs");
+const SETTINGS_RUNTIME: &str = include_str!("../../src/settings_runtime.rs");
+const ACCOUNTS: &str = include_str!("../../src/accounts.rs");
+const CODEX_ACCOUNTS: &str = include_str!("../../src/codex_accounts.rs");
+const AGY_ACCOUNTS: &str = include_str!("../../src/antigravity_accounts.rs");
 const SHELL_I18N_CATALOGS: &str = super::support::I18N_CATALOGS;
+
+/// What the Bots window runs only by the person's own hand: a turn that
+/// starts a CLI on the person's accounts, a job stood up or switched on to
+/// run with nobody watching, an answer, a takeover and a removal.
+const PERSON_ONLY_BOTS_COMMANDS: [&str; 9] = [
+    "bots_delete",
+    "bots_send_message",
+    "bots_peer_reply",
+    "bots_resolve_approval",
+    "bots_take_control",
+    "bots_routine_save",
+    "bots_routine_toggle",
+    "bots_routine_resume",
+    "bots_routine_delete",
+];
+
+/// `cmd/bots.rs` as it ships: its tests and its prose cut away, its strings kept.
+fn shipped_bots_cmd() -> String {
+    let shipped = BOTS_CMD
+        .split_once("#[cfg(test)]")
+        .map_or(BOTS_CMD, |(head, _)| head);
+    strip_rust_comments(shipped)
+}
+
+fn is_hangul(glyph: char) -> bool {
+    matches!(glyph, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7A3}')
+}
+
+/// The hex colours a source writes by hand (`#0a0a0a`), not an id (`#bot-grad`).
+fn hex_colours(source: &str) -> Vec<&str> {
+    source
+        .match_indices('#')
+        .filter_map(|(at, _)| {
+            let digits = source[at + 1..]
+                .chars()
+                .take_while(char::is_ascii_hexdigit)
+                .count();
+            let next = source[at + 1 + digits..].chars().next();
+            (matches!(digits, 3 | 4 | 6 | 8)
+                && !next.is_some_and(|glyph| glyph.is_alphanumeric() || matches!(glyph, '-' | '_')))
+            .then(|| &source[at..=at + digits])
+        })
+        .collect()
+}
 
 #[test]
 fn person_only_bots_commands_carry_hand_and_check_person() {
     let code = code_only(BOTS_CMD);
-    for command in [
-        "pub(crate) fn bots_delete(",
-        "pub(crate) fn bots_send_message(",
-        "pub(crate) fn bots_resolve_approval(",
-        "pub(crate) fn bots_take_control(",
-        "pub(crate) fn bots_routine_resume(",
-        "pub(crate) fn bots_routine_delete(",
-    ] {
-        let body = block_after(&code, command);
+    let person_only = block_after(
+        SELF_SURFACE,
+        "pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[",
+    );
+    let pressed: String = strip_comments(BOTS_JS).split_whitespace().collect();
+    for command in PERSON_ONLY_BOTS_COMMANDS {
+        let body = block_after(&code, &format!("fn {command}("));
         assert!(
             body.contains("hand: Hand<'_>,"),
             "`{command}` must take `hand: Hand<'_>`"
@@ -30,7 +80,327 @@ fn person_only_bots_commands_carry_hand_and_check_person() {
             body.contains("turn_hand_of(hand)"),
             "`{command}` must convert `hand` via `turn_hand_of(hand)`"
         );
+        assert!(
+            person_only.contains(&format!("\"{command}\",")),
+            "`{command}` is missing from PERSON_ONLY_COMMANDS (computer_use/self_surface.rs)"
+        );
+        assert!(
+            pressed.contains(&format!("invokePerson(\"{command}\""))
+                && !pressed.contains(&format!("invokeCmd(\"{command}\"")),
+            "ui/bots/bots.js must press `{command}` through `invokePerson`, with the person's hand"
+        );
     }
+}
+
+/// A bot's turn runs for minutes — a 120 s wire turn, up to 300 s more for
+/// each approval, two collaboration turns after it. Run on Tauri's async
+/// runtime it holds one of that runtime's few worker threads the whole time;
+/// it goes to the blocking pool instead, as the usage reads do.
+#[test]
+fn bots_turns_run_on_the_blocking_pool_not_the_async_runtime() {
+    let code = shipped_bots_cmd();
+    for command in ["bots_send_message", "bots_peer_reply"] {
+        let opens = format!("pub(crate) async fn {command}(");
+        assert!(
+            code.contains(&opens),
+            "`{command}` is a blocking body on the async runtime: it must be `async` and hand its turn to `spawn_blocking`"
+        );
+        assert!(
+            block_after(&code, &opens).contains("tauri::async_runtime::spawn_blocking("),
+            "`{command}` runs its turn on the async runtime instead of the blocking pool"
+        );
+    }
+}
+
+/// A bot never chooses the person's account: it neither writes Antigravity's
+/// one machine-wide login slot nor launches from an account's own store
+/// around the shared runtime home. Every turn — the person's, a
+/// collaboration's, a routine's — meets one refusal first.
+#[test]
+fn bots_never_switch_or_bypass_the_persons_account() {
+    let code = shipped_bots_cmd();
+    assert!(
+        !code.contains("select_account("),
+        "a bot's turn switches the person's selected account"
+    );
+    assert!(
+        !code.contains("launch_env_for_account("),
+        "a bot's turn launches from an account's own store, around the shared runtime home"
+    );
+    let dispatch = block_after(&code, "fn execute_bot_turn_for_spec(");
+    let refusal = dispatch
+        .find("refuse_unselected_account(")
+        .expect("a bot's turn must meet the account refusal");
+    let first_turn = dispatch
+        .find("execute_antigravity_turn(")
+        .expect("the Antigravity turn is dispatched here");
+    assert!(
+        refusal < first_turn,
+        "the account refusal must come before the turn starts"
+    );
+    for (name, source) in [
+        ("accounts.rs", ACCOUNTS),
+        ("codex_accounts.rs", CODEX_ACCOUNTS),
+    ] {
+        assert!(
+            !source.contains("fn launch_env_for_account("),
+            "{name} still hands a launch an account's own home"
+        );
+    }
+}
+
+/// A bot's wire turn starts its CLI the way every pane is started
+/// (`account_env_for`): in the window's one Claude home, where ZeroCode
+/// installs its skills, whatever account the bot is bound to — not from that
+/// account's own folder, which holds none (review 1.1.200, item 3; t-164361).
+/// Codex's launch names the same runtime home but does not go on without the
+/// chosen account's login in it (`launch_env_holding`); either is checked
+/// against the account the bot is bound to before the CLI starts (round 2,
+/// items 2, 3 and 6).
+#[test]
+fn a_bots_wire_turn_launches_as_every_pane_does() {
+    let code = shipped_bots_cmd();
+    let wire_turn = block_after(&code, "fn execute_bot_turn_on_wire(");
+    assert!(
+        wire_turn.contains("bot_launch_env(state.config_root(), bot, agent)"),
+        "a bot's wire turn launches unchecked against the account it is bound to (`bot_launch_env`)"
+    );
+    let launch = block_after(&code, "fn bot_launch_env(");
+    assert!(
+        launch.contains("account_env_for(config_root, agent)"),
+        "a bot's wire turn launches with an environment of its own, not every pane's (`account_env_for`)"
+    );
+    assert!(
+        launch.contains("codex_accounts::launch_env_holding(config_root)"),
+        "a bot's Codex turn goes on without the chosen account's login in the runtime home (`launch_env_holding`)"
+    );
+}
+
+/// An Antigravity turn runs as whoever `agy` is signed in as when it starts,
+/// and it may wait minutes for the one login slot first: the account it is
+/// bound to is checked against `agy`'s login after that wait, right before
+/// `agy` starts (review 1.1.200, round 2, items 1 and 6).
+#[test]
+fn an_antigravity_turn_checks_the_login_it_runs_as_after_the_wait() {
+    let code = shipped_bots_cmd();
+    let turn = block_after(&code, "fn execute_antigravity_turn(");
+    let waited = turn
+        .find("antigravity_slot()")
+        .expect("the turn waits for the one login slot");
+    let checked = turn
+        .find("require_signed_in_as(")
+        .expect("an Antigravity turn never checks the login agy runs as");
+    let started = turn.find("run_bounded(").expect("the turn starts agy here");
+    assert!(
+        waited < checked && checked < started,
+        "the login agy runs as is checked before the wait for the slot, or after agy starts"
+    );
+}
+
+/// A collaboration turn runs as its bot is saved when that turn comes — the
+/// first answer may have run for minutes while the person cleared the bot's
+/// folder or changed its account — and a turn that did not run says why in
+/// the room, by the line `failed_turn_line` makes (review 1.1.200, round 2,
+/// items 5 and 6; round 3, item 5).
+#[test]
+fn collaboration_turns_read_the_saved_bot_and_say_why_one_did_not_run() {
+    let code = shipped_bots_cmd();
+    let send = block_after(&code, "fn send_message_turn(");
+    let collaboration = block_after(send, "for peer_id in ");
+    let read = collaboration
+        .find("load_registry(")
+        .expect("a collaboration turn runs on the bot list read before the first answer");
+    let turn = collaboration
+        .find("execute_bot_turn_for_spec(")
+        .expect("the collaboration turn runs here");
+    assert!(
+        read < turn,
+        "a collaboration turn reads its saved bot only after it ran"
+    );
+    assert!(
+        collaboration.contains("failed_turn_line("),
+        "a collaboration turn that did not run leaves no reason in the room, or one \
+         `failed_turn_line` did not make"
+    );
+}
+
+/// A routine runs with nobody watching: a run that failed keeps why in the
+/// routine's record — a bot that is gone and a turn that did not run alike —
+/// by `record_routine_failure` (review 1.1.200, round 2, item 5; round 3,
+/// item 5).
+#[test]
+fn a_routine_run_that_failed_keeps_why() {
+    let code = shipped_bots_cmd();
+    let routines = block_after(&code, "fn spawn_bots_routine_loop(");
+    assert!(
+        routines.matches("record_routine_failure(").count() == 2
+            && routines.matches("record_routine_outcome(").count() == 1
+            && routines.contains("record_routine_outcome(&action.routine_id, Ok(()))"),
+        "a routine run that failed is recorded without its reason, or around \
+         `record_routine_failure`"
+    );
+}
+
+/// The words a turn failed with — a CLI's diagnostic may name an account or
+/// carry a token — reach only the person's own press, as its error: a send
+/// and a relay. A routine's record, the room, the bots' history and the
+/// window's log keep the turn's fixed reason (review 1.1.200, round 3, item 5).
+#[test]
+fn only_the_persons_own_press_hears_what_a_turn_failed_with() {
+    let code = shipped_bots_cmd();
+    for press in ["fn send_message_turn(", "fn peer_reply_turn("] {
+        assert!(
+            block_after(&code, press).contains(".map_err(|error| error.detail)"),
+            "`{press}` no longer gives the person the words their turn failed with"
+        );
+    }
+    assert_eq!(
+        code.matches(".detail").count(),
+        2,
+        "the words a turn failed with are read somewhere other than the person's own press"
+    );
+}
+
+/// A bot's turn reads who `agy` is signed in as the way Settings' own read
+/// does (`read_current_with`) — one road, not a second copy of it — and
+/// never takes the login read last for it, as Settings' card may
+/// (`current_login_view`) (review 1.1.200, round 3, item 1).
+#[test]
+fn an_antigravity_turn_reads_the_login_the_way_settings_does() {
+    let shipped = AGY_ACCOUNTS
+        .split_once("#[cfg(test)]\nmod tests")
+        .map_or(AGY_ACCOUNTS, |(head, _)| head);
+    let code = strip_rust_comments(shipped);
+    let check = block_after(&code, "fn require_signed_in_as_with(");
+    assert!(
+        check.contains("live_login(") && !check.contains("current_login_view("),
+        "a bot's turn takes the login read last for the one agy holds"
+    );
+    assert!(
+        block_after(&code, "fn live_login(").contains("read_current_with("),
+        "a bot's turn reads agy's login on a road of its own, not Settings' (`read_current_with`)"
+    );
+}
+
+/// A bot's wire turn takes its answer from `wire_turn_answer`, which tells a
+/// turn that failed — the CLI's own error where the answer goes included —
+/// from one that answered (review 1.1.200, round 4, item 5).
+#[test]
+fn a_bots_wire_turn_takes_its_answer_where_a_failed_turn_is_told() {
+    let code = shipped_bots_cmd();
+    assert!(
+        block_after(&code, "fn execute_bot_turn_on_wire(").contains("wire_turn_answer("),
+        "a bot's wire turn reads its answer on a road of its own, not `wire_turn_answer`"
+    );
+}
+
+/// agy's login is asked who it is with a bearer from the Google card's own
+/// road (`google_login::usable_token_with`), which renews a spent access
+/// token, and a bot's turn renews through Google itself (review 1.1.200,
+/// round 4, item 1).
+#[test]
+fn an_agy_login_is_asked_who_it_is_with_a_token_the_google_card_renews() {
+    let shipped = AGY_ACCOUNTS
+        .split_once("#[cfg(test)]\nmod tests")
+        .map_or(AGY_ACCOUNTS, |(head, _)| head);
+    let code = strip_rust_comments(shipped);
+    assert!(
+        block_after(&code, "fn resolve_credential_identity(")
+            .contains("google_login::usable_token_with("),
+        "agy's login is asked who it is with a token nothing renews, or renewed on a road of its own"
+    );
+    assert!(
+        block_after(&code, "pub(crate) fn require_signed_in_as(")
+            .contains("&google_login::refreshed_access_token"),
+        "a bot's turn renews agy's spent token with something other than Google"
+    );
+}
+
+/// The person's theme and language reach the Bots window the moment they
+/// change in another ZeroCode window, shown or hidden, as they reach the main
+/// window and the board's: it wears them, never a set of its own (review
+/// 1.1.200, item 7).
+#[test]
+fn a_settings_change_reaches_the_bots_window() {
+    let code = strip_rust_comments(SETTINGS_RUNTIME);
+    let broadcast = block_after(&code, "pub(super) fn emit_settings_changed(");
+    assert!(
+        broadcast.contains("BOTS_WINDOW_LABEL"),
+        "a settings change never reaches the Bots window, so it keeps the theme and language it opened in"
+    );
+}
+
+/// The Bots window is given what it uses and nothing more: its code reads no
+/// clipboard, posts no notification, drags and maximizes no window — so its
+/// grant is `core:default` alone, and only to its own webview.
+#[test]
+fn bots_capability_scopes_to_bots_webview_and_grants_only_core_default() {
+    let capability: serde_json::Value =
+        serde_json::from_str(BOTS_CAP).expect("capabilities/bots.json parses");
+    assert_eq!(
+        capability["webviews"],
+        serde_json::json!(["bots"]),
+        "capabilities/bots.json must grant strictly to the `bots` webview"
+    );
+    assert!(
+        capability.get("windows").is_none(),
+        "capabilities/bots.json must never use a window-wide grant"
+    );
+    assert_eq!(
+        capability["permissions"],
+        serde_json::json!(["core:default"]),
+        "capabilities/bots.json grants what the Bots window never uses"
+    );
+}
+
+/// Nothing a machine is named by and nothing the person reads is written into
+/// the Bots code by hand: the Antigravity program comes from the agent
+/// catalog, the IDE window by its label constant, the transcript's words from
+/// the window's catalogs, and a face's ink from the tokens.
+#[test]
+fn bots_code_names_no_program_window_word_or_colour_by_hand() {
+    let code = shipped_bots_cmd();
+    for literal in ["\"agy\"", "\"main\""] {
+        assert!(
+            !code.contains(literal),
+            "cmd/bots.rs writes {literal} by hand"
+        );
+    }
+    let korean: String = code.chars().filter(|glyph| is_hangul(*glyph)).collect();
+    assert!(
+        korean.is_empty(),
+        "cmd/bots.rs writes Korean words into what it stores: {korean}"
+    );
+    let faces = strip_comments(BOT_CHARACTERS);
+    let colours = hex_colours(&faces);
+    assert!(
+        colours.is_empty(),
+        "ui/bots/characters.js paints with hex colours instead of a token: {colours:?}"
+    );
+}
+
+/// The Bots window speaks the person's language out of the window's own
+/// catalogs (`ui/shell-i18n*.js`) and keeps no second copy of its words.
+/// That every key it asks for is translated, and that every key it ships is
+/// asked for, is the shell's two catalog gates' to hold — they read this
+/// window too (`source_contracts/main.rs`).
+#[test]
+fn bots_window_words_come_from_the_shell_catalogs() {
+    let catalogs = BOTS_HTML
+        .find("src=\"../shell-i18n.js\"")
+        .expect("ui/bots/index.html must load the window's catalogs (../shell-i18n.js)");
+    let glue = BOTS_HTML
+        .find("src=\"./bots-i18n.js\"")
+        .expect("ui/bots/index.html loads bots-i18n.js");
+    assert!(
+        catalogs < glue,
+        "the catalogs must load before the Bots window's glue"
+    );
+    let glue_code = strip_comments(BOTS_I18N);
+    assert!(
+        !glue_code.chars().any(is_hangul) && !glue_code.contains("ko: {"),
+        "ui/bots/bots-i18n.js keeps a catalog of its own"
+    );
 }
 
 #[test]
@@ -47,18 +417,6 @@ fn all_bots_tauri_commands_use_snake_case_ipc_args() {
         }
     }
     assert!(attrs >= 15, "expected all bots commands to be checked");
-}
-
-#[test]
-fn bots_capability_scopes_to_bots_webview_not_windows() {
-    assert!(
-        BOTS_CAP.contains(r#""webviews": ["bots"]"#),
-        "capabilities/bots.json must grant strictly to the `bots` webview"
-    );
-    assert!(
-        !BOTS_CAP.contains("\"windows\""),
-        "capabilities/bots.json must never use a window-wide grant"
-    );
 }
 
 #[test]
@@ -86,16 +444,24 @@ fn peer_reply_limit_constant_matches_ui_wording_in_five_languages() {
         .expect("MAX_PEER_REPLIES missing from zerocode-core/src/bots/relay.rs");
     assert_eq!(max_replies, 2);
 
+    // Korean is the source language: its words stand where the window says them.
+    assert!(
+        BOTS_HTML.contains("2회"),
+        "ui/bots/index.html (`ko`) missing MAX_PEER_REPLIES wording `2회`"
+    );
     for (lang, needle) in [
-        ("ko", "2회"),
         ("en", "2 peer"),
         ("ja", "2回"),
         ("zh", "2 次"),
         ("es", "2 respuestas"),
     ] {
+        let hint = catalog_block(SHELL_I18N_CATALOGS, lang)
+            .lines()
+            .find(|line| line.trim_start().starts_with("\"bots.relayHint\":"))
+            .unwrap_or_else(|| panic!("the `{lang}` catalog has no bots.relayHint"));
         assert!(
-            BOTS_I18N.contains(needle),
-            "ui/bots/bots-i18n.js (`{lang}`) missing MAX_PEER_REPLIES wording `{needle}`"
+            hint.contains(needle),
+            "bots.relayHint (`{lang}`) missing MAX_PEER_REPLIES wording `{needle}`"
         );
     }
     assert!(

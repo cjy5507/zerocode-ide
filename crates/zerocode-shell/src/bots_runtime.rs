@@ -14,7 +14,8 @@ use zerocode_core::bots::relay::DEFAULT_RESOURCE_LEASE_MS;
 use zerocode_core::bots::{
     BotMood, BotProvider, BotRuntimeBinding, BotSpec, BotsError, ChannelMessage,
     ChannelMessageKind, RelayDecision, RelayDenyReason, RelayGuardState, ResourceKey,
-    ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec, RoutineTickAction, TurnHand,
+    ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec, RoutineTickAction,
+    TurnFailure, TurnHand,
 };
 
 pub(crate) const MAX_PENDING_APPROVALS: usize = 64;
@@ -349,10 +350,10 @@ impl BotsRuntime {
     pub(crate) fn record_routine_outcome(
         &self,
         id: &str,
-        succeeded: bool,
+        outcome: Result<(), TurnFailure>,
     ) -> Result<Vec<RoutineRecord>, BotsError> {
         let mut state = self.lock_state();
-        let _ = state.routines.record_outcome(id, succeeded)?;
+        let _ = state.routines.record_outcome(id, outcome)?;
         Ok(state.routines.list().to_vec())
     }
 
@@ -516,7 +517,23 @@ pub(crate) fn format_channel_history(
         } else {
             format!("@{}", msg.sender_id)
         };
-        let clean_text = msg.text.replace('\n', " ");
+        // A handoff keeps no words of its own (`reply_kind`), and a failed turn
+        // only its fixed reason, read here as a fixed sentence — never the text
+        // its line holds (round 3, item 5); the bots still read what happened.
+        let clean_text = match msg.kind {
+            ChannelMessageKind::SystemHandoff => {
+                "(the user took direct control of this turn)".to_string()
+            }
+            ChannelMessageKind::TurnFailed => match TurnFailure::from_word(&msg.text) {
+                TurnFailure::Account => "(its turn did not run: the account it is bound to \
+                     was not confirmed as the one in use)"
+                    .to_string(),
+                TurnFailure::Run => {
+                    "(its turn did not run: its CLI did not start or did not answer)".to_string()
+                }
+            },
+            _ => msg.text.replace('\n', " "),
+        };
         lines.push(format!("{speaker}: {clean_text}"));
     }
 
@@ -773,6 +790,46 @@ mod tests {
         let tight = format_channel_history("ch-main", &msgs, &bots, 175);
         assert!(!tight.contains("First check security"));
         assert!(tight.contains("Agreed with @bot-research"));
+    }
+
+    /// A collaboration turn that did not run is kept with its fixed reason,
+    /// and the bots read it as that — never as words the bot said, and never
+    /// as the text its line holds, which an older build filled with the CLI's
+    /// diagnostic (review 1.1.200, round 2, item 5; round 3, item 5).
+    #[test]
+    fn format_channel_history_reads_a_failed_turn_as_its_reason() {
+        let bots = vec![make_bot("bot-reviewer", BotProvider::Codex, "p2")];
+        let failed = |seq: u64, text: &str| ChannelMessage {
+            seq,
+            channel_id: "ch-main".to_string(),
+            sender_id: "bot-reviewer".to_string(),
+            kind: ChannelMessageKind::TurnFailed,
+            text: text.to_string(),
+            reply_to_seq: None,
+            created_at_ms: 1_000,
+        };
+        let msgs = vec![
+            failed(1, zerocode_core::bots::TurnFailure::Account.word()),
+            failed(
+                2,
+                "agy exited with status 1: signed in as person.private@example.org",
+            ),
+        ];
+        let history = format_channel_history("ch-main", &msgs, &bots, 12_288);
+        assert!(
+            history.contains(
+                "@bot-reviewer (bot-reviewer): (its turn did not run: the account it is bound to \
+                 was not confirmed as the one in use)"
+            ),
+            "a failed turn reads as the bot's own words, or loses why: {history}"
+        );
+        assert!(
+            history.contains(
+                "@bot-reviewer (bot-reviewer): (its turn did not run: its CLI did not start or \
+                 did not answer)"
+            ) && !history.contains("person.private@example.org"),
+            "a failed turn's line is read out as it is written: {history}"
+        );
     }
 
     #[test]

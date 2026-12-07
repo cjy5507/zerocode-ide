@@ -698,6 +698,10 @@
    * tile in both treatments (inverted codes are not read by every phone). */
   --qr-tile: #ffffff;
   --qr-module: #000000;
+  /* A Bots avatar's face (ui/bots/characters.js): dark ink on the bright
+   * gradient body in both treatments, so the light block names its own dark
+   * step rather than following the floor to white. */
+  --bot-face-ink: var(--background-100);
   --qr-size: 176px;
   --leading-body: 1.55;
   --leading-tight: 1.25;
@@ -753,6 +757,10 @@
    * destination keep its whole name in half the column. Still its own token,
    * so the menu's mark moves without moving the window's `--icon-size`. */
   --nav-icon-size: 14px;
+  /* The gap between the destinations (`.nav-rows`, Orca's `gap-0.5`). The
+   * conversation list's line of marks counts it inside each mark's 24px
+   * (`--space-5`), so eleven marks stand in the default 280px column. */
+  --nav-mark-gap: 2px;
 
   /* A child list indents by 18px per level, which is Orca's own
    * `getWorktreeCardContentIndent` (:4603) rather than a sum of ours.
@@ -3185,6 +3193,7 @@
   --gray-alpha-400: rgb(0 0 0 / 8%);
   --background-100: #ffffff;
   --background-200: #fafafa;
+  --bot-face-ink: var(--gray-1000);
   /* As words on white: blue-900 5.31:1, amber-900 5.58:1, red-900 5.37:1,
    * green-900 5.33:1. Geist's amber-700 is a mark on white, never words
    * (1.80:1), so the light signal takes the 900. */

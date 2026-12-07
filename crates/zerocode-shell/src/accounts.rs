@@ -3448,35 +3448,6 @@ pub fn launch_env_for(config_root: &Path, agent: &str) -> Result<Vec<(String, St
     Ok(isolated)
 }
 
-/// Computes isolated per-account env vars for a specific managed Claude account ID.
-pub fn launch_env_for_account(
-    config_root: &Path,
-    agent: &str,
-    account_id: &str,
-) -> Result<Vec<(String, String)>, String> {
-    if !zerocode_core::account::providers_for(agent)
-        .contains(&zerocode_core::account::Provider::Anthropic)
-    {
-        return Ok(Vec::new());
-    }
-    let store = read_store(config_root);
-    let account = store
-        .accounts
-        .iter()
-        .find(|acc| acc.id == account_id)
-        .ok_or_else(|| format!("Claude account `{account_id}` not found"))?;
-    let dir = Path::new(&account.config_dir);
-    if !signed_in(dir) {
-        return Err(account_refusal(account, "로그인이 유효하지 않습니다"));
-    }
-    let headers = std::env::var(zerocode_core::account::CUSTOM_HEADERS_VAR).ok();
-    Ok(zerocode_core::launch_env(
-        headers.as_deref(),
-        Some(account.config_dir.as_str()),
-        Some(account.config_dir.as_str()),
-    ))
-}
-
 /// Refuse an unattended launch that would stop on the provider's login UI.
 ///
 /// A system-default launch has no managed config directory and remains the
@@ -7102,13 +7073,5 @@ JSON
             matches!(keychain_says(store.path()), KeychainSays::Missing),
             "a keychain we could not address was written to anyway"
         );
-    }
-
-    #[test]
-    fn launch_env_for_account_rejects_unknown_account() {
-        let store = tempfile::tempdir().expect("temp store");
-        let err = launch_env_for_account(store.path(), "claude", "missing-acc")
-            .expect_err("unknown account must fail loudly");
-        assert!(err.contains("missing-acc"));
     }
 }

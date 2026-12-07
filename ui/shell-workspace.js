@@ -3642,7 +3642,9 @@ const navBotsButton = document.getElementById("nav-bots");
 if (navBotsButton) {
   navBotsButton.addEventListener("click", () => {
     void invoke("open_bots_window", { title: t("bots.windowTitle", "ZeroCode 봇") })
-      .catch((error) => showError(t("bots.openFailed", "봇 창을 열지 못했습니다."), error));
+      .catch((error) =>
+        showError(t("bots.openFailed", "봇 창을 열지 못했습니다: {{error}}", { error: String(error) })),
+      );
   });
 }
 
@@ -17686,7 +17688,8 @@ el("nav-skills").addEventListener("click", openSkillsView);
  * under it (`:root[data-chat-list="on"] .nav-rows`). A grid that fills its
  * width with every track that fits leaves the ones past the last mark empty,
  * so the strip takes as many columns as marks stand — split evenly over two
- * lines where one line cannot give each mark its least width, `--space-5`. */
+ * lines where one line cannot give each mark its least pitch, `--space-5`
+ * with the gap inside it (eleven marks, one line at 280px: review 1.1.200, 8). */
 const navRows = document.querySelector(".nav-rows");
 const navMarks = [...navRows.children].filter((child) => child.classList.contains("nav-row"));
 function fitNavMarks() {
@@ -17696,7 +17699,7 @@ function fitNavMarks() {
   if (!shown || width <= 0) return;
   const gap = parseFloat(style.columnGap) || 0;
   const least = parseFloat(style.getPropertyValue("--space-5"));
-  const perLine = Math.max(1, Math.floor((width + gap) / (least + gap)));
+  const perLine = Math.max(1, Math.floor((width + gap) / least));
   const lines = Math.ceil(shown / perLine);
   navRows.style.setProperty("--nav-mark-columns", String(Math.ceil(shown / lines)));
 }

@@ -36707,3 +36707,676 @@ fn allowing_a_flow_again_moves_the_approval_only_to_the_document_that_was_seen()
         "the command does not hold the yes to the document the page saw:\n{command}"
     );
 }
+
+/// The Bots window's turns (review 1.1.200): the folder a bot runs in, the
+/// account it may run on, and the Claude home it launches into. Beside the
+/// window's other unit tests, inside main.rs's one test fence.
+mod bot_turns {
+    use crate::bots_store::{ensure_bot_docs, load_registry, save_registry};
+    use crate::cmd::bots::{bot_cwd, bot_launch_env, refuse_unselected_account};
+    use std::path::{Path, PathBuf};
+    use zerocode_core::bots::{
+        BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec,
+    };
+
+    fn bot(
+        id: &str,
+        provider: BotProvider,
+        account_id: Option<&str>,
+        workspace_path: Option<&str>,
+    ) -> BotSpec {
+        BotSpec {
+            id: id.to_string(),
+            name: format!("Bot {id}"),
+            summary: "Reads docs cleanly.".to_string(),
+            appearance: BotAppearance {
+                shape: "sprout".to_string(),
+                palette: "emerald".to_string(),
+                mood: BotMood::Idle,
+            },
+            binding: BotRuntimeBinding {
+                provider,
+                account_id: account_id.map(str::to_string),
+                model: "auto".to_string(),
+                effort: None,
+            },
+            workspace_path: workspace_path.map(str::to_string),
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    /// A bot whose folder was left empty, or cleared, never runs in the
+    /// window's config folder (where the account logins and the shared Claude
+    /// home live): each runs in an empty folder of its own — a bot saved
+    /// before this rule too, from its next turn.
+    #[test]
+    fn a_bot_without_a_folder_runs_in_an_empty_folder_of_its_own() {
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let mut registry = BotRegistry::default();
+        for spec in [
+            bot("bot-alpha", BotProvider::Codex, None, None),
+            bot("bot-beta", BotProvider::Claude, None, Some("   ")),
+        ] {
+            ensure_bot_docs(root, &spec, None).expect("docs");
+            registry.add_bot(spec).expect("add bot");
+        }
+        save_registry(root, &registry).expect("save registry");
+
+        let saved = load_registry(root).expect("load registry");
+        let folders: Vec<PathBuf> = saved
+            .bots
+            .iter()
+            .map(|spec| bot_cwd(root, spec).expect("the bot's own folder"))
+            .collect();
+        for (spec, folder) in saved.bots.iter().zip(&folders) {
+            assert_ne!(
+                folder.as_path(),
+                root,
+                "`{}` runs in the window's config folder itself",
+                spec.id
+            );
+            assert!(
+                folder.starts_with(root) && folder.is_dir(),
+                "`{}` got no folder of its own: {}",
+                spec.id,
+                folder.display()
+            );
+            assert_eq!(
+                std::fs::read_dir(folder).expect("read folder").count(),
+                0,
+                "`{}` starts in a folder that already holds files",
+                spec.id
+            );
+        }
+        assert_ne!(folders[0], folders[1], "two bots share one folder");
+
+        let chosen = tempfile::tempdir().expect("chosen folder");
+        let picked = chosen.path().to_str().expect("utf-8 temp path");
+        let spec = bot("bot-gamma", BotProvider::Codex, None, Some(picked));
+        assert_eq!(
+            bot_cwd(root, &spec).expect("the chosen folder"),
+            chosen.path(),
+            "a folder the person chose is the one the bot runs in"
+        );
+    }
+
+    /// A bot bound to an account runs only while the window has that account
+    /// selected: it never switches the person's login (Antigravity's one
+    /// machine-wide slot) nor reads an account's own store around the shared
+    /// runtime home (Claude, Codex). It refuses, and the stores stay as read.
+    #[test]
+    fn a_bot_bound_to_an_account_runs_only_while_that_account_is_selected() {
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let stores = [
+            (
+                crate::accounts::ACCOUNT_STORE_FILE,
+                r#"{"accounts":[{"id":"claude-a","email":"a@example.com","config_dir":"a","added_at":0},{"id":"claude-b","email":"b@example.com","config_dir":"b","added_at":0}],"active":"claude-a"}"#,
+            ),
+            (
+                crate::codex_accounts::ACCOUNT_STORE_FILE,
+                r#"{"accounts":[{"id":"codex-a","home_dir":"a","added_at":0},{"id":"codex-b","home_dir":"b","added_at":0}],"active":"codex-a"}"#,
+            ),
+            (
+                crate::antigravity_accounts::ACCOUNT_STORE_FILE,
+                r#"{"accounts":[{"id":"agy-a","created_at":0,"updated_at":0},{"id":"agy-b","created_at":0,"updated_at":0}],"selected_account_id":"agy-a"}"#,
+            ),
+        ];
+        for (file, text) in stores {
+            std::fs::write(root.join(file), text).expect("write store");
+        }
+
+        for (provider, selected, other) in [
+            (BotProvider::Claude, "claude-a", "claude-b"),
+            (BotProvider::Codex, "codex-a", "codex-b"),
+            (BotProvider::Antigravity, "agy-a", "agy-b"),
+        ] {
+            assert!(
+                refuse_unselected_account(root, &bot("bot-x", provider, Some(selected), None))
+                    .is_ok(),
+                "{provider:?}: a bot bound to the selected account was refused"
+            );
+            assert!(
+                refuse_unselected_account(root, &bot("bot-x", provider, None, None)).is_ok(),
+                "{provider:?}: a bot bound to no account was refused"
+            );
+            let refused =
+                refuse_unselected_account(root, &bot("bot-x", provider, Some(other), None))
+                    .expect_err("a bot bound to another account must be refused");
+            assert!(
+                refused.contains(other),
+                "{provider:?}: the refusal does not name the account: {refused}"
+            );
+        }
+
+        // The machine's own Claude login chosen: an account-bound bot waits too.
+        std::fs::write(
+            root.join(crate::accounts::ACCOUNT_STORE_FILE),
+            r#"{"accounts":[{"id":"claude-a","email":"a@example.com","config_dir":"a","added_at":0}],"active":"claude-a","system_default":true}"#,
+        )
+        .expect("write store");
+        assert!(
+            refuse_unselected_account(
+                root,
+                &bot("bot-x", BotProvider::Claude, Some("claude-a"), None)
+            )
+            .is_err(),
+            "a Claude bot ran on an account while the machine's own login is chosen"
+        );
+
+        for (file, text) in &stores[1..] {
+            assert_eq!(
+                std::fs::read_to_string(root.join(file)).expect("read store"),
+                *text,
+                "a bot's turn wrote the account store `{file}`"
+            );
+        }
+    }
+
+    /// A Claude bot bound to an account launches into the window's one Claude
+    /// home, the home ZeroCode installs its skills into — not the account's own
+    /// folder, which holds none (review 1.1.200, item 3; t-164361). The wire
+    /// turn launches as every pane does (`account_env_for`, held by
+    /// `source_contracts/bots.rs`); this reads the variables that launch is
+    /// given without putting a login anywhere (`account_vars_for`).
+    #[test]
+    fn a_bot_bound_to_an_account_launches_where_the_windows_skills_are() {
+        let config = tempfile::tempdir().expect("temp config");
+        let data = tempfile::tempdir().expect("temp local data");
+        let home = tempfile::tempdir().expect("temp home");
+        let root = config.path();
+        let own = root.join("stores").join("claude-a");
+        std::fs::create_dir_all(&own).expect("the account's own folder");
+        let store = serde_json::json!({
+            "accounts": [{
+                "id": "claude-a",
+                "email": "a@example.com",
+                "config_dir": own.to_string_lossy(),
+                "added_at": 0,
+            }],
+            "active": "claude-a",
+        });
+        std::fs::write(
+            root.join(crate::accounts::ACCOUNT_STORE_FILE),
+            store.to_string(),
+        )
+        .expect("write store");
+        let homes = crate::skills_runtime::window_agent_homes(root, data.path());
+        let agents = [("claude".to_string(), "Claude".to_string())];
+        crate::skills_runtime::install_bundled_skill("second-brain", home.path(), &homes, &agents)
+            .expect("install the window's skills");
+
+        let spec = bot("bot-x", BotProvider::Claude, Some("claude-a"), None);
+        refuse_unselected_account(root, &spec).expect("bound to the selected account");
+        let launched = crate::account_vars_for(root, "claude");
+        let claude_home = launched
+            .iter()
+            .rev()
+            .find(|(key, _)| key == zerocode_core::account::CONFIG_DIR_VAR)
+            .map(|(_, value)| PathBuf::from(value))
+            .expect("the launch names a Claude home");
+        assert_ne!(
+            claude_home, own,
+            "the bot launches into the account's own folder, which holds no skills"
+        );
+        assert!(
+            claude_home
+                .join("skills")
+                .join("second-brain")
+                .join(zerocode_core::skill::SKILL_FILE)
+                .is_file(),
+            "the home the bot launches into holds none of ZeroCode's skills: {}",
+            claude_home.display()
+        );
+    }
+
+    /// A link standing where a bot's own folder belongs is not followed:
+    /// `create_dir_all` walks through a link that is already there, and the
+    /// bot would run wherever it leads — the window's config folder included.
+    /// The folder must be itself, under the config folder's real location, or
+    /// the turn refuses (review 1.1.200, round 2, item 4).
+    #[cfg(unix)]
+    #[test]
+    fn a_bot_whose_own_folder_is_a_link_is_refused() {
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let spec = bot("bot-link", BotProvider::Codex, None, None);
+        let own = bot_cwd(root, &spec).expect("the bot's own folder");
+        std::fs::remove_dir(&own).expect("its empty folder");
+        std::os::unix::fs::symlink(root, &own).expect("a link to the config folder");
+        let refused = bot_cwd(root, &spec)
+            .expect_err("a bot ran in the window's config folder through a link");
+        assert!(
+            refused.contains("bot-link"),
+            "the refusal does not name the bot: {refused}"
+        );
+
+        let elsewhere = tempfile::tempdir().expect("another folder");
+        std::fs::remove_file(&own).expect("the link");
+        std::os::unix::fs::symlink(elsewhere.path(), &own).expect("a link elsewhere");
+        assert!(
+            bot_cwd(root, &spec).is_err(),
+            "a bot ran wherever a link standing in its own folder led"
+        );
+    }
+
+    /// The person choosing `id` in an account store, the rest as it was.
+    fn choose(root: &Path, store_file: &str, id: &str) {
+        let path = root.join(store_file);
+        let mut store: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("the store"))
+                .expect("the store's JSON");
+        store["active"] = serde_json::json!(id);
+        std::fs::write(&path, store.to_string()).expect("choose");
+    }
+
+    /// Two signed-in Codex accounts under `root`, the first chosen; the shared
+    /// runtime home they launch into. Every home a launch writes already holds
+    /// the settings a launch carries, so the person's own `~/.codex` is never
+    /// read.
+    fn codex_accounts(root: &Path) -> PathBuf {
+        let runtime = crate::codex_accounts::runtime_home(root);
+        let mut rows = Vec::new();
+        for id in ["codex-a", "codex-b"] {
+            let home = root.join("codex-accounts").join(id).join("home");
+            for held in [&home, &runtime] {
+                std::fs::create_dir_all(held).expect("a Codex home");
+                for name in crate::codex_accounts::INHERITED_FILES {
+                    std::fs::write(held.join(name), "").expect("a carried setting");
+                }
+            }
+            std::fs::write(
+                home.join(crate::codex_accounts::AUTH_FILE),
+                crate::codex_accounts::auth_fixture(id, "2026-12-01T00:00:00Z", &format!("at-{id}")),
+            )
+            .expect("a login");
+            rows.push(serde_json::json!({
+                "id": id,
+                "home_dir": home.to_string_lossy(),
+                "added_at": 0,
+            }));
+        }
+        std::fs::write(
+            root.join(crate::codex_accounts::ACCOUNT_STORE_FILE),
+            serde_json::json!({ "accounts": rows, "active": "codex-a" }).to_string(),
+        )
+        .expect("the store");
+        runtime
+    }
+
+    /// A Codex bot launches only as the account it was checked against, signed
+    /// in and put into the one runtime home — or not at all. The person may
+    /// choose another account while the turn gets ready; a signed-out choice
+    /// names no home, and the CLI would find the person's own; a login the
+    /// runtime home could not take leaves the last account's there (review
+    /// 1.1.200, round 2, items 2, 3 and 6).
+    #[test]
+    fn a_codex_bot_launches_only_as_the_account_it_was_checked_against() {
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let runtime = codex_accounts(root);
+        let store = crate::codex_accounts::ACCOUNT_STORE_FILE;
+        let bound = bot("bot-x", BotProvider::Codex, Some("codex-a"), None);
+        let unbound = bot("bot-y", BotProvider::Codex, None, None);
+
+        refuse_unselected_account(root, &bound).expect("A is selected");
+        let launched = bot_launch_env(root, &bound, "codex").expect("A launches");
+        let home = (
+            zerocode_core::codex_account::HOME_VAR.to_string(),
+            runtime.to_string_lossy().into_owned(),
+        );
+        assert!(
+            launched.contains(&home),
+            "the launch does not name the shared runtime home: {launched:?}"
+        );
+
+        // B chosen while a turn checked against A gets ready.
+        choose(root, store, "codex-b");
+        let refused =
+            bot_launch_env(root, &bound, "codex").expect_err("a bot bound to A launched as B");
+        assert!(
+            refused.contains("codex-a"),
+            "the refusal does not name the bound account: {refused}"
+        );
+
+        // A chosen, and signed out.
+        choose(root, store, "codex-a");
+        let login = root
+            .join("codex-accounts")
+            .join("codex-a")
+            .join("home")
+            .join(crate::codex_accounts::AUTH_FILE);
+        std::fs::remove_file(&login).expect("sign A out");
+        for spec in [&bound, &unbound] {
+            assert!(
+                bot_launch_env(root, spec, "codex").is_err(),
+                "`{}` launched on a signed-out account, into whatever home the CLI finds",
+                spec.id
+            );
+        }
+
+        // A signed in again; the runtime home cannot take its login.
+        std::fs::write(
+            &login,
+            crate::codex_accounts::auth_fixture("codex-a", "2026-12-02T00:00:00Z", "at-a2"),
+        )
+        .expect("sign A in");
+        let held = runtime.join(crate::codex_accounts::AUTH_FILE);
+        std::fs::remove_file(&held).expect("the login the runtime home holds");
+        std::fs::create_dir_all(&held).expect("a place no login can be written");
+        for spec in [&bound, &unbound] {
+            assert!(
+                bot_launch_env(root, spec, "codex").is_err(),
+                "`{}` launched though A's login never reached the runtime home",
+                spec.id
+            );
+        }
+    }
+
+    /// A Claude bot launches only as the account it was checked against: the
+    /// person may choose another while the turn gets ready (review 1.1.200,
+    /// round 2, item 6).
+    #[test]
+    fn a_claude_bot_launches_only_as_the_account_it_was_checked_against() {
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let mut rows = Vec::new();
+        for (id, email) in [("claude-a", "a@example.com"), ("claude-b", "b@example.com")] {
+            let own = root.join("stores").join(id);
+            std::fs::create_dir_all(&own).expect("the account's own folder");
+            std::fs::write(
+                own.join(crate::accounts::CREDENTIALS_FILE),
+                serde_json::json!({
+                    "claudeAiOauth": { "accessToken": format!("tok-{id}") },
+                    "oauthAccount": { "emailAddress": email },
+                })
+                .to_string(),
+            )
+            .expect("a login");
+            rows.push(serde_json::json!({
+                "id": id,
+                "email": email,
+                "config_dir": own.to_string_lossy(),
+                "added_at": 0,
+            }));
+        }
+        std::fs::write(
+            root.join(crate::accounts::ACCOUNT_STORE_FILE),
+            serde_json::json!({ "accounts": rows, "active": "claude-a" }).to_string(),
+        )
+        .expect("the store");
+        let bound = bot("bot-x", BotProvider::Claude, Some("claude-a"), None);
+
+        refuse_unselected_account(root, &bound).expect("A is selected");
+        bot_launch_env(root, &bound, "claude").expect("A launches");
+
+        choose(root, crate::accounts::ACCOUNT_STORE_FILE, "claude-b");
+        let refused =
+            bot_launch_env(root, &bound, "claude").expect_err("a bot bound to A launched as B");
+        assert!(
+            refused.contains("claude-a"),
+            "the refusal does not name the bound account: {refused}"
+        );
+    }
+
+    /// A turn that did not run leaves no word of what it failed with where
+    /// others read it — a routine's record, the room, the history the next
+    /// bots are given, the window's log — for a CLI's diagnostic may name an
+    /// account or carry a token. Each keeps which way the turn failed; the
+    /// words reach only the person's own press (review 1.1.200, round 3,
+    /// item 5).
+    #[test]
+    fn a_turn_that_did_not_run_leaves_no_diagnostic_where_others_read_it() {
+        use crate::bots_runtime::{BotsRuntime, format_channel_history};
+        use crate::bots_store::{
+            append_channel_message, load_routines, read_channel_page, save_routines,
+        };
+        use crate::cmd::bots::{TurnError, failed_turn_line, record_routine_failure};
+        use zerocode_core::bots::{ChannelMessage, MIN_INTERVAL_MS, RoutineSpec};
+
+        let root = tempfile::tempdir().expect("temp root");
+        let (config, local) = (root.path().join("config"), root.path().join("local"));
+        std::fs::create_dir_all(&local).expect("the window's local folder");
+        let (account, token) = (
+            "person.private@example.org",
+            "ya29.a0-fake-token-0123456789",
+        );
+        let diagnostic = || {
+            format!(
+                "agy exited with status 1: signed in as {account}\nAuthorization: Bearer {token}"
+            )
+        };
+
+        // A routine's record, as the routine file keeps it.
+        let runtime = BotsRuntime::default();
+        runtime
+            .register_routine(
+                RoutineSpec {
+                    id: "r-night".to_string(),
+                    bot_id: "bot-a".to_string(),
+                    channel_id: "ch-main".to_string(),
+                    prompt: "Check the build".to_string(),
+                    interval_ms: MIN_INTERVAL_MS,
+                    enabled: true,
+                },
+                0,
+            )
+            .expect("a routine");
+        record_routine_failure(
+            &runtime,
+            &local,
+            "r-night",
+            "bot-a",
+            TurnError::account(diagnostic()),
+        );
+        save_routines(&config, &runtime.routines_scheduler_snapshot()).expect("the routine file");
+        let record =
+            serde_json::to_string(&load_routines(&config).expect("the routine file reads"))
+                .expect("the record");
+
+        // The room, and the history the next bots read out of it.
+        let (kind, text) = failed_turn_line(&local, "bot-b", TurnError::from(diagnostic()));
+        append_channel_message(
+            &config,
+            &ChannelMessage {
+                seq: 1,
+                channel_id: "ch-main".to_string(),
+                sender_id: "bot-b".to_string(),
+                kind,
+                text,
+                reply_to_seq: None,
+                created_at_ms: 1,
+            },
+        )
+        .expect("the room");
+        let page = read_channel_page(&config, "ch-main", None, 24).expect("the room reads");
+        let room = serde_json::to_string(&page.messages).expect("the room's lines");
+        let history = format_channel_history(
+            "ch-main",
+            &page.messages,
+            &[bot("bot-b", BotProvider::Antigravity, None, None)],
+            12_288,
+        );
+
+        let log = std::fs::read_to_string(local.join(crate::system_runtime::WINDOW_LOG))
+            .unwrap_or_default();
+        for (place, kept) in [
+            ("routine's record", &record),
+            ("room", &room),
+            ("bots' history", &history),
+            ("window's log", &log),
+        ] {
+            for secret in [account, token] {
+                assert!(
+                    !kept.contains(secret),
+                    "the {place} keeps the words the turn failed with ({secret}): {kept}"
+                );
+            }
+        }
+        // Which way each turn failed stays.
+        assert!(
+            record.contains("\"last_failure\":\"account\""),
+            "the routine's record lost why its run failed: {record}"
+        );
+        assert!(
+            history.contains("(its turn did not run"),
+            "the bots no longer read that the turn did not run: {history}"
+        );
+        assert!(
+            log.contains("`bot-a` did not run (account)")
+                && log.contains("`bot-b` did not run (run)"),
+            "the window's log does not say which way each turn failed: {log}"
+        );
+    }
+
+    /// The words a Claude bot's turn ends with, read from the lines its wire
+    /// takes in, as `execute_bot_turn_on_wire` reads them.
+    fn claude_turn_answer(lines: &[String]) -> Result<String, String> {
+        use crate::wire_runtime::{Protocol, WireState, take};
+        let mut state = WireState::default();
+        for line in lines {
+            let message = serde_json::from_str(line).expect("a stream line");
+            take(Protocol::ClaudeStream, &mut state, &message);
+        }
+        let (turns, _, _) = state.log_from(0);
+        crate::cmd::bots::wire_turn_answer("bot-c", state.status, &turns)
+    }
+
+    /// The `result` line a Claude turn ends with.
+    fn claude_turn_end(failed: bool, words: &str) -> String {
+        serde_json::json!({
+            "type": "result", "subtype": "success", "is_error": failed,
+            "result": words, "session_id": "s",
+        })
+        .to_string()
+    }
+
+    /// The expired login the window met, as Claude writes it where the answer
+    /// goes (`quota_wall`) — its words.
+    const CLAUDE_LOGIN_WORDS: &str = "Login expired · Please run /login";
+
+    /// A Claude CLI whose login expired answers the prompt itself, with its
+    /// own error where the answer goes, and ends the turn failed. That turn
+    /// did not answer: no routine, room or bot may keep the error as the
+    /// bot's words — the room keeps which way the turn failed — and only the
+    /// person's own press hears them (review 1.1.200, round 4, item 1).
+    #[test]
+    fn a_claude_turn_that_ended_failed_is_no_answer() {
+        use crate::cmd::bots::{TurnError, failed_turn_line};
+        use crate::quota_wall::tests::CLAUDE_LOGIN_RECORD;
+        use zerocode_core::bots::ChannelMessageKind;
+
+        let local = tempfile::tempdir().expect("the window's local folder");
+        let ended = claude_turn_answer(&[
+            CLAUDE_LOGIN_RECORD.to_string(),
+            claude_turn_end(true, CLAUDE_LOGIN_WORDS),
+        ]);
+        let words = ended.expect_err("the CLI's own error was kept as the bot's answer");
+        assert!(
+            words.contains(CLAUDE_LOGIN_WORDS),
+            "the person's own press no longer hears what the turn failed with: {words}"
+        );
+        let (kind, text) = failed_turn_line(local.path(), "bot-c", TurnError::from(words));
+        assert_eq!(
+            (kind, text.as_str()),
+            (ChannelMessageKind::TurnFailed, "run"),
+            "the room keeps more than which way the turn failed"
+        );
+    }
+
+    /// The CLI's error where the answer goes is no answer even when the
+    /// turn's `result` does not say it failed. The stream marks that line
+    /// `is_api_error_message`, the transcript `isApiErrorMessage`. An error
+    /// the CLI went on past — it tries the call again — is no failure: the
+    /// answer after it is the bot's (review 1.1.200, round 4, item 1).
+    #[test]
+    fn a_claude_error_where_the_answer_goes_fails_the_turn_whatever_its_result_says() {
+        use crate::quota_wall::tests::CLAUDE_LOGIN_RECORD;
+
+        let streamed =
+            CLAUDE_LOGIN_RECORD.replace("\"isApiErrorMessage\"", "\"is_api_error_message\"");
+        for (spelling, line) in [
+            ("isApiErrorMessage", CLAUDE_LOGIN_RECORD.to_string()),
+            ("is_api_error_message", streamed.clone()),
+        ] {
+            let ended = claude_turn_answer(&[line, claude_turn_end(false, "")]);
+            assert!(
+                ended.is_err(),
+                "an error marked `{spelling}` was kept as the bot's answer: {ended:?}"
+            );
+        }
+
+        let answer = "The build is green.";
+        let went_on = serde_json::json!({
+            "type": "assistant", "parent_tool_use_id": null, "session_id": "s",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": answer}]},
+        })
+        .to_string();
+        assert_eq!(
+            claude_turn_answer(&[streamed, went_on, claude_turn_end(false, answer)]),
+            Ok(answer.to_string()),
+            "an error the CLI went on past failed the turn"
+        );
+    }
+
+    /// A line that only calls a tool says nothing where the answer goes.
+    /// After the CLI's own error it leaves that error the newest words of the
+    /// assistant, and the turn that ends there answered nothing, though its
+    /// `result` says it did not fail. The answer the CLI gives once the tool
+    /// is back is the bot's (review 1.1.200, round 5, item 1).
+    #[test]
+    fn a_tool_call_after_a_claude_error_answers_nothing() {
+        use crate::quota_wall::tests::CLAUDE_LOGIN_RECORD;
+
+        let line = |role: &str, content: serde_json::Value| {
+            serde_json::json!({
+                "type": role, "parent_tool_use_id": null, "session_id": "s",
+                "message": {"role": role, "content": content},
+            })
+            .to_string()
+        };
+        let call = line(
+            "assistant",
+            serde_json::json!([{
+                "type": "tool_use", "id": "toolu_1", "name": "Read",
+                "input": {"file_path": "README.md"},
+            }]),
+        );
+        let ended = claude_turn_answer(&[
+            CLAUDE_LOGIN_RECORD.to_string(),
+            call.clone(),
+            claude_turn_end(false, ""),
+        ]);
+        let words =
+            ended.expect_err("the CLI's own error before a tool call was kept as the bot's answer");
+        assert!(
+            words.contains(CLAUDE_LOGIN_WORDS),
+            "the person's own press no longer hears what the turn failed with: {words}"
+        );
+
+        let read = line(
+            "user",
+            serde_json::json!([{
+                "type": "tool_result", "tool_use_id": "toolu_1", "content": "# Readme",
+            }]),
+        );
+        let answer = "The build is green.";
+        let said = line(
+            "assistant",
+            serde_json::json!([{"type": "text", "text": answer}]),
+        );
+        assert_eq!(
+            claude_turn_answer(&[
+                CLAUDE_LOGIN_RECORD.to_string(),
+                call,
+                read,
+                said,
+                claude_turn_end(false, answer),
+            ]),
+            Ok(answer.to_string()),
+            "an error the CLI went on past, through a tool, failed the turn"
+        );
+    }
+}

@@ -62,7 +62,7 @@ pub struct CodexRuntimeAuth {
 /// the same reason — it is the instruction file the person wrote for their
 /// agent, and an account that cannot see it is an agent that forgot how they
 /// work. Neither is a credential and neither is per-account.
-const INHERITED_FILES: &[&str] = &["config.toml", "AGENTS.md"];
+pub(crate) const INHERITED_FILES: &[&str] = &["config.toml", "AGENTS.md"];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CodexAccountStore {
@@ -840,26 +840,41 @@ fn launch_env_with(config_root: &Path, carry: impl FnOnce(&Path)) -> Vec<(String
     env
 }
 
-/// Returns isolated `CODEX_HOME` env vars targeting a specific managed Codex account ID.
-pub fn launch_env_for_account(
+/// The variables a launch gets, as [`launch_env`] gives them.
+pub(crate) type LaunchVars = Vec<(String, String)>;
+
+/// [`launch_env`] for a launch that runs as the chosen account or not at all
+/// — a bot's turn (review 1.1.200, round 2, items 2 and 3) — with the account
+/// whose login the runtime home then holds (`None`: the machine's own login,
+/// chosen on purpose). Where a pane's launch goes on whatever happens, this
+/// one refuses, with the reason, a chosen account that is signed out — its
+/// launch would name no home, and the CLI would find the person's own — and a
+/// login the runtime home could not take, which leaves the last account's
+/// there.
+pub(crate) fn launch_env_holding(
     config_root: &Path,
-    account_id: &str,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<(Option<String>, LaunchVars), String> {
     let store = read_store(config_root);
-    let account = store
-        .accounts
-        .iter()
-        .find(|acc| acc.id == account_id)
-        .ok_or_else(|| format!("Codex account `{account_id}` not found"))?;
-    let home = PathBuf::from(&account.home_dir);
-    if !signed_in(&home) {
-        return Err(format!("Codex account `{account_id}` is not signed in"));
-    }
+    let Some(account) =
+        zerocode_core::codex_account::active_account(&store.accounts, &store.selection)
+    else {
+        return Ok((None, Vec::new()));
+    };
+    let Some((home, env)) = chosen_env(config_root) else {
+        return Err(format!(
+            "선택한 Codex 계정({})에 로그인이 없습니다",
+            account.id
+        ));
+    };
     carry_settings_into(&home);
-    Ok(vec![(
-        zerocode_core::codex_account::HOME_VAR.to_string(),
-        account.home_dir.clone(),
-    )])
+    let runtime = resolve_runtime_home(config_root);
+    materialize_into(config_root, &runtime).map_err(|error| {
+        format!(
+            "선택한 Codex 계정({})의 로그인을 공용 홈에 넣지 못했습니다: {error}",
+            account.id
+        )
+    })?;
+    Ok((read_runtime_record(&runtime).account, env))
 }
 
 /// The same variable for a LOOK rather than a launch (t-76598): the window's
@@ -1347,13 +1362,5 @@ mod tests {
             token1,
             "runtime auth was not updated to c1"
         );
-    }
-
-    #[test]
-    fn launch_env_for_account_rejects_unknown_account() {
-        let config = tempfile::tempdir().expect("temp config");
-        let err = launch_env_for_account(config.path(), "missing-codex")
-            .expect_err("unknown Codex account must error");
-        assert!(err.contains("missing-codex"));
     }
 }

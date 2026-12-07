@@ -212,6 +212,16 @@ pub(crate) struct WireState {
     next_seq: u64,
     /// `starting` · `working` · `asking` · `idle` · `failed` · `ended`.
     pub(crate) status: &'static str,
+    /// The CLI's output closed: the session stays in the status its CLI
+    /// left it in — `ended`, or `failed` for a turn that failed as it left
+    /// — and moves no more ([`WireState::becomes`], review 1.1.200, round 6).
+    cli_gone: bool,
+    /// Claude: the newest words where the answer goes — an assistant line
+    /// that says something, not one that only calls a tool — were the CLI's
+    /// own error ([`claude_api_error`]). The turn that ends on them failed
+    /// ([`WireState::turn_ended`]), whatever its `result` says and whether
+    /// one comes (review 1.1.200, rounds 4 and 5, item 1).
+    answered_with_error: bool,
     pub(crate) asks: Vec<WireAsk>,
     /// The tool THIS agent asks plan approval with, taken from the catalog
     /// when the session started (`AgentVoice::plan_tool`). Kept beside the
@@ -385,14 +395,31 @@ pub(crate) enum Outgoing {
 }
 
 impl WireState {
-    /// Move the session to `status` — never out of `ended` (152). A wire
-    /// whose CLI is gone stays ended, whatever comes after: the handshake's
-    /// `idle` (the session is in the map, and so can be ended, before its
-    /// handshake is done), a line the reader still held, a send.
+    /// Move the session to `status` — never out of `ended` (152), and never
+    /// once its CLI's output closed ([`WireState::cli_gone`]): the `failed`
+    /// a CLI left its session in is as final as `ended` (review 1.1.200,
+    /// round 6). A wire whose CLI is gone stays where it ended, whatever
+    /// comes after: the handshake's `idle` (the session is in the map, and so
+    /// can be ended, before its handshake is done), a line the reader still
+    /// held, a send.
     fn becomes(&mut self, status: &'static str) {
-        if self.status != "ended" {
+        if self.status != "ended" && !self.cli_gone {
             self.status = status;
         }
+    }
+
+    /// A turn ended — its `result` came (`failed` when it said so), or the
+    /// CLI's output closed first — and the session moves to `then`, unless
+    /// the turn failed: by its own word, or because its answer is the CLI's
+    /// own error, whichever way it ended (review 1.1.200, rounds 4 and 5,
+    /// item 1). The one place a turn is told failed by what it answered.
+    fn turn_ended(&mut self, failed: bool, then: &'static str) {
+        let answered_with_error = std::mem::take(&mut self.answered_with_error);
+        self.becomes(if failed || answered_with_error {
+            "failed"
+        } else {
+            then
+        });
     }
 
     fn push(&mut self, turn: TranscriptTurn) {
@@ -613,7 +640,7 @@ impl WireState {
     }
 
     /// The turns from `after` on, for the page.
-    fn log_from(&self, after: u64) -> (Vec<TranscriptTurn>, u64, bool) {
+    pub(crate) fn log_from(&self, after: u64) -> (Vec<TranscriptTurn>, u64, bool) {
         let first = self.turns.first().map_or(self.next_seq, |turn| turn.seq);
         let skipped = after < first;
         let turns: Vec<TranscriptTurn> = self
@@ -1528,13 +1555,22 @@ fn claude_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoi
             // first, as a file's do, and the wire keeps the images (A8).
             let line = message.to_string();
             let read = zerocode_core::transcript::elide_payloads(line.as_bytes(), 0);
+            let mut answered = false;
             for mut turn in zerocode_core::transcript::turns_in(&String::from_utf8_lossy(&read)) {
                 if turn.role != "user" {
+                    answered |= turn.role == "assistant";
                     state.hold_images(&line, &mut turn);
                     state.push(turn);
                 }
             }
             if kind == Some("assistant") {
+                // Only words where the answer goes say what the turn
+                // answered: a line that only calls a tool, or only thinks,
+                // leaves the words before it the newest (review 1.1.200,
+                // round 5, item 1).
+                if answered {
+                    state.answered_with_error = claude_api_error(message);
+                }
                 state.live.clear();
             }
         }
@@ -1571,11 +1607,20 @@ fn claude_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoi
                     .map_or_else(|| text_of(message.get("subtype")), str::to_string);
                 state.say("system", words);
             }
-            state.becomes(if failed { "failed" } else { "idle" });
+            state.turn_ended(failed, "idle");
         }
         _ => {}
     }
     out
+}
+
+/// Whether a Claude line is the CLI's own error where the answer goes — an
+/// expired login, a refused request. The stream marks it
+/// `is_api_error_message`, the transcript `isApiErrorMessage`.
+fn claude_api_error(message: &serde_json::Value) -> bool {
+    ["is_api_error_message", "isApiErrorMessage"]
+        .iter()
+        .any(|key| message.get(key).and_then(serde_json::Value::as_bool) == Some(true))
 }
 
 /// Claude Code's helper frames (2.1.280, read off a live `-p` stream on
@@ -2810,9 +2855,14 @@ impl WireRuntime {
                     state.flush_live();
                     // The helpers ran inside the process that just left.
                     state.tasks.clear();
-                    if state.status != "failed" {
-                        state.status = "ended";
-                    }
+                    // A session that failed stays failed as its CLI leaves,
+                    // and so does a turn whose output closed on the CLI's own
+                    // error (review 1.1.200, round 5, item 1).
+                    let failed = state.status == "failed";
+                    state.turn_ended(failed, "ended");
+                    // Where it ended, it stays: a send to the CLI that left
+                    // stands it up no more (review 1.1.200, round 6).
+                    state.cli_gone = true;
                 }
                 // A request nobody will answer fails now, not at its timeout.
                 if let Ok(mut replies) = reader.replies.lock() {
@@ -4797,6 +4847,72 @@ mod tests {
         assert!(
             !left.as_deref().is_some_and(|state| state.starts_with('Z')),
             "the wire's CLI left and stays a zombie under the window: {left:?}"
+        );
+    }
+
+    /// A Claude CLI that answers a prompt with its own error where the answer
+    /// goes, and leaves before any `result` — its output closes on the error
+    /// — gave no answer. Its turn, read the way a bot's turn reads it, fails
+    /// with those words, which only the person's own press hears (review
+    /// 1.1.200, round 5, item 1). The stand-in is a CLI whose login expired.
+    ///
+    /// The person's tab then sends again, to a conversation whose CLI has
+    /// left: the conversation stays where it ended, as an ended wire does,
+    /// and does not read as working again (review 1.1.200, round 6).
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_error_the_output_closed_on_is_no_answer() {
+        use crate::quota_wall::tests::CLAUDE_LOGIN_RECORD;
+
+        let (here, cli) = fake_wire_cli(&format!(
+            "read -r prompt\ncat <<'RECORD'\n{CLAUDE_LOGIN_RECORD}\nRECORD"
+        ));
+        let wires = WireRuntime::default();
+        let session = wires
+            .start(
+                "claude",
+                &cli,
+                here.path(),
+                "test",
+                None,
+                None,
+                &[],
+                &[],
+                quiet_news(),
+            )
+            .expect("the wire stands");
+        session
+            .send("Is the build green?")
+            .expect("the prompt goes");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !session
+            .state
+            .lock()
+            .is_ok_and(|state| matches!(state.status, "ended" | "failed"))
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let log = log_of(&session, 0).expect("the wire's log");
+        // Its words go to a CLI that left, as an ended wire's do: what is
+        // checked is the state the send leaves, not what it returns.
+        let _ = session.send("Are you still there?");
+        let again = log_of(&session, 0).expect("the wire's log after a second send");
+        wires.stop(session.id).expect("the wire stops");
+        assert!(
+            matches!(log.status, "ended" | "failed"),
+            "the stand-in left and its wire never ended: {}",
+            log.status
+        );
+        let words = crate::cmd::bots::wire_turn_answer("bot-c", log.status, &log.turns)
+            .expect_err("the CLI's own error, its output closed on, was kept as the bot's answer");
+        assert!(
+            words.contains("Login expired · Please run /login"),
+            "the person's own press no longer hears what the turn failed with: {words}"
+        );
+        assert_eq!(
+            again.status, log.status,
+            "a send to a conversation whose CLI had left stood it up again"
         );
     }
 
