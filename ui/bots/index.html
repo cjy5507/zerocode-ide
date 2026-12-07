@@ -108,6 +108,24 @@
           <ul class="bots-list" id="bots-list" role="listbox" aria-label="봇 선택"></ul>
 
           <div class="bots-section-head">
+            <span data-i18n="channelsSection">공유 대화방</span>
+            <span class="bots-count-badge" id="channels-count">1</span>
+          </div>
+          <div class="bots-channels-box">
+            <ul class="bots-channels-list" id="channels-list" role="listbox" aria-label="공유 대화방 선택"></ul>
+            <form class="bots-channel-form" id="channel-form">
+              <input
+                type="text"
+                class="bots-input"
+                id="channel-name-input"
+                placeholder="새 방 이름 (예: design)"
+                data-i18n-placeholder="newChannelPlaceholder"
+              />
+              <button type="submit" class="bots-btn bots-btn-secondary" id="btn-add-channel">+</button>
+            </form>
+          </div>
+
+          <div class="bots-section-head">
             <span data-i18n="routinesSection">루틴 자동화</span>
             <span class="bots-count-badge" id="routines-count">0/20</span>
           </div>
@@ -188,7 +206,14 @@
             </div>
           </div>
 
+          <div class="bots-live-stream" id="live-stream-banner" hidden aria-live="polite">
+            <span class="bots-live-dot" aria-hidden="true"></span>
+            <strong id="live-stream-sender"></strong>
+            <span class="bots-live-text" id="live-stream-text"></span>
+          </div>
+
           <form class="bots-composer" id="composer-form">
+            <div class="bots-mention-bar" id="mention-chips" aria-label="@봇 빠른 멘션"></div>
             <textarea
               id="composer-input"
               class="bots-textarea"
@@ -324,6 +349,18 @@
               <label class="bots-label" for="form-effort" data-i18n="effortLabel">사고 깊이 (Effort)</label>
               <select id="form-effort" class="bots-select"></select>
             </div>
+          </div>
+
+          <div class="bots-field">
+            <label class="bots-label" for="form-workspace-path" data-i18n="workspacePathLabel">
+              작업 폴더 / Git 워크트리 (선택)
+            </label>
+            <input
+              id="form-workspace-path"
+              class="bots-input"
+              placeholder="/Users/dev/project (비워두면 기본 경로)"
+              data-i18n-placeholder="workspacePathPlaceholder"
+            />
           </div>
 
           <div class="bots-field-hint" id="modal-wire-hint"></div>

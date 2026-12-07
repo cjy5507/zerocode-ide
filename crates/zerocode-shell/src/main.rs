@@ -3913,6 +3913,7 @@ fn main() -> ExitCode {
             )), handle.clone());
             artifact_runtime::note_retention_days(retention_days);
             automation_runtime::adopt_stored_evidence(&local_data_root);
+            cmd::bots::spawn_bots_routine_loop(handle.clone());
             // 판의 첫 1초 (t-5645): the device somebody opened last is woken
             // now, before a pane asks for it, and the watch that shuts an
             // unwatched device down starts. Both spawn their own threads —

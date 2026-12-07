@@ -136,7 +136,7 @@ window.createBotsVirtualList = function createBotsVirtualList({
   });
 
   function setItems(nextItems, { scrollToBottom = false } = {}) {
-    items = nextItems;
+    items = Array.isArray(nextItems) ? nextItems.slice() : [];
     recomputeOffsets();
     if (scrollToBottom || stickBottom) {
       viewport.scrollTop = Math.max(0, totalHeight - viewport.clientHeight);

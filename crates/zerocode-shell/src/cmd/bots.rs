@@ -1,21 +1,27 @@
 //! Tauri commands and warm window lifecycle for ZeroCode Bots.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use zerocode_core::bots::{
     BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, ChannelMessage,
-    ChannelMessageKind, MAX_MEMORY_BYTES, MemoryDocument, RelayDecision, RoleDocument,
-    RoutineRecord, RoutineSpec, TurnHand, compile_turn_context,
+    ChannelMessageKind, MAX_MEMORY_BYTES, MAX_PEER_REPLIES, MemoryDocument, RelayDecision,
+    RoleDocument, RoutineRecord, RoutineSpec, TurnHand, compile_turn_context,
 };
 use zerocode_core::provider_profile::short_profile_id;
 
-use crate::bots_runtime::{BotApproval, RuntimeBudgetSnapshot, binding_mode_summary};
+use crate::bots_runtime::{
+    BotApproval, BotsRuntime, RuntimeBudgetSnapshot, binding_mode_summary, format_channel_history,
+    parse_mentioned_bot_ids,
+};
 use crate::bots_store::{
-    BotDocsPayload, ChannelPage, append_channel_message, ensure_bot_docs, load_registry,
-    read_bot_docs, read_channel_page, remove_bot_dir, save_bot_docs, save_cursor, save_registry,
+    BotDocsPayload, ChannelPage, append_channel_message, ensure_bot_docs, list_channels,
+    load_registry, load_routines, read_bot_docs, read_channel_page, remove_bot_dir, save_bot_docs,
+    save_cursor, save_registry, save_routines,
 };
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
 use crate::*;
@@ -66,6 +72,7 @@ pub(crate) struct BotsBootstrapPayload {
     pub(crate) accounts: Vec<BotAccountOption>,
     pub(crate) lineup: HashMap<String, Vec<BotLineupModel>>,
     pub(crate) active_channel_id: String,
+    pub(crate) channels: Vec<String>,
     pub(crate) recent_page: ChannelPage,
     pub(crate) moods: HashMap<String, BotMood>,
     pub(crate) approvals: Vec<BotApproval>,
@@ -82,6 +89,8 @@ pub(crate) struct BotDeltaEvent {
     pub(crate) channel_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) mood: Option<BotMood>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) live_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) message: Option<ChannelMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -285,6 +294,9 @@ pub(crate) fn focus_ide_window(app: AppHandle) -> Result<(), String> {
 #[tauri::command(async)]
 pub(crate) fn bots_bootstrap(state: State<'_, AppState>) -> Result<BotsBootstrapPayload, String> {
     let registry = load_registry(state.config_root())?;
+    if let Ok(disk_routines) = load_routines(state.config_root()) {
+        state.bots().hydrate_routines_if_empty(disk_routines);
+    }
     let moods = state.bots().moods_snapshot(&registry.bots);
     let recent_page = read_channel_page(state.config_root(), DEFAULT_CHANNEL_ID, None, 60)?;
     Ok(BotsBootstrapPayload {
@@ -292,6 +304,7 @@ pub(crate) fn bots_bootstrap(state: State<'_, AppState>) -> Result<BotsBootstrap
         accounts: collect_accounts(&state),
         lineup: collect_lineup(),
         active_channel_id: DEFAULT_CHANNEL_ID.to_string(),
+        channels: list_channels(state.config_root()),
         recent_page,
         moods,
         approvals: state.bots().approvals_snapshot(),
@@ -329,6 +342,7 @@ pub(crate) fn bots_create(
             bot_id: Some(spec.id.clone()),
             channel_id: None,
             mood: Some(spec.appearance.mood),
+            live_text: None,
             message: None,
             approval: None,
             runtime_budget: state.bots().budget_snapshot(),
@@ -371,6 +385,7 @@ pub(crate) fn bots_update(
             bot_id: Some(spec.id.clone()),
             channel_id: None,
             mood: Some(spec.appearance.mood),
+            live_text: None,
             message: None,
             approval: None,
             runtime_budget: state.bots().budget_snapshot(),
@@ -403,6 +418,7 @@ pub(crate) fn bots_delete(
             bot_id: Some(bot_id),
             channel_id: None,
             mood: None,
+            live_text: None,
             message: None,
             approval: None,
             runtime_budget: state.bots().budget_snapshot(),
@@ -445,6 +461,535 @@ pub(crate) fn bots_channel_page(
     )
 }
 
+struct TurnFinishGuard<'a> {
+    runtime: &'a BotsRuntime,
+    bot_id: String,
+    final_mood: BotMood,
+}
+
+impl Drop for TurnFinishGuard<'_> {
+    fn drop(&mut self) {
+        self.runtime.finish_turn(&self.bot_id, self.final_mood);
+    }
+}
+
+struct WireStopGuard<'a> {
+    wires: &'a wire_runtime::WireRuntime,
+    id: wire_runtime::WireId,
+}
+
+impl Drop for WireStopGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.wires.stop(self.id);
+    }
+}
+
+fn wire_agent_for_provider(provider: BotProvider) -> Result<&'static str, String> {
+    match provider {
+        BotProvider::Codex => Ok("codex"),
+        BotProvider::Claude => Ok("claude"),
+        BotProvider::Acp => Ok("gemini"),
+        other => Err(format!(
+            "provider `{other:?}` does not have an interactive wire adapter configured yet",
+        )),
+    }
+}
+
+fn bot_cwd(state: &AppState, bot: &BotSpec) -> PathBuf {
+    bot.workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| state.config_root(), Path::new)
+        .to_path_buf()
+}
+
+fn bot_launch_env(
+    config_root: &Path,
+    bot: &BotSpec,
+    agent: &str,
+) -> Result<Vec<(String, String)>, String> {
+    if let Some(account_id) = bot
+        .binding
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match bot.binding.provider {
+            BotProvider::Claude => {
+                return crate::accounts::launch_env_for_account(config_root, agent, account_id);
+            }
+            BotProvider::Codex => {
+                return crate::codex_accounts::launch_env_for_account(config_root, account_id);
+            }
+            _ => {}
+        }
+    }
+    account_env_for(config_root, agent)
+}
+
+fn pick_wire_option(ask: &wire_runtime::WireAsk, allow: bool) -> Option<String> {
+    if allow {
+        ask.options
+            .iter()
+            .find(|opt| {
+                opt.kind.starts_with("allow")
+                    || matches!(opt.id.as_str(), "allow" | "accept" | "allow_once")
+            })
+            .map(|opt| opt.id.clone())
+            .or_else(|| Some("allow".to_string()))
+    } else {
+        ask.options
+            .iter()
+            .find(|opt| {
+                opt.kind.starts_with("reject")
+                    || matches!(opt.id.as_str(), "deny" | "decline" | "reject_once")
+            })
+            .map(|opt| opt.id.clone())
+            .or_else(|| Some("deny".to_string()))
+    }
+}
+
+fn build_turn_prompt(
+    static_role_prefix: &str,
+    dynamic_memory_delta: Option<&str>,
+    channel_history: &str,
+    user_text: &str,
+) -> String {
+    let mut prompt = String::with_capacity(
+        static_role_prefix.len()
+            + dynamic_memory_delta.map_or(0, str::len)
+            + channel_history.len()
+            + user_text.len()
+            + 96,
+    );
+    prompt.push_str(static_role_prefix);
+    if let Some(delta) = dynamic_memory_delta
+        && !delta.trim().is_empty()
+    {
+        prompt.push_str("\n\n[MEMORY]\n");
+        prompt.push_str(delta);
+    }
+    if !channel_history.trim().is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(channel_history);
+    }
+    prompt.push_str("\n\n[USER]\n");
+    prompt.push_str(user_text);
+    prompt
+}
+
+fn execute_antigravity_turn(
+    state: &AppState,
+    bot: &BotSpec,
+    prompt_text: &str,
+) -> Result<String, String> {
+    if let Some(account_id) = bot
+        .binding
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        crate::antigravity_accounts::select_account(state.config_root(), account_id)?;
+    }
+
+    let path = shell_path::launch_path();
+    let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), "agy")
+        .ok_or_else(|| "Antigravity CLI (`agy`) was not found on PATH".to_string())?;
+    let cwd = bot_cwd(state, bot);
+    let mut command = crate::proc::quiet_command_on_path(&binary, path);
+    command
+        .args(["--output-format", "text", "--print-timeout", "120s"])
+        .current_dir(&cwd);
+    if !bot.binding.model.trim().is_empty() && bot.binding.model != "auto" {
+        command.args(["--model", bot.binding.model.trim()]);
+    }
+    if let Some(effort) = bot
+        .binding
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        command.args(["--effort", effort]);
+    }
+    // `-p`/`--print` consumes its immediate next token as the prompt value.
+    command.args(["--print", prompt_text]);
+
+    let run = crate::resource_usage::run_bounded(command, Duration::from_secs(120))?;
+    let out_buf = String::from_utf8_lossy(&run.stdout.bytes);
+    let err_buf = String::from_utf8_lossy(&run.stderr.bytes);
+    let trimmed_out = out_buf.trim();
+    if !run.status.success() {
+        let reason = if err_buf.trim().is_empty() {
+            trimmed_out.to_string()
+        } else {
+            err_buf.trim().to_string()
+        };
+        return Err(format!("agy exited with status {}: {reason}", run.status));
+    }
+    if trimmed_out.is_empty() {
+        return Err("agy turn completed with empty response".to_string());
+    }
+    Ok(trimmed_out.to_string())
+}
+
+fn execute_bot_turn_on_wire(
+    app: &AppHandle,
+    state: &AppState,
+    bot: &BotSpec,
+    channel_id: &str,
+    prompt_text: &str,
+) -> Result<String, String> {
+    let agent = wire_agent_for_provider(bot.binding.provider)?;
+    let found = scm_runtime::detected_agents(false)
+        .into_iter()
+        .find(|row| row.id == agent)
+        .ok_or_else(|| format!("{agent} is not in the ZeroCode agent catalog"))?;
+    let name = found
+        .found_as
+        .ok_or_else(|| format!("{} CLI is not installed on this machine", found.name))?;
+    let path = shell_path::launch_path();
+    let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), &name)
+        .ok_or_else(|| format!("{name} was not found on PATH"))?;
+    let launch_env = bot_launch_env(state.config_root(), bot, agent)?;
+    let cwd = bot_cwd(state, bot);
+
+    let model_opt = (!bot.binding.model.trim().is_empty() && bot.binding.model != "auto")
+        .then_some(bot.binding.model.as_str());
+    let effort_opt = bot
+        .binding
+        .effort
+        .as_deref()
+        .filter(|e| !e.trim().is_empty());
+    let tuning = if zerocode_core::agent::wire_road(agent)
+        .is_some_and(|road| road.protocol == "claude-stream")
+    {
+        zerocode_core::orchestration::tuning_words(agent, model_opt, effort_opt)?
+    } else {
+        Vec::new()
+    };
+
+    let wires = &state.shell_runtime().wires;
+    let app_for_news = app.clone();
+    let bot_id_for_news = bot.id.clone();
+    let channel_for_news = channel_id.to_string();
+    let budget_snapshot = state.bots().budget_snapshot();
+    let session = wires.start(
+        agent,
+        &binary,
+        &cwd,
+        env!("CARGO_PKG_VERSION"),
+        None,
+        None,
+        &tuning,
+        &launch_env,
+        wire_runtime::WireNews {
+            changed: Box::new(move |_| {
+                let _ = app_for_news.emit_to(
+                    BOTS_WINDOW_LABEL,
+                    BOTS_DELTA_EVENT,
+                    BotDeltaEvent {
+                        kind: "turn_streaming",
+                        bot_id: Some(bot_id_for_news.clone()),
+                        channel_id: Some(channel_for_news.clone()),
+                        mood: Some(BotMood::Working),
+                        live_text: None,
+                        message: None,
+                        approval: None,
+                        runtime_budget: budget_snapshot.clone(),
+                    },
+                );
+            }),
+            acted: Box::new(|_, _| {}),
+        },
+    )?;
+    // Keep idle bots at 0 OS child processes once the turn finishes or fails.
+    let _stop_guard = WireStopGuard {
+        wires,
+        id: session.id,
+    };
+
+    if matches!(bot.binding.provider, BotProvider::Codex)
+        && let Some(model) = model_opt
+    {
+        let _ = session.set_model(model);
+    }
+    session.send(prompt_text)?;
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut saw_active = false;
+    let mut last_live_text = String::new();
+    let mut handled_asks: HashSet<String> = HashSet::new();
+    loop {
+        let log = wire_runtime::log_of(&session, 0)?;
+        if matches!(log.status, "working" | "starting") {
+            saw_active = true;
+        }
+        if !log.live.is_empty() {
+            let combined_live: String = log
+                .live
+                .iter()
+                .map(|seg| seg.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !combined_live.trim().is_empty() && combined_live != last_live_text {
+                last_live_text = combined_live.clone();
+                emit_bots_delta(
+                    app,
+                    state,
+                    BotDeltaEvent {
+                        kind: "turn_streaming",
+                        bot_id: Some(bot.id.clone()),
+                        channel_id: Some(channel_id.to_string()),
+                        mood: Some(BotMood::Working),
+                        live_text: Some(combined_live),
+                        message: None,
+                        approval: None,
+                        runtime_budget: state.bots().budget_snapshot(),
+                    },
+                    false,
+                );
+            }
+        }
+        if let Some(ask) = log
+            .asks
+            .iter()
+            .find(|a| handled_asks.insert(a.id.to_string()))
+        {
+            let now_ms = epoch_ms_now();
+            let approval = BotApproval {
+                id: format!("appr-{}", next_message_seq(now_ms)),
+                bot_id: bot.id.clone(),
+                channel_id: channel_id.to_string(),
+                tool: ask.tool.clone(),
+                summary: ask.summary.clone().unwrap_or_else(|| ask.tool.clone()),
+                created_at_ms: now_ms,
+                status: "pending".to_string(),
+            };
+            let rx = state.bots().register_approval_waiter(approval.clone());
+            emit_bots_delta(
+                app,
+                state,
+                BotDeltaEvent {
+                    kind: "approval_requested",
+                    bot_id: Some(bot.id.clone()),
+                    channel_id: Some(channel_id.to_string()),
+                    mood: Some(BotMood::Waiting),
+                    live_text: None,
+                    message: None,
+                    approval: Some(approval.clone()),
+                    runtime_budget: state.bots().budget_snapshot(),
+                },
+                true,
+            );
+            let decision = rx.recv_timeout(Duration::from_secs(300));
+            state.bots().clear_approval_waiter(&approval.id);
+            match decision.as_deref() {
+                Ok("allowed") => {
+                    let option = pick_wire_option(ask, true);
+                    session.answer(&ask.id, option.as_deref(), &[], None)?;
+                    continue;
+                }
+                Ok("denied") => {
+                    let option = pick_wire_option(ask, false);
+                    session.answer(
+                        &ask.id,
+                        option.as_deref(),
+                        &[],
+                        Some("Denied by user in ZeroCode Bots"),
+                    )?;
+                    continue;
+                }
+                Ok("take_control") => {
+                    let _ = session.interrupt();
+                    return Ok("[Take Control] 사용자가 직접 제어를 인계받았습니다.".to_string());
+                }
+                _ => {
+                    let _ = session.interrupt();
+                    return Err(format!("bot `{}` approval timed out after 300s", bot.id));
+                }
+            }
+        }
+        if matches!(log.status, "failed" | "ended") || (saw_active && log.status == "idle") {
+            if let Some(reply) = log
+                .turns
+                .iter()
+                .rev()
+                .find(|turn| turn.role == "assistant" && !turn.text.trim().is_empty())
+                .map(|turn| turn.text.trim().to_string())
+            {
+                return Ok(reply);
+            }
+            return Err(format!(
+                "bot `{}` turn finished (`{}`) without an assistant reply",
+                bot.id, log.status
+            ));
+        }
+        if Instant::now() >= deadline {
+            let _ = session.interrupt();
+            return Err(format!("bot `{}` wire turn timed out after 120s", bot.id));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn execute_bot_turn_for_spec(
+    app: &AppHandle,
+    state: &AppState,
+    bot: &BotSpec,
+    channel_id: &str,
+    prompt_text: &str,
+) -> Result<String, String> {
+    match bot.binding.provider {
+        BotProvider::Antigravity => execute_antigravity_turn(state, bot, prompt_text),
+        _ => execute_bot_turn_on_wire(app, state, bot, channel_id, prompt_text),
+    }
+}
+
+fn compile_prompt_for_bot(
+    config_root: &Path,
+    channel_id: &str,
+    bots: &[BotSpec],
+    bot_id: &str,
+    input_text: &str,
+    force_reanchor: bool,
+    exclude_seq: Option<u64>,
+) -> Result<(String, bool, bool), String> {
+    let docs = read_bot_docs(config_root, bot_id)?;
+    let role_doc = RoleDocument::parse(&docs.role_md).map_err(|e| e.to_string())?;
+    let mut mem_doc = MemoryDocument::parse(&docs.memory_md);
+    mem_doc.compact_to_budget(MAX_MEMORY_BYTES);
+    let mut cursor = docs.cursor;
+    let compiled = compile_turn_context(&role_doc, &mem_doc, &mut cursor, force_reanchor);
+    save_cursor(config_root, bot_id, &cursor)?;
+
+    let recent = read_channel_page(config_root, channel_id, None, 24)?;
+    let filtered: Vec<ChannelMessage> = recent
+        .messages
+        .into_iter()
+        .filter(|m| exclude_seq != Some(m.seq))
+        .collect();
+    let history = format_channel_history(channel_id, &filtered, bots, 12_288);
+
+    let prompt_text = build_turn_prompt(
+        &compiled.static_role_prefix,
+        compiled.dynamic_memory_delta.as_deref(),
+        &history,
+        input_text,
+    );
+    Ok((
+        prompt_text,
+        compiled.reanchored,
+        compiled.dynamic_memory_delta.is_some(),
+    ))
+}
+
+/// Spawns the lightweight 30s background sweep thread driving persisted Bot routines.
+pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
+    let _ = std::thread::Builder::new()
+        .name("zerocode-bots-routines".to_string())
+        .spawn(move || {
+            {
+                let state = app.state::<AppState>();
+                if let Ok(disk_routines) = load_routines(state.config_root()) {
+                    state.bots().hydrate_routines_if_empty(disk_routines);
+                }
+            }
+            loop {
+                std::thread::sleep(Duration::from_secs(30));
+                let state = app.state::<AppState>();
+                let due = state.bots().sweep_routines(epoch_ms_now());
+                if due.is_empty() {
+                    continue;
+                }
+                let registry = match load_registry(state.config_root()) {
+                    Ok(reg) => reg,
+                    Err(_) => continue,
+                };
+                for action in due {
+                    let Some(bot) = registry.get(&action.bot_id).cloned() else {
+                        let _ = state
+                            .bots()
+                            .record_routine_outcome(&action.routine_id, false);
+                        continue;
+                    };
+                    let scheduled = state
+                        .bots()
+                        .routines_snapshot()
+                        .into_iter()
+                        .find(|r| r.spec.id == action.routine_id);
+                    let prompt_raw = scheduled
+                        .map(|r| r.spec.prompt)
+                        .unwrap_or_else(|| "Run scheduled check".to_string());
+                    let outcome = compile_prompt_for_bot(
+                        state.config_root(),
+                        &action.channel_id,
+                        &registry.bots,
+                        &bot.id,
+                        &prompt_raw,
+                        false,
+                        None,
+                    )
+                    .and_then(|(prompt_text, _, _)| {
+                        execute_bot_turn_for_spec(
+                            &app,
+                            &state,
+                            &bot,
+                            &action.channel_id,
+                            &prompt_text,
+                        )
+                    });
+
+                    match outcome {
+                        Ok(reply) => {
+                            let _ = state
+                                .bots()
+                                .record_routine_outcome(&action.routine_id, true);
+                            let now_ms = epoch_ms_now();
+                            let msg = ChannelMessage {
+                                seq: next_message_seq(now_ms),
+                                channel_id: action.channel_id.clone(),
+                                sender_id: bot.id.clone(),
+                                kind: ChannelMessageKind::Bot,
+                                text: reply,
+                                reply_to_seq: None,
+                                created_at_ms: now_ms,
+                            };
+                            let _ = append_channel_message(state.config_root(), &msg);
+                            emit_bots_delta(
+                                &app,
+                                &state,
+                                BotDeltaEvent {
+                                    kind: "routine_completed",
+                                    bot_id: Some(bot.id),
+                                    channel_id: Some(action.channel_id),
+                                    mood: Some(BotMood::Responded),
+                                    live_text: None,
+                                    message: Some(msg),
+                                    approval: None,
+                                    runtime_budget: state.bots().budget_snapshot(),
+                                },
+                                true,
+                            );
+                        }
+                        Err(_) => {
+                            let _ = state
+                                .bots()
+                                .record_routine_outcome(&action.routine_id, false);
+                        }
+                    }
+                    let _ = save_routines(
+                        state.config_root(),
+                        &state.bots().routines_scheduler_snapshot(),
+                    );
+                }
+            }
+        });
+}
+
 #[tauri::command(async)]
 pub(crate) fn bots_send_message(
     app: AppHandle,
@@ -473,6 +1018,11 @@ pub(crate) fn bots_send_message(
     state
         .bots()
         .begin_human_turn(verified_hand, &channel_id, &bot, now_ms)?;
+    let mut finish_guard = TurnFinishGuard {
+        runtime: state.bots(),
+        bot_id: bot_id.clone(),
+        final_mood: BotMood::Failed,
+    };
 
     let _slot_guard = if bot.binding.provider.requires_slot_serialization() {
         Some(
@@ -497,18 +1047,16 @@ pub(crate) fn bots_send_message(
     };
     append_channel_message(state.config_root(), &human_msg)?;
 
-    let docs = read_bot_docs(state.config_root(), &bot_id)?;
-    let role_doc = RoleDocument::parse(&docs.role_md).map_err(|e| e.to_string())?;
-    let mut mem_doc = MemoryDocument::parse(&docs.memory_md);
-    mem_doc.compact_to_budget(MAX_MEMORY_BYTES);
-    let mut cursor = docs.cursor;
-    let compiled = compile_turn_context(
-        &role_doc,
-        &mem_doc,
-        &mut cursor,
+    let (prompt_text, reanchored, dynamic_memory_sent) = compile_prompt_for_bot(
+        state.config_root(),
+        &channel_id,
+        &registry.bots,
+        &bot_id,
+        trimmed,
         force_reanchor.unwrap_or(false),
-    );
-    save_cursor(state.config_root(), &bot_id, &cursor)?;
+        Some(human_msg.seq),
+    )?;
+    let reply_text = execute_bot_turn_for_spec(&app, &state, &bot, &channel_id, &prompt_text)?;
 
     let binding_mode = binding_mode_summary(&bot.binding);
     let reply_now = epoch_ms_now();
@@ -517,31 +1065,23 @@ pub(crate) fn bots_send_message(
         channel_id: channel_id.clone(),
         sender_id: bot.id.clone(),
         kind: ChannelMessageKind::Bot,
-        text: format!(
-            "[{} · {} · {}] {}",
-            bot.binding.model,
-            binding_mode,
-            if compiled.dynamic_memory_delta.is_some() {
-                "re-anchored"
-            } else {
-                "cache-warm"
-            },
-            trimmed
-        ),
+        text: reply_text.clone(),
         reply_to_seq: Some(human_msg.seq),
         created_at_ms: reply_now,
     };
     append_channel_message(state.config_root(), &bot_msg)?;
-    state.bots().finish_turn(&bot_id, BotMood::Responded);
+    finish_guard.final_mood = BotMood::Responded;
+    drop(finish_guard);
 
     emit_bots_delta(
         &app,
         &state,
         BotDeltaEvent {
             kind: "turn_completed",
-            bot_id: Some(bot_id),
-            channel_id: Some(channel_id),
+            bot_id: Some(bot_id.clone()),
+            channel_id: Some(channel_id.clone()),
             mood: Some(BotMood::Responded),
+            live_text: None,
             message: Some(bot_msg.clone()),
             approval: None,
             runtime_budget: state.bots().budget_snapshot(),
@@ -549,12 +1089,79 @@ pub(crate) fn bots_send_message(
         true,
     );
 
+    // Trigger up to MAX_PEER_REPLIES (2) real @bot collaborative turns when mentioned.
+    let combined_mentions = format!("{trimmed}\n{reply_text}");
+    let mentioned = parse_mentioned_bot_ids(&combined_mentions, &registry.bots, &bot_id);
+    for peer_id in mentioned.into_iter().take(usize::from(MAX_PEER_REPLIES)) {
+        let Some(peer_bot) = registry.get(&peer_id).cloned() else {
+            continue;
+        };
+        let relay_now = epoch_ms_now();
+        let seed_preview: String = reply_text.chars().take(240).collect();
+        let RelayDecision::Allow { system_hint, .. } =
+            state
+                .bots()
+                .request_peer_reply(&channel_id, &peer_bot.id, &seed_preview, relay_now)
+        else {
+            break;
+        };
+        let mut peer_input = format!(
+            "[COLLABORATION FROM @{bot_id}]\nUser instruction: {trimmed}\n@{bot_id} wrote: {reply_text}"
+        );
+        if let Some(hint) = system_hint {
+            peer_input.push_str("\n\n[RELAY LIMIT]\n");
+            peer_input.push_str(hint);
+        }
+        let Ok((peer_prompt, _, _)) = compile_prompt_for_bot(
+            state.config_root(),
+            &channel_id,
+            &registry.bots,
+            &peer_bot.id,
+            &peer_input,
+            false,
+            None,
+        ) else {
+            continue;
+        };
+        let Ok(peer_reply) =
+            execute_bot_turn_for_spec(&app, &state, &peer_bot, &channel_id, &peer_prompt)
+        else {
+            continue;
+        };
+        let peer_msg = ChannelMessage {
+            seq: next_message_seq(epoch_ms_now()),
+            channel_id: channel_id.clone(),
+            sender_id: peer_bot.id.clone(),
+            kind: ChannelMessageKind::PeerRelay,
+            text: peer_reply,
+            reply_to_seq: Some(bot_msg.seq),
+            created_at_ms: epoch_ms_now(),
+        };
+        if append_channel_message(state.config_root(), &peer_msg).is_ok() {
+            emit_bots_delta(
+                &app,
+                &state,
+                BotDeltaEvent {
+                    kind: "peer_reply",
+                    bot_id: Some(peer_bot.id),
+                    channel_id: Some(channel_id.clone()),
+                    mood: Some(BotMood::Responded),
+                    live_text: None,
+                    message: Some(peer_msg),
+                    approval: None,
+                    runtime_budget: state.bots().budget_snapshot(),
+                },
+                true,
+            );
+        }
+    }
+
     Ok(SendTurnOutcome {
         human_message: human_msg,
         bot_message: bot_msg,
         binding_mode,
-        reanchored: compiled.reanchored,
-        dynamic_memory_sent: compiled.dynamic_memory_delta.is_some(),
+        reanchored,
+        dynamic_memory_sent,
     })
 }
 
@@ -567,23 +1174,55 @@ pub(crate) fn bots_peer_reply(
     text: String,
 ) -> Result<PeerReplyOutcome, String> {
     let now_ms = epoch_ms_now();
+    let probe_text = if text.trim().is_empty() {
+        "Peer collaboration reply"
+    } else {
+        text.trim()
+    };
     match state
         .bots()
-        .request_peer_reply(&channel_id, &speaker_bot_id, &text, now_ms)
+        .request_peer_reply(&channel_id, &speaker_bot_id, probe_text, now_ms)
     {
         RelayDecision::Allow {
             reply_index,
             is_winding_down,
+            system_hint,
             ..
         } => {
+            let final_text = if text.trim().is_empty() {
+                let registry = load_registry(state.config_root())?;
+                let peer_bot = registry
+                    .get(&speaker_bot_id)
+                    .cloned()
+                    .ok_or_else(|| format!("bot `{speaker_bot_id}` not found"))?;
+                let mut ask_text =
+                    "Respond naturally in the ongoing shared session above, building concisely on what the user and peer bots just said."
+                        .to_string();
+                if let Some(hint) = system_hint {
+                    ask_text.push_str("\n\n[RELAY LIMIT]\n");
+                    ask_text.push_str(hint);
+                }
+                let (prompt_text, _, _) = compile_prompt_for_bot(
+                    state.config_root(),
+                    &channel_id,
+                    &registry.bots,
+                    &peer_bot.id,
+                    &ask_text,
+                    false,
+                    None,
+                )?;
+                execute_bot_turn_for_spec(&app, &state, &peer_bot, &channel_id, &prompt_text)?
+            } else {
+                text
+            };
             let msg = ChannelMessage {
-                seq: next_message_seq(now_ms),
+                seq: next_message_seq(epoch_ms_now()),
                 channel_id: channel_id.clone(),
                 sender_id: speaker_bot_id.clone(),
                 kind: ChannelMessageKind::PeerRelay,
-                text,
+                text: final_text,
                 reply_to_seq: None,
-                created_at_ms: now_ms,
+                created_at_ms: epoch_ms_now(),
             };
             append_channel_message(state.config_root(), &msg)?;
             emit_bots_delta(
@@ -594,6 +1233,7 @@ pub(crate) fn bots_peer_reply(
                     bot_id: Some(speaker_bot_id),
                     channel_id: Some(channel_id),
                     mood: Some(BotMood::Responded),
+                    live_text: None,
                     message: Some(msg.clone()),
                     approval: None,
                     runtime_budget: state.bots().budget_snapshot(),
@@ -646,6 +1286,7 @@ pub(crate) fn bots_request_approval(
             bot_id: Some(bot_id),
             channel_id: Some(channel_id),
             mood: Some(BotMood::Waiting),
+            live_text: None,
             message: None,
             approval: Some(approval.clone()),
             runtime_budget: state.bots().budget_snapshot(),
@@ -674,6 +1315,7 @@ pub(crate) fn bots_resolve_approval(
             bot_id: Some(resolved.bot_id.clone()),
             channel_id: Some(resolved.channel_id.clone()),
             mood: None,
+            live_text: None,
             message: None,
             approval: Some(resolved.clone()),
             runtime_budget: state.bots().budget_snapshot(),
@@ -703,6 +1345,7 @@ pub(crate) fn bots_take_control(
             bot_id: Some(bot_id),
             channel_id: None,
             mood: Some(mood),
+            live_text: None,
             message: None,
             approval: None,
             runtime_budget: state.bots().budget_snapshot(),
@@ -717,10 +1360,18 @@ pub(crate) fn bots_routine_save(
     state: State<'_, AppState>,
     spec: RoutineSpec,
 ) -> Result<Vec<RoutineRecord>, String> {
-    state
+    if let Ok(disk_routines) = load_routines(state.config_root()) {
+        state.bots().hydrate_routines_if_empty(disk_routines);
+    }
+    let updated = state
         .bots()
         .register_routine(spec, epoch_ms_now())
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    save_routines(
+        state.config_root(),
+        &state.bots().routines_scheduler_snapshot(),
+    )?;
+    Ok(updated)
 }
 
 #[tauri::command(async)]
@@ -729,10 +1380,18 @@ pub(crate) fn bots_routine_resume(
     hand: Hand<'_>,
     routine_id: String,
 ) -> Result<Vec<RoutineRecord>, String> {
-    state
+    if let Ok(disk_routines) = load_routines(state.config_root()) {
+        state.bots().hydrate_routines_if_empty(disk_routines);
+    }
+    let updated = state
         .bots()
         .resume_routine_from_fatigue(&routine_id, turn_hand_of(hand), epoch_ms_now())
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    save_routines(
+        state.config_root(),
+        &state.bots().routines_scheduler_snapshot(),
+    )?;
+    Ok(updated)
 }
 
 #[tauri::command(async)]

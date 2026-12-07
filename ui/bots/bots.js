@@ -8,13 +8,31 @@
   const { bt, applyDom } = window.BOTS_I18N;
   const { SHAPES, PALETTES, renderAvatar } = window.BOT_CHARACTERS;
 
+  const THEME_STORAGE_KEY = "zerocode-bots-theme";
+
+  function resolveInitialTheme() {
+    try {
+      const saved = window.localStorage?.getItem(THEME_STORAGE_KEY);
+      if (saved === "light" || saved === "dark") return saved;
+    } catch {
+      // Ignore storage restrictions in headless/sandbox contexts.
+    }
+    if (window.matchMedia?.("(prefers-color-scheme: light)").matches) return "light";
+    return document.documentElement.dataset.theme || "dark";
+  }
+
+  const initialTheme = resolveInitialTheme();
+  document.documentElement.dataset.theme = initialTheme;
+
   const state = {
     registry: { schema_version: 1, bots: [] },
     accounts: [],
     lineup: {},
     activeChannelId: "ch-main",
+    channels: ["ch-main"],
     activeBotId: null,
     messages: [],
+    seenSeqs: new Set(),
     nextBeforeOffset: null,
     hasMore: false,
     moods: {},
@@ -24,8 +42,11 @@
     editingBotId: null,
     takeoverByBot: new Set(),
     peerRepliesUsed: 0,
-    theme: document.documentElement.dataset.theme || "dark",
+    theme: initialTheme,
   };
+
+  let armedDeleteBotId = null;
+  let deleteArmTimer = null;
 
   function getInvoker() {
     if (window.__BOTS_BRIDGE__?.invoke) return window.__BOTS_BRIDGE__.invoke;
@@ -55,6 +76,11 @@
     inspector: document.getElementById("bots-inspector"),
     botsList: document.getElementById("bots-list"),
     botsCount: document.getElementById("bots-count"),
+    channelsList: document.getElementById("channels-list"),
+    channelsCount: document.getElementById("channels-count"),
+    channelForm: document.getElementById("channel-form"),
+    channelNameInput: document.getElementById("channel-name-input"),
+    mentionChips: document.getElementById("mention-chips"),
     routinesList: document.getElementById("routines-list"),
     routinesCount: document.getElementById("routines-count"),
     budgetPill: document.getElementById("budget-pill"),
@@ -69,6 +95,9 @@
     spacer: document.getElementById("transcript-spacer"),
     itemsHost: document.getElementById("transcript-items"),
     empty: document.getElementById("transcript-empty"),
+    liveStreamBanner: document.getElementById("live-stream-banner"),
+    liveStreamSender: document.getElementById("live-stream-sender"),
+    liveStreamText: document.getElementById("live-stream-text"),
     composerForm: document.getElementById("composer-form"),
     composerInput: document.getElementById("composer-input"),
     reanchorCheck: document.getElementById("chk-force-reanchor"),
@@ -94,6 +123,7 @@
     formAccount: document.getElementById("form-account"),
     formModel: document.getElementById("form-model"),
     formEffort: document.getElementById("form-effort"),
+    formWorkspacePath: document.getElementById("form-workspace-path"),
   };
 
   function utf8Len(text) {
@@ -107,6 +137,64 @@
 
   function activeBot() {
     return state.registry.bots.find((b) => b.id === state.activeBotId) || state.registry.bots[0] || null;
+  }
+
+  function resetMessages(list) {
+    state.seenSeqs.clear();
+    const deduped = [];
+    for (const msg of list || []) {
+      if (!msg) continue;
+      if (msg.seq != null) {
+        if (state.seenSeqs.has(msg.seq)) continue;
+        state.seenSeqs.add(msg.seq);
+      }
+      deduped.push(msg);
+    }
+    state.messages = deduped;
+    dom.empty.hidden = deduped.length > 0;
+    vlist.setItems(deduped, { scrollToBottom: true });
+  }
+
+  function appendMessageIfNew(msg) {
+    if (!msg) return false;
+    if (msg.seq != null) {
+      if (state.seenSeqs.has(msg.seq)) return false;
+      state.seenSeqs.add(msg.seq);
+    }
+    state.messages.push(msg);
+    vlist.appendItem(msg);
+    dom.empty.hidden = state.messages.length > 0;
+    return true;
+  }
+
+  function prependMessagesIfNew(msgs) {
+    const fresh = [];
+    for (const msg of msgs || []) {
+      if (!msg) continue;
+      if (msg.seq != null) {
+        if (state.seenSeqs.has(msg.seq)) continue;
+        state.seenSeqs.add(msg.seq);
+      }
+      fresh.push(msg);
+    }
+    if (!fresh.length) return false;
+    state.messages = fresh.concat(state.messages);
+    dom.empty.hidden = state.messages.length > 0;
+    vlist.prependItems(fresh);
+    return true;
+  }
+
+  function disarmDeleteButton() {
+    armedDeleteBotId = null;
+    if (deleteArmTimer) {
+      clearTimeout(deleteArmTimer);
+      deleteArmTimer = null;
+    }
+    const btn = document.getElementById("btn-delete-bot");
+    if (btn) {
+      delete btn.dataset.armed;
+      btn.textContent = bt("deleteBot");
+    }
   }
 
   const vlist = window.createBotsVirtualList({
@@ -174,10 +262,9 @@
         limit: 60,
       });
       if (page?.messages?.length) {
-        state.messages = page.messages.concat(state.messages);
+        prependMessagesIfNew(page.messages);
         state.nextBeforeOffset = page.next_before_offset ?? null;
         state.hasMore = Boolean(page.has_more);
-        vlist.prependItems(page.messages);
       } else {
         state.hasMore = false;
       }
@@ -234,6 +321,64 @@
       frag.appendChild(li);
     }
     dom.botsList.replaceChildren(frag);
+    renderMentionChips();
+  }
+
+  function renderMentionChips() {
+    if (!dom.mentionChips) return;
+    const frag = document.createDocumentFragment();
+    for (const bot of state.registry.bots) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "bots-mention-chip";
+      chip.textContent = `@${bot.id}`;
+      chip.addEventListener("click", () => {
+        const prefix = dom.composerInput.value && !dom.composerInput.value.endsWith(" ") ? " " : "";
+        dom.composerInput.value += `${prefix}@${bot.id} `;
+        dom.composerInput.focus();
+      });
+      frag.appendChild(chip);
+    }
+    dom.mentionChips.replaceChildren(frag);
+  }
+
+  function renderChannels() {
+    if (!dom.channelsList || !dom.channelsCount) return;
+    dom.channelsCount.textContent = String(state.channels.length);
+    const frag = document.createDocumentFragment();
+    for (const ch of state.channels) {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bots-channel-btn";
+      btn.setAttribute("role", "option");
+      btn.dataset.channelId = ch;
+      btn.setAttribute("aria-selected", String(ch === state.activeChannelId));
+      btn.textContent = `#${ch}`;
+      btn.addEventListener("click", () => void switchChannel(ch));
+      li.appendChild(btn);
+      frag.appendChild(li);
+    }
+    dom.channelsList.replaceChildren(frag);
+  }
+
+  async function switchChannel(channelId) {
+    if (!channelId || channelId === state.activeChannelId) return;
+    state.activeChannelId = channelId;
+    if (!state.channels.includes(channelId)) {
+      state.channels.push(channelId);
+    }
+    state.peerRepliesUsed = 0;
+    dom.relayPill.textContent = bt("relayHint");
+    renderChannels();
+    const page = await invokeCmd("bots_channel_page", {
+      channel_id: channelId,
+      before_offset: null,
+      limit: 60,
+    });
+    state.nextBeforeOffset = page?.next_before_offset ?? null;
+    state.hasMore = Boolean(page?.has_more);
+    resetMessages(page?.messages || []);
   }
 
   function renderStageBanner() {
@@ -347,6 +492,7 @@
   }
 
   async function selectBot(botId) {
+    disarmDeleteButton();
     state.activeBotId = botId;
     renderBotsRail();
     renderStageBanner();
@@ -375,6 +521,20 @@
       .join("");
   }
 
+  function modelsForProvider(provider) {
+    const lineupKey = provider === "antigravity" ? "antigravity" : provider;
+    return state.lineup[lineupKey] || state.lineup.codex || [{ id: "auto", efforts: ["medium", "high"] }];
+  }
+
+  function refreshEffortOptions() {
+    const prev = dom.formEffort.value;
+    const models = modelsForProvider(dom.formProvider.value);
+    const picked = models.find((m) => m.id === dom.formModel.value) || models[0];
+    const efforts = picked?.efforts?.length ? picked.efforts : ["low", "medium", "high"];
+    dom.formEffort.innerHTML = efforts.map((e) => `<option value="${e}">${e}</option>`).join("");
+    if (prev && efforts.includes(prev)) dom.formEffort.value = prev;
+  }
+
   function refreshModalCascade() {
     const provider = dom.formProvider.value;
     const hintKey =
@@ -397,13 +557,9 @@
     );
     dom.formAccount.innerHTML = accOpts.join("");
 
-    const lineupKey = provider === "antigravity" ? "antigravity" : provider;
-    const models = state.lineup[lineupKey] || state.lineup.codex || [{ id: "auto", efforts: ["medium", "high"] }];
+    const models = modelsForProvider(provider);
     dom.formModel.innerHTML = models.map((m) => `<option value="${m.id}">${m.id}</option>`).join("");
-
-    const picked = models.find((m) => m.id === dom.formModel.value) || models[0];
-    const efforts = picked?.efforts?.length ? picked.efforts : ["low", "medium", "high"];
-    dom.formEffort.innerHTML = efforts.map((e) => `<option value="${e}">${e}</option>`).join("");
+    refreshEffortOptions();
   }
 
   function updateModalAvatar() {
@@ -426,8 +582,12 @@
     dom.formProvider.value = bot?.binding?.provider || "codex";
     refreshModalCascade();
     if (bot?.binding?.account_id) dom.formAccount.value = bot.binding.account_id;
-    if (bot?.binding?.model) dom.formModel.value = bot.binding.model;
+    if (bot?.binding?.model) {
+      dom.formModel.value = bot.binding.model;
+      refreshEffortOptions();
+    }
     if (bot?.binding?.effort) dom.formEffort.value = bot.binding.effort;
+    if (dom.formWorkspacePath) dom.formWorkspacePath.value = bot?.workspace_path || "";
     updateModalAvatar();
     dom.modal.hidden = false;
     (bot ? dom.formName : dom.formId).focus();
@@ -455,10 +615,19 @@
           if (idx >= 0) state.approvals[idx] = ev.approval;
           else state.approvals.push(ev.approval);
         }
+        if (ev.kind === "turn_streaming" && ev.live_text) {
+          const senderName =
+            state.registry.bots.find((b) => b.id === ev.bot_id)?.name || ev.bot_id || "Bot";
+          dom.liveStreamSender.textContent = senderName;
+          dom.liveStreamText.textContent = ev.live_text;
+          dom.liveStreamBanner.hidden = false;
+        }
+        if (ev.kind === "turn_completed" || ev.kind === "take_control") {
+          dom.liveStreamBanner.hidden = true;
+          dom.liveStreamText.textContent = "";
+        }
         if (ev.message) {
-          state.messages.push(ev.message);
-          vlist.appendItem(ev.message);
-          dom.empty.hidden = state.messages.length > 0;
+          appendMessageIfNew(ev.message);
         }
       }
       renderBotsRail();
@@ -479,6 +648,11 @@
     document.getElementById("btn-theme").addEventListener("click", () => {
       state.theme = state.theme === "dark" ? "light" : "dark";
       document.documentElement.dataset.theme = state.theme;
+      try {
+        window.localStorage?.setItem(THEME_STORAGE_KEY, state.theme);
+      } catch {
+        // Ignore storage restrictions.
+      }
     });
 
     document.getElementById("btn-toggle-rail").addEventListener("click", () => {
@@ -500,9 +674,60 @@
     });
     document.getElementById("btn-close-modal").addEventListener("click", closeModal);
     document.getElementById("btn-cancel-modal").addEventListener("click", closeModal);
+    dom.modal.addEventListener("click", (ev) => {
+      if (ev.target === dom.modal) closeModal();
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && !dom.modal.hidden) {
+        closeModal();
+      }
+    });
+    async function sendComposerMessage(triggerEvent) {
+      const bot = activeBot();
+      const text = dom.composerInput.value.trim();
+      if (!bot || !text) return;
+      dom.composerInput.value = "";
+      state.peerRepliesUsed = 0;
+      const forceReanchor = dom.reanchorCheck.checked;
+      let out;
+      try {
+        out = await invokePerson(
+          "bots_send_message",
+          {
+            channel_id: state.activeChannelId,
+            bot_id: bot.id,
+            text,
+            force_reanchor: forceReanchor,
+          },
+          triggerEvent,
+        );
+      } catch (err) {
+        dom.liveStreamBanner.hidden = true;
+        dom.composerInput.value = text;
+        dom.compileInfo.textContent = String(err);
+        return;
+      }
+      dom.liveStreamBanner.hidden = true;
+      dom.reanchorCheck.checked = false;
+      if (out?.human_message) appendMessageIfNew(out.human_message);
+      if (out?.bot_message) appendMessageIfNew(out.bot_message);
+      dom.compileInfo.textContent = `${out.binding_mode} · ${
+        out.dynamic_memory_sent ? "delta sent" : "cache-warm"
+      }`;
+      dom.relayPill.textContent = bt("relayHint");
+      renderStageBanner();
+    }
+
+    dom.composerInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+        ev.preventDefault();
+        void sendComposerMessage(ev);
+      }
+    });
     dom.formShape.addEventListener("change", updateModalAvatar);
     dom.formPalette.addEventListener("change", updateModalAvatar);
     dom.formProvider.addEventListener("change", refreshModalCascade);
+    dom.formModel.addEventListener("change", refreshEffortOptions);
 
     dom.form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
@@ -521,7 +746,7 @@
           model: dom.formModel.value,
           effort: dom.formEffort.value || null,
         },
-        workspace_path: null,
+        workspace_path: dom.formWorkspacePath?.value.trim() || null,
         role_md: `# ${dom.formName.value.trim()}\n${dom.formSummary.value.trim()}\n`,
       };
       const cmd = state.editingBotId ? "bots_update" : "bots_create";
@@ -535,36 +760,7 @@
 
     dom.composerForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      const bot = activeBot();
-      const text = dom.composerInput.value.trim();
-      if (!bot || !text) return;
-      dom.composerInput.value = "";
-      state.peerRepliesUsed = 0;
-      const out = await invokePerson(
-        "bots_send_message",
-        {
-          channel_id: state.activeChannelId,
-          bot_id: bot.id,
-          text,
-          force_reanchor: dom.reanchorCheck.checked,
-        },
-        ev,
-      );
-      dom.reanchorCheck.checked = false;
-      if (out?.human_message) {
-        state.messages.push(out.human_message);
-        vlist.appendItem(out.human_message);
-      }
-      if (out?.bot_message) {
-        state.messages.push(out.bot_message);
-        vlist.appendItem(out.bot_message);
-      }
-      dom.empty.hidden = state.messages.length > 0;
-      dom.compileInfo.textContent = `${out.binding_mode} · ${
-        out.dynamic_memory_sent ? "delta sent" : "cache-warm"
-      }`;
-      dom.relayPill.textContent = bt("relayHint");
-      renderStageBanner();
+      await sendComposerMessage(ev);
     });
 
     dom.btnPeerRelay.addEventListener("click", async () => {
@@ -572,17 +768,21 @@
       if (bots.length < 2) return;
       const current = activeBot();
       const peer = bots[(state.peerRepliesUsed + (current === bots[0] ? 1 : 0)) % bots.length];
-      const res = await invokeCmd("bots_peer_reply", {
-        channel_id: state.activeChannelId,
-        speaker_bot_id: peer.id,
-        text: `@${current?.id || "team"} reviewed current status concisely.`,
-      });
+      let res;
+      try {
+        res = await invokeCmd("bots_peer_reply", {
+          channel_id: state.activeChannelId,
+          speaker_bot_id: peer.id,
+          text: "",
+        });
+      } catch (err) {
+        dom.relayPill.textContent = String(err);
+        return;
+      }
       if (res.allowed && res.message) {
         state.peerRepliesUsed = res.reply_index || state.peerRepliesUsed + 1;
         res.message._relay_index = state.peerRepliesUsed;
-        state.messages.push(res.message);
-        vlist.appendItem(res.message);
-        dom.empty.hidden = state.messages.length > 0;
+        appendMessageIfNew(res.message);
         dom.relayPill.textContent = res.is_winding_down
           ? bt("windingDown")
           : bt("relayCountFmt", { n: state.peerRepliesUsed });
@@ -590,6 +790,16 @@
         dom.relayPill.textContent = `${bt("relayHint")} (${res.deny_reason})`;
       }
     });
+
+    if (dom.channelForm) {
+      dom.channelForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const raw = (dom.channelNameInput?.value || "").trim().toLowerCase();
+        if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(raw)) return;
+        dom.channelNameInput.value = "";
+        await switchChannel(raw);
+      });
+    }
 
     dom.btnTakeControl.addEventListener("click", async (ev) => {
       const bot = activeBot();
@@ -623,6 +833,16 @@
     document.getElementById("btn-delete-bot").addEventListener("click", async (ev) => {
       const bot = activeBot();
       if (!bot) return;
+      const btn = ev.currentTarget;
+      if (armedDeleteBotId !== bot.id) {
+        armedDeleteBotId = bot.id;
+        btn.dataset.armed = "true";
+        btn.textContent = bt("confirmDeleteBot");
+        if (deleteArmTimer) clearTimeout(deleteArmTimer);
+        deleteArmTimer = setTimeout(disarmDeleteButton, 4000);
+        return;
+      }
+      disarmDeleteButton();
       await invokePerson("bots_delete", { bot_id: bot.id }, ev);
       state.registry.bots = state.registry.bots.filter((b) => b.id !== bot.id);
       state.activeBotId = state.registry.bots[0]?.id || null;
@@ -666,19 +886,19 @@
     state.accounts = snap.accounts || [];
     state.lineup = snap.lineup || {};
     state.activeChannelId = snap.active_channel_id || "ch-main";
+    state.channels = Array.isArray(snap.channels) && snap.channels.length ? snap.channels : [state.activeChannelId];
     state.moods = snap.moods || {};
     state.approvals = snap.approvals || [];
     state.routines = snap.routines || [];
     state.runtimeBudget = snap.runtime_budget || state.runtimeBudget;
 
     const msgs = snap.recent_page?.messages || [];
-    state.messages = msgs;
     state.nextBeforeOffset = snap.recent_page?.next_before_offset ?? null;
     state.hasMore = Boolean(snap.recent_page?.has_more);
-    dom.empty.hidden = msgs.length > 0;
-    vlist.setItems(msgs, { scrollToBottom: true });
+    resetMessages(msgs);
 
     renderBotsRail();
+    renderChannels();
     renderStageBanner();
     renderApprovals();
     renderRoutines();
@@ -688,11 +908,8 @@
 
     window.__BOTS_DEBUG__ = {
       getMountedMessageCount: () => vlist.getMountedCount(),
-      setBulkMessages: (bulk) => {
-        state.messages = bulk;
-        dom.empty.hidden = bulk.length > 0;
-        vlist.setItems(bulk, { scrollToBottom: true });
-      },
+      getMessageCount: () => state.messages.length,
+      setBulkMessages: (bulk) => resetMessages(bulk),
       getScrollViewport: () => dom.viewport,
     };
   }

@@ -6,13 +6,15 @@
 //! - Antigravity `NativeSlotSwap` async serialization guard
 //! - Per-channel `RelayGuardState`, auto-freeing `ResourceLockTable`, pending approval queue
 
-use std::collections::{BTreeSet, HashMap};
-use std::sync::Mutex;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Mutex, mpsc};
 
 use serde::Serialize;
+use zerocode_core::bots::relay::DEFAULT_RESOURCE_LEASE_MS;
 use zerocode_core::bots::{
-    BotMood, BotProvider, BotRuntimeBinding, BotSpec, BotsError, RelayDecision, RelayGuardState,
-    ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec, RoutineTickAction, TurnHand,
+    BotMood, BotProvider, BotRuntimeBinding, BotSpec, BotsError, ChannelMessage,
+    ChannelMessageKind, RelayDecision, RelayGuardState, ResourceKey, ResourceLockTable,
+    RoutineRecord, RoutineScheduler, RoutineSpec, RoutineTickAction, TurnHand,
 };
 
 pub(crate) const MAX_PENDING_APPROVALS: usize = 64;
@@ -55,6 +57,7 @@ struct BotsRuntimeState {
     locks: ResourceLockTable,
     routines: RoutineScheduler,
     approvals: Vec<BotApproval>,
+    approval_waiters: HashMap<String, mpsc::Sender<String>>,
     last_emit_ms: i64,
 }
 
@@ -162,10 +165,36 @@ impl BotsRuntime {
             }
         }
 
+        let acquired_workspace_lock = if let Some(ws) = bot
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            state
+                .locks
+                .acquire(
+                    ResourceKey::WorkspacePath(ws.to_string()),
+                    &bot.id,
+                    now_ms,
+                    DEFAULT_RESOURCE_LEASE_MS,
+                )
+                .map_err(|err| err.to_string())?;
+            true
+        } else {
+            false
+        };
+
         let relay = state.relays.entry(channel_id.to_string()).or_default();
-        let generation = relay
-            .renew_by_person(hand, now_ms, DEFAULT_CHAIN_BUDGET_MS)
-            .map_err(|err| err.to_string())?;
+        let generation = match relay.renew_by_person(hand, now_ms, DEFAULT_CHAIN_BUDGET_MS) {
+            Ok(generation) => generation,
+            Err(err) => {
+                if acquired_workspace_lock {
+                    state.locks.release_all_for_bot(&bot.id);
+                }
+                return Err(err.to_string());
+            }
+        };
 
         state.active_turns.insert(
             bot.id.clone(),
@@ -222,19 +251,43 @@ impl BotsRuntime {
             BotMood::Idle
         };
         state.moods.insert(bot_id.to_string(), mood);
+        if active {
+            let matching_ids: Vec<String> = state
+                .approvals
+                .iter()
+                .filter(|a| a.bot_id == bot_id && a.status == "pending")
+                .map(|a| a.id.clone())
+                .collect();
+            for appr_id in matching_ids {
+                if let Some(item) = state.approvals.iter_mut().find(|a| a.id == appr_id) {
+                    item.status = "take_control".to_string();
+                }
+                if let Some(tx) = state.approval_waiters.remove(&appr_id) {
+                    let _ = tx.send("take_control".to_string());
+                }
+            }
+        }
         Ok(mood)
     }
 
     /// Pushes a bounded pending approval card (evicting oldest resolved entries if full).
     pub(crate) fn enqueue_approval(&self, approval: BotApproval) {
         let mut state = self.lock_state();
-        if state.approvals.len() >= MAX_PENDING_APPROVALS {
-            state.approvals.remove(0);
-        }
-        state
-            .moods
-            .insert(approval.bot_id.clone(), BotMood::Waiting);
-        state.approvals.push(approval);
+        enqueue_approval_locked(&mut state, approval);
+    }
+
+    /// Registers an approval card and returns a oneshot-like receiver woken when the user decides.
+    pub(crate) fn register_approval_waiter(&self, approval: BotApproval) -> mpsc::Receiver<String> {
+        let mut state = self.lock_state();
+        let approval_id = approval.id.clone();
+        enqueue_approval_locked(&mut state, approval);
+        let (tx, rx) = mpsc::channel();
+        state.approval_waiters.insert(approval_id, tx);
+        rx
+    }
+
+    pub(crate) fn clear_approval_waiter(&self, approval_id: &str) {
+        self.lock_state().approval_waiters.remove(approval_id);
     }
 
     pub(crate) fn approvals_snapshot(&self) -> Vec<BotApproval> {
@@ -269,7 +322,21 @@ impl BotsRuntime {
             _ => BotMood::Idle,
         };
         state.moods.insert(updated.bot_id.clone(), next_mood);
+        if let Some(tx) = state.approval_waiters.remove(approval_id) {
+            let _ = tx.send(status.to_string());
+        }
         Ok(updated)
+    }
+
+    pub(crate) fn hydrate_routines_if_empty(&self, scheduler: RoutineScheduler) {
+        let mut state = self.lock_state();
+        if state.routines.list().is_empty() && !scheduler.list().is_empty() {
+            state.routines = scheduler;
+        }
+    }
+
+    pub(crate) fn routines_scheduler_snapshot(&self) -> RoutineScheduler {
+        self.lock_state().routines.clone()
     }
 
     pub(crate) fn register_routine(
@@ -300,6 +367,26 @@ impl BotsRuntime {
     pub(crate) fn sweep_routines(&self, now_ms: i64) -> Vec<RoutineTickAction> {
         self.lock_state().routines.sweep(now_ms)
     }
+
+    pub(crate) fn record_routine_outcome(
+        &self,
+        id: &str,
+        succeeded: bool,
+    ) -> Result<Vec<RoutineRecord>, BotsError> {
+        let mut state = self.lock_state();
+        let _ = state.routines.record_outcome(id, succeeded)?;
+        Ok(state.routines.list().to_vec())
+    }
+}
+
+fn enqueue_approval_locked(state: &mut BotsRuntimeState, approval: BotApproval) {
+    if state.approvals.len() >= MAX_PENDING_APPROVALS {
+        state.approvals.remove(0);
+    }
+    state
+        .moods
+        .insert(approval.bot_id.clone(), BotMood::Waiting);
+    state.approvals.push(approval);
 }
 
 fn count_active_processes(active_turns: &HashMap<String, ActiveBotTurn>) -> usize {
@@ -337,6 +424,90 @@ pub(crate) fn binding_mode_summary(binding: &BotRuntimeBinding) -> &'static str 
     }
 }
 
+/// Formats bounded recent messages in `channel_id` so every collaborating Bot sees the shared session.
+#[must_use]
+pub(crate) fn format_channel_history(
+    channel_id: &str,
+    messages: &[ChannelMessage],
+    bots: &[BotSpec],
+    max_bytes: usize,
+) -> String {
+    if messages.is_empty() && bots.is_empty() {
+        return String::new();
+    }
+    let participants: String = bots
+        .iter()
+        .map(|b| format!("@{} ({})", b.id, b.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let header = if participants.is_empty() {
+        format!("[CHANNEL SESSION: #{channel_id}]")
+    } else {
+        format!("[CHANNEL SESSION: #{channel_id} | Participants: {participants}]")
+    };
+
+    let mut lines: Vec<String> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        let speaker = if msg.kind == ChannelMessageKind::Human || msg.sender_id == "person" {
+            "User".to_string()
+        } else if let Some(bot) = bots.iter().find(|b| b.id == msg.sender_id) {
+            format!("@{} ({})", bot.id, bot.name)
+        } else {
+            format!("@{}", msg.sender_id)
+        };
+        let clean_text = msg.text.replace('\n', " ");
+        lines.push(format!("{speaker}: {clean_text}"));
+    }
+
+    // Keep the most recent turns that fit safely inside `max_bytes`.
+    let mut kept = Vec::new();
+    let mut used_bytes = header.len() + 1;
+    for line in lines.into_iter().rev() {
+        let needed = line.len() + 1;
+        if used_bytes + needed > max_bytes && !kept.is_empty() {
+            break;
+        }
+        used_bytes += needed;
+        kept.push(line);
+    }
+    kept.reverse();
+
+    let mut out = String::with_capacity(used_bytes);
+    out.push_str(&header);
+    for line in kept {
+        out.push('\n');
+        out.push_str(&line);
+    }
+    out
+}
+
+/// Extracts unique mentioned bot IDs (`@bot-id`) excluding `exclude_bot_id`, preserving first-seen order.
+#[must_use]
+pub(crate) fn parse_mentioned_bot_ids(
+    text: &str,
+    bots: &[BotSpec],
+    exclude_bot_id: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let lower_text = text.to_ascii_lowercase();
+    for raw_token in lower_text.split('@').skip(1) {
+        let candidate: String = raw_token
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
+            .collect();
+        if candidate.is_empty() || candidate == exclude_bot_id.to_ascii_lowercase() {
+            continue;
+        }
+        if let Some(matched) = bots.iter().find(|b| b.id.eq_ignore_ascii_case(&candidate))
+            && seen.insert(matched.id.clone())
+        {
+            out.push(matched.id.clone());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,7 +542,8 @@ mod tests {
         assert_eq!(rt.budget_snapshot().active_processes, 0);
 
         for idx in 1..=3 {
-            let bot = make_bot(&format!("codex-{idx}"), BotProvider::Codex, "profile-a1");
+            let mut bot = make_bot(&format!("codex-{idx}"), BotProvider::Codex, "profile-a1");
+            bot.workspace_path = None;
             rt.begin_human_turn(TurnHand::Person, "ch-main", &bot, 1_000 + idx)
                 .expect("multiplexed start");
         }
@@ -414,5 +586,106 @@ mod tests {
             .resolve_approval(TurnHand::Person, "appr-1", "take_control")
             .expect("person resolve");
         assert_eq!(resolved.status, "take_control");
+    }
+
+    #[test]
+    fn concurrent_workspace_bots_serialize_and_release_on_finish() {
+        let rt = BotsRuntime::default();
+        let bot_a = make_bot("bot-a", BotProvider::Codex, "profile-a1");
+        let bot_b = make_bot("bot-b", BotProvider::Codex, "profile-a2");
+
+        rt.begin_human_turn(TurnHand::Person, "ch-main", &bot_a, 1_000)
+            .expect("first workspace lock succeeds");
+        let conflict = rt
+            .begin_human_turn(TurnHand::Person, "ch-main", &bot_b, 1_500)
+            .expect_err("second bot in same workspace must wait/conflict");
+        assert!(conflict.contains("bot-a"));
+
+        rt.finish_turn("bot-a", BotMood::Responded);
+        rt.begin_human_turn(TurnHand::Person, "ch-main", &bot_b, 2_000)
+            .expect("workspace lock freed on finish_turn");
+    }
+
+    #[test]
+    fn approval_waiter_wakes_immediately_when_person_resolves() {
+        let rt = BotsRuntime::default();
+        let rx = rt.register_approval_waiter(BotApproval {
+            id: "appr-live-1".to_string(),
+            bot_id: "claude-1".to_string(),
+            channel_id: "ch-main".to_string(),
+            tool: "bash".to_string(),
+            summary: "Run cargo check".to_string(),
+            created_at_ms: 1_000,
+            status: "pending".to_string(),
+        });
+        rt.resolve_approval(TurnHand::Person, "appr-live-1", "allow")
+            .expect("person resolve");
+        let decision = rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .expect("waiter receives decision immediately");
+        assert_eq!(decision, "allowed");
+    }
+
+    #[test]
+    fn parse_mentions_dedupes_excludes_self_and_ignores_unknown() {
+        let bots = vec![
+            make_bot("bot-research", BotProvider::Codex, "p1"),
+            make_bot("bot-reviewer", BotProvider::Codex, "p2"),
+            make_bot("bot-architect", BotProvider::Codex, "p3"),
+        ];
+        let hits = parse_mentioned_bot_ids(
+            "Ask @Bot-Reviewer, @unknown, @bot-research and @bot-reviewer again + @bot-architect!",
+            &bots,
+            "bot-research",
+        );
+        assert_eq!(hits, vec!["bot-reviewer", "bot-architect"]);
+    }
+
+    #[test]
+    fn format_channel_history_keeps_multi_bot_speakers_and_bounds_bytes() {
+        let bots = vec![
+            make_bot("bot-research", BotProvider::Codex, "p1"),
+            make_bot("bot-reviewer", BotProvider::Codex, "p2"),
+        ];
+        let msgs = vec![
+            ChannelMessage {
+                seq: 1,
+                channel_id: "ch-main".to_string(),
+                sender_id: "person".to_string(),
+                kind: ChannelMessageKind::Human,
+                text: "First check security".to_string(),
+                reply_to_seq: None,
+                created_at_ms: 1_000,
+            },
+            ChannelMessage {
+                seq: 2,
+                channel_id: "ch-main".to_string(),
+                sender_id: "bot-research".to_string(),
+                kind: ChannelMessageKind::Bot,
+                text: "Token TOKEN-77 verified".to_string(),
+                reply_to_seq: Some(1),
+                created_at_ms: 2_000,
+            },
+            ChannelMessage {
+                seq: 3,
+                channel_id: "ch-main".to_string(),
+                sender_id: "bot-reviewer".to_string(),
+                kind: ChannelMessageKind::PeerRelay,
+                text: "Agreed with @bot-research".to_string(),
+                reply_to_seq: Some(2),
+                created_at_ms: 3_000,
+            },
+        ];
+
+        let full = format_channel_history("ch-main", &msgs, &bots, 12_288);
+        assert!(full.contains("[CHANNEL SESSION: #ch-main"));
+        assert!(full.contains("@bot-research (bot-research)"));
+        assert!(full.contains("User: First check security"));
+        assert!(full.contains("@bot-research (bot-research): Token TOKEN-77 verified"));
+        assert!(full.contains("@bot-reviewer (bot-reviewer): Agreed with @bot-research"));
+
+        let tight = format_channel_history("ch-main", &msgs, &bots, 175);
+        assert!(!tight.contains("First check security"));
+        assert!(tight.contains("Agreed with @bot-research"));
     }
 }

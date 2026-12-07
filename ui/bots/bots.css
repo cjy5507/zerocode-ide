@@ -272,6 +272,80 @@ body {
   text-overflow: ellipsis;
 }
 
+.bots-channels-box {
+  padding: 0 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bots-channels-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.bots-channel-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-chalk);
+  font-size: 12px;
+  font-family: "Geist Mono", ui-monospace, monospace;
+  text-align: left;
+  cursor: pointer;
+}
+
+.bots-channel-btn:hover {
+  background: var(--row-hover);
+}
+
+.bots-channel-btn[aria-selected="true"] {
+  background: var(--row-selected);
+  border-color: var(--edge-mark);
+}
+
+.bots-channel-form {
+  display: flex;
+  gap: 4px;
+}
+
+.bots-channel-form .bots-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.bots-mention-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.bots-mention-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--edge-hair);
+  background: var(--surface-panel);
+  color: var(--ink-mist);
+  font-size: 11px;
+  font-family: "Geist Mono", ui-monospace, monospace;
+  cursor: pointer;
+}
+
+.bots-mention-chip:hover {
+  color: var(--ink-chalk);
+  border-color: var(--edge-mark);
+}
+
 .bots-routines-box {
   padding: 0 8px 12px;
   display: flex;
@@ -571,8 +645,39 @@ body {
   background: rgb(0 0 0 / 60%);
 }
 
-.bots-modal-backdrop[hidden] {
+.bots-modal-backdrop[hidden],
+.bots-live-stream[hidden] {
   display: none;
+}
+
+.bots-live-stream {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 16px 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--edge-hair);
+  background: var(--surface-panel);
+  color: var(--ink-chalk);
+  font-size: 13px;
+}
+
+.bots-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--accent);
+  animation: bot-pulse 1.2s ease-in-out infinite;
+}
+
+.bots-live-text {
+  color: var(--ink-mist);
+  white-space: pre-wrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-height: 72px;
 }
 
 .bots-modal {
@@ -717,6 +822,7 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .bot-avatar,
   .bot-avatar *,
+  .bots-live-dot,
   .bots-btn,
   .bots-item,
   .bots-msg {

@@ -14,11 +14,12 @@ use zerocode_core::atomic_file::{write_atomically, write_atomically_sealed};
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::{
     BotRegistry, BotSpec, ChannelMessage, MAX_MEMORY_BYTES, MemoryDocument, RoleDocument,
-    TurnContextCursor,
+    RoutineScheduler, TurnContextCursor,
 };
 
 const BOTS_DIR: &str = "bots";
 const REGISTRY_FILE: &str = "registry.json";
+const ROUTINES_FILE: &str = "routines.json";
 const BOTS_SUBDIR: &str = "bots";
 const CHANNELS_SUBDIR: &str = "channels";
 const ROLE_FILE: &str = "ROLE.md";
@@ -51,6 +52,10 @@ fn bots_root(config_root: &Path) -> PathBuf {
 
 fn registry_path(config_root: &Path) -> PathBuf {
     bots_root(config_root).join(REGISTRY_FILE)
+}
+
+fn routines_path(config_root: &Path) -> PathBuf {
+    bots_root(config_root).join(ROUTINES_FILE)
 }
 
 fn bot_dir(config_root: &Path, bot_id: &str) -> Result<PathBuf, String> {
@@ -108,6 +113,30 @@ pub(crate) fn save_registry(config_root: &Path, registry: &BotRegistry) -> Resul
         .map_err(|err| format!("failed serializing registry: {err}"))?;
     write_atomically(&registry_path(config_root), &bytes)
         .map_err(|err| format!("failed writing registry: {err}"))
+}
+
+/// Loads `bots/routines.json`, returning an empty scheduler if not yet saved.
+pub(crate) fn load_routines(config_root: &Path) -> Result<RoutineScheduler, String> {
+    let path = routines_path(config_root);
+    if !path.exists() {
+        return Ok(RoutineScheduler::default());
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|err| format!("failed reading {}: {err}", path.display()))?;
+    serde_json::from_str(&raw).map_err(|err| format!("invalid routines JSON: {err}"))
+}
+
+/// Atomically writes `bots/routines.json`.
+pub(crate) fn save_routines(
+    config_root: &Path,
+    scheduler: &RoutineScheduler,
+) -> Result<(), String> {
+    let dir = bots_root(config_root);
+    ensure_dir(&dir)?;
+    let bytes = serde_json::to_vec_pretty(scheduler)
+        .map_err(|err| format!("failed serializing routines: {err}"))?;
+    write_atomically(&routines_path(config_root), &bytes)
+        .map_err(|err| format!("failed writing routines: {err}"))
 }
 
 /// Ensures default `ROLE.md` and `MEMORY.md` exist when creating a Bot.
@@ -236,6 +265,31 @@ pub(crate) fn save_cursor(
     let bytes = serde_json::to_vec(cursor).map_err(|err| format!("cursor encode: {err}"))?;
     write_atomically(&dir.join(CURSOR_FILE), &bytes)
         .map_err(|err| format!("failed writing cursor: {err}"))
+}
+
+/// Lists persisted shared channel room IDs, always starting with `"ch-main"`.
+pub(crate) fn list_channels(config_root: &Path) -> Vec<String> {
+    let mut rooms = vec!["ch-main".to_string()];
+    let dir = bots_root(config_root).join(CHANNELS_SUBDIR);
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let mut extra = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && stem != "ch-main"
+                && validate_bot_id(stem).is_ok()
+            {
+                extra.push(stem.to_string());
+            }
+        }
+        extra.sort();
+        extra.dedup();
+        rooms.extend(extra);
+    }
+    rooms
 }
 
 /// Appends one `ChannelMessage` line to `channels/<channel_id>.jsonl`.
@@ -491,5 +545,52 @@ mod tests {
         assert_eq!(page3.messages.first().map(|m| m.seq), Some(0));
         assert_eq!(page3.messages.last().map(|m| m.seq), Some(39));
         assert!(!page3.has_more);
+    }
+
+    #[test]
+    fn routines_round_trip_preserves_schedule_on_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut sched = RoutineScheduler::default();
+        sched
+            .register(
+                zerocode_core::bots::RoutineSpec {
+                    id: "r-hourly".to_string(),
+                    bot_id: "bot-alpha".to_string(),
+                    channel_id: "ch-main".to_string(),
+                    prompt: "Check CI status".to_string(),
+                    interval_ms: 60 * 60 * 1_000,
+                    enabled: true,
+                },
+                5_000,
+            )
+            .expect("register routine");
+        save_routines(dir.path(), &sched).expect("save routines");
+
+        let loaded = load_routines(dir.path()).expect("load routines");
+        assert_eq!(loaded, sched);
+        assert_eq!(loaded.list()[0].next_run_ms, 5_000 + 3_600_000);
+    }
+
+    #[test]
+    fn list_channels_always_starts_with_main_and_includes_created_rooms() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(list_channels(dir.path()), vec!["ch-main"]);
+
+        for room in ["design-room", "alpha-room", "ch-main"] {
+            let msg = ChannelMessage {
+                seq: 1,
+                channel_id: room.to_string(),
+                sender_id: "person".to_string(),
+                kind: ChannelMessageKind::Human,
+                text: "hello".to_string(),
+                reply_to_seq: None,
+                created_at_ms: 1_000,
+            };
+            append_channel_message(dir.path(), &msg).expect("append");
+        }
+        assert_eq!(
+            list_channels(dir.path()),
+            vec!["ch-main", "alpha-room", "design-room"]
+        );
     }
 }

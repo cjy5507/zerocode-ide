@@ -147,6 +147,7 @@ async function main() {
           claude: [{ provider: "anthropic", id: "claude-sonnet-4", efforts: ["medium", "high", "max"] }],
         },
         active_channel_id: "ch-main",
+        channels: ["ch-main", "arch-review"],
         recent_page: {
           messages: [
             {
@@ -181,7 +182,8 @@ async function main() {
 
     window.__TEST_STATE__ = state;
     window.__BOTS_BRIDGE__ = {
-      async listen() {
+      async listen(eventName, cb) {
+        if (eventName === "bots:delta") state.deltaListener = cb;
         return () => {};
       },
       async invoke(cmd, args = {}, opts = {}) {
@@ -229,6 +231,34 @@ async function main() {
           case "bots_send_message": {
             state.relayCount = 0;
             const now = Date.now();
+            const botMsg = {
+              seq: now + 1,
+              channel_id: args.channel_id,
+              sender_id: args.bot_id,
+              kind: "bot",
+              text: `[${args.bot_id}] live wire reply to: ${args.text}`,
+              reply_to_seq: now,
+              created_at_ms: now + 1,
+            };
+            // Simulate real Tauri event race: live_text streaming then turn_completed BEFORE IPC resolves
+            if (state.deltaListener) {
+              state.deltaListener({
+                kind: "turn_streaming",
+                bot_id: args.bot_id,
+                channel_id: args.channel_id,
+                mood: "working",
+                live_text: "Checking workspace...",
+                runtime_budget: state.bootstrap.runtime_budget,
+              });
+              state.deltaListener({
+                kind: "turn_completed",
+                bot_id: args.bot_id,
+                channel_id: args.channel_id,
+                mood: "responded",
+                message: botMsg,
+                runtime_budget: state.bootstrap.runtime_budget,
+              });
+            }
             return {
               human_message: {
                 seq: now,
@@ -239,21 +269,33 @@ async function main() {
                 reply_to_seq: null,
                 created_at_ms: now,
               },
-              bot_message: {
-                seq: now + 1,
-                channel_id: args.channel_id,
-                sender_id: args.bot_id,
-                kind: "bot",
-                text: `[gpt-6.2-astra · multiplexed · cache-warm] ${args.text}`,
-                reply_to_seq: now,
-                created_at_ms: now + 1,
-              },
+              bot_message: botMsg,
               binding_mode: "multiplexed",
               reanchored: Boolean(args.force_reanchor),
               dynamic_memory_sent: Boolean(args.force_reanchor),
             };
           }
+          case "bots_delete":
+            return null;
+          case "bots_channel_page": {
+            const messages =
+              args.channel_id === "arch-review"
+                ? [
+                    {
+                      seq: 901,
+                      channel_id: "arch-review",
+                      sender_id: "bot-reviewer",
+                      kind: "bot",
+                      text: "Shared session room #arch-review ready for all bots.",
+                      reply_to_seq: null,
+                      created_at_ms: 1700000090000,
+                    },
+                  ]
+                : structuredClone(state.bootstrap.recent_page.messages);
+            return { messages, next_before_offset: null, has_more: false };
+          }
           case "bots_peer_reply": {
+            state.lastPeerArgs = args;
             if (state.relayCount >= 2) {
               return { allowed: false, reply_index: null, is_winding_down: false, message: null, deny_reason: "BudgetExhausted" };
             }
@@ -268,7 +310,7 @@ async function main() {
                 channel_id: args.channel_id,
                 sender_id: args.speaker_bot_id,
                 kind: "peer_relay",
-                text: args.text,
+                text: args.text || `@${args.speaker_bot_id} reviewed the shared session context concisely.`,
                 reply_to_seq: null,
                 created_at_ms: now,
               },
@@ -294,7 +336,44 @@ async function main() {
   const bootCounts = await page.evaluate(() => window.__TEST_STATE__.counts);
   assert(bootCounts.bots_bootstrap === 1, `expected 1 bots_bootstrap IPC, got ${bootCounts.bots_bootstrap}`);
 
-  // Test 2: Create Bot Modal with Account + Model + Effort + Cute Avatar
+  // Test 2: Create Bot Modal with Account + Model->Effort Cascade + Cute Avatar + Escape close
+  await page.click("#btn-new-bot");
+  await page.selectOption("#form-provider", "codex");
+  await page.selectOption("#form-model", "gpt-6.2-astra");
+  const effortsFirst = await page.evaluate(() =>
+    Array.from(document.querySelectorAll("#form-effort option")).map((o) => o.value),
+  );
+  assert(
+    JSON.stringify(effortsFirst) === JSON.stringify(["low", "medium", "high"]),
+    `expected efforts for gpt-6.2-astra, got ${JSON.stringify(effortsFirst)}`,
+  );
+  await page.selectOption("#form-model", "gpt-6-astra");
+  const effortsAfterModelChange = await page.evaluate(() =>
+    Array.from(document.querySelectorAll("#form-effort option")).map((o) => o.value),
+  );
+  assert(
+    JSON.stringify(effortsAfterModelChange) === JSON.stringify(["medium", "high"]),
+    `model->effort cascade failed: ${JSON.stringify(effortsAfterModelChange)}`,
+  );
+
+  // Fill form and capture clean modal screenshot before submit
+  await page.fill("#form-bot-id", "bot-architect");
+  await page.fill("#form-bot-name", "Architect Bot");
+  await page.fill("#form-bot-summary", "Keeps architecture deep and fast.");
+  await page.selectOption("#form-shape", "sprout");
+  await page.selectOption("#form-palette", "emerald");
+  await page.selectOption("#form-account", "profile-a1");
+  await page.selectOption("#form-model", "gpt-6.2-astra");
+  await page.selectOption("#form-effort", "high");
+  await page.fill("#form-workspace-path", "/Users/dev/acme");
+  await page.waitForTimeout(100);
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-modal-1440.png"), fullPage: false });
+
+  // Test Escape closes modal cleanly, then re-open & submit
+  await page.keyboard.press("Escape");
+  const modalHiddenAfterEsc = await page.evaluate(() => document.getElementById("bot-modal").hidden);
+  assert(modalHiddenAfterEsc === true, "Escape should close bot modal");
+
   await page.click("#btn-new-bot");
   await page.fill("#form-bot-id", "bot-architect");
   await page.fill("#form-bot-name", "Architect Bot");
@@ -305,23 +384,48 @@ async function main() {
   await page.selectOption("#form-account", "profile-a1");
   await page.selectOption("#form-model", "gpt-6.2-astra");
   await page.selectOption("#form-effort", "high");
+  await page.fill("#form-workspace-path", "/Users/dev/acme");
   await page.click("#btn-submit-bot");
   await page.waitForSelector(".bots-list > li:nth-child(3) .bots-item");
 
   const created = await page.evaluate(() => window.__TEST_STATE__.createdPayloads[0]);
   assert(created.binding.account_id === "profile-a1", "snake_case account_id must persist");
   assert(created.binding.model === "gpt-6.2-astra", "selected model must persist");
+  assert(created.workspace_path === "/Users/dev/acme", "workspace_path must persist");
   assert(created.appearance.shape === "sprout", "selected character shape must persist");
 
-  // Test 4 (run before bulk messages): Composer + Peer Relay (1/2, 2/2, deny 3) + Take Control + Docs Save
+  // Test 4 (run before bulk messages): Composer Enter-to-send + seq dedup + Peer Relay + Take Control + Docs Save + 2-step delete
+  const beforeSendCount = await page.evaluate(() => window.__BOTS_DEBUG__.getMessageCount());
   await page.fill("#composer-input", "Inspect memory budget");
-  await page.click("#btn-send");
+  await page.press("#composer-input", "Enter");
+  await page.waitForFunction((prev) => window.__BOTS_DEBUG__.getMessageCount() === prev + 2, beforeSendCount);
+  await page.waitForTimeout(60);
+  const afterSendCount = await page.evaluate(() => window.__BOTS_DEBUG__.getMessageCount());
+  assert(
+    afterSendCount === beforeSendCount + 2,
+    `expected +2 msgs (deduped bots:delta + IPC reply), got ${beforeSendCount} -> ${afterSendCount}`,
+  );
+  const liveHidden = await page.evaluate(() => document.getElementById("live-stream-banner").hidden);
+  assert(liveHidden === true, "live stream banner should hide on turn_completed");
   await page.click("#btn-peer-relay");
+  const lastPeerTextArg = await page.evaluate(() => window.__TEST_STATE__.lastPeerArgs?.text);
+  assert(lastPeerTextArg === "", `peer relay button must pass empty text for real backend context generation, got ${JSON.stringify(lastPeerTextArg)}`);
   await page.click("#btn-peer-relay");
   const relayText2 = await page.textContent("#relay-status-pill");
   await page.click("#btn-peer-relay");
   const relayText3 = await page.textContent("#relay-status-pill");
   assert(relayText3.includes("BudgetExhausted"), `expected BudgetExhausted on 3rd relay, got ${relayText3}`);
+
+  // Test Shared Rooms switching + @mention chip insertion
+  await page.click('.bots-mention-chip:has-text("@bot-reviewer")');
+  const composerAfterChip = await page.inputValue("#composer-input");
+  assert(composerAfterChip.includes("@bot-reviewer "), `mention chip click should insert @bot-reviewer, got ${composerAfterChip}`);
+  await page.fill("#composer-input", "");
+
+  await page.click('.bots-channel-btn[data-channel-id="arch-review"]');
+  await page.waitForFunction(() => document.querySelector(".bots-msg-text")?.textContent?.includes("#arch-review"));
+  await page.click('.bots-channel-btn[data-channel-id="ch-main"]');
+  await page.waitForFunction(() => document.querySelector(".bots-msg-text")?.textContent?.includes("warm dual-window mode"));
 
   await page.click("#btn-take-control");
   const takePressed = await page.getAttribute("#btn-take-control", "aria-pressed");
@@ -339,15 +443,20 @@ async function main() {
     "person-only commands must carry zerocode-hand=person",
   );
 
-  // Dark screenshot before 10k bulk overwrite (realistic clean conversation)
+  // Dark theme screenshot (ensure theme === "dark" regardless of OS color-scheme default)
+  if ((await page.getAttribute("html", "data-theme")) !== "dark") {
+    await page.click("#btn-theme");
+  }
   await page.mouse.move(0, 0);
-  await page.waitForTimeout(220);
+  await page.waitForTimeout(240);
+  assert((await page.getAttribute("html", "data-theme")) === "dark", "bots-dark screenshot must be dark theme");
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-dark-1440.png"), fullPage: false });
 
   // Light theme screenshot (wait past 150ms --motion-fast transition so settled theme renders)
   await page.click("#btn-theme");
   await page.mouse.move(0, 0);
   await page.waitForTimeout(250);
+  assert((await page.getAttribute("html", "data-theme")) === "light", "bots-light screenshot must be light theme");
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-light-1440.png"), fullPage: false });
   await page.click("#btn-theme");
   await page.waitForTimeout(220);
@@ -388,7 +497,7 @@ async function main() {
     `DOM node cap exceeded 120 at 10,000 msgs: ${JSON.stringify(virtStats)}`,
   );
 
-  // Test 5: Responsive 390px mobile overflow check + screenshot
+  // Test 5: Responsive 390px mobile overflow check + main & rail drawer screenshots
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(100);
   const mobileOverflow = await page.evaluate(() => ({
@@ -400,6 +509,11 @@ async function main() {
     `390px horizontal overflow: ${JSON.stringify(mobileOverflow)}`,
   );
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-mobile-390.png"), fullPage: false });
+  await page.click("#btn-toggle-rail");
+  await page.waitForTimeout(180);
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-mobile-rail-390.png"), fullPage: false });
+  await page.click("#btn-toggle-rail");
+  await page.waitForTimeout(120);
 
   const desktopOverflow = await (async () => {
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -414,7 +528,47 @@ async function main() {
     `1440px horizontal overflow: ${JSON.stringify(desktopOverflow)}`,
   );
 
+  // Two-step inline delete confirmation test
+  await page.click("#btn-delete-bot");
+  const armed = await page.evaluate(() => ({
+    armedAttr: document.getElementById("btn-delete-bot").dataset.armed,
+    deleteCalls: window.__TEST_STATE__.counts.bots_delete || 0,
+  }));
+  assert(armed.armedAttr === "true" && armed.deleteCalls === 0, `expected armed without deleting: ${JSON.stringify(armed)}`);
+  await page.click("#btn-delete-bot");
+  await page.waitForFunction(() => (window.__TEST_STATE__.counts.bots_delete || 0) === 1);
+
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
+
+  // Test 6: Main IDE page screenshot (`ui/index.html`) showing #nav-bots entry button
+  const idePage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const ideErrors = [];
+  idePage.on("pageerror", (err) => ideErrors.push(err.message));
+  await idePage.addInitScript(() => {
+    window.__TAURI__ = {
+      core: {
+        async invoke() {
+          return null;
+        },
+      },
+      event: {
+        async listen() {
+          return () => {};
+        },
+      },
+    };
+  });
+  await idePage.goto(`http://127.0.0.1:${port}/index.html`, { waitUntil: "networkidle" });
+  await idePage.waitForTimeout(250);
+  const navBotsBox = await idePage.evaluate(() => {
+    const el = document.getElementById("nav-bots");
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { width: r.width, height: r.height, hidden: el.hidden };
+  });
+  assert(navBotsBox && navBotsBox.width > 0 && navBotsBox.height > 0 && !navBotsBox.hidden, `IDE #nav-bots missing/invisible: ${JSON.stringify(navBotsBox)}`);
+  await idePage.screenshot({ path: join(SCREENSHOT_DIR, "ide-main-dark-1440.png"), fullPage: false });
+  await idePage.close();
 
   await browser.close();
   server.close();
