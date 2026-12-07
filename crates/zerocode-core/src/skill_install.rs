@@ -1957,6 +1957,129 @@ mod tests {
         );
     }
 
+    /// The store's copy a person changed stays when a copy that links to the
+    /// store is due (t-164704, the review of t-164361): the common store
+    /// holds an earlier release's `SKILL.md` with the person's note beside
+    /// it. Claude Code's own copy of that release, which nobody touched, is
+    /// due, and so is zo, found for the first time; the store's copy, which
+    /// Codex reads, is left to the byte.
+    #[test]
+    fn a_seed_leaves_the_stores_copy_a_person_changed_though_a_linked_copy_is_due() {
+        let home = tempfile::tempdir().unwrap();
+        let note = "- 내 볼트는 ~/Notes 다.\n";
+        let in_store = home.path().join(".agents/skills/second-brain");
+        let claude = home.path().join(".claude/skills/second-brain");
+        for dir in [&in_store, &claude] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(SKILL_FILE), SECOND_BRAIN_9F3B7DBCE).unwrap();
+        }
+        std::fs::write(in_store.join("my-notes.md"), note).unwrap();
+        let mut seeded = BTreeSet::new();
+        seed_bundled_skills(
+            home.path(),
+            &[],
+            &rows(&["claude", "codex", "zo"]),
+            &mut seeded,
+        );
+        assert_eq!(
+            std::fs::read_to_string(in_store.join(SKILL_FILE)).unwrap(),
+            SECOND_BRAIN_9F3B7DBCE
+        );
+        assert_eq!(
+            std::fs::read_to_string(in_store.join("my-notes.md")).unwrap(),
+            note
+        );
+    }
+
+    /// Every file under `dir`, with its bytes.
+    #[cfg(unix)]
+    fn files_under(dir: &Path) -> BTreeSet<(PathBuf, Vec<u8>)> {
+        let mut files = BTreeSet::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files.extend(files_under(&path));
+            } else {
+                files.insert((path.clone(), std::fs::read(&path).unwrap()));
+            }
+        }
+        files
+    }
+
+    /// A skill folder that is a link to a folder outside the store — the
+    /// person's dotfiles — is somebody's (t-164704, the review of
+    /// t-164361): the seed neither reads what it reaches as an earlier
+    /// release of ours nor writes through it, with the store standing or
+    /// not. An earlier release's `SKILL.md` there, and a folder holding only
+    /// the person's note, stay as they were.
+    #[cfg(unix)]
+    #[test]
+    fn a_seed_never_writes_through_a_link_to_a_folder_outside_the_store() {
+        for store_stands in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let dotfiles = tempfile::tempdir().unwrap();
+            if store_stands {
+                std::fs::create_dir_all(home.path().join(".agents/skills")).unwrap();
+            }
+            let earlier = dotfiles.path().join("second-brain");
+            std::fs::create_dir_all(&earlier).unwrap();
+            std::fs::write(earlier.join(SKILL_FILE), SECOND_BRAIN_9F3B7DBCE).unwrap();
+            let noted = dotfiles.path().join("orchestration");
+            std::fs::create_dir_all(&noted).unwrap();
+            std::fs::write(noted.join("notes.md"), "mine").unwrap();
+            let skills = home.path().join(".claude/skills");
+            std::fs::create_dir_all(&skills).unwrap();
+            for target in [&earlier, &noted] {
+                std::os::unix::fs::symlink(target, skills.join(target.file_name().unwrap()))
+                    .unwrap();
+            }
+            let before = files_under(dotfiles.path());
+            seed_bundled_skills(home.path(), &[], &rows(&["claude"]), &mut BTreeSet::new());
+            assert_eq!(
+                files_under(dotfiles.path()),
+                before,
+                "the store stands: {store_stands}"
+            );
+            for target in [&earlier, &noted] {
+                let link = skills.join(target.file_name().unwrap());
+                assert_eq!(std::fs::read_link(&link).unwrap(), *target);
+            }
+        }
+    }
+
+    /// A link of ours is followed as before (t-164704): Claude Code's folder
+    /// and the window's Claude home, each reaching the store's copy of an
+    /// earlier release that nobody touched, bring that copy up to date
+    /// though no agent that reads the store by itself is installed — a
+    /// person with Claude Code alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_seed_brings_the_stores_copy_up_through_a_link_of_ours() {
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join(".agents/skills");
+        let in_store = store.join("second-brain");
+        std::fs::create_dir_all(&in_store).unwrap();
+        std::fs::write(in_store.join(SKILL_FILE), SECOND_BRAIN_9F3B7DBCE).unwrap();
+        let link = home.path().join(".claude/skills/second-brain");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&in_store, &link).unwrap();
+        let window = home.path().join("window-claude");
+        std::fs::create_dir_all(&window).unwrap();
+        std::os::unix::fs::symlink(&store, window.join("skills")).unwrap();
+        let launched = vec![("claude".to_string(), window)];
+        seed_bundled_skills(
+            home.path(),
+            &launched,
+            &rows(&["claude"]),
+            &mut BTreeSet::new(),
+        );
+        assert_eq!(
+            std::fs::read_to_string(in_store.join(SKILL_FILE)).unwrap(),
+            bundled_skill("second-brain").unwrap().content
+        );
+        assert_eq!(std::fs::read_link(&link).unwrap(), in_store);
+    }
+
     /// An agent the window finds later — installed after the first run — is
     /// given the skills at the next seed; the agents seeded before are not
     /// written again.
@@ -2088,6 +2211,21 @@ mod tests {
                 );
                 let own = install_root(agent, &sources)
                     .unwrap_or_else(|| panic!("{agent} has no skills root"));
+                // The store's keeper watches the same folder the install
+                // writes: the two names of agy's moved together (t-164361),
+                // and no test held the keeper's (t-164704).
+                if let Some(keeper) = crate::library::agents::agent(agent)
+                    .filter(|known| !known.own_skills.is_empty())
+                {
+                    assert!(
+                        keeper
+                            .own_skills
+                            .iter()
+                            .any(|folder| home.path().join(folder) == own.path),
+                        "{agent}: the store's keeper watches {:?}",
+                        keeper.own_skills
+                    );
+                }
                 let found = crate::skill::scan(own);
                 let read = found
                     .iter()
@@ -2155,21 +2293,29 @@ mod tests {
     /// (`MAX_SKILL_DESCRIPTION_CHARS` in zo's prompt; orchestration's said
     /// when to load it only past there) — inside the Agent Skills limit of
     /// 1,024 characters.
+    ///
+    /// The two that make a page ask for it only when the page is an HTML
+    /// artifact, and say there what they are not for: the review of
+    /// t-164361 found 「마크다운 보고서로 만들어 줘」 (plain-report's) and
+    /// 「React 앱에 … 대시보드 컴포넌트」 (code) inside the earlier wording
+    /// (t-164704).
     #[test]
     fn a_skill_a_first_turn_skipped_says_to_load_it_first() {
         const ZO_SHOWS: usize = 240;
-        for (name, asked, first) in [
+        for (name, asked, first, not_for) in [
             (
                 "artifact-design",
-                "HTML 페이지나 보고서",
+                "만들 것이 HTML 아티팩트일 때만",
                 "이 스킬부터 불러 읽는다",
+                Some("마크다운·글 보고서(plain-report)나 앱·저장소의 코드 작업에는 쓰지 않는다"),
             ),
             (
                 "dataviz",
-                "차트·지표 카드·대시보드",
+                "HTML 아티팩트에 차트·지표 카드·대시보드를 그릴 때만",
                 "이 스킬부터 불러 읽는다",
+                Some("앱·저장소 코드의 차트·대시보드 컴포넌트 작업에는 쓰지 않는다"),
             ),
-            ("orchestration", "병렬로 돌리기", "load this first"),
+            ("orchestration", "병렬로 돌리기", "load this first", None),
         ] {
             let content = bundled_skill(name).map_or("", |skill| skill.content);
             let description = crate::skill::summarize(content)
@@ -2177,7 +2323,9 @@ mod tests {
                 .unwrap_or_default();
             let shown: String = description.chars().take(ZO_SHOWS).collect();
             assert!(
-                shown.contains(asked) && shown.contains(first),
+                shown.contains(asked)
+                    && shown.contains(first)
+                    && not_for.is_none_or(|not_for| shown.contains(not_for)),
                 "{name}: {shown}"
             );
             assert!(description.chars().count() <= 1_024, "{name}");
