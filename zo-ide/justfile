@@ -14,13 +14,11 @@ fmt:
 fmt-check:
     cargo fmt -p zo-ide --check
 
-# `--workspace --lib --tests` 는 워크스페이스의 모든 크레이트의 lib 과 시험
-# 대상(lib test·bin test·통합 시험)을 함께 본다. 이 줄이 없던 동안 zo-ide 밖
-# 크레이트의 시험 코드에 pedantic 지적 42개가 조용히 쌓였다 — `cargo clippy
-# --workspace --all-targets` 만 보던 것들이다. 앞의 두 줄은 그대로 둔다:
-# zo-ide 의 bin 과 e2e_hermetic 을 이름으로 못박아 둔 계약이다.
+# Single `--workspace --lib --bins --tests` pass lints every crate, the `zo`
+# binary, and every integration test (including `e2e_hermetic`) under one
+# unified feature set, eliminating redundant per-package clippy passes.
 clippy:
-    cargo clippy -p zo-ide --lib --bins --no-deps -- -D warnings && cargo clippy -p zo-ide --test e2e_hermetic --no-deps -- -D warnings && cargo clippy --workspace --lib --tests --no-deps -- -D warnings
+    cargo clippy --workspace --lib --bins --tests --no-deps -- -D warnings
 
 # --no-fail-fast (here and in e2e): a flake in one test binary must not hide
 # the rest — the release lane re-runs only the names that failed.
@@ -68,8 +66,10 @@ doc:
 # test its crate's folder as the working folder, zo writes `.zo/` there, and
 # `.gitignore` hides it: this is the only place it shows. It runs after `test`,
 # whose binaries it has to see the leftovers of.
+# Use `--workspace` so feature unification matches `test:` above and reuses its
+# compiled binary (~0.5s) instead of rebuilding all crates with `-p zo-ide`.
 stray-zo:
-    cargo test -p zo-ide --test stray_dot_zo
+    cargo test --workspace --test stray_dot_zo
 
 verify: fmt-check doc clippy test stray-zo win-check-if-available
 

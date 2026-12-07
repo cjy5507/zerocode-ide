@@ -72,16 +72,19 @@ jobs:
 
       - uses: taiki-e/install-action@9d3c324c3d96aa345b0602e11b7ca196bcd2d282 # just
 
-      # The settings gate drives two real Chromium documents. Keep the runner
-      # on the repository-pinned Playwright version instead of relying on a
-      # globally preinstalled tool whose version differs by image and week.
+      # The settings gate drives two real Chromium documents, and only the browser
+      # shard runs Node/Playwright suites; the cargo shard never installs
+      # node_modules or Playwright browsers. `setup-node` still runs on both
+      # shards because `tools-test` invokes `node` cleanly with stdlib modules.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
 
-      - run: npm ci
-      - run: npx playwright install chromium
+      - if: matrix.shard == 'browser'
+        run: npm ci
+      - if: matrix.shard == 'browser'
+        run: npx playwright install chromium
 
       # The same gate a developer runs: the recipes the justfile's `verify`
       # names, read from the justfile. Unlike `just verify`, every recipe runs
@@ -91,12 +94,16 @@ jobs:
       # never dropped: the judge step below runs whenever this one failed, and
       # the guard at the job's end fails the job unless that judgment ran and
       # passed.
+      # `WINDOW_SHARDS` runs `window-browser-test` across parallel Chromium
+      # browsers (3 on macOS ARM64, 4 on Windows, matching `lane.sh`);
+      # `ci-solo-judge.sh` still forces a single browser on flake re-runs.
       - run: bash tools/release/verify-every-recipe.sh --as-written --shard ${{ matrix.shard }} 2>&1 | tee "$RUNNER_TEMP/verify.log"
         id: verify
         continue-on-error: true
         shell: bash
         env:
           SETTINGS_QUALITY_REPORT: ${{ runner.temp }}/settings-quality.json
+          WINDOW_SHARDS: ${{ matrix.shard == 'browser' && (matrix.os == 'macos-latest' && '3' || '4') || '' }}
 
       # A red recipe's failed tests judged as the release lane judges a red
       # gate, by the lane's own judgment (lane.sh --judge-flakes, through
@@ -384,11 +391,18 @@ jobs:
   # Compiling zerocode-shell proves that its Rust and webview APIs type-check;
   # it does not run either native bundler. Build every format we claim to ship
   # and inspect the output, but keep these PR artifacts explicitly unsigned.
+  # `Cargo.toml`'s `[profile.release]` (`lto = "fat"`, `codegen-units = 1`) is
+  # meant for the tagged `release-package` job once per release; keeping PR
+  # smoke builds at `lto = "off"` / `codegen-units = 16` cuts the 2h 43m
+  # macos-26 bundle build drastically while still testing the full release
+  # bundle layout, embedded UI allowlist, DMG/MSI/NSIS packaging, and launch.
   package-smoke:
     if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     needs: package-verification
     env:
       CI: "true"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     strategy:
       fail-fast: false
       matrix:
@@ -408,6 +422,9 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: package-${{ matrix.os }}
+          workspaces: |
+            .
+            zo-ide
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -480,6 +497,9 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: release-${{ matrix.os }}
+          workspaces: |
+            .
+            zo-ide
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
