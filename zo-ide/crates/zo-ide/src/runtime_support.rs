@@ -1776,76 +1776,124 @@ where
 }
 
 fn spawn_session_retention_cleanup(config: &runtime::RuntimeConfig) {
-    use std::sync::OnceLock;
-    static ONCE: OnceLock<()> = OnceLock::new();
-    let Some(days) = config.session_retention_days() else {
-        return; // cleanupPeriodDays: 0 — retention disabled
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    schedule_retention_round(
+        config.session_retention_days(),
+        runtime::session_control::managed_projects_root(),
+        tools::artifact_store_dir(),
+        &ONCE,
+        |round| {
+            std::thread::spawn(move || {
+                // The sweep walks every project's session store — real IO on a
+                // cold or low-spec machine. Hold it back until the interactive
+                // warm-up (first paint, first prompt) is past; a session shorter
+                // than the delay simply defers the sweep to the next boot.
+                std::thread::sleep(STARTUP_SWEEP_DELAY);
+                sweep_retention(&round, std::time::SystemTime::now());
+            });
+        },
+    );
+}
+
+/// What one retention round works on, settled when it is scheduled: the
+/// retention in days, the home's projects folder and this process's own
+/// artifact store, both absolute.
+struct RetentionRound {
+    days: u32,
+    projects_root: std::path::PathBuf,
+    artifact_store: Option<std::path::PathBuf>,
+}
+
+/// Schedule this process's one retention round through `start`. Off
+/// (`cleanupPeriodDays: 0`, `days` `None`) schedules nothing and leaves `once`
+/// as it was, so a later session of the same process that turns retention on
+/// still schedules its round. The paths go absolute here, against the working
+/// folder of this moment: the round reads no environment and no working folder
+/// after its delay, when either may name another home. A working folder that
+/// does not read skips the round.
+fn schedule_retention_round(
+    days: Option<u32>,
+    projects_root: std::path::PathBuf,
+    artifact_store: Option<std::path::PathBuf>,
+    once: &std::sync::OnceLock<()>,
+    start: impl FnOnce(RetentionRound),
+) {
+    let Some(days) = days else {
+        return;
     };
-    ONCE.get_or_init(|| {
-        std::thread::spawn(move || {
-            // The sweep walks every project's session store — real IO on a
-            // cold or low-spec machine. Hold it back until the interactive
-            // warm-up (first paint, first prompt) is past; a session shorter
-            // than the delay simply defers the sweep to the next boot.
-            std::thread::sleep(STARTUP_SWEEP_DELAY);
-            let projects_root = runtime::session_control::managed_projects_root();
-            run_retention_sweep_if_due(
-                &projects_root,
-                std::time::SystemTime::now(),
-                RETENTION_SWEEP_COOLDOWN,
-                || {
-                    // Age out content-addressed tool-output artifacts on the same
-                    // retention horizon. Only the workflow retention path retires
-                    // artifacts by hash, so ordinary tool-output artifacts would
-                    // otherwise accumulate under `.zo/artifacts` without bound. Reuse
-                    // `days` as the max age (best-effort; failures are ignored).
-                    let pruned_artifacts =
-                        tools::prune_artifact_files_older_than(std::time::Duration::from_secs(
-                            u64::from(days).saturating_mul(24 * 60 * 60),
-                        ));
-                    // …and every other project's store, which only a session opened in
-                    // that project would otherwise ever sweep.
-                    let pruned_elsewhere = std::time::SystemTime::now()
-                        .checked_sub(std::time::Duration::from_secs(
-                            u64::from(days).saturating_mul(24 * 60 * 60),
-                        ))
-                        .map_or(0, |cutoff| {
-                            tools::prune_artifact_stores_under(&projects_root, cutoff)
-                        });
-                    let pruned_artifacts = pruned_artifacts + pruned_elsewhere;
-                    if pruned_artifacts > 0 {
-                        eprintln!(
-                            "[zo] artifact retention: removed {pruned_artifacts} stale artifact file(s) (older than {days}d)"
-                        );
-                    }
-                    let report = runtime::session_control::cleanup_expired_sessions(days);
-                    if !report.is_empty() {
-                        // Boot-time stderr reaches zo.log on the TUI path and the
-                        // terminal on headless runs; silent when nothing expired.
-                        eprintln!(
-                            "[zo] session retention: removed {} transcript(s), {} pref file(s), {} stale lock(s), {} sidecar(s), {} empty dir(s) (~{} MB, older than {days}d)",
-                            report.removed_sessions,
-                            report.removed_prefs,
-                            report.removed_locks,
-                            report.removed_sidecars,
-                            report.removed_dirs,
-                            report.reclaimed_bytes / (1024 * 1024),
-                        );
-                        // A sweep this large on one boot is almost always a restored
-                        // backup or a repointed ZO_CONFIG_HOME whose mtimes predate
-                        // the cutoff — not organic aging. Call it out loudly so a
-                        // surprised user can set cleanupPeriodDays: 0 and recover from
-                        // backup before the next boot sweeps the rest.
-                        if report.removed_sessions >= LARGE_SWEEP_WARN {
-                            eprintln!(
-                                "[zo] warning: that retention sweep removed {} transcripts at once — if this was a restored backup or a moved config home, set `cleanupPeriodDays: 0` to stop further deletion",
-                                report.removed_sessions,
-                            );
-                        }
-                    }
-                },
+    once.get_or_init(|| {
+        let (Ok(projects_root), Ok(artifact_store)) = (
+            std::path::absolute(projects_root),
+            artifact_store.map(std::path::absolute).transpose(),
+        ) else {
+            return;
+        };
+        start(RetentionRound { days, projects_root, artifact_store });
+    });
+}
+
+/// One retention round: every pass of it — artifacts, transcripts, the old
+/// code graph caches — on the one horizon `round.days` before `now`, under its
+/// projects folder's lock and cooldown.
+fn sweep_retention(round: &RetentionRound, now: std::time::SystemTime) {
+    let RetentionRound { days, projects_root, artifact_store } = round;
+    // checked_sub: an absurd retention (u32::MAX days from a clamped config
+    // value) must degrade to "nothing expires", not panic on pre-epoch time.
+    let Some(cutoff) = now.checked_sub(std::time::Duration::from_secs(
+        u64::from(*days).saturating_mul(24 * 60 * 60),
+    )) else {
+        return;
+    };
+    run_retention_sweep_if_due(projects_root, now, RETENTION_SWEEP_COOLDOWN, || {
+        // Age out content-addressed tool-output artifacts on the same
+        // retention horizon. Only the workflow retention path retires
+        // artifacts by hash, so ordinary tool-output artifacts would
+        // otherwise accumulate under `.zo/artifacts` without bound
+        // (best-effort; failures are ignored)…
+        let pruned_artifacts = artifact_store
+            .as_deref()
+            .map_or(0, |store| tools::prune_artifact_files_in(store, cutoff))
+            // …and every other project's store, which only a session opened in
+            // that project would otherwise ever sweep.
+            + tools::prune_artifact_stores_under(projects_root, cutoff);
+        if pruned_artifacts > 0 {
+            eprintln!(
+                "[zo] artifact retention: removed {pruned_artifacts} stale artifact file(s) (older than {days}d)"
             );
-        });
+        }
+        let report = runtime::session_control::cleanup_expired_sessions_under(projects_root, cutoff);
+        if !report.is_empty() {
+            // Boot-time stderr reaches zo.log on the TUI path and the
+            // terminal on headless runs; silent when nothing expired.
+            eprintln!(
+                "[zo] session retention: removed {} transcript(s), {} pref file(s), {} stale lock(s), {} sidecar(s), {} empty dir(s) (~{} MB, older than {days}d)",
+                report.removed_sessions,
+                report.removed_prefs,
+                report.removed_locks,
+                report.removed_sidecars,
+                report.removed_dirs,
+                report.reclaimed_bytes / (1024 * 1024),
+            );
+            // A sweep this large on one boot is almost always a restored
+            // backup or a repointed ZO_CONFIG_HOME whose mtimes predate
+            // the cutoff — not organic aging. Call it out loudly so a
+            // surprised user can set cleanupPeriodDays: 0 and recover from
+            // backup before the next boot sweeps the rest.
+            if report.removed_sessions >= LARGE_SWEEP_WARN {
+                eprintln!(
+                    "[zo] warning: that retention sweep removed {} transcripts at once — if this was a restored backup or a moved config home, set `cleanupPeriodDays: 0` to stop further deletion",
+                    report.removed_sessions,
+                );
+            }
+        }
+        // The code graph caches earlier versions wrote, which nothing reads.
+        let (graphs, graph_bytes) = tools::prune_old_codegraph_caches_under(projects_root, cutoff);
+        if graphs > 0 {
+            eprintln!(
+                "[zo] code graph retention: removed {graphs} old code graph file(s) (~{} MB, older than {days}d)",
+                graph_bytes / (1024 * 1024),
+            );
+        }
     });
 }
 
@@ -4434,5 +4482,90 @@ mod upkeep_tests {
             || ran += 1,
         ));
         assert_eq!(ran, 2);
+    }
+
+    /// `cleanupPeriodDays` as a session reads it from `settings`, in a home of
+    /// its own under `dir`.
+    fn retention_days_in(dir: &std::path::Path, name: &str, settings: &str) -> Option<u32> {
+        let home = dir.join(name);
+        let cwd = dir.join("work");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&cwd).expect("work");
+        std::fs::write(home.join("settings.json"), settings).expect("settings");
+        runtime::ConfigLoader::new(&cwd, &home).load().expect("settings load").session_retention_days()
+    }
+
+    /// `cleanupPeriodDays: 0` schedules no round and leaves the process's
+    /// once-only slot free, so a later session that turns retention back on
+    /// schedules its round — once, with the paths settled absolute before the
+    /// delay. The rounds are handed to the test, not to a thread: nothing here
+    /// sweeps a home.
+    #[test]
+    fn retention_off_schedules_nothing_and_a_later_on_schedules_one_settled_round() {
+        use crate::runtime_support::schedule_retention_round;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let once = std::sync::OnceLock::new();
+        let mut rounds = Vec::new();
+        let schedule = |days, rounds: &mut Vec<_>| {
+            schedule_retention_round(
+                days,
+                std::path::PathBuf::from("projects"),
+                Some(std::path::PathBuf::from("artifacts")),
+                &once,
+                |round| rounds.push(round),
+            );
+        };
+
+        schedule(retention_days_in(dir.path(), "off", r#"{"cleanupPeriodDays":0}"#), &mut rounds);
+        assert!(rounds.is_empty(), "retention off scheduled a round");
+        assert!(once.get().is_none(), "retention off took the process's one round");
+
+        let on = retention_days_in(dir.path(), "on", r#"{"cleanupPeriodDays":30}"#);
+        schedule(on, &mut rounds);
+        schedule(on, &mut rounds);
+        assert_eq!(rounds.len(), 1, "one round a process");
+        let round = &rounds[0];
+        assert_eq!(round.days, 30);
+        assert!(round.projects_root.is_absolute() && round.projects_root.ends_with("projects"));
+        let store = round.artifact_store.as_deref().expect("the store given");
+        assert!(store.is_absolute() && store.ends_with("artifacts"));
+    }
+
+    /// `cleanupPeriodDays: 0`, scheduled as a session schedules it with the
+    /// round run in place of the thread, takes nothing from a temporary home
+    /// full of what a round takes; the same home turned on loses all of it.
+    #[test]
+    fn retention_off_removes_nothing_from_a_home_full_of_old_files() {
+        use crate::runtime_support::{schedule_retention_round, sweep_retention, RetentionRound};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let projects = dir.path().join("home").join("projects");
+        let store = dir.path().join("artifacts");
+        let old = [
+            projects.join("slug").join("sessions").join("session-old.jsonl"),
+            runtime::project_state_dir_in(&projects, "slug")
+                .join("codegraph")
+                .join(codegraph::LEGACY_CACHE_FILE_NAMES[0]),
+            projects.join("slug").join(tools::PROJECT_ARTIFACTS_DIR).join("a".repeat(64)),
+            store.join("b".repeat(64)),
+        ];
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 24 * 60 * 60);
+        for file in &old {
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("folder");
+            std::fs::write(file, b"x").expect("old file");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(file)
+                .and_then(|open| open.set_modified(long_ago))
+                .expect("age");
+        }
+        let run_now = |round: RetentionRound| sweep_retention(&round, std::time::SystemTime::now());
+
+        let off = retention_days_in(dir.path(), "off", r#"{"cleanupPeriodDays":0}"#);
+        schedule_retention_round(off, projects.clone(), Some(store.clone()), &std::sync::OnceLock::new(), run_now);
+        assert!(old.iter().all(|file| file.exists()), "retention off took something");
+
+        let on = retention_days_in(dir.path(), "on", r#"{"cleanupPeriodDays":30}"#);
+        schedule_retention_round(on, projects, Some(store), &std::sync::OnceLock::new(), run_now);
+        assert!(old.iter().all(|file| !file.exists()), "a round on the same home takes them");
     }
 }

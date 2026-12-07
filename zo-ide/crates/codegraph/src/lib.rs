@@ -14,8 +14,8 @@ mod store;
 mod test_path;
 
 pub use index::{
-    CodeGraph, CodeGraphError, RefreshSummary, DEFAULT_CACHE_FILE_NAME, MAX_INDEXABLE_FILE_SIZE,
-    MAX_INDEXED_FILES,
+    CodeGraph, CodeGraphError, RefreshSummary, DEFAULT_CACHE_FILE_NAME, LEGACY_CACHE_FILE_NAMES,
+    MAX_INDEXABLE_FILE_SIZE, MAX_INDEXED_FILES,
 };
 pub use language::LanguageSpec;
 pub use model::{

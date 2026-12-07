@@ -69,14 +69,14 @@ pub use file_tools::sniff_image_mime;
 
 // Public API.
 pub use tool_digest::{configure_tool_digest, ToolDigestMode, TOOL_DIGEST_ENV};
-pub use codegraph_tools::codegraph_cache_path;
+pub use codegraph_tools::{codegraph_cache_path, prune_old_codegraph_caches_under};
 pub use aliases::canonical_tool_name;
 pub use bash_redirect::{dedicated_read_for, redirect_note, redirected_read, DedicatedRead};
 pub use computer_tools::COMPUTER_SHIM;
 pub use artifacts::{ARTIFACT_STORE_ENV, PROJECT_ARTIFACTS_DIR};
 pub use team_inbox_store::STORE_ENV as TEAM_INBOX_STORE_ENV;
 pub use artifacts::{
-    prune_artifact_files_older_than, prune_artifact_stores_under, read_artifact, store_artifact,
+    artifact_store_dir, prune_artifact_files_in, prune_artifact_stores_under, read_artifact, store_artifact,
     ArtifactKind, ArtifactRef,
 };
 pub use context::{

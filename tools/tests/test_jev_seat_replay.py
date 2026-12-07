@@ -68,7 +68,13 @@ class TheNamesAreTheRusts(unittest.TestCase):
             f'pub const JEV_LEDGER_DIR: &str = "{replay.PROJECT_LEDGERS[1]}";',
             rust("zo-ide/crates/runtime/src/config/mod.rs"),
         )
-        self.assertIn('.join("state")', rust("zo-ide/crates/runtime/src/config/mod.rs"))
+        config = rust("zo-ide/crates/runtime/src/config/mod.rs")
+        self.assertIn(f'pub const PROJECT_STATE_DIR: &str = "{replay.PROJECT_LEDGERS[0]}";', config)
+        # Both branches of zo's home (`ZO_STATE_DIR` and the config home) reach the folder through
+        # these two functions, the ones its retention sweep looks by (t-161833).
+        self.assertIn('pub fn projects_root_in(home: &Path) -> PathBuf {\n    home.join("projects")\n}', config)
+        self.assertIn("    projects_root.join(slug).join(PROJECT_STATE_DIR)\n", config)
+        self.assertIn("    project_state_dir_in(&projects_root_in(&base), project_slug(cwd))\n", config)
         self.assertIn(f'base.join("{replay.PROVIDER_LEDGERS}")', rust("crates/judgment-provider/src/lib.rs"))
 
     def test_the_slug_keeps_the_stem_zo_keeps_and_a_hash_of_its_width(self) -> None:
