@@ -76,7 +76,8 @@ pub use computer_tools::COMPUTER_SHIM;
 pub use artifacts::{ARTIFACT_STORE_ENV, PROJECT_ARTIFACTS_DIR};
 pub use team_inbox_store::STORE_ENV as TEAM_INBOX_STORE_ENV;
 pub use artifacts::{
-    artifact_store_dir, prune_artifact_files_in, prune_artifact_stores_under, read_artifact, store_artifact,
+    prune_artifact_files_in, prune_artifact_stores_under, read_artifact, store_artifact,
+    working_folder_artifact_store,
     ArtifactKind, ArtifactRef,
 };
 pub use context::{

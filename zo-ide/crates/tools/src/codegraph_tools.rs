@@ -708,15 +708,21 @@ mod tests {
             .expect("age the file");
     }
 
-    /// The retention sweep's pass (t-161833, test g): an old v1 cache goes, a
-    /// fresh one stays, the current index and its WAL files stay old or fresh,
-    /// and a folder the pass empties stays. A temporary projects root, never
-    /// the person's zo home.
+    /// The retention sweep's pass (t-161833, test g): an old v1 cache goes; a
+    /// fresh one, one written exactly at the cutoff, and an old JSON of another
+    /// name stay; the current index and its WAL files stay old or fresh; a
+    /// folder the pass empties stays. A temporary projects root, never the
+    /// person's zo home.
     #[test]
     fn g_only_old_legacy_code_graphs_go() {
+        /// What zo wrote before the current index: the one name the pass may
+        /// take, spelled here rather than read from the constant it holds.
+        const V1: &str = "index-v1.json";
+        assert_eq!(codegraph::LEGACY_CACHE_FILE_NAMES, [V1], "the old name, as earlier versions wrote it");
         let root = tempfile::tempdir().expect("temporary projects root");
         let caches = |slug: &str| runtime::project_state_dir_in(root.path(), slug).join(CODEGRAPH_CACHE_DIR_NAME);
-        let legacy = |slug: &str| caches(slug).join(codegraph::LEGACY_CACHE_FILE_NAMES[0]);
+        let legacy = |slug: &str| caches(slug).join(V1);
+        let other_json = caches("old").join("index-v3.json");
         let index = |slug: &str| {
             let current = caches(slug).join(DEFAULT_CACHE_FILE_NAME);
             ["", "-wal", "-shm"].map(|suffix| {
@@ -725,10 +731,17 @@ mod tests {
                 PathBuf::from(name)
             })
         };
-        let now = std::time::SystemTime::now();
+        // Whole seconds, so a file's time reads back as exactly the cutoff.
+        let now = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_secs(),
+            );
+        let cutoff = now - 30 * DAY;
         put(&legacy("old"), now - 40 * DAY);
         put(&legacy("only-old"), now - 40 * DAY);
         put(&legacy("fresh"), now);
+        put(&legacy("at-cutoff"), cutoff);
+        put(&other_json, now - 40 * DAY);
         for file in index("old") {
             put(&file, now - 400 * DAY);
         }
@@ -736,11 +749,13 @@ mod tests {
             put(&file, now);
         }
 
-        let removed = prune_old_codegraph_caches_under(root.path(), now - 30 * DAY);
+        let removed = prune_old_codegraph_caches_under(root.path(), cutoff);
 
         assert_eq!(removed, (2, 2), "the two old v1 caches, a byte each");
         assert!(!legacy("old").exists() && !legacy("only-old").exists());
         assert!(legacy("fresh").exists());
+        assert!(legacy("at-cutoff").exists(), "a cache written at the cutoff is not past it");
+        assert!(other_json.exists(), "an old JSON of another name stays");
         for file in index("old").iter().chain(&index("fresh")) {
             assert!(file.exists(), "{} stays whatever its age", file.display());
         }

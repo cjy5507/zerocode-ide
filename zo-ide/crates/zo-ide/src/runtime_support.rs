@@ -1778,9 +1778,10 @@ where
 fn spawn_session_retention_cleanup(config: &runtime::RuntimeConfig) {
     static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     schedule_retention_round(
-        config.session_retention_days(),
-        runtime::session_control::managed_projects_root(),
-        tools::artifact_store_dir(),
+        config,
+        || std::env::current_dir().ok(),
+        runtime::session_control::managed_projects_root,
+        || std::env::var(tools::ARTIFACT_STORE_ENV).ok(),
         &ONCE,
         |round| {
             std::thread::spawn(move || {
@@ -1796,40 +1797,66 @@ fn spawn_session_retention_cleanup(config: &runtime::RuntimeConfig) {
 }
 
 /// What one retention round works on, settled when it is scheduled: the
-/// retention in days, the home's projects folder and this process's own
-/// artifact store, both absolute.
+/// retention in days and the folders of [`retention_places`].
 struct RetentionRound {
     days: u32,
     projects_root: std::path::PathBuf,
     artifact_store: Option<std::path::PathBuf>,
 }
 
-/// Schedule this process's one retention round through `start`. Off
-/// (`cleanupPeriodDays: 0`, `days` `None`) schedules nothing and leaves `once`
-/// as it was, so a later session of the same process that turns retention on
-/// still schedules its round. The paths go absolute here, against the working
-/// folder of this moment: the round reads no environment and no working folder
-/// after its delay, when either may name another home. A working folder that
-/// does not read skips the round.
+/// Schedule this process's one retention round through `start`, as `config`
+/// sets it. Off (`cleanupPeriodDays: 0`) returns before anything is read and
+/// leaves `once` as it was, so a later session of the same process that turns
+/// retention on still schedules its round; so does a working folder that does
+/// not read (`read_cwd` `None`) or a projects folder that it does not settle.
+/// Otherwise the working folder is read once, the home's projects folder and
+/// the store's name after it, and the round's folders are settled against
+/// that one working folder ([`retention_places`]) before `once` is taken: the
+/// round reads no environment and no working folder after its delay, when
+/// either may name another home.
 fn schedule_retention_round(
-    days: Option<u32>,
-    projects_root: std::path::PathBuf,
-    artifact_store: Option<std::path::PathBuf>,
+    config: &runtime::RuntimeConfig,
+    read_cwd: impl FnOnce() -> Option<std::path::PathBuf>,
+    read_projects_root: impl FnOnce() -> std::path::PathBuf,
+    read_named_store: impl FnOnce() -> Option<String>,
     once: &std::sync::OnceLock<()>,
     start: impl FnOnce(RetentionRound),
 ) {
-    let Some(days) = days else {
+    let Some(days) = config.session_retention_days() else {
         return;
     };
-    once.get_or_init(|| {
-        let (Ok(projects_root), Ok(artifact_store)) = (
-            std::path::absolute(projects_root),
-            artifact_store.map(std::path::absolute).transpose(),
-        ) else {
-            return;
-        };
-        start(RetentionRound { days, projects_root, artifact_store });
-    });
+    let Some(cwd) = read_cwd() else {
+        return;
+    };
+    let (Some(projects_root), artifact_store) =
+        retention_places(&cwd, &read_projects_root(), read_named_store().as_deref())
+    else {
+        return;
+    };
+    once.get_or_init(|| start(RetentionRound { days, projects_root, artifact_store }));
+}
+
+/// A retention round's two folders, against `cwd`, the working folder read
+/// once when the round is scheduled: the home's `projects_root`, and this
+/// process's artifact store — the folder `named_store` names
+/// ([`tools::ARTIFACT_STORE_ENV`] as the store reads it), else the working
+/// folder's. An empty `named_store` names no folder: the round skips that one
+/// pass, which found nothing there before either. A folder that does not come
+/// out absolute — any, against a relative `cwd`; on Windows one on another
+/// drive's working folder (`D:store`) — is `None` too: the working folder of
+/// the moment it is swept would settle it, not this one.
+fn retention_places(
+    cwd: &std::path::Path,
+    projects_root: &std::path::Path,
+    named_store: Option<&str>,
+) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    let artifact_store = match named_store {
+        Some("") => None,
+        Some(named) => Some(cwd.join(named)),
+        None => Some(tools::working_folder_artifact_store(cwd)),
+    };
+    let absolute = |path: std::path::PathBuf| path.is_absolute().then_some(path);
+    (absolute(cwd.join(projects_root)), artifact_store.and_then(absolute))
 }
 
 /// One retention round: every pass of it — artifacts, transcripts, the old
@@ -4484,88 +4511,173 @@ mod upkeep_tests {
         assert_eq!(ran, 2);
     }
 
-    /// `cleanupPeriodDays` as a session reads it from `settings`, in a home of
-    /// its own under `dir`.
-    fn retention_days_in(dir: &std::path::Path, name: &str, settings: &str) -> Option<u32> {
+    /// The settings a session reads from `settings`, in a home of its own
+    /// under `dir`.
+    fn config_in(dir: &std::path::Path, name: &str, settings: &str) -> runtime::RuntimeConfig {
         let home = dir.join(name);
         let cwd = dir.join("work");
         std::fs::create_dir_all(&home).expect("home");
         std::fs::create_dir_all(&cwd).expect("work");
         std::fs::write(home.join("settings.json"), settings).expect("settings");
-        runtime::ConfigLoader::new(&cwd, &home).load().expect("settings load").session_retention_days()
+        runtime::ConfigLoader::new(&cwd, &home).load().expect("settings load")
     }
 
-    /// `cleanupPeriodDays: 0` schedules no round and leaves the process's
-    /// once-only slot free, so a later session that turns retention back on
-    /// schedules its round — once, with the paths settled absolute before the
-    /// delay. The rounds are handed to the test, not to a thread: nothing here
-    /// sweeps a home.
+    /// The rounds one scheduling call starts, for the projects folder
+    /// `home/projects` as a relative path, and how many times it read the
+    /// working folder and the home (in that order).
+    fn rounds_of(
+        config: &runtime::RuntimeConfig,
+        cwd: Option<&std::path::Path>,
+        named_store: Option<&str>,
+        once: &std::sync::OnceLock<()>,
+    ) -> (Vec<crate::runtime_support::RetentionRound>, [u32; 2]) {
+        let reads = [std::cell::Cell::new(0), std::cell::Cell::new(0)];
+        let read = |which: usize| reads[which].set(reads[which].get() + 1);
+        let mut rounds = Vec::new();
+        crate::runtime_support::schedule_retention_round(
+            config,
+            || {
+                read(0);
+                cwd.map(std::path::Path::to_path_buf)
+            },
+            || {
+                read(1);
+                std::path::Path::new("home").join("projects")
+            },
+            || named_store.map(str::to_owned),
+            once,
+            |round| rounds.push(round),
+        );
+        (rounds, reads.map(std::cell::Cell::into_inner))
+    }
+
+    /// Test h. `cleanupPeriodDays: 0` reads neither the working folder nor the
+    /// home; it, a working folder that does not read and one that is not
+    /// absolute schedule no round and leave the process's once-only slot free.
+    /// A session with retention on reads each once and schedules one round a
+    /// process, its two folders settled against the one working folder; an
+    /// empty `ZO_ARTIFACT_STORE` still schedules it and skips only this
+    /// process's store. The rounds are handed to the test, not to a thread:
+    /// nothing here sweeps a home.
     #[test]
     fn retention_off_schedules_nothing_and_a_later_on_schedules_one_settled_round() {
-        use crate::runtime_support::schedule_retention_round;
+        use crate::runtime_support::retention_places;
         let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dir.path().join("work");
+        let off = config_in(dir.path(), "off", r#"{"cleanupPeriodDays":0}"#);
+        let on = config_in(dir.path(), "on", r#"{"cleanupPeriodDays":30}"#);
+        let projects = cwd.join("home").join("projects");
         let once = std::sync::OnceLock::new();
-        let mut rounds = Vec::new();
-        let schedule = |days, rounds: &mut Vec<_>| {
-            schedule_retention_round(
-                days,
-                std::path::PathBuf::from("projects"),
-                Some(std::path::PathBuf::from("artifacts")),
-                &once,
-                |round| rounds.push(round),
-            );
-        };
 
-        schedule(retention_days_in(dir.path(), "off", r#"{"cleanupPeriodDays":0}"#), &mut rounds);
+        let (rounds, reads) = rounds_of(&off, Some(&cwd), Some("store"), &once);
         assert!(rounds.is_empty(), "retention off scheduled a round");
-        assert!(once.get().is_none(), "retention off took the process's one round");
+        assert_eq!(reads, [0, 0], "retention off read the working folder or the home");
+        let (rounds, reads) = rounds_of(&on, None, Some("store"), &once);
+        assert!(rounds.is_empty(), "no working folder, yet a round");
+        assert_eq!(reads, [1, 0]);
+        let relative = std::path::Path::new("rel");
+        assert_eq!(retention_places(relative, std::path::Path::new("home"), Some("store")), (None, None));
+        assert_eq!(retention_places(relative, std::path::Path::new("home"), None), (None, None));
+        let (rounds, _) = rounds_of(&on, Some(relative), Some("store"), &once);
+        assert!(rounds.is_empty(), "a working folder that is not absolute settles nothing");
+        assert!(once.get().is_none(), "a round not scheduled took the process's one round");
 
-        let on = retention_days_in(dir.path(), "on", r#"{"cleanupPeriodDays":30}"#);
-        schedule(on, &mut rounds);
-        schedule(on, &mut rounds);
-        assert_eq!(rounds.len(), 1, "one round a process");
-        let round = &rounds[0];
-        assert_eq!(round.days, 30);
-        assert!(round.projects_root.is_absolute() && round.projects_root.ends_with("projects"));
-        let store = round.artifact_store.as_deref().expect("the store given");
-        assert!(store.is_absolute() && store.ends_with("artifacts"));
+        let (rounds, reads) = rounds_of(&on, Some(&cwd), Some("store"), &once);
+        assert_eq!(reads, [1, 1], "the working folder and the home, once each");
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(rounds[0].days, 30);
+        assert_eq!(rounds[0].projects_root, projects);
+        assert_eq!(rounds[0].artifact_store, Some(cwd.join("store")));
+        assert!(rounds_of(&on, Some(&cwd), Some("store"), &once).0.is_empty(), "one round a process");
+
+        let (unnamed, _) = rounds_of(&on, Some(&cwd), None, &std::sync::OnceLock::new());
+        assert_eq!(unnamed.len(), 1);
+        assert_eq!(unnamed[0].projects_root, projects);
+        assert_eq!(unnamed[0].artifact_store, Some(cwd.join(".zo").join("artifacts")));
+
+        let (empty, _) = rounds_of(&on, Some(&cwd), Some(""), &std::sync::OnceLock::new());
+        assert_eq!(empty.len(), 1, "an empty store name still schedules the round");
+        assert_eq!(empty[0].projects_root, projects);
+        assert_eq!(empty[0].artifact_store, None, "an empty store name skips only that store");
     }
 
-    /// `cleanupPeriodDays: 0`, scheduled as a session schedules it with the
-    /// round run in place of the thread, takes nothing from a temporary home
-    /// full of what a round takes; the same home turned on loses all of it.
+    /// On Windows a path on a drive with no root (`D:store`) is relative to
+    /// that drive's working folder, which `join` leaves to whoever opens it:
+    /// such a store is skipped, and such a home settles no round. Built by
+    /// zo-ide's `win-check`; run only on Windows.
+    #[cfg(windows)]
     #[test]
-    fn retention_off_removes_nothing_from_a_home_full_of_old_files() {
-        use crate::runtime_support::{schedule_retention_round, sweep_retention, RetentionRound};
+    fn a_drive_relative_folder_is_not_settled() {
+        use crate::runtime_support::retention_places;
+        use std::path::{Path, PathBuf};
+        let cwd = Path::new(r"C:\A");
+        assert_eq!(
+            retention_places(cwd, Path::new(r"C:\zo\projects"), Some("D:store")),
+            (Some(PathBuf::from(r"C:\zo\projects")), None),
+        );
+        assert_eq!(retention_places(cwd, Path::new(r"C:zo\projects"), None).0, None);
+    }
+
+    /// A round scheduled as a session schedules it, from its settings, with the
+    /// round run in place of the thread on a temporary home. Each pass —
+    /// transcripts, old code graphs, this process's store, another project's
+    /// store — has a file a day past the cutoff and one a day inside it. The
+    /// round's `now` is fixed ten days back from the clock, so a pass that took
+    /// its cutoff from the clock instead would take the inside files too.
+    /// `cleanupPeriodDays: 0` takes nothing; 30 takes exactly the files past.
+    #[test]
+    fn retention_off_removes_nothing_and_30_days_removes_only_what_is_past_the_cutoff() {
+        use crate::runtime_support::{schedule_retention_round, sweep_retention};
+        const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
         let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dir.path().join("work");
         let projects = dir.path().join("home").join("projects");
-        let store = dir.path().join("artifacts");
-        let old = [
-            projects.join("slug").join("sessions").join("session-old.jsonl"),
-            runtime::project_state_dir_in(&projects, "slug")
-                .join("codegraph")
-                .join(codegraph::LEGACY_CACHE_FILE_NAMES[0]),
-            projects.join("slug").join(tools::PROJECT_ARTIFACTS_DIR).join("a".repeat(64)),
-            store.join("b".repeat(64)),
+        let now = std::time::SystemTime::now() - 10 * DAY;
+        let pair = |past: std::path::PathBuf, inside: std::path::PathBuf| [(past, now - 31 * DAY), (inside, now - 29 * DAY)];
+        let files = [
+            pair(
+                projects.join("slug").join("sessions").join("past.jsonl"),
+                projects.join("slug").join("sessions").join("inside.jsonl"),
+            ),
+            pair(
+                runtime::project_state_dir_in(&projects, "past").join("codegraph").join("index-v1.json"),
+                runtime::project_state_dir_in(&projects, "inside").join("codegraph").join("index-v1.json"),
+            ),
+            pair(cwd.join("store").join("a".repeat(64)), cwd.join("store").join("b".repeat(64))),
+            pair(
+                projects.join("slug").join(tools::PROJECT_ARTIFACTS_DIR).join("c".repeat(64)),
+                projects.join("slug").join(tools::PROJECT_ARTIFACTS_DIR).join("d".repeat(64)),
+            ),
         ];
-        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 24 * 60 * 60);
-        for file in &old {
+        for (file, modified) in files.iter().flatten() {
             std::fs::create_dir_all(file.parent().expect("parent")).expect("folder");
-            std::fs::write(file, b"x").expect("old file");
+            std::fs::write(file, b"x").expect("file");
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(file)
-                .and_then(|open| open.set_modified(long_ago))
+                .and_then(|open| open.set_modified(*modified))
                 .expect("age");
         }
-        let run_now = |round: RetentionRound| sweep_retention(&round, std::time::SystemTime::now());
+        let run = |config: &runtime::RuntimeConfig| {
+            schedule_retention_round(
+                config,
+                || Some(cwd.clone()),
+                || projects.clone(),
+                || Some("store".to_owned()),
+                &std::sync::OnceLock::new(),
+                |round| sweep_retention(&round, now),
+            );
+        };
 
-        let off = retention_days_in(dir.path(), "off", r#"{"cleanupPeriodDays":0}"#);
-        schedule_retention_round(off, projects.clone(), Some(store.clone()), &std::sync::OnceLock::new(), run_now);
-        assert!(old.iter().all(|file| file.exists()), "retention off took something");
+        run(&config_in(dir.path(), "off", r#"{"cleanupPeriodDays":0}"#));
+        for (file, _) in files.iter().flatten() {
+            assert!(file.exists(), "retention off took {}", file.display());
+        }
 
-        let on = retention_days_in(dir.path(), "on", r#"{"cleanupPeriodDays":30}"#);
-        schedule_retention_round(on, projects, Some(store), &std::sync::OnceLock::new(), run_now);
-        assert!(old.iter().all(|file| !file.exists()), "a round on the same home takes them");
+        run(&config_in(dir.path(), "on", r#"{"cleanupPeriodDays":30}"#));
+        for [(past, _), (inside, _)] in &files {
+            assert!(!past.exists(), "a day past the cutoff stayed: {}", past.display());
+            assert!(inside.exists(), "a day inside the cutoff went: {}", inside.display());
+        }
     }
 }

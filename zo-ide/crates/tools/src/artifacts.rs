@@ -201,7 +201,7 @@ fn valid_sha256_hex(sha: &str) -> bool {
 
 /// The age sweep ([`prune_artifact_files_in`]) for every project's store under
 /// `projects_root` (`<home>/projects/<slug>/artifacts`): the boot sweep's
-/// pass over this process's own store ([`artifact_store_dir`]) reaches only
+/// pass over this process's own store ([`prune_artifact_files_in`]) reaches only
 /// the store of the project zo was opened in, so a project nobody opened for a month kept every
 /// artifact it ever wrote (11,490 files older than 30 days, 72 MB, across
 /// this machine's idle projects on 2026-11-10). A store the sweep empties
@@ -232,7 +232,7 @@ pub fn prune_artifact_stores_under(projects_root: &Path, cutoff: SystemTime) -> 
 /// a known set of hashes from the workflow retention path, this is a blanket
 /// age-based sweep so ordinary tool output artifacts (which no retention path
 /// owns) can't accumulate on disk without bound; the boot sweep hands it the
-/// [`artifact_store_dir`] it settled before its delay. Safety
+/// store it settled before its delay. Safety
 /// guards match the content-address invariant so a stray file can't be
 /// collected: only regular files directly under `dir`, only ones named like a
 /// sha256, and symlinks / subdirectories are skipped. Individual removal
@@ -296,10 +296,7 @@ pub(crate) fn store_transformed(
     Some(artifact)
 }
 
-/// This process's artifact store: [`ARTIFACT_STORE_ENV`] when set, else the
-/// working folder's (`None` when that does not read).
-#[must_use]
-pub fn artifact_store_dir() -> Option<PathBuf> {
+fn artifact_store_dir() -> Option<PathBuf> {
     if let Ok(path) = std::env::var(ARTIFACT_STORE_ENV) {
         return Some(PathBuf::from(path));
     }
@@ -312,7 +309,15 @@ pub fn artifact_store_dir() -> Option<PathBuf> {
 #[cfg(not(test))]
 fn default_artifact_store_dir() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
-    Some(cwd.join(".zo").join("artifacts"))
+    Some(working_folder_artifact_store(&cwd))
+}
+
+/// `.zo/artifacts` in `cwd`: where a process's artifacts go when
+/// [`ARTIFACT_STORE_ENV`] names no folder. The boot retention sweep finds this
+/// process's store by it, against the working folder it read once.
+#[must_use]
+pub fn working_folder_artifact_store(cwd: &Path) -> PathBuf {
+    cwd.join(".zo").join("artifacts")
 }
 
 /// This crate's own tests run with the crate's folder as the working folder,
