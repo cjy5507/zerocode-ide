@@ -5,12 +5,9 @@
 //! 3. 큐 대량 백로그 폭주 시 수렴(convergence) 및 Smooth 복귀 안정성
 //! 4. 제로 카피 emit 최적화의 컬러/비컬러 바이트 계약 정합성
 
-use std::time::{Duration, Instant};
-
 use zo_ide::ide::render::{InputSource, RenderOptions, Renderer};
 use zo_ide::tui::ansi::Line;
 use zo_ide::tui::cells::MarkdownStream;
-use zo_ide::tui::chunking::{DrainPlan, Mode, Policy, Snapshot};
 
 /// 시나리오 1: 개행이 전혀 없는 대량 토큰 폭주 (5,000자 이상)
 #[test]
@@ -21,7 +18,7 @@ fn newline_free_massive_stream_settles_cleanly() {
         stream.push(&format!("chunk{i}_word "));
     }
     // 개행이 없으므로 아직 스크롤백으로 방출된 행은 없어야 한다
-    assert!(stream.tick(Instant::now()).is_empty());
+    assert!(stream.tick().is_empty());
 
     // 스트림 피니시 시 모든 단어가 누락 없이 확정 방출되어야 한다
     let finalized = stream.finish();
@@ -40,7 +37,7 @@ fn rapid_terminal_width_resize_under_streaming() {
     let widths = [40, 120, 20, 90, 30, 80];
     for &w in &widths {
         stream.set_width(w);
-        let _ = stream.tick(Instant::now());
+        let _ = stream.tick();
         stream.push(&format!("새 폭 {w}에서의 추가 라인입니다.\n"));
     }
 
@@ -48,44 +45,16 @@ fn rapid_terminal_width_resize_under_streaming() {
     assert!(!remaining.is_empty() || stream.is_empty());
 }
 
-/// 시나리오 3: 큐 대량 백로그 폭주 시 점진적 수렴 및 Smooth 복귀
+/// 시나리오 3: 대량 개행 백로그가 단일 tick으로 누락 없이 즉시 배출된다
 #[test]
-fn high_pressure_burst_queue_converges_to_smooth() {
-    let mut policy = Policy::default();
-    let mut now = Instant::now();
-
-    // 100줄 대량 백로그 유입
-    let plan = policy.decide(
-        Snapshot {
-            queued_lines: 100,
-            oldest_age: Some(Duration::from_millis(500)),
-        },
-        now,
-    );
-    assert_eq!(policy.mode(), Mode::CatchUp);
-    assert!(plan.rows() >= 1);
-
-    // 큐가 점차 비어 1줄로 감소
-    now += Duration::from_millis(50);
-    let _ = policy.decide(
-        Snapshot {
-            queued_lines: 1,
-            oldest_age: Some(Duration::from_millis(10)),
-        },
-        now,
-    );
-
-    // EXIT_HOLD(250ms) 경과 후 Smooth로 자동 복귀
-    now += Duration::from_millis(300);
-    let plan_after = policy.decide(
-        Snapshot {
-            queued_lines: 1,
-            oldest_age: Some(Duration::from_millis(5)),
-        },
-        now,
-    );
-    assert_eq!(policy.mode(), Mode::Smooth);
-    assert_eq!(plan_after, DrainPlan::Single);
+fn high_pressure_burst_drains_cleanly_in_one_tick() {
+    let mut stream = MarkdownStream::answer(80);
+    for index in 0..100 {
+        stream.push(&format!("line {index} burst payload\n"));
+    }
+    let drained = stream.tick();
+    assert!(drained.len() >= 100, "all committed lines drain immediately: {}", drained.len());
+    assert!(stream.tick().is_empty());
 }
 
 /// 시나리오 4: 제로 카피 emit 최적화의 컬러/비컬러 바이트 계약 정합성

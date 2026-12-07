@@ -26,7 +26,7 @@
 use std::collections::VecDeque;
 use std::io::Write;
 
-use super::ansi::{write_plain, write_spans, Line, StyleWriter, RESET};
+use super::ansi::{write_plain, Line, StyleWriter, RESET};
 use super::rowdiff::{self, RowCells, Run};
 use super::wrap::wrap_line;
 
@@ -134,9 +134,7 @@ pub struct Painter<W: Write> {
     /// 아래로, [`Self::scroll_screen`] 은 화면 전체를 위로.
     rendered: Vec<Row>,
     /// 뷰포트 행들의 페이로드를 조립하는 자리. 프레임마다·행마다 새로 만들지 않고
-    /// 이 버퍼들을 비워 다시 쓴다 — 32ms 틱은 아무것도 안 바뀌어도 돌고, 그
-    /// 프레임은 뷰포트 행 수만큼 페이로드를 만들어 **전부 버린다**(캐시가
-    /// 스킵하므로). 실측: 40행 화면·뷰포트 16 에서 2,479 ns/프레임.
+    /// 이 버퍼들을 비워 다시 쓴다.
     payloads: Vec<String>,
     /// 바뀐 행의 새 칸들을 만드는 자리 — 캐시 칸과 맞바꿔 할당을 재사용한다.
     cells_scratch: RowCells,
@@ -433,16 +431,22 @@ impl<W: Write> Painter<W> {
         }
         self.at = cursor;
         self.frame.push_str(SYNC_END);
-        let mut payload = std::mem::take(&mut self.frame);
         // A frame that hides nothing gives the room back: the opening moves
-        // into it, in place.
+        // into it, in place. Reuse `self.frame`'s capacity across frames.
         let from = if self.room && !hidden_on_the_way {
-            payload.replace_range(CURSOR_HIDE.len()..FRAME_OPEN, SYNC_BEGIN);
+            self.frame.replace_range(CURSOR_HIDE.len()..FRAME_OPEN, SYNC_BEGIN);
             CURSOR_HIDE.len()
         } else {
             0
         };
-        self.write(&payload[from..]);
+        if from < self.frame.len()
+            && !self.failed
+            && (self.out.write_all(&self.frame.as_bytes()[from..]).is_err()
+                || self.out.flush().is_err())
+        {
+            self.failed = true;
+        }
+        self.frame.clear();
     }
 
     /// How many bytes an open frame holds before anything is written in it.
@@ -1117,6 +1121,7 @@ impl<W: Write> Painter<W> {
         //    before each line, the captured grammar — and nothing scrolls.
         //    The band never reaches row zero, so there is always a row to
         //    start on above it.
+        let mut writer = super::ansi::StyleWriter::new();
         let walk = count.min(self.gap);
         if walk > 0 {
             let band_top = self.top - self.gap;
@@ -1124,7 +1129,7 @@ impl<W: Write> Painter<W> {
             self.move_to(0, band_top - 1);
             for line in rest.by_ref().take(usize::from(walk)) {
                 self.frame.push_str("\r\n");
-                self.history_line(line);
+                self.history_line(line, &mut writer);
             }
             self.gap -= walk;
             self.known_above = self.known_above.saturating_add(walk);
@@ -1139,7 +1144,7 @@ impl<W: Write> Painter<W> {
             self.move_to(0, self.top - 1);
             for line in rest {
                 self.frame.push_str("\r\n");
-                self.history_line(line);
+                self.history_line(line, &mut writer);
             }
             self.known_above = self.known_above.saturating_add(count - walk);
         }
@@ -1184,45 +1189,38 @@ impl<W: Write> Painter<W> {
         self.known_above = self.known_above.min(self.top - self.gap);
     }
 
-    /// 히스토리 한 행. [`Line::lead`]·[`Line::trail`] 의 제어 바이트는 여기서만
-    /// 흘러간다 — 접기 마커(OSC 7788)는 **스크롤백에 커밋되는 행**의 속성이지
-    /// 매 프레임 다시 그리는 뷰포트 행의 것이 아니다.
-    fn history_line(&mut self, line: &Line) {
-        if let Some(lead) = line.lead.as_deref() {
-            self.frame.push_str(lead);
-        }
-        let shown = self.render_row(line);
-        self.frame.push_str(&shown);
-        if let Some(trail) = line.trail.as_deref() {
-            self.frame.push_str(trail);
+    /// 히스토리 한 행 — 중간 `String` 할당 없이 프레임 버퍼에 직접 쓴다.
+    fn history_line(&mut self, line: &Line, writer: &mut super::ansi::StyleWriter) {
+        let color = self.color;
+        Self::render_row_into(color, line, writer, &mut self.frame);
+    }
+
+    fn render_row_into(
+        color: bool,
+        line: &Line,
+        writer: &mut super::ansi::StyleWriter,
+        out: &mut String,
+    ) {
+        if color && is_plain(line) {
+            out.push_str("\u{1b}[K");
+            write_plain(line, out);
+        } else if color {
+            super::ansi::write_line_lead_into(line, writer, out);
+            out.push_str("\u{1b}[K");
+            super::ansi::write_spans_with(line, writer, out);
+            out.push_str("\u{1b}[39m\u{1b}[49m\u{1b}[0m");
+        } else {
+            out.push_str("\u{1b}[K");
+            write_plain(line, out);
         }
     }
 
     /// One wrapped history row's visual bytes — what the row's commit printed
-    /// between its lead and trail, and what a reprint of it prints again. A
-    /// fold marker is a property of the row's one commit to scrollback, not of
-    /// a row put back under a closing popup or rebuilt after a resize.
+    /// between its lead and trail, and what a reprint of it prints again.
     fn render_row(&self, line: &Line) -> String {
         let mut shown = String::new();
-        if self.color && is_plain(line) {
-            // A row with no style of its own sets no colour and resets none:
-            // every row leaves the terminal on its default colours, so `ESC[K`
-            // already erases with them. The lead and the three resets were 25
-            // of the 87 bytes a streamed answer row cost (t-48216).
-            shown.push_str("\u{1b}[K");
-            write_plain(line, &mut shown);
-        } else if self.color {
-            // 행 머리의 색은 **줄 스타일**의 것이다 — codex
-            // `write_history_line` 은 `SetColors(line.style.fg, …)` 를 `ESC[K`
-            // 앞에 낸다. 색 없는 줄이면 지금까지처럼 `ESC[39;49m` 이다.
-            shown.push_str(&super::ansi::line_lead(line));
-            shown.push_str("\u{1b}[K");
-            write_spans(line, &mut shown);
-            shown.push_str("\u{1b}[39m\u{1b}[49m\u{1b}[0m");
-        } else {
-            shown.push_str("\u{1b}[K");
-            write_plain(line, &mut shown);
-        }
+        let mut writer = super::ansi::StyleWriter::new();
+        Self::render_row_into(self.color, line, &mut writer, &mut shown);
         shown
     }
 
@@ -1298,25 +1296,20 @@ impl<W: Write> Painter<W> {
         // 프레임이 내는 바이트는 모두 리셋으로 끝나므로 스타일은 기본으로 시작한다.
         self.sgr.reset();
         let height = usize::from(self.height);
-        // 버퍼들을 self 에서 빌려 나온다 — 안에서 `self.rendered` 를 함께
-        // 빌려야 하므로, 소유를 잠시 옮기는 쪽이 분리 빌림보다 읽기 쉽다.
-        let mut payloads = std::mem::take(&mut self.payloads);
-        payloads.resize_with(height, String::new);
-        // 루프 밖에 한 번. 안에 두면 행마다 새로 세운다.
         let blank = Line::empty();
         let lift = self.lift;
+        let mut payloads = std::mem::take(&mut self.payloads);
+        payloads.resize_with(height, String::new);
+        let mut writer = StyleWriter::new();
         for (index, payload) in payloads.iter_mut().enumerate() {
             payload.clear();
-            // A row with no line — past the rows handed in, or between a
-            // lifted head's two parts — is the blank payload itself: a lifted
-            // head is mostly such rows, every frame.
             let Some(line) = lifted_row(rows, lift, index) else {
                 payload.push_str(BLANK_PAYLOAD);
                 continue;
             };
             payload.push_str("\u{1b}[0m\u{1b}[K");
             if self.color {
-                write_spans(line, payload);
+                super::ansi::write_spans_with(line, &mut writer, payload);
             } else {
                 write_plain(line, payload);
             }
@@ -1636,8 +1629,11 @@ fn probe_paint(index: usize, skipped: bool, payload: &str) {
 
 /// `ESC[{row+1};{col+1}H` — 0 기준 좌표를 1 기준 CUP 로.
 pub(super) fn cup(out: &mut String, col: u16, row: u16) {
-    use std::fmt::Write as _;
-    let _ = write!(out, "\u{1b}[{};{}H", row + 1, col + 1);
+    out.push_str("\u{1b}[");
+    super::ansi::push_usize(out, usize::from(row) + 1);
+    out.push(';');
+    super::ansi::push_usize(out, usize::from(col) + 1);
+    out.push('H');
 }
 
 /// A row laid out to fill a wider screen ([`Line::fill`]), fitted to `width`
@@ -1707,15 +1703,19 @@ fn cup_len(col: u16, row: u16) -> usize {
 /// `ESC[{top};{bottom}r` — codex `SetScrollRegion(Range)` 과 같은 표기다
 /// (Range 의 start/end 를 그대로 쓴다).
 fn set_scroll_region(out: &mut String, top: u16, bottom: u16) {
-    use std::fmt::Write as _;
-    let _ = write!(out, "\u{1b}[{top};{bottom}r");
+    out.push_str("\u{1b}[");
+    super::ansi::push_usize(out, usize::from(top));
+    out.push(';');
+    super::ansi::push_usize(out, usize::from(bottom));
+    out.push('r');
 }
 
 /// `ESC[{count}M` — delete `count` lines at the cursor's row: the rows under
 /// them, to the scroll region's last, move up.
 fn delete_lines(out: &mut String, count: usize) {
-    use std::fmt::Write as _;
-    let _ = write!(out, "\u{1b}[{count}M");
+    out.push_str("\u{1b}[");
+    super::ansi::push_usize(out, count);
+    out.push('M');
 }
 
 /// Whether `frame` deletes lines ([`delete_lines`]) — how rows are moved up.
@@ -2104,26 +2104,6 @@ mod tests {
         let out = String::from_utf8(std::mem::take(&mut painter.out)).expect("utf-8");
         assert!(out.starts_with("\u{1b}[?2026h"));
         assert!(out.ends_with("\u{1b}[0m\u{1b}[0 q\u{1b}[?25h\u{1b}[4;3H\u{1b}[?2026l"));
-    }
-
-    /// 접기 마커는 히스토리 행에만 실리고 뷰포트 행에는 실리지 않는다.
-    #[test]
-    fn fold_markers_ride_history_rows_only() {
-        let mut painter = painter(24, 10);
-        painter.set_height(3);
-        painter.frame.clear();
-        painter.insert_history(&[Line::from_text("head").with_lead("<b>").with_trail("<e>")]);
-        assert!(
-            painter.frame.contains("<b>\u{1b}[39;49m\u{1b}[Khead"),
-            "frame was {:?}",
-            painter.frame
-        );
-        assert!(painter.frame.ends_with("\u{1b}[39m\u{1b}[49m\u{1b}[0m<e>\u{1b}[r"));
-
-        painter.frame.clear();
-        painter.paint(&[Line::from_text("head").with_lead("<b>")]);
-        assert!(!painter.frame.contains("<b>"), "frame was {:?}", painter.frame);
-        let _ = drain(&mut painter);
     }
 
     #[test]
@@ -3612,11 +3592,9 @@ mod tests {
     }
 }
 
-/// No colour, no attribute, no control bytes of its own: the row is its text.
+/// No colour, no attribute of its own: the row is its text.
 fn is_plain(line: &Line) -> bool {
     line.style == super::ansi::Style::default()
-        && line.lead.is_none()
-        && line.trail.is_none()
         && line.spans.iter().all(|span| span.style == super::ansi::Style::default())
         && line.spans.iter().all(|span| span.link.is_none())
 }

@@ -213,9 +213,17 @@ pub(crate) enum BackgroundTaskSession {
 
 static BACKGROUND_AGENT_IDS: OnceLock<Mutex<HashMap<String, BackgroundCompletionSource>>> =
     OnceLock::new();
+static BACKGROUND_AGENT_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 fn background_agent_ids() -> &'static Mutex<HashMap<String, BackgroundCompletionSource>> {
     BACKGROUND_AGENT_IDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Lock-free count of currently-marked background agents for hot UI frame paths.
+#[must_use]
+pub fn background_agent_count() -> usize {
+    BACKGROUND_AGENT_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Record that `agent_id` was launched in background mode. Called by the `Agent`
@@ -231,6 +239,7 @@ pub fn mark_background_agent(agent_id: String) {
 /// Tell whoever looks at what runs how many background marks stand, from under
 /// the lock that owns them so two changes cannot arrive out of order (t-17057).
 fn tell_background_count(count: usize) {
+    BACKGROUND_AGENT_COUNT.store(count, std::sync::atomic::Ordering::Relaxed);
     runtime::helper_activity::set(runtime::helper_activity::Count::Background, count);
 }
 

@@ -156,6 +156,7 @@ fn frame<'a>(
         cwd: "/tmp/x",
         context_left: None,
         context_used_tokens: None,
+        live_tasks: &[],
         plan_mode: false,
         goal_status: None,
         loop_status: None,
@@ -455,7 +456,8 @@ fn an_active_cell_gives_way_to_a_draft_that_fills_the_screen() {
     assert_eq!(rows.len(), 9, "the pane is the screen's height, not a row more: {text:#?}");
     let (_, row) = cursor.expect("a caret");
     assert!(text[usize::from(row)].contains("row 60 of the draft"), "{text:#?}");
-    assert!(text[8].contains("claude-opus-5"), "the footer's last row is on screen: {text:#?}");
+    assert!(text[7].contains("claude-opus-5"), "the model footer row is on screen: {text:#?}");
+    assert!(text[8].contains("for shortcuts"), "the footer's second row is on screen: {text:#?}");
 }
 
 /// 예산(`max_rows`)이 작아도 화면(`max_height`)에 들어가는 초안은 팝업이 떠도 쪼그라들지 않는다.

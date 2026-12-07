@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -107,6 +107,14 @@ pub struct LiveBackgroundProcessCount {
     inner: Option<Arc<SessionLiveBackgroundProcessCount>>,
 }
 
+/// Lightweight in-memory snapshot of one running background shell for the TUI footer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveBackgroundShell {
+    pub task_id: String,
+    pub label: String,
+    pub started_epoch: u64,
+}
+
 #[derive(Debug)]
 struct SessionLiveBackgroundProcessCount {
     processes: Arc<LiveBackgroundProcesses>,
@@ -119,6 +127,9 @@ impl LiveBackgroundProcessCount {
         let Some(count) = &self.inner else {
             return 0;
         };
+        if count.processes.total_live.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
         let inner = lock_recovered(&count.processes.inner);
         inner
             .sessions
@@ -126,10 +137,31 @@ impl LiveBackgroundProcessCount {
             .copied()
             .unwrap_or(0)
     }
+
+    /// Running background shells for this session, oldest first (in-memory only).
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<LiveBackgroundShell> {
+        let Some(count) = &self.inner else {
+            return Vec::new();
+        };
+        if count.processes.total_live.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        let inner = lock_recovered(&count.processes.inner);
+        let mut shells: Vec<LiveBackgroundShell> = inner
+            .task_sessions
+            .iter()
+            .filter(|(_, sid)| sid.as_str() == count.session_id)
+            .filter_map(|(task_id, _)| inner.shells.get(task_id).cloned())
+            .collect();
+        shells.sort_by_key(|shell| shell.started_epoch);
+        shells
+    }
 }
 
 #[derive(Debug, Default)]
 struct LiveBackgroundProcesses {
+    total_live: AtomicUsize,
     inner: Mutex<LiveBackgroundProcessesInner>,
 }
 
@@ -137,6 +169,7 @@ struct LiveBackgroundProcesses {
 struct LiveBackgroundProcessesInner {
     sessions: HashMap<String, usize>,
     task_sessions: HashMap<String, String>,
+    shells: HashMap<String, LiveBackgroundShell>,
 }
 
 impl LiveBackgroundProcesses {
@@ -157,7 +190,13 @@ impl LiveBackgroundProcesses {
         }
     }
 
-    fn started(&self, task_id: &str, session_id: Option<&str>) {
+    fn started(
+        &self,
+        task_id: &str,
+        session_id: Option<&str>,
+        label: String,
+        started_epoch: u64,
+    ) {
         let Some(session_id) = session_id.filter(|id| !id.trim().is_empty()) else {
             return;
         };
@@ -169,10 +208,20 @@ impl LiveBackgroundProcesses {
         inner
             .task_sessions
             .insert(task_id.to_string(), session_id.to_string());
+        inner.shells.insert(
+            task_id.to_string(),
+            LiveBackgroundShell {
+                task_id: task_id.to_string(),
+                label,
+                started_epoch,
+            },
+        );
+        self.total_live.fetch_add(1, Ordering::Relaxed);
     }
 
     fn finished(&self, task_id: &str) {
         let mut inner = lock_recovered(&self.inner);
+        inner.shells.remove(task_id);
         let Some(session_id) = inner.task_sessions.remove(task_id) else {
             return;
         };
@@ -183,6 +232,11 @@ impl LiveBackgroundProcesses {
         if reached_zero {
             inner.sessions.remove(&session_id);
         }
+        let _ = self
+            .total_live
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            });
     }
 }
 
@@ -498,8 +552,23 @@ impl TaskRegistry {
             TaskKind::BackgroundProcess,
             session_id.clone(),
         );
-        self.live_background_processes
-            .started(&task.task_id, session_id.as_deref());
+        let shell_label = description
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .or_else(|| {
+                prompt
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+            })
+            .unwrap_or("background shell")
+            .to_owned();
+        self.live_background_processes.started(
+            &task.task_id,
+            session_id.as_deref(),
+            shell_label,
+            task.created_at,
+        );
         task
     }
 

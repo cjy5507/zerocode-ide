@@ -10,10 +10,54 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::ansi::{char_width, Line, Span, Style};
+use super::ansi::{char_width, Color, Line, Span, Style};
 use super::clipboard_paste::normalize_pasted_path;
-use super::effort_effect::{idle_border_style, EffortTier};
 use super::palette;
+use crate::effort::Effort;
+
+/// High-effort tiers that give the composer a distinct static prompt caret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffortTier {
+    Max,
+    Ultra,
+    Smart,
+}
+
+impl EffortTier {
+    #[must_use]
+    pub const fn from_effort(effort: Effort) -> Option<Self> {
+        match effort {
+            Effort::Max => Some(Self::Max),
+            Effort::Ultra => Some(Self::Ultra),
+            Effort::Smart => Some(Self::Smart),
+            Effort::Off | Effort::Low | Effort::Medium | Effort::High | Effort::Xhigh => None,
+        }
+    }
+
+    #[must_use]
+    pub fn caret_span(self) -> Span {
+        let color = match self {
+            Self::Max => Color::Rgb(255, 178, 66),
+            Self::Ultra => Color::Rgb(186, 130, 255),
+            Self::Smart => Color::Rgb(80, 210, 190),
+        };
+        Span::new(self.prompt_glyph(), Style::new().fg(color).bold())
+    }
+
+    #[must_use]
+    const fn prompt_glyph(self) -> &'static str {
+        match self {
+            Self::Max => "›",
+            Self::Ultra => "»",
+            Self::Smart => "◆",
+        }
+    }
+}
+
+#[must_use]
+pub const fn idle_border_style() -> Style {
+    Style::new().fg(Color::Rgb(128, 128, 128))
+}
 
 /// 컴포저 caret **글자 하나**. 캡처의 `›` 그대로.
 ///

@@ -1047,9 +1047,15 @@ function macOptionSendsAlt(event) {
  * reports a real letter and means it (`isLatinLetterKey`, ibid). Shift is
  * excluded for the reason the original excludes it: Ctrl+Shift chords have
  * their own encoding. */
-function isNonLatinControlChord(event) {
+function isTerminalControlChord(event) {
   return event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey &&
-    Array.from(event.key).length === 1 && event.key.codePointAt(0) > 0x7f;
+    physicalPrintableKey(event) !== null;
+}
+
+function isNonLatinControlChord(event) {
+  if (!isTerminalControlChord(event)) return false;
+  return event.key === "Process" || event.keyCode === 229 ||
+    (Array.from(event.key).length === 1 && event.key.codePointAt(0) > 0x7f);
 }
 
 function terminalKeyForEvent(event, optionSendsAlt) {
@@ -1738,13 +1744,11 @@ window.addEventListener("keydown", (event) => {
     }
   }
 
-  // The IME owns this keystroke, so the window must not touch it — and
-  // `isComposing` alone does not say so. It is false on the keydown that
-  // *starts* a composition, which is the first jamo of every Korean syllable;
-  // letting that through reaches the `preventDefault` below and the IME never
-  // receives the key at all. WebKit reports a key the input method is
-  // handling as `Process`, and every engine still sets the legacy 229 for it.
-  if (event.isComposing || event.key === "Process" || event.keyCode === 229) return;
+  // The IME owns plain composing keystrokes, never terminal Ctrl chords
+  // (e.g. Ctrl+O / Ctrl+T / Ctrl+C arriving with keyCode 229 or `Process`
+  // under macOS WKWebView Korean IME).
+  const ctrlChord = isTerminalControlChord(event);
+  if (!ctrlChord && (event.isComposing || event.key === "Process" || event.keyCode === 229)) return;
   if (event.key === "Escape") {
     // 코치마크는 스크림이 없으므로 이 자리에 서야 한다: 아래 화면보다 앞이고,
     // 모달 스택보다 뒤다. 모달은 캡처 단계에서 이미 자기 취소 의미를 썼다.
@@ -1934,6 +1938,8 @@ function terminalClipboardShortcut(event, target) {
  * order-independent — whichever of `compositionend` and the final `input`
  * arrives last does the drain, and the other finds the sink already empty. */
 let composing = false;
+let composingData = "";
+let flushedComposition = "";
 
 /* The Enter that COMMITS a composition, remembered until its text has gone.
  *
@@ -2269,7 +2275,10 @@ keySink.addEventListener("keydown", (event) => {
   // The key that broke the last composition open is this one: whatever it
   // does next, the half letter it committed goes out ahead of it.
   escortHalfLetter();
-  if (event.isComposing || event.key === "Process" || event.keyCode === 229) {
+  if (
+    !isTerminalControlChord(event) &&
+    (event.isComposing || event.key === "Process" || event.keyCode === 229)
+  ) {
     traceIme(`key.ime ${event.key}`);
     // The bare Enter that commits: kept (see `commitEnter`). Modified ones
     // stay the IME's whole — Shift+Enter has its own encoding downstream and
@@ -2287,10 +2296,16 @@ keySink.addEventListener("keydown", (event) => {
   // was going to submit, the person has typed past it.
   commitEnter = false;
   if (event.metaKey || event.ctrlKey || event.altKey) {
+    if (composing && isTerminalControlChord(event)) {
+      flushOpenComposition();
+    } else {
+      flushedComposition = "";
+    }
     flushWord();
     flushRescue();
     return;
   }
+  flushedComposition = "";
   const jamo = event.key.length === 1 && HANGUL_JAMO.test(event.key);
   if (jamo) {
     event.preventDefault();
@@ -2376,6 +2391,8 @@ keySink.addEventListener("blur", (event) => {
   // going to submit, the person has left the terminal — a grace period on a
   // submit key would fire it into a surface the person is no longer facing.
   commitEnter = false;
+  composingData = "";
+  flushedComposition = "";
   clearTimeout(blurFlushTimer);
   blurFlushTimer = setTimeout(() => {
     blurFlushTimer = 0;
@@ -2514,10 +2531,38 @@ function escortHalfLetter() {
   }
 }
 
+function flushOpenComposition() {
+  if (!composing) return;
+  const text = keySink.value || composingData;
+  clearPreedit();
+  keySink.value = "";
+  composingData = "";
+  if (wordJamos.length) {
+    if (text) wordJamos.push(...decomposeHangul(text));
+    flushWord();
+    flushedComposition = text;
+    return;
+  }
+  if (!text) return;
+  flushedComposition = text;
+  traceIme(`comp.flush out=${text}`);
+  if (STRAY_JAMO.test(text)) reportStrayJamo("comp.flush", text);
+  routeText(text);
+}
+
 function drainKeySink() {
   clearPreedit();
   const text = keySink.value;
   keySink.value = "";
+  composingData = "";
+  if (flushedComposition) {
+    if (text === "") return;
+    if (text === flushedComposition) {
+      flushedComposition = "";
+      return;
+    }
+    flushedComposition = "";
+  }
   if (wordJamos.length) {
     wordJamos.push(...decomposeHangul(text));
     traceIme(`drain word=${foldHangul(wordJamos)}${commitEnter ? " +enter" : ""}`);
@@ -2585,16 +2630,19 @@ keySink.addEventListener("compositionstart", () => {
   // A commit-Enter still armed here belonged to a composition that committed
   // nothing — the only shape that leaves it unconsumed. New word, clean slate.
   commitEnter = false;
+  composingData = "";
+  flushedComposition = "";
   composing = true;
 });
 
 keySink.addEventListener("compositionupdate", (event) => {
-  traceIme(`comp.update ${event.data ?? ""}`);
+  composingData = event.data ?? "";
+  traceIme(`comp.update ${composingData}`);
   // The person watching the caret sees the TRUE word assembling — the
   // stolen head refolded with the composing tail — not ㅗ beside a debt.
   paintPreedit(wordJamos.length
-    ? foldHangul([...wordJamos, ...decomposeHangul(event.data ?? "")])
-    : (event.data ?? ""));
+    ? foldHangul([...wordJamos, ...decomposeHangul(composingData)])
+    : composingData);
 });
 
 keySink.addEventListener("compositionend", () => {
@@ -2609,6 +2657,11 @@ keySink.addEventListener("compositionend", () => {
 });
 
 keySink.addEventListener("input", () => {
+  if (!composing && flushedComposition && keySink.value === flushedComposition) {
+    keySink.value = "";
+    flushedComposition = "";
+    return;
+  }
   // A composition's own trailing input finds the sink already drained — that
   // is the engine finishing, not the person starting, and it must not be what
   // lets a held half letter out. Text standing here is a real insertion, and a

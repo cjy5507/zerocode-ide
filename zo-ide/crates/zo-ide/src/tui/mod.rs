@@ -26,15 +26,12 @@
 //! | [`markdown`] | codex 마크다운 규칙(해시 유지 헤딩·리스트 들여쓰기·표) |
 //! | [`tables`] | 마크다운 표의 열 폭 배분·정렬·키/값 폴백 |
 //! | [`holdback`] | 스트림 원문에서 표를 찾아 꼬리를 붙잡는 스캐너 |
-//! | [`chunking`] | 커밋 애니메이션 큐의 케이던스(Smooth ↔ CatchUp) |
 //! | [`cells`] | `RenderBlock` → 접두어 붙은 히스토리 셀·스트리밍 두 영역 |
 //! | [`fast`] | `/fast` capability, transport variant, and display state |
 //! | [`permissions`] | Codex preset rows and zo permission-mode mapping |
 //! | [`tools`] | 도구 턴의 셀(`Ran`·`Exploring`·`Edited`·MCP) |
 //! | [`thinking`] | reasoning 의 상태 낱말(굵은 제목 또는 마지막 문장)과 접힌 thinking 셀 |
-//! | [`folds`] | 도구 셀 경계의 접기 마커(OSC 7788) |
-//! | [`composer`] | `›` 한 줄 편집기(UTF-8·붙여넣기 안전) |
-//! | [`effort_effect`] | Max·Ultra·Smart 컴포저 캐럿과 중립 테두리 |
+//! | [`composer`] | `›` 한 줄 편집기(UTF-8·붙여넣기 안전·에포트 캐럿) |
 //! | [`slash`] | keep-list 와 컴포저 자동완성 팝업의 재료 |
 //! | [`mention`] | `@` 파일·스킬·볼트 페이지 팝업(codex `mentions_v2`) |
 //! | [`models`] | 자격증명 있는 provider 의 모델 목록(`/model` 피커) |
@@ -57,13 +54,10 @@ pub mod app;
 pub mod bell;
 pub mod cells;
 pub mod clipboard_paste;
-pub mod chunking;
 pub mod composer;
 pub mod diff;
-pub mod effort_effect;
 pub mod fast;
 pub mod footer_hints;
-pub mod folds;
 pub mod ground;
 pub mod highlight;
 pub mod holdback;

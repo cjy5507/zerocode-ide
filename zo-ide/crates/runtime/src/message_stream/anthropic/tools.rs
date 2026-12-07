@@ -50,15 +50,64 @@ pub fn tool_input_print(input: &Value) -> String {
     format!("{:x}", sha2::Sha256::digest(input.to_string().as_bytes()))
 }
 
-/// The print of what an edit writes ([`ToolPreview::Edit::writes`]): its
-/// `new_string`, or the `new_string` of each of its `edits`, in order. A retry
-/// that corrects the old text keeps this print; another change does not.
-fn edit_writes_print(input: &Value) -> Option<String> {
-    let writes: Vec<&Value> = match input.get("edits").and_then(Value::as_array) {
-        Some(edits) => edits.iter().filter_map(|edit| edit.get("new_string")).collect(),
-        None => input.get("new_string").into_iter().collect(),
+/// Strip identical leading and trailing context lines shared by `old_string`
+/// and `new_string`, returning the core lines written by an edit hunk.
+///
+/// When an `Edit` fails (`not unique` / `not found`) and is retried with extra
+/// surrounding context lines added to both `old_string` and `new_string`, the
+/// core written lines remain identical while a disjoint edit elsewhere in the
+/// same file produces a different core.
+fn edit_core_write(old: Option<&str>, new: &str) -> Value {
+    let Some(old) = old else {
+        return Value::String(new.to_string());
     };
-    (!writes.is_empty()).then(|| tool_input_print(&Value::Array(writes.into_iter().cloned().collect())))
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_lines.len() - prefix
+        && suffix < new_lines.len() - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let core = &new_lines[prefix..new_lines.len() - suffix];
+    if core.is_empty() {
+        Value::String(new.to_string())
+    } else {
+        Value::String(core.join("\n"))
+    }
+}
+
+/// The print of what an edit writes ([`ToolPreview::Edit::writes`]): the core
+/// replaced lines of `new_string` (or each hunk of `edits`, in order), with
+/// unchanged leading/trailing context lines stripped. A retry that corrects
+/// `old_string` or adds surrounding context keeps this print; another change
+/// elsewhere in the same file does not.
+fn edit_writes_print(input: &Value) -> Option<String> {
+    let writes: Vec<Value> = match input.get("edits").and_then(Value::as_array) {
+        Some(edits) => edits
+            .iter()
+            .filter_map(|edit| {
+                let new = edit.get("new_string")?.as_str()?;
+                let old = edit.get("old_string").and_then(Value::as_str);
+                Some(edit_core_write(old, new))
+            })
+            .collect(),
+        None => input
+            .get("new_string")
+            .and_then(Value::as_str)
+            .map(|new| edit_core_write(input.get("old_string").and_then(Value::as_str), new))
+            .into_iter()
+            .collect(),
+    };
+    (!writes.is_empty()).then(|| tool_input_print(&Value::Array(writes)))
 }
 
 /// Convert a tool-call input JSON payload into a typed preview.

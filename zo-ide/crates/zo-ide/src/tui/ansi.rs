@@ -101,6 +101,41 @@ pub enum Color {
     Role(Role),
 }
 
+/// Append an unsigned byte as ASCII decimal without `fmt::Write` overhead.
+#[inline]
+pub(super) fn push_u8(out: &mut String, n: u8) {
+    if n >= 100 {
+        out.push((b'0' + n / 100) as char);
+        out.push((b'0' + (n / 10) % 10) as char);
+        out.push((b'0' + n % 10) as char);
+    } else if n >= 10 {
+        out.push((b'0' + n / 10) as char);
+        out.push((b'0' + n % 10) as char);
+    } else {
+        out.push((b'0' + n) as char);
+    }
+}
+
+/// Append a `usize` as ASCII decimal without `fmt::Write` overhead.
+#[inline]
+pub(super) fn push_usize(out: &mut String, mut n: usize) {
+    if n < 10 {
+        out.push((b'0' + u8::try_from(n).unwrap_or(0)) as char);
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut len = 0usize;
+    while n > 0 {
+        buf[len] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+        n /= 10;
+        len += 1;
+    }
+    while len > 0 {
+        len -= 1;
+        out.push(buf[len] as char);
+    }
+}
+
 impl Color {
     pub const RED: Self = Self::Base(1);
     pub const GREEN: Self = Self::Base(2);
@@ -116,17 +151,19 @@ impl Color {
     /// 이스케이프를 만들지 않는다.
     fn params(self, out: &mut String) {
         match self {
-            Self::Base(index) => {
-                let _ = write!(out, "{}", 30 + u16::from(index));
-            }
-            Self::BrightBase(index) => {
-                let _ = write!(out, "{}", 90 + u16::from(index));
-            }
+            Self::Base(index) => push_u8(out, 30 + index),
+            Self::BrightBase(index) => push_u8(out, 90 + index),
             Self::Indexed(index) => {
-                let _ = write!(out, "38;5;{index}");
+                out.push_str("38;5;");
+                push_u8(out, index);
             }
             Self::Rgb(r, g, b) => {
-                let _ = write!(out, "38;2;{r};{g};{b}");
+                out.push_str("38;2;");
+                push_u8(out, r);
+                out.push(';');
+                push_u8(out, g);
+                out.push(';');
+                push_u8(out, b);
             }
             Self::Role(role) => match role.terminal_ink() {
                 Some(color) => color.params(out),
@@ -139,17 +176,19 @@ impl Color {
     /// shifted by ten, which is the whole of the SGR rule (30→40, 38→48).
     fn background_params(self, out: &mut String) {
         match self {
-            Self::Base(index) => {
-                let _ = write!(out, "{}", 40 + u16::from(index));
-            }
-            Self::BrightBase(index) => {
-                let _ = write!(out, "{}", 100 + u16::from(index));
-            }
+            Self::Base(index) => push_u8(out, 40 + index),
+            Self::BrightBase(index) => push_u8(out, 100 + index),
             Self::Indexed(index) => {
-                let _ = write!(out, "48;5;{index}");
+                out.push_str("48;5;");
+                push_u8(out, index);
             }
             Self::Rgb(r, g, b) => {
-                let _ = write!(out, "48;2;{r};{g};{b}");
+                out.push_str("48;2;");
+                push_u8(out, r);
+                out.push(';');
+                push_u8(out, g);
+                out.push(';');
+                push_u8(out, b);
             }
             Self::Role(role) => match role.terminal_ink() {
                 Some(color) => color.background_params(out),
@@ -570,20 +609,11 @@ impl Span {
 /// style into each span so that ANSI colors reflect line styles (e.g.
 /// blockquotes with green fg)". 표 헤더 행이 그 두 규칙의 실측이다
 /// (`docs/captures/codex-tui-v0.149.1-table.bin`).
-///
-/// [`Line::lead`]·[`Line::trail`] 은 **표시되지 않는 제어 바이트**다. 폭에도
-/// [`Line::plain`] 에도 안 들어가고, 히스토리로 나갈 때만 그 행의 앞뒤에 그대로
-/// 흘러간다 — 접기 마커([`super::folds`], OSC 7788)의 자리다. 뷰포트 그리기는
-/// 매 프레임 다시 쓰는 자리라 마커를 내지 않는다.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Line {
     pub spans: Vec<Span>,
     /// 줄 전체에 깔리는 스타일 — 스팬 스타일이 이것을 `patch` 한다.
     pub style: Style,
-    /// 이 행을 쓰기 직전에 흘릴 제어 바이트.
-    pub lead: Option<Box<str>>,
-    /// 이 행을 쓴 직후에 흘릴 제어 바이트.
-    pub trail: Option<Box<str>>,
     /// The indent a wrapped continuation row of this line starts with — the
     /// list or quote prefix the line sits under, so a long item wraps under
     /// its own text rather than under its marker (codex's `subsequent_indent`).
@@ -617,8 +647,6 @@ impl Line {
         Self {
             spans,
             style: Style::new(),
-            lead: None,
-            trail: None,
             continuation: None,
             origin: None,
             code: false,
@@ -640,20 +668,6 @@ impl Line {
         Self::new(Vec::new())
     }
 
-    /// 앞에 흘릴 제어 바이트를 단다.
-    #[must_use]
-    pub fn with_lead(mut self, control: impl Into<Box<str>>) -> Self {
-        self.lead = Some(control.into());
-        self
-    }
-
-    /// 뒤에 흘릴 제어 바이트를 단다.
-    #[must_use]
-    pub fn with_trail(mut self, control: impl Into<Box<str>>) -> Self {
-        self.trail = Some(control.into());
-        self
-    }
-
     /// Name the indent a wrapped continuation row of this line starts with.
     #[must_use]
     pub fn with_continuation(mut self, indent: Option<Span>) -> Self {
@@ -661,13 +675,9 @@ impl Line {
         self
     }
 
-    /// `source` 가 달고 있던 제어 바이트를 그대로 물려받는다 — 줄을 다시
-    /// 만드는 자리(자르기·접기)에서 마커가 증발하지 않게 하는 이음매다.
     #[must_use]
     fn inheriting(mut self, source: &Self) -> Self {
         self.style = source.style;
-        self.lead.clone_from(&source.lead);
-        self.trail.clone_from(&source.trail);
         self.continuation.clone_from(&source.continuation);
         self
     }
@@ -726,7 +736,7 @@ impl Line {
             return self;
         }
         let budget = width.saturating_sub(1);
-        let (style, lead, trail) = (self.style, self.lead, self.trail);
+        let style = self.style;
         let mut used = 0usize;
         let mut spans: Vec<Span> = Vec::new();
         for span in self.spans {
@@ -750,8 +760,6 @@ impl Line {
         Self {
             spans,
             style,
-            lead,
-            trail,
             continuation: self.continuation,
             origin: None,
             code: self.code,
@@ -983,20 +991,23 @@ pub const LINE_TAIL: &str = "\u{1b}[39m\u{1b}[49m\u{1b}[0m";
 /// 행 머리의 `SetColors` — codex `write_history_line` 이 `ESC[K` 앞에 내는
 /// 것으로, **줄 스타일**의 전경색이다(스팬의 것이 아니다). 색이 없으면
 /// `ESC[39;49m` 이고, 표 헤더처럼 줄에 색이 있으면 그 색이 여기 나온다.
+/// Write a line's head `SetColors` directly into `out` using an existing
+/// frame-scoped [`StyleWriter`] (zero intermediate allocation).
+pub fn write_line_lead_into(line: &Line, writer: &StyleWriter, out: &mut String) {
+    StyleWriter::set_colors_for_ground_and_level(
+        writer.ground,
+        writer.color_level,
+        line.style.fg,
+        line.style.bg,
+        out,
+    );
+}
+
 #[must_use]
 pub fn line_lead(line: &Line) -> String {
     let mut out = String::new();
-    let ground = ground::current();
-    let color_level = ground
-        .palette()
-        .map_or_else(palette::color_level_from_env, TerminalPalette::color_level);
-    StyleWriter::set_colors_for_ground_and_level(
-        ground,
-        color_level,
-        line.style.fg,
-        line.style.bg,
-        &mut out,
-    );
+    let writer = StyleWriter::new();
+    write_line_lead_into(line, &writer, &mut out);
     out
 }
 
@@ -1010,6 +1021,13 @@ pub fn line_lead(line: &Line) -> String {
 pub fn write_spans(line: &Line, out: &mut String) {
     let mut writer = StyleWriter::new();
     write_spans_with_writer(line, &mut writer, out);
+}
+
+/// Like [`write_spans`], reusing a frame-scoped [`StyleWriter`] after resetting
+/// its active SGR state to plain.
+pub fn write_spans_with(line: &Line, writer: &mut StyleWriter, out: &mut String) {
+    writer.reset();
+    write_spans_with_writer(line, writer, out);
 }
 
 /// 명시한 터미널 팔레트로 한 줄의 스팬을 바이트화한다.

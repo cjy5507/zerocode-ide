@@ -412,8 +412,8 @@ function wireInboxView(host) {
     paintInboxViews();
   });
   host.querySelector(".inbox-read-all").addEventListener("click", () => {
-    for (const item of inboxVisibleItems().shown) inboxRead.add(item.id);
-    saveInboxRead();
+    const { shown } = inboxVisibleItems();
+    settleInboxItems(shown);
     paintInboxViews();
   });
   const list = host.querySelector(".inbox-list");
@@ -530,6 +530,7 @@ function moveInboxSelection(host, step) {
   if (!next) return false;
   if (inboxChoice.selected !== next.id) {
     inboxChoice.selected = next.id;
+    if (inboxChoice.autoRead) settleInboxRead(next);
     paintInboxViews();
   }
   const held = inboxRows.get(host)?.get(next.id);
@@ -615,6 +616,50 @@ function markInboxRead(item) {
   if (!item || !inboxUnread(item)) return;
   inboxRead.add(item.id);
   saveInboxRead();
+}
+
+/* Release a finished pane's unread mark once per item id. */
+function clearInboxFinish(item) {
+  if (item?.what !== "pane_finished" || !item.pane?.pane) return;
+  const key = `finish:${item.id}`;
+  const held = inboxPressed(key);
+  if (held.sending || held.done) return;
+  held.sending = true;
+  inboxPresses.set(key, held);
+  void invoke("clear_finish_mark", { pane: item.pane.pane })
+    .then(() => {
+      held.done = true;
+      void refreshInbox();
+    })
+    .catch(() => false)
+    .finally(() => {
+      held.sending = false;
+    });
+}
+
+/* Mark one or more items read locally and settle their server-side read side
+ * effects (finished-pane clear and full-batch notice ack) when not driven by
+ * an agent. Shared by single-row open/selection and 「모두 읽음」. */
+function settleInboxItems(items) {
+  let changed = false;
+  for (const item of items) {
+    if (item && inboxUnread(item)) {
+      inboxRead.add(item.id);
+      changed = true;
+    }
+  }
+  if (changed) saveInboxRead();
+  if (handNow() === "agent") return;
+  for (const item of items) {
+    if (!item) continue;
+    clearInboxFinish(item);
+    void ackInboxBatch(item, false);
+  }
+}
+
+function settleInboxRead(item) {
+  if (!item) return;
+  settleInboxItems([item]);
 }
 
 /* ---- the paint ---- */
@@ -977,13 +1022,7 @@ function paintInboxPreview(view, shown, at, now) {
  * ledger's ack leaves when the last letter of its batch has been read. */
 function openInboxItem(item) {
   inboxChoice.selected = item.id;
-  if (inboxUnread(item)) {
-    markInboxRead(item);
-    if (item.what === "pane_finished") {
-      void invoke("clear_finish_mark", { pane: item.pane.pane }).catch(() => false).then(() => refreshInbox());
-    }
-    void ackInboxBatch(item, false);
-  }
+  settleInboxRead(item);
   paintInboxViews();
 }
 

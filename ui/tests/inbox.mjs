@@ -76,7 +76,7 @@ export async function testInbox(browser, origin, standBackend, ok) {
   await standBackend(page);
   await page.addInitScript(() => {
     const base = window.__TAURI__.core.invoke;
-    window.__INBOX__ = { snapshot: { items: [], counts: { all: 0, question: 0, handoff: 0, blocked: 0, notice: 0, waiting: 0 } }, calls: [], fail: new Set(), failWith: new Map(), already: new Set(), answered: new Set(), asks: 0 };
+    window.__INBOX__ = { snapshot: { items: [], counts: { all: 0, question: 0, handoff: 0, blocked: 0, notice: 0, waiting: 0 } }, calls: [], fail: new Set(), failWith: new Map(), already: new Set(), answered: new Set(), asks: 0, removeOnSettle: false, onClearFinish: null };
     window.__TAURI__.core.invoke = (name, args) => {
       const state = window.__INBOX__;
       if (name === "board_inbox") {
@@ -88,7 +88,7 @@ export async function testInbox(browser, origin, standBackend, ok) {
       }
       if (["desk_reply", "desk_ack", "desk_review_pass", "desk_question_close", "clear_finish_mark"].includes(name)) {
         state.calls.push({ name, args: JSON.parse(JSON.stringify(args ?? {})) });
-        const key = `${name}:${args?.message ?? args?.delivery ?? args?.task ?? ""}`;
+        const key = `${name}:${args?.message ?? args?.delivery ?? args?.task ?? args?.pane ?? ""}`;
         if (state.fail.has(key)) {
           state.fail.delete(key);
           return Promise.reject("the ledger refused");
@@ -97,6 +97,26 @@ export async function testInbox(browser, origin, standBackend, ok) {
           const words = state.failWith.get(key);
           state.failWith.delete(key);
           return Promise.reject(words);
+        }
+        if (state.removeOnSettle) {
+          if (name === "clear_finish_mark") {
+            const before = state.snapshot.items.length;
+            state.snapshot.items = state.snapshot.items.filter(
+              (one) => !(one.what === "pane_finished" && one.pane?.pane === args?.pane),
+            );
+            const dropped = before - state.snapshot.items.length;
+            state.snapshot.counts.all = Math.max(0, state.snapshot.counts.all - dropped);
+            state.snapshot.counts.notice = Math.max(0, state.snapshot.counts.notice - dropped);
+            if (typeof state.onClearFinish === "function") state.onClearFinish(args);
+          } else if (name === "desk_ack") {
+            const before = state.snapshot.items.length;
+            state.snapshot.items = state.snapshot.items.filter(
+              (one) => one.letter?.delivery_id !== args?.delivery,
+            );
+            const dropped = before - state.snapshot.items.length;
+            state.snapshot.counts.all = Math.max(0, state.snapshot.counts.all - dropped);
+            state.snapshot.counts.notice = Math.max(0, state.snapshot.counts.notice - dropped);
+          }
         }
         if (name === "desk_question_close") {
           // The verb's own answer: the close's record, or the standing one with `already`.
@@ -873,10 +893,29 @@ export async function testInbox(browser, origin, standBackend, ok) {
     const now = Date.now();
     const { items, counts } = inboxFixture(now);
     const notice = items.find((one) => one.id === "run-a/m-n1");
-    items.push({ ...notice, id: "run-a/m-old", at_ms: now - 2 * 86_400_000 });
+    items.push({
+      ...notice,
+      id: "run-a/m-old",
+      at_ms: now - 2 * 86_400_000,
+      letter: { ...notice.letter, id: "m-old", delivery_id: `d-old-${suffix}`, batch: 1 },
+    });
+    items.push({
+      id: "pane:term:9@1",
+      tab: "notice",
+      what: "pane_finished",
+      run: null,
+      project: "acme-web",
+      at_ms: now - 3 * MINUTE,
+      seat: false,
+      pane: { pane: "term:9", agent: "zo", worktree: "/Users/dev/acme-web", waiting: "done", since_ms: now - 3 * MINUTE },
+    });
     return {
-      items: items.map((one) => ({ ...one, id: `${one.id}-${suffix}` })),
-      counts: { ...counts, all: counts.all + 1, notice: counts.notice + 1 },
+      items: items.map((one) => ({
+        ...one,
+        id: `${one.id}-${suffix}`,
+        ...(one.letter?.delivery_id ? { letter: { ...one.letter, delivery_id: `${one.letter.delivery_id}-${suffix}` } } : {}),
+      })),
+      counts: { ...counts, all: counts.all + 2, notice: counts.notice + 2 },
     };
   };
   await page.reload();
@@ -898,15 +937,21 @@ export async function testInbox(browser, origin, standBackend, ok) {
     const folded = rows().find((row) => row.dataset.id === "run-a/m-old-bulk")?.dataset.unread;
     tab("question");
     return { before, after, disabled, folded, otherTab: rows().every((row) => row.dataset.unread === "true"),
-      acks: window.__INBOX__.calls.filter((call) => call.name === "desk_ack").length };
+      acks: window.__INBOX__.calls.filter((call) => call.name === "desk_ack").map((call) => call.args.delivery),
+      clears: window.__INBOX__.calls.filter((call) => call.name === "clear_finish_mark").map((call) => call.args.pane) };
   });
-  ok("Mark all read marks visible rows locally and then disables itself",
-    readAll.before && readAll.after.length === 3 && readAll.after.every((state) => state === "false") && readAll.disabled && readAll.acks === 0,
+  ok("Mark all read marks visible rows, clears finished panes, acks complete visible notice batches, and disables itself",
+    readAll.before && readAll.after.length === 4 && readAll.after.every((state) => state === "false") && readAll.disabled
+      && JSON.stringify(readAll.acks) === JSON.stringify(["d-n-bulk"])
+      && JSON.stringify(readAll.clears) === JSON.stringify(["term:9"]),
     JSON.stringify(readAll));
   ok("Mark all read skips folded notices and other tabs", readAll.folded === "true" && readAll.otherTab, JSON.stringify(readAll));
 
+  await page.reload();
+  await page.waitForFunction(() => typeof BOUND !== "undefined" && BOUND.size > 0);
   await setSnapshot(readFixture("auto"));
   const autoRead = await page.evaluate(() => {
+    document.getElementById("nav-inbox").click();
     const view = document.querySelector(".inbox-view:not([hidden])");
     const tab = (name) => view.querySelector(`.inbox-tab[data-inbox-tab="${name}"]`).click();
     const row = () => view.querySelector('.inbox-row[aria-selected="true"]');
@@ -920,11 +965,17 @@ export async function testInbox(browser, origin, standBackend, ok) {
     const before = { checked: toggle.getAttribute("aria-checked"), row: selection() };
     toggle.click();
     const enabled = { checked: toggle.getAttribute("aria-checked"), row: selection() };
+    const acksAfterOne = window.__INBOX__.calls.filter((call) => call.name === "desk_ack").length;
     key("j");
     const forward = selection();
+    key("j");
+    const finished = selection();
+    key("k");
     key("k");
     key("k");
     const back = selection();
+    const acksAfterBatch = window.__INBOX__.calls.filter((call) => call.name === "desk_ack").map((call) => call.args.delivery);
+    const clearsAfterAuto = window.__INBOX__.calls.filter((call) => call.name === "clear_finish_mark").map((call) => call.args.pane);
     tab("question");
     const initial = selection();
     key("ArrowDown");
@@ -933,16 +984,20 @@ export async function testInbox(browser, origin, standBackend, ok) {
     paintInboxViews();
     const filtered = { rows: [...view.querySelectorAll(".inbox-row")].map((row) => row.dataset.unread),
       preview: view.querySelector(".inbox-detail").checkVisibility() };
-    return { before, enabled, forward, back, initial, arrow, filtered,
-      saved: localStorage.getItem("zerocode.inbox.autoRead"),
-      acks: window.__INBOX__.calls.filter((call) => call.name === "desk_ack").length };
+    return { before, enabled, acksAfterOne, forward, finished, back, acksAfterBatch, clearsAfterAuto, initial, arrow, filtered,
+      saved: localStorage.getItem("zerocode.inbox.autoRead") };
   });
   ok("Auto-read starts off and enabling it immediately reads the current preview",
     autoRead.before.checked === "false" && autoRead.before.row.join() === "run-a/m-n3-auto,true"
-      && autoRead.enabled.checked === "true" && autoRead.enabled.row.join() === "run-a/m-n3-auto,false", JSON.stringify(autoRead));
-  ok("Auto-read marks rows previewed with j and k without acknowledging their batch",
-    autoRead.forward.join() === "landing:run-a:2-auto,false" && autoRead.back.join() === "run-a/m-n1-auto,false"
-      && autoRead.acks === 0, JSON.stringify(autoRead));
+      && autoRead.enabled.checked === "true" && autoRead.enabled.row.join() === "run-a/m-n3-auto,false"
+      && autoRead.acksAfterOne === 0, JSON.stringify(autoRead));
+  ok("Auto-read clears finished panes and acks a notice batch once all its letters are explicitly previewed with j/k",
+    autoRead.forward.join() === "landing:run-a:2-auto,false"
+      && autoRead.finished.join() === "pane:term:9@1-auto,false"
+      && autoRead.back.join() === "run-a/m-n1-auto,false"
+      && JSON.stringify(autoRead.acksAfterBatch) === JSON.stringify(["d-n-auto"])
+      && JSON.stringify(autoRead.clearsAfterAuto) === JSON.stringify(["term:9"]),
+    JSON.stringify(autoRead));
   ok("Auto-read marks the initial preview and the next arrow selection",
     autoRead.initial.join() === "run-b/m-q3-auto,false" && autoRead.arrow.join() === "run-a/m-q2-auto,false", JSON.stringify(autoRead));
   ok("Auto-read keeps the preview without reading the rest of the unread list",
@@ -970,5 +1025,160 @@ export async function testInbox(browser, origin, standBackend, ok) {
     autoRead.saved === "true" && reloaded.checked === "true" && reloaded.off === "false", JSON.stringify(reloaded));
   ok("the Spanish Inbox controls fit a 320 px view",
     reloaded.fits && reloaded.label === "Lectura automática" && reloaded.text === "Marcar todo como leído", JSON.stringify(reloaded));
+
+  // Regression for review #2 & #3 decision (m-161874):
+  // (다) Auto-read settles rows explicitly chosen via j/k or click, but never
+  // settles the initial auto-shown row or unseen rows that fall into slot 0
+  // after a settled row disappears on refreshInbox.
+  await page.reload();
+  await page.waitForFunction(() => typeof BOUND !== "undefined" && BOUND.size > 0);
+  const cascadeNow = Date.now();
+  const makeFinished = (n, idx) => ({
+    id: `pane:term:${n}@1`,
+    tab: "notice",
+    what: "pane_finished",
+    run: null,
+    project: "acme-web",
+    at_ms: cascadeNow - (idx + 1) * MINUTE,
+    seat: false,
+    pane: { pane: `term:${n}`, agent: "zo", worktree: "/Users/dev/acme-web", waiting: "done", since_ms: cascadeNow - (idx + 1) * MINUTE },
+  });
+  await setSnapshot({
+    items: [11, 12, 13].map(makeFinished),
+    counts: { all: 3, question: 0, handoff: 0, blocked: 0, notice: 3, waiting: 0 },
+  });
+  const cascade = await page.evaluate(async () => {
+    const settleTicks = async () => {
+      for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+    };
+    window.__INBOX__.removeOnSettle = true;
+    window.__INBOX__.calls.length = 0;
+    document.getElementById("nav-inbox").click();
+    const view = document.querySelector(".inbox-view:not([hidden])");
+    view.querySelector('.inbox-tab[data-inbox-tab="notice"]').click();
+    const toggle = view.querySelector(".inbox-auto-read-switch");
+    if (toggle.getAttribute("aria-checked") !== "true") toggle.click();
+    await settleTicks();
+    const clearsOnInitialOpen = window.__INBOX__.calls
+      .filter((call) => call.name === "clear_finish_mark")
+      .map((call) => call.args.pane);
+
+    // Explicit j moves from term:11 -> term:12: settles term:12 ONLY; fallback
+    // to slot 0 (term:11) after refreshInbox must not settle term:11 or term:13.
+    const selectedRow = () => view.querySelector('.inbox-row[aria-selected="true"]');
+    selectedRow().dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true, cancelable: true }));
+    await settleTicks();
+    const afterJ = {
+      clears: window.__INBOX__.calls.filter((call) => call.name === "clear_finish_mark").map((call) => call.args.pane),
+      remaining: [...view.querySelectorAll(".inbox-row")].map((row) => row.dataset.id),
+    };
+
+    // Direct click on term:11 settles term:11 ONLY; fallback to term:13 does not settle term:13.
+    view.querySelector('.inbox-row[data-id="pane:term:11@1"]').click();
+    await settleTicks();
+    const afterClick = {
+      clears: window.__INBOX__.calls.filter((call) => call.name === "clear_finish_mark").map((call) => call.args.pane),
+      remaining: [...view.querySelectorAll(".inbox-row")].map((row) => row.dataset.id),
+    };
+    window.__INBOX__.removeOnSettle = false;
+    return { clearsOnInitialOpen, afterJ, afterClick };
+  });
+  ok("Auto-read settles j/k and clicked rows without cascading onto initial or fallback rows",
+    cascade.clearsOnInitialOpen.length === 0
+      && JSON.stringify(cascade.afterJ.clears) === JSON.stringify(["term:12"])
+      && JSON.stringify(cascade.afterJ.remaining) === JSON.stringify(["pane:term:11@1", "pane:term:13@1"])
+      && JSON.stringify(cascade.afterClick.clears) === JSON.stringify(["term:12", "term:11"])
+      && JSON.stringify(cascade.afterClick.remaining) === JSON.stringify(["pane:term:13@1"]),
+    JSON.stringify(cascade));
+
+  // (가) Mark all read settles the visible snapshot once and does not cascade
+  // onto rows that become visible after refreshInbox removes the settled rows.
+  await page.reload();
+  await page.waitForFunction(() => typeof BOUND !== "undefined" && BOUND.size > 0);
+  const readAllFixture = readFixture("once");
+  await setSnapshot(readAllFixture);
+  const readAllOnce = await page.evaluate(async () => {
+    const settleTicks = async () => {
+      for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+    };
+    window.__INBOX__.removeOnSettle = true;
+    window.__INBOX__.calls.length = 0;
+    document.getElementById("nav-inbox").click();
+    const view = document.querySelector(".inbox-view:not([hidden])");
+    view.querySelector('.inbox-tab[data-inbox-tab="notice"]').click();
+    const toggle = view.querySelector(".inbox-auto-read-switch");
+    if (toggle.getAttribute("aria-checked") !== "true") toggle.click();
+    // Inject a newly arrived finished pane after the first clear so refreshInbox
+    // reveals a row that was NOT visible when Mark all read was clicked.
+    let injected = false;
+    window.__INBOX__.onClearFinish = () => {
+      if (injected) return;
+      injected = true;
+      window.__INBOX__.snapshot.items.unshift({
+        id: "pane:term:22@1",
+        tab: "notice",
+        what: "pane_finished",
+        run: null,
+        project: "acme-web",
+        at_ms: Date.now() - 60_000,
+        seat: false,
+        pane: { pane: "term:22", agent: "zo", worktree: "/Users/dev/acme-web", waiting: "done", since_ms: Date.now() - 60_000 },
+      });
+      window.__INBOX__.snapshot.counts.all += 1;
+      window.__INBOX__.snapshot.counts.notice += 1;
+    };
+    view.querySelector(".inbox-read-all").click();
+    await settleTicks();
+    window.__INBOX__.onClearFinish = null;
+    window.__INBOX__.removeOnSettle = false;
+    const acks = window.__INBOX__.calls.filter((call) => call.name === "desk_ack").map((call) => call.args.delivery);
+    const clears = window.__INBOX__.calls.filter((call) => call.name === "clear_finish_mark").map((call) => call.args.pane);
+    const remaining = [...view.querySelectorAll(".inbox-row")].map((row) => row.dataset.id);
+    return { acks, clears, remaining };
+  });
+  ok("Mark all read settles only rows visible at click time and never cascades to newly visible rows",
+    JSON.stringify(readAllOnce.acks) === JSON.stringify(["d-n-once"])
+      && JSON.stringify(readAllOnce.clears) === JSON.stringify(["term:9"])
+      && readAllOnce.remaining.includes("pane:term:22@1"),
+    JSON.stringify(readAllOnce));
+
+  // (나) Repro A: opening a row that is already marked locally read (e.g. after
+  // Mark all read whose finish-mark clear failed) still sends clear_finish_mark.
+  await page.evaluate(() => {
+    localStorage.removeItem("zerocode.inbox.autoRead");
+    localStorage.removeItem("zerocode.inbox.read");
+  });
+  await page.reload();
+  await page.waitForFunction(() => typeof BOUND !== "undefined" && BOUND.size > 0);
+  await setSnapshot({
+    items: [makeFinished(31, 0)],
+    counts: { all: 1, question: 0, handoff: 0, blocked: 0, notice: 1, waiting: 0 },
+  });
+  const reproA = await page.evaluate(async () => {
+    const settleTicks = async () => {
+      for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+    };
+    window.__INBOX__.removeOnSettle = true;
+    window.__INBOX__.calls.length = 0;
+    window.__INBOX__.fail.add("clear_finish_mark:term:31");
+    document.getElementById("nav-inbox").click();
+    const view = document.querySelector(".inbox-view:not([hidden])");
+    view.querySelector('.inbox-tab[data-inbox-tab="notice"]').click();
+    view.querySelector(".inbox-read-all").click();
+    await settleTicks();
+    const rowAfterReadAll = view.querySelector('.inbox-row[data-id="pane:term:31@1"]');
+    const unreadAfterReadAll = rowAfterReadAll?.dataset.unread ?? null;
+    rowAfterReadAll.click();
+    await settleTicks();
+    window.__INBOX__.removeOnSettle = false;
+    const clears = window.__INBOX__.calls.filter((call) => call.name === "clear_finish_mark").map((call) => call.args.pane);
+    const remaining = [...view.querySelectorAll(".inbox-row")].map((row) => row.dataset.id);
+    return { unreadAfterReadAll, clears, remaining };
+  });
+  ok("Repro A: opening an already-read finished pane after Mark all read still sends clear_finish_mark",
+    reproA.unreadAfterReadAll === "false"
+      && JSON.stringify(reproA.clears) === JSON.stringify(["term:31", "term:31"])
+      && reproA.remaining.length === 0,
+    JSON.stringify(reproA));
   await page.close();
 }

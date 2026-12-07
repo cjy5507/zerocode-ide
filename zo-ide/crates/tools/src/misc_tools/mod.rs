@@ -123,7 +123,7 @@ pub use agent_tools::{
     agent_message_source_id,
     agent_store_dir, agent_worker_is_live, mark_session_process, registry_locator_for,
     store_root_for, AgentRegistry, RegistryRecord, background_completion_matches_session,
-    background_agent_ids_snapshot, clear_background_agent, is_background_agent,
+    background_agent_count, background_agent_ids_snapshot, clear_background_agent, is_background_agent,
     mark_background_agent, runs_on_the_helper_model,
     reconcile_dead_agent_worker,
     background_task_completion, notify_background_task_completion,

@@ -31,6 +31,7 @@ pub const KEY_HISTORY: &str = "↑ / ↓";
 pub const KEY_SCROLL: &str = "pgup / pgdn";
 pub const KEY_TRANSCRIPT_ENDS: &str = "home / end";
 
+const OPTION_A: char = 'å';
 const OPTION_COMMA: char = '≤';
 const OPTION_PERIOD: char = '≥';
 const OPTION_T: char = '†';
@@ -144,8 +145,8 @@ use KeyCode::Char;
 
 pub const BINDINGS: &[BindingSpec] = &[
     BindingSpec::new(PasteImage, KEY_PASTE_IMAGE, strings::SHORTCUT_PASTE_IMAGE, Compose, &[Chord::new(Char('v'), CTRL).allow(ANY).ignore_ascii_case()]),
-    BindingSpec::new(StashDraft, KEY_STASH, strings::SHORTCUT_STASH, Compose, &[Chord::new(Char('s'), CTRL)]),
-    BindingSpec::new(CopyLastAnswer, KEY_COPY, strings::SHORTCUT_COPY, Compose, &[Chord::new(Char('y'), CTRL)]),
+    BindingSpec::new(StashDraft, KEY_STASH, strings::SHORTCUT_STASH, Compose, &[Chord::new(Char('s'), CTRL).ignore_ascii_case()]),
+    BindingSpec::new(CopyLastAnswer, KEY_COPY, strings::SHORTCUT_COPY, Compose, &[Chord::new(Char('y'), CTRL).ignore_ascii_case()]),
     BindingSpec::new(ShowShortcuts, KEY_SHORTCUTS, strings::SHORTCUT_SHOW, Compose, &[Chord::new(Char('?'), NONE).allow(SHIFT).empty_only()]),
     BindingSpec {
         idle: false,
@@ -155,12 +156,15 @@ pub const BINDINGS: &[BindingSpec] = &[
         Chord::new(KeyCode::BackTab, NONE).allow(ANY),
         Chord::new(KeyCode::Tab, SHIFT).allow(ANY),
     ]),
-    BindingSpec::new(OpenAgents, KEY_AGENTS, strings::SHORTCUT_AGENTS, Session, &[Chord::new(Char('a'), ALT).allow(ANY.difference(CTRL)).ignore_ascii_case()]),
+    BindingSpec::new(OpenAgents, KEY_AGENTS, strings::SHORTCUT_AGENTS, Session, &[
+        Chord::new(Char('a'), ALT).allow(ANY.difference(CTRL)).ignore_ascii_case(),
+        Chord::new(Char(OPTION_A), NONE).empty_only(),
+    ]),
     BindingSpec::new(OpenAgentsFromEmptyPrompt, KEY_LEFT, strings::SHORTCUT_AGENTS_EMPTY, Session, &[Chord::new(KeyCode::Left, NONE).empty_only()]),
     BindingSpec::new(EditLastQueued, KEY_EDIT_QUEUED, strings::SHORTCUT_EDIT_QUEUED, Session, &[Chord::new(KeyCode::Up, ALT).allow(ANY)]),
     BindingSpec::new(OpenWarnings, KEY_WARNINGS, strings::SHORTCUT_WARNINGS, Session, &[Chord::new(KeyCode::F(WARNINGS_FUNCTION_KEY), NONE).allow(ANY)]),
-    BindingSpec::new(InterruptOrQuit, KEY_INTERRUPT, strings::SHORTCUT_QUIT, Session, &[Chord::new(Char('c'), CTRL).allow(ANY)]),
-    BindingSpec::new(RedrawScreen, KEY_REDRAW, strings::SHORTCUT_REDRAW, Session, &[Chord::new(Char('l'), CTRL)]),
+    BindingSpec::new(InterruptOrQuit, KEY_INTERRUPT, strings::SHORTCUT_QUIT, Session, &[Chord::new(Char('c'), CTRL).allow(ANY).ignore_ascii_case()]),
+    BindingSpec::new(RedrawScreen, KEY_REDRAW, strings::SHORTCUT_REDRAW, Session, &[Chord::new(Char('l'), CTRL).ignore_ascii_case()]),
     BindingSpec::new(StepEffortDown, KEY_EFFORT_DOWN, strings::SHORTCUT_EFFORT_DOWN, Session, &[
         Chord::new(Char(','), ALT), Chord::new(Char(OPTION_COMMA), NONE).empty_only(),
     ]),
@@ -171,7 +175,7 @@ pub const BINDINGS: &[BindingSpec] = &[
         Chord::new(Char('t'), ALT).ignore_ascii_case(), Chord::new(Char(OPTION_T), NONE).empty_only(),
     ]),
     BindingSpec::new(OpenTranscript, KEY_TRANSCRIPT, strings::SHORTCUT_TRANSCRIPT, Transcript, &[Chord::new(Char('t'), CTRL).allow(ANY.difference(ALT)).ignore_ascii_case()]),
-    BindingSpec::new(ToggleView, KEY_VIEW, strings::SHORTCUT_VIEW, Transcript, &[Chord::new(Char('o'), CTRL).allow(ANY)]),
+    BindingSpec::new(ToggleView, KEY_VIEW, strings::SHORTCUT_VIEW, Transcript, &[Chord::new(Char('o'), CTRL).allow(ANY).ignore_ascii_case()]),
 ];
 
 #[must_use]
@@ -229,13 +233,22 @@ mod tests {
                     assert_eq!(match_shortcut(&key, running, empty), Some(action));
                 }
             }
-            for (code, action) in [('≤', StepEffortDown), ('≥', StepEffortUp), ('†', CycleThinking)] {
+            for (code, action) in [
+                ('å', OpenAgents),
+                ('≤', StepEffortDown),
+                ('≥', StepEffortUp),
+                ('†', CycleThinking),
+            ] {
                 let key = KeyEvent::new(Char(code), NONE);
                 assert_eq!(match_shortcut(&key, running, true), Some(action));
                 assert_eq!(match_shortcut(&key, running, false), None);
                 let key = KeyEvent::new(Char(code), CTRL);
                 assert_eq!(match_shortcut(&key, running, true), None);
             }
+            assert_eq!(match_shortcut(&KeyEvent::new(Char('O'), CTRL), running, false), Some(ToggleView));
+            assert_eq!(match_shortcut(&KeyEvent::new(Char('S'), CTRL), running, false), Some(StashDraft));
+            assert_eq!(match_shortcut(&KeyEvent::new(Char('Y'), CTRL), running, false), Some(CopyLastAnswer));
+            assert_eq!(match_shortcut(&KeyEvent::new(Char('L'), CTRL), running, false), Some(RedrawScreen));
             assert_eq!(match_shortcut(&KeyEvent::new(Char('t'), ALT | CTRL), running, true), None);
             assert_eq!(match_shortcut(&KeyEvent::new(KeyCode::Tab, SHIFT), running, true), Some(CyclePermissions));
             assert_eq!(match_shortcut(&KeyEvent::new(KeyCode::Tab, NONE), running, true), running.then_some(QueueMessage));

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use super::ansi::{Color, Line, Role, Span, Style};
 use super::composer::Composer;
-use super::effort_effect::EffortTier;
+use super::composer::EffortTier;
 use super::ground::Ground;
 use super::palette;
 use super::shimmer::{activity_marker, fmt_elapsed_compact, shimmer_spans};
@@ -2002,6 +2002,24 @@ pub fn footer_location(cwd: &str, worktree_context: Option<&str>) -> String {
     }
 }
 
+/// Kind of live background entry rendered below the footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveTaskKind {
+    Agent,
+    Shell,
+}
+
+/// One live background agent or shell rendered in the footer's task list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTaskRow {
+    pub kind: LiveTaskKind,
+    pub label: String,
+    pub detail: String,
+    pub elapsed: Duration,
+    pub tool_calls: Option<u64>,
+    pub quiet: bool,
+}
+
 /// 뷰포트 한 프레임의 재료.
 pub struct Frame<'a> {
     pub composer: &'a Composer,
@@ -2078,6 +2096,7 @@ pub struct Frame<'a> {
     pub cwd: &'a str,
     pub context_left: Option<u8>,
     pub context_used_tokens: Option<u64>,
+    pub live_tasks: &'a [LiveTaskRow],
     pub plan_mode: bool,
     pub goal_status: Option<crate::goal::GoalFooterStatus>,
     pub loop_status: Option<&'a str>,
@@ -2299,10 +2318,11 @@ fn build_bottom_pane(frame: &Frame<'_>, focus: Color) -> (Vec<Line>, Option<(u16
     // 컴포저 아래의 줄들을 먼저 짓는다 — 컴포저는 화면이 줄 수 있는 높이에서 자기 위아래의
     // 줄들을 뺀 만큼만 쓰고, 초안이 그보다 길면 상자 안에서 스크롤한다. painter 가 화면 밑을
     // 자르게 두면 긴 초안의 끝, 곧 캐럿이 그려지지 않는다(t-17194).
-    let under = rows_under_the_composer(frame, focus);
+    let core_above = rows.len() + composer_offset;
+    let under = rows_under_the_composer(frame, focus, core_above);
     let room = frame
         .max_height
-        .saturating_sub(rows.len() + composer_offset + under.len());
+        .saturating_sub(core_above + under.len());
     let (lines, (col, row)) = frame.composer.render_with_effort(
         frame.width,
         PLACEHOLDER,
@@ -2343,6 +2363,160 @@ fn build_bottom_pane(frame: &Frame<'_>, focus: Color) -> (Vec<Line>, Option<(u16
     (head, Some((col, composer_row + row)), work_rows)
 }
 
+/// Fit `text` into an exact `target_cols` display-column slot (handles wide CJK
+/// glyphs accurately instead of padding by scalar count).
+fn fit_display_column(clean: &str, target_cols: usize) -> String {
+    let mut out = String::with_capacity(target_cols + 4);
+    let mut cols = 0usize;
+    for ch in clean.chars() {
+        let w = super::ansi::char_width(ch);
+        if cols + w > target_cols {
+            break;
+        }
+        out.push(ch);
+        cols += w;
+    }
+    while cols < target_cols {
+        out.push(' ');
+        cols += 1;
+    }
+    out
+}
+
+fn footer_live_task_row(
+    task: &LiveTaskRow,
+    clean_label: &str,
+    label_cols: usize,
+    width: usize,
+) -> Line {
+    let (glyph, glyph_style) = match task.kind {
+        LiveTaskKind::Agent => ("○ ", Style::new().fg(Color::CYAN)),
+        LiveTaskKind::Shell => ("$ ", Style::new().fg(palette::NOTICE_WARN)),
+    };
+    let elapsed = core_types::helper_run::elapsed_compact(task.elapsed.as_secs());
+    let right_text = match (task.kind, task.tool_calls, task.quiet) {
+        (LiveTaskKind::Agent, _, true) => format!("{elapsed} · quiet"),
+        (LiveTaskKind::Agent, Some(calls), false) if calls > 0 => {
+            let noun = if calls == 1 { "tool" } else { "tools" };
+            format!("{elapsed} · {calls} {noun}")
+        }
+        (LiveTaskKind::Agent, _, false) => elapsed,
+        (LiveTaskKind::Shell, _, _) => format!("{elapsed} · running"),
+    };
+    let right_style = if task.quiet {
+        Style::new().fg(palette::NOTICE_WARN)
+    } else {
+        Style::new().dim()
+    };
+    let label_col = fit_display_column(clean_label, label_cols);
+    let prefix_w = 2 + super::ansi::str_width(glyph) + label_cols + 1;
+    let right_w = super::ansi::str_width(&right_text);
+    let detail_budget = width.saturating_sub(prefix_w + right_w + 2);
+    let detail_clean = crate::util::ansi::sanitize_inline(&task.detail);
+    let detail = Line::from_text(&detail_clean).truncated(detail_budget);
+    let detail_w = detail.width();
+
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::new(glyph, glyph_style),
+        Span::new(format!("{label_col} "), Style::new().dim()),
+    ];
+    spans.extend(detail.spans);
+    let used_w = prefix_w + detail_w;
+    if width > used_w + right_w {
+        spans.push(Span::raw(" ".repeat(width - used_w - right_w)));
+        spans.push(Span::new(right_text, right_style));
+    }
+    Line::new(spans).truncated(width)
+}
+
+/// Live roster of running subagents and background shells under `● main`,
+/// placed right below the footer so background work is visibly active.
+///
+/// Height and column widths are derived dynamically from the remaining viewport
+/// height (`row_budget`) and the actual task labels/terminal width so the
+/// composer and active stream keep full quality at every pane size.
+fn footer_live_roster(frame: &Frame<'_>, row_budget: usize) -> Vec<Line> {
+    // Need at least 3 rows for: blank separator + `● main` header + 1 task row.
+    if frame.live_tasks.is_empty() || row_budget < 3 {
+        return Vec::new();
+    }
+    let width = frame.width;
+    let task_slots = row_budget.saturating_sub(2);
+    let needs_overflow = frame.live_tasks.len() > task_slots;
+    let shown = if needs_overflow {
+        task_slots.saturating_sub(1)
+    } else {
+        frame.live_tasks.len()
+    };
+    if shown == 0 {
+        return Vec::new();
+    }
+
+    // Derive the label column dynamically from visible labels, capped to a
+    // quarter of the pane width so detail + elapsed stay readable.
+    let label_cap = (width / 4).max(1);
+    let clean_labels: Vec<String> = frame.live_tasks[..shown]
+        .iter()
+        .map(|task| match task.kind {
+            LiveTaskKind::Agent => crate::util::ansi::sanitize_inline(&task.label),
+            LiveTaskKind::Shell => "shell".to_string(),
+        })
+        .collect();
+    let label_cols = clean_labels
+        .iter()
+        .map(|label| super::ansi::str_width(label))
+        .max()
+        .unwrap_or(0)
+        .min(label_cap);
+
+    // Yield automatically when the terminal is too narrow to show a task row
+    // cleanly alongside its indent, glyph, label, and elapsed text.
+    let min_row_width = 2 + 2 + label_cols + 1 + 8;
+    if width < min_row_width {
+        return Vec::new();
+    }
+
+    let mut rows = Vec::with_capacity(shown + 3);
+    rows.push(Line::empty());
+
+    // Header row: `  ● main` with live turn state on the right when it fits.
+    let main_right = frame.status.map_or_else(
+        || "idle · waiting on background".to_string(),
+        |s| format!("working {}", core_types::helper_run::elapsed_compact(s.elapsed.as_secs())),
+    );
+    let main_left = vec![
+        Span::raw("  "),
+        Span::new("● ", Style::new().fg(Color::GREEN)),
+        Span::bold("main"),
+    ];
+    let left_w: usize = main_left.iter().map(Span::width).sum();
+    let right_w = super::ansi::str_width(&main_right);
+    let mut head_spans = main_left;
+    if width > left_w + right_w + 2 {
+        head_spans.push(Span::raw(" ".repeat(width - left_w - right_w)));
+        head_spans.push(Span::dim(main_right));
+    }
+    rows.push(Line::new(head_spans).truncated(width));
+
+    for (task, clean_label) in frame.live_tasks[..shown].iter().zip(clean_labels.iter()) {
+        rows.push(footer_live_task_row(task, clean_label, label_cols, width));
+    }
+
+    if needs_overflow {
+        let extra = frame.live_tasks.len() - shown;
+        rows.push(
+            Line::new(vec![
+                Span::raw("  "),
+                Span::dim(format!("… +{extra} more · {} agents", super::keymap::KEY_AGENTS)),
+            ])
+            .truncated(width),
+        );
+    }
+
+    rows
+}
+
 /// A session that may run anything says so first, in the warn tint
 /// (t-48216): nothing on screen showed Full Access before.
 fn permission_badge(permission: Option<&str>) -> Vec<Span> {
@@ -2368,7 +2542,7 @@ fn custom_footer(custom: &str, permission: Option<&str>, width: usize) -> Line {
 }
 
 /// 컴포저 아래의 줄들 — 빈 줄 하나, 그리고 팝업이나(없으면) 푸터.
-fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
+fn rows_under_the_composer(frame: &Frame<'_>, focus: Color, core_above: usize) -> Vec<Line> {
     let mut under: Vec<Line> = vec![Line::empty()];
     // 팝업은 푸터 자리에 앉는다 — 캡처의 `/model` 프레임이 그 자리에서
     // 모델·cwd 줄을 밀어냈다. 둘째 줄도 함께 밀려난다.
@@ -2377,28 +2551,31 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
     } else if let Some(popup) = frame.popup {
         under.extend(popup.lines_with_focus(frame.width, focus));
     } else {
-        // One row under the field, right under it. A hint that says what a
-        // key does right now — what Enter does to a draft while a turn runs,
-        // how the open card closes, the second ctrl+c — takes the row for as
-        // long as it applies, so the composer never moves for it; the keys of
-        // an idle prompt are on the `?` card. Warnings keep their badge on a
-        // row of their own while there are any, and so do agents running
-        // behind an idle prompt.
         under.clear();
-        let passive = matches!(
+        // Reserve minimum composer box (top border + 1 line + bottom border = 3)
+        // plus rows already above the composer and base footer rows, then allow
+        // the live roster at most a quarter of the remaining viewport height.
+        let roster_budget = |base_under: usize| -> usize {
+            let remaining = frame
+                .max_height
+                .saturating_sub(core_above + 3 + base_under);
+            remaining / 4
+        };
+        // Keep two rows beneath the composer in both idle and active turns so
+        // starting or finishing a turn never shifts the input box vertically:
+        // row one is the model/cwd footer and row two holds the mode's hints
+        // (and any warnings/background badges).
+        under.push(footer_row(frame));
+        under.push(super::footer_hints::hint_row(frame.hints, frame.width));
+        if matches!(
             frame.hints.mode,
-            super::footer_hints::HintMode::Empty | super::footer_hints::HintMode::Draft
-        );
-        if passive {
-            under.push(footer_row(frame));
-            if frame.hints.warnings > 0
-                || frame.hints.running_agents > 0
-                || frame.hints.running_shells > 0
-            {
-                under.push(super::footer_hints::hint_row(frame.hints, frame.width));
-            }
-        } else {
-            under.push(super::footer_hints::hint_row(frame.hints, frame.width));
+            super::footer_hints::HintMode::Empty
+                | super::footer_hints::HintMode::Draft
+                | super::footer_hints::HintMode::Running { .. }
+                | super::footer_hints::HintMode::Queue(_)
+        ) {
+            let budget = roster_budget(under.len());
+            under.extend(footer_live_roster(frame, budget));
         }
     }
     under
@@ -2536,7 +2713,7 @@ mod tests {
     };
     use crate::tui::ansi::{Color, Line, Style};
     use crate::tui::composer::Composer;
-    use crate::tui::effort_effect::EffortTier;
+    use crate::tui::composer::EffortTier;
 
     /// A word the model's thinking puts on the working row stands its dwell
     /// before the next takes the row: a word offered sooner waits, the last
@@ -2646,6 +2823,7 @@ mod tests {
             cwd: "/tmp/x",
             context_left: None,
             context_used_tokens: None,
+            live_tasks: &[],
             plan_mode: false,
             goal_status: None,
             loop_status: None,
@@ -2702,20 +2880,20 @@ mod tests {
         let composer = Composer::new();
         let (rows, cursor) = build(&frame(&composer, None));
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-        assert_eq!(plain.len(), 6);
+        assert_eq!(plain.len(), 7);
         assert_eq!(plain[0], "");
         assert_eq!(plain[1], "");
         assert_eq!(plain[2], format!("╭{}╮", "─".repeat(58)));
         assert_eq!(plain[3], format!("│› Ask zo to do anything{}│", " ".repeat(35)));
         assert_eq!(plain[4], format!("╰{}╯", "─".repeat(58)));
         assert_eq!(plain[5], "  claude-opus-5 high · /tmp/x");
+        assert_eq!(plain[6], "  ← for agents · ? for shortcuts");
         assert_eq!(cursor, Some((3, 3)));
     }
 
-    /// Codex 0.157.1's two-row footer (t-10232): row one is the status
-    /// line as it was, row two says what the keys do and counts warnings.
-    /// The marks look keeps one row under the field, right under it; a hint
-    /// that applies now takes that row, and warnings keep a row of their own.
+    /// Two-row footer beneath the composer stays fixed in height across idle,
+    /// warnings, running turn, and mid-turn drafting so the input box never
+    /// jumps vertically when a turn starts or finishes.
     #[test]
     fn the_marks_look_keeps_one_row_under_the_field() {
         use crate::tui::footer_hints::{EnterKey, HintMode};
@@ -2731,30 +2909,41 @@ mod tests {
         };
         let idle = plain(&frame(&composer, None));
         let last = idle.len() - 1;
-        assert_eq!(idle[last], "  claude-opus-5 high · /tmp/x");
-        assert!(idle[last - 1].starts_with('╰'), "the row stands right under the field: {idle:#?}");
+        assert_eq!(idle[last - 1], "  claude-opus-5 high · /tmp/x");
+        assert_eq!(idle[last], "  ← for agents · ? for shortcuts");
+        assert!(idle[last - 2].starts_with('╰'), "the two footer rows stand right under the field: {idle:#?}");
 
         let mut counted = frame(&composer, None);
         counted.hints.warnings = 2;
         let rows = plain(&counted);
         assert!(rows[rows.len() - 1].ends_with("⚠ 2 warnings · f2 to view"), "{rows:#?}");
-        assert_eq!(rows[rows.len() - 2], idle[last], "the model row is untouched");
+        assert_eq!(rows[rows.len() - 2], idle[last - 1], "the model row is untouched");
+        assert_eq!(rows.len(), idle.len(), "warnings badge does not move the composer");
 
         // Agents running behind an idle prompt keep their chip on that row too.
         let mut running = frame(&composer, None);
         running.hints.running_agents = 2;
         let rows = plain(&running);
         assert!(rows[rows.len() - 1].ends_with("◇ 2 running · alt+a agents"), "{rows:#?}");
-        assert_eq!(rows[rows.len() - 2], idle[last], "the model row is untouched");
+        assert_eq!(rows[rows.len() - 2], idle[last - 1], "the model row is untouched");
+        assert_eq!(rows.len(), idle.len(), "agent badge does not move the composer");
 
         let mut status = Status::working(Duration::from_secs(3));
+        let mut running_empty = frame(&composer, Some(&status));
+        running_empty.hints.mode = HintMode::Running { live_details: false };
+        let rows = plain(&running_empty);
+        assert!(rows[rows.len() - 1].contains("esc stop"), "{rows:#?}");
+        assert_eq!(rows[rows.len() - 2], idle[last - 1], "the model row stays visible while running: {rows:#?}");
+        assert!(rows[rows.len() - 3].starts_with('╰'), "{rows:#?}");
+
         let mut drafting = Composer::new();
         drafting.insert_str("draft");
         let mut queued = frame(&drafting, Some(&status));
         queued.hints.mode = HintMode::Queue(EnterKey::AddToTurn);
         let rows = plain(&queued);
         assert!(rows[rows.len() - 1].contains("to add to this turn"), "{rows:#?}");
-        assert!(rows[rows.len() - 2].starts_with('╰'), "the hint took the one row: {rows:#?}");
+        assert_eq!(rows[rows.len() - 2], idle[last - 1], "the model row stays visible while drafting mid-turn: {rows:#?}");
+        assert!(rows[rows.len() - 3].starts_with('╰'), "{rows:#?}");
 
         // The working row and what hangs under it wear the look's marks.
         assert_eq!(status.line(60).plain(), "✻ Working (3s · esc to interrupt)");
@@ -2770,6 +2959,171 @@ mod tests {
 
     /// Codex `shortcut_help_above_*.snap`: the card grows above the composer;
     /// the composer, row one and the cursor stay where they were.
+    #[test]
+    fn live_footer_roster_adapts_dynamically_without_overflow_or_control_leaks() {
+        let plain = |f: &Frame<'_>| {
+            build(f).0.into_iter().map(|line| line.plain()).collect::<Vec<_>>()
+        };
+        let composer = Composer::new();
+        let live = [
+            super::LiveTaskRow {
+                kind: super::LiveTaskKind::Agent,
+                label: "Explore".to_string(),
+                detail: "Dockerfile 도구 설치 라인 검색 중".to_string(),
+                elapsed: Duration::from_secs(309),
+                tool_calls: Some(14),
+                quiet: false,
+            },
+            super::LiveTaskRow {
+                kind: super::LiveTaskKind::Shell,
+                label: "shell".to_string(),
+                detail: "cargo test -p zo-ide".to_string(),
+                elapsed: Duration::from_secs(72),
+                tool_calls: None,
+                quiet: false,
+            },
+        ];
+
+        // Normal pane: roster shows `● main`, agent, and shell rows.
+        let mut roster_frame = frame(&composer, None);
+        roster_frame.width = 90;
+        roster_frame.hints.running_agents = 1;
+        roster_frame.hints.running_shells = 1;
+        roster_frame.live_tasks = &live;
+        let rows = plain(&roster_frame);
+        assert!(rows.iter().any(|row| row.contains("● main") && row.contains("idle · waiting on background")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("○ Explore") && row.contains("5m 09s · 14 tools")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("$ shell") && row.contains("cargo test -p zo-ide") && row.contains("1m 12s · running")), "{rows:#?}");
+
+        // Short pane yields roster so composer & active stream keep space.
+        let mut short_pane = frame(&composer, None);
+        short_pane.max_height = 10;
+        short_pane.live_tasks = &live;
+        let short_rows = plain(&short_pane);
+        assert!(!short_rows.iter().any(|row| row.contains("● main")), "short pane yields roster: {short_rows:#?}");
+
+        // Narrow pane yields automatically once columns cannot hold a clean row.
+        let mut narrow_pane = frame(&composer, None);
+        narrow_pane.width = 16;
+        narrow_pane.live_tasks = &live;
+        let narrow_rows = plain(&narrow_pane);
+        assert!(!narrow_rows.iter().any(|row| row.contains("● main")), "narrow pane yields roster: {narrow_rows:#?}");
+
+        // Multiline/control bytes and wide CJK labels stay single-line and bounded.
+        let messy = [super::LiveTaskRow {
+            kind: super::LiveTaskKind::Agent,
+            label: "탐색에이전트\n길어짐".to_string(),
+            detail: "line1\r\n\tline2\x1b[31mboom".to_string(),
+            elapsed: Duration::from_secs(5),
+            tool_calls: Some(1),
+            quiet: false,
+        }];
+        let mut messy_pane = frame(&composer, None);
+        messy_pane.width = 60;
+        messy_pane.live_tasks = &messy;
+        let (built, _) = build(&messy_pane);
+        for row in &built {
+            let text = row.plain();
+            assert!(!text.contains(['\n', '\r', '\t', '\x1b']), "control byte leaked into row: {text:?}");
+            assert!(!text.contains("[31m"), "CSI residue leaked into row: {text:?}");
+            assert!(row.width() <= messy_pane.width, "row overflowed width {}: {}", messy_pane.width, row.width());
+        }
+        assert!(
+            built.iter().any(|row| row.plain().contains("line2boom")),
+            "CSI sequence should be stripped leaving clean text: {:#?}",
+            built.iter().map(Line::plain).collect::<Vec<_>>()
+        );
+        assert_eq!(crate::util::ansi::sanitize_inline("\x1b[31mboom"), "boom");
+    }
+
+    #[test]
+    fn idle_and_running_footer_screen_capture_keeps_composer_row_fixed() {
+        use super::{LiveTaskKind, LiveTaskRow};
+        use crate::tui::footer_hints::HintMode;
+
+        let render_plain = |f: &Frame<'_>| build(f).0.iter().map(Line::plain).collect::<Vec<_>>();
+        let empty = Composer::new();
+        let mut draft = Composer::new();
+        draft.insert_str("review items 5 and 10");
+
+        let mut s1 = frame(&empty, None);
+        s1.width = 80;
+        let r1 = render_plain(&s1);
+
+        let mut s2 = frame(&draft, None);
+        s2.width = 80;
+        s2.hints.mode = HintMode::Draft;
+        let r2 = render_plain(&s2);
+
+        let status = Status::working(Duration::from_secs(7));
+        let mut s3 = frame(&empty, Some(&status));
+        s3.width = 80;
+        s3.hints.mode = HintMode::Running { live_details: false };
+        let r3 = render_plain(&s3);
+
+        let live = vec![
+            LiveTaskRow {
+                kind: LiveTaskKind::Agent,
+                label: "Explore".into(),
+                detail: "scanning retry key targets".into(),
+                elapsed: Duration::from_secs(309),
+                tool_calls: Some(14),
+                quiet: false,
+            },
+            LiveTaskRow {
+                kind: LiveTaskKind::Agent,
+                label: "Reviewer".into(),
+                detail: "checking footer layout".into(),
+                elapsed: Duration::from_secs(92),
+                tool_calls: Some(4),
+                quiet: true,
+            },
+            LiveTaskRow {
+                kind: LiveTaskKind::Shell,
+                label: "shell".into(),
+                detail: "cargo test -p zo-ide --lib tui::".into(),
+                elapsed: Duration::from_secs(72),
+                tool_calls: None,
+                quiet: false,
+            },
+        ];
+        let mut s4 = frame(&empty, Some(&status));
+        s4.width = 80;
+        s4.max_height = 36;
+        s4.hints.mode = HintMode::Running { live_details: false };
+        s4.hints.running_agents = 2;
+        s4.hints.running_shells = 1;
+        s4.live_tasks = &live;
+        let r4 = render_plain(&s4);
+
+        let mut s5 = s4;
+        s5.max_height = 14;
+        let r5 = render_plain(&s5);
+
+        for (name, rows) in [("idle", &r1), ("draft", &r2), ("turn", &r3), ("short", &r5)] {
+            let border = rows.iter().rposition(|r| r.starts_with('╰')).expect(name);
+            assert_eq!(rows[border..].len(), 3, "{name}: border + 2 footer rows: {rows:#?}");
+            assert_eq!(rows[border + 1], "  claude-opus-5 high · /tmp/x", "{name}");
+        }
+        assert!(r4.iter().any(|r| r.contains("● main")) && r4.iter().any(|r| r.contains("○ Explore")));
+        assert!(!r5.iter().any(|r| r.contains("● main")), "short pane hides roster: {r5:#?}");
+
+        if let Ok(path) = std::env::var("ZO_DUMP_SCENES") {
+            let out = [
+                ("SCENE 1: IDLE", &r1[2..]),
+                ("SCENE 2: DRAFT", &r2[2..]),
+                ("SCENE 3: TURN", &r3[1..]),
+                ("SCENE 4: TURN + ROSTER", &r4[1..]),
+                ("SCENE 5: SHORT PANE (ROSTER HIDDEN)", &r5[1..]),
+            ]
+            .into_iter()
+            .map(|(title, slice)| format!("=== {title} ===\n{}", slice.join("\n")))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+            let _ = std::fs::write(path, out);
+        }
+    }
+
     #[test]
     fn the_card_grows_above_the_composer_and_row_two_says_how_to_close_it() {
         use crate::tui::footer_hints::HintMode;
@@ -2823,7 +3177,7 @@ mod tests {
         let status = Status::working(Duration::from_secs(3));
         let (rows, cursor) = build(&frame(&composer, Some(&status)));
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-        assert_eq!(plain.len(), 8);
+        assert_eq!(plain.len(), 9);
         assert_eq!(plain[1], format!("{working} Working (3s {dot} esc to interrupt)"));
         assert_eq!(plain[5], format!("│› Ask zo to do anything{}│", " ".repeat(35)));
         assert_eq!(cursor, Some((3, 5)));
@@ -3457,9 +3811,9 @@ mod tests {
         frame.cwd = long;
         let (rows, _) = build(&frame);
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-        assert!(rows[rows.len() - 1].width() <= 60, "{plain:#?}");
-        assert!(plain[plain.len() - 1].ends_with('…'), "{plain:#?}");
-        assert!(plain[plain.len() - 2].starts_with('╰'), "{plain:#?}");
+        assert!(rows[rows.len() - 2].width() <= 60, "{plain:#?}");
+        assert!(plain[plain.len() - 2].ends_with('…'), "{plain:#?}");
+        assert!(plain[plain.len() - 3].starts_with('╰'), "{plain:#?}");
     }
 
     #[test]
@@ -3523,9 +3877,11 @@ mod tests {
         let mut frame = frame(&composer, None);
         frame.hints.mode = crate::tui::footer_hints::HintMode::Draft;
         let (rows, _) = build(&frame);
-        let footer = rows.last().expect("footer").plain();
-        assert!(!footer.contains("? for shortcuts"), "footer was {footer:?}");
-        assert_eq!(footer, "  claude-opus-5 high · /tmp/x");
+        let model_row = rows[rows.len() - 2].plain();
+        let hint_row = rows.last().expect("hint row").plain();
+        assert_eq!(model_row, "  claude-opus-5 high · /tmp/x");
+        assert!(!hint_row.contains("? for shortcuts"), "hint row was {hint_row:?}");
+        assert!(hint_row.is_empty(), "draft reserves blank second row: {hint_row:?}");
     }
 
     #[test]
@@ -3810,23 +4166,24 @@ mod tests {
         let (rows, cursor) = build(&frame);
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
         assert_eq!(plain.len(), 23, "{plain:#?}");
-        // The bottom pane is the working viewport's 10 rows, the cell above
-        // it gets 23 - 10 - 1 = 12 rows: 11 of its own and the count of the rest.
+        // The bottom pane holds 9 rows (including the two fixed footer rows),
+        // leaving 23 - 9 - 1 = 13 rows for the clipped cell (12 + count).
         assert_eq!(plain[1], "diff line 1");
-        assert_eq!(plain[13], "diff line 13");
-        assert_eq!(plain[14], "… 97 more lines");
-        assert_eq!(plain[15], "");
-        assert_eq!(plain[16], format!("{working} Working (3s {dot} esc to interrupt)"));
-        assert_eq!(plain[20], format!("│› Ask zo to do anything{}│", " ".repeat(35)));
-        assert_eq!(plain[22], "  claude-opus-5 high · /tmp/x");
-        assert_eq!(cursor, Some((3, 20)));
+        assert_eq!(plain[12], "diff line 12");
+        assert_eq!(plain[13], "… 98 more lines");
+        assert_eq!(plain[14], "");
+        assert_eq!(plain[15], format!("{working} Working (3s {dot} esc to interrupt)"));
+        assert_eq!(plain[19], format!("│› Ask zo to do anything{}│", " ".repeat(35)));
+        assert_eq!(plain[21], "  claude-opus-5 high · /tmp/x");
+        assert_eq!(plain[22], "  ← for agents · ? for shortcuts");
+        assert_eq!(cursor, Some((3, 19)));
 
         // A cell that fits is drawn whole, as before.
         let short: Vec<Line> = cell[..5].to_vec();
         frame.active = Some(&short);
         let (rows, cursor) = build(&frame);
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
-        assert_eq!(plain.len(), 14, "{plain:#?}");
+        assert_eq!(plain.len(), 15, "{plain:#?}");
         assert_eq!(plain[5], "diff line 5");
         assert_eq!(plain[7], format!("{working} Working (3s {dot} esc to interrupt)"));
         assert_eq!(cursor, Some((3, 11)));
@@ -4017,7 +4374,7 @@ mod card_tests {
 #[cfg(test)]
 mod footer_mark_tests {
     use super::footer;
-    use crate::tui::effort_effect::EffortTier;
+    use crate::tui::composer::EffortTier;
     use crate::tui::palette;
 
     #[test]

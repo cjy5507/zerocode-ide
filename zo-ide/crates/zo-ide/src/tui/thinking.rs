@@ -12,16 +12,13 @@
 //!
 //! The body is codex's too — a dim italic cell — but Anthropic's thinking is
 //! raw reasoning, pages of it, so the committed cell is a title row and a
-//! preview: in a bare terminal the first [`THINKING_PREVIEW_ROWS`] rows and
-//! `… +N lines`, in a `ZeroCode` pane the whole body folded under the title
-//! ([`super::folds`], the same markers a tool cell commits with).
+//! preview of the first [`THINKING_PREVIEW_ROWS`] rows plus `… +N lines`.
 
 use std::time::Duration;
 
 use unicode_width::UnicodeWidthStr;
 
 use super::ansi::{Line, Span, Style};
-use super::folds::{self, FoldIds, FoldMode};
 use super::{palette, strings};
 
 /// Whether the TUI shows thinking bodies when neither `--show-thinking` nor
@@ -396,7 +393,7 @@ pub fn bound_scan(buffer: &mut String, keep: usize) {
 /// between cells, kept outside the fold like a tool cell's) and the rendered
 /// rows, the first carrying the `• ` marker the title takes over.
 #[must_use]
-pub fn cell(body: Vec<Line>, mode: FoldMode, ids: &mut FoldIds) -> Vec<Line> {
+pub fn cell(body: Vec<Line>) -> Vec<Line> {
     let mut rows = body.into_iter().peekable();
     let mut out = Vec::new();
     if rows.peek().is_some_and(|row| row.spans.is_empty()) {
@@ -415,16 +412,8 @@ pub fn cell(body: Vec<Line>, mode: FoldMode, ids: &mut FoldIds) -> Vec<Line> {
         Span::new(strings::THINKING, Style::new().dim().italic().bold()),
     ]);
     let mut cell = vec![title];
-    if mode.markers_enabled() {
-        // The pane folds the body: keep every row, teaser the count.
-        let folded = rows.len();
-        cell.push(teaser(folded));
-        cell.append(&mut rows);
-        out.extend(folds::wrap_cell_with_teaser(cell, 1, ids));
-    } else {
-        cell.extend(super::tools::limit_from_start(&rows, THINKING_PREVIEW_ROWS).into_iter().map(indent_marker));
-        out.extend(cell);
-    }
+    cell.extend(super::tools::limit_from_start(&rows, THINKING_PREVIEW_ROWS).into_iter().map(indent_marker));
+    out.extend(cell);
     out
 }
 
@@ -460,12 +449,6 @@ pub fn one_line(
     vec![Line::empty(), Line::new(spans).truncated(width)]
 }
 
-/// `  … +N lines` under the title while the fold is closed — the tool
-/// cell's teaser grammar, under an answer cell's indent.
-fn teaser(folded_rows: usize) -> Line {
-    Line::new(vec![Span::raw("  "), Span::dim(format!("… +{folded_rows} lines"))])
-}
-
 /// The bare-terminal elision row comes back flush left; give it the cell's
 /// continuation indent.
 fn indent_marker(row: Line) -> Line {
@@ -487,7 +470,6 @@ mod tests {
         live_line_without_headings, same_sentence, HeldRow, LIVE_HEADING_MAX_COLUMNS, ROW_DWELL,
     };
     use crate::tui::ansi::Line;
-    use crate::tui::folds::{FoldIds, FoldMode};
 
     /// codex takes the shimmer word from the first bold heading of the model's
     /// reasoning (`chatwidget.rs::extract_first_bold`). Two refusals matter
@@ -623,12 +605,11 @@ mod tests {
         out
     }
 
-    /// A bare terminal gets the title, the preview rows and the elision
+    /// A terminal gets the title, the preview rows and the elision
     /// count; the blank gap stays above the cell.
     #[test]
     fn a_bare_terminal_previews_the_thinking_under_a_title() {
-        let mut ids = FoldIds::default();
-        let rows: Vec<String> = cell(body(8), FoldMode::Bare, &mut ids).iter().map(Line::plain).collect();
+        let rows: Vec<String> = cell(body(8)).iter().map(Line::plain).collect();
         assert_eq!(
             rows,
             vec![
@@ -642,29 +623,12 @@ mod tests {
                 "  … +3 lines".to_string(),
             ]
         );
-        assert_eq!(ids.mint(), 0, "no fold id is spent without markers");
-    }
-
-    /// Under a pane the whole body is kept and folded, the teaser counting it.
-    #[test]
-    fn a_pane_folds_the_whole_body_under_the_title() {
-        let mut ids = FoldIds::default();
-        let lines = cell(body(8), FoldMode::Markers, &mut ids);
-        let plain: Vec<String> = lines.iter().map(Line::plain).collect();
-        assert_eq!(plain.len(), 1 + 1 + 1 + 8);
-        assert_eq!(plain[1], format!("{}Thinking", super::super::style::glyphs().thinking));
-        assert_eq!(plain[2], "  … +8 lines");
-        assert_eq!(plain[10], "  row 7");
-        assert!(lines[1].lead.as_deref().is_some_and(|lead| lead.contains(&format!("begin;0;collapsed,teaser=1;{}Thinking", super::super::style::glyphs().thinking))));
-        assert!(lines[10].trail.as_deref().is_some_and(|trail| trail.contains("end;0")));
-        assert_eq!(lines[0].lead, None, "the gap row stays outside the fold");
     }
 
     #[test]
     fn an_empty_body_makes_no_cell() {
-        let mut ids = FoldIds::default();
-        assert!(cell(vec![Line::empty()], FoldMode::Bare, &mut ids).is_empty());
-        assert!(cell(Vec::new(), FoldMode::Markers, &mut ids).is_empty());
+        assert!(cell(vec![Line::empty()]).is_empty());
+        assert!(cell(Vec::new()).is_empty());
     }
 
     /// The sentence a block is writing, from its first word: all of it while

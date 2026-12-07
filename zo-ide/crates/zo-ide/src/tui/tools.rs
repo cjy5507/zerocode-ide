@@ -49,7 +49,6 @@ use runtime::message_stream::{
 
 use super::ansi::{Color, Line, Span, Style};
 use super::cells::{prefixed, Prefix};
-use super::folds::{self, FoldIds, FoldMode};
 use super::palette;
 use super::wrap::wrap_line;
 
@@ -630,6 +629,51 @@ impl RetryKey {
             .join("\n")
     }
 
+    /// Extract normalized core command signatures (program, target positionals
+    /// such as script names/paths, and target flags such as `-p`/`--test`) from
+    /// a possibly multi-line or wrapper-prefixed shell command.
+    ///
+    /// This lets iterative build/test retries that tweak flags, `cd`, `export`,
+    /// `bash -c`, or `wrapper ... -- <cmd>` resolve their own earlier failure
+    /// without letting an unrelated target or command clear it.
+    fn command_signatures(command: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        Self::collect_command_signatures(command, 0, &mut out);
+        out
+    }
+
+    fn collect_command_signatures(command: &str, depth: usize, out: &mut Vec<String>) {
+        if depth > 2 || out.len() >= 8 {
+            return;
+        }
+        for raw_line in command.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            for segment in split_shell_segments(trimmed) {
+                let seg = segment.trim();
+                if seg.is_empty() || seg.starts_with('#') {
+                    continue;
+                }
+                let effective = unwrap_wrapper_prefix(seg);
+                if let Some(inner) = unwrap_shell_dash_c(effective) {
+                    Self::collect_command_signatures(inner, depth + 1, out);
+                    continue;
+                }
+                let Some(sig) = normalize_command_signature(effective) else {
+                    continue;
+                };
+                if !out.contains(&sig) {
+                    out.push(sig);
+                    if out.len() >= 8 {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     #[must_use]
     pub(super) fn from_explored(item: &Explored) -> Self {
         match item {
@@ -648,10 +692,47 @@ impl RetryKey {
         }
     }
 
+    /// All retry keys this tool call represents (typically 1; a multi-step
+    /// verification shell script carries each core command it executed).
+    #[must_use]
+    pub(super) fn keys_for_tool_kind(kind: &ToolKind) -> Vec<Self> {
+        match kind {
+            ToolKind::Command { command, .. } => {
+                let sigs = Self::command_signatures(command);
+                if !sigs.is_empty() {
+                    return sigs.iter().map(|sig| Self::hash_parts(4, &[sig])).collect();
+                }
+                let norm = Self::normalize_command(command);
+                if norm.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Self::hash_parts(4, &[&norm])]
+                }
+            }
+            _ => Self::from_tool_kind(kind).into_iter().collect(),
+        }
+    }
+
+    /// Edit target path hash and bounded written text, used by `TurnTally` to
+    /// match context-adjusted retries on the same file while keeping unrelated
+    /// edits on that file distinct.
+    #[must_use]
+    pub(super) fn edit_identity(kind: &ToolKind) -> Option<(Self, Option<&str>)> {
+        let ToolKind::Edit { path, writes } = kind else {
+            return None;
+        };
+        let norm = Self::normalize_path(path);
+        (!norm.is_empty()).then(|| (Self::hash_parts(5, &[&norm]), writes.as_deref()))
+    }
+
     #[must_use]
     pub(super) fn from_tool_kind(kind: &ToolKind) -> Option<Self> {
         match kind {
             ToolKind::Command { command, .. } => {
+                let sigs = Self::command_signatures(command);
+                if let Some(first) = sigs.first() {
+                    return Some(Self::hash_parts(4, &[first]));
+                }
                 let norm = Self::normalize_command(command);
                 (!norm.is_empty()).then(|| Self::hash_parts(4, &[&norm]))
             }
@@ -668,12 +749,9 @@ impl RetryKey {
                     Some(Self(h))
                 }
             },
-            // One change to one file: a retry that corrected the old text
-            // writes the same new text (Aider's failed SEARCH/REPLACE block is
-            // named by its REPLACE lines); a change elsewhere in the file does not.
-            ToolKind::Edit { path, writes } => {
+            ToolKind::Edit { path, .. } => {
                 let norm = Self::normalize_path(path);
-                (!norm.is_empty()).then(|| Self::hash_parts(5, &[&norm, writes.as_deref().unwrap_or_default()]))
+                (!norm.is_empty()).then(|| Self::hash_parts(5, &[&norm]))
             }
             ToolKind::Plan(_) => Some(Self::hash_parts(6, &[])),
             ToolKind::WebSearch { detail } => Some(Self::hash_parts(7, &[detail.trim()])),
@@ -694,7 +772,218 @@ impl RetryKey {
             ToolKind::Advisor { .. } => None,
         }
     }
+}
 
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn canonical_target_flag(flag: &str) -> Option<&'static str> {
+    match flag {
+        "-p" | "--package" => Some("-p"),
+        "--bin" => Some("--bin"),
+        "--test" => Some("--test"),
+        "--example" => Some("--example"),
+        "--bench" => Some("--bench"),
+        "--manifest-path" => Some("--manifest-path"),
+        "--filter" => Some("--filter"),
+        "-w" => Some("-w"),
+        "-m" | "--module" => Some("-m"),
+        "-f" | "--file" => Some("-f"),
+        "-C" | "--cwd" => Some("-C"),
+        "--prefix" => Some("--prefix"),
+        "--project" => Some("--project"),
+        "--script" => Some("--script"),
+        _ => None,
+    }
+}
+
+fn is_skipped_value_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-j" | "--jobs"
+            | "--color"
+            | "--format"
+            | "--message-format"
+            | "--target-dir"
+            | "-D"
+            | "-W"
+            | "-A"
+            | "-F"
+            | "--features"
+            | "--profile"
+            | "--out-dir"
+            | "--owner"
+            | "--notify"
+            | "--what"
+            | "--cap"
+            | "--retry-request"
+    )
+}
+
+fn unwrap_wrapper_prefix(seg: &str) -> &str {
+    const WRAPPERS: &[&str] = &[
+        "zo", "sudo", "env", "timeout", "nice", "nohup", "time", "script", "caffeinate", "exec",
+        "command", "docker", "podman", "kubectl", "ssh", "nix", "flox", "direnv", "mise", "asdf",
+        "volta", "uv", "poetry", "pipenv", "bundle", "npx", "pnpx", "bunx",
+    ];
+    let Some((prefix, rest)) = seg.split_once(" -- ") else {
+        return seg;
+    };
+    let rest = rest.trim();
+    if rest.is_empty() || rest.starts_with('-') {
+        return seg;
+    }
+    if unwrap_shell_dash_c(rest).is_some() {
+        return rest;
+    }
+    let head = prefix
+        .split_whitespace()
+        .find(|tok| !is_env_assignment(tok))
+        .map(|tok| tok.trim_matches(|ch| matches!(ch, '\'' | '"' | '(' | ')')))
+        .map(|tok| tok.rsplit('/').next().unwrap_or(tok));
+    if head.is_some_and(|name| WRAPPERS.contains(&name)) {
+        rest
+    } else {
+        seg
+    }
+}
+
+fn normalize_sig_arg(arg: &str) -> String {
+    let clean = arg.trim_matches(|ch| matches!(ch, '\'' | '"' | '(' | ')'));
+    if clean.contains('/') || clean.starts_with('.') {
+        RetryKey::normalize_path(clean)
+    } else {
+        clean.to_string()
+    }
+}
+
+fn normalize_command_signature(segment: &str) -> Option<String> {
+    const SHELL_BOILERPLATE: &[&str] = &[
+        "cd", "export", "set", "unset", "trap", "echo", "printf", "true", "false",
+        "mkdir", "rm", "sleep", "if", "then", "else", "elif", "fi", "for", "do",
+        "done", "while", "case", "esac", "in",
+    ];
+    let tokens: Vec<String> = shlex::Shlex::new(segment).collect();
+    let mut iter = tokens
+        .iter()
+        .skip_while(|tok| is_env_assignment(tok) || tok.as_str() == "env");
+    let prog = iter.next()?;
+    let prog_clean = prog.trim_matches(|ch| matches!(ch, '\'' | '"' | '(' | ')'));
+    let prog_name = prog_clean.rsplit('/').next().unwrap_or(prog_clean);
+    if prog_name.is_empty() || SHELL_BOILERPLATE.contains(&prog_name) {
+        return None;
+    }
+
+    let mut positionals: Vec<String> = Vec::new();
+    let mut target_flags: Vec<String> = Vec::new();
+    while let Some(tok) = iter.next() {
+        if tok == "--" {
+            continue;
+        }
+        if let Some((flag, val)) = tok.split_once('=') {
+            if let Some(canon) = canonical_target_flag(flag).or_else(|| (flag == "--workspace").then_some("-w")) {
+                let norm = normalize_sig_arg(val);
+                if !norm.is_empty() {
+                    target_flags.push(format!("{canon}={norm}"));
+                }
+            }
+            continue;
+        }
+        if let Some(canon) = canonical_target_flag(tok) {
+            if let Some(next) = iter.next() {
+                let norm = normalize_sig_arg(next);
+                if !norm.is_empty() {
+                    target_flags.push(format!("{canon}={norm}"));
+                }
+            }
+            continue;
+        }
+        if is_skipped_value_flag(tok) {
+            let _ = iter.next();
+            continue;
+        }
+        if tok.starts_with('-') || is_env_assignment(tok) {
+            continue;
+        }
+        let norm = normalize_sig_arg(tok);
+        if !norm.is_empty() {
+            positionals.push(norm);
+        }
+    }
+
+    target_flags.sort();
+    target_flags.dedup();
+    let mut parts = Vec::with_capacity(1 + positionals.len() + target_flags.len());
+    parts.push(prog_name.to_string());
+    parts.extend(positionals);
+    parts.extend(target_flags);
+    Some(parts.join(" "))
+}
+
+/// Split a shell line on unquoted `&&`, `||`, and `;` separators.
+fn split_shell_segments(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        match quote {
+            Some(q) if b == q => {
+                quote = None;
+                idx += 1;
+            }
+            Some(_) => {
+                if b == b'\\' && idx + 1 < bytes.len() {
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            None if b == b'\'' || b == b'"' => {
+                quote = Some(b);
+                idx += 1;
+            }
+            None if b == b';' => {
+                parts.push(&line[start..idx]);
+                idx += 1;
+                start = idx;
+            }
+            None if idx + 1 < bytes.len() && ((b == b'&' && bytes[idx + 1] == b'&') || (b == b'|' && bytes[idx + 1] == b'|')) => {
+                parts.push(&line[start..idx]);
+                idx += 2;
+                start = idx;
+            }
+            None => idx += 1,
+        }
+    }
+    if start <= line.len() {
+        parts.push(&line[start..]);
+    }
+    parts
+}
+
+/// Extract the script payload from `bash -c '...'` / `sh -c "..."`.
+fn unwrap_shell_dash_c(segment: &str) -> Option<&str> {
+    let trimmed = segment.trim();
+    let rest = trimmed
+        .strip_prefix("bash ")
+        .or_else(|| trimmed.strip_prefix("sh "))
+        .or_else(|| trimmed.strip_prefix("zsh "))?
+        .trim_start();
+    let after_c = rest.strip_prefix("-c")?.trim_start();
+    let quote = after_c.bytes().next().filter(|b| *b == b'\'' || *b == b'"')?;
+    let body = &after_c[1..];
+    let end = body.rfind(quote as char)?;
+    Some(&body[..end])
 }
 
 /// 끝난 도구 호출의 결과.
@@ -2048,37 +2337,15 @@ impl ToolGroup {
         out
     }
 
-    /// 히스토리로 커밋할 줄들 — 앞 빈 줄 하나 + 셀, 그리고 본문이 있으면
-    /// 접기 구간(`docs/fold-markers.md`, OSC 7788)으로 감싼다.
-    ///
-    /// 감싸는 것은 [`super::folds::wrap_cell`] 이고 규칙은 계약 그대로다:
-    /// `begin(collapsed, summary=<헤더 문안>)` → 헤더 줄 → 본문 → `end`.
-    /// 헤더 한 줄뿐인 셀(`• Ran 2 commands`)은 접을 것이 없으므로 마커도 없다.
-    /// 앞 빈 줄은 구간 **밖**이다 — 접었을 때 셀 사이의 숨이 사라지면 안 된다.
-    ///
-    /// 도는 중인 셀은 뷰포트의 활성 칸이 그리므로([`Self::lines`]) 여기 오지
-    /// 않는다. 커밋된 셀에는 활동 표시가 없어 `elapsed` 도 필요 없다.
+    /// 히스토리로 커밋할 줄들 — 앞 빈 줄 하나 + 각 호출 셀.
     #[must_use]
-    pub fn committed(&self, width: usize, ids: &mut FoldIds, mode: FoldMode) -> Vec<Line> {
+    pub fn committed(&self, width: usize) -> Vec<Line> {
         if self.calls.is_empty() {
             return Vec::new();
         }
         let mut out = vec![Line::empty()];
-        // With markers enabled each call's row heads a fold of what hangs
-        // under it, keeping codex's density: the row and one
-        // `  └ … +N lines` teaser, N being the rows the fold hides. The
-        // teaser is a row of the region drawn only while it is collapsed
-        // (`teaser=1`), so opening the row shows the body in its place.
         for call in &self.calls {
-            // A fold the person opens holds a long command's whole text.
-            let mut cell = self.call_lines(call, width, Duration::ZERO, mode.markers_enabled());
-            if mode.markers_enabled() && cell.len() >= 2 {
-                let folded = cell.len() - 1;
-                cell.insert(1, teaser_line(folded, width));
-                out.extend(folds::wrap_cell_with_teaser(cell, 1, ids));
-            } else {
-                out.extend(cell);
-            }
+            out.extend(self.call_lines(call, width, Duration::ZERO, false));
         }
         out
     }
@@ -2487,14 +2754,6 @@ fn shown_path(path: &str) -> String {
                 .map(|rest| rest.display().to_string())
         })
         .unwrap_or_else(|| path.to_string())
-}
-
-fn teaser_line(folded_rows: usize, width: usize) -> Line {
-    Line::new(vec![
-        Prefix::tool_output().initial,
-        Span::new(format!("… +{folded_rows} lines"), Style::new().dim()),
-    ])
-    .truncated(width)
 }
 
 /// `  └ ` 아래의 출력 미리보기. 비어 있으면 codex 처럼 `(no output)`.
@@ -4395,7 +4654,6 @@ mod tests {
     /// inside the fold the person opens.
     #[test]
     fn a_long_heredoc_keeps_to_the_output_budget_under_its_row() {
-        use crate::tui::folds::{FoldIds, FoldMode};
         let prints = (1..=40).map(|n| format!("print({n})")).collect::<Vec<_>>();
         let script = format!("python3 - <<'PY'\n{}\nPY", prints.join("\n"));
         let mut group = ToolGroup::new(bash("a", &script));
@@ -4414,17 +4672,9 @@ mod tests {
                 result("40"),
             ]
         );
-        let bare = plain(&group.committed(60, &mut FoldIds::default(), FoldMode::Bare));
-        assert_eq!(bare[0], "", "the gap before the cell");
-        assert_eq!(bare[1..], live[..], "a bare terminal commits what the live cell drew");
-
-        let marked = plain(&group.committed(60, &mut FoldIds::default(), FoldMode::Markers));
-        assert_eq!(marked[2], result("… +42 lines"), "the fold hides every row under the row");
-        assert!(
-            marked.contains(&"    print(40)".to_string()) && marked.contains(&"    PY".to_string()),
-            "the opened fold has the whole command: {marked:#?}"
-        );
-        assert_eq!(marked.len(), 45, "the gap, the row, the teaser, 41 rows, the output");
+        let committed = plain(&group.committed(60));
+        assert_eq!(committed[0], "", "the gap before the cell");
+        assert_eq!(committed[1..], live[..], "committed cell matches what the live cell drew");
     }
 
     /// An MCP tool answers with an envelope — `content` items beside
@@ -4498,42 +4748,14 @@ mod tests {
         );
     }
 
-    /// Marker mode의 커밋된 도구 셀은 접기 구간이 된다.
+    /// 커밋된 도구 셀은 앞 빈 줄 하나와 호출·출력 줄을 그대로 남긴다.
     #[test]
-    fn a_committed_cell_with_output_carries_the_fold_markers() {
-        use crate::tui::folds::{FoldIds, FoldMode};
-        let mut group = ToolGroup::new(bash("a", "ls -la"));
-        assert!(group.complete("a", ok("total 16")));
-        let mut ids = FoldIds::default();
-        let rows = group.committed(60, &mut ids, FoldMode::Markers);
-        assert_eq!(
-            plain(&rows),
-            vec![
-                String::new(),
-                edge(&done("Run(ls -la)"), "1 line", 60),
-                result("… +1 lines"),
-                result("total 16"),
-            ]
-        );
-        // 앞 빈 줄은 구간 밖이다.
-        assert_eq!(rows[0].lead, None);
-        assert_eq!(
-            rows[1].lead.as_deref(),
-            Some(format!("\u{1b}]7788;begin;0;collapsed,teaser=1;{} 1 line\u{1b}\\", done("Run(ls -la)")).as_str())
-        );
-        assert_eq!(rows[3].trail.as_deref(), Some("\u{1b}]7788;end;0\u{1b}\\"));
-    }
-
-    /// 맨 터미널에서는 헤더 한 줄뿐이라 손잡이를 달지 않는다 — 접을 본문이 없다.
-    #[test]
-    fn bare_mode_commits_the_rows_without_fold_markers() {
-        use crate::tui::folds::{FoldIds, FoldMode};
+    fn committed_tool_rows_keep_the_gap_and_outputs() {
         let mut group = ToolGroup::new(bash("a", "ls"));
         assert!(group.complete("a", ok("x")));
         group.push(bash("b", "pwd"));
         assert!(group.complete("b", ok("/tmp")));
-        let mut ids = FoldIds::default();
-        let rows = group.committed(60, &mut ids, FoldMode::Bare);
+        let rows = group.committed(60);
         assert_eq!(
             plain(&rows),
             vec![
@@ -4544,101 +4766,9 @@ mod tests {
                 result("/tmp"),
             ]
         );
-        assert!(rows.iter().all(|row| row.lead.is_none() && row.trail.is_none()));
     }
 
-    /// marker opt-in에서는 같은 묶음이 본문을 달고 접힌다 — 호출마다 `  └ <cmd>` 와
-    /// 그 출력이 네 칸 거터로 이어진다.
-    #[test]
-    fn marker_mode_folds_each_calls_output_under_its_row() {
-        use crate::tui::folds::{FoldIds, FoldMode};
-        let mut group = ToolGroup::new(bash("a", "ls"));
-        assert!(group.complete("a", ok("x")));
-        group.push(bash("b", "pwd"));
-        assert!(group.complete("b", ok("/tmp")));
-        let mut ids = FoldIds::default();
-        let rows = group.committed(60, &mut ids, FoldMode::Markers);
-        assert_eq!(
-            plain(&rows),
-            vec![
-                String::new(),
-                edge(&done("Run(ls)"), "1 line", 60),
-                result("… +1 lines"),
-                result("x"),
-                edge(&done("Run(pwd)"), "1 line", 60),
-                result("… +1 lines"),
-                result("/tmp"),
-            ]
-        );
-        // 호출마다 제 줄이 begin 을 물고(접힌 동안 보이는 밀도 줄 하나를 teaser 로
-        // 선언), 그 호출의 마지막 본문 줄이 end 를 문다.
-        assert_eq!(rows[0].lead, None);
-        assert_eq!(
-            rows[1].lead.as_deref(),
-            Some(format!("\u{1b}]7788;begin;0;collapsed,teaser=1;{} 1 line\u{1b}\\", done("Run(ls)")).as_str())
-        );
-        assert_eq!(rows[3].trail.as_deref(), Some("\u{1b}]7788;end;0\u{1b}\\"));
-        assert_eq!(
-            rows[4].lead.as_deref(),
-            Some(format!("\u{1b}]7788;begin;1;collapsed,teaser=1;{} 1 line\u{1b}\\", done("Run(pwd)")).as_str())
-        );
-        assert_eq!(rows[6].trail.as_deref(), Some("\u{1b}]7788;end;1\u{1b}\\"));
-    }
-
-    /// 탐색 묶음의 본문은 codex 의 목록 줄 그대로다 — 출력은 원본도 안 보인다.
-    #[test]
-    fn a_marked_read_row_has_nothing_to_fold() {
-        use crate::tui::folds::{FoldIds, FoldMode};
-        let mut group = ToolGroup::new(read("a", "README.md"));
-        assert!(group.complete("a", ok("# hi")));
-        group.push(bash("b", "pwd"));
-        assert!(group.complete("b", ok("/tmp")));
-        let mut ids = FoldIds::default();
-        let rows = group.committed(60, &mut ids, FoldMode::Markers);
-        assert_eq!(
-            plain(&rows),
-            vec![
-                String::new(),
-                edge(&done("Read(README.md)"), "1 line", 60),
-                edge(&done("Run(pwd)"), "1 line", 60),
-                result("… +1 lines"),
-                result("/tmp"),
-            ]
-        );
-    }
-
-    /// 본문 미리보기는 단일 명령과 같은 한도를 지킨다 — 다섯 행, 머리 절반 ·
-    /// `… +N lines` · 꼬리 절반.
-    #[test]
-    fn the_marked_body_keeps_the_single_command_preview_budget() {
-        use crate::tui::folds::{FoldIds, FoldMode};
-        let long = (1..=9).map(|n| format!("line{n}")).collect::<Vec<_>>().join("\n");
-        let mut group = ToolGroup::new(bash("a", "seq"));
-        assert!(group.complete("a", ok(&long)));
-        group.push(bash("b", "pwd"));
-        assert!(group.complete("b", ok("/tmp")));
-        let mut ids = FoldIds::default();
-        let rows = group.committed(60, &mut ids, FoldMode::Markers);
-        assert_eq!(
-            plain(&rows),
-            vec![
-                String::new(),
-                edge(&done("Run(seq)"), "9 lines", 60),
-                result("… +5 lines"),
-                result("line1"),
-                "    line2".to_string(),
-                "    … +5 lines".to_string(),
-                "    line8".to_string(),
-                "    line9".to_string(),
-                edge(&done("Run(pwd)"), "1 line", 60),
-                result("… +1 lines"),
-                result("/tmp"),
-            ]
-        );
-    }
-
-    /// 뷰포트의 활성 칸은 marker mode에서도 codex 원본 그대로다 — 매 프레임 다시
-    /// 그리는 자리에 본문을 달면 칸만 높아진다.
+    /// 뷰포트의 활성 칸은 본문 티저를 늘리지 않는다.
     #[test]
     fn the_live_cell_never_grows_a_marker_body() {
         let mut group = ToolGroup::new(bash("a", "ls"));

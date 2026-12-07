@@ -122,7 +122,7 @@ use runtime::{
 
 pub(crate) use self::agent_runtime::SubagentToolExecutor;
 pub use self::completion::{
-    agent_message_source_id, background_agent_ids_snapshot,
+    agent_message_source_id, background_agent_count, background_agent_ids_snapshot,
     background_completion_matches_session,
     clear_background_agent, is_background_agent, mark_background_agent,
     background_task_completion, notify_background_task_completion,

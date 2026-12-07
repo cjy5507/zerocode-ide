@@ -76,33 +76,34 @@ fn shimmer_spans_for_palette_and_level(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let position = position as isize;
 
-    chars
-        .iter()
-        .enumerate()
-        .map(|(index, ch)| {
-            #[allow(clippy::cast_possible_wrap)]
-            let cell = index as isize + PADDING as isize;
-            #[allow(clippy::cast_precision_loss)]
-            let distance = (cell - position).abs() as f32;
-            let intensity = if distance <= BAND_HALF_WIDTH {
-                let x = std::f32::consts::PI * (distance / BAND_HALF_WIDTH);
-                0.5 * (1.0 + x.cos())
-            } else {
-                0.0
-            };
-            let style = if color_level == ColorLevel::TrueColor {
-                let (r, g, b) = blend(
-                    peak,
-                    base,
-                    intensity.clamp(0.0, 1.0) * PEAK_ALPHA,
-                );
-                Style::new().fg(Color::Rgb(r, g, b)).bold()
-            } else {
-                color_for_level(intensity)
-            };
-            Span::new(ch.to_string(), style)
-        })
-        .collect()
+    let mut spans: Vec<Span> = Vec::with_capacity(11);
+    for (index, ch) in chars.iter().enumerate() {
+        #[allow(clippy::cast_possible_wrap)]
+        let cell = index as isize + PADDING as isize;
+        #[allow(clippy::cast_precision_loss)]
+        let distance = (cell - position).abs() as f32;
+        let intensity = if distance <= BAND_HALF_WIDTH {
+            let x = std::f32::consts::PI * (distance / BAND_HALF_WIDTH);
+            0.5 * (1.0 + x.cos())
+        } else {
+            0.0
+        };
+        let style = if color_level == ColorLevel::TrueColor {
+            let (r, g, b) = blend(
+                peak,
+                base,
+                intensity.clamp(0.0, 1.0) * PEAK_ALPHA,
+            );
+            Style::new().fg(Color::Rgb(r, g, b)).bold()
+        } else {
+            color_for_level(intensity)
+        };
+        match spans.last_mut() {
+            Some(last) if last.style == style => last.text.push(*ch),
+            _ => spans.push(Span::new(ch.to_string(), style)),
+        }
+    }
+    spans
 }
 
 fn color_for_level(intensity: f32) -> Style {

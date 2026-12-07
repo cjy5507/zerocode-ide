@@ -207,7 +207,7 @@ pub use misc_tools::ToolSearchOutput;
 pub use misc_tools::{
     agent_message_source_id,
     agent_worker_is_live, background_completion_matches_session, clear_background_agent,
-    background_agent_ids_snapshot, execute_config, execute_enter_plan_mode,
+    background_agent_count, background_agent_ids_snapshot, execute_config, execute_enter_plan_mode,
     execute_exit_plan_mode, forget_plan_mode_put_backs, is_background_agent,
     runs_on_the_helper_model,
     reconcile_dead_agent_worker,

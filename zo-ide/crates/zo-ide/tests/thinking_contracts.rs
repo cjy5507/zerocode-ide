@@ -76,7 +76,10 @@ fn headerless_thinking_becomes_a_titled_cell_in_one_place() {
     assert_eq!(app.matches("thinking::cell(").count(), 1);
     let thinking = shipped("src/tui/thinking.rs");
     assert!(thinking.contains("pub const THINKING_PREVIEW_ROWS: usize = super::tools::OUTPUT_MAX_ROWS;"));
-    assert!(thinking.contains("folds::wrap_cell_with_teaser("), "the pane fold is the tool cell's");
+    assert!(
+        thinking.contains("super::tools::limit_from_start(&rows, THINKING_PREVIEW_ROWS)"),
+        "the preview is the tool cell's"
+    );
 }
 
 /// Every helper row — status detail, spawn-cell row — is spelled by
