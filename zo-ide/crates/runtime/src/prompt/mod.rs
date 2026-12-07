@@ -419,7 +419,8 @@ fn log_prompt_boot_component(label: &str, started: std::time::Instant) {
 /// to a session that reaches one of its tools ([`PromptToolReach`]); the
 /// delegation section's tools are `core_types::tool_names::delegation_tools()`.
 /// The skill tools also decide the Response Style Contract's bullet that sends
-/// the model to `Skill` before it writes a page.
+/// the model to `Skill` before it writes a page, and the `# Available skills`
+/// listing behind the boundary.
 const CLARIFICATION_TOOLS: &[&str] = &["AskUserQuestion"];
 const SKILL_TOOLS: &[&str] = &["Skill", "skill_load", "skill_search"];
 const MEMORY_TOOLS: &[&str] = &["MemoryWrite"];
@@ -441,8 +442,9 @@ const POWERSHELL_TOOLS: &[&str] = &["PowerShell"];
 /// tools a session keeps. One bullet goes the same way inside a section every
 /// session is sent: the Response Style Contract's line that sends the model to
 /// `Skill` (artifact-design) before it writes a page follows the skill tools.
-/// The default reaches every tool: the prompt every session was sent before
-/// sessions differed in their tools.
+/// So does `# Available skills`, whose rule has the model call `Skill` before
+/// anything else. The default reaches every tool: the prompt every session was
+/// sent before sessions differed in their tools.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PromptToolReach {
     unreached: BTreeSet<&'static str>,
@@ -612,10 +614,10 @@ impl SystemPromptBuilder {
             .map(api::harness_profile_for_model)
             .unwrap_or_default();
         let arm = prompt_arm(profile.prompt_set);
+        // Asked once for the three things that send the model to `Skill`.
+        let reaches_skills = self.tool_reach.reaches_any(SKILL_TOOLS);
         sections.push(get_simple_intro_section(self.output_style_name.is_some()));
-        sections.push(get_response_style_contract_section(
-            self.tool_reach.reaches_any(SKILL_TOOLS),
-        ));
+        sections.push(get_response_style_contract_section(reaches_skills));
         if let (Some(name), Some(prompt)) = (&self.output_style_name, &self.output_style_prompt) {
             sections.push(format!("# Output Style: {name}\n{prompt}"));
         }
@@ -640,7 +642,7 @@ impl SystemPromptBuilder {
         if let Some(discipline) = get_turn_discipline_section(self.mode) {
             sections.push(discipline);
         }
-        if self.tool_reach.reaches_any(SKILL_TOOLS) {
+        if reaches_skills {
             sections.push(get_skills_and_docs_section());
         }
         if self.tool_reach.reaches_any(MEMORY_TOOLS) {
@@ -656,7 +658,7 @@ impl SystemPromptBuilder {
         if let Some(project_context) = &self.project_context {
             sections.push(render_project_context(project_context));
             sections.extend(render_instruction_sections(project_context));
-            if !project_context.skills_index.is_empty() {
+            if reaches_skills && !project_context.skills_index.is_empty() {
                 sections.push(match project_context.skills_index_road {
                     SkillsIndexRoad::Index => render_skills_index(&project_context.skills_index),
                     SkillsIndexRoad::Tools => {
