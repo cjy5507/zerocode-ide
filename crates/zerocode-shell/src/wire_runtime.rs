@@ -4845,6 +4845,10 @@ mod tests {
     /// — gave no answer. Its turn, read the way a bot's turn reads it, fails
     /// with those words, which only the person's own press hears (review
     /// 1.1.200, round 5, item 1). The stand-in is a CLI whose login expired.
+    ///
+    /// The person's tab then sends again, to a conversation whose CLI has
+    /// left: the conversation stays where it ended, as an ended wire does,
+    /// and does not read as working again (review 1.1.200, round 6).
     #[cfg(unix)]
     #[test]
     fn a_claude_error_the_output_closed_on_is_no_answer() {
@@ -4880,6 +4884,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let log = log_of(&session, 0).expect("the wire's log");
+        // Its words go to a CLI that left, as an ended wire's do: what is
+        // checked is the state the send leaves, not what it returns.
+        let _ = session.send("Are you still there?");
+        let again = log_of(&session, 0).expect("the wire's log after a second send");
         wires.stop(session.id).expect("the wire stops");
         assert!(
             matches!(log.status, "ended" | "failed"),
@@ -4891,6 +4899,10 @@ mod tests {
         assert!(
             words.contains("Login expired · Please run /login"),
             "the person's own press no longer hears what the turn failed with: {words}"
+        );
+        assert_eq!(
+            again.status, log.status,
+            "a send to a conversation whose CLI had left stood it up again"
         );
     }
 
