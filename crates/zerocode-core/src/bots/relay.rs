@@ -269,6 +269,15 @@ impl ResourceLockTable {
         self.locks.remove(key);
         Ok(())
     }
+
+    /// Immediately frees every lease currently held by `holder_bot_id` (e.g., when a bot
+    /// turn crashes or finishes) without waiting for lease expiry, returning the count freed.
+    pub fn release_all_for_bot(&mut self, holder_bot_id: &str) -> usize {
+        let before = self.locks.len();
+        self.locks
+            .retain(|_, lease| lease.holder_bot_id != holder_bot_id);
+        before.saturating_sub(self.locks.len())
+    }
 }
 
 #[cfg(test)]
@@ -413,5 +422,23 @@ mod tests {
                 max: MAX_RESOURCE_LOCKS,
             })
         );
+
+        // Releasing all locks for bot-a keeps bot-other's locks intact.
+        let mut multi = ResourceLockTable::default();
+        let k1 = ResourceKey::BrowserProfile("p1".to_string());
+        let k2 = ResourceKey::WorkspacePath("/Users/dev/w1".to_string());
+        let k3 = ResourceKey::BrowserProfile("p2".to_string());
+        multi
+            .acquire(k1.clone(), "bot-a", 1_000, 60_000)
+            .expect("k1");
+        multi
+            .acquire(k2.clone(), "bot-a", 1_000, 60_000)
+            .expect("k2");
+        multi
+            .acquire(k3.clone(), "bot-other", 1_000, 60_000)
+            .expect("k3");
+        assert_eq!(multi.release_all_for_bot("bot-a"), 2);
+        assert_eq!(multi.len(), 1);
+        assert_eq!(multi.holder(&k3, 1_500), Some("bot-other"));
     }
 }

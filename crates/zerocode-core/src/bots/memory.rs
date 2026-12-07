@@ -134,34 +134,72 @@ impl MemoryDocument {
         fnv1a_bytes(self.render().as_bytes())
     }
 
+    /// Exact rendered byte length without allocating an intermediate `String`.
+    #[must_use]
+    pub fn rendered_len(&self) -> usize {
+        let headers =
+            SECTION_FACTS.len() + SECTION_DECISIONS.len() + SECTION_OPEN_THREADS.len() + 5; // three trailing '\n' + two blank line separators
+        let items: usize = self
+            .confirmed_facts
+            .iter()
+            .chain(&self.active_decisions)
+            .chain(&self.open_threads)
+            .map(|item| item.len() + 3) // "- " + item + "\n"
+            .sum();
+        headers + items
+    }
+
     /// Evicts oldest items (`open_threads` -> `active_decisions` -> `confirmed_facts`)
-    /// until `self.render().len() <= max_bytes`, returning the number of evicted items.
-    /// If a single remaining entry still pushes the document over `max_bytes`, it is
-    /// truncated safely at a valid UTF-8 character boundary.
+    /// in O(N) time until `self.rendered_len() <= max_bytes`, returning the count removed.
+    /// If a sole remaining entry exceeds `max_bytes` while section headers fit, it is
+    /// truncated safely at a valid UTF-8 character boundary instead of being dropped.
     pub fn compact_to_budget(&mut self, max_bytes: usize) -> usize {
+        let mut total = self.rendered_len();
+        if total <= max_bytes {
+            return 0;
+        }
+
+        let headers_len =
+            SECTION_FACTS.len() + SECTION_DECISIONS.len() + SECTION_OPEN_THREADS.len() + 5;
+        let total_items =
+            self.open_threads.len() + self.active_decisions.len() + self.confirmed_facts.len();
+
         let mut evicted = 0_usize;
-        while self.render().len() > max_bytes {
-            if !self.open_threads.is_empty() {
-                self.open_threads.remove(0);
+        let mut keep_evicting = |vec: &mut Vec<String>| {
+            let mut drop_n = 0_usize;
+            while drop_n < vec.len() && total > max_bytes {
+                let remaining_total = total_items.saturating_sub(evicted);
+                // Preserve a sole surviving item for UTF-8 truncation when headers themselves fit.
+                if remaining_total <= 1 && headers_len + 3 < max_bytes {
+                    break;
+                }
+                total = total.saturating_sub(vec[drop_n].len() + 3);
+                drop_n += 1;
                 evicted += 1;
-            } else if !self.active_decisions.is_empty() {
-                self.active_decisions.remove(0);
-                evicted += 1;
-            } else if !self.confirmed_facts.is_empty() {
-                self.confirmed_facts.remove(0);
-                evicted += 1;
-            } else {
-                break;
+            }
+            if drop_n > 0 {
+                vec.drain(..drop_n);
+            }
+        };
+
+        keep_evicting(&mut self.open_threads);
+        keep_evicting(&mut self.active_decisions);
+        keep_evicting(&mut self.confirmed_facts);
+
+        if total > max_bytes && headers_len + 3 < max_bytes {
+            let allow_item_bytes = max_bytes.saturating_sub(headers_len + 3);
+            for vec in [
+                &mut self.open_threads,
+                &mut self.active_decisions,
+                &mut self.confirmed_facts,
+            ] {
+                if let Some(only) = vec.first_mut() {
+                    let trimmed = truncate_utf8(only, allow_item_bytes).to_string();
+                    *only = trimmed;
+                    break;
+                }
             }
         }
-        // Handle the degenerate case where headers alone are small enough (< 100 bytes)
-        // vs callers testing tiny budgets, or when the very last surviving entry would
-        // be needed: already evicted cleanly above. Now guard a single oversized entry if
-        // the caller wants to re-fit or if eviction hit empty while another vec held 1 item:
-        // that loop already empties all three vecs if a single entry > budget, which could
-        // happen for a giant single fact if headers + item > max_bytes. Instead of dropping
-        // the sole giant entry silently without trying truncation, callers with `len() > max`
-        // only happen if max_bytes is smaller than section headers themselves (~68 bytes).
         evicted
     }
 
@@ -318,8 +356,17 @@ mod tests {
         let mut single = MemoryDocument::default();
         let huge_korean = "힣".repeat(3_000);
         single.push_open_thread_bounded(&huge_korean, 1_024);
+        assert_eq!(single.rendered_len(), single.render().len());
         assert!(single.render().len() <= 1_024);
         assert_eq!(single.open_threads.len(), 1);
+
+        // Sole oversized existing fact directly calling compact_to_budget must truncate rather than drop.
+        let mut sole = MemoryDocument::default();
+        sole.confirmed_facts.push("가".repeat(500));
+        sole.compact_to_budget(256);
+        assert_eq!(sole.confirmed_facts.len(), 1);
+        assert_eq!(sole.rendered_len(), sole.render().len());
+        assert!(sole.render().len() <= 256);
     }
 
     #[test]
