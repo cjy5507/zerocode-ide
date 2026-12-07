@@ -12131,7 +12131,12 @@ mod tests {
     #[test]
     fn no_catalog_key_is_shipped_unused() {
         let window = window_source();
-        let markup = include_str!("../../../../ui/index.html");
+        // The Bots window (`ui/bots/`) speaks from these catalogs too: its
+        // markup and its script ask for keys the way this window's do.
+        let markup = concat!(
+            include_str!("../../../../ui/index.html"),
+            include_str!("../../../../ui/bots/index.html")
+        );
         let code = strip_comments(window);
 
         let mut named: Vec<&str> = Vec::new();
@@ -12160,6 +12165,7 @@ mod tests {
         for block in &blocks {
             callers = callers.replace(block.as_str(), "");
         }
+        callers.push_str(&strip_comments(include_str!("../../../../ui/bots/bots.js")));
         // Each workspace action names its own key inside its own t() call, so
         // the Korean fallback never stands on a line without one; the row's
         // name must be the key's, or a button would ask for another's words.
@@ -12300,7 +12306,12 @@ mod tests {
     #[test]
     fn every_key_the_window_asks_for_is_translated() {
         let window = window_source();
-        let markup = include_str!("../../../../ui/index.html");
+        // The Bots window (`ui/bots/`) speaks from these catalogs too: its
+        // markup and its script ask for keys the way this window's do.
+        let markup = concat!(
+            include_str!("../../../../ui/index.html"),
+            include_str!("../../../../ui/bots/index.html")
+        );
         let code = strip_comments(window);
 
         /// A catalog line names a key when its quoted head is followed by a
@@ -12339,6 +12350,7 @@ mod tests {
             let block = catalog_block(&code, language).to_string();
             callers = callers.replace(&block, "");
         }
+        callers.push_str(&strip_comments(include_str!("../../../../ui/bots/bots.js")));
         assert!(
             !callers.contains("\"app.shortcuts\":"),
             "the catalog blocks were not removed, so this gate is measuring nothing"

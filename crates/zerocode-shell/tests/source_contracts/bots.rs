@@ -1,27 +1,75 @@
 //! Source-level architecture and security contracts for ZeroCode Bots.
 
 use super::quiet_children::code_only;
-use super::support::block_after;
+use super::support::{block_after, catalog_block, strip_comments, strip_rust_comments};
 
 const BOTS_CMD: &str = include_str!("../../src/cmd/bots.rs");
 const BOTS_RUNTIME: &str = include_str!("../../src/bots_runtime.rs");
 const BOTS_CAP: &str = include_str!("../../capabilities/bots.json");
 const RELAY_CORE: &str = include_str!("../../../zerocode-core/src/bots/relay.rs");
 const BOTS_I18N: &str = include_str!("../../../../ui/bots/bots-i18n.js");
+const BOTS_JS: &str = include_str!("../../../../ui/bots/bots.js");
+const BOTS_HTML: &str = include_str!("../../../../ui/bots/index.html");
+const BOT_CHARACTERS: &str = include_str!("../../../../ui/bots/characters.js");
+const SELF_SURFACE: &str = include_str!("../../src/computer_use/self_surface.rs");
+const ACCOUNTS: &str = include_str!("../../src/accounts.rs");
+const CODEX_ACCOUNTS: &str = include_str!("../../src/codex_accounts.rs");
 const SHELL_I18N_CATALOGS: &str = super::support::I18N_CATALOGS;
+
+/// What the Bots window runs only by the person's own hand: a turn that
+/// starts a CLI on the person's accounts, a job stood up or switched on to
+/// run with nobody watching, an answer, a takeover and a removal.
+const PERSON_ONLY_BOTS_COMMANDS: [&str; 9] = [
+    "bots_delete",
+    "bots_send_message",
+    "bots_peer_reply",
+    "bots_resolve_approval",
+    "bots_take_control",
+    "bots_routine_save",
+    "bots_routine_toggle",
+    "bots_routine_resume",
+    "bots_routine_delete",
+];
+
+/// `cmd/bots.rs` as it ships: its tests and its prose cut away, its strings kept.
+fn shipped_bots_cmd() -> String {
+    let shipped = BOTS_CMD
+        .split_once("#[cfg(test)]")
+        .map_or(BOTS_CMD, |(head, _)| head);
+    strip_rust_comments(shipped)
+}
+
+fn is_hangul(glyph: char) -> bool {
+    matches!(glyph, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7A3}')
+}
+
+/// The hex colours a source writes by hand (`#0a0a0a`), not an id (`#bot-grad`).
+fn hex_colours(source: &str) -> Vec<&str> {
+    source
+        .match_indices('#')
+        .filter_map(|(at, _)| {
+            let digits = source[at + 1..]
+                .chars()
+                .take_while(char::is_ascii_hexdigit)
+                .count();
+            let next = source[at + 1 + digits..].chars().next();
+            (matches!(digits, 3 | 4 | 6 | 8)
+                && !next.is_some_and(|glyph| glyph.is_alphanumeric() || matches!(glyph, '-' | '_')))
+            .then(|| &source[at..=at + digits])
+        })
+        .collect()
+}
 
 #[test]
 fn person_only_bots_commands_carry_hand_and_check_person() {
     let code = code_only(BOTS_CMD);
-    for command in [
-        "pub(crate) fn bots_delete(",
-        "pub(crate) fn bots_send_message(",
-        "pub(crate) fn bots_resolve_approval(",
-        "pub(crate) fn bots_take_control(",
-        "pub(crate) fn bots_routine_resume(",
-        "pub(crate) fn bots_routine_delete(",
-    ] {
-        let body = block_after(&code, command);
+    let person_only = block_after(
+        SELF_SURFACE,
+        "pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[",
+    );
+    let pressed: String = strip_comments(BOTS_JS).split_whitespace().collect();
+    for command in PERSON_ONLY_BOTS_COMMANDS {
+        let body = block_after(&code, &format!("fn {command}("));
         assert!(
             body.contains("hand: Hand<'_>,"),
             "`{command}` must take `hand: Hand<'_>`"
@@ -30,7 +78,146 @@ fn person_only_bots_commands_carry_hand_and_check_person() {
             body.contains("turn_hand_of(hand)"),
             "`{command}` must convert `hand` via `turn_hand_of(hand)`"
         );
+        assert!(
+            person_only.contains(&format!("\"{command}\",")),
+            "`{command}` is missing from PERSON_ONLY_COMMANDS (computer_use/self_surface.rs)"
+        );
+        assert!(
+            pressed.contains(&format!("invokePerson(\"{command}\""))
+                && !pressed.contains(&format!("invokeCmd(\"{command}\"")),
+            "ui/bots/bots.js must press `{command}` through `invokePerson`, with the person's hand"
+        );
     }
+}
+
+/// A bot's turn runs for minutes — a 120 s wire turn, up to 300 s more for
+/// each approval, two collaboration turns after it. Run on Tauri's async
+/// runtime it holds one of that runtime's few worker threads the whole time;
+/// it goes to the blocking pool instead, as the usage reads do.
+#[test]
+fn bots_turns_run_on_the_blocking_pool_not_the_async_runtime() {
+    let code = shipped_bots_cmd();
+    for command in ["bots_send_message", "bots_peer_reply"] {
+        let opens = format!("pub(crate) async fn {command}(");
+        assert!(
+            code.contains(&opens),
+            "`{command}` is a blocking body on the async runtime: it must be `async` and hand its turn to `spawn_blocking`"
+        );
+        assert!(
+            block_after(&code, &opens).contains("tauri::async_runtime::spawn_blocking("),
+            "`{command}` runs its turn on the async runtime instead of the blocking pool"
+        );
+    }
+}
+
+/// A bot never chooses the person's account: it neither writes Antigravity's
+/// one machine-wide login slot nor launches from an account's own store
+/// around the shared runtime home. Every turn — the person's, a
+/// collaboration's, a routine's — meets one refusal first.
+#[test]
+fn bots_never_switch_or_bypass_the_persons_account() {
+    let code = shipped_bots_cmd();
+    assert!(
+        !code.contains("select_account("),
+        "a bot's turn switches the person's selected account"
+    );
+    assert!(
+        !code.contains("launch_env_for_account("),
+        "a bot's turn launches from an account's own store, around the shared runtime home"
+    );
+    let dispatch = block_after(&code, "fn execute_bot_turn_for_spec(");
+    let refusal = dispatch
+        .find("refuse_unselected_account(")
+        .expect("a bot's turn must meet the account refusal");
+    let first_turn = dispatch
+        .find("execute_antigravity_turn(")
+        .expect("the Antigravity turn is dispatched here");
+    assert!(
+        refusal < first_turn,
+        "the account refusal must come before the turn starts"
+    );
+    for (name, source) in [
+        ("accounts.rs", ACCOUNTS),
+        ("codex_accounts.rs", CODEX_ACCOUNTS),
+    ] {
+        assert!(
+            !source.contains("fn launch_env_for_account("),
+            "{name} still hands a launch an account's own home"
+        );
+    }
+}
+
+/// The Bots window is given what it uses and nothing more: its code reads no
+/// clipboard, posts no notification, drags and maximizes no window — so its
+/// grant is `core:default` alone, and only to its own webview.
+#[test]
+fn bots_capability_scopes_to_bots_webview_and_grants_only_core_default() {
+    let capability: serde_json::Value =
+        serde_json::from_str(BOTS_CAP).expect("capabilities/bots.json parses");
+    assert_eq!(
+        capability["webviews"],
+        serde_json::json!(["bots"]),
+        "capabilities/bots.json must grant strictly to the `bots` webview"
+    );
+    assert!(
+        capability.get("windows").is_none(),
+        "capabilities/bots.json must never use a window-wide grant"
+    );
+    assert_eq!(
+        capability["permissions"],
+        serde_json::json!(["core:default"]),
+        "capabilities/bots.json grants what the Bots window never uses"
+    );
+}
+
+/// Nothing a machine is named by and nothing the person reads is written into
+/// the Bots code by hand: the Antigravity program comes from the agent
+/// catalog, the IDE window by its label constant, the transcript's words from
+/// the window's catalogs, and a face's ink from the tokens.
+#[test]
+fn bots_code_names_no_program_window_word_or_colour_by_hand() {
+    let code = shipped_bots_cmd();
+    for literal in ["\"agy\"", "\"main\""] {
+        assert!(
+            !code.contains(literal),
+            "cmd/bots.rs writes {literal} by hand"
+        );
+    }
+    let korean: String = code.chars().filter(|glyph| is_hangul(*glyph)).collect();
+    assert!(
+        korean.is_empty(),
+        "cmd/bots.rs writes Korean words into what it stores: {korean}"
+    );
+    let faces = strip_comments(BOT_CHARACTERS);
+    let colours = hex_colours(&faces);
+    assert!(
+        colours.is_empty(),
+        "ui/bots/characters.js paints with hex colours instead of a token: {colours:?}"
+    );
+}
+
+/// The Bots window speaks the person's language out of the window's own
+/// catalogs (`ui/shell-i18n*.js`) and keeps no second copy of its words.
+/// That every key it asks for is translated, and that every key it ships is
+/// asked for, is the shell's two catalog gates' to hold — they read this
+/// window too (`source_contracts/main.rs`).
+#[test]
+fn bots_window_words_come_from_the_shell_catalogs() {
+    let catalogs = BOTS_HTML
+        .find("src=\"../shell-i18n.js\"")
+        .expect("ui/bots/index.html must load the window's catalogs (../shell-i18n.js)");
+    let glue = BOTS_HTML
+        .find("src=\"./bots-i18n.js\"")
+        .expect("ui/bots/index.html loads bots-i18n.js");
+    assert!(
+        catalogs < glue,
+        "the catalogs must load before the Bots window's glue"
+    );
+    let glue_code = strip_comments(BOTS_I18N);
+    assert!(
+        !glue_code.chars().any(is_hangul) && !glue_code.contains("ko: {"),
+        "ui/bots/bots-i18n.js keeps a catalog of its own"
+    );
 }
 
 #[test]
@@ -47,18 +234,6 @@ fn all_bots_tauri_commands_use_snake_case_ipc_args() {
         }
     }
     assert!(attrs >= 15, "expected all bots commands to be checked");
-}
-
-#[test]
-fn bots_capability_scopes_to_bots_webview_not_windows() {
-    assert!(
-        BOTS_CAP.contains(r#""webviews": ["bots"]"#),
-        "capabilities/bots.json must grant strictly to the `bots` webview"
-    );
-    assert!(
-        !BOTS_CAP.contains("\"windows\""),
-        "capabilities/bots.json must never use a window-wide grant"
-    );
 }
 
 #[test]
@@ -86,16 +261,24 @@ fn peer_reply_limit_constant_matches_ui_wording_in_five_languages() {
         .expect("MAX_PEER_REPLIES missing from zerocode-core/src/bots/relay.rs");
     assert_eq!(max_replies, 2);
 
+    // Korean is the source language: its words stand where the window says them.
+    assert!(
+        BOTS_HTML.contains("2회"),
+        "ui/bots/index.html (`ko`) missing MAX_PEER_REPLIES wording `2회`"
+    );
     for (lang, needle) in [
-        ("ko", "2회"),
         ("en", "2 peer"),
         ("ja", "2回"),
         ("zh", "2 次"),
         ("es", "2 respuestas"),
     ] {
+        let hint = catalog_block(SHELL_I18N_CATALOGS, lang)
+            .lines()
+            .find(|line| line.trim_start().starts_with("\"bots.relayHint\":"))
+            .unwrap_or_else(|| panic!("the `{lang}` catalog has no bots.relayHint"));
         assert!(
-            BOTS_I18N.contains(needle),
-            "ui/bots/bots-i18n.js (`{lang}`) missing MAX_PEER_REPLIES wording `{needle}`"
+            hint.contains(needle),
+            "bots.relayHint (`{lang}`) missing MAX_PEER_REPLIES wording `{needle}`"
         );
     }
     assert!(
