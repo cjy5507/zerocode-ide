@@ -36713,8 +36713,8 @@ fn allowing_a_flow_again_moves_the_approval_only_to_the_document_that_was_seen()
 /// window's other unit tests, inside main.rs's one test fence.
 mod bot_turns {
     use crate::bots_store::{ensure_bot_docs, load_registry, save_registry};
-    use crate::cmd::bots::{bot_cwd, refuse_unselected_account};
-    use std::path::PathBuf;
+    use crate::cmd::bots::{bot_cwd, bot_launch_env, refuse_unselected_account};
+    use std::path::{Path, PathBuf};
     use zerocode_core::bots::{
         BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec,
     };
@@ -36929,6 +36929,195 @@ mod bot_turns {
                 .is_file(),
             "the home the bot launches into holds none of ZeroCode's skills: {}",
             claude_home.display()
+        );
+    }
+
+    /// A link standing where a bot's own folder belongs is not followed:
+    /// `create_dir_all` walks through a link that is already there, and the
+    /// bot would run wherever it leads — the window's config folder included.
+    /// The folder must be itself, under the config folder's real location, or
+    /// the turn refuses (review 1.1.200, round 2, item 4).
+    #[cfg(unix)]
+    #[test]
+    fn a_bot_whose_own_folder_is_a_link_is_refused() {
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let spec = bot("bot-link", BotProvider::Codex, None, None);
+        let own = bot_cwd(root, &spec).expect("the bot's own folder");
+        std::fs::remove_dir(&own).expect("its empty folder");
+        std::os::unix::fs::symlink(root, &own).expect("a link to the config folder");
+        let refused = bot_cwd(root, &spec)
+            .expect_err("a bot ran in the window's config folder through a link");
+        assert!(
+            refused.contains("bot-link"),
+            "the refusal does not name the bot: {refused}"
+        );
+
+        let elsewhere = tempfile::tempdir().expect("another folder");
+        std::fs::remove_file(&own).expect("the link");
+        std::os::unix::fs::symlink(elsewhere.path(), &own).expect("a link elsewhere");
+        assert!(
+            bot_cwd(root, &spec).is_err(),
+            "a bot ran wherever a link standing in its own folder led"
+        );
+    }
+
+    /// The person choosing `id` in an account store, the rest as it was.
+    fn choose(root: &Path, store_file: &str, id: &str) {
+        let path = root.join(store_file);
+        let mut store: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("the store"))
+                .expect("the store's JSON");
+        store["active"] = serde_json::json!(id);
+        std::fs::write(&path, store.to_string()).expect("choose");
+    }
+
+    /// Two signed-in Codex accounts under `root`, the first chosen; the shared
+    /// runtime home they launch into. Every home a launch writes already holds
+    /// the settings a launch carries, so the person's own `~/.codex` is never
+    /// read.
+    fn codex_accounts(root: &Path) -> PathBuf {
+        let runtime = crate::codex_accounts::runtime_home(root);
+        let mut rows = Vec::new();
+        for id in ["codex-a", "codex-b"] {
+            let home = root.join("codex-accounts").join(id).join("home");
+            for held in [&home, &runtime] {
+                std::fs::create_dir_all(held).expect("a Codex home");
+                for name in crate::codex_accounts::INHERITED_FILES {
+                    std::fs::write(held.join(name), "").expect("a carried setting");
+                }
+            }
+            std::fs::write(
+                home.join(crate::codex_accounts::AUTH_FILE),
+                crate::codex_accounts::auth_fixture(id, "2026-12-01T00:00:00Z", &format!("at-{id}")),
+            )
+            .expect("a login");
+            rows.push(serde_json::json!({
+                "id": id,
+                "home_dir": home.to_string_lossy(),
+                "added_at": 0,
+            }));
+        }
+        std::fs::write(
+            root.join(crate::codex_accounts::ACCOUNT_STORE_FILE),
+            serde_json::json!({ "accounts": rows, "active": "codex-a" }).to_string(),
+        )
+        .expect("the store");
+        runtime
+    }
+
+    /// A Codex bot launches only as the account it was checked against, signed
+    /// in and put into the one runtime home — or not at all. The person may
+    /// choose another account while the turn gets ready; a signed-out choice
+    /// names no home, and the CLI would find the person's own; a login the
+    /// runtime home could not take leaves the last account's there (review
+    /// 1.1.200, round 2, items 2, 3 and 6).
+    #[test]
+    fn a_codex_bot_launches_only_as_the_account_it_was_checked_against() {
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let runtime = codex_accounts(root);
+        let store = crate::codex_accounts::ACCOUNT_STORE_FILE;
+        let bound = bot("bot-x", BotProvider::Codex, Some("codex-a"), None);
+        let unbound = bot("bot-y", BotProvider::Codex, None, None);
+
+        refuse_unselected_account(root, &bound).expect("A is selected");
+        let launched = bot_launch_env(root, &bound, "codex").expect("A launches");
+        let home = (
+            zerocode_core::codex_account::HOME_VAR.to_string(),
+            runtime.to_string_lossy().into_owned(),
+        );
+        assert!(
+            launched.contains(&home),
+            "the launch does not name the shared runtime home: {launched:?}"
+        );
+
+        // B chosen while a turn checked against A gets ready.
+        choose(root, store, "codex-b");
+        let refused =
+            bot_launch_env(root, &bound, "codex").expect_err("a bot bound to A launched as B");
+        assert!(
+            refused.contains("codex-a"),
+            "the refusal does not name the bound account: {refused}"
+        );
+
+        // A chosen, and signed out.
+        choose(root, store, "codex-a");
+        let login = root
+            .join("codex-accounts")
+            .join("codex-a")
+            .join("home")
+            .join(crate::codex_accounts::AUTH_FILE);
+        std::fs::remove_file(&login).expect("sign A out");
+        for spec in [&bound, &unbound] {
+            assert!(
+                bot_launch_env(root, spec, "codex").is_err(),
+                "`{}` launched on a signed-out account, into whatever home the CLI finds",
+                spec.id
+            );
+        }
+
+        // A signed in again; the runtime home cannot take its login.
+        std::fs::write(
+            &login,
+            crate::codex_accounts::auth_fixture("codex-a", "2026-12-02T00:00:00Z", "at-a2"),
+        )
+        .expect("sign A in");
+        let held = runtime.join(crate::codex_accounts::AUTH_FILE);
+        std::fs::remove_file(&held).expect("the login the runtime home holds");
+        std::fs::create_dir_all(&held).expect("a place no login can be written");
+        for spec in [&bound, &unbound] {
+            assert!(
+                bot_launch_env(root, spec, "codex").is_err(),
+                "`{}` launched though A's login never reached the runtime home",
+                spec.id
+            );
+        }
+    }
+
+    /// A Claude bot launches only as the account it was checked against: the
+    /// person may choose another while the turn gets ready (review 1.1.200,
+    /// round 2, item 6).
+    #[test]
+    fn a_claude_bot_launches_only_as_the_account_it_was_checked_against() {
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let mut rows = Vec::new();
+        for (id, email) in [("claude-a", "a@example.com"), ("claude-b", "b@example.com")] {
+            let own = root.join("stores").join(id);
+            std::fs::create_dir_all(&own).expect("the account's own folder");
+            std::fs::write(
+                own.join(crate::accounts::CREDENTIALS_FILE),
+                serde_json::json!({
+                    "claudeAiOauth": { "accessToken": format!("tok-{id}") },
+                    "oauthAccount": { "emailAddress": email },
+                })
+                .to_string(),
+            )
+            .expect("a login");
+            rows.push(serde_json::json!({
+                "id": id,
+                "email": email,
+                "config_dir": own.to_string_lossy(),
+                "added_at": 0,
+            }));
+        }
+        std::fs::write(
+            root.join(crate::accounts::ACCOUNT_STORE_FILE),
+            serde_json::json!({ "accounts": rows, "active": "claude-a" }).to_string(),
+        )
+        .expect("the store");
+        let bound = bot("bot-x", BotProvider::Claude, Some("claude-a"), None);
+
+        refuse_unselected_account(root, &bound).expect("A is selected");
+        bot_launch_env(root, &bound, "claude").expect("A launches");
+
+        choose(root, crate::accounts::ACCOUNT_STORE_FILE, "claude-b");
+        let refused =
+            bot_launch_env(root, &bound, "claude").expect_err("a bot bound to A launched as B");
+        assert!(
+            refused.contains("claude-a"),
+            "the refusal does not name the bound account: {refused}"
         );
     }
 }

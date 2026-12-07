@@ -62,7 +62,7 @@ pub struct CodexRuntimeAuth {
 /// the same reason — it is the instruction file the person wrote for their
 /// agent, and an account that cannot see it is an agent that forgot how they
 /// work. Neither is a credential and neither is per-account.
-const INHERITED_FILES: &[&str] = &["config.toml", "AGENTS.md"];
+pub(crate) const INHERITED_FILES: &[&str] = &["config.toml", "AGENTS.md"];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CodexAccountStore {

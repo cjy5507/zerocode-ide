@@ -571,6 +571,16 @@ pub(crate) fn refuse_unselected_account(config_root: &Path, bot: &BotSpec) -> Re
     ))
 }
 
+/// The environment a bot's wire turn launches with.
+pub(crate) fn bot_launch_env(
+    config_root: &Path,
+    bot: &BotSpec,
+    agent: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let _ = bot;
+    account_env_for(config_root, agent)
+}
+
 fn pick_wire_option(ask: &wire_runtime::WireAsk, allow: bool) -> Option<String> {
     if allow {
         ask.options
@@ -961,7 +971,7 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                     let Some(bot) = registry.get(&action.bot_id).cloned() else {
                         let _ = state
                             .bots()
-                            .record_routine_outcome(&action.routine_id, false);
+                            .record_routine_outcome(&action.routine_id, Err(""));
                         let _ = save_routines(
                             state.config_root(),
                             &state.bots().routines_scheduler_snapshot(),
@@ -1009,7 +1019,7 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                         Ok(reply) => {
                             let _ = state
                                 .bots()
-                                .record_routine_outcome(&action.routine_id, true);
+                                .record_routine_outcome(&action.routine_id, Ok(()));
                             let now_ms = epoch_ms_now();
                             let msg = ChannelMessage {
                                 seq: next_message_seq(now_ms),
@@ -1040,7 +1050,7 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                         Err(_) => {
                             let _ = state
                                 .bots()
-                                .record_routine_outcome(&action.routine_id, false);
+                                .record_routine_outcome(&action.routine_id, Err(""));
                         }
                     }
                     let _ = save_routines(

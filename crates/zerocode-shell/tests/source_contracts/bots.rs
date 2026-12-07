@@ -152,13 +152,84 @@ fn bots_never_switch_or_bypass_the_persons_account() {
 /// (`account_env_for`): in the window's one Claude home, where ZeroCode
 /// installs its skills, whatever account the bot is bound to — not from that
 /// account's own folder, which holds none (review 1.1.200, item 3; t-164361).
+/// Codex's launch names the same runtime home but does not go on without the
+/// chosen account's login in it (`launch_env_holding`); either is checked
+/// against the account the bot is bound to before the CLI starts (round 2,
+/// items 2, 3 and 6).
 #[test]
 fn a_bots_wire_turn_launches_as_every_pane_does() {
     let code = shipped_bots_cmd();
     let wire_turn = block_after(&code, "fn execute_bot_turn_on_wire(");
     assert!(
-        wire_turn.contains("account_env_for(state.config_root(), agent)"),
+        wire_turn.contains("bot_launch_env(state.config_root(), bot, agent)"),
+        "a bot's wire turn launches unchecked against the account it is bound to (`bot_launch_env`)"
+    );
+    let launch = block_after(&code, "fn bot_launch_env(");
+    assert!(
+        launch.contains("account_env_for(config_root, agent)"),
         "a bot's wire turn launches with an environment of its own, not every pane's (`account_env_for`)"
+    );
+    assert!(
+        launch.contains("codex_accounts::launch_env_holding(config_root)"),
+        "a bot's Codex turn goes on without the chosen account's login in the runtime home (`launch_env_holding`)"
+    );
+}
+
+/// An Antigravity turn runs as whoever `agy` is signed in as when it starts,
+/// and it may wait minutes for the one login slot first: the account it is
+/// bound to is checked against `agy`'s login after that wait, right before
+/// `agy` starts (review 1.1.200, round 2, items 1 and 6).
+#[test]
+fn an_antigravity_turn_checks_the_login_it_runs_as_after_the_wait() {
+    let code = shipped_bots_cmd();
+    let turn = block_after(&code, "fn execute_antigravity_turn(");
+    let waited = turn
+        .find("antigravity_slot()")
+        .expect("the turn waits for the one login slot");
+    let checked = turn
+        .find("require_signed_in_as(")
+        .expect("an Antigravity turn never checks the login agy runs as");
+    let started = turn.find("run_bounded(").expect("the turn starts agy here");
+    assert!(
+        waited < checked && checked < started,
+        "the login agy runs as is checked before the wait for the slot, or after agy starts"
+    );
+}
+
+/// A collaboration turn runs as its bot is saved when that turn comes — the
+/// first answer may have run for minutes while the person cleared the bot's
+/// folder or changed its account — and a turn that did not run says why in
+/// the room (review 1.1.200, round 2, items 5 and 6).
+#[test]
+fn collaboration_turns_read_the_saved_bot_and_say_why_one_did_not_run() {
+    let code = shipped_bots_cmd();
+    let send = block_after(&code, "fn send_message_turn(");
+    let collaboration = block_after(send, "for peer_id in ");
+    let read = collaboration
+        .find("load_registry(")
+        .expect("a collaboration turn runs on the bot list read before the first answer");
+    let turn = collaboration
+        .find("execute_bot_turn_for_spec(")
+        .expect("the collaboration turn runs here");
+    assert!(
+        read < turn,
+        "a collaboration turn reads its saved bot only after it ran"
+    );
+    assert!(
+        collaboration.contains("ChannelMessageKind::TurnFailed"),
+        "a collaboration turn that did not run leaves no reason in the room"
+    );
+}
+
+/// A routine runs with nobody watching: a run that failed keeps why in the
+/// routine's record (review 1.1.200, round 2, item 5).
+#[test]
+fn a_routine_run_that_failed_keeps_why() {
+    let code = shipped_bots_cmd();
+    let routines = block_after(&code, "fn spawn_bots_routine_loop(");
+    assert!(
+        !routines.contains("Err(\"\")") && !routines.contains("Err(_) =>"),
+        "a routine run that failed is recorded without its reason"
     );
 }
 

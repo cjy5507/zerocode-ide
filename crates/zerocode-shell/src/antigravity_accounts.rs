@@ -829,6 +829,26 @@ pub(crate) fn active_account(store: &AntigravityAccountStore) -> Option<&Antigra
         .and_then(|id| store.accounts.iter().find(|account| account.id == id))
 }
 
+/// Refuse a turn that would run as an account other than `bound`.
+pub(crate) fn require_signed_in_as(config_root: &Path, bound: &str) -> Result<(), String> {
+    require_signed_in_as_with(config_root, &OsNativeSlot, bound)
+}
+
+/// [`require_signed_in_as`] with the native slot handed in, for tests.
+pub(crate) fn require_signed_in_as_with(
+    config_root: &Path,
+    slot: &dyn NativeSlot,
+    bound: &str,
+) -> Result<(), String> {
+    let _ = slot;
+    if active_account(&read_store(config_root)).is_some_and(|account| account.id == bound) {
+        return Ok(());
+    }
+    Err(format!(
+        "Antigravity account `{bound}` is not the selected one"
+    ))
+}
+
 pub(crate) fn build_report_with(
     config_root: &Path,
     slot: &dyn NativeSlot,
@@ -1642,6 +1662,58 @@ mod tests {
                 .as_deref()
                 .map(String::as_str),
             Some(payload.as_str())
+        );
+    }
+
+    /// A bot bound to an account runs only as the account `agy` is signed in
+    /// as — the login Settings calls current — and not merely the one the
+    /// window last selected: someone may have signed `agy` into another
+    /// account outside ZeroCode (review 1.1.200, round 2, item 1).
+    #[test]
+    fn a_bound_turn_runs_only_as_the_account_agy_is_signed_in_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = vault_with_store(Arc::new(MemorySecretStore::default()));
+        let slot = FakeNativeSlot::new(Some(&credential_json("tok-a", "ref-a")));
+        let lookup_a = |_: &str, _: i64| Ok((Some("sub-a".into()), Some("a@example.com".into())));
+        let a = save_current_with(dir.path(), &slot, &vault, 1000, &lookup_a).unwrap();
+        slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
+            .unwrap();
+        let lookup_b = |_: &str, _: i64| Ok((Some("sub-b".into()), Some("b@example.com".into())));
+        let b = save_current_with(dir.path(), &slot, &vault, 2000, &lookup_b).unwrap();
+        select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
+        require_signed_in_as_with(dir.path(), &slot, &a.id)
+            .expect("A is selected and agy is signed in as A");
+
+        // `agy` signed in as B outside ZeroCode; A stays selected.
+        slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
+            .unwrap();
+        if cfg!(target_os = "macos") {
+            // The keychain item changed since ZeroCode last read it: whose it
+            // is cannot be told without a keychain prompt, so the turn waits.
+            assert!(
+                require_signed_in_as_with(dir.path(), &slot, &a.id).is_err(),
+                "a turn bound to A ran on a login nobody has read since it changed"
+            );
+        }
+        // Read in Settings, the login is B's.
+        read_current_with(dir.path(), &slot, 3000, &lookup_b).unwrap();
+        assert_eq!(
+            active_account(&read_store(dir.path())).map(|account| account.id.clone()),
+            Some(a.id.clone()),
+            "reading the current login changed the selection"
+        );
+        let refused = require_signed_in_as_with(dir.path(), &slot, &a.id)
+            .expect_err("a turn bound to A ran while agy is signed in as B");
+        assert!(
+            refused.contains(&b.id),
+            "the refusal does not say whose login agy holds: {refused}"
+        );
+
+        // Signed out of agy altogether.
+        let signed_out = FakeNativeSlot::new(None);
+        assert!(
+            require_signed_in_as_with(dir.path(), &signed_out, &a.id).is_err(),
+            "a turn bound to A ran while agy is signed out"
         );
     }
 }

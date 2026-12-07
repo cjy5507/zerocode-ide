@@ -245,6 +245,8 @@ pub enum ChannelMessageKind {
     ApprovalRequest,
     ApprovalResolution,
     SystemHandoff,
+    /// A collaboration turn that did not run: its text is why, not the bot's words.
+    TurnFailed,
 }
 
 /// Single persisted event inside a channel transcript (`channels/<id>.jsonl`).

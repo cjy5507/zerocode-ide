@@ -349,10 +349,10 @@ impl BotsRuntime {
     pub(crate) fn record_routine_outcome(
         &self,
         id: &str,
-        succeeded: bool,
+        outcome: Result<(), &str>,
     ) -> Result<Vec<RoutineRecord>, BotsError> {
         let mut state = self.lock_state();
-        let _ = state.routines.record_outcome(id, succeeded)?;
+        let _ = state.routines.record_outcome(id, outcome)?;
         Ok(state.routines.list().to_vec())
     }
 
@@ -778,6 +778,30 @@ mod tests {
         let tight = format_channel_history("ch-main", &msgs, &bots, 175);
         assert!(!tight.contains("First check security"));
         assert!(tight.contains("Agreed with @bot-research"));
+    }
+
+    /// A collaboration turn that did not run is kept with its reason, and the
+    /// bots read it as that — never as words the bot said (review 1.1.200,
+    /// round 2, item 5).
+    #[test]
+    fn format_channel_history_reads_a_failed_turn_as_its_reason() {
+        let bots = vec![make_bot("bot-reviewer", BotProvider::Codex, "p2")];
+        let msgs = vec![ChannelMessage {
+            seq: 1,
+            channel_id: "ch-main".to_string(),
+            sender_id: "bot-reviewer".to_string(),
+            kind: ChannelMessageKind::TurnFailed,
+            text: "bot `bot-reviewer` is bound to account `codex-b`".to_string(),
+            reply_to_seq: None,
+            created_at_ms: 1_000,
+        }];
+        let history = format_channel_history("ch-main", &msgs, &bots, 12_288);
+        assert!(
+            history.contains(
+                "@bot-reviewer (bot-reviewer): (its turn did not run: bot `bot-reviewer` is bound to account `codex-b`)"
+            ),
+            "a failed turn reads as the bot's own words: {history}"
+        );
     }
 
     #[test]

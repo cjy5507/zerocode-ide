@@ -39,6 +39,9 @@ pub struct RoutineRecord {
     pub consecutive_failures: u8,
     #[serde(default)]
     pub paused_for_fatigue: bool,
+    /// Why the last run failed, in one line; gone once a run succeeds.
+    #[serde(default)]
+    pub last_failure: Option<String>,
 }
 
 /// Action emitted by [`RoutineScheduler::sweep`] when a due routine should execute once.
@@ -107,6 +110,7 @@ impl RoutineScheduler {
             last_run_ms: None,
             consecutive_failures: 0,
             paused_for_fatigue: false,
+            last_failure: None,
         });
         Ok(())
     }
@@ -147,16 +151,21 @@ impl RoutineScheduler {
         actions
     }
 
-    /// Records completion outcome for `id`. Returns `Ok(true)` if the routine was newly
+    /// Records completion outcome for `id`: `Ok(())` when the run went through,
+    /// `Err(reason)` when it failed. Returns `Ok(true)` if the routine was newly
     /// paused for fatigue upon reaching [`FATIGUE_FAILURE_LIMIT`].
     ///
     /// # Errors
     /// Returns [`BotsError::RoutineNotFound`] when `id` does not exist.
-    pub fn record_outcome(&mut self, id: &str, ok: bool) -> Result<bool, BotsError> {
+    pub fn record_outcome(
+        &mut self,
+        id: &str,
+        outcome: Result<(), &str>,
+    ) -> Result<bool, BotsError> {
         let Some(record) = self.routines.iter_mut().find(|r| r.spec.id == id) else {
             return Err(BotsError::RoutineNotFound(id.to_string()));
         };
-        if ok {
+        if outcome.is_ok() {
             record.consecutive_failures = 0;
             return Ok(false);
         }
@@ -302,13 +311,19 @@ mod tests {
             .expect("register ok");
 
         for _ in 0..5 {
-            assert!(!sched.record_outcome("r-flaky", false).expect("record fail"));
+            assert!(
+                !sched
+                    .record_outcome("r-flaky", Err("flaked"))
+                    .expect("record fail")
+            );
         }
         // Success resets streak.
-        assert!(!sched.record_outcome("r-flaky", true).expect("record ok"));
+        assert!(!sched.record_outcome("r-flaky", Ok(())).expect("record ok"));
 
         for attempt in 1..=FATIGUE_FAILURE_LIMIT {
-            let newly_paused = sched.record_outcome("r-flaky", false).expect("record fail");
+            let newly_paused = sched
+                .record_outcome("r-flaky", Err("flaked"))
+                .expect("record fail");
             assert_eq!(newly_paused, attempt == FATIGUE_FAILURE_LIMIT);
         }
 
@@ -381,6 +396,37 @@ mod tests {
         assert_eq!(
             sched.remove("r-extra"),
             Err(BotsError::RoutineNotFound("r-extra".to_string()))
+        );
+    }
+
+    /// A routine runs with nobody watching, so its record keeps why its last run
+    /// failed — a bot refused for its account says which — one line of it, until
+    /// a run goes through (review 1.1.200, round 2, item 5).
+    #[test]
+    fn a_failed_run_keeps_why_until_a_run_succeeds() {
+        let mut sched = RoutineScheduler::default();
+        sched
+            .register(sample_routine("r-bound", true, MIN_INTERVAL_MS), 0)
+            .expect("register ok");
+        let reason =
+            "bot `bot-01` is bound to account `codex-b`, which is not the selected Codex account";
+
+        sched
+            .record_outcome("r-bound", Err(&format!("{reason}\nmore detail")))
+            .expect("record fail");
+        let record = &sched.list()[0];
+        assert_eq!(record.consecutive_failures, 1);
+        assert_eq!(
+            record.last_failure.as_deref(),
+            Some(reason),
+            "a failed run kept no reason, or more than one line of it"
+        );
+
+        sched.record_outcome("r-bound", Ok(())).expect("record ok");
+        assert_eq!(
+            sched.list()[0].last_failure,
+            None,
+            "a run that went through still shows the last failure"
         );
     }
 }
