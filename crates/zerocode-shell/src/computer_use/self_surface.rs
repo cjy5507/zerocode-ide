@@ -237,6 +237,12 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     // A program the settings name, started on a terminal as a window of its
     // own (t-124579): the person's open, never an agent's press.
     "open_native_term",
+    // ZeroCode Bots human-only mutations & approvals (ZeroCode Bots Phase 2).
+    "bots_delete",
+    "bots_send_message",
+    "bots_resolve_approval",
+    "bots_take_control",
+    "bots_routine_resume",
 ];
 
 /// Commands whose names touch a key, a secret, a token, a password, a

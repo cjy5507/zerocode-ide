@@ -7,6 +7,7 @@ mod ask_popup;
 mod beat_lock_order;
 mod board_now;
 mod board_schedule;
+mod bots;
 mod browser_route;
 mod browser_workspace;
 mod bundle_resources;
@@ -481,6 +482,7 @@ mod tests {
                         "explorer_policy.rs"
                             | "crash.rs" | "crumbs.rs" | "hang_watchdog.rs" | "hang_sample.rs"
                             | "artifact_runtime.rs"
+                            | "bots_runtime.rs"
                             | "preference_runtime.rs"
                             // t-2733: the checks numbers/memory/cache file
                             // tests its LRU and its change fence beside them.

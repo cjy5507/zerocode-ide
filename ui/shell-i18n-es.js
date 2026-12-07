@@ -8550,4 +8550,8 @@ registerI18nCatalog("es", {
     "jev.stat.dayOpen": "{{sent}} / sin límite",
     "jev.connection.failed": "No llegó respuesta — {{why}}",
     "jev.connection.toFormat": "Cambiar el formato de decisión",
+    "bots.navTitle": "Espacio de bots",
+    "bots.navLabel": "Bots",
+    "bots.windowTitle": "Bots de ZeroCode",
+    "bots.openFailed": "No se pudo abrir la ventana de bots.",
   });

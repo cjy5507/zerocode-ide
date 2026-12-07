@@ -339,7 +339,11 @@ const CATALOG = {
     "skills.fileTooLarge": "상세 보기 한도보다 큰 파일입니다. 파일 위치에서 확인하세요.",
     "skills.outsideRoot": "검색한 스킬 위치 안의 파일만 열 수 있습니다.",
     "skills.notFound": "스킬이 이동되었거나 삭제되었습니다. 다시 읽어 주세요.",
-    "skills.homeUnavailable": "사용자 홈 경로를 찾을 수 없습니다."
+    "skills.homeUnavailable": "사용자 홈 경로를 찾을 수 없습니다.",
+    "bots.navTitle": "봇 워크스페이스",
+    "bots.navLabel": "봇",
+    "bots.windowTitle": "ZeroCode 봇",
+    "bots.openFailed": "봇 창을 열지 못했습니다."
 },
 };
 

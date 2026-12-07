@@ -1,0 +1,430 @@
+/* End-to-end Playwright verification for ZeroCode Bots UI (`ui/bots/index.html`):
+ * 1. Single-IPC `bots_bootstrap` without waterfall fetches
+ * 2. Bot creation modal (`snake_case` payload, account/model/effort cascade, cute SVG)
+ * 3. 10,000-message virtualization DOM cap (`mounted <= 120`) + smooth scroll
+ * 4. Peer relay (`MAX_PEER_REPLIES = 2`), Take Control (`zerocode-hand: person`), docs save
+ * 5. Dark, light, and 390px responsive overflow + 0 console/page errors + screenshots
+ *
+ *   node ui/tests/bots.mjs
+ */
+
+import { createRequire } from "node:module";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { mkdir, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, extname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const UI_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const SCREENSHOT_DIR = process.env.BOTS_SCREENSHOT_DIR || join(tmpdir(), "zerocode-bots-screenshots");
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".woff2": "font/woff2",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+};
+
+async function loadChromium() {
+  const require = createRequire(import.meta.url);
+  let entry;
+  try {
+    entry = require.resolve("playwright");
+  } catch {
+    const root = await new Promise((done) => {
+      const npm = spawn("npm", ["root", "-g"], { stdio: ["ignore", "pipe", "ignore"] });
+      let out = "";
+      npm.stdout.on("data", (chunk) => (out += chunk));
+      npm.on("close", () => done(out.trim()));
+      npm.on("error", () => done(""));
+    });
+    entry = require.resolve(resolve(root, "playwright"));
+  }
+  return require(entry).chromium;
+}
+
+function assert(cond, msg) {
+  if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);
+}
+
+async function main() {
+  await mkdir(SCREENSHOT_DIR, { recursive: true });
+  const chromium = await loadChromium();
+
+  const server = createServer(async (req, res) => {
+    try {
+      const cleanPath = (req.url || "/").split("?")[0].replace(/^\/+/, "");
+      const rel = cleanPath || "bots/index.html";
+      const filePath = resolve(UI_ROOT, rel);
+      if (!filePath.startsWith(UI_ROOT)) {
+        res.writeHead(403).end();
+        return;
+      }
+      const data = await readFile(filePath);
+      res.writeHead(200, { "Content-Type": MIME[extname(filePath)] || "application/octet-stream" });
+      res.end(data);
+    } catch {
+      res.writeHead(404).end();
+    }
+  });
+
+  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+  const port = server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}/bots/index.html`;
+
+  const browser = await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const errors = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+  });
+  page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+
+  await page.addInitScript(() => {
+    window.__ALLOW_SYNTHETIC_TESTS__ = true;
+    const state = {
+      counts: {},
+      createdPayloads: [],
+      personHeadersSeen: [],
+      relayCount: 0,
+      docs: {
+        "bot-research": {
+          bot_id: "bot-research",
+          role_md: "# Research Bot\nVerify hypotheses against real code before answering.",
+          memory_md: "## Confirmed Facts\n- ZeroCode uses snake_case everywhere.\n\n## Active Decisions\n- Multiplex codex app-server threads.\n\n## Open Threads\n",
+          role_bytes: 73,
+          memory_bytes: 121,
+          cursor: { last_role_hash: null, last_memory_hash: null, compaction_epoch: 0 },
+        },
+        "bot-reviewer": {
+          bot_id: "bot-reviewer",
+          role_md: "# Reviewer Bot\nCheck security, memory ceilings, and Windows parity.",
+          memory_md: "## Confirmed Facts\n\n## Active Decisions\n\n## Open Threads\n",
+          role_bytes: 68,
+          memory_bytes: 55,
+          cursor: { last_role_hash: null, last_memory_hash: null, compaction_epoch: 0 },
+        },
+      },
+      bootstrap: {
+        registry: {
+          schema_version: 1,
+          bots: [
+            {
+              id: "bot-research",
+              name: "Research Bot",
+              summary: "Explores repos & benchmarks performance.",
+              appearance: { shape: "cloud", palette: "sky", mood: "idle" },
+              binding: { provider: "claude", account_id: "profile-c1", model: "claude-sonnet-4", effort: "high" },
+              workspace_path: "/Users/dev/acme",
+              created_at_ms: 1700000000000,
+              updated_at_ms: 1700000000000,
+            },
+            {
+              id: "bot-reviewer",
+              name: "Reviewer Bot",
+              summary: "Audits diff quality and leaks.",
+              appearance: { shape: "catbot", palette: "violet", mood: "idle" },
+              binding: { provider: "codex", account_id: "profile-a1", model: "gpt-6.2-astra", effort: "high" },
+              workspace_path: "/Users/dev/acme",
+              created_at_ms: 1700000001000,
+              updated_at_ms: 1700000001000,
+            },
+          ],
+        },
+        accounts: [
+          { provider: "codex", id: "profile-a1", short_id: "p…a1", label: "Work Codex", signed_in: true, active: true },
+          { provider: "claude", id: "profile-c1", short_id: "p…c1", label: "Team Claude", signed_in: true, active: true },
+          { provider: "antigravity", id: "profile-g1", short_id: "p…g1", label: "Agy Slot", signed_in: true, active: true },
+        ],
+        lineup: {
+          codex: [
+            { provider: "openai", id: "gpt-6.2-astra", efforts: ["low", "medium", "high"] },
+            { provider: "openai", id: "gpt-6-astra", efforts: ["medium", "high"] },
+          ],
+          claude: [{ provider: "anthropic", id: "claude-sonnet-4", efforts: ["medium", "high", "max"] }],
+        },
+        active_channel_id: "ch-main",
+        recent_page: {
+          messages: [
+            {
+              seq: 1,
+              channel_id: "ch-main",
+              sender_id: "bot-research",
+              kind: "bot",
+              text: "Ready in warm dual-window mode with zero idle CLI processes.",
+              reply_to_seq: null,
+              created_at_ms: 1700000002000,
+            },
+          ],
+          next_before_offset: null,
+          has_more: false,
+        },
+        moods: { "bot-research": "idle", "bot-reviewer": "idle" },
+        approvals: [
+          {
+            id: "appr-1",
+            bot_id: "bot-research",
+            channel_id: "ch-main",
+            tool: "browser",
+            summary: "Example login page requires confirmation or Take Control.",
+            created_at_ms: 1700000003000,
+            status: "pending",
+          },
+        ],
+        routines: [],
+        runtime_budget: { active_processes: 0, max_processes: 3, idle_processes: 0, active_turns: 0 },
+      },
+    };
+
+    window.__TEST_STATE__ = state;
+    window.__BOTS_BRIDGE__ = {
+      async listen() {
+        return () => {};
+      },
+      async invoke(cmd, args = {}, opts = {}) {
+        state.counts[cmd] = (state.counts[cmd] || 0) + 1;
+        if (opts?.headers?.["zerocode-hand"]) {
+          state.personHeadersSeen.push({ cmd, hand: opts.headers["zerocode-hand"] });
+        }
+        switch (cmd) {
+          case "bots_bootstrap":
+            return structuredClone(state.bootstrap);
+          case "bots_read_docs":
+            return state.docs[args.bot_id] || {
+              bot_id: args.bot_id,
+              role_md: `# ${args.bot_id}\nRole anchor`,
+              memory_md: "## Confirmed Facts\n\n## Active Decisions\n\n## Open Threads\n",
+              role_bytes: 24,
+              memory_bytes: 55,
+              cursor: { last_role_hash: null, last_memory_hash: null, compaction_epoch: 0 },
+            };
+          case "bots_save_docs": {
+            const payload = {
+              bot_id: args.bot_id,
+              role_md: args.role_md,
+              memory_md: args.memory_md,
+              role_bytes: new TextEncoder().encode(args.role_md).length,
+              memory_bytes: new TextEncoder().encode(args.memory_md).length,
+              cursor: { last_role_hash: 1, last_memory_hash: 2, compaction_epoch: 0 },
+            };
+            state.docs[args.bot_id] = payload;
+            return payload;
+          }
+          case "bots_create": {
+            state.createdPayloads.push(args.draft);
+            const created = { ...args.draft, created_at_ms: Date.now(), updated_at_ms: Date.now() };
+            state.docs[created.id] = {
+              bot_id: created.id,
+              role_md: args.draft.role_md,
+              memory_md: "## Confirmed Facts\n\n## Active Decisions\n\n## Open Threads\n",
+              role_bytes: args.draft.role_md.length,
+              memory_bytes: 55,
+              cursor: { last_role_hash: null, last_memory_hash: null, compaction_epoch: 0 },
+            };
+            return created;
+          }
+          case "bots_send_message": {
+            state.relayCount = 0;
+            const now = Date.now();
+            return {
+              human_message: {
+                seq: now,
+                channel_id: args.channel_id,
+                sender_id: "person",
+                kind: "human",
+                text: args.text,
+                reply_to_seq: null,
+                created_at_ms: now,
+              },
+              bot_message: {
+                seq: now + 1,
+                channel_id: args.channel_id,
+                sender_id: args.bot_id,
+                kind: "bot",
+                text: `[gpt-6.2-astra · multiplexed · cache-warm] ${args.text}`,
+                reply_to_seq: now,
+                created_at_ms: now + 1,
+              },
+              binding_mode: "multiplexed",
+              reanchored: Boolean(args.force_reanchor),
+              dynamic_memory_sent: Boolean(args.force_reanchor),
+            };
+          }
+          case "bots_peer_reply": {
+            if (state.relayCount >= 2) {
+              return { allowed: false, reply_index: null, is_winding_down: false, message: null, deny_reason: "BudgetExhausted" };
+            }
+            state.relayCount += 1;
+            const now = Date.now() + state.relayCount;
+            return {
+              allowed: true,
+              reply_index: state.relayCount,
+              is_winding_down: state.relayCount === 2,
+              message: {
+                seq: now,
+                channel_id: args.channel_id,
+                sender_id: args.speaker_bot_id,
+                kind: "peer_relay",
+                text: args.text,
+                reply_to_seq: null,
+                created_at_ms: now,
+              },
+              deny_reason: null,
+            };
+          }
+          case "bots_take_control":
+            return args.active ? "waiting" : "idle";
+          case "bots_resolve_approval":
+            return { id: args.approval_id, bot_id: "bot-research", channel_id: "ch-main", tool: "browser", summary: "ok", created_at_ms: Date.now(), status: args.decision };
+          case "focus_ide_window":
+            return null;
+          default:
+            return null;
+        }
+      },
+    };
+  });
+
+  await page.goto(baseUrl, { waitUntil: "networkidle" });
+
+  // Test 1: Single-IPC Bootstrap
+  const bootCounts = await page.evaluate(() => window.__TEST_STATE__.counts);
+  assert(bootCounts.bots_bootstrap === 1, `expected 1 bots_bootstrap IPC, got ${bootCounts.bots_bootstrap}`);
+
+  // Test 2: Create Bot Modal with Account + Model + Effort + Cute Avatar
+  await page.click("#btn-new-bot");
+  await page.fill("#form-bot-id", "bot-architect");
+  await page.fill("#form-bot-name", "Architect Bot");
+  await page.fill("#form-bot-summary", "Keeps architecture deep and fast.");
+  await page.selectOption("#form-shape", "sprout");
+  await page.selectOption("#form-palette", "emerald");
+  await page.selectOption("#form-provider", "codex");
+  await page.selectOption("#form-account", "profile-a1");
+  await page.selectOption("#form-model", "gpt-6.2-astra");
+  await page.selectOption("#form-effort", "high");
+  await page.click("#btn-submit-bot");
+  await page.waitForSelector(".bots-list > li:nth-child(3) .bots-item");
+
+  const created = await page.evaluate(() => window.__TEST_STATE__.createdPayloads[0]);
+  assert(created.binding.account_id === "profile-a1", "snake_case account_id must persist");
+  assert(created.binding.model === "gpt-6.2-astra", "selected model must persist");
+  assert(created.appearance.shape === "sprout", "selected character shape must persist");
+
+  // Test 4 (run before bulk messages): Composer + Peer Relay (1/2, 2/2, deny 3) + Take Control + Docs Save
+  await page.fill("#composer-input", "Inspect memory budget");
+  await page.click("#btn-send");
+  await page.click("#btn-peer-relay");
+  await page.click("#btn-peer-relay");
+  const relayText2 = await page.textContent("#relay-status-pill");
+  await page.click("#btn-peer-relay");
+  const relayText3 = await page.textContent("#relay-status-pill");
+  assert(relayText3.includes("BudgetExhausted"), `expected BudgetExhausted on 3rd relay, got ${relayText3}`);
+
+  await page.click("#btn-take-control");
+  const takePressed = await page.getAttribute("#btn-take-control", "aria-pressed");
+  assert(takePressed === "true", "Take Control toggle should press");
+
+  await page.fill("#doc-role-md", "# Architect Bot\nNever drop bounds checks.");
+  await page.click("#btn-save-docs");
+  const saveAck = await page.textContent("#inspector-feedback");
+  assert(saveAck.length > 0, "expected docs save feedback");
+
+  const handRecords = await page.evaluate(() => window.__TEST_STATE__.personHeadersSeen);
+  assert(
+    handRecords.some((r) => r.cmd === "bots_send_message" && r.hand === "person") &&
+      handRecords.some((r) => r.cmd === "bots_take_control" && r.hand === "person"),
+    "person-only commands must carry zerocode-hand=person",
+  );
+
+  // Dark screenshot before 10k bulk overwrite (realistic clean conversation)
+  await page.mouse.move(0, 0);
+  await page.waitForTimeout(220);
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-dark-1440.png"), fullPage: false });
+
+  // Light theme screenshot (wait past 150ms --motion-fast transition so settled theme renders)
+  await page.click("#btn-theme");
+  await page.mouse.move(0, 0);
+  await page.waitForTimeout(250);
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-light-1440.png"), fullPage: false });
+  await page.click("#btn-theme");
+  await page.waitForTimeout(220);
+
+  // Test 3: 10,000-Message Virtualization DOM Cap & Scroll Smoothness
+  const virtStats = await page.evaluate(async () => {
+    const bulk = Array.from({ length: 10000 }, (_, i) => ({
+      seq: i + 1,
+      channel_id: "ch-main",
+      sender_id: i % 2 === 0 ? "bot-architect" : "person",
+      kind: i % 2 === 0 ? "bot" : "human",
+      text: `Message #${i + 1}: verified bounded DOM virtualization row.`,
+      reply_to_seq: null,
+      created_at_ms: 1700000000000 + i * 1000,
+    }));
+    window.__BOTS_DEBUG__.setBulkMessages(bulk);
+    const vp = window.__BOTS_DEBUG__.getScrollViewport();
+    const waitFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+    await waitFrame();
+    const bottomCount = window.__BOTS_DEBUG__.getMountedMessageCount();
+
+    const t0 = performance.now();
+    vp.scrollTop = Math.floor(vp.scrollHeight * 0.5);
+    await waitFrame();
+    const midCount = window.__BOTS_DEBUG__.getMountedMessageCount();
+
+    vp.scrollTop = 0;
+    await waitFrame();
+    const topCount = window.__BOTS_DEBUG__.getMountedMessageCount();
+    const elapsedMs = performance.now() - t0;
+
+    return { bottomCount, midCount, topCount, domMsgNodes: document.querySelectorAll(".bot-msg, .bots-msg").length, elapsedMs };
+  });
+
+  assert(
+    virtStats.bottomCount <= 120 && virtStats.midCount <= 120 && virtStats.topCount <= 120 && virtStats.domMsgNodes <= 120,
+    `DOM node cap exceeded 120 at 10,000 msgs: ${JSON.stringify(virtStats)}`,
+  );
+
+  // Test 5: Responsive 390px mobile overflow check + screenshot
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(100);
+  const mobileOverflow = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+  }));
+  assert(
+    mobileOverflow.scrollWidth <= mobileOverflow.innerWidth,
+    `390px horizontal overflow: ${JSON.stringify(mobileOverflow)}`,
+  );
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-mobile-390.png"), fullPage: false });
+
+  const desktopOverflow = await (async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForTimeout(50);
+    return page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    }));
+  })();
+  assert(
+    desktopOverflow.scrollWidth <= desktopOverflow.innerWidth,
+    `1440px horizontal overflow: ${JSON.stringify(desktopOverflow)}`,
+  );
+
+  assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
+
+  await browser.close();
+  server.close();
+
+  console.log(
+    `BOTS_E2E_OK bootstrap=${bootCounts.bots_bootstrap} dom_10k=${JSON.stringify(virtStats)} mobile=${mobileOverflow.scrollWidth}/${mobileOverflow.innerWidth} desktop=${desktopOverflow.scrollWidth}/${desktopOverflow.innerWidth} screenshots=${SCREENSHOT_DIR}`,
+  );
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -118,6 +118,7 @@ pub(crate) const BACKEND_PARTS: &[(&str, &str)] = &[
         "automation_runtime.rs",
         include_str!("../../src/automation_runtime.rs"),
     ),
+    ("bots_runtime.rs", include_str!("../../src/bots_runtime.rs")),
     (
         "browser_guest_runtime.rs",
         include_str!("../../src/browser_guest_runtime.rs"),
@@ -246,6 +247,7 @@ pub(crate) const BACKEND_PARTS: &[(&str, &str)] = &[
         include_str!("../../src/cmd/artifacts.rs"),
     ),
     ("cmd/board.rs", include_str!("../../src/cmd/board.rs")),
+    ("cmd/bots.rs", include_str!("../../src/cmd/bots.rs")),
     (
         "cmd/build_buttons.rs",
         include_str!("../../src/cmd/build_buttons.rs"),

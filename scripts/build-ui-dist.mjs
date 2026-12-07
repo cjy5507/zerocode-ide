@@ -21,6 +21,12 @@ const DIST = join(SOURCE, "dist");
 const FILES = Object.freeze([
   "favicon.ico",
   "favicon.png",
+  "bots/bots-i18n.js",
+  "bots/bots.css",
+  "bots/bots.js",
+  "bots/characters.js",
+  "bots/index.html",
+  "bots/virtual-list.js",
   "fonts/Geist-Variable.woff2",
   "fonts/GeistMono-Variable.woff2",
   "fonts/OFL.txt",
@@ -93,12 +99,16 @@ const FILES = Object.freeze([
 
 // The HTML is the consumer of this allowlist. Matching two producer lists
 // cannot detect a newly loaded script omitted by both of them.
-const markup = await readFile(join(SOURCE, "index.html"), "utf8");
-for (const [tag] of markup.matchAll(/<(?:script|link)\b[^>]*>/gi)) {
-  const reference = tag.match(/\b(?:src|href)\s*=\s*["']([^"']+)["']/i)?.[1];
-  if (!reference || /^(?:[a-z]+:|\/\/|#)/i.test(reference)) continue;
-  const name = reference.replace(/^\.\//, "").split(/[?#]/)[0];
-  if (!FILES.includes(name)) throw new Error(`index.html references an unshipped UI asset: ${name}`);
+for (const htmlFile of ["index.html", "bots/index.html"]) {
+  const markup = await readFile(join(SOURCE, htmlFile), "utf8");
+  const baseDir = dirname(htmlFile) === "." ? "" : dirname(htmlFile);
+  for (const [tag] of markup.matchAll(/<(?:script|link)\b[^>]*>/gi)) {
+    const reference = tag.match(/\b(?:src|href)\s*=\s*["']([^"']+)["']/i)?.[1];
+    if (!reference || /^(?:[a-z]+:|\/\/|#)/i.test(reference)) continue;
+    const cleanRef = reference.split(/[?#]/)[0];
+    const name = join(baseDir, cleanRef).split(sep).join("/");
+    if (!FILES.includes(name)) throw new Error(`${htmlFile} references an unshipped UI asset: ${name}`);
+  }
 }
 // The stylesheets are consumers too: a font named by `url()` and left off the
 // list would ship a window drawing the fallback face with no error anywhere.

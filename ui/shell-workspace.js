@@ -3638,6 +3638,13 @@ el("nav-vault").addEventListener("click", () => {
 });
 el("nav-knowledge").addEventListener("click", () => openWorkbenchView("knowledge"));
 el("nav-artifacts").addEventListener("click", () => openWorkbenchView("artifacts", { fresh: true }));
+const navBotsButton = document.getElementById("nav-bots");
+if (navBotsButton) {
+  navBotsButton.addEventListener("click", () => {
+    void invoke("open_bots_window", { title: t("bots.windowTitle", "ZeroCode 봇") })
+      .catch((error) => showError(t("bots.openFailed", "봇 창을 열지 못했습니다."), error));
+  });
+}
 
 el("aside-refresh").addEventListener("click", () => {
   loadTree(fileTree, "").catch(showError);
