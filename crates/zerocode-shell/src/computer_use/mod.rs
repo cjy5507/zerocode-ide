@@ -464,6 +464,58 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+tokio::task_local! {
+    /// Request scope carried strictly across async one-time code entry
+    /// (`LiveTyper::browser` and `LiveTyper::emulator`), so normal browser and
+    /// emulator calls never observe it.
+    static CODE_ENTRY_SCOPE: CapturedRequestScope;
+}
+
+impl CapturedRequestScope {
+    #[must_use]
+    pub(crate) fn is_ended(&self) -> bool {
+        !(self.caller_alive)()
+            || self
+                .deadline_at
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+    }
+}
+
+pub(crate) const ENDED_BEFORE_INPUT_REASON: &str =
+    "request deadline elapsed or caller disconnected before sending input; nothing was sent";
+
+#[must_use]
+pub(crate) fn ended_before_input() -> ComputerUseError {
+    ComputerUseError::new(
+        zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT,
+        ENDED_BEFORE_INPUT_REASON,
+    )
+    .with_delivery(Some(zerocode_core::computer_use_protocol::NOT_DELIVERED))
+}
+
+pub(crate) async fn with_code_entry_scope<T>(
+    scope: Option<CapturedRequestScope>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    match scope {
+        Some(scope) => CODE_ENTRY_SCOPE.scope(scope, future).await,
+        None => future.await,
+    }
+}
+
+#[must_use]
+pub(crate) fn current_code_entry_scope() -> Option<CapturedRequestScope> {
+    CODE_ENTRY_SCOPE.try_with(Clone::clone).ok()
+}
+
+#[must_use]
+pub(crate) fn code_entry_ended() -> bool {
+    CODE_ENTRY_SCOPE
+        .try_with(CapturedRequestScope::is_ended)
+        .unwrap_or(false)
+}
+
 pub(crate) struct RequestScopeGuard(Option<CapturedRequestScope>);
 
 impl Drop for RequestScopeGuard {

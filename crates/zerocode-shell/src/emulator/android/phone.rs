@@ -565,7 +565,14 @@ pub(crate) async fn scroll(
 
 pub(crate) async fn text(handle: &str, text: &str) -> Result<Value, ProviderError> {
     let (handle, text) = (handle.to_string(), text.to_string());
-    blocking(move |road| text_on(road, &handle, &text)).await
+    let code_scope = crate::computer_use::current_code_entry_scope();
+    blocking(move |road| {
+        let _scope = code_scope
+            .as_ref()
+            .map(crate::computer_use::enter_captured_request_scope);
+        text_on(road, &handle, &text)
+    })
+    .await
 }
 
 pub(crate) async fn button(handle: &str, name: &str) -> Result<Value, ProviderError> {

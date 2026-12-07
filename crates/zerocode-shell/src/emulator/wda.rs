@@ -1067,6 +1067,9 @@ pub(crate) async fn text(handle: &str, text: &str) -> Result<Value, ProviderErro
             ));
         }
     }
+    if crate::computer_use::code_entry_ended() {
+        return Err(crate::computer_use::ended_before_input());
+    }
     if let Err(error) = wda.keys(text).await {
         return Err(after_failed_act(&phone, &mut wda, error).await);
     }

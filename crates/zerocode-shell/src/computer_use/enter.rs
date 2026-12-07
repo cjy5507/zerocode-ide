@@ -54,6 +54,9 @@ pub fn enter(
     into: &EnterInto,
     typer: &mut dyn Typer,
 ) -> Result<Value, ComputerUseError> {
+    if super::caller_disconnected() || super::request_expired() {
+        return Err(dropped(&code, super::ended_before_input()));
+    }
     let length = code.chars();
     let typed = into.words_with(code.reveal());
     let verification = match into.tool() {
@@ -116,4 +119,5 @@ fn dropped(code: &OneTimeCode, error: ComputerUseError) -> ComputerUseError {
         error.code,
         format!("the person's code was dropped, not kept: it was not entered — {message}"),
     )
+    .with_delivery(error.delivery.as_deref())
 }

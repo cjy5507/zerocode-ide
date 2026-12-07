@@ -6076,6 +6076,27 @@ pub(crate) async fn answer_emulator_off_window(
     }
 }
 
+async fn android_text_after_serial<F, Fut, G, GFut>(
+    lookup_serial: F,
+    send_text: G,
+) -> Result<(), zerocode_core::computer_use_protocol::ProviderError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+    G: FnOnce(String) -> GFut,
+    GFut: std::future::Future<Output = Result<(), String>>,
+{
+    let serial = lookup_serial()
+        .await
+        .map_err(crate::emulator::marks::backend_error)?;
+    if computer_use::code_entry_ended() {
+        return Err(computer_use::ended_before_input());
+    }
+    send_text(serial)
+        .await
+        .map_err(crate::emulator::marks::backend_error)
+}
+
 /// The four gestures a lone command and a batch's step share — tap, swipe,
 /// text and button — down whichever road the device takes: a real Android
 /// phone's adb, a real iPhone's runner, or the emulator this window paints.
@@ -6135,6 +6156,14 @@ async fn gesture_result(
         }
         (EmulatorPlatform::Ios, EmulatorMethod::Text) => ios_text_direct(device, text).await,
         (EmulatorPlatform::Ios, EmulatorMethod::Button) => ios_button_direct(device, name).await,
+        (EmulatorPlatform::Android, EmulatorMethod::Text) => {
+            android_text_after_serial(
+                || active_android_serial(&device),
+                |serial| android_text_direct(serial, text),
+            )
+            .await?;
+            return Ok(json!({ "performed": true }));
+        }
         (EmulatorPlatform::Android, method) => {
             let serial = active_android_serial(&device)
                 .await
@@ -6144,7 +6173,6 @@ async fn gesture_result(
                 EmulatorMethod::Swipe => {
                     android_swipe_direct(serial, from.0, from.1, to.0, to.1, command.ms).await
                 }
-                EmulatorMethod::Text => android_text_direct(serial, text).await,
                 EmulatorMethod::Button => android_button_direct(serial, name).await,
                 _ => return Err(not_a_gesture()),
             }
@@ -7695,6 +7723,12 @@ fn input_answered(
     if answer.exit_code == 0 {
         return Ok(());
     }
+    if answer
+        .stderr
+        .contains(computer_use::ENDED_BEFORE_INPUT_REASON)
+    {
+        return Err(computer_use::ended_before_input());
+    }
     Err(computer_use::ComputerUseError::new(
         "input_failed",
         answer.stderr.trim().to_string(),
@@ -7728,20 +7762,42 @@ impl computer_use::enter::Typer for LiveTyper<'_> {
         workspace_revision: Option<u64>,
     ) -> Result<(), computer_use::ComputerUseError> {
         let app = self.window()?;
-        input_answered(&tauri::async_runtime::block_on(answer_browser_command(
-            app,
-            words,
-            self.pane.as_deref(),
-            workspace_revision,
-            &mut None,
-        )))
+        let scope = computer_use::capture_request_scope();
+        if scope
+            .as_ref()
+            .is_some_and(computer_use::CapturedRequestScope::is_ended)
+        {
+            return Err(computer_use::ended_before_input());
+        }
+        input_answered(&tauri::async_runtime::block_on(
+            computer_use::with_code_entry_scope(
+                scope,
+                answer_browser_command(
+                    app,
+                    words,
+                    self.pane.as_deref(),
+                    workspace_revision,
+                    &mut None,
+                ),
+            ),
+        ))
     }
 
     fn emulator(&mut self, words: &[String]) -> Result<(), computer_use::ComputerUseError> {
         let app = self.window()?;
-        input_answered(&tauri::async_runtime::block_on(answer_emulator_command(
-            app, words, None, None,
-        )))
+        let scope = computer_use::capture_request_scope();
+        if scope
+            .as_ref()
+            .is_some_and(computer_use::CapturedRequestScope::is_ended)
+        {
+            return Err(computer_use::ended_before_input());
+        }
+        input_answered(&tauri::async_runtime::block_on(
+            computer_use::with_code_entry_scope(
+                scope,
+                answer_emulator_command(app, words, None, None),
+            ),
+        ))
     }
 }
 
@@ -11673,6 +11729,203 @@ mod tests {
         assert_eq!(
             err.code,
             zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn card_code_entry_aborts_before_browser_and_emulator_input_when_request_ended() {
+        use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code};
+        use zerocode_core::handoff_code::{EnterInto, OneTimeCode};
+
+        struct CountingTyper {
+            browser_calls: usize,
+            emulator_calls: usize,
+        }
+        impl super::computer_use::enter::Typer for CountingTyper {
+            fn computer(
+                &mut self,
+                _: &zerocode_core::computer_use::ComputerCommand,
+            ) -> Result<serde_json::Value, super::computer_use::ComputerUseError> {
+                unreachable!("computer path not exercised here")
+            }
+            fn browser(
+                &mut self,
+                _: &[String],
+                _: Option<u64>,
+            ) -> Result<(), super::computer_use::ComputerUseError> {
+                self.browser_calls += 1;
+                Ok(())
+            }
+            fn emulator(
+                &mut self,
+                _: &[String],
+            ) -> Result<(), super::computer_use::ComputerUseError> {
+                self.emulator_calls += 1;
+                Ok(())
+            }
+        }
+
+        let browser_into = EnterInto::from_words(&[
+            "browser".into(),
+            "type".into(),
+            "tab-1".into(),
+            "#otp".into(),
+        ])
+        .expect("browser into");
+        let emulator_into = EnterInto::from_words(&[
+            "emulator".into(),
+            "text".into(),
+            "--platform".into(),
+            "android".into(),
+            "--device".into(),
+            "Pixel_9".into(),
+        ])
+        .expect("emulator into");
+
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let alive_for_scope = std::sync::Arc::clone(&alive);
+        let _scope =
+            super::computer_use::enter_request_scope(std::time::Instant::now(), 5_000, move || {
+                alive_for_scope.load(std::sync::atomic::Ordering::SeqCst)
+            });
+
+        let mut typer = CountingTyper {
+            browser_calls: 0,
+            emulator_calls: 0,
+        };
+        let browser_err = super::computer_use::enter::enter(
+            "verification code",
+            OneTimeCode::parse("123456").expect("code"),
+            &browser_into,
+            &mut typer,
+        )
+        .expect_err("disconnected caller must drop code before browser input");
+        assert_eq!(typer.browser_calls, 0);
+        assert_eq!(browser_err.code, error_code::ACTION_TIMEOUT);
+        assert_eq!(browser_err.delivery.as_deref(), Some(NOT_DELIVERED));
+
+        let emulator_err = super::computer_use::enter::enter(
+            "verification code",
+            OneTimeCode::parse("654321").expect("code"),
+            &emulator_into,
+            &mut typer,
+        )
+        .expect_err("disconnected caller must drop code before emulator input");
+        assert_eq!(typer.emulator_calls, 0);
+        assert_eq!(emulator_err.code, error_code::ACTION_TIMEOUT);
+        assert_eq!(emulator_err.delivery.as_deref(), Some(NOT_DELIVERED));
+
+        // Live caller continues to deliver both browser and emulator codes.
+        alive.store(true, std::sync::atomic::Ordering::SeqCst);
+        super::computer_use::enter::enter(
+            "verification code",
+            OneTimeCode::parse("123456").expect("code"),
+            &browser_into,
+            &mut typer,
+        )
+        .expect("live caller should deliver browser code");
+        super::computer_use::enter::enter(
+            "verification code",
+            OneTimeCode::parse("654321").expect("code"),
+            &emulator_into,
+            &mut typer,
+        )
+        .expect("live caller should deliver emulator code");
+        assert_eq!(typer.browser_calls, 1);
+        assert_eq!(typer.emulator_calls, 1);
+    }
+
+    #[test]
+    fn emulator_code_entry_disconnect_during_device_lookup_skips_input_and_returns_not_delivered() {
+        use zerocode_core::computer_use::EmulatorMethod;
+        use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<()>();
+        let reply_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(reply_tx)));
+        let check_slot = std::sync::Arc::clone(&reply_slot);
+        let _guard =
+            super::computer_use::enter_request_scope(std::time::Instant::now(), 5_000, move || {
+                check_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(|tx| !tx.is_closed())
+            });
+        let scope = super::computer_use::capture_request_scope();
+
+        let send_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let send_calls_inner = std::sync::Arc::clone(&send_calls);
+        let err = rt
+            .block_on(super::computer_use::with_code_entry_scope(
+                scope,
+                super::android_text_after_serial(
+                    move || async move {
+                        // Close caller response channel while device lookup is in flight,
+                        // then finish lookup cleanly.
+                        drop(reply_rx);
+                        Ok("emulator-5554".to_string())
+                    },
+                    move |_serial| async move {
+                        send_calls_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    },
+                ),
+            ))
+            .expect_err("closing caller during lookup must abort before ADB input");
+        assert_eq!(send_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(err.code, error_code::ACTION_TIMEOUT);
+        assert_eq!(err.delivery.as_deref(), Some(NOT_DELIVERED));
+
+        // Ensure emulator_answer -> input_answered preserves action_timeout + not_delivered.
+        let team_answer = super::emulator_answer(EmulatorMethod::Text, true, Err(err));
+        let surfaced = super::input_answered(&team_answer)
+            .expect_err("input_answered must preserve ended-before-input refusal");
+        assert_eq!(surfaced.code, error_code::ACTION_TIMEOUT);
+        assert_eq!(surfaced.delivery.as_deref(), Some(NOT_DELIVERED));
+
+        // While the caller remains connected, device lookup proceeds to send input once.
+        let (live_tx, _live_rx) = tokio::sync::oneshot::channel::<()>();
+        let live_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(live_tx)));
+        let live_check = std::sync::Arc::clone(&live_slot);
+        let _live_guard =
+            super::computer_use::enter_request_scope(std::time::Instant::now(), 5_000, move || {
+                live_check
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(|tx| !tx.is_closed())
+            });
+        let live_scope = super::computer_use::capture_request_scope();
+        let sent_serial = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let sent_serial_inner = std::sync::Arc::clone(&sent_serial);
+        let live_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let live_calls_inner = std::sync::Arc::clone(&live_calls);
+        rt.block_on(super::computer_use::with_code_entry_scope(
+            live_scope,
+            super::android_text_after_serial(
+                || async { Ok("emulator-5554".to_string()) },
+                move |serial| async move {
+                    live_calls_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    *sent_serial_inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(serial);
+                    Ok(())
+                },
+            ),
+        ))
+        .expect("live caller should deliver emulator code");
+        assert_eq!(live_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            sent_serial
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_deref(),
+            Some("emulator-5554")
         );
     }
 }
