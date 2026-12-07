@@ -573,6 +573,13 @@ class Syntax(LaneCase):
         self.assertIsNotNone(verify)
         self.assertIn("        shard: [cargo, browser]\n", verify[1])
 
+    def test_ci_runs_cargo_tests_only_through_the_recipes(self):
+        # A step of its own that ran a test the recipes had already run, only
+        # to print its output, cost 152 Windows legs 3.6 min each (median,
+        # 2026-11-12..12-06) and nothing read what it printed.
+        workflow = (REPO / ".github" / "workflows" / "verify.yml").read_text()
+        self.assertEqual([l.strip() for l in workflow.splitlines() if "cargo test" in l and not l.lstrip().startswith("#")], [])
+
     def test_ci_jobs_bound_a_stalled_gate_with_headroom(self):
         workflow = (REPO / ".github" / "workflows" / "verify.yml").read_text()
         for job, minutes in (("verify", 135), ("changes", 10), ("zo-ide-verify", 110), ("quality-baseline", 25)):
