@@ -30,7 +30,7 @@ use zerocode_core::provider_profile::{ProfileIsolation, ProfileSummary};
 use zeroize::Zeroizing;
 
 use crate::credential_store::VerifiedSecretStore;
-use crate::{durable_file, hooks, shell_path, usage_http};
+use crate::{durable_file, google_login, hooks, shell_path, usage_http};
 
 pub(crate) const ACCOUNT_STORE_FILE: &str = "antigravity-accounts.json";
 const VAULT_SERVICE: &str = "dev.zerocode.antigravity-accounts";
@@ -795,6 +795,7 @@ fn resolve_credential_identity(
     raw_secret: &str,
     now_ms: i64,
     lookup_userinfo: &UserinfoLookup,
+    _refresh: &google_login::Refresher,
 ) -> Result<ResolvedIdentity, String> {
     let parsed = parse_native_credential(raw_secret).map_err(str::to_string)?;
     let mut subject = parsed.subject.clone();
@@ -843,6 +844,7 @@ pub(crate) fn require_signed_in_as(config_root: &Path, bound: &str) -> Result<()
         bound,
         crate::usage_runtime::epoch_ms_now(),
         &fetch_userinfo_email,
+        &google_login::refreshed_access_token,
     )
 }
 
@@ -854,6 +856,7 @@ pub(crate) fn require_signed_in_as_with(
     bound: &str,
     now_ms: i64,
     lookup_userinfo: &UserinfoLookup,
+    refresh: &google_login::Refresher,
 ) -> Result<(), String> {
     let store = read_store(config_root);
     let selected = active_account(&store).map(|account| account.id.as_str());
@@ -863,7 +866,7 @@ pub(crate) fn require_signed_in_as_with(
             selected.map_or("없음".to_string(), |id| format!("`{id}`"))
         )
     } else {
-        match live_login(config_root, &store, slot, now_ms, lookup_userinfo) {
+        match live_login(config_root, &store, slot, now_ms, lookup_userinfo, refresh) {
             Ok(current) if current.account_id.as_deref() == Some(bound) => return Ok(()),
             Err(error) => format!("agy 로그인을 읽지 못했습니다 ({error})."),
             Ok(current) if !current.signed_in => "agy는 로그아웃 상태입니다.".to_string(),
@@ -893,10 +896,11 @@ fn live_login(
     slot: &dyn NativeSlot,
     now_ms: i64,
     lookup_userinfo: &UserinfoLookup,
+    refresh: &google_login::Refresher,
 ) -> Result<CurrentAgyLogin, String> {
     match slot.revision()? {
         Some(revision) => Ok(keychain_login(store, &revision)),
-        None => read_current_with(config_root, slot, now_ms, lookup_userinfo),
+        None => read_current_with(config_root, slot, now_ms, lookup_userinfo, refresh),
     }
 }
 
@@ -1014,6 +1018,7 @@ pub(crate) fn read_current_with(
     slot: &dyn NativeSlot,
     now_ms: i64,
     lookup_userinfo: &UserinfoLookup,
+    refresh: &google_login::Refresher,
 ) -> Result<CurrentAgyLogin, String> {
     let revision = slot.revision().ok().flatten();
     let Some(secret) = slot.read_secret()? else {
@@ -1029,7 +1034,7 @@ pub(crate) fn read_current_with(
             saved: false,
         });
     };
-    let resolved = resolve_credential_identity(&secret, now_ms, lookup_userinfo)?;
+    let resolved = resolve_credential_identity(&secret, now_ms, lookup_userinfo, refresh)?;
     update_store(config_root, |store| {
         let matched_id = duplicate_of(
             &store.accounts,
@@ -1070,12 +1075,13 @@ pub(crate) fn save_current_with(
     vault: &VerifiedSecretStore,
     now_ms: i64,
     lookup_userinfo: &UserinfoLookup,
+    refresh: &google_login::Refresher,
 ) -> Result<AntigravityAccount, String> {
     let revision = slot.revision().ok().flatten();
     let secret = slot
         .read_secret()?
         .ok_or_else(|| "현재 로그인된 agy 계정이 없습니다. 먼저 agy로 로그인하세요.".to_string())?;
-    let resolved = resolve_credential_identity(&secret, now_ms, lookup_userinfo)?;
+    let resolved = resolve_credential_identity(&secret, now_ms, lookup_userinfo, refresh)?;
 
     update_store(config_root, |store| {
         let existing_id = duplicate_of(
@@ -1253,7 +1259,13 @@ pub(crate) fn report(
 }
 
 pub(crate) fn read_current(config_root: &Path, now_ms: i64) -> Result<CurrentAgyLogin, String> {
-    read_current_with(config_root, &OsNativeSlot, now_ms, &fetch_userinfo_email)
+    read_current_with(
+        config_root,
+        &OsNativeSlot,
+        now_ms,
+        &fetch_userinfo_email,
+        &google_login::refreshed_access_token,
+    )
 }
 
 pub(crate) fn save_current(config_root: &Path, now_ms: i64) -> Result<AntigravityAccount, String> {
@@ -1264,6 +1276,7 @@ pub(crate) fn save_current(config_root: &Path, now_ms: i64) -> Result<Antigravit
         &vault,
         now_ms,
         &fetch_userinfo_email,
+        &google_login::refreshed_access_token,
     )
 }
 
@@ -1658,6 +1671,12 @@ mod tests {
         }
     }
 
+    /// A Google that renews no token — as a build without the client, which
+    /// sends nothing.
+    fn no_renewal(_: &str, _: i64) -> Result<String, google_login::Unrenewed> {
+        Err(google_login::Unrenewed::NoClient)
+    }
+
     fn credential_json(access: &str, refresh: &str) -> String {
         serde_json::json!({
             "auth_method": "oauth-personal",
@@ -1678,14 +1697,14 @@ mod tests {
         let slot = FakeNativeSlot::new(Some(&credential_json("tok-a", "ref-a")));
 
         let lookup_a = |_: &str, _: i64| Ok((Some("sub-a".into()), Some("a@example.com".into())));
-        let a = save_current_with(dir.path(), &slot, &vault, 1000, &lookup_a).unwrap();
+        let a = save_current_with(dir.path(), &slot, &vault, 1000, &lookup_a, &no_renewal).unwrap();
         assert_eq!(a.email.as_deref(), Some("a@example.com"));
 
         // Switch native slot to a second login B and save it too.
         slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
             .unwrap();
         let lookup_b = |_: &str, _: i64| Ok((Some("sub-b".into()), Some("b@example.com".into())));
-        let b = save_current_with(dir.path(), &slot, &vault, 2000, &lookup_b).unwrap();
+        let b = save_current_with(dir.path(), &slot, &vault, 2000, &lookup_b, &no_renewal).unwrap();
         assert_ne!(a.id, b.id);
 
         // Select A back -> native slot receives A's payload.
@@ -1709,7 +1728,7 @@ mod tests {
         let vault = vault_with_store(Arc::new(MemorySecretStore::default()));
         let slot = FakeNativeSlot::lagging(Some(&credential_json("tok-a", "ref-a")));
         let lookup = |_: &str, _: i64| Ok((Some("sub-a".into()), Some("a@example.com".into())));
-        let a = save_current_with(dir.path(), &slot, &vault, 1000, &lookup).unwrap();
+        let a = save_current_with(dir.path(), &slot, &vault, 1000, &lookup, &no_renewal).unwrap();
 
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
 
@@ -1727,10 +1746,12 @@ mod tests {
         let lookup =
             |_: &str, _: i64| Ok((Some("sub-same".into()), Some("same@example.com".into())));
 
-        let first = save_current_with(dir.path(), &slot, &vault, 1000, &lookup).unwrap();
+        let first =
+            save_current_with(dir.path(), &slot, &vault, 1000, &lookup, &no_renewal).unwrap();
         slot.write_secret(&credential_json("tok-2", "ref-2"))
             .unwrap();
-        let second = save_current_with(dir.path(), &slot, &vault, 2000, &lookup).unwrap();
+        let second =
+            save_current_with(dir.path(), &slot, &vault, 2000, &lookup, &no_renewal).unwrap();
 
         assert_eq!(first.id, second.id);
         assert_eq!(read_store(dir.path()).accounts.len(), 1);
@@ -1763,13 +1784,13 @@ mod tests {
         let vault = vault_with_store(Arc::new(MemorySecretStore::default()));
         let slot = FakeNativeSlot::new(Some(&credential_json("tok-a", "ref-a")));
         let lookup_a = |_: &str, _: i64| Ok((Some("sub-a".into()), Some("a@example.com".into())));
-        let a = save_current_with(dir.path(), &slot, &vault, 1000, &lookup_a).unwrap();
+        let a = save_current_with(dir.path(), &slot, &vault, 1000, &lookup_a, &no_renewal).unwrap();
         slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
             .unwrap();
         let lookup_b = |_: &str, _: i64| Ok((Some("sub-b".into()), Some("b@example.com".into())));
-        let b = save_current_with(dir.path(), &slot, &vault, 2000, &lookup_b).unwrap();
+        let b = save_current_with(dir.path(), &slot, &vault, 2000, &lookup_b, &no_renewal).unwrap();
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
-        require_signed_in_as_with(dir.path(), &slot, &a.id, 2500, &lookup_a)
+        require_signed_in_as_with(dir.path(), &slot, &a.id, 2500, &lookup_a, &no_renewal)
             .expect("A is selected and agy is signed in as A");
 
         // `agy` signed in as B outside ZeroCode; A stays selected.
@@ -1778,18 +1799,20 @@ mod tests {
         // The keychain item changed since ZeroCode last read it: whose it is
         // cannot be told without a keychain prompt, so the turn waits.
         assert!(
-            require_signed_in_as_with(dir.path(), &slot, &a.id, 2800, &lookup_b).is_err(),
+            require_signed_in_as_with(dir.path(), &slot, &a.id, 2800, &lookup_b, &no_renewal)
+                .is_err(),
             "a turn bound to A ran on a login nobody has read since it changed"
         );
         // Read in Settings, the login is B's.
-        read_current_with(dir.path(), &slot, 3000, &lookup_b).unwrap();
+        read_current_with(dir.path(), &slot, 3000, &lookup_b, &no_renewal).unwrap();
         assert_eq!(
             active_account(&read_store(dir.path())).map(|account| account.id.clone()),
             Some(a.id.clone()),
             "reading the current login changed the selection"
         );
-        let refused = require_signed_in_as_with(dir.path(), &slot, &a.id, 3500, &lookup_b)
-            .expect_err("a turn bound to A ran while agy is signed in as B");
+        let refused =
+            require_signed_in_as_with(dir.path(), &slot, &a.id, 3500, &lookup_b, &no_renewal)
+                .expect_err("a turn bound to A ran while agy is signed in as B");
         assert!(
             refused.contains(&b.id),
             "the refusal does not say whose login agy holds: {refused}"
@@ -1798,7 +1821,8 @@ mod tests {
         // Signed out of agy altogether.
         let signed_out = FakeNativeSlot::new(None);
         assert!(
-            require_signed_in_as_with(dir.path(), &signed_out, &a.id, 4000, &lookup_a).is_err(),
+            require_signed_in_as_with(dir.path(), &signed_out, &a.id, 4000, &lookup_a, &no_renewal)
+                .is_err(),
             "a turn bound to A ran while agy is signed out"
         );
     }
@@ -1823,21 +1847,28 @@ mod tests {
                 (Some("sub-b".into()), Some("b@example.com".into()))
             })
         };
-        let a = save_current_with(dir.path(), &slot, &vault, 1000, &lookup).unwrap();
+        let a = save_current_with(dir.path(), &slot, &vault, 1000, &lookup, &no_renewal).unwrap();
         slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
             .unwrap();
-        let b = save_current_with(dir.path(), &slot, &vault, 2000, &lookup).unwrap();
+        let b = save_current_with(dir.path(), &slot, &vault, 2000, &lookup, &no_renewal).unwrap();
         select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
-        require_signed_in_as_with(dir.path(), &slot, &a.id, 3000, &lookup)
+        require_signed_in_as_with(dir.path(), &slot, &a.id, 3000, &lookup, &no_renewal)
             .expect("A is selected and agy is signed in as A");
 
         // `agy` signed in as B outside ZeroCode, and nobody read it in Settings.
         slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
             .unwrap();
-        let refused = require_signed_in_as_with(dir.path(), &slot, &a.id, 4000, &lookup)
-            .expect_err(
-                "a turn bound to A ran as B: the login read last stood in for the one agy holds",
-            );
+        let refused = require_signed_in_as_with(
+            dir.path(),
+            &slot,
+            &a.id,
+            4000,
+            &lookup,
+            &no_renewal,
+        )
+        .expect_err(
+            "a turn bound to A ran as B: the login read last stood in for the one agy holds",
+        );
         assert!(
             refused.contains(&b.id),
             "the refusal does not say whose login agy holds: {refused}"
@@ -1846,7 +1877,7 @@ mod tests {
         // Signed back in as A, the turn runs again: read, not remembered.
         slot.write_secret(&credential_json("tok-a", "ref-a"))
             .unwrap();
-        require_signed_in_as_with(dir.path(), &slot, &a.id, 5000, &lookup)
+        require_signed_in_as_with(dir.path(), &slot, &a.id, 5000, &lookup, &no_renewal)
             .expect("agy is signed in as A again");
 
         // A keychain whose attributes cannot be read tells nobody.
@@ -1855,8 +1886,76 @@ mod tests {
             Some(&credential_json("tok-a", "ref-a")),
         );
         assert!(
-            require_signed_in_as_with(dir.path(), &unreadable, &a.id, 6000, &lookup).is_err(),
+            require_signed_in_as_with(dir.path(), &unreadable, &a.id, 6000, &lookup, &no_renewal)
+                .is_err(),
             "a turn bound to A ran on a keychain nobody could read, as the login read last"
+        );
+    }
+
+    /// An access token lasts an hour, and a login that carries no ID token
+    /// says who it is only to Google, which refuses a spent token. A turn
+    /// bound to A whose access token is spent asks with a fresh one, renewed
+    /// from its refresh token on the road the Google login card renews by:
+    /// A runs, B does not, and a login nobody can renew is still nobody
+    /// known (review 1.1.200, round 4, item 2).
+    #[test]
+    fn a_bound_turn_renews_a_spent_access_token_before_it_asks_who() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = vault_with_store(Arc::new(MemorySecretStore::default()));
+        let slot = FakeNativeSlot::with_attributes(
+            Attributes::None,
+            Some(&credential_json("tok-a", "ref-a")),
+        );
+        let spent_from = parse_native_credential(&credential_json("tok-a", "ref-a"))
+            .unwrap()
+            .expires_at_ms
+            .expect("the token's expiry");
+        // Google: a stored access token answers until it is spent, a refresh
+        // token is swapped for a fresh access token, and a fresh one answers.
+        type Who = Result<(Option<String>, Option<String>), String>;
+        let userinfo = move |access: &str, now_ms: i64| -> Who {
+            if access.starts_with("tok-") && now_ms >= spent_from {
+                return Err("HTTP 401".to_string());
+            }
+            match access {
+                "tok-a" | "fresh-a" => Ok((Some("sub-a".into()), Some("a@example.com".into()))),
+                "tok-bbbb" | "fresh-b" => Ok((Some("sub-b".into()), Some("b@example.com".into()))),
+                _ => Err("HTTP 401".to_string()),
+            }
+        };
+        let renew = |refresh: &str, _: i64| match refresh {
+            "ref-a" => Ok("fresh-a".to_string()),
+            "ref-b" => Ok("fresh-b".to_string()),
+            _ => Err(google_login::Unrenewed::Failed),
+        };
+        let a = save_current_with(dir.path(), &slot, &vault, 1000, &userinfo, &renew).unwrap();
+        slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
+            .unwrap();
+        let b = save_current_with(dir.path(), &slot, &vault, 2000, &userinfo, &renew).unwrap();
+        select_account_with(dir.path(), &slot, &vault, &a.id).unwrap();
+
+        // An hour on, A's access token is spent; its refresh token is not.
+        let later = spent_from + 3_600_000;
+        require_signed_in_as_with(dir.path(), &slot, &a.id, later, &userinfo, &renew)
+            .expect("a turn bound to A was refused because A's access token was spent");
+
+        // `agy` signed in as B outside ZeroCode, B's access token spent too.
+        slot.write_secret(&credential_json("tok-bbbb", "ref-b"))
+            .unwrap();
+        let refused = require_signed_in_as_with(dir.path(), &slot, &a.id, later, &userinfo, &renew)
+            .expect_err("a turn bound to A ran as B");
+        assert!(
+            refused.contains(&b.id),
+            "the refusal does not say whose login agy holds: {refused}"
+        );
+
+        // A spent token nobody can renew tells nobody.
+        slot.write_secret(&credential_json("tok-a", "ref-a"))
+            .unwrap();
+        assert!(
+            require_signed_in_as_with(dir.path(), &slot, &a.id, later, &userinfo, &no_renewal)
+                .is_err(),
+            "a turn bound to A ran on a login nobody could tell"
         );
     }
 }

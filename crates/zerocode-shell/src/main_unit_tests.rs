@@ -37230,4 +37230,94 @@ mod bot_turns {
             "the window's log does not say which way each turn failed: {log}"
         );
     }
+
+    /// The words a Claude bot's turn ends with, read from the lines its wire
+    /// takes in, as `execute_bot_turn_on_wire` reads them.
+    fn claude_turn_answer(lines: &[String]) -> Result<String, String> {
+        use crate::wire_runtime::{Protocol, WireState, take};
+        let mut state = WireState::default();
+        for line in lines {
+            let message = serde_json::from_str(line).expect("a stream line");
+            take(Protocol::ClaudeStream, &mut state, &message);
+        }
+        let (turns, _, _) = state.log_from(0);
+        crate::cmd::bots::wire_turn_answer("bot-c", state.status, &turns)
+    }
+
+    /// The `result` line a Claude turn ends with.
+    fn claude_turn_end(failed: bool, words: &str) -> String {
+        serde_json::json!({
+            "type": "result", "subtype": "success", "is_error": failed,
+            "result": words, "session_id": "s",
+        })
+        .to_string()
+    }
+
+    /// The expired login the window met, as Claude writes it where the answer
+    /// goes (`quota_wall`) — its words.
+    const CLAUDE_LOGIN_WORDS: &str = "Login expired · Please run /login";
+
+    /// A Claude CLI whose login expired answers the prompt itself, with its
+    /// own error where the answer goes, and ends the turn failed. That turn
+    /// did not answer: no routine, room or bot may keep the error as the
+    /// bot's words — the room keeps which way the turn failed — and only the
+    /// person's own press hears them (review 1.1.200, round 4, item 1).
+    #[test]
+    fn a_claude_turn_that_ended_failed_is_no_answer() {
+        use crate::cmd::bots::{TurnError, failed_turn_line};
+        use crate::quota_wall::tests::CLAUDE_LOGIN_RECORD;
+        use zerocode_core::bots::ChannelMessageKind;
+
+        let local = tempfile::tempdir().expect("the window's local folder");
+        let ended = claude_turn_answer(&[
+            CLAUDE_LOGIN_RECORD.to_string(),
+            claude_turn_end(true, CLAUDE_LOGIN_WORDS),
+        ]);
+        let words = ended.expect_err("the CLI's own error was kept as the bot's answer");
+        assert!(
+            words.contains(CLAUDE_LOGIN_WORDS),
+            "the person's own press no longer hears what the turn failed with: {words}"
+        );
+        let (kind, text) = failed_turn_line(local.path(), "bot-c", TurnError::from(words));
+        assert_eq!(
+            (kind, text.as_str()),
+            (ChannelMessageKind::TurnFailed, "run"),
+            "the room keeps more than which way the turn failed"
+        );
+    }
+
+    /// The CLI's error where the answer goes is no answer even when the
+    /// turn's `result` does not say it failed. The stream marks that line
+    /// `is_api_error_message`, the transcript `isApiErrorMessage`. An error
+    /// the CLI went on past — it tries the call again — is no failure: the
+    /// answer after it is the bot's (review 1.1.200, round 4, item 1).
+    #[test]
+    fn a_claude_error_where_the_answer_goes_fails_the_turn_whatever_its_result_says() {
+        use crate::quota_wall::tests::CLAUDE_LOGIN_RECORD;
+
+        let streamed =
+            CLAUDE_LOGIN_RECORD.replace("\"isApiErrorMessage\"", "\"is_api_error_message\"");
+        for (spelling, line) in [
+            ("isApiErrorMessage", CLAUDE_LOGIN_RECORD.to_string()),
+            ("is_api_error_message", streamed.clone()),
+        ] {
+            let ended = claude_turn_answer(&[line, claude_turn_end(false, "")]);
+            assert!(
+                ended.is_err(),
+                "an error marked `{spelling}` was kept as the bot's answer: {ended:?}"
+            );
+        }
+
+        let answer = "The build is green.";
+        let went_on = serde_json::json!({
+            "type": "assistant", "parent_tool_use_id": null, "session_id": "s",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": answer}]},
+        })
+        .to_string();
+        assert_eq!(
+            claude_turn_answer(&[streamed, went_on, claude_turn_end(false, answer)]),
+            Ok(answer.to_string()),
+            "an error the CLI went on past failed the turn"
+        );
+    }
 }

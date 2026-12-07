@@ -959,20 +959,7 @@ fn execute_bot_turn_on_wire(
             }
         }
         if matches!(log.status, "failed" | "ended") || (saw_active && log.status == "idle") {
-            if let Some(reply) = log
-                .turns
-                .iter()
-                .rev()
-                .find(|turn| turn.role == "assistant" && !turn.text.trim().is_empty())
-                .map(|turn| turn.text.trim().to_string())
-            {
-                return Ok(reply);
-            }
-            return Err(format!(
-                "bot `{}` turn finished (`{}`) without an assistant reply",
-                bot.id, log.status
-            )
-            .into());
+            return wire_turn_answer(&bot.id, log.status, &log.turns).map_err(TurnError::from);
         }
         if Instant::now() >= deadline {
             let _ = session.interrupt();
@@ -980,6 +967,22 @@ fn execute_bot_turn_on_wire(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// What a wire turn that ended answered: the newest words of the assistant.
+pub(crate) fn wire_turn_answer(
+    bot_id: &str,
+    status: &str,
+    turns: &[zerocode_core::transcript::TranscriptTurn],
+) -> Result<String, String> {
+    turns
+        .iter()
+        .rev()
+        .find(|turn| turn.role == "assistant" && !turn.text.trim().is_empty())
+        .map(|turn| turn.text.trim().to_string())
+        .ok_or_else(|| {
+            format!("bot `{bot_id}` turn finished (`{status}`) without an assistant reply")
+        })
 }
 
 /// The transcript kind a turn's reply is kept as. A turn answers with words

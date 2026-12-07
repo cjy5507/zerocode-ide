@@ -434,6 +434,10 @@ pub(crate) enum Unrenewed {
     Failed,
 }
 
+/// What renews a spent access token: [`refreshed_access_token`], or a test's
+/// stand-in for Google.
+pub(crate) type Refresher = dyn Fn(&str, i64) -> Result<String, Unrenewed>;
+
 /// Swap a refresh token for a fresh access token.
 pub(crate) fn refreshed_access_token(
     refresh_token: &str,

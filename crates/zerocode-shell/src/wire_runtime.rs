@@ -613,7 +613,7 @@ impl WireState {
     }
 
     /// The turns from `after` on, for the page.
-    fn log_from(&self, after: u64) -> (Vec<TranscriptTurn>, u64, bool) {
+    pub(crate) fn log_from(&self, after: u64) -> (Vec<TranscriptTurn>, u64, bool) {
         let first = self.turns.first().map_or(self.next_seq, |turn| turn.seq);
         let skipped = after < first;
         let turns: Vec<TranscriptTurn> = self

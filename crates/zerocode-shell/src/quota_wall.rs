@@ -1892,7 +1892,7 @@ pub(crate) mod tests {
     pub(crate) const CLAUDE_POINTER_PROMPT: &str = r#"{"parentUuid":"aa074450-0dc1-468d-ad90-9b8a8fe740be","isSidechain":false,"promptId":"65c54239-ddbf-4f4b-a7c5-45b5f15bc50f","type":"user","message":{"role":"user","content":"\nYou have 1 orchestration message. Run `zerocode-orc check`."},"uuid":"74750cf8-84de-4bb9-811b-75a7907807db","timestamp":"2026-09-17T06:30:17.215Z","origin":{"kind":"human"},"promptSource":"typed","version":"2.1.274"}"#;
     /// The words on this machine that are NOT transient, in the same record
     /// shape: a login that expired (2.1.263) and a safeguard (2.1.270).
-    const CLAUDE_LOGIN_RECORD: &str = r#"{"type":"assistant","uuid":"l","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Login expired · Please run /login"}]},"error":"authentication_failed","isApiErrorMessage":true}"#;
+    pub(crate) const CLAUDE_LOGIN_RECORD: &str = r#"{"type":"assistant","uuid":"l","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Login expired · Please run /login"}]},"error":"authentication_failed","isApiErrorMessage":true}"#;
     const CLAUDE_SAFEGUARD_RECORD: &str = r#"{"type":"assistant","uuid":"g","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"API Error: Fable 5.1's safeguards flagged this message"}]},"error":"invalid_request","isApiErrorMessage":true}"#;
 
     /// Codex's two measured transient edges (`rollout-2026-08-11T15-49-22-…`
