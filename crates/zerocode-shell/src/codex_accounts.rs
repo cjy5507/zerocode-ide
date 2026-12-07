@@ -840,6 +840,9 @@ fn launch_env_with(config_root: &Path, carry: impl FnOnce(&Path)) -> Vec<(String
     env
 }
 
+/// The variables a launch gets, as [`launch_env`] gives them.
+pub(crate) type LaunchVars = Vec<(String, String)>;
+
 /// [`launch_env`] for a launch that runs as the chosen account or not at all
 /// — a bot's turn (review 1.1.200, round 2, items 2 and 3) — with the account
 /// whose login the runtime home then holds (`None`: the machine's own login,
@@ -850,7 +853,7 @@ fn launch_env_with(config_root: &Path, carry: impl FnOnce(&Path)) -> Vec<(String
 /// there.
 pub(crate) fn launch_env_holding(
     config_root: &Path,
-) -> Result<(Option<String>, Vec<(String, String)>), String> {
+) -> Result<(Option<String>, LaunchVars), String> {
     let store = read_store(config_root);
     let Some(account) =
         zerocode_core::codex_account::active_account(&store.accounts, &store.selection)
