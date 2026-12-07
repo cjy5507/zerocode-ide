@@ -153,7 +153,7 @@ pub use config::{
     jev_seat_applies, project_slug,
     relocate_traces_out_of_tree, traces_base,
     zo_global_config_roots,
-    zo_project_state_dir, zo_state_base, JEV_LEDGER_DIR,
+    zo_project_state_dir, zo_state_base, JEV_LEDGER_DIR, PROJECT_STATE_DIR, project_state_dir_in, projects_root_in,
     CliConfigOverrides, ConfigEntry, ConfigError, ConfigLoader, ConfigSource, HookMatcher,
     HookRule, McpConfigCollection, McpEdit, McpManagedProxyServerConfig, McpOAuthConfig,
     McpRemoteServerConfig, McpSdkServerConfig, McpServerConfig, McpStdioServerConfig, McpTransport,

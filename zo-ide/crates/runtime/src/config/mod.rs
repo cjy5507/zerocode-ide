@@ -3240,6 +3240,28 @@ pub fn zo_state_base(cwd: &std::path::Path) -> PathBuf {
     core_types::paths::zo_state_base(cwd)
 }
 
+/// The folder in a project's folder (`<home>/projects/<slug>/`) that holds its
+/// operational state: where [`zo_project_state_dir`] puts it and where the
+/// retention sweep looks for the old code graph caches there. The window reads
+/// the same folder (`zerocode-shell` `jev_scope`), held to this name by its
+/// test.
+pub const PROJECT_STATE_DIR: &str = "state";
+
+/// The folder under a zo home that holds one folder per project
+/// (`<home>/projects/`): where its state ([`project_state_dir_in`]) goes, and
+/// what the retention sweep walks.
+#[must_use]
+pub fn projects_root_in(home: &Path) -> PathBuf {
+    home.join("projects")
+}
+
+/// A project's state folder under `projects_root`: the one spelling of it
+/// [`zo_project_state_dir`] writes by and the retention sweep looks by.
+#[must_use]
+pub fn project_state_dir_in(projects_root: &Path, slug: impl AsRef<Path>) -> PathBuf {
+    projects_root.join(slug).join(PROJECT_STATE_DIR)
+}
+
 /// Global per-project state directory for workspace-scoped operational state.
 ///
 /// `ZO_STATE_DIR` keeps its legacy precedence/meaning as an explicit base;
@@ -3247,16 +3269,10 @@ pub fn zo_state_base(cwd: &std::path::Path) -> PathBuf {
 /// partitioned by a stable workspace slug.
 #[must_use]
 pub fn zo_project_state_dir(cwd: &std::path::Path) -> PathBuf {
-    let slug = project_slug(cwd);
-    if let Some(dir) = std::env::var_os(core_types::paths::ZO_STATE_DIR_ENV) {
-        if !dir.is_empty() {
-            return PathBuf::from(dir).join("projects").join(slug).join("state");
-        }
-    }
-    default_config_home()
-        .join("projects")
-        .join(slug)
-        .join("state")
+    let base = std::env::var_os(core_types::paths::ZO_STATE_DIR_ENV)
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(default_config_home, PathBuf::from);
+    project_state_dir_in(&projects_root_in(&base), project_slug(cwd))
 }
 
 /// The folder under a project's state where every Jev seat zo owns appends

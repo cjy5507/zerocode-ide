@@ -239,7 +239,7 @@ pub fn cleanup_expired_sessions(retention_days: u32) -> SessionCleanupReport {
 /// slug by slug.
 #[must_use]
 pub fn managed_projects_root() -> PathBuf {
-    crate::default_config_home().join("projects")
+    crate::config::projects_root_in(&crate::default_config_home())
 }
 
 /// Env-free core of [`cleanup_expired_sessions`]: sweep `projects_root`
@@ -829,6 +829,48 @@ mod tests {
                 workspace.join(".zo").join("sessions"),
             ]
         );
+    }
+
+    /// Each branch of the home — the default (`$HOME/.zo`), a named one
+    /// (`ZO_CONFIG_HOME`) and the `ZO_STATE_DIR` base — answers a project's
+    /// state folder by the one spelling, and the default and named homes put
+    /// it under the projects folder the retention sweep walks (t-161833).
+    #[test]
+    fn every_home_branch_answers_the_state_folder_the_sweep_walks() {
+        let _lock = crate::test_env_lock();
+        let root = temp_dir();
+        let workspace = root.join("workspace");
+        let user_home = root.join("user-home");
+        let config_home = root.join("config-home");
+        let state_base = root.join("state-base");
+        let keys = ["ZO_CONFIG_HOME", "ZO_HOME", "HOME", core_types::paths::ZO_STATE_DIR_ENV];
+        let prior = keys.map(|key| (key, std::env::var_os(key)));
+        for key in keys {
+            std::env::remove_var(key);
+        }
+        let answers = || (crate::zo_project_state_dir(&workspace), super::managed_projects_root());
+        std::env::set_var("HOME", &user_home);
+        let default = answers();
+        std::env::set_var("ZO_CONFIG_HOME", &config_home);
+        let named = answers();
+        std::env::set_var(core_types::paths::ZO_STATE_DIR_ENV, &state_base);
+        let based = answers();
+        for (key, value) in prior {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+
+        let slug = crate::config::project_slug(&workspace);
+        for (home, (state, projects)) in [(user_home.join(".zo"), default), (config_home.clone(), named)] {
+            assert_eq!(projects, home.join("projects"), "the sweep walks {}", home.display());
+            assert_eq!(state, projects.join(&slug).join("state"));
+            assert_eq!(state, crate::project_state_dir_in(&projects, &slug), "where the sweep looks");
+        }
+        let (state, projects) = based;
+        assert_eq!(state, state_base.join("projects").join(&slug).join("state"));
+        assert_eq!(projects, config_home.join("projects"), "the sweep's home stays the config home");
     }
 
     #[test]

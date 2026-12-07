@@ -23,7 +23,7 @@ pub const DEFAULT_CACHE_FILE_NAME: &str = "index-v2.sqlite";
 /// What earlier versions of this crate wrote where [`DEFAULT_CACHE_FILE_NAME`]
 /// now lives. Nothing reads them any more; the v1 JSON was 352 MB on this
 /// repository, so it is removed rather than left to sit.
-pub(crate) const LEGACY_CACHE_FILE_NAMES: [&str; 1] = ["index-v1.json"];
+pub const LEGACY_CACHE_FILE_NAMES: [&str; 1] = ["index-v1.json"];
 /// Between a Rust path's segments in a symbol mention (`Type::name`).
 const MENTION_PATH_SEPARATOR: &str = "::";
 

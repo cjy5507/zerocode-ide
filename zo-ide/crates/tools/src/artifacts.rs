@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -199,27 +199,10 @@ fn valid_sha256_hex(sha: &str) -> bool {
     sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Delete content-addressed artifacts whose on-disk mtime is older than
-/// `max_age`, returning the number of files removed. Unlike
-/// `delete_artifact_files`, which retires a known set of hashes from the
-/// workflow retention path, this is a blanket age-based sweep so ordinary tool
-/// output artifacts (which no retention path owns) can't accumulate on disk
-/// without bound. A non-project cwd (no resolvable store dir) is a no-op.
-#[must_use]
-pub fn prune_artifact_files_older_than(max_age: Duration) -> usize {
-    let Some(dir) = artifact_store_dir() else {
-        return 0;
-    };
-    let cutoff = SystemTime::now()
-        .checked_sub(max_age)
-        .unwrap_or(SystemTime::UNIX_EPOCH);
-    prune_artifact_files_in(&dir, cutoff)
-}
-
-/// The age sweep (`prune_artifact_files_in`) for every project's store under
+/// The age sweep ([`prune_artifact_files_in`]) for every project's store under
 /// `projects_root` (`<home>/projects/<slug>/artifacts`): the boot sweep's
-/// [`prune_artifact_files_older_than`] reaches only the store of the project
-/// zo was opened in, so a project nobody opened for a month kept every
+/// pass over this process's own store ([`prune_artifact_files_in`]) reaches only
+/// the store of the project zo was opened in, so a project nobody opened for a month kept every
 /// artifact it ever wrote (11,490 files older than 30 days, 72 MB, across
 /// this machine's idle projects on 2026-11-10). A store the sweep empties
 /// goes too — the next artifact makes it again (`persist_artifact`) — so it
@@ -244,12 +227,18 @@ pub fn prune_artifact_stores_under(projects_root: &Path, cutoff: SystemTime) -> 
 }
 
 /// Remove every direct child of `dir` that is a content-addressed artifact
-/// (a 64-char hex sha256 filename) whose mtime predates `cutoff`. Safety
+/// (a 64-char hex sha256 filename) whose mtime predates `cutoff`, returning
+/// the number of files removed. Unlike `delete_artifact_files`, which retires
+/// a known set of hashes from the workflow retention path, this is a blanket
+/// age-based sweep so ordinary tool output artifacts (which no retention path
+/// owns) can't accumulate on disk without bound; the boot sweep hands it the
+/// store it settled before its delay. Safety
 /// guards match the content-address invariant so a stray file can't be
 /// collected: only regular files directly under `dir`, only ones named like a
 /// sha256, and symlinks / subdirectories are skipped. Individual removal
 /// failures are ignored so one locked file can't abort the sweep.
-fn prune_artifact_files_in(dir: &Path, cutoff: SystemTime) -> usize {
+#[must_use]
+pub fn prune_artifact_files_in(dir: &Path, cutoff: SystemTime) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -320,7 +309,15 @@ fn artifact_store_dir() -> Option<PathBuf> {
 #[cfg(not(test))]
 fn default_artifact_store_dir() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
-    Some(cwd.join(".zo").join("artifacts"))
+    Some(working_folder_artifact_store(&cwd))
+}
+
+/// `.zo/artifacts` in `cwd`: where a process's artifacts go when
+/// [`ARTIFACT_STORE_ENV`] names no folder. The boot retention sweep finds this
+/// process's store by it, against the working folder it read once.
+#[must_use]
+pub fn working_folder_artifact_store(cwd: &Path) -> PathBuf {
+    cwd.join(".zo").join("artifacts")
 }
 
 /// This crate's own tests run with the crate's folder as the working folder,
@@ -358,6 +355,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU32, Ordering};

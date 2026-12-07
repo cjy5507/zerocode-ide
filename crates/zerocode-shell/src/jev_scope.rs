@@ -962,13 +962,29 @@ mod tests {
         assert!(config.contains(&format!(
             "pub const JEV_LEDGER_DIR: &str = \"{JEV_LEDGER_DIR}\";"
         )));
+        // The project's state folder is one constant and one function in zo's runtime, and both
+        // branches of its home reach it through those (t-161833): zo writes, and its retention
+        // sweep looks, under these names, below the projects folder that sweep walks.
         assert!(config.contains(&format!(
-            ".join(\"{ZO_PROJECTS_DIR}\").join(slug).join(\"{ZO_PROJECT_STATE_DIR}\")"
+            "pub const PROJECT_STATE_DIR: &str = \"{ZO_PROJECT_STATE_DIR}\";"
         )));
+        assert!(config.contains(&format!(
+            "pub fn projects_root_in(home: &Path) -> PathBuf {{\n    home.join(\"{ZO_PROJECTS_DIR}\")\n}}"
+        )));
+        assert!(config.contains("    projects_root.join(slug).join(PROJECT_STATE_DIR)\n"));
+        assert!(
+            config.contains(
+                "    project_state_dir_in(&projects_root_in(&base), project_slug(cwd))\n"
+            )
+        );
         let sessions = include_str!("../../../zo-ide/crates/runtime/src/session_control.rs");
         assert!(sessions.contains(&format!(
             ".join(\"{ZO_PROJECTS_DIR}\").join(&slug).join(\"{ZO_SESSIONS_DIR}\")"
         )));
+        assert!(
+            sessions
+                .contains("    crate::config::projects_root_in(&crate::default_config_home())\n")
+        );
         // The sidecar's extension is one constant in zo's runtime since its retention sweep
         // learned to take it (8f9ab0f5f); `resume` writes the sidecar under that name.
         assert!(sessions.contains(&format!(
