@@ -841,6 +841,35 @@ mod tests {
         }
     }
 
+    /// Only a sub-agent whose allow-list holds `Skill` is shown the installed
+    /// skills. The listing's rule has the model call `Skill` before anything
+    /// else; until t-164655 the six built-in roles without it
+    /// (`code-reviewer`, `debugger` …) were told so all the same.
+    #[test]
+    fn only_a_sub_agent_that_holds_skill_is_shown_the_installed_skills() {
+        let env = crate::tests::env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A skill installed in the test's own home, and no other home read.
+        let home = crate::tests::ConfigHome::empty(&env);
+        let _homes = [
+            crate::tests::Var::set(&env, "HOME", home.path()),
+            crate::tests::Var::unset(&env, "ZO_HOME"),
+        ];
+        let skill = home.path().join("skills").join("installed");
+        std::fs::create_dir_all(&skill).expect("skill folder");
+        std::fs::write(skill.join("SKILL.md"), "---\nname: installed\ndescription: Installed by this test\n---\n")
+            .expect("SKILL.md");
+        for subagent_type in super::super::custom::BUILTIN_SUBAGENT_TYPES {
+            let tools = crate::misc_tools::allowed_tools_for_subagent(subagent_type);
+            let listed = build_agent_system_prompt(subagent_type, None, Some("claude-opus-5"), &tools)
+                .expect("agent prompt")
+                .iter()
+                .any(|section| section.starts_with(runtime::SKILLS_INDEX_HEADING));
+            assert_eq!(listed, tools.contains("Skill"), "{subagent_type} is shown the skills only if it holds Skill");
+        }
+    }
+
     /// A sub-agent's prompt names the model the sub-agent RESOLVED onto.
     ///
     /// Regression: the prompt carried a hardcoded `Model family: Claude Opus

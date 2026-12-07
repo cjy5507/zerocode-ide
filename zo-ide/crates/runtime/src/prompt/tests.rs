@@ -1808,14 +1808,20 @@ fn skill_page_bullet(sections: &[String]) -> Option<&str> {
 /// every session keeps. The Response Style Contract's bullet that sends the
 /// model to `Skill` before it writes a page follows the skill tools as
 /// `# Skills and library documentation` does; the rest of the contract goes to
-/// every session.
+/// every session. `# Available skills` follows the skill tools too: its rule
+/// has the model call `Skill` before anything else, and until t-164655 a
+/// sub-agent without them (`code-reviewer`, `debugger`) was sent it.
 #[test]
 fn a_section_that_teaches_a_tool_is_sent_only_to_a_session_that_reaches_it() {
     let _guard = env_lock();
     ensure_valid_cwd();
     let root = temp_dir();
     fs::create_dir_all(&root).expect("root dir");
-    let context = ProjectContext::discover(&root, "2026-03-31").expect("context");
+    // Listed skills of the test's own, whatever this machine has installed.
+    let context = ProjectContext {
+        skills_index: skill_catalog(6, 6),
+        ..ProjectContext::discover(&root, "2026-03-31").expect("context")
+    };
     let build = |reach: PromptToolReach| {
         SystemPromptBuilder::new()
             .with_project_context(context.clone())
@@ -1823,12 +1829,14 @@ fn a_section_that_teaches_a_tool_is_sent_only_to_a_session_that_reaches_it() {
             .with_tool_reach(reach)
             .build()
     };
-    let teaching = [
-        ("# Clarifying questions", "AskUserQuestion"),
-        ("# Delegation and workflow routing", "Workflow"),
-        ("# Skills and library documentation", "skill_load"),
-        ("# Persistent memory", "MemoryWrite"),
+    // Each tool and the sections it brings.
+    let teaching: [(&str, &[&str]); 4] = [
+        ("AskUserQuestion", &["# Clarifying questions"]),
+        ("Workflow", &["# Delegation and workflow routing"]),
+        ("skill_load", &["# Skills and library documentation", super::SKILLS_INDEX_HEADING]),
+        ("MemoryWrite", &["# Persistent memory"]),
     ];
+    let taught: Vec<&str> = teaching.iter().flat_map(|(_, headings)| headings.iter().copied()).collect();
 
     let every = build(PromptToolReach::default());
     assert_eq!(build(PromptToolReach::from_fn(|_| true)), every, "reaching every tool is the default prompt");
@@ -1838,23 +1846,33 @@ fn a_section_that_teaches_a_tool_is_sent_only_to_a_session_that_reaches_it() {
     assert_eq!(carrying, 1, "the full prompt carries that bullet once");
     let untaught: Vec<String> = every
         .iter()
-        .filter(|section| !teaching.iter().any(|(heading, _)| section.lines().next() == Some(*heading)))
+        .filter(|section| !taught.iter().any(|heading| section.lines().next() == Some(*heading)))
         .map(|section| section.replacen(&format!("\n{page_bullet}"), "", 1))
         .collect();
-    assert_eq!(every.len(), untaught.len() + teaching.len(), "the full prompt carries all four");
+    assert_eq!(every.len(), untaught.len() + taught.len(), "the full prompt carries all five");
     assert_eq!(skill_page_bullet(&core), None, "a session that reaches no skill tool is not sent to Skill");
+    assert!(
+        !core.iter().any(|section| section.contains(super::SKILL_TRIGGER_RULE)),
+        "nor told to load a listed skill before anything else"
+    );
     assert_eq!(
         core, untaught,
-        "a session that reaches none of their tools loses the four sections and the Skill bullet, and nothing else"
+        "a session that reaches none of their tools loses the five sections and the Skill bullet, and nothing else"
     );
-    for (heading, tool) in teaching {
+    for (tool, headings) in teaching {
         let one = build(PromptToolReach::from_fn(|name| name == tool));
-        assert!(one.iter().any(|section| section.lines().next() == Some(heading)), "{tool} keeps {heading}");
-        assert_eq!(one.len(), core.len() + 1, "{tool} keeps {heading} alone");
+        for heading in headings {
+            assert!(one.iter().any(|section| section.lines().next() == Some(*heading)), "{tool} keeps {heading}");
+        }
+        assert_eq!(one.len(), core.len() + headings.len(), "{tool} keeps {headings:?} alone");
     }
     for tool in ["Skill", "skill_load", "skill_search"] {
         let one = build(PromptToolReach::from_fn(|name| name == tool));
         assert_eq!(skill_page_bullet(&one), Some(page_bullet), "{tool} keeps the Skill bullet");
+        assert!(
+            one.iter().any(|section| section.contains(super::SKILL_TRIGGER_RULE)),
+            "{tool} keeps the listed skills and their rule"
+        );
     }
 
     fs::remove_dir_all(root).expect("cleanup temp dir");
