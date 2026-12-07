@@ -73,25 +73,9 @@ opt-level = 1
 incremental = false
 debug = "line-tables-only"
 
-# Keep test compilation at opt-level = 0 (instead of inheriting dev's opt-level = 1
-# across 40+ test binaries), while compiling hot crypto/DB/markdown leaf crates at
-# opt-level = 3 so hermetic E2E and corpus tests stay fast.
 [profile.test]
-opt-level = 0
 incremental = false
 debug = "line-tables-only"
-
-[profile.test.package.libsqlite3-sys]
-opt-level = 3
-
-[profile.test.package.sha2]
-opt-level = 3
-
-[profile.test.package.ring]
-opt-level = 3
-
-[profile.test.package.pulldown-cmark]
-opt-level = 3
 
 [profile.fast-release]
 inherits = "release"
