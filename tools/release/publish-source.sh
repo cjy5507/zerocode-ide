@@ -30,6 +30,12 @@ PUBLIC_BRANCH=${PUBLIC_SOURCE_BRANCH:-main}
 # the macOS runners the development repository's own runs wait for (150 runs
 # in 2026-11-13..12-06, one green, 631 runner hours).
 EXCLUDED_DIRS=(docs zo-ide/docs .github/workflows)
+# The snapshot lists them, one a line, in this file at its top: a test that
+# reads a file in one of them (the workflow) is skipped there, saying why, and
+# stays red where the file is merely missing, as the development repository
+# never has the list (tools/release/tests/public_snapshot.py,
+# scripts/package-verification.test.mjs).
+LEFT_OUT=.public-snapshot
 SNAPSHOT_TRAILER="Public-Snapshot-Of"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -57,9 +63,11 @@ mkdir -p "$TREE"
 
 # ------------------------------------------------------------ the snapshot --
 # `git archive` hands over exactly the tag's tracked tree — no untracked file
-# of this checkout, no build output — and the excluded folders are cut from it.
+# of this checkout, no build output — and the excluded folders are cut from it
+# and listed in it.
 git archive --format=tar "$SOURCE_SHA" | tar -x -C "$TREE" || { echo "publish-source: archive of $TAG failed" >&2; exit 3; }
 for dir in "${EXCLUDED_DIRS[@]}"; do rm -rf "${TREE:?}/$dir"; done
+printf '%s\n' "${EXCLUDED_DIRS[@]}" > "$TREE/$LEFT_OUT"
 
 # ------------------------------------------------------- the public lineage --
 PUB=$WORK/public

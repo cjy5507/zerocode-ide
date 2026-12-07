@@ -4,8 +4,17 @@ import test from "node:test";
 import { parse } from "yaml";
 import { laneMaxSoloJudged, requirePackageVerification, requireSoloJudgedWithinBound } from "./package-verification.mjs";
 
-test("the package job waits for every workspace it bundles", async () => {
-  const { jobs } = parse(await readFile(new URL("../.github/workflows/verify.yml", import.meta.url), "utf8"));
+// A public source snapshot leaves the workflow out, and lists the folders it left out, one a line, in .public-snapshot
+// at its top (tools/release/publish-source.sh; tools/release/tests/public_snapshot.py reads it for the Python tests):
+// there a test that reads the workflow is skipped and says why. The development repository never has the list, so
+// there a workflow that is not there stays red.
+const WORKFLOW = new URL("../.github/workflows/verify.yml", import.meta.url);
+const leftOut = (await readFile(new URL("../.public-snapshot", import.meta.url), "utf8").catch(() => ""))
+  .split(/\s+/).find(folder => folder && WORKFLOW.href.startsWith(new URL(`../${folder}/`, import.meta.url).href));
+const workflowLeftOut = leftOut && `this public source snapshot leaves ${leftOut} out (.public-snapshot, written by tools/release/publish-source.sh)`;
+
+test("the package job waits for every workspace it bundles", { skip: workflowLeftOut }, async () => {
+  const { jobs } = parse(await readFile(WORKFLOW, "utf8"));
   const predecessors = (name, seen = new Set()) => {
     for (const parent of [jobs[name].needs ?? []].flat()) {
       if (seen.has(parent)) continue;
@@ -23,8 +32,8 @@ test("the package job waits for every workspace it bundles", async () => {
 
 // A release tag names a commit main's push already ran, and the release lane signs and publishes the release:
 // in 2026-11-12..12-06 every one of 54 tag runs re-ran such a commit, all 54 red, a third of the runner time.
-test("the workflow runs on main pushes and pull requests only", async () => {
-  const workflow = parse(await readFile(new URL("../.github/workflows/verify.yml", import.meta.url), "utf8"));
+test("the workflow runs on main pushes and pull requests only", { skip: workflowLeftOut }, async () => {
+  const workflow = parse(await readFile(WORKFLOW, "utf8"));
   assert.deepEqual(workflow.on, { push: { branches: ["main"] }, pull_request: null });
   for (const [name, job] of Object.entries(workflow.jobs)) {
     assert.doesNotMatch(String(job.if ?? ""), /refs\/tags/, `${name} has no tag to wait for`);
@@ -33,8 +42,8 @@ test("the workflow runs on main pushes and pull requests only", async () => {
 
 // zo's job starts with the run. A filter skipped it on a pull request that left zo alone: in 1 of 32 pull request
 // runs in 2026-11-12..12-06 (a push was never filtered), and it held every run's zo job back 24 s (median).
-test("zo verification starts with the run, and nothing skips it", async () => {
-  const { jobs } = parse(await readFile(new URL("../.github/workflows/verify.yml", import.meta.url), "utf8"));
+test("zo verification starts with the run, and nothing skips it", { skip: workflowLeftOut }, async () => {
+  const { jobs } = parse(await readFile(WORKFLOW, "utf8"));
   assert.equal(jobs["zo-ide-verify"].needs, undefined);
   assert.equal(jobs["zo-ide-verify"].if, undefined);
 });
@@ -57,8 +66,8 @@ test("failed, cancelled, missing and skipped results cannot authorize a package"
   assert.throws(() => requirePackageVerification({ ...passed, event: undefined }), /package event is unknown/);
 });
 
-test("the package verifier consumes every dependency result in the workflow", async () => {
-  const { jobs } = parse(await readFile(new URL("../.github/workflows/verify.yml", import.meta.url), "utf8"));
+test("the package verifier consumes every dependency result in the workflow", { skip: workflowLeftOut }, async () => {
+  const { jobs } = parse(await readFile(WORKFLOW, "utf8"));
   const gate = jobs["package-verification"];
   const step = gate.steps.find(step => step.run === "node scripts/package-verification.mjs");
   assert(step, "the workflow must execute the tested package policy");
@@ -179,8 +188,8 @@ const soloJudgeProblems = workflow => {
   return problems;
 };
 
-test("a red verify step passes only through a solo judgment that ran and passed", async () => {
-  const workflow = parse(await readFile(new URL("../.github/workflows/verify.yml", import.meta.url), "utf8"));
+test("a red verify step passes only through a solo judgment that ran and passed", { skip: workflowLeftOut }, async () => {
+  const workflow = parse(await readFile(WORKFLOW, "utf8"));
   assert.deepEqual(soloJudgeProblems(workflow), []);
   const judged = Object.keys(workflow.jobs).filter(name => workflow.jobs[name].steps?.some(step => step["continue-on-error"]));
   assert.deepEqual(judged, ["verify", "zo-ide-verify"], "both test jobs judge their red recipes solo");

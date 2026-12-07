@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 from posix_shell import BASH, posix
+from public_snapshot import MARK, left_out
 
 SCRIPT = Path(__file__).resolve().parents[1] / "publish-source.sh"
 
@@ -54,7 +55,15 @@ class Snapshot(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         listed = subprocess.run(["git", "-C", str(self.public), "ls-tree", "-r", "--name-only", "refs/tags/v1.0.0"],
                                 check=True, env=self.env, capture_output=True, text=True).stdout.split()
-        self.assertEqual(sorted(listed), ["README.md", "zo-ide/src/main.rs"])
+        self.assertEqual(sorted(listed), sorted(["README.md", "zo-ide/src/main.rs", MARK]))
+        # It lists what it left out, and a test that reads a file there is skipped by that list (public_snapshot.py).
+        # The source has no list: there a workflow that is not there stays red.
+        tree = Path(self.tmp.name) / "tree"
+        subprocess.run(["git", "clone", "-q", "-b", "v1.0.0", str(self.public), str(tree)],
+                       check=True, env=self.env, capture_output=True)
+        self.assertEqual([left_out(tree, tree / name) for name in FILES],
+                         [None, None, "docs", "zo-ide/docs", ".github/workflows"])
+        self.assertIsNone(left_out(self.source, self.source / ".github" / "workflows" / "verify.yml"))
 
 
 if __name__ == "__main__":
