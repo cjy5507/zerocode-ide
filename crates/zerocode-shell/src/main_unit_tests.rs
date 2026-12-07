@@ -36707,3 +36707,228 @@ fn allowing_a_flow_again_moves_the_approval_only_to_the_document_that_was_seen()
         "the command does not hold the yes to the document the page saw:\n{command}"
     );
 }
+
+/// The Bots window's turns (review 1.1.200): the folder a bot runs in, the
+/// account it may run on, and the Claude home it launches into. Beside the
+/// window's other unit tests, inside main.rs's one test fence.
+mod bot_turns {
+    use crate::bots_store::{ensure_bot_docs, load_registry, save_registry};
+    use crate::cmd::bots::{bot_cwd, refuse_unselected_account};
+    use std::path::PathBuf;
+    use zerocode_core::bots::{
+        BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec,
+    };
+
+    fn bot(
+        id: &str,
+        provider: BotProvider,
+        account_id: Option<&str>,
+        workspace_path: Option<&str>,
+    ) -> BotSpec {
+        BotSpec {
+            id: id.to_string(),
+            name: format!("Bot {id}"),
+            summary: "Reads docs cleanly.".to_string(),
+            appearance: BotAppearance {
+                shape: "sprout".to_string(),
+                palette: "emerald".to_string(),
+                mood: BotMood::Idle,
+            },
+            binding: BotRuntimeBinding {
+                provider,
+                account_id: account_id.map(str::to_string),
+                model: "auto".to_string(),
+                effort: None,
+            },
+            workspace_path: workspace_path.map(str::to_string),
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    /// A bot whose folder was left empty, or cleared, never runs in the
+    /// window's config folder (where the account logins and the shared Claude
+    /// home live): each runs in an empty folder of its own — a bot saved
+    /// before this rule too, from its next turn.
+    #[test]
+    fn a_bot_without_a_folder_runs_in_an_empty_folder_of_its_own() {
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let mut registry = BotRegistry::default();
+        for spec in [
+            bot("bot-alpha", BotProvider::Codex, None, None),
+            bot("bot-beta", BotProvider::Claude, None, Some("   ")),
+        ] {
+            ensure_bot_docs(root, &spec, None).expect("docs");
+            registry.add_bot(spec).expect("add bot");
+        }
+        save_registry(root, &registry).expect("save registry");
+
+        let saved = load_registry(root).expect("load registry");
+        let folders: Vec<PathBuf> = saved
+            .bots
+            .iter()
+            .map(|spec| bot_cwd(root, spec).expect("the bot's own folder"))
+            .collect();
+        for (spec, folder) in saved.bots.iter().zip(&folders) {
+            assert_ne!(
+                folder.as_path(),
+                root,
+                "`{}` runs in the window's config folder itself",
+                spec.id
+            );
+            assert!(
+                folder.starts_with(root) && folder.is_dir(),
+                "`{}` got no folder of its own: {}",
+                spec.id,
+                folder.display()
+            );
+            assert_eq!(
+                std::fs::read_dir(folder).expect("read folder").count(),
+                0,
+                "`{}` starts in a folder that already holds files",
+                spec.id
+            );
+        }
+        assert_ne!(folders[0], folders[1], "two bots share one folder");
+
+        let chosen = tempfile::tempdir().expect("chosen folder");
+        let picked = chosen.path().to_str().expect("utf-8 temp path");
+        let spec = bot("bot-gamma", BotProvider::Codex, None, Some(picked));
+        assert_eq!(
+            bot_cwd(root, &spec).expect("the chosen folder"),
+            chosen.path(),
+            "a folder the person chose is the one the bot runs in"
+        );
+    }
+
+    /// A bot bound to an account runs only while the window has that account
+    /// selected: it never switches the person's login (Antigravity's one
+    /// machine-wide slot) nor reads an account's own store around the shared
+    /// runtime home (Claude, Codex). It refuses, and the stores stay as read.
+    #[test]
+    fn a_bot_bound_to_an_account_runs_only_while_that_account_is_selected() {
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let stores = [
+            (
+                crate::accounts::ACCOUNT_STORE_FILE,
+                r#"{"accounts":[{"id":"claude-a","email":"a@example.com","config_dir":"a","added_at":0},{"id":"claude-b","email":"b@example.com","config_dir":"b","added_at":0}],"active":"claude-a"}"#,
+            ),
+            (
+                crate::codex_accounts::ACCOUNT_STORE_FILE,
+                r#"{"accounts":[{"id":"codex-a","home_dir":"a","added_at":0},{"id":"codex-b","home_dir":"b","added_at":0}],"active":"codex-a"}"#,
+            ),
+            (
+                crate::antigravity_accounts::ACCOUNT_STORE_FILE,
+                r#"{"accounts":[{"id":"agy-a","created_at":0,"updated_at":0},{"id":"agy-b","created_at":0,"updated_at":0}],"selected_account_id":"agy-a"}"#,
+            ),
+        ];
+        for (file, text) in stores {
+            std::fs::write(root.join(file), text).expect("write store");
+        }
+
+        for (provider, selected, other) in [
+            (BotProvider::Claude, "claude-a", "claude-b"),
+            (BotProvider::Codex, "codex-a", "codex-b"),
+            (BotProvider::Antigravity, "agy-a", "agy-b"),
+        ] {
+            assert!(
+                refuse_unselected_account(root, &bot("bot-x", provider, Some(selected), None))
+                    .is_ok(),
+                "{provider:?}: a bot bound to the selected account was refused"
+            );
+            assert!(
+                refuse_unselected_account(root, &bot("bot-x", provider, None, None)).is_ok(),
+                "{provider:?}: a bot bound to no account was refused"
+            );
+            let refused =
+                refuse_unselected_account(root, &bot("bot-x", provider, Some(other), None))
+                    .expect_err("a bot bound to another account must be refused");
+            assert!(
+                refused.contains(other),
+                "{provider:?}: the refusal does not name the account: {refused}"
+            );
+        }
+
+        // The machine's own Claude login chosen: an account-bound bot waits too.
+        std::fs::write(
+            root.join(crate::accounts::ACCOUNT_STORE_FILE),
+            r#"{"accounts":[{"id":"claude-a","email":"a@example.com","config_dir":"a","added_at":0}],"active":"claude-a","system_default":true}"#,
+        )
+        .expect("write store");
+        assert!(
+            refuse_unselected_account(
+                root,
+                &bot("bot-x", BotProvider::Claude, Some("claude-a"), None)
+            )
+            .is_err(),
+            "a Claude bot ran on an account while the machine's own login is chosen"
+        );
+
+        for (file, text) in &stores[1..] {
+            assert_eq!(
+                std::fs::read_to_string(root.join(file)).expect("read store"),
+                *text,
+                "a bot's turn wrote the account store `{file}`"
+            );
+        }
+    }
+
+    /// A Claude bot bound to an account launches into the window's one Claude
+    /// home, the home ZeroCode installs its skills into — not the account's own
+    /// folder, which holds none (review 1.1.200, item 3; t-164361). The wire
+    /// turn launches as every pane does (`account_env_for`, held by
+    /// `source_contracts/bots.rs`); this reads the variables that launch is
+    /// given without putting a login anywhere (`account_vars_for`).
+    #[test]
+    fn a_bot_bound_to_an_account_launches_where_the_windows_skills_are() {
+        let config = tempfile::tempdir().expect("temp config");
+        let data = tempfile::tempdir().expect("temp local data");
+        let home = tempfile::tempdir().expect("temp home");
+        let root = config.path();
+        let own = root.join("stores").join("claude-a");
+        std::fs::create_dir_all(&own).expect("the account's own folder");
+        let store = serde_json::json!({
+            "accounts": [{
+                "id": "claude-a",
+                "email": "a@example.com",
+                "config_dir": own.to_string_lossy(),
+                "added_at": 0,
+            }],
+            "active": "claude-a",
+        });
+        std::fs::write(
+            root.join(crate::accounts::ACCOUNT_STORE_FILE),
+            store.to_string(),
+        )
+        .expect("write store");
+        let homes = crate::skills_runtime::window_agent_homes(root, data.path());
+        let agents = [("claude".to_string(), "Claude".to_string())];
+        crate::skills_runtime::install_bundled_skill("second-brain", home.path(), &homes, &agents)
+            .expect("install the window's skills");
+
+        let spec = bot("bot-x", BotProvider::Claude, Some("claude-a"), None);
+        refuse_unselected_account(root, &spec).expect("bound to the selected account");
+        let launched = crate::account_vars_for(root, "claude");
+        let claude_home = launched
+            .iter()
+            .rev()
+            .find(|(key, _)| key == zerocode_core::account::CONFIG_DIR_VAR)
+            .map(|(_, value)| PathBuf::from(value))
+            .expect("the launch names a Claude home");
+        assert_ne!(
+            claude_home, own,
+            "the bot launches into the account's own folder, which holds no skills"
+        );
+        assert!(
+            claude_home
+                .join("skills")
+                .join("second-brain")
+                .join(zerocode_core::skill::SKILL_FILE)
+                .is_file(),
+            "the home the bot launches into holds none of ZeroCode's skills: {}",
+            claude_home.display()
+        );
+    }
+}

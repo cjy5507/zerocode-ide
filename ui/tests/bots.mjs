@@ -214,6 +214,7 @@ async function main() {
     window.__BOTS_BRIDGE__ = {
       async listen(eventName, cb) {
         if (eventName === "bots:delta") state.deltaListener = cb;
+        if (eventName === "settings:changed") state.settingsListener = cb;
         return () => {};
       },
       async invoke(cmd, args = {}, opts = {}) {
@@ -427,8 +428,9 @@ async function main() {
   assert(bootCounts.bots_bootstrap === 1, `expected 1 bots_bootstrap IPC, got ${bootCounts.bots_bootstrap}`);
 
   // Review item 7 (12-08): the window wears the person's ZeroCode theme and language (`settings_snapshot`), read
-  // when it opens and again each time it comes back — not a theme or a language of its own. The machine asks for
-  // light here (Playwright's default scheme) while the person's setting says dark.
+  // when it opens and again the moment the person changes one in another ZeroCode window (`settings:changed`, which
+  // reaches it hidden or shown) — not a theme or a language of its own. The machine asks for light here
+  // (Playwright's default scheme) while the person's setting says dark.
   const worn = () =>
     page.evaluate(() => ({
       theme: document.documentElement.dataset.theme,
@@ -437,10 +439,12 @@ async function main() {
       themeSwitch: Boolean(document.getElementById("btn-theme")),
       asked: window.__TEST_STATE__.counts.settings_snapshot || 0,
     }));
-  const comeBack = (settings) =>
+  // The person changes a setting in another ZeroCode window, and the backend says so.
+  const personSets = (settings) =>
     page.evaluate((next) => {
-      window.__TEST_STATE__.settings = next;
-      window.dispatchEvent(new Event("focus"));
+      const state = window.__TEST_STATE__;
+      state.settings = next;
+      state.settingsListener?.({ event: "settings:changed", payload: { revision: 1, keys: ["theme", "locale"] } });
     }, settings);
   // The words on screen are that language's catalog entry; Korean, the source, is written where it is used.
   const wears = (theme, language) =>
@@ -473,14 +477,14 @@ async function main() {
     openedIn && atBoot.asked >= 1 && !atBoot.themeSwitch,
     `item 7: the window must open in the person's dark theme and Korean, with no theme switch of its own: ${JSON.stringify(atBoot)}`,
   );
-  await comeBack({ theme: "light", locale: "en", system_locale: "ko" });
+  await personSets({ theme: "light", locale: "en", system_locale: "ko" });
   expect(
     await wears("light", "en"),
-    `item 7: back in front, the window must wear the person's light theme and English: ${JSON.stringify(await worn())}`,
+    `item 7: a change the person makes must be worn at once — light theme and English: ${JSON.stringify(await worn())}`,
   );
   // `system` is the machine's, both ways, as in the main window (`applyTheme`, `localeCatalogCode`).
   await page.emulateMedia({ colorScheme: "dark" });
-  await comeBack({ theme: "system", locale: "system", system_locale: "ja" });
+  await personSets({ theme: "system", locale: "system", system_locale: "ja" });
   expect(
     await wears("dark", "ja"),
     `item 7: \`system\` must follow the machine's dark scheme and language: ${JSON.stringify(await worn())}`,
@@ -490,7 +494,7 @@ async function main() {
     await wears("light", "ja"),
     `item 7: under \`system\` the window must turn light with the machine: ${JSON.stringify(await worn())}`,
   );
-  await comeBack({ theme: "dark", locale: "ko", system_locale: "ko" });
+  await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
   expect(
     await wears("dark", "ko"),
     `item 7: the window must come back to the person's dark theme and Korean: ${JSON.stringify(await worn())}`,
@@ -781,19 +785,19 @@ async function main() {
   expect(handoffSaid, "issue j: a handoff row must say, in the person's language, that the person took control");
 
   // Dark and light screenshots, each in the person's setting: the window has no theme switch of its own.
-  await comeBack({ theme: "dark", locale: "ko", system_locale: "ko" });
+  await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
   expect(await wears("dark", "ko"), "bots-dark screenshot must be dark theme");
   await page.mouse.move(0, 0);
   await page.waitForTimeout(240);
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-dark-1440.png"), fullPage: false });
 
   // Light (wait past the 150ms --motion-fast transition so the settled theme renders)
-  await comeBack({ theme: "light", locale: "ko", system_locale: "ko" });
+  await personSets({ theme: "light", locale: "ko", system_locale: "ko" });
   expect(await wears("light", "ko"), "bots-light screenshot must be light theme");
   await page.mouse.move(0, 0);
   await page.waitForTimeout(250);
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-light-1440.png"), fullPage: false });
-  await comeBack({ theme: "dark", locale: "ko", system_locale: "ko" });
+  await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
   await page.waitForTimeout(220);
 
   // Test 3: 10,000-Message Virtualization DOM Cap & Scroll Smoothness

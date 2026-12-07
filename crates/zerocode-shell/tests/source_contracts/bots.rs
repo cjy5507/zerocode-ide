@@ -12,6 +12,7 @@ const BOTS_JS: &str = include_str!("../../../../ui/bots/bots.js");
 const BOTS_HTML: &str = include_str!("../../../../ui/bots/index.html");
 const BOT_CHARACTERS: &str = include_str!("../../../../ui/bots/characters.js");
 const SELF_SURFACE: &str = include_str!("../../src/computer_use/self_surface.rs");
+const SETTINGS_RUNTIME: &str = include_str!("../../src/settings_runtime.rs");
 const ACCOUNTS: &str = include_str!("../../src/accounts.rs");
 const CODEX_ACCOUNTS: &str = include_str!("../../src/codex_accounts.rs");
 const SHELL_I18N_CATALOGS: &str = super::support::I18N_CATALOGS;
@@ -145,6 +146,34 @@ fn bots_never_switch_or_bypass_the_persons_account() {
             "{name} still hands a launch an account's own home"
         );
     }
+}
+
+/// A bot's wire turn starts its CLI the way every pane is started
+/// (`account_env_for`): in the window's one Claude home, where ZeroCode
+/// installs its skills, whatever account the bot is bound to — not from that
+/// account's own folder, which holds none (review 1.1.200, item 3; t-164361).
+#[test]
+fn a_bots_wire_turn_launches_as_every_pane_does() {
+    let code = shipped_bots_cmd();
+    let wire_turn = block_after(&code, "fn execute_bot_turn_on_wire(");
+    assert!(
+        wire_turn.contains("account_env_for(state.config_root(), agent)"),
+        "a bot's wire turn launches with an environment of its own, not every pane's (`account_env_for`)"
+    );
+}
+
+/// The person's theme and language reach the Bots window the moment they
+/// change in another ZeroCode window, shown or hidden, as they reach the main
+/// window and the board's: it wears them, never a set of its own (review
+/// 1.1.200, item 7).
+#[test]
+fn a_settings_change_reaches_the_bots_window() {
+    let code = strip_rust_comments(SETTINGS_RUNTIME);
+    let broadcast = block_after(&code, "pub(super) fn emit_settings_changed(");
+    assert!(
+        broadcast.contains("BOTS_WINDOW_LABEL"),
+        "a settings change never reaches the Bots window, so it keeps the theme and language it opened in"
+    );
 }
 
 /// The Bots window is given what it uses and nothing more: its code reads no
