@@ -2147,6 +2147,43 @@ mod tests {
         );
     }
 
+    /// A real model's first turn looked at the folder instead of loading
+    /// these three (t-164361, 2026-12-08: Claude in 4 of 18 first turns).
+    /// Every agent and bot picks a skill by its description, so each now
+    /// says what asks for it and to load it before anything else — in the
+    /// part zo shows its model, the first 240 characters
+    /// (`MAX_SKILL_DESCRIPTION_CHARS` in zo's prompt; orchestration's said
+    /// when to load it only past there) — inside the Agent Skills limit of
+    /// 1,024 characters.
+    #[test]
+    fn a_skill_a_first_turn_skipped_says_to_load_it_first() {
+        const ZO_SHOWS: usize = 240;
+        for (name, asked, first) in [
+            (
+                "artifact-design",
+                "HTML 페이지나 보고서",
+                "이 스킬부터 불러 읽는다",
+            ),
+            (
+                "dataviz",
+                "차트·지표 카드·대시보드",
+                "이 스킬부터 불러 읽는다",
+            ),
+            ("orchestration", "병렬로 돌리기", "load this first"),
+        ] {
+            let content = bundled_skill(name).map_or("", |skill| skill.content);
+            let description = crate::skill::summarize(content)
+                .description
+                .unwrap_or_default();
+            let shown: String = description.chars().take(ZO_SHOWS).collect();
+            assert!(
+                shown.contains(asked) && shown.contains(first),
+                "{name}: {shown}"
+            );
+            assert!(description.chars().count() <= 1_024, "{name}");
+        }
+    }
+
     #[test]
     fn a_name_this_build_does_not_carry_is_refused() {
         let home = tempfile::tempdir().unwrap();
