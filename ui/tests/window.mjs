@@ -6130,6 +6130,8 @@ const macOption = await macOptionPage.evaluate(async () => {
     other: ctrlStrike("\u3141", "KeyA"),
     movedLatinLetter: ctrlStrike("j", "KeyC"),
     shifted: ctrlStrike("\u314a", "KeyC", { shiftKey: true }),
+    imeProcessO: ctrlStrike("Process", "KeyO", { keyCode: 229, isComposing: true }),
+    imeComposingT: ctrlStrike("\u3145", "KeyT", { keyCode: 229, isComposing: true }),
   };
 
   // A named key wearing a modifier is a different key to the program, so the
@@ -6199,7 +6201,9 @@ ok(
   onePress(macOption.ctrlChord.interrupt, "c") &&
     onePress(macOption.ctrlChord.other, "a") &&
     onePress(macOption.ctrlChord.movedLatinLetter, "j") &&
-    onePress(macOption.ctrlChord.shifted, "\u314a"),
+    onePress(macOption.ctrlChord.shifted, "\u314a") &&
+    onePress(macOption.ctrlChord.imeProcessO, "o") &&
+    onePress(macOption.ctrlChord.imeComposingT, "t"),
   JSON.stringify(macOption.ctrlChord),
 );
 const oneNamed = (seen, key, flags = {}) => seen.length === 1 && seen[0].key === key &&

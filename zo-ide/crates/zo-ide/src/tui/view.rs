@@ -2284,6 +2284,15 @@ fn build_bottom_pane(frame: &Frame<'_>, focus: Color) -> (Vec<Line>, Option<(u16
         rows.push(Line::empty());
         rows.push(status.line(frame.width));
         rows.extend(status.detail_lines(frame.width));
+    } else if frame.shortcuts.is_none()
+        && (frame.hints.running_shells > 0 || frame.hints.running_agents > 0)
+    {
+        rows.push(Line::empty());
+        rows.push(background_activity_line(
+            frame.hints.running_shells,
+            frame.hints.running_agents,
+            frame.width,
+        ));
     }
     let status_rows = rows.len();
     let mut below: Vec<Line> = vec![Line::empty()];
@@ -2343,6 +2352,36 @@ fn build_bottom_pane(frame: &Frame<'_>, focus: Color) -> (Vec<Line>, Option<(u16
     (head, Some((col, composer_row + row)), work_rows)
 }
 
+/// Visible idle-state banner above the composer whenever background shells or
+/// agents are still running after the turn ended, so the screen clearly reads
+/// as active rather than stalled.
+fn background_activity_line(running_shells: usize, running_agents: usize, width: usize) -> Line {
+    let mut parts: Vec<String> = Vec::new();
+    if running_shells > 0 {
+        let noun = if running_shells == 1 { "shell" } else { "shells" };
+        parts.push(format!("{running_shells} {noun}"));
+    }
+    if running_agents > 0 {
+        let noun = if running_agents == 1 { "agent" } else { "agents" };
+        parts.push(format!("{running_agents} {noun}"));
+    }
+    let hint = if running_agents > 0 {
+        "waiting for completion · alt+a agents"
+    } else {
+        "waiting for completion"
+    };
+    let cyan = Style::new().fg(Color::CYAN);
+    let mut spans = vec![
+        Span::new(format!("{} ", super::style::glyphs().working), cyan),
+        Span::new("Running in background", cyan.bold()),
+        Span::dim(format!(" ({} · {hint})", parts.join(" · "))),
+    ];
+    if width == 0 {
+        spans.clear();
+    }
+    Line::new(spans).truncated(width)
+}
+
 /// A session that may run anything says so first, in the warn tint
 /// (t-48216): nothing on screen showed Full Access before.
 fn permission_badge(permission: Option<&str>) -> Vec<Span> {
@@ -2377,28 +2416,28 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
     } else if let Some(popup) = frame.popup {
         under.extend(popup.lines_with_focus(frame.width, focus));
     } else {
-        // One row under the field, right under it. A hint that says what a
-        // key does right now — what Enter does to a draft while a turn runs,
-        // how the open card closes, the second ctrl+c — takes the row for as
-        // long as it applies, so the composer never moves for it; the keys of
-        // an idle prompt are on the `?` card. Warnings keep their badge on a
-        // row of their own while there are any, and so do agents running
-        // behind an idle prompt.
         under.clear();
-        let passive = matches!(
-            frame.hints.mode,
-            super::footer_hints::HintMode::Empty | super::footer_hints::HintMode::Draft
-        );
-        if passive {
-            under.push(footer_row(frame));
-            if frame.hints.warnings > 0
-                || frame.hints.running_agents > 0
-                || frame.hints.running_shells > 0
-            {
+        match frame.hints.mode {
+            super::footer_hints::HintMode::Empty | super::footer_hints::HintMode::Draft => {
+                under.push(footer_row(frame));
+                if frame.hints.warnings > 0
+                    || frame.hints.running_agents > 0
+                    || frame.hints.running_shells > 0
+                {
+                    under.push(super::footer_hints::hint_row(frame.hints, frame.width));
+                }
+            }
+            // Keep the model/permission/effort/context row visible throughout a
+            // running turn; live key hints stand on row two beneath it.
+            super::footer_hints::HintMode::Running { .. }
+            | super::footer_hints::HintMode::Queue(_) => {
+                under.push(footer_row(frame));
                 under.push(super::footer_hints::hint_row(frame.hints, frame.width));
             }
-        } else {
-            under.push(super::footer_hints::hint_row(frame.hints, frame.width));
+            super::footer_hints::HintMode::Overlay
+            | super::footer_hints::HintMode::QuitReminder => {
+                under.push(super::footer_hints::hint_row(frame.hints, frame.width));
+            }
         }
     }
     under
@@ -2740,21 +2779,37 @@ mod tests {
         assert!(rows[rows.len() - 1].ends_with("⚠ 2 warnings · f2 to view"), "{rows:#?}");
         assert_eq!(rows[rows.len() - 2], idle[last], "the model row is untouched");
 
-        // Agents running behind an idle prompt keep their chip on that row too.
+        // Agents or shells running behind an idle prompt keep their chip on the
+        // second footer row AND announce live background activity above the box.
         let mut running = frame(&composer, None);
         running.hints.running_agents = 2;
         let rows = plain(&running);
         assert!(rows[rows.len() - 1].ends_with("◇ 2 running · alt+a agents"), "{rows:#?}");
         assert_eq!(rows[rows.len() - 2], idle[last], "the model row is untouched");
+        assert!(rows.iter().any(|row| row.contains("Running in background (2 agents")), "{rows:#?}");
+
+        let mut shell_bg = frame(&composer, None);
+        shell_bg.hints.running_shells = 1;
+        let rows = plain(&shell_bg);
+        assert!(rows[rows.len() - 1].ends_with("$ 1 shell running"), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("Running in background (1 shell · waiting for completion)")), "{rows:#?}");
 
         let mut status = Status::working(Duration::from_secs(3));
+        let mut running_empty = frame(&composer, Some(&status));
+        running_empty.hints.mode = HintMode::Running { live_details: false };
+        let rows = plain(&running_empty);
+        assert!(rows[rows.len() - 1].contains("esc stop"), "{rows:#?}");
+        assert_eq!(rows[rows.len() - 2], idle[last], "the model row stays visible while running: {rows:#?}");
+        assert!(rows[rows.len() - 3].starts_with('╰'), "{rows:#?}");
+
         let mut drafting = Composer::new();
         drafting.insert_str("draft");
         let mut queued = frame(&drafting, Some(&status));
         queued.hints.mode = HintMode::Queue(EnterKey::AddToTurn);
         let rows = plain(&queued);
         assert!(rows[rows.len() - 1].contains("to add to this turn"), "{rows:#?}");
-        assert!(rows[rows.len() - 2].starts_with('╰'), "the hint took the one row: {rows:#?}");
+        assert_eq!(rows[rows.len() - 2], idle[last], "the model row stays visible while drafting mid-turn: {rows:#?}");
+        assert!(rows[rows.len() - 3].starts_with('╰'), "{rows:#?}");
 
         // The working row and what hangs under it wear the look's marks.
         assert_eq!(status.line(60).plain(), "✻ Working (3s · esc to interrupt)");

@@ -1196,13 +1196,8 @@ fn riding_actions(ride: bool) -> Vec<&'static str> {
     }
 }
 
-/// Maximum distinct unresolved tool failure/non-execution keys tracked per turn.
-///
-/// Keeping only unresolved non-success keys in a fixed inline table avoids
-/// accumulating a history of successful calls while still letting a matching
-/// retry resolve its own earlier failure without allowing an unrelated tool's
-/// later success to erase it.
-const MAX_OPEN_OUTCOMES: usize = 16;
+/// Maximum distinct unresolved tool failure/non-execution entries tracked per turn.
+const MAX_OPEN_OUTCOMES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpenOutcomeKind {
@@ -1211,11 +1206,17 @@ enum OpenOutcomeKind {
     Interrupted,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct OpenOutcome {
     key: RetryKey,
     kind: OpenOutcomeKind,
     count: usize,
+    /// Core write fingerprint for `Edit` failures so context-adjusted retries
+    /// on the same file match while disjoint edits on the same file do not.
+    edit_writes: Option<String>,
+    /// True when an `Edit` failed on a read-before-edit precondition so any
+    /// subsequent successful edit to that same file resolves it.
+    read_precondition: bool,
 }
 
 /// What a turn did, for the line it ends on (t-48216, t-135096).
@@ -1232,8 +1233,7 @@ struct TurnTally {
     overflow_failed: usize,
     overflow_not_run: usize,
     overflow_interrupted: usize,
-    open_len: usize,
-    open: [Option<OpenOutcome>; MAX_OPEN_OUTCOMES],
+    open: Vec<OpenOutcome>,
     /// The roles other than the session's model that worked this turn, each
     /// with its model (`sidekick claude-sonnet-5`), in the order they first
     /// finished (v2 PR 3).
@@ -1247,17 +1247,32 @@ impl TurnTally {
         (self.added + self.removed > 0).then(|| format!("+{} -{}", self.added, self.removed))
     }
 
-    fn record_open(&mut self, key: Option<RetryKey>, kind: OpenOutcomeKind) {
+    fn record_open(
+        &mut self,
+        key: Option<RetryKey>,
+        kind: OpenOutcomeKind,
+        edit_writes: Option<&str>,
+        read_precondition: bool,
+    ) {
         if let Some(key) = key {
-            for slot in self.open[..self.open_len].iter_mut().flatten() {
-                if slot.key == key && slot.kind == kind {
+            for slot in &mut self.open {
+                if slot.key == key
+                    && slot.kind == kind
+                    && slot.read_precondition == read_precondition
+                    && slot.edit_writes.as_deref() == edit_writes
+                {
                     slot.count += 1;
                     return;
                 }
             }
-            if self.open_len < MAX_OPEN_OUTCOMES {
-                self.open[self.open_len] = Some(OpenOutcome { key, kind, count: 1 });
-                self.open_len += 1;
+            if self.open.len() < MAX_OPEN_OUTCOMES {
+                self.open.push(OpenOutcome {
+                    key,
+                    kind,
+                    count: 1,
+                    edit_writes: edit_writes.map(ToOwned::to_owned),
+                    read_precondition,
+                });
                 return;
             }
         }
@@ -1268,7 +1283,27 @@ impl TurnTally {
         }
     }
 
+    fn note_outcome_for_kind(&mut self, kind: Option<&ToolKind>, outcome: &Outcome) -> bool {
+        let keys = kind.map(RetryKey::keys_for_tool_kind).unwrap_or_default();
+        let edit_writes = kind.and_then(RetryKey::edit_identity).and_then(|(_, writes)| writes);
+        let read_precondition = kind.is_some_and(|k| matches!(k, ToolKind::Edit { .. }))
+            && outcome.output.contains("has not been read");
+        self.note_outcome_keys(&keys, edit_writes, read_precondition, outcome)
+    }
+
+    #[cfg(test)]
     fn note_outcome(&mut self, key: Option<RetryKey>, outcome: &Outcome) -> bool {
+        let keys: Vec<RetryKey> = key.into_iter().collect();
+        self.note_outcome_keys(&keys, None, false, outcome)
+    }
+
+    fn note_outcome_keys(
+        &mut self,
+        keys: &[RetryKey],
+        edit_writes: Option<&str>,
+        read_precondition: bool,
+        outcome: &Outcome,
+    ) -> bool {
         let before = self.retried;
         self.calls += 1;
         match outcome.kind() {
@@ -1278,42 +1313,46 @@ impl TurnTally {
                     self.added += change.added;
                     self.removed += change.removed;
                 }
-                if self.open_len > 0 {
-                    if let Some(key) = key {
-                        let mut matched = false;
-                        let mut idx = 0;
-                        while idx < self.open_len {
-                            if self.open[idx].is_some_and(|entry| entry.key == key) {
-                                self.open_len -= 1;
-                                self.open[idx] = self.open[self.open_len];
-                                self.open[self.open_len] = None;
-                                matched = true;
-                            } else {
-                                idx += 1;
-                            }
+                if !self.open.is_empty() && !keys.is_empty() {
+                    let before_len = self.open.len();
+                    self.open.retain(|entry| {
+                        if !keys.contains(&entry.key) {
+                            return true;
                         }
-                        if matched {
-                            self.retried += 1;
+                        if entry.read_precondition {
+                            return false;
                         }
+                        if entry.edit_writes.is_some() || edit_writes.is_some() {
+                            return entry.edit_writes.as_deref() != edit_writes;
+                        }
+                        false
+                    });
+                    if self.open.len() < before_len {
+                        self.retried += before_len - self.open.len();
                     }
                 }
             }
-            ToolOutcomeKind::Failed => self.record_open(key, OpenOutcomeKind::Failed),
-            ToolOutcomeKind::NotRun => self.record_open(key, OpenOutcomeKind::NotRun),
-            ToolOutcomeKind::Interrupted => self.record_open(key, OpenOutcomeKind::Interrupted),
+            ToolOutcomeKind::Failed => {
+                self.record_open(keys.first().copied(), OpenOutcomeKind::Failed, edit_writes, read_precondition);
+            }
+            ToolOutcomeKind::NotRun => {
+                self.record_open(keys.first().copied(), OpenOutcomeKind::NotRun, edit_writes, false);
+            }
+            ToolOutcomeKind::Interrupted => {
+                self.record_open(keys.first().copied(), OpenOutcomeKind::Interrupted, edit_writes, false);
+            }
         }
         self.retried > before
     }
 
     fn note_interrupted(&mut self, key: Option<RetryKey>) {
         self.calls += 1;
-        self.record_open(key, OpenOutcomeKind::Interrupted);
+        self.record_open(key, OpenOutcomeKind::Interrupted, None, false);
     }
 
     fn unresolved_count(&self, kind: OpenOutcomeKind) -> usize {
-        self.open[..self.open_len]
+        self.open
             .iter()
-            .flatten()
             .filter(|entry| entry.kind == kind)
             .map(|entry| entry.count)
             .sum()
@@ -5295,7 +5334,14 @@ impl Ui {
             }
             Some(Action::CyclePermissions) => self.take_permission_mode_mid_turn(self.next_permission_mode()),
             Some(Action::QueueMessage) if self.popup().is_none() => self.queue_composer_input(),
-            Some(Action::ToggleView) => self.live_details = !self.live_details,
+            Some(Action::ToggleView) => {
+                if self.compact_turns() {
+                    self.live_details = !self.live_details;
+                } else {
+                    self.view = super::style::ConversationView::Turns;
+                    self.live_details = false;
+                }
+            }
             Some(Action::RedrawScreen) => self.painter.invalidate(),
             Some(Action::StepEffortDown) => self.step_effort(-1),
             Some(Action::StepEffortUp) => self.step_effort(1),
@@ -5887,7 +5933,7 @@ impl Ui {
                     .as_ref()
                     .or_else(|| announced.as_ref().map(|pending| &pending.kind));
                 let retried = self.turn_tally
-                    .note_outcome(effective_kind.and_then(RetryKey::from_tool_kind), &outcome);
+                    .note_outcome_for_kind(effective_kind, &outcome);
                 self.complete_tool(
                     &tool_call_id.0,
                     outcome,
@@ -5939,7 +5985,7 @@ impl Ui {
                             )
                         },
                     );
-                let retried = self.turn_tally.note_outcome(RetryKey::from_tool_kind(&kind), &outcome);
+                let retried = self.turn_tally.note_outcome_for_kind(Some(&kind), &outcome);
                 let mut group = ToolGroup::new(ToolCall::new(AGENT_RESULT_ID.to_string(), kind));
                 group.complete_as(AGENT_RESULT_ID, outcome, None, retried);
                 self.commit_group(&group);
@@ -11785,7 +11831,9 @@ mod tests {
         }
         ui.status = None;
         ui.history(&[Line::empty(), ui.turn_summary(5, super::TurnEndKind::Completed, &[])]);
-        assert_eq!(geometry(&painted(&mut ui, &mut screen)), base, "turn ended");
+        // Ending the turn retires the second running hint row under the model
+        // footer, shifting the composer down by one row while keeping the gap.
+        assert_eq!(geometry(&painted(&mut ui, &mut screen)), (base.0 + 1, base.1), "turn ended");
     }
 
     #[test]
@@ -14014,7 +14062,7 @@ mod tests {
         }
         assert_eq!(tally.calls, 1_000);
         assert_eq!(tally.succeeded, 1_000);
-        assert_eq!(tally.open_len, 0);
+        assert_eq!(tally.open.len(), 0);
         assert_eq!(tally.unresolved_failed(), 0);
         assert_eq!(tally.unresolved_not_run(), 0);
 
@@ -14049,12 +14097,12 @@ mod tests {
         for &key in &keys {
             capped.note_outcome(key, &fail);
         }
-        assert_eq!(capped.open_len, MAX_OPEN_OUTCOMES);
+        assert_eq!(capped.open.len(), MAX_OPEN_OUTCOMES);
         assert_eq!(capped.unresolved_failed(), MAX_OPEN_OUTCOMES + 4);
         for &key in &keys {
             capped.note_outcome(key, &ok);
         }
-        assert_eq!(capped.open_len, 0);
+        assert_eq!(capped.open.len(), 0);
         assert_eq!(capped.retried, MAX_OPEN_OUTCOMES);
         assert_eq!(capped.unresolved_failed(), 4, "overflow failures stay conservatively unresolved");
     }
@@ -14208,6 +14256,56 @@ mod tests {
         assert!(history(&ui).iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("failed")));
         let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
         assert!(end.plain().starts_with("⏺ Ended in 4s · 2 steps") && end.plain().contains("1 failed"), "{}", end.plain());
+
+        // Context-adjusted Edit retry (adding surrounding lines after `not unique`/`not found`)
+        // and wrapper-prefixed multi-command test pipeline retry both clear earlier failures.
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        ui.block(tool_call(&ids, "e5", "edit_file", &json!({"path": "src/a.rs", "old_string": "fn f() {}", "new_string": "fn f() { work(); }"})));
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("e5".into()),
+            is_error: true,
+            body: format_tool_result_from_raw("edit_file", "old_string is not unique", true),
+        });
+        ui.block(tool_call(&ids, "e6", "edit_file", &json!({"path": "src/a.rs", "old_string": "// ctx\nfn f() {}", "new_string": "// ctx\nfn f() { work(); }"})));
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("e6".into()),
+            is_error: false,
+            body: format_tool_result_from_raw("edit_file", &edited("src/a.rs"), false),
+        });
+        ui.block(tool_call(&ids, "b1", "bash", &json!({"command": "cargo test -p zo-ide --lib tui::"})));
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("b1".into()),
+            is_error: true,
+            body: ToolResultBody::Bash(BashResult {
+                exit_code: 101,
+                stdout: String::new(),
+                stderr: "test failed".into(),
+                truncated: false,
+            }),
+        });
+        ui.block(tool_call(&ids, "b2", "bash", &json!({"command": "cd /tmp && zo line run --owner x -- bash -c 'cargo test -p zo-ide --lib tui:: && cargo clippy -p zo-ide'"})));
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId("b2".into()),
+            is_error: false,
+            body: ToolResultBody::Bash(BashResult {
+                exit_code: 0,
+                stdout: "ok".into(),
+                stderr: String::new(),
+                truncated: false,
+            }),
+        });
+        ui.retire_tool_cell();
+        let end = ui.turn_summary(9, TurnEndKind::Completed, &[]);
+        assert!(
+            end.plain().starts_with("✓ Done in 9s · 4 steps · +1 -1 · 2 retried"),
+            "recovered edit + wrapped test retries should clear unresolved failures: {}",
+            end.plain()
+        );
     }
 
     fn assert_marks_not_run_cancel_and_bg_outcomes() {

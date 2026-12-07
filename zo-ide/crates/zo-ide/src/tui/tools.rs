@@ -629,6 +629,76 @@ impl RetryKey {
             .join("\n")
     }
 
+    /// Extract normalized core command signatures (`prog` + optional subcommand)
+    /// from a possibly multi-line or wrapper-prefixed shell command.
+    ///
+    /// This lets iterative build/test retries that tweak flags, `cd`, `export`,
+    /// `bash -c`, or `wrapper ... -- <cmd>` resolve their own earlier failure
+    /// without letting an unrelated command clear it.
+    fn command_signatures(command: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        Self::collect_command_signatures(command, 0, &mut out);
+        out
+    }
+
+    fn collect_command_signatures(command: &str, depth: usize, out: &mut Vec<String>) {
+        const SHELL_BOILERPLATE: &[&str] = &[
+            "cd", "export", "set", "unset", "trap", "echo", "printf", "true", "false",
+            "mkdir", "rm", "sleep", "if", "then", "else", "elif", "fi", "for", "do",
+            "done", "while", "case", "esac", "in",
+        ];
+        if depth > 2 || out.len() >= 8 {
+            return;
+        }
+        for raw_line in command.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            for segment in split_shell_segments(trimmed) {
+                let seg = segment.trim();
+                if seg.is_empty() || seg.starts_with('#') {
+                    continue;
+                }
+                // Unwrap `... -- <inner>` wrapper invocations (e.g. queue/runner wrappers).
+                let effective = seg
+                    .split_once(" -- ")
+                    .map(|(_, rest)| rest.trim())
+                    .filter(|rest| !rest.is_empty() && !rest.starts_with('-'))
+                    .unwrap_or(seg);
+                // Unwrap `bash -c '...'` / `sh -c '...'` inline scripts once.
+                if let Some(inner) = unwrap_shell_dash_c(effective) {
+                    Self::collect_command_signatures(inner, depth + 1, out);
+                    continue;
+                }
+                let mut tokens = effective
+                    .split_whitespace()
+                    .skip_while(|tok| is_env_assignment(tok) || *tok == "env");
+                let Some(prog) = tokens.next() else {
+                    continue;
+                };
+                let prog_clean = prog.trim_matches(|ch| matches!(ch, '\'' | '"' | '(' | ')'));
+                let prog_name = prog_clean.rsplit('/').next().unwrap_or(prog_clean);
+                if prog_name.is_empty() || SHELL_BOILERPLATE.contains(&prog_name) {
+                    continue;
+                }
+                let sub = tokens
+                    .find(|tok| !tok.starts_with('-') && !is_env_assignment(tok))
+                    .map(|tok| tok.trim_matches(|ch| matches!(ch, '\'' | '"' | '(' | ')')));
+                let sig = match sub {
+                    Some(sub) if !sub.is_empty() => format!("{prog_name} {sub}"),
+                    _ => prog_name.to_string(),
+                };
+                if !out.contains(&sig) {
+                    out.push(sig);
+                    if out.len() >= 8 {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     #[must_use]
     pub(super) fn from_explored(item: &Explored) -> Self {
         match item {
@@ -647,10 +717,47 @@ impl RetryKey {
         }
     }
 
+    /// All retry keys this tool call represents (typically 1; a multi-step
+    /// verification shell script carries each core command it executed).
+    #[must_use]
+    pub(super) fn keys_for_tool_kind(kind: &ToolKind) -> Vec<Self> {
+        match kind {
+            ToolKind::Command { command, .. } => {
+                let sigs = Self::command_signatures(command);
+                if !sigs.is_empty() {
+                    return sigs.iter().map(|sig| Self::hash_parts(4, &[sig])).collect();
+                }
+                let norm = Self::normalize_command(command);
+                if norm.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Self::hash_parts(4, &[&norm])]
+                }
+            }
+            _ => Self::from_tool_kind(kind).into_iter().collect(),
+        }
+    }
+
+    /// Edit target path hash and bounded written text, used by `TurnTally` to
+    /// match context-adjusted retries on the same file while keeping unrelated
+    /// edits on that file distinct.
+    #[must_use]
+    pub(super) fn edit_identity(kind: &ToolKind) -> Option<(Self, Option<&str>)> {
+        let ToolKind::Edit { path, writes } = kind else {
+            return None;
+        };
+        let norm = Self::normalize_path(path);
+        (!norm.is_empty()).then(|| (Self::hash_parts(5, &[&norm]), writes.as_deref()))
+    }
+
     #[must_use]
     pub(super) fn from_tool_kind(kind: &ToolKind) -> Option<Self> {
         match kind {
             ToolKind::Command { command, .. } => {
+                let sigs = Self::command_signatures(command);
+                if let Some(first) = sigs.first() {
+                    return Some(Self::hash_parts(4, &[first]));
+                }
                 let norm = Self::normalize_command(command);
                 (!norm.is_empty()).then(|| Self::hash_parts(4, &[&norm]))
             }
@@ -667,12 +774,9 @@ impl RetryKey {
                     Some(Self(h))
                 }
             },
-            // One change to one file: a retry that corrected the old text
-            // writes the same new text (Aider's failed SEARCH/REPLACE block is
-            // named by its REPLACE lines); a change elsewhere in the file does not.
-            ToolKind::Edit { path, writes } => {
+            ToolKind::Edit { path, .. } => {
                 let norm = Self::normalize_path(path);
-                (!norm.is_empty()).then(|| Self::hash_parts(5, &[&norm, writes.as_deref().unwrap_or_default()]))
+                (!norm.is_empty()).then(|| Self::hash_parts(5, &[&norm]))
             }
             ToolKind::Plan(_) => Some(Self::hash_parts(6, &[])),
             ToolKind::WebSearch { detail } => Some(Self::hash_parts(7, &[detail.trim()])),
@@ -687,13 +791,81 @@ impl RetryKey {
                 if shown.eq_ignore_ascii_case("tool") && detail.trim().is_empty() {
                     return None;
                 }
-                Some(Self::hash_parts(12, &[shown.trim(), detail.trim()]))
+                Some(Self::hash_parts(12, &[shown.trim()]))
             }
             // No input: two pieces of advice are never the same call.
             ToolKind::Advisor { .. } => None,
         }
     }
+}
 
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// Split a shell line on unquoted `&&`, `||`, and `;` separators.
+fn split_shell_segments(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        match quote {
+            Some(q) if b == q => {
+                quote = None;
+                idx += 1;
+            }
+            Some(_) => {
+                if b == b'\\' && idx + 1 < bytes.len() {
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            None if b == b'\'' || b == b'"' => {
+                quote = Some(b);
+                idx += 1;
+            }
+            None if b == b';' => {
+                parts.push(&line[start..idx]);
+                idx += 1;
+                start = idx;
+            }
+            None if idx + 1 < bytes.len() && ((b == b'&' && bytes[idx + 1] == b'&') || (b == b'|' && bytes[idx + 1] == b'|')) => {
+                parts.push(&line[start..idx]);
+                idx += 2;
+                start = idx;
+            }
+            None => idx += 1,
+        }
+    }
+    if start <= line.len() {
+        parts.push(&line[start..]);
+    }
+    parts
+}
+
+/// Extract the script payload from `bash -c '...'` / `sh -c "..."`.
+fn unwrap_shell_dash_c(segment: &str) -> Option<&str> {
+    let trimmed = segment.trim();
+    let rest = trimmed
+        .strip_prefix("bash ")
+        .or_else(|| trimmed.strip_prefix("sh "))
+        .or_else(|| trimmed.strip_prefix("zsh "))?
+        .trim_start();
+    let after_c = rest.strip_prefix("-c")?.trim_start();
+    let quote = after_c.bytes().next().filter(|b| *b == b'\'' || *b == b'"')?;
+    let body = &after_c[1..];
+    let end = body.rfind(quote as char)?;
+    Some(&body[..end])
 }
 
 /// 끝난 도구 호출의 결과.

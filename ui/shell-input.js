@@ -1047,9 +1047,15 @@ function macOptionSendsAlt(event) {
  * reports a real letter and means it (`isLatinLetterKey`, ibid). Shift is
  * excluded for the reason the original excludes it: Ctrl+Shift chords have
  * their own encoding. */
-function isNonLatinControlChord(event) {
+function isTerminalControlChord(event) {
   return event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey &&
-    Array.from(event.key).length === 1 && event.key.codePointAt(0) > 0x7f;
+    physicalPrintableKey(event) !== null;
+}
+
+function isNonLatinControlChord(event) {
+  if (!isTerminalControlChord(event)) return false;
+  return event.key === "Process" || event.keyCode === 229 ||
+    (Array.from(event.key).length === 1 && event.key.codePointAt(0) > 0x7f);
 }
 
 function terminalKeyForEvent(event, optionSendsAlt) {
@@ -1738,13 +1744,11 @@ window.addEventListener("keydown", (event) => {
     }
   }
 
-  // The IME owns this keystroke, so the window must not touch it — and
-  // `isComposing` alone does not say so. It is false on the keydown that
-  // *starts* a composition, which is the first jamo of every Korean syllable;
-  // letting that through reaches the `preventDefault` below and the IME never
-  // receives the key at all. WebKit reports a key the input method is
-  // handling as `Process`, and every engine still sets the legacy 229 for it.
-  if (event.isComposing || event.key === "Process" || event.keyCode === 229) return;
+  // The IME owns plain composing keystrokes, never terminal Ctrl chords
+  // (e.g. Ctrl+O / Ctrl+T / Ctrl+C arriving with keyCode 229 or `Process`
+  // under macOS WKWebView Korean IME).
+  const ctrlChord = isTerminalControlChord(event);
+  if (!ctrlChord && (event.isComposing || event.key === "Process" || event.keyCode === 229)) return;
   if (event.key === "Escape") {
     // 코치마크는 스크림이 없으므로 이 자리에 서야 한다: 아래 화면보다 앞이고,
     // 모달 스택보다 뒤다. 모달은 캡처 단계에서 이미 자기 취소 의미를 썼다.
@@ -2269,7 +2273,10 @@ keySink.addEventListener("keydown", (event) => {
   // The key that broke the last composition open is this one: whatever it
   // does next, the half letter it committed goes out ahead of it.
   escortHalfLetter();
-  if (event.isComposing || event.key === "Process" || event.keyCode === 229) {
+  if (
+    !isTerminalControlChord(event) &&
+    (event.isComposing || event.key === "Process" || event.keyCode === 229)
+  ) {
     traceIme(`key.ime ${event.key}`);
     // The bare Enter that commits: kept (see `commitEnter`). Modified ones
     // stay the IME's whole — Shift+Enter has its own encoding downstream and
