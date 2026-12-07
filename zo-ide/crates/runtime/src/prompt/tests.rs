@@ -1808,14 +1808,20 @@ fn skill_page_bullet(sections: &[String]) -> Option<&str> {
 /// every session keeps. The Response Style Contract's bullet that sends the
 /// model to `Skill` before it writes a page follows the skill tools as
 /// `# Skills and library documentation` does; the rest of the contract goes to
-/// every session.
+/// every session. `# Available skills` follows the skill tools too: its rule
+/// has the model call `Skill` before anything else, and until t-164655 a
+/// sub-agent without them (`code-reviewer`, `debugger`) was sent it.
 #[test]
 fn a_section_that_teaches_a_tool_is_sent_only_to_a_session_that_reaches_it() {
     let _guard = env_lock();
     ensure_valid_cwd();
     let root = temp_dir();
     fs::create_dir_all(&root).expect("root dir");
-    let context = ProjectContext::discover(&root, "2026-03-31").expect("context");
+    // Listed skills of the test's own, whatever this machine has installed.
+    let context = ProjectContext {
+        skills_index: skill_catalog(6, 6),
+        ..ProjectContext::discover(&root, "2026-03-31").expect("context")
+    };
     let build = |reach: PromptToolReach| {
         SystemPromptBuilder::new()
             .with_project_context(context.clone())
@@ -1823,12 +1829,14 @@ fn a_section_that_teaches_a_tool_is_sent_only_to_a_session_that_reaches_it() {
             .with_tool_reach(reach)
             .build()
     };
-    let teaching = [
-        ("# Clarifying questions", "AskUserQuestion"),
-        ("# Delegation and workflow routing", "Workflow"),
-        ("# Skills and library documentation", "skill_load"),
-        ("# Persistent memory", "MemoryWrite"),
+    // Each tool and the sections it brings.
+    let teaching: [(&str, &[&str]); 4] = [
+        ("AskUserQuestion", &["# Clarifying questions"]),
+        ("Workflow", &["# Delegation and workflow routing"]),
+        ("skill_load", &["# Skills and library documentation", super::SKILLS_INDEX_HEADING]),
+        ("MemoryWrite", &["# Persistent memory"]),
     ];
+    let taught: Vec<&str> = teaching.iter().flat_map(|(_, headings)| headings.iter().copied()).collect();
 
     let every = build(PromptToolReach::default());
     assert_eq!(build(PromptToolReach::from_fn(|_| true)), every, "reaching every tool is the default prompt");
@@ -1838,23 +1846,33 @@ fn a_section_that_teaches_a_tool_is_sent_only_to_a_session_that_reaches_it() {
     assert_eq!(carrying, 1, "the full prompt carries that bullet once");
     let untaught: Vec<String> = every
         .iter()
-        .filter(|section| !teaching.iter().any(|(heading, _)| section.lines().next() == Some(*heading)))
+        .filter(|section| !taught.iter().any(|heading| section.lines().next() == Some(*heading)))
         .map(|section| section.replacen(&format!("\n{page_bullet}"), "", 1))
         .collect();
-    assert_eq!(every.len(), untaught.len() + teaching.len(), "the full prompt carries all four");
+    assert_eq!(every.len(), untaught.len() + taught.len(), "the full prompt carries all five");
     assert_eq!(skill_page_bullet(&core), None, "a session that reaches no skill tool is not sent to Skill");
+    assert!(
+        !core.iter().any(|section| section.contains(super::SKILL_TRIGGER_RULE)),
+        "nor told to load a listed skill before anything else"
+    );
     assert_eq!(
         core, untaught,
-        "a session that reaches none of their tools loses the four sections and the Skill bullet, and nothing else"
+        "a session that reaches none of their tools loses the five sections and the Skill bullet, and nothing else"
     );
-    for (heading, tool) in teaching {
+    for (tool, headings) in teaching {
         let one = build(PromptToolReach::from_fn(|name| name == tool));
-        assert!(one.iter().any(|section| section.lines().next() == Some(heading)), "{tool} keeps {heading}");
-        assert_eq!(one.len(), core.len() + 1, "{tool} keeps {heading} alone");
+        for heading in headings {
+            assert!(one.iter().any(|section| section.lines().next() == Some(*heading)), "{tool} keeps {heading}");
+        }
+        assert_eq!(one.len(), core.len() + headings.len(), "{tool} keeps {headings:?} alone");
     }
     for tool in ["Skill", "skill_load", "skill_search"] {
         let one = build(PromptToolReach::from_fn(|name| name == tool));
         assert_eq!(skill_page_bullet(&one), Some(page_bullet), "{tool} keeps the Skill bullet");
+        assert!(
+            one.iter().any(|section| section.contains(super::SKILL_TRIGGER_RULE)),
+            "{tool} keeps the listed skills and their rule"
+        );
     }
 
     fs::remove_dir_all(root).expect("cleanup temp dir");
@@ -3136,6 +3154,28 @@ fn compact_skill_summaries_stay_in_budget_when_names_alone_overflow() {
     assert!(super::estimated_tokens(&section) <= super::SKILL_INDEX_BUDGET_TOKENS);
 }
 
+/// The tool road keeps every name and gives the descriptions the room the
+/// names leave, as Codex shares its skills budget, instead of 64 characters
+/// whatever the catalog. 2026-12-08 (t-164356): on the person's 18 skills the
+/// 64 characters used 519 of the 900 tokens and cut the words that say when
+/// to load `design` (`ui/shell.css`) and `andrej-karpathy-skill` ("surface
+/// assumptions"); those two were most of what the first response still missed.
+#[test]
+fn the_tool_road_gives_descriptions_the_room_the_names_leave() {
+    // Each description runs past 400 characters; `word10` starts after its 87th.
+    let skills = skill_catalog(18, 60);
+    let section = super::render_skills_tools(&skills);
+    assert!(!section.contains(super::SKILLS_INDEX_FOLD_MARK), "every name keeps its line:\n{section}");
+    assert!(super::estimated_tokens(&section) <= super::SKILL_INDEX_BUDGET_TOKENS);
+    for i in 0..18 {
+        let line = section
+            .lines()
+            .find(|line| line.contains(&format!("`skill-{i:02}`")))
+            .unwrap_or_default();
+        assert!(line.contains("word10 "), "skill {i} is cut where 64 characters cut it: {line}");
+    }
+}
+
 /// The tool road names two deferred tools, and a deferred tool whose input the
 /// model was never shown costs a lookup turn before its first use. The
 /// section therefore writes both calls out, and never sends the model to
@@ -3187,6 +3227,34 @@ fn a_rendered_prompt_carries_one_road_or_the_other_and_never_both() {
     // Both still carry the heading the prompt-input report bills by.
     for prompt in [&with_index, &with_tools] {
         assert!(prompt.contains(super::SKILLS_INDEX_HEADING));
+    }
+}
+
+/// Both roads have the model check the request against the listed skills
+/// before its first tool call or answer, and load one that matches before
+/// anything else. Measured 2026-12-08 on the installed 1.1.199 (t-164356),
+/// first response only: with the old words `DeepSeek` V4 Flash loaded the
+/// matching skill for 21 and 20 of 54 requests, most of the rest opening with
+/// `bash` to look around; with these words in the system prompt, 47 of 54,
+/// and none of 12 requests that match no skill loaded one.
+#[test]
+fn both_roads_have_a_matching_skill_loaded_before_any_other_step() {
+    for road in [super::SkillsIndexRoad::Index, super::SkillsIndexRoad::Tools] {
+        let prompt = SystemPromptBuilder::new()
+            .with_project_context(ProjectContext {
+                cwd: PathBuf::from("/tmp/p"),
+                skills_index: skill_catalog(6, 6),
+                skills_index_road: road,
+                ..ProjectContext::default()
+            })
+            .render();
+        for words in [
+            "Before your first tool call or answer in each turn, check the user's original request or explicitly delegated task against these skills.",
+            "If one matches it by meaning, in any language, call `Skill` with that name first; do not explore the workspace to decide.",
+            "If none matches, go ahead without one.",
+        ] {
+            assert!(prompt.contains(words), "{road:?} is missing {words:?}");
+        }
     }
 }
 
