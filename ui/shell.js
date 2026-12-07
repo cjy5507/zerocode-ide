@@ -23349,6 +23349,22 @@ function closeTour() {
   el("tour-ring").hidden = true;
 }
 
+/* 이 투어가 가리킬 화면이 실제로 맨 앞에 열려 있고 앵커가 보이는가. */
+function tourSurfaceReady(id) {
+  if (anySurfaceCovers()) return false;
+  const autoView = el("auto-view");
+  const spaceView = el("space-view");
+  if (id === "automations") {
+    if (!autoView || autoView.hidden) return false;
+    if (spaceView && !spaceView.hidden) return false;
+  } else {
+    if (autoView && !autoView.hidden) return false;
+    if (spaceView && !spaceView.hidden) return false;
+  }
+  const steps = TOURS[id];
+  return Boolean(steps && tourTargetOf(steps[0]) !== null);
+}
+
 /* 이 화면이 그 투어의 자리가 됐다 — 띄울까?
  *
  * 판정은 백엔드가 한다. 창은 자기가 아는 사실만 실어 보내고 그 답을 따른다;
@@ -23372,7 +23388,7 @@ function askForTour(id) {
         modalOpen: anySurfaceCovers(),
         activeTour: activeTour !== null,
         spentThisSession: tourSpent,
-        hasTarget: tourTargetOf(steps[0]) !== null,
+        hasTarget: tourSurfaceReady(id),
       },
     });
   } catch {
@@ -23390,8 +23406,7 @@ function askForTour(id) {
         (why === null || why === undefined)
         && activeTour === null
         && !tourSpent
-        && !anySurfaceCovers()
-        && tourTargetOf(steps[0]) !== null
+        && tourSurfaceReady(id)
       ) {
         startTour(id);
       }

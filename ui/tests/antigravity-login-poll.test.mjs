@@ -253,3 +253,57 @@ test("in-flight poll deduplicates concurrent ticks and late out-of-order respons
     "stale status response from prior generation must not overwrite cancelled state",
   );
 });
+
+test("late completeAntigravityLogin response after cancel is discarded and double start keeps a single timer", async () => {
+  const deferredStarts = [];
+  const deferredCompletes = [];
+  const { context, intervals } = makeContext({
+    docHidden: false,
+    settingsHidden: false,
+    customInvoke: (cmd) => {
+      if (cmd === "antigravity_login_start") {
+        return new Promise((resolve) => deferredStarts.push(resolve));
+      }
+      if (cmd === "antigravity_login_complete") {
+        return new Promise((resolve) => deferredCompletes.push(resolve));
+      }
+      if (cmd === "antigravity_login_cancel") {
+        return Promise.resolve({ phase: "cancelled" });
+      }
+      return Promise.resolve(null);
+    },
+  });
+
+  // Two overlapping startAntigravityLogin clicks -> only the newer start creates a timer.
+  const s1 = context.startAntigravityLogin();
+  const s2 = context.startAntigravityLogin();
+  assert.equal(deferredStarts.length, 2);
+
+  deferredStarts[1]({ phase: "waiting", flow_id: "flow-2" });
+  await s2;
+  deferredStarts[0]({ phase: "waiting", flow_id: "flow-1" });
+  await s1;
+  assert.equal(
+    intervals.filter((item) => item.active).length,
+    1,
+    "overlapping startAntigravityLogin must never leave two active timers",
+  );
+  assert.equal(context.antigravityLoginState.flow_id, "flow-2");
+
+  // Submit code, then cancel before complete returns -> late verifying response must be ignored.
+  context.el("antigravity-login-code").value = "code-123";
+  const completing = context.completeAntigravityLogin();
+  assert.equal(deferredCompletes.length, 1);
+
+  await context.cancelAntigravityLogin();
+  assert.equal(context.antigravityLoginState.phase, "cancelled");
+  assert.equal(intervals.filter((item) => item.active).length, 0);
+
+  deferredCompletes[0]({ phase: "verifying", flow_id: "flow-2" });
+  await completing;
+  assert.equal(
+    context.antigravityLoginState.phase,
+    "cancelled",
+    "late completeAntigravityLogin response after cancel must not revive login state",
+  );
+});

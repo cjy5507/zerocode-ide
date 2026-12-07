@@ -7241,14 +7241,21 @@ async function pollAntigravityLogin() {
 
 async function startAntigravityLogin() {
   stopAntigravityLoginPoll();
+  const seq = ++antigravityLoginSeq;
+  antigravityLoginPollInFlight = false;
   el("antigravity-login-code").value = "";
+  let state;
   try {
-    antigravityLoginState = await invoke("antigravity_login_start", undefined, { hand: handNow() });
+    state = await invoke("antigravity_login_start", undefined, { hand: handNow() });
   } catch (error) {
+    if (seq !== antigravityLoginSeq) return;
     showError(String(error));
     return;
   }
+  if (seq !== antigravityLoginSeq) return;
+  antigravityLoginState = state;
   paintAntigravityAccounts();
+  if (antigravityLoginPollTimer !== null) clearInterval(antigravityLoginPollTimer);
   antigravityLoginPollTimer = setInterval(() => maybePollAntigravityLogin(), 800);
 }
 
@@ -7256,28 +7263,42 @@ async function completeAntigravityLogin() {
   const flowId = antigravityLoginState?.flow_id;
   const pasted = el("antigravity-login-code").value.trim();
   if (!flowId || !pasted) return;
+  const seq = ++antigravityLoginSeq;
+  antigravityLoginPollInFlight = false;
+  let state;
   try {
-    antigravityLoginState = await invoke("antigravity_login_complete", { flowId, pasted }, { hand: handNow() });
-    antigravityLoginSeq += 1;
-    antigravityLoginPollInFlight = false;
-    const phase = antigravityLoginState?.phase ?? "idle";
-    if (!["starting", "waiting", "verifying"].includes(phase)) {
-      stopAntigravityLoginPoll();
-    }
+    state = await invoke("antigravity_login_complete", { flowId, pasted }, { hand: handNow() });
   } catch (error) {
+    if (seq !== antigravityLoginSeq) return;
     showError(String(error));
+    paintAntigravityAccounts();
+    return;
+  }
+  if (seq !== antigravityLoginSeq) return;
+  antigravityLoginState = state;
+  const phase = antigravityLoginState?.phase ?? "idle";
+  if (!["starting", "waiting", "verifying"].includes(phase)) {
+    stopAntigravityLoginPoll();
   }
   paintAntigravityAccounts();
 }
 
 async function cancelAntigravityLogin() {
   stopAntigravityLoginPoll();
+  const seq = ++antigravityLoginSeq;
+  antigravityLoginPollInFlight = false;
+  let state;
   try {
-    antigravityLoginState = await invoke("antigravity_login_cancel", undefined, { hand: handNow() });
+    state = await invoke("antigravity_login_cancel", undefined, { hand: handNow() });
   } catch (error) {
+    if (seq !== antigravityLoginSeq) return;
     showError(String(error));
     antigravityLoginState = null;
+    paintAntigravityAccounts();
+    return;
   }
+  if (seq !== antigravityLoginSeq) return;
+  antigravityLoginState = state;
   paintAntigravityAccounts();
 }
 
@@ -15054,12 +15075,14 @@ function setAutoOpen(on) {
     // The Flows a job can run, and the names the 예약 side says them by.
     void refreshFlows();
     recordNavVisit("automations");
-    void askForTour("automations");
   } else if (!autoView.hidden && !crossingPages && activeWorktreePath) {
     recordNavVisit(activeWorktreePath);
   }
   autoView.hidden = !on;
   autoClock.sync();
+  if (on) {
+    void askForTour("automations");
+  }
   if (!on) {
     closeAutoForm();
     autoAllRuns = [];

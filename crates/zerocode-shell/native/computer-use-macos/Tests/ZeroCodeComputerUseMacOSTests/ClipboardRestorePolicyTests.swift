@@ -16,7 +16,10 @@ final class ClipboardRestorePolicyTests: XCTestCase {
 
         var changeCount: Int = 10
         var items: [Item]
-        var failWrite: Bool = false
+        var failPrepare: Bool = false
+        var failWriteAfterClear: Bool = false
+        var onWriteFailExternalCopy: String? = nil
+        var clearCalls: Int = 0
         var restoreCalls: Int = 0
 
         init(items: [Item] = []) {
@@ -27,12 +30,28 @@ final class ClipboardRestorePolicyTests: XCTestCase {
             items
         }
 
-        func writeOwnedText(_ text: String, ownerType: String, ownerToken: String) -> Bool {
-            if failWrite {
+        func prepareOwnedItem(_ text: String, ownerType: String, ownerToken: String) -> Item? {
+            if failPrepare {
+                return nil
+            }
+            return Item(string: text, ownerType: ownerType, ownerToken: ownerToken)
+        }
+
+        func clearContents() -> Int {
+            clearCalls += 1
+            changeCount += 1
+            items = []
+            return changeCount
+        }
+
+        func writePreparedItem(_ item: Item) -> Bool {
+            if failWriteAfterClear {
+                if let copied = onWriteFailExternalCopy {
+                    simulateExternalCopy(copied)
+                }
                 return false
             }
-            changeCount += 1
-            items = [Item(string: text, ownerType: ownerType, ownerToken: ownerToken)]
+            items = [item]
             return true
         }
 
@@ -82,6 +101,7 @@ final class ClipboardRestorePolicyTests: XCTestCase {
         }
 
         XCTAssertTrue(bodyRan)
+        XCTAssertEqual(board.clearCalls, 1)
         XCTAssertEqual(board.restoreCalls, 1)
         XCTAssertEqual(board.items, prior)
     }
@@ -126,7 +146,6 @@ final class ClipboardRestorePolicyTests: XCTestCase {
             ownerToken: "tok-4",
             onWriteFailure: { TestError.writeFailed }
         ) {
-            // Mutate contents without advancing changeCount to prove owner token check holds.
             board.items = [FakeClipboardPasteboard.Item(string: "foreign", ownerType: nil, ownerToken: nil)]
         }
 
@@ -134,10 +153,10 @@ final class ClipboardRestorePolicyTests: XCTestCase {
         XCTAssertEqual(board.items.map(\.string), ["foreign"])
     }
 
-    func testWriteFailureThrowsWithoutRunningBodyOrRestoringClipboard() {
+    func testPrepareFailureThrowsBeforeClearContentsAndPreservesClipboard() {
         let prior = [FakeClipboardPasteboard.Item(string: "prior", ownerType: nil, ownerToken: nil)]
         let board = FakeClipboardPasteboard(items: prior)
-        board.failWrite = true
+        board.failPrepare = true
         var bodyRan = false
 
         XCTAssertThrowsError(
@@ -154,8 +173,50 @@ final class ClipboardRestorePolicyTests: XCTestCase {
         }
 
         XCTAssertFalse(bodyRan)
+        XCTAssertEqual(board.clearCalls, 0, "prepare failure must not call clearContents")
         XCTAssertEqual(board.restoreCalls, 0)
         XCTAssertEqual(board.items, prior)
+    }
+
+    func testWriteFailureAfterClearRestoresPreviousItemsWhenStillOwned() {
+        let prior = [FakeClipboardPasteboard.Item(string: "prior", ownerType: nil, ownerToken: nil)]
+        let board = FakeClipboardPasteboard(items: prior)
+        board.failWriteAfterClear = true
+        var bodyRan = false
+
+        XCTAssertThrowsError(
+            try ClipboardRestorePolicy.withTemporaryText(
+                "pasted",
+                pasteboard: board,
+                ownerToken: "tok-6",
+                onWriteFailure: { TestError.writeFailed }
+            ) {
+                bodyRan = true
+            }
+        ) { error in
+            XCTAssertEqual(error as? TestError, .writeFailed)
+        }
+
+        XCTAssertFalse(bodyRan)
+        XCTAssertEqual(board.clearCalls, 1)
+        XCTAssertEqual(board.restoreCalls, 1, "write failure after clear must attempt to restore prior items")
+        XCTAssertEqual(board.items, prior)
+
+        // If another app copied during the failed write, do NOT clobber its copy.
+        let contested = FakeClipboardPasteboard(items: prior)
+        contested.failWriteAfterClear = true
+        contested.onWriteFailExternalCopy = "other-app-copy"
+
+        XCTAssertThrowsError(
+            try ClipboardRestorePolicy.withTemporaryText(
+                "pasted",
+                pasteboard: contested,
+                ownerToken: "tok-7",
+                onWriteFailure: { TestError.writeFailed }
+            ) {}
+        )
+        XCTAssertEqual(contested.restoreCalls, 0)
+        XCTAssertEqual(contested.items.map(\.string), ["other-app-copy"])
     }
 
     func testBodyThrowRestoresOnlyWhenStillOwned() {
@@ -166,7 +227,7 @@ final class ClipboardRestorePolicyTests: XCTestCase {
             try ClipboardRestorePolicy.withTemporaryText(
                 "pasted",
                 pasteboard: ownedBoard,
-                ownerToken: "tok-6",
+                ownerToken: "tok-8",
                 onWriteFailure: { TestError.writeFailed }
             ) {
                 throw TestError.pasteFailed
@@ -180,7 +241,7 @@ final class ClipboardRestorePolicyTests: XCTestCase {
             try ClipboardRestorePolicy.withTemporaryText(
                 "pasted",
                 pasteboard: stolenBoard,
-                ownerToken: "tok-7",
+                ownerToken: "tok-9",
                 onWriteFailure: { TestError.writeFailed }
             ) {
                 stolenBoard.simulateExternalCopy("user-copy")
@@ -191,15 +252,23 @@ final class ClipboardRestorePolicyTests: XCTestCase {
         XCTAssertEqual(stolenBoard.items.map(\.string), ["user-copy"])
     }
 
-    func testPasteTextRoutesThroughClipboardRestorePolicyAndHandshakeExportsGrantedAtStart() throws {
+    func testPasteTextRoutesThroughClipboardRestorePolicyAndHandshakeExportsSettledGrantedAtStart() throws {
         let source = try helperSource()
         XCTAssertTrue(
             source.contains("ClipboardRestorePolicy.withTemporaryText("),
             "pasteText must delegate clipboard ownership and restore to ClipboardRestorePolicy.withTemporaryText"
         )
         XCTAssertTrue(
+            source.contains("item.setString(text, forType: .string)"),
+            "SystemClipboardPasteboard must check item.setString return values before clearing"
+        )
+        XCTAssertTrue(
             source.contains("\"grantedAtStart\": ["),
             "providerHandshake must report grantedAtStart permissions"
+        )
+        XCTAssertTrue(
+            source.contains("PermissionTrustSettling.settle("),
+            "providerHandshake must settle startup trust before reporting grantedAtStart"
         )
     }
 }

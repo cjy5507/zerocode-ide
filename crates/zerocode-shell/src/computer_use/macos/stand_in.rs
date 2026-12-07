@@ -1042,10 +1042,69 @@ mod tests {
         assert!(mem.settle(&granted, Some(Some(&granted_pairs))));
         assert_eq!(mem, RowsMemory::Known(granted_pairs.clone()));
 
-        // Known -> steady stays alive, change restarts.
+        // Known -> steady matching stays alive; even if probe rows match prior,
+        // a standing helper that started under different grants must restart.
         assert!(!mem.settle(&granted, Some(Some(&granted_pairs))));
+        assert!(
+            mem.settle(&granted, Some(Some(&denied_pairs))),
+            "Known state must still restart a standing helper whose grantedAtStart differs"
+        );
         assert!(mem.settle(&denied, Some(Some(&granted_pairs))));
         assert_eq!(mem, RowsMemory::Known(denied_pairs));
+    }
+
+    #[test]
+    fn shutdown_session_only_dismisses_the_inspected_session_generation() {
+        let _hand = crate::tests::computer_desktop_wait::ONE_HAND
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let first = StandIn::start(
+            TOKEN,
+            Shape {
+                granted_at_start: Some((true, false)),
+                ..Shape::matching()
+            },
+        );
+        let Connected(first_session) = first.connect_window(TOKEN).expect("first connected");
+        let first_session = Arc::new(first_session);
+        *crate::computer_use::held_client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&first_session));
+
+        let (first_token, _) =
+            crate::computer_use::standing_session_snapshot().expect("first snapshot");
+
+        // Replace standing session with a newer helper before shutdown_session runs.
+        let second = StandIn::start(
+            TOKEN,
+            Shape {
+                granted_at_start: Some((true, true)),
+                ..Shape::matching()
+            },
+        );
+        let Connected(second_session) = second.connect_window(TOKEN).expect("second connected");
+        let second_session = Arc::new(second_session);
+        *crate::computer_use::held_client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&second_session));
+
+        crate::computer_use::shutdown_session(first_token);
+        assert!(
+            crate::computer_use::session_stands(),
+            "stale session token must not shut down a newer replacement helper"
+        );
+        assert_eq!(
+            second.wait_heard("terminate", 1, Duration::from_millis(300)),
+            0
+        );
+
+        let (second_token, _) =
+            crate::computer_use::standing_session_snapshot().expect("second snapshot");
+        crate::computer_use::shutdown_session(second_token);
+        assert!(!crate::computer_use::session_stands());
+        assert_eq!(second.wait_heard("terminate", 1, Duration::from_secs(2)), 1);
+        drop(first_session);
+        drop(second_session);
     }
 
     #[test]

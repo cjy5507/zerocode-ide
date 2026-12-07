@@ -1321,7 +1321,9 @@ where
         let spent = self
             .spent_ms
             .saturating_add(u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX));
-        self.deadline_ms.saturating_sub(spent)
+        let local_left = self.deadline_ms.saturating_sub(spent);
+        crate::computer_use::remaining_request_ms()
+            .map_or(local_left, |scope_left| local_left.min(scope_left))
     }
 
     fn save(&mut self) -> Option<Saved> {

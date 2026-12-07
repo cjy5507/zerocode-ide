@@ -1768,8 +1768,8 @@ final class Provider {
             "providerVersion": providerVersion,
             "protocolVersion": providerProtocolVersion,
             "grantedAtStart": [
-                "accessibility": accessibilityTrusted(),
-                "screenshots": screenCaptureTrusted(),
+                "accessibility": PermissionTrustSettling.settle(timeoutMs: 300, intervalMs: 50, probe: accessibilityTrusted).settled,
+                "screenshots": PermissionTrustSettling.settle(timeoutMs: 300, intervalMs: 50, probe: screenCaptureTrusted).settled,
             ],
             "supports": [
                 "apps": [
@@ -6311,12 +6311,21 @@ private enum Input {
             private let pasteboard: NSPasteboard
             init(_ pasteboard: NSPasteboard) { self.pasteboard = pasteboard }
             var changeCount: Int { pasteboard.changeCount }
-            func writeOwnedText(_ text: String, ownerType: String, ownerToken: String) -> Bool {
-                let item = NSPasteboardItem()
-                item.setString(text, forType: .string)
-                item.setString(ownerToken, forType: NSPasteboard.PasteboardType(ownerType))
+            func clearContents() -> Int {
                 pasteboard.clearContents()
-                return pasteboard.writeObjects([item])
+                return pasteboard.changeCount
+            }
+            func prepareOwnedItem(_ text: String, ownerType: String, ownerToken: String) -> NSPasteboardItem? {
+                let item = NSPasteboardItem()
+                guard item.setString(text, forType: .string),
+                      item.setString(ownerToken, forType: NSPasteboard.PasteboardType(ownerType))
+                else {
+                    return nil
+                }
+                return item
+            }
+            func writePreparedItem(_ item: NSPasteboardItem) -> Bool {
+                pasteboard.writeObjects([item])
             }
             func currentOwnerToken(forType ownerType: String) -> String? {
                 pasteboard.string(forType: NSPasteboard.PasteboardType(ownerType))

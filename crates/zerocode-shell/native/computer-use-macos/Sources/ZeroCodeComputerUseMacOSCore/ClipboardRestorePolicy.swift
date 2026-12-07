@@ -2,27 +2,29 @@ import Foundation
 
 /// Minimal pasteboard interface exercised by [`ClipboardRestorePolicy.withTemporaryText`].
 ///
-/// Keeping pasteboard ownership and restore rules behind a protocol lets unit tests drive
-/// atomic write failures, concurrent user copies, and error unwinding without touching the
-/// machine's live `NSPasteboard.general`.
+/// Keeping item preparation, clearing, writing, ownership checks, and restoration behind a
+/// protocol lets unit tests inject failures at each step without touching `NSPasteboard.general`.
 public protocol ClipboardPasteboard: AnyObject {
     associatedtype SnapshotItem
+    associatedtype PreparedItem
     var changeCount: Int { get }
     func snapshotItems() -> [SnapshotItem]
-    func writeOwnedText(_ text: String, ownerType: String, ownerToken: String) -> Bool
+    func prepareOwnedItem(_ text: String, ownerType: String, ownerToken: String) -> PreparedItem?
+    func clearContents() -> Int
+    func writePreparedItem(_ item: PreparedItem) -> Bool
     func currentOwnerToken(forType ownerType: String) -> String?
     func restoreItems(_ items: [SnapshotItem])
 }
 
 /// Ownership check for restoring `NSPasteboard.general` after a synthetic ⌘V paste.
 ///
-/// While waiting for the target app to consume the asynchronous paste shortcut, the
-/// person or another app may copy new content and advance `changeCount`. Restoring
-/// unconditionally would overwrite or clear the user's new clipboard. Writing a private
-/// per-paste owner marker in the same atomic item guards against changeCount collisions
-/// as well.
+/// Preparing the pasteboard item before calling `clearContents()` ensures preparation
+/// failures never wipe the user's clipboard. If `writeObjects` fails after `clearContents()`,
+/// the previous snapshot is immediately restored when `changeCount` still matches the clear.
+/// After a successful write, restoration runs only if both `changeCount` and the per-paste
+/// private owner marker still match.
 public enum ClipboardRestorePolicy {
-    public static let ownerPasteboardType = "app.zerocode.computer-use.paste-owner"
+    public static let ownerPasteboardType = "dev.zerocode.computer-use.paste-owner"
 
     public static func shouldRestore(
         writtenChangeCount: Int,
@@ -47,11 +49,18 @@ public enum ClipboardRestorePolicy {
         body: () throws -> Void
     ) throws {
         let previousItems = pasteboard.snapshotItems()
-        guard pasteboard.writeOwnedText(
+        guard let prepared = pasteboard.prepareOwnedItem(
             text,
             ownerType: ownerPasteboardType,
             ownerToken: ownerToken
         ) else {
+            throw onWriteFailure()
+        }
+        let clearedChangeCount = pasteboard.clearContents()
+        guard pasteboard.writePreparedItem(prepared) else {
+            if pasteboard.changeCount == clearedChangeCount && !previousItems.isEmpty {
+                pasteboard.restoreItems(previousItems)
+            }
             throw onWriteFailure()
         }
         let writtenChangeCount = pasteboard.changeCount

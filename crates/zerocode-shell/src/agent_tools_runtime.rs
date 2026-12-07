@@ -3562,14 +3562,51 @@ pub(super) async fn computer_loop(
             // the step after which it never acts in them again, asked with the names.
             let mut last_steps = std::collections::HashMap::new();
             let _sequence = if let Some(command) = parsed.as_ref() {
+                if reply.is_closed() {
+                    return;
+                }
+                if computer_request_expired(deadline_ms, received_at) {
+                    let answer = refused_at_the_door(command)
+                        .unwrap_or_else(|| expired_computer_answer(json, deadline_ms));
+                    leave_step(
+                        &steering,
+                        &local_data_root,
+                        evidence.as_deref(),
+                        &argv,
+                        &argv,
+                        &answer,
+                        None,
+                    );
+                    let _ = reply.send(answer);
+                    return;
+                }
                 let names = if computer_use::sequence::takes_a_turn(command.method) {
                     let (asked, root) = (command.clone(), local_data_root.clone());
+                    let places_budget = std::time::Duration::from_millis(remaining_deadline_ms(
+                        deadline_ms,
+                        received_at,
+                    ));
                     let places = tokio::select! {
                         biased;
                         () = reply.closed() => return,
                         resolved = tauri::async_runtime::spawn_blocking(move || {
                             computer_use::sequence::places_of(&asked, &root)
                         }) => resolved.unwrap_or_default(),
+                        () = tokio::time::sleep(places_budget) => {
+                            let answer = refused_at_the_door(command)
+                                .unwrap_or_else(|| expired_computer_answer(json, deadline_ms));
+                            leave_step(
+                                &steering,
+                                &local_data_root,
+                                evidence.as_deref(),
+                                &argv,
+                                &argv,
+                                &answer,
+                                None,
+                            );
+                            let _ = reply.send(answer);
+                            return;
+                        }
                     };
                     last_steps = places.last_steps;
                     places.names
@@ -4574,13 +4611,17 @@ fn run_parallel(
 
     let actor = run_evidence::actor();
     let policy = computer_use::input_policy::capture();
+    let request_scope = computer_use::capture_request_scope();
     // The bridge waits `deadline_ms` for the whole request, so a group that
     // waited for a place has what is left of that time, not a deadline of its
     // own: counted from its own start it would run past the bridge, and the
     // answer of every group would be lost with it (t-109578).
     let began = std::time::Instant::now();
     let left_ms = || {
-        deadline_ms.saturating_sub(u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX))
+        let elapsed = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let local_left = deadline_ms.saturating_sub(elapsed);
+        computer_use::remaining_request_ms()
+            .map_or(local_left, |scope_left| local_left.min(scope_left))
     };
     let answers: Vec<zerocode_hookd::TeamAnswer> = at_most_at_once(
         &parallel_steps(command),
@@ -4589,6 +4630,9 @@ fn run_parallel(
             (
                 actor.clone().map(run_evidence::acting_for),
                 computer_use::input_policy::enter_captured(policy),
+                request_scope
+                    .as_ref()
+                    .map(computer_use::enter_captured_request_scope),
             )
         },
         |steps| {
@@ -5261,7 +5305,16 @@ pub(super) fn run_goal(
         rescue: rescue.is_some(),
         act_line: crate::systemone::act_line(judge.wire(), seat),
     };
-    let mut world = desk::GoalWorld::new(&mut road, aim, page, word("until"), deadline_ms, 0)
+    let live_deadline_ms =
+        computer_use::remaining_request_ms().map_or(deadline_ms, |left| deadline_ms.min(left));
+    if live_deadline_ms == 0 || computer_use::caller_disconnected() {
+        return computer_cli_error(
+            command.json,
+            zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT,
+            "request deadline elapsed or caller disconnected before walk began; nothing was sent",
+        );
+    }
+    let mut world = desk::GoalWorld::new(&mut road, aim, page, word("until"), live_deadline_ms, 0)
         .background(command.params.get("background") == Some(&serde_json::Value::Bool(true)))
         .may_borrow_desktop(
             command.params.get("mayBorrowDesktop") == Some(&serde_json::Value::Bool(true)),
@@ -5269,15 +5322,6 @@ pub(super) fn run_goal(
         .with_snapshots(snapshots)
         .previewing(options.overlap)
         .writing(Box::new(writer));
-    if deadline_ms == 0 || computer_use::caller_disconnected() {
-        return said(serde_json::json!({
-            "goal": goal,
-            (words::MODE): mode.key(),
-            (words::PRESSED): 0,
-            (words::REACHED): false,
-            (words::ROWS): [],
-        }));
-    }
     // Whether the caller's own condition already held before the walk's
     // first look (t-10311): a walk that ends on it shows an effect of its own
     // only when it did not, or when a check between its presses read it
@@ -7971,44 +8015,54 @@ pub(super) fn answer_computer_command_with(
             .get("ms")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
-        let (mut waited, mut capped) = zerocode_core::computer_use::desktop_wait_ms(asked);
-        if let Some(left) = computer_use::remaining_request_ms()
+        let (waited, capped) = zerocode_core::computer_use::desktop_wait_ms(asked);
+        if computer_use::caller_disconnected() || computer_use::request_expired() {
+            Err(computer_use::ComputerUseError::new(
+                zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT,
+                "request deadline elapsed or caller disconnected before wait began",
+            ))
+        } else if let Some(left) = computer_use::remaining_request_ms()
             && waited > left
         {
-            waited = left;
-            capped = true;
+            Err(computer_use::ComputerUseError::new(
+                zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT,
+                format!(
+                    "requested wait ({waited} ms) exceeds remaining request deadline ({left} ms)"
+                ),
+            ))
+        } else {
+            let settles = command
+                .params
+                .get(zerocode_core::computer_use::WAIT_SETTLE_FLAG)
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            let wait_began = std::time::Instant::now();
+            let waited_out = match settles
+                .then(|| {
+                    computer_use::eye::wait_settled_desktop(
+                        waited,
+                        &mut |method, params| waiting.call(method, params),
+                        &mut |pause| waiting.pause(pause),
+                    )
+                })
+                .flatten()
+            {
+                Some(settled) => serde_json::json!({
+                    "waitedMs": settled["waitedMs"],
+                    "askedMs": waited,
+                    "capped": capped,
+                    "settled": settled["settled"],
+                }),
+                None => {
+                    let spent = u64::try_from(wait_began.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let remaining = waited.saturating_sub(spent);
+                    waiting.pause(std::time::Duration::from_millis(remaining));
+                    serde_json::json!({ "waitedMs": waited, "capped": capped })
+                }
+            };
+            // A stop or caller disconnect / deadline expiry that ended the pause is the wait's answer (t-66760).
+            waiting.stopped().map(|()| waited_out)
         }
-        if computer_use::caller_disconnected() {
-            waited = 0;
-        }
-        let settles = command
-            .params
-            .get(zerocode_core::computer_use::WAIT_SETTLE_FLAG)
-            .and_then(serde_json::Value::as_bool)
-            == Some(true);
-        let waited_out = match settles
-            .then(|| {
-                computer_use::eye::wait_settled_desktop(
-                    waited,
-                    &mut |method, params| waiting.call(method, params),
-                    &mut |pause| waiting.pause(pause),
-                )
-            })
-            .flatten()
-        {
-            Some(settled) => serde_json::json!({
-                "waitedMs": settled["waitedMs"],
-                "askedMs": waited,
-                "capped": capped,
-                "settled": settled["settled"],
-            }),
-            None => {
-                waiting.pause(std::time::Duration::from_millis(waited));
-                serde_json::json!({ "waitedMs": waited, "capped": capped })
-            }
-        };
-        // A stop that ended the pause is the wait's answer (t-66760).
-        waiting.stopped().map(|()| waited_out)
     } else if command.method == ComputerMethod::Click
         && command
             .params
@@ -8405,6 +8459,12 @@ pub(super) fn call_with_confirmation_asker(
             zerocode_core::computer_use::keyboard_guard();
     }
     computer_use::input_policy::ensure_current()?;
+    if computer_use::caller_disconnected() || computer_use::request_expired() {
+        return Err(computer_use::ComputerUseError::new(
+            error_code::ACTION_TIMEOUT,
+            "request deadline elapsed or caller disconnected before sending input; nothing was sent",
+        ));
+    }
     match call(method, params.clone()) {
         Err(error)
             if error.code == error_code::CONFIRMATION_REQUIRED && asking == Asking::Person =>
@@ -8414,6 +8474,12 @@ pub(super) fn call_with_confirmation_asker(
             };
             match ask(kind, &label, verb.verb_name()) {
                 Decision::Allowed => {
+                    if computer_use::caller_disconnected() || computer_use::request_expired() {
+                        return Err(computer_use::ComputerUseError::new(
+                            error_code::ACTION_TIMEOUT,
+                            "request deadline elapsed or caller disconnected after approval; nothing was sent",
+                        ));
+                    }
                     params["confirmed"] = serde_json::Value::Bool(true);
                     params["confirmedTarget"] = serde_json::Value::String(label);
                     #[cfg(target_os = "macos")]
@@ -9346,6 +9412,12 @@ impl<'a> Waiting<'a> {
     /// the wait was asked — the helper asked first when its turn has come.
     pub(super) fn stopped(&self) -> Result<(), computer_use::ComputerUseError> {
         computer_use::input_policy::ensure_current()?;
+        if computer_use::caller_disconnected() || computer_use::request_expired() {
+            return Err(computer_use::ComputerUseError::new(
+                zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT,
+                "request deadline elapsed or caller disconnected during wait",
+            ));
+        }
         let pace = std::time::Duration::from_millis(
             zerocode_core::computer_use::COMPUTER_WAIT_FOR_POLL_MS,
         );
@@ -11454,6 +11526,60 @@ mod tests {
 
         alive.store(false, std::sync::atomic::Ordering::Release);
         assert!(super::computer_use::caller_disconnected());
+    }
+
+    #[test]
+    fn confirm_wait_exits_promptly_when_caller_disconnects_and_late_approval_sends_no_input() {
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let check_alive = std::sync::Arc::clone(&alive);
+        let _scope = super::computer_use::enter_request_scope(
+            std::time::Instant::now(),
+            30_000,
+            move || check_alive.load(std::sync::atomic::Ordering::Acquire),
+        );
+        let (_tx, rx) = std::sync::mpsc::channel::<super::computer_use::confirm::Reply>();
+        let dropper = std::sync::Arc::clone(&alive);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            dropper.store(false, std::sync::atomic::Ordering::Release);
+        });
+        let started = std::time::Instant::now();
+        let handed =
+            super::computer_use::confirm::wait_handed(&rx, std::time::Duration::from_secs(120));
+        handle.join().expect("dropper thread");
+        assert_eq!(
+            handed.decision,
+            super::computer_use::confirm::Decision::TimedOut,
+            "confirm wait must abort when caller disconnects"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "confirm wait must wake promptly instead of waiting 120s"
+        );
+
+        // Even if an asker returns Allowed right as the caller disconnected,
+        // call_with_the_persons_last_step must refuse before sending input.
+        let cmd = zerocode_core::computer_use::ComputerCommand {
+            method: zerocode_core::computer_use::ComputerMethod::Click,
+            params: serde_json::json!({"x": 10, "y": 10, "confirming": "destructive", "label": "Delete"}),
+            json: true,
+        };
+        let mut calls = 0usize;
+        let err = super::call_with_confirmation_asker(
+            &cmd,
+            super::computer_use::confirm::Asking::Person,
+            &mut |_, _| {
+                calls += 1;
+                Ok(serde_json::json!({}))
+            },
+            &mut |_, _, _| super::computer_use::confirm::Decision::Allowed,
+        )
+        .expect_err("disconnected caller must block input even after Allowed");
+        assert_eq!(calls, 0, "must not invoke helper after caller disconnected");
+        assert_eq!(
+            err.code,
+            zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT
+        );
     }
 }
 

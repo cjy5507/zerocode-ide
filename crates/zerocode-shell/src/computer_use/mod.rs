@@ -407,37 +407,66 @@ pub fn session_stands() -> bool {
         .is_some()
 }
 
-/// The permission states the standing helper reported at its startup handshake,
-/// or `None` if no session stands (outer `None`) or the standing helper did not
-/// report startup grants (`Some(None)`).
+/// Opaque handle to a specific standing session instance so a permission
+/// settlement only shuts down the exact session generation it inspected.
 #[cfg(target_os = "macos")]
-pub(super) fn standing_session_grants() -> Option<
-    Option<
-        Vec<(
-            zerocode_core::computer_use::ComputerPermissionId,
-            zerocode_core::computer_use::ComputerPermissionStatus,
-        )>,
-    >,
-> {
+pub(super) struct StandingSessionToken(Arc<platform::Session>);
+
+#[cfg(target_os = "macos")]
+pub(super) type GrantedAtStart = Vec<(
+    zerocode_core::computer_use::ComputerPermissionId,
+    zerocode_core::computer_use::ComputerPermissionStatus,
+)>;
+
+/// Snapshot the standing helper instance and the grants it reported at startup
+/// handshake, or `None` if no session stands.
+#[cfg(target_os = "macos")]
+pub(super) fn standing_session_snapshot() -> Option<(StandingSessionToken, Option<GrantedAtStart>)>
+{
     held_client()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
-        .map(|session| session.granted_at_start().map(ToOwned::to_owned))
+        .map(|session| {
+            (
+                StandingSessionToken(Arc::clone(session)),
+                session.granted_at_start().map(ToOwned::to_owned),
+            )
+        })
 }
 
-struct RequestScope {
-    received_at: std::time::Instant,
-    deadline_ms: u64,
+/// Shut down the standing session only if it is still the exact instance
+/// captured by `token`, avoiding killing a newer replacement helper.
+#[cfg(target_os = "macos")]
+pub(super) fn shutdown_session(token: StandingSessionToken) {
+    if let Some(client) = CLIENT.get() {
+        let mut held = client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &token.0))
+            && let Some(session) = held.take()
+        {
+            drop(held);
+            session.dismiss();
+            drop(session);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct CapturedRequestScope {
+    deadline_at: std::time::Instant,
     caller_alive: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 thread_local! {
-    static REQUEST_SCOPE: std::cell::RefCell<Option<RequestScope>> =
+    static REQUEST_SCOPE: std::cell::RefCell<Option<CapturedRequestScope>> =
         const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) struct RequestScopeGuard(Option<RequestScope>);
+pub(crate) struct RequestScopeGuard(Option<CapturedRequestScope>);
 
 impl Drop for RequestScopeGuard {
     fn drop(&mut self) {
@@ -450,12 +479,24 @@ pub(crate) fn enter_request_scope(
     deadline_ms: u64,
     caller_alive: impl Fn() -> bool + Send + Sync + 'static,
 ) -> RequestScopeGuard {
-    let next = RequestScope {
-        received_at,
-        deadline_ms,
+    let deadline_at = received_at
+        .checked_add(std::time::Duration::from_millis(deadline_ms))
+        .unwrap_or(received_at);
+    let next = CapturedRequestScope {
+        deadline_at,
         caller_alive: Arc::new(caller_alive),
     };
     let prev = REQUEST_SCOPE.with(|slot| slot.borrow_mut().replace(next));
+    RequestScopeGuard(prev)
+}
+
+#[must_use]
+pub(crate) fn capture_request_scope() -> Option<CapturedRequestScope> {
+    REQUEST_SCOPE.with(|slot| slot.borrow().clone())
+}
+
+pub(crate) fn enter_captured_request_scope(scope: &CapturedRequestScope) -> RequestScopeGuard {
+    let prev = REQUEST_SCOPE.with(|slot| slot.borrow_mut().replace(scope.clone()));
     RequestScopeGuard(prev)
 }
 
@@ -469,14 +510,24 @@ pub(crate) fn caller_disconnected() -> bool {
 }
 
 #[must_use]
-pub(crate) fn remaining_request_ms() -> Option<u64> {
+pub(crate) fn remaining_request_duration() -> Option<std::time::Duration> {
     REQUEST_SCOPE.with(|slot| {
         slot.borrow().as_ref().map(|scope| {
-            let elapsed_ms =
-                u64::try_from(scope.received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-            scope.deadline_ms.saturating_sub(elapsed_ms)
+            scope
+                .deadline_at
+                .saturating_duration_since(std::time::Instant::now())
         })
     })
+}
+
+#[must_use]
+pub(crate) fn remaining_request_ms() -> Option<u64> {
+    remaining_request_duration().map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[must_use]
+pub(crate) fn request_expired() -> bool {
+    remaining_request_duration().is_some_and(|d| d.is_zero())
 }
 
 /// Whether a provider session stands, never waiting behind a request in

@@ -11,9 +11,10 @@ function extractFn(src, name) {
   return match[0];
 }
 
-const fns = ["watchTour", "startTour", "closeTour", "askForTour"].map((name) =>
+const fns = ["watchTour", "startTour", "closeTour", "tourSurfaceReady", "askForTour"].map((name) =>
   extractFn(shellSrc, name),
 );
+const settingsSrc = readFileSync(new URL("../shell-settings.js", import.meta.url), "utf8");
 const stateDecls = shellSrc.match(
   /^let activeTour = null;.*?^let pendingTourId = null;/ms,
 )?.[0];
@@ -64,6 +65,7 @@ function makeContext({ visibleTargets = new Set(["board-columns", "tasks-list"])
     TOURS: {
       board: [{ target: "board-columns", place: "bottom" }],
       tasks: [{ target: "tasks-list", place: "bottom" }],
+      automations: [{ target: "automations-create", place: "bottom" }],
     },
     el,
     anySurfaceCovers: () => modal,
@@ -205,4 +207,46 @@ test("askForTour skips opening if a modal opened while IPC was in flight", async
   await p1;
 
   assert.deepEqual(startedIds, [], "tour must not open over a modal that appeared during IPC");
+});
+
+test("opening automations overlay blocks stale tasks tour behind it and dispatches queued automations tour", async () => {
+  const visibleTargets = new Set(["tasks-list", "automations-create"]);
+  const { context, pendingDecisions, startedIds } = makeContext({ visibleTargets });
+  // Underlying tasks anchor remains measurable even while auto-view covers it.
+  context.el("auto-view").hidden = true;
+  context.el("space-view").hidden = true;
+
+  const pTasks = context.askForTour("tasks");
+  assert.equal(pendingDecisions.length, 1);
+  assert.equal(pendingDecisions[0].payload.ask.id, "tasks");
+
+  // User opens Automations overlay before tasks decision returns.
+  context.el("auto-view").hidden = false;
+  const pAuto = context.askForTour("automations");
+
+  pendingDecisions[0].resolve(null);
+  await Promise.all([pTasks, pAuto]);
+  await Promise.resolve();
+
+  assert.deepEqual(
+    startedIds,
+    [],
+    "stale tasks decision must not consume session tour while auto-view covers it",
+  );
+  assert.equal(pendingDecisions.length, 2, "queued automations tour must dispatch next");
+  assert.equal(pendingDecisions[1].payload.ask.id, "automations");
+  assert.equal(pendingDecisions[1].payload.ask.hasTarget, true);
+
+  pendingDecisions[1].resolve(null);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(startedIds, ["automations"]);
+});
+
+test("setAutoOpen reveals autoView before calling askForTour('automations')", () => {
+  const fn = settingsSrc.match(/^function setAutoOpen\(on\) \{.*?^\}/ms)?.[0];
+  assert.ok(fn, "setAutoOpen must exist in ui/shell-settings.js");
+  const revealIdx = fn.indexOf("autoView.hidden = !on;");
+  const askIdx = fn.indexOf('askForTour("automations")');
+  assert.ok(revealIdx >= 0 && askIdx > revealIdx, "autoView.hidden = !on must run before askForTour('automations')");
 });

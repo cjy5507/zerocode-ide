@@ -971,7 +971,12 @@ impl RowsMemory {
                 Some(None) => true,
             },
             Self::ResetPending => true,
-            Self::Known(prior) => prior != now_pairs,
+            Self::Known(prior) => {
+                prior != now_pairs
+                    || standing_grants
+                        .flatten()
+                        .is_some_and(|at_start| at_start != now_pairs.as_slice())
+            }
         }
     }
 }
@@ -1007,14 +1012,14 @@ fn parse_handshake_granted_at_start(
 /// and ending a session sends its helper away with every act it carries
 /// (t-109675).
 fn settle_session_for(rows: &[ComputerPermissionState]) {
-    let standing_grants = super::standing_session_grants();
-    let standing_ref = standing_grants.as_ref().map(|inner| inner.as_deref());
+    let standing = super::standing_session_snapshot();
+    let standing_ref = standing.as_ref().map(|(_, grants)| grants.as_deref());
     let moved = ROWS_READ
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .settle(rows, standing_ref);
-    if moved {
-        super::shutdown();
+    if moved && let Some((token, _)) = standing {
+        super::shutdown_session(token);
     }
 }
 
