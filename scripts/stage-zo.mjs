@@ -15,7 +15,7 @@
 // The staged binary must say the workspace version (§2.1: one version, three
 // followers): a zo that says another version is refused, not shipped.
 //
-// Under a Developer ID (release-package exports APPLE_SIGNING_IDENTITY) the
+// Under a Developer ID (APPLE_SIGNING_IDENTITY in the environment) the
 // staged zo is signed here, before tauri seals the app around it, and must
 // still start. tauri signs only the code it places itself — a
 // bundle.resources file is copied as data (the bundler of tauri-cli 2.11.4:

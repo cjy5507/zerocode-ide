@@ -4,7 +4,7 @@ import test from "node:test";
 import { parse } from "yaml";
 import { laneMaxSoloJudged, requirePackageVerification, requireSoloJudgedWithinBound } from "./package-verification.mjs";
 
-test("both package paths wait for every workspace they bundle", async () => {
+test("the package job waits for every workspace it bundles", async () => {
   const { jobs } = parse(await readFile(new URL("../.github/workflows/verify.yml", import.meta.url), "utf8"));
   const predecessors = (name, seen = new Set()) => {
     for (const parent of [jobs[name].needs ?? []].flat()) {
@@ -14,14 +14,22 @@ test("both package paths wait for every workspace they bundle", async () => {
     }
     return seen;
   };
-  for (const name of ["package-smoke", "release-package"]) {
-    const waited = predecessors(name);
-    assert(waited.has("verify"), `${name} must wait for the root workspace`);
-    assert(waited.has("zo-ide-verify"), `${name} must wait for the bundled zo workspace`);
-    assert(waited.has("changes"), `${name} must know whether zo verification was deliberately skipped`);
-    assert(waited.has("quality-baseline"), `${name} must wait for independently judged workflow completion`);
-  }
+  const waited = predecessors("package-smoke");
+  assert(waited.has("verify"), "package-smoke must wait for the root workspace");
+  assert(waited.has("zo-ide-verify"), "package-smoke must wait for the bundled zo workspace");
+  assert(waited.has("changes"), "package-smoke must know whether zo verification was deliberately skipped");
+  assert(waited.has("quality-baseline"), "package-smoke must wait for independently judged workflow completion");
   assert.equal(jobs["quality-baseline"]["continue-on-error"] ?? false, false);
+});
+
+// A release tag names a commit main's push already ran, and the release lane signs and publishes the release:
+// in 2026-11-12..12-06 every one of 54 tag runs re-ran such a commit, all 54 red, a third of the runner time.
+test("the workflow runs on main pushes and pull requests only", async () => {
+  const workflow = parse(await readFile(new URL("../.github/workflows/verify.yml", import.meta.url), "utf8"));
+  assert.deepEqual(workflow.on, { push: { branches: ["main"] }, pull_request: null });
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    assert.doesNotMatch(String(job.if ?? ""), /refs\/tags/, `${name} has no tag to wait for`);
+  }
 });
 
 const passed = { root: "success", changes: "success", zo: "success", quality: "success", required: "true", event: "push" };
