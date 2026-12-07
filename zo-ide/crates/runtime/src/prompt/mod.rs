@@ -1838,7 +1838,7 @@ pub const SKILLS_INDEX_HEADING: &str = "# Available skills";
 /// When a listed skill is loaded, on both roads. Said as a step before the
 /// first tool call because a model otherwise may open with `bash` to look
 /// around and do the work without the skill (2026-12-08, t-164356, first
-/// response only: DeepSeek V4 Flash loaded the matching skill for 21 of 54
+/// response only: `DeepSeek` V4 Flash loaded the matching skill for 21 of 54
 /// requests under the tool road's old "If one fits, call `Skill` with its
 /// name before starting", 47 of 54 with these words added to the system
 /// prompt).

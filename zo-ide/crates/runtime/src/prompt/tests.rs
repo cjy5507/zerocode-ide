@@ -3215,7 +3215,7 @@ fn a_rendered_prompt_carries_one_road_or_the_other_and_never_both() {
 /// Both roads have the model check the request against the listed skills
 /// before its first tool call or answer, and load one that matches before
 /// anything else. Measured 2026-12-08 on the installed 1.1.199 (t-164356),
-/// first response only: with the old words DeepSeek V4 Flash loaded the
+/// first response only: with the old words `DeepSeek` V4 Flash loaded the
 /// matching skill for 21 and 20 of 54 requests, most of the rest opening with
 /// `bash` to look around; with these words in the system prompt, 47 of 54,
 /// and none of 12 requests that match no skill loaded one.
