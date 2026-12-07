@@ -6,10 +6,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use zerocode_core::bots::{
-    ChannelMessage, ChannelMessageKind, ChannelRing, HOT_RING_CAP, MAX_ACTIVE_ROUTINES,
-    MIN_INTERVAL_MS, MemoryDocument, RelayDecision, RelayGuardState, ResourceKey,
-    ResourceLockTable, RoleDocument, RoutineScheduler, RoutineSpec, TurnContextCursor, TurnHand,
-    compile_turn_context,
+    MAX_ACTIVE_ROUTINES, MIN_INTERVAL_MS, MemoryDocument, RelayDecision, RelayGuardState,
+    ResourceKey, ResourceLockTable, RoleDocument, RoutineScheduler, RoutineSpec, TurnContextCursor,
+    TurnHand, compile_turn_context,
 };
 
 #[cfg(unix)]
@@ -94,44 +93,6 @@ fn bench_compile_turn_context() {
     );
 }
 
-fn bench_channel_ring_memory() {
-    let mut ring = ChannelRing::default();
-    let baseline = resident_kib();
-    println!(
-        "[bench 2] ChannelRing baseline RSS={}",
-        format_rss(baseline)
-    );
-
-    let mut seq = 0_u64;
-    for batch in 1..=4_u64 {
-        let target = batch * 50_000;
-        while seq < target {
-            ring.push(ChannelMessage {
-                seq,
-                channel_id: "ch-bench".to_string(),
-                sender_id: "bot-01".to_string(),
-                kind: ChannelMessageKind::Bot,
-                text: format!("Streaming update payload sequence {seq} with steady allocation."),
-                reply_to_seq: None,
-                created_at_ms: 1_700_000_000_000 + i64::try_from(seq).expect("seq fits i64"),
-            });
-            seq += 1;
-        }
-        assert_eq!(ring.len(), HOT_RING_CAP);
-        println!(
-            "  step={batch} fed={target} len={} dropped={} RSS={}",
-            ring.len(),
-            ring.dropped_count(),
-            format_rss(resident_kib())
-        );
-    }
-    assert_eq!(ring.len(), HOT_RING_CAP);
-    assert_eq!(
-        ring.dropped_count(),
-        200_000 - u64::try_from(HOT_RING_CAP).expect("cap fits u64")
-    );
-}
-
 fn bench_relay_and_locks() {
     let mut guard = RelayGuardState::default();
     let mut locks = ResourceLockTable::default();
@@ -207,7 +168,6 @@ fn bench_routine_sweep() {
 
 fn main() {
     bench_compile_turn_context();
-    bench_channel_ring_memory();
     bench_relay_and_locks();
     bench_routine_sweep();
 }

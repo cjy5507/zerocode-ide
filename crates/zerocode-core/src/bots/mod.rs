@@ -19,8 +19,7 @@ pub use memory::{
 };
 pub use model::{
     BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotWireKind,
-    ChannelMessage, ChannelMessageKind, ChannelRing, HOT_RING_CAP, MAX_BOT_ID_LEN,
-    MAX_BOT_NAME_LEN, MAX_BOTS,
+    ChannelMessage, ChannelMessageKind, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN, MAX_BOTS,
 };
 pub use relay::{
     DEFAULT_RESOURCE_LEASE_MS, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS, MAX_RESOURCE_LOCKS,

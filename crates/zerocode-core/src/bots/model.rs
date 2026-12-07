@@ -1,7 +1,7 @@
 //! Core Bot identity, runtime binding, registry validation, and bounded
 //! channel ring buffer types.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -9,8 +9,6 @@ use super::{BotsError, SCHEMA_VERSION};
 
 /// Maximum bots permitted in a single workspace/user `BotRegistry`.
 pub const MAX_BOTS: usize = 64;
-/// Default number of hot messages kept per channel in RAM.
-pub const HOT_RING_CAP: usize = 200;
 /// Maximum byte/character length for a validated bot identifier.
 pub const MAX_BOT_ID_LEN: usize = 48;
 /// Maximum byte length for a bot's display name.
@@ -24,7 +22,6 @@ pub enum BotProvider {
     Codex,
     Antigravity,
     Acp,
-    LocalOpenai,
 }
 
 /// Wire transport protocol selected for a provider.
@@ -45,7 +42,7 @@ impl BotProvider {
             Self::Claude => BotWireKind::ClaudeStream,
             Self::Codex => BotWireKind::AppServer,
             Self::Acp => BotWireKind::Acp,
-            Self::Antigravity | Self::LocalOpenai => BotWireKind::Pending,
+            Self::Antigravity => BotWireKind::Pending,
         }
     }
 
@@ -263,72 +260,6 @@ pub struct ChannelMessage {
     pub created_at_ms: i64,
 }
 
-/// Fixed-capacity hot ring buffer for in-RAM channel transcript entries.
-#[derive(Clone, Debug)]
-pub struct ChannelRing {
-    cap: usize,
-    items: VecDeque<ChannelMessage>,
-    dropped_count: u64,
-}
-
-impl Default for ChannelRing {
-    fn default() -> Self {
-        Self::with_capacity(HOT_RING_CAP)
-    }
-}
-
-impl ChannelRing {
-    /// Creates a bounded ring buffer retaining at most `cap.max(1)` hot messages.
-    #[must_use]
-    pub fn with_capacity(cap: usize) -> Self {
-        let bounded_cap = cap.max(1);
-        Self {
-            cap: bounded_cap,
-            items: VecDeque::with_capacity(bounded_cap),
-            dropped_count: 0,
-        }
-    }
-
-    /// Pushes `msg`, evicting the oldest entry if the ring is already at capacity.
-    pub fn push(&mut self, msg: ChannelMessage) {
-        if self.items.len() >= self.cap && self.items.pop_front().is_some() {
-            self.dropped_count = self.dropped_count.saturating_add(1);
-        }
-        self.items.push_back(msg);
-    }
-
-    /// Total number of messages evicted from RAM over the lifetime of this ring.
-    #[must_use]
-    pub const fn dropped_count(&self) -> u64 {
-        self.dropped_count
-    }
-
-    /// Current number of hot messages resident in RAM.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    /// Returns `true` when no messages are buffered in RAM.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    /// Iterates buffered messages from oldest to newest.
-    pub fn iter(&self) -> impl Iterator<Item = &ChannelMessage> {
-        self.items.iter()
-    }
-
-    /// Returns up to `limit` newest messages in chronological order.
-    #[must_use]
-    pub fn tail(&self, limit: usize) -> Vec<&ChannelMessage> {
-        let keep = limit.min(self.items.len());
-        let skip = self.items.len().saturating_sub(keep);
-        self.items.iter().skip(skip).collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,28 +357,6 @@ mod tests {
 
         assert_eq!(BotProvider::Antigravity.wire_kind(), BotWireKind::Pending);
         assert!(BotProvider::Antigravity.requires_slot_serialization());
-    }
-
-    #[test]
-    fn channel_ring_evicts_oldest_and_preserves_fifo_order() {
-        let mut ring = ChannelRing::default();
-        for seq in 0..250_u64 {
-            ring.push(ChannelMessage {
-                seq,
-                channel_id: "ch-main".to_string(),
-                sender_id: "bot-01".to_string(),
-                kind: ChannelMessageKind::Bot,
-                text: format!("msg-{seq}"),
-                reply_to_seq: None,
-                created_at_ms: 1_000 + i64::try_from(seq).expect("seq fits i64"),
-            });
-        }
-        assert_eq!(ring.len(), HOT_RING_CAP);
-        assert_eq!(ring.dropped_count(), 50);
-        let first_seq = ring.iter().next().map(|m| m.seq);
-        let last_seq = ring.tail(1).first().map(|m| m.seq);
-        assert_eq!(first_seq, Some(50));
-        assert_eq!(last_seq, Some(249));
     }
 
     #[test]

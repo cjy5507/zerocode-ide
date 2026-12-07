@@ -56,7 +56,6 @@ window.BOTS_I18N = (function () {
       wireHintClaude: "Claude stream-json: 유휴 0 프로세스 · 온디맨드 --resume · 중간 개입 지원",
       wireHintAcp: "ACP (--acp): 프로필당 1 프로세스 다중 세션 공유 (Gemini/외부 봇)",
       wireHintAgy: "Antigravity: 단일 슬롯 보호 락 (NativeSlotSwap 직렬화)",
-      wireHintLocal: "OpenAI 호환 엔드포인트: 상태 비저장 연결",
     },
     en: {
       appTitle: "ZeroCode Bots",
@@ -113,7 +112,6 @@ window.BOTS_I18N = (function () {
       wireHintClaude: "Claude stream-json: 0 idle processes · on-demand --resume + mid-turn steer",
       wireHintAcp: "ACP (--acp): 1 shared process per profile across sessions",
       wireHintAgy: "Antigravity: serialized via NativeSlotSwap lock",
-      wireHintLocal: "Local OpenAI-compatible HTTP pool",
     },
     ja: {
       appTitle: "ZeroCode Bots",
@@ -170,7 +168,6 @@ window.BOTS_I18N = (function () {
       wireHintClaude: "Claude stream-json: 待機 0プロセス · --resume オンデマンド",
       wireHintAcp: "ACP (--acp): 1プロセスで複数セッション共有",
       wireHintAgy: "Antigravity: NativeSlotSwap ロックで直列化",
-      wireHintLocal: "OpenAI 互換エンドポイント",
     },
     zh: {
       appTitle: "ZeroCode Bots",
@@ -227,7 +224,6 @@ window.BOTS_I18N = (function () {
       wireHintClaude: "Claude stream-json：空闲 0 进程 · 按需 --resume 恢复",
       wireHintAcp: "ACP (--acp)：单进程多会话复用",
       wireHintAgy: "Antigravity：通过 NativeSlotSwap 串行保护锁执行",
-      wireHintLocal: "OpenAI 兼容接口连接",
     },
     es: {
       appTitle: "ZeroCode Bots",
@@ -284,7 +280,6 @@ window.BOTS_I18N = (function () {
       wireHintClaude: "Claude stream-json: 0 procesos inactivos · --resume bajo demanda",
       wireHintAcp: "ACP (--acp): 1 proceso compartido por perfil",
       wireHintAgy: "Antigravity: serializado con bloqueo NativeSlotSwap",
-      wireHintLocal: "Endpoint compatible con OpenAI",
     },
   };
 

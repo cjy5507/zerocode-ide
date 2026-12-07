@@ -282,7 +282,7 @@
       case "antigravity":
         return "slot-locked";
       default:
-        return "openai-http";
+        return provider || "-";
     }
   }
 
@@ -515,7 +515,6 @@
       ["claude", "Claude (stream-json)"],
       ["acp", "ACP (Gemini / external)"],
       ["antigravity", "Antigravity (slot-locked)"],
-      ["local_openai", "Local OpenAI-compatible"],
     ]
       .map(([v, label]) => `<option value="${v}">${label}</option>`)
       .join("");
@@ -544,9 +543,7 @@
           ? "wireHintClaude"
           : provider === "acp"
             ? "wireHintAcp"
-            : provider === "antigravity"
-              ? "wireHintAgy"
-              : "wireHintLocal";
+            : "wireHintAgy";
     dom.modalWireHint.textContent = bt(hintKey);
 
     const matchingAccounts = state.accounts.filter((a) => a.provider === provider);

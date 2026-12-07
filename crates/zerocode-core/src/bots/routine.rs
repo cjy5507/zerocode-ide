@@ -116,7 +116,11 @@ impl RoutineScheduler {
     pub fn sweep(&mut self, now_ms: i64) -> Vec<RoutineTickAction> {
         let mut actions = Vec::new();
         for record in &mut self.routines {
-            if !record.spec.enabled || record.paused_for_fatigue || now_ms < record.next_run_ms {
+            if !record.spec.enabled
+                || record.paused_for_fatigue
+                || record.next_run_ms == i64::MAX
+                || now_ms < record.next_run_ms
+            {
                 continue;
             }
             let elapsed = now_ms.saturating_sub(record.next_run_ms);
@@ -287,5 +291,19 @@ mod tests {
             .resume_from_fatigue("r-flaky", TurnHand::Person, MIN_INTERVAL_MS * 2)
             .expect("person resume");
         assert!(sched.sweep(MIN_INTERVAL_MS * 3).len() == 1);
+    }
+
+    #[test]
+    fn sweep_does_not_refire_infinitely_at_i64_max() {
+        let mut sched = RoutineScheduler::default();
+        sched
+            .register(
+                sample_routine("r-epoch-edge", true, MIN_INTERVAL_MS),
+                i64::MAX - MIN_INTERVAL_MS,
+            )
+            .expect("register near edge");
+        assert_eq!(sched.list()[0].next_run_ms, i64::MAX);
+        // Reaching i64::MAX never causes infinite repeat firing.
+        assert!(sched.sweep(i64::MAX).is_empty());
     }
 }

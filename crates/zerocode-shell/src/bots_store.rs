@@ -26,6 +26,7 @@ const ROLE_FILE: &str = "ROLE.md";
 const MEMORY_FILE: &str = "MEMORY.md";
 const CURSOR_FILE: &str = "cursor.json";
 const REVERSE_CHUNK_BYTES: u64 = 8_192;
+pub(crate) const MAX_SINGLE_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Single reverse-paginated page from `channels/<channel_id>.jsonl`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -322,6 +323,22 @@ pub(crate) fn read_channel_page(
     before_byte_offset: Option<u64>,
     limit: usize,
 ) -> Result<ChannelPage, String> {
+    read_channel_page_with_line_cap(
+        config_root,
+        channel_id,
+        before_byte_offset,
+        limit,
+        MAX_SINGLE_LINE_BYTES,
+    )
+}
+
+pub(crate) fn read_channel_page_with_line_cap(
+    config_root: &Path,
+    channel_id: &str,
+    before_byte_offset: Option<u64>,
+    limit: usize,
+    max_line_bytes: usize,
+) -> Result<ChannelPage, String> {
     let path = channel_path(config_root, channel_id)?;
     if !path.exists() || limit == 0 {
         return Ok(ChannelPage {
@@ -349,6 +366,7 @@ pub(crate) fn read_channel_page(
     let mut cursor = end_limit;
     // Partial prefix/suffix line bytes carried from the right side of the previous chunk.
     let mut carry_right: Vec<u8> = Vec::new();
+    let mut dropping_oversized_line = false;
     let mut collected_rev: Vec<(u64, ChannelMessage)> = Vec::with_capacity(limit);
 
     while cursor > 0 && collected_rev.len() < limit {
@@ -360,32 +378,47 @@ pub(crate) fn read_channel_page(
         let mut chunk = vec![0_u8; fetch_usize];
         file.read_exact(&mut chunk)
             .map_err(|err| format!("read {}: {err}", path.display()))?;
-        if !carry_right.is_empty() {
+        cursor = chunk_start;
+
+        if dropping_oversized_line {
+            if let Some(last_nl) = chunk.iter().rposition(|&b| b == b'\n') {
+                dropping_oversized_line = false;
+                chunk.truncate(last_nl);
+            } else {
+                continue;
+            }
+        } else if !carry_right.is_empty() {
             chunk.extend_from_slice(&carry_right);
             carry_right.clear();
         }
 
         // Split strictly on ASCII newline bytes before UTF-8 decoding.
         if chunk_start == 0 {
-            collect_lines_rev(&chunk, 0, limit, &mut collected_rev);
+            collect_lines_rev(&chunk, 0, limit, max_line_bytes, &mut collected_rev);
         } else if let Some(nl_idx) = chunk.iter().position(|&b| b == b'\n') {
-            carry_right.extend_from_slice(&chunk[..nl_idx]);
+            if nl_idx > max_line_bytes {
+                dropping_oversized_line = true;
+            } else {
+                carry_right.extend_from_slice(&chunk[..nl_idx]);
+            }
             let slice_start = nl_idx + 1;
             collect_lines_rev(
                 &chunk[slice_start..],
                 chunk_start + u64::try_from(slice_start).unwrap_or(0),
                 limit,
+                max_line_bytes,
                 &mut collected_rev,
             );
+        } else if chunk.len() > max_line_bytes {
+            dropping_oversized_line = true;
         } else {
             // Single long line spanning across the whole chunk: prepend and keep scanning left.
             carry_right = chunk;
         }
-        cursor = chunk_start;
     }
 
-    if !carry_right.is_empty() && collected_rev.len() < limit {
-        collect_lines_rev(&carry_right, 0, limit, &mut collected_rev);
+    if !dropping_oversized_line && !carry_right.is_empty() && collected_rev.len() < limit {
+        collect_lines_rev(&carry_right, 0, limit, max_line_bytes, &mut collected_rev);
     }
 
     // Oldest returned message starts at `earliest_offset`.
@@ -405,6 +438,7 @@ fn collect_lines_rev(
     buf: &[u8],
     buf_file_offset: u64,
     limit: usize,
+    max_line_bytes: usize,
     out_rev: &mut Vec<(u64, ChannelMessage)>,
 ) {
     let mut end = buf.len();
@@ -416,6 +450,7 @@ fn collect_lines_rev(
         let raw_line = &buf[line_slice_start..end];
         let trimmed = trim_ascii_whitespace(raw_line);
         if !trimmed.is_empty()
+            && trimmed.len() <= max_line_bytes
             && let Ok(text) = std::str::from_utf8(trimmed)
             && let Ok(msg) = serde_json::from_str::<ChannelMessage>(text)
         {
@@ -592,5 +627,45 @@ mod tests {
             list_channels(dir.path()),
             vec!["ch-main", "alpha-room", "design-room"]
         );
+    }
+
+    #[test]
+    fn reverse_jsonl_paging_skips_oversized_line_without_unbounded_memory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let valid_before = ChannelMessage {
+            seq: 1,
+            channel_id: "ch-main".to_string(),
+            sender_id: "person".to_string(),
+            kind: ChannelMessageKind::Human,
+            text: "before".to_string(),
+            reply_to_seq: None,
+            created_at_ms: 1_000,
+        };
+        let oversized = ChannelMessage {
+            seq: 2,
+            channel_id: "ch-main".to_string(),
+            sender_id: "bot-alpha".to_string(),
+            kind: ChannelMessageKind::Bot,
+            text: "x".repeat(20_000),
+            reply_to_seq: Some(1),
+            created_at_ms: 2_000,
+        };
+        let valid_after = ChannelMessage {
+            seq: 3,
+            channel_id: "ch-main".to_string(),
+            sender_id: "bot-alpha".to_string(),
+            kind: ChannelMessageKind::Bot,
+            text: "after".to_string(),
+            reply_to_seq: Some(1),
+            created_at_ms: 3_000,
+        };
+        append_channel_message(dir.path(), &valid_before).expect("append 1");
+        append_channel_message(dir.path(), &oversized).expect("append 2");
+        append_channel_message(dir.path(), &valid_after).expect("append 3");
+
+        let page = read_channel_page_with_line_cap(dir.path(), "ch-main", None, 10, 512)
+            .expect("read bounded page");
+        let seqs: Vec<u64> = page.messages.iter().map(|m| m.seq).collect();
+        assert_eq!(seqs, vec![1, 3]);
     }
 }

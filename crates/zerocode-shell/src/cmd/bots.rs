@@ -15,8 +15,8 @@ use zerocode_core::bots::{
 use zerocode_core::provider_profile::short_profile_id;
 
 use crate::bots_runtime::{
-    BotApproval, BotsRuntime, RuntimeBudgetSnapshot, binding_mode_summary, format_channel_history,
-    parse_mentioned_bot_ids,
+    BotApproval, BotsRuntime, RuntimeBudgetSnapshot, binding_mode_summary,
+    clamp_bounds_to_primary_monitor, format_channel_history, parse_mentioned_bot_ids,
 };
 use crate::bots_store::{
     BotDocsPayload, ChannelPage, append_channel_message, ensure_bot_docs, list_channels,
@@ -238,6 +238,22 @@ pub(crate) fn open_bots_window(
 ) -> Result<(), String> {
     if let Some(open) = app.get_webview_window(BOTS_WINDOW_LABEL) {
         let _ = open.unminimize();
+        let screens = monitor_rects(&app);
+        let current = window_bounds_of(&open);
+        if restorable_bounds(current, &screens, BOTS_MIN_SIZE).is_none()
+            && let Some(primary) = screens.first()
+        {
+            let seed = current.map_or((0.0, 0.0, BOTS_DEFAULT_SIZE.0, BOTS_DEFAULT_SIZE.1), |b| {
+                (b.x, b.y, b.width, b.height)
+            });
+            let (x, y, w, h) = clamp_bounds_to_primary_monitor(
+                seed,
+                (primary.x, primary.y, primary.width, primary.height),
+                BOTS_MIN_SIZE,
+            );
+            let _ = open.set_size(tauri::LogicalSize::new(w, h));
+            let _ = open.set_position(tauri::LogicalPosition::new(x, y));
+        }
         let _ = open.show();
         let _ = open.set_title(&title);
         return open.set_focus().map_err(|error| error.to_string());
@@ -1392,11 +1408,4 @@ pub(crate) fn bots_routine_resume(
         &state.bots().routines_scheduler_snapshot(),
     )?;
     Ok(updated)
-}
-
-#[tauri::command(async)]
-pub(crate) fn bots_routine_sweep(
-    state: State<'_, AppState>,
-) -> Vec<zerocode_core::bots::RoutineTickAction> {
-    state.bots().sweep_routines(epoch_ms_now())
 }

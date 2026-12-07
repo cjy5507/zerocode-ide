@@ -508,6 +508,25 @@ pub(crate) fn parse_mentioned_bot_ids(
     out
 }
 
+/// Clamps logical `(x, y, width, height)` inside `primary` monitor bounds after display unplugging.
+#[must_use]
+pub(crate) fn clamp_bounds_to_primary_monitor(
+    bounds: (f64, f64, f64, f64),
+    primary: (f64, f64, f64, f64),
+    min: (f64, f64),
+) -> (f64, f64, f64, f64) {
+    let (px, py, pw, ph) = primary;
+    let max_w = pw.max(min.0);
+    let max_h = ph.max(min.1);
+    let w = bounds.2.clamp(min.0, max_w);
+    let h = bounds.3.clamp(min.1, max_h);
+    let max_x = px + (pw - w).max(0.0);
+    let max_y = py + (ph - h).max(0.0);
+    let x = bounds.0.clamp(px, max_x);
+    let y = bounds.1.clamp(py, max_y);
+    (x, y, w, h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,5 +706,22 @@ mod tests {
         let tight = format_channel_history("ch-main", &msgs, &bots, 175);
         assert!(!tight.contains("First check security"));
         assert!(tight.contains("Agreed with @bot-research"));
+    }
+
+    #[test]
+    fn clamp_bounds_rehomes_offscreen_mixed_dpi_window_to_primary() {
+        let clamped = clamp_bounds_to_primary_monitor(
+            (3_840.0, 120.0, 2_400.0, 1_400.0),
+            (0.0, 25.0, 1_512.0, 916.0),
+            (360.0, 480.0),
+        );
+        assert_eq!(clamped, (0.0, 25.0, 1_512.0, 916.0));
+
+        let shifted = clamp_bounds_to_primary_monitor(
+            (-1_900.0, 100.0, 1_160.0, 760.0),
+            (0.0, 25.0, 1_512.0, 916.0),
+            (360.0, 480.0),
+        );
+        assert_eq!(shifted, (0.0, 100.0, 1_160.0, 760.0));
     }
 }
