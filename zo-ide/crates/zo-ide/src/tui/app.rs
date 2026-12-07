@@ -2294,6 +2294,7 @@ impl Ui {
 
     fn refresh_status_details(&mut self) {
         let mut details = Vec::new();
+        let mut names_helpers = false;
         if let Some(summary) = self.subagent_wave.summary() {
             details.push(summary);
             let spawn_cell_owns_rows = self
@@ -2301,6 +2302,7 @@ impl Ui {
                 .as_ref()
                 .is_some_and(|cell| cell.is_spawning() && cell.is_active());
             if !spawn_cell_owns_rows {
+                names_helpers = !self.subagent_progress.is_empty();
                 details.extend(
                     self.subagent_progress
                         .iter()
@@ -2330,6 +2332,7 @@ impl Ui {
         if let Some(status) = self.status.as_mut() {
             status.set_details_max_lines(details.len().max(STATUS_DETAILS_DEFAULT_MAX_LINES));
             status.set_details(details, StatusDetailsCapitalization::Preserve);
+            status.names_helpers = names_helpers;
         }
     }
 
@@ -2681,9 +2684,19 @@ impl Ui {
         if self.subagent_progress.is_empty() && shell_count == 0 {
             return Vec::new();
         }
+        // A helper whose spawn call is still live in the cell above has its
+        // row there (`refresh_spawn_cell_progress`), so the list leaves it
+        // out (t-164368).
+        let live_cell = self.tool_cell.as_ref().filter(|cell| cell.is_spawning());
+        let in_live_cell = |agent: &&SubagentProgress| {
+            live_cell
+                .zip(agent.tool_call_id.as_deref())
+                .is_some_and(|(cell, id)| cell.contains_call(id) && !cell.has_result(id))
+        };
         let mut tasks: Vec<view::LiveTaskRow> = self
             .subagent_progress
             .iter()
+            .filter(|agent| !in_live_cell(agent))
             .map(|agent| view::LiveTaskRow {
                 kind: view::LiveTaskKind::Agent,
                 label: agent.label.clone(),
@@ -9520,6 +9533,136 @@ mod tests {
             ]
         );
     }
+
+    /// Two helpers at work, painted whole on a pane of `cols`×`rows`: while
+    /// their spawn cell is live, and after their spawns came back `running`
+    /// and the parent went on. What a person sees, row by row.
+    fn running_helper_screens(cols: u16, rows: u16) -> [(&'static str, Vec<String>); 2] {
+        use crate::tui::test_screen::TestScreen;
+        let mut ui = test_ui();
+        ui.painter = super::super::painter::Painter::new(std::io::stdout(), cols, rows, 1, false);
+        ui.painter.set_height(1);
+        ui.painter.take_frame();
+        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(12)));
+        let ids = BlockIdGen::default();
+        announce_agent(&mut ui, &ids, "toolu_scout", "survey the parser");
+        announce_agent(&mut ui, &ids, "toolu_review", "review the footer");
+        let mut scout = running_helper("agent-a", "survey the parser", "Read · src/tui/view.rs", 3, 9);
+        scout.tool_call_id = Some("toolu_scout".to_string());
+        let mut review = running_helper("agent-b", "review the footer", "Bash · cargo test", 1, 4);
+        review.tool_call_id = Some("toolu_review".to_string());
+        ui.set_subagent_progress(vec![scout.clone(), review.clone()]);
+        let mut screen = TestScreen::new(cols, rows);
+        let live = painted(&mut ui, &mut screen);
+        for call in ["toolu_scout", "toolu_review"] {
+            ui.block(RenderBlock::ToolResult {
+                id: ids.next(),
+                tool_call_id: ToolCallId(call.to_string()),
+                is_error: false,
+                body: format_tool_result_from_raw("Agent", r#"{"status":"running"}"#, false),
+            });
+        }
+        ui.set_subagent_progress(vec![scout, review]);
+        let returned = painted(&mut ui, &mut screen);
+        [("spawn cell live", live), ("spawns returned, helpers still at work", returned)]
+    }
+
+    /// What a person reads while two helpers work (t-164368), on an 80x24 and
+    /// a 100x36 pane: each helper is said once — in its live spawn cell, else
+    /// in its row under `Working` — and the run list under the footer does
+    /// not name it again. A run of blank rows is squeezed to one: what is
+    /// said on which row, in what order, is the contract; the empty space
+    /// between the cells and the composer is the painter's.
+    #[test]
+    fn running_helpers_on_screen() {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for (cols, rows) in [(80, 24), (100, 36)] {
+            for (scene, shown) in running_helper_screens(cols, rows) {
+                let mut kept: Vec<&str> = Vec::new();
+                for row in shown.iter().map(|row| row.trim_end()) {
+                    if !(row.is_empty() && kept.last().is_some_and(|last| last.is_empty())) {
+                        kept.push(row);
+                    }
+                }
+                let _ = writeln!(out, "=== {cols}x{rows}: {scene} ===\n{}\n", kept.join("\n").trim_end());
+            }
+        }
+        if let Ok(path) = std::env::var("ZO_DUMP_HELPER_SCENES") {
+            let _ = std::fs::write(path, &out);
+        }
+        assert_eq!(out, RUNNING_HELPERS_ON_SCREEN, "the screens moved:\n{out}");
+    }
+
+    const RUNNING_HELPERS_ON_SCREEN: &str = r"=== 80x24: spawn cell live ===
+
+⠋ Spawn(agent [general-purpose])
+  ⎿ survey the parser · 3 tool uses · 9s · Read · tui/view.rs
+⠋ Spawn(agent [general-purpose])
+  ⎿ review the footer · 1 tool use · 4s · Bash · cargo
+
+✻ Working (12s · esc to interrupt)
+  ⎿ agents 2 · running 2 · done 0
+
+╭──────────────────────────────────────────────────────────────────────────────╮
+│› Ask zo to do anything                                                       │
+╰──────────────────────────────────────────────────────────────────────────────╯
+  test-model · /test
+  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts
+
+=== 80x24: spawns returned, helpers still at work ===
+
+⏺ Spawn(agent [general-purpose])
+  ⎿ survey the parser
+⏺ Spawn(agent [general-purpose])
+  ⎿ review the footer
+
+✻ Working (12s · esc to interrupt)
+  ⎿ agents 2 · running 2 · done 0
+  ⎿ survey the parser · 3 tool uses · 9s · Read · tui/view.rs
+  ⎿ review the footer · 1 tool use · 4s · Bash · cargo
+
+╭──────────────────────────────────────────────────────────────────────────────╮
+│› Ask zo to do anything                                                       │
+╰──────────────────────────────────────────────────────────────────────────────╯
+  test-model · /test
+  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts
+
+=== 100x36: spawn cell live ===
+
+⠋ Spawn(agent [general-purpose])
+  ⎿ survey the parser · 3 tool uses · 9s · Read · tui/view.rs
+⠋ Spawn(agent [general-purpose])
+  ⎿ review the footer · 1 tool use · 4s · Bash · cargo
+
+✻ Working (12s · esc to interrupt)
+  ⎿ agents 2 · running 2 · done 0
+
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│› Ask zo to do anything                                                                           │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+  test-model · /test
+  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts
+
+=== 100x36: spawns returned, helpers still at work ===
+
+⏺ Spawn(agent [general-purpose])
+  ⎿ survey the parser
+⏺ Spawn(agent [general-purpose])
+  ⎿ review the footer
+
+✻ Working (12s · esc to interrupt)
+  ⎿ agents 2 · running 2 · done 0
+  ⎿ survey the parser · 3 tool uses · 9s · Read · tui/view.rs
+  ⎿ review the footer · 1 tool use · 4s · Bash · cargo
+
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│› Ask zo to do anything                                                                           │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+  test-model · /test
+  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts
+
+";
 
     /// A helper quiet past the bar outside any tool call is said to be
     /// possibly stuck, with the one place to stop or message just it

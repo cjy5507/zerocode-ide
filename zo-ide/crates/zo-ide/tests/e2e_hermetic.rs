@@ -3862,6 +3862,94 @@ fn first_tool_frame_shows_both_live_helpers(service: &ScriptedAnthropicService) 
     let _ = run.finish();
 }
 
+/// A helper at work is said once on the screen (t-164368), in real runs of
+/// this zo, in a tall pane (where the run list under the footer has room)
+/// and in a short one.
+///
+/// - Two `Workflow` helpers, whose call waits on them: each is named by its
+///   row in the call's live cell, which says what it runs (`Bash · sleep`),
+///   and the run list does not name it again.
+/// - A helper of an `Agent` call: the call returns at once and the person's
+///   turn ends, so no `Working` line or live cell is left on the screen, and
+///   the run list says the helper, once.
+///
+/// The provider is the local SSE script; the helpers are real child runs of
+/// this zo. With `ZO_DUMP_HELPER_RUN` set, each screen read is written there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_helper_at_work_is_said_once_on_the_screen() {
+    // The Agent helper's last answer is held this long, so its row is read
+    // while it works.
+    const LATE: Duration = Duration::from_secs(4);
+    const _: () = assert!(LATE.as_millis() < TEST_TIMEOUT.as_millis());
+    let read = |run: &PtyRun, rows: u16, name: String| {
+        let mut screen = Screen::new(usize::from(rows));
+        screen.feed(&run.snapshot_output());
+        let visible = screen.visible();
+        if let Ok(folder) = std::env::var("ZO_DUMP_HELPER_RUN") {
+            let _ = fs::write(format!("{folder}/{name}.txt"), visible.join("\n"));
+        }
+        visible
+    };
+    let mut screens = Vec::new();
+    for (rows, cols) in [(40_u16, 120_u16), (24, 80)] {
+        let service = ScriptedAnthropicService::workflow_two_helpers(WORKFLOW_TWO_HELPERS_DONE)
+            .await
+            .expect("start workflow script");
+        let layout = Layout::new();
+        let mut run = PtyRun::spawn_sized(
+            rows,
+            cols,
+            &layout.cwd,
+            &layout.home,
+            &layout.sessions,
+            &layout.state,
+            service.base_url(),
+            &interactive_args(),
+            // Both helpers live together, whatever the machine's core count.
+            &[("ZO_WORKFLOW_MAX_CONCURRENCY", "2")],
+        )
+        .expect("spawn zo in PTY");
+        run.wait_for(READY, TEST_TIMEOUT);
+        run.send(b"Run the two-helper workflow\r").expect("send workflow prompt");
+        run.wait_for_screen("agents 2 · running 2 · done 0", usize::from(rows), WORKFLOW_HELPER_WAIT);
+        run.wait_for("Bash · sleep", WORKFLOW_HELPER_WAIT);
+        let workflow = read(&run, rows, format!("helper-run-workflow-{cols}x{rows}"));
+        let _ = run.finish();
+
+        let service = ScriptedAnthropicService::spawn_agent_child_answers_late(ATTEMPT_JOIN_DONE, LATE)
+            .await
+            .expect("start spawn script");
+        let layout = Layout::new();
+        layout.model_led();
+        layout.fixture("the fixture tree\n");
+        let mut run = PtyRun::spawn_sized(
+            rows,
+            cols,
+            &layout.cwd,
+            &layout.home,
+            &layout.sessions,
+            &layout.state,
+            service.base_url(),
+            &interactive_args(),
+            &[],
+        )
+        .expect("spawn zo in PTY");
+        run.wait_for(READY, TEST_TIMEOUT);
+        run.send(b"Delegate the survey\r").expect("send spawn prompt");
+        run.wait_for_screen("○ survey the fixture", usize::from(rows), TEST_TIMEOUT);
+        let agent = read(&run, rows, format!("helper-run-agent-{cols}x{rows}"));
+        let _ = run.finish();
+        screens.push((cols, rows, workflow, agent));
+    }
+    let said = |visible: &[String], words: &str| visible.iter().filter(|row| row.contains(words)).count();
+    for (cols, rows, workflow, agent) in &screens {
+        for helper in ["inspect:ALPHA", "inspect:BETA"] {
+            assert_eq!(said(workflow, helper), 1, "{helper} is said once at {cols}x{rows}: {workflow:#?}");
+        }
+        assert_eq!(said(agent, "○ survey the fixture"), 1, "the Agent helper is said once at {cols}x{rows}: {agent:#?}");
+    }
+}
+
 /// A `Large` turn is pre-analysed by the host before the model sees it: the
 /// harness splits it, runs the lanes read-only, seats their findings as a
 /// `SpawnMultiAgent` result, and the main turn's request carries them — and
