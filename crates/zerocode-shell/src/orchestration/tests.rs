@@ -625,6 +625,20 @@ fn runtime_report_uses_the_single_core_provider_peer_projection() {
     assert!(!report.contains("WorkerPeerName::for_worker"));
 }
 
+#[test]
+fn dead_orchestration_runtime_state_command_is_removed() {
+    for (name, src) in [
+        ("cmd/fs.rs", include_str!("../cmd/fs.rs")),
+        ("cmd/mod.rs", include_str!("../cmd/mod.rs")),
+        ("main.rs", include_str!("../main.rs")),
+    ] {
+        assert!(
+            !src.contains("orchestration_runtime_state"),
+            "{name} still exposes the dead orchestration_runtime_state Tauri command",
+        );
+    }
+}
+
 /// A window standing on a one-run ledger of its own, and that run's id: the
 /// cache tests below move the revision by writing to it.
 fn a_window_on_one_run() -> (

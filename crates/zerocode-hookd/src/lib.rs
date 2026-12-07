@@ -492,6 +492,8 @@ pub struct ComputerRequest {
     /// when its door names one (the emulator door does, so the mirror an
     /// agent opens is seated in that pane's checkout).
     pub pane: Option<String>,
+    /// When the bridge received this command and started its deadline clock.
+    pub received_at: std::time::Instant,
     pub answer: tokio::sync::oneshot::Sender<TeamAnswer>,
 }
 
@@ -1484,6 +1486,7 @@ async fn receive_computer_command(State(state): State<BridgeState>, request: Req
     // The one ladder: a handoff or a press the person is asked about waits
     // as long as the person may take, not the machine's deadline.
     let deadline_ms = zerocode_core::computer_use::computer_deadline_ms(&argv);
+    let received_at = std::time::Instant::now();
     if state
         .computer
         .send(ComputerRequest {
@@ -1491,6 +1494,7 @@ async fn receive_computer_command(State(state): State<BridgeState>, request: Req
             evidence,
             cwd,
             pane,
+            received_at,
             answer,
         })
         .is_err()
@@ -3237,5 +3241,35 @@ mod prompt_knowledge_tests {
             ),
             Some(("PostToolUse".to_string(), "line".to_string()))
         );
+    }
+
+    #[tokio::test]
+    async fn receive_computer_command_stamps_received_at_on_arrival() {
+        let (state, _hooks, _teams, _browser, mut computer_rx, _fed) =
+            crate::BridgeState::new_with_computer("tok", "btok", "ctok");
+        let before = std::time::Instant::now();
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/computer")
+            .header(crate::COMPUTER_TOKEN_HEADER, "ctok")
+            .body(axum::body::Body::from("status"))
+            .expect("request");
+        let handler = tokio::spawn(crate::receive_computer_command(
+            axum::extract::State(state),
+            req,
+        ));
+        let received = computer_rx.recv().await.expect("computer request");
+        let after = std::time::Instant::now();
+        assert!(
+            received.received_at >= before && received.received_at <= after,
+            "received_at must capture arrival time at the bridge"
+        );
+        let _ = received.answer.send(crate::TeamAnswer {
+            exit_code: 0,
+            stdout: "ok".into(),
+            stderr: String::new(),
+        });
+        let resp = handler.await.expect("handler task");
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
     }
 }

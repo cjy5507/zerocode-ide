@@ -58,7 +58,9 @@ pub(crate) const OBSERVE_REPAINTED_PIXEL_DELTA: u8 = 0;
 /// change can be placed there; how many acts the window had answered when it
 /// was taken; and the last look before an act no diff has answered yet —
 /// what the diff after that act counts from, whatever was looked at between.
+#[derive(Clone)]
 struct LastFrame {
+    seq: u64,
     png: Vec<u8>,
     frame: ShotFrame,
     acts: u64,
@@ -130,6 +132,11 @@ impl<T> Kept<T> {
 }
 
 static LAST: Mutex<Kept<LastFrame>> = Mutex::new(Kept::new(OBSERVE_FRAMES_MAX));
+static NEXT_LAST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_last_seq() -> u64 {
+    NEXT_LAST_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 /// How a pane's newest look saw the screen, as the work screen panel tells it
 /// (t-59372).
@@ -348,6 +355,13 @@ fn take_last(key: &str) -> Option<LastFrame> {
         .take(key)
 }
 
+fn peek_last(key: &str) -> Option<LastFrame> {
+    LAST.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key)
+        .cloned()
+}
+
 /// How many acts the window had answered when `key`'s last look was taken.
 fn held_acts(key: &str) -> Option<u64> {
     LAST.lock()
@@ -356,10 +370,22 @@ fn held_acts(key: &str) -> Option<u64> {
         .map(|held| held.acts)
 }
 
-fn keep(key: String, frame: LastFrame) {
-    LAST.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .keep(key, frame);
+fn keep_if_not_older_in(kept: &mut Kept<LastFrame>, key: String, frame: LastFrame) -> bool {
+    if kept
+        .get(&key)
+        .is_some_and(|current| current.seq >= frame.seq)
+    {
+        return false;
+    }
+    kept.keep(key, frame);
+    true
+}
+
+fn keep_if_not_older(key: String, frame: LastFrame) -> bool {
+    let mut kept = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    keep_if_not_older_in(&mut kept, key, frame)
 }
 
 /// How many acts the window has answered, and when the last one was — what
@@ -474,11 +500,13 @@ pub fn remember(params: &Map<String, Value>, answer: &Value, png: Vec<u8>) {
         return;
     }
     let key = frame_key(params);
+    let seq = next_last_seq();
     let (acts, _) = last_act();
-    let before_act = take_last(&key).and_then(|held| held.before(acts));
-    keep(
+    let before_act = peek_last(&key).and_then(|held| held.before(acts));
+    keep_if_not_older(
         key,
         LastFrame {
+            seq,
             png,
             frame: placement(answer),
             acts,
@@ -749,6 +777,7 @@ fn look(
     wait: Option<&mut dyn FnMut(std::time::Duration)>,
 ) -> Result<Value, ComputerUseError> {
     let began = std::time::Instant::now();
+    let seq = next_last_seq();
     // The stop the look began under, read before the helper is asked
     // anything: its marks are pressed only while no stop came after it.
     let epoch = super::guard::stop_generation();
@@ -878,9 +907,10 @@ fn look(
     } else {
         key
     };
-    // Taken out once the picture and its text are had: a look the helper
-    // refused leaves the place's last look where it was.
-    let held = take_last(&key);
+    // Cloned non-destructively once the picture and its text are had: another
+    // overlapping look still sees the baseline, and an older look finishing
+    // late cannot overwrite a newer committed frame.
+    let held = peek_last(&key);
     let frame_seq = (road == Road::Eye)
         .then(|| frame.get(SEQ_KEY).and_then(Value::as_u64))
         .flatten();
@@ -944,9 +974,10 @@ fn look(
         held.and_then(|held| held.before(acts))
     };
     own(|| Seen::picture(&png));
-    keep(
+    keep_if_not_older(
         key.clone(),
         LastFrame {
+            seq,
             png,
             frame: placed,
             acts,
@@ -1184,6 +1215,7 @@ mod tests {
     fn frames_are_kept_per_key_and_the_oldest_key_leaves_first() {
         let mut frames = Kept::new(OBSERVE_FRAMES_MAX);
         let held = |tag: u8| LastFrame {
+            seq: u64::from(tag),
             png: vec![tag],
             frame: ShotFrame::new((0.0, 0.0), 1.0).unwrap(),
             acts: 0,
@@ -1922,6 +1954,103 @@ mod tests {
         }
         eprintln!("t-15517 scenes: {counted:?}, wrong {}", wrong.len());
         assert!(wrong.is_empty(), "{} wrong words: {wrong:#?}", wrong.len());
+    }
+
+    #[test]
+    fn in_flight_look_keeps_baseline_and_does_not_overwrite_newer_commit() {
+        let viewer = "t-161253-overlap";
+        let params = diff_look(viewer);
+        let key = frame_key(&params);
+        let baseline_png = png(8, 8, |_, _| [10, 10, 10, 255]);
+        let older_png = png(8, 8, |_, _| [10, 10, 10, 255]);
+        let newer_png = png(8, 8, |_, _| [240, 240, 240, 255]);
+        let memory = super::super::eye::Memory::new();
+
+        // Seed initial baseline.
+        let mut seed_call = |method: &str, _: Value| -> Result<Value, ComputerUseError> {
+            match method {
+                "eyeFrame" => Ok(answered(&baseline_png, (8, 8), (0.0, 0.0), 1.0)),
+                other => Err(ComputerUseError::new(
+                    error_code::UNSUPPORTED_CAPABILITY,
+                    format!("unexpected: {other}"),
+                )),
+            }
+        };
+        observe_with(&params, &memory, &mut seed_call, &mut |_| {}).unwrap();
+        assert!(held_acts(&key).is_some(), "baseline seeded");
+
+        // Trigger an act so diffing queries eyeStanding/eyeRepainted between
+        // reading the baseline and committing the new frame.
+        super::super::guard::note_action("click", crate::now_epoch_ms());
+
+        let mut baseline_present_during_flight = false;
+        let mut committed_newer = false;
+        let mut overlapping_call = |method: &str, _: Value| -> Result<Value, ComputerUseError> {
+            match method {
+                "eyeFrame" => Ok(answered(&older_png, (8, 8), (0.0, 0.0), 1.0)),
+                "eyeChanges" => {
+                    baseline_present_during_flight = held_acts(&key).is_some();
+                    if !committed_newer {
+                        committed_newer = true;
+                        let mut shot = Map::new();
+                        shot.insert("viewer".into(), viewer.into());
+                        let shot_answer = answered(&newer_png, (8, 8), (0.0, 0.0), 1.0);
+                        remember(&shot, &shot_answer, newer_png.clone());
+                    }
+                    Ok(serde_json::json!({ "streamId": "s", "seq": 1, "changed": [] }))
+                }
+                other => Err(ComputerUseError::new(
+                    error_code::UNSUPPORTED_CAPABILITY,
+                    format!("unexpected: {other}"),
+                )),
+            }
+        };
+
+        observe_with(&params, &memory, &mut overlapping_call, &mut |_| {}).unwrap();
+        assert!(
+            baseline_present_during_flight,
+            "reading the baseline for a look must not remove it from LAST while in flight"
+        );
+        let stored_png = LAST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .map(|held| held.png.clone());
+        assert_eq!(
+            stored_png.as_deref(),
+            Some(newer_png.as_slice()),
+            "an earlier look finishing late must not overwrite a newer committed frame"
+        );
+    }
+
+    #[test]
+    fn keep_if_not_older_rejects_stale_seq_and_accepts_newer_seq() {
+        let mut kept = Kept::new(OBSERVE_FRAMES_MAX);
+        let frame = |seq: u64, tag: u8| LastFrame {
+            seq,
+            png: vec![tag],
+            frame: ShotFrame::new((0.0, 0.0), 1.0).unwrap(),
+            acts: 0,
+            before_act: None,
+        };
+        assert!(keep_if_not_older_in(&mut kept, "k".into(), frame(20, 2)));
+        assert!(
+            !keep_if_not_older_in(&mut kept, "k".into(), frame(10, 1)),
+            "stale seq must not overwrite newer seq"
+        );
+        assert!(
+            !keep_if_not_older_in(&mut kept, "k".into(), frame(20, 9)),
+            "equal seq must not overwrite existing commit"
+        );
+        assert_eq!(
+            kept.get("k").map(|f| (f.seq, f.png.as_slice())),
+            Some((20, &[2][..]))
+        );
+        assert!(keep_if_not_older_in(&mut kept, "k".into(), frame(21, 3)));
+        assert_eq!(
+            kept.get("k").map(|f| (f.seq, f.png.as_slice())),
+            Some((21, &[3][..]))
+        );
     }
 
     /// What the fix adds to a look, at the look's real size (the built-in

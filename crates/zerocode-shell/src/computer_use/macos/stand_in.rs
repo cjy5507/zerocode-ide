@@ -495,8 +495,8 @@ fn answer(method: &str, params: &Value, shared: &Shared) -> Result<Value, String
 }
 
 thread_local! {
-    /// The rows this thread's permission probe reads, once a test says them.
-    static PROBE_READS: std::cell::RefCell<Option<Vec<ComputerPermissionState>>> =
+    /// The rows (or probe failure) this thread's permission probe answers, once a test says them.
+    static PROBE_READS: std::cell::RefCell<Option<Result<Vec<ComputerPermissionState>, String>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -504,21 +504,32 @@ thread_local! {
 /// no helper app to read them: the probe is the helper app launched to write
 /// what macOS grants it, and a test stands in for that answer too.
 fn probe_reads(rows: &[ComputerPermissionState]) {
-    PROBE_READS.with_borrow_mut(|reads| *reads = Some(rows.to_vec()));
+    PROBE_READS.with_borrow_mut(|reads| *reads = Some(Ok(rows.to_vec())));
 }
 
-/// The report of a probe that read what a test said, on a thread whose test
-/// said it.
-pub(super) fn probe_report() -> Option<ComputerPermissionReport> {
-    let permissions = PROBE_READS.with_borrow(Clone::clone)?;
-    Some(ComputerPermissionReport {
-        identity: None,
-        platform: "darwin".into(),
-        helper_app_path: None,
-        helper_unavailable_reason: None,
-        permissions,
-        judged_rows: Vec::new(),
-        tcc_rows: Vec::new(),
+/// From here on the permission probe of this thread fails with `message`.
+fn probe_fails(message: &str) {
+    PROBE_READS.with_borrow_mut(|reads| *reads = Some(Err(message.to_string())));
+}
+
+/// The outcome of a probe that answered what a test said, on a thread whose
+/// test said it.
+pub(super) fn probe_outcome() -> Option<Result<ComputerPermissionReport, ComputerUseError>> {
+    let outcome = PROBE_READS.with_borrow(Clone::clone)?;
+    Some(match outcome {
+        Ok(permissions) => Ok(ComputerPermissionReport {
+            identity: None,
+            platform: "darwin".into(),
+            helper_app_path: None,
+            helper_unavailable_reason: None,
+            permissions,
+            judged_rows: Vec::new(),
+            tcc_rows: Vec::new(),
+        }),
+        Err(message) => Err(ComputerUseError::new(
+            zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT,
+            message,
+        )),
     })
 }
 
@@ -860,6 +871,47 @@ mod tests {
         drop(session);
     }
 
+    #[test]
+    fn a_permission_probe_error_leaves_the_session_and_last_reading_alone() {
+        use zerocode_core::computer_use::ComputerPermissionStatus;
+        let _hand = crate::tests::computer_desktop_wait::ONE_HAND
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let granted = rows_with_screenshots(ComputerPermissionStatus::Granted);
+        let (helper, session) = a_session_standing_after_a_reading_of(&granted);
+
+        probe_fails("timed out checking Computer Use permissions");
+        let report = super::super::permission_status();
+        assert_eq!(
+            report.helper_unavailable_reason.as_deref(),
+            Some("timed out checking Computer Use permissions")
+        );
+        assert!(
+            crate::computer_use::session_stands(),
+            "a probe error must not shut down a living helper session"
+        );
+        assert_eq!(
+            helper.wait_heard("terminate", 1, Duration::from_millis(300)),
+            0,
+            "a probe error must not terminate the helper"
+        );
+
+        // Once the probe succeeds again with the same granted rows, ROWS_READ
+        // must still match and keep the session standing.
+        probe_reads(&granted);
+        assert_eq!(super::super::permission_status().permissions, granted);
+        assert!(
+            crate::computer_use::session_stands(),
+            "a probe error must not overwrite ROWS_READ with synthetic missing_permissions"
+        );
+        assert_eq!(
+            helper.wait_heard("terminate", 1, Duration::from_millis(300)),
+            0,
+            "recovered probe matching prior reading must not terminate the helper"
+        );
+        drop(session);
+    }
+
     /// The two rows as a probe reads them: Accessibility granted, Screen
     /// Recording as said.
     fn rows_with_screenshots(
@@ -924,7 +976,106 @@ mod tests {
             super::super::rows_moved(&mut read, &granted),
             "granted again is a row that moved"
         );
-        assert!(!super::super::rows_moved(&mut read, &granted));
+        assert!(!super::super::rows_moved(&mut read, &granted),);
+    }
+
+    #[test]
+    fn initial_row_seed_records_definitive_tcc_rows_and_preserves_change_detection() {
+        use super::super::tcc::RowRead;
+        use zerocode_core::computer_use::{ComputerPermissionStatus, ComputerPermissionUnreadable};
+
+        assert_eq!(
+            super::super::definitive_status_from_tcc(RowRead::Allows {
+                pin: None,
+                satisfied: true,
+            }),
+            Some(ComputerPermissionStatus::Granted)
+        );
+        assert_eq!(
+            super::super::definitive_status_from_tcc(RowRead::Allows {
+                pin: None,
+                satisfied: false,
+            }),
+            Some(ComputerPermissionStatus::NotGranted)
+        );
+        assert_eq!(
+            super::super::definitive_status_from_tcc(RowRead::Refused),
+            Some(ComputerPermissionStatus::NotGranted)
+        );
+        assert_eq!(
+            super::super::definitive_status_from_tcc(RowRead::Unreadable(
+                ComputerPermissionUnreadable::NoFullDiskAccess,
+            )),
+            None
+        );
+
+        let granted = rows_with_screenshots(ComputerPermissionStatus::Granted);
+        let denied = rows_with_screenshots(ComputerPermissionStatus::NotGranted);
+
+        let mut read = None;
+        assert!(
+            !super::super::seed_rows_read_with(&mut read, None),
+            "unreadable local TCC rows must leave ROWS_READ as None"
+        );
+        assert!(read.is_none());
+
+        assert!(
+            super::super::seed_rows_read_with(&mut read, Some(&granted)),
+            "definitive rows seed empty ROWS_READ"
+        );
+        assert!(
+            !super::super::seed_rows_read_with(&mut read, Some(&denied)),
+            "seeding must not overwrite an existing reading"
+        );
+        assert!(
+            !super::super::rows_moved(&mut read, &granted),
+            "matching reading after initial seed must report moved == false"
+        );
+        assert!(
+            super::super::rows_moved(&mut read, &denied),
+            "changed reading after initial seed must report moved == true"
+        );
+    }
+
+    #[test]
+    fn a_session_seeded_on_start_survives_matching_reading_and_restarts_on_change() {
+        use zerocode_core::computer_use::ComputerPermissionStatus;
+        let _hand = crate::tests::computer_desktop_wait::ONE_HAND
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let granted = rows_with_screenshots(ComputerPermissionStatus::Granted);
+        let denied = rows_with_screenshots(ComputerPermissionStatus::NotGranted);
+
+        super::super::forget_rows_read();
+        {
+            let mut held = super::super::ROWS_READ
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert!(super::super::seed_rows_read_with(&mut held, Some(&denied)));
+        }
+
+        let helper = StandIn::start(TOKEN, Shape::matching());
+        let Connected(session) = helper.connect_window(TOKEN).expect("connected");
+        let session = Arc::new(session);
+        *crate::computer_use::held_client()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&session));
+
+        // Same status as seeded on helper start -> session survives.
+        probe_reads(&denied);
+        assert_eq!(super::super::permission_status().permissions, denied);
+        assert!(crate::computer_use::session_stands());
+        assert_eq!(
+            helper.wait_heard("terminate", 1, Duration::from_millis(300)),
+            0
+        );
+
+        // Status changes to granted -> helper is restarted to observe the new grant.
+        probe_reads(&granted);
+        assert_eq!(super::super::permission_status().permissions, granted);
+        assert!(!crate::computer_use::session_stands());
+        assert_eq!(helper.wait_heard("terminate", 1, Duration::from_secs(2)), 1);
+        drop(session);
     }
 
     /// A living helper that takes no connection is busy for a while and

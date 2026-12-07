@@ -23161,6 +23161,7 @@ let tourSpent = false;
  * checks add layout work without making the pointer visibly steadier. */
 const TOUR_REMEASURE_MS = 500;
 let tourWatch = [];
+let tourAsking = false;
 
 function tourCopy(id, at) {
   const said = {
@@ -23310,6 +23311,8 @@ function paintTour() {
 /* 자리를 다시 재게 하는 것들. 스크롤과 리사이즈는 앵커를 움직이고, 화면이
  * 접히거나 펴지는 것은 앵커를 없애거나 되살린다. */
 function watchTour() {
+  for (const drop of tourWatch) drop();
+  tourWatch = [];
   const again = () => paintTour();
   window.addEventListener("resize", again);
   window.addEventListener("scroll", again, true);
@@ -23350,9 +23353,10 @@ function closeTour() {
  * 판정은 백엔드가 한다. 창은 자기가 아는 사실만 실어 보내고 그 답을 따른다;
  * 거절 사유는 이름으로 돌아오므로 "왜 안 뜨지"에 답할 수 있다. */
 function askForTour(id) {
-  if (isPopout) return Promise.resolve();
+  if (isPopout || tourAsking) return Promise.resolve();
   const steps = TOURS[id];
   if (!steps) return Promise.resolve();
+  tourAsking = true;
   return invoke("tour_decision", {
     ask: {
       id,
@@ -23365,9 +23369,12 @@ function askForTour(id) {
     },
   })
     .then((why) => {
-      if (why === null || why === undefined) startTour(id);
+      if ((why === null || why === undefined) && activeTour === null && !tourSpent) startTour(id);
     })
-    .catch(() => {});
+    .catch(() => {})
+    .finally(() => {
+      tourAsking = false;
+    });
 }
 
 el("tour-x").addEventListener("click", () => closeTour());

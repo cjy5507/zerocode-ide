@@ -695,6 +695,7 @@ impl Session {
         // The person's chord reaches the window as the helper hears it
         // (t-66753 B), not at the window's next command.
         client.watching = StopWatch::start(&socket, &client.token);
+        seed_rows_read_if_empty();
         Ok(client)
     }
 }
@@ -910,8 +911,11 @@ fn signing_identity(details: &str) -> Option<zerocode_core::computer_use::Comput
 
 #[must_use]
 pub(super) fn permission_status() -> ComputerPermissionReport {
-    let report = match permission_status_macos() {
-        Ok(report) => report,
+    match permission_status_macos() {
+        Ok(report) => {
+            settle_session_for(&report.permissions);
+            report
+        }
         Err(error) => ComputerPermissionReport {
             identity: helper_signing_identity(),
             platform: "darwin".into(),
@@ -925,9 +929,7 @@ pub(super) fn permission_status() -> ComputerPermissionReport {
                 .map(|helper| tcc_rows(&helper, None))
                 .unwrap_or_default(),
         },
-    };
-    settle_session_for(&report.permissions);
-    report
+    }
 }
 
 /// The rows as the window last read them: what a helper started since counts on.
@@ -977,11 +979,78 @@ fn forget_rows_read() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
+/// Convert a local TCC database row reading into a definitive status; returns
+/// `None` when the database or signature could not be read.
+fn definitive_status_from_tcc(read: tcc::RowRead) -> Option<ComputerPermissionStatus> {
+    match tcc::verdict(None, read).0 {
+        zerocode_core::computer_use::ComputerPermissionGrant::Granted => {
+            Some(ComputerPermissionStatus::Granted)
+        }
+        zerocode_core::computer_use::ComputerPermissionGrant::Denied
+        | zerocode_core::computer_use::ComputerPermissionGrant::Stale => {
+            Some(ComputerPermissionStatus::NotGranted)
+        }
+        zerocode_core::computer_use::ComputerPermissionGrant::Unreadable => None,
+    }
+}
+
+/// Read the helper's judged permission rows directly from the local TCC store
+/// without launching a probe process. Returns `None` unless every target row
+/// reads as a definitive grant or denial.
+fn read_local_tcc_permissions() -> Option<Vec<ComputerPermissionState>> {
+    let helper = helper_app_path()?;
+    let mut rows = Vec::with_capacity(2);
+    for id in [
+        ComputerPermissionId::Accessibility,
+        ComputerPermissionId::Screenshots,
+    ] {
+        let target = permission_target(id).ok()?;
+        let (_, _, read) = tcc_reads(&target, &helper)
+            .into_iter()
+            .find(|(judged, _, _)| *judged)?;
+        let status = definitive_status_from_tcc(read)?;
+        rows.push(ComputerPermissionState { id, status });
+    }
+    Some(rows)
+}
+
+/// Record `rows` as the initial reading only when `read` is still `None`.
+fn seed_rows_read_with(
+    read: &mut Option<Vec<(ComputerPermissionId, ComputerPermissionStatus)>>,
+    rows: Option<&[ComputerPermissionState]>,
+) -> bool {
+    if read.is_some() {
+        return false;
+    }
+    let Some(rows) = rows else {
+        return false;
+    };
+    *read = Some(rows.iter().map(|row| (row.id, row.status)).collect());
+    true
+}
+
+/// Seed `ROWS_READ` when a helper starts with no prior reading so the first
+/// matching `permission_status()` check does not restart a healthy helper.
+fn seed_rows_read_if_empty() {
+    let needs_seed = ROWS_READ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_none();
+    if !needs_seed {
+        return;
+    }
+    let rows = read_local_tcc_permissions();
+    let mut held = ROWS_READ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    seed_rows_read_with(&mut held, rows.as_deref());
+}
+
 fn permission_status_macos() -> Result<ComputerPermissionReport, ComputerUseError> {
     // A test says what its thread's probe reads, and no helper app starts.
     #[cfg(test)]
-    if let Some(report) = stand_in::probe_report() {
-        return Ok(report);
+    if let Some(outcome) = stand_in::probe_outcome() {
+        return outcome;
     }
     permission_probe(None).map(|(report, _)| report)
 }

@@ -75,9 +75,10 @@ fn structured_marks_need_one_tree_and_no_pixels() {
 fn structured_marks_revoke_the_pixel_diff_baseline() {
     let request = params("structured-baseline");
     let resolved = resolved_key(&request, &frame()).unwrap();
-    keep(
+    keep_if_not_older(
         resolved.clone(),
         LastFrame {
+            seq: next_last_seq(),
             png: vec![1, 2, 3],
             frame: ShotFrame::UNIT,
             acts: 0,

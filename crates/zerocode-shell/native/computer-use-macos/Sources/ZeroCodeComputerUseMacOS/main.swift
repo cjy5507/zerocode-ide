@@ -6315,10 +6315,13 @@ private enum Input {
         } ?? []
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
+        let writtenChangeCount = pasteboard.changeCount
         defer {
-            pasteboard.clearContents()
-            if !previousItems.isEmpty {
-                pasteboard.writeObjects(previousItems)
+            if ClipboardRestorePolicy.shouldRestore(writtenChangeCount: writtenChangeCount, currentChangeCount: pasteboard.changeCount) {
+                pasteboard.clearContents()
+                if !previousItems.isEmpty {
+                    pasteboard.writeObjects(previousItems)
+                }
             }
         }
         try pressKey("cmd+v", pid: pid)

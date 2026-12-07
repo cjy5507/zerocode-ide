@@ -7227,7 +7227,10 @@ async function startAntigravityLogin() {
     return;
   }
   paintAntigravityAccounts();
-  antigravityLoginPollTimer = setInterval(() => void pollAntigravityLogin(), 800);
+  antigravityLoginPollTimer = setInterval(() => {
+    if (document.hidden || settingsView.hidden) return;
+    void pollAntigravityLogin();
+  }, 800);
 }
 
 async function completeAntigravityLogin() {
@@ -11533,6 +11536,9 @@ function setSettingsOpen(on, focus = null) {
   settingsSection = on ? focus : null;
   settingsView.hidden = !on;
   syncSettingsKeepsPlace();
+  if (on && antigravityLoginPollTimer !== null) {
+    void pollAntigravityLogin();
+  }
   if (!on) {
     leaveDesignPage();
     // Release dynamic shortcut & router-model table DOM while Settings is closed.
