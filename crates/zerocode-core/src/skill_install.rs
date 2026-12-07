@@ -418,7 +418,7 @@ fn install_bundled_into(
 /// first run, for an agent found later, and for a skill a later release
 /// adds (t-113689: 「윈도우에서 설치 했는데 동봉스킬도 없고 전부 없던데」) — and
 /// bring a copy an earlier release wrote, which nobody touched since, up to
-/// this build ([`untouched_earlier_release`]).
+/// this build (`untouched_earlier_release`).
 ///
 /// `seeded` holds every `SKILL.md` place a seed has looked at before, kept
 /// by the caller between runs. An empty place in it is not written here
