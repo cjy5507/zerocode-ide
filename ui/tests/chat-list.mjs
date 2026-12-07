@@ -193,17 +193,237 @@ export async function testChatList(browser, origin, ok) {
     ok("chat-list: a conversation put away leaves with five seconds to take it back, and comes back when its state moves",
       away.gone && away.toast && away.back && away.stays && away.returns, JSON.stringify(away));
 
+    const regressions = await page.evaluate(() => {
+      const { waiting } = window.__TERMS__;
+      const todayHead = document.querySelector('.chat-group[data-group="today"] .chat-group-head');
+      const unreadOnBoot = todayHead?.classList.contains("has-unread") ?? null;
+
+      // 1. Paused pane belongs to waiting (not working) with paused label.
+      hookStates.set(waiting, "paused");
+      paintChatList();
+      const pausedRow = document.querySelector(`.chat-group[data-group="waiting"] .chat-row[data-term="${waiting}"]`);
+      const pausedOk = Boolean(pausedRow) &&
+        !document.querySelector(`.chat-group[data-group="working"] .chat-row[data-term="${waiting}"]`) &&
+        pausedRow.dataset.waitKind === "paused" &&
+        pausedRow.querySelector(".chat-row-word")?.textContent === "일시 정지";
+
+      // 2. Non-term attention card and failed wire session surface in waiting with failed label.
+      const prevCards = attentionCards;
+      attentionCards = [
+        ...prevCards,
+        {
+          pane: "board:review-1",
+          agent: "claude",
+          state: "failed",
+          heading: "리뷰 실패",
+          worktree: activeWorktreePath,
+          changed_at: Date.now() - 2_000,
+        },
+      ];
+      const wireTab = {
+        id: "wire-fail-test-tab",
+        kind: "worker",
+        worktree: activeWorktreePath,
+        worker: {
+          wire: "wire-fail-test",
+          session: "wire-fail-test",
+          agent: "codex",
+          cwd: activeWorktreePath,
+          firstLine: "와이어 실패",
+          startedAt: Date.now() - 1_000,
+          wireLog: { status: "failed" },
+        },
+      };
+      tabs.push(wireTab);
+      paintChatList();
+      const waitingTitles = [...document.querySelectorAll('.chat-group[data-group="waiting"] .chat-row')]
+        .map((row) => ({
+          title: row.querySelector(".chat-row-title")?.textContent ?? "",
+          waitKind: row.dataset.waitKind ?? "",
+          word: row.querySelector(".chat-row-word")?.textContent ?? "",
+        }));
+      const nonTermOk = waitingTitles.some((one) => one.title === "리뷰 실패" && one.waitKind === "failed" && one.word === "실패");
+      const failedWireOk = waitingTitles.some((one) => one.title === "와이어 실패" && one.waitKind === "failed" && one.word === "실패");
+      attentionCards = prevCards;
+      tabs.splice(tabs.indexOf(wireTab), 1);
+
+      // 3. Unfocused transition to done lights folded 「오늘 끝남」 unread dot, bounded by live today rows.
+      hookStates.set(waiting, "done");
+      hookStamps.set(waiting, Date.now());
+      // Seed a dead term note to verify closed-tab pruning in the same pass.
+      chatListNotes.away.set("term:999999", "waiting");
+      paintChatList();
+      const headAfterDone = document.querySelector('.chat-group[data-group="today"] .chat-group-head');
+      const unreadOnFinish = (headAfterDone?.classList.contains("has-unread") ?? false) &&
+        headAfterDone?.getAttribute("data-unread") === "true";
+      const deadPruned = !chatListNotes.away.has("term:999999");
+      const seenBounded = chatListSeenDone.size <= 2;
+
+      return { unreadOnBoot, pausedOk, nonTermOk, failedWireOk, unreadOnFinish, deadPruned, seenBounded };
+    });
+    ok("chat-list: paused panes, failed wire sessions, non-term cards, unread dot, and bounded/pruned memory behave accurately",
+      regressions.unreadOnBoot === false && regressions.pausedOk && regressions.nonTermOk && regressions.failedWireOk &&
+        regressions.unreadOnFinish && regressions.deadPruned && regressions.seenBounded,
+      JSON.stringify(regressions));
+
+    const termFocus = await page.evaluate(async () => {
+      const { waiting } = window.__TERMS__;
+      const head = () => document.querySelector('.chat-group[data-group="today"] .chat-group-head');
+      const isUnread = () => (head()?.classList.contains("has-unread") ?? false) &&
+        head()?.getAttribute("data-unread") === "true";
+      const foldedBefore = head()?.getAttribute("aria-expanded") === "false";
+      const unreadBefore = isUnread();
+      setActiveTab(tabOfTerm(waiting).id);
+      if (!document.hasFocus()) focusedTerm = waiting;
+      scheduleAgentPaint(["cards"]);
+      await window.__PAINTED__();
+      paintChatList();
+      return {
+        foldedBefore,
+        unreadBefore,
+        focused: focusedTerm === waiting,
+        foldedAfter: head()?.getAttribute("aria-expanded") === "false",
+        unreadAfter: isUnread(),
+      };
+    });
+    ok("chat-list: focusing a finished term pane clears the folded 「오늘 끝남」 unread dot",
+      termFocus.foldedBefore && termFocus.unreadBefore && termFocus.focused &&
+        termFocus.foldedAfter && !termFocus.unreadAfter,
+      JSON.stringify(termFocus));
+
+    const wireFocus = await page.evaluate(async () => {
+      const { ended } = window.__TERMS__;
+      const head = () => document.querySelector('.chat-group[data-group="today"] .chat-group-head');
+      const isUnread = () => (head()?.classList.contains("has-unread") ?? false) &&
+        head()?.getAttribute("data-unread") === "true";
+      const prevStart = window.__ANSWER__.wire_start;
+      const prevLog = window.__ANSWER__.wire_log;
+      let nextWire = 900;
+      window.__ANSWER__.wire_start = (args) => {
+        const id = nextWire++;
+        return { id, agent: args.agent, protocol: "claude-stream", version: "2.1.319", model: null, session: `wire-focus-${id}` };
+      };
+      window.__ANSWER__.wire_log = (args) => {
+        const held = tabs.find((one) => one.kind === "worker" && one.worker?.wire === args?.id);
+        return {
+          found: true, skipped: false, next: 0, turns: [], asks: [], live: [],
+          status: held?.worker?.wireLog?.status ?? "working",
+          agent: held?.worker?.agent ?? "codex",
+          protocol: "claude-stream", models: [], modes: [], commands: [], tasks: [], steer: true,
+          session: held?.worker?.session ?? null,
+        };
+      };
+      let liveId = null;
+      let switchId = null;
+      try {
+        liveId = await openWirePage("codex", activeWorktreePath, { label: "와이어 보는 중 완료" });
+        const liveTab = tabs.find((one) => one.id === liveId);
+        liveTab.worker.wireLog.status = "working";
+        paintChatList();
+        const activeWhileWorking = activeTabId === liveId;
+        liveTab.worker.wireLog.status = "done";
+        liveTab.worker.endedAt = Date.now();
+        paintChatList();
+        const unreadWhileFocused = isUnread();
+        dropTab(liveId);
+        liveId = null;
+        paintChatList();
+
+        switchId = await openWirePage("claude", activeWorktreePath, { label: "와이어 전환 완료" });
+        const switchTab = tabs.find((one) => one.id === switchId);
+        switchTab.worker.wireLog.status = "working";
+        setActiveTab(tabOfTerm(ended).id);
+        await window.__PAINTED__();
+        paintChatList();
+        switchTab.worker.wireLog.status = "done";
+        switchTab.worker.endedAt = Date.now();
+        paintChatList();
+        const unreadBeforeFocus = isUnread();
+        setActiveTab(switchId);
+        for (let frame = 0; frame < 2; frame += 1) await window.__PAINTED__();
+        const unreadAfterFocus = isUnread();
+        const foldedAfter = head()?.getAttribute("aria-expanded") === "false";
+        return {
+          activeWhileWorking,
+          unreadWhileFocused,
+          unreadBeforeFocus,
+          activeAfterFocus: activeTabId === switchId,
+          unreadAfterFocus,
+          foldedAfter,
+        };
+      } finally {
+        if (liveId) dropTab(liveId);
+        if (switchId) dropTab(switchId);
+        if (prevStart) window.__ANSWER__.wire_start = prevStart; else delete window.__ANSWER__.wire_start;
+        if (prevLog) window.__ANSWER__.wire_log = prevLog; else delete window.__ANSWER__.wire_log;
+        setActiveTab(tabOfTerm(ended).id);
+        paintChatList();
+      }
+    });
+    ok("chat-list: focusing a finished wire conversation clears the folded 「오늘 끝남」 unread dot and keeps it off when it finishes in front",
+      wireFocus.activeWhileWorking && !wireFocus.unreadWhileFocused && wireFocus.unreadBeforeFocus &&
+        wireFocus.activeAfterFocus && !wireFocus.unreadAfterFocus && wireFocus.foldedAfter,
+      JSON.stringify(wireFocus));
+
+    const rowClick = await page.evaluate(async () => {
+      const { ended, waiting } = window.__TERMS__;
+      const head = () => document.querySelector('.chat-group[data-group="today"] .chat-group-head');
+      const isUnread = () => (head()?.classList.contains("has-unread") ?? false) &&
+        head()?.getAttribute("data-unread") === "true";
+      const clickTerm = await openTermTab({ placement: "tab" });
+      try {
+        paneAgents.set(clickTerm, "claude");
+        hookStates.set(clickTerm, "working");
+        hookStates.observe(clickTerm, Date.now());
+        setActiveTab(tabOfTerm(ended).id);
+        if (!document.hasFocus()) focusedTerm = ended;
+        await window.__PAINTED__();
+        paintChatList();
+        hookStates.set(clickTerm, "done");
+        hookStamps.set(clickTerm, Date.now());
+        paintChatList();
+        const foldedBefore = head()?.getAttribute("aria-expanded") === "false";
+        const unreadBefore = isUnread();
+        const todayRows = chatListGroups().get("today");
+        syncTodayUnread(todayRows);
+        const target = todayRows.find((one) => one.term === clickTerm);
+        const button = target ? chatRowNode(target).querySelector(".chat-row-open") : null;
+        button?.click();
+        const seenRecorded = Boolean(target?.seenToken && chatListSeenDone.has(target.seenToken));
+        for (let frame = 0; frame < 2; frame += 1) await window.__PAINTED__();
+        await new Promise((done) => setTimeout(done, 30));
+        const activeMatches = activeTabId === tabOfTerm(clickTerm)?.id;
+        focusedTerm = null;
+        paintChatList();
+        const unreadAfterClick = isUnread();
+        const foldedAfter = head()?.getAttribute("aria-expanded") === "false";
+        return { foldedBefore, unreadBefore, found: Boolean(button), seenRecorded, activeMatches, unreadAfterClick, foldedAfter };
+      } finally {
+        const tab = tabOfTerm(clickTerm);
+        if (tab) dropTab(tab.id);
+        setActiveTab(tabOfTerm(ended).id);
+        hookStamps.set(waiting, (hookStamps.get(waiting) ?? Date.now()) - 500);
+        paintChatList();
+      }
+    });
+    ok("chat-list: clicking a finished conversation row marks it seen and clears the folded 「오늘 끝남」 unread dot",
+      rowClick.foldedBefore && rowClick.unreadBefore && rowClick.found && rowClick.seenRecorded &&
+        rowClick.activeMatches && !rowClick.unreadAfterClick && rowClick.foldedAfter,
+      JSON.stringify(rowClick));
+
     const opened = await page.evaluate(async () => {
       const term = window.__TERMS__.ended;
-      document.querySelector('.chat-group[data-group="today"] .chat-group-head').click();
+      const head = document.querySelector('.chat-group[data-group="today"] .chat-group-head');
+      head.click();
       await new Promise((done) => setTimeout(done, 20));
+      const clearedAfterOpen = !head.classList.contains("has-unread") && head.getAttribute("data-unread") === "false";
       const row = document.querySelector(`.chat-row[data-term="${term}"] .chat-row-open`);
       row?.click();
       await new Promise((done) => setTimeout(done, 50));
-      return { found: Boolean(row), active: activeTabId, want: tabOfTerm(term)?.id };
+      return { found: Boolean(row), active: activeTabId, want: tabOfTerm(term)?.id, clearedAfterOpen };
     });
-    ok("chat-list: 「오늘 끝남」 opens on a press, and a row brings its conversation's tab forward",
-      opened.found && opened.active === opened.want, JSON.stringify(opened));
+    ok("chat-list: 「오늘 끝남」 opens on a press, clears the unread dot, and a row brings its conversation's tab forward",
+      opened.found && opened.clearedAfterOpen && opened.active === opened.want, JSON.stringify(opened));
 
     const back = await page.evaluate(() => {
       chatListSidebar = false;

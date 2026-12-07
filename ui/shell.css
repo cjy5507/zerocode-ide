@@ -1177,10 +1177,39 @@ kbd {
   .vault-live[data-state="working"] > .vault-live-mark {
     animation: none;
   }
+
+  .chat-group[data-group="today"] > .chat-group-head > .chat-group-count::after {
+    transition: none;
+  }
 }
 
 .chat-group-count {
   font-variant-numeric: tabular-nums;
+}
+
+.chat-group[data-group="today"] > .chat-group-head > .chat-group-count {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.chat-group[data-group="today"] > .chat-group-head > .chat-group-count::after {
+  content: "";
+  width: calc(var(--space-2) - var(--rule-width) * 2);
+  height: calc(var(--space-2) - var(--rule-width) * 2);
+  border-radius: 50%;
+  background: var(--signal-done);
+  opacity: 0;
+  transform: scale(0.5);
+  pointer-events: none;
+  transition:
+    opacity var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-standard);
+}
+
+.chat-group[data-group="today"] > .chat-group-head.has-unread > .chat-group-count::after {
+  opacity: 1;
+  transform: scale(1);
 }
 
 .chat-group-chevron {
@@ -1283,6 +1312,14 @@ kbd {
 
 .chat-row[data-said="waiting"] .chat-row-word {
   color: var(--signal-you);
+}
+
+.chat-row[data-wait-kind="failed"] .chat-row-word {
+  color: var(--signal-halt);
+}
+
+.chat-row[data-wait-kind="paused"] .chat-row-word {
+  color: var(--signal-wait);
 }
 
 .chat-row-act {
