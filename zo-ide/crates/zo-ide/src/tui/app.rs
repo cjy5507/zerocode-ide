@@ -2675,6 +2675,41 @@ impl Ui {
     /// [`Self::paint`] up to the frame's end: the rows are in the painter's
     /// frame, not yet written out, and the cursor's place is handed back. A
     /// test reads the frame's bytes here.
+    fn live_footer_tasks(&self) -> Vec<view::LiveTaskRow> {
+        let shell_count = self.background_shells.load();
+        if self.subagent_progress.is_empty() && shell_count == 0 {
+            return Vec::new();
+        }
+        let mut tasks: Vec<view::LiveTaskRow> = self
+            .subagent_progress
+            .iter()
+            .map(|agent| view::LiveTaskRow {
+                kind: view::LiveTaskKind::Agent,
+                label: agent.label.clone(),
+                detail: agent.activity.clone(),
+                elapsed: agent.elapsed,
+                tool_calls: Some(agent.tool_calls),
+                quiet: agent.may_be_stuck(),
+            })
+            .collect();
+        if shell_count > 0 {
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            for shell in self.background_shells.snapshot() {
+                tasks.push(view::LiveTaskRow {
+                    kind: view::LiveTaskKind::Shell,
+                    label: "shell".to_string(),
+                    detail: shell.label,
+                    elapsed: Duration::from_secs(now_unix.saturating_sub(shell.started_epoch)),
+                    tool_calls: None,
+                    quiet: false,
+                });
+            }
+        }
+        tasks
+    }
+
     fn paint_rows(&mut self) -> Option<(u16, u16)> {
         let now = Instant::now();
         // 페이저는 뷰포트를 통째로 쓴다. 렌더가 창 높이를 정하므로 여기서
@@ -2736,39 +2771,7 @@ impl Ui {
             self.painter.max_height()
         };
         let (footer_model, model_note) = self.footer_model();
-        let shell_count = self.background_shells.load();
-        let live_tasks: Vec<view::LiveTaskRow> = if self.subagent_progress.is_empty() && shell_count == 0 {
-            Vec::new()
-        } else {
-            let mut tasks: Vec<view::LiveTaskRow> = self
-                .subagent_progress
-                .iter()
-                .map(|agent| view::LiveTaskRow {
-                    kind: view::LiveTaskKind::Agent,
-                    label: agent.label.clone(),
-                    detail: agent.activity.clone(),
-                    elapsed: agent.elapsed,
-                    tool_calls: Some(agent.tool_calls),
-                    quiet: agent.may_be_stuck(),
-                })
-                .collect();
-            if shell_count > 0 {
-                let now_unix = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                for shell in self.background_shells.snapshot() {
-                    tasks.push(view::LiveTaskRow {
-                        kind: view::LiveTaskKind::Shell,
-                        label: "shell".to_string(),
-                        detail: shell.label,
-                        elapsed: Duration::from_secs(now_unix.saturating_sub(shell.started_epoch)),
-                        tool_calls: None,
-                        quiet: false,
-                    });
-                }
-            }
-            tasks
-        };
+        let live_tasks = self.live_footer_tasks();
         if let Some(status_line) = self.status_line.as_ref() {
             status_line.start_once(|| self.status_line_facts());
         }

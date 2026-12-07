@@ -39,6 +39,7 @@ fn frame<'a>(composer: &'a Composer, status: Option<&'a Status>) -> Frame<'a> {
         cwd: "/tmp/x",
         context_left: Some(80),
         context_used_tokens: Some(40_000),
+        live_tasks: &[],
         plan_mode: false,
         goal_status: None,
         loop_status: None,

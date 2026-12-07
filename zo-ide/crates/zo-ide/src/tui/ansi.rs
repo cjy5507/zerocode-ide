@@ -120,13 +120,13 @@ pub(super) fn push_u8(out: &mut String, n: u8) {
 #[inline]
 pub(super) fn push_usize(out: &mut String, mut n: usize) {
     if n < 10 {
-        out.push((b'0' + n as u8) as char);
+        out.push((b'0' + u8::try_from(n).unwrap_or(0)) as char);
         return;
     }
     let mut buf = [0u8; 20];
     let mut len = 0usize;
     while n > 0 {
-        buf[len] = b'0' + (n % 10) as u8;
+        buf[len] = b'0' + u8::try_from(n % 10).unwrap_or(0);
         n /= 10;
         len += 1;
     }

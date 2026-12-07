@@ -400,12 +400,12 @@ impl<W: Write> Painter<W> {
         } else {
             0
         };
-        if from < self.frame.len() && !self.failed {
-            if self.out.write_all(&self.frame.as_bytes()[from..]).is_err()
-                || self.out.flush().is_err()
-            {
-                self.failed = true;
-            }
+        if from < self.frame.len()
+            && !self.failed
+            && (self.out.write_all(&self.frame.as_bytes()[from..]).is_err()
+                || self.out.flush().is_err())
+        {
+            self.failed = true;
         }
         self.frame.clear();
     }

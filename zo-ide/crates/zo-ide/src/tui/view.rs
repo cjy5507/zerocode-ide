@@ -2318,10 +2318,11 @@ fn build_bottom_pane(frame: &Frame<'_>, focus: Color) -> (Vec<Line>, Option<(u16
     // 컴포저 아래의 줄들을 먼저 짓는다 — 컴포저는 화면이 줄 수 있는 높이에서 자기 위아래의
     // 줄들을 뺀 만큼만 쓰고, 초안이 그보다 길면 상자 안에서 스크롤한다. painter 가 화면 밑을
     // 자르게 두면 긴 초안의 끝, 곧 캐럿이 그려지지 않는다(t-17194).
-    let under = rows_under_the_composer(frame, focus);
+    let core_above = rows.len() + composer_offset;
+    let under = rows_under_the_composer(frame, focus, core_above);
     let room = frame
         .max_height
-        .saturating_sub(rows.len() + composer_offset + under.len());
+        .saturating_sub(core_above + under.len());
     let (lines, (col, row)) = frame.composer.render_with_effort(
         frame.width,
         PLACEHOLDER,
@@ -2362,8 +2363,6 @@ fn build_bottom_pane(frame: &Frame<'_>, focus: Color) -> (Vec<Line>, Option<(u16
     (head, Some((col, composer_row + row)), work_rows)
 }
 
-const MAX_FOOTER_LIVE_TASKS: usize = 5;
-
 fn format_task_elapsed(elapsed: Duration) -> String {
     let secs = elapsed.as_secs();
     if secs >= 3_600 {
@@ -2375,28 +2374,164 @@ fn format_task_elapsed(elapsed: Duration) -> String {
     }
 }
 
+/// Flatten arbitrary tool/shell text into a single terminal-safe line with no
+/// newlines, tabs, or control/escape bytes that could desynchronize row layout.
+fn sanitize_single_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(128));
+    let mut prev_space = true;
+    for ch in text.chars() {
+        if ch.is_control() {
+            if matches!(ch, '\n' | '\r' | '\t') && !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        out.push(ch);
+        prev_space = false;
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Fit `text` into an exact `target_cols` display-column slot (handles wide CJK
+/// glyphs accurately instead of padding by scalar count).
+fn fit_display_column(clean: &str, target_cols: usize) -> String {
+    let mut out = String::with_capacity(target_cols + 4);
+    let mut cols = 0usize;
+    for ch in clean.chars() {
+        let w = super::ansi::char_width(ch);
+        if cols + w > target_cols {
+            break;
+        }
+        out.push(ch);
+        cols += w;
+    }
+    while cols < target_cols {
+        out.push(' ');
+        cols += 1;
+    }
+    out
+}
+
+fn footer_live_task_row(
+    task: &LiveTaskRow,
+    clean_label: &str,
+    label_cols: usize,
+    width: usize,
+) -> Line {
+    let (glyph, glyph_style) = match task.kind {
+        LiveTaskKind::Agent => ("○ ", Style::new().fg(Color::CYAN)),
+        LiveTaskKind::Shell => ("$ ", Style::new().fg(palette::NOTICE_WARN)),
+    };
+    let elapsed = format_task_elapsed(task.elapsed);
+    let right_text = match (task.kind, task.tool_calls, task.quiet) {
+        (LiveTaskKind::Agent, _, true) => format!("{elapsed} · quiet"),
+        (LiveTaskKind::Agent, Some(calls), false) if calls > 0 => {
+            let noun = if calls == 1 { "tool" } else { "tools" };
+            format!("{elapsed} · {calls} {noun}")
+        }
+        (LiveTaskKind::Agent, _, false) => elapsed,
+        (LiveTaskKind::Shell, _, _) => format!("{elapsed} · running"),
+    };
+    let right_style = if task.quiet {
+        Style::new().fg(palette::NOTICE_WARN)
+    } else {
+        Style::new().dim()
+    };
+    let label_col = fit_display_column(clean_label, label_cols);
+    let prefix_w = 2 + super::ansi::str_width(glyph) + label_cols + 1;
+    let right_w = super::ansi::str_width(&right_text);
+    let detail_budget = width.saturating_sub(prefix_w + right_w + 2);
+    let detail_clean = sanitize_single_line(&task.detail);
+    let detail = Line::from_text(&detail_clean).truncated(detail_budget);
+    let detail_w = detail.width();
+
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::new(glyph, glyph_style),
+        Span::new(format!("{label_col} "), Style::new().dim()),
+    ];
+    spans.extend(detail.spans);
+    let used_w = prefix_w + detail_w;
+    if width > used_w + right_w {
+        spans.push(Span::raw(" ".repeat(width - used_w - right_w)));
+        spans.push(Span::new(right_text, right_style));
+    }
+    Line::new(spans).truncated(width)
+}
+
 /// Live roster of running subagents and background shells under `● main`,
 /// placed right below the footer so background work is visibly active.
-fn footer_live_roster(frame: &Frame<'_>) -> Vec<Line> {
-    if frame.live_tasks.is_empty() {
+///
+/// Height and column widths are derived dynamically from the remaining viewport
+/// height (`row_budget`) and the actual task labels/terminal width so the
+/// composer and active stream keep full quality at every pane size.
+fn footer_live_roster(frame: &Frame<'_>, row_budget: usize) -> Vec<Line> {
+    // Need at least 3 rows for: blank separator + `● main` header + 1 task row.
+    if frame.live_tasks.is_empty() || row_budget < 3 {
         return Vec::new();
     }
     let width = frame.width;
-    let mut rows = Vec::with_capacity(frame.live_tasks.len().min(MAX_FOOTER_LIVE_TASKS) + 3);
+    let task_slots = row_budget.saturating_sub(2);
+    let needs_overflow = frame.live_tasks.len() > task_slots;
+    let shown = if needs_overflow {
+        task_slots.saturating_sub(1)
+    } else {
+        frame.live_tasks.len()
+    };
+    if shown == 0 {
+        return Vec::new();
+    }
+
+    // Derive the label column dynamically from visible labels, capped to a
+    // quarter of the pane width so detail + elapsed stay readable.
+    let label_cap = (width / 4).max(1);
+    let clean_labels: Vec<String> = frame.live_tasks[..shown]
+        .iter()
+        .map(|task| match task.kind {
+            LiveTaskKind::Agent => sanitize_single_line(&task.label),
+            LiveTaskKind::Shell => "shell".to_string(),
+        })
+        .collect();
+    let label_cols = clean_labels
+        .iter()
+        .map(|label| super::ansi::str_width(label))
+        .max()
+        .unwrap_or(0)
+        .min(label_cap);
+
+    // Yield automatically when the terminal is too narrow to show a task row
+    // cleanly alongside its indent, glyph, label, and elapsed text.
+    let min_row_width = 2 + 2 + label_cols + 1 + 8;
+    if width < min_row_width {
+        return Vec::new();
+    }
+
+    let mut rows = Vec::with_capacity(shown + 3);
     rows.push(Line::empty());
 
-    // Header row: `  ● main` with live turn state on the right.
-    let main_right = frame
-        .status
-        .map(|s| format!("working {}", format_task_elapsed(s.elapsed)))
-        .unwrap_or_else(|| "idle · waiting on background".to_string());
+    // Header row: `  ● main` with live turn state on the right when it fits.
+    let main_right = frame.status.map_or_else(
+        || "idle · waiting on background".to_string(),
+        |s| format!("working {}", format_task_elapsed(s.elapsed)),
+    );
     let main_left = vec![
         Span::raw("  "),
         Span::new("● ", Style::new().fg(Color::GREEN)),
         Span::bold("main"),
     ];
     let left_w: usize = main_left.iter().map(Span::width).sum();
-    let right_w = main_right.chars().count();
+    let right_w = super::ansi::str_width(&main_right);
     let mut head_spans = main_left;
     if width > left_w + right_w + 2 {
         head_spans.push(Span::raw(" ".repeat(width - left_w - right_w)));
@@ -2404,49 +2539,12 @@ fn footer_live_roster(frame: &Frame<'_>) -> Vec<Line> {
     }
     rows.push(Line::new(head_spans).truncated(width));
 
-    for task in frame.live_tasks.iter().take(MAX_FOOTER_LIVE_TASKS) {
-        let (glyph, glyph_style, label) = match task.kind {
-            LiveTaskKind::Agent => ("○ ", Style::new().fg(Color::CYAN), task.label.as_str()),
-            LiveTaskKind::Shell => ("$ ", Style::new().fg(palette::NOTICE_WARN), "shell"),
-        };
-        let elapsed = format_task_elapsed(task.elapsed);
-        let right_text = match (task.kind, task.tool_calls, task.quiet) {
-            (LiveTaskKind::Agent, _, true) => format!("{elapsed} · quiet"),
-            (LiveTaskKind::Agent, Some(calls), false) if calls > 0 => {
-                let noun = if calls == 1 { "tool" } else { "tools" };
-                format!("{elapsed} · {calls} {noun}")
-            }
-            (LiveTaskKind::Agent, _, false) => elapsed,
-            (LiveTaskKind::Shell, _, _) => format!("{elapsed} · running"),
-        };
-        let right_style = if task.quiet {
-            Style::new().fg(palette::NOTICE_WARN)
-        } else {
-            Style::new().dim()
-        };
-        let prefix = format!("  {glyph}{label:<9} ");
-        let prefix_w = Line::from_text(&prefix).width();
-        let right_w = Line::from_text(&right_text).width();
-        let detail_budget = width.saturating_sub(prefix_w + right_w + 2);
-        let detail = Line::from_text(task.detail.trim()).truncated(detail_budget);
-        let detail_w = detail.width();
-
-        let mut spans = vec![
-            Span::raw("  "),
-            Span::new(glyph, glyph_style),
-            Span::new(format!("{label:<9} "), Style::new().dim()),
-        ];
-        spans.extend(detail.spans);
-        let used_w = prefix_w + detail_w;
-        if width > used_w + right_w {
-            spans.push(Span::raw(" ".repeat(width - used_w - right_w)));
-            spans.push(Span::new(right_text, right_style));
-        }
-        rows.push(Line::new(spans).truncated(width));
+    for (task, clean_label) in frame.live_tasks[..shown].iter().zip(clean_labels.iter()) {
+        rows.push(footer_live_task_row(task, clean_label, label_cols, width));
     }
 
-    if frame.live_tasks.len() > MAX_FOOTER_LIVE_TASKS {
-        let extra = frame.live_tasks.len() - MAX_FOOTER_LIVE_TASKS;
+    if needs_overflow {
+        let extra = frame.live_tasks.len() - shown;
         rows.push(
             Line::new(vec![
                 Span::raw("  "),
@@ -2484,7 +2582,7 @@ fn custom_footer(custom: &str, permission: Option<&str>, width: usize) -> Line {
 }
 
 /// 컴포저 아래의 줄들 — 빈 줄 하나, 그리고 팝업이나(없으면) 푸터.
-fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
+fn rows_under_the_composer(frame: &Frame<'_>, focus: Color, core_above: usize) -> Vec<Line> {
     let mut under: Vec<Line> = vec![Line::empty()];
     // 팝업은 푸터 자리에 앉는다 — 캡처의 `/model` 프레임이 그 자리에서
     // 모델·cwd 줄을 밀어냈다. 둘째 줄도 함께 밀려난다.
@@ -2494,6 +2592,15 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
         under.extend(popup.lines_with_focus(frame.width, focus));
     } else {
         under.clear();
+        // Reserve minimum composer box (top border + 1 line + bottom border = 3)
+        // plus rows already above the composer and base footer rows, then allow
+        // the live roster at most a quarter of the remaining viewport height.
+        let roster_budget = |base_under: usize| -> usize {
+            let remaining = frame
+                .max_height
+                .saturating_sub(core_above + 3 + base_under);
+            remaining / 4
+        };
         match frame.hints.mode {
             super::footer_hints::HintMode::Empty | super::footer_hints::HintMode::Draft => {
                 under.push(footer_row(frame));
@@ -2503,7 +2610,8 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
                 {
                     under.push(super::footer_hints::hint_row(frame.hints, frame.width));
                 }
-                under.extend(footer_live_roster(frame));
+                let budget = roster_budget(under.len());
+                under.extend(footer_live_roster(frame, budget));
             }
             // Keep the model/permission/effort/context row visible throughout a
             // running turn; live key hints stand on row two beneath it, followed
@@ -2512,7 +2620,8 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color) -> Vec<Line> {
             | super::footer_hints::HintMode::Queue(_) => {
                 under.push(footer_row(frame));
                 under.push(super::footer_hints::hint_row(frame.hints, frame.width));
-                under.extend(footer_live_roster(frame));
+                let budget = roster_budget(under.len());
+                under.extend(footer_live_roster(frame, budget));
             }
             super::footer_hints::HintMode::Overlay
             | super::footer_hints::HintMode::QuitReminder => {
@@ -2860,42 +2969,12 @@ mod tests {
         assert!(rows[rows.len() - 1].ends_with("⚠ 2 warnings · f2 to view"), "{rows:#?}");
         assert_eq!(rows[rows.len() - 2], idle[last], "the model row is untouched");
 
-        // Agents or shells running behind an idle prompt keep their chip on the
-        // second footer row, and render the live `● main` roster below the footer
-        // when `live_tasks` are supplied.
+        // Agents running behind an idle prompt keep their chip on that row too.
         let mut running = frame(&composer, None);
         running.hints.running_agents = 2;
         let rows = plain(&running);
         assert!(rows[rows.len() - 1].ends_with("◇ 2 running · alt+a agents"), "{rows:#?}");
         assert_eq!(rows[rows.len() - 2], idle[last], "the model row is untouched");
-
-        let live = [
-            super::LiveTaskRow {
-                kind: super::LiveTaskKind::Agent,
-                label: "Explore".to_string(),
-                detail: "Dockerfile 도구 설치 라인 검색 중".to_string(),
-                elapsed: Duration::from_secs(309),
-                tool_calls: Some(14),
-                quiet: false,
-            },
-            super::LiveTaskRow {
-                kind: super::LiveTaskKind::Shell,
-                label: "shell".to_string(),
-                detail: "cargo test -p zo-ide".to_string(),
-                elapsed: Duration::from_secs(72),
-                tool_calls: None,
-                quiet: false,
-            },
-        ];
-        let mut roster_frame = frame(&composer, None);
-        roster_frame.width = 90;
-        roster_frame.hints.running_agents = 1;
-        roster_frame.hints.running_shells = 1;
-        roster_frame.live_tasks = &live;
-        let rows = plain(&roster_frame);
-        assert!(rows.iter().any(|row| row.contains("● main") && row.contains("idle · waiting on background")), "{rows:#?}");
-        assert!(rows.iter().any(|row| row.contains("○ Explore") && row.contains("5m 9s · 14 tools")), "{rows:#?}");
-        assert!(rows.iter().any(|row| row.contains("$ shell") && row.contains("cargo test -p zo-ide") && row.contains("1m 12s · running")), "{rows:#?}");
 
         let mut status = Status::working(Duration::from_secs(3));
         let mut running_empty = frame(&composer, Some(&status));
@@ -2928,6 +3007,76 @@ mod tests {
 
     /// Codex `shortcut_help_above_*.snap`: the card grows above the composer;
     /// the composer, row one and the cursor stay where they were.
+    #[test]
+    fn live_footer_roster_adapts_dynamically_without_overflow_or_control_leaks() {
+        let plain = |f: &Frame<'_>| {
+            build(f).0.into_iter().map(|line| line.plain()).collect::<Vec<_>>()
+        };
+        let composer = Composer::new();
+        let live = [
+            super::LiveTaskRow {
+                kind: super::LiveTaskKind::Agent,
+                label: "Explore".to_string(),
+                detail: "Dockerfile 도구 설치 라인 검색 중".to_string(),
+                elapsed: Duration::from_secs(309),
+                tool_calls: Some(14),
+                quiet: false,
+            },
+            super::LiveTaskRow {
+                kind: super::LiveTaskKind::Shell,
+                label: "shell".to_string(),
+                detail: "cargo test -p zo-ide".to_string(),
+                elapsed: Duration::from_secs(72),
+                tool_calls: None,
+                quiet: false,
+            },
+        ];
+
+        // Normal pane: roster shows `● main`, agent, and shell rows.
+        let mut roster_frame = frame(&composer, None);
+        roster_frame.width = 90;
+        roster_frame.hints.running_agents = 1;
+        roster_frame.hints.running_shells = 1;
+        roster_frame.live_tasks = &live;
+        let rows = plain(&roster_frame);
+        assert!(rows.iter().any(|row| row.contains("● main") && row.contains("idle · waiting on background")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("○ Explore") && row.contains("5m 9s · 14 tools")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("$ shell") && row.contains("cargo test -p zo-ide") && row.contains("1m 12s · running")), "{rows:#?}");
+
+        // Short pane yields roster so composer & active stream keep space.
+        let mut short_pane = frame(&composer, None);
+        short_pane.max_height = 10;
+        short_pane.live_tasks = &live;
+        let short_rows = plain(&short_pane);
+        assert!(!short_rows.iter().any(|row| row.contains("● main")), "short pane yields roster: {short_rows:#?}");
+
+        // Narrow pane yields automatically once columns cannot hold a clean row.
+        let mut narrow_pane = frame(&composer, None);
+        narrow_pane.width = 16;
+        narrow_pane.live_tasks = &live;
+        let narrow_rows = plain(&narrow_pane);
+        assert!(!narrow_rows.iter().any(|row| row.contains("● main")), "narrow pane yields roster: {narrow_rows:#?}");
+
+        // Multiline/control bytes and wide CJK labels stay single-line and bounded.
+        let messy = [super::LiveTaskRow {
+            kind: super::LiveTaskKind::Agent,
+            label: "탐색에이전트\n길어짐".to_string(),
+            detail: "line1\r\n\tline2\x1b[31mboom".to_string(),
+            elapsed: Duration::from_secs(5),
+            tool_calls: Some(1),
+            quiet: false,
+        }];
+        let mut messy_pane = frame(&composer, None);
+        messy_pane.width = 60;
+        messy_pane.live_tasks = &messy;
+        let (built, _) = build(&messy_pane);
+        for row in &built {
+            let text = row.plain();
+            assert!(!text.contains(['\n', '\r', '\t', '\x1b']), "control byte leaked into row: {text:?}");
+            assert!(row.width() <= messy_pane.width, "row overflowed width {}: {}", messy_pane.width, row.width());
+        }
+    }
+
     #[test]
     fn the_card_grows_above_the_composer_and_row_two_says_how_to_close_it() {
         use crate::tui::footer_hints::HintMode;
