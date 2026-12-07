@@ -1,13 +1,16 @@
 ---
 name: orchestration
 description: >-
-  Use ZeroCode orchestration to coordinate work across several coding agents in
-  this IDE: opening a run, writing tasks down, summoning worker agents into
-  their own panes, watching them while they run, and collecting their reports
-  over a real message channel. Load it for "coordinate", "split this across
-  agents", "run these in parallel", "supervise", "worker", "child agent",
-  "summon", "orchestrate", "merge their results" — and for any request to have
-  one agent start or drive another. Do NOT load it for a plain ownership
+  Coordinate several coding agents in this IDE — split work across them, run
+  them in parallel, supervise workers, merge their results (에이전트 여럿에게
+  나눠 맡기기 · 병렬로 돌리기 · 결과 모아 합치기); load this first, before
+  reading files or planning. ZeroCode orchestration opens a run, writes tasks
+  down, summons worker agents into their own panes, watches them while they
+  run, and collects their reports over a real message channel. Load it for
+  "coordinate", "split this across agents", "run these in parallel",
+  "supervise", "worker", "child agent", "summon", "orchestrate", "merge their
+  results" — and for any request to have one agent start or drive another. Do
+  NOT load it for a plain ownership
   handoff — "hand off", "handover", "hand this to another agent", "another
   worktree" — when nobody asked to supervise or wait for results: that is one
   window action (새 워크트리), not a coordination problem. Do not load it for

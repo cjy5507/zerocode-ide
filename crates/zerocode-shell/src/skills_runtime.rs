@@ -385,7 +385,9 @@ pub(crate) fn install_bundled_skill(
 /// and nothing stands yet, once for each place, without a press
 /// ([`zerocode_core::skill_install::seed_bundled_skills`], t-113689). The
 /// places looked at before are kept in [`SEEDED_FILE`] under the app's data,
-/// so a skill the person took out stays out. Whether any copy was written.
+/// so a skill the person took out stays out. A copy an earlier release
+/// wrote, which nobody touched since, is brought up to this build too
+/// (t-164361). Whether any copy was written.
 pub(crate) fn seed_bundled(
     home: &Path,
     data: &Path,

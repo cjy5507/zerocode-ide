@@ -12,7 +12,11 @@
 //! the skills store, P3-2).
 //! zo reads only its own roots (`skill_search_roots`), Claude Code reads its
 //! config home's `skills` and nothing like a shared folder (its skills page),
-//! and Kiro and Antigravity name no such folder.
+//! and Kiro and Antigravity name no such folder. agy 1.5.25 does read
+//! `~/.agents/skills` (measured against a fake API, 2026-12-08), but its docs
+//! do not say so, so its own folder — `~/.gemini/config/skills`, the one its
+//! docs name, and not `~/.gemini/antigravity/skills`, which it never reads —
+//! keeps a copy; it lists a skill both hold once.
 //!
 //! Which of those follows a link standing in its own folder was read the
 //! same way (2026-11-13), so a skill this build ships can stand there as a
@@ -196,7 +200,7 @@ pub const AGENTS: [LibraryAgent; 10] = [
         in_catalog: true,
         binary: "agy",
         skills: Skills::OwnOnly,
-        own_skills: &[".gemini/antigravity/skills"],
+        own_skills: &[".gemini/config/skills"],
         follows_links: false,
         mcp: McpPlace::Home(".gemini/config/mcp_config.json"),
         format: Format::Antigravity,

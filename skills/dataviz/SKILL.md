@@ -1,6 +1,6 @@
 ---
 name: dataviz
-description: HTML 아티팩트의 차트·지표·대시보드를 질문에 맞는 형태와 접근 가능한 색·레이블로 만든다.
+description: HTML 아티팩트의 차트·지표·대시보드를 질문에 맞는 형태와 접근 가능한 색·레이블로 만든다. HTML 아티팩트에 차트·지표 카드·대시보드를 그릴 때만 데이터를 찾거나 파일을 열기 전에 이 스킬부터 불러 읽는다. 앱·저장소 코드의 차트·대시보드 컴포넌트 작업에는 쓰지 않는다.
 invocation: auto
 keywords: [차트, chart, 데이터 시각화, dataviz, 대시보드, dashboard]
 ---

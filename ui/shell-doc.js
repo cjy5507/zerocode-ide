@@ -6503,8 +6503,10 @@ function paintLibraryRequired(view) {
 }
 /* One line per shipped skill with a copy to write. 「고쳐 쓰기」 stands only
  * where a copy is missing or an earlier release, and the backend writes only
- * those: a copy edited by hand is named and never offered, and nothing is
- * rewritten until the person presses it (t-55424). */
+ * those: a copy edited by hand is named and never offered (t-55424). The
+ * keeper's seed brings an earlier release's copy nobody touched up to date by
+ * itself (t-164361), so the press is left for a place the person emptied or a
+ * copy that holds a file of theirs. */
 const BUNDLED_COPY_WORDS = Object.freeze({ current: "copyCurrent", stale: "copyStale", edited: "copyEdited", missing: "copyMissing" });
 function bundledSkillLine(view, item) {
   const line = skillElement("p", "skills-bundled-line");

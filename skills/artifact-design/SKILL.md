@@ -1,6 +1,6 @@
 ---
 name: artifact-design
-description: 시각적 완성도가 높은 HTML 아티팩트·보고서·대시보드·작은 앱을 디자인하고 검증·발행한다. 일반 코드 수정에는 적용하지 않는다.
+description: 시각적 완성도가 높은 HTML 아티팩트(보고서·대시보드·작은 앱 페이지)를 디자인하고 검증·발행한다. 만들 것이 HTML 아티팩트일 때만 자료를 찾거나 파일을 열기 전에 이 스킬부터 불러 읽는다. 마크다운·글 보고서(plain-report)나 앱·저장소의 코드 작업에는 쓰지 않는다.
 invocation: auto
 keywords: [아티팩트, artifact, HTML 한 페이지, 대시보드, dashboard, 한 페이지 보고서]
 ---

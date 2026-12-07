@@ -326,30 +326,32 @@ pub fn bundled_copies(
             if copies.iter().any(|copy| copy.path == path) {
                 continue;
             }
-            let state = match std::fs::read(&path) {
-                Ok(bytes) => match copy_state(skill, &bytes) {
-                    // Our text with a reference file gone or an earlier
-                    // release's is an incomplete install, and an install
-                    // completes it.
-                    CopyState::Current if !references_to_write(skill, &dir).is_empty() => {
-                        CopyState::Stale
-                    }
-                    state => state,
-                },
-                Err(error) if error.kind() == io::ErrorKind::NotFound => CopyState::Missing,
-                // A plain file where the skill's folder should stand, or a
-                // copy that cannot be read: not ours to touch either way.
-                Err(_) => CopyState::Edited,
-            };
             copies.push(SkillCopy {
                 agent: agent.clone(),
                 label: label.clone(),
                 path,
-                state,
+                state: copy_in(skill, &dir),
             });
         }
     }
     Ok(copies)
+}
+
+/// What the copy of `skill` in the folder `dir` is.
+fn copy_in(skill: &BundledSkill, dir: &Path) -> CopyState {
+    match std::fs::read(dir.join(SKILL_FILE)) {
+        Ok(bytes) => match copy_state(skill, &bytes) {
+            // Our text with a reference file gone or an earlier
+            // release's is an incomplete install, and an install
+            // completes it.
+            CopyState::Current if !references_to_write(skill, dir).is_empty() => CopyState::Stale,
+            state => state,
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => CopyState::Missing,
+        // A plain file where the skill's folder should stand, or a
+        // copy that cannot be read: not ours to touch either way.
+        Err(_) => CopyState::Edited,
+    }
 }
 
 /// Install one bundled skill for every detected agent, in every root it
@@ -401,7 +403,9 @@ fn install_bundled_into(
                 continue;
             }
             outcomes.push(match &root.link_to {
-                Some(store) => install_linked(skill, agent, label, &root.dir, store, &mut stored),
+                Some(store) => {
+                    install_linked(skill, agent, label, &root.dir, store, only, &mut stored)
+                }
                 None => install_one(skill, agent, label, &root.dir),
             });
         }
@@ -412,15 +416,27 @@ fn install_bundled_into(
 /// Put every skill this build carries where a detected agent reads skills
 /// and nothing stands yet — without a press, once for each place: on the
 /// first run, for an agent found later, and for a skill a later release
-/// adds (t-113689: 「윈도우에서 설치 했는데 동봉스킬도 없고 전부 없던데」).
+/// adds (t-113689: 「윈도우에서 설치 했는데 동봉스킬도 없고 전부 없던데」) — and
+/// bring a copy an earlier release wrote, which nobody touched since, up to
+/// this build (`untouched_earlier_release`).
 ///
 /// `seeded` holds every `SKILL.md` place a seed has looked at before, kept
-/// by the caller between runs. A place in it is not written here again, so
-/// a skill the person took out stays out, and every place this seed looks
-/// at goes into it. A copy that stands is left for the person: an earlier
-/// release's text waits for their press of 「고쳐 쓰기」 (t-55424), and a
-/// text that is not ours is never written over. Writes follow
-/// [`install_bundled_skill`]'s roads, the store's links included.
+/// by the caller between runs. An empty place in it is not written here
+/// again, so a skill the person took out stays out, and every place this
+/// seed looks at goes into it. A copy somebody changed is left for the
+/// person, and a text that is not ours is never written over. Until
+/// 2026-12-08 an earlier release's copy waited for the person's press of
+/// 「고쳐 쓰기」 too (t-55424); that day the coordinator chose that the seed
+/// writes it (t-164361). Writes follow [`install_bundled_skill`]'s roads,
+/// the store's links included.
+///
+/// A place is judged by the folder it is (t-164704, the review of
+/// t-164361). The common store's copy, which every link of ours shows, is
+/// judged as a place of its own, and a link's road writes it only when it
+/// is due; a place that reaches the store's folder — a link of ours, the
+/// window's Claude home — is due only when the store's copy is due too. A
+/// skill folder that is a link to anywhere else is somebody's, and the seed
+/// never writes through it.
 pub fn seed_bundled_skills(
     home: &Path,
     launched: &[(String, PathBuf)],
@@ -432,17 +448,37 @@ pub fn seed_bundled_skills(
         let Ok(copies) = bundled_copies(skill.name, home, launched, detected) else {
             continue;
         };
-        let empty: BTreeSet<PathBuf> = copies
+        let due_at = |dir: &Path, state: CopyState, place: &Path| match state {
+            CopyState::Missing => !seeded.contains(place),
+            CopyState::Stale => untouched_earlier_release(skill, dir),
+            CopyState::Current | CopyState::Edited => false,
+        };
+        let store = standing_store(&discovery_sources(home, &[])).map(|store| {
+            let dir = store.join(skill.name);
+            let place = dir.join(SKILL_FILE);
+            let due = !live_link(&dir) && due_at(&dir, copy_in(skill, &dir), &place);
+            (dir, place, due)
+        });
+        let mut due: BTreeSet<PathBuf> = copies
             .iter()
-            .filter(|copy| copy.state == CopyState::Missing && !seeded.contains(&copy.path))
+            .filter(|copy| {
+                copy.path.parent().is_some_and(|dir| match &store {
+                    Some((in_store, _, store_due)) if same_folder(dir, in_store) => {
+                        *store_due && due_at(dir, copy.state, &copy.path)
+                    }
+                    _ => !live_link(dir) && due_at(dir, copy.state, &copy.path),
+                })
+            })
             .map(|copy| copy.path.clone())
             .collect();
+        if let Some((_, place, true)) = store {
+            due.insert(place);
+        }
         seeded.extend(copies.into_iter().map(|copy| copy.path));
-        if empty.is_empty() {
+        if due.is_empty() {
             continue;
         }
-        if let Ok(written) =
-            install_bundled_into(skill.name, home, launched, detected, Some(&empty))
+        if let Ok(written) = install_bundled_into(skill.name, home, launched, detected, Some(&due))
         {
             outcomes.extend(written);
         }
@@ -450,13 +486,34 @@ pub fn seed_bundled_skills(
     outcomes
 }
 
+/// Whether the copy in `dir` is one an earlier release wrote and nobody
+/// touched since: every file in it is a text a release shipped for `skill`
+/// ([`folder_is_ours`]), and its `SKILL.md` or a reference file holds an
+/// earlier release's. Judged by what stands, so a copy that only lacks a
+/// file a person took out is theirs to fill (t-164361).
+fn untouched_earlier_release(skill: &BundledSkill, dir: &Path) -> bool {
+    let earlier = |name: &str, book: &str, carried: &str| {
+        std::fs::read(dir.join(name))
+            .is_ok_and(|bytes| text_state(book, carried, &bytes) == CopyState::Stale)
+    };
+    folder_is_ours(skill, dir)
+        && (earlier(SKILL_FILE, skill.name, skill.content)
+            || skill
+                .files
+                .iter()
+                .any(|(name, carried)| earlier(name, &format!("{}/{name}", skill.name), carried)))
+}
+
 /// Put the store's copy of `skill` where `root` should hold it, as a link.
 ///
 /// The store takes the skill first (once per install, `stored`), by the copy
 /// rule: a store whose copy is somebody's text keeps it, and the link shows
-/// the agent that text — the one every other agent reads. A store that
-/// cannot hold the skill leaves the agent a copy of its own instead. What
-/// already stands in `root`:
+/// the agent that text — the one every other agent reads. A seed (`only`)
+/// writes the store's copy only when its own place is due
+/// ([`seed_bundled_skills`]), so one a person changed stays as it is though
+/// this agent's copy is due (t-164704). A store that cannot hold the skill
+/// leaves the agent a copy of its own instead. What already stands in
+/// `root`:
 ///
 /// - the store's own folder (the window's Claude home is a link to the
 ///   store, so its skills are the store's): what the store's install did;
@@ -482,11 +539,25 @@ fn install_linked(
     label: &str,
     root: &Path,
     store: &Path,
+    only: Option<&BTreeSet<PathBuf>>,
     stored: &mut Option<SkillInstallOutcome>,
 ) -> SkillInstallOutcome {
     let in_store = store.join(skill.name);
     let store_did = stored
-        .get_or_insert_with(|| install_one(skill, agent, label, store))
+        .get_or_insert_with(|| {
+            let place = in_store.join(SKILL_FILE);
+            if only.is_some_and(|only| !only.contains(&place)) {
+                SkillInstallOutcome {
+                    agent: agent.to_string(),
+                    label: label.to_string(),
+                    path: place,
+                    state: InstallState::Kept,
+                    detail: "공통 저장소의 사본을 그대로 두었습니다".to_string(),
+                }
+            } else {
+                install_one(skill, agent, label, store)
+            }
+        })
         .clone();
     if !in_store.join(SKILL_FILE).is_file() {
         return install_one(skill, agent, label, root);
@@ -688,6 +759,14 @@ fn same_folder(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
+}
+
+/// Whether `dir` is itself a link that reaches something. On Windows a
+/// junction is one too: `std` reads every name-surrogate reparse point, a
+/// symbolic link or a junction, as a link (`FileType::is_symlink`, Rust
+/// 1.94), and `canonicalize` resolves both.
+fn live_link(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) && dir.exists()
 }
 
 /// Exchange two names in one step: each then names what the other did.
@@ -1725,7 +1804,7 @@ mod tests {
         assert_eq!(
             copies[3].path,
             home.path()
-                .join(".gemini/antigravity/skills/second-brain")
+                .join(".gemini/config/skills/second-brain")
                 .join(SKILL_FILE)
         );
         // Reading writes nothing.
@@ -1820,12 +1899,18 @@ mod tests {
         assert!(!taken_out.exists());
     }
 
-    /// The seed writes only where nothing stands: a copy somebody edited is
-    /// kept to the byte, and an earlier release's copy waits for the
-    /// person's press of 「고쳐 쓰기」 (t-55424) — the seed never rewrites. Both
-    /// places count as seen, so a later look does not come back to them.
+    /// The seed writes where nothing stands and brings a copy of an earlier
+    /// release that nobody touched up to this build's text; a copy somebody
+    /// edited is kept to the byte. Both places count as seen.
+    ///
+    /// Until 2026-12-08 an earlier release's copy waited for the person's
+    /// press of 「고쳐 쓰기」 (t-55424), so a skill text a release changed
+    /// never reached a machine that had it installed. That day the
+    /// coordinator chose that the seed writes it (t-164361, m-164437), after
+    /// the person's standing word 「항상 최신 릴리즈에 새로 받는 사람들도
+    /// 적용되야해」.
     #[test]
-    fn a_seed_writes_only_where_nothing_stands() {
+    fn a_seed_brings_a_copy_nobody_touched_up_to_date_and_keeps_an_edited_one() {
         let home = tempfile::tempdir().unwrap();
         let current = bundled_skill("second-brain").unwrap().content;
         let mine = format!("{current}\n- 내 볼트는 ~/Notes 다.\n");
@@ -1844,16 +1929,206 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(stale.join(SKILL_FILE)).unwrap(),
-            SECOND_BRAIN_9F3B7DBCE
+            current
         );
         let second_brain: Vec<(&str, InstallState)> = outcomes
             .iter()
             .filter(|outcome| outcome.path.ends_with("second-brain/SKILL.md"))
             .map(|outcome| (outcome.agent.as_str(), outcome.state))
             .collect();
-        assert_eq!(second_brain, vec![("zo", InstallState::Written)]);
+        assert_eq!(
+            second_brain,
+            vec![
+                ("codex", InstallState::Written),
+                ("zo", InstallState::Written)
+            ]
+        );
         assert!(seeded.contains(&edited.join(SKILL_FILE)));
         assert!(seeded.contains(&stale.join(SKILL_FILE)));
+        // A later look finds nothing left to write.
+        assert!(seed_bundled_skills(home.path(), &[], &agents, &mut seeded).is_empty());
+    }
+
+    /// What a person did to a copy stays (t-164361): a reference file taken
+    /// out of a current copy is not put back, and a copy of an earlier
+    /// release that holds a file of theirs is not rewritten. The seed brings
+    /// a copy up to date only when every file in it is a text a release of
+    /// ours shipped; 「고쳐 쓰기」 is still the person's road for the rest.
+    #[test]
+    fn a_seed_leaves_a_copy_a_person_changed() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = detected(&[("claude", "Claude"), ("codex", "Codex")]);
+        let mut seeded = BTreeSet::new();
+        seed_bundled_skills(home.path(), &[], &agents, &mut seeded);
+        // Claude's orchestration copy loses its verb list...
+        let trimmed = claude_skill_dir(home.path());
+        std::fs::remove_file(trimmed.join(VERBS)).unwrap();
+        // ...and Codex's second-brain copy is an earlier release's, with the
+        // person's own note beside it.
+        let noted = home.path().join(".codex/skills/second-brain");
+        std::fs::write(noted.join(SKILL_FILE), SECOND_BRAIN_9F3B7DBCE).unwrap();
+        std::fs::write(noted.join("my-notes.md"), "- 내 볼트는 ~/Notes 다.\n").unwrap();
+
+        let outcomes = seed_bundled_skills(home.path(), &[], &agents, &mut seeded);
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        assert!(!trimmed.join(VERBS).exists());
+        assert_eq!(
+            std::fs::read_to_string(noted.join(SKILL_FILE)).unwrap(),
+            SECOND_BRAIN_9F3B7DBCE
+        );
+    }
+
+    /// An earlier release's reference file in a copy nobody touched is
+    /// brought up to date by the seed too, though the `SKILL.md` beside it
+    /// is current (t-164361).
+    #[test]
+    fn a_seed_brings_an_earlier_reference_file_up_to_date() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = detected(&[("claude", "Claude")]);
+        let mut seeded = BTreeSet::new();
+        seed_bundled_skills(home.path(), &[], &agents, &mut seeded);
+        let dir = claude_skill_dir(home.path());
+        std::fs::write(dir.join(VERBS), VERBS_5DDD03741).unwrap();
+
+        let outcomes = seed_bundled_skills(home.path(), &[], &agents, &mut seeded);
+        let carried = bundled_skill("orchestration")
+            .unwrap()
+            .files
+            .iter()
+            .find(|(name, _)| *name == VERBS)
+            .map(|(_, text)| *text)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(VERBS)).unwrap(), carried);
+        assert_eq!(
+            outcomes
+                .iter()
+                .map(|outcome| (outcome.agent.as_str(), outcome.state))
+                .collect::<Vec<_>>(),
+            vec![("claude", InstallState::Written)]
+        );
+    }
+
+    /// The store's copy a person changed stays when a copy that links to the
+    /// store is due (t-164704, the review of t-164361): the common store
+    /// holds an earlier release's `SKILL.md` with the person's note beside
+    /// it. Claude Code's own copy of that release, which nobody touched, is
+    /// due, and so is zo, found for the first time; the store's copy, which
+    /// Codex reads, is left to the byte.
+    #[test]
+    fn a_seed_leaves_the_stores_copy_a_person_changed_though_a_linked_copy_is_due() {
+        let home = tempfile::tempdir().unwrap();
+        let note = "- 내 볼트는 ~/Notes 다.\n";
+        let in_store = home.path().join(".agents/skills/second-brain");
+        let claude = home.path().join(".claude/skills/second-brain");
+        for dir in [&in_store, &claude] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(SKILL_FILE), SECOND_BRAIN_9F3B7DBCE).unwrap();
+        }
+        std::fs::write(in_store.join("my-notes.md"), note).unwrap();
+        let mut seeded = BTreeSet::new();
+        seed_bundled_skills(
+            home.path(),
+            &[],
+            &rows(&["claude", "codex", "zo"]),
+            &mut seeded,
+        );
+        assert_eq!(
+            std::fs::read_to_string(in_store.join(SKILL_FILE)).unwrap(),
+            SECOND_BRAIN_9F3B7DBCE
+        );
+        assert_eq!(
+            std::fs::read_to_string(in_store.join("my-notes.md")).unwrap(),
+            note
+        );
+    }
+
+    /// Every file under `dir`, with its bytes.
+    #[cfg(unix)]
+    fn files_under(dir: &Path) -> BTreeSet<(PathBuf, Vec<u8>)> {
+        let mut files = BTreeSet::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files.extend(files_under(&path));
+            } else {
+                files.insert((path.clone(), std::fs::read(&path).unwrap()));
+            }
+        }
+        files
+    }
+
+    /// A skill folder that is a link to a folder outside the store — the
+    /// person's dotfiles — is somebody's (t-164704, the review of
+    /// t-164361): the seed neither reads what it reaches as an earlier
+    /// release of ours nor writes through it, with the store standing or
+    /// not. An earlier release's `SKILL.md` there, and a folder holding only
+    /// the person's note, stay as they were.
+    #[cfg(unix)]
+    #[test]
+    fn a_seed_never_writes_through_a_link_to_a_folder_outside_the_store() {
+        for store_stands in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let dotfiles = tempfile::tempdir().unwrap();
+            if store_stands {
+                std::fs::create_dir_all(home.path().join(".agents/skills")).unwrap();
+            }
+            let earlier = dotfiles.path().join("second-brain");
+            std::fs::create_dir_all(&earlier).unwrap();
+            std::fs::write(earlier.join(SKILL_FILE), SECOND_BRAIN_9F3B7DBCE).unwrap();
+            let noted = dotfiles.path().join("orchestration");
+            std::fs::create_dir_all(&noted).unwrap();
+            std::fs::write(noted.join("notes.md"), "mine").unwrap();
+            let skills = home.path().join(".claude/skills");
+            std::fs::create_dir_all(&skills).unwrap();
+            for target in [&earlier, &noted] {
+                std::os::unix::fs::symlink(target, skills.join(target.file_name().unwrap()))
+                    .unwrap();
+            }
+            let before = files_under(dotfiles.path());
+            seed_bundled_skills(home.path(), &[], &rows(&["claude"]), &mut BTreeSet::new());
+            assert_eq!(
+                files_under(dotfiles.path()),
+                before,
+                "the store stands: {store_stands}"
+            );
+            for target in [&earlier, &noted] {
+                let link = skills.join(target.file_name().unwrap());
+                assert_eq!(std::fs::read_link(&link).unwrap(), *target);
+            }
+        }
+    }
+
+    /// A link of ours is followed as before (t-164704): Claude Code's folder
+    /// and the window's Claude home, each reaching the store's copy of an
+    /// earlier release that nobody touched, bring that copy up to date
+    /// though no agent that reads the store by itself is installed — a
+    /// person with Claude Code alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_seed_brings_the_stores_copy_up_through_a_link_of_ours() {
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join(".agents/skills");
+        let in_store = store.join("second-brain");
+        std::fs::create_dir_all(&in_store).unwrap();
+        std::fs::write(in_store.join(SKILL_FILE), SECOND_BRAIN_9F3B7DBCE).unwrap();
+        let link = home.path().join(".claude/skills/second-brain");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&in_store, &link).unwrap();
+        let window = home.path().join("window-claude");
+        std::fs::create_dir_all(&window).unwrap();
+        std::os::unix::fs::symlink(&store, window.join("skills")).unwrap();
+        let launched = vec![("claude".to_string(), window)];
+        seed_bundled_skills(
+            home.path(),
+            &launched,
+            &rows(&["claude"]),
+            &mut BTreeSet::new(),
+        );
+        assert_eq!(
+            std::fs::read_to_string(in_store.join(SKILL_FILE)).unwrap(),
+            bundled_skill("second-brain").unwrap().content
+        );
+        assert_eq!(std::fs::read_link(&link).unwrap(), in_store);
     }
 
     /// An agent the window finds later — installed after the first run — is
@@ -1947,7 +2222,7 @@ mod tests {
             ("claude", ".claude/skills"),
             ("codex", ".codex/skills"),
             ("zo", ".zo/skills"),
-            ("antigravity", ".gemini/antigravity/skills"),
+            ("antigravity", ".gemini/config/skills"),
             ("kimi", ".agents/skills"),
             ("grok", ".grok/skills"),
         ];
@@ -1987,6 +2262,21 @@ mod tests {
                 );
                 let own = install_root(agent, &sources)
                     .unwrap_or_else(|| panic!("{agent} has no skills root"));
+                // The store's keeper watches the same folder the install
+                // writes: the two names of agy's moved together (t-164361),
+                // and no test held the keeper's (t-164704).
+                if let Some(keeper) = crate::library::agents::agent(agent)
+                    .filter(|known| !known.own_skills.is_empty())
+                {
+                    assert!(
+                        keeper
+                            .own_skills
+                            .iter()
+                            .any(|folder| home.path().join(folder) == own.path),
+                        "{agent}: the store's keeper watches {:?}",
+                        keeper.own_skills
+                    );
+                }
                 let found = crate::skill::scan(own);
                 let read = found
                     .iter()
@@ -2044,6 +2334,53 @@ mod tests {
             content.contains(&format!("Use {EN_SENTENCE_WORDS_MAX} words or fewer")),
             "the skill names an English limit other than the lint's"
         );
+    }
+
+    /// A real model's first turn looked at the folder instead of loading
+    /// these three (t-164361, 2026-12-08: Claude in 4 of 18 first turns).
+    /// Every agent and bot picks a skill by its description, so each now
+    /// says what asks for it and to load it before anything else — in the
+    /// part zo shows its model, the first 240 characters
+    /// (`MAX_SKILL_DESCRIPTION_CHARS` in zo's prompt; orchestration's said
+    /// when to load it only past there) — inside the Agent Skills limit of
+    /// 1,024 characters.
+    ///
+    /// The two that make a page ask for it only when the page is an HTML
+    /// artifact, and say there what they are not for: the review of
+    /// t-164361 found 「마크다운 보고서로 만들어 줘」 (plain-report's) and
+    /// 「React 앱에 … 대시보드 컴포넌트」 (code) inside the earlier wording
+    /// (t-164704).
+    #[test]
+    fn a_skill_a_first_turn_skipped_says_to_load_it_first() {
+        const ZO_SHOWS: usize = 240;
+        for (name, asked, first, not_for) in [
+            (
+                "artifact-design",
+                "만들 것이 HTML 아티팩트일 때만",
+                "이 스킬부터 불러 읽는다",
+                Some("마크다운·글 보고서(plain-report)나 앱·저장소의 코드 작업에는 쓰지 않는다"),
+            ),
+            (
+                "dataviz",
+                "HTML 아티팩트에 차트·지표 카드·대시보드를 그릴 때만",
+                "이 스킬부터 불러 읽는다",
+                Some("앱·저장소 코드의 차트·대시보드 컴포넌트 작업에는 쓰지 않는다"),
+            ),
+            ("orchestration", "병렬로 돌리기", "load this first", None),
+        ] {
+            let content = bundled_skill(name).map_or("", |skill| skill.content);
+            let description = crate::skill::summarize(content)
+                .description
+                .unwrap_or_default();
+            let shown: String = description.chars().take(ZO_SHOWS).collect();
+            assert!(
+                shown.contains(asked)
+                    && shown.contains(first)
+                    && not_for.is_none_or(|not_for| shown.contains(not_for)),
+                "{name}: {shown}"
+            );
+            assert!(description.chars().count() <= 1_024, "{name}");
+        }
     }
 
     #[test]
@@ -2157,7 +2494,7 @@ mod tests {
             assert!(is_link(&dir), "{linked} holds no link");
             assert_eq!(std::fs::read_link(&dir).unwrap(), in_store);
         }
-        for copied in [".kiro/skills", ".gemini/antigravity/skills"] {
+        for copied in [".kiro/skills", ".gemini/config/skills"] {
             let dir = home.path().join(copied).join(skill.name);
             assert!(dir.is_dir() && !is_link(&dir), "{copied} holds no copy");
             assert_eq!(
@@ -2579,7 +2916,7 @@ mod tests {
             ".claude/skills",
             ".zo/skills",
             ".kiro/skills",
-            ".gemini/antigravity/skills",
+            ".gemini/config/skills",
         ];
         for skill in BUNDLED_SKILLS {
             for root in roots {
@@ -2603,7 +2940,7 @@ mod tests {
                     skill.name
                 );
             }
-            for copied in [".kiro/skills", ".gemini/antigravity/skills"] {
+            for copied in [".kiro/skills", ".gemini/config/skills"] {
                 let dir = home.path().join(copied).join(skill.name);
                 assert!(!is_link(&dir));
                 assert_eq!(
