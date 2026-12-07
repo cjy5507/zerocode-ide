@@ -412,15 +412,19 @@ fn install_bundled_into(
 /// Put every skill this build carries where a detected agent reads skills
 /// and nothing stands yet — without a press, once for each place: on the
 /// first run, for an agent found later, and for a skill a later release
-/// adds (t-113689: 「윈도우에서 설치 했는데 동봉스킬도 없고 전부 없던데」).
+/// adds (t-113689: 「윈도우에서 설치 했는데 동봉스킬도 없고 전부 없던데」) — and
+/// bring a copy an earlier release wrote, which nobody touched since, up to
+/// this build ([`untouched_earlier_release`]).
 ///
 /// `seeded` holds every `SKILL.md` place a seed has looked at before, kept
-/// by the caller between runs. A place in it is not written here again, so
-/// a skill the person took out stays out, and every place this seed looks
-/// at goes into it. A copy that stands is left for the person: an earlier
-/// release's text waits for their press of 「고쳐 쓰기」 (t-55424), and a
-/// text that is not ours is never written over. Writes follow
-/// [`install_bundled_skill`]'s roads, the store's links included.
+/// by the caller between runs. An empty place in it is not written here
+/// again, so a skill the person took out stays out, and every place this
+/// seed looks at goes into it. A copy somebody changed is left for the
+/// person, and a text that is not ours is never written over. Until
+/// 2026-12-08 an earlier release's copy waited for the person's press of
+/// 「고쳐 쓰기」 too (t-55424); that day the coordinator chose that the seed
+/// writes it (t-164361). Writes follow [`install_bundled_skill`]'s roads,
+/// the store's links included.
 pub fn seed_bundled_skills(
     home: &Path,
     launched: &[(String, PathBuf)],
@@ -432,22 +436,46 @@ pub fn seed_bundled_skills(
         let Ok(copies) = bundled_copies(skill.name, home, launched, detected) else {
             continue;
         };
-        let empty: BTreeSet<PathBuf> = copies
+        let due: BTreeSet<PathBuf> = copies
             .iter()
-            .filter(|copy| copy.state == CopyState::Missing && !seeded.contains(&copy.path))
+            .filter(|copy| match copy.state {
+                CopyState::Missing => !seeded.contains(&copy.path),
+                CopyState::Stale => copy
+                    .path
+                    .parent()
+                    .is_some_and(|dir| untouched_earlier_release(skill, dir)),
+                CopyState::Current | CopyState::Edited => false,
+            })
             .map(|copy| copy.path.clone())
             .collect();
         seeded.extend(copies.into_iter().map(|copy| copy.path));
-        if empty.is_empty() {
+        if due.is_empty() {
             continue;
         }
-        if let Ok(written) =
-            install_bundled_into(skill.name, home, launched, detected, Some(&empty))
+        if let Ok(written) = install_bundled_into(skill.name, home, launched, detected, Some(&due))
         {
             outcomes.extend(written);
         }
     }
     outcomes
+}
+
+/// Whether the copy in `dir` is one an earlier release wrote and nobody
+/// touched since: every file in it is a text a release shipped for `skill`
+/// ([`folder_is_ours`]), and its `SKILL.md` or a reference file holds an
+/// earlier release's. Judged by what stands, so a copy that only lacks a
+/// file a person took out is theirs to fill (t-164361).
+fn untouched_earlier_release(skill: &BundledSkill, dir: &Path) -> bool {
+    let earlier = |name: &str, book: &str, carried: &str| {
+        std::fs::read(dir.join(name))
+            .is_ok_and(|bytes| text_state(book, carried, &bytes) == CopyState::Stale)
+    };
+    folder_is_ours(skill, dir)
+        && (earlier(SKILL_FILE, skill.name, skill.content)
+            || skill
+                .files
+                .iter()
+                .any(|(name, carried)| earlier(name, &format!("{}/{name}", skill.name), carried)))
 }
 
 /// Put the store's copy of `skill` where `root` should hold it, as a link.
