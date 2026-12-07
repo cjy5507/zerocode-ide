@@ -25,6 +25,7 @@ const CHANNELS_SUBDIR: &str = "channels";
 const ROLE_FILE: &str = "ROLE.md";
 const MEMORY_FILE: &str = "MEMORY.md";
 const CURSOR_FILE: &str = "cursor.json";
+const WORKSPACE_SUBDIR: &str = "workspace";
 const REVERSE_CHUNK_BYTES: u64 = 8_192;
 pub(crate) const MAX_SINGLE_LINE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -67,10 +68,24 @@ fn bot_dir(config_root: &Path, bot_id: &str) -> Result<PathBuf, String> {
 /// The folder a bot runs in when the person chose none: an empty one of its
 /// own beside its docs (`bots/bots/<id>/workspace`), removed with the bot.
 /// Never the window's config folder itself, which holds the account logins
-/// and the shared Claude home (review 1.1.200, item 1).
+/// and the shared Claude home (review 1.1.200, item 1) — nor wherever a link
+/// standing in its place leads, which `create_dir_all` walks through: the
+/// folder must resolve to itself under the config folder's real location, or
+/// the turn refuses (round 2, item 4).
 pub(crate) fn bot_workspace_dir(config_root: &Path, bot_id: &str) -> Result<PathBuf, String> {
-    let dir = bot_dir(config_root, bot_id)?.join("workspace");
+    let dir = bot_dir(config_root, bot_id)?.join(WORKSPACE_SUBDIR);
     ensure_dir(&dir)?;
+    let real = |path: &Path| {
+        fs::canonicalize(path).map_err(|err| format!("failed resolving {}: {err}", path.display()))
+    };
+    let resolved = real(&dir)?;
+    if resolved != bot_dir(&real(config_root)?, bot_id)?.join(WORKSPACE_SUBDIR) {
+        return Err(format!(
+            "bot `{bot_id}`'s own folder {} leads to {}; it runs only in that folder itself",
+            dir.display(),
+            resolved.display()
+        ));
+    }
     Ok(dir)
 }
 

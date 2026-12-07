@@ -535,13 +535,7 @@ pub(crate) fn bot_cwd(config_root: &Path, bot: &BotSpec) -> Result<PathBuf, Stri
 /// whose rotated tokens would then go stale behind the person's back
 /// (review 1.1.200, items 2 and 3).
 pub(crate) fn refuse_unselected_account(config_root: &Path, bot: &BotSpec) -> Result<(), String> {
-    let Some(bound) = bot
-        .binding
-        .account_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-    else {
+    let Some(bound) = bound_account(bot) else {
         return Ok(());
     };
     let selected = match bot.binding.provider {
@@ -564,21 +558,53 @@ pub(crate) fn refuse_unselected_account(config_root: &Path, bot: &BotSpec) -> Re
     if selected.as_deref() == Some(bound) {
         return Ok(());
     }
-    Err(format!(
+    Err(not_selected(bot, bound))
+}
+
+/// The account a bot is bound to, if any.
+fn bound_account(bot: &BotSpec) -> Option<&str> {
+    bot.binding
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+/// Why a bot bound to `bound` does not run: another account is selected.
+fn not_selected(bot: &BotSpec, bound: &str) -> String {
+    format!(
         "bot `{}` is bound to account `{bound}`, which is not the selected {:?} account; \
          select it in ZeroCode or bind the bot to the selected one",
         bot.id, bot.binding.provider
-    ))
+    )
 }
 
-/// The environment a bot's wire turn launches with.
+/// The environment a bot's wire turn launches with: every pane's
+/// (`account_env_for`), or for Codex the one that does not go on without
+/// the chosen account's login in the runtime home (`launch_env_holding`) —
+/// and only when the account it runs as is the one the bot is bound to.
+/// The person may choose another between [`refuse_unselected_account`] and
+/// here; the launch is checked against the account its own environment
+/// names, not against a second read of the selection (review 1.1.200,
+/// round 2, items 2, 3 and 6).
 pub(crate) fn bot_launch_env(
     config_root: &Path,
     bot: &BotSpec,
     agent: &str,
 ) -> Result<Vec<(String, String)>, String> {
-    let _ = bot;
-    account_env_for(config_root, agent)
+    let (runs_as, env) = match bot.binding.provider {
+        BotProvider::Codex => crate::codex_accounts::launch_env_holding(config_root)?,
+        _ => {
+            let env = account_env_for(config_root, agent)?;
+            let runs_as =
+                crate::accounts::account_row_of_env(config_root, &env).map(|account| account.id);
+            (runs_as, env)
+        }
+    };
+    match bound_account(bot) {
+        Some(bound) if runs_as.as_deref() != Some(bound) => Err(not_selected(bot, bound)),
+        _ => Ok(env),
+    }
 }
 
 fn pick_wire_option(ask: &wire_runtime::WireAsk, allow: bool) -> Option<String> {
@@ -642,6 +668,12 @@ fn execute_antigravity_turn(
         .antigravity_slot()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // `agy` runs as whoever holds its one login slot when it starts, and the
+    // wait above may have lasted minutes: the bound account is checked here,
+    // against that login, not before (review 1.1.200, round 2, items 1 and 6).
+    if let Some(bound) = bound_account(bot) {
+        crate::antigravity_accounts::require_signed_in_as(state.config_root(), bound)?;
+    }
     let path = shell_path::launch_path();
     let binary = agent_program("antigravity")
         .and_then(|program| zerocode_core::agent::resolve_on_path(path.as_deref(), &program))
@@ -702,7 +734,7 @@ fn execute_bot_turn_on_wire(
     let path = shell_path::launch_path();
     let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), &name)
         .ok_or_else(|| format!("{name} was not found on PATH"))?;
-    let launch_env = account_env_for(state.config_root(), agent)?;
+    let launch_env = bot_launch_env(state.config_root(), bot, agent)?;
     let cwd = bot_cwd(state.config_root(), bot)?;
 
     let model_opt = (!bot.binding.model.trim().is_empty() && bot.binding.model != "auto")
@@ -969,9 +1001,12 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                 };
                 for action in due {
                     let Some(bot) = registry.get(&action.bot_id).cloned() else {
-                        let _ = state
-                            .bots()
-                            .record_routine_outcome(&action.routine_id, Err(""));
+                        let gone =
+                            zerocode_core::bots::BotsError::BotNotFound(action.bot_id.clone());
+                        let _ = state.bots().record_routine_outcome(
+                            &action.routine_id,
+                            Err(gone.to_string().as_str()),
+                        );
                         let _ = save_routines(
                             state.config_root(),
                             &state.bots().routines_scheduler_snapshot(),
@@ -1047,10 +1082,12 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                                 true,
                             );
                         }
-                        Err(_) => {
+                        // Nobody watches a routine run: why it failed stays in
+                        // its record (review 1.1.200, round 2, item 5).
+                        Err(error) => {
                             let _ = state
                                 .bots()
-                                .record_routine_outcome(&action.routine_id, Err(""));
+                                .record_routine_outcome(&action.routine_id, Err(error.as_str()));
                         }
                     }
                     let _ = save_routines(
@@ -1180,7 +1217,13 @@ fn send_message_turn(
     let combined_mentions = format!("{trimmed}\n{reply_text}");
     let mentioned = parse_mentioned_bot_ids(&combined_mentions, &registry.bots, &bot_id);
     for peer_id in mentioned.into_iter().take(usize::from(MAX_PEER_REPLIES)) {
-        let Some(peer_bot) = registry.get(&peer_id).cloned() else {
+        // The answer before this turn may have run for minutes: the peer runs
+        // as it is saved now — its folder, its account — not as the list read
+        // before the first answer (review 1.1.200, round 2, item 6).
+        let Ok(saved) = load_registry(state.config_root()) else {
+            continue;
+        };
+        let Some(peer_bot) = saved.get(&peer_id).cloned() else {
             continue;
         };
         let seed_preview: String = reply_text.chars().take(240).collect();
@@ -1212,7 +1255,7 @@ fn send_message_turn(
         let Ok((peer_prompt, _, _)) = compile_prompt_for_bot(
             state.config_root(),
             &channel_id,
-            &registry.bots,
+            &saved.bots,
             &peer_bot.id,
             &peer_input,
             false,
@@ -1220,28 +1263,38 @@ fn send_message_turn(
         ) else {
             continue;
         };
-        let Ok(peer_reply) =
-            execute_bot_turn_for_spec(&app, &state, &peer_bot, &channel_id, &peer_prompt)
-        else {
-            continue;
-        };
-        peer_finish_guard.final_mood = BotMood::Responded;
-        drop(peer_finish_guard);
-
-        let RelayDecision::Allow { .. } = state.bots().request_peer_reply(
-            &channel_id,
-            &peer_bot.id,
-            &seed_preview,
-            epoch_ms_now(),
-        ) else {
-            break;
-        };
+        let (kind, text) =
+            match execute_bot_turn_for_spec(&app, &state, &peer_bot, &channel_id, &peer_prompt) {
+                Ok(peer_reply) => {
+                    peer_finish_guard.final_mood = BotMood::Responded;
+                    drop(peer_finish_guard);
+                    let RelayDecision::Allow { .. } = state.bots().request_peer_reply(
+                        &channel_id,
+                        &peer_bot.id,
+                        &seed_preview,
+                        epoch_ms_now(),
+                    ) else {
+                        break;
+                    };
+                    (
+                        reply_kind(&peer_reply, ChannelMessageKind::PeerRelay),
+                        peer_reply,
+                    )
+                }
+                // A turn that did not run says why, in the room the person
+                // is reading (review 1.1.200, round 2, item 5).
+                Err(why) => {
+                    drop(peer_finish_guard);
+                    (ChannelMessageKind::TurnFailed, why)
+                }
+            };
+        let ran = kind != ChannelMessageKind::TurnFailed;
         let peer_msg = ChannelMessage {
             seq: next_message_seq(epoch_ms_now()),
             channel_id: channel_id.clone(),
             sender_id: peer_bot.id.clone(),
-            kind: reply_kind(&peer_reply, ChannelMessageKind::PeerRelay),
-            text: peer_reply,
+            kind,
+            text,
             reply_to_seq: Some(bot_msg.seq),
             created_at_ms: epoch_ms_now(),
         };
@@ -1250,10 +1303,18 @@ fn send_message_turn(
                 &app,
                 &state,
                 BotDeltaEvent {
-                    kind: "peer_reply",
+                    kind: if ran {
+                        "peer_reply"
+                    } else {
+                        "peer_turn_failed"
+                    },
                     bot_id: Some(peer_bot.id),
                     channel_id: Some(channel_id.clone()),
-                    mood: Some(BotMood::Responded),
+                    mood: Some(if ran {
+                        BotMood::Responded
+                    } else {
+                        BotMood::Failed
+                    }),
                     live_text: None,
                     message: Some(peer_msg),
                     approval: None,

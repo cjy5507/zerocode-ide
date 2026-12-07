@@ -228,7 +228,9 @@ fn a_routine_run_that_failed_keeps_why() {
     let code = shipped_bots_cmd();
     let routines = block_after(&code, "fn spawn_bots_routine_loop(");
     assert!(
-        !routines.contains("Err(\"\")") && !routines.contains("Err(_) =>"),
+        !routines.contains("Err(\"\")")
+            && routines.contains("Err(error) =>")
+            && routines.contains("Err(error.as_str())"),
         "a routine run that failed is recorded without its reason"
     );
 }

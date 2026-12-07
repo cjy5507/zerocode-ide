@@ -516,11 +516,16 @@ pub(crate) fn format_channel_history(
         } else {
             format!("@{}", msg.sender_id)
         };
-        // A handoff keeps no words of its own (`reply_kind`); the bots still read what happened.
-        let clean_text = if msg.kind == ChannelMessageKind::SystemHandoff {
-            "(the user took direct control of this turn)".to_string()
-        } else {
-            msg.text.replace('\n', " ")
+        // A handoff keeps no words of its own (`reply_kind`), and a failed turn
+        // keeps only why; the bots still read what happened.
+        let clean_text = match msg.kind {
+            ChannelMessageKind::SystemHandoff => {
+                "(the user took direct control of this turn)".to_string()
+            }
+            ChannelMessageKind::TurnFailed => {
+                format!("(its turn did not run: {})", msg.text.replace('\n', " "))
+            }
+            _ => msg.text.replace('\n', " "),
         };
         lines.push(format!("{speaker}: {clean_text}"));
     }

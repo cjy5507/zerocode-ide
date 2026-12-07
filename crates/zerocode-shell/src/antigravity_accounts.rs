@@ -829,23 +829,48 @@ pub(crate) fn active_account(store: &AntigravityAccountStore) -> Option<&Antigra
         .and_then(|id| store.accounts.iter().find(|account| account.id == id))
 }
 
-/// Refuse a turn that would run as an account other than `bound`.
+/// Refuse a turn that would run as an account other than `bound` — a bot
+/// bound to it (review 1.1.200, round 2, item 1). `agy` runs as whoever is
+/// signed into its one slot, so `bound` must be the selected account AND the
+/// login Settings calls current, read the same way and without a keychain
+/// prompt ([`current_login_view`]). A login that changed since ZeroCode last
+/// read it is nobody known, and refuses too: a guess would run someone else's
+/// account, and Settings reads it in one press.
 pub(crate) fn require_signed_in_as(config_root: &Path, bound: &str) -> Result<(), String> {
     require_signed_in_as_with(config_root, &OsNativeSlot, bound)
 }
 
-/// [`require_signed_in_as`] with the native slot handed in, for tests.
+/// [`require_signed_in_as`] with the native slot handed in, so a test never
+/// reaches the machine's own.
 pub(crate) fn require_signed_in_as_with(
     config_root: &Path,
     slot: &dyn NativeSlot,
     bound: &str,
 ) -> Result<(), String> {
-    let _ = slot;
-    if active_account(&read_store(config_root)).is_some_and(|account| account.id == bound) {
+    let store = read_store(config_root);
+    let selected = active_account(&store).map(|account| account.id.as_str());
+    let current = current_login_view(&store, slot);
+    if selected == Some(bound) && current.account_id.as_deref() == Some(bound) {
         return Ok(());
     }
+    let why = if selected != Some(bound) {
+        format!(
+            "선택된 계정: {}",
+            selected.map_or("없음".to_string(), |id| format!("`{id}`"))
+        )
+    } else if !current.signed_in {
+        "agy는 로그아웃 상태입니다.".to_string()
+    } else if current.unread {
+        "agy 로그인이 ZeroCode가 마지막으로 읽은 뒤 바뀌어 누구인지 모릅니다. \
+         설정의 Antigravity 계정에서 현재 로그인을 읽어 주세요."
+            .to_string()
+    } else if let Some(other) = current.account_id.as_deref() {
+        format!("agy에 로그인된 계정: `{other}`")
+    } else {
+        "agy에 로그인된 계정은 ZeroCode에 저장되지 않은 계정입니다.".to_string()
+    };
     Err(format!(
-        "Antigravity account `{bound}` is not the selected one"
+        "Antigravity 봇 차례를 거절했습니다. 묶인 계정: `{bound}`. {why}"
     ))
 }
 

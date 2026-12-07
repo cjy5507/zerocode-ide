@@ -165,10 +165,16 @@ impl RoutineScheduler {
         let Some(record) = self.routines.iter_mut().find(|r| r.spec.id == id) else {
             return Err(BotsError::RoutineNotFound(id.to_string()));
         };
-        if outcome.is_ok() {
+        let Err(reason) = outcome else {
             record.consecutive_failures = 0;
+            record.last_failure = None;
             return Ok(false);
-        }
+        };
+        record.last_failure = reason
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_string);
         record.consecutive_failures = record.consecutive_failures.saturating_add(1);
         if !record.paused_for_fatigue && record.consecutive_failures >= FATIGUE_FAILURE_LIMIT {
             record.paused_for_fatigue = true;
