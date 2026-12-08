@@ -737,9 +737,14 @@ impl BotsRuntime {
             }
         }
         // An endpoint bot's reply is made by a model that is about to be called, so
-        // there is no text to weigh and its slot is taken now, before the call.
+        // its slot is taken now, before the call. What it is asked to answer is held to
+        // the bound an account bot's is.
         let decision = if bot.is_some_and(|bot| bot.binding.provider.uses_custom_endpoint()) {
-            relay.reserve_peer_reply_slot(speaker_bot_id, TurnHand::Bot, now_ms)
+            if text.chars().count() > MAX_PEER_REPLY_CHARS {
+                RelayDecision::Deny(RelayDenyReason::MessageTooLong)
+            } else {
+                relay.reserve_peer_reply_slot(speaker_bot_id, TurnHand::Bot, now_ms)
+            }
         } else {
             relay.request_peer_reply(speaker_bot_id, TurnHand::Bot, text, now_ms)
         };
@@ -2325,6 +2330,80 @@ mod tests {
                 Some(bot_b)
             ),
             Ok(RelayDecision::Deny(RelayDenyReason::BudgetExhausted))
+        ));
+    }
+
+    #[test]
+    fn an_endpoint_peers_long_reply_goes_on_as_a_bounded_excerpt_and_stays_whole_in_the_room() {
+        let rt = BotsRuntime::default();
+        let registry = mixed_registry(&["bot-b", "bot-c"]);
+        let window = first_relay_window(&rt, &registry, "@bot-b start");
+        let generation = window.generation;
+        let reply = format!("{} @bot-c", "é".repeat(2_600));
+        let mut ran = Vec::new();
+        let response = rt.run_relay_window(
+            window,
+            || 152_000,
+            || Ok(registry.clone()),
+            |_, bot, hop, _| {
+                ran.push(bot.id.clone());
+                rt.finish_turn(&bot.id, BotMood::Responded);
+                if bot.id == "bot-b" {
+                    Some(ChannelMessage {
+                        seq: 2,
+                        channel_id: RELAY_CHANNEL.to_string(),
+                        sender_id: bot.id.clone(),
+                        kind: ChannelMessageKind::PeerRelay,
+                        text: reply.clone(),
+                        reply_to_seq: Some(hop.reply_to_seq),
+                        created_at_ms: 152_000,
+                    })
+                } else {
+                    assert_eq!(hop.source_text, "é".repeat(2_000));
+                    None
+                }
+            },
+        );
+        rt.finish_relay_window(RELAY_CHANNEL, generation);
+        assert_eq!(
+            ran,
+            ["bot-b", "bot-c"],
+            "the tag past the bound is still found"
+        );
+        let [kept] = response.peer_replies.as_slice() else {
+            panic!("one reply is kept: {:?}", response.peer_replies)
+        };
+        assert_eq!(kept.text, reply, "the room keeps the whole reply");
+    }
+
+    #[test]
+    fn a_manual_peer_reply_of_an_endpoint_bot_is_held_to_the_text_bound_of_an_account_bot() {
+        let rt = BotsRuntime::default();
+        let registry = mixed_registry(&["bot-b"]);
+        let primary = registry.get("bot-a").unwrap();
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, primary, 1_000)
+            .unwrap();
+        rt.finish_turn(&primary.id, BotMood::Responded);
+        rt.start_relay_after_turn(RELAY_CHANNEL, admission.generation, 1_101, VecDeque::new())
+            .unwrap();
+        let bot_b = registry.get("bot-b").unwrap();
+
+        let too_long = "x".repeat(zerocode_core::bots::MAX_PEER_REPLY_CHARS + 1);
+        assert!(matches!(
+            rt.request_peer_reply(RELAY_CHANNEL, "bot-b", &too_long, 2_000, Some(bot_b)),
+            Ok(RelayDecision::Deny(RelayDenyReason::MessageTooLong))
+        ));
+        let guard = guard_of(&rt);
+        assert_eq!(
+            (guard.replies_used, guard.reserved_speaker_bot_id),
+            (0, None),
+            "a refused text takes no slot"
+        );
+        let at_the_bound = "x".repeat(zerocode_core::bots::MAX_PEER_REPLY_CHARS);
+        assert!(matches!(
+            rt.request_peer_reply(RELAY_CHANNEL, "bot-b", &at_the_bound, 2_100, Some(bot_b)),
+            Ok(RelayDecision::Allow { reply_index: 1, .. })
         ));
     }
 

@@ -29,9 +29,12 @@ const SHELL_I18N_CATALOGS: &str = super::support::I18N_CATALOGS;
 
 /// What the Bots window runs only by the person's own hand: a turn that
 /// starts a CLI on the person's accounts, a job stood up or switched on to
-/// run with nobody watching, an answer, a takeover and a removal.
+/// run with nobody watching, an answer, a takeover and a removal — and the
+/// making and changing of a bot, which carries the endpoint a key follows.
 const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_auto_generate_draft",
+    "bots_create",
+    "bots_update",
     "bots_delete",
     "bots_save_docs",
     "bots_send_message",
@@ -513,6 +516,12 @@ fn an_endpoint_bots_turn_launches_in_the_isolated_zo_alone() {
     assert!(
         dispatch.contains("if bot.binding.provider.uses_custom_endpoint() {") && endpoint < refusal,
         "an endpoint bot must leave for its own road before anything of the person's accounts is asked"
+    );
+    // The account environment is never built for an endpoint bot: the one function that builds it refuses.
+    let launch = block_after(&code, "pub(crate) fn bot_launch_env(");
+    assert!(
+        launch.contains("BotProvider::ZoEndpoint => {") && launch.contains("return Err("),
+        "`bot_launch_env` must refuse an endpoint bot outright"
     );
     let turn = block_after(&code, "fn execute_endpoint_turn(");
     assert!(
@@ -1061,58 +1070,80 @@ fn a_bots_key_is_read_in_one_place_and_only_the_keychain_module_reaches_the_stor
     );
     assert_eq!(
         code.matches("has_bot_endpoint_api_key").count(),
-        1,
-        "the window shows whether a key is saved from one place, and never the key"
+        2,
+        "whether a key is kept is asked in two places only, and its value never: what the window shows and the rule an edit meets"
     );
     assert!(block_after(&code, "fn collect_shared_context(").contains("has_bot_endpoint_api_key"));
+    assert!(block_after(&code, "fn bots_update(").contains("has_bot_endpoint_api_key(&spec.id)"));
 }
 
 /// An endpoint bot's key follows its endpoint, so the commands that save and
-/// clear it, and the saves of an endpoint bot, are the person's own press
-/// (design D5). The other bots stay open to the hands that make them today.
+/// clear it are the person's own press, and so are the commands that make and
+/// change a bot: they carry the endpoint (design D5). An edit also asks the key
+/// rule of the address it names while a key is kept, so a kept key cannot be
+/// sent over plain HTTP to a public host by changing the address.
 #[test]
-fn the_endpoint_key_commands_and_the_endpoint_saves_are_the_persons_alone() {
+fn the_endpoint_key_and_bot_save_commands_are_the_persons_alone() {
     let code = shipped_bots_cmd();
     let person_only = block_after(
         SELF_SURFACE,
         "pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[",
     );
     let main: String = strip_rust_comments(SHELL_MAIN).split_whitespace().collect();
-    for command in ["bots_set_endpoint_api_key", "bots_clear_endpoint_api_key"] {
+    let pressed: String = strip_comments(BOTS_JS).split_whitespace().collect();
+    for command in [
+        "bots_create",
+        "bots_update",
+        "bots_set_endpoint_api_key",
+        "bots_clear_endpoint_api_key",
+    ] {
         let body = block_after(&code, &format!("fn {command}("));
         assert!(
-            body.contains("hand: Hand<'_>,") && body.contains("turn_hand_of(hand)"),
-            "`{command}` must take `hand: Hand<'_>` and check it with `turn_hand_of(hand)`"
+            body.contains("hand: Hand<'_>,")
+                && body.contains("turn_hand_of(hand) != TurnHand::Person")
+                && body.contains("HumanHandRequired"),
+            "`{command}` must take `hand: Hand<'_>` and refuse every hand that is not the person's"
         );
         assert!(
             person_only.contains(&format!("\"{command}\",")),
             "`{command}` is missing from PERSON_ONLY_COMMANDS (computer_use/self_surface.rs)"
         );
         assert!(
-            main.contains(&format!("cmd::bots::{command},")),
+            main.contains(&format!("{command},")),
             "`{command}` is not registered in generate_handler!"
-        );
-    }
-    let pressed: String = strip_comments(BOTS_JS).split_whitespace().collect();
-    for command in ["bots_create", "bots_update"] {
-        let body: String = block_after(&code, &format!("fn {command}("))
-            .split_whitespace()
-            .collect();
-        assert!(
-            body.contains("hand:Hand<'_>,")
-                && body.contains("refuse_endpoint_change_by_other_hands(turn_hand_of(hand),"),
-            "`{command}` saves an endpoint bot for a hand that is not the person's"
         );
         assert!(
             pressed.contains(&format!("invokePerson(\"{command}\""))
                 && !pressed.contains(&format!("invokeCmd(\"{command}\"")),
-            "ui/bots/bots.js must save a bot through `invokePerson`: an endpoint bot's save is the person's"
+            "ui/bots/bots.js must send `{command}` through `invokePerson`"
         );
     }
     assert!(
-        block_after(&code, "fn refuse_endpoint_change_by_other_hands(")
-            .contains("HumanHandRequired"),
-        "a hand that is not the person's is not refused for an endpoint bot"
+        !code.contains("refuse_endpoint_change_by_other_hands"),
+        "an endpoint save is refused to other hands by the command itself, for every provider"
+    );
+
+    let update: String = block_after(&code, "fn bots_update(")
+        .split_whitespace()
+        .collect();
+    let judged = update
+        .find("registry.update_bot(")
+        .expect("the registry judges the address an edit names");
+    let ask = update
+        .find("refuse_address_for_saved_key(")
+        .expect("an edit must ask the key rule of the address it names");
+    let save = update
+        .find("save_registry(")
+        .expect("bots_update saves the registry");
+    assert!(
+        judged < ask && ask < save && update.contains("has_bot_endpoint_api_key(&spec.id)"),
+        "the kept key's rule is asked once the registry has judged the address, and before the bot is saved"
+    );
+    let rule = block_after(&code, "fn refuse_address_for_saved_key(");
+    assert!(
+        rule.contains("zo_isolation::validate_bot_endpoint_key(")
+            && rule.contains("endpoint_saved_key_needs_https"),
+        "the address of a bot that keeps a key is not checked by the core's key rule"
     );
 }
 
@@ -1182,6 +1213,11 @@ fn an_endpoint_hops_slot_is_taken_before_its_call_and_closed_after_it() {
     assert!(
         admit[..reserve].contains("uses_custom_endpoint()") && reserve < weigh,
         "only an endpoint bot reserves its slot ahead of the call"
+    );
+    assert!(
+        admit[..reserve].contains("MAX_PEER_REPLY_CHARS")
+            && admit[..reserve].contains("MessageTooLong"),
+        "an endpoint bot's text is not held to the bound an account bot's is"
     );
     let window = block_after(&runtime, "fn run_relay_window(");
     let call = window.find("run_hop(").expect("the hop runs here");

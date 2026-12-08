@@ -8727,6 +8727,7 @@ registerI18nCatalog("es", {
     "bots.endpointUnreachable": "No se pudo llegar a {{host}}, así que la respuesta se detuvo (no se pasó a otro modelo)",
     "bots.endpointTimedOut": "{{host}} tardó demasiado en responder, así que la respuesta se detuvo ({{seconds}} s · no se pasó a otro modelo)",
     "bots.endpointKeyNeedsHttps": "No se puede enviar una clave a una dirección HTTP pública. Usa una dirección HTTPS o deja la clave vacía",
+    "bots.endpointSavedKeyNeedsHttps": "Este bot tiene una clave guardada, así que no puede apuntar a una dirección HTTP pública. Usa una dirección HTTPS o borra primero la clave",
     "bots.endpointKeyInvalid": "La clave contiene espacios o caracteres que no se pueden leer",
     "bots.endpointKeyNotSaved": "El bot se guardó, pero su clave no — {{reason}}",
   });

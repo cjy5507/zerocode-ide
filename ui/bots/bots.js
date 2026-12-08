@@ -653,9 +653,13 @@
     dom.sharedEndpointList.replaceChildren(sharedRow(endpoint.base_url, endpoint.model_id), keyRow);
   }
 
-  /* What the person is told when a key could not be kept or removed: the two fixed refusals in their own words. */
+  /* What the person is told when a key could not be kept or removed, or when an edit would send a kept key to a
+   * public HTTP address: the fixed refusals in their own words. Any other words are shown as they came. */
   function endpointKeyErrorNote(err) {
     const words = typeof err === "string" ? err : (err?.message ?? String(err));
+    if (words.includes("endpoint_saved_key_needs_https")) {
+      return t("bots.endpointSavedKeyNeedsHttps", "저장된 키가 있어 공개 주소(HTTP)로 바꿀 수 없어요. HTTPS 주소를 쓰거나 먼저 키를 지우세요");
+    }
     if (words.includes("endpoint_key_needs_https")) {
       return t("bots.endpointKeyNeedsHttps", "공개 주소(HTTP)로는 키를 보낼 수 없어요. HTTPS 주소를 쓰거나 키를 비워 두세요");
     }
@@ -2217,7 +2221,7 @@
         closeModal();
         await selectBot(saved.id);
       } catch (err) {
-        setModalError(String(err));
+        setModalError(endpointKeyErrorNote(String(err)));
       } finally {
         if (creating || endpoint) void refreshSharedContext();
       }

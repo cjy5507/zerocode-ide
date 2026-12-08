@@ -8721,6 +8721,7 @@ registerI18nCatalog("ja", {
     "bots.endpointUnreachable": "{{host}} に接続できなかったため、応答を止めました（他のモデルには渡していません）",
     "bots.endpointTimedOut": "{{host}} の応答が遅いため、応答を止めました（{{seconds}} 秒 · 他のモデルには渡していません）",
     "bots.endpointKeyNeedsHttps": "公開された HTTP アドレスにはキーを送れません。HTTPS のアドレスを使うか、キーを空にしてください",
+    "bots.endpointSavedKeyNeedsHttps": "このボットにはキーが保存されているため、公開された HTTP アドレスには変更できません。HTTPS のアドレスを使うか、先にキーを削除してください",
     "bots.endpointKeyInvalid": "キーに空白や読み取れない文字が含まれています",
     "bots.endpointKeyNotSaved": "ボットは保存しましたが、キーは保存できませんでした — {{reason}}",
   });

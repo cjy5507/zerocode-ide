@@ -8720,6 +8720,7 @@ registerI18nCatalog("zh", {
     "bots.endpointUnreachable": "无法连接到 {{host}}，已停止作答（未交给其他模型）",
     "bots.endpointTimedOut": "{{host}} 响应太慢，已停止作答（{{seconds}} 秒 · 未交给其他模型）",
     "bots.endpointKeyNeedsHttps": "无法向公开的 HTTP 地址发送密钥。请使用 HTTPS 地址，或将密钥留空",
+    "bots.endpointSavedKeyNeedsHttps": "此机器人已保存密钥，因此不能改用公开的 HTTP 地址。请使用 HTTPS 地址，或先清除密钥",
     "bots.endpointKeyInvalid": "密钥包含空格或无法读取的字符",
     "bots.endpointKeyNotSaved": "机器人已保存，但密钥未能保存 — {{reason}}",
   });

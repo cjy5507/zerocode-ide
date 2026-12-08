@@ -1049,7 +1049,9 @@ pub(crate) fn bots_create(
     hand: Hand<'_>,
     draft: BotDraftInput,
 ) -> Result<BotSpec, String> {
-    refuse_endpoint_change_by_other_hands(turn_hand_of(hand), draft.binding.provider, None)?;
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
     let now_ms = epoch_ms_now();
     let spec = BotSpec {
         id: draft.id,
@@ -1093,14 +1095,12 @@ pub(crate) fn bots_update(
     hand: Hand<'_>,
     draft: BotDraftInput,
 ) -> Result<BotSpec, String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
     let now_ms = epoch_ms_now();
     let mut registry = load_registry(state.config_root())?;
     let before = registry.get(&draft.id).cloned();
-    refuse_endpoint_change_by_other_hands(
-        turn_hand_of(hand),
-        draft.binding.provider,
-        before.as_ref(),
-    )?;
     let created_at_ms = before
         .as_ref()
         .map_or(now_ms, |existing| existing.created_at_ms);
@@ -1118,6 +1118,11 @@ pub(crate) fn bots_update(
     registry
         .update_bot(spec.clone())
         .map_err(|e| e.to_string())?;
+    // The registry has judged the address; what is left to ask is whether a kept key may go to it.
+    refuse_address_for_saved_key(
+        || bot_endpoint_keychain::has_bot_endpoint_api_key(&spec.id),
+        &spec,
+    )?;
     save_registry(state.config_root(), &registry)?;
     settle_endpoint_key(state.local_data_root(), before.as_ref(), &spec);
     emit_bots_delta(
@@ -1190,20 +1195,35 @@ pub(crate) fn bots_delete(
     Ok(())
 }
 
-/// An endpoint is where a key goes, so a bot that has one — or had one — is
-/// made and changed by the person's own press, as its key is saved and cleared.
-/// A hand that is not the person's still makes and changes the other bots.
-pub(crate) fn refuse_endpoint_change_by_other_hands(
-    hand: TurnHand,
-    provider: BotProvider,
-    before: Option<&BotSpec>,
+/// What `validate_bot_endpoint_key` asks of a key's characters, met by any key that was saved: the key kept for
+/// a bot passed that when it went in, so an edit asks the rule about the new address alone and never reads the key.
+const SAVED_KEY_STAND_IN: &str = "saved";
+
+/// A bot that keeps a key is pointed only at an address a key may go to. The rule asked when the key was saved
+/// is asked again of the address an edit names, once the registry has accepted that address, so an edit cannot
+/// send a kept key over plain HTTP to a public host. A keychain that cannot say whether a key is kept counts as
+/// keeping one.
+pub(crate) fn refuse_address_for_saved_key(
+    has_key: impl FnOnce() -> Result<bool, String>,
+    after: &BotSpec,
 ) -> Result<(), String> {
-    let touches_an_endpoint = provider.uses_custom_endpoint()
-        || before.is_some_and(|bot| bot.binding.provider.uses_custom_endpoint());
-    if touches_an_endpoint && hand != TurnHand::Person {
-        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    let Some(endpoint) = after
+        .binding
+        .provider
+        .uses_custom_endpoint()
+        .then_some(after.custom_endpoint.as_ref())
+        .flatten()
+    else {
+        return Ok(());
+    };
+    if !has_key().unwrap_or(true) {
+        return Ok(());
     }
-    Ok(())
+    zerocode_core::bots::zo_isolation::validate_bot_endpoint_key(
+        &endpoint.base_url,
+        SAVED_KEY_STAND_IN,
+    )
+    .map_err(|_| "endpoint_saved_key_needs_https".to_string())
 }
 
 /// The host an endpoint bot's key was saved for, and `None` for any other bot.
@@ -1574,6 +1594,13 @@ pub(crate) fn bot_launch_env(
 ) -> Result<Vec<(String, String)>, String> {
     let (runs_as, env) = match bot.binding.provider {
         BotProvider::Codex => crate::codex_accounts::launch_env_holding(config_root)?,
+        // An endpoint bot has no account and no login; its turn is the isolated `zo` of `bots_zo_endpoint`.
+        BotProvider::ZoEndpoint => {
+            return Err(format!(
+                "bot `{}` runs on its own endpoint, not on an account",
+                bot.id
+            ));
+        }
         _ => {
             let env = account_env_for(config_root, agent)?;
             let runs_as =

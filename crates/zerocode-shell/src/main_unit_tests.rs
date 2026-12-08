@@ -39228,35 +39228,70 @@ mod bot_turns {
         crate::bot_endpoint_keychain::delete_bot_endpoint_api_key(id).expect("removed");
     }
 
-    /// An endpoint is where a key goes: only the person's own hand makes an
-    /// endpoint bot or changes one — including taking it off its endpoint —
-    /// while the other bots stay open to every hand that makes them.
+    /// A bot that keeps a key may only be pointed at an address a key may go to:
+    /// the rule asked when the key was saved is asked again of the address an
+    /// edit names, so changing the address cannot send a kept key over plain
+    /// HTTP to a public host. A bot without a key is not held to it, a keychain
+    /// that cannot say counts as keeping one, and the keychain is not even
+    /// asked about a bot that is not an endpoint bot.
     #[test]
-    fn only_the_persons_hand_makes_or_changes_an_endpoint_bot() {
-        use crate::cmd::bots::refuse_endpoint_change_by_other_hands;
-        use zerocode_core::bots::TurnHand;
+    fn an_edit_cannot_send_a_kept_key_to_a_public_http_address() {
+        use crate::cmd::bots::refuse_address_for_saved_key;
 
-        let endpoint = endpoint_bot("bot-local", "http://127.0.0.1:11434/v1");
-        let account = bot("bot-acct", BotProvider::Codex, None, None);
-        let refused = zerocode_core::bots::BotsError::HumanHandRequired.to_string();
-        for (hand, provider, before, allowed) in [
-            (TurnHand::Bot, BotProvider::ZoEndpoint, None, false),
-            (TurnHand::Bot, BotProvider::ZoEndpoint, Some(&endpoint), false),
-            (TurnHand::Bot, BotProvider::Codex, Some(&endpoint), false),
-            (TurnHand::Bot, BotProvider::ZoEndpoint, Some(&account), false),
-            (TurnHand::Bot, BotProvider::Codex, None, true),
-            (TurnHand::Bot, BotProvider::Claude, Some(&account), true),
-            (TurnHand::Person, BotProvider::ZoEndpoint, None, true),
-            (TurnHand::Person, BotProvider::Codex, Some(&endpoint), true),
+        let refused = Err("endpoint_saved_key_needs_https".to_string());
+        for (base_url, with_a_key) in [
+            ("http://models.example.com/v1", refused.clone()),
+            ("http://models.example.com:8000/v1", refused.clone()),
+            ("http://203.0.113.7:8000/v1", refused.clone()),
+            ("http://[2001:db8::7]:8000/v1", refused.clone()),
+            ("https://models.example.com/v1", Ok(())),
+            ("https://203.0.113.7/v1", Ok(())),
+            ("http://127.0.0.1:11434/v1", Ok(())),
+            ("http://localhost:11434/v1", Ok(())),
+            ("http://192.168.1.20:8000/v1", Ok(())),
+            ("http://[::1]:11434/v1", Ok(())),
         ] {
-            let got = refuse_endpoint_change_by_other_hands(hand, provider, before);
+            let bot = endpoint_bot("bot-edit", base_url);
             assert_eq!(
-                got,
-                if allowed { Ok(()) } else { Err(refused.clone()) },
-                "{hand:?} {provider:?} {:?}",
-                before.map(|bot| bot.binding.provider)
+                refuse_address_for_saved_key(|| Ok(true), &bot),
+                with_a_key,
+                "{base_url}, a key is kept"
+            );
+            assert_eq!(
+                refuse_address_for_saved_key(|| Err("the keychain is locked".to_string()), &bot),
+                with_a_key,
+                "{base_url}, the keychain cannot say"
+            );
+            assert_eq!(
+                refuse_address_for_saved_key(|| Ok(false), &bot),
+                Ok(()),
+                "{base_url}, no key is kept"
             );
         }
+        let account = bot("bot-acct", BotProvider::Codex, None, None);
+        assert_eq!(
+            refuse_address_for_saved_key(|| panic!("asked the keychain about an account bot"), &account),
+            Ok(())
+        );
+    }
+
+    /// An endpoint bot has no account and no login, so no account environment
+    /// is built for it: the launch refuses it before any account is read.
+    #[test]
+    fn no_account_environment_is_built_for_an_endpoint_bot() {
+        use crate::cmd::bots::bot_launch_env;
+
+        let root = tempfile::tempdir().expect("temp config");
+        let bot = endpoint_bot("bot-local", "http://127.0.0.1:11434/v1");
+        for agent in ["codex", "claude", "zo"] {
+            let refused = bot_launch_env(root.path(), &bot, agent).expect_err("an endpoint bot has no account");
+            assert!(refused.contains("its own endpoint"), "{agent}: {refused}");
+        }
+        assert_eq!(
+            std::fs::read_dir(root.path()).expect("config root").count(),
+            0,
+            "refusing an endpoint bot reads and writes no account state"
+        );
     }
 }
 

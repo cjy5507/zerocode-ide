@@ -610,6 +610,13 @@ async function checkStageC2Endpoint(page, baseUrl) {
 
     await page.click("#inspector-tab-memory");
     await page.click("#btn-edit-bot");
+    await page.fill("#form-endpoint-url", "http://models.example.com/v1");
+    await page.click("#btn-submit-bot");
+    const savedKeyRefusal = "저장된 키가 있어 공개 주소(HTTP)로 바꿀 수 없어요. HTTPS 주소를 쓰거나 먼저 키를 지우세요";
+    await modal.locator("#modal-error").filter({ hasText: savedKeyRefusal }).waitFor();
+    const shown = await modal.locator("#modal-error").textContent();
+    assert(!shown.includes("endpoint_saved_key_needs_https"), `the code is not shown: ${shown}`);
+    assert(await modal.isVisible() && (await page.evaluate(() => window.__TEST_STATE__.updatedDraft.custom_endpoint.base_url)) === "http://127.0.0.1:11434/v1", "an edit that would send a kept key to a public HTTP address changes nothing");
     await page.fill("#form-endpoint-url", "http://127.0.0.1:11435/v1");
     await page.click("#btn-submit-bot");
     await modal.waitFor({ state: "hidden" });
@@ -708,6 +715,37 @@ async function checkStageC2Endpoint(page, baseUrl) {
     }
   });
 
+  await c2Case("a script cannot make or change a bot, an account bot included", async () => {
+    await page.evaluate(() => { window.__ALLOW_SYNTHETIC_TESTS__ = false; });
+    const refused = modal.locator("#modal-error").filter({ hasText: "Synthetic event cannot perform person-only action" });
+    await page.click("#btn-new-bot");
+    assert(await page.inputValue("#form-provider") !== "zo_endpoint", "the new form starts on an account provider");
+    await page.fill("#form-bot-id", "bot-by-script");
+    await page.fill("#form-bot-name", "Script Bot");
+    await page.fill("#form-bot-summary", "A bot a script tried to make.");
+    await page.locator("#bot-form").dispatchEvent("submit");
+    await refused.waitFor();
+    assert(await count("bots_create") === 0, "a script's submit makes no bot, whatever its provider");
+    await page.keyboard.press("Escape");
+    await modal.waitFor({ state: "hidden" });
+
+    await page.getByRole("option", { name: /^기획봇/ }).click();
+    await page.click("#btn-edit-bot");
+    await page.fill("#form-bot-summary", "Changed by a script.");
+    await page.locator("#bot-form").dispatchEvent("submit");
+    await refused.waitFor();
+    assert(await count("bots_update") === 0, "a script's submit changes no bot, whatever its provider");
+    await page.keyboard.press("Escape");
+    await modal.waitFor({ state: "hidden" });
+
+    await page.evaluate(() => { window.__ALLOW_SYNTHETIC_TESTS__ = true; });
+    await page.click("#btn-edit-bot");
+    await page.fill("#form-bot-summary", "Changed by the person.");
+    await page.click("#btn-submit-bot");
+    await modal.waitFor({ state: "hidden" });
+    assert(await count("bots_update") === 1 && (await handOf("bots_update")).join() === "person", "the person's own press of the same form saves, with the person's hand");
+  });
+
   await c2Case("a generated draft fills the soul and keeps an endpoint bot on its endpoint", async () => {
     await page.click("#btn-new-bot");
     await page.selectOption("#form-provider", "zo_endpoint");
@@ -744,6 +782,9 @@ async function checkStageC2Endpoint(page, baseUrl) {
       for (const [selector, key] of Object.entries(keys)) {
         const expected = await page.evaluate(([language, key]) => CATALOG[language]?.[key], [language, key]);
         assert(expected && await page.locator(selector).textContent() === expected, `${language}: ${selector} must say ${key}`);
+      }
+      for (const key of ["bots.endpointKeyNeedsHttps", "bots.endpointSavedKeyNeedsHttps"]) {
+        assert(await page.evaluate(([language, key]) => Boolean(CATALOG[language]?.[key]), [language, key]), `${language}: the catalog must say ${key}`);
       }
       const provider = await page.evaluate((language) => CATALOG[language]["bots.endpointProvider"], language);
       assert(await page.locator('#form-provider option[value="zo_endpoint"]').textContent() === provider, `${language}: the provider list names the endpoint provider`);
@@ -1083,7 +1124,7 @@ async function main() {
             };
           }
           case "bots_create": {
-            if (args.draft.binding.provider === "zo_endpoint" && hand !== "person") throw "human_hand_required";
+            if (hand !== "person") throw "human_hand_required";
             if (args.draft.id === "dup-bot") {
               throw new Error("duplicate bot id `dup-bot`");
             }
@@ -1102,7 +1143,10 @@ async function main() {
           }
           case "bots_update": {
             const registered = state.bootstrap.registry.bots.find((bot) => bot.id === args.draft.id);
-            if ((args.draft.binding.provider === "zo_endpoint" || registered?.binding.provider === "zo_endpoint") && hand !== "person") throw "human_hand_required";
+            if (hand !== "person") throw "human_hand_required";
+            // A bot that keeps a key may only be pointed at an address a key may go to.
+            const keyed = args.draft.custom_endpoint && state.endpointKeys.has(args.draft.id);
+            if (keyed && /^http:\/\/(?!127\.0\.0\.1|localhost|192\.168\.)/.test(args.draft.custom_endpoint.base_url)) throw "endpoint_saved_key_needs_https";
             state.updatedDraft = args.draft;
             if (registered?.binding.provider === "zo_endpoint") {
               // The key follows its endpoint's host: another host starts without one.
@@ -1792,6 +1836,13 @@ async function main() {
   await page.click("#btn-submit-bot");
   await page.waitForSelector(".bots-list > li:nth-child(3) .bots-item");
 
+  const saveHands = await page.evaluate(() => window.__TEST_STATE__.personHeadersSeen.filter(({ cmd }) => cmd === "bots_create" || cmd === "bots_update"));
+  assert(
+    saveHands.some(({ cmd }) => cmd === "bots_create") &&
+      saveHands.some(({ cmd }) => cmd === "bots_update") &&
+      saveHands.every(({ hand }) => hand === "person"),
+    `making and changing a bot, an account bot too, must carry the person header: ${JSON.stringify(saveHands)}`,
+  );
   const created = await page.evaluate(() => window.__TEST_STATE__.createdPayloads[0]);
   const countsAfterModal = await page.evaluate(() => window.__TEST_STATE__.counts);
   const pickCount = countsAfterModal.choose_project || 0;

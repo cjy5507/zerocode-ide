@@ -8721,6 +8721,7 @@ registerI18nCatalog("en", {
     "bots.endpointUnreachable": "Couldn't reach {{host}}, so the answer stopped (not passed to another model)",
     "bots.endpointTimedOut": "{{host}} was too slow to answer, so the answer stopped ({{seconds}}s · not passed to another model)",
     "bots.endpointKeyNeedsHttps": "A key can't be sent to a public HTTP address. Use an HTTPS address or leave the key empty",
+    "bots.endpointSavedKeyNeedsHttps": "A key is saved for this bot, so it can't point at a public HTTP address. Use an HTTPS address or clear the key first",
     "bots.endpointKeyInvalid": "The key contains spaces or characters that can't be read",
     "bots.endpointKeyNotSaved": "The bot was saved, but its key was not — {{reason}}",
   });
