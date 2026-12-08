@@ -8688,4 +8688,7 @@ registerI18nCatalog("en", {
     "bots.endpointSavedKeyNeedsHttps": "A key is saved for this bot, so it can't point at a public HTTP address. Use an HTTPS address or clear the key first",
     "bots.endpointKeyInvalid": "The key contains spaces or characters that can't be read",
     "bots.endpointKeyNotSaved": "The bot was saved, but its key was not — {{reason}}",
+    "bots.mdCopy": "Copy",
+    "bots.mdCopied": "Copied",
+    "bots.mdImage": "Image",
   });

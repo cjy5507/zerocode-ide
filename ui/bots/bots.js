@@ -330,6 +330,15 @@
     return true;
   }
 
+  /* What the markdown drawing says of itself, in the person's language (`markdown.js`). */
+  function markdownWords() {
+    return {
+      copy: t("bots.mdCopy", "복사"),
+      copied: t("bots.mdCopied", "복사됨"),
+      image: t("bots.mdImage", "이미지"),
+    };
+  }
+
   function disarmDeleteButton() {
     armedDeleteBotId = null;
     if (deleteArmTimer) {
@@ -402,12 +411,18 @@
 
       const textDiv = document.createElement("div");
       textDiv.className = "bots-msg-text";
-      textDiv.textContent =
-        msg.kind === "system_handoff"
-          ? t("bots.handoffNote", "사용자가 직접 제어를 넘겨받았습니다.")
-          : msg.kind === "turn_failed"
-            ? turnFailedNote(msg.text)
-            : msg.text;
+      if (msg.kind === "bot" || msg.kind === "peer_relay") {
+        // What a bot wrote is read as markdown. The person's own words and the window's sentences stand as typed.
+        textDiv.classList.add("bots-md");
+        window.BOTS_MARKDOWN.render(textDiv, msg.text, markdownWords());
+      } else {
+        textDiv.textContent =
+          msg.kind === "system_handoff"
+            ? t("bots.handoffNote", "사용자가 직접 제어를 넘겨받았습니다.")
+            : msg.kind === "turn_failed"
+              ? turnFailedNote(msg.text)
+              : msg.text;
+      }
       body.append(head, textDiv);
       node.append(avatarBox, body);
     },

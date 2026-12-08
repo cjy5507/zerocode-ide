@@ -8687,4 +8687,7 @@ registerI18nCatalog("zh", {
     "bots.endpointSavedKeyNeedsHttps": "此机器人已保存密钥，因此不能改用公开的 HTTP 地址。请使用 HTTPS 地址，或先清除密钥",
     "bots.endpointKeyInvalid": "密钥包含空格或无法读取的字符",
     "bots.endpointKeyNotSaved": "机器人已保存，但密钥未能保存 — {{reason}}",
+    "bots.mdCopy": "复制",
+    "bots.mdCopied": "已复制",
+    "bots.mdImage": "图片",
   });

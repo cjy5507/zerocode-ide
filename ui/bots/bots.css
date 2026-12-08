@@ -143,6 +143,9 @@ body {
 .bots-channel-btn:focus-visible,
 .bots-mention-chip:focus-visible,
 .bots-folder-display:focus-visible,
+.bots-md-table-wrap:focus-visible,
+.bots-md-code:focus-visible,
+.bots-md-copy:focus-visible,
 .bots-transcript-viewport:focus-visible {
   outline: 2px solid var(--ink-chalk);
   outline-offset: 2px;
@@ -765,6 +768,184 @@ body {
   white-space: pre-wrap;
   overflow-wrap: break-word;
   color: var(--ink-chalk);
+}
+
+/* A bot's reply, drawn as markdown (ui/bots/markdown.js). The person's own words and the window's sentences keep the
+ * plain rule above; a reply's lines and blocks are the drawing's own. */
+.bots-msg-text.bots-md {
+  white-space: normal;
+}
+
+.bots-md > :first-child {
+  margin-top: 0;
+}
+
+.bots-md > :last-child {
+  margin-bottom: 0;
+}
+
+.bots-md-p,
+.bots-md-list,
+.bots-md-quote,
+.bots-md-table-wrap,
+.bots-md-codeblock {
+  margin: 0 0 var(--space-2);
+}
+
+.bots-md li > :last-child,
+.bots-md-quote > :last-child {
+  margin-bottom: 0;
+}
+
+.bots-md-raw {
+  white-space: pre-wrap;
+}
+
+.bots-md-h {
+  margin: var(--space-3) 0 var(--space-1);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+h1.bots-md-h,
+h2.bots-md-h {
+  font-size: var(--text-md);
+}
+
+.bots-md-list {
+  padding-inline-start: var(--space-5);
+}
+
+.bots-md-list > li + li {
+  margin-top: var(--space-1);
+}
+
+.bots-md-list .bots-md-list {
+  margin: var(--space-1) 0 0;
+}
+
+/* A task item's box stands where its bullet would, so the words keep the column the other items' words have. */
+.bots-md-has-task {
+  list-style: none;
+}
+
+.bots-md-task {
+  margin: 0 var(--space-3) 0 calc(-1 * var(--space-5));
+  vertical-align: baseline;
+  cursor: default;
+}
+
+.bots-md-quote {
+  padding-inline-start: var(--space-3);
+  border-inline-start: 2px solid var(--edge-mark);
+  color: var(--ink-mist);
+}
+
+.bots-md-hr {
+  margin: var(--space-3) 0;
+  border: 0;
+  border-top: var(--rule-width) solid var(--edge-rule);
+}
+
+.bots-md-inline {
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-xs);
+  background: var(--surface-raised);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.bots-md-link {
+  color: var(--ink-chalk);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* A table is its own scroll box: one wider than the bubble scrolls inside it, and a narrow one is only as wide as it
+ * is. The frame is the box's; the cells draw the rules between them. */
+.bots-md-table-wrap {
+  width: fit-content;
+  max-width: 100%;
+  overflow-x: auto;
+  border: var(--rule-width) solid var(--edge-rule);
+  border-radius: var(--radius-sm);
+}
+
+.bots-md-table {
+  border-collapse: collapse;
+}
+
+.bots-md-table th,
+.bots-md-table td {
+  padding: var(--space-1) var(--space-3);
+  border-block-start: var(--rule-width) solid var(--edge-rule);
+  border-inline-start: var(--rule-width) solid var(--edge-rule);
+  text-align: start;
+  vertical-align: top;
+}
+
+.bots-md-table tr:first-child > * {
+  border-block-start: 0;
+}
+
+.bots-md-table tr > :first-child {
+  border-inline-start: 0;
+}
+
+.bots-md-table th {
+  background: var(--surface-raised);
+  font-weight: 600;
+}
+
+.bots-md-codeblock {
+  overflow: hidden;
+  border: var(--rule-width) solid var(--edge-rule);
+  border-radius: var(--radius-sm);
+  background: var(--surface-well);
+}
+
+.bots-md-codebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: var(--space-5);
+  padding: 0 var(--space-1) 0 var(--space-3);
+  border-block-end: var(--rule-width) solid var(--edge-rule);
+  background: var(--surface-raised);
+  color: var(--ink-label);
+  font: var(--type-label-12-mono);
+}
+
+.bots-md-copy {
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  cursor: pointer;
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.bots-md-copy:hover {
+  background: var(--row-hover);
+  color: var(--ink-chalk);
+}
+
+.bots-md-code {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  white-space: pre;
+  tab-size: 4;
 }
 
 .bots-empty {
@@ -1436,7 +1617,8 @@ body {
   .bots-textarea,
   .bots-code-area,
   .bots-folder-display,
-  .bots-folder-name {
+  .bots-folder-name,
+  .bots-md-copy {
     animation: none !important;
     transition: none !important;
   }

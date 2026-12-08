@@ -8694,4 +8694,7 @@ registerI18nCatalog("es", {
     "bots.endpointSavedKeyNeedsHttps": "Este bot tiene una clave guardada, así que no puede apuntar a una dirección HTTP pública. Usa una dirección HTTPS o borra primero la clave",
     "bots.endpointKeyInvalid": "La clave contiene espacios o caracteres que no se pueden leer",
     "bots.endpointKeyNotSaved": "El bot se guardó, pero su clave no — {{reason}}",
+    "bots.mdCopy": "Copiar",
+    "bots.mdCopied": "Copiado",
+    "bots.mdImage": "Imagen",
   });

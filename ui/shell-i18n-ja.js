@@ -8688,4 +8688,7 @@ registerI18nCatalog("ja", {
     "bots.endpointSavedKeyNeedsHttps": "このボットにはキーが保存されているため、公開された HTTP アドレスには変更できません。HTTPS のアドレスを使うか、先にキーを削除してください",
     "bots.endpointKeyInvalid": "キーに空白や読み取れない文字が含まれています",
     "bots.endpointKeyNotSaved": "ボットは保存しましたが、キーは保存できませんでした — {{reason}}",
+    "bots.mdCopy": "コピー",
+    "bots.mdCopied": "コピーしました",
+    "bots.mdImage": "画像",
   });

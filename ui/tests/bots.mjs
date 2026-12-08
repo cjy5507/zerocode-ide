@@ -362,6 +362,160 @@ async function checkStageB2MentionsAndRelay(page, baseUrl) {
   });
 }
 
+/* Audit item 1 (12-09): a bot's reply is drawn as markdown, node by node, and what a bot writes cannot run. */
+const MARKDOWN_REPLY = [
+  "## 정리 결과",
+  "",
+  "볼트(`/Users/dev/vault`)는 **정상**입니다. **\"고치지 않았다\"**며 적어 둔 메모에 *기울임*과 ~~취소선~~이 있습니다. @디자이너 도 확인해 주세요.",
+  "",
+  "| 항목 | 내용 |",
+  "|---|:---:|",
+  "| 제목 | `rewind_turns`가 되감지 못함 |",
+  "| 원문 | **\"고치지 않았다\"**며 적어 둔 범위 밖 메모 |",
+  "",
+  "- 첫째 항목",
+  "- [ ] 아직 안 한 일",
+  "- [x] 끝낸 일",
+  "",
+  "1. 순서 하나",
+  "2. 순서 둘",
+  "",
+  "> 인용한 말입니다.",
+  "",
+  "```sh",
+  "git log --oneline -5",
+  "cargo test -p example rewind_turns",
+  "```",
+  "",
+  "---",
+  "",
+  "[문서](https://example.com/docs) [위험](javascript:alert(1)) [데이터](data:text/html,x) [메일](mailto:dev@example.com)",
+  "",
+  "![그림 설명](https://example.com/x.png)",
+  "",
+  "<img src=x onerror=\"window.__xss=1\">",
+  "",
+  "<script>window.__xss=2</script>",
+  "",
+  "문장 속 <b onmouseover=\"window.__xss=3\">태그</b> 도 글자입니다.",
+  "",
+  "| 하나 | 둘 | 셋 | 넷 | 다섯 | 여섯 | 일곱 | 여덟 |",
+  "|---|---|---|---|---|---|---|---|",
+  "| 가가가가 | 나나나나 | 다다다다 | 라라라라 | 마마마마 | 바바바바 | 사사사사 | 아아아아 |",
+].join("\n");
+
+async function checkBotMarkdown(page, baseUrl) {
+  const composer = page.locator("#composer-input");
+  const send = page.locator("#btn-send");
+  const reply = page.locator(".bots-msg-text.bots-md").last();
+  const sendText = async (text) => {
+    await composer.fill(text);
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+  };
+
+  await stageB2Case(page, baseUrl, "a bot's reply is markdown, and nothing in it runs", async () => {
+    await page.evaluate((text) => { window.__TEST_STATE__.nextBotReply = text; }, MARKDOWN_REPLY);
+    await sendText("마크다운으로 답해 주세요. **굵게** 그대로 `코드`");
+    await reply.locator("table").first().waitFor();
+
+    const facts = await reply.evaluate((node) => {
+      const all = (selector) => [...node.querySelectorAll(selector)];
+      const texts = (selector) => all(selector).map((el) => el.textContent);
+      const wrap = node.querySelector(".bots-md-table-wrap");
+      const table = node.querySelector("table");
+      const strong = all("strong").find((el) => el.textContent === "\"고치지 않았다\"");
+      return {
+        heading: node.querySelector("h2")?.textContent,
+        tableInScroller: Boolean(table && table.parentElement === wrap),
+        headCells: texts("thead th").slice(0, 2),
+        bodyRows: table.querySelectorAll("tbody tr").length,
+        centered: getComputedStyle(node.querySelector("tbody td:nth-child(2)")).textAlign,
+        strongTexts: texts("strong"),
+        cjkTail: strong?.nextSibling?.textContent.startsWith("며") ?? false,
+        em: texts("em"),
+        del: texts("s"),
+        inlineCode: texts("code.bots-md-inline"),
+        pre: node.querySelector("pre code")?.textContent,
+        lang: node.querySelector(".bots-md-lang")?.textContent,
+        copyButtons: all(".bots-md-copy").length,
+        bullets: all("ul > li").length,
+        numbered: all("ol > li").length,
+        tasks: all("input.bots-md-task").map((box) => ({ checked: box.checked, disabled: box.disabled })),
+        quote: node.querySelector("blockquote")?.textContent,
+        rule: all("hr").length,
+        mention: node.textContent.includes("@디자이너"),
+        stars: node.textContent.includes("**"),
+        links: all("a").map((a) => ({ href: a.getAttribute("href"), target: a.target, rel: a.rel, text: a.textContent })),
+        executable: all("script, img, iframe, object, embed, style, svg, form, link, meta, base").length,
+        handlers: all("*").filter((el) => [...el.attributes].some((attr) => /^on/i.test(attr.name))).length,
+        badHrefs: all("[href], [src]").filter((el) => !/^https?:\/\//.test(el.getAttribute("href") ?? el.getAttribute("src"))).length,
+        text: node.textContent,
+        bubbleFits: node.scrollWidth <= node.clientWidth,
+        xss: window.__xss,
+      };
+    });
+    expect(facts.heading === "정리 결과", `audit item 1: a heading must be an h2, got ${JSON.stringify(facts.heading)}`);
+    expect(facts.tableInScroller && facts.headCells.join("|") === "항목|내용" && facts.bodyRows === 2, `audit item 1: a GFM table must be a table inside its own scroll box: ${JSON.stringify(facts)}`);
+    expect(facts.centered === "center", `audit item 1: a table column's alignment must follow its separator row, got ${facts.centered}`);
+    expect(facts.strongTexts.filter((words) => words === "\"고치지 않았다\"").length === 2 && facts.cjkTail && facts.strongTexts.includes("정상"), `audit item 1: bold before a Korean particle must close as <strong>: ${JSON.stringify(facts.strongTexts)}`);
+    expect(!facts.stars, "audit item 1: no literal ** may stand in a rendered reply");
+    expect(facts.em.join() === "기울임" && facts.del.join() === "취소선", "audit item 1: italics and strikethrough must render as em and s");
+    expect(facts.inlineCode.includes("rewind_turns") && facts.inlineCode.includes("/Users/dev/vault"), `audit item 1: inline code must render as code: ${JSON.stringify(facts.inlineCode)}`);
+    expect(facts.pre?.includes("cargo test -p example rewind_turns") && facts.lang === "sh" && facts.copyButtons === 1, "audit item 1: a fenced block must be pre > code with its language and one copy button");
+    expect(facts.bullets === 3 && facts.numbered === 2, `audit item 1: lists must be ul and ol: ${facts.bullets}/${facts.numbered}`);
+    expect(facts.tasks.length === 2 && facts.tasks.every((box) => box.disabled) && facts.tasks[0].checked === false && facts.tasks[1].checked === true, `audit item 1: task boxes must be drawn disabled: ${JSON.stringify(facts.tasks)}`);
+    expect(facts.quote === "인용한 말입니다." && facts.rule === 1, "audit item 1: a blockquote and a rule must render");
+    expect(facts.mention, "audit item 1: an @mention must stay readable in a reply");
+
+    expect(facts.xss === undefined, `audit item 1: nothing a bot wrote may run, window.__xss is ${facts.xss}`);
+    expect(facts.executable === 0 && facts.handlers === 0, `audit item 1: no script, img, iframe or event handler may exist in a reply: ${facts.executable}/${facts.handlers}`);
+    expect(facts.badHrefs === 0, "audit item 1: every href in a reply must be http or https");
+    expect(facts.links.length === 1 && facts.links[0].href === "https://example.com/docs" && facts.links[0].target === "_blank" && facts.links[0].rel === "noopener noreferrer", `audit item 1: only the https link may be a link, opened outside with noopener: ${JSON.stringify(facts.links)}`);
+    expect(facts.text.includes("javascript:alert(1)") && facts.text.includes("위험") && facts.text.includes("메일") && !facts.links.some((link) => /javascript|mailto|data:/.test(link.href)), "audit item 1: a refused link must stay as its words, never a link");
+    expect(facts.text.includes("[이미지: 그림 설명]"), "audit item 1: an image must stand as its description, never be fetched");
+    expect(facts.text.includes("<img src=x onerror=\"window.__xss=1\">") && facts.text.includes("<script>window.__xss=2</script>") && facts.text.includes("<b onmouseover=\"window.__xss=3\">태그</b>"), "audit item 1: a tag a bot wrote must be drawn as the characters it is");
+    expect(facts.bubbleFits, "audit item 1: a reply must not push its bubble wider than itself");
+
+    // The person's own words are not markdown.
+    const own = page.locator(".bots-msg-text", { hasText: "그대로" }).first();
+    expect(await own.locator("strong, code").count() === 0 && (await own.textContent()).includes("**굵게**"), "audit item 1: the person's own message must stay as typed");
+
+    // The same properties in both themes: each is drawn by a token, so each differs between dark and light.
+    const colors = () => reply.evaluate((node) => {
+      const cell = getComputedStyle(node.querySelector("th"));
+      return {
+        rule: cell.borderInlineStartColor,
+        head: cell.backgroundColor,
+        ink: getComputedStyle(node).color,
+        codeGround: getComputedStyle(node.querySelector(".bots-md-codeblock")).backgroundColor,
+        quote: getComputedStyle(node.querySelector("blockquote")).borderInlineStartColor,
+      };
+    });
+    await page.mouse.move(0, 0);
+    const dark = await colors();
+    await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-markdown-dark.png"), animations: "disabled" });
+    await page.evaluate(() => {
+      const mock = window.__TEST_STATE__;
+      mock.settings = { theme: "light", locale: "ko", system_locale: "ko" };
+      mock.settingsListener?.({ payload: { keys: ["theme"] } });
+    });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
+    const light = await colors();
+    expect(Object.keys(dark).every((part) => dark[part] !== light[part] && light[part] !== "rgba(0, 0, 0, 0)"), `audit item 1: the markdown must follow both themes' tokens: ${JSON.stringify({ dark, light })}`);
+    await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-markdown-light.png"), animations: "disabled" });
+
+    // A wide table scrolls inside its own box on a phone's width; the page does not.
+    await page.setViewportSize({ width: 390, height: 844 });
+    const narrow = await page.evaluate(() => {
+      const wrap = [...document.querySelectorAll(".bots-md-table-wrap")].pop();
+      return { page: document.documentElement.scrollWidth <= window.innerWidth, scrolls: wrap.scrollWidth > wrap.clientWidth, within: wrap.getBoundingClientRect().right <= window.innerWidth };
+    });
+    expect(narrow.page && narrow.scrolls && narrow.within, `audit item 1: at 390 px a wide table must scroll inside its box: ${JSON.stringify(narrow)}`);
+    await page.setViewportSize({ width: 1440, height: 900 });
+  });
+}
+
 async function checkStageB2QueueAndRoutines(page, baseUrl) {
   const composer = page.locator("#composer-input");
   const send = page.locator("#btn-send");
@@ -2447,6 +2601,7 @@ async function main() {
   await page.setViewportSize({ width: 1440, height: 900 });
   page.setDefaultTimeout(3500);
   await checkStageB2MentionsAndRelay(page, baseUrl);
+  await checkBotMarkdown(page, baseUrl);
   await checkStageB2QueueAndRoutines(page, baseUrl);
   await checkStageBDelta(page, baseUrl);
   await checkStageC2Endpoint(page, baseUrl);
