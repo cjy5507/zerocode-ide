@@ -7472,10 +7472,12 @@ impl App {
     /// cleared and the session's saved turns are drawn again in the new
     /// theme, as `ctrl+o` draws them in the other view, with the line that
     /// says the theme under them. An empty conversation has drawn nothing in
-    /// the old one. The idle loop asks after every event it handles — and a
-    /// turn runs inside that handling, so a theme chosen during the turn is
-    /// drawn once the turn has ended. A view turned during a turn
-    /// ([`Ui::turn_view_during_turn`]) is drawn again the same way.
+    /// the old one. The idle loop asks after every event it handles, and a
+    /// turn or `/compact` asks as it ends, whatever started it — a prompt on
+    /// the command line, a background command's completion, `/loop`, the
+    /// window (t-166830) — so a theme chosen during it is drawn once it has
+    /// ended. A view turned during a turn ([`Ui::turn_view_during_turn`]) is
+    /// drawn again the same way.
     fn redraw_in_chosen_theme(&mut self) {
         let Some((level, text)) = self.ui.theme_redraw.take() else {
             return;
@@ -8996,6 +8998,9 @@ impl App {
         }
         if !lost_session {
             self.drain_deferred();
+            // A theme or a view chosen during the turn is drawn now that it
+            // has ended, whatever started it — not at the next key (t-166830).
+            self.redraw_in_chosen_theme();
         }
         let completion = TurnOutcome {
             summary: outcome.as_ref().ok().cloned(),
@@ -9137,6 +9142,7 @@ impl App {
         }
         if !lost_session {
             self.drain_deferred();
+            self.redraw_in_chosen_theme();
         }
         self.ui.draw_with_queue(|| block_rx.len());
         TurnOutcome {

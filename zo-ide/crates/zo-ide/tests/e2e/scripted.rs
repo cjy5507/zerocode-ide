@@ -51,7 +51,9 @@ enum Script {
     /// then a final answer — for every later request too, because the task's
     /// completion re-enters as a follow-up turn of its own (t-3177).
     #[allow(dead_code)] // e2e_hermetic only; the module is shared by every e2e binary.
-    BackgroundBash { command: String, final_text: String },
+    /// The task's completion request waits `followup_hold` before its answer,
+    /// so a test can act during the follow-up turn it opened (t-166830).
+    BackgroundBash { command: String, final_text: String, followup_hold: Duration },
     /// `count` requests answered with one `bash` call each running `command`
     /// with `{n}` replaced by the request index (the runtime skips an exact
     /// repeat of a call, so each one has to differ), then a final answer — a
@@ -269,6 +271,7 @@ impl Script {
         match self {
             Self::WritesThenBash { hold, .. } if request_index == 1 => *hold,
             Self::ManyBash { hold, .. } if request_index >= 1 => *hold,
+            Self::BackgroundBash { followup_hold, .. } if request.contains(BACKGROUND_PROCESS_NOTICE) => *followup_hold,
             Self::WorkflowTwoHelpers { late, .. }
                 if workflow_helper_first_request(request) == Some(LATE_WORKFLOW_HELPER) =>
             {
@@ -423,9 +426,21 @@ impl ScriptedAnthropicService {
         command: impl Into<String>,
         final_text: impl Into<String>,
     ) -> io::Result<Self> {
+        Self::background_bash_with_followup_held(command, Duration::ZERO, final_text).await
+    }
+
+    /// [`Self::background_bash`] whose follow-up turn — the one the task's
+    /// completion opens — waits `hold` for its answer.
+    #[allow(dead_code)] // e2e_hermetic only
+    pub async fn background_bash_with_followup_held(
+        command: impl Into<String>,
+        hold: Duration,
+        final_text: impl Into<String>,
+    ) -> io::Result<Self> {
         Self::spawn(Script::BackgroundBash {
             command: command.into(),
             final_text: final_text.into(),
+            followup_hold: hold,
         })
         .await
     }
@@ -925,6 +940,11 @@ async fn read_http_request(socket: &mut TcpStream) -> io::Result<(String, String
 /// a measurement with "compaction never fired" and no way to tell that apart
 /// from a threshold that was set too high.
 pub const COMPACTION_MARKER: &str = "You are summarizing a coding conversation";
+
+/// The words a background command's completion opens its follow-up request
+/// with (`runtime::background_log::notification_header`); the tools' own
+/// descriptions speak of task notifications, never of this one.
+const BACKGROUND_PROCESS_NOTICE: &str = "[task notification \u{2014} background process ";
 
 /// Whether a request body is a compaction's summary round-trip — it carries
 /// the compaction prompt, whose opening words are the same in every shape.

@@ -5381,6 +5381,116 @@ async fn e2e_a_running_turn_footer_says_what_enter_and_tab_do() {
     assert!(idle.iter().any(|row| row.contains("also check the tests")), "the draft waits: {idle:#?}");
 }
 
+/// The line ctrl+o says when it turns the view to turns.
+const TURNS_VIEW_SAID: &str = "turns view · work stays under each message";
+
+/// Ctrl+O during a turn draws the conversation again in the view it chose
+/// once the turn has ended, whatever started the turn (t-166830). The redraw
+/// clears the screen and its scrollback, draws the conversation, then says
+/// the view's line under it — so the line stands once, under the turn's last
+/// answer. Left to the next key, it stood where ctrl+o said it, over that
+/// answer, with the rows around it in two views.
+fn assert_drawn_again_when_the_turn_ended(capture: &[u8], rows: u16, answer: &str, scenario: &str) {
+    let transcript = settled_screen(capture, rows).transcript();
+    let said: Vec<usize> = transcript
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.contains(TURNS_VIEW_SAID))
+        .map(|(at, _)| at)
+        .collect();
+    let answered = transcript.iter().rposition(|row| row.contains(answer));
+    assert!(
+        said.len() == 1 && answered.is_some_and(|answered| answered < said[0]),
+        "{scenario}: the conversation is drawn again once the turn has ended, without waiting for a key: {transcript:#?}"
+    );
+}
+
+/// The prompt given on the command line runs its turn before the idle loop
+/// reads a key: ctrl+o during it draws the conversation again when it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ctrl_o_during_the_command_lines_turn_draws_the_conversation_again_when_it_ends() {
+    const ROWS: u16 = 40;
+    const ANSWER: &str = "slow work settled";
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    let service = ScriptedAnthropicService::slow_tool(format!("### Done\n\n- {ANSWER}\n"))
+        .await
+        .expect("start slow-tool provider");
+    let [mode, permission] = interactive_args();
+    let args = [mode, permission, "Run the slow command"];
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for("sleep 3", TEST_TIMEOUT);
+    run.send(b"\x0f").expect("turn the view mid-turn");
+    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), TEST_TIMEOUT);
+    run.wait_for_history_row(ANSWER, TEST_TIMEOUT);
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    // Read before `finish` types `/exit`: that key would draw it again.
+    let capture = run.snapshot_output();
+    let _ = run.finish();
+    dump_capture(&capture, "ctrl-o-command-line-turn");
+    assert_drawn_again_when_the_turn_ended(&capture, ROWS, ANSWER, "the command line's turn");
+}
+
+/// A background command's completion opens a turn of its own, with no key
+/// behind it: ctrl+o during that turn draws the conversation again when it
+/// ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ctrl_o_during_a_background_commands_follow_up_turn_draws_the_conversation_again_when_it_ends() {
+    const ROWS: u16 = 40;
+    const ANSWER: &str = "background work settled";
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    let service = ScriptedAnthropicService::background_bash_with_followup_held(
+        "sleep 3",
+        Duration::from_secs(3),
+        format!("### Done\n\n- {ANSWER}\n"),
+    )
+    .await
+    .expect("start background bash script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Run the command in the background\r").expect("send prompt");
+    // The turn that started the command ends, and the pane rests …
+    run.wait_for_history_row(strings::TURN_DONE_IN, TEST_TIMEOUT);
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    // … until the command's completion opens the follow-up turn, held for
+    // its answer: ctrl+o lands in it.
+    run.wait_for_screen("esc stop", usize::from(ROWS), TEST_TIMEOUT);
+    let toggled_at = run.output_len();
+    run.send(b"\x0f").expect("turn the view mid-turn");
+    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), TEST_TIMEOUT);
+    run.wait_until(toggled_at, TEST_TIMEOUT, |bytes| find_bytes(bytes, ANSWER.as_bytes()).is_some());
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    // Read before `finish` types `/exit`: that key would draw it again.
+    let capture = run.snapshot_output();
+    let _ = run.finish();
+    dump_capture(&capture, "ctrl-o-follow-up-turn");
+    assert_drawn_again_when_the_turn_ended(&capture, ROWS, ANSWER, "the follow-up turn");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_grow_after_context_trim_with_a_live_spinner_pins_the_footer() {
     let layout = Layout::new();
