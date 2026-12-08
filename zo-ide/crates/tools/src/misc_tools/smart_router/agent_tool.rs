@@ -30,8 +30,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use api::{
-    SystemOneCall, SystemOneClient, SystemOneConfig, SystemOneFailure, SystemOneQuestion,
-    SystemOneRequest, SYSTEMONE_MODEL,
+    SystemOneCall, SystemOneClient, SystemOneFailure, SystemOneQuestion, SystemOneRequest,
+    SYSTEMONE_MODEL,
 };
 use runtime::jev_score::{read_score, Scale};
 use serde::{Deserialize, Serialize};
@@ -664,12 +664,13 @@ async fn judge(
             SYSTEMONE_MODEL.to_string(),
         );
     };
-    let client = SystemOneConfig::from_env().ok().map(SystemOneConfig::into_client);
+    let gate = jev_gate::GateClient::open().await;
     // Every request at once: a score's shards are independent requests over
     // disjoint items, and the caller waits for the slowest either way.
-    let asked = askings.iter().map(|asking| ask_one(&door, client.as_ref(), asking, acting));
+    let asked = askings.iter().map(|asking| ask_one(&door, gate.as_option(), asking, acting));
     let replies = futures_util::future::join_all(asked).await;
-    let (row, answer) = fold(caller, question, &askings, replies);
+    let (mut row, answer) = fold(caller, question, &askings, replies);
+    gate.override_refusal(&mut row.outcome);
     (row, answer, door.model().to_string())
 }
 

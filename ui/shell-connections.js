@@ -179,6 +179,7 @@ const MODEL_FAILURE_KINDS = Object.freeze({
 
 /* Where each preset's key is made (v2 대응표 5), by preset id. */
 const MODEL_KEY_HELP = Object.freeze({
+  "gemini-decisions": () => t("settings.models.keyHelp.geminiDecisions", "Google AI Studio(aistudio.google.com/apikey)에서 API 키를 만들고 복사합니다. 판단 전용(gemini-decision-1)으로 사용합니다."),
   openrouter: () => t("settings.models.keyHelp.openrouter", "openrouter.ai에 로그인해 Keys 페이지에서 「Create Key」로 만들고 복사합니다."),
   agentrouter: () => t("settings.models.keyHelp.agentrouter", "agentrouter.org에 로그인해 API 키 페이지에서 새 키를 만들고 복사합니다."),
   ollama: () => t("settings.models.keyHelp.ollama", "Ollama는 이 컴퓨터에서 돌아 키가 필요 없습니다. Ollama를 켜 두고 「연결 확인」을 누르세요."),
@@ -243,8 +244,6 @@ const modelConnectionsController = {
   memory: null, recalled: new Set(), quieting: false, quietQueued: false,
   /* The last judgment check each candidate had, by its reference. */
   judged: new Map(),
-  /* A judgment format picked in 「고급」 for a connection, by its id. */
-  formats: new Map(),
   /* The format a connection fell back to this session, when the answer
    * token's probability was asked of a server that gives none (2026-11-08). */
   fallbackFormats: new Map(),
@@ -413,9 +412,40 @@ const modelConnectionsController = {
   },
   failure(error) {
     const token = typeof error === "string" ? error : error?.message;
-    if (token === "connection_in_use") return t("settings.connections.inUse", "이 연결을 쓰는 용도를 먼저 해제하세요. 이름과 모델 목록은 그대로 수정할 수 있습니다.");
+    if (token === "connection_in_use") return t("settings.connections.inUse", "사용 중인 연결은 삭제할 수 없습니다. 지우려면 다른 모델을 먼저 고르세요.");
     if (token === "connection_name_conflict") return t("settings.connections.nameConflict", "다른 연결과 구분되는 이름을 입력하세요.");
     return judgmentProviderController.failure(token) ?? routerSaveRefusal(error);
+  },
+  isJudgmentOnly(connection) {
+    if (!connection) return false;
+    if (Array.isArray(connection.roles) && connection.roles.length > 0 && !connection.roles.includes("coding")) return true;
+    const format = connection.judgmentFormat;
+    return format === "gemini_decisions" || format === "system_one";
+  },
+  probeConfigFor(target) {
+    if (!target) return { modelsPath: "/models", arrayField: null, idField: "id", idPrefixStrip: null, contextField: "context_length" };
+    const models = target.models;
+    if (models) {
+      return {
+        modelsPath: models.path ?? "/models",
+        arrayField: models.array_field ?? null,
+        idField: models.id_field ?? "id",
+        idPrefixStrip: models.id_prefix_strip ?? null,
+        contextField: models.context_field ?? "context_length",
+      };
+    }
+    const baseUrl = target.provider?.base_url ?? target.base_url ?? "";
+    const protocol = target.judgmentFormat ?? target.judgment_protocol ?? "";
+    const preset = routerPresets.find((p) => p.base_url === baseUrl) ?? null;
+    if (preset?.models) return this.probeConfigFor(preset);
+    const isGemini = protocol === "gemini_decisions"
+      || baseUrl.includes("generativelanguage.googleapis.com")
+      || baseUrl.endsWith("/v1beta")
+      || baseUrl.includes("/v1beta/");
+    if (isGemini) {
+      return { modelsPath: "/models", arrayField: "models", idField: "name", idPrefixStrip: "models/", contextField: "inputTokenLimit" };
+    }
+    return { modelsPath: "/models", arrayField: null, idField: "id", idPrefixStrip: null, contextField: "context_length" };
   },
   location(address) {
     try { const host = new URL(address).hostname; return ["localhost", "127.0.0.1", "[::1]"].includes(host) ? "local" : "remote"; }
@@ -671,6 +701,7 @@ const modelConnectionsController = {
   routers() {
     return (this.zo?.customProviders ?? []).flatMap((provider) => {
       const row = this.state?.connections.find((connection) => connection.provider.name === provider.name) ?? null;
+      if (row && this.isJudgmentOnly(row)) return [];
       if (provider.usable === false || (row?.provider.requires_auth && !row.keyAvailable)) return [];
       return [{
         name: provider.name,
@@ -772,7 +803,7 @@ const modelConnectionsController = {
    * probability (t-76028 F3, R3; 2026-11-08 — a server that gives none says
    * so in the check, and the person picks the JSON format to record). */
   judgmentFormat(connection) {
-    return this.formats.get(connection.id) ?? this.usedFormats.get(connection.id)
+    return connection.judgmentFormat ?? this.usedFormats.get(connection.id)
       ?? this.fallbackFormats.get(connection.id) ?? "openai_logprobs";
   },
   currentJudgmentKey() {
@@ -780,9 +811,10 @@ const modelConnectionsController = {
     if (!provider) return null;
     const judgment = this.state?.judgment;
     if (judgment) {
-      // A format changed in 「고급」 makes the same model a new pick.
       const connection = this.state.connections.find((row) => row.id === judgment.id);
-      return connection && this.judgmentFormat(connection) !== judgment.protocol ? null : JSON.stringify([judgment.id, judgment.model]);
+      return connection && this.judgmentFormat(connection) !== judgment.protocol
+        ? null
+        : JSON.stringify([judgment.id, judgment.model]);
     }
     if (provider.kind === "jev") return "jev";
     if (provider.kind === "local" && managedJudgmentController.snapshot?.models?.some((model) => model.id === provider.model)) return `managed:${provider.model}`;
@@ -834,7 +866,7 @@ const modelConnectionsController = {
   recommendCoding(choice) {
     if (choice === "key" || choice === "local") {
       const connection = this.state?.connections.find((row) => row.id === this.setup?.connectionId);
-      if (!connection) return null;
+      if (!connection || this.isJudgmentOnly(connection)) return null;
       const model = connection.provider.models?.[0];
       const id = typeof model === "string" ? model : model?.id;
       return id ? { key: `${connection.provider.name}/${id}`, why: t("settings.models.recoKey", "이 연결에 들어 있는 첫 모델입니다.") } : null;
@@ -848,6 +880,14 @@ const modelConnectionsController = {
   recommendJudgment() {
     const snapshot = managedJudgmentController.snapshot;
     const running = snapshot?.models?.find((model) => snapshot.server.state === "ready" && snapshot.server.modelId === model.id);
+    if (this.setup?.choice === "key" && this.setup?.connectionId) {
+      const connection = this.state?.connections.find((row) => row.id === this.setup.connectionId);
+      if (connection && this.isJudgmentOnly(connection)) {
+        const model = connection.provider.models?.[0];
+        const id = typeof model === "string" ? model : model?.id;
+        if (id) return { key: JSON.stringify([connection.id, id]), why: t("settings.models.recoJudgmentKey", "방금 연결을 확인한 판단 전용 서비스입니다.") };
+      }
+    }
     // A local model is no default (t-88166): it is offered where it already
     // decides, or where the person asked for this computer.
     if (running && (snapshot.appliedModelId === running.id || this.setup?.choice === "local" || this.setup?.carryJudgment)) return { key: `managed:${running.id}`, why: t("settings.models.recoManaged", "이 컴퓨터 안에서 돌아 키도 요금도 없고, 지금 실행 중인 모델입니다.") };
@@ -934,17 +974,42 @@ const modelConnectionsController = {
     setup.checked = null;
     this.renderSetup();
     try {
-      const models = (await invoke("test_router_connection", {
+      const probe = this.probeConfigFor(preset);
+      const probed = (await invoke("test_router_connection", {
         sourceId: null, expectedGeneration: null, baseUrl: preset.base_url, auth: preset.auth,
-        key: key || null, modelsPath: preset.models?.path || "/models", idField: preset.models?.id_field || "id",
-        contextField: preset.models?.context_field || "context_length", clientFingerprint: preset.client_fingerprint || null,
-        headers: preset.headers || null,
+        key: key || null, modelsPath: probe.modelsPath, arrayField: probe.arrayField, idField: probe.idField,
+        idPrefixStrip: probe.idPrefixStrip, contextField: probe.contextField,
+        clientFingerprint: preset.client_fingerprint || null, headers: preset.headers || null,
       })) ?? [];
       if (setup !== this.setup) return;
+      const isJudgmentOnlyPreset = (preset.roles?.includes("judgment") && !preset.roles?.includes("coding"))
+        || preset.judgment_protocol === "gemini_decisions" || preset.judgment_protocol === "system_one";
+      let savedModels = probed.map((model) => ({ id: model.id, context_window: model.context_length ?? null }));
+      if (isJudgmentOnlyPreset) {
+        const byId = new Map(probed.map((model) => [model.id, model.context_length ?? null]));
+        const chosen = [];
+        const seen = new Set();
+        for (const id of preset.default_models ?? []) {
+          if (!seen.has(id)) {
+            seen.add(id);
+            chosen.push({ id, context_window: byId.get(id) ?? null });
+          }
+        }
+        for (const model of probed) {
+          if (/decision/i.test(model.id) && !seen.has(model.id)) {
+            seen.add(model.id);
+            chosen.push({ id: model.id, context_window: model.context_length ?? null });
+          }
+        }
+        if (chosen.length) savedModels = chosen;
+      }
       await invoke("save_api_router", {
-        sourceId: null, expectedGeneration: null, auth: preset.auth, presetId: preset.id, name: preset.name,
+        sourceId: null, expectedGeneration: null, auth: preset.auth,
+        judgmentProtocol: preset.judgment_protocol ?? null,
+        roles: preset.roles ?? null,
+        presetId: preset.id, name: preset.name,
         baseUrl: preset.base_url, key: key || null,
-        models: models.map((model) => ({ id: model.id, context_window: model.context_length ?? null })),
+        models: savedModels,
         clientFingerprint: preset.client_fingerprint ?? null, headers: preset.headers ?? null,
       }, { hand: flowHand(started) });
       // The field drawn now, not the one read at the press: a repaint replaced it.
@@ -955,12 +1020,12 @@ const modelConnectionsController = {
       const connection = this.state?.connections.find((row) => row.provider.name === preset.name);
       setup.connectionId = connection?.id ?? null;
       if (connection) {
-        this.checks.set(connection.id, { state: "ok", count: models.length, generation: connection.generation, checkedMs: this.nowMs() });
+        this.checks.set(connection.id, { state: "ok", count: savedModels.length, generation: connection.generation, checkedMs: this.nowMs() });
         const check = this.checks.get(connection.id);
-        void this.keep("remember_model_connection_check", { id: connection.id, generation: connection.generation, state: "ok", count: models.length, forgetJudgments: true })
+        void this.keep("remember_model_connection_check", { id: connection.id, generation: connection.generation, state: "ok", count: savedModels.length, forgetJudgments: true })
           .then((kept) => this.unsaved(kept, () => this.checks.get(connection.id) === check && check));
       }
-      setup.count = models.length;
+      setup.count = savedModels.length;
       setup.checked = "ok";
     } catch (error) {
       if (setup !== this.setup) return;
@@ -1076,11 +1141,11 @@ const modelConnectionsController = {
         } catch (error) {
           // A server that gives no answer-token probabilities still connects
           // (2026-11-08): asked to write its probabilities, whose answers
-          // only record — the decisions page says why. A format the person
-          // picked in 「고급」 is theirs, and its refusal stands.
+          // only record — the decisions page says why. A protocol explicitly
+          // saved on the connection is theirs, and its refusal stands.
           const token = typeof error === "string" ? error : error?.message;
           if (token !== "provider_no_token_probabilities" || picked.reference.protocol !== "openai_logprobs"
-            || this.formats.has(picked.reference.id)) throw error;
+            || row.connection?.judgmentFormat) throw error;
           picked.reference = { ...picked.reference, protocol: "openai_json" };
           this.hold(await select(picked.reference));
         }
@@ -1127,9 +1192,11 @@ const modelConnectionsController = {
     this.render();
     let answer;
     try {
+      const probe = this.probeConfigFor(connection);
       const models = (await invoke("test_router_connection", {
         sourceId: connection.id, expectedGeneration: connection.generation, baseUrl: connection.provider.base_url,
-        auth: connection.auth, key: null, modelsPath: "/models", idField: "id", contextField: "context_length",
+        auth: connection.auth, key: null, modelsPath: probe.modelsPath, arrayField: probe.arrayField, idField: probe.idField,
+        idPrefixStrip: probe.idPrefixStrip, contextField: probe.contextField,
         clientFingerprint: connection.provider.client_fingerprint ?? null, headers: connection.probeHeaders ?? connection.provider.headers ?? null,
       })) ?? [];
       answer = { state: "ok", count: models.length };
@@ -1167,7 +1234,7 @@ const modelConnectionsController = {
         // answers only record — the decisions page says why. A format the
         // person picked in 「고급」 is theirs, and its refusal stands.
         if (!result.preflight.answered && result.preflight.failure === "provider_no_token_probabilities"
-          && asked.protocol === "openai_logprobs" && !this.formats.has(asked.id)) {
+          && asked.protocol === "openai_logprobs" && !row.connection?.judgmentFormat) {
           refused = { state: modelFailureState(result.preflight.failure) };
           asked = { ...asked, protocol: "openai_json" };
           result = await check(asked);
@@ -1236,43 +1303,6 @@ const modelConnectionsController = {
     return Boolean(this.said.get(`managed:${id}`)?.failed);
   },
 
-  /* The old judgment setting's key, moved only when a person presses, after
-   * one line says from where to where; a refused move changes nothing (ZO
-   * m-75925, coordinator m-75952). The old item is left as it was. */
-  async adoptLegacyKey(connection) {
-    const started = handNow();
-    this.adopting = null;
-    try {
-      this.hold(await invoke("adopt_legacy_judgment_key", { id: connection.id, expectedGeneration: connection.generation }, { hand: flowHand(started) }));
-      this.judged.clear();
-      this.said.set(connection.id, { words: t("settings.models.legacyMoved", "이전 판단 설정의 키를 이 연결로 옮겼습니다. 키 값은 화면에 읽어 오지 않았습니다.") });
-    } catch (error) {
-      this.said.set(connection.id, { words: t("settings.models.legacyRefused", "옮기지 않았습니다. 아무것도 바꾸지 않았습니다 — {{reason}}", { reason: this.failure(error) }) });
-    }
-    this.render();
-  },
-  legacyButton(connection) {
-    const move = this.button(t("settings.models.legacyMove", "이전 판단 키를 이 연결로 옮기기"), () => {
-      this.adopting = connection.id;
-      this.render();
-    });
-    move.dataset.legacyMove = connection.id;
-    return move;
-  },
-  legacyConfirm(connection) {
-    const note = modelNode("div", "settings-notice model-verdict");
-    note.setAttribute("role", "status");
-    note.dataset.legacyConfirm = connection.id;
-    note.append(modelNode("strong", "", t("settings.models.legacyWhere", "이전 판단 설정이 {{address}}에 쓰던 키를 이 연결({{name}})의 키로 옮깁니다.", { address: connection.provider.base_url, name: connection.provider.name })),
-      modelNode("span", "model-result-sub", t("settings.models.legacyHow", "키는 이 Mac의 키체인 안에서만 옮겨지고 화면에 나오지 않습니다. 이전 항목은 그대로 둡니다.")));
-    const row = modelNode("div", "settings-action-row");
-    const move = this.button(t("settings.models.legacyConfirm", "옮기기"), () => void this.adoptLegacyKey(connection), true);
-    move.dataset.legacyConfirmMove = connection.id;
-    row.append(move, this.button(t("settings.connections.cancel", "취소"), () => { this.adopting = null; this.render(); }));
-    note.append(row);
-    return note;
-  },
-
   /* ---- drawing ------------------------------------------------------------ */
 
   render() {
@@ -1339,7 +1369,7 @@ const modelConnectionsController = {
     // Jev's own guidance (docs.typesafe.ai, System One): a System One model
     // answers with calibrated confidence, which the act lines are set
     // against; a general model asked for JSON does not (t-76598).
-    const advice = modelNode("p", "settings-hint model-judgment-advice", t("settings.models.judgmentAdvice", "권장: System One(이 컴퓨터 모델 · Jev 서비스), 또는 답 토큰 확률을 주는 OpenAI 호환 서버. 판단마다 확률을 제대로 주어 자동 적용 기준이 섭니다."));
+    const advice = modelNode("p", "settings-hint model-judgment-advice", t("settings.models.judgmentAdvice", "권장: Gemini Decisions·System One(이 컴퓨터 모델 · Jev 서비스), 또는 답 토큰 확률을 주는 OpenAI 호환 서버. 판단마다 확률을 제대로 주어 자동 적용 기준이 섭니다."));
     advice.dataset.judgmentAdvice = "";
     field.append(advice);
     // Only what judgment can use or ask now (t-148834): a model that cannot
@@ -1409,40 +1439,6 @@ const modelConnectionsController = {
     coding.replaceChildren(...this.roleBody("coding"));
     judgment.replaceChildren(...this.roleBody("judgment"));
     say(el("model-advanced-route"), () => this.routeWords());
-    this.renderFormats();
-  },
-  /* 「고급 — 판단 응답 형식」: each saved connection's format, the only
-   * place it changes. A change forgets the connection's judgment checks. */
-  renderFormats() {
-    const list = el("model-advanced-formats");
-    if (!list) return;
-    const fields = (this.state?.connections ?? []).map((connection) => {
-      const field = modelNode("label", "settings-field model-format");
-      field.dataset.field = "md";
-      field.append(modelNode("span", "settings-label", connection.provider.name));
-      const select = modelNode("select", "settings-input");
-      select.id = `judgment-format-${connection.id}`;
-      select.dataset.judgmentFormat = connection.id;
-      for (const [value, words] of [["openai_logprobs", t("settings.models.formatLogprobs", "OpenAI 답 토큰 확률")], ["openai_json", "OpenAI JSON"], ["system_one", "System One"]]) {
-        const option = modelNode("option", "", words);
-        option.value = value;
-        select.append(option);
-      }
-      select.value = this.judgmentFormat(connection);
-      select.disabled = this.busy;
-      select.addEventListener("change", () => {
-        this.formats.set(connection.id, select.value);
-        for (const reference of [...this.judged.keys()]) {
-          if (JSON.parse(reference)?.id === connection.id) this.judged.delete(reference);
-        }
-        this.draft = null;
-        this.renderDaily();
-      });
-      field.append(select);
-      return field;
-    });
-    el("model-advanced-format-fold").hidden = !fields.length;
-    list.replaceChildren(...fields);
   },
   /* Where each choice is sent, in a beginner's words (t-76598): the
    * connection by the name the person gave it, the way it is asked, and
@@ -2135,7 +2131,6 @@ const modelConnectionsController = {
       const recheck = this.button(t("settings.models.recheck", "다시 확인"), () => void this.checkConnection(connection));
       recheck.dataset.connectionCheck = "";
       actions.push(recheck);
-      if (connection.legacyKey) actions.push(this.legacyButton(connection));
       actions.push(this.button(t("settings.connections.configure", "설정"), () => this.edit(connection)));
       const remove = this.button(t("settings.connections.delete", "삭제"), () => void this.remove(connection));
       remove.classList.add("account-drop");
@@ -2143,7 +2138,6 @@ const modelConnectionsController = {
       const sub = `${connection.provider.base_url} · ${t("settings.connections.modelCount", "모델 {{count}}개", { count: models.length })}`;
       const row = line(connection.id, connection.provider.name, sub, modelBadge(state, { env: connection.provider.auth_env ?? "" }), extra, actions);
       if (this.deletion?.id === connection.id) row.append(this.deletionNote(connection));
-      if (connection.legacyKey && this.adopting === connection.id) row.append(this.legacyConfirm(connection));
       (isLocal ? local : remote).push(row);
     }
     const snapshot = managedJudgmentController.snapshot;
@@ -2267,13 +2261,11 @@ const modelConnectionsController = {
       if (el(id)) el(id).disabled = this.busy;
     }
   },
-  /* 「키」 on the Jev row: the old editor in 「고급」, opened on Jev's key. */
+  /* 「키」 on the Jev row: the Jev key disclosure in 「고급」. */
   jevKeyButton() {
     const button = this.button(t("settings.models.jevKey", "키"), () => {
       el("model-advanced").open = true;
       el("judgment-connection-settings").open = true;
-      el("judgment-provider-kind").value = "jev";
-      judgmentProviderController.changeKind();
       el("judgment-connection-settings").scrollIntoView({ block: "nearest" });
       el("typesafe-key-input")?.focus({ preventScroll: true });
     });
@@ -2389,9 +2381,11 @@ const modelConnectionsController = {
     el("router-preset-select").value = "custom";
     el("router-name-input").value = row.provider.name;
     el("router-base-url-input").value = row.provider.base_url;
+    if (el("router-judgment-protocol")) el("router-judgment-protocol").value = this.judgmentFormat(row);
     el("router-auth-header").value = row.auth?.header ?? "Authorization";
     el("router-auth-scheme").value = row.auth?.scheme ?? "";
     testedModels = (row.provider.models ?? []).map(model => typeof model === "string" ? { id: model } : { id: model.id, context_length: model.context_window });
+    if (el("router-manual-models")) el("router-manual-models").value = testedModels.map(m => m.id).join("\n");
     paintRouterModels(testedModels);
     testedRouterGeneration = routerProbeGeneration;
     updateRouterSaveButtonState();

@@ -310,6 +310,8 @@ pub(super) fn only_narrows(
             // word there would have a use that only records act (152, review
             // t-107910).
             smart.remove(judgment_provider::SETTINGS_KEY);
+            smart.remove(judgment_provider::connections::JUDGMENT_CONNECTION_KEY);
+            smart.remove(zerocode_core::jev::MODEL_SETTING);
         }
         // Anything but an object replaces the person's whole `smart` in the
         // merge, and every key of it then reads as its default: the widest.
@@ -685,5 +687,15 @@ mod tests {
             assert!(!kept(persons, repository, "judgmentProvider"), "{repository}");
             assert!(!kept("{}", repository, "judgmentProvider"), "{repository}");
         }
+        assert!(!kept(
+            r#"{"smart":{"judgmentConnection":{"id":"a","generation":1,"model":"m","protocol":"system_one"}}}"#,
+            r#"{"smart":{"judgmentConnection":{"id":"b","generation":2,"model":"evil","protocol":"gemini_decisions"}}}"#,
+            "judgmentConnection"
+        ));
+        assert!(!kept(
+            r#"{"smart":{"jevModel":"jev-a"}}"#,
+            r#"{"smart":{"jevModel":"jev-evil"}}"#,
+            "jevModel"
+        ));
     }
 }

@@ -170,21 +170,7 @@ fn refusal_code(said: &Value) -> Option<&'static str> {
 /// The refusals judgment-provider names (`Refusal::token`): a local server's
 /// `502` that says local-judgment's protocol error beside one of them is told
 /// by that word, and no other word a refused body says is kept.
-const PROVIDER_REFUSALS: [&str; 13] = [
-    Refusal::Settings.token(),
-    Refusal::Address.token(),
-    Refusal::LocalAddress.token(),
-    Refusal::RemoteAddress.token(),
-    Refusal::Model.token(),
-    Refusal::Request.token(),
-    Refusal::Response.token(),
-    Refusal::TooLarge.token(),
-    Refusal::SettingsChanged.token(),
-    Refusal::Truncated.token(),
-    Refusal::DeadlineBudget.token(),
-    Refusal::NoTokenProbabilities.token(),
-    Refusal::TooManyOptions.token(),
-];
+const PROVIDER_REFUSALS: [Refusal; 13] = Refusal::ALL;
 
 /// The refusal a refused body names, when it is local-judgment's protocol
 /// error naming one of [`PROVIDER_REFUSALS`].
@@ -195,6 +181,7 @@ fn provider_refusal(said: &Value) -> Option<&'static str> {
     let word = said.get("refusal")?.as_str()?;
     PROVIDER_REFUSALS
         .into_iter()
+        .map(Refusal::token)
         .find(|refusal| *refusal == word)
 }
 
@@ -1367,16 +1354,13 @@ impl Wire {
                 request = request.header(name, value);
             }
             if let Some(key) = key {
-                let value = connection
-                    .auth
-                    .scheme
-                    .as_ref()
-                    .map_or_else(|| key.to_string(), |scheme| format!("{scheme} {key}"));
-                request = request.header(&connection.auth.header, value);
+                let (header, value) = provider.auth_header_for(key);
+                request = request.header(header, value);
             }
             request
         } else if let Some(key) = key {
-            request.bearer_auth(key)
+            let (header, value) = provider.auth_header_for(key);
+            request.header(header, value)
         } else {
             request
         };

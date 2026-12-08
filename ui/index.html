@@ -50,7 +50,6 @@
     <script defer src="./shell-design.js"></script>
     <script defer src="./shell-managed-judgment.js"></script>
     <script defer src="./shell-model-source.js"></script>
-    <script defer src="./shell-judgment.js"></script>
     <script defer src="./shell-connections.js"></script>
     <script defer src="./shell-jev.js"></script>
     <script defer src="./shell-inbox.js"></script>
@@ -4782,7 +4781,7 @@
           <!-- Every word a beginner does not need — provider, endpoint, the
                response formats, keys and the old settings — waits here, closed. -->
           <details class="settings-fold model-advanced" id="model-advanced">
-            <summary data-i18n="settings.models.advanced">고급 — 연결 방식 · 판단 응답 형식 · Jev 키 · 이전 설정</summary>
+            <summary data-i18n="settings.models.advanced">고급 — 연결 방식 · Jev 키 · 실제 사용</summary>
             <section class="model-advanced-item" aria-labelledby="model-advanced-route-title">
               <h4 id="model-advanced-route-title" data-i18n="settings.models.routeTitle">연결 방식 (전문 용어)</h4>
               <p class="settings-row-desc" id="model-advanced-route"></p>
@@ -4790,64 +4789,15 @@
             <section class="model-advanced-item" aria-labelledby="model-advanced-format-title">
               <h4 id="model-advanced-format-title" data-i18n="settings.models.formatTitle">판단 응답 형식</h4>
               <p class="settings-row-desc" data-i18n="settings.models.formatAbout">판단 확인은 세 유형(Choice · Score · Noul) 질문에 정해진 모양으로 답하는지 봅니다. 판단 정확도 검증은 아닙니다. 판단 문항과 기준은 의사결정 대시보드에서 고칩니다.</p>
-              <details class="settings-fold model-format-fold" id="model-advanced-format-fold" hidden>
-                <summary data-i18n="settings.models.formatFold">연결별 판단 형식 바꾸기</summary>
-                <p class="settings-row-desc" data-i18n="settings.models.formatPick">연결마다 판단을 묻는 형식입니다. 판단 서버가 System One으로만 답하면 System One을 고르세요. 바꾸면 그 연결의 모델을 다시 확인한 뒤 적용합니다.</p>
-                <div class="model-formats" id="model-advanced-formats"></div>
-              </details>
               <div class="settings-action-row">
                 <button type="button" class="btn" id="connections-decisions" data-i18n="settings.connections.decisions">판단 문항 수정 · 삭제</button>
               </div>
             </section>
             <section class="model-advanced-item" aria-labelledby="model-advanced-jev-title">
-              <h4 id="model-advanced-jev-title" data-i18n="settings.models.jevTitle">Jev 키 · 이전 판단 설정</h4>
-              <div class="settings-notice settings-notice--row" id="judgment-linked-notice" hidden>
-                <span data-i18n="settings.connections.editLinked">이 모델의 주소와 인증은 공통 연결에서 수정합니다.</span>
-                <button class="btn" type="button" id="judgment-edit-linked" data-i18n="settings.models.viewSources">연결 보기</button>
-              </div>
+              <h4 id="model-advanced-jev-title" data-i18n="settings.models.jevTitle">Jev 키</h4>
               <details class="settings-fold judgment-connection-settings" id="judgment-connection-settings">
-                <summary data-i18n="settings.connections.serviceSettings">Jev 키 · 이전 판단 설정 호환</summary>
-                <p class="settings-hint" data-i18n="settings.connections.legacyHint">Jev를 판단에 쓸 때의 키를 저장·확인·지웁니다. 예전 「다른 판단 서버」 설정도 그대로 읽고 적용합니다. 새 서버는 위의 「연결 추가」에서 등록합니다.</p>
-              <section id="judgment-provider-editor" aria-label="판단 모델 연결">
-                <p class="settings-row-desc" id="judgment-provider-draft" role="status" aria-live="polite"></p>
-                <label class="settings-field" data-field="md" for="judgment-provider-kind">
-                  <span class="settings-field-copy">
-                    <span class="settings-label" data-i18n="settings.judgment.location">1. 어디에서 판단할까요?</span>
-                  </span>
-                  <select class="settings-input" id="judgment-provider-kind" disabled>
-                    <option value="jev">Jev · TypeSafe</option>
-                    <option value="local" data-i18n="settings.judgment.local">로컬 판단 모델</option>
-                    <option value="remote" data-i18n="settings.judgment.remote">다른 판단 서버</option>
-                  </select>
-                </label>
-                <p class="settings-row-desc judgment-setup-hint" id="judgment-setup-hint" role="status" aria-live="polite"></p>
-                <div id="judgment-local-mode" class="settings-action-row" hidden>
-                  <button type="button" class="btn" id="judgment-local-managed" aria-pressed="true" data-i18n="settings.managed.manage">모델 다운로드·관리</button>
-                  <button type="button" class="btn" id="judgment-local-manual" aria-pressed="false" data-i18n="settings.managed.manual">이미 실행 중인 서버 연결</button>
-                </div>
-                <div id="judgment-manual-fields">
-                <label class="settings-field" data-field="lg" id="judgment-protocol-field" for="judgment-protocol" hidden>
-                  <span class="settings-field-copy">
-                    <span class="settings-label" data-i18n="settings.judgment.protocol">연결 방식</span>
-                    <span class="settings-row-desc" data-i18n="settings.judgment.protocolHint">API 라우터·일반 모델 서버는 OpenAI 호환을 고르세요. 서버가 답 토큰 확률(logprobs)을 주면 「답 토큰 확률」이 더 빠르고 자동 적용 기준이 섭니다. 확률을 글로 적게 하는 방식은 기록만 합니다.</span>
-                  </span>
-                  <select class="settings-input" id="judgment-protocol" disabled>
-                    <option value="openai_logprobs" data-i18n="settings.judgment.logprobsProtocol">OpenAI 호환 · 답 토큰 확률</option>
-                    <option value="openai_json" data-i18n="settings.judgment.openaiProtocol">OpenAI 호환 · 구조화된 응답</option>
-                    <option value="system_one" data-i18n="settings.judgment.systemOneProtocol">System One · 판단 전용</option>
-                  </select>
-                </label>
-                <label class="settings-field" data-field="lg" id="judgment-endpoint-field" for="judgment-endpoint" hidden>
-                  <span class="settings-field-copy">
-                    <span class="settings-label" data-i18n="settings.judgment.endpoint">판단 서버 주소</span>
-                    <span class="settings-row-desc" data-i18n="settings.judgment.endpointHint">API 라우터처럼 기본 URL을 입력하세요. 외부 서버는 HTTPS, 이 컴퓨터와 사설망 IP는 HTTP로도 연결할 수 있습니다.</span>
-                  </span>
-                  <input class="settings-input settings-input--mono" id="judgment-endpoint" type="url" maxlength="8192" autocomplete="off" spellcheck="false" disabled />
-                </label>
-                <label class="settings-check" id="judgment-auth-field" for="judgment-requires-auth" hidden>
-                  <input type="checkbox" id="judgment-requires-auth" disabled />
-                  <span data-i18n="settings.judgment.authentication">이 서버는 API 키가 필요합니다</span>
-                </label>
+                <summary data-i18n="settings.connections.serviceSettings">Jev 서비스 API 키</summary>
+                <p class="settings-hint" data-i18n="settings.connections.legacyHint">Jev(TypeSafe) 판단 서비스의 API 키를 키체인에 저장·확인·지웁니다. Gemini Decisions·OpenRouter·로컬 서버 등 다른 연결은 위의 「연결 추가」에서 등록합니다.</p>
                 <label class="settings-field" data-field="lg" for="typesafe-key-input">
                   <span class="settings-field-copy">
                     <span class="settings-label" data-i18n="settings.typesafe.apiKey">API 키</span>
@@ -4859,34 +4809,12 @@
                   <input class="settings-input" id="typesafe-key-input" type="password"
                          autocomplete="off" spellcheck="false" placeholder="apikey_..." />
                 </label>
-                <div class="settings-action-row judgment-connect-actions">
-                  <button class="btn" id="judgment-refresh-models" type="button" data-i18n="settings.judgment.refresh" disabled>연결하고 모델 불러오기</button>
+                <div class="settings-status" id="typesafe-status" role="status" aria-live="polite"></div>
+                <div class="settings-action-row settings-judgment-actions">
+                  <button class="btn" id="typesafe-check-btn" type="button" disabled data-i18n="settings.typesafe.check">연결 확인</button>
+                  <button class="btn" id="typesafe-remove-btn" type="button" disabled data-i18n="settings.typesafe.remove">키 지우기</button>
+                  <button class="btn btn--primary" id="typesafe-save-btn" type="button" disabled data-i18n="settings.judgment.saveKey">키 저장</button>
                 </div>
-                <label class="settings-field" data-field="md" for="typesafe-model-input">
-                  <span class="settings-field-copy">
-                    <span class="settings-label" data-i18n="settings.judgment.model">판단 모델</span>
-                    <span class="settings-row-desc" data-i18n="settings.judgment.modelHint">서버의 모델 목록에서 고르거나 모델 ID를 직접 입력합니다. 목록을 새로 읽어도 선택은 사라지지 않습니다.</span>
-                  </span>
-                  <input class="settings-input settings-input--mono" id="typesafe-model-input" list="judgment-model-options" type="text" maxlength="256" autocomplete="off" spellcheck="false" disabled />
-                  <datalist id="judgment-model-options"></datalist>
-                </label>
-                <label class="settings-field" data-field="md" id="judgment-listed-model-field" for="judgment-listed-model" hidden>
-                  <span class="settings-field-copy"><span class="settings-label" data-i18n="settings.judgment.serverModels">서버의 모델 목록</span></span>
-                  <select class="settings-input" id="judgment-listed-model"></select>
-                </label>
-                <p class="settings-row-desc" id="judgment-provider-scope"></p>
-                <p class="settings-row-desc" id="judgment-provider-dirty" data-i18n="settings.judgment.unapplied" hidden>아직 적용하지 않은 선택입니다. 응답을 확인하기 전에는 현재 모델을 바꾸지 않습니다.</p>
-                <p class="settings-row-desc" id="judgment-model-status" role="status" aria-live="polite"></p>
-                </div>
-              </section>
-              <div class="settings-status" id="typesafe-status" role="status" aria-live="polite"></div>
-              <div class="settings-action-row settings-judgment-actions">
-                <button class="btn" id="typesafe-check-btn" type="button" disabled data-i18n="settings.typesafe.check">연결 확인</button>
-                <button class="btn" id="typesafe-remove-btn" type="button" disabled data-i18n="settings.typesafe.remove">키 지우기</button>
-                <button class="btn" id="typesafe-save-btn" type="button" disabled data-i18n="settings.judgment.saveKey">키 저장</button>
-                <button class="btn" id="judgment-revert-provider" type="button" data-i18n="settings.judgment.revert" disabled>변경 취소</button>
-                <button class="btn btn--primary" id="judgment-save-provider" type="button" data-i18n="settings.judgment.apply" disabled>확인하고 사용</button>
-              </div>
               </details>
             </section>
             <section class="model-advanced-item" aria-labelledby="model-advanced-usage-title">
@@ -5049,7 +4977,7 @@
                      such a file added that are not on this computer yet. -->
                 <details class="settings-fold model-library-fold" id="model-library-fold">
                   <summary data-i18n="settings.models.advancedTools">고급 — 모델 목록 파일로 추가</summary>
-                  <section id="managed-judgment-panel" data-i18n-aria="settings.managed.panel" aria-label="로컬 판단 모델 관리" hidden>
+                  <section id="managed-judgment-panel" data-i18n-aria="settings.managed.panel" aria-label="로컬 판단 모델 관리">
                     <div id="managed-judgment-register" hidden>
                       <p class="settings-row-desc" data-i18n="settings.managed.catalogHint">호환 모델의 카탈로그 파일을 선택하세요. 출처·고정 버전·파일 무결성을 검사하며, 실행 코드나 새 엔진은 등록하지 않습니다.</p>
                       <label class="settings-field" data-field="lg" for="managed-judgment-catalog-file">
@@ -5112,7 +5040,7 @@
             <li data-i18n="settings.models.title">모델</li>
           </ol>
           <label class="settings-field" data-field="md" for="router-preset-select">
-            <span class="settings-label" data-i18n="settings.judgment.protocol">연결 방식</span>
+            <span class="settings-label" data-i18n="settings.apiRouters.preset">서비스 · 프리셋</span>
             <select class="settings-input" id="router-preset-select"></select>
           </label>
 
@@ -5136,6 +5064,19 @@
             </span>
             <input class="settings-input settings-input--mono" id="router-base-url-input" type="text"
                    autocomplete="off" spellcheck="false" placeholder="https://openrouter.ai/api/v1" />
+          </label>
+
+          <label class="settings-field" data-field="lg" for="router-judgment-protocol">
+            <span class="settings-field-copy">
+              <span class="settings-label" data-i18n="settings.judgment.protocol">판단 응답 방식</span>
+              <span class="settings-row-desc" data-i18n="settings.judgment.protocolHint">Gemini Decisions·System One은 보정된 확률을 주는 판단 전용 API입니다. 일반 OpenAI 호환 서버는 「답 토큰 확률」을 먼저 쓰고, 지원하지 않으면 「구조화된 응답」을 고르세요.</span>
+            </span>
+            <select class="settings-input" id="router-judgment-protocol">
+              <option value="openai_logprobs" data-i18n="settings.judgment.logprobsProtocol">OpenAI 호환 · 답 토큰 확률</option>
+              <option value="openai_json" data-i18n="settings.judgment.openaiProtocol">OpenAI 호환 · 구조화된 응답</option>
+              <option value="gemini_decisions" data-i18n="settings.judgment.geminiDecisionsProtocol">Gemini Decisions · 판단 전용</option>
+              <option value="system_one" data-i18n="settings.judgment.systemOneProtocol">System One · 판단 전용</option>
+            </select>
           </label>
 
           <label class="settings-field" data-field="md" for="connection-auth">

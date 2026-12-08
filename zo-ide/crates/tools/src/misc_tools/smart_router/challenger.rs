@@ -700,6 +700,7 @@ struct Inner {
     judge_rate_of: fn(&str) -> Option<SystemOneRate>,
     door: Box<dyn Fn() -> JevDoor + Send + Sync>,
     client: Box<dyn Fn() -> Option<SystemOneClient> + Send + Sync>,
+    gate_client: Option<Box<dyn Fn() -> jev_gate::GateClient + Send + Sync>>,
     clock: Clock,
 }
 
@@ -746,6 +747,7 @@ impl Arm {
                 judge_rate_of: api::systemone_rate,
                 door: Box::new(move || JevDoor::open(&door_cwd)),
                 client: Box::new(|| SystemOneConfig::from_env().ok().map(SystemOneConfig::into_client)),
+                gate_client: Some(Box::new(|| jev_gate::GateClient::from_config(SystemOneConfig::from_env()))),
                 clock: Box::new(Today::now),
             }),
         }
@@ -768,6 +770,7 @@ impl Arm {
                 judge_rate_of: api::systemone_rate,
                 door: scene.door,
                 client: scene.client,
+                gate_client: None,
                 clock: scene.clock,
             }),
         }
@@ -989,7 +992,16 @@ impl Drawn {
         };
         let asked = arm::ask(&facts.key, &designed.task_head, &designs);
         let wire = match arm.asking_now() {
-            Some(_) => compare(&door, (arm.inner.client)().as_ref(), &asked),
+            Some(_) => {
+                if let Some(open_gate) = &arm.inner.gate_client {
+                    let gate = open_gate();
+                    let mut wire = compare(&door, gate.as_option(), &asked);
+                    gate.override_refusal(&mut wire.outcome);
+                    wire
+                } else {
+                    compare(&door, (arm.inner.client)().as_ref(), &asked)
+                }
+            }
             None => Wire::silent(Refused::Off.token().to_string()),
         };
         let cost = design_cost.saturating_add(settled_comparison_micros(&judge_rate, &wire));

@@ -496,6 +496,25 @@ pub fn session_ledgers(sessions: &Path, ledger: &str) -> Vec<PathBuf> {
 /// list are read from the same rows.
 #[must_use]
 pub fn rows_of(seat: &JevUse, roots: &[PathBuf], sessions: Option<&Path>) -> (Option<PathBuf>, Vec<Value>) {
+    if seat.id == zerocode_core::jev::CUSTOM_DECISIONS.id {
+        let mut seen = std::collections::HashSet::new();
+        let mut found = None;
+        let mut rows = Vec::new();
+        for root in roots {
+            let path = root.join(seat.ledger);
+            if path.is_file() {
+                let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen.insert(key) {
+                    if found.is_none() {
+                        found = Some(path.clone());
+                    }
+                    rows.extend(read_rows(&path));
+                }
+            }
+        }
+        seat.marked_now(&mut rows);
+        return (found, rows);
+    }
     let under_roots = roots.iter().map(|root| root.join(seat.ledger)).find(|path| path.is_file());
     let per_session = sessions.map(|dir| session_ledgers(dir, seat.ledger)).unwrap_or_default();
     let found = under_roots.clone().or_else(|| per_session.first().cloned());

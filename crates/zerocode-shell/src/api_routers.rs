@@ -24,7 +24,11 @@ pub struct RouterAuth {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RouterModelsConfig {
     pub path: String,
+    #[serde(default)]
+    pub array_field: Option<String>,
     pub id_field: String,
+    #[serde(default)]
+    pub id_prefix_strip: Option<String>,
     #[serde(default)]
     pub context_field: Option<String>,
     #[serde(default)]
@@ -47,6 +51,12 @@ pub struct RouterPreset {
     pub name: String,
     pub base_url: String,
     pub auth: RouterAuth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judgment_protocol: Option<judgment_provider::Protocol>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_models: Vec<String>,
     pub models: RouterModelsConfig,
     pub usage: RouterUsageConfig,
     /// Headers sent verbatim, for a gateway that gates on more than the key —
@@ -502,6 +512,8 @@ pub struct RouterSave {
     pub source_id: Option<String>,
     pub expected_generation: Option<u64>,
     pub auth: Option<judgment_provider::connections::Authentication>,
+    pub judgment_protocol: Option<judgment_provider::Protocol>,
+    pub roles: Option<Vec<String>>,
 }
 
 fn read_settings_text(path: &Path) -> Result<String, String> {
@@ -764,6 +776,8 @@ fn save_router_with_writer(
             id: format!("connection-{}", uuid::Uuid::new_v4()),
             generation: 0,
             auth: judgment_provider::connections::Authentication::default(),
+            judgment_protocol: None,
+            roles: Vec::new(),
         });
     if save.source_id.is_some() && save.expected_generation != Some(metadata.generation) {
         return Err("settings_changed".to_string().into());
@@ -890,6 +904,12 @@ fn save_router_with_writer(
             .ok_or_else(|| "provider_settings".to_string())?,
     );
     prospective["connection"] = serde_json::json!(metadata);
+    if let Some(protocol) = save.judgment_protocol {
+        metadata.judgment_protocol = Some(protocol);
+    }
+    if let Some(roles) = save.roles {
+        metadata.roles = roles;
+    }
     let semantic_change = source.as_ref().is_some_and(|source| {
         judgment_provider::connections::route_stamp(source).ok()
             != judgment_provider::connections::route_stamp(&prospective).ok()
@@ -1325,7 +1345,9 @@ pub struct RouterProbe<'a> {
     pub auth: &'a RouterAuth,
     pub key: Option<&'a str>,
     pub models_path: Option<&'a str>,
+    pub array_field: Option<&'a str>,
     pub id_field: Option<&'a str>,
+    pub id_prefix_strip: Option<&'a str>,
     pub context_field: Option<&'a str>,
     /// The client the row names (see [`RouterPreset::client_fingerprint`]).
     pub client_fingerprint: Option<&'a str>,
@@ -1437,7 +1459,9 @@ pub async fn test_router_endpoint(
         auth,
         key,
         models_path,
+        array_field,
         id_field,
+        id_prefix_strip,
         context_field,
         client_fingerprint,
         headers,
@@ -1512,20 +1536,53 @@ pub async fn test_router_endpoint(
         .json()
         .await
         .map_err(|err| ProbeFailure::of("schema", format!("응답 파싱 실패: {err}")))?;
-    let data_arr = body
-        .get("data")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| ProbeFailure::of("schema", "응답에 data 배열이 없습니다".to_string()))?;
+    let gemini_endpoint = array_field == Some("models")
+        || trimmed_base.contains("generativelanguage.googleapis.com")
+        || trimmed_base.ends_with("/v1beta");
+    let data_arr = if let Some(field) = array_field {
+        body.get(field).and_then(|v| v.as_array())
+    } else if gemini_endpoint {
+        body.get("data")
+            .or_else(|| body.get("models"))
+            .and_then(|v| v.as_array())
+    } else {
+        body.get("data").and_then(|v| v.as_array())
+    }
+    .ok_or_else(|| ProbeFailure::of("schema", "응답에 data 배열이 없습니다".to_string()))?;
 
-    let id_key = id_field.unwrap_or("id");
-    let ctx_key = context_field.unwrap_or("context_length");
+    let id_key = id_field.unwrap_or(if gemini_endpoint && body.get("models").is_some() {
+        "name"
+    } else {
+        "id"
+    });
+    let prefix_strip = id_prefix_strip.or(if gemini_endpoint && id_key == "name" {
+        Some("models/")
+    } else {
+        None
+    });
+    let ctx_key = context_field.unwrap_or(if gemini_endpoint && body.get("models").is_some() {
+        "inputTokenLimit"
+    } else {
+        "context_length"
+    });
 
     let mut models = Vec::new();
     for item in data_arr {
-        if let Some(id_val) = item.get(id_key).and_then(|v| v.as_str()) {
-            let ctx_len = item.get(ctx_key).and_then(|v| v.as_u64());
+        let raw_id = item
+            .get(id_key)
+            .or_else(|| item.get("id"))
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str());
+        if let Some(id_val) = raw_id {
+            let cleaned = prefix_strip
+                .and_then(|prefix| id_val.strip_prefix(prefix))
+                .unwrap_or(id_val);
+            let ctx_len = item
+                .get(ctx_key)
+                .or_else(|| item.get("inputTokenLimit"))
+                .and_then(|v| v.as_u64());
             models.push(DiscoveredModel {
-                id: id_val.to_string(),
+                id: cleaned.to_string(),
                 context_length: ctx_len,
             });
         }
@@ -1770,7 +1827,9 @@ mod tests {
                     auth: &auth,
                     key: None,
                     models_path: None,
+                    array_field: None,
                     id_field: None,
+                    id_prefix_strip: None,
                     context_field: None,
                     client_fingerprint: None,
                     headers: None,
@@ -1827,7 +1886,9 @@ mod tests {
                 auth: &auth,
                 key: Some(key),
                 models_path: Some(path),
+                array_field: None,
                 id_field: None,
+                id_prefix_strip: None,
                 context_field: None,
                 client_fingerprint: None,
                 headers: None,
@@ -1882,7 +1943,9 @@ mod tests {
                     auth: &auth,
                     key,
                     models_path: Some(path),
+                    array_field: None,
                     id_field: None,
+                    id_prefix_strip: None,
                     context_field: None,
                     client_fingerprint: None,
                     headers,
@@ -2016,6 +2079,8 @@ mod tests {
             source_id: None,
             expected_generation: None,
             auth: None,
+            judgment_protocol: None,
+            roles: None,
             name: name.to_string(),
             base_url: format!(
                 "https://{}.invalid/v1",
@@ -3062,5 +3127,164 @@ mod tests {
                 crate::accounts::read_keychain_service(&service).expect("read keychain");
             assert_eq!(read_back, secret);
         }
+    }
+
+    #[tokio::test]
+    async fn gemini_models_probe_strips_prefix_and_reads_context_window() {
+        let base = gateway(|head| {
+            let sent = head.to_ascii_lowercase();
+            assert!(sent.starts_with("get /models "));
+            assert!(sent.contains("x-goog-api-key: gemini-fixture-key"));
+            assert!(!sent.contains("authorization:"));
+            (
+                "200 OK",
+                serde_json::json!({
+                    "models": [
+                        {"name": "models/gemini-decision-1", "inputTokenLimit": 262_144},
+                        {"name": "models/gemini-2.5-flash", "inputTokenLimit": 1_048_576}
+                    ]
+                })
+                .to_string(),
+            )
+        });
+        let auth = RouterAuth {
+            header: "x-goog-api-key".to_string(),
+            scheme: None,
+        };
+        let models = test_router_endpoint(&RouterProbe {
+            base_url: &base,
+            auth: &auth,
+            key: Some("gemini-fixture-key"),
+            models_path: Some("/models"),
+            array_field: Some("models"),
+            id_field: Some("name"),
+            id_prefix_strip: Some("models/"),
+            context_field: Some("inputTokenLimit"),
+            client_fingerprint: None,
+            headers: None,
+        })
+        .await
+        .expect("gemini models probe");
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-decision-1");
+        assert_eq!(models[0].context_length, Some(262_144));
+        assert_eq!(models[1].id, "gemini-2.5-flash");
+        assert_eq!(models[1].context_length, Some(1_048_576));
+    }
+
+    #[test]
+    fn in_use_judgment_connection_refuses_semantic_edits_and_keeps_active_provider_on_protocol_preference_edit()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let mut save = router_save("Judge", None, Some("judge-key-1"));
+        save.base_url = "https://judge.example.test/v1".to_string();
+        save.auth = Some(judgment_provider::connections::Authentication {
+            header: "Authorization".to_string(),
+            scheme: Some("Bearer".to_string()),
+        });
+        save.judgment_protocol = Some(judgment_provider::Protocol::OpenaiLogprobs);
+        save.roles = Some(vec!["judgment".to_string()]);
+        save.models = vec![ProviderModel::Id("judge-model".to_string())];
+        let keys = HeldKeys::default();
+        save_router(&path, save, &keys).expect("initial save");
+
+        let created = crate::model_connection_store::catalog(&path, &keys).expect("catalog");
+        let conn = &created.connections[0];
+        let id = conn.id.clone();
+        let gen1 = conn.generation;
+
+        // Wire the saved connection as active judgment connection (OpenAI Logprobs).
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        let reference = judgment_provider::connections::Reference {
+            id: id.clone(),
+            generation: gen1,
+            model: "judge-model".to_string(),
+            protocol: judgment_provider::Protocol::OpenaiLogprobs,
+        };
+        let root_obj = doc.as_object_mut().expect("root object");
+        let smart = root_obj
+            .entry("smart")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .expect("smart");
+        smart.insert(
+            "judgmentConnection".to_string(),
+            serde_json::to_value(&reference).expect("ref json"),
+        );
+        smart.insert(
+            "judgmentProvider".to_string(),
+            serde_json::json!({
+                "kind": "remote",
+                "protocol": "openai_logprobs",
+                "baseUrl": "https://judge.example.test/v1",
+                "model": "judge-model",
+                "requiresAuth": true,
+            }),
+        );
+        std::fs::write(&path, serde_json::to_string_pretty(&doc).expect("json")).expect("write");
+
+        // 1. Semantic edit (route/base_url change) on an in-use connection MUST refuse with `connection_in_use`.
+        let mut semantic = router_save("Judge", None, None);
+        semantic.source_id = Some(id.clone());
+        semantic.expected_generation = Some(gen1);
+        semantic.base_url = "https://other-judge.example.test/v1".to_string();
+        semantic.auth = Some(judgment_provider::connections::Authentication {
+            header: "Authorization".to_string(),
+            scheme: Some("Bearer".to_string()),
+        });
+        semantic.judgment_protocol = Some(judgment_provider::Protocol::OpenaiLogprobs);
+        semantic.roles = Some(vec!["judgment".to_string()]);
+        semantic.models = vec![ProviderModel::Id("judge-model".to_string())];
+        let semantic_err = save_router(&path, semantic, &keys)
+            .expect_err("semantic edit on in-use connection must refuse with connection_in_use");
+        assert_eq!(semantic_err.message, "connection_in_use");
+
+        // 2. Protocol preference edit succeeds without bumping generation and WITHOUT mutating
+        //    active `smart.judgmentProvider` / `smart.judgmentConnection` (preflight must still run first).
+        let mut pref_edit = router_save("Judge", None, None);
+        pref_edit.source_id = Some(id.clone());
+        pref_edit.expected_generation = Some(gen1);
+        pref_edit.base_url = "https://judge.example.test/v1".to_string();
+        pref_edit.auth = Some(judgment_provider::connections::Authentication {
+            header: "Authorization".to_string(),
+            scheme: Some("Bearer".to_string()),
+        });
+        pref_edit.judgment_protocol = Some(judgment_provider::Protocol::SystemOne);
+        pref_edit.roles = Some(vec!["judgment".to_string()]);
+        pref_edit.models = vec![ProviderModel::Id("judge-model".to_string())];
+        save_router(&path, pref_edit, &keys).expect("protocol preference edit must succeed");
+
+        let updated =
+            crate::model_connection_store::catalog(&path, &keys).expect("updated catalog");
+        let updated_conn = &updated.connections[0];
+        assert_eq!(
+            updated_conn.generation, gen1,
+            "protocol preference edit must not bump generation"
+        );
+        assert_eq!(
+            updated_conn.judgment_format,
+            Some(judgment_provider::Protocol::SystemOne),
+            "catalog must reflect updated judgment_format preference"
+        );
+        let active_ref = updated.judgment.expect("active judgment ref");
+        assert_eq!(
+            active_ref.protocol,
+            judgment_provider::Protocol::OpenaiLogprobs,
+            "active judgmentConnection protocol must stay unchanged until preflight + apply"
+        );
+        let active_provider = judgment_provider::Provider::read(&path).expect("active provider");
+        assert_eq!(
+            active_provider.protocol,
+            judgment_provider::Protocol::OpenaiLogprobs,
+            "active judgmentProvider must not mutate without preflight"
+        );
+
+        // 3. Removing an in-use connection still refuses with `connection_in_use`.
+        let remove_err =
+            remove_router_if_current(&path, "Judge", Some((&id, updated_conn.generation)), &keys)
+                .expect_err("removing in-use connection must still refuse");
+        assert_eq!(remove_err, "connection_in_use");
     }
 }

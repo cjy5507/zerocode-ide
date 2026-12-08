@@ -817,17 +817,16 @@ export async function testJevDashboardEvidence(browser, origin, ok) {
         return {
           faults: [...window.__JEV_TEXT_FAULTS__(card), ...window.__JEV_TEXT_FAULTS__(document.getElementById("model-receive"))],
           sourceControls: ["judgment-source-hub", "judgment-source-gguf", "judgment-source-local", "judgment-source-repository"].filter(visible),
-          hiddenConnectionFields: ["judgment-provider-kind", "judgment-endpoint", "typesafe-key-input"].filter((id) => !visible(id)),
+          hiddenConnectionFields: ["typesafe-key-input", "typesafe-save-btn"].filter((id) => !visible(id)),
           primaryActions: document.querySelectorAll(".judgment-model-source .btn--primary").length,
           switches: card.querySelectorAll("[data-jev-switch]").length,
-          provider: document.getElementById("judgment-provider-kind").value,
         };
       });
       const path = join(EVIDENCE_DIR, `jev-settings-card-${theme}.png`);
       await page.locator("#typesafe-card").screenshot({ path });
       ok(`the ${theme} model page offers Hugging Face, a GGUF file and a model folder without requiring server settings or cutting text`,
         basic.faults.length === 0 && basic.sourceControls.length === 4
-          && basic.hiddenConnectionFields.length === 3 && basic.primaryActions === 1 && basic.switches === 1,
+          && basic.hiddenConnectionFields.length === 2 && basic.primaryActions === 1 && basic.switches === 1,
         JSON.stringify({ ...basic, faults: basic.faults.slice(0, 6), path, counted }));
       await page.locator("#judgment-connection-settings > summary").click();
       await settlePaint(page);
@@ -840,15 +839,14 @@ export async function testJevDashboardEvidence(browser, origin, ok) {
             .map((select) => select.id),
           switches: card.querySelectorAll("[data-jev-switch]").length,
           keyVisible: document.getElementById("typesafe-key-input").getClientRects().length > 0,
-          provider: document.getElementById("judgment-provider-kind").value,
+          saveVisible: document.getElementById("typesafe-save-btn").getClientRects().length > 0,
         };
       });
       const connectionPath = join(EVIDENCE_DIR, `jev-settings-connection-${theme}.png`);
       await page.locator("#typesafe-card").screenshot({ path: connectionPath });
-      ok(`the ${theme} connection card reveals its provider and key without changing the provider or cutting text`,
-        connection.faults.length === 0 && connection.visibleSelectIds.length === 1
-          && connection.visibleSelectIds[0] === "judgment-provider-kind" && connection.switches === 1
-          && connection.keyVisible && connection.provider === basic.provider,
+      ok(`the ${theme} connection card reveals its Jev key controls without cutting text`,
+        connection.faults.length === 0 && connection.visibleSelectIds.length === 0
+          && connection.switches === 1 && connection.keyVisible && connection.saveVisible,
         JSON.stringify({ ...connection, faults: connection.faults.slice(0, 6), path: connectionPath, counted }));
       await page.locator("#judgment-connection-settings > summary").click();
       await page.evaluate(() => {
@@ -1367,13 +1365,13 @@ export async function testJevDashboard(browser, origin, ok) {
       paintTypeSafe({ ...saved, provider: null, providerIdentity: null });
       const result = {
         disabled: el("typesafe-key-input").disabled,
-        reason: el("judgment-provider-draft").textContent,
+        saveDisabled: el("typesafe-save-btn").disabled,
       };
       paintTypeSafe(saved);
       return result;
     });
-    ok("an old response without provider details explains why connection editing is unavailable",
-      legacyProvider.disabled && legacyProvider.reason.includes("현재 적용된 모델을 읽지 못했습니다"), JSON.stringify(legacyProvider));
+    ok("an old response without provider details disables key controls safely",
+      legacyProvider.disabled && legacyProvider.saveDisabled, JSON.stringify(legacyProvider));
     ok("the model is named once, over the table, and a row names a version only when it is another",
       // t-76598: the caption names the place, the model and the way.
       opened.caption === "판단 모델: Jev 서비스 · jev-1.13.0 · System One" && Object.values(st).every((one) => !one.facts.some((fact) => fact.startsWith("모델 "))),
@@ -1919,11 +1917,6 @@ export async function testJevDashboard(browser, origin, ok) {
         });
         const card = await contrastTable(page, AxeBuilder, "#typesafe-card");
         const scrollAfter = await frame.evaluate((node) => [node.scrollTop, node.scrollLeft]);
-        const hiddenEndpoint = card.find((row) => row.target === "#judgment-endpoint");
-        ok(`${theme}: the endpoint hidden for the built-in provider is unmeasured, not passed`,
-          hiddenEndpoint?.verdict === "hidden" && hiddenEndpoint.ratio === null
-            && hiddenEndpoint.why === "display:none at #judgment-endpoint-field",
-          JSON.stringify(hiddenEndpoint));
         const key = card.find((row) => row.target === "#typesafe-key-input");
         ok(`${theme}: the offscreen key placeholder is measured and the card's scroll is restored`,
           clipped && key?.ratio >= CONTRAST_FLOOR && key.fg !== null && key.bg !== null
@@ -2052,14 +2045,83 @@ export async function testJevConnection(browser, origin, ok) {
         && written.note === "이 판단 모델로는 어떤 기능도 적용하지 않고 기록만 합니다.",
       JSON.stringify(written));
     const opened = await page.evaluate(async () => {
+      const prevState = modelConnectionsController.state;
+      const heldSafe = structuredClone(typesafeState);
+      const prevSafeAnswer = window.__ANSWER__.typesafe_settings;
+      window.__ANSWER__.typesafe_settings = () => structuredClone(heldSafe);
+      // 1. Even when no matching connection row is loaded, opening the format link
+      //    must land on `judgment-models` rather than the previous settings pane.
+      settingsPane = "general";
+      modelConnectionsController.state = { connections: [], codingModel: null, judgment: null, zoReachable: true, keychainAvailable: true };
       document.querySelector("#jev-view [data-jev-connection-format]").click();
       await window.__PAINTED__();
-      const seen = { settings: !settingsView.hidden, advanced: el("model-advanced").open };
+      const fallbackPane = settingsPane;
+      setSettingsOpen(false);
+      await window.__PAINTED__();
+
+      // 2. When the active connection exists, it opens #router-card and focuses #router-judgment-protocol.
+      //    The presets are not loaded yet, so the pane asks for them and they answer after `edit()`.
+      settingsPane = "general";
+      const prevPresets = routerPresets;
+      const prevPresetAnswer = window.__ANSWER__.api_router_presets;
+      routerPresets = [];
+      window.__ANSWER__.api_router_presets = () => [{ id: "fixture-router", name: "Fixture Router", base_url: "https://fixture-router.example.test/v1", auth: { header: "Authorization", scheme: "Bearer" } }];
+      modelConnectionsController.state = {
+        connections: [{
+          id: "c-acme",
+          generation: 1,
+          judgmentFormat: "openai_json",
+          keyAvailable: true,
+          uses: ["judgment"],
+          auth: { header: "Authorization", scheme: "Bearer" },
+          provider: { name: "Acme", base_url: "http://10.0.0.8:4000/v1", models: ["acme-router"], requires_auth: true },
+        }],
+        codingModel: null,
+        judgment: { id: "c-acme", generation: 1, model: "acme-router", protocol: "openai_json" },
+        zoReachable: true,
+        keychainAvailable: true,
+      };
+      document.querySelector("#jev-view [data-jev-connection-format]").click();
+      await window.__PAINTED__();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const seen = {
+        settings: !settingsView.hidden,
+        pane: settingsPane,
+        fallbackPane,
+        editorOpen: !el("router-card").hidden,
+        focusedId: document.activeElement?.id ?? null,
+        presets: routerPresets.length,
+        editing: modelConnectionsController.editing?.id ?? null,
+        preset: el("router-preset-select").value,
+        name: el("router-name-input").value,
+        address: el("router-base-url-input").value,
+        protocol: el("router-judgment-protocol").value,
+      };
+      // 3. With no connection in the editor, presets that answer late still open it on the first one.
+      modelConnectionsController.editing = null;
+      routerPresets = [];
+      await prepareRouterEditor();
+      seen.idle = { preset: el("router-preset-select").value, name: el("router-name-input").value };
+      modelConnectionsController.show("catalog");
+      modelConnectionsController.state = prevState;
+      window.__ANSWER__.typesafe_settings = prevSafeAnswer;
+      routerPresets = prevPresets;
+      if (prevPresetAnswer === undefined) delete window.__ANSWER__.api_router_presets;
+      else window.__ANSWER__.api_router_presets = prevPresetAnswer;
       setSettingsOpen(false);
       await window.__PAINTED__();
       return seen;
     });
-    ok("the format door opens settings on the judgment formats", opened.settings && opened.advanced, JSON.stringify(opened));
+    ok("the format door opens settings on the judgment-models pane with connection editor focused on protocol",
+      opened.settings && opened.pane === "judgment-models" && opened.fallbackPane === "judgment-models" && opened.editorOpen && opened.focusedId === "router-judgment-protocol",
+      JSON.stringify(opened));
+    ok("presets that answer after the format door opened the editor leave the connection in it",
+      opened.presets > 0 && opened.editing === "c-acme" && opened.preset === "custom"
+        && opened.name === "Acme" && opened.address === "http://10.0.0.8:4000/v1" && opened.protocol === "openai_json",
+      JSON.stringify(opened));
+    ok("presets that answer while no connection is in the editor still open it on the first preset",
+      opened.idle.preset === "fixture-router" && opened.idle.name === "Fixture Router",
+      JSON.stringify(opened.idle));
 
     // The same server read off its answer token: fast, and nothing marked.
     const tokens = await connect(server("openai_logprobs"),
@@ -2104,7 +2166,7 @@ export async function testJevConnection(browser, origin, ok) {
       return { first: link.querySelector(".jev-connection-item")?.textContent ?? "", tone: link.dataset.tone };
     });
     ok("each way a connection fails says its reason on the screen, where a person can act on it",
-      bare.marks[1] === "no:묻는 방식 — 이 서버는 답 토큰의 확률을 주지 않아 판단을 받지 못합니다. 「고급」에서 판단 응답 형식을 OpenAI JSON으로 바꾸면 기록만으로 이어집니다."
+      bare.marks[1] === "no:묻는 방식 — 이 서버는 답 토큰의 확률을 주지 않아 판단을 받지 못합니다. 연결 설정에서 판단 프로토콜을 OpenAI JSON으로 바꾸면 기록만으로 이어집니다."
         && bare.fix === "판단 응답 형식 바꾸기" && bare.state === "제대로 이어지지 않음 · 1가지"
         && away.marks[0] === "no:서버에 닿지 못했습니다 — 연결 실패. 주소와 사내망·VPN 연결을 확인하세요."
         && away.marks[1] === "wait:묻는 방식 — 답 토큰의 확률을 읽습니다" && away.tone === "halt" && away.fix === null
@@ -4125,12 +4187,12 @@ export async function testJevBuiltinDecisions(browser, origin, ok) {
     ok("built-in editing offers a model-free input preview", await inputPreview.count() === 1);
     if (await inputPreview.count()) {
       const calls = await page.evaluate(() => window.__JEV__.builtin.calls.length);
-      const modelCalls = await page.evaluate(() => ["check_model_connection", "select_model_connection", "preflight_judgment_provider", "check_typesafe_key"].map(command => window.__COUNTS__[command] ?? 0));
+      const modelCalls = await page.evaluate(() => ["check_model_connection", "select_model_connection", "preflight_judgment_provider"].map(command => window.__COUNTS__[command] ?? 0));
       await inputPreview.locator("summary").click();
       await page.waitForFunction(() => document.querySelector('#jev-builtin-form [data-jev-input-preview]')?.textContent.includes("명시적인 근거가 있는 내용을 우선한다."));
       ok("Score preview uses the draft question and ordered criteria", (await inputPreview.textContent()).includes("현재 요청을 직접 뒷받침하는 내용인가?") && (await inputPreview.textContent()).includes("명시적인 근거가 있는 내용을 우선한다."));
       ok("preview neither saves nor calls a model", await page.evaluate(() => window.__JEV__.builtin.calls.length) === calls);
-      ok("input preview sends no model IPC", JSON.stringify(await page.evaluate(() => ["check_model_connection", "select_model_connection", "preflight_judgment_provider", "check_typesafe_key"].map(command => window.__COUNTS__[command] ?? 0))) === JSON.stringify(modelCalls));
+      ok("input preview sends no model IPC", JSON.stringify(await page.evaluate(() => ["check_model_connection", "select_model_connection", "preflight_judgment_provider"].map(command => window.__COUNTS__[command] ?? 0))) === JSON.stringify(modelCalls));
       await previewPicture("score");
     }
     await save();

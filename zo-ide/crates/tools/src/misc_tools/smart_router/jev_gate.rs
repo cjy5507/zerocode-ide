@@ -23,7 +23,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use api::{SystemOneCall, SystemOneClient, SystemOneRequest};
+use api::{SystemOneCall, SystemOneClient, SystemOneConfig, SystemOneFailure, SystemOneRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use zerocode_core::jev::door::{self, Cleared, JevSettings, Refused};
@@ -96,10 +96,61 @@ fn decision_hour<'a>(root: &Value, decision: &'a Path, decision_most: u64, every
     door::Hour { decision, decision_most, every, every_most: door::custom_hourly_requests(root) }
 }
 
+/// Result of resolving the active System One client, preserving configuration
+/// and restart errors instead of collapsing them into `no_key`.
+#[derive(Debug, Clone)]
+pub(super) enum GateClient {
+    Ready(Box<SystemOneClient>),
+    Refused(SystemOneFailure),
+}
+
+impl GateClient {
+    pub(super) fn from_config(config: Result<SystemOneConfig, SystemOneFailure>) -> Self {
+        match config {
+            Ok(config) => Self::Ready(Box::new(config.into_client())),
+            Err(err) => Self::Refused(err),
+        }
+    }
+
+    pub(super) async fn open() -> Self {
+        let config = tokio::task::spawn_blocking(SystemOneConfig::from_env)
+            .await
+            .unwrap_or(Err(SystemOneFailure::Configuration));
+        Self::from_config(config)
+    }
+
+    pub(super) fn as_option(&self) -> Option<&SystemOneClient> {
+        match self {
+            Self::Ready(client) => Some(client),
+            Self::Refused(_) => None,
+        }
+    }
+
+    pub(super) fn pass_error(&self, refusal: Refused) -> String {
+        match (refusal, self) {
+            (Refused::NoKey, Self::Refused(err))
+                if !matches!(err, SystemOneFailure::NoKey) =>
+            {
+                err.ledger_token()
+            }
+            _ => refusal.token().to_string(),
+        }
+    }
+
+    pub(super) fn override_refusal(&self, outcome: &mut String) {
+        if let Self::Refused(err) = self {
+            if !matches!(err, SystemOneFailure::NoKey) && outcome == Refused::NoKey.token() {
+                *outcome = err.ledger_token();
+            }
+        }
+    }
+}
+
 /// The door as it stands for one batch of requests.
 #[derive(Debug, Clone)]
 pub struct JevDoor {
     settings: JevSettings,
+    local_provider: bool,
     workspace: Option<String>,
     requests: PathBuf,
     /// Where this project's shadow ledgers are — the past latencies a hedge's
@@ -135,8 +186,11 @@ impl JevDoor {
         {
             settings.workspaces.push(workspace.clone());
         }
+        let local_provider = judgment_provider::Provider::from_root(&root)
+            .is_ok_and(|p| p.kind == judgment_provider::ProviderKind::Local);
         Self {
             settings,
+            local_provider,
             workspace: Some(workspace),
             requests: todays_requests(&home),
             ledgers: Some(shadow_ledger_dir(cwd)),
@@ -150,8 +204,12 @@ impl JevDoor {
     #[must_use]
     pub fn for_key_check() -> Self {
         let home = runtime::default_config_home();
+        let root = read_settings_root(&home.join(SETTINGS_FILE));
+        let local_provider = judgment_provider::Provider::from_root(&root)
+            .is_ok_and(|p| p.kind == judgment_provider::ProviderKind::Local);
         Self {
-            settings: read_settings(&home.join(SETTINGS_FILE)),
+            settings: JevSettings::from_root(&root).resolved(),
+            local_provider,
             workspace: None,
             requests: todays_requests(&home),
             ledgers: None,
@@ -169,8 +227,12 @@ impl JevDoor {
     pub fn reading(cwd: &Path) -> Self {
         let home = runtime::default_config_home();
         let settings_path = home.join(SETTINGS_FILE);
+        let root = read_settings_root(&settings_path);
+        let local_provider = judgment_provider::Provider::from_root(&root)
+            .is_ok_and(|p| p.kind == judgment_provider::ProviderKind::Local);
         Self {
-            settings: JevSettings::from_root(&read_settings_root(&settings_path)).resolved(),
+            settings: JevSettings::from_root(&root).resolved(),
+            local_provider,
             workspace: Some(door::resolved_path(cwd)),
             requests: todays_requests(&home),
             ledgers: Some(shadow_ledger_dir(cwd)),
@@ -186,6 +248,7 @@ impl JevDoor {
     pub(super) fn at(settings: JevSettings, workspace: &Path, config_home: &Path) -> Self {
         Self {
             settings,
+            local_provider: false,
             workspace: Some(door::resolved_path(workspace)),
             requests: count::requests_path(config_home, "2026-09-17"),
             ledgers: Some(config_home.to_path_buf()),
@@ -438,10 +501,18 @@ impl JevDoor {
     /// to refuse it.
     #[must_use]
     pub fn hedge_now(&self, row: &JevUse, wall: Duration, waited: bool) -> Option<Duration> {
+        if self.local_provider {
+            return None;
+        }
         waited
             .then(|| self.hedge_for(row, wall))
             .flatten()
             .filter(|_| self.count_a_hedge().is_ok())
+    }
+
+    fn ledger_path(&self, row: &JevUse) -> Option<PathBuf> {
+        super::tool_guard::guard_ledger_of(row)
+            .or_else(|| self.ledgers.as_deref().map(|dir| dir.join(row.ledger)))
     }
 
     /// Whether `row`'s seat rests now ([`Self::resting_now`]).
@@ -492,10 +563,7 @@ impl JevDoor {
     /// [`REST`], and a tail without a request lets one go, whose answer
     /// names the wait again.
     fn asked_to_wait(&self, row: &JevUse) -> Option<i64> {
-        let ledger = match super::tool_guard::guard_ledger_of(row) {
-            Some(own) => own,
-            None => self.ledgers.as_deref()?.join(row.ledger),
-        };
+        let ledger = self.ledger_path(row)?;
         let tail = last_shadow_lines(&ledger, HEDGE_SAMPLE_ROWS);
         let newest = tail
             .iter()
@@ -552,7 +620,7 @@ impl JevDoor {
         row: &JevUse,
         read: impl Fn(&mut dyn Iterator<Item = &str>) -> Reading<T>,
     ) -> Option<T> {
-        let ledger = self.ledgers.as_deref()?.join(row.ledger);
+        let ledger = self.ledger_path(row)?;
         let tail = last_shadow_lines(&ledger, HEDGE_SAMPLE_ROWS);
         match read(&mut tail.iter().rev().map(String::as_str)) {
             Reading::Settled(said) => Some(said),
@@ -567,15 +635,15 @@ impl JevDoor {
     /// an `auto` its own ledger raised — which no rest touches. A door that
     /// reads no settings file (a test's) knows no word, and applies nothing.
     fn applies_now(&self, row: &JevUse) -> bool {
-        let (Some(_), Some(cwd), Some(ledgers)) =
-            (&self.settings_file, self.workspace.as_deref(), self.ledgers.as_deref())
+        let (Some(_), Some(cwd), Some(ledger)) =
+            (&self.settings_file, self.workspace.as_deref(), self.ledger_path(row))
         else {
             return false;
         };
         let loader = runtime::ConfigLoader::default_for(Path::new(cwd));
         super::settings::merged_settings_root_from(&loader).is_some_and(|root| {
             let mode = row.mode_in(&root);
-            let raised = || super::jev_summary::raised_in(row, &ledgers.join(row.ledger));
+            let raised = || super::jev_summary::raised_in(row, &ledger);
             mode.applies_with(mode.automatic() && raised())
         })
     }
@@ -804,8 +872,9 @@ fn room_in<'a>(
 /// model that answered had an earlier stage answered and a later one cut,
 /// whose items it does not count; it says nothing of the room.
 fn cut(row: &Value) -> bool {
-    row.get(SERVER_REFUSAL).and_then(Value::as_str) == Some(api::SYSTEMONE_CUT_REFUSAL)
-        && row.get(MODEL).is_none()
+    let truncated = row.get(SERVER_REFUSAL).and_then(Value::as_str) == Some(api::SYSTEMONE_CUT_REFUSAL)
+        || summary::OUTCOME.read(row).and_then(Value::as_str) == Some(api::SYSTEMONE_CUT_REFUSAL);
+    truncated && row.get(MODEL).is_none()
 }
 
 /// Whether `row` belongs to `seat`'s series: it names the rubric the seat
@@ -1082,6 +1151,7 @@ fn consent(path: &Path, workspace: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn edited_rubric_metadata_is_optional_and_contains_only_the_numeric_identity() {
@@ -1903,5 +1973,60 @@ mod tests {
         let first = std::iter::once(folder.to_path_buf());
         std::env::set_var("PATH", std::env::join_paths(first.chain(std::env::split_paths(&path))).expect("a PATH"));
         PathAsItWas(path)
+    }
+
+    #[test]
+    fn cut_recognizes_outcome_provider_context_truncated_and_local_provider_skips_hedge_budget() {
+        assert!(super::cut(&json!({ "outcome": api::SYSTEMONE_CUT_REFUSAL })));
+        assert!(super::cut(&json!({ "serverRefusal": api::SYSTEMONE_CUT_REFUSAL })));
+        assert!(!super::cut(&json!({ "outcome": api::SYSTEMONE_CUT_REFUSAL, "model": "answered" })));
+
+        let home = tempfile::tempdir().expect("home");
+        let workspace = tempfile::tempdir().expect("ws");
+        let settings_file = home.path().join("settings.json");
+        std::fs::write(
+            &settings_file,
+            json!({
+                "smart": {
+                    "jev": { "enabled": true, "workspaces": [zerocode_core::jev::door::resolved_path(workspace.path())] },
+                    "judgmentProvider": {
+                        "kind": "local",
+                        "protocol": "system_one",
+                        "baseUrl": "http://127.0.0.1:4321",
+                        "model": "local-sys1",
+                        "requiresAuth": false
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("settings");
+        let mut door = super::JevDoor::at(
+            zerocode_core::jev::door::JevSettings::from_root(&json!({
+                "smart": {
+                    "jev": { "enabled": true, "workspaces": [zerocode_core::jev::door::resolved_path(workspace.path())] },
+                    "jevModel": "local-sys1"
+                }
+            }))
+            .resolved(),
+            workspace.path(),
+            home.path(),
+        );
+        door.local_provider = true;
+        // Write enough latency samples so hedge_for() would plan a hedge if not skipped.
+        let seat = zerocode_core::jev::ROUTING;
+        let sample_line = json!({
+            "at": 1_000,
+            "rubricVersion": seat.rubric_version,
+            "outcome": "answered",
+            "elapsedMs": 900,
+            "retries": 0,
+            "cached": false,
+            "requests": 1
+        });
+        let lines = vec![sample_line.to_string(); 40].join("\n") + "\n";
+        std::fs::write(home.path().join(seat.ledger), lines).expect("samples");
+        assert_eq!(door.hedge_now(&seat, Duration::from_secs(2), true), None);
+        assert_eq!(door.ledger_path(&zerocode_core::jev::NOTIFY), Some(home.path().join(zerocode_core::jev::NOTIFY.ledger)));
     }
 }

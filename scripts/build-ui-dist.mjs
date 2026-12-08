@@ -77,7 +77,6 @@ const FILES = Object.freeze([
   "shell-settings-secrets.js",
   "shell-managed-judgment.js",
   "shell-model-source.js",
-  "shell-judgment.js",
   "shell-connections.js",
   "shell-jev.js",
   "shell-inbox.js",

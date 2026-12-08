@@ -643,3 +643,21 @@ fn a_malformed_deadline_budget_flag_is_not_a_decision() {
             .is_ok()
     );
 }
+
+#[test]
+fn jev_provider_honors_legacy_jev_model_pin_over_provider_model() {
+    let root = json!({
+        "smart": {
+            "judgmentProvider": {
+                "kind": "jev",
+                "protocol": "system_one",
+                "baseUrl": "https://api.typesafe.ai",
+                "model": "jev-latest",
+                "requiresAuth": true
+            },
+            "jevModel": "jev-1.13.0"
+        }
+    });
+    let provider = Provider::from_root(&root).expect("jev provider from root");
+    assert_eq!(provider, Provider::jev("jev-1.13.0"));
+}

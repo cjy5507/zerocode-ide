@@ -43,14 +43,11 @@ pub struct ConnectionRow {
     pub auth: connections::Authentication,
     pub probe_headers: Option<std::collections::BTreeMap<String, String>>,
     pub key_available: bool,
-    /// Whether the old judgment setting kept a key for this row's address
-    /// that the row itself cannot reach — what the pane offers to move.
-    pub legacy_key: bool,
     pub uses: Vec<Role>,
-    /// The format judgment last used this connection in (t-76211): the one
-    /// applied last, else the judgment reference's own when it names this
-    /// row; `None` for one never applied to judgment.
+    /// The protocol configured on this connection's metadata or last used
+    /// for judgment.
     pub judgment_format: Option<judgment_provider::Protocol>,
+    pub roles: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -61,7 +58,6 @@ pub struct Catalog {
     pub judgment: Option<Reference>,
     pub coding_model: Option<String>,
     pub active_provider_identity: String,
-    pub legacy_key_present: bool,
 }
 
 fn root(path: &Path) -> Result<Value, String> {
@@ -193,17 +189,6 @@ pub fn catalog(path: &Path, keys: &dyn RouterKeys) -> Result<Catalog, String> {
     let judgment = reference(&root, connections::JUDGMENT_CONNECTION_KEY)?;
     let active =
         judgment_provider::Provider::from_root(&root).map_err(|error| error.to_string())?;
-    let legacy_key_present = if active.connection.is_some() && active.requires_auth {
-        let mut legacy = active.clone();
-        legacy.connection = None;
-        keys.read(&crate::typesafe_settings::provider_keychain_service(
-            &legacy,
-        ))
-        .map_err(|error| error.message)?
-        .is_some_and(|key| !key.trim().is_empty())
-    } else {
-        false
-    };
     let mut connections = Vec::new();
     for row in root
         .get("providers")
@@ -219,7 +204,6 @@ pub fn catalog(path: &Path, keys: &dyn RouterKeys) -> Result<Catalog, String> {
             || api_routers::read_connection_key(&provider.auth_env, keys)
                 .map_err(|error| error.message)?
                 .is_some_and(|key| !key.trim().is_empty());
-        let legacy_key = !key_available && legacy_key_of(&root, &metadata, row, keys)?.is_some();
         let uses = [
             (Role::Coding, coding.as_ref()),
             (Role::Judgment, judgment.as_ref()),
@@ -231,12 +215,15 @@ pub fn catalog(path: &Path, keys: &dyn RouterKeys) -> Result<Catalog, String> {
                 .map(|_| role)
         })
         .collect();
-        let judgment_format = remembered_format(&root, &metadata.id).or_else(|| {
-            judgment
-                .as_ref()
-                .filter(|reference| reference.id == metadata.id)
-                .map(|reference| reference.protocol)
-        });
+        let judgment_format = metadata
+            .judgment_protocol
+            .or_else(|| remembered_format(&root, &metadata.id))
+            .or_else(|| {
+                judgment
+                    .as_ref()
+                    .filter(|reference| reference.id == metadata.id)
+                    .map(|reference| reference.protocol)
+            });
         connections.push(ConnectionRow {
             id: metadata.id,
             generation: metadata.generation,
@@ -244,9 +231,9 @@ pub fn catalog(path: &Path, keys: &dyn RouterKeys) -> Result<Catalog, String> {
             auth: metadata.auth,
             probe_headers: api_routers::probe_headers(row)?,
             key_available,
-            legacy_key,
             uses,
             judgment_format,
+            roles: metadata.roles,
         });
     }
     Ok(Catalog {
@@ -255,7 +242,6 @@ pub fn catalog(path: &Path, keys: &dyn RouterKeys) -> Result<Catalog, String> {
         judgment,
         coding_model: coding_model(&root).map(str::to_string),
         active_provider_identity: active.identity(),
-        legacy_key_present,
     })
 }
 
@@ -263,7 +249,6 @@ pub fn catalog(path: &Path, keys: &dyn RouterKeys) -> Result<Catalog, String> {
 #[serde(rename_all = "camelCase")]
 pub struct Check {
     pub preflight: crate::typesafe_settings::ProviderPreflight,
-    pub legacy_key_present: bool,
 }
 
 pub fn check(
@@ -286,19 +271,7 @@ pub fn check(
     if now.identity() != candidate.identity() {
         return Err("settings_changed".to_string());
     }
-    let mut legacy = candidate;
-    legacy.connection = None;
-    let legacy_key_present = legacy.requires_auth
-        && keys
-            .read(&crate::typesafe_settings::provider_keychain_service(
-                &legacy,
-            ))
-            .map_err(|error| error.message)?
-            .is_some_and(|key| !key.trim().is_empty());
-    Ok(Check {
-        preflight,
-        legacy_key_present,
-    })
+    Ok(Check { preflight })
 }
 
 /// Applying performs a fresh preflight through the same door. A stale UI check is
@@ -446,6 +419,7 @@ pub(crate) fn smart(document: &mut Map<String, Value>) -> Result<&mut Map<String
 /// What a selection's managed model needs of this computer: whether the files
 /// a binding names are here (`Manager::holds`). Clearing judgment reads it so
 /// that a selection whose model was removed is not brought back (t-88166).
+#[cfg(test)]
 pub(crate) type HoldsModel<'held> = &'held dyn Fn(&local_judgment::Binding) -> bool;
 
 /// Take a managed model out of the selection judgment would return to, under
@@ -491,6 +465,7 @@ fn forget_managed_model(document: &mut Map<String, Value>, model_id: &str) -> bo
     true
 }
 
+#[cfg(test)]
 pub(crate) fn clear_in(
     document: &mut Map<String, Value>,
     role: Role,
@@ -542,6 +517,7 @@ pub(crate) fn clear_in(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn clear(
     path: &Path,
     role: Role,
@@ -690,93 +666,6 @@ pub fn apply_coding_model(
         document.insert("model".to_string(), Value::String(model.to_string()));
         Ok(())
     })
-}
-
-/// The key the old judgment setting kept for `id`'s address, moved into the
-/// row as the window's own router key — pressed by a person, never on its own.
-pub fn adopt_legacy_judgment_key(
-    path: &Path,
-    id: &str,
-    expected_generation: u64,
-    keys: &dyn RouterKeys,
-) -> Result<(), String> {
-    let root = root(path)?;
-    let row = connections::row(&root, id)
-        .map_err(|error| error.to_string())?
-        .clone();
-    let metadata = connections::metadata(&row).map_err(|error| error.to_string())?;
-    if metadata.generation != expected_generation {
-        return Err("settings_changed".to_string());
-    }
-    let key = legacy_key_of(&root, &metadata, &row, keys)?.ok_or("no_key")?;
-    let entry: ProviderEntry =
-        serde_json::from_value(row.clone()).map_err(|error| error.to_string())?;
-    api_routers::save_router(
-        path,
-        api_routers::RouterSave {
-            preset_id: None,
-            name: entry.name,
-            base_url: entry.base_url,
-            key: Some(key),
-            models: entry.models,
-            client_fingerprint: entry.client_fingerprint,
-            headers: entry.headers,
-            source_id: Some(id.to_string()),
-            expected_generation: Some(expected_generation),
-            auth: Some(metadata.auth),
-        },
-        keys,
-    )
-    .map_err(|refusal| refusal.message)?;
-    Ok(())
-}
-
-/// The key the old judgment setting kept for `row`'s address, under either
-/// way it could have asked — the item `provider_keychain_service` names for
-/// that address with no connection behind it.
-fn legacy_key_of(
-    root: &Value,
-    metadata: &connections::Metadata,
-    row: &Value,
-    keys: &dyn RouterKeys,
-) -> Result<Option<String>, String> {
-    let Some(model) = row
-        .get("models")
-        .and_then(Value::as_array)
-        .and_then(|models| models.first())
-        .and_then(|model| {
-            model
-                .as_str()
-                .or_else(|| model.get("id").and_then(Value::as_str))
-        })
-    else {
-        return Ok(None);
-    };
-    for protocol in [
-        judgment_provider::Protocol::OpenaiJson,
-        judgment_provider::Protocol::SystemOne,
-    ] {
-        let reference = Reference {
-            id: metadata.id.clone(),
-            generation: metadata.generation,
-            model: model.to_string(),
-            protocol,
-        };
-        let Ok(mut legacy) = connections::candidate(root, &reference) else {
-            continue;
-        };
-        legacy.connection = None;
-        let held = keys
-            .read(&crate::typesafe_settings::provider_keychain_service(
-                &legacy,
-            ))
-            .map_err(|error| error.message)?
-            .filter(|key| !key.trim().is_empty());
-        if held.is_some() {
-            return Ok(held);
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]

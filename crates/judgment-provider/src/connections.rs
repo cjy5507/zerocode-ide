@@ -62,6 +62,10 @@ pub struct Metadata {
     pub generation: u64,
     #[serde(default)]
     pub auth: Authentication,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judgment_protocol: Option<Protocol>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
 }
 
 /// Request-only information, excluded from the five-field legacy provider document.
@@ -115,6 +119,8 @@ pub fn metadata(row: &Value) -> Result<Metadata, Refusal> {
         id: format!("connection-{:x}", hash.finalize()),
         generation: 0,
         auth: Authentication::default(),
+        judgment_protocol: None,
+        roles: Vec::new(),
     })
 }
 

@@ -30,8 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use api::{
-    SystemOneCall, SystemOneClient, SystemOneConfig, SystemOneFailure, SystemOneRequest,
-    SYSTEMONE_MODEL,
+    SystemOneCall, SystemOneClient, SystemOneFailure, SystemOneRequest, SYSTEMONE_MODEL,
 };
 use runtime::skill_rank::{
     lexical_rank, rank, skill_candidates, skill_questions, skill_shards, skill_state,
@@ -818,11 +817,14 @@ async fn judge_suggestion(
     row.rubric_fingerprint = Some(
         zerocode_core::jev::questions::skill_suggestion_rubric_fingerprint(),
     );
-    let Some(client) = SystemOneConfig::from_env().ok().map(SystemOneConfig::into_client) else {
-        row.outcome = Refused::NoKey.token().into();
-        telemetry::attest_declined(telemetry::HarnessFeature::SkillSearch, Refused::NoKey.token());
-        record_row(&SKILL_SUGGESTION, &skill_suggestion_path(&cwd), &row);
-        return None;
+    let client = match jev_gate::GateClient::open().await {
+        jev_gate::GateClient::Ready(client) => *client,
+        jev_gate::GateClient::Refused(err) => {
+            row.outcome = err.ledger_token();
+            telemetry::attest_declined(telemetry::HarnessFeature::SkillSearch, err.token());
+            record_row(&SKILL_SUGGESTION, &skill_suggestion_path(&cwd), &row);
+            return None;
+        }
     };
     // The wide request carries the whole catalog and cannot carry less, so a
     // catalog wider than this provider's room is not asked — until a rest has
@@ -1067,15 +1069,16 @@ async fn judge(
         row.chosen = remembered.iter().map(Chosen::from).collect();
         return (row, remembered, still_acts());
     }
-    let client = SystemOneConfig::from_env().ok().map(SystemOneConfig::into_client);
+    let gate = jev_gate::GateClient::open().await;
     // Every shard at once: they are independent requests over disjoint
     // skills, and the caller waits for the slowest of them either way — which
     // is what makes an EVEN split worth having (`jev::shard`).
     let asked = shards
         .iter()
-        .map(|shard| ask_one(&door, client.as_ref(), task, shard, acting));
+        .map(|shard| ask_one(&door, gate.as_option(), task, shard, acting));
     let answers = futures_util::future::join_all(asked).await;
-    let (row, ranked) = fold(key, candidates, &shards, answers);
+    let (mut row, ranked) = fold(key, candidates, &shards, answers);
+    gate.override_refusal(&mut row.outcome);
     (row, ranked, still_acts())
 }
 

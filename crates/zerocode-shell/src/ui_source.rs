@@ -161,10 +161,6 @@ pub(crate) const WINDOW_PARTS: &[(&str, &str)] = &[
         include_str!("../../../ui/shell-model-source.js"),
     ),
     (
-        "shell-judgment.js",
-        include_str!("../../../ui/shell-judgment.js"),
-    ),
-    (
         "shell-connections.js",
         include_str!("../../../ui/shell-connections.js"),
     ),
