@@ -2701,13 +2701,20 @@ function composerSlash(form, box, run, spec, cwd) {
       close();
     }
   }, true);
-  box.addEventListener("blur", () => setTimeout(close, 120));
+  // Shut 120 ms after the box lets go of the keyboard, so a press on a row lands first — unless the box has it back
+  // by then: the `/` button pressed from the keyboard gives it back as it opens the palette, within 120 ms of the Tab.
+  box.addEventListener("blur", () => setTimeout(() => {
+    if (document.activeElement !== box) close();
+  }, 120));
   const slash = document.createElement("button");
   slash.type = "button";
   slash.className = "worker-composer-slash";
   slash.textContent = "/";
   slash.dataset.tip = t("composer.slash.button", "슬래시 명령");
   slash.setAttribute("aria-label", slash.dataset.tip);
+  // Its Enter and Space are its own, as the chips' are: a key on a button that does not say so is pulled to the
+  // terminal's sink (`rearmKeySink`) before the button sees it.
+  slash.dataset.keyboardOwner = "true";
   // A press keeps the focus in the box. Where a pressed button takes it (Chromium, WebView2), the box's
   // blur above shut the palette 120 ms after the click below had opened it.
   slash.addEventListener("mousedown", (event) => event.preventDefault());

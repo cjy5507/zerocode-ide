@@ -135,6 +135,29 @@ export async function testAgentConversation(browser, origin, ok) {
     ok("new artifact creates a reviewable draft in this conversation without sending or erasing text",
       draft.startsWith("기존 초안") && draft.includes("HTML") &&
       await page.evaluate(() => window.__COUNTS__.term_paste ?? 0) === draftBefore);
+    // The same button from the keyboard (review 201, issues 1 and 2): Shift+Tab from the send stands on `/`, whose
+    // Enter and Space reach it rather than the terminal's key sink, and the palette it opens outlives the 120 ms blur
+    // the box started when the keyboard left it. The 200 ms are that timer's, run out on the real clock: the one fake
+    // clock in these suites is installed before a suite's page loads (`board-now`), and this page runs on the real one.
+    for (const key of ["Enter", "Space"]) {
+      await page.evaluate(() => {
+        document.querySelector(".pane-chat .worker-composer-box").focus();
+        document.querySelector(".pane-chat .worker-composer-send").focus();
+      });
+      await page.keyboard.press("Shift+Tab");
+      const on = await page.evaluate(() =>
+        (document.activeElement?.matches(".worker-composer-slash") ? "/" : document.activeElement?.className ?? null));
+      await page.keyboard.press(key);
+      const opened = await page.waitForSelector(".pane-chat .composer-slash:not([hidden])").then(() => true, () => false);
+      const kept = opened && await page.evaluate(() => new Promise((done) =>
+        setTimeout(() => done(!document.querySelector(".pane-chat .composer-slash").hidden), 200)));
+      ok(`the / button reached and pressed from the keyboard (${key}) opens its palette, still open 200 ms later`,
+        on === "/" && opened && kept, JSON.stringify({ key, on, opened, kept }));
+      if (await page.evaluate(() => !document.querySelector(".pane-chat .composer-slash").hidden)) {
+        await page.click(".worker-composer-slash");
+      }
+      await page.waitForSelector(".pane-chat .composer-slash", { state: "hidden" });
+    }
 
     // The parent is between turns for the sends below: words typed while it
     // works wait in the window's queue (`composer-queue`); these pins ride the

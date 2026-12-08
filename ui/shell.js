@@ -18919,6 +18919,8 @@ function workerComposerNode(run, owner = null) {
   const send = document.createElement("button");
   send.type = "submit";
   send.className = "worker-composer-send";
+  // Its Enter and Space are its own, like those of the `/` beside it (`rearmKeySink`).
+  send.dataset.keyboardOwner = "true";
   send.addEventListener("click", async (event) => {
     if (send.classList.contains("is-stop")) {
       event.preventDefault();
