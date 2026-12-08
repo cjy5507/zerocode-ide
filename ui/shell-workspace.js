@@ -6213,9 +6213,10 @@ function measureSidebarRows() {
   }
 }
 
-// 행의 꼴: 에이전트 줄의 수와 그중 일하는 줄의 수 — 행의 높이를 가르는 것이 그 둘이다.
+// 행의 꼴: 에이전트 줄의 수와 그중 일하는 줄의 수 — 행의 높이를 가르는 것이 그 둘이다. 그 카드에 서는 줄로 센다:
+// 코디 밑으로 간 워커의 줄은 코디의 카드에 선다(`sidebarAgentHomesDrawn`, 검수 I2, t-165510).
 function sidebarRowKind(path) {
-  const rows = worktreeAgentRows(path);
+  const rows = worktreeAgentRows(path, sidebarAgentHomesDrawn);
   let live = 0;
   for (const row of rows) if (LIVE_HOOK_STATES.has(row.state)) live += 1;
   return `${rows.length}/${live}`;

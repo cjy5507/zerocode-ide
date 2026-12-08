@@ -495,6 +495,21 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         once.listed.includes("/r/idle") && once.line === "제 작업 트리 과업" && Array.isArray(once.seatless) && !once.seatless.includes("/r/idle"),
         JSON.stringify(once),
       );
+      // (review I2) What the virtual list guesses an unmeasured card's height from: the card's shape, read off the rows that
+      // stand in it — none in the worker's checkout, the worker and its helper in the coordinator's.
+      const shapes = await page.evaluate(() => {
+        const drawn = (path) => [...(document.querySelector(`.wt-agents[data-worktree-path="${path}"]:not([hidden])`)
+          ?.querySelectorAll(".wt-agent") ?? [])].length;
+        return {
+          idle: sidebarRowKind("/r/idle"), none: sidebarRowKind("/r/none"),
+          main: sidebarRowKind("/r/main"), drawnMain: drawn("/r/main"), drawnIdle: drawn("/r/idle"),
+        };
+      });
+      ok(
+        "⑥ the virtual list guesses that checkout's card in the shape it is drawn in — no agent row — and the coordinator's with the rows that stand in it",
+        shapes.drawnIdle === 0 && shapes.idle === shapes.none && shapes.main.split("/")[0] === String(shapes.drawnMain),
+        JSON.stringify(shapes),
+      );
       const went = await page.evaluate(({ away }) => {
         const node = document.querySelector(`.wt-agents[data-worktree-path="/r/main"] .wt-agent[data-term="${away}"]:not(.is-crew):not(.is-history):not([data-sub])`);
         const seen = [];
