@@ -24,7 +24,8 @@ const SHELL_I18N_CATALOGS: &str = super::support::I18N_CATALOGS;
 /// What the Bots window runs only by the person's own hand: a turn that
 /// starts a CLI on the person's accounts, a job stood up or switched on to
 /// run with nobody watching, an answer, a takeover and a removal.
-const PERSON_ONLY_BOTS_COMMANDS: [&str; 9] = [
+const PERSON_ONLY_BOTS_COMMANDS: [&str; 10] = [
+    "bots_auto_generate_draft",
     "bots_delete",
     "bots_send_message",
     "bots_peer_reply",
@@ -95,14 +96,16 @@ fn person_only_bots_commands_carry_hand_and_check_person() {
     }
 }
 
-/// A bot's turn runs for minutes — a 120 s wire turn, up to 300 s more for
-/// each approval, two collaboration turns after it. Run on Tauri's async
-/// runtime it holds one of that runtime's few worker threads the whole time;
-/// it goes to the blocking pool instead, as the usage reads do.
+/// A bot's turn or a one-shot draft can hold a thread for seconds to minutes.
+/// Send it to the blocking pool instead of Tauri's async workers.
 #[test]
 fn bots_turns_run_on_the_blocking_pool_not_the_async_runtime() {
     let code = shipped_bots_cmd();
-    for command in ["bots_send_message", "bots_peer_reply"] {
+    for command in [
+        "bots_send_message",
+        "bots_peer_reply",
+        "bots_auto_generate_draft",
+    ] {
         let opens = format!("pub(crate) async fn {command}(");
         assert!(
             code.contains(&opens),
@@ -113,6 +116,11 @@ fn bots_turns_run_on_the_blocking_pool_not_the_async_runtime() {
             "`{command}` runs its turn on the async runtime instead of the blocking pool"
         );
     }
+    let draft = block_after(&code, "pub(crate) async fn bots_auto_generate_draft(");
+    let (before_spawn, _) = draft
+        .split_once("tauri::async_runtime::spawn_blocking(")
+        .unwrap();
+    assert!(before_spawn.contains("if turn_hand_of(hand) != TurnHand::Person"));
 }
 
 /// A bot never chooses the person's account: it neither writes Antigravity's
@@ -365,6 +373,7 @@ fn bots_css_collapses_hidden_inspector_and_uses_defined_tokens() {
         ".bots-insp-tab",
         ".bots-pill",
         ".bots-account-status",
+        "#autogen-status",
     ] {
         let body = block_after(&css, &format!("{selector} {{"));
         assert!(

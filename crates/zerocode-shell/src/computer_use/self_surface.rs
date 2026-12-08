@@ -238,6 +238,7 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     // own (t-124579): the person's open, never an agent's press.
     "open_native_term",
     // ZeroCode Bots human-only mutations & approvals (ZeroCode Bots Phase 2).
+    "bots_auto_generate_draft",
     "bots_delete",
     "bots_send_message",
     "bots_resolve_approval",

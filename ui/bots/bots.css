@@ -955,6 +955,48 @@ body {
   display: none;
 }
 
+.bots-autogen-box {
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: var(--rule-width) solid var(--edge-rule);
+  border-radius: var(--radius-edge);
+  background: var(--surface-well);
+}
+
+.bots-autogen-box label {
+  color: var(--ink-chalk);
+  font: var(--type-label-13);
+}
+
+.bots-autogen-box p {
+  margin: 0;
+}
+
+.bots-autogen-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-2);
+}
+
+.bots-autogen-row .bots-input {
+  min-width: 0;
+}
+
+#autogen-status {
+  color: var(--ink-mist);
+  font: var(--type-copy-13);
+  overflow-wrap: break-word;
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+#autogen-status[data-state="ready"] {
+  color: var(--signal-ready-ink);
+}
+
+#autogen-status[data-state="error"] {
+  color: var(--signal-halt-ink);
+}
+
 .bots-label-row {
   display: flex;
   flex-wrap: wrap;
@@ -1173,6 +1215,7 @@ body {
   .bots-pill,
   .bots-insp-tab,
   .bots-account-status,
+  #autogen-status,
   .bots-item,
   .bots-channel-btn,
   .bots-mention-chip,
@@ -1236,5 +1279,8 @@ body {
   .bots-grid-2,
   .bots-picker-col {
     grid-template-columns: 1fr;
+  }
+  .bots-autogen-row {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

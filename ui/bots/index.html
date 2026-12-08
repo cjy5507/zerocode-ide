@@ -209,6 +209,9 @@
                 <button type="button" class="bots-btn bots-btn-primary" id="btn-first-bot" data-i18n="bots.firstBot">
                   + 첫 봇 만들기
                 </button>
+                <button type="button" class="bots-btn bots-btn-secondary" id="btn-onboard-autogen" data-i18n="bots.autogenOnboard">
+                  메인 모델로 자동 생성
+                </button>
                 <button type="button" class="bots-btn bots-btn-secondary" id="btn-view-shared-settings" data-i18n="bots.viewSharedSettings">
                   IDE 공유 설정 보기
                 </button>
@@ -325,6 +328,26 @@
         </div>
 
         <div class="bots-modal-body">
+          <div class="bots-field bots-autogen-box" id="autogen-panel" hidden>
+            <label for="form-autogen-idea" data-i18n="bots.autogenIdeaLabel">봇 아이디어</label>
+            <p class="bots-field-hint" id="autogen-hint" data-i18n="bots.autogenHint">
+              한 줄로 설명하면 지금 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다.
+            </p>
+            <div class="bots-autogen-row">
+              <input
+                type="text"
+                class="bots-input"
+                id="form-autogen-idea"
+                aria-describedby="autogen-hint"
+                placeholder="예: PR 보안과 성능 병목을 깐깐하게 점검하는 리뷰어"
+                data-i18n-placeholder="bots.autogenPlaceholder"
+              />
+              <button type="button" class="bots-btn bots-btn-secondary" id="btn-autogen-bot" data-i18n="bots.autogenButton">
+                자동 생성
+              </button>
+            </div>
+            <p id="autogen-status" role="status" aria-live="polite"></p>
+          </div>
           <div class="bots-modal-preview">
             <div id="modal-avatar-preview"></div>
             <div class="bots-picker-col">
@@ -443,6 +466,13 @@
             </div>
           </div>
 
+          <div class="bots-field" id="form-role-field" hidden>
+            <div class="bots-label-row">
+              <label class="bots-label" for="form-role-md" data-i18n="bots.formRoleLabel">소울 · 역할 (ROLE.md)</label>
+              <span class="bots-meter-text" id="form-role-bytes"></span>
+            </div>
+            <textarea id="form-role-md" class="bots-code-area" rows="5" aria-describedby="form-role-bytes"></textarea>
+          </div>
           <div class="bots-field-hint" id="modal-wire-hint"></div>
           <div class="bots-field-hint bots-error-text" id="modal-error" role="alert" hidden></div>
         </div>

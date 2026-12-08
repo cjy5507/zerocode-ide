@@ -37549,3 +37549,199 @@ mod bots_shared_context {
         assert!(collect_zo_oauth_entries(b"invalid json".as_slice()).is_empty());
     }
 }
+
+mod bots_autogen {
+    use std::collections::HashMap;
+
+    use crate::cmd::bots::{
+        AutoGenRoute, BotAccountOption, BotLineupModel, autogen_argv, build_bot_autogen_prompt,
+        parse_autogen_draft_json, resolve_autogen_main_route,
+    };
+    use zerocode_core::bots::model::validate_bot_id;
+    use zerocode_core::bots::{BotProvider, MAX_BOT_ID_LEN, MAX_ROLE_BYTES, RoleDocument};
+
+    const FENCED_DRAFT: &str = r##"```json
+{"id":"Bot Reviewer","name":"Reviewer","summary":"Reviews changes.","shape":"star","palette":"sky","role_md":"# Identity\nReview the author's changes."}
+```"##;
+
+    fn installed(agent: &str) -> Option<String> {
+        matches!(agent, "claude" | "codex").then(|| agent.to_string())
+    }
+
+    fn account(provider: BotProvider, id: &str, active: bool, signed_in: bool) -> BotAccountOption {
+        BotAccountOption {
+            provider,
+            id: id.to_string(),
+            short_id: id.to_string(),
+            label: id.to_string(),
+            signed_in,
+            active,
+            is_system: id.is_empty(),
+            auth_kind: None,
+        }
+    }
+
+    fn default_route() -> AutoGenRoute {
+        resolve_autogen_main_route(None, None, &[], &HashMap::new(), installed).unwrap()
+    }
+
+    #[test]
+    fn parses_fenced_bot_draft_and_suffixes_existing_ids() {
+        let existing = ["bot-reviewer".to_string(), "bot-reviewer-2".to_string()];
+        let draft = parse_autogen_draft_json(FENCED_DRAFT, &existing, &default_route()).unwrap();
+        assert_eq!(draft.id, "bot-reviewer-3");
+        assert_eq!(draft.role_md, "# Identity\nReview the author's changes.");
+        assert_eq!(
+            (draft.shape.as_str(), draft.palette.as_str()),
+            ("star", "sky")
+        );
+        assert_eq!(
+            (draft.generated_by_agent.as_str(), draft.generated_by_model),
+            ("claude", None)
+        );
+    }
+
+    #[test]
+    fn keeps_duplicate_suffix_inside_the_bot_id_limit() {
+        let long_id = "a".repeat(MAX_BOT_ID_LEN);
+        let raw = FENCED_DRAFT.replace("Bot Reviewer", &long_id);
+        let draft = parse_autogen_draft_json(&raw, &[long_id], &default_route()).unwrap();
+        assert_eq!(draft.id, format!("{}-2", "a".repeat(MAX_BOT_ID_LEN - 2)));
+        validate_bot_id(&draft.id).unwrap();
+    }
+
+    #[test]
+    fn uses_default_shape_and_palette_for_unknown_values() {
+        let raw = FENCED_DRAFT
+            .replace("\"star\"", "\"not-a-shape\"")
+            .replace("\"sky\"", "null");
+        let draft = parse_autogen_draft_json(&raw, &[], &default_route()).unwrap();
+        assert_eq!(
+            (draft.shape.as_str(), draft.palette.as_str()),
+            ("bloub", "emerald")
+        );
+    }
+
+    #[test]
+    fn caps_the_soul_at_a_utf8_boundary() {
+        let glyph = "界";
+        let max_characters = MAX_ROLE_BYTES / glyph.len();
+        let raw = serde_json::json!({
+            "id": "reviewer",
+            "name": "Reviewer",
+            "summary": "Reviews changes.",
+            "role_md": glyph.repeat(max_characters + 2),
+        });
+        let draft = parse_autogen_draft_json(&raw.to_string(), &[], &default_route()).unwrap();
+        assert_eq!(draft.role_md, glyph.repeat(max_characters));
+        RoleDocument::parse(&draft.role_md).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_blank_soul_with_a_fixed_error() {
+        let raw = FENCED_DRAFT.replace("# Identity\\nReview the author's changes.", "  ");
+        assert_eq!(
+            parse_autogen_draft_json(&raw, &[], &default_route()),
+            Err("invalid_draft".to_string())
+        );
+    }
+
+    #[test]
+    fn asks_for_a_general_teammate_in_the_window_language_when_the_idea_is_blank() {
+        let (system, user) = build_bot_autogen_prompt(" \t ", "ja", &["bot-reviewer".to_string()]);
+        assert!(system.contains("Safety Boundaries"));
+        assert!(user.contains("high-value general workspace teammate"));
+        assert!(user.contains("Japanese") && user.contains("bot-reviewer"));
+    }
+
+    #[test]
+    fn installed_default_agent_takes_priority_over_the_signed_in_preference() {
+        let accounts = [
+            account(BotProvider::Claude, "current-claude", true, false),
+            account(BotProvider::Claude, "paused-claude", false, true),
+            account(BotProvider::Codex, "current-codex", true, true),
+        ];
+        let lineup = HashMap::from([(
+            "claude".to_string(),
+            vec![BotLineupModel {
+                provider: "anthropic".to_string(),
+                id: "claude-sonnet-4".to_string(),
+                efforts: vec!["low".to_string(), "medium".to_string()],
+            }],
+        )]);
+        let route = resolve_autogen_main_route(
+            Some("claude"),
+            Some(BotProvider::Codex),
+            &accounts,
+            &lineup,
+            installed,
+        )
+        .unwrap();
+        assert_eq!(route.provider, BotProvider::Claude);
+        assert_eq!(route.account_id.as_deref(), Some("current-claude"));
+        assert_eq!(
+            (route.model.as_str(), route.effort.as_deref()),
+            ("claude-sonnet-4", Some("medium"))
+        );
+    }
+
+    #[test]
+    fn falls_back_to_a_signed_in_active_provider_not_an_inactive_sign_in() {
+        let accounts = [
+            account(BotProvider::Claude, "paused-claude", false, true),
+            account(BotProvider::Codex, "", true, true),
+        ];
+        let route = resolve_autogen_main_route(
+            Some("antigravity"),
+            Some(BotProvider::Claude),
+            &accounts,
+            &HashMap::new(),
+            installed,
+        )
+        .unwrap();
+        assert_eq!(
+            (route.provider, route.account_id),
+            (BotProvider::Codex, None)
+        );
+        assert_eq!((route.model.as_str(), route.effort), ("auto", None));
+    }
+
+    #[test]
+    fn uses_an_installed_provider_when_no_active_login_is_reported() {
+        let route =
+            resolve_autogen_main_route(Some("claude"), None, &[], &HashMap::new(), |agent| {
+                (agent == "codex").then(|| agent.to_string())
+            })
+            .unwrap();
+        assert_eq!(route.provider, BotProvider::Codex);
+        assert!(resolve_autogen_main_route(None, None, &[], &HashMap::new(), |_| None).is_none());
+    }
+
+    #[test]
+    fn draft_launch_disables_claude_tools_and_codex_shell_and_search() {
+        let claude = autogen_argv(&default_route(), "Rules");
+        assert!(claude.windows(2).any(|pair| pair == ["--tools", ""]));
+        assert!(claude.contains(&"--no-session-persistence".to_string()));
+
+        let codex =
+            resolve_autogen_main_route(Some("codex"), None, &[], &HashMap::new(), installed)
+                .unwrap();
+        let codex = autogen_argv(&codex, "Rules");
+        assert!(
+            codex
+                .windows(2)
+                .any(|pair| pair == ["--sandbox", "read-only"])
+        );
+        assert!(
+            codex
+                .windows(2)
+                .any(|pair| pair == ["-c", "features.shell_tool=false"])
+        );
+        assert!(
+            codex
+                .windows(2)
+                .any(|pair| pair == ["-c", "web_search=\"disabled\""])
+        );
+        assert_eq!(codex.last().map(String::as_str), Some("-"));
+    }
+}

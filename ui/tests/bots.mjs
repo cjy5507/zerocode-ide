@@ -97,6 +97,7 @@ async function main() {
     const state = {
       counts: {},
       createdPayloads: [],
+      autogenRequests: [],
       personHeadersSeen: [],
       relayCount: 0,
       docs: {
@@ -268,6 +269,25 @@ async function main() {
             };
             state.docs[args.bot_id] = payload;
             return payload;
+          }
+          case "bots_auto_generate_draft": {
+            state.autogenRequests.push(args);
+            if (state.failAutogen) throw new Error("CLI diagnostic must not appear in the window");
+            await new Promise((resolve) => { state.finishAutogen = resolve; });
+            return {
+              id: "bot-change-reviewer",
+              name: "Change Reviewer",
+              summary: "Looks for regressions before merge.",
+              shape: "star",
+              palette: "violet",
+              role_md: "# Change Reviewer\n\n## Working Style\nCheck the diff and explain each finding.",
+              provider: "claude",
+              account_id: "profile-c1",
+              model: "claude-opus-4",
+              effort: "medium",
+              generated_by_agent: "claude",
+              generated_by_model: "claude-opus-4",
+            };
           }
           case "bots_create": {
             if (args.draft.id === "dup-bot") {
@@ -1065,6 +1085,76 @@ async function main() {
   assert(await page.locator("#inspector-shared").isVisible(), "onboarding must link to the shared inspector");
   await page.click("#btn-first-bot");
   assert(await page.locator("#bot-modal").isVisible(), "the onboarding button must open the new bot form");
+  await page.keyboard.press("Escape");
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.click("#btn-onboard-autogen");
+  const idea = page.locator("#form-autogen-idea");
+  assert(await idea.evaluate((input) => document.activeElement === input), "quick generation must focus the bot idea");
+  const autogenFits = await page.locator(".bots-autogen-row").evaluate((row) => {
+    const [input, button] = row.children;
+    return row.scrollWidth === row.clientWidth && button.offsetTop > input.offsetTop;
+  });
+  assert(autogenFits, "the generation controls must stack without overflow at 390 px");
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  await page.fill("#form-bot-name", "Sample Bot");
+  assert(await page.inputValue("#form-bot-id") === "bot-sample-bot", "ASCII names should suggest a bot ID");
+  await page.fill("#form-bot-id", "my-bot");
+  await page.fill("#form-bot-name", "Another Name");
+  assert(await page.inputValue("#form-bot-id") === "my-bot", "name edits must not replace a manually entered ID");
+  await page.fill("#form-bot-summary", "A workspace teammate.");
+
+  await page.evaluate(() => { window.__TEST_STATE__.failAutogen = true; });
+  await idea.fill("  Review pull requests  ");
+  await idea.press("Enter");
+  const failedStatus = page.locator('#autogen-status[data-state="error"]');
+  await failedStatus.waitFor();
+  assert((await failedStatus.textContent()).includes("초안을 만들지 못했습니다"), "generation errors must show a safe, localized message");
+  assert(await idea.inputValue() === "  Review pull requests  ", "generation errors must not erase the idea");
+  assert(await page.evaluate(() => !window.__TEST_STATE__.counts.bots_create), "Enter in the idea field must not save the form");
+
+  await page.evaluate(() => { window.__TEST_STATE__.failAutogen = false; });
+  await page.click("#btn-autogen-bot");
+  await page.waitForFunction(() => Boolean(window.__TEST_STATE__.finishAutogen));
+  assert(await page.locator("#btn-autogen-bot").isDisabled(), "generation must disable the button while the model is running");
+  assert(await page.locator("#btn-submit-bot").isDisabled(), "save must wait for the draft");
+  const gen = await page.evaluate(() => ({
+    args: window.__TEST_STATE__.autogenRequests.at(-1),
+    press: window.__TEST_STATE__.personHeadersSeen.at(-1),
+  }));
+  assert(gen.press.cmd === "bots_auto_generate_draft" && gen.press.hand === "person", "generating must send the person header");
+  assert(gen.args.idea === "Review pull requests" && gen.args.locale === "ko" && gen.args.preferred_provider === "codex", "generating must send the trimmed idea, locale, and provider preference");
+  await page.evaluate(() => { window.__TEST_STATE__.finishAutogen(); });
+  const readyStatus = page.locator('#autogen-status[data-state="ready"]');
+  await readyStatus.waitFor();
+  assert((await readyStatus.textContent()).includes("Claude · claude-opus-4"), "the draft must name the model that generated it");
+  const fields = {
+    "bot-id": "bot-change-reviewer",
+    "bot-name": "Change Reviewer",
+    "bot-summary": "Looks for regressions before merge.",
+    shape: "star",
+    palette: "violet",
+    provider: "claude",
+    account: "profile-c1",
+    model: "claude-opus-4",
+    effort: "medium",
+    "role-md": "# Change Reviewer\n\n## Working Style\nCheck the diff and explain each finding.",
+  };
+  for (const [field, value] of Object.entries(fields)) {
+    assert(await page.inputValue(`#form-${field}`) === value, `draft must populate ${field}`);
+  }
+  assert(await page.locator("#form-role-bytes").textContent() === `${new TextEncoder().encode(fields["role-md"]).length} / 16,384 B`, "the editor must count the generated Soul bytes");
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-autogen-draft.png"), fullPage: false });
+  await page.click("#btn-submit-bot");
+  await page.locator("#bot-modal").waitFor({ state: "hidden" });
+  const draft = await page.evaluate(() => window.__TEST_STATE__.createdPayloads.at(-1));
+  assert(draft.id === fields["bot-id"] && draft.role_md === fields["role-md"], "saving must persist the generated Soul as ROLE.md");
+
+  await page.click("#inspector-tab-memory");
+  await page.click("#btn-edit-bot");
+  assert(await page.locator("#autogen-panel").isHidden() && await page.locator("#form-role-field").isHidden(), "editing a saved bot must not show generation or the new-bot Soul editor");
+  await page.keyboard.press("Escape");
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
   await browser.close();

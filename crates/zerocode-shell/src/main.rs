@@ -287,6 +287,7 @@ use browser_guest_runtime::*;
 use browser_nav_state::*;
 use browser_runtime::*;
 use cmd::approve_automation_flow;
+use cmd::bots_auto_generate_draft;
 use cmd::judgment_latest_request;
 use cmd::note_term_detached;
 use cmd::{
@@ -3373,6 +3374,7 @@ fn main() -> ExitCode {
             open_ide_accounts_settings,
             bots_bootstrap,
             bots_refresh_context,
+            bots_auto_generate_draft,
             bots_create,
             bots_update,
             bots_delete,
