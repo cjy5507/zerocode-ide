@@ -1893,10 +1893,11 @@ function termRunLinkRow(address) {
 
 /* Ask the zo in `address`, the terminal pane whose screen drew the link, to
  * open row `run`; the window checks the pane and its zo (`pane_open_run`).
- * Called in the click itself, so the call says the person's hand. */
+ * Called in the click itself, so the call names that click's hand — the one
+ * the window's second wall reads — as every person-only call names its flow's. */
 function openTermRunRow(address, run) {
   if (address?.kind !== "term") return;
-  invoke("pane_open_run", { term: address.term, run }).catch(() => {});
+  invoke("pane_open_run", { term: address.term, run }, { hand: handNow() }).catch(() => {});
 }
 
 /* Whether an OSC 8 address may stand as a link — and a `file://` one only while

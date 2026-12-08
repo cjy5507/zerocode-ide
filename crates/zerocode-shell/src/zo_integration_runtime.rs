@@ -750,6 +750,28 @@ pub(crate) fn open_run_session(state: &AppState, term: TermId) -> Option<String>
         .and_then(|record| record.session.clone())
 }
 
+/// The session a click on run list row `run` is sent to, or why it is sent
+/// nowhere (t-167212): the pane runs zo, it is no seated worker's or
+/// coordinator's pane (`ledger`), its zo says it takes the click (`session`),
+/// and `run` is a row's id.
+pub(crate) fn open_run_route(
+    agent: Option<&str>,
+    ledger: Option<&str>,
+    session: Option<String>,
+    run: &str,
+) -> Result<String, String> {
+    if agent != Some("zo") {
+        return Err("open-run-unavailable".into());
+    }
+    if let Some(refusal) = ledger {
+        return Err(refusal.to_string());
+    }
+    if !zerocode_core::run_link::is_run_id(run) {
+        return Err("open-run-not-a-row".into());
+    }
+    session.ok_or_else(|| "open-run-unavailable".into())
+}
+
 /// Whether a receipt's support says a click on a run list row reaches zo.
 fn open_run_supported(support: &Value) -> bool {
     let open_run = &support[zerocode_core::run_link::SUPPORT_KEY];
@@ -968,9 +990,12 @@ mod tests {
         value["support"]["open_run"] =
             json!({"supported":true,"method":"session.open_run","private":"CANARY"});
         let receipt = parse_receipt(value.clone()).unwrap();
+        // The eight public fields every support entry keeps, null where zo
+        // says nothing, as for `steer`; the private one is gone.
         assert_eq!(
             receipt.support["open_run"],
-            json!({"supported":true,"method":"session.open_run"})
+            json!({"supported":true,"transport":null,"method":"session.open_run","scope":null,
+                "selector":null,"continuation":null,"registry_ordering":null,"version":null})
         );
         assert!(open_run_supported(&receipt.support));
         value["support"]["open_run"] = json!({"supported":true,"method":"session.steer"});
@@ -983,6 +1008,45 @@ mod tests {
             !open_run_supported(&parse_receipt(value).unwrap().support),
             "said unsupported"
         );
+    }
+
+    /// A click goes only to a zo pane whose zo says it takes one, never to a
+    /// seated worker's or coordinator's pane, and only with a row's id
+    /// (t-167212). Everything else is sent nowhere.
+    #[test]
+    fn a_run_list_click_goes_only_to_the_zo_that_takes_it() {
+        let session = || Some("session-a".to_string());
+        assert_eq!(
+            open_run_route(Some("zo"), None, session(), "task_6757a1b2_2"),
+            Ok("session-a".into())
+        );
+        assert_eq!(
+            open_run_route(Some("zo"), None, session(), "agent-1796736272339"),
+            Ok("session-a".into())
+        );
+        for agent in [None, Some("claude"), Some("codex")] {
+            assert!(
+                open_run_route(agent, None, session(), "task_6757a1b2_2").is_err(),
+                "{agent:?}"
+            );
+        }
+        let seated = open_run_route(
+            Some("zo"),
+            Some("seated-worker-pane"),
+            session(),
+            "task_6757a1b2_2",
+        );
+        assert_eq!(seated, Err("seated-worker-pane".into()));
+        assert!(
+            open_run_route(Some("zo"), None, None, "task_6757a1b2_2").is_err(),
+            "a zo that says nothing"
+        );
+        for run in ["", "../task", "task 1", "task\u{1b}1", "zo-task://task_1"] {
+            assert!(
+                open_run_route(Some("zo"), None, session(), run).is_err(),
+                "{run:?}"
+            );
+        }
     }
 
     #[test]

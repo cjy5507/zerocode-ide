@@ -493,6 +493,22 @@ fn saving_switching_and_running_an_automation_answer_only_the_persons_hand() {
     ]);
 }
 
+/// The window's second wall: the click runs for the person's own hand
+/// and for no other.
+#[test]
+fn only_the_persons_hand_opens_a_run_list_row() {
+    use super::{PERSON_ONLY_COMMANDS, person_only_refusal};
+
+    assert!(PERSON_ONLY_COMMANDS.contains(&"pane_open_run"));
+    for hand in [Some("agent"), Some("none"), Some("program"), Some(""), None] {
+        assert!(
+            person_only_refusal("pane_open_run", hand).is_some(),
+            "ran for {hand:?}"
+        );
+    }
+    assert_eq!(person_only_refusal("pane_open_run", Some("person")), None);
+}
+
 /// Each of `commands` is refused by the window's invoke handler, by name, for
 /// an agent's press, a call from no event, a hand the page never says and the
 /// program road — and runs for the person's own hand.

@@ -88,7 +88,7 @@ pub(crate) async fn pane_open_run(
 ) -> Result<(), String> {
     crate::only_the_main_webview(&webview, "실행 목록의 줄은 메인 창에서만 엽니다")?;
     let agent = state.agent_terms().get(&term).copied();
-    let session = open_run_route(
+    let session = crate::zo_integration_runtime::open_run_route(
         agent,
         crate::cmd::wire::ledger_pane_refusal(term),
         crate::zo_integration_runtime::open_run_session(&state, term),
@@ -115,28 +115,6 @@ pub(crate) async fn pane_open_run(
     })
     .await
     .map_err(|error| error.to_string())?
-}
-
-/// The session a click on run list row `run` is sent to, or why it is sent
-/// nowhere (t-167212): the pane runs zo, it is no seated worker's or
-/// coordinator's pane (`ledger`), its zo says it takes the click (`session`),
-/// and `run` is a row's id.
-fn open_run_route(
-    agent: Option<&str>,
-    ledger: Option<&str>,
-    session: Option<String>,
-    run: &str,
-) -> Result<String, String> {
-    if agent != Some("zo") {
-        return Err("open-run-unavailable".into());
-    }
-    if let Some(refusal) = ledger {
-        return Err(refusal.to_string());
-    }
-    if !zerocode_core::run_link::is_run_id(run) {
-        return Err("open-run-not-a-row".into());
-    }
-    session.ok_or_else(|| "open-run-unavailable".into())
 }
 
 #[tauri::command(async)]
@@ -562,63 +540,4 @@ pub(crate) fn set_crash_watchdog(
             Ok(())
         },
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::open_run_route;
-    use crate::computer_use::self_surface::{PERSON_ONLY_COMMANDS, person_only_refusal};
-
-    /// A click goes only to a zo pane whose zo says it takes one, never to a
-    /// seated worker's or coordinator's pane, and only with a row's id
-    /// (t-167212). Everything else is sent nowhere.
-    #[test]
-    fn a_run_list_click_goes_only_to_the_zo_that_takes_it() {
-        let session = || Some("session-a".to_string());
-        assert_eq!(
-            open_run_route(Some("zo"), None, session(), "task_6757a1b2_2"),
-            Ok("session-a".into())
-        );
-        assert_eq!(
-            open_run_route(Some("zo"), None, session(), "agent-1796736272339"),
-            Ok("session-a".into())
-        );
-        for agent in [None, Some("claude"), Some("codex")] {
-            assert!(
-                open_run_route(agent, None, session(), "task_6757a1b2_2").is_err(),
-                "{agent:?}"
-            );
-        }
-        let seated = open_run_route(
-            Some("zo"),
-            Some("seated-worker-pane"),
-            session(),
-            "task_6757a1b2_2",
-        );
-        assert_eq!(seated, Err("seated-worker-pane".into()));
-        assert!(
-            open_run_route(Some("zo"), None, None, "task_6757a1b2_2").is_err(),
-            "a zo that says nothing"
-        );
-        for run in ["", "../task", "task 1", "task\u{1b}1", "zo-task://task_1"] {
-            assert!(
-                open_run_route(Some("zo"), None, session(), run).is_err(),
-                "{run:?}"
-            );
-        }
-    }
-
-    /// The window's second wall: the click runs for the person's own hand
-    /// and for no other.
-    #[test]
-    fn only_the_persons_hand_opens_a_run_list_row() {
-        assert!(PERSON_ONLY_COMMANDS.contains(&"pane_open_run"));
-        for hand in [Some("agent"), Some("none"), Some("program"), Some(""), None] {
-            assert!(
-                person_only_refusal("pane_open_run", hand).is_some(),
-                "ran for {hand:?}"
-            );
-        }
-        assert_eq!(person_only_refusal("pane_open_run", Some("person")), None);
-    }
 }
