@@ -6081,15 +6081,20 @@ async fn e2e_ctrl_t_after_resume_holds_the_resumed_sessions_record() {
     );
 }
 
-/// `/rewind turn` takes the last turn out of the Ctrl+T record too, at once
-/// and after ctrl+o draws the conversation again, and the turn before it
-/// stays whole, its thought too (t-167273). The record kept the turn the
-/// conversation no longer held, and a redraw keeps the record (t-167039):
-/// it stood there until the session changed.
+/// `/rewind turn` takes the last turn out of the conversation and leaves the
+/// Ctrl+T record as it was until the conversation is drawn again. The first
+/// redraw after it takes the record from the saved turns, as every redraw
+/// did before t-167039: the turn taken out is gone, and the turn before keeps
+/// its question and answer but not its thought, which no saved turn holds
+/// (t-167273). That redraw is the only one: a turn after it keeps its
+/// thought across the next ctrl+o. The record kept the turn the conversation
+/// no longer held, and a redraw keeps the record: it stood there until the
+/// session changed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_ctrl_t_lets_go_of_the_turn_rewind_took_out() {
     const ROWS: u16 = 40;
     const SECOND: &str = "PROMPT-OF-THE-TURN-REWOUND";
+    const THIRD: &str = "PROMPT-OF-THE-TURN-AFTER-THE-REDRAW";
     let layout = Layout::new();
     layout.set_preference("conversationView", serde_json::json!("full"));
     let service = ScriptedAnthropicService::thinking(&THINKING_SENTENCES, Duration::from_millis(50), THINKING_ANSWER)
@@ -6126,14 +6131,79 @@ async fn e2e_ctrl_t_lets_go_of_the_turn_rewind_took_out() {
     run.wait_until(toggled_at, TEST_TIMEOUT, |after| times_cleared(after) > 0);
     wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
     let redrawn = ctrl_t_record(&mut run, ROWS);
+    let third_at = run.output_len();
+    run.send(format!("{THIRD}\r").as_bytes()).expect("send a prompt after the redraw");
+    run.wait_until(third_at, Duration::from_secs(20), |after| find_bytes(after, strings::TURN_DONE_IN.as_bytes()).is_some());
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    let toggled_back_at = run.output_len();
+    run.send(b"\x0f").expect("turn the view back");
+    run.wait_until(toggled_back_at, TEST_TIMEOUT, |after| times_cleared(after) > 0);
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    let turned_back = ctrl_t_record(&mut run, ROWS);
     let _ = run.finish();
-    for (record, moment) in [(&rewound, "right after /rewind turn"), (&redrawn, "after ctrl+o")] {
-        assert!(
-            !record.contains(SECOND),
-            "{moment}: Ctrl+T holds nothing of the turn /rewind turn took out\nright after /rewind turn: {rewound}\nafter ctrl+o: {redrawn}"
-        );
-        assert_the_record_holds_the_turn(record, moment);
+    let records = format!("right after /rewind turn: {rewound}\nafter ctrl+o: {redrawn}\nafter a turn and ctrl+o again: {turned_back}");
+    let thought = THINKING_SENTENCES.concat();
+    assert!(rewound.contains(SECOND), "right after /rewind turn, Ctrl+T is as it was until a redraw\n{records}");
+    assert!(
+        !redrawn.contains(SECOND)
+            && redrawn.matches(THINKING_PROMPT).count() == 1
+            && redrawn.matches("Summary").count() == 1
+            && !redrawn.contains(thought.as_str()),
+        "the first redraw after /rewind turn takes Ctrl+T from the saved turns: the turn before, question and answer, and no thought\n{records}"
+    );
+    assert!(
+        !turned_back.contains(SECOND)
+            && turned_back.matches(thought.as_str()).count() == 1
+            && turned_back.find(THIRD).zip(turned_back.find(thought.as_str())).is_some_and(|(asked, thought_at)| asked < thought_at),
+        "a turn after that redraw keeps its thought across the next ctrl+o\n{records}"
+    );
+}
+
+/// A turn asked in a command's own words — `//rewind turn` sends the words
+/// `/rewind turn` — leaves Ctrl+T, question and answer, once `/rewind turn`
+/// has taken it out and ctrl+o has drawn the conversation again, and the
+/// turn before stays (t-167273). Ctrl+T kept the record as it was, and a
+/// redraw keeps the record (t-167039).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_turn_asked_in_a_commands_words_leaves_ctrl_t_once_rewound_and_drawn_again() {
+    const ROWS: u16 = 40;
+    const FIRST: &str = "PROMPT-OF-THE-TURN-THAT-STAYS";
+    const ANSWER: &str = "ANSWER-OF-EVERY-TURN";
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text(format!("{ANSWER}\n")).await.expect("start text script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    for prompt in [FIRST, "//rewind turn"] {
+        let sent_at = run.output_len();
+        run.send(format!("{prompt}\r").as_bytes()).expect("send a prompt");
+        run.wait_until(sent_at, TEST_TIMEOUT, |after| find_bytes(after, strings::TURN_DONE_IN.as_bytes()).is_some());
+        wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
     }
+    run.send(b"/rewind turn\r").expect("rewind the last turn");
+    run.wait_for_screen("Rewound 1 turn", usize::from(ROWS), TEST_TIMEOUT);
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    let toggled_at = run.output_len();
+    run.send(b"\x0f").expect("turn the view");
+    run.wait_until(toggled_at, TEST_TIMEOUT, |after| times_cleared(after) > 0);
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    let redrawn = ctrl_t_record(&mut run, ROWS);
+    let _ = run.finish();
+    assert!(
+        !redrawn.contains("rewind turn") && redrawn.matches(FIRST).count() == 1 && redrawn.matches(ANSWER).count() == 1,
+        "after /rewind turn and ctrl+o, Ctrl+T holds the turn before, question and answer once, and nothing of the turn asked in the command's words: {redrawn}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
