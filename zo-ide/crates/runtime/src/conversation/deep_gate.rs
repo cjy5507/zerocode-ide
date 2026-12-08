@@ -9326,5 +9326,87 @@ mod tests {
             );
             assert_eq!(run.reopened, run.transcript, "the session file holds what memory holds");
         }
+
+        /// What a background agent that finishes while the leg's first tool
+        /// runs tells the turn (t-167947).
+        const FINISHED: &str = "t167947 notice: agent `csv-scout` finished";
+
+        /// One auto turn whose leg goes `leg`'s way, after the earlier exchange
+        /// ([`runtime_for`]), on a main model that refuses a request holding a
+        /// tool's result without its call, and a verifier that refuses it too
+        /// when `refused`; a background agent finishes while the leg's first
+        /// tool runs. The leg leaves [`FINISHED`] to the main turn: none of the
+        /// leg's requests carries it, and it is told once — waiting in the
+        /// inbox the host takes what is left from after the turn, or folded
+        /// into the transcript, whose requests on the main model then carry it
+        /// once each (t-167947).
+        #[allow(clippy::await_holding_lock)] // the guards keep sibling tests off the quota and env state for the whole turn
+        async fn left_for_the_main_turn(leg: Leg, refused: bool) {
+            let _quota_serial = api::quota::rate_limit_test_guard();
+            api::quota::isolate_rate_limit_state_for_tests();
+            ConversationRuntime::<NoopApiClient, StaticToolExecutor>::set_quota_preflight_clean_for_this_thread();
+            let _store = crate::conversation::tests::HermeticTodoStore::pin();
+            let store = std::env::var_os("ZO_TODO_STORE").map(std::path::PathBuf::from).expect("a pinned store");
+            std::fs::write(&store, PLAN).expect("the plan");
+            let to_main = Arc::new(Mutex::new(Vec::new()));
+            let to_verifier = Arc::new(Mutex::new(Vec::new()));
+            let main = Scripted { sent: Arc::clone(&to_main), model: Model::Main, leg, pairs: true };
+            let verifier = Scripted { sent: Arc::clone(&to_verifier), model: Model::Verifier, leg, pairs: refused };
+            let mut runtime = runtime_for(leg, main, Some(verifier));
+            let inbox = runtime.agent_notification_inbox();
+            let finishes = Arc::clone(&inbox);
+            let mut first = true;
+            runtime.tool_executor = std::mem::take(&mut runtime.tool_executor).register("probe", move |_| {
+                if std::mem::take(&mut first) {
+                    finishes.lock().expect("the inbox").push(crate::conversation::AgentNotification {
+                        label: "csv-scout".to_string(),
+                        status: crate::message_stream::AgentResultStatus::Completed,
+                        text: FINISHED.to_string(),
+                        kind: crate::conversation::AgentNotificationKind::Completion,
+                        summary: None,
+                    });
+                }
+                Ok("probed".to_string())
+            });
+            let (render_tx, mut render_rx) = mpsc::channel(64);
+            let _drain = tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
+            runtime
+                .run_auto_turn_streaming("handle the empty input", Vec::new(), render_tx, Arc::new(DenyAsyncPrompter))
+                .await
+                .expect("the auto turn");
+            let _ = std::fs::remove_file(&store);
+            let count = |requests: &[ApiRequest]| -> Vec<usize> { requests.iter().map(|request| sent(request, FINISHED)).collect() };
+            let in_leg = count(&to_verifier.lock().expect("requests"));
+            let on_main = count(&to_main.lock().expect("requests"));
+            let kept = said(&runtime.session.messages, FINISHED);
+            let waiting = inbox.lock().expect("the inbox").iter().filter(|notification| notification.text == FINISHED).count();
+            eprintln!("t-167947 {leg:?} refused={refused}: the leg's requests {in_leg:?}, the main model's {on_main:?}, the transcript {kept}, the inbox {waiting}");
+            assert_eq!(
+                (in_leg.iter().sum::<usize>(), kept + waiting),
+                (0, 1),
+                "{leg:?}: the leg's requests carry the notice, and it is told (transcript, inbox) this many times"
+            );
+            assert!(on_main.iter().all(|n| *n <= 1), "{leg:?}: a request on the main model carries the notice twice");
+        }
+
+        /// The verifier answers the leg's request after its cleaned retry,
+        /// which gives no verdict, and none of the leg joins (t-167947).
+        #[tokio::test]
+        async fn a_notice_that_comes_in_a_verify_leg_answered_after_its_cleaned_retry_is_left_for_the_main_turn() {
+            Box::pin(left_for_the_main_turn(Leg::Cleaned, false)).await;
+        }
+
+        /// The verifier refuses the leg's request after its cleaned retry, and
+        /// none of the leg joins (t-167947).
+        #[tokio::test]
+        async fn a_notice_that_comes_in_a_verify_leg_refused_after_its_cleaned_retry_is_left_for_the_main_turn() {
+            Box::pin(left_for_the_main_turn(Leg::Cleaned, true)).await;
+        }
+
+        /// The leg gives its verdict and joins (t-167947).
+        #[tokio::test]
+        async fn a_notice_that_comes_in_a_verify_leg_that_joins_is_left_for_the_main_turn() {
+            Box::pin(left_for_the_main_turn(Leg::PlanJoins, false)).await;
+        }
     }
 }
