@@ -1792,7 +1792,7 @@ fn reply_kind(reply: &str, said: ChannelMessageKind) -> ChannelMessageKind {
     }
 }
 
-fn append_peer_reply(
+pub(crate) fn append_peer_reply(
     config_root: &Path,
     channel_id: &str,
     bot_id: &str,
@@ -2911,39 +2911,4 @@ pub(crate) fn bots_routine_delete(
         &state.bots().routines_scheduler_snapshot(),
     )?;
     Ok(updated)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn assert_full_peer_history(reply_to_seq: Option<u64>) {
-        let root = tempfile::tempdir().unwrap();
-        let reply = "é".repeat(2_600);
-        let message = append_peer_reply(
-            root.path(),
-            "ch-review",
-            "bot-peer",
-            ChannelMessageKind::PeerRelay,
-            reply.clone(),
-            reply_to_seq,
-        )
-        .unwrap();
-        let page = read_channel_page(root.path(), "ch-review", None, 10).unwrap();
-        assert_eq!(page.messages, [message]);
-        let saved = &page.messages[0];
-        assert_eq!(saved.text.chars().count(), 2_600, "history lost reply text");
-        assert_eq!(saved.text, reply);
-        assert_eq!(saved.reply_to_seq, reply_to_seq);
-    }
-
-    #[test]
-    fn bots_multi_hop_saves_full_peer_reply_in_history() {
-        assert_full_peer_history(Some(1));
-    }
-
-    #[test]
-    fn bots_peer_reply_saves_full_peer_reply_in_history() {
-        assert_full_peer_history(None);
-    }
 }

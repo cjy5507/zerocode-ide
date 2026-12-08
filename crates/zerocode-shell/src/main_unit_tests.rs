@@ -36799,11 +36799,12 @@ fn allowing_a_flow_again_moves_the_approval_only_to_the_document_that_was_seen()
 /// account it may run on, and the Claude home it launches into. Beside the
 /// window's other unit tests, inside main.rs's one test fence.
 mod bot_turns {
-    use crate::bots_store::{ensure_bot_docs, load_registry, save_registry};
-    use crate::cmd::bots::{bot_cwd, bot_launch_env, refuse_unselected_account};
+    use crate::bots_store::{ensure_bot_docs, load_registry, read_channel_page, save_registry};
+    use crate::cmd::bots::{append_peer_reply, bot_cwd, bot_launch_env, refuse_unselected_account};
     use std::path::{Path, PathBuf};
     use zerocode_core::bots::{
         BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec,
+        ChannelMessageKind,
     };
 
     fn bot(
@@ -36831,6 +36832,36 @@ mod bot_turns {
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_000,
         }
+    }
+
+    fn assert_full_peer_history(reply_to_seq: Option<u64>) {
+        let root = tempfile::tempdir().unwrap();
+        let reply = "é".repeat(2_600);
+        let message = append_peer_reply(
+            root.path(),
+            "ch-review",
+            "bot-peer",
+            ChannelMessageKind::PeerRelay,
+            reply.clone(),
+            reply_to_seq,
+        )
+        .unwrap();
+        let page = read_channel_page(root.path(), "ch-review", None, 10).unwrap();
+        assert_eq!(page.messages, [message]);
+        let saved = &page.messages[0];
+        assert_eq!(saved.text.chars().count(), 2_600, "history lost reply text");
+        assert_eq!(saved.text, reply);
+        assert_eq!(saved.reply_to_seq, reply_to_seq);
+    }
+
+    #[test]
+    fn bots_multi_hop_saves_full_peer_reply_in_history() {
+        assert_full_peer_history(Some(1));
+    }
+
+    #[test]
+    fn bots_peer_reply_saves_full_peer_reply_in_history() {
+        assert_full_peer_history(None);
     }
 
     #[test]
