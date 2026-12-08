@@ -37521,7 +37521,12 @@ mod bots_shared_context {
 
     #[test]
     fn providers_report_their_wire_capabilities() {
-        let providers = collect_providers();
+        let providers = collect_providers(
+            Some("claude"),
+            &[],
+            &std::collections::HashMap::new(),
+            |agent| Some(agent.to_string()),
+        );
         let [codex, claude, antigravity] = providers.as_slice() else {
             panic!("expected the three runnable providers")
         };
@@ -37534,6 +37539,11 @@ mod bots_shared_context {
         assert_eq!(antigravity.provider, BotProvider::Antigravity);
         assert!(antigravity.supports_effort && antigravity.requires_slot_serialization);
         assert!(providers.iter().all(|meta| meta.runnable));
+        assert!(
+            providers
+                .iter()
+                .all(|meta| meta.autogen_provider == Some(BotProvider::Claude))
+        );
     }
 
     #[test]
@@ -37583,6 +37593,18 @@ mod bots_autogen {
 
     fn default_route() -> AutoGenRoute {
         resolve_autogen_main_route(None, None, &[], &HashMap::new(), installed).unwrap()
+    }
+
+    #[test]
+    fn generated_draft_follows_the_ide_even_when_a_managed_account_generates_it() {
+        let accounts = [account(BotProvider::Claude, "current-claude", true, true)];
+        let route =
+            resolve_autogen_main_route(None, None, &accounts, &HashMap::new(), installed).unwrap();
+        assert_eq!(route.account_id.as_deref(), Some("current-claude"));
+        let draft = parse_autogen_draft_json(FENCED_DRAFT, &[], &route).unwrap();
+        assert_eq!(draft.account_id, None);
+        let payload = serde_json::to_value(&draft).unwrap();
+        assert_eq!(payload.get("account_id"), Some(&serde_json::Value::Null));
     }
 
     #[test]

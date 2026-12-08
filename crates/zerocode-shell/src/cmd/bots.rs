@@ -29,6 +29,7 @@ use crate::bots_store::{
     save_bot_docs, save_cursor, save_registry, save_routines,
 };
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
+use crate::explain_door::{budget_token, refused_token, why};
 use crate::launch_budget_door::{Budgeted, Launch, run_budgeted};
 use crate::scm_runtime::OnceFailure;
 use crate::settings_runtime::SettingsDocument;
@@ -80,6 +81,8 @@ pub(crate) struct BotProviderMeta {
     pub(crate) supports_multiplexing: bool,
     pub(crate) requires_slot_serialization: bool,
     pub(crate) runnable: bool,
+    /// Which provider drafts a bot when this provider is the form's preference.
+    pub(crate) autogen_provider: Option<BotProvider>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -164,7 +167,6 @@ pub(crate) struct BotAutoDraftPayload {
     pub(crate) palette: String,
     pub(crate) role_md: String,
     pub(crate) provider: BotProvider,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) account_id: Option<String>,
     pub(crate) model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -309,7 +311,12 @@ fn provider_supports_effort(provider: BotProvider) -> bool {
     !matches!(provider, BotProvider::Codex)
 }
 
-pub(crate) fn collect_providers() -> Vec<BotProviderMeta> {
+pub(crate) fn collect_providers(
+    default_agent: Option<&str>,
+    accounts: &[BotAccountOption],
+    lineup: &HashMap<String, Vec<BotLineupModel>>,
+    installed: impl Fn(&str) -> Option<String>,
+) -> Vec<BotProviderMeta> {
     [
         BotProvider::Codex,
         BotProvider::Claude,
@@ -323,6 +330,14 @@ pub(crate) fn collect_providers() -> Vec<BotProviderMeta> {
         supports_multiplexing: provider.supports_multiplexing(),
         requires_slot_serialization: provider.requires_slot_serialization(),
         runnable: true,
+        autogen_provider: resolve_autogen_main_route(
+            default_agent,
+            Some(provider),
+            accounts,
+            lineup,
+            &installed,
+        )
+        .map(|route| route.provider),
     })
     .collect()
 }
@@ -347,10 +362,10 @@ pub(crate) fn collect_zo_oauth_entries(reader: impl Read) -> Vec<BotSharedOAuthE
         .collect()
 }
 
-fn collect_oauth_connections() -> Vec<BotSharedOAuthEntry> {
+fn collect_oauth_connections(google_account_email: String) -> Vec<BotSharedOAuthEntry> {
     let path = google_login::credentials_path();
     let now = epoch_ms_now();
-    let standing = google_login::standing(path.as_deref(), None, now);
+    let standing = google_login::standing(path.as_deref(), Some(google_account_email), now);
     let mut connections = vec![BotSharedOAuthEntry {
         id: "google".to_string(),
         label: "Google".to_string(),
@@ -470,11 +485,25 @@ pub(crate) fn open_ide_accounts_settings(app: AppHandle) -> Result<(), String> {
 
 fn collect_shared_context(state: &AppState) -> BotsSharedContext {
     let settings = load_settings_resilient(state.settings()).document;
+    let accounts = collect_accounts(state.config_root(), state.local_data_root(), &settings);
+    let lineup = collect_lineup();
+    let agents = detected_agents(false);
+    let providers = collect_providers(
+        settings.default_agent.agent_id(),
+        &accounts,
+        &lineup,
+        |agent| {
+            agents
+                .iter()
+                .find(|row| row.id == agent && row.installed)
+                .and_then(|row| row.found_as.clone())
+        },
+    );
     BotsSharedContext {
-        accounts: collect_accounts(state.config_root(), state.local_data_root(), &settings),
-        providers: collect_providers(),
-        oauth_connections: collect_oauth_connections(),
-        lineup: collect_lineup(),
+        accounts,
+        providers,
+        oauth_connections: collect_oauth_connections(settings.google_account_email),
+        lineup,
     }
 }
 
@@ -528,6 +557,7 @@ pub(crate) struct AutoGenRoute {
     road: OneShotRoad,
     program: String,
     pub(crate) account_id: Option<String>,
+    signed_in: bool,
     pub(crate) model: String,
     pub(crate) effort: Option<String>,
 }
@@ -594,6 +624,7 @@ pub(crate) fn resolve_autogen_main_route(
         account_id: account
             .filter(|a| !a.is_system && !a.id.is_empty())
             .map(|a| a.id.clone()),
+        signed_in: account.is_some_and(|a| a.signed_in),
         model,
         effort,
     })
@@ -601,6 +632,7 @@ pub(crate) fn resolve_autogen_main_route(
 
 const AUTOGEN_SHAPES: [&str; 6] = ["bloub", "cloud", "sprout", "pebble", "star", "catbot"];
 const AUTOGEN_PALETTES: [&str; 6] = ["emerald", "sky", "amber", "rose", "violet", "slate"];
+const AUTOGEN_WALL_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub(crate) fn build_bot_autogen_prompt(
     idea: &str,
@@ -711,7 +743,7 @@ pub(crate) fn parse_autogen_draft_json(
         palette: appearance(&fields.palette, &AUTOGEN_PALETTES),
         role_md: role_md.to_string(),
         provider: route.provider,
-        account_id: route.account_id.clone(),
+        account_id: None,
         model: route.model.clone(),
         effort: route.effort.clone(),
         generated_by_agent: route.agent.to_string(),
@@ -753,6 +785,9 @@ fn run_autogen(
     route: &AutoGenRoute,
     prompt: &OneShotPrompt,
 ) -> Result<String, String> {
+    if !route.signed_in {
+        return Err("login_unavailable".to_string());
+    }
     let (runs_as, env) = match route.road {
         OneShotRoad::ClaudePrint => {
             let env = crate::scm_runtime::claude_reading_env(config_root)
@@ -785,15 +820,15 @@ fn run_autogen(
         &argv,
         &env,
         &stdin,
-        Duration::from_secs(45),
+        AUTOGEN_WALL_TIMEOUT,
     ) {
-        Budgeted::Refused(_) => return Err("launch_refused".to_string()),
-        Budgeted::Ran(Err(OnceFailure::Spawn(_))) => return Err("generation_failed".to_string()),
-        Budgeted::Ran(Err(OnceFailure::TimedOut)) => return Err("timed_out".to_string()),
+        Budgeted::Refused(refusal) => return Err(budget_token(&refusal).to_string()),
+        Budgeted::Ran(Err(OnceFailure::Spawn(_))) => return Err(why::CLI_REFUSED.to_string()),
+        Budgeted::Ran(Err(OnceFailure::TimedOut)) => return Err(why::TIMED_OUT.to_string()),
         Budgeted::Ran(Ok(once)) => once,
     };
     explain::read_one_shot(route.road, &once.stdout, &once.stderr_tail, once.success)
-        .map_err(|_| "generation_failed".to_string())
+        .map_err(|words| refused_token(route.agent, &words, &once).to_string())
 }
 
 #[tauri::command(async, rename_all = "snake_case")]

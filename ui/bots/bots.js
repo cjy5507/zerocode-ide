@@ -9,10 +9,10 @@
   const { SHAPES, PALETTES, renderAvatar } = window.BOT_CHARACTERS;
   const MAX_BOT_ID_LEN = 48;
   const MAX_ROLE_BYTES = 16_384;
+  const CODEX_SYSTEM_HOME = "~/.codex";
 
-  /* Read the person's theme and language (`settings_snapshot`) on open and on `settings:changed`.
-   * If hidden, wait until the window becomes visible. `system` follows the OS, as in the main
-   * window (`applyTheme`, `localeCatalogCode`). */
+  /* Read the person's theme and language on open and on `settings:changed`, even while hidden.
+   * `system` follows the OS, as in the main window (`applyTheme`, `localeCatalogCode`). */
   const asksForLight = window.matchMedia("(prefers-color-scheme: light)");
   let themeChoice = "system";
   function applyTheme() {
@@ -74,13 +74,12 @@
   const narrowLayout = window.matchMedia("(max-width: 1020px)");
   let desktopInspectorOpen = true;
   let narrowInspectorOpen = false;
-  let modalAccount = { custom: false, value: "" };
+  let modalAccountId = "";
   let modalRevision = 0;
   let autogenResult = null;
   let sharedContextLoading = false;
   let sharedContextQueued = false;
   let sharedContextDirtyWhileHidden = false;
-  let personSettingsDirtyWhileHidden = false;
 
   function getInvoker() {
     if (window.__BOTS_BRIDGE__?.invoke) return window.__BOTS_BRIDGE__.invoke;
@@ -165,6 +164,7 @@
     modalError: document.getElementById("modal-error"),
     form: document.getElementById("bot-form"),
     autogenPanel: document.getElementById("autogen-panel"),
+    autogenHint: document.getElementById("autogen-hint"),
     formAutogenIdea: document.getElementById("form-autogen-idea"),
     btnAutogenBot: document.getElementById("btn-autogen-bot"),
     autogenStatus: document.getElementById("autogen-status"),
@@ -202,7 +202,7 @@
   }
 
   function updateDocByteLabels() {
-    dom.roleBytes.textContent = `${utf8Len(dom.roleDoc.value).toLocaleString()} / 16,384 B`;
+    dom.roleBytes.textContent = `${utf8Len(dom.roleDoc.value).toLocaleString()} / ${MAX_ROLE_BYTES.toLocaleString()} B`;
     dom.memoryBytes.textContent = `${utf8Len(dom.memoryDoc.value).toLocaleString()} / 8,192 B`;
   }
 
@@ -400,8 +400,8 @@
   function accountLabel(account) {
     if (account.is_system) {
       return account.label && account.label !== "system"
-        ? t("bots.systemAccountFmt", "시스템 기본값: {{account}}", { account: account.label })
-        : t("bots.systemDefaultAccount", "시스템 / 기본값");
+        ? t("bots.systemAccountFmt", "{{home}}: {{account}}", { home: CODEX_SYSTEM_HOME, account: account.label })
+        : CODEX_SYSTEM_HOME;
     }
     return account.short_id && account.short_id !== account.label
       ? `${account.label} (${account.short_id})`
@@ -493,7 +493,11 @@
     if (!dom.modal.hidden) {
       const provider = dom.formProvider.value;
       populateModalProviders(provider);
-      refreshModalCascade(provider === dom.formProvider.value ? undefined : { model: "", effort: "" });
+      if (provider === dom.formProvider.value) refreshModalCascade();
+      else {
+        modalAccountId = "";
+        refreshModalCascade({ model: "", effort: "" });
+      }
     }
   }
 
@@ -682,7 +686,7 @@
     dom.activeAccount.hidden = false;
     dom.activeAccount.textContent = acc
       ? accountLabel(acc)
-      : bot.binding.account_id || t("bots.systemDefaultAccount", "시스템 / 기본값");
+      : bot.binding.account_id || t("bots.followIdeAccount", "IDE 선택을 따름");
     dom.activeSummary.textContent = `${bot.binding.model}${
       bot.binding.effort ? ` · ${bot.binding.effort}` : ""
     } — ${bot.summary}`;
@@ -911,8 +915,11 @@
   }
 
   function renderModalAccountStatus() {
-    const option = state.accounts.find((account) => account.provider === dom.formProvider.value
-      && (account.is_system ? "" : account.id) === dom.formAccount.value);
+    const accounts = state.accounts.filter((account) => account.provider === dom.formProvider.value);
+    const followsIde = dom.formAccount.value === "";
+    const option = followsIde
+      ? activeIdeAccount(accounts)
+      : accounts.find((account) => !account.is_system && account.id === dom.formAccount.value);
     const tone = accountState(option);
     dom.modalAccountStatus.classList.toggle("is-ok", tone === "ready");
     dom.modalAccountStatus.classList.toggle("is-warn", tone === "warn");
@@ -921,9 +928,11 @@
       ? t("bots.accountLoginMissing", "로그인이 확인되지 않았습니다. IDE 계정 설정을 확인하세요.")
       : !option.signed_in
         ? t("bots.accountLoginExpired", "로그인이 만료되었거나 로그아웃되었습니다. IDE에서 다시 로그인하세요.")
-        : option.active
-          ? t("bots.accountMatchesIde", "IDE에서 현재 사용하는 로그인입니다.")
-          : t("bots.accountNotSelected", "IDE에서 사용 중인 계정이 아닙니다. 봇은 IDE 계정을 바꾸지 않습니다.");
+        : followsIde
+          ? t("bots.accountFollowsIdeFmt", "IDE에서 선택한 계정을 따릅니다 (지금: {{account}}).", { account: accountLabel(option) })
+          : option.active
+            ? t("bots.accountPinnedActive", "이 계정에 고정됩니다. IDE 계정이 바뀌면 이 봇은 멈춥니다.")
+            : t("bots.accountNotSelected", "IDE에서 사용 중인 계정이 아닙니다. 봇은 IDE 계정을 바꾸지 않습니다.");
   }
 
   function refreshModalCascade({ model = dom.formModel.value, effort = dom.formEffort.value } = {}) {
@@ -941,19 +950,21 @@
             : "";
 
     const matchingAccounts = state.accounts.filter((a) => a.provider === provider);
-    const accountOptions = matchingAccounts.map((account) =>
-      new Option(accountOptionLabel(account), account.is_system ? "" : account.id),
-    );
-    if (!matchingAccounts.some((account) => account.is_system)) {
-      accountOptions.unshift(new Option(t("bots.systemDefaultAccount", "시스템 / 기본값"), ""));
+    const active = activeIdeAccount(matchingAccounts);
+    const followLabel = active
+      ? t("bots.followIdeAccountFmt", "IDE 선택을 따름 · 지금 {{account}}", { account: accountLabel(active) })
+      : t("bots.followIdeAccount", "IDE 선택을 따름");
+    const accountOptions = [new Option(followLabel, "")];
+    for (const account of matchingAccounts) {
+      if (account.id !== "" && !account.is_system) accountOptions.push(new Option(accountOptionLabel(account), account.id));
+    }
+    if (modalAccountId && !accountOptions.some((opt) => opt.value === modalAccountId)) {
+      accountOptions.push(new Option(t("bots.accountMissingFmt", "목록에 없는 계정 ({{id}})", { id: modalAccountId }), modalAccountId));
     }
     dom.formAccount.replaceChildren(...accountOptions);
-    const active = activeIdeAccount(matchingAccounts);
-    const followIde = active && !active.is_system ? active.id : "";
-    dom.formAccount.value = modalAccount.custom && accountOptions.some((opt) => opt.value === modalAccount.value)
-      ? modalAccount.value
-      : followIde;
+    dom.formAccount.value = modalAccountId;
     renderModalAccountStatus();
+    renderAutogenHint();
 
     const modelOptions = modelsForProvider(provider).map(({ id }) => new Option(id, id));
     const binding = state.registry.bots.find((bot) => bot.id === state.editingBotId)?.binding;
@@ -973,12 +984,27 @@
     );
   }
 
-  function autogenErrorWords(error) {
+  function renderAutogenHint() {
+    const provider = providerMeta(dom.formProvider.value)?.autogen_provider;
+    const active = activeIdeAccount(state.accounts.filter((account) => account.provider === provider));
+    const account = active?.signed_in ? accountLabel(active) : "";
+    dom.autogenHint.textContent = active?.auth_kind === "api-key" && account
+      ? t("bots.autogenApiKeyHint", "한 줄로 설명하면 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다. IDE에서 설정한 API 키의 사용량을 씁니다.")
+      : account
+        ? t("bots.autogenQuotaHintFmt", "한 줄로 설명하면 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다. IDE에서 고른 {{account}}의 구독 사용량을 씁니다.", { account })
+        : t("bots.autogenQuotaHint", "한 줄로 설명하면 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다. 활성 구독 계정으로 실행하면 해당 계정의 사용량을 씁니다.");
+  }
+
+  function autogenErrorMessage(error) {
     switch (error) {
       case "no_supported_cli": return t("bots.autogenNoCli", "자동 생성에는 Claude 또는 Codex CLI가 필요합니다.");
       case "login_unavailable": return t("bots.autogenLogin", "현재 계정으로 실행할 수 없습니다. IDE에서 로그인을 확인하세요.");
       case "timed_out": return t("bots.autogenTimeout", "모델의 응답 시간이 초과되었습니다. 다시 시도하세요.");
-      case "launch_refused": return t("bots.autogenBusy", "지금은 모델을 실행할 수 없습니다. 잠시 후 다시 시도하세요.");
+      case "quota_wall": return t("bots.autogenQuotaWall", "구독 사용 한도에 도달했습니다. 한도가 갱신되면 다시 시도하세요.");
+      case "login_wall": return t("bots.autogenLoginWall", "초안을 만들려면 로그인이 필요합니다. IDE에서 다시 로그인하세요.");
+      case "in_flight": return t("bots.autogenInFlight", "이 아이디어의 초안을 이미 만들고 있습니다. 완료될 때까지 기다리세요.");
+      case "budget": return t("bots.autogenBudget", "지금은 모델 실행을 더 시작할 수 없습니다. 잠시 후 다시 시도하세요.");
+      case "cli_refused": return t("bots.autogenCliRefused", "CLI가 초안 생성에 실패했습니다. IDE에서 모델을 확인하고 다시 시도하세요.");
       case "invalid_draft": return t("bots.autogenInvalid", "모델이 올바른 초안을 반환하지 않았습니다. 다시 시도하세요.");
       default: return t("bots.autogenFailed", "초안을 만들지 못했습니다. IDE의 모델과 계정을 확인하세요.");
     }
@@ -992,7 +1018,7 @@
     dom.autogenStatus.dataset.state = autogenResult?.kind ?? "";
     dom.autogenStatus.textContent = working || (autogenResult?.kind === "ready"
       ? t("bots.autogenReady", "{{source}}에서 초안을 만들었습니다. 저장하기 전에 내용을 검토하세요.", { source: autogenResult.source })
-      : autogenResult?.kind === "error" ? autogenErrorWords(autogenResult.error) : "");
+      : autogenResult?.kind === "error" ? autogenErrorMessage(autogenResult.error) : "");
   }
 
   async function autoGenerateDraft(ev) {
@@ -1018,7 +1044,7 @@
       dom.formRoleMd.value = draft.role_md;
       updateFormRoleBytes();
       populateModalProviders(draft.provider);
-      modalAccount = { custom: true, value: draft.account_id ?? "" };
+      modalAccountId = "";
       refreshModalCascade({ model: draft.model, effort: draft.effort ?? "" });
       updateModalAvatar();
       const source = [providerLabel(draft.generated_by_agent), draft.generated_by_model].filter(Boolean).join(" · ");
@@ -1111,7 +1137,10 @@
       dom.formId.value = "";
       return;
     }
-    const used = new Set(state.registry.bots.map((bot) => bot.id));
+    const used = new Set([
+      ...state.registry.bots.map((bot) => bot.id),
+      ...(state.routines || []).map((routine) => routine.spec?.bot_id ?? routine.bot_id),
+    ]);
     let id = slug && `bot-${slug}`;
     if (!id || used.has(id)) {
       let n = 1;
@@ -1127,7 +1156,7 @@
     state.isAutoGenerating = false;
     state.idManuallyEdited = false;
     autogenResult = null;
-    modalAccount = { custom: Boolean(bot), value: bot?.binding.account_id ?? "" };
+    modalAccountId = bot?.binding.account_id ?? "";
     setModalError("");
     populateModalProviders(bot?.binding.provider);
     dom.modalTitle.textContent = bot ? t("bots.editBotTitle", "봇 설정 수정") : t("bots.createBotTitle", "새 봇 만들기");
@@ -1261,10 +1290,6 @@
       if (sharedContextDirtyWhileHidden) {
         sharedContextDirtyWhileHidden = false;
         void refreshSharedContext();
-      }
-      if (personSettingsDirtyWhileHidden) {
-        personSettingsDirtyWhileHidden = false;
-        refreshPersonSettings();
       }
       if (state.dirtyWhileHidden) {
         state.dirtyWhileHidden = false;
@@ -1417,11 +1442,11 @@
       if (!ev.repeat) void autoGenerateDraft(ev);
     });
     dom.formProvider.addEventListener("change", () => {
-      modalAccount = { custom: false, value: "" };
+      modalAccountId = "";
       refreshModalCascade({ model: "", effort: "" });
     });
     dom.formAccount.addEventListener("change", () => {
-      modalAccount = { custom: true, value: dom.formAccount.value };
+      modalAccountId = dom.formAccount.value;
       renderModalAccountStatus();
     });
     dom.formModel.addEventListener("change", () => refreshEffortOptions());
@@ -1624,20 +1649,10 @@
     vlist.refreshNow();
   }
 
-  function deferSharedContextWhileHidden(settingsChanged = false) {
+  function deferSharedContextWhileHidden() {
     if (!document.hidden) return false;
     sharedContextDirtyWhileHidden = true;
-    personSettingsDirtyWhileHidden ||= settingsChanged;
     return true;
-  }
-
-  function refreshPersonSettings() {
-    if (deferSharedContextWhileHidden(true)) return;
-    void followPersonSettings()
-      .then((changed) => {
-        if (changed) repaintWords();
-      })
-      .catch(() => {});
   }
 
   function affectsSharedContext(keys) {
@@ -1655,8 +1670,10 @@
       await listener("bots:accounts-changed", () => void refreshSharedContext());
       await listener("summon-lineup:read", () => void refreshSharedContext());
       await listener("settings:changed", (ev) => {
+        void followPersonSettings().then((changed) => {
+          if (changed) repaintWords();
+        }).catch(() => {});
         if (affectsSharedContext(ev?.payload?.keys)) void refreshSharedContext();
-        refreshPersonSettings();
       });
     }
 

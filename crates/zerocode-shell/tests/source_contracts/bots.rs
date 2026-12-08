@@ -1,5 +1,7 @@
 //! Source-level architecture and security contracts for ZeroCode Bots.
 
+use zerocode_core::bots::{MAX_BOT_ID_LEN, MAX_ROLE_BYTES};
+
 use super::quiet_children::code_only;
 use super::support::{block_after, catalog_block, strip_comments, strip_rust_comments};
 
@@ -121,6 +123,88 @@ fn bots_turns_run_on_the_blocking_pool_not_the_async_runtime() {
         .split_once("tauri::async_runtime::spawn_blocking(")
         .unwrap();
     assert!(before_spawn.contains("if turn_hand_of(hand) != TurnHand::Person"));
+}
+
+#[test]
+fn bots_draft_shapes_palettes_and_limits_match_the_ui() {
+    let code = shipped_bots_cmd();
+    let characters = strip_comments(BOT_CHARACTERS);
+    let js = strip_comments(BOTS_JS);
+    let character_id = regex::Regex::new(r#"\bid\s*:\s*"([^"]+)""#).unwrap();
+    for (backend, frontend) in [
+        ("AUTOGEN_SHAPES", "SHAPES"),
+        ("AUTOGEN_PALETTES", "PALETTES"),
+    ] {
+        let (_, declaration) = code.split_once(&format!("const {backend}:")).unwrap();
+        let (_, array) = declaration.split_once("= [").unwrap();
+        let (array, _) = array.split_once("];").unwrap();
+        let rust_ids: Vec<_> = array.split('"').skip(1).step_by(2).collect();
+        let (_, array) = characters
+            .split_once(&format!("const {frontend} = ["))
+            .unwrap();
+        let (array, _) = array.split_once("];").unwrap();
+        let js_ids: Vec<_> = character_id
+            .captures_iter(array)
+            .map(|id| id.extract::<1>().1[0])
+            .collect();
+        assert!(!js_ids.is_empty(), "no IDs found in {frontend}");
+        assert_eq!(rust_ids, js_ids, "{backend} must match {frontend}");
+    }
+
+    for (name, core_limit) in [
+        ("MAX_BOT_ID_LEN", MAX_BOT_ID_LEN),
+        ("MAX_ROLE_BYTES", MAX_ROLE_BYTES),
+    ] {
+        let (_, declaration) = js.split_once(&format!("const {name} =")).unwrap();
+        let (literal, _) = declaration.split_once(';').unwrap();
+        let js_limit: usize = literal.trim().replace('_', "").parse().unwrap();
+        assert_eq!(
+            js_limit, core_limit,
+            "ui/bots/bots.js {name} must match core"
+        );
+    }
+    let (input, _) = BOTS_HTML
+        .split_once("id=\"form-bot-id\"")
+        .unwrap()
+        .1
+        .split_once('>')
+        .unwrap();
+    let limit: usize = input
+        .split_once("maxlength=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0
+        .parse()
+        .unwrap();
+    assert_eq!(
+        limit, MAX_BOT_ID_LEN,
+        "#form-bot-id maxlength must match core"
+    );
+}
+
+#[test]
+fn bots_draft_uses_the_named_wall_timeout() {
+    let code = shipped_bots_cmd();
+    let command = block_after(&code, "pub(crate) async fn bots_auto_generate_draft(");
+    assert!(command.contains("run_autogen(") && !command.contains("Duration::"));
+    let run = block_after(&code, "fn run_autogen(");
+    let (_, budgeted) = run.split_once("match run_budgeted(").unwrap();
+    let (arguments, _) = budgeted.split_once(") {").unwrap();
+    assert_eq!(
+        arguments
+            .trim_end()
+            .trim_end_matches(',')
+            .lines()
+            .last()
+            .map(str::trim),
+        Some("AUTOGEN_WALL_TIMEOUT")
+    );
+    assert!(
+        !run.contains("Duration::"),
+        "use AUTOGEN_WALL_TIMEOUT, not an inline duration"
+    );
 }
 
 /// A bot never chooses the person's account: it neither writes Antigravity's
@@ -391,11 +475,7 @@ fn bots_css_collapses_hidden_inspector_and_uses_defined_tokens() {
 fn bots_window_refreshes_shared_ide_context_live() {
     let js = strip_comments(BOTS_JS);
     let boot = block_after(&js, "async function boot() {");
-    for event in [
-        "bots:accounts-changed",
-        "summon-lineup:read",
-        "settings:changed",
-    ] {
+    for event in ["bots:accounts-changed", "summon-lineup:read"] {
         let (_, listener) = boot
             .split_once(&format!("listener(\"{event}\""))
             .expect("context refresh listener");
@@ -407,6 +487,12 @@ fn bots_window_refreshes_shared_ide_context_live() {
             "{event} must refresh the Bots context"
         );
     }
+    let settings = block_after(boot, "listener(\"settings:changed\"");
+    assert!(settings.contains("refreshSharedContext()"));
+    assert!(
+        settings.contains("followPersonSettings()")
+            && settings.contains("if (changed) repaintWords()")
+    );
     let refresh = block_after(&js, "async function refreshSharedContext() {");
     assert!(refresh.contains("invokeCmd(\"bots_refresh_context\")"));
     assert!(
