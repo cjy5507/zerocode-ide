@@ -64,8 +64,10 @@
     relayDeltaVersions: new Map(),
     relayActions: new Map(),
     queuedMessages: [],
+    queueLoadWarning: null,
     queueActions: new Set(),
-    sendingChannelIds: new Set(),
+    sendingTurns: new Map(),
+    composerMoodOwners: new Map(),
     failedDrafts: new Map(),
     isPickingFolder: false,
     isAutoGenerating: false,
@@ -153,6 +155,7 @@
     btnContinueRelay: document.getElementById("btn-continue-relay"),
     btnStopRelay: document.getElementById("btn-stop-relay"),
     queueTray: document.getElementById("queue-tray"),
+    queueLoadWarning: document.getElementById("queue-load-warning"),
     queueCount: document.getElementById("queue-count"),
     queueStatuses: document.getElementById("queue-statuses"),
     queueList: document.getElementById("queue-items"),
@@ -171,6 +174,7 @@
     composerInput: document.getElementById("composer-input"),
     btnSend: document.getElementById("btn-send"),
     btnEnqueue: document.getElementById("btn-enqueue"),
+    enqueueUsage: document.getElementById("enqueue-usage"),
     reanchorCheck: document.getElementById("chk-force-reanchor"),
     compileInfo: document.getElementById("last-compile-info"),
     roleDoc: document.getElementById("doc-role-md"),
@@ -248,7 +252,11 @@
   }
 
   function isBotBusy(bot) {
-    return bot && ["thinking", "working"].includes(botMood(bot));
+    return bot && isBusyMood(botMood(bot));
+  }
+
+  function isBusyMood(mood) {
+    return mood === "thinking" || mood === "working";
   }
 
   function renderTranscriptEmpty() {
@@ -1068,17 +1076,18 @@
     dom.btnPeerRelay.disabled = isChannelLocked(state.activeChannelId);
     dom.btnSend.textContent = busy ? t("bots.sendingLabel", "전송 중...") : t("bots.sendBtn", "전송");
     dom.btnEnqueue.hidden = !canQueue;
+    dom.enqueueUsage.hidden = !canQueue;
     dom.btnEnqueue.disabled = !text || queueAction;
     dom.btnEnqueue.textContent = t("bots.queueEnqueue", "대기 줄에 올리기");
     renderRelayCard();
   }
 
   function canQueueFor(bot) {
-    return Boolean(bot && (state.sendingChannelIds.has(state.activeChannelId) || isBotBusy(activeBot()) || isBotBusy(bot)));
+    return Boolean(bot && (state.sendingTurns.has(state.activeChannelId) || isBotBusy(activeBot()) || isBotBusy(bot)));
   }
 
   function isChannelLocked(channelId) {
-    return state.sendingChannelIds.has(channelId) || state.relayActions.has(channelId);
+    return state.sendingTurns.has(channelId) || state.relayActions.has(channelId);
   }
 
   function peerNames(ids) {
@@ -1094,16 +1103,17 @@
     return state.relayDeltaVersions.get(channelId) ?? 0;
   }
 
-  function setDiscardedRelay(channelId, ids) {
-    if (ids?.length) state.discardedRelays.set(channelId, ids);
+  function setDiscardedRelay(channelId, ids, reason) {
+    if (ids?.length) state.discardedRelays.set(channelId, { ids, reason });
   }
 
   function renderRelayCard() {
     const channelId = state.activeChannelId;
     const discarded = state.discardedRelays.get(channelId);
-    dom.relayDiscardedNote.hidden = !discarded?.length;
-    const note = discarded?.length
-      ? t("bots.relayDiscarded", "새 메시지로 이전 대기({{peers}})를 비웠습니다", { peers: peerNames(discarded) }) : "";
+    dom.relayDiscardedNote.hidden = !discarded;
+    const note = !discarded ? "" : discarded.reason === "deadline_expired"
+      ? t("bots.relayDeadlineDiscarded", "릴레이 시간이 지나 다음 봇에 보내지 않았습니다: {{peers}}.", { peers: peerNames(discarded.ids) })
+      : t("bots.relayDiscarded", "새 메시지로 이전 대기({{peers}})를 비웠습니다", { peers: peerNames(discarded.ids) });
     if (dom.relayDiscardedNote.textContent !== note) dom.relayDiscardedNote.textContent = note;
     const pending = state.pendingRelays.get(channelId);
     dom.relayCard.hidden = !pending;
@@ -1143,7 +1153,10 @@
       const out = continuing
         ? await invokePerson("bots_continue_relay", { channel_id }, ev)
         : await invokePerson("bots_stop_relay", { channel_id }, ev);
-      if (relayDeltaVersion(channel_id) === deltaVersion) setPendingRelay(channel_id, out?.pending_relay);
+      if (relayDeltaVersion(channel_id) === deltaVersion) {
+        setPendingRelay(channel_id, out?.pending_relay);
+        setDiscardedRelay(channel_id, out?.discarded_relay_peers, "deadline_expired");
+      }
       if (state.activeChannelId === channel_id) {
         for (const msg of out?.peer_replies ?? []) appendMessageIfNew(msg);
         showBusyPeers(busyPeers.filter((id) => !out?.peer_replies?.some((msg) => msg.sender_id === id)));
@@ -1157,6 +1170,18 @@
       state.relayActions.delete(channel_id);
       syncSendButtonState();
     }
+  }
+
+  function renderQueueLoadWarning() {
+    const warning = state.queueLoadWarning;
+    if (!warning) return;
+    const text = warning === "preserved_aside"
+      ? t("bots.queuePreserved", "읽을 수 없는 대기 줄 파일은 따로 보관했습니다. 대기 줄을 비운 채 시작했습니다.")
+      : warning === "restart_not_saved"
+        ? t("bots.queueRestartNotSaved", "대기 줄이 멈춤 상태로 시작했습니다. 파일에 멈춤 상태를 저장하지 못했습니다.")
+        : t("bots.queueLeftUntouched", "읽을 수 없는 대기 줄 파일은 그대로 두었습니다. 대기 줄은 비어 있고 사용할 수 없습니다.");
+    if (dom.queueLoadWarning.textContent !== text) dom.queueLoadWarning.textContent = text;
+    dom.queueLoadWarning.hidden = false;
   }
 
   function queueStatusLabel(status) {
@@ -1676,6 +1701,18 @@
   let pendingDeltaRaf = false;
   const queuedDeltas = [];
   function handleDelta(delta) {
+    // Track ownership at receipt, even if the failed invoke settles before the next frame.
+    if (delta.bot_id && delta.mood) {
+      const turn = state.sendingTurns.get(delta.channel_id);
+      state.composerMoodOwners.delete(delta.bot_id);
+      if (turn?.botId === delta.bot_id) {
+        if (delta.kind === "turn_streaming" && isBusyMood(delta.mood) && !turn.ended) {
+          state.composerMoodOwners.set(delta.bot_id, turn);
+        } else {
+          turn.ended = true;
+        }
+      }
+    }
     // A queued turn can change the relay after an earlier IPC built its reply.
     // Count events at receipt, even before the next frame applies them.
     if (delta.channel_id && ["relay_paused", "relay_discarded", "relay_stopped"].includes(delta.kind)) {
@@ -1709,14 +1746,14 @@
           setPendingRelay(ev.channel_id, ev.pending_relay);
         } else if (ev.channel_id && (ev.kind === "relay_stopped" || ev.kind === "relay_discarded")) {
           setPendingRelay(ev.channel_id, null);
-          if (ev.kind === "relay_discarded") setDiscardedRelay(ev.channel_id, ev.discarded_relay_peers);
+          if (ev.kind === "relay_discarded") setDiscardedRelay(ev.channel_id, ev.discarded_relay_peers, ev.reason);
         }
         if (ev.kind === "turn_streaming" && ev.live_text && ev.channel_id === state.activeChannelId) {
           const senderName =
             state.registry.bots.find((b) => b.id === ev.bot_id)?.name || ev.bot_id || "Bot";
           state.liveStream = { channelId: ev.channel_id, botId: ev.bot_id, sender: senderName, text: ev.live_text };
         }
-        if (ev.kind === "turn_completed" || ev.kind === "peer_reply" || ev.kind === "routine_completed" || ev.kind === "take_control") {
+        if ((ev.kind === "bot_mood" && ev.mood && !isBusyMood(ev.mood)) || ev.kind === "turn_completed" || ev.kind === "peer_reply" || ev.kind === "routine_completed" || ev.kind === "take_control") {
           const botId = ev.message?.sender_id ?? ev.bot_id;
           const channelId = ev.message?.channel_id ?? ev.channel_id ?? state.activeChannelId;
           if (state.liveStream?.botId === botId && state.liveStream?.channelId === channelId) {
@@ -1840,7 +1877,8 @@
       const isActiveTarget = () => state.activeBotId === bot.id && state.activeChannelId === targetChannelId;
       const busyAtStart = new Set(state.registry.bots.filter(isBotBusy));
       const deltaVersion = relayDeltaVersion(targetChannelId);
-      state.sendingChannelIds.add(targetChannelId);
+      const turn = { botId: bot.id, ended: false };
+      state.sendingTurns.set(targetChannelId, turn);
       if (bot.id !== state.activeBotId) void selectBot(bot.id);
       dom.composerInput.value = "";
       closeMentionPopup();
@@ -1860,7 +1898,7 @@
           triggerEvent,
         );
         if (relayDeltaVersion(targetChannelId) === deltaVersion) setPendingRelay(targetChannelId, out?.pending_relay);
-        if (!state.discardedRelays.has(targetChannelId)) setDiscardedRelay(targetChannelId, out?.discarded_relay_peers);
+        if (!state.discardedRelays.has(targetChannelId)) setDiscardedRelay(targetChannelId, out?.discarded_relay_peers, out?.relay_discard_reason);
         // Both bots' messages belong to the room, even if the person switched bots.
         if (state.activeChannelId === targetChannelId) {
           if (out?.human_message) appendMessageIfNew(out.human_message);
@@ -1876,12 +1914,16 @@
         }
         renderStageBanner();
       } catch (err) {
+        if (state.composerMoodOwners.get(bot.id) === turn) {
+          handleDelta({ kind: "bot_mood", channel_id: targetChannelId, bot_id: bot.id, mood: "idle" });
+        }
         dom.compileInfo.textContent = `${bot.name} — ${String(err)}`;
         state.failedDrafts.set(failedDraftKey(targetChannelId, bot.id), text);
         if (isActiveTarget()) restoreFailedDraft();
       } finally {
         clearChannelStream(targetChannelId);
-        state.sendingChannelIds.delete(targetChannelId);
+        if (state.composerMoodOwners.get(bot.id) === turn) state.composerMoodOwners.delete(bot.id);
+        state.sendingTurns.delete(targetChannelId);
         syncSendButtonState();
       }
     }
@@ -2084,15 +2126,15 @@
     dom.roleDoc.addEventListener("input", updateDocByteLabels);
     dom.memoryDoc.addEventListener("input", updateDocByteLabels);
 
-    document.getElementById("btn-save-docs").addEventListener("click", async () => {
+    document.getElementById("btn-save-docs").addEventListener("click", async (event) => {
       const bot = activeBot();
       if (!bot) return;
       try {
-        const saved = await invokeCmd("bots_save_docs", {
+        const saved = await invokePerson("bots_save_docs", {
           bot_id: bot.id,
           role_md: dom.roleDoc.value,
           memory_md: dom.memoryDoc.value,
-        });
+        }, event);
         dom.roleDoc.value = saved.role_md;
         dom.memoryDoc.value = saved.memory_md;
         updateDocByteLabels();
@@ -2163,6 +2205,7 @@
   /* The words drawn from data rather than markup, again in the language now in force. */
   function repaintWords() {
     applyDom();
+    renderQueueLoadWarning();
     syncSendButtonState();
     if (!dom.mentionPopup.hidden) renderMentionPopup(true);
     if (state.providers) renderSharedContext();
@@ -2222,6 +2265,8 @@
     state.approvals = snap.approvals || [];
     for (const pending of snap.pending_relays ?? []) setPendingRelay(pending.channel_id, pending);
     state.queuedMessages = snap.queued_messages ?? [];
+    state.queueLoadWarning = snap.queue_load_warning;
+    renderQueueLoadWarning();
     state.routines = snap.routines || [];
     state.runtimeBudget = snap.runtime_budget || state.runtimeBudget;
 

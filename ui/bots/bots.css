@@ -868,6 +868,12 @@ body {
   white-space: normal;
 }
 
+.bots-queue-usage {
+  flex-basis: 100%;
+  margin: 0;
+  overflow-wrap: break-word;
+}
+
 .bots-queue-items {
   max-block-size: 144px;
   overflow: auto;
@@ -908,7 +914,8 @@ body {
   flex: none;
 }
 
-.bots-relay-discarded {
+.bots-relay-discarded,
+.bots-queue-warning {
   margin: 0 var(--space-4) var(--space-2);
   padding-block-start: var(--space-1);
   color: var(--ink-mist);

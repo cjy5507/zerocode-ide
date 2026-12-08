@@ -84,14 +84,114 @@ async function checkBotsCatalogs() {
   console.log(`BOTS_I18N_OK keys=${requested.size} catalogs=4 missing=0 unused=0 duplicates=0`);
 }
 
-async function stageB2Case(page, baseUrl, name, run) {
+async function stageB2Case(page, baseUrl, name, run, extraQuery = "") {
   try {
-    await page.goto(`${baseUrl}?stage-b2`);
+    await page.goto(`${baseUrl}?stage-b2${extraQuery}`);
     await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: 3000 });
     await run();
   } catch (err) {
     expect(false, `Stage B-2 ${name}: ${err.message}`);
   }
+}
+
+async function checkStageBDelta(page, baseUrl) {
+  const composer = page.locator("#composer-input");
+  const send = page.locator("#btn-send");
+  const info = page.locator("#last-compile-info");
+
+  await stageB2Case(page, baseUrl, "failed stream returns to Send", async () => {
+    await page.evaluate(() => {
+      Object.assign(window.__TEST_STATE__, { sendStreamOnly: true, sendStreamMood: "working" });
+    });
+    await composer.fill("흐르다가 실패하는 응답");
+    await send.click();
+    const stream = page.locator("#live-stream-banner");
+    await stream.waitFor();
+    assert(await send.isDisabled(), "Send must wait while the bot streams");
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.reject(new Error("fixture stream failed")));
+    await info.filter({ hasText: "fixture stream failed" }).waitFor();
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    const ready = await send.isEnabled() && (await send.textContent()).trim() === "전송";
+    expect(ready, "Stage B delta: failed streaming Send must be enabled and say 전송");
+    expect(await stream.isHidden(), "Stage B delta: a failed stream must disappear");
+    expect(await page.locator('.bots-item[aria-selected="true"] [data-mood="idle"]').count() === 1, "Stage B delta: the failed bot must return to idle in the sidebar");
+    await composer.fill("@");
+    const mention = page.locator("#mention-popup").getByRole("option", { name: /^기획봇/ });
+    await mention.waitFor();
+    expect(await mention.getByText("대기 중", { exact: true }).count() === 1, "Stage B delta: the failed bot must return to idle in mentions");
+    if (ready) {
+      // Enter selects a mention while the menu is open. Dismiss it before testing Send.
+      await composer.press("Escape");
+      await page.locator("#mention-popup").waitFor({ state: "hidden" });
+      const retry = "Enter로 다시 보내기";
+      await composer.fill(retry);
+      await composer.press("Enter");
+      await page.waitForFunction((text) => {
+        const { counts, lastSendArgs } = window.__TEST_STATE__;
+        return counts.bots_send_message === 2 && lastSendArgs?.text === text;
+      }, retry);
+    }
+  });
+
+  await stageB2Case(page, baseUrl, "failed Send leaves a newer turn busy", async () => {
+    await page.evaluate(() => {
+      Object.assign(window.__TEST_STATE__, { sendStreamOnly: true, sendStreamMood: "thinking" });
+    });
+    await composer.fill("다른 차례가 뒤따르는 응답");
+    await send.click();
+    await page.locator("#live-stream-banner").waitFor();
+    await page.evaluate(() => {
+      const { deltaListener, pendingSend } = window.__TEST_STATE__;
+      const bot_id = "bot-research";
+      deltaListener({ kind: "bot_mood", bot_id, channel_id: "ch-main", mood: "failed" });
+      // This queued turn's event reaches the pane before the earlier send rejects.
+      deltaListener({ kind: "queued_turn_started", bot_id, channel_id: "ch-main", mood: "working" });
+      deltaListener({ kind: "turn_streaming", bot_id, channel_id: "ch-main", mood: "working" });
+      pendingSend.reject(new Error("earlier send failed"));
+    });
+    await info.filter({ hasText: "earlier send failed" }).waitFor();
+    await page.locator('.bots-item[aria-selected="true"] [data-mood="working"]').waitFor();
+    assert(await send.isDisabled(), "an earlier failure must not reset a newer turn's working mood");
+  });
+
+  await stageB2Case(page, baseUrl, "turn end delta clears a background stream", async () => {
+    const stream = page.locator("#live-stream-banner");
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({
+      kind: "turn_streaming", channel_id: "ch-main", bot_id: "bot-research", mood: "working", live_text: "실패할 응답",
+    }));
+    await stream.waitFor();
+    await page.evaluate(async () => {
+      window.__TEST_STATE__.deltaListener({ kind: "bot_mood", channel_id: "ch-main", bot_id: "bot-research", mood: "failed" });
+      await new Promise(requestAnimationFrame);
+    });
+    assert(await stream.isHidden() && await send.isEnabled(), "turn end mood must clear the stream and enable Send without a Send response");
+  });
+
+  await stageB2Case(page, baseUrl, "deadline notice names the skipped peer", async () => {
+    const note = page.locator("#relay-discarded-note");
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({
+      kind: "relay_discarded", channel_id: "ch-main", reason: "deadline_expired", discarded_relay_peers: ["bot-reviewer"],
+    }));
+    await note.waitFor();
+    assert((await note.textContent()).includes("릴레이 시간이 지나") && (await note.textContent()).includes("@디자이너"), "a deadline notice must explain the timeout and name the skipped peer");
+  });
+
+  await stageB2Case(page, baseUrl, "preserved queue notice", async () => {
+    const warning = page.getByText("읽을 수 없는 대기 줄 파일은 따로 보관했습니다. 대기 줄을 비운 채 시작했습니다.", { exact: true });
+    assert(await warning.count() === 1 && await warning.isVisible(), "bootstrap must show one quiet notice for a preserved queue file");
+    assert(await page.locator("#queue-tray").isHidden(), "the queue starts empty after recovery");
+  }, "&queue-warning");
+
+  await stageB2Case(page, baseUrl, "document save requires a trusted event", async () => {
+    const save = page.locator("#btn-save-docs");
+    await page.evaluate(() => { window.__ALLOW_SYNTHETIC_TESTS__ = false; });
+    await save.dispatchEvent("click");
+    const count = () => page.evaluate(() => window.__TEST_STATE__.counts.bots_save_docs ?? 0);
+    expect(await count() === 0, "Stage B delta: a synthetic click must not invoke bots_save_docs");
+    await save.click();
+    const hands = await page.evaluate(() => window.__TEST_STATE__.personHeadersSeen.filter(({ cmd }) => cmd === "bots_save_docs"));
+    expect(hands.length === 1 && hands[0].hand === "person", "Stage B delta: a real save click must pass the person hand header");
+  });
 }
 
 async function checkStageB2MentionsAndRelay(page, baseUrl) {
@@ -281,6 +381,8 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
 
   await stageB2Case(page, baseUrl, "manual queue controls and busy enqueue", async () => {
     assert(await tray.isVisible(), "bootstrap must show the selected bot's stopped queue");
+    const usage = "대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.";
+    expect(await tray.getByText(usage, { exact: true }).isVisible(), "Stage B delta: the queue tray must disclose account usage");
     await waitForCount(2);
     const restarted = tray.getByText("재시작으로 멈춤 — 자동 실행 안 함", { exact: true });
     await restarted.waitFor();
@@ -321,6 +423,7 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
     await send.click();
     await page.waitForFunction(() => window.__TEST_STATE__.pendingSend);
     assert(await send.isDisabled() && await enqueue.isVisible(), "a channel send lock must offer queueing instead of plain Send");
+    expect(await page.locator("#composer-form").getByText(usage, { exact: true }).isVisible(), "Stage B delta: the enqueue action must disclose account usage even with an empty queue");
     for (let n = 1; n <= 5; n += 1) {
       await composer.fill(`후속 요청 ${n}`);
       if (n === 1) await page.locator("#chk-force-reanchor").check();
@@ -597,6 +700,10 @@ async function main() {
       state.nextQueueId = 0;
       state.emitQueueUpdate = (bot_id) => state.deltaListener({ kind: "queue_updated", bot_id, queued_messages: structuredClone(state.bootstrap.queued_messages) });
     }
+    if (query.has("queue-warning")) {
+      state.bootstrap.queue_load_warning = "preserved_aside";
+      state.bootstrap.queued_messages = [];
+    }
     if (query.has("empty")) {
       state.bootstrap.registry.bots = [];
       state.bootstrap.recent_page.messages = [];
@@ -624,7 +731,7 @@ async function main() {
         if (hand) state.personHeadersSeen.push({ cmd, hand });
         const queueAction = cmd.startsWith("bots_queue_");
         if (queueAction) state.queueCalls.push({ cmd, args, hand });
-        if (queueAction || cmd === "bots_continue_relay" || cmd === "bots_stop_relay") {
+        if (queueAction || cmd === "bots_continue_relay" || cmd === "bots_stop_relay" || cmd === "bots_save_docs") {
           if (hand !== "person") throw { code: "human_hand_required" };
         }
         switch (cmd) {
@@ -729,7 +836,8 @@ async function main() {
             state.nextBotReply = null;
             // Simulate real Tauri event race: live_text streaming then turn_completed BEFORE IPC resolves
             if (streamOnly) {
-              state.deltaListener({ kind: "turn_streaming", channel_id: args.channel_id, bot_id: args.bot_id, live_text: "응답을 쓰는 중" });
+              state.deltaListener({ kind: "turn_streaming", channel_id: args.channel_id, bot_id: args.bot_id, mood: state.sendStreamMood, live_text: "응답을 쓰는 중" });
+              state.sendStreamMood = undefined;
               await waitForRelease();
             } else if (state.deltaListener) {
               state.deltaListener({
@@ -1965,6 +2073,7 @@ async function main() {
   page.setDefaultTimeout(3500);
   await checkStageB2MentionsAndRelay(page, baseUrl);
   await checkStageB2QueueAndRoutines(page, baseUrl);
+  await checkStageBDelta(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
   await browser.close();

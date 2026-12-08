@@ -229,6 +229,7 @@
           </div>
 
           <p class="bots-relay-discarded" id="relay-discarded-note" role="status" hidden></p>
+          <p class="bots-queue-warning" id="queue-load-warning" role="status" hidden></p>
           <section class="bots-relay-card" id="relay-card" aria-labelledby="relay-peer-summary" hidden>
             <div class="bots-relay-copy">
               <strong id="relay-peer-summary"></strong>
@@ -250,6 +251,7 @@
                 <button type="button" class="bots-btn bots-btn-secondary" id="btn-queue-resume"></button>
                 <button type="button" class="bots-btn bots-btn-ghost" id="btn-queue-clear"></button>
               </div>
+              <p class="bots-field-hint bots-queue-usage" data-i18n="bots.queueUsage">대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.</p>
             </div>
             <ol class="bots-queue-items" id="queue-items" role="list"></ol>
           </section>
@@ -284,11 +286,12 @@
                 <span class="bots-field-hint" id="last-compile-info" role="status"></span>
               </div>
               <div class="bots-inline-actions">
-                <button type="button" class="bots-btn bots-btn-primary" id="btn-enqueue" hidden></button>
+                <button type="button" class="bots-btn bots-btn-primary" id="btn-enqueue" aria-describedby="enqueue-usage" hidden></button>
                 <button type="submit" class="bots-btn bots-btn-primary" id="btn-send" data-i18n="bots.sendBtn">
                   전송
                 </button>
               </div>
+              <p class="bots-field-hint bots-queue-usage" id="enqueue-usage" data-i18n="bots.queueUsage" hidden>대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.</p>
             </div>
           </form>
         </main>
