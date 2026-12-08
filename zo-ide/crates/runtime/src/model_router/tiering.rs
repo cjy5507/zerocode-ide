@@ -262,6 +262,11 @@ pub fn classify_model_tiers(models: &[ModelDescriptor]) -> Vec<ModelTierAssignme
                 ordered.push(model);
             }
         }
+        // The models that stand are ordered by the facts all of them carry: a
+        // twin folded into its line's place takes no part in the order, so it
+        // does not take a fact away from it either (t-165465: Google's
+        // unpriced `-tiered` twin of Hydrogen hid every Gemini 4 list price).
+        let rule = FactRule::of(&ordered);
         ordered.sort_by_key(|model| std::cmp::Reverse(rule.key(model)));
         let top_is_deep = ordered.first().is_some_and(|best| best.has_tier(ModelTier::Deep));
         let bands: Vec<ModelBand> = ordered
