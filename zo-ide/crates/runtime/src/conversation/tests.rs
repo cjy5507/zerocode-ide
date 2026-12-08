@@ -10025,6 +10025,58 @@ fn reminder_until_persisted_teaches_once_and_rearms_after_compaction() {
         .all(|reminder| !reminder.starts_with(PREFIX)));
 }
 
+/// A reminder taught until persisted is told once in a turn however long the
+/// turn runs (t-165465): its copy at the head of the turn is the one the model
+/// keeps, and no later request writes a second when that copy scrolls past
+/// the dedupe window. A person's 1.1.200 session wrote its project-rules
+/// advice five times in one turn.
+#[test]
+fn a_reminder_taught_until_persisted_is_told_once_however_long_the_turn_runs() {
+    const PREFIX: &str = "[zo:test-standing-contract]";
+    const ROUNDS: usize = 8;
+    /// `ROUNDS` tool rounds, then an answer.
+    struct Probes(usize);
+    impl ApiClient for Probes {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            let Some(left) = self.0.checked_sub(1) else {
+                return Ok(vec![AssistantEvent::TextDelta("done".to_string()), AssistantEvent::MessageStop]);
+            };
+            self.0 = left;
+            Ok(vec![
+                AssistantEvent::ToolUse {
+                    id: format!("probe-{left}"),
+                    name: "probe".to_string(),
+                    input: format!("{{\"round\":{left}}}"),
+                },
+                AssistantEvent::MessageStop,
+            ])
+        }
+    }
+    let _store = HermeticTodoStore::pin();
+    let body = format!("{PREFIX} <system-reminder>standing contract body</system-reminder>");
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        Probes(ROUNDS),
+        StaticToolExecutor::new().register("probe", |_| Ok("probed".to_string())),
+        PermissionPolicy::new(PermissionMode::ReadOnly).with_tool_requirement("probe", PermissionMode::ReadOnly),
+        vec!["base prompt".to_string()],
+    );
+
+    runtime.install_reminder_until_persisted(PREFIX, Some(&body));
+    runtime.run_turn("go", None).expect("the turn runs");
+
+    let messages = &runtime.session().messages;
+    let results = messages.iter().filter(|message| message.role == MessageRole::Tool).count();
+    assert_eq!(results, ROUNDS, "the turn ran every tool round");
+    let copies = messages
+        .iter()
+        .filter(|message| message.role == MessageRole::System)
+        .flat_map(|message| message.blocks.iter())
+        .filter(|block| matches!(block, ContentBlock::Text { text } if text.contains("standing contract body")))
+        .count();
+    assert_eq!(copies, 1, "the contract is told once in the turn");
+}
+
 /// What the model heard last on a subject is the newest persisted reminder
 /// block that opens with one of its notices (review t-147804, 8).
 #[test]

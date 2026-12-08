@@ -450,11 +450,16 @@ mod tests {
             .to_string()
     }
 
+    /// The read-only tool a provider with tool rounds left calls.
+    const PROBE: &str = "probe";
+
     /// A provider that answers every request with one sentence and keeps the
-    /// messages it was sent.
+    /// messages it was sent — or, while it has tool rounds left, calls
+    /// [`PROBE`] instead.
     #[derive(Clone, Default)]
     struct Provider {
         sent: Arc<Mutex<Vec<Arc<Vec<ConversationMessage>>>>>,
+        rounds: Arc<Mutex<usize>>,
     }
 
     impl ApiClient for Provider {
@@ -463,6 +468,18 @@ mod tests {
                 .lock()
                 .expect("the provider's record")
                 .push(Arc::clone(&request.messages));
+            let mut rounds = self.rounds.lock().expect("the provider's rounds");
+            if let Some(left) = rounds.checked_sub(1) {
+                *rounds = left;
+                return Ok(vec![
+                    AssistantEvent::ToolUse {
+                        id: format!("{PROBE}-{left}"),
+                        name: PROBE.to_string(),
+                        input: format!("{{\"round\":{left}}}"),
+                    },
+                    AssistantEvent::MessageStop,
+                ]);
+            }
             Ok(vec![
                 AssistantEvent::TextDelta("Noted.".to_string()),
                 AssistantEvent::MessageStop,
@@ -536,8 +553,8 @@ mod tests {
             let mut runtime = ConversationRuntime::new_with_features(
                 session,
                 provider.clone(),
-                StaticToolExecutor::new(),
-                PermissionPolicy::new(PermissionMode::ReadOnly),
+                StaticToolExecutor::new().register(PROBE, |_| Ok("probed".to_string())),
+                PermissionPolicy::new(PermissionMode::ReadOnly).with_tool_requirement(PROBE, PermissionMode::ReadOnly),
                 vec!["system".to_string()],
                 &features,
             );
@@ -886,5 +903,73 @@ mod tests {
             "the earlier turn's flag does not make this stop a send"
         );
         assert!(!words.take(), "the end read the flag down");
+    }
+
+    /// How many copies of `reminder` a request carries as reminder messages.
+    fn copies(messages: &[ConversationMessage], reminder: &str) -> usize {
+        messages
+            .iter()
+            .filter(|message| message.role == MessageRole::System)
+            .flat_map(|message| message.blocks.iter())
+            .filter(|block| matches!(block, ContentBlock::Text { text } if text == reminder))
+            .count()
+    }
+
+    /// The person stopped a turn, then sends its words again with `rounds`
+    /// tool rounds to run: the stop the new turn was told, and how many copies
+    /// of it each of the turn's requests carried.
+    fn after_a_stop(session: &mut Synthetic, rounds: usize) -> (String, Vec<usize>) {
+        const WORDS: &str = "Run the full verification and write the report.";
+        session.turn(WORDS, |_| None, true);
+        *session.provider.rounds.lock().expect("the provider's rounds") = rounds;
+        let asked = session.provider.sent.lock().expect("the provider's record").len();
+        let stop = session
+            .person(WORDS)
+            .reminder
+            .expect("the turn after a stop is told of it");
+        let sent = session.provider.sent.lock().expect("the provider's record");
+        let carried = sent[asked..].iter().map(|request| copies(request, &stop)).collect();
+        (stop, carried)
+    }
+
+    /// (h) The turn after the person stopped the work is told of the stop once,
+    /// at its head, however long it runs (t-165465). 1.1.200 wrote it again
+    /// fourteen messages into such a turn, past the window that keeps a
+    /// reminder from being written twice, and the model — told mid-work that
+    /// the person had interrupted — stopped and asked.
+    #[test]
+    fn the_stop_is_told_once_however_long_the_next_turn_runs() {
+        let _env = crate::test_env_lock();
+        let stores = Stores::new();
+        let mut session = Synthetic::open(&stores.project("work"), "session-h");
+
+        let (stop, carried) = after_a_stop(&mut session, 8);
+
+        assert!(stop.contains("The person interrupted the previous turn"), "{stop}");
+        assert_eq!(carried, vec![1; 9], "each of the turn's nine requests carries the stop once");
+    }
+
+    /// (i) ...and once when another reminder joins the turn's: the open plan,
+    /// anchored after the first tool round, made 1.1.200 write the whole set
+    /// again, the stop with it.
+    #[test]
+    fn the_stop_is_told_once_when_the_plan_joins_the_turns_reminders() {
+        let _env = crate::test_env_lock();
+        let stores = Stores::new();
+        let mut session = Synthetic::open(&stores.project("work"), "session-i");
+        session.plan(&[("Run the full verification", "in_progress")]);
+
+        let (_, carried) = after_a_stop(&mut session, 2);
+
+        let sent = session.provider.sent.lock().expect("the provider's record");
+        let last = sent.last().expect("the turn asked the provider");
+        assert!(
+            last.iter()
+                .filter(|message| message.role == MessageRole::System)
+                .flat_map(|message| message.blocks.iter())
+                .any(|block| matches!(block, ContentBlock::Text { text } if text.contains("Run the full verification"))),
+            "the plan joined the turn's reminders"
+        );
+        assert_eq!(carried, vec![1; 3], "each of the turn's three requests carries the stop once");
     }
 }
