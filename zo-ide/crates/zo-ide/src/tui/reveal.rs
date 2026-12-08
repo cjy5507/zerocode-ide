@@ -20,11 +20,37 @@ use unicode_width::UnicodeWidthChar;
 /// Pieces that come closer together than this are drawn as they come: the
 /// stream moves every few frames on its own.
 const STEADY_GAP: Duration = Duration::from_millis(100);
-/// The longest a piece's words are spread over. A pause longer than this —
-/// a call that ran, the wait for the first token — is not the model's gap.
+/// The longest gap taken for the model's: all the text held is out within it
+/// of the newest piece's coming — a later piece moves the time the words of
+/// the earlier ones are due. A pause longer than this — a call that ran, the
+/// wait for the first token — is not the model's gap.
 const LONGEST_WAIT: Duration = Duration::from_secs(1);
 /// Once the answer has ended, what is still held is out within this.
 pub(super) const END_WAIT: Duration = Duration::from_millis(250);
+
+/// Now, for letting an answer's words out: the real clock, or the instant a
+/// test set ([`set_test_now`]) — so a test of the pacing goes by the instants
+/// it hands over, not by how much real time a machine lets pass between two
+/// calls (t-166830).
+pub(super) fn now() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = TEST_NOW.with(std::cell::Cell::get) {
+        return now;
+    }
+    Instant::now()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The instant [`now`] answers in this test's thread, once it set one.
+    static TEST_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets the instant [`now`] answers in this test's thread.
+#[cfg(test)]
+pub(super) fn set_test_now(now: Instant) {
+    TEST_NOW.with(|cell| cell.set(Some(now)));
+}
 
 /// The answer text that came and is not drawn yet.
 #[derive(Debug)]

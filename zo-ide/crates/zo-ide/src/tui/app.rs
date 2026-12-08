@@ -2035,7 +2035,7 @@ impl Ui {
 
     /// 확정된 행을 스크롤백으로 흘려보내고, 미확정 줄은 프레임당 1회만 렌더한다.
     fn commit_stream(&mut self) {
-        self.let_out(Instant::now());
+        self.let_out(super::reveal::now());
         if self.text_closing && !self.reveal.holds() {
             self.close_segment();
         }
@@ -5842,7 +5842,7 @@ impl Ui {
                 self.transcript_answer.push_str(&text);
                 // A big piece comes out over the gap its model leaves between
                 // pieces, a few words a frame ([`super::reveal`], t-165470).
-                let now = Instant::now();
+                let now = super::reveal::now();
                 self.reveal.push(&text, now);
                 self.let_out(now);
                 if let Segment::Text(_, stream) = &self.segment {
@@ -11540,7 +11540,9 @@ mod tests {
     /// A big piece that comes after the gap a Gemini-like model leaves
     /// between pieces is drawn a few words a frame, not whole on the frame it
     /// came; and the words it held are said before whatever is said after the
-    /// text ends (t-165470).
+    /// text ends (t-165470). The clock moves only where the test moves it —
+    /// one frame from the piece to the first draw — so a machine whose clock
+    /// reads the same twice, or a slow one, draws the same (t-166830).
     #[test]
     fn a_big_piece_is_drawn_a_few_words_a_frame_and_its_words_come_before_what_follows() {
         use crate::tui::test_screen::TestScreen;
@@ -11548,7 +11550,9 @@ mod tests {
         let drawn = |rows: &[String], word: &str| rows.iter().position(|row| row.contains(word));
         let mut ui = test_ui();
         ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
-        ui.reveal = super::super::reveal::Reveal::after_gap(Duration::from_millis(900), std::time::Instant::now());
+        let came = std::time::Instant::now();
+        super::super::reveal::set_test_now(came);
+        ui.reveal = super::super::reveal::Reveal::after_gap(Duration::from_millis(900), came);
         let mut screen = TestScreen::new(80, 24);
         let id = BlockIdGen::default().next();
         let piece = (1..=60).fold(String::new(), |mut piece, n| {
@@ -11556,6 +11560,7 @@ mod tests {
             piece
         });
         ui.block(RenderBlock::TextDelta { id, text: piece, done: false });
+        super::super::reveal::set_test_now(came + super::FRAME_TICK);
         let shown = painted(&mut ui, &mut screen);
         assert!(drawn(&shown, "w001").is_some(), "the first words come at once: {shown:#?}");
         assert!(drawn(&shown, "w060").is_none(), "the piece is not drawn whole on the frame it came: {shown:#?}");
