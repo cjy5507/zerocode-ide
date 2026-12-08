@@ -10,6 +10,9 @@ const RELAY_CORE: &str = include_str!("../../../zerocode-core/src/bots/relay.rs"
 const BOTS_I18N: &str = include_str!("../../../../ui/bots/bots-i18n.js");
 const BOTS_JS: &str = include_str!("../../../../ui/bots/bots.js");
 const BOTS_HTML: &str = include_str!("../../../../ui/bots/index.html");
+const BOTS_CSS: &str = include_str!("../../../../ui/bots/bots.css");
+const TOKENS_CSS: &str = include_str!("../../../../ui/tokens.css");
+const USAGE_CMD: &str = include_str!("../../src/cmd/usage.rs");
 const BOT_CHARACTERS: &str = include_str!("../../../../ui/bots/characters.js");
 const SELF_SURFACE: &str = include_str!("../../src/computer_use/self_surface.rs");
 const SETTINGS_RUNTIME: &str = include_str!("../../src/settings_runtime.rs");
@@ -328,6 +331,88 @@ fn a_settings_change_reaches_the_bots_window() {
         broadcast.contains("BOTS_WINDOW_LABEL"),
         "a settings change never reaches the Bots window, so it keeps the theme and language it opened in"
     );
+}
+
+#[test]
+fn bots_css_collapses_hidden_inspector_and_uses_defined_tokens() {
+    let css = strip_comments(BOTS_CSS);
+    let tokens = strip_comments(TOKENS_CSS);
+    assert!(block_after(&css, ".bots-workspace {").contains("260px minmax(0, 1fr) auto;"));
+    assert!(css.contains("\n\n.bots-inspector {\n  width: 320px;"));
+    assert!(block_after(&css, ".bots-inspector[hidden]").contains("display: none;"));
+    let compact = &css[css
+        .find("@media (max-width: 1020px)")
+        .expect("narrow layout")..];
+    assert!(block_after(compact, ".bots-inspector {").contains("width: min(340px, 100%);"));
+    for (at, _) in css.match_indices("var(--") {
+        let name = css[at + "var(".len()..]
+            .split([',', ')'])
+            .next()
+            .expect("token name")
+            .trim();
+        assert!(
+            tokens.contains(&format!("{name}:")),
+            "undefined Bots CSS token {name}"
+        );
+    }
+    assert!(
+        hex_colours(&css).is_empty(),
+        "Bots CSS must use colour tokens"
+    );
+    let reduced = block_after(&css, "@media (prefers-reduced-motion: reduce) {");
+    for selector in [
+        ".bots-btn",
+        ".bots-insp-tab",
+        ".bots-pill",
+        ".bots-account-status",
+    ] {
+        let body = block_after(&css, &format!("{selector} {{"));
+        assert!(
+            body.contains("transition:")
+                && body.contains("var(--motion-fast) var(--ease-standard)")
+        );
+        assert!(
+            reduced.contains(selector),
+            "missing reduced-motion coverage for {selector}"
+        );
+    }
+}
+
+#[test]
+fn bots_window_refreshes_shared_ide_context_live() {
+    let js = strip_comments(BOTS_JS);
+    let boot = block_after(&js, "async function boot() {");
+    for event in [
+        "bots:accounts-changed",
+        "summon-lineup:read",
+        "settings:changed",
+    ] {
+        let (_, listener) = boot
+            .split_once(&format!("listener(\"{event}\""))
+            .expect("context refresh listener");
+        assert!(
+            listener
+                .lines()
+                .take(2)
+                .any(|line| line.contains("refreshSharedContext()")),
+            "{event} must refresh the Bots context"
+        );
+    }
+    let refresh = block_after(&js, "async function refreshSharedContext() {");
+    assert!(refresh.contains("invokeCmd(\"bots_refresh_context\")"));
+    assert!(
+        refresh.contains("applySharedContext(snap)") && refresh.contains("renderSharedContext()")
+    );
+    assert!(
+        block_after(&js, "function openBotModal(bot = null) {").contains("refreshSharedContext()")
+    );
+
+    let code = shipped_bots_cmd();
+    let emit = block_after(&code, "pub(crate) fn emit_bots_accounts_changed(");
+    assert!(emit.contains("emit_to(BOTS_WINDOW_LABEL, BOTS_ACCOUNTS_CHANGED_EVENT, ())"));
+    assert!(USAGE_CMD.contains("crate::cmd::bots::emit_bots_accounts_changed(&app)"));
+    let open = block_after(&code, "pub(crate) fn open_ide_accounts_settings(");
+    assert!(open.contains("emit_to(MAIN_WINDOW_LABEL, \"settings:open\", \"provider-accounts\")"));
 }
 
 /// The Bots window is given what it uses and nothing more: its code reads no

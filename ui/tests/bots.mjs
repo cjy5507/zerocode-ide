@@ -148,6 +148,15 @@ async function main() {
           { provider: "claude", id: "profile-c1", short_id: "p…c1", label: "Team Claude", signed_in: true, active: true },
           { provider: "antigravity", id: "profile-g1", short_id: "p…g1", label: "Agy Slot", signed_in: true, active: true },
         ],
+        providers: [
+          { provider: "codex", wire_kind: "app_server", supports_effort: false, supports_multiplexing: true, requires_slot_serialization: false, runnable: true },
+          { provider: "claude", wire_kind: "claude_stream", supports_effort: true, supports_multiplexing: false, requires_slot_serialization: false, runnable: true },
+          { provider: "antigravity", wire_kind: "pending", supports_effort: true, supports_multiplexing: false, requires_slot_serialization: true, runnable: true },
+        ],
+        oauth_connections: [
+          { id: "google", label: "Google", source: "google", signed_in: true, account_hint: "dev@example.com", runnable_in_bots: true },
+          { id: "openai_oauth", label: "OpenAI", source: "zo", signed_in: true, runnable_in_bots: false },
+        ],
         lineup: {
           codex: [
             { provider: "openai", id: "gpt-6.2-astra", efforts: ["low", "medium", "high"] },
@@ -210,11 +219,19 @@ async function main() {
       settings: { theme: "dark", locale: "ko", system_locale: "ko" },
     };
 
+    if (new URLSearchParams(window.location.search).has("empty")) {
+      state.bootstrap.registry.bots = [];
+      state.bootstrap.recent_page.messages = [];
+      state.bootstrap.approvals = [];
+      state.bootstrap.routines = [];
+    }
     window.__TEST_STATE__ = state;
     window.__BOTS_BRIDGE__ = {
       async listen(eventName, cb) {
         if (eventName === "bots:delta") state.deltaListener = cb;
         if (eventName === "settings:changed") state.settingsListener = cb;
+        if (eventName === "bots:accounts-changed") state.accountsListener = cb;
+        if (eventName === "summon-lineup:read") state.lineupListener = cb;
         return () => {};
       },
       async invoke(cmd, args = {}, opts = {}) {
@@ -225,6 +242,10 @@ async function main() {
         switch (cmd) {
           case "bots_bootstrap":
             return structuredClone(state.bootstrap);
+          case "bots_refresh_context": {
+            const { accounts, providers, oauth_connections, lineup } = state.context ?? state.bootstrap;
+            return structuredClone({ accounts, providers, oauth_connections, lineup });
+          }
           case "settings_snapshot":
             return structuredClone(state.settings);
           case "bots_read_docs":
@@ -412,6 +433,7 @@ async function main() {
               r(null);
             }
             return true;
+          case "open_ide_accounts_settings":
           case "focus_ide_window":
             return null;
           default:
@@ -499,6 +521,72 @@ async function main() {
     await wears("dark", "ko"),
     `item 7: the window must come back to the person's dark theme and Korean: ${JSON.stringify(await worn())}`,
   );
+
+  // The inspector owns no grid width when hidden and remains a toggleable overlay at narrower widths.
+  await page.click("#btn-toggle-inspector");
+  assert(await page.locator("#btn-toggle-inspector").getAttribute("aria-expanded") === "false", "closed desktop inspector must report collapsed");
+  const rightGap = await page.locator(".bots-stage").evaluate((stage) => window.innerWidth - stage.getBoundingClientRect().right);
+  assert(rightGap === 0, `closing the inspector left a ${rightGap}px gap at the stage's right edge`);
+  const railGap = await page.locator(".bots-stage").evaluate((stage) => stage.getBoundingClientRect().left - document.getElementById("bots-rail").getBoundingClientRect().right);
+  assert(railGap === 0, `the Bots rail and stage must meet without a gap or overlap: ${railGap}px`);
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-collapsed-inspector-dark-1440.png"), fullPage: false });
+  await page.click("#btn-toggle-inspector");
+  await page.setViewportSize({ width: 1000, height: 900 });
+  await page.locator("#bots-inspector").waitFor({ state: "hidden" });
+  await page.click("#btn-toggle-inspector");
+  assert(await page.locator("#bots-inspector").isVisible(), "narrow layout must open the inspector overlay");
+  assert(await page.locator("#btn-toggle-inspector").getAttribute("aria-expanded") === "true", "open narrow inspector must report expanded");
+  await page.click("#btn-toggle-inspector");
+  assert(await page.locator("#bots-inspector").isHidden(), "narrow layout must also close the inspector overlay");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.click("#inspector-tab-shared");
+  assert(await page.locator("#inspector-shared").isVisible() && await page.locator("#inspector-memory").isHidden(), "Shared settings must replace role and memory");
+  assert((await page.locator("#shared-oauth-list").textContent()).includes("dev@example.com"), "shared Google sign-in must show the account hint");
+  await page.click("#btn-open-ide-accounts");
+  assert(await page.evaluate(() => window.__TEST_STATE__.counts.open_ide_accounts_settings) === 1, "shared settings must open the IDE account pane");
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-shared-ide-dark-1440.png"), fullPage: false });
+  await page.press("#inspector-tab-shared", "ArrowLeft");
+  assert(await page.locator("#inspector-memory").isVisible() && await page.locator("#inspector-shared").isHidden(), "arrow keys must return to role and memory");
+
+  // Opening the modal reads fresh context, then follows the IDE until the person chooses an account.
+  const initialContextReads = await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.context = structuredClone(mock.bootstrap);
+    mock.context.accounts.find((account) => account.provider === "codex").active = false;
+    mock.context.accounts.unshift({ provider: "codex", id: "", short_id: "oauth", label: "dev@example.com", signed_in: true, active: true, is_system: true, auth_kind: "oauth" });
+    return mock.counts.bots_refresh_context;
+  });
+  await page.click("#btn-new-bot");
+  await page.locator("#modal-account-status.is-ok").waitFor();
+  await page.waitForFunction(() => document.querySelector('#form-account option[value=""]')?.textContent.includes("dev@example.com"));
+  assert(await page.evaluate(() => window.__TEST_STATE__.counts.bots_refresh_context) > initialContextReads, "opening a new bot must read IDE context again");
+  const systemOptions = await page.locator('#form-account option[value=""]').allTextContents();
+  assert(systemOptions.length === 1 && systemOptions[0].includes("OAuth") && systemOptions[0].includes("IDE 활성"), "the system OAuth option must show its account and status without a duplicate fallback");
+  assert(await page.inputValue("#form-account") === "", "an active system login must require no managed account binding");
+
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    for (const account of mock.context.accounts.filter((account) => account.provider === "codex")) account.active = !account.is_system;
+    mock.accountsListener({ payload: null });
+  });
+  await page.waitForFunction(() => document.getElementById("form-account").value === "profile-a1");
+  assert(await page.locator("#modal-account-status.is-ok").isVisible(), "a live IDE account switch must pick its new active account");
+  await page.selectOption("#form-account", "");
+  await page.selectOption("#form-model", "gpt-6-astra");
+  assert(await page.locator("#modal-account-status.is-warn").isVisible(), "an inactive sign-in must warn without switching it");
+
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.context.lineup.codex.push({ provider: "openai", id: "acme-model", efforts: [] });
+    mock.lineupListener({ payload: 0 });
+  });
+  await page.waitForFunction(() => [...document.getElementById("form-model").options].some((option) => option.value === "acme-model"));
+  assert(await page.inputValue("#form-account") === "" && await page.inputValue("#form-model") === "gpt-6-astra", "live refresh must preserve explicit account and model choices");
+  await page.evaluate(() => { window.__TEST_STATE__.context.accounts.find((account) => account.is_system).signed_in = false; });
+  await page.click("#btn-refresh-context");
+  await page.locator("#modal-account-status.is-halt").waitFor();
+  await page.click("#btn-cancel-modal");
+  await page.evaluate(() => { window.__TEST_STATE__.context = null; });
 
   // Test 2: Create Bot Modal with Account + Model->Effort Cascade + Cute Avatar + Escape close
   await page.click("#btn-new-bot");
@@ -959,9 +1047,25 @@ async function main() {
       () => false,
     );
   expect(reasonShown, "issue k: the Bots button's failure must show its reason");
+  await idePage.evaluate(() => {
+    for (const listener of window.__LISTENERS__["settings:open"] ?? []) {
+      listener({ event: "settings:open", payload: "provider-accounts" });
+    }
+  });
+  await idePage.locator('.settings-pane[data-pane="provider-accounts"]').waitFor({ state: "visible" });
   await idePage.close();
   ideFiles.close();
   expect(ideErrors.length === 0, `the IDE page raised errors:\n${ideErrors.join("\n")}`);
+
+  await page.goto(`${baseUrl}?empty`, { waitUntil: "networkidle" });
+  assert(await page.locator("#bots-onboard").isVisible(), "onboarding must show when there are no bots");
+  assert(await page.locator("#active-bot-wire").isHidden() && await page.locator("#transcript-empty").isHidden(), "the unconfigured stage must not show placeholders intended for a bot");
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-onboarding-dark-1440.png"), fullPage: false });
+  await page.click("#btn-view-shared-settings");
+  assert(await page.locator("#inspector-shared").isVisible(), "onboarding must link to the shared inspector");
+  await page.click("#btn-first-bot");
+  assert(await page.locator("#bot-modal").isVisible(), "the onboarding button must open the new bot form");
+  assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
   await browser.close();
   server.close();

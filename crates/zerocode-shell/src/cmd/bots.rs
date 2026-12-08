@@ -1,6 +1,7 @@
 //! Tauri commands and warm window lifecycle for ZeroCode Bots.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -32,6 +33,7 @@ pub(crate) const BOTS_MIN_SIZE: (f64, f64) = (360.0, 480.0);
 const BOTS_BOUNDS_FILE: &str = "bots-window-bounds.json";
 const DEFAULT_CHANNEL_ID: &str = "ch-main";
 const BOTS_DELTA_EVENT: &str = "bots:delta";
+pub(crate) const BOTS_ACCOUNTS_CHANGED_EVENT: &str = "bots:accounts-changed";
 
 static NEXT_MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -49,7 +51,7 @@ fn turn_hand_of(hand: Hand<'_>) -> TurnHand {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct BotAccountOption {
     pub(crate) provider: BotProvider,
     pub(crate) id: String,
@@ -57,6 +59,31 @@ pub(crate) struct BotAccountOption {
     pub(crate) label: String,
     pub(crate) signed_in: bool,
     pub(crate) active: bool,
+    #[serde(default)]
+    pub(crate) is_system: bool,
+    #[serde(default)]
+    pub(crate) auth_kind: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct BotProviderMeta {
+    pub(crate) provider: BotProvider,
+    pub(crate) wire_kind: zerocode_core::bots::BotWireKind,
+    pub(crate) supports_effort: bool,
+    pub(crate) supports_multiplexing: bool,
+    pub(crate) requires_slot_serialization: bool,
+    pub(crate) runnable: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct BotSharedOAuthEntry {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) source: String,
+    pub(crate) signed_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) account_hint: Option<String>,
+    pub(crate) runnable_in_bots: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -67,9 +94,19 @@ pub(crate) struct BotLineupModel {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub(crate) struct BotsSharedContext {
+    pub(crate) accounts: Vec<BotAccountOption>,
+    pub(crate) providers: Vec<BotProviderMeta>,
+    pub(crate) oauth_connections: Vec<BotSharedOAuthEntry>,
+    pub(crate) lineup: HashMap<String, Vec<BotLineupModel>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct BotsBootstrapPayload {
     pub(crate) registry: BotRegistry,
     pub(crate) accounts: Vec<BotAccountOption>,
+    pub(crate) providers: Vec<BotProviderMeta>,
+    pub(crate) oauth_connections: Vec<BotSharedOAuthEntry>,
     pub(crate) lineup: HashMap<String, Vec<BotLineupModel>>,
     pub(crate) active_channel_id: String,
     pub(crate) channels: Vec<String>,
@@ -140,6 +177,49 @@ fn emit_bots_delta(app: &AppHandle, state: &AppState, delta: BotDeltaEvent, forc
     let _ = app.emit_to(BOTS_WINDOW_LABEL, BOTS_DELTA_EVENT, delta);
 }
 
+pub(crate) fn emit_bots_accounts_changed(app: &AppHandle) {
+    let _ = app.emit_to(BOTS_WINDOW_LABEL, BOTS_ACCOUNTS_CHANGED_EVENT, ());
+}
+
+fn collect_codex_options(codex: &CodexAccountsReport) -> Vec<BotAccountOption> {
+    let mut options = Vec::new();
+    if codex.system_label.is_some() || matches!(codex.system_kind, Some("oauth" | "api-key")) {
+        options.push(BotAccountOption {
+            provider: BotProvider::Codex,
+            id: String::new(),
+            short_id: codex.system_kind.unwrap_or("system").to_string(),
+            label: codex
+                .system_label
+                .clone()
+                .unwrap_or_else(|| "system".to_string()),
+            signed_in: true,
+            active: codex.active.is_none(),
+            is_system: true,
+            auth_kind: codex.system_kind.map(str::to_string),
+        });
+    }
+    let ids: Vec<&str> = codex.accounts.iter().map(|a| a.id.as_str()).collect();
+    options.extend(codex.accounts.iter().map(|acc| {
+        let short_id = short_profile_id(&acc.id, &ids);
+        let label = if acc.label.trim().is_empty() {
+            short_id.clone()
+        } else {
+            acc.label.clone()
+        };
+        BotAccountOption {
+            provider: BotProvider::Codex,
+            id: acc.id.clone(),
+            short_id,
+            label,
+            signed_in: acc.signed_in && !acc.login_expired,
+            active: codex.active.as_deref() == Some(acc.id.as_str()),
+            is_system: false,
+            auth_kind: Some("oauth".to_string()),
+        }
+    }));
+    options
+}
+
 fn collect_accounts(state: &AppState) -> Vec<BotAccountOption> {
     let mut out = Vec::new();
     let config = state.config_root();
@@ -160,26 +240,13 @@ fn collect_accounts(state: &AppState) -> Vec<BotAccountOption> {
             label,
             signed_in: acc.signed_in && !acc.login_expired,
             active: claude.active.as_deref() == Some(acc.id.as_str()),
+            is_system: false,
+            auth_kind: Some("oauth".to_string()),
         });
     }
 
     let codex = crate::usage_runtime::codex_accounts_report(config);
-    let codex_ids: Vec<&str> = codex.accounts.iter().map(|a| a.id.as_str()).collect();
-    for acc in &codex.accounts {
-        let label = if acc.label.trim().is_empty() {
-            short_profile_id(&acc.id, &codex_ids)
-        } else {
-            acc.label.clone()
-        };
-        out.push(BotAccountOption {
-            provider: BotProvider::Codex,
-            id: acc.id.clone(),
-            short_id: short_profile_id(&acc.id, &codex_ids),
-            label,
-            signed_in: acc.signed_in && !acc.login_expired,
-            active: codex.active.as_deref() == Some(acc.id.as_str()),
-        });
-    }
+    out.extend(collect_codex_options(&codex));
 
     let settings = load_settings_resilient(state.settings()).document;
     let agy = crate::antigravity_accounts::report(
@@ -203,10 +270,86 @@ fn collect_accounts(state: &AppState) -> Vec<BotAccountOption> {
             label,
             signed_in: acc.signed_in,
             active: acc.active,
+            is_system: false,
+            auth_kind: Some("google-oauth".to_string()),
         });
     }
 
     out
+}
+
+fn collect_providers() -> Vec<BotProviderMeta> {
+    [
+        BotProvider::Codex,
+        BotProvider::Claude,
+        BotProvider::Antigravity,
+    ]
+    .into_iter()
+    .map(|provider| BotProviderMeta {
+        provider,
+        wire_kind: provider.wire_kind(),
+        supports_effort: !matches!(provider, BotProvider::Codex),
+        supports_multiplexing: provider.supports_multiplexing(),
+        requires_slot_serialization: provider.requires_slot_serialization(),
+        runnable: true,
+    })
+    .collect()
+}
+
+fn collect_zo_oauth_entries(reader: impl Read) -> Vec<BotSharedOAuthEntry> {
+    // Keep only top-level keys: even a failed parse must not surface the file's contents.
+    let Ok(keys) = serde_json::from_reader::<_, HashMap<String, serde::de::IgnoredAny>>(reader)
+    else {
+        return Vec::new();
+    };
+    [
+        ("oauth", "Anthropic"),
+        ("openai_oauth", "OpenAI"),
+        ("google_code_assist_oauth", "Google Code Assist"),
+    ]
+    .into_iter()
+    .filter(|(id, _)| keys.contains_key(*id))
+    .map(|(id, label)| BotSharedOAuthEntry {
+        id: id.to_string(),
+        label: label.to_string(),
+        source: "zo".to_string(),
+        signed_in: true,
+        account_hint: None,
+        runnable_in_bots: false,
+    })
+    .collect()
+}
+
+fn collect_oauth_connections(_state: &AppState) -> Vec<BotSharedOAuthEntry> {
+    let path = google_login::credentials_path();
+    let now = epoch_ms_now();
+    let standing = google_login::standing(path.as_deref(), None, now);
+    let mut connections = vec![BotSharedOAuthEntry {
+        id: "google".to_string(),
+        label: "Google".to_string(),
+        source: "google".to_string(),
+        signed_in: standing.signed_in,
+        account_hint: standing.email,
+        runnable_in_bots: true,
+    }];
+    if let Some(file) = path.and_then(|path| std::fs::File::open(path).ok()) {
+        connections.extend(collect_zo_oauth_entries(BufReader::new(file)));
+    }
+    let cli = cli_login::report(&super::usage::cli_login_programs(), now);
+    connections.extend(
+        cli.rows
+            .into_iter()
+            .filter(|row| row.installed || row.signed_in)
+            .map(|row| BotSharedOAuthEntry {
+                id: format!("cli:{}", row.agent),
+                label: row.name.to_string(),
+                source: "cli".to_string(),
+                signed_in: row.signed_in,
+                account_hint: row.account,
+                runnable_in_bots: false,
+            }),
+    );
+    connections
 }
 
 fn collect_lineup() -> HashMap<String, Vec<BotLineupModel>> {
@@ -305,6 +448,29 @@ pub(crate) fn focus_ide_window(app: AppHandle) -> Result<(), String> {
     main.set_focus().map_err(|error| error.to_string())
 }
 
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn open_ide_accounts_settings(app: AppHandle) -> Result<(), String> {
+    focus_ide_window(app.clone())?;
+    app.emit_to(MAIN_WINDOW_LABEL, "settings:open", "provider-accounts")
+        .map_err(|error| error.to_string())
+}
+
+fn collect_shared_context(state: &AppState) -> BotsSharedContext {
+    BotsSharedContext {
+        accounts: collect_accounts(state),
+        providers: collect_providers(),
+        oauth_connections: collect_oauth_connections(state),
+        lineup: collect_lineup(),
+    }
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_refresh_context(
+    state: State<'_, AppState>,
+) -> Result<BotsSharedContext, String> {
+    Ok(collect_shared_context(&state))
+}
+
 /// Single-IPC bootstrap returning registry, accounts, live models, recent transcript,
 /// moods, approvals, routines, and worker process budget without waterfall requests.
 #[tauri::command(async, rename_all = "snake_case")]
@@ -315,10 +481,18 @@ pub(crate) fn bots_bootstrap(state: State<'_, AppState>) -> Result<BotsBootstrap
     }
     let moods = state.bots().moods_snapshot(&registry.bots);
     let recent_page = read_channel_page(state.config_root(), DEFAULT_CHANNEL_ID, None, 60)?;
+    let BotsSharedContext {
+        accounts,
+        providers,
+        oauth_connections,
+        lineup,
+    } = collect_shared_context(&state);
     Ok(BotsBootstrapPayload {
         registry,
-        accounts: collect_accounts(&state),
-        lineup: collect_lineup(),
+        accounts,
+        providers,
+        oauth_connections,
+        lineup,
         active_channel_id: DEFAULT_CHANNEL_ID.to_string(),
         channels: list_channels(state.config_root()),
         recent_page,
@@ -1719,4 +1893,88 @@ pub(crate) fn bots_routine_delete(
         &state.bots().routines_scheduler_snapshot(),
     )?;
     Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage_runtime::CodexAccountRow;
+
+    #[test]
+    fn codex_options_follow_the_selected_login() {
+        let mut report = CodexAccountsReport {
+            accounts: vec![CodexAccountRow {
+                id: "acme-profile".to_string(),
+                label: "Acme".to_string(),
+                email: None,
+                workspace_label: None,
+                added_at: 0,
+                signed_in: true,
+                login_expired: false,
+            }],
+            active: None,
+            system_label: Some("dev@example.com".to_string()),
+            system_kind: Some("oauth"),
+            can_add: true,
+        };
+        let options = collect_codex_options(&report);
+        let [system, managed] = options.as_slice() else {
+            panic!("expected system and managed accounts")
+        };
+        assert_eq!(system.provider, BotProvider::Codex);
+        assert!(system.id.is_empty());
+        assert_eq!(system.label, "dev@example.com");
+        assert_eq!(system.short_id, "oauth");
+        assert_eq!(system.auth_kind.as_deref(), Some("oauth"));
+        assert!(system.is_system && system.signed_in && system.active);
+        assert!(!managed.is_system && !managed.active);
+
+        report.active = Some(report.accounts[0].id.clone());
+        let options = collect_codex_options(&report);
+        assert!(!options[0].active);
+        assert!(options[1].active && options[1].signed_in);
+        assert_eq!(options[1].auth_kind.as_deref(), Some("oauth"));
+        report.accounts[0].login_expired = true;
+        assert!(!collect_codex_options(&report)[1].signed_in);
+
+        report.system_label = None;
+        report.system_kind = Some("api-key");
+        let options = collect_codex_options(&report);
+        assert_eq!(options[0].label, "system");
+        assert_eq!(options[0].auth_kind.as_deref(), Some("api-key"));
+        report.system_kind = Some("none");
+        assert_eq!(collect_codex_options(&report).len(), 1);
+    }
+
+    #[test]
+    fn providers_report_their_wire_capabilities() {
+        use zerocode_core::bots::BotWireKind;
+
+        let providers = collect_providers();
+        let [codex, claude, antigravity] = providers.as_slice() else {
+            panic!("expected the three runnable providers")
+        };
+        assert_eq!(codex.provider, BotProvider::Codex);
+        assert_eq!(codex.wire_kind, BotWireKind::AppServer);
+        assert!(!codex.supports_effort && codex.supports_multiplexing);
+        assert_eq!(claude.provider, BotProvider::Claude);
+        assert_eq!(claude.wire_kind, BotWireKind::ClaudeStream);
+        assert!(claude.supports_effort && !claude.supports_multiplexing);
+        assert_eq!(antigravity.provider, BotProvider::Antigravity);
+        assert!(antigravity.supports_effort && antigravity.requires_slot_serialization);
+        assert!(providers.iter().all(|meta| meta.runnable));
+    }
+
+    #[test]
+    fn zo_oauth_summary_reports_only_recognized_top_level_keys() {
+        let entries = collect_zo_oauth_entries(
+            br#"{"oauth":{"label":"sample"},"openai_oauth":null,"other":{"google_code_assist_oauth":{}}}"#
+                .as_slice(),
+        );
+        let ids: Vec<_> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["oauth", "openai_oauth"]);
+        assert!(entries.iter().all(|entry| entry.account_hint.is_none()));
+        assert!(entries.iter().all(|entry| !entry.runnable_in_bots));
+        assert!(collect_zo_oauth_entries(b"invalid json".as_slice()).is_empty());
+    }
 }

@@ -39,7 +39,10 @@
   const state = {
     registry: { schema_version: 1, bots: [] },
     accounts: [],
+    providers: null,
+    oauthConnections: [],
     lineup: {},
+    inspectorTab: "memory",
     activeChannelId: "ch-main",
     channels: ["ch-main"],
     activeBotId: null,
@@ -64,6 +67,13 @@
   let deleteArmTimer = null;
   let lastRailSig = "";
   let lastMentionSig = "";
+  const narrowLayout = window.matchMedia("(max-width: 1020px)");
+  let desktopInspectorOpen = true;
+  let narrowInspectorOpen = false;
+  // null follows the IDE's active account. An explicit "" keeps the system choice.
+  let modalAccountChoice = null;
+  let sharedContextLoading = false;
+  let sharedContextQueued = false;
 
   function getInvoker() {
     if (window.__BOTS_BRIDGE__?.invoke) return window.__BOTS_BRIDGE__.invoke;
@@ -91,6 +101,12 @@
   const dom = {
     rail: document.getElementById("bots-rail"),
     inspector: document.getElementById("bots-inspector"),
+    btnToggleInspector: document.getElementById("btn-toggle-inspector"),
+    inspectorNoBot: document.getElementById("inspector-no-bot"),
+    inspectorDocs: document.getElementById("inspector-bot-docs"),
+    sharedOAuthList: document.getElementById("shared-oauth-list"),
+    sharedSettingsList: document.getElementById("shared-settings-list"),
+    sharedSettingsFeedback: document.getElementById("shared-settings-feedback"),
     botsList: document.getElementById("bots-list"),
     botsCount: document.getElementById("bots-count"),
     channelsList: document.getElementById("channels-list"),
@@ -101,6 +117,9 @@
     routinesList: document.getElementById("routines-list"),
     routinesCount: document.getElementById("routines-count"),
     budgetPill: document.getElementById("budget-pill"),
+    oauthPill: document.getElementById("oauth-sync-pill"),
+    onboard: document.getElementById("bots-onboard"),
+    onboardOAuthSummary: document.getElementById("onboard-oauth-summary"),
     activeAvatar: document.getElementById("active-bot-avatar"),
     activeName: document.getElementById("active-bot-name"),
     activeWire: document.getElementById("active-bot-wire"),
@@ -131,6 +150,9 @@
     modal: document.getElementById("bot-modal"),
     modalTitle: document.getElementById("modal-title"),
     modalPreview: document.getElementById("modal-avatar-preview"),
+    modalAccountStatus: document.getElementById("modal-account-status"),
+    btnRefreshContext: document.getElementById("btn-refresh-context"),
+    btnSubmitBot: document.getElementById("btn-submit-bot"),
     modalWireHint: document.getElementById("modal-wire-hint"),
     modalError: document.getElementById("modal-error"),
     form: document.getElementById("bot-form"),
@@ -155,6 +177,11 @@
     workspaceFolderPath: document.getElementById("workspace-folder-path"),
   };
 
+  const inspectorTabs = {
+    memory: document.getElementById("inspector-tab-memory"),
+    shared: document.getElementById("inspector-tab-shared"),
+  };
+
   function utf8Len(text) {
     return new TextEncoder().encode(text || "").length;
   }
@@ -166,6 +193,13 @@
 
   function activeBot() {
     return state.registry.bots.find((b) => b.id === state.activeBotId) || state.registry.bots[0] || null;
+  }
+
+  function renderTranscriptEmpty() {
+    const noBots = state.registry.bots.length === 0;
+    dom.onboard.hidden = !noBots;
+    dom.viewport.inert = noBots;
+    dom.empty.hidden = noBots || state.messages.length > 0;
   }
 
   function resetMessages(list) {
@@ -180,7 +214,7 @@
       deduped.push(msg);
     }
     state.messages = deduped;
-    dom.empty.hidden = deduped.length > 0;
+    renderTranscriptEmpty();
     vlist.setItems(deduped, { scrollToBottom: true });
   }
 
@@ -197,7 +231,7 @@
     }
     state.messages.push(msg);
     vlist.appendItem(msg);
-    dom.empty.hidden = state.messages.length > 0;
+    renderTranscriptEmpty();
     return true;
   }
 
@@ -213,7 +247,7 @@
     }
     if (!fresh.length) return false;
     state.messages = fresh.concat(state.messages);
-    dom.empty.hidden = state.messages.length > 0;
+    renderTranscriptEmpty();
     vlist.prependItems(fresh);
     return true;
   }
@@ -325,18 +359,147 @@
       : t("bots.turnFailedRun", "이 차례는 돌지 않았습니다. 봇의 CLI가 시작하지 못했거나 답하지 않았습니다.");
   }
 
-  function wireLabel(provider) {
-    switch (provider) {
-      case "codex":
-        return "app-server (mux)";
-      case "claude":
-        return "claude-stream";
-      case "acp":
-        return "acp (mux)";
-      case "antigravity":
-        return "slot-locked";
-      default:
-        return provider || "-";
+  function providerMeta(provider) {
+    return state.providers?.find((meta) => meta.provider === provider);
+  }
+
+  function providerLabel(provider) {
+    return provider.charAt(0).toUpperCase() + provider.slice(1);
+  }
+
+  function wireLabel(meta) {
+    if (meta?.requires_slot_serialization) return t("bots.singleSlot", "단일 로그인 슬롯");
+    return meta?.wire_kind?.replaceAll("_", "-") || "";
+  }
+
+  function activeIdeAccount(accounts) {
+    return accounts.find((account) => account.active && account.signed_in) ?? accounts.find((account) => account.active);
+  }
+
+  function accountLabel(account) {
+    if (account.is_system) {
+      return account.label && account.label !== "system"
+        ? t("bots.systemAccountFmt", "시스템 기본값: {{account}}", { account: account.label })
+        : t("bots.systemDefaultAccount", "시스템 / 기본값");
+    }
+    return account.short_id && account.short_id !== account.label
+      ? `${account.label} (${account.short_id})`
+      : account.label;
+  }
+
+  function accountState(account) {
+    if (!account?.signed_in) return "halt";
+    return account.active ? "ready" : "warn";
+  }
+
+  function accountStateLabel(account) {
+    if (!account) return t("bots.oauthUnconfirmed", "로그인 미확인");
+    if (!account.signed_in) return t("bots.accountExpired", "만료됨");
+    return account.active ? t("bots.accountActive", "IDE 활성") : t("bots.accountInactive", "비활성");
+  }
+
+  function sharedRow(label, details, status, tone) {
+    const row = document.createElement("li");
+    row.className = "bots-shared-row";
+    const body = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = label;
+    body.appendChild(title);
+    if (details) {
+      const hint = document.createElement("span");
+      hint.className = "bots-field-hint";
+      hint.textContent = details;
+      body.appendChild(hint);
+    }
+    row.appendChild(body);
+    if (status) {
+      const pill = document.createElement("span");
+      pill.className = `bots-pill bots-pill-${tone}`;
+      pill.textContent = status;
+      row.appendChild(pill);
+    }
+    return row;
+  }
+
+  function renderSharedContext() {
+    // A Zo key shows a stored entry, not proof of a working sign-in.
+    const count = state.oauthConnections.filter((entry) => entry.signed_in && entry.source !== "zo").length;
+    const summary = count
+      ? t("bots.oauthCount", "IDE OAuth · 로그인 {{count}}개", { count })
+      : t("bots.oauthNone", "IDE OAuth 로그인 미확인");
+    dom.oauthPill.hidden = false;
+    dom.oauthPill.classList.toggle("bots-pill-ready", count > 0);
+    dom.oauthPill.classList.toggle("bots-pill-warn", count === 0);
+    if (dom.oauthPill.textContent !== summary) dom.oauthPill.textContent = summary;
+    dom.onboardOAuthSummary.textContent = summary;
+
+    const oauthRows = state.oauthConnections.map((entry) => {
+      const scope = entry.runnable_in_bots
+        ? t("bots.oauthShared", "봇과 공유")
+        : entry.source === "zo"
+          ? t("bots.oauthZo", "zo에 저장")
+          : t("bots.oauthCli", "CLI 로그인 · IDE에서 관리");
+      const details = [scope, entry.account_hint].filter(Boolean).join(" · ");
+      if (entry.source === "zo") {
+        return sharedRow(entry.label, details, t("bots.oauthStored", "저장됨"), "warn");
+      }
+      return entry.signed_in
+        ? sharedRow(entry.label, details, t("bots.oauthConnected", "로그인됨"), "ready")
+        : sharedRow(entry.label, details, t("bots.oauthUnconfirmed", "로그인 미확인"), "halt");
+    });
+    dom.sharedOAuthList.replaceChildren(...(oauthRows.length ? oauthRows : [sharedRow(summary)]));
+
+    const providerRows = (state.providers ?? []).filter((meta) => meta.runnable !== false).map((meta) => {
+      const account = activeIdeAccount(state.accounts.filter((entry) => entry.provider === meta.provider));
+      const modelCount = state.lineup[meta.provider]?.length ?? 0;
+      const details = [
+        account && accountLabel(account),
+        t("bots.sharedModelCount", "IDE 모델 {{count}}개", { count: modelCount }),
+      ].filter(Boolean).join(" · ");
+      return sharedRow(providerLabel(meta.provider), details, accountStateLabel(account), accountState(account));
+    });
+    dom.sharedSettingsList.replaceChildren(...(providerRows.length
+      ? providerRows
+      : [sharedRow(t("bots.sharedNoProviders", "봇에서 사용할 수 있는 제공자가 없습니다."))]));
+
+    renderStageBanner();
+    if (!dom.modal.hidden) {
+      const provider = dom.formProvider.value;
+      populateModalProviders(provider);
+      refreshModalCascade(provider === dom.formProvider.value ? undefined : { model: "", effort: "" });
+    }
+  }
+
+  function applySharedContext(snap) {
+    state.accounts = snap.accounts ?? [];
+    state.lineup = snap.lineup ?? {};
+    state.oauthConnections = snap.oauth_connections ?? [];
+    state.providers = Array.isArray(snap.providers)
+      ? snap.providers
+      : [...new Set([...state.accounts.map((account) => account.provider), ...Object.keys(state.lineup)])]
+        .map((provider) => ({ provider, supports_effort: true }));
+  }
+
+  async function refreshSharedContext() {
+    if (!state.providers || sharedContextLoading) {
+      sharedContextQueued = true;
+      return;
+    }
+    sharedContextLoading = true;
+    dom.btnRefreshContext.setAttribute("aria-busy", "true");
+    try {
+      do {
+        sharedContextQueued = false;
+        // Older bridges may not provide the command. Keep the bootstrap context.
+        const snap = await invokeCmd("bots_refresh_context").catch(() => null);
+        if (Array.isArray(snap?.accounts)) {
+          applySharedContext(snap);
+          renderSharedContext();
+        }
+      } while (sharedContextQueued);
+    } finally {
+      sharedContextLoading = false;
+      dom.btnRefreshContext.removeAttribute("aria-busy");
     }
   }
 
@@ -457,6 +620,9 @@
 
   function renderStageBanner() {
     const bot = activeBot();
+    renderTranscriptEmpty();
+    dom.inspectorNoBot.hidden = Boolean(bot);
+    dom.inspectorDocs.hidden = !bot;
     dom.budgetPill.textContent = t("bots.budgetFmt", "{{active}}/{{max}} 활성 · 유휴 {{idle}} 프로세스", {
       active: state.runtimeBudget.active_processes,
       max: state.runtimeBudget.max_processes,
@@ -465,8 +631,8 @@
 
     if (!bot) {
       dom.activeName.textContent = t("bots.newBot", "+ 새 봇 만들기");
-      dom.activeWire.textContent = "-";
-      dom.activeAccount.textContent = "-";
+      dom.activeWire.hidden = true;
+      dom.activeAccount.hidden = true;
       dom.activeSummary.textContent = "";
       dom.activeAvatar.innerHTML = "";
       return;
@@ -475,11 +641,16 @@
     const mood = state.moods[bot.id] || bot.appearance?.mood || "idle";
     renderAvatar(dom.activeAvatar, { ...bot.appearance, mood }, true);
     dom.activeName.textContent = bot.name;
-    dom.activeWire.textContent = wireLabel(bot.binding.provider);
-    const acc = state.accounts.find((a) => a.id === bot.binding.account_id);
+    dom.activeWire.textContent = wireLabel(providerMeta(bot.binding.provider));
+    dom.activeWire.hidden = !dom.activeWire.textContent;
+    const accounts = state.accounts.filter((account) => account.provider === bot.binding.provider);
+    const acc = bot.binding.account_id
+      ? accounts.find((account) => account.id === bot.binding.account_id)
+      : activeIdeAccount(accounts);
+    dom.activeAccount.hidden = false;
     dom.activeAccount.textContent = acc
-      ? `${acc.label} (${acc.short_id})`
-      : bot.binding.account_id || "system";
+      ? accountLabel(acc)
+      : bot.binding.account_id || t("bots.systemDefaultAccount", "시스템 / 기본값");
     dom.activeSummary.textContent = `${bot.binding.model}${
       bot.binding.effort ? ` · ${bot.binding.effort}` : ""
     } — ${bot.summary}`;
@@ -654,13 +825,24 @@
   function populateModalPickers() {
     dom.formShape.innerHTML = SHAPES.map((s) => `<option value="${s.id}">${s.label}</option>`).join("");
     dom.formPalette.innerHTML = PALETTES.map((p) => `<option value="${p.id}">${p.label}</option>`).join("");
-    dom.formProvider.innerHTML = [
-      ["codex", "Codex (app-server mux)"],
-      ["claude", "Claude (stream-json)"],
-      ["antigravity", "Antigravity (slot-locked)"],
-    ]
-      .map(([v, label]) => `<option value="${v}">${label}</option>`)
-      .join("");
+  }
+
+  function populateModalProviders(preferred) {
+    function option(provider, meta) {
+      const wire = wireLabel(meta);
+      const label = providerLabel(provider);
+      return new Option(wire ? `${label} (${wire})` : label, provider);
+    }
+    const options = (state.providers ?? [])
+      .filter((meta) => meta.runnable !== false)
+      .map((meta) => option(meta.provider, meta));
+    const editingProvider = state.registry.bots.find((bot) => bot.id === state.editingBotId)?.binding.provider;
+    if (editingProvider && !options.some((opt) => opt.value === editingProvider)) {
+      options.push(option(editingProvider));
+    }
+    dom.formProvider.replaceChildren(...options);
+    if (options.some((opt) => opt.value === preferred)) dom.formProvider.value = preferred;
+    dom.btnSubmitBot.disabled = options.length === 0;
   }
 
   function modelsForProvider(provider) {
@@ -670,8 +852,7 @@
       : [{ id: "auto", efforts: ["medium", "high"] }];
   }
 
-  function refreshEffortOptions() {
-    const prev = dom.formEffort.value;
+  function refreshEffortOptions(prev = dom.formEffort.value) {
     const models = modelsForProvider(dom.formProvider.value);
     const picked = models.find((m) => m.id === dom.formModel.value) || models[0];
     const efforts = picked?.efforts?.length ? picked.efforts : ["low", "medium", "high"];
@@ -686,43 +867,68 @@
     if (prev && efforts.includes(prev)) dom.formEffort.value = prev;
   }
 
-  function refreshModalCascade() {
+  function accountOptionLabel(account) {
+    const auth = account.auth_kind === "api-key"
+      ? t("bots.authApiKey", "API 키")
+      : account.auth_kind === "google-oauth"
+        ? t("bots.authGoogle", "Google OAuth")
+        : account.auth_kind === "oauth"
+          ? t("bots.authOAuth", "OAuth 로그인")
+          : null;
+    return [accountLabel(account), auth, accountStateLabel(account)].filter(Boolean).join(" · ");
+  }
+
+  function renderModalAccountStatus() {
+    const option = state.accounts.find((account) => account.provider === dom.formProvider.value
+      && (account.is_system ? "" : account.id) === dom.formAccount.value);
+    const tone = accountState(option);
+    dom.modalAccountStatus.classList.toggle("is-ok", tone === "ready");
+    dom.modalAccountStatus.classList.toggle("is-warn", tone === "warn");
+    dom.modalAccountStatus.classList.toggle("is-halt", tone === "halt");
+    dom.modalAccountStatus.textContent = !option
+      ? t("bots.accountLoginMissing", "로그인이 확인되지 않았습니다. IDE 계정 설정을 확인하세요.")
+      : !option.signed_in
+        ? t("bots.accountLoginExpired", "로그인이 만료되었거나 로그아웃되었습니다. IDE에서 다시 로그인하세요.")
+        : option.active
+          ? t("bots.accountMatchesIde", "IDE에서 현재 사용하는 로그인입니다.")
+          : t("bots.accountNotSelected", "IDE에서 사용 중인 계정이 아닙니다. 봇은 IDE 계정을 바꾸지 않습니다.");
+  }
+
+  function refreshModalCascade({ model = dom.formModel.value, effort = dom.formEffort.value } = {}) {
     const provider = dom.formProvider.value;
-    // Codex takes no effort from a bot's turn (its wire sets the model only): no field to set one (review 1.1.200, item 6).
-    dom.formEffortField.hidden = provider === "codex";
-    dom.modalWireHint.textContent =
-      provider === "codex"
+    const meta = providerMeta(provider);
+    dom.formEffortField.hidden = meta ? !meta.supports_effort : false;
+    dom.modalWireHint.textContent = meta?.requires_slot_serialization
+      ? t("bots.wireHintAgy", "Antigravity: 단일 슬롯 보호 락 (NativeSlotSwap 직렬화)")
+      : meta?.wire_kind === "app_server"
         ? t("bots.wireHintCodex", "Codex app-server: 계정/워크스페이스당 1 프로세스 멀티플렉싱 + turn/steer 지원")
-        : provider === "claude"
+        : meta?.wire_kind === "claude_stream"
           ? t("bots.wireHintClaude", "Claude stream-json: 유휴 0 프로세스 · 온디맨드 --resume · 중간 개입 지원")
-          : provider === "acp"
+          : (meta?.wire_kind ?? provider) === "acp"
             ? t("bots.wireHintAcp", "ACP (--acp): 프로필당 1 프로세스 다중 세션 공유 (Gemini/외부 봇)")
-            : t("bots.wireHintAgy", "Antigravity: 단일 슬롯 보호 락 (NativeSlotSwap 직렬화)");
+            : "";
 
     const matchingAccounts = state.accounts.filter((a) => a.provider === provider);
-    const accFrag = document.createDocumentFragment();
-    const defaultOpt = document.createElement("option");
-    defaultOpt.value = "";
-    defaultOpt.textContent = t("bots.systemDefaultAccount", "시스템 / 기본값");
-    accFrag.appendChild(defaultOpt);
-    for (const a of matchingAccounts) {
-      const opt = document.createElement("option");
-      opt.value = a.id;
-      opt.textContent = `${a.label} (${a.short_id})`;
-      accFrag.appendChild(opt);
+    const accountOptions = matchingAccounts.map((account) =>
+      new Option(accountOptionLabel(account), account.is_system ? "" : account.id),
+    );
+    if (!matchingAccounts.some((account) => account.is_system)) {
+      accountOptions.unshift(new Option(t("bots.systemDefaultAccount", "시스템 / 기본값"), ""));
     }
-    dom.formAccount.replaceChildren(accFrag);
+    if (!accountOptions.some((opt) => opt.value === modalAccountChoice)) modalAccountChoice = null;
+    dom.formAccount.replaceChildren(...accountOptions);
+    const active = activeIdeAccount(matchingAccounts);
+    dom.formAccount.value = modalAccountChoice ?? (active && !active.is_system ? active.id : "");
+    renderModalAccountStatus();
 
-    const models = modelsForProvider(provider);
-    const modelFrag = document.createDocumentFragment();
-    for (const m of models) {
-      const opt = document.createElement("option");
-      opt.value = m.id;
-      opt.textContent = m.id;
-      modelFrag.appendChild(opt);
+    const modelOptions = modelsForProvider(provider).map(({ id }) => new Option(id, id));
+    const binding = state.registry.bots.find((bot) => bot.id === state.editingBotId)?.binding;
+    if (model && model === binding?.model && provider === binding.provider && !modelOptions.some((opt) => opt.value === model)) {
+      modelOptions.push(new Option(model, model));
     }
-    dom.formModel.replaceChildren(modelFrag);
-    refreshEffortOptions();
+    dom.formModel.replaceChildren(...modelOptions);
+    if (modelOptions.some((opt) => opt.value === model)) dom.formModel.value = model;
+    refreshEffortOptions(effort);
   }
 
   function updateModalAvatar() {
@@ -802,8 +1008,9 @@
 
   function openBotModal(bot = null) {
     state.editingBotId = bot ? bot.id : null;
+    modalAccountChoice = bot ? bot.binding.account_id ?? "" : null;
     setModalError("");
-    populateModalPickers();
+    populateModalProviders(bot?.binding.provider);
     dom.modalTitle.textContent = bot ? t("bots.editBotTitle", "봇 설정 수정") : t("bots.createBotTitle", "새 봇 만들기");
     dom.formId.value = bot ? bot.id : "";
     dom.formId.disabled = Boolean(bot);
@@ -811,30 +1018,12 @@
     dom.formSummary.value = bot ? bot.summary : "";
     dom.formShape.value = bot?.appearance?.shape || "bloub";
     dom.formPalette.value = bot?.appearance?.palette || "emerald";
-    if (bot?.binding?.provider === "acp") {
-      const legacyOpt = document.createElement("option");
-      legacyOpt.value = "acp";
-      legacyOpt.textContent = "ACP (legacy)";
-      dom.formProvider.appendChild(legacyOpt);
-    }
-    dom.formProvider.value = bot?.binding?.provider || "codex";
-    refreshModalCascade();
-    if (bot?.binding?.account_id) dom.formAccount.value = bot.binding.account_id;
-    if (bot?.binding?.model) {
-      if (!Array.from(dom.formModel.options).some((o) => o.value === bot.binding.model)) {
-        const extra = document.createElement("option");
-        extra.value = bot.binding.model;
-        extra.textContent = bot.binding.model;
-        dom.formModel.appendChild(extra);
-      }
-      dom.formModel.value = bot.binding.model;
-      refreshEffortOptions();
-    }
-    if (bot?.binding?.effort) dom.formEffort.value = bot.binding.effort;
+    refreshModalCascade({ model: bot?.binding.model ?? "", effort: bot?.binding.effort ?? "" });
     setModalWorkspacePath(bot?.workspace_path || "");
     updateModalAvatar();
     dom.modal.hidden = false;
     (bot ? dom.formName : dom.formId).focus();
+    void refreshSharedContext();
   }
 
   function closeModal() {
@@ -845,6 +1034,39 @@
     dom.modal.hidden = true;
     state.editingBotId = null;
     setModalError("");
+  }
+
+  function paintInspectorVisibility() {
+    const open = narrowLayout.matches ? narrowInspectorOpen : desktopInspectorOpen;
+    if (!open && dom.inspector.contains(document.activeElement)) dom.btnToggleInspector.focus();
+    dom.inspector.hidden = !open;
+    dom.btnToggleInspector.setAttribute("aria-expanded", String(open));
+  }
+
+  function setInspectorOpen(open) {
+    if (narrowLayout.matches) narrowInspectorOpen = open;
+    else desktopInspectorOpen = open;
+    paintInspectorVisibility();
+  }
+
+  function selectInspectorTab(key) {
+    state.inspectorTab = key;
+    for (const [name, tab] of Object.entries(inspectorTabs)) {
+      const selected = name === state.inspectorTab;
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      document.getElementById(tab.getAttribute("aria-controls")).hidden = !selected;
+    }
+  }
+
+  async function openIdeAccounts() {
+    dom.sharedSettingsFeedback.hidden = true;
+    try {
+      await invokeCmd("open_ide_accounts_settings").catch(() => invokeCmd("focus_ide_window"));
+    } catch {
+      dom.sharedSettingsFeedback.textContent = t("bots.openIdeAccountsFailed", "IDE 창을 열지 못했습니다.");
+      dom.sharedSettingsFeedback.hidden = false;
+    }
   }
 
   function syncLiveStreamBanner() {
@@ -911,7 +1133,7 @@
       document.documentElement.dataset.windowHidden = String(document.hidden);
       if (!document.hidden && state.dirtyWhileHidden) {
         state.dirtyWhileHidden = false;
-        dom.empty.hidden = state.messages.length > 0;
+        renderTranscriptEmpty();
         vlist.setItems(state.messages, { scrollToBottom: false });
         syncLiveStreamBanner();
         renderBotsRail();
@@ -932,15 +1154,32 @@
       dom.rail.classList.toggle("is-open");
     });
 
-    document.getElementById("btn-toggle-inspector").addEventListener("click", () => {
-      if (window.matchMedia("(max-width: 1020px)").matches) {
-        dom.inspector.classList.toggle("is-open");
-      } else {
-        dom.inspector.hidden = !dom.inspector.hidden;
-      }
+    narrowLayout.addEventListener("change", paintInspectorVisibility);
+    paintInspectorVisibility();
+    dom.btnToggleInspector.addEventListener("click", () => setInspectorOpen(dom.inspector.hidden));
+    for (const [key, tab] of Object.entries(inspectorTabs)) {
+      tab.addEventListener("click", () => selectInspectorTab(key));
+      tab.addEventListener("keydown", (ev) => {
+        let next;
+        if (ev.key === "Home") next = "memory";
+        else if (ev.key === "End") next = "shared";
+        else if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") next = key === "memory" ? "shared" : "memory";
+        else return;
+        ev.preventDefault();
+        selectInspectorTab(next);
+        inspectorTabs[next].focus();
+      });
+    }
+    document.getElementById("btn-view-shared-settings").addEventListener("click", () => {
+      setInspectorOpen(true);
+      selectInspectorTab("shared");
+      inspectorTabs.shared.focus();
     });
+    document.getElementById("btn-open-ide-accounts").addEventListener("click", () => void openIdeAccounts());
+    dom.btnRefreshContext.addEventListener("click", () => void refreshSharedContext());
 
     document.getElementById("btn-new-bot").addEventListener("click", () => openBotModal(null));
+    document.getElementById("btn-first-bot").addEventListener("click", () => openBotModal(null));
     document.getElementById("btn-edit-bot").addEventListener("click", () => {
       const bot = activeBot();
       if (bot) openBotModal(bot);
@@ -1026,11 +1265,19 @@
     });
     dom.formShape.addEventListener("change", updateModalAvatar);
     dom.formPalette.addEventListener("change", updateModalAvatar);
-    dom.formProvider.addEventListener("change", refreshModalCascade);
-    dom.formModel.addEventListener("change", refreshEffortOptions);
+    dom.formProvider.addEventListener("change", () => {
+      modalAccountChoice = null;
+      refreshModalCascade({ model: "", effort: "" });
+    });
+    dom.formAccount.addEventListener("change", () => {
+      modalAccountChoice = dom.formAccount.value;
+      renderModalAccountStatus();
+    });
+    dom.formModel.addEventListener("change", () => refreshEffortOptions());
 
     dom.form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      if (!dom.formProvider.value) return;
       setModalError("");
       const draft = {
         id: dom.formId.value.trim(),
@@ -1204,7 +1451,7 @@
   /* The words drawn from data rather than markup, again in the language now in force. */
   function repaintWords() {
     applyDom();
-    renderStageBanner();
+    if (state.providers) renderSharedContext();
     renderApprovals();
     renderRoutines();
     if (!dom.modal.hidden) {
@@ -1224,7 +1471,10 @@
     const listener = getListener();
     if (listener) {
       await listener("bots:delta", (event) => handleDelta(event.payload || event));
+      await listener("bots:accounts-changed", () => void refreshSharedContext());
+      await listener("summon-lineup:read", () => void refreshSharedContext());
       await listener("settings:changed", () => {
+        void refreshSharedContext();
         void followPersonSettings()
           .then((changed) => {
             if (changed) repaintWords();
@@ -1239,8 +1489,7 @@
     ]);
     applyDom();
     state.registry = snap.registry || { schema_version: 1, bots: [] };
-    state.accounts = snap.accounts || [];
-    state.lineup = snap.lineup || {};
+    applySharedContext(snap);
     state.activeChannelId = snap.active_channel_id || "ch-main";
     state.channels = Array.isArray(snap.channels) && snap.channels.length ? snap.channels : [state.activeChannelId];
     state.moods = snap.moods || {};
@@ -1255,7 +1504,8 @@
 
     renderBotsRail();
     renderChannels();
-    renderStageBanner();
+    renderSharedContext();
+    if (sharedContextQueued) void refreshSharedContext();
     renderApprovals();
     renderRoutines();
     if (state.registry.bots[0]) {
