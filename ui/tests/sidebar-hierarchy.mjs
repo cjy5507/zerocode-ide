@@ -47,7 +47,10 @@ import { openWindowTestPage } from "./window-boot.mjs";
  *      With the agent rows switched off no card shows a row, and the edge is the checkout's again;
  *   ⑩ the line of a checkout whose worker stands under its coordinator (t-165510). Its card draws no row of its own, and
  *      its branch line still says where the work there stands: a question open and answered, the hand-in, the landing —
- *      each as it happens, as 1.1.200 said it with the worker's row in the card. */
+ *      each as it happens, as 1.1.200 said it with the worker's row in the card;
+ *   ⑪ a question is not folded away (review I6). A card that holds more than one agent shows what is at work and folds
+ *      what is over; a coordinator parked off the stage (its tab closed, its agent running on), every turn under it
+ *      over, with a worker waiting for an answer under it, is not over. */
 
 const RUN = "run-hier";
 const LEAD = 9801;
@@ -827,6 +830,52 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         handed.under && handed.stage === "넘김 끝 · 검토 대기" && handed.worker === "" && handed.id === `t-${AWAY}`
           && landed.under && landed.stage === "착지됨",
         JSON.stringify({ handed, landed }),
+      );
+    } finally {
+      await page.close();
+    }
+  }
+
+  /* ⑪ a coordinator parked off the stage, every turn under it over but a worker's question, another agent at work beside. */
+  {
+    const { page } = await openWindowTestPage(browser, origin, { faults });
+    try {
+      await standScene(page, { parented: false });
+      const stood = await page.evaluate(async ({ lead, worker, away, second }) => {
+        tabs.push({ kind: "term", worktree: "/r/idle", id: `tab-${away}`, layout: { type: "leaf", term: away } });
+        paneAgents.set(away, "claude");
+        window.__LEDGER__ = [...window.__LEDGER__, {
+          ...window.__LEDGER__[0], term: away, worker: `w-${away}`, checkout: "/r/idle", task: "물음 연 과업", task_id: `t-${away}`,
+          asking: true,
+        }];
+        for (const term of [lead, worker, away]) {
+          window.__TELL__("hook:agent", { term, state: "done", agent: "claude", session: `s-${term}`, model: "claude-opus-5-5" });
+        }
+        // The coordinator's tab is closed while its agent runs on: its pane is parked, its row stands from there.
+        const at = tabs.findIndex((tab) => tab.id === `tab-${lead}`);
+        if (at >= 0) tabs.splice(at, 1);
+        detachedAgents.set(lead, "/r/main");
+        // Another agent at work in that checkout, on the stage: the card shows what is at work and folds what is over.
+        window.__PANE__(second, "/r/main");
+        setActiveTab(`tab-${second}`);
+        await window.__LEDGER_MOVED__();
+        for (let tries = 0; tries < 80 && paneLedger.get(away)?.asking !== true; tries += 1) {
+          await new Promise((done) => setTimeout(done, 25));
+        }
+        await window.__SETTLE__();
+        const host = document.querySelector('.wt-agents[data-worktree-path="/r/main"]');
+        const node = host?.querySelector(`.wt-agent[data-term="${away}"]:not(.is-crew):not(.is-history):not([data-sub])`) ?? null;
+        return {
+          shown: node !== null && node.getClientRects().length > 0,
+          word: node?.querySelector(":scope > .wt-agent-state")?.textContent ?? "",
+          second: host?.querySelector(`.wt-agent[data-term="${second}"]`) !== null,
+          parked: detachedAgents.has(lead),
+        };
+      }, { lead: LEAD, worker: WORKER, away: AWAY, second: SECOND });
+      ok(
+        "⑪ a worker's open question under a coordinator parked off the stage is not folded away with what is over, beside another agent at work in that checkout",
+        stood.parked && stood.second && stood.shown && stood.word === "답 기다림",
+        JSON.stringify(stood),
       );
     } finally {
       await page.close();

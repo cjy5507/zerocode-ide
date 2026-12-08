@@ -4274,11 +4274,13 @@ mod tests {
         /* And the whole group is asked, not the root alone: a settled,
          * detached coordinator over a child that is still working or asking
          * is a live group (navigator design, Fable audit B1) — folding it
-         * away hid the very question nobody then answered. */
+         * away hid the very question nobody then answered. A worker whose
+         * question the ledger holds asks too (review I6, t-165510). */
         assert!(
             latest.contains("LIVE_HOOK_STATES.has(state) ||")
-                && latest
-                    .contains("members.some((row) => LIVE_HOOK_STATES.has(agentRowState(row)))")
+                && latest.contains(
+                    "members.some((row) => LIVE_HOOK_STATES.has(agentRowState(row)) || agentRowAsking(row))"
+                )
                 && latest.contains("!rows[seat].detached,")
                 && latest.contains("staged: members.some((row) => agentRowHere(row))"),
             "a working agent or an agent with a LIVE PANE between turns reads \

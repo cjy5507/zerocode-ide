@@ -11587,10 +11587,11 @@ function summarizeAgentRows(rows, options = {}) {
       // 닫힌(detached) 에이전트뿐이다.
       // 구성원 전체를 본다: 부모가 detached+done이어도 그 밑에 묻는 자식이
       // 있으면 그 그룹은 산 것이고, 접힌 카드가 그 물음을 숨기면 아무도 답하지
-      // 않는다(설계: navigator-active-history, Fable 감사 B1).
+      // 않는다(설계: navigator-active-history, Fable 감사 B1). 원장이 물음이라 하는 워커(`agentRowAsking`)도
+      // 묻는 자식이다 — 그 줄은 걷기에서도 산 줄이다(검수 I6, t-165510).
       live:
         LIVE_HOOK_STATES.has(state) ||
-        members.some((row) => LIVE_HOOK_STATES.has(agentRowState(row))) ||
+        members.some((row) => LIVE_HOOK_STATES.has(agentRowState(row)) || agentRowAsking(row)) ||
         !rows[seat].detached,
       staged: members.some((row) => agentRowHere(row)),
       born: agentRowAt(rows[seat], now),
