@@ -165,6 +165,17 @@ class ReceiptTests(unittest.TestCase):
                               env={"HOME": str(self.root / "git-home"), "PATH": os.defpath,
                                    "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}).stdout
 
+    def run_main(self, action, ledger, output=None):
+        """main as the launcher calls it, with the fake ledger: its exit code and the answer it prints."""
+        files = ["--output", output] if action == "run" else ["--metadata", self.args.metadata, "--log", self.args.log]
+        argv = [action, "--repo", self.args.repo, "--gate", "gate-root", "--task", "t-1", "--attempt", "none", *files,
+                "--profile", self.args.profile, "--timeout", str(self.args.timeout),
+                "--scope", "deterministic", "--closure", "declared", "--", *self.args.command]
+        captured = io.StringIO()
+        with mock.patch.object(gate, "Ledger", return_value=ledger), contextlib.redirect_stdout(captured):
+            code = gate.main(trust=self.args.trust, argv=argv)
+        return code, json.loads(captured.getvalue())
+
     def fingerprint(self, environment=None):
         return gate.fingerprint(self.args, gate.execution_environment(self.args) if environment is None else environment, self.args.command)
 
@@ -259,6 +270,61 @@ class ReceiptTests(unittest.TestCase):
             f"from pathlib import Path; import sys; Path('source.rs').write_text('changed'); sys.stdout.buffer.write({PASS!r})"]
         ledger = FakeLedger()
         self.produce(ledger)
+        self.assertFalse(ledger.metadata["inputsUnchanged"])
+
+    def test_one_fingerprint_hashes_a_toolchain_root_once(self):
+        # configure's pinned check and the toolchain dimension read one observation. The Cargo fixture's SDK copy
+        # (949 MB) was hashed twice in every fingerprint.
+        runtime = self.tools / "runtime"
+        with mock.patch.object(gate, "file_digest", wraps=gate.file_digest) as hashed:
+            inputs = self.fingerprint()
+        self.assertIsNotNone(inputs["policy"])
+        self.assertIsNotNone(inputs["toolchain"])
+        self.assertEqual([call.args[0] for call in hashed.call_args_list].count(runtime), 1)
+        with mock.patch.object(gate, "file_digest", wraps=gate.file_digest) as hashed:
+            self.assertEqual(gate.produce(self.args, FakeLedger())["outcome"], "passed")
+        # The run's own pinned check, then once in each of before, just_before and after.
+        self.assertEqual([call.args[0] for call in hashed.call_args_list].count(runtime), 4)
+        # Through main as the launcher calls it: main checks nothing itself, produce and verify each check first.
+        with mock.patch.object(gate, "file_digest", wraps=gate.file_digest) as hashed:
+            code, answer = self.run_main("run", FakeLedger(), output=str(self.root / "main-run"))
+        self.assertEqual((code, answer["outcome"]), (0, "passed"))
+        self.assertEqual([call.args[0] for call in hashed.call_args_list].count(runtime), 4)
+        with mock.patch.object(gate, "file_digest", wraps=gate.file_digest) as hashed:
+            code, answer = self.run_main("verify", FakeLedger())
+        self.assertEqual(answer["decision"], "miss", "the fake ledger never grants a hit")
+        self.assertEqual([call.args[0] for call in hashed.call_args_list].count(runtime), 2)
+
+    def test_run_and_verify_each_refuse_a_changed_pin_before_the_ledger(self):
+        # main asks for no provenance of its own, so each action's own first check is what refuses.
+        marker = self.root / "refused-run-executed"
+        self.args.command = [sys.executable, "-c",
+            f"from pathlib import Path; import sys; Path({str(marker)!r}).write_text('ran'); sys.stdout.buffer.write({PASS!r})"]
+        self.produce(FakeLedger())
+        marker.unlink()
+        for change, path in (("manifest", Path(self.args.trust["policyPath"])), ("toolchain root", self.tools / "runtime")):
+            saved = path.read_bytes()
+            path.write_bytes(b"changed after the pin\n")
+            for action in ("run", "verify"):
+                with self.subTest(change=change, action=action):
+                    ledger = FakeLedger()
+                    code, answer = self.run_main(action, ledger, output=str(self.root / "refused-run"))
+                    self.assertEqual((code, answer["decision"], answer["newExecutions"]), (1, "miss", 0))
+                    self.assertEqual(ledger.calls, [])
+            path.write_bytes(saved)
+        self.assertFalse(marker.exists(), "a refused run executed its command")
+        self.assertFalse((self.root / "refused-run").exists())
+        ledger = FakeLedger()
+        self.run_main("verify", ledger)
+        self.assertEqual([call[0] for call in ledger.calls], ["gate-reuse"], "with the pins intact verify asks the ledger")
+
+    def test_a_toolchain_root_changed_between_two_fingerprints_is_a_mismatch(self):
+        # Each fingerprint observes the root again: one fingerprint's observation never stands in for another's.
+        runtime = self.tools / "runtime"
+        self.args.command = [sys.executable, "-c",
+            f"from pathlib import Path; import sys; Path({str(runtime)!r}).write_bytes(b'changed toolchain'); sys.stdout.buffer.write({PASS!r})"]
+        ledger = FakeLedger()
+        self.assertEqual(self.produce(ledger)["outcome"], "unknown")
         self.assertFalse(ledger.metadata["inputsUnchanged"])
 
     def test_each_real_fingerprint_dimension_reacts_to_its_input(self):

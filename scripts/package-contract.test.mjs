@@ -16,7 +16,7 @@ import {
 } from "./package-contract.mjs";
 import * as contract from "./package-contract.mjs";
 import { assertBundledHelpers, assertChromiumBundle, assertPrivacyUsageDescriptions } from "./check-package-artifacts.mjs";
-import { CHROMIUM_FRAMEWORK, CHROMIUM_HELPERS, chromiumHelperPlist, stageChromium } from "./stage-chromium.mjs";
+import { CHROMIUM_FRAMEWORK, CHROMIUM_HELPERS, buildHelper, chromiumHelperPlist, stageChromium } from "./stage-chromium.mjs";
 import { STAGE_MANIFEST, verifyStageManifest, writeStageManifest } from "./package-stage-manifest.mjs";
 
 test("Cargo package identity comes only from the package section", () => {
@@ -303,6 +303,22 @@ test("release packaging carries Chromium runtime, helpers, notices and JIT entit
   assert.ok(!entitlement.includes("disable-library-validation"));
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   assert.ok(pkg.scripts["tauri:release"].indexOf("stage-chromium.mjs") < pkg.scripts["tauri:release"].indexOf("tauri build"));
+});
+
+// `tauri build` builds the app for the bundle's minimumSystemVersion, over any value already set (tauri-cli 2.11.4
+// src/build.rs:109-111). The helper built just before it takes the same value in the lane and in the smoke, or every
+// crate whose build script reads it, and every crate above those, is compiled twice a run.
+test("the Chromium helper is built for the app's minimum macOS", async () => {
+  const config = JSON.parse(await readFile(new URL("../crates/zerocode-shell/tauri.release.conf.json", import.meta.url), "utf8"));
+  const seen = [];
+  const spawn = (command, args, options) => {
+    seen.push(options.env.MACOSX_DEPLOYMENT_TARGET);
+    return { status: 0, stdout: "" };
+  };
+  for (const env of [{ PATH: process.env.PATH }, { PATH: process.env.PATH, MACOSX_DEPLOYMENT_TARGET: "11.0" }]) {
+    await assert.rejects(buildHelper({ spawn, env }), /did not report the built CEF helper/);
+  }
+  assert.deepEqual(seen, [config.bundle.macOS.minimumSystemVersion, config.bundle.macOS.minimumSystemVersion]);
 });
 
 test("binary smoke checks distinguish source references from root test routes", async () => {

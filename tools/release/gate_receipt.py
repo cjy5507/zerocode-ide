@@ -88,6 +88,12 @@ def check_link_cycles(links):
         visit(name, set())
 
 
+# One fingerprint's observations of its roots, so configure's pinned check and the fingerprint's own dimensions
+# read each root once. Every fingerprint starts with none: before, just_before and after each observe again, and a
+# root changed between them is still a mismatch. None outside a fingerprint.
+ROOT_OBSERVATIONS = None
+
+
 def paths_digest(paths, excluded=()):
     """Hash file contents, relative names and modes. Unknown links fail closed.
 
@@ -99,6 +105,10 @@ def paths_digest(paths, excluded=()):
     omitted = [Path(value).absolute() for value in excluded]
     roots = []
     for name in sorted(set(str(Path(path).absolute()) for path in paths)):
+        key = (name, tuple(map(str, omitted)))
+        if ROOT_OBSERVATIONS is not None and key in ROOT_OBSERVATIONS:
+            roots.append(ROOT_OBSERVATIONS[key])
+            continue
         root = Path(name)
         if any(root.is_relative_to(value) for value in omitted):
             raise UnknownInput("an output declaration hides an input root")
@@ -138,6 +148,8 @@ def paths_digest(paths, excluded=()):
             raise UnknownInput("empty dependency or toolchain input root")
         check_link_cycles(links)
         roots.append([name, entries])
+        if ROOT_OBSERVATIONS is not None:
+            ROOT_OBSERVATIONS[key] = roots[-1]
     return digest(encoded(roots))
 
 
@@ -277,10 +289,13 @@ def provenance(args):
 
 
 def fingerprint(args, environment, command):
+    global ROOT_OBSERVATIONS
     started = time.monotonic_ns()
+    ROOT_OBSERVATIONS = {}
     try:
         return fingerprint_inputs(args, environment, command)
     finally:
+        ROOT_OBSERVATIONS = None
         if isinstance(getattr(args, "trust", None), dict):
             args.trust.setdefault("fingerprintMs", []).append((time.monotonic_ns() - started) // 1_000_000)
 
@@ -731,7 +746,7 @@ def main(trust=None, argv=None):
         if trust is None:
             raise UnknownInput("use the independently pinned external launcher")
         args.trust = trust
-        provenance(args)
+        # produce and verify each check provenance before anything else.
         answer = produce(args) if args.action == "run" else verify(args)
     except ExecutionUnattested:
         answer = {"state": "unattested", "reason": "execution has no authenticated completion",
