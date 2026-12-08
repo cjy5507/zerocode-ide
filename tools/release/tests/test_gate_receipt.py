@@ -261,6 +261,29 @@ class ReceiptTests(unittest.TestCase):
         self.produce(ledger)
         self.assertFalse(ledger.metadata["inputsUnchanged"])
 
+    def test_one_fingerprint_hashes_a_toolchain_root_once(self):
+        # configure's pinned check and the toolchain dimension read one observation. The Cargo fixture's SDK copy
+        # (949 MB) was hashed twice in every fingerprint.
+        runtime = self.tools / "runtime"
+        with mock.patch.object(gate, "file_digest", wraps=gate.file_digest) as hashed:
+            inputs = self.fingerprint()
+        self.assertIsNotNone(inputs["policy"])
+        self.assertIsNotNone(inputs["toolchain"])
+        self.assertEqual([call.args[0] for call in hashed.call_args_list].count(runtime), 1)
+        with mock.patch.object(gate, "file_digest", wraps=gate.file_digest) as hashed:
+            self.assertEqual(gate.produce(self.args, FakeLedger())["outcome"], "passed")
+        # The run's own pinned check, then once in each of before, just_before and after.
+        self.assertEqual([call.args[0] for call in hashed.call_args_list].count(runtime), 4)
+
+    def test_a_toolchain_root_changed_between_two_fingerprints_is_a_mismatch(self):
+        # Each fingerprint observes the root again: one fingerprint's observation never stands in for another's.
+        runtime = self.tools / "runtime"
+        self.args.command = [sys.executable, "-c",
+            f"from pathlib import Path; import sys; Path({str(runtime)!r}).write_bytes(b'changed toolchain'); sys.stdout.buffer.write({PASS!r})"]
+        ledger = FakeLedger()
+        self.assertEqual(self.produce(ledger)["outcome"], "unknown")
+        self.assertFalse(ledger.metadata["inputsUnchanged"])
+
     def test_each_real_fingerprint_dimension_reacts_to_its_input(self):
         before = self.fingerprint()
         self.assertTrue(all(before[key] for key in ("source", "deps", "lock", "script", "recipe", "toolchain", "platform", "profile", "env")))
