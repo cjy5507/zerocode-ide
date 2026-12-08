@@ -58396,6 +58396,14 @@ suite("pane-conversation-view", async ({ browser, origin, ok }) => {
         next: transcript.length,
         turns: transcript.slice(args.after ?? 0),
       });
+      // The pane opens on its conversation at that report, and the arrival wears the 220 ms fade; the
+      // click below finds the conversation standing. Whether it wore the fade is recorded as it comes:
+      // read after the click, it was over on a busy runner (macOS, run 47953471440).
+      let arrived = false;
+      const arrival = new MutationObserver(() => {
+        arrived ||= document.querySelector(`.pane-chat[data-term="${term}"].is-arriving`) !== null;
+      });
+      arrival.observe(document.body, { subtree: true, childList: true, attributeFilter: ["class"] });
       tell("hook:agent", { term, state: "working", agent: "claude", session: "s-view", resumable: false });
       await window.__PAINTED__();
       seen.shownForAgent = !toggle.hidden;
@@ -58405,13 +58413,14 @@ suite("pane-conversation-view", async ({ browser, origin, ok }) => {
       el("view-toggle-chat").click();
       seen.toggleMs = +(performance.now() - t0).toFixed(2);
       await settle();
+      arrival.disconnect();
       const chat = slot?.querySelector(".pane-chat");
       // Off screen: hidden, or standing behind the pane's screen — kept rendered
       // and hidden from assistive technology (t-55369).
       const off = (node) => node.hidden || node.getAttribute("aria-hidden") === "true";
       seen.screenHidden = view.host.hidden;
       seen.chatShown = Boolean(chat) && !off(chat);
-      seen.chatArrived = Boolean(chat) && chat.classList.contains("is-arriving");
+      seen.chatArrived = Boolean(chat) && arrived;
       seen.turns = chat?.querySelectorAll(".helper-turn").length ?? 0;
       seen.composer = Boolean(chat?.querySelector(".worker-composer"));
       seen.chatPressed = el("view-toggle-chat").getAttribute("aria-pressed");
