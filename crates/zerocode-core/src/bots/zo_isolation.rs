@@ -7,8 +7,11 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use judgment_provider::connections::router_base_is_local;
 use serde_json::{Value, json};
 use url::Url;
+
+const ENDPOINT_AUTH_ENV: &str = "ZEROCODE_ROUTER_ISOLATED_BOT";
 
 /// The one custom provider a bot may use. An API key is never taken from the host.
 pub struct BotZoEndpoint<'a> {
@@ -73,9 +76,9 @@ impl PreparedBotZo {
 }
 
 /// Build a launch for an absolute path to a trusted Zo executable.
-/// `command_in_env` must replace the entire child environment, not extend it.
-/// The window must use its `proc::quiet_command_in_env` factory so it does not
-/// fork when replacing `PATH`. Supply the prompt on the command's piped stdin.
+/// The factory can set platform-specific launch flags. The builder clears
+/// inherited and factory-set variables, then installs only the prepared
+/// environment. Supply the prompt on the command's piped stdin.
 ///
 /// This isolates configuration and provider selection. It is not an OS sandbox
 /// for arbitrary executables or other processes running as the same user.
@@ -94,6 +97,8 @@ pub fn build_isolated_zo_launch(
     let env: Vec<_> = prepared.environment().collect();
     let mut command = command_in_env(zo_binary, &env);
     command
+        .env_clear()
+        .envs(env)
         .args(prepared.argv())
         .current_dir(prepared.cwd())
         .stdin(Stdio::piped());
@@ -136,29 +141,32 @@ pub fn prepare_isolated_bot_zo_env(
     if key.is_some_and(|key| key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic())) {
         return Err(invalid("invalid bot endpoint API key"));
     }
+    if key.is_some() && base_url.scheme() == "http" && !router_base_is_local(base_url.as_str()) {
+        return Err(invalid(
+            "bot endpoint API keys require HTTPS or a local/private HTTP host",
+        ));
+    }
     let model = format!("{name}/{model_id}");
-    // Keyless endpoints must not use the window's router prefix: it requires
-    // keys even for explicitly keyless endpoints when the host isn't local.
-    let auth_env = "ZEROCODE_ROUTER_ISOLATED_BOT";
-    let credentials = match key {
-        Some(key) => json!({ "openai_compat_api_keys": { auth_env: key } }),
-        None => json!({}),
-    };
     let settings = json!({
         "providers": [{
             "name": name,
             "base_url": base_url.as_str(),
             "models": [model_id],
             "requires_auth": key.is_some(),
-            "auth_env": key.map(|_| auth_env),
+            // The window's router prefix would require a key on a keyless public endpoint.
+            "auth_env": key.map(|_| ENDPOINT_AUTH_ENV),
             // The bound OpenAI-compatible transport refuses HTTP redirects.
             "connection": { "id": "isolated-bot", "generation": 1 },
         }],
         "model": model,
         "helperModel": null,
         "advisorModel": null,
-        "modelRouter": { "enabled": false },
         "smart": {
+            "enabled": false,
+            "verifyCrossProvider": false,
+            "allowCrossProviderDiversity": false,
+            "feedbackInformedAuto": false,
+            "plan": { "shadow": false },
             "autoClassifier": "off",
             "orchestration": "model",
             "classifierFallback": "off",
@@ -168,8 +176,6 @@ pub fn prepare_isolated_bot_zo_env(
         "mcpServers": {},
         "disableAllHooks": true,
         "autoMemoryEnabled": false,
-        "telemetry": { "enabled": false },
-        "autoUpdate": false,
         "modelUpdatePolicy": "pinned",
     });
 
@@ -191,32 +197,10 @@ pub fn prepare_isolated_bot_zo_env(
     }
     let settings_path = zo.join("settings.json");
     write_private_json(&settings_path, &settings)?;
-    write_private_json(&zo.join("credentials.json"), &credentials)?;
-
-    let mut env = BTreeMap::from([
-        ("HOME", home.clone().into_os_string()),
-        ("XDG_CONFIG_HOME", config.into_os_string()),
-        ("ZO_CONFIG_HOME", zo.clone().into_os_string()),
-        ("ZO_HOME", zo.into_os_string()),
-        ("PATH", bin.into_os_string()),
-        ("TMPDIR", temp.clone().into_os_string()),
-        ("TEMP", temp.clone().into_os_string()),
-        ("TMP", temp.into_os_string()),
-        ("ZO_DISABLE_KEYCHAIN", "1".into()),
-        ("ZO_DISABLE_EXTERNAL_CREDENTIALS", "1".into()),
-        ("ZO_DISABLE_MODEL_DISCOVERY", "1".into()),
-    ]);
-    #[cfg(windows)]
-    {
-        env.insert("USERPROFILE", home.clone().into_os_string());
-        env.insert("APPDATA", home.join(".config").into_os_string());
-        env.insert("LOCALAPPDATA", home.join(".config").into_os_string());
-    }
-    if let Some(key) = key {
-        // Zo adopts this prefix at startup and binds it to this route. The
-        // bound transport cannot load an adopted key from credentials.json.
-        env.insert(auth_env, key.into());
-    }
+    write_private_json(&zo.join("credentials.json"), &json!({}))?;
+    let env = build_replacement_env_for_platform(&home, key, cfg!(windows), |name| {
+        std::env::var_os(name)
+    });
     Ok(PreparedBotZo {
         home,
         cwd,
@@ -224,6 +208,52 @@ pub fn prepare_isolated_bot_zo_env(
         model,
         env,
     })
+}
+
+/// Build the replacement environment from a private home and an already
+/// validated endpoint key. The host lookup is used only for Windows' system directory.
+#[doc(hidden)] // Also exercised on non-Windows hosts by the portable proof.
+pub fn build_replacement_env_for_platform(
+    home: &Path,
+    key: Option<&str>,
+    windows: bool,
+    host_var: impl Fn(&str) -> Option<OsString>,
+) -> BTreeMap<&'static str, OsString> {
+    let zo = home.join(".zo");
+    let config = home.join(".config");
+    let temp = home.join("tmp");
+    let mut env = BTreeMap::from([
+        ("HOME", home.as_os_str().to_owned()),
+        ("XDG_CONFIG_HOME", config.clone().into_os_string()),
+        ("ZO_CONFIG_HOME", zo.clone().into_os_string()),
+        ("ZO_HOME", zo.into_os_string()),
+        ("PATH", home.join("bin").into_os_string()),
+        ("TMPDIR", temp.clone().into_os_string()),
+        ("TEMP", temp.clone().into_os_string()),
+        ("TMP", temp.into_os_string()),
+        // env_clear strips the host's proxy, telemetry and window reporter settings.
+        // Bypass proxies from OS settings too, even when reqwest has system-proxy support.
+        ("NO_PROXY", "*".into()),
+        ("ZO_DISABLE_KEYCHAIN", "1".into()),
+        ("ZO_DISABLE_EXTERNAL_CREDENTIALS", "1".into()),
+        ("ZO_DISABLE_MODEL_DISCOVERY", "1".into()),
+        ("ZO_DISABLE_ANCESTOR_DISCOVERY", "1".into()),
+    ]);
+    if windows {
+        let system_root = host_var("SystemRoot")
+            .filter(|value| !value.is_empty())
+            .or_else(|| host_var("WINDIR").filter(|value| !value.is_empty()))
+            .unwrap_or_else(|| r"C:\Windows".into());
+        env.insert("SystemRoot", system_root);
+        env.insert("USERPROFILE", home.as_os_str().to_owned());
+        env.insert("APPDATA", config.clone().into_os_string());
+        env.insert("LOCALAPPDATA", config.into_os_string());
+    }
+    if let Some(key) = key {
+        // Zo adopts this key at startup and binds it to this route, not to disk.
+        env.insert(ENDPOINT_AUTH_ENV, key.into());
+    }
+    env
 }
 
 fn validate_base_url(input: &str) -> io::Result<Url> {
