@@ -6,7 +6,7 @@
 //! - Antigravity `NativeSlotSwap` async serialization guard
 //! - Per-channel `RelayGuardState`, auto-freeing `ResourceLockTable`, pending approval queue
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, mpsc};
 
 use serde::Serialize;
@@ -57,10 +57,14 @@ struct BotsRuntimeState {
     relays: HashMap<String, RelayGuardState>,
     locks: ResourceLockTable,
     routines: RoutineScheduler,
+    deferred_routines: VecDeque<RoutineTickAction>,
     approvals: Vec<BotApproval>,
     approval_waiters: HashMap<String, mpsc::Sender<String>>,
     last_emit_ms: i64,
 }
+
+/// Turn admission only refuses while a bot, process slot, or workspace is busy.
+struct TurnSlotBusy(String);
 
 /// Shared host runtime state for ZeroCode Bots.
 pub(crate) struct BotsRuntime {
@@ -149,7 +153,8 @@ impl BotsRuntime {
         now_ms: i64,
     ) -> Result<u64, String> {
         let mut state = self.lock_state();
-        let (mux_key, acquired_workspace_lock) = acquire_turn_slot_locked(&mut state, bot, now_ms)?;
+        let (mux_key, acquired_workspace_lock) =
+            acquire_turn_slot_locked(&mut state, bot, now_ms).map_err(|busy| busy.0)?;
 
         let relay = state.relays.entry(channel_id.to_string()).or_default();
         let generation = match relay.renew_by_person(hand, now_ms, DEFAULT_CHAIN_BUDGET_MS) {
@@ -174,10 +179,8 @@ impl BotsRuntime {
         bot: &BotSpec,
         now_ms: i64,
     ) -> Result<(), String> {
-        let mut state = self.lock_state();
-        let (mux_key, _) = acquire_turn_slot_locked(&mut state, bot, now_ms)?;
-        record_active_turn_locked(&mut state, channel_id, bot, mux_key, now_ms);
-        Ok(())
+        begin_system_turn_locked(&mut self.lock_state(), channel_id, bot, now_ms)
+            .map_err(|busy| busy.0)
     }
 
     /// Marks a turn complete/failed and immediately frees all held resource locks for `bot_id`.
@@ -347,6 +350,53 @@ impl BotsRuntime {
         self.lock_state().routines.sweep(now_ms)
     }
 
+    /// Retries deferred work on the sweep thread once the target bot is idle.
+    /// Admission still checks the process budget and workspace lease on retry.
+    pub(crate) fn take_ready_deferred_routines(&self) -> VecDeque<RoutineTickAction> {
+        let mut state = self.lock_state();
+        let (blocked, ready) = std::mem::take(&mut state.deferred_routines)
+            .into_iter()
+            .partition(|action| state.active_turns.contains_key(&action.bot_id));
+        state.deferred_routines = blocked;
+        ready
+    }
+
+    /// Starts a still-enabled routine and returns its prompt, or queues one retry on contention.
+    pub(crate) fn try_begin_routine_turn(
+        &self,
+        action: &RoutineTickAction,
+        bot: &BotSpec,
+        now_ms: i64,
+    ) -> Option<String> {
+        let mut state = self.lock_state();
+        let index = state.routines.list().iter().position(|record| {
+            record.spec.id == action.routine_id
+                && record.spec.bot_id == bot.id
+                && record.spec.channel_id == action.channel_id
+                && record.spec.enabled
+                && !record.paused_for_fatigue
+        })?;
+        match begin_system_turn_locked(&mut state, &action.channel_id, bot, now_ms) {
+            Ok(()) => {
+                // The bot may have become idle after the sweep selected its ready retries.
+                state
+                    .deferred_routines
+                    .retain(|pending| pending.routine_id != action.routine_id);
+                Some(state.routines.list()[index].spec.prompt.clone())
+            }
+            Err(TurnSlotBusy(_)) => {
+                if !state
+                    .deferred_routines
+                    .iter()
+                    .any(|pending| pending.routine_id == action.routine_id)
+                {
+                    state.deferred_routines.push_back(action.clone());
+                }
+                None
+            }
+        }
+    }
+
     pub(crate) fn record_routine_outcome(
         &self,
         id: &str,
@@ -365,23 +415,45 @@ impl BotsRuntime {
     ) -> Result<Vec<RoutineRecord>, BotsError> {
         let mut state = self.lock_state();
         state.routines.set_enabled(id, enabled, now_ms)?;
+        if !enabled {
+            state
+                .deferred_routines
+                .retain(|action| action.routine_id != id);
+        }
         Ok(state.routines.list().to_vec())
     }
 
     pub(crate) fn remove_routine(&self, id: &str) -> Result<Vec<RoutineRecord>, BotsError> {
         let mut state = self.lock_state();
         state.routines.remove(id)?;
+        state
+            .deferred_routines
+            .retain(|action| action.routine_id != id);
         Ok(state.routines.list().to_vec())
     }
+}
+
+fn begin_system_turn_locked(
+    state: &mut BotsRuntimeState,
+    channel_id: &str,
+    bot: &BotSpec,
+    now_ms: i64,
+) -> Result<(), TurnSlotBusy> {
+    let (mux_key, _) = acquire_turn_slot_locked(state, bot, now_ms)?;
+    record_active_turn_locked(state, channel_id, bot, mux_key, now_ms);
+    Ok(())
 }
 
 fn acquire_turn_slot_locked(
     state: &mut BotsRuntimeState,
     bot: &BotSpec,
     now_ms: i64,
-) -> Result<(Option<String>, bool), String> {
+) -> Result<(Option<String>, bool), TurnSlotBusy> {
     if state.active_turns.contains_key(&bot.id) {
-        return Err(format!("bot `{}` already has a turn in progress", bot.id));
+        return Err(TurnSlotBusy(format!(
+            "bot `{}` already has a turn in progress",
+            bot.id
+        )));
     }
     let max_procs = worker_process_budget();
     let mux_key = multiplex_key_for(bot);
@@ -393,9 +465,9 @@ fn acquire_turn_slot_locked(
             .any(|turn| turn.multiplex_key.as_deref() == Some(key.as_str()))
     });
     if !shares_existing && current_procs >= max_procs {
-        return Err(format!(
+        return Err(TurnSlotBusy(format!(
             "worker process budget reached ({current_procs}/{max_procs})"
-        ));
+        )));
     }
 
     let acquired_workspace_lock = if let Some(ws) = bot
@@ -412,7 +484,7 @@ fn acquire_turn_slot_locked(
                 now_ms,
                 DEFAULT_RESOURCE_LEASE_MS,
             )
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| TurnSlotBusy(err.to_string()))?;
         true
     } else {
         false
@@ -876,6 +948,140 @@ mod tests {
         rt.begin_system_turn("ch-main", &bot_b, 1_400)
             .expect("system turn acquires workspace lock once free");
         rt.finish_turn("bot-b", BotMood::Responded);
+    }
+
+    fn register_scheduled_check(rt: &BotsRuntime, bot: &BotSpec) {
+        rt.register_routine(
+            RoutineSpec {
+                id: "r-daily".to_string(),
+                bot_id: bot.id.clone(),
+                channel_id: "ch-main".to_string(),
+                prompt: "Check the build".to_string(),
+                interval_ms: zerocode_core::bots::MIN_INTERVAL_MS,
+                enabled: true,
+            },
+            0,
+        )
+        .expect("register routine");
+    }
+
+    #[test]
+    fn due_routine_defers_while_its_bot_is_busy_without_fatigue() {
+        use zerocode_core::bots::{FATIGUE_FAILURE_LIMIT, MIN_INTERVAL_MS};
+
+        let rt = BotsRuntime::default();
+        let bot = make_bot("bot-a", BotProvider::Codex, "profile-a");
+        register_scheduled_check(&rt, &bot);
+        rt.begin_human_turn(TurnHand::Person, "ch-main", &bot, 1)
+            .expect("start human turn");
+
+        for tick in 1..=i64::from(FATIGUE_FAILURE_LIMIT) {
+            let now = tick * MIN_INTERVAL_MS;
+            let [action] = rt.sweep_routines(now).try_into().expect("one due action");
+            assert!(rt.try_begin_routine_turn(&action, &bot, now).is_none());
+        }
+
+        let records = rt.routines_snapshot();
+        assert_eq!(records[0].consecutive_failures, 0);
+        assert!(records[0].spec.enabled && !records[0].paused_for_fatigue);
+        assert!(records[0].last_failure.is_none());
+
+        assert_eq!(rt.lock_state().deferred_routines.len(), 1);
+        assert!(rt.take_ready_deferred_routines().is_empty());
+        rt.finish_turn(&bot.id, BotMood::Responded);
+
+        let mut ready = rt.take_ready_deferred_routines();
+        assert_eq!(ready.len(), 1, "missed windows coalesce into one retry");
+        let action = ready.pop_front().expect("one deferred run");
+        let now = i64::from(FATIGUE_FAILURE_LIMIT) * MIN_INTERVAL_MS + 1;
+        assert_eq!(
+            rt.try_begin_routine_turn(&action, &bot, now).as_deref(),
+            Some("Check the build")
+        );
+        assert_eq!(rt.budget_snapshot().active_turns, 1);
+        rt.finish_turn(&bot.id, BotMood::Responded);
+        assert!(rt.take_ready_deferred_routines().is_empty());
+        assert!(rt.sweep_routines(now + 1).is_empty());
+    }
+
+    fn assert_routine_retries_after_turn_finishes(
+        rt: &BotsRuntime,
+        bot: &BotSpec,
+        blocker_id: &str,
+    ) {
+        let now = zerocode_core::bots::MIN_INTERVAL_MS;
+        let [action] = rt.sweep_routines(now).try_into().expect("one due action");
+        assert!(rt.try_begin_routine_turn(&action, bot, now).is_none());
+        assert_eq!(rt.routines_snapshot()[0].consecutive_failures, 0);
+
+        rt.finish_turn(blocker_id, BotMood::Responded);
+        let action = rt
+            .take_ready_deferred_routines()
+            .pop_front()
+            .expect("deferred run");
+        assert!(rt.try_begin_routine_turn(&action, bot, now + 1).is_some());
+        rt.finish_turn(&bot.id, BotMood::Responded);
+        assert!(rt.take_ready_deferred_routines().is_empty());
+    }
+
+    #[test]
+    fn due_routine_retries_when_another_bot_releases_its_workspace() {
+        let rt = BotsRuntime::default();
+        let blocker = make_bot("bot-a", BotProvider::Codex, "profile-a");
+        let bot = make_bot("bot-b", BotProvider::Codex, "profile-a");
+        register_scheduled_check(&rt, &bot);
+        rt.begin_system_turn(
+            "ch-main",
+            &blocker,
+            zerocode_core::bots::MIN_INTERVAL_MS - 1,
+        )
+        .expect("hold the same workspace without using a separate process slot");
+
+        assert_routine_retries_after_turn_finishes(&rt, &bot, &blocker.id);
+    }
+
+    #[test]
+    fn due_routine_retries_when_another_bot_frees_a_process_slot() {
+        let rt = BotsRuntime::default();
+        let mut bot = make_bot("bot-a", BotProvider::Codex, "profile-a");
+        bot.workspace_path = None;
+        register_scheduled_check(&rt, &bot);
+        for i in 0..worker_process_budget() {
+            let mut blocker =
+                make_bot(&format!("bot-worker-{i}"), BotProvider::Claude, "profile-b");
+            blocker.workspace_path = None;
+            rt.begin_system_turn("ch-main", &blocker, 1)
+                .expect("fill a dedicated slot");
+        }
+
+        assert_routine_retries_after_turn_finishes(&rt, &bot, "bot-worker-0");
+    }
+
+    #[test]
+    fn due_routine_start_consumes_retry_when_bot_finishes_mid_sweep() {
+        use zerocode_core::bots::MIN_INTERVAL_MS;
+
+        let rt = BotsRuntime::default();
+        let bot = make_bot("bot-a", BotProvider::Codex, "profile-a");
+        register_scheduled_check(&rt, &bot);
+        rt.begin_human_turn(TurnHand::Person, "ch-main", &bot, 1)
+            .expect("start human turn");
+        let [action] = rt
+            .sweep_routines(MIN_INTERVAL_MS)
+            .try_into()
+            .expect("one due action");
+        assert!(
+            rt.try_begin_routine_turn(&action, &bot, MIN_INTERVAL_MS)
+                .is_none()
+        );
+
+        let now = 2 * MIN_INTERVAL_MS;
+        let [action] = rt.sweep_routines(now).try_into().expect("one due action");
+        assert!(rt.take_ready_deferred_routines().is_empty());
+        rt.finish_turn(&bot.id, BotMood::Responded);
+        assert!(rt.try_begin_routine_turn(&action, &bot, now).is_some());
+        rt.finish_turn(&bot.id, BotMood::Responded);
+        assert!(rt.take_ready_deferred_routines().is_empty());
     }
 
     #[test]

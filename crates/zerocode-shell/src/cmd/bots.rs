@@ -1699,15 +1699,18 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
             loop {
                 std::thread::sleep(Duration::from_secs(30));
                 let state = app.state::<AppState>();
-                let due = state.bots().sweep_routines(epoch_ms_now());
-                if due.is_empty() {
-                    continue;
-                }
                 let registry = match load_registry(state.config_root()) {
                     Ok(reg) => reg,
                     Err(_) => continue,
                 };
-                for action in due {
+                let due = state.bots().sweep_routines(epoch_ms_now());
+                let ready = state.bots().take_ready_deferred_routines();
+                let mut seen_routines = HashSet::new();
+                for action in ready.into_iter().chain(due) {
+                    // A new due window and an earlier deferred run count as one run.
+                    if !seen_routines.insert(action.routine_id.clone()) {
+                        continue;
+                    }
                     let Some(bot) = registry.get(&action.bot_id).cloned() else {
                         let gone =
                             zerocode_core::bots::BotsError::BotNotFound(action.bot_id.clone());
@@ -1724,46 +1727,37 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                         );
                         continue;
                     };
-                    let scheduled = state
+                    let prompt = state
                         .bots()
-                        .routines_snapshot()
-                        .into_iter()
-                        .find(|r| r.spec.id == action.routine_id);
-                    let prompt_raw = scheduled
-                        .map(|r| r.spec.prompt)
-                        .unwrap_or_else(|| "Run scheduled check".to_string());
-                    let outcome = state
-                        .bots()
-                        .begin_system_turn(&action.channel_id, &bot, epoch_ms_now())
-                        .map_err(TurnError::from)
-                        .and_then(|()| {
-                            let mut finish_guard = TurnFinishGuard {
-                                runtime: state.bots(),
-                                bot_id: bot.id.clone(),
-                                final_mood: BotMood::Failed,
-                            };
-                            let (prompt_text, _, _) = compile_prompt_for_bot(
-                                state.config_root(),
-                                &action.channel_id,
-                                &registry.bots,
-                                &bot.id,
-                                &prompt_raw,
-                                false,
-                                None,
-                            )?;
-                            let reply = execute_bot_turn_for_spec(
-                                &app,
-                                &state,
-                                &bot,
-                                &action.channel_id,
-                                &prompt_text,
-                            )?;
-                            finish_guard.final_mood = BotMood::Responded;
-                            Ok(reply)
-                        });
+                        .try_begin_routine_turn(&action, &bot, epoch_ms_now());
+                    let outcome = prompt.map(|prompt_raw| -> Result<String, TurnError> {
+                        let mut finish_guard = TurnFinishGuard {
+                            runtime: state.bots(),
+                            bot_id: bot.id.clone(),
+                            final_mood: BotMood::Failed,
+                        };
+                        let (prompt_text, _, _) = compile_prompt_for_bot(
+                            state.config_root(),
+                            &action.channel_id,
+                            &registry.bots,
+                            &bot.id,
+                            &prompt_raw,
+                            false,
+                            None,
+                        )?;
+                        let reply = execute_bot_turn_for_spec(
+                            &app,
+                            &state,
+                            &bot,
+                            &action.channel_id,
+                            &prompt_text,
+                        )?;
+                        finish_guard.final_mood = BotMood::Responded;
+                        Ok(reply)
+                    });
 
                     match outcome {
-                        Ok(reply) => {
+                        Some(Ok(reply)) => {
                             let _ = state
                                 .bots()
                                 .record_routine_outcome(&action.routine_id, Ok(()));
@@ -1796,13 +1790,14 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                         }
                         // Nobody watches a routine run: why it failed stays in
                         // its record (review 1.1.200, round 2, item 5).
-                        Err(error) => record_routine_failure(
+                        Some(Err(error)) => record_routine_failure(
                             state.bots(),
                             state.local_data_root(),
                             &action.routine_id,
                             &bot.id,
                             error,
                         ),
+                        None => {}
                     }
                     let _ = save_routines(
                         state.config_root(),
