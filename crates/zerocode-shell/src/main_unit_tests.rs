@@ -37467,3 +37467,85 @@ mod bot_turns {
         );
     }
 }
+
+mod bots_shared_context {
+    use crate::cmd::bots::{collect_codex_options, collect_providers, collect_zo_oauth_entries};
+    use crate::usage_runtime::{CodexAccountRow, CodexAccountsReport};
+    use zerocode_core::bots::{BotProvider, BotWireKind};
+
+    #[test]
+    fn codex_options_follow_the_selected_login() {
+        let mut report = CodexAccountsReport {
+            accounts: vec![CodexAccountRow {
+                id: "acme-profile".to_string(),
+                label: "Acme".to_string(),
+                email: None,
+                workspace_label: None,
+                added_at: 0,
+                signed_in: true,
+                login_expired: false,
+            }],
+            active: None,
+            system_label: Some("dev@example.com".to_string()),
+            system_kind: Some("oauth"),
+            can_add: true,
+        };
+        let options = collect_codex_options(&report);
+        let [system, managed] = options.as_slice() else {
+            panic!("expected system and managed accounts")
+        };
+        assert_eq!(system.provider, BotProvider::Codex);
+        assert!(system.id.is_empty());
+        assert_eq!(system.label, "dev@example.com");
+        assert_eq!(system.short_id, "oauth");
+        assert_eq!(system.auth_kind.as_deref(), Some("oauth"));
+        assert!(system.is_system && system.signed_in && system.active);
+        assert!(!managed.is_system && !managed.active);
+
+        report.active = Some(report.accounts[0].id.clone());
+        let options = collect_codex_options(&report);
+        assert!(!options[0].active);
+        assert!(options[1].active && options[1].signed_in);
+        assert_eq!(options[1].auth_kind.as_deref(), Some("oauth"));
+        report.accounts[0].login_expired = true;
+        assert!(!collect_codex_options(&report)[1].signed_in);
+
+        report.system_label = None;
+        report.system_kind = Some("api-key");
+        let options = collect_codex_options(&report);
+        assert_eq!(options[0].label, "system");
+        assert_eq!(options[0].auth_kind.as_deref(), Some("api-key"));
+        report.system_kind = Some("none");
+        assert_eq!(collect_codex_options(&report).len(), 1);
+    }
+
+    #[test]
+    fn providers_report_their_wire_capabilities() {
+        let providers = collect_providers();
+        let [codex, claude, antigravity] = providers.as_slice() else {
+            panic!("expected the three runnable providers")
+        };
+        assert_eq!(codex.provider, BotProvider::Codex);
+        assert_eq!(codex.wire_kind, BotWireKind::AppServer);
+        assert!(!codex.supports_effort && codex.supports_multiplexing);
+        assert_eq!(claude.provider, BotProvider::Claude);
+        assert_eq!(claude.wire_kind, BotWireKind::ClaudeStream);
+        assert!(claude.supports_effort && !claude.supports_multiplexing);
+        assert_eq!(antigravity.provider, BotProvider::Antigravity);
+        assert!(antigravity.supports_effort && antigravity.requires_slot_serialization);
+        assert!(providers.iter().all(|meta| meta.runnable));
+    }
+
+    #[test]
+    fn zo_oauth_summary_reports_only_recognized_top_level_keys() {
+        let entries = collect_zo_oauth_entries(
+            br#"{"oauth":{"label":"sample"},"openai_oauth":null,"other":{"google_code_assist_oauth":{}}}"#
+                .as_slice(),
+        );
+        let ids: Vec<_> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["oauth", "openai_oauth"]);
+        assert!(entries.iter().all(|entry| entry.account_hint.is_none()));
+        assert!(entries.iter().all(|entry| !entry.runnable_in_bots));
+        assert!(collect_zo_oauth_entries(b"invalid json".as_slice()).is_empty());
+    }
+}

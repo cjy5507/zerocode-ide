@@ -279,6 +279,8 @@ pub(crate) const AGENT_ALLOWED_SENSITIVE: &[&str] = &[
     "type_value_keys",
     "verify_claude_accounts",
     "verify_codex_accounts",
+    // Focuses the IDE and opens its settings pane without reading or changing accounts.
+    "open_ide_accounts_settings",
     // A login the person started, watched or let go of: no credential moves.
     "cli_login_list",
     "cli_login_witness",
