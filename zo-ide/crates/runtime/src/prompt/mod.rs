@@ -1058,11 +1058,26 @@ fn push_cache_block(blocks: &mut Vec<api::SystemBlock>, text: &str) {
     }
 }
 
+const DISABLE_ANCESTOR_DISCOVERY_ENV: &str = "ZO_DISABLE_ANCESTOR_DISCOVERY";
+
+pub(crate) fn ancestor_discovery_disabled() -> bool {
+    std::env::var_os(DISABLE_ANCESTOR_DISCOVERY_ENV).is_some_and(|value| value == "1")
+}
+
 fn discover_instruction_files(cwd: &Path) -> Vec<ContextFile> {
+    let boundary = if ancestor_discovery_disabled() {
+        let Ok(root) = cwd.canonicalize() else { return Vec::new() };
+        Some(root)
+    } else {
+        None
+    };
     let mut directories = Vec::new();
     let mut cursor = Some(cwd);
     while let Some(dir) = cursor {
         directories.push(dir.to_path_buf());
+        if boundary.is_some() {
+            break;
+        }
         cursor = dir.parent();
     }
     directories.reverse();
@@ -1070,10 +1085,10 @@ fn discover_instruction_files(cwd: &Path) -> Vec<ContextFile> {
     let mut files = Vec::new();
     for dir in directories {
         for name in INSTRUCTION_FILE_NAMES {
-            push_context_file(&mut files, dir.join(name));
+            push_context_file(&mut files, dir.join(name), boundary.as_deref());
         }
         for (folder, name) in INSTRUCTION_FOLDER_FILES {
-            push_context_file(&mut files, dir.join(folder).join(name));
+            push_context_file(&mut files, dir.join(folder).join(name), boundary.as_deref());
         }
     }
     dedupe_instruction_files(files)
@@ -1187,8 +1202,16 @@ fn discover_skills_up_to(cwd: &Path, cap: usize) -> Vec<SkillIndexEntry> {
 /// `Skill` tool's loader — the loader once kept its own copy of this walk,
 /// drifted, and answered "unknown skill" for a skill the index had just
 /// advertised.
+/// With `ZO_DISABLE_ANCESTOR_DISCOVERY=1`, only the cwd's own skill root is used.
 #[must_use]
 pub fn skill_search_roots(cwd: &Path) -> Vec<PathBuf> {
+    if ancestor_discovery_disabled() {
+        // A global home can also name an ancestor of cwd. Do not scan it.
+        let Ok(boundary) = cwd.canonicalize() else { return Vec::new() };
+        return boundary.join(".zo/skills").canonicalize().ok().into_iter()
+            .filter(|root| root.starts_with(&boundary))
+            .collect();
+    }
     let project_root = read_git_root(cwd);
     let mut directories = Vec::new();
     let mut cursor = Some(cwd);
@@ -1414,10 +1437,20 @@ fn push_unique_skill_entry(entries: &mut Vec<SkillIndexEntry>, entry: SkillIndex
     entries.push(entry);
 }
 
-fn push_context_file(files: &mut Vec<ContextFile>, path: PathBuf) {
-    match fs::read_to_string(&path) {
+fn push_context_file(files: &mut Vec<ContextFile>, path: PathBuf, boundary: Option<&Path>) {
+    let resolved;
+    let read_path = if let Some(boundary) = boundary {
+        resolved = match path.canonicalize() {
+            Ok(resolved) if resolved.starts_with(boundary) => resolved,
+            _ => return,
+        };
+        resolved.as_path()
+    } else {
+        path.as_path()
+    };
+    match fs::read_to_string(read_path) {
         Ok(content) if !content.trim().is_empty() => {
-            let expanded = expand_context_imports(&content, &path);
+            let expanded = expand_context_imports(&content, &path, boundary);
             files.push(ContextFile::instruction(path, &expanded));
         }
         Ok(_) => {}
@@ -1449,12 +1482,12 @@ const MAX_CONTEXT_IMPORT_DEPTH: usize = 5;
 /// deterministic and best-effort: a missing/unreadable target, a cycle, or a
 /// depth-limit hit leaves the original `@path` token untouched. Tokens inside
 /// fenced code blocks or inline code spans are not treated as imports.
-fn expand_context_imports(content: &str, path: &Path) -> String {
+fn expand_context_imports(content: &str, path: &Path, boundary: Option<&Path>) -> String {
     let mut visited = Vec::new();
     if let Ok(canonical) = fs::canonicalize(path) {
         visited.push(canonical);
     }
-    expand_context_imports_inner(content, path, &mut visited, 0)
+    expand_context_imports_inner(content, path, &mut visited, 0, boundary)
 }
 
 fn expand_context_imports_inner(
@@ -1462,6 +1495,7 @@ fn expand_context_imports_inner(
     source_path: &Path,
     visited: &mut Vec<PathBuf>,
     depth: usize,
+    boundary: Option<&Path>,
 ) -> String {
     if !content.contains('@') {
         return content.to_string();
@@ -1482,7 +1516,7 @@ fn expand_context_imports_inner(
             out.push_str(line);
             continue;
         }
-        out.push_str(&expand_import_line(line, base_dir, visited, depth));
+        out.push_str(&expand_import_line(line, base_dir, visited, depth, boundary));
     }
     // `lines()` drops a trailing newline; preserve it so re-joined content keeps
     // the source file's final-newline shape (keeps the expansion deterministic).
@@ -1506,6 +1540,7 @@ fn expand_import_line(
     base_dir: &Path,
     visited: &mut Vec<PathBuf>,
     depth: usize,
+    boundary: Option<&Path>,
 ) -> String {
     let mut out = String::with_capacity(line.len());
     let mut in_inline_code = false;
@@ -1532,7 +1567,7 @@ fn expand_import_line(
             .chars()
             .take_while(|c| !c.is_whitespace())
             .collect();
-        match resolve_import(&token, base_dir, visited, depth) {
+        match resolve_import(&token, base_dir, visited, depth, boundary) {
             Some(inlined) => {
                 out.push_str(&inlined);
                 // Skip the path token we just consumed from the iterator.
@@ -1554,6 +1589,7 @@ fn resolve_import(
     base_dir: &Path,
     visited: &mut Vec<PathBuf>,
     depth: usize,
+    boundary: Option<&Path>,
 ) -> Option<String> {
     if token.is_empty() || depth >= MAX_CONTEXT_IMPORT_DEPTH {
         return None;
@@ -1566,12 +1602,12 @@ fn resolve_import(
     };
     // Canonicalize for the cycle guard; this also fails fast on missing files.
     let canonical = fs::canonicalize(&candidate).ok()?;
-    if visited.contains(&canonical) {
+    if visited.contains(&canonical) || boundary.is_some_and(|root| !canonical.starts_with(root)) {
         return None;
     }
     let imported = fs::read_to_string(&canonical).ok()?;
     visited.push(canonical.clone());
-    let expanded = expand_context_imports_inner(&imported, &canonical, visited, depth + 1);
+    let expanded = expand_context_imports_inner(&imported, &canonical, visited, depth + 1, boundary);
     // Pop so sibling imports of the same file on later lines still expand once
     // each; only an active ancestor chain is treated as a cycle.
     visited.pop();
@@ -2312,6 +2348,84 @@ fn estimated_tokens(text: &str) -> usize {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod ancestor_discovery_tests {
+    use super::{ProjectContext, DISABLE_ANCESTOR_DISCOVERY_ENV};
+    use std::{env, fs, path::PathBuf, process::Command};
+
+    const TEST_ROOT_ENV: &str = "ZO_PROMPT_ANCESTOR_TEST_ROOT";
+    const ANCESTOR_SKILL: &str = "ancestor-discovery-fixture";
+
+    fn with_fixture(test: &str, disabled: bool, check: impl FnOnce(ProjectContext)) {
+        if let Some(root) = env::var_os(TEST_ROOT_ENV) {
+            let cwd = PathBuf::from(root).join("home/work");
+            check(ProjectContext::discover(cwd, "2026-01-01").unwrap());
+            return;
+        }
+
+        let root = crate::test_root::TestRoot::new("runtime-prompt-ancestor");
+        let home = root.join("home");
+        let config = home.join(".zo");
+        let skill = config.join("skills").join(ANCESTOR_SKILL);
+        fs::create_dir_all(home.join("work")).unwrap();
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(root.join("AGENTS.md"), "ancestor AGENTS text").unwrap();
+        fs::write(home.join("CLAUDE.md"), "ancestor CLAUDE text").unwrap();
+        fs::write(config.join("context.md"), "ancestor zo context text").unwrap();
+        fs::write(skill.join("SKILL.md"), "---\ndescription: An ancestor skill.\n---\n").unwrap();
+
+        // Re-exec this test so concurrent tests never see the flag or fixture home.
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut child = Command::new(env::current_exe().unwrap());
+        child.args(["--exact", &format!("{module}::{test}")])
+            .env(TEST_ROOT_ENV, root.as_ref())
+            .env("HOME", &home)
+            .env("ZO_CONFIG_HOME", &config)
+            .env("ZO_HOME", &config)
+            .env_remove(crate::skill_sources::PROVIDER_SKILLS_ENV)
+            .env_remove(crate::skill_sources::COMMON_SKILLS_ENV);
+        if disabled {
+            child.env(DISABLE_ANCESTOR_DISCOVERY_ENV, "1");
+        } else {
+            child.env_remove(DISABLE_ANCESTOR_DISCOVERY_ENV);
+        }
+        let output = {
+            let _guard = crate::test_env_lock();
+            child.output().unwrap()
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains(" 1 passed;"),
+            "{test}:\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn default_discovers_ancestor_instructions_and_skills() {
+        with_fixture("default_discovers_ancestor_instructions_and_skills", false, |context| {
+            for text in ["ancestor AGENTS text", "ancestor CLAUDE text", "ancestor zo context text"] {
+                assert!(context.instruction_files.iter().any(|file| file.content == text), "{text}");
+            }
+            assert!(context.skills_index.iter().any(|skill| skill.name == ANCESTOR_SKILL));
+        });
+    }
+
+    #[test]
+    fn opt_out_skips_ancestor_instructions_and_skills() {
+        with_fixture("opt_out_skips_ancestor_instructions_and_skills", true, |context| {
+            assert!(context.instruction_files.is_empty());
+            assert!(context.skills_index.is_empty());
+
+            let local = context.cwd.join(".zo/skills/local-fixture");
+            fs::create_dir_all(&local).unwrap();
+            fs::write(local.join("SKILL.md"), "---\ndescription: A local skill.\n---\n").unwrap();
+            fs::write(context.cwd.join("AGENTS.md"), "Local rules\n@../CLAUDE.md").unwrap();
+            let local = ProjectContext::discover(context.cwd, "2026-01-01").unwrap();
+            assert_eq!(local.instruction_files.len(), 1);
+            assert_eq!(local.instruction_files[0].content, "Local rules\n@../CLAUDE.md");
+            assert_eq!(local.skills_index.len(), 1);
+            assert_eq!(local.skills_index[0].name, "local-fixture");
+        });
+    }
+}
+#[cfg(test)]
 mod reminder_tests {
     //! The reminder block: what it says, what it costs, and where it sits.
 
@@ -2532,7 +2646,7 @@ mod import_tests {
         fs::write(&root, "Project rules:\n@./conventions.md\nDone.").expect("write root");
 
         let content = fs::read_to_string(&root).expect("read root");
-        let expanded = expand_context_imports(&content, &root);
+        let expanded = expand_context_imports(&content, &root, None);
 
         assert!(
             expanded.contains("Use tabs, not spaces."),
@@ -2549,7 +2663,7 @@ mod import_tests {
         let dir = temp_dir();
         let root = dir.join("context.md");
         let content = "See @./does-not-exist.md for details.";
-        let expanded = expand_context_imports(content, &root);
+        let expanded = expand_context_imports(content, &root, None);
         assert_eq!(
             expanded, content,
             "an unresolvable @path must degrade to the original line"
@@ -2567,7 +2681,7 @@ mod import_tests {
         let content = fs::read_to_string(&a).expect("read a");
         // Must terminate (no infinite recursion) and break the cycle by leaving
         // the back-reference to the root verbatim.
-        let expanded = expand_context_imports(&content, &a);
+        let expanded = expand_context_imports(&content, &a, None);
         assert!(
             expanded.contains("B imports"),
             "the first hop should inline: {expanded}"
@@ -2594,7 +2708,7 @@ mod import_tests {
 
         let root = dir.join("d0.md");
         let content = fs::read_to_string(&root).expect("read root");
-        let expanded = expand_context_imports(&content, &root);
+        let expanded = expand_context_imports(&content, &root, None);
 
         // Exactly MAX_CONTEXT_IMPORT_DEPTH hops expand; the file at the depth
         // limit keeps its @path token rather than recursing further.
@@ -2618,7 +2732,7 @@ mod import_tests {
         fs::write(dir.join("secret.md"), "INLINED").expect("write secret");
         let root = dir.join("context.md");
         let content = "```\n@./secret.md\n```\nplain @./secret.md";
-        let expanded = expand_context_imports(content, &root);
+        let expanded = expand_context_imports(content, &root, None);
 
         // The fenced occurrence stays literal; the plain one is inlined.
         assert!(
@@ -2640,7 +2754,7 @@ mod import_tests {
         fs::write(&root, "Top.\n@./conventions.md").expect("write root");
 
         let mut files: Vec<ContextFile> = Vec::new();
-        push_context_file(&mut files, root);
+        push_context_file(&mut files, root, None);
 
         let stored = &files.first().expect("one context file").content;
         assert!(
