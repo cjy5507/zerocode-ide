@@ -3151,6 +3151,10 @@ function rectsIntersect(paneRect, cardRect) {
     && paneRect.y < cardRect.bottom && paneRect.y + paneRect.height > cardRect.top;
 }
 
+function dockedAskCovers(rect, cardRect) {
+  return rect !== null && cardRect !== null && rectsIntersect(rect, cardRect);
+}
+
 function browserCovered({ leavingMenu = true } = {}) {
   if (!termFloat.hidden) return true;
   // 워크스페이스 보드도 탭이 되어(2026-11-08) 제 판만 차지한다 — 옆 판의 브라우저를 가리지 않는다.
@@ -4043,7 +4047,7 @@ function syncBrowserPanes() {
       fenced && fenced.width > 0 && fenced.height > 0
         ? viewportBox(fenced, tab.viewport ?? null)
         : null;
-    const hitDocked = paneRect !== null && dockedCard !== null && rectsIntersect(paneRect, dockedCard);
+    const hitDocked = dockedAskCovers(paneRect, dockedCard);
     const rect = hitDocked ? null : paneRect;
     const paneCovered = covered || hitDocked;
     // 아티팩트 페이지의 여는 시계는 판이 보이는 시간만 센다(t-59665 ⑤·⑧).
@@ -4064,14 +4068,14 @@ function syncBrowserPanes() {
     const shading = rect === null && artifactShadeWanted(tab, host, paneCovered);
     browserPlacing = browserPlacing.then(async () => {
       const liveCovered = browserCovered();
-      const liveDocked = dockedAskCardRect();
-      const livePaneCovered = liveCovered || (hitDocked && liveDocked !== null && rectsIntersect(paneRect, liveDocked));
+      const liveDocked = liveCovered ? null : dockedAskCardRect();
+      const livePaneCovered = liveCovered || (hitDocked && dockedAskCovers(paneRect, liveDocked));
       if (shading && host._browserTab === tab && artifactShadeWanted(tab, host, livePaneCovered)) {
         await layArtifactShade(tab, host);
       }
       const currentHost = groups.get(tab.pane)?.browserView;
       const stillControl = browserWorkspaceCanControl(tab);
-      const blockedByDocked = place.shown && liveDocked !== null && rectsIntersect(place, liveDocked);
+      const blockedByDocked = place.shown && dockedAskCovers(place, liveDocked);
       const canShow = browserWorkspaceLive(tab, label) && !document.hidden && !liveCovered && !blockedByDocked
         && browserSaid.get(label) === said
         && (place.watch ? !stillControl && browserWorkspaceWatchesLive(tab) : stillControl)
@@ -4858,15 +4862,26 @@ listen("browser:agent-viewport", (event) => {
 /* The overlays' own doors stay untouched: watching the `hidden` attribute on
  * every scrim, the full-page views and the float is what keeps this feature
  * from owning a hook in every dialog. */
-const browserOverlayWatch = new MutationObserver(() => syncBrowserPanes());
+const browserAskScrim = el("ask-scrim");
+let dockedAskSyncRaf = null;
+const browserOverlayWatch = new MutationObserver(() => {
+  if (dockedAskSyncRaf !== null && (browserAskScrim.hidden || !isDockedAskShade(browserAskScrim))) {
+    cancelAnimationFrame(dockedAskSyncRaf);
+    dockedAskSyncRaf = null;
+  }
+  syncBrowserPanes();
+});
 for (const shade of browserShades) {
   browserOverlayWatch.observe(shade, { attributes: true, attributeFilter: ["hidden", "data-docked"] });
 }
-const browserAskScrim = el("ask-scrim");
 const browserAskCard = browserAskScrim?.querySelector(":scope > .permission");
 if (browserAskCard) {
   const syncDockedAskPlacement = () => {
-    if (!browserAskScrim.hidden && isDockedAskShade(browserAskScrim)) syncBrowserPanes();
+    if (dockedAskSyncRaf !== null || browserAskScrim.hidden || !isDockedAskShade(browserAskScrim)) return;
+    dockedAskSyncRaf = requestAnimationFrame(() => {
+      dockedAskSyncRaf = null;
+      if (!browserAskScrim.hidden && isDockedAskShade(browserAskScrim)) syncBrowserPanes();
+    });
   };
   if (typeof ResizeObserver === "function") {
     const watch = new ResizeObserver(syncDockedAskPlacement);
