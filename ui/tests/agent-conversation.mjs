@@ -224,6 +224,61 @@ export async function testAgentConversation(browser, origin, ok) {
     ok("a composer rebuilt during delivery remains locked and clears only after submission succeeds",
       rebuilt.rebuilt && rebuilt.readOnly && rebuilt.disabled && delivered === "", JSON.stringify({ ...rebuilt, delivered }));
 
+    // The keyboard left on a pressed button (m-166434): Chromium gives a pressed button the focus, and `/` and the send
+    // own their keys — their Enter and Space press them, and a letter typed next goes on into the box, as it did before
+    // they owned any. The stop between turns is pressed with the pointer; a send pressed from the keyboard keeps it too.
+    const hook = (state) => page.evaluate((said) => {
+      const term = window.__CHAT_TAB__.worker.term;
+      for (const handler of window.__LISTENERS__["hook:agent"] ?? []) {
+        handler({ payload: { term, state: said, agent: paneAgents.get(term) } });
+      }
+    }, state);
+    const boxValue = () => page.locator(".pane-chat .worker-composer-box").inputValue();
+    const clearBox = () => page.evaluate(() => {
+      const box = document.querySelector(".pane-chat .worker-composer-box");
+      box.value = "";
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const focusedClass = () => page.evaluate(() => document.activeElement?.className ?? null);
+    await page.evaluate(() => {
+      window.__KEY_SENDS__ = 0;
+      window.__ANSWER__.term_paste = () => { window.__KEY_SENDS__++; return null; };
+    });
+    await hook("working");
+    await page.waitForSelector(".pane-chat .worker-composer-send.is-stop");
+    await page.click(".pane-chat .worker-composer-send");
+    const afterStop = { focus: await focusedClass() };
+    await page.keyboard.type("x");
+    afterStop.box = await boxValue();
+    ok("a letter typed after the stop is pressed with the pointer goes into the box, not to the button",
+      afterStop.box === "x", JSON.stringify(afterStop));
+    await clearBox();
+    await hook("idle");
+    for (const key of ["Enter", "Space"]) {
+      await page.fill(".pane-chat .worker-composer-box", `sent with ${key}`);
+      await page.evaluate(() => document.querySelector(".pane-chat .worker-composer-slash").focus());
+      await page.keyboard.press("Tab");
+      const sent = { key, on: await focusedClass(), before: await page.evaluate(() => window.__KEY_SENDS__) };
+      await page.keyboard.press(key);
+      sent.delivered = await page.waitForFunction(() => window.__CHAT_TAB__.worker.sending === false
+        && document.querySelector(".pane-chat .worker-composer-box").value === "").then(() => true, () => false);
+      sent.sends = await page.evaluate(() => window.__KEY_SENDS__) - sent.before;
+      sent.focus = await focusedClass();
+      await page.keyboard.type("y");
+      sent.box = await boxValue();
+      ok(`the send pressed from the keyboard (${key}) sends, and a letter typed next goes into the box`,
+        sent.on.includes("worker-composer-send") && sent.delivered && sent.sends === 1 && sent.box === "y",
+        JSON.stringify(sent));
+      await clearBox();
+    }
+    await page.evaluate(() => document.querySelector(".pane-chat .worker-composer-slash").focus());
+    const onSlash = { focus: await focusedClass() };
+    await page.keyboard.type("z");
+    onSlash.box = await boxValue();
+    ok("a letter typed while the / button holds the keyboard goes into the box",
+      onSlash.focus.includes("worker-composer-slash") && onSlash.box === "z", JSON.stringify(onSlash));
+    await clearBox();
+
     await mkdir("output/playwright/agent-conversation", { recursive: true });
     await page.evaluate(() => {
       delete window.__ANSWER__.term_paste;

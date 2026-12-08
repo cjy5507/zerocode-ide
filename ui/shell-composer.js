@@ -2715,6 +2715,11 @@ function composerSlash(form, box, run, spec, cwd) {
   // Its Enter and Space are its own, as the chips' are: a key on a button that does not say so is pulled to the
   // terminal's sink (`rearmKeySink`) before the button sees it.
   slash.dataset.keyboardOwner = "true";
+  // Only its press is its own: a letter typed while it holds the keyboard goes on into the box, as it did before the
+  // button owned its keys — a composition's key too (`typedCharacter`).
+  slash.addEventListener("keydown", (event) => {
+    if (typedCharacter(event)) box.focus();
+  });
   // A press keeps the focus in the box. Where a pressed button takes it (Chromium, WebView2), the box's
   // blur above shut the palette 120 ms after the click below had opened it.
   slash.addEventListener("mousedown", (event) => event.preventDefault());

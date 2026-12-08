@@ -18919,8 +18919,13 @@ function workerComposerNode(run, owner = null) {
   const send = document.createElement("button");
   send.type = "submit";
   send.className = "worker-composer-send";
-  // Its Enter and Space are its own, like those of the `/` beside it (`rearmKeySink`).
+  // Its Enter and Space are its own, like those of the `/` beside it (`rearmKeySink`). A letter typed after a press — the
+  // stop between turns, a send from the keyboard: a pressed button keeps the keyboard in Chromium — goes on into the box,
+  // as it did before the button owned its keys.
   send.dataset.keyboardOwner = "true";
+  send.addEventListener("keydown", (event) => {
+    if (typedCharacter(event)) box.focus();
+  });
   send.addEventListener("click", async (event) => {
     if (send.classList.contains("is-stop")) {
       event.preventDefault();
