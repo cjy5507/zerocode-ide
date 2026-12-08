@@ -242,16 +242,20 @@ pub fn classify_model_tiers(models: &[ModelDescriptor]) -> Vec<ModelTierAssignme
     let mut assignments: Vec<ModelTierAssignment> = Vec::with_capacity(models.len());
     for provider in providers {
         // One place per lineage: of the releases of one line the newest
-        // stands (release recency, then the fact rule) and the older ones are
-        // superseded — an old model is filtered out, never a second-band twin
-        // of its own successor.
+        // stands (release recency, then a list price over none, then the fact
+        // rule) and the older ones are superseded — an old model is filtered
+        // out, never a second-band twin of its own successor. Of two twins of
+        // one release, the priced one stands whichever its provider lists
+        // first: the unpriced one standing would take the price fact from its
+        // whole class (t-166598).
         let mut candidates: Vec<&ModelDescriptor> = models
             .iter()
             .filter(|model| usable(model) && model.provider() == provider)
             .collect();
         let rule = FactRule::of(&candidates);
         candidates.sort_by(|left, right| {
-            (right.release_rank_value(), rule.key(right)).cmp(&(left.release_rank_value(), rule.key(left)))
+            (right.release_rank_value(), right.list_price_value().is_some(), rule.key(right))
+                .cmp(&(left.release_rank_value(), left.list_price_value().is_some(), rule.key(left)))
         });
         let mut ordered: Vec<&ModelDescriptor> = Vec::new();
         let mut superseded: Vec<&ModelDescriptor> = Vec::new();

@@ -1148,6 +1148,24 @@ mod list_price_tests {
         }
     }
 
+    /// The order Google lists Hydrogen and its unpriced `-tiered` twin in is
+    /// Google's, not a fact: listed the other way round, the twin would
+    /// have stood for Hydrogen's line and taken every Gemini 4 price out of
+    /// the order (t-166598).
+    #[test]
+    fn a_twin_listed_first_leaves_googles_order_as_it_was() {
+        let _lock = crate::test_env_lock();
+        let mut twin_first = GOOGLE_ON_12_08;
+        twin_first.swap(2, 3);
+        assert_eq!(twin_first[2], "gemini-4-hydrogen-tiered", "the twin is listed first");
+        let placed = |ids: &[&str]| {
+            let mut tiers = tier_assignments_of(&ids.iter().map(|id| (ProviderKind::Google, *id)).collect::<Vec<_>>());
+            tiers.sort_by(|left, right| left.id.cmp(&right.id));
+            tiers
+        };
+        assert_eq!(placed(&twin_first), placed(&GOOGLE_ON_12_08));
+    }
+
     /// One provider's lineup is ordered by its own facts: in the lists the
     /// person had on 12-08, Google's folded twin moves no other provider's
     /// model, and their older releases move none of Google's (t-165465).

@@ -224,17 +224,23 @@ fn a_superseded_release_names_the_newer_release_of_its_line() {
 /// A twin folded into its line's place takes no price away from the models
 /// that stand: Google's unpriced `-tiered` twin of its cheapest model left
 /// every list price out of the order, and the order the models were listed
-/// in put that cheapest model first (t-165465).
+/// in put that cheapest model first (t-165465). The priced twin stands for
+/// its line whichever of the two its provider lists first (t-166598).
 #[test]
 fn an_unpriced_twin_folded_away_takes_no_price_from_the_models_that_stand() {
-    let models = [
-        row("acme-house[blue]", "p", BALANCED, 1).list_price_micro_usd(1_000_000, 5_000_000),
-        row("acme-house[green]", "p", BALANCED, 1),
-        row("b", "p", BALANCED, 1).list_price_micro_usd(3_000_000, 15_000_000),
-        row("c", "p", BALANCED, 1).list_price_micro_usd(4_000_000, 20_000_000),
-    ];
-    let tiers = classify_model_tiers(&models);
-    assert_eq!(placed(&tiers, "acme-house[green]").band, ModelBand::Superseded, "the twin folds: {tiers:?}");
-    let rank = |id: &str| placed(&tiers, id).rank;
-    assert!(rank("c") < rank("b") && rank("b") < rank("acme-house[blue]"), "by list price: {tiers:?}");
+    let priced = row("acme-house[blue]", "p", BALANCED, 1).list_price_micro_usd(1_000_000, 5_000_000);
+    let unpriced = row("acme-house[green]", "p", BALANCED, 1);
+    for twins in [[priced.clone(), unpriced.clone()], [unpriced, priced]] {
+        let models: Vec<ModelDescriptor> = twins
+            .into_iter()
+            .chain([
+                row("b", "p", BALANCED, 1).list_price_micro_usd(3_000_000, 15_000_000),
+                row("c", "p", BALANCED, 1).list_price_micro_usd(4_000_000, 20_000_000),
+            ])
+            .collect();
+        let tiers = classify_model_tiers(&models);
+        assert_eq!(placed(&tiers, "acme-house[green]").band, ModelBand::Superseded, "the unpriced twin folds: {tiers:?}");
+        let rank = |id: &str| placed(&tiers, id).rank;
+        assert!(rank("c") < rank("b") && rank("b") < rank("acme-house[blue]"), "by list price: {tiers:?}");
+    }
 }
