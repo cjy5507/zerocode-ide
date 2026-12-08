@@ -2041,14 +2041,57 @@ export async function testJevConnection(browser, origin, ok) {
         && written.note === "이 판단 모델로는 어떤 기능도 적용하지 않고 기록만 합니다.",
       JSON.stringify(written));
     const opened = await page.evaluate(async () => {
+      const prevState = modelConnectionsController.state;
+      const heldSafe = structuredClone(typesafeState);
+      const prevSafeAnswer = window.__ANSWER__.typesafe_settings;
+      window.__ANSWER__.typesafe_settings = () => structuredClone(heldSafe);
+      // 1. Even when no matching connection row is loaded, opening the format link
+      //    must land on `judgment-models` rather than the previous settings pane.
+      settingsPane = "general";
+      modelConnectionsController.state = { connections: [], codingModel: null, judgment: null, zoReachable: true, keychainAvailable: true };
       document.querySelector("#jev-view [data-jev-connection-format]").click();
       await window.__PAINTED__();
-      const seen = { settings: !settingsView.hidden, advanced: el("model-advanced").open };
+      const fallbackPane = settingsPane;
+      setSettingsOpen(false);
+      await window.__PAINTED__();
+
+      // 2. When the active connection exists, it opens #router-card and focuses #router-judgment-protocol.
+      settingsPane = "general";
+      modelConnectionsController.state = {
+        connections: [{
+          id: "c-acme",
+          generation: 1,
+          judgmentFormat: "openai_json",
+          keyAvailable: true,
+          uses: ["judgment"],
+          auth: { header: "Authorization", scheme: "Bearer" },
+          provider: { name: "Acme", base_url: "http://10.0.0.8:4000/v1", models: ["acme-router"], requires_auth: true },
+        }],
+        codingModel: null,
+        judgment: { id: "c-acme", generation: 1, model: "acme-router", protocol: "openai_json" },
+        zoReachable: true,
+        keychainAvailable: true,
+      };
+      document.querySelector("#jev-view [data-jev-connection-format]").click();
+      await window.__PAINTED__();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const seen = {
+        settings: !settingsView.hidden,
+        pane: settingsPane,
+        fallbackPane,
+        editorOpen: !el("router-card").hidden,
+        focusedId: document.activeElement?.id ?? null,
+      };
+      modelConnectionsController.show("catalog");
+      modelConnectionsController.state = prevState;
+      window.__ANSWER__.typesafe_settings = prevSafeAnswer;
       setSettingsOpen(false);
       await window.__PAINTED__();
       return seen;
     });
-    ok("the format door opens settings on the judgment formats", opened.settings && opened.advanced, JSON.stringify(opened));
+    ok("the format door opens settings on the judgment-models pane with connection editor focused on protocol",
+      opened.settings && opened.pane === "judgment-models" && opened.fallbackPane === "judgment-models" && opened.editorOpen && opened.focusedId === "router-judgment-protocol",
+      JSON.stringify(opened));
 
     // The same server read off its answer token: fast, and nothing marked.
     const tokens = await connect(server("openai_logprobs"),
@@ -2093,7 +2136,7 @@ export async function testJevConnection(browser, origin, ok) {
       return { first: link.querySelector(".jev-connection-item")?.textContent ?? "", tone: link.dataset.tone };
     });
     ok("each way a connection fails says its reason on the screen, where a person can act on it",
-      bare.marks[1] === "no:묻는 방식 — 이 서버는 답 토큰의 확률을 주지 않아 판단을 받지 못합니다. 「고급」에서 판단 응답 형식을 OpenAI JSON으로 바꾸면 기록만으로 이어집니다."
+      bare.marks[1] === "no:묻는 방식 — 이 서버는 답 토큰의 확률을 주지 않아 판단을 받지 못합니다. 연결 설정에서 판단 프로토콜을 OpenAI JSON으로 바꾸면 기록만으로 이어집니다."
         && bare.fix === "판단 응답 형식 바꾸기" && bare.state === "제대로 이어지지 않음 · 1가지"
         && away.marks[0] === "no:서버에 닿지 못했습니다 — 연결 실패. 주소와 사내망·VPN 연결을 확인하세요."
         && away.marks[1] === "wait:묻는 방식 — 답 토큰의 확률을 읽습니다" && away.tone === "halt" && away.fix === null

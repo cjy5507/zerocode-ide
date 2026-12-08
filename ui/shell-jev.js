@@ -603,7 +603,7 @@ const JEV_TOKENS = Object.freeze({
   provider_response_too_large: { key: "jev.token.responseTooLarge", word: "판단 응답 크기 초과" },
   provider_context_truncated: { key: "jev.token.contextTruncated", word: "입력 일부 누락", saidKey: "settings.judgment.truncated", said: "모델이 입력 일부를 읽지 못했습니다. 더 긴 입력을 지원하는 판단 모델이나 서버 설정이 필요합니다." },
   provider_deadline_budget: { key: "jev.token.deadlineBudget", word: "남은 시간 부족" },
-  provider_no_token_probabilities: { key: "jev.token.noTokenProbabilities", word: "답 토큰 확률 없음", saidKey: "settings.judgment.noTokenProbabilities", said: "이 서버는 답 토큰의 확률을 주지 않습니다. 「고급」에서 판단 응답 형식을 OpenAI JSON으로 바꾸면 연결되지만, 모델이 글로 적은 확률이라 자동 적용 없이 기록만 합니다." },
+  provider_no_token_probabilities: { key: "jev.token.noTokenProbabilities", word: "답 토큰 확률 없음", saidKey: "settings.judgment.noTokenProbabilities", said: "이 서버는 답 토큰의 확률을 주지 않습니다. 연결 설정에서 판단 프로토콜을 OpenAI JSON으로 바꾸면 연결되지만, 모델이 글로 적은 확률이라 자동 적용 없이 기록만 합니다." },
   provider_too_many_options: { key: "jev.token.tooManyOptions", word: "선택지가 너무 많음" },
   provider_client_outdated: { key: "jev.token.clientOutdated", word: "판단 클라이언트 업데이트 필요", saidKey: "settings.judgment.outdated", said: "판단 제공자를 지원하는 최신 zo가 필요합니다. 앱과 zo의 업데이트 상태를 확인하세요." },
   rules_unavailable: { key: "jev.token.rulesUnavailable", word: "규칙 정의를 확인하거나 다시 준비해야 함" },
@@ -1097,7 +1097,7 @@ function jevConnectionItems(state, check, registered) {
     items.push(item("ok", t("jev.connection.geminiDecisions", "묻는 방식 — Gemini Decisions: 판단 전용 모델이 보정된 확률을 줍니다")));
   } else if (provider.protocol === "openai_logprobs") {
     if (failure === "provider_no_token_probabilities") {
-      const way = item("no", t("jev.connection.noLogprobs", "묻는 방식 — 이 서버는 답 토큰의 확률을 주지 않아 판단을 받지 못합니다. 「고급」에서 판단 응답 형식을 OpenAI JSON으로 바꾸면 기록만으로 이어집니다."));
+      const way = item("no", t("jev.connection.noLogprobs", "묻는 방식 — 이 서버는 답 토큰의 확률을 주지 않아 판단을 받지 못합니다. 연결 설정에서 판단 프로토콜을 OpenAI JSON으로 바꾸면 기록만으로 이어집니다."));
       way.action = { key: "jev.connection.toFormat", word: "판단 응답 형식 바꾸기" };
       items.push(way);
     } else {
@@ -1231,9 +1231,10 @@ function paintJevConnection(view, registered, heldOf) {
 function jevOpenJudgmentFormat() {
   const reference = typesafeState?.providerConnection;
   const connection = reference && modelConnectionsController.state?.connections?.find((row) => row.id === reference.id);
-  setSettingsOpen(true, "judgment-models");
+  setSettingsOpen(true, "router-judgment-protocol");
   if (connection) {
     modelConnectionsController.edit(connection);
+    el("router-judgment-protocol")?.focus();
     requestAnimationFrame(() => el("router-judgment-protocol")?.focus());
   } else {
     const advanced = el("model-advanced");
