@@ -5723,7 +5723,7 @@ async fn e2e_compact_after_ctrl_o_says_what_it_did_under_the_conversation_drawn_
 /// The line `/context` typed during a turn says until the turn ends.
 const CONTEXT_WAITS: &str = "runs when this turn ends";
 
-/// Rows of the `/context` breakdown, first to last
+/// The labels rows of the `/context` breakdown begin with, first to last
 /// (`ConversationRuntime::context_breakdown_report`).
 const CONTEXT_BREAKDOWN: [&str; 4] = ["In use", "Ladder", "Auto compact", "Headroom"];
 
@@ -5762,8 +5762,13 @@ async fn context_typed_mid_turn(rows: u16, turn_the_view: bool) -> (Vec<u8>, usi
     run.send(b"/context\r").expect("ask for the breakdown mid-turn");
     run.wait_for_screen(CONTEXT_WAITS, usize::from(rows), TEST_TIMEOUT);
     fs::write(hold.join("release"), "").expect("let the held command end");
-    run.wait_until(keys_at, TEST_TIMEOUT, |after| {
-        find_bytes(after, CONTEXT_BREAKDOWN[3].as_bytes()).is_some() && (!turn_the_view || times_cleared(after) > 0)
+    // The turn's end row and, when a redraw was asked for, the line it says
+    // once it has drawn — not the breakdown: a redraw after it threw it away
+    // before it reached the screen.
+    run.wait_until(0, TEST_TIMEOUT, |bytes| {
+        let transcript = settled_screen(bytes, rows).transcript();
+        let said = |needle: &str| transcript.iter().any(|row| row.contains(needle));
+        said(strings::TURN_DONE_IN) && (!turn_the_view || (times_cleared(&bytes[keys_at..]) > 0 && said(TURNS_VIEW_SAID)))
     });
     wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
     // Read before `finish` types `/exit`: that key would draw it again.
@@ -5781,9 +5786,13 @@ fn rows_holding(rows: &[String], needles: &[&str]) -> Vec<Vec<usize>> {
 }
 
 /// The `/context` breakdown stands once on `rows`, whole and in order, under
-/// row `under`.
+/// row `under`. A row is found by the label it begins with: "In use" stands
+/// in the words of another row too.
 fn breakdown_stands_once_under(rows: &[String], under: usize) -> bool {
-    let breakdown = rows_holding(rows, &CONTEXT_BREAKDOWN);
+    let breakdown: Vec<Vec<usize>> = CONTEXT_BREAKDOWN
+        .iter()
+        .map(|label| rows.iter().enumerate().filter(|(_, row)| row.trim_start().starts_with(label)).map(|(at, _)| at).collect())
+        .collect();
     breakdown.iter().all(|at| at.len() == 1)
         && under < breakdown[0][0]
         && breakdown.windows(2).all(|pair| pair[0][0] < pair[1][0])
