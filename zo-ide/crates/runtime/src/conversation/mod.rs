@@ -726,6 +726,10 @@ pub struct ConversationRuntime<C, T> {
     /// re-billed the entire history (`system_changed`) each time a reminder
     /// refreshed.
     transient_reminders: Vec<String>,
+    /// The reminders set for one turn ([`Self::set_turn_notice`]), each with
+    /// whether a request has told it yet. A told one is not written again
+    /// until it is set anew, however long the turn runs.
+    turn_notices: Vec<(String, bool)>,
     /// Slugs of memory entries whose full body is already persisted in this
     /// session's transcript. A re-appearing entry collapses to a pointer line
     /// at the absorb seam, since its body is still in context. Derived from
@@ -1977,6 +1981,7 @@ where
             permission_policy,
             system_prompt: Arc::from(system_prompt),
             transient_reminders,
+            turn_notices: Vec::new(),
             recalled_memory_slugs,
             recall_withheld_gateways: HashSet::new(),
             verified_state: crate::verified_state::VerifiedStateLedger::new(),
@@ -2177,10 +2182,7 @@ where
         if let Some(reminder) =
             build_user_prompt_hook_context_reminder(result.additional_context_messages())
         {
-            self.replace_transient_system_reminder_by_prefix(
-                USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX,
-                Some(&reminder),
-            );
+            self.set_turn_notice(USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX, Some(&reminder));
         }
         PromptSubmitDecision::Proceed
     }
@@ -2340,7 +2342,7 @@ where
             self.note_turn_note_pace(prefix, note.in_time);
             note.text
         });
-        self.replace_transient_system_reminder_by_prefix(prefix, text.as_deref());
+        self.set_turn_notice(prefix, text.as_deref());
     }
 
     fn note_turn_note_pace(&mut self, prefix: &'static str, in_time: bool) {

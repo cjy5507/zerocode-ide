@@ -1881,7 +1881,7 @@ impl PlainSession {
             let wanted = format!("{HELPER_NOTICE}{line}");
             let last = inner.last_persisted_notice(&[wanted.as_str(), HELPER_NOTICE]).map(str::to_string);
             let notice = helper_notice(&line, last.as_deref(), inner.system_prompt());
-            inner.replace_transient_system_reminder_by_prefix(HELPER_NOTICE, notice.as_deref());
+            inner.set_turn_notice(HELPER_NOTICE, notice.as_deref());
         }
     }
 
@@ -3617,7 +3617,7 @@ fn sync_advisor_notice(
         tools::prompt_names_advisor(runtime.system_prompt()),
     );
     for notice in [tools::ADVISOR_HOOK, ADVISOR_OFF_NOW] {
-        runtime.replace_transient_system_reminder_by_prefix(notice, wanted.filter(|wanted| *wanted == notice));
+        runtime.set_turn_notice(notice, wanted.filter(|wanted| *wanted == notice));
     }
 }
 

@@ -24,8 +24,8 @@ use runtime::todo_progress::TodoStatus;
 use crate::autonomy::loops::LoopPhase;
 use crate::goal::GoalPhase;
 
-/// Marks the reminder. Set or cleared on every turn by replace-by-prefix, so
-/// it rides the one turn it was decided for.
+/// Marks the reminder. Set or cleared on every turn as the turn's notice, so
+/// it rides the one turn it was decided for, told once.
 pub(crate) const TASK_CONTINUITY_REMINDER_PREFIX: &str = "[zo:task-continuity]";
 
 /// The person's words a reminder quotes, newest last: an instruction and the
@@ -193,7 +193,7 @@ impl TaskContinuity {
         } else {
             WorkFacts::default()
         };
-        runtime.replace_transient_system_reminder_by_prefix(
+        runtime.set_turn_notice(
             TASK_CONTINUITY_REMINDER_PREFIX,
             self.reminder(origin, &facts).as_deref(),
         );

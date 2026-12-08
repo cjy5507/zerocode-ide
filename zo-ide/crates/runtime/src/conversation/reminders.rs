@@ -206,7 +206,7 @@ where
                 })
         });
         let effective = if persisted { None } else { body };
-        self.replace_transient_system_reminder_by_prefix(prefix, effective);
+        self.set_turn_notice(prefix, effective);
     }
 
     /// Which of `notices` the model heard last: the one the newest persisted
@@ -253,7 +253,8 @@ where
     /// appended — the mid-turn cadence (todo progress is refreshed after every
     /// tool batch) would otherwise re-persist an unchanged set each iteration.
     /// Beyond the window an unchanged set is re-appended so the nag stays near
-    /// the tail where the model attends to it.
+    /// the tail where the model attends to it — all but its turn notices
+    /// ([`Self::set_turn_notice`]), which a turn writes once.
     ///
     /// A persistence failure is logged and swallowed: the message is already
     /// in the in-memory session (it rides this request either way), and a
@@ -275,6 +276,15 @@ where
         if raw_blocks.is_empty() {
             return;
         }
+        // A turn notice a request of this turn already told is left out: told
+        // again mid-turn it reads as news, and a model told a second time that
+        // the person interrupted stopped its work (t-165465).
+        let told: Vec<String> = self
+            .turn_notices
+            .iter()
+            .filter(|(_, told)| *told)
+            .map(|(notice, _)| notice.clone())
+            .collect();
         // Session-scope recall dedup at the one choke point both the sync and
         // streaming paths share: a re-appearing memory entry collapses to a
         // pointer line, its full body already being in the transcript.
@@ -283,7 +293,7 @@ where
         let mut newly_seen: Vec<String> = Vec::new();
         let blocks: Vec<crate::ContentBlock> = reminders
             .iter()
-            .filter(|reminder| !reminder.trim().is_empty())
+            .filter(|reminder| !reminder.trim().is_empty() && !told.contains(reminder))
             .filter_map(|reminder| {
                 let (reminder, marked) = crate::memory::recall::dedup_recalled_section_for_session(
                     reminder,
@@ -304,8 +314,9 @@ where
         // An unchanged set within the window persists nothing at all (the
         // mid-turn cadence guarantee). BOTH forms have to be recognized: the
         // uncollapsed one so a first appearance stays free, and the post-dedup
-        // one so a pointer-only recall clause omitted above does not make the
-        // surviving non-recall blocks look new on every iteration.
+        // one so a pointer-only recall clause omitted above — or a told turn
+        // notice — does not make the surviving blocks look new on every
+        // iteration.
         let duplicate = self
             .session
             .messages
@@ -316,6 +327,11 @@ where
                 message.role == crate::session::MessageRole::System
                     && (message.blocks == raw_blocks || message.blocks == blocks)
             });
+        // From here the set is in the transcript — written below, or held by a
+        // recent message — so its turn notices are told.
+        for (notice, told) in &mut self.turn_notices {
+            *told |= reminders.contains(notice);
+        }
         if duplicate {
             // Nothing is persisted, so nothing was delivered: undo exactly the
             // marks this call made, leaving marks from earlier calls alone.
@@ -376,8 +392,22 @@ where
             return;
         }
         self.transient_reminders.retain(|s| !s.starts_with(prefix));
+        self.turn_notices.retain(|(notice, _)| !notice.starts_with(prefix));
         if let Some(reminder) = reminder.filter(|s| !s.is_empty()) {
             self.transient_reminders.push(reminder.to_string());
+        }
+    }
+
+    /// Set (or, with `None`, take off) a reminder for this turn only: the
+    /// first request that carries it writes it at the head of the turn, and no
+    /// later request of the turn writes it again — not when that copy scrolls
+    /// past the dedupe window, not when another reminder joins the set
+    /// (t-165465). Set again, it is told again.
+    pub fn set_turn_notice(&mut self, prefix: &str, notice: Option<&str>) {
+        self.replace_transient_system_reminder_by_prefix(prefix, notice);
+        if let Some(notice) = notice.filter(|notice| !prefix.is_empty() && !notice.is_empty()) {
+            self.turn_notices.retain(|(held, _)| held != notice);
+            self.turn_notices.push((notice.to_string(), false));
         }
     }
 
@@ -442,7 +472,7 @@ where
     /// the new user message, never a rewrite of the cached prefix).
     pub(super) fn install_turn_budget_continuation_reminder(&mut self) {
         let armed = std::mem::take(&mut self.budget_closer_pending);
-        self.replace_transient_system_reminder_by_prefix(
+        self.set_turn_notice(
             TURN_BUDGET_CONTINUATION_REMINDER_PREFIX,
             armed.then(super::turn_end::turn_budget_continuation_reminder),
         );
@@ -516,10 +546,7 @@ where
             terms.join(", "),
             readings.join(" vs ")
         );
-        self.replace_transient_system_reminder_by_prefix(
-            GOAL_CLARIFY_REMINDER_PREFIX,
-            Some(&reminder),
-        );
+        self.set_turn_notice(GOAL_CLARIFY_REMINDER_PREFIX, Some(&reminder));
     }
 }
 
