@@ -7,6 +7,10 @@ use super::support::{block_after, catalog_block, strip_comments, strip_rust_comm
 
 const BOTS_CMD: &str = include_str!("../../src/cmd/bots.rs");
 const BOTS_RUNTIME: &str = include_str!("../../src/bots_runtime.rs");
+const BOTS_STORE: &str = include_str!("../../src/bots_store.rs");
+const BOTS_ZO_ENDPOINT: &str = include_str!("../../src/bots_zo_endpoint.rs");
+const BOT_KEYCHAIN: &str = include_str!("../../src/bot_endpoint_keychain.rs");
+const SHELL_MAIN: &str = include_str!("../../src/main.rs");
 const BOTS_CAP: &str = include_str!("../../capabilities/bots.json");
 const RELAY_CORE: &str = include_str!("../../../zerocode-core/src/bots/relay.rs");
 const BOTS_I18N: &str = include_str!("../../../../ui/bots/bots-i18n.js");
@@ -52,6 +56,30 @@ fn shipped_bots_cmd() -> String {
         .split_once("#[cfg(test)]")
         .map_or(BOTS_CMD, |(head, _)| head);
     strip_rust_comments(shipped)
+}
+
+/// A source as it ships: its `mod tests` and its prose cut away, its strings kept.
+fn shipped_source(source: &str) -> String {
+    let shipped = source
+        .split_once("#[cfg(test)]\nmod tests")
+        .map_or(source, |(head, _)| head);
+    strip_rust_comments(shipped)
+}
+
+/// How many calls of `callee` stand outside the bodies of `callers` — the
+/// definition of `callee` is not a call.
+fn calls_outside(code: &str, callee: &str, callers: &[&str]) -> usize {
+    let call = format!("{callee}(");
+    let everywhere = code.matches(&call).count() - code.matches(&format!("fn {call}")).count();
+    let inside: usize = callers
+        .iter()
+        .map(|caller| {
+            block_after(code, &format!("fn {caller}("))
+                .matches(&call)
+                .count()
+        })
+        .sum();
+    everywhere - inside
 }
 
 fn is_hangul(glyph: char) -> bool {
@@ -360,7 +388,7 @@ fn bots_never_switch_or_bypass_the_persons_account() {
     }
 }
 
-/// A bot's wire turn starts its CLI the way every pane is started
+/// An account bot's wire turn starts its CLI the way every pane is started
 /// (`account_env_for`): in the window's one Claude home, where ZeroCode
 /// installs its skills, whatever account the bot is bound to — not from that
 /// account's own folder, which holds none (review 1.1.200, item 3; t-164361).
@@ -385,6 +413,126 @@ fn a_bots_wire_turn_launches_as_every_pane_does() {
         launch.contains("codex_accounts::launch_env_holding(config_root)"),
         "a bot's Codex turn goes on without the chosen account's login in the runtime home (`launch_env_holding`)"
     );
+}
+
+/// The other half of that launch (design D6): a bot that names its own
+/// endpoint never meets the person's accounts. Its turn is the isolated `zo` of
+/// the app bundle, built by `build_isolated_zo_launch` with the quiet-command
+/// factory and nothing added to the `Command` it returns, so the child sees the
+/// prepared environment and no other. The dispatch sends it there before the
+/// account refusal, the wire road and the Antigravity road.
+#[test]
+fn an_endpoint_bots_turn_launches_in_the_isolated_zo_alone() {
+    const ACCOUNT_AND_PATH_WORDS: [&str; 14] = [
+        "bot_launch_env",
+        "account_env_for",
+        "select_account",
+        "launch_env_for_account",
+        "refuse_unselected_account",
+        "agent_program",
+        "resolve_on_path",
+        "launch_path",
+        "shell_path",
+        "detected_agents",
+        "OneShotRoad",
+        "Command::new(",
+        "quiet_command(",
+        "quiet_command_on_path(",
+    ];
+    const ENVIRONMENT_EDITS: [&str; 4] = [".env(", ".envs(", ".env_remove(", ".env_clear("];
+
+    let runner = shipped_source(BOTS_ZO_ENDPOINT);
+    for word in [
+        "build_isolated_zo_launch(",
+        "quiet_command_in_env(",
+        "process_group(0)",
+    ] {
+        assert!(
+            runner.contains(word),
+            "the endpoint runner no longer uses `{word}`"
+        );
+    }
+    assert!(
+        runner.contains("crate::zo_companion::bundled_zo("),
+        "the endpoint runner finds its `zo` somewhere other than the app bundle"
+    );
+    for word in ACCOUNT_AND_PATH_WORDS.into_iter().chain(ENVIRONMENT_EDITS) {
+        assert!(
+            !runner.contains(word),
+            "the endpoint runner reaches for `{word}`: an endpoint bot's `zo` gets the prepared \
+             environment and nothing of the person's"
+        );
+    }
+    assert!(
+        !runner.contains("pre_exec"),
+        "a process group is made by `process_group(0)`, not by a hook run in the child"
+    );
+    // The runner's one bare child is stopped by its group and waited for, on every
+    // road out of the turn — a drop included — before the turn's home is removed.
+    assert_eq!(
+        runner.matches(".spawn()").count(),
+        1,
+        "the endpoint runner starts a child it does not account for"
+    );
+    let stop = block_after(&runner, "fn stop(");
+    let gone = block_after(&runner, "fn group_gone_within(");
+    assert!(
+        stop.contains("signal_process_group(") && stop.contains("group_gone_within("),
+        "the endpoint runner's stop no longer ends the whole group"
+    );
+    assert!(
+        gone.contains("try_wait()") && gone.contains("process_group_exists("),
+        "the endpoint runner's stop no longer waits for the leader and for the group to be gone"
+    );
+    assert!(
+        block_after(&runner, "impl Drop for RunningZo").contains("self.stop("),
+        "a turn that unwinds leaves its child running"
+    );
+    let job = runner
+        .find("#[cfg(windows)]\nmod job {")
+        .expect("the Windows road ends the turn's processes through a job object");
+    assert!(
+        runner.find("unsafe").is_none_or(|at| at > job),
+        "`unsafe` stands outside the Windows job object"
+    );
+    assert!(
+        runner[job..].contains("JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE"),
+        "the Windows job object does not end the turn's processes when it closes"
+    );
+
+    let code = shipped_bots_cmd();
+    let dispatch = block_after(&code, "fn execute_bot_turn_for_spec(");
+    let endpoint = dispatch
+        .find("execute_endpoint_turn(")
+        .expect("a bot's turn is routed to the endpoint road somewhere");
+    let refusal = dispatch
+        .find("refuse_unselected_account(")
+        .expect("a bot's turn must meet the account refusal");
+    assert!(
+        dispatch.contains("if bot.binding.provider.uses_custom_endpoint() {") && endpoint < refusal,
+        "an endpoint bot must leave for its own road before anything of the person's accounts is asked"
+    );
+    let turn = block_after(&code, "fn execute_endpoint_turn(");
+    assert!(
+        turn.contains("run_endpoint_bot_turn(") && turn.contains("read_bot_endpoint_api_key("),
+        "an endpoint bot's turn is not the runner's, with the bot's own key"
+    );
+    for word in ACCOUNT_AND_PATH_WORDS.into_iter().chain(ENVIRONMENT_EDITS) {
+        assert!(
+            !turn.contains(word),
+            "`execute_endpoint_turn` reaches for `{word}`"
+        );
+    }
+    // Neither road of the accounts knows the endpoint road exists.
+    for account_road in [
+        "fn execute_bot_turn_on_wire(",
+        "fn execute_antigravity_turn(",
+    ] {
+        assert!(
+            !block_after(&code, account_road).contains("run_endpoint_bot_turn("),
+            "{account_road} runs an endpoint turn"
+        );
+    }
 }
 
 /// An Antigravity turn runs as whoever `agy` is signed in as when it starts,
@@ -764,4 +912,308 @@ fn peer_reply_limit_constant_matches_ui_wording_in_five_languages() {
         SHELL_I18N_CATALOGS.contains("\"bots.navLabel\":"),
         "shell i18n catalogs missing bots.navLabel"
     );
+}
+
+/// The bots' API keys (design D4): one keychain service of their own, one
+/// reader that takes a bot's ID and nothing else — called by the turn about to
+/// launch that bot's `zo` — and no bot module that reaches a keychain, a
+/// credential store or the `security` tool by itself. A test build cannot even
+/// construct the native store.
+#[test]
+fn a_bots_key_is_read_in_one_place_and_only_the_keychain_module_reaches_the_store() {
+    let keychain = shipped_source(BOT_KEYCHAIN);
+    assert!(
+        keychain.contains(
+            "const BOT_ENDPOINT_KEYCHAIN_SERVICE: &str = \"dev.zerocode.app.bot-endpoint-key\";"
+        ),
+        "the bots' keys lost the keychain service of their own"
+    );
+    assert!(
+        keychain.contains(
+            "pub(crate) fn read_bot_endpoint_api_key(bot_id: &str) -> Result<Option<String>, String> {"
+        ) && keychain.matches("fn read_bot_endpoint_api_key(").count() == 1,
+        "the one reader of a bot's key takes a bot's ID and nothing else"
+    );
+    let mut pending = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).expect("shell source directory") {
+            let path = entry.expect("shell source entry").path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let named = path.file_name().and_then(|name| name.to_str());
+            if path.extension().and_then(|extension| extension.to_str()) != Some("rs")
+                || named == Some("bot_endpoint_keychain.rs")
+            {
+                continue;
+            }
+            assert!(
+                !std::fs::read_to_string(&path)
+                    .expect("a shell source reads")
+                    .contains("dev.zerocode.app.bot-endpoint-key"),
+                "{} names the keychain service of the bots' keys",
+                path.display()
+            );
+        }
+    }
+    for (what, gate_distance) in [
+        ("VerifiedSecretStore::new(", 120),
+        ("BotEndpointKeychain::native()", 60),
+    ] {
+        assert_eq!(keychain.matches(what).count(), 1, "`{what}` is built twice");
+        let at = keychain.find(what).expect("counted");
+        let gate = keychain[..at]
+            .rfind("#[cfg(not(test))]")
+            .unwrap_or_else(|| panic!("`{what}` is built in a test build too"));
+        assert!(
+            at - gate < gate_distance,
+            "`{what}` is not what `#[cfg(not(test))]` gates"
+        );
+    }
+
+    for (name, source) in [
+        ("cmd/bots.rs", BOTS_CMD),
+        ("bots_runtime.rs", BOTS_RUNTIME),
+        ("bots_store.rs", BOTS_STORE),
+        ("bots_zo_endpoint.rs", BOTS_ZO_ENDPOINT),
+    ] {
+        let code = shipped_source(source);
+        for word in [
+            "keyring",
+            "credential_store",
+            "VerifiedSecretStore",
+            "SecretStore",
+            "Entry::new",
+            "/usr/bin/security",
+            "security_framework",
+        ] {
+            assert!(
+                !code.contains(word),
+                "{name} reaches a keychain by itself (`{word}`)"
+            );
+        }
+        if name != "cmd/bots.rs" {
+            assert!(
+                !code.contains("bot_endpoint_keychain") && !code.contains("_bot_endpoint_api_key"),
+                "{name} touches a bot's key"
+            );
+        }
+    }
+
+    let code = shipped_bots_cmd();
+    assert_eq!(
+        code.matches("read_bot_endpoint_api_key(").count(),
+        1,
+        "a bot's key is read somewhere other than the one turn about to launch its `zo`"
+    );
+    assert_eq!(
+        calls_outside(
+            &code,
+            "read_bot_endpoint_api_key",
+            &["execute_endpoint_turn"]
+        ),
+        0
+    );
+    assert_eq!(
+        calls_outside(
+            &code,
+            "save_bot_endpoint_api_key",
+            &["save_endpoint_api_key"]
+        ),
+        0
+    );
+    assert_eq!(code.matches("save_bot_endpoint_api_key(").count(), 1);
+    assert_eq!(
+        calls_outside(
+            &code,
+            "delete_bot_endpoint_api_key",
+            &["forget_endpoint_key", "bots_clear_endpoint_api_key"]
+        ),
+        0,
+        "a bot's key is removed by something other than the person's command and a bot's removal"
+    );
+    assert_eq!(
+        calls_outside(
+            &code,
+            "save_endpoint_api_key",
+            &["bots_set_endpoint_api_key"]
+        ),
+        0
+    );
+    assert_eq!(
+        calls_outside(
+            &code,
+            "forget_endpoint_key",
+            &["settle_endpoint_key", "bots_delete"]
+        ),
+        0
+    );
+    assert_eq!(
+        calls_outside(
+            &code,
+            "settle_endpoint_key",
+            &["bots_create", "bots_update"]
+        ),
+        0
+    );
+    assert_eq!(
+        code.matches("has_bot_endpoint_api_key").count(),
+        1,
+        "the window shows whether a key is saved from one place, and never the key"
+    );
+    assert!(block_after(&code, "fn collect_shared_context(").contains("has_bot_endpoint_api_key"));
+}
+
+/// An endpoint bot's key follows its endpoint, so the commands that save and
+/// clear it, and the saves of an endpoint bot, are the person's own press
+/// (design D5). The other bots stay open to the hands that make them today.
+#[test]
+fn the_endpoint_key_commands_and_the_endpoint_saves_are_the_persons_alone() {
+    let code = shipped_bots_cmd();
+    let person_only = block_after(
+        SELF_SURFACE,
+        "pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[",
+    );
+    let main: String = strip_rust_comments(SHELL_MAIN).split_whitespace().collect();
+    for command in ["bots_set_endpoint_api_key", "bots_clear_endpoint_api_key"] {
+        let body = block_after(&code, &format!("fn {command}("));
+        assert!(
+            body.contains("hand: Hand<'_>,") && body.contains("turn_hand_of(hand)"),
+            "`{command}` must take `hand: Hand<'_>` and check it with `turn_hand_of(hand)`"
+        );
+        assert!(
+            person_only.contains(&format!("\"{command}\",")),
+            "`{command}` is missing from PERSON_ONLY_COMMANDS (computer_use/self_surface.rs)"
+        );
+        assert!(
+            main.contains(&format!("cmd::bots::{command},")),
+            "`{command}` is not registered in generate_handler!"
+        );
+    }
+    for command in ["bots_create", "bots_update"] {
+        let body: String = block_after(&code, &format!("fn {command}("))
+            .split_whitespace()
+            .collect();
+        assert!(
+            body.contains("hand:Hand<'_>,")
+                && body.contains("refuse_endpoint_change_by_other_hands(turn_hand_of(hand),"),
+            "`{command}` saves an endpoint bot for a hand that is not the person's"
+        );
+    }
+    assert!(
+        block_after(&code, "fn refuse_endpoint_change_by_other_hands(")
+            .contains("HumanHandRequired"),
+        "a hand that is not the person's is not refused for an endpoint bot"
+    );
+}
+
+/// The first look at the routines after the window starts finds what came due
+/// while it was closed and runs no endpoint bot for it; only the later sweeps
+/// are the ordinary ones (design D5). The start-up sweep of the turn homes a
+/// killed window left behind runs only in the window that holds the
+/// single-instance lock, and its tests only ever name a folder of their own
+/// (design D8, X3).
+#[test]
+fn the_first_routine_sweep_and_the_boot_sweep_of_turn_homes_keep_their_rules() {
+    let code = shipped_bots_cmd();
+    let routines = block_after(&code, "fn spawn_bots_routine_loop(");
+    assert_eq!(routines.matches("sweep_routines_after_start(").count(), 1);
+    assert_eq!(routines.matches(".sweep_routines(").count(), 1);
+    assert!(
+        routines.contains("std::mem::take(&mut first_sweep)"),
+        "the first sweep after the start is not told apart from the later ones"
+    );
+
+    let main = strip_rust_comments(SHELL_MAIN);
+    let compact: String = main.split_whitespace().collect();
+    assert_eq!(main.matches("bots_zo_endpoint::sweep_at_boot(").count(), 1);
+    assert!(
+        compact.contains(
+            "bots_zo_endpoint::sweep_at_boot(!single_instance_lock_bypassed(std::env::var(SINGLE_INSTANCE_BYPASS_ENV)"
+        ),
+        "the boot sweep of the turn homes is not asked of the single-instance lock"
+    );
+
+    let runner = shipped_source(BOTS_ZO_ENDPOINT);
+    for sweep in ["fn sweep_stale_turn_homes(", "fn sweep_at_boot("] {
+        let body = block_after(&runner, sweep);
+        assert!(
+            body.contains("if !single_instance_lock_held {"),
+            "{sweep} runs without the single-instance lock"
+        );
+    }
+    assert_eq!(runner.matches("sweep_stale_turn_homes(").count(), 2);
+    let tests = BOTS_ZO_ENDPOINT
+        .split_once("#[cfg(test)]\nmod tests")
+        .map_or("", |(_, tests)| tests);
+    assert!(!tests.is_empty(), "the runner's tests are gone");
+    for real in ["sweep_at_boot(", "bot_zo_parent()", "temp_dir()"] {
+        assert!(
+            !tests.contains(real),
+            "the runner's tests reach the real parent folder (`{real}`)"
+        );
+    }
+}
+
+/// An endpoint hop is one model call that is paid for before it is made: its
+/// relay slot is reserved by `reserve_peer_reply_slot`, so a call that fails or
+/// runs out of time has used its slot, and the slot is closed — not taken a
+/// second time — when the call ends. The call holds to the time the chain has
+/// left (design D5, X2, X4).
+#[test]
+fn an_endpoint_hops_slot_is_taken_before_its_call_and_closed_after_it() {
+    let runtime = shipped_source(BOTS_RUNTIME);
+    let admit = block_after(&runtime, "fn try_relay_reply(");
+    let reserve = admit
+        .find("reserve_peer_reply_slot(")
+        .expect("an endpoint hop reserves its slot before its call");
+    let weigh = admit
+        .find(".request_peer_reply(")
+        .expect("an account hop's reply is weighed as it always was");
+    assert!(
+        admit[..reserve].contains("uses_custom_endpoint()") && reserve < weigh,
+        "only an endpoint bot reserves its slot ahead of the call"
+    );
+    let window = block_after(&runtime, "fn run_relay_window(");
+    let call = window.find("run_hop(").expect("the hop runs here");
+    let close = window
+        .find("finish_reserved_peer_reply(")
+        .expect("an endpoint hop's slot is never closed");
+    assert!(call < close, "the slot is closed before the call has ended");
+
+    let code = shipped_bots_cmd();
+    let hops = block_after(&code, "fn run_relay_hops(");
+    assert!(
+        hops.contains("Some(grant.deadline_ms)"),
+        "a relay hop does not hold to the time the chain has left"
+    );
+    let manual = block_after(&code, "fn peer_reply_turn(");
+    assert!(
+        manual.contains("ReservedSlotGuard {") && manual.contains("Some(deadline_ms)"),
+        "a manual peer reply does not close its slot or hold to the chain's time"
+    );
+    assert!(
+        block_after(&code, "impl Drop for ReservedSlotGuard<'_>")
+            .contains(".finish_reserved_peer_reply("),
+        "the guard does not close the slot"
+    );
+}
+
+/// The window keeps no second road that sends a bot's key anywhere but into
+/// the isolated `zo`: no button that tests the connection (design X5).
+#[test]
+fn no_connection_test_command_exists_for_an_endpoint_bot() {
+    for (name, source) in [
+        ("cmd/bots.rs", BOTS_CMD),
+        ("main.rs", SHELL_MAIN),
+        ("computer_use/self_surface.rs", SELF_SURFACE),
+        ("ui/bots/bots.js", BOTS_JS),
+        ("ui/bots/index.html", BOTS_HTML),
+    ] {
+        assert!(
+            !source.contains("bots_test_endpoint_connection"),
+            "{name} has a command that tests an endpoint with a bot's key"
+        );
+    }
 }

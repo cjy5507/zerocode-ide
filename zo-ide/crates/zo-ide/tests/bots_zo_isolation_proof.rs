@@ -295,6 +295,9 @@ async fn run_turn(case: &str) {
         assert!(detail.contains(error), "{case}: {log}");
         if case == "closed" {
             assert!(detail.contains(&format!("http://{endpoint}/v1/chat/completions")), "{case}: {log}");
+            // The window tells a closed port from an HTTP failure by these words
+            // (`UNREACHABLE_MARK` in `bots_zo_endpoint.rs`).
+            assert!(detail.contains("error sending request for url"), "{case}: {log}");
         }
     } else {
         assert_eq!(result["status"], "succeeded", "{case}: {log}");

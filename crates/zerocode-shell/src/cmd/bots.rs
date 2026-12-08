@@ -19,6 +19,7 @@ use zerocode_core::bots::{
 use zerocode_core::capabilities::OneShotRoad;
 use zerocode_core::explain::{self, OneShotPrompt};
 use zerocode_core::provider_profile::{ProfileSummary, short_profile_id};
+use zeroize::Zeroizing;
 
 use crate::bots_runtime::{
     BotApproval, BotsRelayContinueResponse, BotsRuntime, HumanQueueError, HumanRelayAdmission,
@@ -30,6 +31,7 @@ use crate::bots_store::{
     ensure_bot_docs, list_channels, load_registry, load_routines, read_bot_docs, read_channel_page,
     remove_bot_dir, save_bot_docs, save_cursor, save_registry, save_routines,
 };
+use crate::bots_zo_endpoint::{EndpointRunError, EndpointTurn};
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
 use crate::explain_door::{budget_token, refused_token, why};
 use crate::launch_budget_door::{Budgeted, Launch, run_budgeted};
@@ -117,6 +119,8 @@ pub(crate) struct BotsSharedContext {
     pub(crate) providers: Vec<BotProviderMeta>,
     pub(crate) oauth_connections: Vec<BotSharedOAuthEntry>,
     pub(crate) lineup: HashMap<String, Vec<BotLineupModel>>,
+    /// Whether a key is saved for each endpoint bot — never the key itself.
+    pub(crate) endpoint_key_present: HashMap<String, bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -138,6 +142,7 @@ pub(crate) struct BotsBootstrapPayload {
     pub(crate) queue_load_warning: Option<QueueLoadWarning>,
     pub(crate) routines: Vec<RoutineRecord>,
     pub(crate) runtime_budget: RuntimeBudgetSnapshot,
+    pub(crate) endpoint_key_present: HashMap<String, bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -385,7 +390,7 @@ pub(crate) fn collect_account_options(
 }
 
 fn provider_supports_effort(provider: BotProvider) -> bool {
-    !matches!(provider, BotProvider::Codex)
+    !matches!(provider, BotProvider::Codex | BotProvider::ZoEndpoint)
 }
 
 fn provider_reports_system_login(provider: BotProvider) -> bool {
@@ -402,6 +407,7 @@ pub(crate) fn collect_providers(
         BotProvider::Codex,
         BotProvider::Claude,
         BotProvider::Antigravity,
+        BotProvider::ZoEndpoint,
     ]
     .into_iter()
     .map(|provider| BotProviderMeta {
@@ -609,6 +615,10 @@ fn collect_shared_context(state: &AppState, registry: &BotRegistry) -> BotsShare
         providers,
         oauth_connections: collect_oauth_connections(settings.google_account_email),
         lineup,
+        endpoint_key_present: endpoint_key_presence(
+            registry,
+            bot_endpoint_keychain::has_bot_endpoint_api_key,
+        ),
     }
 }
 
@@ -642,6 +652,7 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
             providers,
             oauth_connections,
             lineup,
+            endpoint_key_present,
         } = collect_shared_context(&state, &registry);
         Ok(BotsBootstrapPayload {
             registry,
@@ -660,10 +671,25 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
             queue_load_warning: queue_load.unwrap_or_else(Some),
             routines: state.bots().routines_snapshot(),
             runtime_budget: state.bots().budget_snapshot(),
+            endpoint_key_present,
         })
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// For each endpoint bot, whether a key is saved for it. A keychain that cannot
+/// say counts as no key: the window never claims a key it cannot confirm.
+pub(crate) fn endpoint_key_presence(
+    registry: &BotRegistry,
+    has_key: impl Fn(&str) -> Result<bool, String>,
+) -> HashMap<String, bool> {
+    registry
+        .bots
+        .iter()
+        .filter(|bot| bot.binding.provider.uses_custom_endpoint())
+        .map(|bot| (bot.id.clone(), has_key(&bot.id).unwrap_or(false)))
+        .collect()
 }
 
 pub(crate) struct AutoGenRoute {
@@ -1020,8 +1046,10 @@ pub(crate) async fn bots_auto_generate_draft(
 pub(crate) fn bots_create(
     app: AppHandle,
     state: State<'_, AppState>,
+    hand: Hand<'_>,
     draft: BotDraftInput,
 ) -> Result<BotSpec, String> {
+    refuse_endpoint_change_by_other_hands(turn_hand_of(hand), draft.binding.provider, None)?;
     let now_ms = epoch_ms_now();
     let spec = BotSpec {
         id: draft.id,
@@ -1038,6 +1066,8 @@ pub(crate) fn bots_create(
     registry.add_bot(spec.clone()).map_err(|e| e.to_string())?;
     save_registry(state.config_root(), &registry)?;
     ensure_bot_docs(state.config_root(), &spec, draft.role_md.as_deref())?;
+    // A new bot starts without a key, whatever an earlier bot of that ID left.
+    settle_endpoint_key(state.local_data_root(), None, &spec);
     emit_bots_delta(
         &app,
         &state,
@@ -1060,12 +1090,19 @@ pub(crate) fn bots_create(
 pub(crate) fn bots_update(
     app: AppHandle,
     state: State<'_, AppState>,
+    hand: Hand<'_>,
     draft: BotDraftInput,
 ) -> Result<BotSpec, String> {
     let now_ms = epoch_ms_now();
     let mut registry = load_registry(state.config_root())?;
-    let created_at_ms = registry
-        .get(&draft.id)
+    let before = registry.get(&draft.id).cloned();
+    refuse_endpoint_change_by_other_hands(
+        turn_hand_of(hand),
+        draft.binding.provider,
+        before.as_ref(),
+    )?;
+    let created_at_ms = before
+        .as_ref()
         .map_or(now_ms, |existing| existing.created_at_ms);
     let spec = BotSpec {
         id: draft.id,
@@ -1082,6 +1119,7 @@ pub(crate) fn bots_update(
         .update_bot(spec.clone())
         .map_err(|e| e.to_string())?;
     save_registry(state.config_root(), &registry)?;
+    settle_endpoint_key(state.local_data_root(), before.as_ref(), &spec);
     emit_bots_delta(
         &app,
         &state,
@@ -1111,6 +1149,9 @@ pub(crate) fn bots_delete(
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
     let mut registry = load_registry(state.config_root())?;
+    let was_endpoint = registry
+        .get(&bot_id)
+        .is_some_and(|bot| bot.binding.provider.uses_custom_endpoint());
     registry.remove_bot(&bot_id).map_err(|e| e.to_string())?;
     let queue_load = state.bots().hydrate_human_queue(state.config_root());
     if queue_load.is_ok() {
@@ -1127,6 +1168,9 @@ pub(crate) fn bots_delete(
         .set_human_takeover(TurnHand::Person, &bot_id, false);
     save_registry(state.config_root(), &registry)?;
     remove_bot_dir(state.config_root(), &bot_id)?;
+    if was_endpoint {
+        forget_endpoint_key(state.local_data_root(), &bot_id);
+    }
     state.bots().finish_turn(&bot_id, BotMood::Idle);
     emit_bots_delta(
         &app,
@@ -1144,6 +1188,111 @@ pub(crate) fn bots_delete(
         true,
     );
     Ok(())
+}
+
+/// An endpoint is where a key goes, so a bot that has one — or had one — is
+/// made and changed by the person's own press, as its key is saved and cleared.
+/// A hand that is not the person's still makes and changes the other bots.
+pub(crate) fn refuse_endpoint_change_by_other_hands(
+    hand: TurnHand,
+    provider: BotProvider,
+    before: Option<&BotSpec>,
+) -> Result<(), String> {
+    let touches_an_endpoint = provider.uses_custom_endpoint()
+        || before.is_some_and(|bot| bot.binding.provider.uses_custom_endpoint());
+    if touches_an_endpoint && hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    Ok(())
+}
+
+/// The host an endpoint bot's key was saved for, and `None` for any other bot.
+fn endpoint_host_of(bot: &BotSpec) -> Option<String> {
+    bot.binding
+        .provider
+        .uses_custom_endpoint()
+        .then_some(bot.custom_endpoint.as_ref())
+        .flatten()
+        .map(|endpoint| crate::bots_zo_endpoint::endpoint_host_label(&endpoint.base_url))
+}
+
+/// A key goes with the endpoint it was saved for. A bot that becomes an
+/// endpoint bot, or that names another host, starts without one — the person
+/// saves it again — and a bot that leaves its endpoint keeps none.
+pub(crate) fn settle_endpoint_key(
+    local_data_root: &Path,
+    before: Option<&BotSpec>,
+    after: &BotSpec,
+) {
+    let saved_for = before.and_then(endpoint_host_of);
+    let now = endpoint_host_of(after);
+    let starts_without_a_key = match (&saved_for, &now) {
+        (None, Some(_)) => true,
+        (Some(saved_for), now) => now.as_ref() != Some(saved_for),
+        (None, None) => false,
+    };
+    if starts_without_a_key {
+        forget_endpoint_key(local_data_root, &after.id);
+    }
+}
+
+/// Removes a bot's saved key. The bot goes on without it; a key that cannot be
+/// removed is noted in the window's log by the bot's ID, and nothing more.
+fn forget_endpoint_key(local_data_root: &Path, bot_id: &str) {
+    if bot_endpoint_keychain::delete_bot_endpoint_api_key(bot_id).is_err() {
+        crate::note_window_event(
+            local_data_root,
+            &format!("bots: the endpoint key of `{bot_id}` could not be removed"),
+        );
+    }
+}
+
+/// Keeps `api_key` for the endpoint bot `bot_id`, if the endpoint the bot names
+/// may carry one: HTTPS, or HTTP to this machine or a private address. The
+/// key is trimmed as the launch will read it.
+pub(crate) fn save_endpoint_api_key(
+    config_root: &Path,
+    bot_id: &str,
+    api_key: String,
+) -> Result<(), String> {
+    let api_key = Zeroizing::new(api_key);
+    let key = Zeroizing::new(api_key.trim().to_string());
+    if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err("endpoint_key_invalid".to_string());
+    }
+    let registry = load_registry(config_root)?;
+    let endpoint = registry
+        .get(bot_id)
+        .filter(|bot| bot.binding.provider.uses_custom_endpoint())
+        .and_then(|bot| bot.custom_endpoint.as_ref())
+        .ok_or_else(|| format!("bot `{bot_id}` has no endpoint"))?;
+    zerocode_core::bots::zo_isolation::validate_bot_endpoint_key(&endpoint.base_url, &key)
+        .map_err(|_| "endpoint_key_needs_https".to_string())?;
+    bot_endpoint_keychain::save_bot_endpoint_api_key(bot_id, key)
+}
+
+/// Saves the API key of an endpoint bot in the keychain. Only the person's own
+/// press does: the key follows the bot's endpoint wherever the bot is pointed.
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_set_endpoint_api_key(
+    state: State<'_, AppState>,
+    hand: Hand<'_>,
+    bot_id: String,
+    api_key: String,
+) -> Result<(), String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    save_endpoint_api_key(state.config_root(), &bot_id, api_key)
+}
+
+/// Removes the API key saved for an endpoint bot.
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_clear_endpoint_api_key(hand: Hand<'_>, bot_id: String) -> Result<(), String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    bot_endpoint_keychain::delete_bot_endpoint_api_key(&bot_id)
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -1218,6 +1367,22 @@ impl Drop for TurnFinishGuard<'_> {
         {
             finish_relay_and_wake_queue(self.app, self.state, self.channel_id, generation);
         }
+    }
+}
+
+/// Closes the relay slot an endpoint bot's manual reply took before its call,
+/// when the reply ends — whatever it came to.
+struct ReservedSlotGuard<'a> {
+    state: &'a AppState,
+    channel_id: &'a str,
+    bot_id: &'a str,
+}
+
+impl Drop for ReservedSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.state
+            .bots()
+            .finish_reserved_peer_reply(self.channel_id, self.bot_id);
     }
 }
 
@@ -1318,6 +1483,9 @@ fn not_selected(bot: &BotSpec, bound: &str) -> String {
 pub(crate) struct TurnError {
     failure: TurnFailure,
     detail: String,
+    /// What the room says in place of the bare reason, when the failure names
+    /// the endpoint it was about: fixed words, a host and a number of seconds.
+    kept: Option<String>,
 }
 
 impl TurnError {
@@ -1326,6 +1494,16 @@ impl TurnError {
         Self {
             failure: TurnFailure::Account,
             detail,
+            kept: None,
+        }
+    }
+
+    /// An endpoint bot's turn gave no answer.
+    pub(crate) fn endpoint(error: EndpointRunError) -> Self {
+        Self {
+            failure: TurnFailure::Run,
+            detail: error.words(),
+            kept: error.token(),
         }
     }
 }
@@ -1336,6 +1514,7 @@ impl From<String> for TurnError {
         Self {
             failure: TurnFailure::Run,
             detail,
+            kept: None,
         }
     }
 }
@@ -1344,7 +1523,7 @@ impl From<String> for TurnError {
 /// window's log notes which way it failed and no more: a log stays on disk
 /// and travels in reports and diagnostic bundles, and the words a turn failed
 /// with may name an account or carry a token.
-fn reason_kept(local_data_root: &Path, bot_id: &str, error: TurnError) -> TurnFailure {
+fn reason_kept(local_data_root: &Path, bot_id: &str, error: &TurnError) -> TurnFailure {
     crate::note_window_event(
         local_data_root,
         &format!(
@@ -1356,14 +1535,16 @@ fn reason_kept(local_data_root: &Path, bot_id: &str, error: TurnError) -> TurnFa
 }
 
 /// The line a collaboration turn that did not run leaves in the room, said by
-/// that bot: of kind `TurnFailed`, holding its fixed reason's word.
+/// that bot: of kind `TurnFailed`, holding its fixed reason's word — or, for an
+/// endpoint that did not answer, the fixed words that name its host.
 pub(crate) fn failed_turn_line(
     local_data_root: &Path,
     bot_id: &str,
     error: TurnError,
 ) -> (ChannelMessageKind, String) {
-    let failure = reason_kept(local_data_root, bot_id, error);
-    (ChannelMessageKind::TurnFailed, failure.word().to_string())
+    let failure = reason_kept(local_data_root, bot_id, &error);
+    let line = error.kept.unwrap_or_else(|| failure.word().to_string());
+    (ChannelMessageKind::TurnFailed, line)
 }
 
 /// A routine run that did not go through: its record keeps its fixed reason.
@@ -1374,7 +1555,7 @@ pub(crate) fn record_routine_failure(
     bot_id: &str,
     error: TurnError,
 ) {
-    let failure = reason_kept(local_data_root, bot_id, error);
+    let failure = reason_kept(local_data_root, bot_id, &error);
     let _ = runtime.record_routine_outcome(routine_id, Err(failure));
 }
 
@@ -1825,12 +2006,43 @@ fn execute_bot_turn_for_spec(
     bot: &BotSpec,
     channel_id: &str,
     prompt_text: &str,
+    relay_deadline_ms: Option<i64>,
 ) -> Result<String, TurnError> {
+    if bot.binding.provider.uses_custom_endpoint() {
+        return execute_endpoint_turn(app, bot, prompt_text, relay_deadline_ms);
+    }
     refuse_unselected_account(state.config_root(), bot).map_err(TurnError::account)?;
     match bot.binding.provider {
         BotProvider::Antigravity => execute_antigravity_turn(state, bot, prompt_text),
         _ => execute_bot_turn_on_wire(app, state, bot, channel_id, prompt_text),
     }
+}
+
+/// An endpoint bot's turn: the isolated `zo` of the app bundle, talking to the
+/// one endpoint the bot names. No account, no login and no other model take
+/// part, and the bot's key is read here, just before the launch.
+fn execute_endpoint_turn(
+    app: &AppHandle,
+    bot: &BotSpec,
+    prompt_text: &str,
+    relay_deadline_ms: Option<i64>,
+) -> Result<String, TurnError> {
+    let endpoint = bot
+        .custom_endpoint
+        .as_ref()
+        .ok_or_else(|| format!("bot `{}` has no endpoint", bot.id))?;
+    let api_key = bot_endpoint_keychain::read_bot_endpoint_api_key(&bot.id)?;
+    let zo_binary = crate::bots_zo_endpoint::bundled_zo(app.path().resource_dir().ok().as_deref())
+        .map_err(TurnError::endpoint)?;
+    crate::bots_zo_endpoint::run_endpoint_bot_turn(&EndpointTurn {
+        zo_binary: &zo_binary,
+        parent: &crate::bots_zo_endpoint::bot_zo_parent(),
+        endpoint,
+        api_key: api_key.as_deref(),
+        prompt: prompt_text,
+        timeout: crate::bots_zo_endpoint::turn_timeout(relay_deadline_ms, epoch_ms_now()),
+    })
+    .map_err(TurnError::endpoint)
 }
 
 pub(crate) fn compile_prompt_for_bot(
@@ -1886,6 +2098,9 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                     state.bots().hydrate_routines_if_empty(disk_routines);
                 }
             }
+            // What came due while the window was closed is found by the first
+            // sweep: it runs no endpoint bot on the strength of that wait.
+            let mut first_sweep = true;
             loop {
                 std::thread::sleep(Duration::from_secs(30));
                 let state = app.state::<AppState>();
@@ -1897,7 +2112,13 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                 for bot in &registry.bots {
                     schedule_human_queue_drain(&app, &state, &bot.id);
                 }
-                let due = state.bots().sweep_routines(epoch_ms_now());
+                let due = if std::mem::take(&mut first_sweep) {
+                    state
+                        .bots()
+                        .sweep_routines_after_start(epoch_ms_now(), &registry)
+                } else {
+                    state.bots().sweep_routines(epoch_ms_now())
+                };
                 let ready = state.bots().take_ready_deferred_routines();
                 let mut seen_routines = HashSet::new();
                 for action in ready.into_iter().chain(due) {
@@ -1948,6 +2169,7 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                             &bot,
                             &action.channel_id,
                             &prompt_text,
+                            None,
                         )?;
                         finish_guard.final_mood = BotMood::Responded;
                         Ok(reply)
@@ -2154,7 +2376,7 @@ fn run_human_message_turn(
         force_reanchor,
         Some(human_msg.seq),
     )?;
-    let reply_text = execute_bot_turn_for_spec(app, state, bot, channel_id, &prompt_text)?;
+    let reply_text = execute_bot_turn_for_spec(app, state, bot, channel_id, &prompt_text, None)?;
     let binding_mode = binding_mode_summary(&bot.binding);
     let reply_now = epoch_ms_now();
     let bot_msg = ChannelMessage {
@@ -2235,7 +2457,7 @@ fn run_relay_hops(
         epoch_ms_now,
         // An earlier answer may have taken minutes. Read the current bot and account each time.
         || load_registry(state.config_root()),
-        |saved, peer_bot, hop, system_hint| {
+        |saved, peer_bot, hop, grant| {
             let mut finish_guard = TurnFinishGuard {
                 app,
                 state,
@@ -2248,7 +2470,7 @@ fn run_relay_hops(
                 "[COLLABORATION FROM @{}]\n{}",
                 hop.triggered_by_bot_id, hop.source_text,
             );
-            if let Some(hint) = system_hint {
+            if let Some(hint) = grant.system_hint {
                 input.push_str("\n\n[RELAY LIMIT]\n");
                 input.push_str(hint);
             }
@@ -2262,7 +2484,14 @@ fn run_relay_hops(
                     false,
                     None,
                 )?;
-                execute_bot_turn_for_spec(app, state, peer_bot, channel_id, &prompt)
+                execute_bot_turn_for_spec(
+                    app,
+                    state,
+                    peer_bot,
+                    channel_id,
+                    &prompt,
+                    Some(grant.deadline_ms),
+                )
             })();
             let (kind, text) = match turn {
                 Ok(reply) => (reply_kind(&reply, ChannelMessageKind::PeerRelay), reply),
@@ -2446,29 +2675,30 @@ fn peer_reply_turn(
     } else {
         trimmed
     };
-    let (reply_index, is_winding_down, system_hint) = match state.bots().request_peer_reply(
-        &channel_id,
-        &speaker_bot_id,
-        probe_text,
-        epoch_ms_now(),
-        peer,
-    )? {
-        RelayDecision::Allow {
-            reply_index,
-            is_winding_down,
-            system_hint,
-            ..
-        } => (reply_index, is_winding_down, system_hint),
-        RelayDecision::Deny(reason) => {
-            return Ok(PeerReplyOutcome {
-                allowed: false,
-                reply_index: None,
-                is_winding_down: false,
-                message: None,
-                deny_reason: Some(format!("{reason:?}")),
-            });
-        }
-    };
+    let (reply_index, is_winding_down, system_hint, deadline_ms) =
+        match state.bots().request_peer_reply(
+            &channel_id,
+            &speaker_bot_id,
+            probe_text,
+            epoch_ms_now(),
+            peer,
+        )? {
+            RelayDecision::Allow {
+                reply_index,
+                is_winding_down,
+                system_hint,
+                deadline_ms,
+            } => (reply_index, is_winding_down, system_hint, deadline_ms),
+            RelayDecision::Deny(reason) => {
+                return Ok(PeerReplyOutcome {
+                    allowed: false,
+                    reply_index: None,
+                    is_winding_down: false,
+                    message: None,
+                    deny_reason: Some(format!("{reason:?}")),
+                });
+            }
+        };
     let (final_text, mut finish_guard) = if let Some((registry, peer_bot)) =
         registry.as_ref().zip(peer)
     {
@@ -2479,6 +2709,11 @@ fn peer_reply_turn(
             bot_id: peer_bot.id.clone(),
             final_mood: BotMood::Failed,
             primary_relay_generation: None,
+        };
+        let _slot = ReservedSlotGuard {
+            state: &state,
+            channel_id: &channel_id,
+            bot_id: &peer_bot.id,
         };
         let mut ask_text =
             "Respond naturally in the ongoing shared session above, building concisely on what the user and peer bots just said."
@@ -2496,8 +2731,15 @@ fn peer_reply_turn(
             false,
             None,
         )?;
-        let reply = execute_bot_turn_for_spec(&app, &state, peer_bot, &channel_id, &prompt)
-            .map_err(|error| error.detail)?;
+        let reply = execute_bot_turn_for_spec(
+            &app,
+            &state,
+            peer_bot,
+            &channel_id,
+            &prompt,
+            Some(deadline_ms),
+        )
+        .map_err(|error| error.detail)?;
         (reply, Some(finish_guard))
     } else {
         (trimmed.to_string(), None)

@@ -40,6 +40,16 @@ pub(crate) struct PendingRelayHop {
     pub(crate) reply_to_seq: u64,
 }
 
+/// What a relay hop was admitted with.
+#[derive(Clone, Copy)]
+pub(crate) struct RelayGrant<'a> {
+    /// The closing hint the chain's last turn is given.
+    pub(crate) system_hint: Option<&'a str>,
+    /// When the chain's time is up, in epoch milliseconds: a turn that can be
+    /// stopped on a clock holds to what is left of it.
+    pub(crate) deadline_ms: i64,
+}
+
 struct PendingRelayState {
     channel_id: String,
     hops: VecDeque<PendingRelayHop>,
@@ -408,7 +418,7 @@ impl BotsRuntime {
             &BotRegistry,
             &BotSpec,
             &PendingRelayHop,
-            Option<&str>,
+            RelayGrant<'_>,
         ) -> Option<ChannelMessage>,
     ) -> BotsRelayContinueResponse {
         let mut response = BotsRelayContinueResponse::default();
@@ -432,10 +442,26 @@ impl BotsRuntime {
                 Some(window.generation),
             );
             match decision {
-                Ok(RelayDecision::Allow { system_hint, .. }) => {
+                Ok(RelayDecision::Allow {
+                    system_hint,
+                    deadline_ms,
+                    ..
+                }) => {
                     window.pending.total_replies_used =
                         window.pending.total_replies_used.saturating_add(1);
-                    if let Some(message) = run_hop(&saved, bot, &hop, system_hint) {
+                    let message = run_hop(
+                        &saved,
+                        bot,
+                        &hop,
+                        RelayGrant {
+                            system_hint,
+                            deadline_ms,
+                        },
+                    );
+                    // An endpoint hop took its slot before its call; whatever
+                    // the call came to, the slot stays spent and is not taken twice.
+                    self.finish_reserved_peer_reply(channel_id, &bot.id);
+                    if let Some(message) = message {
                         if message.kind != ChannelMessageKind::TurnFailed {
                             window.pending.hops.extend(relay_hops_from_mentions(
                                 &message.text,
@@ -710,7 +736,13 @@ impl BotsRuntime {
                 return Ok(RelayDecision::Deny(RelayDenyReason::BudgetExhausted));
             }
         }
-        let decision = relay.request_peer_reply(speaker_bot_id, TurnHand::Bot, text, now_ms);
+        // An endpoint bot's reply is made by a model that is about to be called, so
+        // there is no text to weigh and its slot is taken now, before the call.
+        let decision = if bot.is_some_and(|bot| bot.binding.provider.uses_custom_endpoint()) {
+            relay.reserve_peer_reply_slot(speaker_bot_id, TurnHand::Bot, now_ms)
+        } else {
+            relay.request_peer_reply(speaker_bot_id, TurnHand::Bot, text, now_ms)
+        };
         if matches!(decision, RelayDecision::Allow { .. }) {
             if let Some(bot) = bot {
                 begin_system_turn_locked(&mut state, channel_id, bot, now_ms)?;
@@ -718,6 +750,15 @@ impl BotsRuntime {
             state.relays.insert(channel_id.to_string(), relay);
         }
         Ok(decision)
+    }
+
+    /// Closes the slot an endpoint hop reserved before its call. The slot
+    /// stays spent whatever the call came to — an answer, a failure and a
+    /// timeout cost the same one — and nothing here takes another.
+    pub(crate) fn finish_reserved_peer_reply(&self, channel_id: &str, speaker_bot_id: &str) {
+        if let Some(relay) = self.lock_state().relays.get_mut(channel_id) {
+            relay.finish_reserved_peer_reply(speaker_bot_id);
+        }
     }
 
     /// Toggles direct human control ("Take Control") for `bot_id`. Requires `TurnHand::Person`.
@@ -866,6 +907,22 @@ impl BotsRuntime {
 
     pub(crate) fn sweep_routines(&self, now_ms: i64) -> Vec<RoutineTickAction> {
         self.lock_state().routines.sweep(now_ms)
+    }
+
+    /// The first look at the routines after the window starts. A routine that
+    /// came due while the window was closed does not run an endpoint bot on
+    /// the strength of that wait: it moves to its next window, unrun. An
+    /// account bot's due routine runs as it always did.
+    pub(crate) fn sweep_routines_after_start(
+        &self,
+        now_ms: i64,
+        registry: &BotRegistry,
+    ) -> Vec<RoutineTickAction> {
+        self.lock_state().routines.sweep_skipping(now_ms, |bot_id| {
+            registry
+                .get(bot_id)
+                .is_some_and(|bot| bot.binding.provider.uses_custom_endpoint())
+        })
     }
 
     /// Retries deferred work on the sweep thread once the target bot is idle.
@@ -1686,12 +1743,12 @@ mod tests {
             window,
             || now_ms,
             || Ok(registry.clone()),
-            |_, bot, hop, hint| {
+            |_, bot, hop, grant| {
                 let (speaker, trigger, reply) = answers.next().expect("unexpected peer turn");
                 assert_eq!((&*bot.id, &*hop.triggered_by_bot_id), (*speaker, *trigger));
                 seq += 1;
                 assert_eq!(
-                    hint,
+                    grant.system_hint,
                     (seq == 3).then_some(zerocode_core::bots::WINDING_DOWN_DIRECTIVE)
                 );
                 rt.finish_turn(&bot.id, BotMood::Responded);
@@ -1982,6 +2039,385 @@ mod tests {
                 .is_some(),
             "+2 turns must still continue after the deadline"
         );
+    }
+
+    fn make_endpoint_bot(id: &str) -> BotSpec {
+        BotSpec {
+            binding: BotRuntimeBinding {
+                provider: BotProvider::ZoEndpoint,
+                account_id: None,
+                model: "qwen2.5-coder:14b".to_string(),
+                effort: None,
+            },
+            custom_endpoint: Some(zerocode_core::bots::BotCustomEndpoint {
+                base_url: "http://127.0.0.1:11434/v1".to_string(),
+                model_id: "qwen2.5-coder:14b".to_string(),
+            }),
+            workspace_path: None,
+            ..make_bot(id, BotProvider::Codex, "profile-a")
+        }
+    }
+
+    /// `bot-a` speaks to the person; `bot-b`, `bot-c` and `bot-d` are the
+    /// peers it names. The ones in `endpoint_ids` are endpoint bots.
+    fn mixed_registry(endpoint_ids: &[&str]) -> BotRegistry {
+        let mut registry = BotRegistry::default();
+        for id in ["bot-a", "bot-b", "bot-c", "bot-d"] {
+            let bot = if endpoint_ids.contains(&id) {
+                make_endpoint_bot(id)
+            } else {
+                let mut bot = make_bot(id, BotProvider::Codex, "profile-a");
+                bot.workspace_path = None;
+                bot
+            };
+            registry.add_bot(bot).unwrap();
+        }
+        registry
+    }
+
+    /// What a peer's turn came to, as the relay sees it.
+    #[derive(Clone, Copy, Debug)]
+    enum TurnEnd {
+        Answered,
+        Failed,
+        TimedOut,
+    }
+
+    /// Runs a relay of three peers named at once and gives the peers that ran
+    /// (each one a model call) and the answer the relay ended with.
+    fn run_three_peers(
+        rt: &BotsRuntime,
+        registry: &BotRegistry,
+        end: TurnEnd,
+    ) -> (Vec<String>, BotsRelayContinueResponse) {
+        let window = first_relay_window(rt, registry, "@bot-b @bot-c @bot-d review");
+        let generation = window.generation;
+        let mut calls = Vec::new();
+        let response = rt.run_relay_window(
+            window,
+            || 152_000,
+            || Ok(registry.clone()),
+            |_, bot, hop, _| {
+                calls.push(bot.id.clone());
+                rt.finish_turn(
+                    &bot.id,
+                    if matches!(end, TurnEnd::Answered) {
+                        BotMood::Responded
+                    } else {
+                        BotMood::Failed
+                    },
+                );
+                let (kind, text) = match end {
+                    TurnEnd::Answered => (ChannelMessageKind::PeerRelay, "Reviewed"),
+                    TurnEnd::Failed => (ChannelMessageKind::TurnFailed, "run"),
+                    TurnEnd::TimedOut => (
+                        ChannelMessageKind::TurnFailed,
+                        "endpoint_timed_out 45 127.0.0.1:11434",
+                    ),
+                };
+                Some(ChannelMessage {
+                    seq: 10 + calls.len() as u64,
+                    channel_id: RELAY_CHANNEL.to_string(),
+                    sender_id: bot.id.clone(),
+                    kind,
+                    text: text.to_string(),
+                    reply_to_seq: Some(hop.reply_to_seq),
+                    created_at_ms: 152_000,
+                })
+            },
+        );
+        rt.finish_relay_window(RELAY_CHANNEL, generation);
+        (calls, response)
+    }
+
+    fn guard_of(rt: &BotsRuntime) -> RelayGuardState {
+        rt.lock_state()
+            .relays
+            .get(RELAY_CHANNEL)
+            .cloned()
+            .expect("the room's relay guard")
+    }
+
+    #[test]
+    fn endpoint_peers_make_exactly_two_model_calls_whether_a_call_answers_fails_or_times_out() {
+        for end in [TurnEnd::Answered, TurnEnd::Failed, TurnEnd::TimedOut] {
+            let rt = BotsRuntime::default();
+            let registry = mixed_registry(&["bot-a", "bot-b", "bot-c", "bot-d"]);
+            let (calls, response) = run_three_peers(&rt, &registry, end);
+            // Not one (a call that counted twice) and not three (a call that
+            // failed or ran out of time and so cost nothing).
+            assert_eq!(calls, ["bot-b", "bot-c"], "{end:?}");
+            let pending = response.pending_relay.expect("the third peer waits");
+            assert_eq!(pending.waiting_peer_ids, ["bot-d"], "{end:?}");
+            assert_eq!(
+                (pending.total_replies_used, pending.max_replies),
+                (2, 2),
+                "{end:?}"
+            );
+            let guard = guard_of(&rt);
+            assert_eq!(guard.replies_used, 2, "{end:?}");
+            assert_eq!(
+                guard.reserved_speaker_bot_id, None,
+                "closed after each call"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chain_of_account_and_endpoint_bots_makes_exactly_two_model_calls() {
+        // Which of the three peers are endpoint bots; the rest are account bots.
+        let tables: [&[&str]; 6] = [
+            &[],
+            &["bot-b"],
+            &["bot-c"],
+            &["bot-d"],
+            &["bot-b", "bot-d"],
+            &["bot-c", "bot-d"],
+        ];
+        for endpoint_peers in tables {
+            for end in [TurnEnd::Answered, TurnEnd::Failed, TurnEnd::TimedOut] {
+                let rt = BotsRuntime::default();
+                let registry = mixed_registry(endpoint_peers);
+                let (calls, response) = run_three_peers(&rt, &registry, end);
+                assert_eq!(
+                    calls,
+                    ["bot-b", "bot-c"],
+                    "endpoint peers {endpoint_peers:?}, {end:?}"
+                );
+                assert_eq!(guard_of(&rt).replies_used, 2);
+                assert_eq!(
+                    response
+                        .pending_relay
+                        .expect("one peer waits")
+                        .waiting_peer_ids,
+                    ["bot-d"],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_endpoint_bots_asking_each_other_make_two_calls_and_then_wait_for_a_person() {
+        let rt = BotsRuntime::default();
+        let registry = mixed_registry(&["bot-a", "bot-b"]);
+        let window = first_relay_window(&rt, &registry, "@bot-b start");
+        let generation = window.generation;
+        let mut calls = Vec::new();
+        let response = rt.run_relay_window(
+            window,
+            || 152_000,
+            || Ok(registry.clone()),
+            |_, bot, hop, _| {
+                calls.push(bot.id.clone());
+                rt.finish_turn(&bot.id, BotMood::Responded);
+                let other = if bot.id == "bot-b" { "bot-a" } else { "bot-b" };
+                Some(ChannelMessage {
+                    seq: 10 + calls.len() as u64,
+                    channel_id: RELAY_CHANNEL.to_string(),
+                    sender_id: bot.id.clone(),
+                    kind: ChannelMessageKind::PeerRelay,
+                    text: format!("@{other} what do you think?"),
+                    reply_to_seq: Some(hop.reply_to_seq),
+                    created_at_ms: 152_000,
+                })
+            },
+        );
+        rt.finish_relay_window(RELAY_CHANNEL, generation);
+        assert_eq!(calls, ["bot-b", "bot-a"]);
+        let pending = response.pending_relay.expect("the third ask waits");
+        assert_eq!(pending.waiting_peer_ids, ["bot-b"]);
+        assert_eq!(guard_of(&rt).replies_used, 2);
+    }
+
+    #[test]
+    fn a_hop_is_told_how_long_the_chain_has_left_and_an_endpoint_turn_holds_to_it() {
+        let rt = BotsRuntime::default();
+        let registry = mixed_registry(&["bot-b"]);
+        let window = first_relay_window(&rt, &registry, "@bot-b review");
+        let generation = window.generation;
+        let mut granted = None;
+        rt.run_relay_window(
+            window,
+            || 152_000,
+            || Ok(registry.clone()),
+            |_, bot, _, grant| {
+                granted = Some(grant.deadline_ms);
+                rt.finish_turn(&bot.id, BotMood::Responded);
+                None
+            },
+        );
+        rt.finish_relay_window(RELAY_CHANNEL, generation);
+        let deadline_ms = granted.expect("the hop ran");
+        assert_eq!(deadline_ms, 151_000 + DEFAULT_CHAIN_BUDGET_MS);
+        // 119 s of the chain's 120 s are left: the turn gets that, not five minutes.
+        assert_eq!(
+            crate::bots_zo_endpoint::turn_timeout(Some(deadline_ms), 152_000),
+            std::time::Duration::from_secs(119)
+        );
+        // A turn that no relay runs gets the whole five minutes.
+        assert_eq!(
+            crate::bots_zo_endpoint::turn_timeout(None, 152_000),
+            std::time::Duration::from_secs(300)
+        );
+    }
+
+    #[test]
+    fn a_manual_peer_reply_of_an_endpoint_bot_reserves_its_slot_before_the_call() {
+        let rt = BotsRuntime::default();
+        let registry = mixed_registry(&["bot-b", "bot-c"]);
+        let primary = registry.get("bot-a").unwrap();
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, primary, 1_000)
+            .unwrap();
+        rt.finish_turn(&primary.id, BotMood::Responded);
+        rt.start_relay_after_turn(RELAY_CHANNEL, admission.generation, 1_101, VecDeque::new())
+            .unwrap();
+        let (bot_b, bot_c) = (
+            registry.get("bot-b").unwrap(),
+            registry.get("bot-c").unwrap(),
+        );
+
+        assert!(matches!(
+            rt.request_peer_reply(
+                RELAY_CHANNEL,
+                "bot-b",
+                "Peer collaboration reply",
+                2_000,
+                Some(bot_b)
+            ),
+            Ok(RelayDecision::Allow { reply_index: 1, .. })
+        ));
+        let guard = guard_of(&rt);
+        assert_eq!(guard.replies_used, 1, "spent before any model is called");
+        assert_eq!(guard.reserved_speaker_bot_id.as_deref(), Some("bot-b"));
+
+        // Whatever the call came to, closing it takes nothing more.
+        rt.finish_reserved_peer_reply(RELAY_CHANNEL, "bot-b");
+        rt.finish_turn("bot-b", BotMood::Failed);
+        let guard = guard_of(&rt);
+        assert_eq!(
+            (guard.replies_used, guard.reserved_speaker_bot_id),
+            (1, None)
+        );
+
+        assert!(matches!(
+            rt.request_peer_reply(
+                RELAY_CHANNEL,
+                "bot-c",
+                "Peer collaboration reply",
+                3_000,
+                Some(bot_c)
+            ),
+            Ok(RelayDecision::Allow {
+                reply_index: 2,
+                is_winding_down: true,
+                ..
+            })
+        ));
+        rt.finish_reserved_peer_reply(RELAY_CHANNEL, "bot-c");
+        rt.finish_turn("bot-c", BotMood::Responded);
+        assert!(matches!(
+            rt.request_peer_reply(
+                RELAY_CHANNEL,
+                "bot-b",
+                "Peer collaboration reply",
+                4_000,
+                Some(bot_b)
+            ),
+            Ok(RelayDecision::Deny(RelayDenyReason::BudgetExhausted))
+        ));
+    }
+
+    fn register_check(rt: &BotsRuntime, id: &str, bot: &BotSpec) {
+        rt.register_routine(
+            RoutineSpec {
+                id: id.to_string(),
+                bot_id: bot.id.clone(),
+                channel_id: "ch-main".to_string(),
+                prompt: "Check the build".to_string(),
+                interval_ms: zerocode_core::bots::MIN_INTERVAL_MS,
+                enabled: true,
+            },
+            0,
+        )
+        .expect("register routine");
+    }
+
+    #[test]
+    fn the_first_routine_sweep_after_a_start_never_runs_an_endpoint_bot() {
+        use zerocode_core::bots::MIN_INTERVAL_MS;
+
+        let rt = BotsRuntime::default();
+        let endpoint = make_endpoint_bot("bot-local");
+        let account = make_bot("bot-acct", BotProvider::Codex, "profile-a");
+        let mut registry = BotRegistry::default();
+        registry.add_bot(endpoint.clone()).unwrap();
+        registry.add_bot(account.clone()).unwrap();
+        register_check(&rt, "r-local", &endpoint);
+        register_check(&rt, "r-acct", &account);
+
+        // The window was closed for three hours and five minutes.
+        let wake_ms = 12 * MIN_INTERVAL_MS + MIN_INTERVAL_MS / 3;
+        let ran: Vec<_> = rt
+            .sweep_routines_after_start(wake_ms, &registry)
+            .into_iter()
+            .map(|action| action.routine_id)
+            .collect();
+        assert_eq!(
+            ran,
+            ["r-acct"],
+            "no action for the endpoint bot: its `zo` is never started by that wait"
+        );
+        let record = |id: &str| {
+            rt.routines_snapshot()
+                .into_iter()
+                .find(|record| record.spec.id == id)
+                .expect("the routine is still registered")
+        };
+        let local = record("r-local");
+        assert_eq!(local.last_run_ms, None, "nothing ran");
+        assert!(local.next_run_ms > wake_ms, "it waits for a later window");
+
+        // Every later sweep is the ordinary one, and runs it at its window.
+        assert!(rt.sweep_routines(wake_ms + 1_000).is_empty());
+        let at_window: Vec<_> = rt
+            .sweep_routines(local.next_run_ms)
+            .into_iter()
+            .map(|action| action.routine_id)
+            .collect();
+        assert!(at_window.contains(&"r-local".to_string()), "{at_window:?}");
+    }
+
+    #[test]
+    fn an_endpoint_routine_keeps_the_fifteen_minute_floor_and_the_ten_failure_pause() {
+        use zerocode_core::bots::{FATIGUE_FAILURE_LIMIT, MIN_INTERVAL_MS};
+
+        let rt = BotsRuntime::default();
+        let endpoint = make_endpoint_bot("bot-local");
+        let too_often = RoutineSpec {
+            id: "r-too-often".to_string(),
+            bot_id: endpoint.id.clone(),
+            channel_id: "ch-main".to_string(),
+            prompt: "Check".to_string(),
+            interval_ms: MIN_INTERVAL_MS - 1,
+            enabled: true,
+        };
+        assert!(rt.register_routine(too_often, 0).is_err());
+        register_check(&rt, "r-local", &endpoint);
+
+        for tick in 1..=i64::from(FATIGUE_FAILURE_LIMIT) {
+            let now = tick * MIN_INTERVAL_MS;
+            let [action] = rt.sweep_routines(now).try_into().expect("one due run");
+            assert_eq!(action.bot_id, "bot-local");
+            // The run failed: the fixed reason of an endpoint that did not answer.
+            rt.record_routine_outcome(&action.routine_id, Err(TurnFailure::Run))
+                .unwrap();
+        }
+        let paused = rt.routines_snapshot().remove(0);
+        assert!(paused.paused_for_fatigue, "ten failures in a row pause it");
+        assert_eq!(paused.consecutive_failures, FATIGUE_FAILURE_LIMIT);
+        let later = (i64::from(FATIGUE_FAILURE_LIMIT) + 1) * MIN_INTERVAL_MS;
+        assert!(rt.sweep_routines(later).is_empty(), "and nothing runs it");
     }
 
     #[test]

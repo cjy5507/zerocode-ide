@@ -257,6 +257,10 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_queue_clear",
     "bots_routine_save",
     "bots_routine_toggle",
+    // The key of a bot's endpoint put into the keychain and taken out of it:
+    // the person's press, never an agent's.
+    "bots_set_endpoint_api_key",
+    "bots_clear_endpoint_api_key",
 ];
 
 /// Commands whose names touch a key, a secret, a token, a password, a

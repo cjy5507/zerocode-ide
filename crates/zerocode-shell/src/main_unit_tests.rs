@@ -38971,6 +38971,293 @@ mod bot_turns {
             "an error the CLI went on past, through a tool, failed the turn"
         );
     }
+
+    fn endpoint_bot(id: &str, base_url: &str) -> BotSpec {
+        BotSpec {
+            binding: BotRuntimeBinding {
+                provider: BotProvider::ZoEndpoint,
+                account_id: None,
+                model: "qwen2.5-coder:14b".to_string(),
+                effort: None,
+            },
+            custom_endpoint: Some(zerocode_core::bots::BotCustomEndpoint {
+                base_url: base_url.to_string(),
+                model_id: "qwen2.5-coder:14b".to_string(),
+            }),
+            ..bot(id, BotProvider::Codex, None, None)
+        }
+    }
+
+    /// An endpoint that did not answer says which host and, for a late one,
+    /// how many seconds, in the room — fixed words made of a host the person
+    /// typed and a number. Any other failure of an endpoint bot keeps only its
+    /// fixed reason, as an account bot's does, and the window's log and the
+    /// routine's record keep that reason alone for both.
+    #[test]
+    fn an_endpoint_that_did_not_answer_names_its_host_in_the_room_and_only_run_elsewhere() {
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_zo_endpoint::EndpointRunError;
+        use crate::cmd::bots::{TurnError, failed_turn_line, record_routine_failure};
+        use zerocode_core::bots::{MIN_INTERVAL_MS, RoutineSpec, TurnFailure};
+
+        let local = tempfile::tempdir().expect("the window's local folder");
+        let host = "127.0.0.1:11434".to_string();
+        let said = |error: EndpointRunError| {
+            failed_turn_line(local.path(), "bot-local", TurnError::endpoint(error))
+        };
+        assert_eq!(
+            said(EndpointRunError::EndpointUnreachable { host: host.clone() }),
+            (
+                ChannelMessageKind::TurnFailed,
+                "endpoint_unreachable 127.0.0.1:11434".to_string()
+            )
+        );
+        assert_eq!(
+            said(EndpointRunError::EndpointTimedOut {
+                host: host.clone(),
+                timeout_secs: 45
+            }),
+            (
+                ChannelMessageKind::TurnFailed,
+                "endpoint_timed_out 45 127.0.0.1:11434".to_string()
+            )
+        );
+        for other in [
+            EndpointRunError::BundledZoMissing,
+            EndpointRunError::Prepare("no folder".to_string()),
+            EndpointRunError::Spawn("denied".to_string()),
+            EndpointRunError::TurnFailed("api returned 500 for sk-secret".to_string()),
+            EndpointRunError::NoAnswer,
+        ] {
+            assert_eq!(
+                said(other),
+                (ChannelMessageKind::TurnFailed, "run".to_string())
+            );
+        }
+        // Read back from the room, the host's words are a failure of the one kind.
+        assert_eq!(
+            TurnFailure::from_word("endpoint_unreachable 127.0.0.1:11434"),
+            TurnFailure::Run
+        );
+
+        let runtime = BotsRuntime::default();
+        runtime
+            .register_routine(
+                RoutineSpec {
+                    id: "r-local".to_string(),
+                    bot_id: "bot-local".to_string(),
+                    channel_id: "ch-main".to_string(),
+                    prompt: "Check the build".to_string(),
+                    interval_ms: MIN_INTERVAL_MS,
+                    enabled: true,
+                },
+                0,
+            )
+            .expect("a routine");
+        record_routine_failure(
+            &runtime,
+            local.path(),
+            "r-local",
+            "bot-local",
+            TurnError::endpoint(EndpointRunError::EndpointTimedOut {
+                host,
+                timeout_secs: 300,
+            }),
+        );
+        let record = serde_json::to_string(&runtime.routines_snapshot()).expect("the record");
+        let log = std::fs::read_to_string(local.path().join(crate::system_runtime::WINDOW_LOG))
+            .unwrap_or_default();
+        assert!(record.contains("\"run\""), "{record}");
+        assert!(log.contains("did not run (run)"), "{log}");
+        for (place, kept) in [("routine's record", &record), ("window's log", &log)] {
+            assert!(
+                !kept.contains("127.0.0.1") && !kept.contains("endpoint_timed_out"),
+                "the {place} keeps the endpoint's host: {kept}"
+            );
+        }
+    }
+
+    /// A key is saved for an endpoint that may carry it: HTTPS, or HTTP to
+    /// this machine or a private address — not plain HTTP to a public host —
+    /// and what is saved is the key as the launch will read it. A refusal
+    /// saves nothing. The keychain of a test build is memory, never the
+    /// machine's.
+    #[test]
+    fn an_endpoint_key_is_saved_only_for_an_endpoint_that_may_carry_it() {
+        use crate::bot_endpoint_keychain::{
+            delete_bot_endpoint_api_key, has_bot_endpoint_api_key, read_bot_endpoint_api_key,
+        };
+        use crate::cmd::bots::save_endpoint_api_key;
+
+        let root = tempfile::tempdir().expect("temp config");
+        let mut registry = BotRegistry::default();
+        for (id, base_url) in [
+            ("bot-save-local", "http://127.0.0.1:11434/v1"),
+            ("bot-save-lan", "http://192.168.1.20:8000/v1"),
+            ("bot-save-https", "https://models.example.com/v1"),
+            ("bot-save-public-http", "http://models.example.com/v1"),
+        ] {
+            registry.add_bot(endpoint_bot(id, base_url)).expect("added");
+        }
+        registry
+            .add_bot(bot("bot-save-account", BotProvider::Codex, None, None))
+            .expect("added");
+        save_registry(root.path(), &registry).expect("the registry");
+
+        for id in ["bot-save-local", "bot-save-lan", "bot-save-https"] {
+            assert_eq!(read_bot_endpoint_api_key(id), Ok(None));
+            save_endpoint_api_key(root.path(), id, " sk-test-key\n".to_string())
+                .unwrap_or_else(|why| panic!("{id}: {why}"));
+            assert_eq!(has_bot_endpoint_api_key(id), Ok(true), "{id}");
+            assert_eq!(
+                read_bot_endpoint_api_key(id).expect("readable").as_deref(),
+                Some("sk-test-key"),
+                "{id}: the key is kept as the launch reads it"
+            );
+            delete_bot_endpoint_api_key(id).expect("removed");
+            assert_eq!(has_bot_endpoint_api_key(id), Ok(false), "{id}");
+        }
+
+        for (id, key, refusal) in [
+            ("bot-save-public-http", "sk-test-key", "endpoint_key_needs_https"),
+            ("bot-save-local", "", "endpoint_key_invalid"),
+            ("bot-save-local", "  \n", "endpoint_key_invalid"),
+            ("bot-save-local", "sk test", "endpoint_key_invalid"),
+            ("bot-save-local", "sk-\u{e9}", "endpoint_key_invalid"),
+        ] {
+            assert_eq!(
+                save_endpoint_api_key(root.path(), id, key.to_string()),
+                Err(refusal.to_string()),
+                "{id} {key:?}"
+            );
+            assert_eq!(has_bot_endpoint_api_key(id), Ok(false), "{id} kept a key it refused");
+        }
+        for id in ["bot-save-account", "bot-save-nobody"] {
+            assert!(save_endpoint_api_key(root.path(), id, "sk-test-key".to_string()).is_err());
+            assert_eq!(has_bot_endpoint_api_key(id), Ok(false), "{id}");
+        }
+    }
+
+    /// The window learns whether an endpoint bot has a key, and for no other
+    /// bot. A keychain that cannot say reads as no key.
+    #[test]
+    fn the_window_is_told_whether_an_endpoint_bot_has_a_key_and_never_the_key() {
+        use crate::cmd::bots::endpoint_key_presence;
+
+        let mut registry = BotRegistry::default();
+        for id in ["bot-keyed", "bot-keyless", "bot-locked"] {
+            registry
+                .add_bot(endpoint_bot(id, "http://127.0.0.1:11434/v1"))
+                .expect("added");
+        }
+        registry
+            .add_bot(bot("bot-account", BotProvider::Claude, None, None))
+            .expect("added");
+        let present = endpoint_key_presence(&registry, |id| match id {
+            "bot-keyed" => Ok(true),
+            "bot-keyless" => Ok(false),
+            "bot-locked" => Err("the keychain is not available".to_string()),
+            other => panic!("asked a keychain about {other}"),
+        });
+        assert_eq!(
+            present,
+            std::collections::HashMap::from([
+                ("bot-keyed".to_string(), true),
+                ("bot-keyless".to_string(), false),
+                ("bot-locked".to_string(), false),
+            ])
+        );
+    }
+
+    /// A key goes with the endpoint it was saved for: a new endpoint bot, a
+    /// bot that leaves its endpoint and a bot pointed at another host start
+    /// without one, while an edit that keeps the host keeps the key and an
+    /// account bot's edit touches no key.
+    #[test]
+    fn a_key_goes_with_its_endpoint_and_with_nothing_else() {
+        use crate::bot_endpoint_keychain::{
+            has_bot_endpoint_api_key, save_bot_endpoint_api_key,
+        };
+        use crate::cmd::bots::settle_endpoint_key;
+        use zeroize::Zeroizing;
+
+        let local = tempfile::tempdir().expect("the window's local folder");
+        let keep_a_key = |id: &str| {
+            save_bot_endpoint_api_key(id, Zeroizing::new("sk-test-key".to_string()))
+                .expect("saved");
+            assert_eq!(has_bot_endpoint_api_key(id), Ok(true));
+        };
+        let has_key = |id: &str| has_bot_endpoint_api_key(id).expect("readable");
+        let id = "bot-settle";
+
+        // A new endpoint bot starts without what an earlier bot of that ID left.
+        keep_a_key(id);
+        settle_endpoint_key(local.path(), None, &endpoint_bot(id, "http://127.0.0.1:11434/v1"));
+        assert!(!has_key(id));
+
+        // A new account bot touches no key.
+        keep_a_key(id);
+        settle_endpoint_key(local.path(), None, &bot(id, BotProvider::Codex, None, None));
+        assert!(has_key(id));
+
+        // The same host and port, another path: the key stays.
+        let before = endpoint_bot(id, "http://127.0.0.1:11434/v1");
+        for same_host in ["http://127.0.0.1:11434/v1/", "http://127.0.0.1:11434/other"] {
+            settle_endpoint_key(local.path(), Some(&before), &endpoint_bot(id, same_host));
+            assert!(has_key(id), "{same_host}");
+        }
+        // Another host or another port: it goes.
+        for moved in ["http://127.0.0.1:11435/v1", "http://localhost:11434/v1", "https://models.example.com/v1"] {
+            keep_a_key(id);
+            settle_endpoint_key(local.path(), Some(&before), &endpoint_bot(id, moved));
+            assert!(!has_key(id), "{moved}");
+        }
+        // Leaving the endpoint for an account: it goes.
+        keep_a_key(id);
+        settle_endpoint_key(
+            local.path(),
+            Some(&before),
+            &bot(id, BotProvider::Claude, None, None),
+        );
+        assert!(!has_key(id));
+        // An account bot edited: no key is touched.
+        keep_a_key(id);
+        let account = bot(id, BotProvider::Claude, None, None);
+        settle_endpoint_key(local.path(), Some(&account), &account);
+        assert!(has_key(id));
+        crate::bot_endpoint_keychain::delete_bot_endpoint_api_key(id).expect("removed");
+    }
+
+    /// An endpoint is where a key goes: only the person's own hand makes an
+    /// endpoint bot or changes one — including taking it off its endpoint —
+    /// while the other bots stay open to every hand that makes them.
+    #[test]
+    fn only_the_persons_hand_makes_or_changes_an_endpoint_bot() {
+        use crate::cmd::bots::refuse_endpoint_change_by_other_hands;
+        use zerocode_core::bots::TurnHand;
+
+        let endpoint = endpoint_bot("bot-local", "http://127.0.0.1:11434/v1");
+        let account = bot("bot-acct", BotProvider::Codex, None, None);
+        let refused = zerocode_core::bots::BotsError::HumanHandRequired.to_string();
+        for (hand, provider, before, allowed) in [
+            (TurnHand::Bot, BotProvider::ZoEndpoint, None, false),
+            (TurnHand::Bot, BotProvider::ZoEndpoint, Some(&endpoint), false),
+            (TurnHand::Bot, BotProvider::Codex, Some(&endpoint), false),
+            (TurnHand::Bot, BotProvider::ZoEndpoint, Some(&account), false),
+            (TurnHand::Bot, BotProvider::Codex, None, true),
+            (TurnHand::Bot, BotProvider::Claude, Some(&account), true),
+            (TurnHand::Person, BotProvider::ZoEndpoint, None, true),
+            (TurnHand::Person, BotProvider::Codex, Some(&endpoint), true),
+        ] {
+            let got = refuse_endpoint_change_by_other_hands(hand, provider, before);
+            assert_eq!(
+                got,
+                if allowed { Ok(()) } else { Err(refused.clone()) },
+                "{hand:?} {provider:?} {:?}",
+                before.map(|bot| bot.binding.provider)
+            );
+        }
+    }
 }
 
 mod bots_shared_context {
@@ -39042,8 +39329,8 @@ mod bots_shared_context {
             &std::collections::HashMap::new(),
             |agent| Some(agent.to_string()),
         );
-        let [codex, claude, antigravity] = providers.as_slice() else {
-            panic!("expected the three runnable providers")
+        let [codex, claude, antigravity, endpoint] = providers.as_slice() else {
+            panic!("expected the four runnable providers")
         };
         assert_eq!(codex.provider, BotProvider::Codex);
         assert_eq!(codex.wire_kind, BotWireKind::AppServer);
@@ -39053,6 +39340,12 @@ mod bots_shared_context {
         assert!(claude.supports_effort && !claude.supports_multiplexing);
         assert_eq!(antigravity.provider, BotProvider::Antigravity);
         assert!(antigravity.supports_effort && antigravity.requires_slot_serialization);
+        // An endpoint bot has no account, no login to report and no effort to
+        // pick; each of its turns is a process of its own.
+        assert_eq!(endpoint.provider, BotProvider::ZoEndpoint);
+        assert_eq!(endpoint.wire_kind, BotWireKind::ZoEndpoint);
+        assert!(!endpoint.supports_effort && !endpoint.supports_multiplexing);
+        assert!(!endpoint.requires_slot_serialization && !endpoint.reports_system_login);
         assert!(providers.iter().all(|meta| meta.runnable));
         assert!(
             providers
@@ -39112,6 +39405,11 @@ mod bots_shared_context {
                 .iter()
                 .filter(|row| row.provider == meta.provider)
                 .collect();
+            if meta.provider.uses_custom_endpoint() {
+                assert!(rows.is_empty(), "an endpoint bot has no account row");
+                assert!(!meta.reports_system_login);
+                continue;
+            }
             assert!(!rows.is_empty(), "{:?} must have a row", meta.provider);
             assert_eq!(
                 meta.reports_system_login,
