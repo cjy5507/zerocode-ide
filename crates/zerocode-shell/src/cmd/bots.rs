@@ -646,7 +646,7 @@ pub(crate) fn resolve_autogen_main_route(
 
 const AUTOGEN_SHAPES: [&str; 6] = ["bloub", "cloud", "sprout", "pebble", "star", "catbot"];
 const AUTOGEN_PALETTES: [&str; 6] = ["emerald", "sky", "amber", "rose", "violet", "slate"];
-const AUTOGEN_WALL_TIMEOUT: Duration = Duration::from_secs(90);
+const AUTOGEN_WALL_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub(crate) fn reserved_bot_ids(registry: &BotRegistry, routines: &[RoutineSpec]) -> Vec<String> {
     let mut ids: Vec<_> = registry
