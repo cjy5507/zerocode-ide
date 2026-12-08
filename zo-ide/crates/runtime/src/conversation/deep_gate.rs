@@ -8502,6 +8502,13 @@ mod tests {
             /// The verifier fails at its second request, and the main model
             /// verifies in its place.
             Fails,
+            /// The verifier's first answer reads as a declined exchange — a
+            /// surfaced decline's words beside a probe — and its next request
+            /// is declined, and declined again on the same model: the cleaned
+            /// retry takes the leg's first two messages. The plan joins in the
+            /// leg as in `PlanJoins`, so the newest reminder message after the
+            /// leg is not the turn's.
+            Cleaned,
         }
 
         #[derive(Clone, Copy)]
@@ -8557,7 +8564,8 @@ mod tests {
             match model {
                 Model::Main => Ok(match n {
                     0 => {
-                        let plan = (leg == Leg::PlanJoins).then(|| tool("plan".to_string(), "TodoWrite", "{}".to_string()));
+                        let plan = matches!(leg, Leg::PlanJoins | Leg::Cleaned)
+                            .then(|| tool("plan".to_string(), "TodoWrite", "{}".to_string()));
                         let write = r#"{"path":"src/notice.rs","content":"fn f() {}"}"#.to_string();
                         plan.into_iter().chain([tool("write".to_string(), "write_file", write), AssistantEvent::MessageStop]).collect()
                     }
@@ -8566,6 +8574,18 @@ mod tests {
                     // The repair attempt makes no edit, which ends the turn.
                     _ => say("repaired"),
                 }),
+                Model::Verifier if leg == Leg::Cleaned && n == 0 => Ok(vec![
+                    AssistantEvent::TextDelta(crate::conversation::fallback::REFUSAL_SURFACED_NOTICE.to_string()),
+                    tool("probe-0".to_string(), "probe", r#"{"n":0}"#.to_string()),
+                    AssistantEvent::MessageStop,
+                ]),
+                // A category the catalog routes somewhere, so the ladder walks
+                // on to the cleaned retry, which is answered.
+                Model::Verifier if leg == Leg::Cleaned && n < 3 => Ok(vec![
+                    AssistantEvent::StopReason("refusal".to_string()),
+                    AssistantEvent::RefusalCategory("cyber".to_string()),
+                    AssistantEvent::MessageStop,
+                ]),
                 Model::Verifier if n < inspections => {
                     Ok(vec![tool(format!("probe-{n}"), "probe", format!(r#"{{"n":{n}}}"#)), AssistantEvent::MessageStop])
                 }
@@ -8613,7 +8633,7 @@ mod tests {
             ConversationRuntime::<NoopApiClient, StaticToolExecutor>::set_quota_preflight_clean_for_this_thread();
             let _store = crate::conversation::tests::HermeticTodoStore::pin();
             let store = std::env::var_os("ZO_TODO_STORE").map(std::path::PathBuf::from).expect("a pinned store");
-            if leg == Leg::PlanJoins {
+            if matches!(leg, Leg::PlanJoins | Leg::Cleaned) {
                 std::fs::write(&store, PLAN).expect("the plan");
             }
             let to_main = Arc::new(Mutex::new(Vec::new()));
@@ -8638,6 +8658,12 @@ mod tests {
             )));
             runtime.set_deep_gate(Some(DeepGateConfig { mode: DeepMode::Reactive, check_command: None, max_attempts: 2 }));
             runtime.set_verify_intent(RouteTaskIntent::Design);
+            if leg == Leg::Cleaned {
+                // The leg's declines are judged on the model the turn runs,
+                // and no rung leaves it, so the cleaned retry is the next.
+                runtime.set_context_model("claude-opus-5-5");
+                runtime.set_classifier_fallback(crate::ClassifierFallback::Off);
+            }
             runtime.session.push_user_text("earlier").expect("an earlier turn");
             let done = ConversationMessage::assistant(vec![ContentBlock::Text { text: "done".to_string() }]);
             runtime.session.push_message(done).expect("its answer");
@@ -8660,6 +8686,10 @@ mod tests {
                     "the leg outgrows the dedupe window"
                 ),
                 Leg::Fails => assert_eq!(to_verifier.len(), 2, "the verifier fails at its second request"),
+                Leg::Cleaned => assert!(
+                    to_verifier.windows(2).any(|pair| pair[1].messages.len() + 2 == pair[0].messages.len()),
+                    "the cleaned retry takes two messages from the leg"
+                ),
             }
             let main_requests = if leg == Leg::Fails { 4 } else { 3 };
             assert_eq!(to_main.len(), main_requests, "EXEC's two, the main model's verification in a failed leg's place, the repair");
@@ -8730,6 +8760,15 @@ mod tests {
             for notice in [&stop, &mail, &late] {
                 assert_eq!(copies(&request.messages, notice), 1, "after the leg: {notice}");
             }
+        }
+
+        /// The cleaned retry of a decline in the leg takes two of the leg's
+        /// messages, none of the turn's: the turn's notices keep the places
+        /// that told them, and the repair attempt writes neither again
+        /// (t-167155).
+        #[tokio::test]
+        async fn a_declined_exchange_cleaned_out_of_an_isolated_verify_leg_moves_no_told_place() {
+            Box::pin(check(Leg::Cleaned)).await;
         }
     }
 }

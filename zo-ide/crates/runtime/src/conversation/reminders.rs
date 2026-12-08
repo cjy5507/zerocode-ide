@@ -406,8 +406,13 @@ where
 
     /// `count` messages from `from` on left the transcript and the ones after
     /// them moved up: a turn notice one of those holds moves with its copy
-    /// (t-166893).
+    /// (t-166893). Not while an isolated VERIFY leg runs: the messages taken
+    /// are the leg's own, and the places that told the turn's notices are in
+    /// the transcript set aside for it (t-167155).
     pub(super) fn note_messages_removed(&mut self, from: usize, count: usize) {
+        if self.turn_notices_withheld {
+            return;
+        }
         for told in self.turn_notices.iter_mut().filter_map(|notice| notice.told.as_mut()) {
             if told.at >= from + count {
                 told.at -= count;
