@@ -1423,13 +1423,24 @@ fn still_running((shells, agents): (usize, usize)) -> Option<String> {
     (!said.is_empty()).then(|| format!("{} {}", said.join(", "), super::strings::STILL_RUNNING))
 }
 
-/// The wall clock at `unix_secs` where this machine is, as `10:33`.
-fn local_clock(unix_secs: u64) -> String {
+/// `HH:MM` at `unix_secs`, `utc_offset` seconds ahead of UTC; with no offset
+/// known, the UTC clock and `UTC` after it.
+fn clock_at(unix_secs: u64, utc_offset: Option<i64>) -> String {
     let local = i64::try_from(unix_secs)
         .unwrap_or(i64::MAX)
-        .saturating_add(core_types::date::local_utc_offset_secs());
+        .saturating_add(utc_offset.unwrap_or(0));
     let minutes = local.rem_euclid(86_400) / 60;
-    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+    let clock = format!("{:02}:{:02}", minutes / 60, minutes % 60);
+    if utc_offset.is_some() { clock } else { format!("{clock} UTC") }
+}
+
+/// The wall clock at `unix_secs` where this machine is, as `10:33` — or, where
+/// the system does not say how far that is from UTC (no `date`, as on Windows),
+/// the UTC clock said to be one: `05:02 UTC`, never UTC passed off as the
+/// person's time (t-166830). A unit test's machine stands at UTC, so what a
+/// test reads does not hang on its runner's `date`.
+fn local_clock(unix_secs: u64) -> String {
+    clock_at(unix_secs, if cfg!(test) { Some(0) } else { core_types::date::local_utc_offset_if_known() })
 }
 
 fn turn_outcome_line(
@@ -11612,6 +11623,17 @@ mod tests {
             ui.reveal = super::super::reveal::Reveal::after_gap(Duration::from_millis(900), std::time::Instant::now());
             ui
         });
+    }
+
+    /// The end row's clock is the time where the machine is when the system
+    /// says how far that is from UTC, and the UTC clock said to be one when it
+    /// does not (t-166830). A unit test's machine stands at UTC.
+    #[test]
+    fn the_end_rows_clock_says_utc_where_no_zone_is_known() {
+        assert_eq!(super::clock_at(0, None), "00:00 UTC");
+        assert_eq!(super::clock_at(0, Some(9 * 3_600)), "09:00");
+        assert_eq!(super::clock_at(0, Some(-5 * 3_600)), "19:00");
+        assert_eq!(super::local_clock(0), "00:00");
     }
 
     /// A background shell's row says how long it has run, and goes once it

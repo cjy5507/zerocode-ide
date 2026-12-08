@@ -288,8 +288,9 @@ fn mask_run_elapsed(text: &str, mode: Seconds) -> Option<Vec<u8>> {
 }
 
 /// Normalize the turn timer and its contribution to the padding before the
-/// right-aligned shortcuts, and the wall clock the turn was done at (always
-/// `HH:MM`, so it moves no padding). A change to the padding itself still fails.
+/// right-aligned shortcuts, and the wall clock the turn was done at (`HH:MM`,
+/// and ` UTC` after it where the machine names no zone, t-166830 — those
+/// columns go back to the padding). A change to the padding itself still fails.
 fn mask_turn_elapsed(text: &str) -> Vec<u8> {
     let first = &text[sgr_prefix_len(text)..];
     let end_marks = [strings::TOOL_DONE, strings::TOOL_FAILED, style::glyphs().tool_failed];
@@ -306,11 +307,11 @@ fn mask_turn_elapsed(text: &str) -> Vec<u8> {
         return text.as_bytes().to_vec();
     }
     let before = &text[..text.len() - clock.len()];
-    let tail = mask_done_clock(&clock[time..]);
+    let (tail, utc) = mask_done_clock(&clock[time..]);
     let mut masked = format!("{before}{ELAPSED_TOKEN}");
     if let Some((label, actions)) = tail.split_once("  ") {
         masked.push_str(label);
-        masked.push_str(&" ".repeat(time));
+        masked.push_str(&" ".repeat(time + utc));
         masked.push_str(actions);
     } else {
         masked.push_str(&tail);
@@ -318,8 +319,9 @@ fn mask_turn_elapsed(text: &str) -> Vec<u8> {
     masked.into_bytes()
 }
 
-/// `tail` with the `HH:MM` after its leading ` · done ` as [`CLOCK_TOKEN`].
-fn mask_done_clock(tail: &str) -> String {
+/// `tail` with the `HH:MM` after its leading ` · done ` as [`CLOCK_TOKEN`],
+/// the ` UTC` after it too, and the columns that ` UTC` took.
+fn mask_done_clock(tail: &str) -> (String, usize) {
     let done = format!(" · {} ", strings::TURN_DONE_AT);
     let is_clock = |at: &str| {
         at.as_bytes().get(..5).is_some_and(|hhmm| {
@@ -327,8 +329,11 @@ fn mask_done_clock(tail: &str) -> String {
         })
     };
     match tail.strip_prefix(done.as_str()) {
-        Some(at) if is_clock(at) => format!("{done}{CLOCK_TOKEN}{}", &at[5..]),
-        _ => tail.to_string(),
+        Some(at) if is_clock(at) => {
+            let utc = if at[5..].starts_with(" UTC") { " UTC".len() } else { 0 };
+            (format!("{done}{CLOCK_TOKEN}{}", &at[5 + utc..]), utc)
+        }
+        _ => (tail.to_string(), 0),
     }
 }
 
@@ -382,6 +387,65 @@ fn the_turn_clock_mask_keeps_the_tally_and_alignment() {
     for text in [format!(" {mark} {lead} 3s"), format!("{mark} {lead} 3x"), "3s in the answer".into()] {
         assert_eq!(mask_turn_elapsed(&text), text.as_bytes());
     }
+}
+
+/// A machine that does not say its zone ends a turn on the UTC clock and says
+/// so (`done 05:02 UTC`, t-166830): the mask reads that row as it reads a
+/// local clock's, its padding included, so a golden is the same bytes on a
+/// runner with `date` and on one without.
+#[test]
+fn the_turn_clock_mask_reads_a_clock_said_in_utc_as_a_local_one() {
+    let mark = strings::TOOL_DONE;
+    let lead = strings::TURN_DONE_IN;
+    let done = strings::TURN_DONE_AT;
+    let row = |at: &str, gap: usize| {
+        format!("\x1b[1m{mark} \x1b[22m\x1b[2m{lead} 3s · {done} {at} · 2 steps\x1b[22m{}\x1b[1m/find", " ".repeat(gap))
+    };
+    assert_eq!(mask_turn_elapsed(&row("05:02 UTC", 3)), mask_turn_elapsed(&row("14:02", 7)));
+}
+
+/// A machine that does not say how far it is from UTC — no `date`, as on
+/// Windows; here a `date` that fails — ends a turn on the UTC clock and says
+/// it is UTC: `done 05:02 UTC`, not `done 05:02` as if it were the time where
+/// the person is (t-166830).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_turn_ended_where_the_zone_is_not_known_says_its_clock_is_utc() {
+    use std::os::unix::fs::PermissionsExt;
+    const ROWS: u16 = 40;
+    let layout = Layout::new();
+    let stub = TempDir::new().expect("a folder for the failing date");
+    let date = stub.path().join("date");
+    fs::write(&date, "#!/bin/sh\nexit 1\n").expect("write the failing date");
+    fs::set_permissions(&date, fs::Permissions::from_mode(0o755)).expect("make it runnable");
+    let path = format!("{}:{}", stub.path().display(), std::env::var("PATH").unwrap_or_default());
+    let service = ScriptedAnthropicService::text("### Done\n\n- answered\n")
+        .await
+        .expect("start text provider");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[("PATH", path.as_str())],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Answer\r").expect("send prompt");
+    run.wait_for_history_row(strings::TURN_DONE_IN, TEST_TIMEOUT);
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    let capture = run.finish();
+    let transcript = settled_screen(&capture, ROWS).transcript();
+    let done = format!("· {} ", strings::TURN_DONE_AT);
+    let clock = transcript
+        .iter()
+        .find_map(|row| row.split_once(done.as_str()).map(|(_, clock)| clock))
+        .unwrap_or_else(|| panic!("no row says when the turn was done: {transcript:#?}"));
+    assert_eq!(clock.get(5..9), Some(" UTC"), "the clock says it is UTC: {clock}");
 }
 
 /// Whether a command took a second, and so shows its seconds after its

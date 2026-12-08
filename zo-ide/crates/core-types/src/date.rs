@@ -54,8 +54,16 @@ fn local_date_from_date_utility() -> Option<String> {
 /// is a fair trade for not forking per frame.
 #[must_use]
 pub fn local_utc_offset_secs() -> i64 {
-    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *OFFSET.get_or_init(|| offset_from_date_utility().unwrap_or(0))
+    local_utc_offset_if_known().unwrap_or(0)
+}
+
+/// [`local_utc_offset_secs`], or `None` where the system does not say it — no
+/// `date` utility, as on Windows, or one that fails — so a clock can say it is
+/// UTC rather than pass UTC off as local time (t-166830).
+#[must_use]
+pub fn local_utc_offset_if_known() -> Option<i64> {
+    static OFFSET: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(offset_from_date_utility)
 }
 
 fn offset_from_date_utility() -> Option<i64> {
