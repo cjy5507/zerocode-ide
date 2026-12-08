@@ -457,7 +457,10 @@ async function sceneRows(page) {
     return {
       checkouts: [...document.querySelectorAll("#worktrees .wt-row")].filter(shown).length,
       agents: [...document.querySelectorAll("#worktrees .wt-agent")].filter(shown).length,
-      crew: [...document.querySelectorAll("#worktrees .wt-agent.is-crew")].filter(shown).length,
+      // The coordinators' workers, each a row under its coordinator's in the coordinator's card (t-165510).
+      under: [...document.querySelectorAll(
+        '#worktrees .wt-agents:is([data-worktree-path="/w/main"], [data-worktree-path="/b/main"]) .wt-agent[data-depth="1"]:not(.is-crew):not(.is-history):not([data-sub])',
+      )].filter(shown).length,
       working: document.querySelectorAll("#worktrees .wt-agent.is-working").length,
       chat: [...document.querySelectorAll("#chat-list .chat-row")].filter(shown).length,
       chatShown: !document.getElementById("chat-list")?.hidden,
@@ -473,7 +476,7 @@ export async function testSidebarFlicker({ browser, origin, ok, faults }) {
     const scene = await sceneRows(page);
     ok(
       "the scene stands: three projects, the first with twelve checkouts and ten agents, two coordinators' workers under them, and the conversation list",
-      scene.checkouts >= ZERO_TREES.length + 3 && scene.agents >= 10 && scene.crew >= 1 && scene.chatShown && scene.chat > 0,
+      scene.checkouts >= ZERO_TREES.length + 3 && scene.agents >= 10 && scene.under >= 1 && scene.chatShown && scene.chat > 0,
       JSON.stringify(scene),
     );
     // The workers listed before the ledger named them left the list when it did: conversations that leave take their
@@ -549,10 +552,10 @@ export async function testSidebarFlicker({ browser, origin, ok, faults }) {
         top: turns.top.slice(0, 6) }),
     );
     // Every working agent naming its terminal again: the words move, no row is built — the conversation rows hold
-    // their titles in place, and a coordinator's crew line holds its node.
+    // their titles in place, and so does a worker's row under its coordinator in the coordinator's card.
     const titles = await playSource(page, "titles", { ms: 2300 });
     ok(
-      "⑥ agents naming their terminals again write their rows' words in place — no conversation row, agent row or crew line is built again",
+      "⑥ agents naming their terminals again write their rows' words in place — no conversation row or agent row, a worker's under its coordinator included, is built again",
       titles.events > 0 && titles.rows.replaced === 0 && titles.rows.moved === 0 && titles.rows.rebuilds === 0,
       JSON.stringify({ events: titles.events, replaced: titles.rows.replacedKeys, moved: titles.rows.movedKeys,
         top: titles.top.slice(0, 6) }),
@@ -649,6 +652,132 @@ export async function testSidebarFlicker({ browser, origin, ok, faults }) {
       "⑦d once still, the room is given back only when the pointer has left the sidebar — then in one move",
       held.released && held.stillRoom !== "" && hovered === held.stillRoom && away.room === "" && away.top !== held.stillTop,
       JSON.stringify({ stillRoom: held.stillRoom, hovered, away, stillTop: held.stillTop }),
+    );
+    /* ⑦e (t-165510) the person's photo, 12-08: the room stood empty under the list for as long as agents kept ending
+     * and starting turns — each row that came or went started the still clock again, and with many agents it never ran
+     * out. With the pointer off the sidebar, the clock that runs is not started again; on the sidebar it is, as before. */
+    const busy = await page.evaluate(async () => {
+      window.__FLIP__ = async (term, state) => {
+        const next = { ...window.__PANES__.get(term), state };
+        window.__PANES__.set(term, next);
+        window.__TELL__("hook:agent", next);
+        await window.__SETTLED__();
+      };
+      const clock = () => settleTimers.get("chat-list-held") ?? null;
+      const room = () => document.getElementById("chat-list").style.minHeight;
+      // Three at work, and no clock left over from ⑦d's.
+      const turning = [...window.__PANES__.values()].filter((pane) => pane.state === "working" && pane.term < 9100)
+        .slice(0, 3).map((pane) => pane.term);
+      clearTimeout(settleTimers.get("chat-list-held"));
+      settleTimers.delete("chat-list-held");
+      // One turn ends: its row is held and the clock starts. Then two more rows go and come while it runs.
+      await window.__FLIP__(turning[0], "done");
+      const first = { clock: clock(), room: room() };
+      await window.__FLIP__(turning[1], "done");
+      const second = { clock: clock(), room: room() };
+      await window.__FLIP__(turning[0], "working");
+      return { turning, first, second, after: clock(), room: room() };
+    });
+    await page.mouse.move(120, 700);
+    const reading = await page.evaluate(async (term) => {
+      const before = settleTimers.get("chat-list-held") ?? null;
+      await window.__FLIP__(term, "done");
+      return { before, after: settleTimers.get("chat-list-held") ?? null };
+    }, busy.turning[2]);
+    await page.mouse.move(1200, 700);
+    ok(
+      "⑦e with the pointer off the sidebar, rows coming and going do not start the still clock again — the room goes back when it runs out, however busy the agents are; on the sidebar each one holds it longer, as before",
+      busy.turning.length === 3 && busy.first.clock !== null && busy.first.room !== ""
+        && busy.second.clock === busy.first.clock && busy.second.room !== "" && busy.after === busy.first.clock
+        && busy.room !== "" && reading.after !== null && reading.after !== reading.before,
+      JSON.stringify({ busy, reading }),
+    );
+    /* ⑦f and once that clock has given the room back, the next turn that hides a row is held again: the list moves
+     * once a clock. Held from nothing, that hide moved it a second time. */
+    const again = await page.evaluate(async (term) => {
+      const at = () => Math.round(document.getElementById("sidebar-scroll").getBoundingClientRect().top);
+      releaseChatListHeldAway();
+      await window.__SETTLED__();
+      const released = { room: document.getElementById("chat-list").style.minHeight, top: at() };
+      await window.__FLIP__(term, "done");
+      return { released, room: document.getElementById("chat-list").style.minHeight, top: at() };
+    }, busy.turning[0]);
+    ok(
+      "⑦f once the room has gone back on its own, the next turn that hides a row is held again — the branch list does not move a second time",
+      again.released.room === "" && again.room !== "" && again.top === again.released.top,
+      JSON.stringify(again),
+    );
+    /* ⑦g · ⑦h (review F3) once the room has gone back, by whatever road, the clock that would have given it back is gone
+     * too. Left running, it gave the next room held back early: the list moved a second time within one clock. Each
+     * starts from every row back at work, no clock, and the room held from the list's own height (the pointer away). */
+    await page.evaluate(() => {
+      window.__CLOCK__ = () => settleTimers.get("chat-list-held") ?? null;
+      window.__ROOM__ = () => document.getElementById("chat-list").style.minHeight;
+      window.__FRESH__ = async (turning) => {
+        for (const term of turning) await window.__FLIP__(term, "working");
+        clearTimeout(settleTimers.get("chat-list-held"));
+        settleTimers.delete("chat-list-held");
+        releaseChatListHeldAway();
+        await window.__SETTLED__();
+      };
+    });
+    // ⑦g the review's first road: the clock runs out while the pointer is on the sidebar (the release waits for it to
+    // leave), a row goes while it is still there (a clock of its own), the pointer leaves and the room goes back.
+    await page.evaluate((turning) => window.__FRESH__(turning), busy.turning);
+    await page.mouse.move(120, 700);
+    const reading2 = await page.evaluate(async (turning) => {
+      await window.__FLIP__(turning[0], "done");
+      const first = window.__CLOCK__();
+      // What that clock does when it runs out, now: it is taken off the book and the release is asked for.
+      clearTimeout(first);
+      settleTimers.delete("chat-list-held");
+      releaseChatListHeldAway();
+      const waits = window.__ROOM__();
+      await window.__FLIP__(turning[1], "done");
+      return { first, waits, armed: chatListLeaveArmed, second: window.__CLOCK__() };
+    }, busy.turning);
+    await page.mouse.move(1200, 700);
+    const left = await page.evaluate(async (turning) => {
+      await window.__SETTLED__();
+      const gone = { room: window.__ROOM__(), clock: window.__CLOCK__() };
+      // The pointer away, a turn hides a row: held, on a clock of its own.
+      await window.__FLIP__(turning[2], "done");
+      return { gone, next: { room: window.__ROOM__(), clock: window.__CLOCK__() } };
+    }, busy.turning);
+    ok(
+      "⑦g the room that goes back as the pointer leaves the sidebar takes its clock with it — the next row hidden is held on a clock of its own, not one that runs out at once",
+      reading2.first !== null && reading2.waits !== "" && reading2.armed && reading2.second !== null && reading2.second !== reading2.first
+        && left.gone.room === "" && left.gone.clock === null
+        && left.next.room !== "" && left.next.clock !== null && left.next.clock !== reading2.second,
+      JSON.stringify({ reading: reading2, left }),
+    );
+    // ⑦h the review's second road: the room goes back on the person's press in the list, or as every hidden row comes
+    // back; a row hidden after it is held on a clock of its own.
+    const handed = await page.evaluate(async (turning) => {
+      await window.__FRESH__(turning);
+      await window.__FLIP__(turning[0], "done");
+      const pressed = { before: window.__CLOCK__(), room: window.__ROOM__() };
+      document.getElementById("chat-list").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      pressed.after = window.__CLOCK__();
+      pressed.roomAfter = window.__ROOM__();
+      await window.__SETTLED__();
+      await window.__FRESH__(turning);
+      await window.__FLIP__(turning[0], "done");
+      const back = { before: window.__CLOCK__(), room: window.__ROOM__() };
+      await window.__FLIP__(turning[0], "working");
+      back.after = window.__CLOCK__();
+      back.roomAfter = window.__ROOM__();
+      await window.__FLIP__(turning[1], "done");
+      back.next = window.__CLOCK__();
+      back.nextRoom = window.__ROOM__();
+      return { pressed, back };
+    }, busy.turning);
+    ok(
+      "⑦h the room that goes back on a press in the list, or as every hidden row comes back, takes its clock with it — the next row hidden is held on a clock of its own",
+      handed.pressed.before !== null && handed.pressed.room !== "" && handed.pressed.roomAfter === "" && handed.pressed.after === null
+        && handed.back.before !== null && handed.back.room !== "" && handed.back.roomAfter === "" && handed.back.after === null
+        && handed.back.nextRoom !== "" && handed.back.next !== null && handed.back.next !== handed.back.before,
+      JSON.stringify(handed),
     );
   } finally {
     await page.close();

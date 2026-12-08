@@ -10694,6 +10694,48 @@ function agentParentOf(term) {
   return ledgerSeatOf(term)?.term ?? paneParents.get(term);
 }
 
+/* The card each pane's row stands in on the branch list (t-165510). The person, 12-08, over two photos of the list:
+ * 「지금 판에 같은 봇이 2개식 표시된다는거야..」 — a worker in a checkout of its own stood twice: its row in its
+ * checkout's card, and a line under its coordinator (`coordinatorCrew`). It stands once now, as a worker in its
+ * coordinator's checkout does: in the card of the pane seated in its run (`ledgerSeatOf`), under that pane, with the
+ * panes under it in its checkout. Its checkout keeps its card on the list, the branch line saying what the checkout
+ * holds. Only the ledger's seat moves a row to another card — it outlives a restart, `paneParents` does not, and a row
+ * that changed cards with a restart is the 「될때도있고 안될때도있고」 of t-139200 — and only to a card on the list
+ * (`worktreeOrder`): a coordinator in a closed project or behind a filter leaves its worker in its own card. The
+ * branch list's cards alone read this (`paintWorktreeAgents`); a checkout's title, the board and every other reader
+ * of a checkout's rows read `worktreeAgentRows(path)`, the panes that are in it. */
+function sidebarAgentHomes() {
+  const cardOf = new Map();
+  for (const tab of tabs) {
+    if (tab.kind !== "term") continue;
+    for (const term of paneLeaves(tab.layout)) cardOf.set(term, tab.worktree);
+  }
+  for (const [term, worktree] of detachedAgents) cardOf.set(term, worktree);
+  const listed = new Set(worktreeOrder);
+  const homes = new Map();
+  const homeOf = (term, walked = new Set()) => {
+    if (homes.has(term)) return homes.get(term);
+    const own = cardOf.get(term);
+    const parent = agentParentOf(term);
+    // A parent with no pane in this window, or a cycle in the parents' edges: the pane stands in its own card.
+    if (parent === undefined || !cardOf.has(parent) || walked.has(term)) return own;
+    walked.add(term);
+    const above = homeOf(parent, walked);
+    // A worker goes where its seat's pane stands. A pane no seat names follows its parent only out of the checkout
+    // they share, never across checkouts on an edge a restart forgets.
+    const moves = ledgerSeatOf(term) !== null
+      ? above !== own && listed.has(above)
+      : cardOf.get(parent) === own && above !== own;
+    return moves ? above : own;
+  };
+  for (const term of cardOf.keys()) homes.set(term, homeOf(term));
+  return homes;
+}
+
+/* The cards the last paint of the branch list stood the rows in: where a title written in place finds its row
+ * (`writeTermTitleLeaves`). */
+let sidebarAgentHomesDrawn = new Map();
+
 /* The agents to draw under one workspace, parents first and children under
  * them.
  *
@@ -10713,13 +10755,16 @@ function endWorktreeAgentRowsPass(owner) {
   if (owner) worktreeAgentRowsCache = null;
 }
 
-function worktreeAgentRows(path) {
-  const cached = worktreeAgentRowsCache?.get(path);
+function worktreeAgentRows(path, homes = null) {
+  // `homes`: the branch list's reading of where each pane's row stands (`sidebarAgentHomes`) — the rows of the panes
+  // that stand in this card, its own and the ones moved to it. Read afresh: the pass's cache holds the panes in it.
+  const cached = homes === null ? worktreeAgentRowsCache?.get(path) : undefined;
   if (cached !== undefined) return cached;
   const here = [];
   for (const tab of tabs) {
-    if (tab.kind !== "term" || tab.worktree !== path) continue;
+    if (tab.kind !== "term" || (homes === null && tab.worktree !== path)) continue;
     for (const term of paneLeaves(tab.layout)) {
+      if ((homes?.get(term) ?? tab.worktree) !== path) continue;
       const state = hookStates.get(term);
       const session = paneSessions.get(term);
       // An agent that has never said anything is a shell, not an agent. This
@@ -10764,7 +10809,7 @@ function worktreeAgentRows(path) {
   // 판을 닫아도 돌고 있는 에이전트. 탭이 없으므로 위의 훑기가 볼 수 없고,
   // 그래서 이 줄이 그 에이전트에게 남은 유일한 문이다 — 누르면 다시 붙는다.
   for (const [term, worktree] of detachedAgents) {
-    if (worktree !== path) continue;
+    if ((homes?.get(term) ?? worktree) !== path) continue;
     const session = paneSessions.get(term);
     here.push({
       term,
@@ -10791,14 +10836,15 @@ function worktreeAgentRows(path) {
     return here.some(
       (child) =>
         parentOf.get(child.term) === row.term &&
-        (LIVE_HOOK_STATES.has(child.state) || liveBelow(child, visiting)),
+        (LIVE_HOOK_STATES.has(child.state) || agentRowAsking(child) || liveBelow(child, visiting)),
     );
   };
   // The whole subtree under one root, carrying the generation depth as it is
   // walked. The CSS keeps the visible indent within a narrow column, but the
   // model must retain the distinction between a child and a grandchild.
   // `inHistory` marks a finished pane drawn inside an opened 「완료 N개」 line: its row says where its reclaim stands.
-  const walk = (row, depth, buried = false, inHistory = false) => {
+  // `underFold` marks a row hidden only by its own lead's fold, the lead standing: a refused reclaim stands there.
+  const walk = (row, depth, buried = false, inHistory = false, underFold = false) => {
     if (seen.has(row.term)) return;
     seen.add(row.term);
     const children = here.filter((child) => parentOf.get(child.term) === row.term);
@@ -10818,8 +10864,9 @@ function worktreeAgentRows(path) {
     // 이 행 밑에 몇이 사는가 — 셰브론이 세는 그 수(실측: childAgentCount).
     // 접힌 한 쌍은 판으로 한 번만 센다.
     const subs = (paneSubagents.get(row.term) ?? []).filter((sub) => !folded.has(sub.id));
-    // 판이 떠난 워커의 일도 그 코디의 자식으로 센다(t-66539, `coordinatorWorkIn`).
-    const work = coordinatorWorkIn(row.term, path);
+    // 판이 떠난 워커의 일도 그 코디의 자식으로 센다(t-66539, `coordinatorWorkIn`). 그 판의 체크아웃에서 읽는다 — 다른
+    // 카드로 옮겨 선 판(`sidebarAgentHomes`)도 제 체크아웃의 일을 데려간다.
+    const work = coordinatorWorkIn(row.term, row.worktree);
     const kids = subs.length + children.length + (work === null ? 0 : 1);
     // 접힌 부모의 후손은 화면에서 빠지되 소비된다(seen) — 고아 패스가 되살려
     // 루트인 척 세우는 길을 막는다. 기본은 펼침(실측:
@@ -10830,22 +10877,32 @@ function worktreeAgentRows(path) {
     // 사이의 정착한 조상은 맥락으로 함께 선다(`ancestry`): 들여쓰기만 남은
     // 고아 행이 아니라, 누구 밑에서 도는지 읽히게.
     const shown = !agentFolded.has(row.term);
-    const live = LIVE_HOOK_STATES.has(row.state) || liveBelow(row);
+    const live = LIVE_HOOK_STATES.has(row.state) || agentRowAsking(row) || liveBelow(row);
+    // Where the pane stands with the window's reclaim, said in its status word's place: inside an opened 「완료 N개」,
+    // or standing in its coordinator's card in place of the crew line it had (`standingReclaim`).
+    const reclaimOf = inHistory ? finishedPaneReclaim(paneLedger.get(row.term) ?? null) : standingReclaim(row, path);
+    const reclaimed = reclaimOf?.word ? { reclaimOf } : {};
+    // 「회수 보류」 waits for the person's hand, as a question does (words left in the pane's line): under its lead's fold it
+    // still stands, as 1.1.200's crew line stood under a folded coordinator. 「회수 중」 and a rest fold — the window ends
+    // those by itself (the coordinator, t-166146).
+    const holding = underFold && reclaimOf?.tone === "held";
     if (!buried) {
-      const reclaimOf = inHistory ? finishedPaneReclaim(paneLedger.get(row.term) ?? null) : null;
-      ordered.push({ ...row, depth, kids, kidsShown: shown, ...(reclaimOf?.word ? { reclaimOf } : {}) });
+      ordered.push({ ...row, depth, kids, kidsShown: shown, ...reclaimed });
       // A coordinator's workers at panes elsewhere, a line each under it (`coordinatorCrew`). `held` is this card's
       // own panes: a worker already standing here has its row and gets no line.
       for (const crew of coordinatorCrew(row, held)) {
         ordered.push({ ...row, depth: depth + 1, sub: null, kids: 0, kidsShown: false, crew });
       }
-    } else if (live) {
+    } else if (live || holding) {
       ordered.push({
         ...row, depth, kids, kidsShown: shown,
-        ancestry: !LIVE_HOOK_STATES.has(row.state),
+        ancestry: !LIVE_HOOK_STATES.has(row.state) && !agentRowAsking(row) && !holding,
+        ...reclaimed,
       });
     }
     const hideBelow = buried || (kids > 0 && !shown);
+    // This row stands, and its own fold is what hides the rows under it.
+    const folding = hideBelow && !buried;
     // The helpers running inside THIS agent, immediately under it. They carry
     // the parent's tab and term on purpose: a helper has no pane of its own,
     // so clicking its row goes where its work is being written.
@@ -10873,12 +10930,13 @@ function worktreeAgentRows(path) {
     });
     const settled = (child) =>
       !LIVE_HOOK_STATES.has(agentRowState(child)) &&
+      !agentRowAsking(child) &&
       !liveBelow(child) &&
       !agentRowHere(child) &&
       !ledgerAwaitsCoordinator(paneLedger.get(child.term));
     const standing = dressed.filter((child) => !settled(child));
     const finished = dressed.filter(settled);
-    for (const child of standing) walk(child, depth + 1, hideBelow);
+    for (const child of standing) walk(child, depth + 1, hideBelow, false, folding);
     // 판이 떠난 워커의 일은 코디가 아직 할 일이 남았으면 기다리는 자식들 곁에 선다 — 넘김 끝·검토 중·착지 대기·실패,
     // 팀 보기가 released 워커의 행을 남기는 그 단계들(`TEAM_SETTLED_STAGES`). 착지했거나 착지할 것이 없거나 닫힌
     // 일은 「완료 N개」로 간다.
@@ -10886,13 +10944,14 @@ function worktreeAgentRows(path) {
     if (owed && !hideBelow) ordered.push(settledWorkRow(row, work, depth + 1));
     const history = done.length + finished.length + (work !== null && !owed ? 1 : 0);
     const historyShown = agentHistoryShown.has(row.term);
-    // The line stands first and what it folds opens under it (t-95957, the draft's opened 「완료 4개」).
-    if (!hideBelow && history > 0) {
+    // Where those finished panes stand with the window's reclaim (2026-11-05, `historyReclaim`).
+    const reclaim = historyReclaim(finished, work !== null && !owed ? 1 : 0);
+    // The line stands first and what it folds opens under it (t-95957, the draft's opened 「완료 4개」). A line that counts
+    // a refused reclaim stands under its lead's fold too, unopened (t-166146).
+    if (history > 0 && (!hideBelow || (folding && reclaim?.tone === "held"))) {
       ordered.push({
         ...row, depth: depth + 1, sub: null, kids: 0, kidsShown: false,
-        history, historyShown,
-        // Where those finished panes stand with the window's reclaim (2026-11-05, `historyReclaim`).
-        reclaim: historyReclaim(finished, work !== null && !owed ? 1 : 0),
+        history, historyShown: historyShown && !hideBelow, reclaim,
       });
     }
     if (!hideBelow && historyShown) {
@@ -10914,7 +10973,7 @@ function worktreeAgentRows(path) {
   // coordinator happens to sit, and `seen` is what keeps this from drawing one
   // twice.
   for (const row of here) walk(row, 0);
-  worktreeAgentRowsCache?.set(path, ordered);
+  if (homes === null) worktreeAgentRowsCache?.set(path, ordered);
   return ordered;
 }
 
@@ -11191,6 +11250,23 @@ function finishedPaneReclaim(fact) {
     return { tone: "busy", word: t("agent.reclaim.going", "회수 중"), tip: t("agent.reclaim.goingTip", "창이 곧 이 판을 닫고 남은 프로세스를 끝냅니다") };
   }
   return { tone: "open", word: "", tip: t("agent.reclaim.openTip", "끝났지만 아직 열려 있는 판입니다 — 닫을 때까지 메모리를 씁니다") };
+}
+
+/* What a worker that stands in its coordinator's card, its pane in a checkout of its own (`sidebarAgentHomes`), says
+ * of the window's reclaim where its status word stands (review F2, t-165510): its crew line's words, in the crew line's
+ * order (`crewMood`). The row is that line now, and its own checkout's branch line says where its work stands
+ * (「넘김 끝 · 검토 대기」, 「착지됨」). A question, or the pane asking the person, says itself first; then a refused
+ * reclaim — 「회수 보류」 in the caution's ink, the ledger's reason in its tip — even at work; then a close the window
+ * is making, 「회수 중」, while the row is not at work. A row in its own checkout's card keeps its own word, as in
+ * 1.1.200: no other line says that worker's stage. */
+function standingReclaim(row, path) {
+  if (row.worktree === path || row.sub || typeof row.term !== "number") return null;
+  const fact = paneLedger.get(row.term);
+  const state = agentRowState(row);
+  if (!fact?.worker || state === "needs-attention" || agentRowAsking(row)) return null;
+  const reclaim = finishedPaneReclaim(fact);
+  if (reclaim.tone === "held") return { ...reclaim, word: t("agent.crew.held", "회수 보류") };
+  return reclaim.tone === "busy" && !LIVE_HOOK_STATES.has(state) ? reclaim : null;
 }
 
 /* A released worker's work folded into 「완료 N개」: its pane was closed when it handed in. */
@@ -11519,10 +11595,11 @@ function summarizeAgentRows(rows, options = {}) {
       // 닫힌(detached) 에이전트뿐이다.
       // 구성원 전체를 본다: 부모가 detached+done이어도 그 밑에 묻는 자식이
       // 있으면 그 그룹은 산 것이고, 접힌 카드가 그 물음을 숨기면 아무도 답하지
-      // 않는다(설계: navigator-active-history, Fable 감사 B1).
+      // 않는다(설계: navigator-active-history, Fable 감사 B1). 원장이 물음이라 하는 워커(`agentRowAsking`)도
+      // 묻는 자식이다 — 그 줄은 걷기에서도 산 줄이다(검수 I6, t-165510).
       live:
         LIVE_HOOK_STATES.has(state) ||
-        members.some((row) => LIVE_HOOK_STATES.has(agentRowState(row))) ||
+        members.some((row) => LIVE_HOOK_STATES.has(agentRowState(row)) || agentRowAsking(row)) ||
         !rows[seat].detached,
       staged: members.some((row) => agentRowHere(row)),
       born: agentRowAt(rows[seat], now),
@@ -11648,12 +11725,23 @@ function agentRowStatusWord(row, state) {
   // A finished pane inside an opened 「완료 N개」 says where its reclaim stands (t-95957, draft v4): 회수됨, 회수 중 or
   // 「보류 · <the reason>」 — the fold already said it is done.
   if (row.reclaimOf) return row.reclaimOf.word;
+  // A question the worker opened comes before what its turn or its work says, as on the crew line (`crewMood`) — unless
+  // the pane asks the person itself, which its state's own word says.
+  if (state !== "needs-attention" && agentRowAsking(row)) return t("agent.crew.asking", "답 기다림");
   const ledgerWord = row.sub ? "" : row.work ? ledgerReviewWord(row.work) : paneLedgerWord(row.term);
   if (ledgerWord && !LIVE_HOOK_STATES.has(state)) return ledgerWord;
   // A turn that ended before the ledger's task was handed in is at rest, not
   // done — the same reading the workspace's dot takes of it (`agentRowPhase`).
   if (agentRowPhase(row, state) === "unsettled") return bucketWord("idle");
   return bucketWord(state === "needs-attention" ? "attention" : state);
+}
+
+/* Whether a worker's row stands for a question it opened (t-165510): the ledger says it is asking. The crew line under
+ * its coordinator said so first of all (`crewMood`); a worker that stands under its coordinator now says it on its own
+ * row, in the same word and tone, and is not folded away while it waits. */
+function agentRowAsking(row) {
+  return !row.sub && !row.work && !row.history && !row.crew && typeof row.term === "number"
+    && paneLedger.get(row.term)?.asking === true;
 }
 
 /* Whether the coordinator has stood behind this seat's work — verified,
@@ -11751,14 +11839,19 @@ function worktreeTaskTitle(path) {
 
 /* The ledger's facts for the work standing in one checkout (t-44016): the first seat here that carries a
  * task, else the work a released worker finished in it (t-10993). The title, the task id and the agent
- * words of the row and the summary card all read this one answer. */
+ * words of the row and the summary card all read this one answer. Roots only (t-165510): a worker under its
+ * coordinator here is its run's work, not what the checkout is for — the person's default checkout, two
+ * coordinators in it, was titled with one of their workers' tasks. Nor is a checkout a coordinator sits in
+ * named after the work a released worker finished in it: it keeps its own name. */
 function worktreeWorkFacts(path) {
+  let coordinated = false;
   for (const row of worktreeAgentRows(path)) {
-    if (row.sub) continue;
+    if (row.sub || row.depth > 0) continue;
+    if (typeof row.term === "number" && paneRole(row.term)?.kind === "coordinator") coordinated = true;
     const facts = paneLedger.get(row.term);
     if (facts?.task?.trim()) return facts;
   }
-  const settled = checkoutLedger.get(checkoutKey(path)) ?? null;
+  const settled = coordinated ? null : checkoutLedger.get(checkoutKey(path)) ?? null;
   return settled?.task?.trim() ? settled : null;
 }
 
@@ -12062,7 +12155,7 @@ function agentRowClasses(state, here, foldedSummary, row = null) {
   }${row?.reclaimOf ? ` is-reclaim-${row.reclaimOf.tone}` : ""}${
     !row?.history && !row?.crew && LIVE_HOOK_STATES.has(state) ? " is-live" : ""}${
     row && agentRowVerified(row) ? " is-verified" : ""
-  }${phase ? ` is-${phase}` : ""}`;
+  }${row && agentRowAsking(row) ? " is-asking" : ""}${phase ? ` is-${phase}` : ""}`;
 }
 
 function agentHistoryLabel(row) {
@@ -12484,8 +12577,14 @@ function makeAgentRow(row, gutter = false) {
     node.addEventListener("click", (event) => {
       event.stopPropagation();
       event.preventDefault();
-      if (agentHistoryShown.has(row.term)) agentHistoryShown.delete(row.term);
-      else agentHistoryShown.add(row.term);
+      // The press does what the line says it will. A line standing unopened under its folded lead (a refused reclaim,
+      // t-166146) opens with that lead: what it folds stands under it. What the line says is read at the press, from
+      // the window's memory and its lead's fold, as 1.1.200 read it: the row is only what the last paint knew.
+      if (agentHistoryShown.has(row.term) && !agentFolded.has(row.term)) agentHistoryShown.delete(row.term);
+      else {
+        agentHistoryShown.add(row.term);
+        agentFolded.delete(row.term);
+      }
       paintWorktreeAgents();
     });
     const dot = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -13221,9 +13320,19 @@ function paintWorktreeAgents() {
   const leaving = [];
   // The cards this pass changed, whose rings are pinned once after the last of them (`keepTurnsInStep`).
   const stirred = [];
+  // Which card each pane's row stands in: a worker under its coordinator, once (t-165510).
+  const homes = sidebarAgentHomes();
+  sidebarAgentHomesDrawn = homes;
+  // The checkouts with a working row that stands in another card, under its coordinator (`markWorkingAway` below).
+  const workingAway = new Set();
   for (const host of hosts) {
     const path = host.dataset.worktreePath;
-    const all = worktreeAgentRows(path);
+    const all = worktreeAgentRows(path, homes);
+    for (const row of all) {
+      if (row.worktree !== undefined && row.worktree !== path && !row.ancestry && agentRowState(row) === "working") {
+        workingAway.add(row.worktree);
+      }
+    }
     const open = expandedWorktrees.has(path);
     const full = agentActivityDisplay === "full";
     const owned = held.get(path) ?? [];
@@ -13234,22 +13343,26 @@ function paintWorktreeAgents() {
     const liveSummary = summarizeAgentRows(all, { open, full });
     const waiting = new Set(all.filter((row) => agentRowReviewWaiting(row) > 0).map((row) => row.term)).size;
     const rows = liveSummary.rows;
+    // A checkout whose agents all stand under their coordinator in another card (`sidebarAgentHomes`) draws no row here,
+    // and no past session in place of one: its card is its branch line, as a card's is while its agents stand in it.
+    const away = all.length === 0 && worktreeAgentRows(path).length > 0;
+    const quiet = rows.length === 0 && !away;
     // 원장이 이 체크아웃에 든 끝난 작업(t-10993)이 그 워커의 대화 줄을 대신한다 —
     // 과업과 단계를 아는 쪽이 그 줄의 더 나은 화자다.
-    const finished = rows.length === 0 ? finishedWorkIn(path) : null;
+    const finished = quiet ? finishedWorkIn(path) : null;
     const spoken = (session) => finished?.session != null && session?.id === finished.session;
-    const survivors = rows.length === 0
+    const survivors = quiet
       ? lastNewsFor(path).filter((one) => !spoken(one.session))
       : [];
     // 같은 대화가 원장과 디스크 스캔에 다 있으면 원장이 이긴다 — 상태와
     // 낱말을 아는 쪽이 그 줄의 더 나은 화자다.
-    const retained = rows.length === 0
+    const retained = quiet
       ? retainedSessionsFor(path).filter(
           (one) => !spoken(one.session) &&
             !survivors.some((past) => past.session?.id === one.session.id),
         )
       : [];
-    const restoring = rows.length === 0 ? restoringWorkers.get(path) : null;
+    const restoring = quiet ? restoringWorkers.get(path) : null;
     const restartSessions = rows.length === 0
       ? [
         ...(finished ? [{ kind: "finished", row: finished }] : []),
@@ -13261,7 +13374,10 @@ function paintWorktreeAgents() {
     // card still visits this painter, so compare the unsorted source before
     // doing any work to order it; the final signature below includes the
     // sliced rows and count once a change actually needs a repaint.
-    const sourceSignature = rows.length === 0
+    // A card whose agents stand under their coordinator has none of these sources: its branch line says where the
+    // work there stands — a question, the hand-in, the landing — and moves with it, so the signature below decides it,
+    // as it did while the worker's row stood in the card (review F1, t-165510).
+    const sourceSignature = rows.length === 0 && !away
       ? `dead:${restartSessionsSaid(restartSessions)}|restoring:${restoring ?? ""}`
         + `|lanes:${laneHidden}|${open ? 1 : 0}|${full ? 1 : 0}`
         // The card's title rides this gate as well as the signature below. A card with no agent row reads its
@@ -13357,13 +13473,34 @@ function paintWorktreeAgents() {
   // drew one frame at the top (review t-103290 N1). Asking the animations computes style, not layout, so the
   // new-first swap above keeps its one layout. Pinned once, after the last card: asked card by card it was one style
   // pass for each card changed (review t-102958 #1); the first ask settles the style, the asks after it find nothing.
+  markWorkingAway(hosts, workingAway, stirred);
   for (const host of stirred) keepTurnsInStep(host.closest(".wt-node") ?? host);
   // The project heads count the cards that hold nothing — read off the cards themselves, so a card that held (a
-  // restore-waiting row, a finished work's row) is not counted as empty (r2 P3-7).
+  // restore-waiting row, a finished work's row) is not counted as empty (r2 P3-7). Nor is a card whose agents stand
+  // under their coordinator in another card: an agent window is open in that checkout.
   const seatless = new Set();
-  for (const host of hosts) if (host.hidden) seatless.add(host.dataset.worktreePath);
+  for (const host of hosts) {
+    if (host.hidden && worktreeAgentRows(host.dataset.worktreePath).length === 0) seatless.add(host.dataset.worktreePath);
+  }
   paintProjectUnseated(seatless);
   retainedTicker.sync();
+}
+
+/* A checkout whose working agent stands under its coordinator in another card (`sidebarAgentHomes`) wears no working
+ * edge of its own (t-165510). The edge is the card's only where no working row shows (`.wt-flow`, shell.css): a ring
+ * round a card beside the row that already turns read as a second card (「카드 속 카드」, 2026-11-05), and 1.1.200 drew
+ * none here, the row standing in the card. The row is on the list, in the other card, so the card says so
+ * (`data-working-away`) and the stylesheet leaves the edge off. Written once every card's rows are read — the row's
+ * card may be painted after its checkout's — and a card whose mark moved is pinned with the rest (`keepTurnsInStep`):
+ * the edge it uncovers turns from where the others stand. */
+function markWorkingAway(hosts, workingAway, stirred) {
+  for (const host of hosts) {
+    const node = host.closest(".wt-node");
+    const away = workingAway.has(host.dataset.worktreePath);
+    if (node === null || node.hasAttribute("data-working-away") === away) continue;
+    node.toggleAttribute("data-working-away", away);
+    stirred.push(host);
+  }
 }
 
 function hookStateOfTab(tab) {
@@ -13511,12 +13648,14 @@ function writeTermTitleLeaves(term) {
   const label = tabNode?.querySelector(".tab-label") ?? null;
   if (label === null) return false;
 
+  // The card the last paint stood the row in: its checkout's, or its coordinator's (`sidebarAgentHomes`).
+  const path = sidebarAgentHomesDrawn.get(term) ?? tab.worktree;
   const host = [...worktreeList.querySelectorAll(".wt-agents[data-worktree-path]")]
-    .find((one) => one.dataset.worktreePath === tab.worktree) ?? null;
+    .find((one) => one.dataset.worktreePath === path) ?? null;
   if (host === null) return false;
-  const open = expandedWorktrees.has(tab.worktree);
+  const open = expandedWorktrees.has(path);
   const full = agentActivityDisplay === "full";
-  const rows = summarizeAgentRows(worktreeAgentRows(tab.worktree), { open, full }).rows;
+  const rows = summarizeAgentRows(worktreeAgentRows(path, sidebarAgentHomesDrawn), { open, full }).rows;
   const at = rows.findIndex((row) => row.term === term && !row.sub);
   if (at < 0) return false;
   const rowNode = [...host.children].find(

@@ -500,7 +500,7 @@ fn a_completed_task_nothing_can_review_reads_no_review_record_and_never_awaiting
                 .contains("LEDGER_AT_REST_PHASES.has(phase)"),
         "the mark or the helper keeps a set of its own"
     );
-    let rows = block_after(window, "function worktreeAgentRows(path) {");
+    let rows = block_after(window, "function worktreeAgentRows(path, homes = null) {");
     assert!(
         rows.contains("ledgerAwaitsCoordinator(paneLedger.get(child.term))")
             && !rows.contains("ledgerVouched("),
