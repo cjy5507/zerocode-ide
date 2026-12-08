@@ -1665,9 +1665,13 @@
       dom.formPalette.value = draft.palette;
       dom.formRoleMd.value = draft.role_md;
       updateFormRoleBytes();
-      populateModalProviders(draft.provider);
-      modalAccountId = "";
-      refreshModalCascade({ model: draft.model, effort: draft.effort ?? "" });
+      // The draft names the route of the model that wrote it, which is no answer for a bot the person
+      // pointed at an endpoint of its own: that bot keeps its endpoint, its model name and its address.
+      if (!isEndpointProvider(dom.formProvider.value)) {
+        populateModalProviders(draft.provider);
+        modalAccountId = "";
+        refreshModalCascade({ model: draft.model, effort: draft.effort ?? "" });
+      }
       updateModalAvatar();
       const source = [providerLabel(draft.generated_by_agent), draft.generated_by_model].filter(Boolean).join(" · ");
       autogenResult = { kind: "ready", source };

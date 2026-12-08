@@ -708,6 +708,28 @@ async function checkStageC2Endpoint(page, baseUrl) {
     }
   });
 
+  await c2Case("a generated draft fills the soul and keeps an endpoint bot on its endpoint", async () => {
+    await page.click("#btn-new-bot");
+    await page.selectOption("#form-provider", "zo_endpoint");
+    await page.fill("#form-endpoint-url", "http://127.0.0.1:11434/v1");
+    await page.fill("#form-endpoint-model", "qwen2.5-coder:14b");
+    await page.fill("#form-autogen-idea", "Review pull requests");
+    await page.click("#btn-autogen-bot");
+    await page.waitForFunction(() => Boolean(window.__TEST_STATE__.finishAutogen));
+    const asked = await page.evaluate(() => window.__TEST_STATE__.autogenRequests.at(-1));
+    assert(asked.preferred_provider === "zo_endpoint", `the generation is told the provider picked: ${JSON.stringify(asked)}`);
+    await page.evaluate(() => { window.__TEST_STATE__.finishAutogen(); });
+    await page.locator('#autogen-status[data-state="ready"]').waitFor();
+    assert(await page.inputValue("#form-bot-name") === "Change Reviewer" && await page.inputValue("#form-bot-id") === "bot-change-reviewer", "the draft fills the name and the ID");
+    assert(await page.inputValue("#form-provider") === "zo_endpoint", "the draft must not move an endpoint bot onto the route that wrote it");
+    assert(await page.locator("#endpoint-fields").isVisible() && await page.locator("#form-account-field").isHidden(), "the endpoint fields stay and no account is asked");
+    assert(await page.inputValue("#form-endpoint-url") === "http://127.0.0.1:11434/v1" && await page.inputValue("#form-endpoint-model") === "qwen2.5-coder:14b", "the address and the model name the person typed are kept");
+    await page.click("#btn-submit-bot");
+    await modal.waitFor({ state: "hidden" });
+    const saved = await page.evaluate(() => window.__TEST_STATE__.createdPayloads.at(-1));
+    assert(saved.id === "bot-change-reviewer" && saved.binding.provider === "zo_endpoint" && saved.binding.model === "qwen2.5-coder:14b" && saved.binding.account_id === null && saved.custom_endpoint.base_url === "http://127.0.0.1:11434/v1", `the saved bot is the endpoint bot: ${JSON.stringify(saved)}`);
+  });
+
   await c2Case("the form speaks every language", async () => {
     await page.click("#btn-new-bot");
     await page.selectOption("#form-provider", "zo_endpoint");
