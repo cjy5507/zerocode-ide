@@ -13338,7 +13338,10 @@ function paintWorktreeAgents() {
     // card still visits this painter, so compare the unsorted source before
     // doing any work to order it; the final signature below includes the
     // sliced rows and count once a change actually needs a repaint.
-    const sourceSignature = rows.length === 0
+    // A card whose agents stand under their coordinator has none of these sources: its branch line says where the
+    // work there stands — a question, the hand-in, the landing — and moves with it, so the signature below decides it,
+    // as it did while the worker's row stood in the card (review F1, t-165510).
+    const sourceSignature = rows.length === 0 && !away
       ? `dead:${restartSessionsSaid(restartSessions)}|restoring:${restoring ?? ""}`
         + `|lanes:${laneHidden}|${open ? 1 : 0}|${full ? 1 : 0}`
         // The card's title rides this gate as well as the signature below. A card with no agent row reads its

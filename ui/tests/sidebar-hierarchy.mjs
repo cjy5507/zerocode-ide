@@ -44,7 +44,10 @@ import { openWindowTestPage } from "./window-boot.mjs";
  *   ⑨ the working edge (t-165510). A checkout's card turns an edge of its own only where no working row shows
  *      (`.wt-flow`, 「카드 속 카드」). A worker in a checkout of its own works under its coordinator, in another card: the
  *      row is on the list, so its checkout's card turns none — as 1.1.200 turned none, the row standing in the card.
- *      With the agent rows switched off no card shows a row, and the edge is the checkout's again. */
+ *      With the agent rows switched off no card shows a row, and the edge is the checkout's again;
+ *   ⑩ the line of a checkout whose worker stands under its coordinator (t-165510). Its card draws no row of its own, and
+ *      its branch line still says where the work there stands: a question open and answered, the hand-in, the landing —
+ *      each as it happens, as 1.1.200 said it with the worker's row in the card. */
 
 const RUN = "run-hier";
 const LEAD = 9801;
@@ -719,6 +722,80 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         "⑨ once that worker's turn ends the checkout's card carries no mark of work standing elsewhere",
         !rested.marked && rested.edge === "none",
         JSON.stringify(rested),
+      );
+    } finally {
+      await page.close();
+    }
+  }
+
+  /* ⑩ a worker in a checkout of its own, under its coordinator, asks, hands in and lands. */
+  {
+    const { page } = await openWindowTestPage(browser, origin, { faults });
+    try {
+      await standScene(page, { parented: false });
+      await page.evaluate(async ({ away }) => {
+        tabs.push({ kind: "term", worktree: "/r/idle", id: `tab-${away}`, layout: { type: "leaf", term: away } });
+        paneAgents.set(away, "claude");
+        window.__TELL__("hook:agent", { term: away, state: "working", agent: "claude", session: `s-${away}`, model: "claude-opus-5-5" });
+        window.__LEDGER__ = [...window.__LEDGER__, {
+          ...window.__LEDGER__[0], term: away, worker: `w-${away}`, checkout: "/r/idle", task: "제 체크아웃 과업", task_id: `t-${away}`,
+        }];
+        await window.__LEDGER_MOVED__();
+        for (let tries = 0; tries < 80 && !paneLedger.has(away); tries += 1) await new Promise((done) => setTimeout(done, 25));
+        await window.__SETTLE__();
+      }, { away: AWAY });
+      // The ledger moves the worker's row on, and the window hears it as it does: `ledger:changed`, the list itself not
+      // rebuilt around it. A turn's end rides the hook when there is one.
+      const says = (over, hook = null) => page.evaluate(async ({ away, over, hook }) => {
+        window.__LEDGER__ = window.__LEDGER__.map((row) => (row.term === away ? { ...row, ...over } : row));
+        if (hook) window.__TELL__("hook:agent", { term: away, state: hook, agent: "claude", session: `s-${away}`, model: "claude-opus-5-5" });
+        for (const listener of window.__LISTENERS__["ledger:changed"] ?? []) listener({ payload: Date.now() });
+        const heard = () => {
+          const facts = paneLedger.get(away);
+          return facts !== undefined && ["asking", "reported", "ledger", "progress"].every((key) =>
+            !(key in over) || JSON.stringify(facts[key]) === JSON.stringify(over[key]));
+        };
+        for (let tries = 0; tries < 80 && !heard(); tries += 1) await new Promise((done) => setTimeout(done, 25));
+        await window.__SETTLE__();
+      }, { away: AWAY, over, hook });
+      // The checkout's branch line, as it is shown — its task id, its stage, what holds its work back, who works there —
+      // and whether the worker's row still stands under the coordinator.
+      const line = () => page.evaluate(({ away }) => {
+        const row = document.querySelector('.wt-row[data-worktree-path="/r/idle"]');
+        const shown = (name) => {
+          const node = row?.querySelector(name);
+          return node && !node.hidden ? node.textContent : "";
+        };
+        const under = document.querySelector(
+          `.wt-agents[data-worktree-path="/r/main"] .wt-agent[data-term="${away}"]:not(.is-crew):not(.is-history):not([data-sub])`,
+        );
+        return {
+          id: shown(".wt-task-id"), stage: shown(".wt-stage"), blocker: shown(".wt-blocker"), worker: shown(".wt-worker"),
+          under: under !== null && under.getClientRects().length > 0,
+        };
+      }, { away: AWAY });
+      const seated = await line();
+      await says({ asking: true });
+      const asked = await line();
+      await says({ asking: false });
+      const answered = await line();
+      ok(
+        "⑩ a worker in a checkout of its own, standing under its coordinator, opens a question and has it answered: its checkout's line says so and then stops saying it",
+        seated.under && seated.id === `t-${AWAY}` && seated.worker.includes(`w-${AWAY}`) && seated.blocker === ""
+          && asked.under && asked.blocker === "답을 기다림" && answered.under && answered.blocker === "",
+        JSON.stringify({ seated, asked, answered }),
+      );
+      await says({ state: "done", ledger: "reclaimable", reported: true, progress: { stage: "report_only" } }, "done");
+      const handed = await line();
+      await says({
+        progress: { stage: "merged" }, review: { verified: true, merged: true, deployed: false, written: true, author: null },
+      });
+      const landed = await line();
+      ok(
+        "⑩ it hands in and its work lands: its checkout's line says 「넘김 끝 · 검토 대기」, no longer names it at work, and then says 「착지됨」",
+        handed.under && handed.stage === "넘김 끝 · 검토 대기" && handed.worker === "" && handed.id === `t-${AWAY}`
+          && landed.under && landed.stage === "착지됨",
+        JSON.stringify({ handed, landed }),
       );
     } finally {
       await page.close();
