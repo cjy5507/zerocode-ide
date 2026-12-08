@@ -274,16 +274,19 @@ async fn review_at(cwd: PathBuf, ask: PatchAsk) -> PatchReview {
         mode.applies()
     };
     let opened_at = cwd.clone();
-    let Ok(door) = tokio::task::spawn_blocking(move || JevDoor::open(&opened_at)).await else {
+    let Ok((door, gate)) = tokio::task::spawn_blocking(move || {
+        (JevDoor::open(&opened_at), jev_gate::GateClient::from_config(SystemOneConfig::from_env()))
+    })
+    .await
+    else {
         telemetry::attest_failed(telemetry::HarnessFeature::PatchReview, FAIL_SETTINGS_UNAVAILABLE);
         return PatchReview::default();
     };
-    let client = SystemOneConfig::from_env().ok().map(SystemOneConfig::into_client);
     // Everything the review reads off the machine is read here, before it may
     // be sent off on its own: the door, the key, the ledger's place.
     let ledger = patch_review_path(&cwd);
     watch(&cwd, &ask, &judged_key(&ask).to_string());
-    let reviewed = review_and_write(cwd, ledger, door, client, ask, mode, acting);
+    let reviewed = review_and_write(cwd, ledger, door, gate, ask, mode, acting);
     if acting {
         return reviewed.await;
     }
@@ -299,12 +302,13 @@ async fn review_and_write(
     cwd: PathBuf,
     ledger: PathBuf,
     door: JevDoor,
-    client: Option<SystemOneClient>,
+    gate: jev_gate::GateClient,
     ask: PatchAsk,
     mode: JevMode,
     acting: bool,
 ) -> PatchReview {
-    let (row, answers) = judge(&door, client.as_ref(), &ask).await;
+    let (mut row, answers) = judge(&door, gate.as_option(), &ask).await;
+    gate.override_refusal(&mut row.outcome);
     let still_acts = acting && door.permits_application_for(&cwd, &PATCH_REVIEW);
     let mode = if acting && !still_acts { JevMode::Shadow } else { mode };
     let (row, verdict, note) = settle(mode, still_acts, row, answers.as_ref());

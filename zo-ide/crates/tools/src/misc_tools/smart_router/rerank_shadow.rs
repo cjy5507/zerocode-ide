@@ -618,11 +618,12 @@ async fn run(shot: Shot, answer: Option<RowSender>) {
         telemetry::attest_failed(telemetry::HarnessFeature::RerankShadow, FAIL_SETTINGS_UNAVAILABLE);
         return;
     };
-    let client = config.ok().map(SystemOneConfig::into_client);
+    let gate = jev_gate::GateClient::from_config(config);
     // A caller holding the other end of the rendezvous is a turn waiting for
     // this order, and a wall it is waited inside is the one thing a second
     // request can buy.
-    let row = judge(&door, client.as_ref(), &query, &hits, deadline, answer.is_some()).await;
+    let mut row = judge(&door, gate.as_option(), &query, &hits, deadline, answer.is_some()).await;
+    gate.override_refusal(&mut row.outcome);
     if answer.is_none() && answered_inside_the_wall(&row) {
         note_missed_wall(&cwd, false);
     }

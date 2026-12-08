@@ -1093,6 +1093,8 @@ function jevConnectionItems(state, check, registered) {
   }
   if (provider.protocol === "system_one") {
     items.push(item("ok", t("jev.connection.systemOne", "묻는 방식 — System One: 판단 전용 모델이 보정된 확률을 줍니다")));
+  } else if (provider.protocol === "gemini_decisions") {
+    items.push(item("ok", t("jev.connection.geminiDecisions", "묻는 방식 — Gemini Decisions: 판단 전용 모델이 보정된 확률을 줍니다")));
   } else if (provider.protocol === "openai_logprobs") {
     if (failure === "provider_no_token_probabilities") {
       const way = item("no", t("jev.connection.noLogprobs", "묻는 방식 — 이 서버는 답 토큰의 확률을 주지 않아 판단을 받지 못합니다. 「고급」에서 판단 응답 형식을 OpenAI JSON으로 바꾸면 기록만으로 이어집니다."));
@@ -1225,15 +1227,18 @@ function paintJevConnection(view, registered, heldOf) {
   if (!check && !jevConnection?.pending && jevViewsShowing()) void jevCheckConnection();
 }
 
-/* Open settings where the selected connection's judgment format is chosen. */
+/* Open settings where the selected connection's judgment protocol is edited. */
 function jevOpenJudgmentFormat() {
-  for (const id of ["model-advanced", "model-advanced-format-fold"]) {
-    const fold = el(id);
-    if (fold) fold.open = true;
-  }
-  setSettingsOpen(true, "model-advanced-formats");
   const reference = typesafeState?.providerConnection;
-  if (reference) requestAnimationFrame(() => el(`judgment-format-${reference.id}`)?.focus());
+  const connection = reference && modelConnectionsController.state?.connections?.find((row) => row.id === reference.id);
+  setSettingsOpen(true, "judgment-models");
+  if (connection) {
+    modelConnectionsController.edit(connection);
+    requestAnimationFrame(() => el("router-judgment-protocol")?.focus());
+  } else {
+    const advanced = el("model-advanced");
+    if (advanced) advanced.open = true;
+  }
 }
 
 /* ---- no features, and the foot of the table ---- */
@@ -2406,6 +2411,7 @@ function jevHeadModel(numbers) {
  * reached, the model, and how it judges — never the provider's identity,
  * a hash nobody can read a connection or a model off. */
 const JUDGMENT_WAYS = Object.freeze({
+  gemini_decisions: { key: "jev.way.geminiDecisions", word: "Gemini Decisions · 판단 전용" },
   system_one: { key: "jev.way.systemOne", word: "System One" },
   openai_json: { key: "jev.way.general", word: "OpenAI 호환 · 확률을 글로 적음" },
   openai_logprobs: { key: "jev.way.logprobs", word: "OpenAI 호환 · 답 토큰 확률" },

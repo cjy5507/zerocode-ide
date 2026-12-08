@@ -377,21 +377,35 @@ pub fn recorded_projects(
     found
 }
 
-/// When the newest ledger in `ledgers` was written, ms since the epoch.
+/// When the newest ledger in `ledgers` (or any provider subdirectory under
+/// `ledgers/providers/*/`) was written, ms since the epoch.
 fn newest_record_ms(ledgers: &Path) -> Option<i64> {
-    std::fs::read_dir(ledgers)
-        .ok()?
-        .flatten()
-        .filter(|entry| {
-            entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == LEDGER_EXTENSION)
-        })
-        .filter_map(|entry| entry.metadata().ok()?.modified().ok())
-        .filter_map(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
-        .max()
+    let newest_in_dir = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == LEDGER_EXTENSION)
+            })
+            .filter_map(|entry| entry.metadata().ok()?.modified().ok())
+            .filter_map(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
+            .max()
+    };
+    let mut newest = newest_in_dir(ledgers);
+    if let Ok(providers) = std::fs::read_dir(ledgers.join("providers")) {
+        for entry in providers.flatten() {
+            if entry.path().is_dir()
+                && let Some(at) = newest_in_dir(&entry.path())
+            {
+                newest = Some(newest.map_or(at, |prev| prev.max(at)));
+            }
+        }
+    }
+    newest
 }
 
 /// The workspace a project's sessions recorded — the newest `.cwd` sidecar
@@ -1699,5 +1713,32 @@ mod tests {
                 summed: false
             })
         );
+    }
+
+    #[test]
+    fn recorded_projects_discovers_provider_scoped_ledgers() {
+        let home = tempfile::tempdir().expect("zo home");
+        let ws_dir = tempfile::tempdir().expect("workspaces");
+        let project_ws = ws_dir.path().join("gemini-app");
+        std::fs::create_dir_all(&project_ws).expect("workspace dir");
+        let at = home.path().join(ZO_PROJECTS_DIR).join("gemini-app-1");
+        let now = std::time::SystemTime::now();
+        write_at(
+            &at.join(ZO_PROJECT_STATE_DIR)
+                .join(JEV_LEDGER_DIR)
+                .join("providers")
+                .join("judgment-12345678")
+                .join("routing-call.jsonl"),
+            "{}\n",
+            now,
+        );
+        write_at(
+            &at.join(ZO_SESSIONS_DIR).join("s.cwd"),
+            &json!({ "cwd": project_ws }).to_string(),
+            now,
+        );
+        let found = recorded_projects(home.path(), crate::now_epoch_ms(), &[], &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "gemini-app");
     }
 }

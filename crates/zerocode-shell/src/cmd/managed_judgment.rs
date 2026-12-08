@@ -99,12 +99,6 @@ pub(crate) fn settings_changed() {
     }
 }
 
-/// Whether the files `binding` names are on this computer. A store that cannot
-/// be opened runs no model, so it holds none.
-pub(crate) fn holds_model(app: &AppHandle, binding: &Binding) -> bool {
-    service(app).is_ok_and(|manager| manager.holds(binding))
-}
-
 #[tauri::command(async)]
 pub(crate) fn managed_judgment_status(app: AppHandle) -> Result<Snapshot, String> {
     Ok(service(&app)?.snapshot())

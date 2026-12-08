@@ -714,7 +714,6 @@ fn a_shared_connection_preflight_uses_its_own_key_headers_and_exact_route() {
     )
     .expect("check");
     assert!(result.preflight.answered, "{:?}", result.preflight);
-    assert!(result.legacy_key_present);
     let request = endpoint.asked()[0].to_ascii_lowercase();
     assert!(
         request.contains("/custom/systemone "),
@@ -728,15 +727,9 @@ fn a_shared_connection_preflight_uses_its_own_key_headers_and_exact_route() {
     assert_eq!(std::fs::read(&path).expect("unchanged"), before);
 }
 
-/// t-75762 ⑥, as the machine showed it: a connection whose key variable has
-/// no window prefix is read from the window's own environment, which a
-/// window started from the Dock never has — so its judgment check ended
-/// `no_key` while the old judgment setting still kept a key for the same
-/// address. The catalog says so before any request, and one press moves that
-/// key into the connection, after which the check finds it.
 #[test]
-fn a_connection_takes_the_old_judgment_key_for_its_address_with_one_press() {
-    use judgment_provider::connections::{self, Reference};
+fn a_connection_reads_only_its_own_router_key_not_a_foreign_env() {
+    use judgment_provider::connections::Reference;
     let home = tempfile::tempdir().expect("home");
     let path = home.path().join("settings.json");
     let (selected, _) = selected_with_managed_model(&path);
@@ -760,22 +753,9 @@ fn a_connection_takes_the_old_judgment_key_for_its_address_with_one_press() {
         model: "fixture-model".to_string(),
         protocol: Protocol::SystemOne,
     };
-    let mut legacy = connections::candidate(&root, &reference).expect("candidate");
-    legacy.connection = None;
     let keys = HeldKeys::default();
-    keys.write(&provider_keychain_service(&legacy), "[합성-이전-판단-키]")
-        .expect("old key");
-
     let before = crate::model_connection_store::catalog(&path, &keys).expect("catalog");
-    let row = &before.connections[0];
-    assert!(
-        !row.key_available,
-        "an unreadable variable was called a key"
-    );
-    assert!(
-        row.legacy_key,
-        "the old key for this address was not offered"
-    );
+    assert!(!before.connections[0].key_available);
     let refused = crate::model_connection_store::check(
         &path,
         &reference,
@@ -785,41 +765,7 @@ fn a_connection_takes_the_old_judgment_key_for_its_address_with_one_press() {
     )
     .expect("check");
     assert_eq!(refused.preflight.failure.as_deref(), Some("no_key"));
-    assert!(
-        endpoint.asked().is_empty(),
-        "a keyless check reached the server"
-    );
-
-    crate::model_connection_store::adopt_legacy_judgment_key(&path, "fixture-foreign", 1, &keys)
-        .expect("one press moves the key");
-    let after = crate::model_connection_store::catalog(&path, &keys).expect("catalog");
-    let row = &after.connections[0];
-    assert!(row.key_available);
-    assert!(!row.legacy_key, "the moved key is still offered");
-    assert!(
-        crate::api_routers::is_router_env(&row.provider.auth_env),
-        "the row still names a variable the window cannot read"
-    );
-    assert!(
-        !std::fs::read_to_string(&path)
-            .expect("settings")
-            .contains("[합성-이전-판단-키]"),
-        "the key was written into the settings file"
-    );
-    let reference = Reference {
-        generation: row.generation,
-        ..reference
-    };
-    let answered = crate::model_connection_store::check(
-        &path,
-        &reference,
-        &selected.identity(),
-        &keys,
-        &settings_wire(&path),
-    )
-    .expect("check");
-    assert!(answered.preflight.answered, "{:?}", answered.preflight);
-    assert!(endpoint.asked()[0].contains("[합성-이전-판단-키]"));
+    assert!(endpoint.asked().is_empty());
 }
 
 /// t-75762 시험 3: a connection model applied for judgment is the model

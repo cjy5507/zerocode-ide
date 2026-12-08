@@ -341,6 +341,9 @@ pub struct Asked {
     /// ([`crate::jev::summary::CACHED`] — out of the latency population).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cached: bool,
+    /// The judgment provider route fingerprint that answered this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_route: Option<String>,
 }
 
 /// What a command row says of when a window pane's command was asked: right

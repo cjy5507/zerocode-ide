@@ -3,7 +3,7 @@ use crate::api_routers::{self, Keychain, RouterRefusal};
 use crate::jev_scope;
 use crate::typesafe_settings::{
     self, CustomDecisions, DayBudget, DecisionDraft, DecisionRefusal, DraftCheck, SummonRowRefusal,
-    TypeSafeCheck, TypeSafeSettings,
+    TypeSafeSettings,
 };
 use tauri::State;
 
@@ -36,30 +36,14 @@ pub(crate) fn typesafe_settings() -> Result<TypeSafeSettings, RouterRefusal> {
 pub(crate) fn save_typesafe_key(
     key: String,
     provider_identity: Option<String>,
-    provider: Option<judgment_provider::Provider>,
 ) -> Result<TypeSafeSettings, RouterRefusal> {
-    if let Some(provider) = provider {
-        let provider = provider
-            .endpoint_validated()
-            .map_err(|reason| RouterRefusal::from(reason.to_string()))?;
-        if !provider.requires_auth {
-            return Err("provider_auth_not_required".to_string().into());
-        }
-        typesafe_settings::save_candidate_key(
-            &settings_path()?,
-            &provider,
-            provider_identity.as_deref(),
-            &key,
-            &Keychain::of_this_machine(),
-        )?;
-    } else {
-        typesafe_settings::save_selected_key(
-            &settings_path()?,
-            provider_identity.as_deref(),
-            &key,
-            &Keychain::of_this_machine(),
-        )?;
-    }
+    typesafe_settings::save_selected_key(
+        &settings_path()?,
+        provider_identity.as_deref(),
+        &key,
+        &Keychain::of_this_machine(),
+    )?;
+    super::managed_judgment::settings_changed();
     settings_now()
 }
 
@@ -73,6 +57,7 @@ pub(crate) fn remove_typesafe_key(
         provider_identity.as_deref(),
         &Keychain::of_this_machine(),
     )?;
+    super::managed_judgment::settings_changed();
     settings_now()
 }
 
@@ -258,15 +243,6 @@ pub(crate) fn refresh_summon_lineup() -> Result<TypeSafeSettings, RouterRefusal>
     settings_now()
 }
 
-/// Pin the model every Jev request names, or unpin it with an empty word
-/// (`smart.jevModel`, t-6187). Its own door, like the classifier's: no seat's
-/// switch, and a model id rather than a mode.
-#[tauri::command(async)]
-pub(crate) fn set_jev_model(model: String) -> Result<TypeSafeSettings, RouterRefusal> {
-    typesafe_settings::set_model(&settings_path()?, &model)?;
-    settings_now()
-}
-
 /// zo's config home, where a person's own decisions are kept beside zo's
 /// settings file — the home zo reads them from.
 fn decisions_home() -> Result<std::path::PathBuf, RouterRefusal> {
@@ -437,102 +413,6 @@ pub(crate) async fn preflight_judgment_provider(
                 &wire,
             ),
         }
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-pub(crate) async fn judgment_models(
-    provider: judgment_provider::Provider,
-    key: Option<String>,
-) -> Result<Vec<judgment_provider::Model>, String> {
-    use crate::api_routers::RouterKeys;
-
-    let provider = provider
-        .endpoint_validated()
-        .map_err(|reason| reason.to_string())?;
-    let builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none());
-    let builder = if provider.kind == judgment_provider::ProviderKind::Local {
-        builder.no_proxy()
-    } else {
-        builder
-    };
-    let client = builder.build().map_err(|_| "transport".to_string())?;
-    let mut request = client.get(provider.api_url("models"));
-    if provider.requires_auth {
-        let key = match key.filter(|key| !key.trim().is_empty()) {
-            Some(key) => Some(key),
-            None => Keychain::of_this_machine()
-                .read(&typesafe_settings::provider_keychain_service(&provider))
-                .map_err(|reason| reason.message)?,
-        }
-        .filter(|key| !key.trim().is_empty())
-        .ok_or_else(|| "no_key".to_string())?;
-        request = request.bearer_auth(key.trim());
-    }
-    let mut response = request.send().await.map_err(|_| "transport".to_string())?;
-    if !response.status().is_success() {
-        return Err(crate::systemone::token_for(response.status().as_u16()));
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "transport".to_string())?
-    {
-        if chunk.len() > judgment_provider::MAX_RESPONSE_BYTES.saturating_sub(bytes.len()) {
-            return Err(judgment_provider::Refusal::TooLarge.token().to_string());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    judgment_provider::read_models(&bytes).map_err(|reason| reason.to_string())
-}
-
-/// Ask the installed zo whether System One answers with the key it would use:
-/// `zo decision-shadow check --json`, the shadow's own question about a task
-/// nobody wrote. A check nothing answered is still an answer (its failure
-/// token); only a zo that printed no answer at all is an error.
-#[tauri::command]
-pub(crate) async fn check_typesafe_key(
-    provider_identity: Option<String>,
-) -> Result<TypeSafeCheck, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let path = settings_path().map_err(|error| error.message)?;
-        let provider =
-            typesafe_settings::selected_provider(&path).map_err(|error| error.message)?;
-        typesafe_settings::require_provider(&provider, provider_identity.as_deref())?;
-        let home = dirs::home_dir().ok_or_else(|| "no home directory".to_string())?;
-        let bin = crate::zo_companion::zo_path_under(&home);
-        if !bin.exists() {
-            return Err(format!("zo not installed at {}", bin.display()));
-        }
-        let output = crate::proc::quiet_command(&bin)
-            .args(typesafe_settings::key_check_args(&provider))
-            .output()
-            .map_err(|error| error.to_string())?;
-        let check = typesafe_settings::read_check(&output.stdout).ok_or_else(|| {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if provider.kind != judgment_provider::ProviderKind::Jev
-                && stderr.contains("unknown argument")
-                && stderr.contains(typesafe_settings::ZO_CHECK_PROVIDER_FLAG)
-            {
-                return "provider_client_outdated".to_string();
-            }
-            format!(
-                "zo {} exited {}: {}",
-                typesafe_settings::ZO_KEY_CHECK_ARGS.join(" "),
-                output.status,
-                stderr.trim()
-            )
-        })?;
-        let current = typesafe_settings::selected_provider(&path).map_err(|error| error.message)?;
-        if current != provider {
-            return Err("settings_changed".to_string());
-        }
-        typesafe_settings::checked_provider(&provider, check)
     })
     .await
     .map_err(|error| error.to_string())?

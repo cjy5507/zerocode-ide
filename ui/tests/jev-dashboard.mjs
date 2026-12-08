@@ -816,17 +816,16 @@ export async function testJevDashboardEvidence(browser, origin, ok) {
         return {
           faults: [...window.__JEV_TEXT_FAULTS__(card), ...window.__JEV_TEXT_FAULTS__(document.getElementById("model-receive"))],
           sourceControls: ["judgment-source-hub", "judgment-source-gguf", "judgment-source-local", "judgment-source-repository"].filter(visible),
-          hiddenConnectionFields: ["judgment-provider-kind", "judgment-endpoint", "typesafe-key-input"].filter((id) => !visible(id)),
+          hiddenConnectionFields: ["typesafe-key-input", "typesafe-save-btn"].filter((id) => !visible(id)),
           primaryActions: document.querySelectorAll(".judgment-model-source .btn--primary").length,
           switches: card.querySelectorAll("[data-jev-switch]").length,
-          provider: document.getElementById("judgment-provider-kind").value,
         };
       });
       const path = join(EVIDENCE_DIR, `jev-settings-card-${theme}.png`);
       await page.locator("#typesafe-card").screenshot({ path });
       ok(`the ${theme} model page offers Hugging Face, a GGUF file and a model folder without requiring server settings or cutting text`,
         basic.faults.length === 0 && basic.sourceControls.length === 4
-          && basic.hiddenConnectionFields.length === 3 && basic.primaryActions === 1 && basic.switches === 1,
+          && basic.hiddenConnectionFields.length === 2 && basic.primaryActions === 1 && basic.switches === 1,
         JSON.stringify({ ...basic, faults: basic.faults.slice(0, 6), path, counted }));
       await page.locator("#judgment-connection-settings > summary").click();
       await settlePaint(page);
@@ -839,15 +838,14 @@ export async function testJevDashboardEvidence(browser, origin, ok) {
             .map((select) => select.id),
           switches: card.querySelectorAll("[data-jev-switch]").length,
           keyVisible: document.getElementById("typesafe-key-input").getClientRects().length > 0,
-          provider: document.getElementById("judgment-provider-kind").value,
+          saveVisible: document.getElementById("typesafe-save-btn").getClientRects().length > 0,
         };
       });
       const connectionPath = join(EVIDENCE_DIR, `jev-settings-connection-${theme}.png`);
       await page.locator("#typesafe-card").screenshot({ path: connectionPath });
-      ok(`the ${theme} connection card reveals its provider and key without changing the provider or cutting text`,
-        connection.faults.length === 0 && connection.visibleSelectIds.length === 1
-          && connection.visibleSelectIds[0] === "judgment-provider-kind" && connection.switches === 1
-          && connection.keyVisible && connection.provider === basic.provider,
+      ok(`the ${theme} connection card reveals its Jev key controls without cutting text`,
+        connection.faults.length === 0 && connection.visibleSelectIds.length === 0
+          && connection.switches === 1 && connection.keyVisible && connection.saveVisible,
         JSON.stringify({ ...connection, faults: connection.faults.slice(0, 6), path: connectionPath, counted }));
       await page.locator("#judgment-connection-settings > summary").click();
       await page.evaluate(() => {
@@ -1363,13 +1361,13 @@ export async function testJevDashboard(browser, origin, ok) {
       paintTypeSafe({ ...saved, provider: null, providerIdentity: null });
       const result = {
         disabled: el("typesafe-key-input").disabled,
-        reason: el("judgment-provider-draft").textContent,
+        saveDisabled: el("typesafe-save-btn").disabled,
       };
       paintTypeSafe(saved);
       return result;
     });
-    ok("an old response without provider details explains why connection editing is unavailable",
-      legacyProvider.disabled && legacyProvider.reason.includes("현재 적용된 모델을 읽지 못했습니다"), JSON.stringify(legacyProvider));
+    ok("an old response without provider details disables key controls safely",
+      legacyProvider.disabled && legacyProvider.saveDisabled, JSON.stringify(legacyProvider));
     ok("the model is named once, over the table, and a row names a version only when it is another",
       // t-76598: the caption names the place, the model and the way.
       opened.caption === "판단 모델: Jev 서비스 · jev-1.13.0 · System One" && Object.values(st).every((one) => !one.facts.some((fact) => fact.startsWith("모델 "))),
@@ -1915,11 +1913,6 @@ export async function testJevDashboard(browser, origin, ok) {
         });
         const card = await contrastTable(page, AxeBuilder, "#typesafe-card");
         const scrollAfter = await frame.evaluate((node) => [node.scrollTop, node.scrollLeft]);
-        const hiddenEndpoint = card.find((row) => row.target === "#judgment-endpoint");
-        ok(`${theme}: the endpoint hidden for the built-in provider is unmeasured, not passed`,
-          hiddenEndpoint?.verdict === "hidden" && hiddenEndpoint.ratio === null
-            && hiddenEndpoint.why === "display:none at #judgment-endpoint-field",
-          JSON.stringify(hiddenEndpoint));
         const key = card.find((row) => row.target === "#typesafe-key-input");
         ok(`${theme}: the offscreen key placeholder is measured and the card's scroll is restored`,
           clipped && key?.ratio >= CONTRAST_FLOOR && key.fg !== null && key.bg !== null
@@ -4121,12 +4114,12 @@ export async function testJevBuiltinDecisions(browser, origin, ok) {
     ok("built-in editing offers a model-free input preview", await inputPreview.count() === 1);
     if (await inputPreview.count()) {
       const calls = await page.evaluate(() => window.__JEV__.builtin.calls.length);
-      const modelCalls = await page.evaluate(() => ["check_model_connection", "select_model_connection", "preflight_judgment_provider", "check_typesafe_key"].map(command => window.__COUNTS__[command] ?? 0));
+      const modelCalls = await page.evaluate(() => ["check_model_connection", "select_model_connection", "preflight_judgment_provider"].map(command => window.__COUNTS__[command] ?? 0));
       await inputPreview.locator("summary").click();
       await page.waitForFunction(() => document.querySelector('#jev-builtin-form [data-jev-input-preview]')?.textContent.includes("명시적인 근거가 있는 내용을 우선한다."));
       ok("Score preview uses the draft question and ordered criteria", (await inputPreview.textContent()).includes("현재 요청을 직접 뒷받침하는 내용인가?") && (await inputPreview.textContent()).includes("명시적인 근거가 있는 내용을 우선한다."));
       ok("preview neither saves nor calls a model", await page.evaluate(() => window.__JEV__.builtin.calls.length) === calls);
-      ok("input preview sends no model IPC", JSON.stringify(await page.evaluate(() => ["check_model_connection", "select_model_connection", "preflight_judgment_provider", "check_typesafe_key"].map(command => window.__COUNTS__[command] ?? 0))) === JSON.stringify(modelCalls));
+      ok("input preview sends no model IPC", JSON.stringify(await page.evaluate(() => ["check_model_connection", "select_model_connection", "preflight_judgment_provider"].map(command => window.__COUNTS__[command] ?? 0))) === JSON.stringify(modelCalls));
       await previewPicture("score");
     }
     await save();

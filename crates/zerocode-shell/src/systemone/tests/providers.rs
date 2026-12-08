@@ -588,8 +588,56 @@ fn a_deleted_screen_seat_leaves_the_walk_on_its_rule() {
             "{}",
             seat.id
         );
-        assert!(!applies_once_risen(&wire, &seat), "{}", seat.id);
-        assert_eq!(act_line(&wire, &seat), None, "{}", seat.id);
-        assert!(!ledger.exists(), "{}", seat.id);
+        assert!(!applies_once_risen(&wire, &seat));
+        assert_eq!(act_line(&wire, &seat), None);
+        assert!(!ledger.exists());
     }
+}
+
+#[test]
+fn gemini_decisions_sends_x_goog_api_key_and_decodes_usage_metadata() {
+    let home = tempfile::tempdir().expect("home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let path = home.path().join("settings.json");
+    let response = json!({
+        "model": "gemini-decision-1",
+        "answers": {
+            "destination": {"type": "choice", "choice": "help", "confidence": 0.92, "probabilities": {"home": 0.08, "help": 0.92}},
+            "urgency": {"type": "score", "score": 0.15, "confidence": 0.85, "probabilities": {"0": 0.85, "1": 0.15}},
+            "ready": {"type": "noul", "noul": 0.96}
+        },
+        "usageMetadata": {"promptTokenCount": 42, "candidatesTokenCount": 0}
+    })
+    .to_string();
+    let endpoint = Endpoint::serving("HTTP/1.1 200 OK", response, 0);
+    let provider = Provider {
+        kind: ProviderKind::Remote,
+        protocol: Protocol::GeminiDecisions,
+        base_url: format!("{}/v1beta", endpoint.base()),
+        model: "gemini-decision-1".to_string(),
+        requires_auth: true,
+        connection: None,
+    };
+    std::fs::write(&path, settings(&provider, workspace.path()).to_string()).expect("settings");
+    let wire = Wire::at("http://127.0.0.1:1", "gemini-test-key", Some(path));
+    let asked = wire.ask(
+        &zerocode_core::jev::BROWSER,
+        Some(workspace.path()),
+        request_body(&json!("Open help; routine and ready."), &questions()),
+        Duration::from_secs(5),
+    );
+    assert!(asked.answer.is_ok(), "{:?}", asked.answer);
+    assert_eq!(asked.spent.input_tokens, Some(42));
+    let seen = endpoint.asked();
+    assert_eq!(seen.len(), 1);
+    let (head, body) = seen[0].split_once("\r\n\r\n").expect("http request");
+    let lower_head = head.to_ascii_lowercase();
+    assert!(lower_head.starts_with("post /v1beta/decisions "), "{head}");
+    assert!(lower_head.contains("x-goog-api-key: gemini-test-key"), "{head}");
+    assert!(!lower_head.contains("authorization:"), "{head}");
+    let payload: Value = serde_json::from_str(body).expect("gemini body");
+    assert_eq!(payload["model"], "gemini-decision-1");
+    assert_eq!(payload["input"], "Open help; routine and ready.");
+    assert!(payload["state"].is_null());
+    assert_eq!(payload["questions"]["urgency"]["criteria"], json!(["Routine", "Urgent"]));
 }

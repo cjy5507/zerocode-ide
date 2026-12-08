@@ -25,24 +25,11 @@ use zerocode_core::jev::door::{self, JevSettings, NotAnObject};
 use zerocode_core::jev::{
     AGENT_TOOL_ASK_OPTIONS, CLASSIFIER_SETTING, ClassifierMode, DEFAULT_MODEL, JEV_USES, JevMode,
     JevUse, MODEL_SETTING, ROUTING, SMART_SETTINGS_KEY, choice, count, model_in, noul, pin_in,
-    pinned_model, promote, score,
+    promote, score,
 };
 use zerocode_harness::{SERVICE_KEYCHAIN_SERVICE_PREFIX, TYPESAFE_API_KEY_ENV};
 
 use crate::api_routers::{RouterKeys, RouterRefusal};
-
-/// The zo command line that checks the saved key (`zo decision-shadow check`).
-pub const ZO_KEY_CHECK_ARGS: [&str; 3] = ["decision-shadow", "check", "--json"];
-pub const ZO_CHECK_PROVIDER_FLAG: &str = "--judgment-provider";
-
-#[must_use]
-pub fn key_check_args(provider: &judgment_provider::Provider) -> Vec<String> {
-    let mut args = ZO_KEY_CHECK_ARGS.map(str::to_string).to_vec();
-    if provider.kind != judgment_provider::ProviderKind::Jev {
-        args.extend([ZO_CHECK_PROVIDER_FLAG.to_string(), provider.identity()]);
-    }
-    args
-}
 
 /// The zo command line that counts every seat's ledger (`zo jev summary`).
 ///
@@ -724,34 +711,6 @@ pub fn save_selected_key(
     .map_err(RouterRefusal::from)?
 }
 
-pub(crate) fn save_candidate_key(
-    path: &Path,
-    provider: &judgment_provider::Provider,
-    expected: Option<&str>,
-    key: &str,
-    keys: &dyn RouterKeys,
-) -> Result<(), RouterRefusal> {
-    with_provider_locked(path, || {
-        Ok(selected_provider(path).and_then(|current| {
-            if current.connection.is_some()
-                && serde_json::to_value(&current).ok() == serde_json::to_value(provider).ok()
-            {
-                return Err("connection_in_use".to_string().into());
-            }
-            if let Some(expected) = expected {
-                require_provider(&current, Some(expected))?;
-            }
-            save_key_at(
-                &provider_keychain_service(provider),
-                key,
-                "API 키가 비어 있습니다",
-                keys,
-            )
-        }))
-    })
-    .map_err(RouterRefusal::from)?
-}
-
 pub fn remove_selected_key(
     path: &Path,
     expected: Option<&str>,
@@ -1222,39 +1181,6 @@ pub fn set_summon_profile(
 
 /// Pin the model every Jev request names (`smart.jevModel`, t-6187), or
 /// unpin it with an empty word, leaving every other key as it stood — and
-/// answer the row as the card paints it.
-///
-/// Its own door, like the classifier's: it is no feature's switch, and its word
-/// is a model id rather than a mode. Unpinned is no key at all, not the alias
-/// written down, so an unpinned file follows the alias wherever the vendor
-/// moves it. A word the door would not read as a pin — two words, a control
-/// character — is refused rather than written.
-///
-/// # Errors
-/// A pin that is not one word, a `smart` value that is not an object, or an
-/// unreadable or unwritable file.
-pub fn set_model(path: &Path, word: &str) -> Result<ModelRow, String> {
-    let pin = if word.trim().is_empty() {
-        None
-    } else {
-        Some(pinned_model(word).ok_or_else(|| format!("알 수 없는 모델 이름입니다: {word}"))?)
-    };
-    update_smart(path, |smart| {
-        match pin {
-            Some(pin) => {
-                smart.insert(MODEL_SETTING.to_string(), Value::String(pin.to_string()));
-            }
-            None => {
-                smart.remove(MODEL_SETTING);
-            }
-        }
-        Ok(())
-    })?;
-    Ok(ModelRow::of(&crate::api_routers::read_zo_settings_root(
-        path,
-    )?))
-}
-
 /// Change the existing local label-draft preference without changing consent or feature modes.
 pub fn set_label_drafts(path: &Path, on: bool) -> Result<(), String> {
     update_smart(path, |smart| {
@@ -1274,6 +1200,7 @@ pub fn set_label_drafts(path: &Path, on: bool) -> Result<(), String> {
 /// What `zo decision-shadow check --json` said: the model that answered and
 /// how long it took, or the failure token of why none did (`no_key`,
 /// `unauthorized`, `timeout`, …).
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TypeSafeCheck {
@@ -1285,6 +1212,7 @@ pub struct TypeSafeCheck {
     pub elapsed_ms: u64,
 }
 
+#[cfg(test)]
 pub fn checked_provider(
     provider: &judgment_provider::Provider,
     check: TypeSafeCheck,
@@ -1304,6 +1232,7 @@ pub fn checked_provider(
 /// The check's answer from zo's stdout — the one JSON object it prints, whether
 /// or not anything answered (zo exits 1 when nothing did). `None` when stdout
 /// holds no such object: a zo too old to know the verb, or one that crashed.
+#[cfg(test)]
 #[must_use]
 pub fn read_check(stdout: &[u8]) -> Option<TypeSafeCheck> {
     String::from_utf8_lossy(stdout)
@@ -2149,6 +2078,21 @@ pub fn set_custom_decision_mode_at(
 }
 
 #[cfg(test)]
+pub const ZO_KEY_CHECK_ARGS: [&str; 3] = ["decision-shadow", "check", "--json"];
+#[cfg(test)]
+pub const ZO_CHECK_PROVIDER_FLAG: &str = "--judgment-provider";
+
+#[cfg(test)]
+#[must_use]
+pub fn key_check_args(provider: &judgment_provider::Provider) -> Vec<String> {
+    let mut args = ZO_KEY_CHECK_ARGS.map(str::to_string).to_vec();
+    if provider.kind != judgment_provider::ProviderKind::Jev {
+        args.extend([ZO_CHECK_PROVIDER_FLAG.to_string(), provider.identity()]);
+    }
+    args
+}
+
+#[cfg(test)]
 mod provider_tests;
 
 #[cfg(test)]
@@ -2555,6 +2499,31 @@ mod tests {
         assert!(fresh.jev.on && fresh.jev.everywhere);
     }
 
+    fn set_model(path: &Path, word: &str) -> Result<ModelRow, String> {
+        let pin = if word.trim().is_empty() {
+            None
+        } else {
+            Some(
+                zerocode_core::jev::pinned_model(word)
+                    .ok_or_else(|| format!("알 수 없는 모델 이름입니다: {word}"))?,
+            )
+        };
+        update_smart(path, |smart| {
+            match pin {
+                Some(pin) => {
+                    smart.insert(MODEL_SETTING.to_string(), Value::String(pin.to_string()));
+                }
+                None => {
+                    smart.remove(MODEL_SETTING);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(ModelRow::of(&crate::api_routers::read_zo_settings_root(
+            path,
+        )?))
+    }
+
     /// The model pin (`smart.jevModel`, t-6187) is written where both
     /// programs' door reads it and nothing else of the file moves; the card
     /// reads it back as the door does. An empty pin unpins — the key leaves
@@ -2814,15 +2783,13 @@ mod tests {
         assert_eq!(
             select_ids,
             [
-                "judgment-provider-kind",
-                "judgment-protocol",
-                "judgment-listed-model",
                 "router-preset-select",
+                "router-judgment-protocol",
                 "connection-auth",
             ],
             "model selection and the connection editor add no per-feature mode controls"
         );
-        assert!(card.contains("id=\"judgment-provider-kind\""));
+        assert!(page.contains("id=\"router-judgment-protocol\""));
         // The worker rows and the classifier stand on the orchestration pane
         // (t-75762 v2, decision 4), each on a card of its own since the
         // person passed the before/after draft (2026-10-27): nothing folds
@@ -2864,7 +2831,7 @@ mod tests {
         // (`jev_summary`) are asked from the file both surfaces share.
         let pane = concat!(
             include_str!("../../../ui/shell-settings.js"),
-            include_str!("../../../ui/shell-judgment.js"),
+            include_str!("../../../ui/shell-connections.js"),
             include_str!("../../../ui/shell-jev.js")
         );
         assert!(
@@ -2880,9 +2847,7 @@ mod tests {
             "update_builtin_decision",
             "set_route_classifier",
             "set_judgment_provider",
-            "judgment_models",
             "preflight_judgment_provider",
-            "check_typesafe_key",
             "jev_summary",
             "jev_day",
         ] {
@@ -3671,7 +3636,6 @@ mod tests {
             harness.contains(&format!("const JEV_MODEL_ALIAS = \"{DEFAULT_MODEL}\"")),
             "the harness's alias is not the core's"
         );
-        assert!(harness.contains("case \"set_jev_model\""));
     }
 
     /// The harness's fake backend answers the classifier the way the window

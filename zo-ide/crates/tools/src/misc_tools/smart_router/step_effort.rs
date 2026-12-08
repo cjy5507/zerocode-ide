@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use api::{SystemOneConfig, SystemOneFailure, SYSTEMONE_MODEL};
+use api::{SystemOneFailure, SYSTEMONE_MODEL};
 use runtime::{
     RouteTaskComplexity, StepAskContext, StepEffortSeat, StepEvent, StepJudgment, STEP_RUBRIC_VERSION,
 };
@@ -258,8 +258,9 @@ impl StepEffortSeat for StepSeat {
         let ledger = self.ledger.clone();
         let slot = self.answer.clone();
         shared_agent_runtime().spawn(async move {
-            let client = SystemOneConfig::from_env().ok().map(SystemOneConfig::into_client);
-            let (row, answer) = judge_step(&door, client.as_ref(), &owned).await;
+            let gate = jev_gate::GateClient::open().await;
+            let (mut row, answer) = judge_step(&door, gate.as_option(), &owned).await;
+            gate.override_refusal(&mut row.outcome);
             if let Some(answer) = answer {
                 slot.leave(answer);
             }

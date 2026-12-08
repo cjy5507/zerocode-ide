@@ -803,14 +803,14 @@ pub(super) fn active_assessments(
     draft_labels(&cwd, tasks, &shots);
     let attempt = Some(attempt.trim()).filter(|attempt| !attempt.is_empty());
     let door = JevDoor::open(&cwd);
-    let client = SystemOneConfig::from_env().ok().map(SystemOneConfig::into_client);
+    let gate = jev_gate::GateClient::from_config(SystemOneConfig::from_env());
     // The act line the seat's labels drew, kept beside its ledger (t-9468):
     // an answer acts alone from it, where one was drawn.
     let line = zerocode_core::jev::threshold::line_beside(&ROUTING, &ledger);
     let judgments = api::sync_bridge::run_blocking(futures_util::future::join_all(
         shots
             .into_iter()
-            .map(|shot| judge(&door, client.as_ref(), shot, attempt, deadline, true, line)),
+            .map(|shot| judge(&door, gate.as_option(), shot, attempt, deadline, true, line)),
     ));
     let still_acts = door.permits_application_for(&cwd, &ROUTING);
     let mut by_task = HashMap::with_capacity(judgments.len());
@@ -821,6 +821,7 @@ pub(super) fn active_assessments(
     let rows: Vec<DecisionShadowRow> = judgments
         .into_iter()
         .map(|mut judgment| {
+            gate.override_refusal(&mut judgment.row.outcome);
             if !still_acts {
                 judgment.assessment = None;
                 if judgment.row.route_use == DecisionRouteUse::Applied {
@@ -909,14 +910,20 @@ async fn run_shadow_batch(batch: ShadowBatch) {
         }
         return;
     };
-    let client = config.ok().map(SystemOneConfig::into_client);
+    let gate = jev_gate::GateClient::from_config(config);
     let judgments: Vec<Judgment> = futures_util::future::join_all(
         shots
             .into_iter()
-            .map(|shot| judge(&door, client.as_ref(), shot, attempt.as_deref(), deadline, false, line)),
+            .map(|shot| judge(&door, gate.as_option(), shot, attempt.as_deref(), deadline, false, line)),
     )
     .await;
-    let rows: Vec<DecisionShadowRow> = judgments.into_iter().map(|judgment| judgment.row).collect();
+    let rows: Vec<DecisionShadowRow> = judgments
+        .into_iter()
+        .map(|mut judgment| {
+            gate.override_refusal(&mut judgment.row.outcome);
+            judgment.row
+        })
+        .collect();
     let _ = tokio::task::spawn_blocking(move || write_rows(&ledger, judged.as_ref(), &rows)).await;
 }
 

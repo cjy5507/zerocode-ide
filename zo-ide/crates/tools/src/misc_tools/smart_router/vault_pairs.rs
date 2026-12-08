@@ -219,11 +219,13 @@ pub async fn judge_vault_pairs(graph: &VaultGraph, vault: &Path, limit: usize, n
         return report;
     }
     let door = JevDoor::open(vault);
-    let client = SystemOneConfig::from_env().ok().map(SystemOneConfig::into_client);
-    if client.is_none() {
-        report.status = "no_key".into();
-        return report;
-    }
+    let client = match jev_gate::GateClient::from_config(SystemOneConfig::from_env()) {
+        jev_gate::GateClient::Ready(client) => Some(*client),
+        jev_gate::GateClient::Refused(err) => {
+            report.status = err.ledger_token();
+            return report;
+        }
+    };
     let asked = questions();
     let ledger = shadow_ledger_path(vault, VAULT_PAIRS.ledger);
     for pair in pairs.into_iter().filter(|pair| !held.contains(&(pair.left.clone(), pair.right.clone()))).take(limit) {

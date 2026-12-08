@@ -8027,6 +8027,7 @@ let testedRouterGeneration = null;
 let routerProbeInFlight = null;
 let routerSaving = false;
 let routerDraftGeneration = 0;
+let routerProtocolTouched = false;
 
 function routerDraftChanged() {
   routerDraftGeneration += 1;
@@ -8087,8 +8088,8 @@ function setEveryRouterModel(on) {
   routerDraftChanged();
 }
 
-/* One function for OpenAI-compatible GET /models fetch */
-async function fetchRouterModels({ base_url, auth, key, models_path, id_field, context_field, client_fingerprint, headers }) {
+/* One function for GET /models probe */
+async function fetchRouterModels({ base_url, auth, key, models_path, array_field, id_field, id_prefix_strip, context_field, client_fingerprint, headers }) {
   return await invoke("test_router_connection", {
     sourceId: modelConnectionsController.editing?.id ?? null,
     expectedGeneration: modelConnectionsController.editing?.generation ?? null,
@@ -8096,11 +8097,27 @@ async function fetchRouterModels({ base_url, auth, key, models_path, id_field, c
     auth,
     key: key || null,
     modelsPath: models_path || "/models",
+    arrayField: array_field || null,
     idField: id_field || "id",
+    idPrefixStrip: id_prefix_strip || null,
     contextField: context_field || "context_length",
     clientFingerprint: client_fingerprint || null,
     headers: headers || null,
   });
+}
+
+function applyManualRouterModels() {
+  const raw = el("router-manual-models")?.value ?? "";
+  const ids = [...new Set(raw.split(/\r?\n/).map(value => value.trim()).filter(Boolean))];
+  if (!ids.length) {
+    if (testedRouterGeneration === routerProbeGeneration) invalidateRouterProbe();
+    return;
+  }
+  if (ids.length > 2000 || ids.some(id => id.length > 256)) return;
+  testedModels = ids.map(id => ({ id }));
+  testedRouterGeneration = routerProbeGeneration;
+  paintRouterModels(testedModels);
+  routerDraftChanged();
 }
 
 function initApiRoutersEvents() {
@@ -8113,6 +8130,19 @@ function initApiRoutersEvents() {
       onRouterPresetChange(presetSelect.value);
     });
   }
+
+  el("router-judgment-protocol")?.addEventListener("change", (event) => {
+    routerProtocolTouched = true;
+    if (event.target.value === "gemini_decisions") {
+      const headerInput = el("router-auth-header");
+      const schemeInput = el("router-auth-scheme");
+      if (headerInput && schemeInput && headerInput.value.trim() === "Authorization" && schemeInput.value.trim() === "Bearer") {
+        headerInput.value = "x-goog-api-key";
+        schemeInput.value = "";
+      }
+    }
+    routerDraftChanged();
+  });
 
   const testBtn = el("router-test-btn");
   if (testBtn) {
@@ -8143,16 +8173,8 @@ function initApiRoutersEvents() {
   }
   el("router-name-input")?.addEventListener("input", routerDraftChanged);
   for (const id of ["router-auth-header", "router-auth-scheme"]) el(id)?.addEventListener("input", invalidateRouterProbe);
-  // Typed model IDs become the row's models as the field is left: the card keeps
-  // its one footer, and leaving the field for 저장 lands them before the save.
-  el("router-manual-models")?.addEventListener("change", () => {
-    const ids = [...new Set((el("router-manual-models")?.value ?? "").split(/\r?\n/).map(value => value.trim()).filter(Boolean))];
-    if (!ids.length || ids.length > 2000 || ids.some(id => id.length > 256)) return;
-    testedModels = ids.map(id => ({ id }));
-    testedRouterGeneration = routerProbeGeneration;
-    paintRouterModels(testedModels);
-    routerDraftChanged();
-  });
+  el("router-manual-models")?.addEventListener("input", applyManualRouterModels);
+  el("router-manual-models")?.addEventListener("change", applyManualRouterModels);
 }
 
 /* What the connection editor needs before anyone opens it: its events, the
@@ -8197,17 +8219,7 @@ function paintRouterKeyStore(kept) {
   }
 }
 
-/* ---- TypeSafe (Jev) ----
- *
- * The one switch a person turns Jev on and off with (2026-09-23,
- * docs/design/jev-settings-20260917.md §6.1), and the key Jev is asked with.
- * The key goes into the keychain item every zo reads and never comes back to
- * this page: the backend only says whether one is saved
- * (`typesafe_settings`). Whether a saved key works is zo's answer, not this
- * page's — `check_typesafe_key` execs `zo decision-shadow check`, the shadow's
- * own question through the same key road. One action at a time: a save, a
- * removal, a check and a switch each repaint from the answer they get. Where
- * each feature stands is the dashboard's (shell-jev.js). */
+/* ---- Judgment Provider ---- */
 let typesafeState = null;
 let typesafeBusy = false;
 let typesafeInitialized = false;
@@ -8223,11 +8235,163 @@ let typesafeRefreshFailed = false;
  * (`paintJevSwitches`, `setJevEnabled`): one state and one command for this
  * card and for the dashboard, which wears the same switch over its table. */
 
+/* Minimal shared judgment status/helper surface used by settings, connections,
+ * managed local models, and the Jev dashboard after removing shell-judgment.js. */
+const judgmentProviderController = {
+  initialized: false,
+  state: null,
+  usageSnapshot: null,
+
+  currentUsage() {
+    const usage = this.usageSnapshot;
+    if (!this.state?.providerIdentity || usage?.providerIdentity !== this.state.providerIdentity || usage.scope !== "machine" ||
+        !Number.isSafeInteger(usage.observedAtMs) || usage.observedAtMs < 0 || typeof usage.unattributedNewer !== "boolean") return null;
+    if (usage.state === "unknown") return usage;
+    if (usage.coverage !== "window_requests") return null;
+    if (usage.state === "none_observed") return usage.lastRequest === null && !usage.unattributedNewer ? usage : null;
+    const last = usage.lastRequest;
+    if (usage.state !== "observed" || !last || typeof last.feature !== "string" || !last.feature ||
+        typeof last.outcome !== "string" || !last.outcome ||
+        (last.applied != null && typeof last.applied !== "boolean") ||
+        (last.atMs != null && (!Number.isSafeInteger(last.atMs) || last.atMs < 0 || last.atMs > 8_640_000_000_000_000)) ||
+        (last.elapsedMs != null && (!Number.isSafeInteger(last.elapsedMs) || last.elapsedMs < 0))) return null;
+    return usage;
+  },
+
+  usageWords() {
+    const usage = this.currentUsage();
+    if (!usage || usage.state === "unknown") return usage?.reason === "unattributed"
+      ? t("settings.judgment.usageUnattributed", "확인 불가 · 요청 당시 모델 정보가 없는 기록입니다.")
+      : t("settings.judgment.usageUnknown", "확인할 수 없음 · 현재 모델의 실제 요청 기록을 확인하지 못했습니다.");
+    const scope = t("settings.judgment.usageScope", "이 컴퓨터의 창 요청 · 최근 기록 범위");
+    if (usage.state === "none_observed") return `${scope} · ${t("settings.judgment.usageNoneObserved", "최근 기록에서 현재 모델의 실제 요청을 찾지 못했습니다.")}`;
+    const last = usage.lastRequest;
+    const feature = jevBuiltinSaved(last.feature).deleted ? null : jevFeature(last.feature)?.name;
+    const name = feature ? t(feature.key, feature.source) : t("settings.judgment.usageFeature", "판단 기능");
+    const when = last.atMs == null ? t("settings.judgment.usageTimeUnknown", "시각 정보 없음")
+      : new Intl.DateTimeFormat(document.documentElement.lang || "ko", { dateStyle: "short", timeStyle: "medium" }).format(new Date(last.atMs));
+    const failure = jevTokenRow(last.outcome);
+    let outcome = last.outcome === "answered" ? t("settings.judgment.usageAnswered", "응답 성공")
+      : last.outcome === "settings_changed" ? t("settings.judgment.usageDiscarded", "설정 변경으로 응답 미사용")
+        : t("settings.judgment.usageFailed", "요청 실패");
+    if (last.outcome !== "answered" && last.outcome !== "settings_changed" && failure) outcome += ` · ${t(failure.key, failure.word)}`;
+    const http = /^http_(\d{3})$/.exec(last.outcome);
+    if (http) outcome += ` (HTTP ${http[1]})`;
+    const applied = last.applied === true ? t("settings.judgment.usageApplied", "결과 적용됨")
+      : last.applied === false ? t("settings.judgment.usageNotApplied", "결과 미적용")
+        : t("settings.judgment.usageAppliedUnknown", "결과 적용 여부 모름");
+    const words = [t("settings.judgment.usageObserved", "{{scope}} · 확인된 실제 요청: {{feature}} · {{time}} · {{outcome}} · {{applied}}", {
+      scope, feature: name, time: when, outcome, applied,
+    })];
+    if (last.elapsedMs != null) words.push(t("settings.judgment.usageLatency", "{{ms}} ms", { ms: last.elapsedMs }));
+    if (usage.unattributedNewer) words.push(t("settings.judgment.usageNewerUnknown", "더 새 기록에는 요청 당시 모델 정보가 없어 결과를 확인할 수 없습니다."));
+    return words.join(" · ");
+  },
+
+  sameProvider(left, right) {
+    return Boolean(left && right && JSON.stringify(this.copy(left)) === JSON.stringify(this.copy(right)));
+  },
+
+  managedServer() {
+    const state = this.state;
+    const snapshot = managedJudgmentController.snapshot;
+    if (!state?.providerIdentity || state.provider?.kind !== "local" || managedJudgmentController.statusError || snapshot?.providerIdentity !== state.providerIdentity) return null;
+    const server = snapshot.server;
+    if (server.modelId === state.provider.model && this.sameProvider(server.provider, state.provider)) return server;
+    if (snapshot.configuredModelId === state.provider.model && ["stopped", "failed"].includes(server.state) &&
+        (!server.modelId || server.modelId === state.provider.model) && (!server.provider || this.sameProvider(server.provider, state.provider))) return server;
+    return null;
+  },
+
+  async refreshAfterApply() {
+    if (typesafeRefreshing) await typesafeRefreshing.promise;
+    await refreshTypeSafe();
+  },
+
+  copy(provider) {
+    return {
+      kind: provider.kind,
+      protocol: provider.protocol,
+      baseUrl: provider.baseUrl,
+      model: provider.model,
+      requiresAuth: provider.requiresAuth,
+    };
+  },
+
+  failure(token) {
+    const row = jevTokenRow(token ?? "");
+    return row?.saidKey ? t(row.saidKey, row.said) : null;
+  },
+
+  providerName(provider) {
+    if (provider.protocol === "gemini_decisions") return "Gemini Decisions";
+    if (provider.kind === "local" && provider.protocol === "openai_json") return t("settings.gguf.unverified", "사람이 지정한 검증 안 된 모델");
+    if (provider.kind === "local") return t("settings.judgment.local", "로컬 판단 모델");
+    if (provider.kind === "remote") return t("settings.judgment.remote", "다른 판단 서버");
+    return "Jev · TypeSafe";
+  },
+
+  init() {
+    if (this.initialized) return;
+    this.initialized = true;
+    el("judgment-status-refresh")?.addEventListener("click", () => void refreshTypeSafe());
+    document.addEventListener("visibilitychange", () => {
+      if (managedJudgmentController.visible()) void refreshTypeSafe();
+    });
+  },
+
+  paint(state) {
+    this.init();
+    managedJudgmentController.init();
+    const changed = this.state?.providerIdentity !== state?.providerIdentity;
+    this.state = state && state.provider ? state : null;
+    if (changed) {
+      this.usageSnapshot = null;
+      typesafeChecked = null;
+    }
+    this.controls();
+    managedJudgmentController.render();
+    if (!managedJudgmentController.snapshot && !managedJudgmentController.loading && !managedJudgmentController.statusError && managedJudgmentController.visible()) {
+      void managedJudgmentController.refresh();
+    }
+  },
+
+  renderStatus() {
+    const usage = el("judgment-current-usage");
+    if (usage) {
+      usage.dataset.state = this.currentUsage()?.state ?? "unknown";
+      say(usage, () => this.usageWords());
+    }
+    const refresh = el("judgment-status-refresh");
+    if (refresh) refresh.disabled = Boolean(typesafeRefreshing || managedJudgmentController.loading);
+  },
+
+  controls() {
+    const busy = typesafeBusy || managedJudgmentController.activating;
+    const state = this.state;
+    paintKeyField(el("typesafe-key-input"), { busy: busy || !state, kept: state?.keysKeptHere });
+    this.renderStatus();
+    const removeKey = el("typesafe-remove-btn");
+    if (removeKey) removeKey.disabled = busy || !state?.keySaved;
+    const check = el("typesafe-check-btn");
+    if (check) {
+      const entered = Boolean(el("typesafe-key-input")?.value.trim());
+      check.disabled = busy || !state?.jevProvider || (!state.keySaved && !entered);
+    }
+    paintTypeSafeSave();
+  },
+};
+
+/* ---- TypeSafe (Jev) ---- */
+
 function initTypeSafeEvents() {
   if (typesafeInitialized) return;
   typesafeInitialized = true;
   judgmentProviderController.init();
-  el("typesafe-key-input")?.addEventListener("input", () => judgmentProviderController.keyEdited());
+  el("typesafe-key-input")?.addEventListener("input", () => {
+    paintTypeSafeStatus("");
+    judgmentProviderController.controls();
+  });
   el("typesafe-save-btn")?.addEventListener("click", () => {
     void saveTypeSafeKey();
   });
@@ -8881,9 +9045,7 @@ function paintTypeSafe(state) {
 function paintTypeSafeSave() {
   const save = el("typesafe-save-btn");
   if (save) {
-    const provider = judgmentProviderController.current();
-    save.disabled = typesafeBusy || !typesafeState?.keysKeptHere || !provider?.requiresAuth || !provider.baseUrl ||
-      !(el("typesafe-key-input")?.value.trim());
+    save.disabled = typesafeBusy || !typesafeState?.keysKeptHere || !(el("typesafe-key-input")?.value.trim());
   }
 }
 
@@ -8953,12 +9115,11 @@ async function saveTypeSafeKey() {
   const input = el("typesafe-key-input");
   const key = input?.value.trim() ?? "";
   if (!key) return;
-  const provider = judgmentProviderController.current();
   await runTypeSafe(async () => {
     // A different key is a different question: what the last check answered
     // was about the key that is being replaced.
     typesafeChecked = null;
-    const state = await invoke("save_typesafe_key", { key, provider, providerIdentity: typesafeState?.providerIdentity }, { hand: handNow() });
+    const state = await invoke("save_typesafe_key", { key, providerIdentity: typesafeState?.providerIdentity }, { hand: handNow() });
     if (input) input.value = "";
     return state;
   }, () => t("settings.typesafe.saved", "키를 키체인에 저장했습니다. zo가 다음에 필요할 때 읽습니다."));
@@ -8966,13 +9127,16 @@ async function saveTypeSafeKey() {
 
 async function checkTypeSafeKey() {
   if (typesafeBusy) return;
-  if (judgmentProviderController.dirty() || el("typesafe-key-input")?.value.trim()) return judgmentProviderController.checkDraft();
+  const jev = typesafeState?.jevProvider ? judgmentProviderController.copy(typesafeState.jevProvider) : null;
+  if (!jev) return;
+  if (!jev.model) jev.model = typesafeState.model?.alias ?? "";
   const identity = typesafeState?.providerIdentity;
+  const enteredKey = el("typesafe-key-input")?.value.trim() || null;
   typesafeBusy = true;
   if (typesafeState) paintTypeSafe(typesafeState);
   paintTypeSafeStatus(t("settings.judgment.checking", "선택한 판단 모델에 묻는 중…"));
   try {
-    const check = await invoke("check_typesafe_key", { providerIdentity: identity }, { hand: handNow() });
+    const check = await invoke("preflight_judgment_provider", { provider: jev, expectedProviderIdentity: identity, key: enteredKey });
     if (identity !== typesafeState?.providerIdentity) {
       paintTypeSafeStatus(judgmentProviderController.failure("settings_changed"));
       return;
@@ -9049,20 +9213,29 @@ function populateRouterPresets() {
 
 function onRouterPresetChange(chosenId) {
   modelConnectionsController.editing = null;
-  const auth = routerPresets.find(preset => preset.id === chosenId)?.auth;
+  const found = routerPresets.find((p) => p.id === chosenId);
+  const auth = found?.auth;
+  routerProtocolTouched = Boolean(found?.judgment_protocol);
   if (el("router-auth-header")) el("router-auth-header").value = auth?.header ?? "Authorization";
-  if (el("router-auth-scheme")) el("router-auth-scheme").value = auth?.scheme ?? "Bearer";
+  if (el("router-auth-scheme")) el("router-auth-scheme").value = auth ? (auth.scheme ?? "") : "Bearer";
+  if (el("router-judgment-protocol")) el("router-judgment-protocol").value = found?.judgment_protocol ?? "openai_logprobs";
   if (el("router-manual-models")) el("router-manual-models").value = "";
   const nameInput = el("router-name-input");
   const urlInput = el("router-base-url-input");
   const keyInput = el("router-key-input");
   invalidateRouterProbe();
 
-  const found = routerPresets.find((p) => p.id === chosenId);
   if (found) {
     if (nameInput) nameInput.value = found.name;
     if (urlInput) urlInput.value = found.base_url;
     if (keyInput) keyInput.value = "";
+    if (found.default_models?.length) {
+      if (el("router-manual-models")) el("router-manual-models").value = found.default_models.join("\n");
+      testedModels = found.default_models.map((id) => ({ id }));
+      testedRouterGeneration = routerProbeGeneration;
+      paintRouterModels(testedModels);
+      updateRouterSaveButtonState();
+    }
   } else {
     // Custom
     if (nameInput) nameInput.value = "";
@@ -9076,7 +9249,7 @@ function currentRouterAuth() {
   return { header: el("router-auth-header")?.value.trim() || "Authorization", scheme: el("router-auth-scheme")?.value.trim() || null };
 }
 
-function paintRouterModels(models) {
+function paintRouterModels(models, isCheckedFn = null) {
   const tbody = el("router-models-tbody");
   const modelsSection = el("router-models-section");
   if (tbody) tbody.replaceChildren();
@@ -9089,7 +9262,7 @@ function paintRouterModels(models) {
       checkbox.type = "checkbox";
       checkbox.className = "router-model-check";
       checkbox.dataset.id = m.id;
-      checkbox.checked = true;
+      checkbox.checked = isCheckedFn ? Boolean(isCheckedFn(m)) : true;
       checkbox.setAttribute("aria-label", m.id);
       tdCheck.appendChild(checkbox);
       tr.appendChild(tdCheck);
@@ -9116,12 +9289,10 @@ async function runRouterTestConnection() {
   const testBtn = el("router-test-btn");
   const saveBtn = el("router-save-btn");
   const statusEl = el("router-test-status");
-  const nameInput = el("router-name-input");
   const urlInput = el("router-base-url-input");
   const keyInput = el("router-key-input");
   const select = el("router-preset-select");
   const modelsSection = el("router-models-section");
-  const tbody = el("router-models-tbody");
 
   const baseUrl = urlInput?.value.trim() ?? "";
   const key = keyInput?.value.trim() ?? "";
@@ -9137,9 +9308,16 @@ async function runRouterTestConnection() {
 
   const chosenId = select?.value ?? "custom";
   const preset = routerPresets.find((p) => p.id === chosenId);
+  const selectedProtocol = el("router-judgment-protocol")?.value ?? "";
+  const geminiLike = selectedProtocol === "gemini_decisions"
+    || baseUrl.includes("generativelanguage.googleapis.com")
+    || baseUrl.endsWith("/v1beta")
+    || baseUrl.includes("/v1beta/");
 
   const auth = currentRouterAuth();
-  const modelsConfig = preset?.models ?? { path: "/models", id_field: "id", context_field: "context_length" };
+  const modelsConfig = preset?.models ?? (geminiLike
+    ? { path: "/models", array_field: "models", id_field: "name", id_prefix_strip: "models/", context_field: "inputTokenLimit" }
+    : { path: "/models", id_field: "id", context_field: "context_length" });
 
   invalidateRouterProbe();
   const generation = routerProbeGeneration;
@@ -9154,21 +9332,41 @@ async function runRouterTestConnection() {
   paintSettingsStatus(statusEl, t("settings.apiRouters.testing", "연결 시험 중…"));
 
   try {
-    const models = await fetchRouterModels({
+    const probed = (await fetchRouterModels({
       base_url: baseUrl,
       auth,
       key,
       models_path: modelsConfig.path,
+      array_field: modelsConfig.array_field,
       id_field: modelsConfig.id_field,
+      id_prefix_strip: modelsConfig.id_prefix_strip,
       context_field: modelsConfig.context_field,
       client_fingerprint: modelConnectionsController.editing?.provider.client_fingerprint ?? preset?.client_fingerprint,
       headers: modelConnectionsController.editing?.probeHeaders ?? modelConnectionsController.editing?.provider.headers ?? preset?.headers,
-    });
+    })) ?? [];
     if (generation !== routerProbeGeneration) return;
-    testedModels = models ?? [];
+    const defaults = preset?.default_models ?? [];
+    if (defaults.length) {
+      const byId = new Map(probed.map((m) => [m.id, m]));
+      const merged = [];
+      for (const id of defaults) {
+        merged.push(byId.get(id) ?? { id, context_length: null });
+        byId.delete(id);
+      }
+      for (const m of byId.values()) merged.push(m);
+      testedModels = merged;
+    } else {
+      testedModels = probed;
+    }
     testedRouterGeneration = generation;
 
-    paintRouterModels(testedModels);
+    const judgmentOnly = (preset?.roles?.includes("judgment") && !preset?.roles?.includes("coding"))
+      || selectedProtocol === "gemini_decisions" || selectedProtocol === "system_one";
+    const defaultSet = new Set(defaults);
+    const hasDecisionModels = testedModels.some((m) => defaultSet.has(m.id) || /decision/i.test(m.id));
+    paintRouterModels(testedModels, judgmentOnly && hasDecisionModels
+      ? (m) => defaultSet.has(m.id) || /decision/i.test(m.id)
+      : null);
     paintSettingsStatus(
       statusEl,
       t("settings.apiRouters.testSuccess", "연결 성공 — 사용할 모델을 선택하세요"),
@@ -9225,6 +9423,17 @@ async function saveApiRouterEntry() {
   const key = keyInput?.value.trim() ?? "";
   const chosenId = select?.value ?? "custom";
   const preset = routerPresets.find((p) => p.id === chosenId);
+  const protocol = el("router-judgment-protocol")?.value || null;
+  const judgmentProtocol = routerProtocolTouched
+    ? protocol
+    : (modelConnectionsController.editing?.judgmentFormat ?? preset?.judgment_protocol ?? null);
+  const roles = preset?.roles?.length
+    ? preset.roles
+    : protocol === "gemini_decisions" || protocol === "system_one"
+      ? ["judgment"]
+      : modelConnectionsController.editing?.roles?.length
+        ? modelConnectionsController.editing.roles
+        : null;
 
   const checkedCheckboxes = [...document.querySelectorAll(".router-model-check:checked")];
   const checkedIds = checkedCheckboxes.map((cb) => cb.dataset.id);
@@ -9247,6 +9456,8 @@ async function saveApiRouterEntry() {
       sourceId: modelConnectionsController.editing?.id ?? null,
       expectedGeneration: modelConnectionsController.editing?.generation ?? null,
       auth: currentRouterAuth(),
+      judgmentProtocol,
+      roles,
       presetId: preset?.id ?? null,
       name,
       baseUrl,
@@ -9261,6 +9472,7 @@ async function saveApiRouterEntry() {
       modelConnectionsController.editing = null;
     }
     await modelConnectionsController.refresh();
+    await refreshTypeSafe();
     if (generation === routerDraftGeneration) {
       paintSettingsStatus(statusEl, t("settings.apiRouters.saved", "저장되었습니다"), {
         standing: "unchecked",

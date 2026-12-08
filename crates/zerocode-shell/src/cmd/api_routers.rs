@@ -16,16 +16,6 @@ pub(crate) fn api_router_keys_kept() -> bool {
     api_routers::Keychain::of_this_machine().keeps_keys()
 }
 
-#[tauri::command]
-pub(crate) async fn api_router_providers() -> Result<Vec<ProviderEntry>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let path = api_routers::zo_settings_path().ok_or("설정 경로를 찾을 수 없습니다")?;
-        api_routers::read_providers_file(&path)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
 #[tauri::command(async)]
 #[allow(clippy::too_many_arguments)] // Tauri command arguments are the public IPC wire.
 pub(crate) async fn test_router_connection(
@@ -35,7 +25,9 @@ pub(crate) async fn test_router_connection(
     auth: RouterAuth,
     key: Option<String>,
     models_path: Option<String>,
+    array_field: Option<String>,
     id_field: Option<String>,
+    id_prefix_strip: Option<String>,
     context_field: Option<String>,
     client_fingerprint: Option<String>,
     headers: Option<std::collections::BTreeMap<String, String>>,
@@ -57,7 +49,9 @@ pub(crate) async fn test_router_connection(
                         auth: &auth,
                         key: None,
                         models_path: None,
+                        array_field: None,
                         id_field: None,
+                        id_prefix_strip: None,
                         context_field: None,
                         client_fingerprint: fingerprint.as_deref(),
                         headers: headers.as_ref(),
@@ -79,7 +73,9 @@ pub(crate) async fn test_router_connection(
         auth: &auth,
         key: key.as_deref(),
         models_path: models_path.as_deref(),
+        array_field: array_field.as_deref(),
         id_field: id_field.as_deref(),
+        id_prefix_strip: id_prefix_strip.as_deref(),
         context_field: context_field.as_deref(),
         client_fingerprint: client_fingerprint.as_deref(),
         headers: headers.as_ref(),
@@ -93,6 +89,8 @@ pub(crate) async fn save_api_router(
     source_id: Option<String>,
     expected_generation: Option<u64>,
     auth: Option<judgment_provider::connections::Authentication>,
+    judgment_protocol: Option<judgment_provider::Protocol>,
+    roles: Option<Vec<String>>,
     preset_id: Option<String>,
     name: String,
     base_url: String,
@@ -110,6 +108,8 @@ pub(crate) async fn save_api_router(
                 source_id,
                 expected_generation,
                 auth,
+                judgment_protocol,
+                roles,
                 preset_id,
                 name,
                 base_url,
@@ -122,7 +122,10 @@ pub(crate) async fn save_api_router(
         )
         // A connection saved: zo lists other models, and the worker rows
         // offer them as soon as zo has said so.
-        .inspect(|_| crate::summon_lineup::refresh())
+        .inspect(|_| {
+            crate::summon_lineup::refresh();
+            super::managed_judgment::settings_changed();
+        })
     })
     .await
     .map_err(|error| RouterRefusal::from(error.to_string()))?

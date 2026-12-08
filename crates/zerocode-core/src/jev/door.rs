@@ -222,10 +222,7 @@ impl JevSettings {
     pub fn from_root(root: &Value) -> Self {
         let decisions = super::builtin::read(root);
         let model = match judgment_provider::Provider::from_root(root) {
-            Ok(provider) if provider.kind != judgment_provider::ProviderKind::Jev => {
-                provider.identity()
-            }
-            Ok(_) => super::model_in(root).to_string(),
+            Ok(provider) => provider.identity(),
             Err(_) => String::new(),
         };
         let Some(jev) = root

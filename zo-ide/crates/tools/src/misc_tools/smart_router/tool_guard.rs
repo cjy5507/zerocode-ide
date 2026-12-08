@@ -304,6 +304,7 @@ pub(super) async fn ask(
     asked.requests = call.requests;
     asked.retries = call.retries;
     asked.elapsed_ms = jev_gate::millis(call.elapsed);
+    asked.client_route = (call.requests > 0).then(|| client.route_fingerprint());
     let said = jev_gate::ServerSaid::of(&call);
     let response = match call.outcome {
         Ok(response) => response,
@@ -420,10 +421,16 @@ fn write_row<R: Serialize + Send + 'static>(ledger: PathBuf, seat: &'static JevU
 
 /// Open the door and a client for `cwd`, off the async worker: the door reads
 /// the person's settings and the day's count.
-async fn door_and_client(cwd: &Path) -> Option<(JevDoor, Option<SystemOneClient>)> {
+async fn door_and_client(cwd: &Path) -> Option<(JevDoor, jev_gate::GateClient)> {
     let opened_at = cwd.to_path_buf();
-    let door = tokio::task::spawn_blocking(move || JevDoor::open(&opened_at)).await.ok()?;
-    Some((door, SystemOneConfig::from_env().ok().map(SystemOneConfig::into_client)))
+    let (door, gate) = tokio::task::spawn_blocking(move || {
+        let door = JevDoor::open(&opened_at);
+        let gate = jev_gate::GateClient::from_config(SystemOneConfig::from_env());
+        (door, gate)
+    })
+    .await
+    .ok()?;
+    Some((door, gate))
 }
 
 /* ---- the seat --------------------------------------------------------------- */
@@ -537,13 +544,13 @@ async fn judge_command(
     mode: JevMode,
     acting: bool,
 ) -> Option<CommandNote> {
-    let Some((door, client)) = door_and_client(&project).await else {
+    let Some((door, gate)) = door_and_client(&project).await else {
         forget_command(&project, row.judged);
         return None;
     };
-    let (asked, said) = self::ask(
+    let (mut asked, said) = self::ask(
         &door,
-        client.as_ref(),
+        gate.as_option(),
         COMMAND.seat,
         COMMAND.rubric_version,
         &command_state(&ask),
@@ -551,6 +558,7 @@ async fn judge_command(
         COMMAND.deadline,
     )
     .await;
+    gate.override_refusal(&mut asked.outcome);
     row.asked = asked;
     let verdict = Verdict::of(row.asked.answers.as_ref(), COMMAND.flag_floor_permille);
     let still_acts = acting && door.permits_application_with(&project, COMMAND.seat, || raised(&COMMAND));
@@ -746,13 +754,13 @@ async fn guard_text(project: PathBuf, ask: TextAsk) -> TextGuard {
 }
 
 async fn judge_text(project: PathBuf, ledger: PathBuf, ask: TextAsk, judged: u64, mode: JevMode, acting: bool) -> TextGuard {
-    let Some((door, client)) = door_and_client(&project).await else {
+    let Some((door, gate)) = door_and_client(&project).await else {
         forget_text(&project, judged);
         return TextGuard::default();
     };
     let (mut asked, said) = self::ask(
         &door,
-        client.as_ref(),
+        gate.as_option(),
         TEXT.seat,
         TEXT.rubric_version,
         &text_state(&ask),
@@ -760,6 +768,7 @@ async fn judge_text(project: PathBuf, ledger: PathBuf, ask: TextAsk, judged: u64
         TEXT.deadline,
     )
     .await;
+    gate.override_refusal(&mut asked.outcome);
     let verdict = Verdict::of(asked.answers.as_ref(), TEXT.flag_floor_permille);
     let still_acts = acting && door.permits_application_with(&project, TEXT.seat, || raised(&TEXT));
     let mode = if acting && !still_acts { JevMode::Shadow } else { mode };

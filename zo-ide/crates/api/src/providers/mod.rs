@@ -5177,11 +5177,16 @@ static PROVIDER_RELOAD_GENERATION: std::sync::atomic::AtomicU64 = std::sync::ato
 /// Invalidation only: no filesystem, keychain or network work on the events handler.
 pub fn note_provider_reload() -> u64 {
     let keychains = window_keychains().read().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let is_router = |key: &str| keychains.iter().any(|keychain| matches!(&keychain.names, WindowKeyNames::Prefix(_)) && keychain.names.answers(key));
+    let is_reloadable = |key: &str| {
+        keychains.iter().any(|keychain| {
+            matches!(&keychain.names, WindowKeyNames::Prefix(_) | WindowKeyNames::Exactly(_))
+                && keychain.names.answers(key)
+        })
+    };
     let mut asked = asked_window_keychain().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut adopted = adopted_launch_keys().write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    asked.retain(|key| !is_router(key));
-    adopted.retain(|key, (_, source)| !is_router(key)
+    asked.retain(|key| !is_reloadable(key));
+    adopted.retain(|key, (_, source)| !is_reloadable(key)
         || *source == KeySource::Adopted);
     PROVIDER_RELOAD_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
 }

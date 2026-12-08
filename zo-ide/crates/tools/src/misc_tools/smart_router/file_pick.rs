@@ -181,18 +181,22 @@ async fn score_candidates(
         return None;
     };
 
-    let client = SystemOneConfig::from_env().ok().map(SystemOneConfig::into_client);
     let opened_at = cwd.to_path_buf();
-    let Ok(door) = tokio::task::spawn_blocking(move || JevDoor::open(&opened_at)).await else {
+    let Ok((door, gate)) = tokio::task::spawn_blocking(move || {
+        (JevDoor::open(&opened_at), jev_gate::GateClient::from_config(SystemOneConfig::from_env()))
+    })
+    .await
+    else {
         row.outcome = FILE_PICK_SETTINGS_UNAVAILABLE.to_string();
         write_request_and_judge(cwd, &row);
         return None;
     };
+    let client = gate.as_option();
     let (cleared, client) = match (door.pass(&FILE_PICK, client.is_some(), body), client) {
         (Ok(cleared), Some(client)) => (cleared.with_review_origin("zo/session", &ask.session_id), client),
         (passed, _) => {
             let refusal = passed.err().unwrap_or(Refused::NoKey);
-            row.outcome = refusal.token().to_string();
+            row.outcome = gate.pass_error(refusal);
             row.redacted_lines = 0;
             write_request_and_judge(cwd, &row);
             return None;
@@ -207,7 +211,7 @@ async fn score_candidates(
         cleared.bytes(),
     ));
     let deadline = Duration::from_millis(FILE_PICK_APPLY_DEADLINE_MS);
-    let call = jev_gate::send(&client, cleared, deadline, None).await;
+    let call = jev_gate::send(client, cleared, deadline, None).await;
     row.requests = call.requests;
     row.retries = call.retries;
     row.elapsed_ms = jev_gate::millis(call.elapsed);

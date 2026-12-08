@@ -2169,6 +2169,7 @@ fn put_nouls(
         request_digest: None,
         rejected: trip.rejected,
         cached: trip.cached,
+        client_route: None,
     };
     (asked, trip.route, trip.decision_rubric)
 }

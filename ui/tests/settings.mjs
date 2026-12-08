@@ -3212,7 +3212,6 @@ class StatefulBackend {
       };
       case "api_router_keys_kept": return !this.routerKeychainUnavailable;
       case "api_router_presets": return clone(this.routerPresets);
-      case "api_router_providers": return clone(this.zoSettings.providers);
       case "model_connections": return this.modelConnections();
       // The window's record of each connection's last check (t-76500,
       // model_connection_checks.rs). A scene keeps one in `connectionMemory`;
@@ -3253,20 +3252,6 @@ class StatefulBackend {
         if (connection) smart.codingConnection = { id: connection.id, generation: connection.generation, model: wanted, protocol: "openai_json" };
         else delete smart.codingConnection;
         this.zoSettings.model = model;
-        return this.modelConnections();
-      }
-      case "adopt_legacy_judgment_key": {
-        // Mirrors `model_connections::adopt_legacy_judgment_key`: the key the
-        // old setting kept moves under a window router variable of the row's.
-        const row = this.modelConnections().connections.find((one) => one.id === args.id);
-        if (!row || row.generation !== args.expectedGeneration) throw "settings_changed";
-        const key = this.legacyKeys.get(args.id);
-        if (!key) throw "no_key";
-        const provider = this.zoSettings.providers.find((one) => (one.connection?.id ?? `fixture-${one.name}`) === args.id);
-        provider.auth_env = `ZEROCODE_ROUTER_${provider.name.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_KEY`;
-        this.keychain.set(`dev.zerocode.router.${provider.auth_env}`, key);
-        this.legacyKeys.delete(args.id);
-        this.zoListHeld = null;
         return this.modelConnections();
       }
       case "sync_model_connections": return clone(this.connectionReloadStatus ?? { queued: 1, restartRequired: 0, unknown: 0 });
@@ -3313,19 +3298,6 @@ class StatefulBackend {
         }
         return this.modelConnections();
       }
-      case "clear_model_connection": {
-        const smart = this.zoSettings.smart ??= {};
-        if (args.role === "judgment") {
-          if (smart.previousJudgmentSelection?.judgmentProvider) smart.judgmentProvider = smart.previousJudgmentSelection.judgmentProvider;
-          else delete smart.judgmentProvider;
-          delete smart.judgmentConnection; delete smart.previousJudgmentSelection;
-        } else {
-          if (smart.previousCodingSelection) this.zoSettings.model = smart.previousCodingSelection;
-          else delete this.zoSettings.model;
-          delete smart.codingConnection; delete smart.previousCodingSelection;
-        }
-        return this.modelConnections();
-      }
       case "test_router_connection": {
         /* `api_routers::test_router_endpoint` hands a refusal back as its
            own reading of the request (`ProbeFailure`, t-77116): a kind, the
@@ -3345,71 +3317,102 @@ class StatefulBackend {
         const res = await fetch(url, { headers });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const body = await res.json();
+        const arrayKey = args.arrayField || "data";
+        const list = body[arrayKey];
+        if (!Array.isArray(list)) throw { kind: "schema", message: `missing array ${arrayKey}` };
         const idKey = args.idField || "id";
         const ctxKey = args.contextField || "context_length";
-        return (body.data ?? []).map((item) => ({
-          id: item[idKey],
-          context_length: item[ctxKey] ?? null,
-        }));
+        const strip = args.idPrefixStrip || "";
+        return list.map((item) => {
+          const rawId = String(item[idKey] ?? "");
+          const id = strip && rawId.startsWith(strip) ? rawId.slice(strip.length) : rawId;
+          return { id, context_length: item[ctxKey] ?? null };
+        });
       }
       case "save_api_router": {
-        // Mirrors `assign_auth_env`: the row's variable is the backend's. A
-        // row already standing under this name keeps its own; a new one is
-        // spelled from its preset id, else its name, and made unique against
-        // every other row. The keychain item is named by that variable.
+        // Mirrors `api_routers::save_router`: edits update an existing
+        // connection in place by sourceId (or matching name), bump its
+        // generation, persist `judgment_protocol`/`roles`, and sync active refs.
         const rows = this.zoSettings.providers;
-        const own = rows.find((p) => p.name === args.name)?.auth_env;
+        const editingIdx = args.sourceId
+          ? rows.findIndex((p) => (p.connection?.id ?? `fixture-${p.name}`) === args.sourceId)
+          : rows.findIndex((p) => p.name === args.name);
+        if (args.sourceId) {
+          const current = editingIdx >= 0 ? rows[editingIdx] : null;
+          if (!current || (current.connection?.generation ?? 0) !== (args.expectedGeneration ?? 0)) throw "settings_changed";
+        }
+        const conflict = rows.findIndex((p, idx) => idx !== editingIdx && p.name === args.name);
+        if (conflict >= 0) throw "connection_name_conflict";
+        const existing = editingIdx >= 0 ? rows[editingIdx] : null;
+        const own = existing?.auth_env;
         let authEnv = own?.startsWith("ZEROCODE_ROUTER_") ? own : null;
         if (!authEnv) {
           const word = (args.presetId || args.name).toUpperCase()
             .replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "CUSTOM";
-          const taken = (env) => rows.some((p) => p.name !== args.name && p.auth_env === env);
+          const taken = (env) => rows.some((p, idx) => idx !== editingIdx && p.auth_env === env);
           authEnv = `ZEROCODE_ROUTER_${word}_KEY`;
           for (let n = 2; taken(authEnv); n++) authEnv = `ZEROCODE_ROUTER_${word}_${n}_KEY`;
         }
         const service = `dev.zerocode.router.${authEnv}`;
         if (args.key && this.routerKeychainUnavailable) {
-          // Mirrors `RouterRefusal::keychain_unavailable`: a kind the pane
-          // translates, and nothing written.
           throw { kind: "keychain-unavailable", message: "no keychain for router keys" };
         }
-        // Mirrors `save_router`'s `requires_auth`: a key given now, or one
-        // already stored for a row's kept variable; a new keyless row clears
-        // whatever stale item sat under its variable.
         if (args.key) {
           this.keychain.set(service, args.key);
         } else if (!own) {
           this.keychain.delete(service);
         }
+        const prevMeta = existing?.connection ?? {};
+        const id = prevMeta.id ?? `fixture-${args.name}`;
+        const generation = editingIdx >= 0 ? (prevMeta.generation ?? 0) + 1 : 0;
+        const judgmentProtocol = args.judgmentProtocol !== undefined ? args.judgmentProtocol : (prevMeta.judgment_protocol ?? null);
+        const roles = args.roles !== undefined ? args.roles : (prevMeta.roles ?? null);
+        const connMeta = {
+          id,
+          generation,
+          auth: args.auth ?? prevMeta.auth ?? { header: "Authorization", scheme: "Bearer" },
+          ...(judgmentProtocol ? { judgment_protocol: judgmentProtocol } : {}),
+          ...(roles?.length ? { roles } : {}),
+        };
         const entry = {
           name: args.name,
           base_url: args.baseUrl,
-          // Mirrors `ProviderModel::plain_when_silent`: a model states its
-          // own window when the probe read one, else it is a plain id.
           models: args.models.map((model) => (typeof model === "object" && model?.context_window > 0
             ? { id: model.id, context_window: model.context_window }
             : (typeof model === "object" ? model.id : model))),
           requires_auth: this.keychain.has(service) || !["localhost", "127.0.0.1", "[::1]"].includes(new URL(args.baseUrl).hostname),
           auth_env: authEnv,
+          connection: connMeta,
         };
-        // Mirrors `save_api_router`: a row that names a client (its preset's
-        // data) is written under that identity, and only such a row.
-        if (args.clientFingerprint) {
-          entry.client_fingerprint = args.clientFingerprint;
-        }
-        if (args.headers) {
-          entry.headers = args.headers;
-        }
-        const existingIdx = this.zoSettings.providers.findIndex((p) => p.name === args.name);
-        // Mirrors the command's `forget_zo_models`: the next read asks zo.
+        if (args.clientFingerprint) entry.client_fingerprint = args.clientFingerprint;
+        if (args.headers) entry.headers = args.headers;
         this.zoListHeld = null;
-        if (existingIdx >= 0) {
-          // Mirrors `resave_row`: the window's keys are replaced in place, a
-          // provider-wide window is cleared, every other key stays.
-          const { context_window: _superseded, ...kept } = this.zoSettings.providers[existingIdx];
-          this.zoSettings.providers[existingIdx] = { ...kept, ...entry };
+        if (editingIdx >= 0) {
+          const { context_window: _superseded, ...kept } = rows[editingIdx];
+          rows[editingIdx] = { ...kept, ...entry };
         } else {
-          this.zoSettings.providers.push(entry);
+          rows.push(entry);
+        }
+        const smart = this.zoSettings.smart;
+        if (smart?.codingConnection?.id === id) {
+          smart.codingConnection = { ...smart.codingConnection, generation };
+          const currentModel = smart.codingConnection.model;
+          if (currentModel) this.zoSettings.model = `${args.name}/${currentModel}`;
+        }
+        if (judgmentProtocol && smart) {
+          smart.judgmentFormats = { ...(smart.judgmentFormats ?? {}), [id]: judgmentProtocol };
+        }
+        if (smart?.judgmentConnection?.id === id) {
+          const nextProto = judgmentProtocol ?? smart.judgmentConnection.protocol;
+          smart.judgmentConnection = { ...smart.judgmentConnection, generation, protocol: nextProto };
+          smart.judgmentProvider = {
+            kind: "remote",
+            protocol: nextProto,
+            baseUrl: args.baseUrl,
+            model: smart.judgmentConnection.model,
+            requiresAuth: entry.requires_auth,
+            connection: clone(smart.judgmentConnection),
+          };
         }
         return clone(this.zoSettings.providers);
       }
@@ -3698,22 +3701,6 @@ class StatefulBackend {
       }
       case "refresh_summon_lineup":
         return this.typesafeSettings();
-      case "set_jev_model": {
-        // Mirrors `typesafe_settings::set_model`: an empty word unpins (the
-        // key leaves the file), a pin the door would not read is refused.
-        if (this.typesafeSetFailure) {
-          throw { kind: "failed", message: "fixture refused the model" };
-        }
-        const pin = jevModelPin(args.model);
-        if (!pin && String(args.model ?? "").trim()) {
-          throw { kind: "failed", message: `not a model: ${args.model}` };
-        }
-        const smart = { ...(this.zoSettings.smart ?? {}) };
-        if (pin) smart[JEV_MODEL_SETTING] = pin;
-        else delete smart[JEV_MODEL_SETTING];
-        this.zoSettings.smart = smart;
-        return this.typesafeSettings();
-      }
       case "list_custom_decisions":
         this.customDecisions ??= { decisions: [], folders: [], everywhere: false };
         return clone(this.customDecisions);
@@ -3799,27 +3786,24 @@ class StatefulBackend {
         this.zoSettings.smart = smart;
         return this.typesafeSettings();
       }
-      case "judgment_models": {
-        if (this.judgmentModelsError) throw this.judgmentModelsError;
-        return clone(await (this.judgmentModelsWait ?? this.judgmentModels ?? [{ id: "fixture-decision-a" }, { id: "fixture-decision-b" }]));
-      }
       case "preflight_judgment_provider": {
         if (this.judgmentPreflightError) throw this.judgmentPreflightError;
         if (args.expectedProviderIdentity !== this.typesafeSettings().providerIdentity) throw "settings_changed";
         if (args.provider.kind === "jev" && !jevModelPin(args.provider.model)) throw "provider_model";
-        const check = await (this.judgmentPreflightWait ?? this.judgmentPreflight ?? {
+        const fallback = args.provider.kind === "jev" && !this.judgmentPreflight && !this.judgmentPreflightWait && this.typesafeCheck
+          ? {
+            candidateIdentity: `fixture-provider:${JSON.stringify(args.provider)}`,
+            activeProviderIdentity: args.expectedProviderIdentity,
+            ...clone(this.typesafeCheck),
+          }
+          : null;
+        const check = await (this.judgmentPreflightWait ?? this.typesafeCheckWait ?? this.judgmentPreflight ?? fallback ?? {
           candidateIdentity: `fixture-provider:${JSON.stringify(args.provider)}`,
           activeProviderIdentity: args.expectedProviderIdentity,
           answered: true, model: args.provider.model, failure: null, elapsedMs: 1,
         });
         if (args.expectedProviderIdentity !== this.typesafeSettings().providerIdentity) throw "settings_changed";
         return clone(check);
-      }
-      case "check_typesafe_key": {
-        if (args.providerIdentity && args.providerIdentity !== this.typesafeSettings().providerIdentity) {
-          throw "settings_changed";
-        }
-        return clone(await (this.typesafeCheckWait ?? this.typesafeCheck));
       }
       // Mirrors `type_value_keys.rs`: a name no walk reads is refused before
       // the key is looked at, an empty key is refused, a machine with no
@@ -3964,7 +3948,8 @@ class StatefulBackend {
           keyAvailable: !provider.requires_auth || this.keychain.has(`dev.zerocode.router.${provider.auth_env}`),
           legacyKey: provider.requires_auth && !this.keychain.has(`dev.zerocode.router.${provider.auth_env}`) && this.legacyKeys.has(id),
           uses: [["coding",coding],["judgment",judgment]].filter(([, ref]) => ref?.id === id).map(([role]) => role),
-          judgmentFormat: smart.judgmentFormats?.[id] ?? (judgment?.id === id ? judgment.protocol : null),
+          judgmentFormat: smart.judgmentFormats?.[id] ?? provider.connection?.judgment_protocol ?? (judgment?.id === id ? judgment.protocol : null),
+          roles: provider.connection?.roles ?? [],
         };
       }), coding, judgment, codingModel: this.zoSettings.model ?? null,
       activeProviderIdentity: this.typesafeSettings().providerIdentity, legacyKeyPresent: false,
@@ -8338,7 +8323,7 @@ await test("판단 모델 전용 화면은 HF 주소만 받아 기본 폴더에 
     await modelPage.click("#model-receive-toggle");
     assertEqual(await modelPage.locator("#model-receive-toggle").getAttribute("aria-expanded"), "true", "the door does not say it is open");
     assert(await modelPage.locator("#judgment-source-repository").isVisible(), "the basic view has no HF address input");
-    assert(await modelPage.locator("#judgment-endpoint").isHidden(), "the basic view requires a server address");
+    assert(await modelPage.locator("#router-base-url-input").isHidden(), "the basic view requires a server address");
     assert(await modelPage.locator("#typesafe-key-input").isHidden(), "the basic local view requires an API key");
     assert(!await modelPage.locator("#judgment-connection-settings").evaluate((element) => element.open), "advanced server settings start open");
     assertEqual(await modelPage.locator(".judgment-model-source .btn--primary").count(), 1, "basic setup has competing primary actions");
@@ -8425,39 +8410,35 @@ await test("내 모델과 저장 폴더는 선택기로 고르고 설치 취소�
   return "native folder pickers · explicit destination · immutable inspected source · cancellation preserves active provider";
 });
 
-await test("판단 설정은 적용된 모델과 아직 연결하지 않은 선택을 분리한다", async () => {
+await test("판단 설정은 적용된 모델과 아직 적용하지 않은 선택을 분리한다", async () => {
   await openJudgmentSettings(pageA);
   await pageA.evaluate(() => refreshApiRouters());
   const applied = clone(backend.typesafeSettings().provider);
   try {
     assert(await pageA.locator(JUDGMENT_NOW).isVisible(), "the active model has no separate summary");
     assert((await pageA.locator(JUDGMENT_NOW).textContent()).includes(applied.model), "the summary does not name the applied model");
-    await pageA.selectOption("#judgment-provider-kind", "remote");
-    await pageA.fill("#judgment-endpoint", "");
-    assertEqual(await pageA.locator("#judgment-setup-hint").getAttribute("data-step"), "connection", "the next step does not ask for a server");
-    assert((await pageA.locator("#judgment-setup-hint").textContent()).trim(), "the next step has no instructions");
-    assert((await pageA.locator(JUDGMENT_NOW).textContent()).includes(applied.model), "a draft replaced the active-model summary");
-    assertEqual(backend.typesafeSettings().provider, applied, "choosing a setup path applied it");
+    await pageA.evaluate(() => modelConnectionsController.addManual());
+    assert(await pageA.locator("#router-base-url-input").isVisible(), "opening connection editor did not show server URL");
+    assertEqual(backend.typesafeSettings().provider, applied, "opening connection editor applied a draft");
   } finally {
-    await pageA.evaluate(() => { judgmentProviderController.draft = null; return refreshApiRouters(); });
+    await pageA.evaluate(() => { modelConnectionsController.show("catalog"); return refreshApiRouters(); });
   }
-  return "applied model separate from draft · next connection step named";
+  return "applied model separate from draft connection";
 });
 
 await test("판단 모델 연결 동작은 기능별 진단보다 먼저 보인다", async () => {
   await openJudgmentSettings(pageA);
   const order = await pageA.evaluate(() => {
-    const editor = document.getElementById("judgment-provider-editor");
+    const editor = document.getElementById("judgment-connection-settings");
     const actions = document.querySelector(".settings-judgment-actions");
     const diagnostics = document.querySelector("#typesafe-card [data-jev-standings]");
     return {
       keyInsideConnection: editor.contains(document.getElementById("typesafe-key-input")),
       actionsBeforeDiagnostics: Boolean(actions.compareDocumentPosition(diagnostics) & Node.DOCUMENT_POSITION_FOLLOWING),
-      modelInsideConnection: editor.contains(document.getElementById("typesafe-model-input")),
     };
   });
-  assertEqual(order, { keyInsideConnection: true, actionsBeforeDiagnostics: true, modelInsideConnection: true }, "connection controls are scattered around diagnostics");
-  return "credentials and model together · apply before diagnostics";
+  assertEqual(order, { keyInsideConnection: true, actionsBeforeDiagnostics: true }, "connection controls are scattered around diagnostics");
+  return "credentials together · actions before diagnostics";
 });
 
 await test("판단 기능별 진단은 기본으로 접고 사용자가 펼친다", async () => {
@@ -8550,11 +8531,9 @@ await test("TypeSafe 키는 키체인에만 가고, Jev는 스위치 하나로 �
     visible: all.filter((select) => !select.closest("details:not([open])") && select.getClientRects().length > 0).map((select) => select.id),
   }));
   assertEqual(selects, {
-    // Each saved connection's judgment format (t-76028 F3) is a protocol
-    // choice too, folded in 「고급 — 판단 응답 형식」.
-    ids: ["judgment-format-fixture-OpenRouter", "judgment-provider-kind", "judgment-protocol", "judgment-listed-model"],
-    visible: ["judgment-provider-kind"],
-  }, "the provider is visible; protocol and inactive choices stay folded");
+    ids: [],
+    visible: [],
+  }, "the judgment card no longer carries legacy provider/format selects");
   // The library's own filter left with its cards (2026-11-11): the page
   // carries no chooser of its own beside the provider's.
   assertEqual(await pageA.locator("#managed-judgment-filter").count(), 0, "the old library's filter is still on the page");
@@ -8754,34 +8733,6 @@ await test("TypeSafe 키는 키체인에만 가고, Jev는 스위치 하나로 �
     await said("settings.workerModels.refreshed", "목록을 새로 받았습니다."), { timeout: UI_TIMEOUT },
   );
   await openJudgmentSettings(pageA);
-  const modelInput = pageA.locator("#typesafe-model-input");
-  assertEqual(await modelInput.inputValue(), JEV_MODEL_ALIAS, "the active alias was not shown");
-  assertEqual(await modelInput.getAttribute("placeholder"), JEV_MODEL_ALIAS);
-  const pinAt = backend.calls.length;
-  await modelInput.fill("jev-1.13.0");
-  await modelInput.dispatchEvent("change");
-  assert(!backend.calls.slice(pinAt).some((call) => call.command === "set_judgment_provider"), "editing applied a provider");
-  await pageA.click("#judgment-save-provider");
-  assertEqual((await backend.waitForCall("A", "set_judgment_provider", pinAt)).args.provider.model, "jev-1.13.0");
-  await statusIs(await said("settings.judgment.checkedAndApplied", "응답을 확인한 모델을 적용했습니다. 연결 확인은 작업 정확도 검증과 별개입니다."));
-  assertEqual(backend.zoSettings.smart[JEV_MODEL_SETTING], "jev-1.13.0");
-  await pageA.evaluate(() => refreshApiRouters());
-  assertEqual(await modelInput.inputValue(), "jev-1.13.0", "a reopened card lost the pin");
-  const slipAt = backend.calls.length;
-  await modelInput.fill("jev 1.13");
-  await modelInput.dispatchEvent("change");
-  await pageA.click("#judgment-save-provider");
-  await backend.waitForCall("A", "preflight_judgment_provider", slipAt);
-  await pageA.waitForFunction(() => !typesafeBusy);
-  assert(!backend.calls.slice(slipAt).some((call) => call.command === "set_judgment_provider"), "an invalid pin passed preflight and reached apply");
-  assertEqual(backend.zoSettings.smart[JEV_MODEL_SETTING], "jev-1.13.0", "a refused pin was written");
-  const unpinAt = backend.calls.length;
-  await modelInput.fill("");
-  await modelInput.dispatchEvent("change");
-  await pageA.click("#judgment-save-provider");
-  await backend.waitForCall("A", "set_judgment_provider", unpinAt);
-  await statusIs(await said("settings.judgment.checkedAndApplied", "응답을 확인한 모델을 적용했습니다. 연결 확인은 작업 정확도 검증과 별개입니다."));
-  assert(!(JEV_MODEL_SETTING in backend.zoSettings.smart), "an unpin left the key in the file");
 
   // A removal forgets the key and takes back what only a saved key offers.
   const removedAt = backend.calls.length;
@@ -8833,16 +8784,15 @@ await test("현재 판단 상태는 실행·요청 허용·응답 점검·실제
   await openModelReceive(page);
   const before = backend.calls.length;
   await page.click('#model-connection-groups [data-connection-id="jev"] [data-jev-key]');
-  assert((await page.locator("#judgment-provider-draft").textContent()).includes("Jev"));
-  assertEqual(await page.locator("#judgment-provider-draft").getAttribute("data-state"), "unapplied");
-  assert(await page.locator("#typesafe-key-state").isHidden(), "the active provider's key/check badge was attributed to a draft provider");
-  assert((await page.locator(JUDGMENT_NOW).textContent()).includes(label), "a Jev draft replaced the applied identity");
-  assert(!backend.calls.slice(before).some((call) => ["set_judgment_provider", "managed_judgment_start", "managed_judgment_check"].includes(call.command)), "opening a change performed a model action");
+  assert(await page.locator("#judgment-connection-settings").evaluate((node) => node.open), "Jev key disclosure did not open");
+  assert((await page.locator(JUDGMENT_NOW).textContent()).includes(label), "opening Jev key disclosure replaced the applied identity");
+  assert(!backend.calls.slice(before).some((call) => ["set_judgment_provider", "managed_judgment_start", "managed_judgment_check"].includes(call.command)), "opening Jev key disclosure performed a model action");
+  await page.fill("#typesafe-key-input", "candidate-jev-key");
   await page.click("#typesafe-check-btn");
   await page.waitForFunction(() => !typesafeBusy);
-  assertEqual(await page.locator("#judgment-current-usage").getAttribute("data-state"), "unknown", "a draft probe became actual usage");
-  assertEqual(await page.locator(JUDGMENT_STATE).getAttribute("data-model-state"), "running", "a draft probe replaced the current model's state");
-  return "running with requests disabled · matching check · usage unknown · explicit Jev draft";
+  assertEqual(await page.locator("#judgment-current-usage").getAttribute("data-state"), "unknown", "a key check became actual usage");
+  assertEqual(await page.locator(JUDGMENT_STATE).getAttribute("data-model-state"), "running", "a key check replaced the current model's state");
+  return "running with requests disabled · matching check · usage unknown · Jev key panel";
 }));
 
 await test("현재 모델과 다른 서버·점검 기록은 현재 상태로 표시하지 않는다", async () => withJudgmentStatus(async (page, provider) => {
@@ -8871,10 +8821,10 @@ await test("현재 모델과 다른 서버·점검 기록은 현재 상태로 �
   return "server provider, model and canonical identity must agree";
 }));
 
-await test("현재 상태 새로고침은 초안을 보존하고 늦은 응답을 버린다", async () => withJudgmentStatus(async (page, provider) => {
+await test("현재 상태 새로고침은 입력 중인 키를 보존하고 늦은 응답을 버린다", async () => withJudgmentStatus(async (page, provider) => {
   await openModelReceive(page);
   await page.click('#model-connection-groups [data-connection-id="jev"] [data-jev-key]');
-  await page.fill("#typesafe-model-input", "unapplied-cloud-model");
+  await page.fill("#typesafe-key-input", "unapplied-jev-key");
   const before = backend.calls.length;
   let finishSettings;
   let finishStatus;
@@ -8907,8 +8857,7 @@ await test("현재 상태 새로고침은 초안을 보존하고 늦은 응답�
   delete backend.judgmentUsageWait;
   await page.waitForFunction(() => !document.getElementById("judgment-status-refresh").disabled);
   assert((await page.locator(JUDGMENT_NOW).textContent()).includes("new-current-decision"), "a late read restored the old identity");
-  assertEqual(await page.inputValue("#typesafe-model-input"), "unapplied-cloud-model", "refresh discarded an unsaved draft");
-  assertEqual(await page.locator("#judgment-provider-draft").getAttribute("data-state"), "unapplied");
+  assertEqual(await page.inputValue("#typesafe-key-input"), "unapplied-jev-key", "refresh discarded an unsaved typed key");
   assert(await page.locator(JUDGMENT_STATE).getAttribute("data-model-state") !== "running");
   assertEqual(await page.locator("#judgment-current-usage").getAttribute("data-state"), "unknown", "a late usage read was assigned to a new model");
   await page.evaluate(() => setSettingsOpen(false));
@@ -9395,75 +9344,103 @@ await test("판단 상태는 다섯 언어·두 테마·좁은 폭에서 읽을 
   return "five languages · light/dark · narrow layout · keyboard refresh";
 }));
 
-await test("판단 모델은 명시적으로 적용하고 로컬 연결은 Jev 키를 쓰지 않는다", async () => {
+await test("통합 연결 편집기와 Google Gemini Decisions 프리셋은 키·프로토콜·역할 분리를 한곳에서 처리한다", async () => {
   await openJudgmentSettings(pageA);
   const previous = backend.zoSettings.smart === undefined ? undefined : clone(backend.zoSettings.smart);
-  const previousCheck = clone(backend.typesafeCheck);
-  backend.zoSettings.smart = { [JEV_MODEL_SETTING]: "jev-held", [JEV_SETTINGS_KEY]: { enabled: false, workspaces: ["/work/acme"] } };
-  backend.keychain.set(TYPESAFE_SERVICE, "cloud-fixture");
+  const previousProviders = clone(backend.zoSettings.providers);
+  const savedSettings = clone(backend.settings);
+  backend.routerProbeAnswers = {
+    ...(backend.routerProbeAnswers ?? {}),
+    "https://generativelanguage.googleapis.com/v1beta": ["gemini-decision-1", "gemini-2.5-flash"],
+  };
   try {
-    await pageA.evaluate(() => refreshApiRouters());
-    await pageA.selectOption("#judgment-provider-kind", "local");
-    await pageA.click("#judgment-local-manual");
-    await pageA.fill("#judgment-endpoint", "http://127.0.0.1:1234");
-    await pageA.fill("#typesafe-model-input", "acme/new-decision-model");
-    assert(await pageA.locator("#typesafe-check-btn").isEnabled(), "a complete draft cannot be checked without replacing the active provider");
-    assert(await pageA.locator("#typesafe-key-input").isHidden(), "an anonymous local server asked for a key");
-    assertEqual(backend.typesafeSettings().provider.kind, "jev", "typing silently changed the active provider");
-    const listingAt = backend.calls.length;
-    await pageA.click("#judgment-refresh-models");
-    const listing = await backend.waitForCall("A", "judgment_models", listingAt);
-    assertEqual(listing.args.provider.model, "acme/new-decision-model");
-    await pageA.waitForFunction(() => document.querySelectorAll("#judgment-model-options option").length === 2);
-    assertEqual(await pageA.inputValue("#typesafe-model-input"), "acme/new-decision-model", "refresh replaced the selected ID");
-    const appliedAt = backend.calls.length;
-    await pageA.click("#judgment-save-provider");
-    await backend.waitForCall("A", "set_judgment_provider", appliedAt);
-    await pageA.waitForFunction(() => !document.getElementById("typesafe-check-btn").disabled);
-    const provider = backend.typesafeSettings().provider;
-    assertEqual(provider, { kind: "local", protocol: "system_one", baseUrl: "http://127.0.0.1:1234", model: "acme/new-decision-model", requiresAuth: false });
-    assertEqual(backend.zoSettings.smart[JEV_MODEL_SETTING], "jev-held");
-    assertEqual(backend.zoSettings.smart[JEV_SETTINGS_KEY], { enabled: false, workspaces: ["/work/acme"] });
-    assertEqual(backend.keychain.get(TYPESAFE_SERVICE), "cloud-fixture");
-    if (process.env.JUDGMENT_SHOTS) {
-      for (const theme of ["light", "dark"]) {
-        await pageA.evaluate((selected) => { document.documentElement.dataset.theme = selected; }, theme);
-        await renderSettled(pageA);
-        await pageA.locator("#typesafe-card").screenshot({ path: resolve(process.env.JUDGMENT_SHOTS, `judgment-local-${theme}.png`), animations: "disabled" });
-      }
-      await pageA.evaluate(() => { delete document.documentElement.dataset.theme; });
+    await pageA.evaluate(() => modelConnectionsController.addManual());
+    await pageA.selectOption("#router-preset-select", "gemini-decisions");
+    assertEqual(await pageA.inputValue("#router-auth-header"), "x-goog-api-key", "Gemini Decisions auth header must be x-goog-api-key");
+    assertEqual(await pageA.inputValue("#router-auth-scheme"), "", "Gemini Decisions must use raw header without Bearer scheme");
+    assertEqual(await pageA.inputValue("#router-judgment-protocol"), "gemini_decisions", "Gemini Decisions preset must set gemini_decisions protocol");
+    assertEqual(await pageA.inputValue("#router-manual-models"), "gemini-decision-1", "Gemini Decisions preset must prefill gemini-decision-1");
+    assert(await pageA.locator("#router-save-btn").isEnabled(), "prefilled default model must enable Save immediately");
+
+    // Probe /v1beta/models and verify decision model is checked while coding chat model is left unchecked.
+    await pageA.fill("#router-key-input", "gem-fixture-key");
+    const testAt = backend.calls.length;
+    await pageA.click("#router-test-btn");
+    const probed = await backend.waitForCall("A", "test_router_connection", testAt);
+    assertEqual(probed.args.arrayField, "models");
+    assertEqual(probed.args.idPrefixStrip, "models/");
+    assertEqual(probed.args.contextField, "inputTokenLimit");
+    await pageA.waitForFunction(() => document.querySelectorAll(".router-model-check").length === 2);
+    assert(await pageA.locator('.router-model-check[data-id="gemini-decision-1"]').isChecked());
+    assert(!(await pageA.locator('.router-model-check[data-id="gemini-2.5-flash"]').isChecked()));
+
+    // Dark and light WCAG checks on unified #router-card.
+    for (const theme of ["light", "dark"]) {
+      await setQualityTheme(pageA, theme);
+      await renderSettled(pageA);
+      assertEqual(await axeViolations(pageA, AxeBuilder, "#router-card"), [], `${theme} unified router-card accessibility`);
     }
-    const identity = backend.typesafeSettings().providerIdentity;
-    backend.typesafeCheck = { answered: true, model: `${identity}:actual-decision-model`, elapsedMs: 42 };
-    const checkedAt = backend.calls.length;
-    await pageA.click("#typesafe-check-btn");
-    assertEqual((await backend.waitForCall("A", "check_typesafe_key", checkedAt)).args.providerIdentity, identity);
-    await pageA.waitForFunction(() => document.querySelector("#typesafe-status .settings-status-said")?.textContent.includes("actual-decision-model"));
-    assert(!(await statusSaid(pageA, "typesafe-status")).includes(identity), "a machine identity was displayed as the model");
-    let finishCheck;
-    backend.typesafeCheckWait = new Promise((resolve) => { finishCheck = resolve; });
-    const delayedAt = backend.calls.length;
-    await pageA.click("#typesafe-check-btn");
-    await backend.waitForCall("A", "check_typesafe_key", delayedAt);
-    backend.zoSettings.smart.judgmentProvider.model = "another-windows-selection";
-    await pageA.evaluate(() => refreshTypeSafe());
-    finishCheck({ answered: true, model: `${identity}:old-model`, elapsedMs: 10 });
-    delete backend.typesafeCheckWait;
-    await pageA.waitForFunction(() => !typesafeBusy);
-    assertEqual(await pageA.locator("#typesafe-key-state").textContent(), await standingWord(pageA, "unchecked"), "a late connection check approved a different model");
-    assert(!(await statusSaid(pageA, "typesafe-status")).includes("old-model"));
-    await pageA.selectOption("#judgment-provider-kind", "jev");
-    assertEqual(await pageA.inputValue("#typesafe-model-input"), "jev-held", "returning to Jev lost its pin");
-    await pageA.click("#judgment-save-provider");
-    await pageA.waitForFunction(() => document.getElementById("judgment-save-provider").disabled);
-    assertEqual(backend.typesafeSettings().provider.kind, "jev");
+
+    const saveAt = backend.calls.length;
+    await pageA.click("#router-save-btn");
+    const saved = await backend.waitForCall("A", "save_api_router", saveAt);
+    assertEqual(saved.args.judgmentProtocol, "gemini_decisions");
+    assertEqual(saved.args.roles, ["judgment"]);
+    await pageA.click('#router-card [data-connection-nav="catalog"]');
+    await renderSettled(pageA);
+
+    // Excluded from Coding chooser, present in Judgment chooser, and selectable.
+    await pageA.click('[data-model-change="coding"]');
+    assertEqual(await pageA.locator('input[name="model-pick-coding"][value*="gemini-decision-1"]').count(), 0, "judgment-only connection leaked into coding picker");
+    await pageA.click('[data-model-change="coding"]');
+
+    await pageA.click('[data-model-change="judgment"]');
+    const gemId = backend.zoSettings.providers.find((p) => p.name === "Google Gemini Decisions").connection.id;
+    const gemPick = pageA.locator(`input[name="model-pick-judgment"][value='${JSON.stringify([gemId, "gemini-decision-1"])}']`);
+    assertEqual(await gemPick.count(), 1, "Gemini Decisions model missing from judgment picker");
+    await gemPick.check();
+    await pageA.waitForSelector('[data-verdict="usable"]');
+    await pageA.click('[data-model-apply="judgment"]');
+    await pageA.waitForSelector('[data-model-apply="judgment"]', { state: "detached" });
+
+    // Editing an active in-use connection succeeds and bumps generation, updating active settings.
+    await pageA.locator(`[data-connection-id="${gemId}"] button`, { hasText: "설정" }).click();
+    await pageA.locator("#router-card details.settings-fold > summary").click();
+    await pageA.fill("#router-manual-models", "gemini-decision-1\ngemini-decision-preview");
+    await pageA.waitForFunction(() => document.querySelectorAll(".router-model-check").length === 2);
+    assert(await pageA.locator("#router-save-btn").isEnabled(), "typing manual models must enable Save immediately on input");
+    await pageA.click("#router-save-btn");
+    await pageA.waitForFunction((id) => modelConnectionsController.state?.connections.find((c) => c.id === id)?.generation === 1, gemId);
+    assertEqual(backend.typesafeSettings().provider.protocol, "gemini_decisions");
+
+    // Check minimal Jev key panel WCAG accessibility in light/dark themes.
+    await pageA.click('#router-card [data-connection-nav="catalog"]');
+    await openSettings(pageA, "judgment-models");
+    await openModelFolds(pageA);
+    for (const theme of ["light", "dark"]) {
+      await setQualityTheme(pageA, theme);
+      await renderSettled(pageA);
+      assertEqual(await axeViolations(pageA, AxeBuilder, "#judgment-connection-settings"), [], `${theme} minimal Jev key panel accessibility`);
+    }
   } finally {
+    delete backend.routerProbeAnswers;
     backend.zoSettings.smart = previous;
-    backend.typesafeCheck = previousCheck;
-    delete backend.typesafeCheckWait;
-    await pageA.evaluate(() => { judgmentProviderController.draft = null; return refreshApiRouters(); });
+    backend.zoSettings.providers = previousProviders;
+    backend.settings = savedSettings;
+    for (const page of [pageA, pageB]) {
+      await page.evaluate(([rev, saved]) => {
+        settingsRevision = rev;
+        theme = saved;
+        document.documentElement.dataset.theme = saved;
+      }, [savedSettings.revision, savedSettings.theme]);
+    }
+    await pageA.evaluate(() => {
+      modelConnectionsController.show("catalog");
+      setSettingsOpen(false);
+      return refreshApiRouters();
+    });
   }
-  return "Jev pin kept · anonymous local check · exact ID kept · no chat adapter";
+  return "Gemini Decisions preset + role filtering + manual input + in-use edit + WCAG dark/light";
 });
 
 await test("로컬 모델은 서버 주소 대신 다운로드 상태를 보이고 취소와 오래된 진행 이벤트를 구별한다", async () => {
@@ -9471,12 +9448,10 @@ await test("로컬 모델은 서버 주소 대신 다운로드 상태를 보이�
   delete backend.managedModelState;
   backend.managedPendingKinds = new Set(["download"]);
   await openJudgmentSettings(pageA);
-  await pageA.evaluate(() => { managedJudgmentController.snapshot = null; judgmentProviderController.localMode = "managed"; });
+  await pageA.evaluate(() => { managedJudgmentController.snapshot = null; return managedJudgmentController.refresh(); });
   try {
-    await pageA.selectOption("#judgment-provider-kind", "local");
     await pageA.waitForFunction(() => managedJudgmentController.snapshot?.models.length > 0);
     assert(await pageA.locator("#managed-judgment-panel").isVisible(), "local selection does not offer managed models");
-    assert(await pageA.locator("#judgment-endpoint").isHidden(), "local setup still starts with an empty server address");
     const applied = clone(backend.typesafeSettings().provider);
     // A model a list file added waits in 「고급」 until it is received; it has
     // no row before that (t-69998, and 2026-11-11 for the list's place).
@@ -9511,10 +9486,7 @@ await test("로컬 모델은 서버 주소 대신 다운로드 상태를 보이�
   } finally {
     backend.zoSettings.smart = previous;
     delete backend.managedPendingKinds;
-    await pageA.evaluate(() => {
-      judgmentProviderController.draft = null;
-      return refreshApiRouters();
-    });
+    await pageA.evaluate(() => refreshApiRouters());
   }
   return "no server field · a listed model's revision-bound download · progress on its row · stale event ignored · cancellation is not installation";
 });
@@ -9527,9 +9499,8 @@ await test("로컬 모델은 준비와 응답 확인을 마친 같은 서버만 
   backend.managedModelState.models[0].installed = true;
   backend.managedCheckFailure = true;
   await openJudgmentSettings(pageA);
-  await pageA.evaluate(() => { managedJudgmentController.snapshot = null; judgmentProviderController.localMode = "managed"; });
+  await pageA.evaluate(() => { managedJudgmentController.snapshot = null; return managedJudgmentController.refresh(); });
   try {
-    await pageA.selectOption("#judgment-provider-kind", "local");
     await pageA.waitForFunction(() => managedJudgmentController.snapshot?.models[0]?.installed);
     // The model's own row carries its buttons (2026-11-11): 「판단에 쓰기」
     // starts, checks and applies, as the old card's 「실행하고 적용」 did.
@@ -9571,7 +9542,7 @@ await test("로컬 모델은 준비와 응답 확인을 마친 같은 서버만 
     backend.zoSettings.smart = previous;
     delete backend.managedCheckFailure;
     delete backend.managedChangeOnCheck;
-    await pageA.evaluate(() => { judgmentProviderController.draft = null; return refreshApiRouters(); });
+    await pageA.evaluate(() => refreshApiRouters());
   }
   return "failed check cannot apply · cross-window identity guard · explicit apply · stopped is not running";
 });
@@ -9898,9 +9869,8 @@ await test("로컬 모델 실패는 실제 원인과 다음 행동을 안내하�
   delete backend.managedModelState;
   backend.managedJudgmentSettings();
   await openJudgmentSettings(pageA);
-  await pageA.evaluate(() => { managedJudgmentController.snapshot = null; judgmentProviderController.localMode = "managed"; });
+  await pageA.evaluate(() => { managedJudgmentController.snapshot = null; return managedJudgmentController.refresh(); });
   try {
-    await pageA.selectOption("#judgment-provider-kind", "local");
     await pageA.waitForFunction(() => managedJudgmentController.snapshot?.models.length > 0);
     const before = clone(backend.typesafeSettings().provider);
     backend.managedModelState.operation = { id: "fixture-space-failure", kind: "download", modelId: "fixture-decision", state: "failed", error: "insufficient_space", receivedBytes: 0, totalBytes: 1024 };
@@ -9911,7 +9881,7 @@ await test("로컬 모델 실패는 실제 원인과 다음 행동을 안내하�
     assertEqual(backend.typesafeSettings().provider, before, "a failed installation replaced the provider");
   } finally {
     backend.managedModelState = previousManaged;
-    await pageA.evaluate(() => { managedJudgmentController.snapshot = null; judgmentProviderController.draft = null; return refreshApiRouters(); });
+    await pageA.evaluate(() => { managedJudgmentController.snapshot = null; return refreshApiRouters(); });
   }
   return "actionable storage refusal · no configuration change";
 });
@@ -9922,9 +9892,8 @@ await test("카탈로그 추가는 크기와 현재 목록에 묶이고 설치�
   backend.managedJudgmentSettings();
   backend.managedModelState.catalogFingerprint = "fixture-catalog";
   await openJudgmentSettings(pageA);
-  await pageA.evaluate(() => { managedJudgmentController.snapshot = null; judgmentProviderController.localMode = "managed"; });
+  await pageA.evaluate(() => { managedJudgmentController.snapshot = null; return managedJudgmentController.refresh(); });
   try {
-    await pageA.selectOption("#judgment-provider-kind", "local");
     await pageA.waitForFunction(() => managedJudgmentController.snapshot?.catalogFingerprint === "fixture-catalog");
     assertEqual(await pageA.locator("#managed-judgment-register").count(), 1, "the model library cannot add a new catalog");
     await pageA.locator("#managed-judgment-register").evaluate((element) => { element.open = true; });
@@ -9944,7 +9913,7 @@ await test("카탈로그 추가는 크기와 현재 목록에 묶이고 설치�
     assert(!backend.calls.slice(callsAt).some((entry) => ["managed_judgment_prepare_runtime", "managed_judgment_install", "managed_judgment_start", "managed_judgment_apply"].includes(entry.command)), "catalog registration executed a model lifecycle action");
   } finally {
     backend.managedModelState = previousManaged;
-    await pageA.evaluate(() => { managedJudgmentController.snapshot = null; judgmentProviderController.draft = null; return refreshApiRouters(); });
+    await pageA.evaluate(() => { managedJudgmentController.snapshot = null; return refreshApiRouters(); });
   }
   return "bounded file · exact instance/catalog binding · registration is not installation or application";
 });
@@ -9958,9 +9927,8 @@ await test("모델별 실행 환경은 서로 준비됐다고 표시하지 않�
   model.runtime = { state: "missing", pythonRequirement: "fixture-model-runtime", downloadBytes: 2048, reason: null };
   model.installed = true;
   await openJudgmentSettings(pageA);
-  await pageA.evaluate(() => { managedJudgmentController.snapshot = null; judgmentProviderController.localMode = "managed"; });
+  await pageA.evaluate(() => { managedJudgmentController.snapshot = null; return managedJudgmentController.refresh(); });
   try {
-    await pageA.selectOption("#judgment-provider-kind", "local");
     await pageA.waitForFunction(() => managedJudgmentController.snapshot?.models[0]?.runtime?.state === "missing");
     assertEqual(await pageA.evaluate(() => managedJudgmentController.snapshot.models[0].runtime.state), "missing", "an unrelated runtime made this model ready");
     // The model's row carries the one button; the engine it lacks is said on
@@ -9982,68 +9950,9 @@ await test("모델별 실행 환경은 서로 준비됐다고 표시하지 않�
   } finally {
     delete backend.managedCheckFailure;
     backend.managedModelState = previousManaged;
-    await pageA.evaluate(() => { managedJudgmentController.snapshot = null; judgmentProviderController.draft = null; return refreshApiRouters(); });
+    await pageA.evaluate(() => { managedJudgmentController.snapshot = null; return refreshApiRouters(); });
   }
   return "per-model preparation · no global-runtime false readiness";
-});
-
-await test("새 판단 연결은 적용 전에 확인하고 실패나 다른 창의 변경을 덮지 않는다", async () => {
-  const previous = backend.zoSettings.smart === undefined ? undefined : clone(backend.zoSettings.smart);
-  let finishProbe;
-  await openJudgmentSettings(pageA);
-  try {
-    await pageA.selectOption("#judgment-provider-kind", "local");
-    await pageA.click("#judgment-local-manual");
-    await pageA.fill("#judgment-endpoint", "http://127.0.0.1:32103");
-    await pageA.fill("#typesafe-model-input", "acme/decision");
-    const before = clone(backend.typesafeSettings().provider);
-    const identity = backend.typesafeSettings().providerIdentity;
-    backend.judgmentPreflight = { candidateIdentity: "fixture-candidate", activeProviderIdentity: identity, answered: false, model: null, failure: "schema", elapsedMs: 1 };
-    const failedAt = backend.calls.length;
-    await pageA.click("#judgment-save-provider");
-    await pageA.waitForFunction(() => !typesafeBusy);
-    assertEqual(backend.typesafeSettings().provider, before, "an invalid connection replaced the working provider before it was checked");
-    assert(backend.calls.slice(failedAt).some((entry) => entry.command === "preflight_judgment_provider"), "apply did not probe the candidate");
-    assert(!backend.calls.slice(failedAt).some((entry) => entry.command === "set_judgment_provider"), "a failed probe reached apply");
-    backend.judgmentPreflight.answered = true;
-    backend.judgmentPreflight.model = "fixture-candidate:acme/decision";
-    backend.judgmentPreflight.failure = null;
-    const checkedAt = backend.calls.length;
-    await pageA.click("#typesafe-check-btn");
-    await backend.waitForCall("A", "preflight_judgment_provider", checkedAt);
-    await pageA.waitForFunction(() => !typesafeBusy);
-    assertEqual(backend.typesafeSettings().provider, before, "a standalone draft check applied its candidate");
-    backend.judgmentPreflightWait = new Promise((resolveProbe) => { finishProbe = resolveProbe; });
-    const staleAt = backend.calls.length;
-    await pageA.click("#judgment-save-provider");
-    await backend.waitForCall("A", "preflight_judgment_provider", staleAt);
-    backend.zoSettings.smart = { ...(backend.zoSettings.smart ?? {}), [JEV_MODEL_SETTING]: "jev-other-window", judgmentProvider: { ...before, kind: "jev" } };
-    finishProbe(backend.judgmentPreflight);
-    await pageA.waitForFunction(() => !typesafeBusy);
-    assertEqual(backend.typesafeSettings().provider.model, "jev-other-window", "a stale probe overwrote the other window's choice");
-    assert(!backend.calls.slice(staleAt).some((entry) => entry.command === "set_judgment_provider"), "a stale probe reached apply");
-    delete backend.judgmentPreflightWait;
-    delete backend.judgmentPreflight;
-    await pageA.evaluate(() => { judgmentProviderController.draft = null; return refreshApiRouters(); });
-    await pageA.selectOption("#judgment-provider-kind", "local");
-    await pageA.click("#judgment-local-manual");
-    await pageA.fill("#judgment-endpoint", "http://127.0.0.1:32103");
-    await pageA.fill("#typesafe-model-input", "acme/decision");
-    const expectedProviderIdentity = backend.typesafeSettings().providerIdentity;
-    const appliedAt = backend.calls.length;
-    await pageA.click("#judgment-save-provider");
-    const applied = await backend.waitForCall("A", "set_judgment_provider", appliedAt);
-    assertEqual(applied.args.expectedProviderIdentity, expectedProviderIdentity, "apply lacks the active-identity compare-and-set guard");
-    await pageA.waitForFunction(() => !typesafeBusy);
-    assertEqual(backend.typesafeSettings().provider.model, "acme/decision");
-  } finally {
-    finishProbe?.(backend.judgmentPreflight ?? {});
-    delete backend.judgmentPreflight;
-    delete backend.judgmentPreflightWait;
-    backend.zoSettings.smart = previous;
-    await pageA.evaluate(() => { judgmentProviderController.draft = null; return refreshApiRouters(); });
-  }
-  return "candidate failure preserves active model · draft check is read-only · stale probe refuses · atomic apply after success";
 });
 
 await test("이 컴퓨터의 줄과 「고급」은 키보드와 다섯 언어·두 테마·좁은 화면에서 쓸 수 있다", async () => {
@@ -10119,157 +10028,47 @@ await test("이 컴퓨터의 줄과 「고급」은 키보드와 다섯 언어·
   return "real Enter on a row and on a listed model · 5 locales × 2 themes · supported 720×480 minimum and wider viewports";
 });
 
-await test("판단 연결 시험은 입력 키를 임시로 쓰고 실패해도 기존 키를 바꾸지 않는다", async () => {
+await test("Jev 키 확인은 입력 키를 임시로 쓰고 실패해도 기존 키를 바꾸지 않는다", async () => {
   const previous = backend.zoSettings.smart === undefined ? undefined : clone(backend.zoSettings.smart);
-  const provider = { kind: "remote", protocol: "openai_json", baseUrl: "https://decision-key.example.com/v1", model: "acme/decision", requiresAuth: true };
-  const service = backend.judgmentService(provider);
+  const service = TYPESAFE_SERVICE;
   const previousKey = backend.keychain.get(service);
-  backend.zoSettings.smart = { ...(previous ?? {}), judgmentProvider: provider };
   backend.keychain.set(service, "kept-fixture-key");
   const identity = backend.typesafeSettings().providerIdentity;
+  let finishCheck;
   try {
     await openJudgmentSettings(pageA);
-    backend.judgmentModelsError = "unauthorized";
     backend.judgmentPreflight = { candidateIdentity: "fixture-candidate", activeProviderIdentity: identity, answered: false, failure: "unauthorized" };
-    for (const [button, command] of [["judgment-refresh-models", "judgment_models"], ["typesafe-check-btn", "preflight_judgment_provider"]]) {
-      await pageA.fill("#typesafe-key-input", "rejected-fixture-key");
-      const began = backend.calls.length;
-      await pageA.click(`#${button}`);
-      const call = await backend.waitForCall("A", command, began);
-      await pageA.waitForFunction(() => !typesafeBusy && !judgmentProviderController.loading);
-      assertEqual(backend.keychain.get(service), "kept-fixture-key", "a failed connection test replaced the active credential");
-      assertEqual(call.args.key, "rejected-fixture-key", "the test did not use the entered candidate credential");
-      assert(!backend.calls.slice(began).some((one) => ["save_typesafe_key", "set_judgment_provider"].includes(one.command)), "a read-only connection test wrote settings or a key");
-      assertEqual(backend.typesafeSettings().providerIdentity, identity);
-    }
+    await pageA.fill("#typesafe-key-input", "rejected-fixture-key");
+    const began = backend.calls.length;
+    await pageA.click("#typesafe-check-btn");
+    const call = await backend.waitForCall("A", "preflight_judgment_provider", began);
+    await pageA.waitForFunction(() => !typesafeBusy);
+    assertEqual(backend.keychain.get(service), "kept-fixture-key", "a failed key check replaced the active credential");
+    assertEqual(call.args.key, "rejected-fixture-key", "the test did not use the entered candidate credential");
+    assert(!backend.calls.slice(began).some((one) => ["save_typesafe_key", "set_judgment_provider"].includes(one.command)), "a read-only check wrote settings or a key");
+    assertEqual(backend.typesafeSettings().providerIdentity, identity);
+
+    // Delayed check returns after identity changed: refused safely.
+    backend.judgmentPreflightWait = new Promise((resolve) => { finishCheck = resolve; });
+    const delayedAt = backend.calls.length;
+    await pageA.click("#typesafe-check-btn");
+    await backend.waitForCall("A", "preflight_judgment_provider", delayedAt);
+    backend.zoSettings.smart = { ...(backend.zoSettings.smart ?? {}), [JEV_MODEL_SETTING]: "jev-other-window" };
+    await pageA.evaluate(() => refreshTypeSafe());
+    finishCheck({ candidateIdentity: "fixture-candidate", activeProviderIdentity: identity, answered: true, model: "old-model", elapsedMs: 10 });
+    delete backend.judgmentPreflightWait;
+    await pageA.waitForFunction(() => !typesafeBusy);
+    assert(!(await statusSaid(pageA, "typesafe-status")).includes("old-model"), "a stale key check showed an old answer");
   } finally {
-    delete backend.judgmentModelsError;
+    finishCheck?.({});
     delete backend.judgmentPreflight;
+    delete backend.judgmentPreflightWait;
     if (previousKey === undefined) backend.keychain.delete(service);
     else backend.keychain.set(service, previousKey);
     backend.zoSettings.smart = previous;
-    await pageA.evaluate(() => { judgmentProviderController.draft = null; return refreshApiRouters(); });
+    await pageA.evaluate(() => refreshApiRouters());
   }
-  return "discovery and preflight are read-only · the current credential survives failure";
-});
-
-await test("판단 서버도 주소와 키로 연결하고 모델을 고른 뒤 검증해 적용한다", async () => {
-  await openJudgmentSettings(pageA);
-  const previous = backend.zoSettings.smart === undefined ? undefined : clone(backend.zoSettings.smart);
-  try {
-    await pageA.selectOption("#judgment-provider-kind", "remote");
-    assertEqual(await pageA.locator("#judgment-protocol").count(), 1, "a custom server has no protocol choice");
-    await pageA.selectOption("#judgment-protocol", "openai_json");
-    await pageA.fill("#judgment-endpoint", "https://decisions.example.com/v1");
-    await pageA.fill("#typesafe-model-input", "");
-    await pageA.fill("#typesafe-key-input", "decision-fixture-key");
-    assertEqual(await pageA.locator("#typesafe-status").textContent(), "", "the new connection still claims a previous model was checked or applied");
-    const candidate = await pageA.evaluate(() => judgmentProviderController.current());
-    const service = backend.judgmentService(candidate);
-    const storedBefore = backend.keychain.get(service);
-    const began = backend.calls.length;
-    await pageA.click("#judgment-refresh-models");
-    await backend.waitForCall("A", "judgment_models", began);
-    await pageA.waitForFunction(() => !judgmentProviderController.loading);
-    const calls = backend.calls.slice(began).filter((call) => ["save_typesafe_key", "judgment_models"].includes(call.command));
-    assertEqual(calls.map((call) => call.command), ["judgment_models"], "discovery wrote a credential before the connection was applied");
-    assertEqual(calls[0].args.provider.protocol, "openai_json");
-    assertEqual(calls[0].args.key, "decision-fixture-key", "discovery did not use the entered credential");
-    assertEqual(backend.keychain.get(service), storedBefore, "discovery replaced the stored credential");
-    assertEqual(backend.typesafeSettings().provider.kind, "jev", "discovery applied the candidate before its answer was checked");
-    await pageA.selectOption("#judgment-listed-model", "fixture-decision-b");
-    for (const theme of SETTINGS_QUALITY_SPEC.themes) {
-      await setQualityTheme(pageA, theme);
-      await renderSettled(pageA);
-      assertEqual(await axeViolations(pageA, AxeBuilder, "#judgment-connection-settings"), [], `${theme} custom connection accessibility`);
-      if (process.env.JUDGMENT_CONNECTION_SHOTS) {
-        await mkdir(process.env.JUDGMENT_CONNECTION_SHOTS, { recursive: true });
-        await pageA.locator("#judgment-connection-settings").screenshot({ path: resolve(process.env.JUDGMENT_CONNECTION_SHOTS, `connection-${theme}.png`), animations: "disabled" });
-      }
-    }
-    const applyAt = backend.calls.length;
-    await pageA.click("#judgment-save-provider");
-    await backend.waitForCall("A", "set_judgment_provider", applyAt);
-    assertEqual(backend.typesafeSettings().provider.model, "fixture-decision-b");
-    assertEqual(backend.typesafeSettings().provider.protocol, "openai_json");
-    await pageA.waitForFunction(() => !typesafeBusy && !typesafeRefreshing);
-    assertEqual(backend.keychain.get(service), "decision-fixture-key", "applying the checked connection did not keep its credential");
-    assertEqual(await pageA.inputValue("#typesafe-key-input"), "", "the applied key remained in the form");
-  } finally {
-    backend.zoSettings.smart = previous;
-    await pageA.evaluate(() => { judgmentProviderController.draft = null; return refreshApiRouters(); });
-  }
-  return "temporary key → model discovery → selected model → checked settings and key commit";
-});
-
-await test("판단 서버 주소 오류는 고칠 방법을 말하고 현재 모델은 유지한다", async () => {
-  await openJudgmentSettings(pageA);
-  const previous = backend.zoSettings.smart === undefined ? undefined : clone(backend.zoSettings.smart);
-  const identity = backend.typesafeSettings().providerIdentity;
-  try {
-    await pageA.selectOption("#judgment-provider-kind", "remote");
-    await pageA.fill("#judgment-endpoint", "http://gateway.example.com/v1");
-    backend.judgmentModelsError = "provider_https_required";
-    await pageA.click("#judgment-refresh-models");
-    await pageA.waitForFunction(() => !judgmentProviderController.loading);
-    const status = await pageA.locator("#judgment-model-status").textContent();
-    assert(status.includes("HTTPS") && !status.includes("provider_https_required"), "the address refusal is still an unexplained token", status);
-    assertEqual(backend.typesafeSettings().providerIdentity, identity, "failed discovery changed the current provider");
-    backend.judgmentPreflightError = "provider_https_required";
-    await pageA.fill("#typesafe-model-input", "fixture-decision");
-    await pageA.click("#judgment-save-provider");
-    await pageA.waitForFunction(() => !typesafeBusy);
-    const said = await pageA.locator("#typesafe-status .settings-status-said").textContent();
-    assert(said.includes("HTTPS") && !said.includes("provider_https_required"), "apply displayed the raw address token", said);
-    assertEqual(backend.typesafeSettings().providerIdentity, identity, "failed apply changed the current provider");
-  } finally {
-    delete backend.judgmentModelsError;
-    delete backend.judgmentPreflightError;
-    backend.zoSettings.smart = previous;
-    await pageA.evaluate(() => { judgmentProviderController.draft = null; return refreshApiRouters(); });
-  }
-  return "actionable address failure · current selection unchanged";
-});
-
-await test("다른 서버의 키를 모델 선택 전에 저장하고 늦은 목록은 새 선택을 덮지 않는다", async () => {
-  await openJudgmentSettings(pageA);
-  const previous = backend.zoSettings.smart === undefined ? undefined : clone(backend.zoSettings.smart);
-  let finishListing;
-  try {
-    await pageA.selectOption("#judgment-provider-kind", "remote");
-    await pageA.fill("#judgment-endpoint", "https://decisions.example.com");
-    await pageA.fill("#typesafe-model-input", "");
-    await pageA.fill("#typesafe-key-input", "remote-fixture");
-    const keyAt = backend.calls.length;
-    await pageA.click("#typesafe-save-btn");
-    const saved = await backend.waitForCall("A", "save_typesafe_key", keyAt);
-    assertEqual(saved.args.provider.model, "", "the key required a model before discovery");
-    assertEqual(backend.keychain.get(backend.judgmentService(saved.args.provider)), "remote-fixture");
-    assertEqual(backend.typesafeSettings().provider.kind, "jev", "saving a draft key activated its provider");
-    assert(await pageA.locator("#judgment-provider-dirty").isVisible(), "saving a key discarded the draft");
-    backend.judgmentModelsWait = new Promise((resolve) => { finishListing = resolve; });
-    const listAt = backend.calls.length;
-    await pageA.click("#judgment-refresh-models");
-    await backend.waitForCall("A", "judgment_models", listAt);
-    await pageA.fill("#typesafe-key-input", "unsaved-fixture");
-    await pageA.fill("#judgment-endpoint", "https://other.example.com");
-    assertEqual(await pageA.inputValue("#typesafe-key-input"), "", "an unsaved key followed a different server");
-    await pageA.fill("#typesafe-model-input", "new-head");
-    finishListing([{ id: "old-server-head" }]);
-    delete backend.judgmentModelsWait;
-    await renderSettled(pageA);
-    assertEqual(await pageA.locator("#judgment-model-options option").count(), 0, "a stale list filled a different server");
-    assertEqual(await pageA.inputValue("#typesafe-model-input"), "new-head");
-    await pageA.click("#judgment-revert-provider");
-    assertEqual(await pageA.inputValue("#judgment-provider-kind"), "jev");
-    assert(await pageA.locator("#judgment-provider-dirty").isHidden());
-  } finally {
-    finishListing?.([]);
-    delete backend.judgmentModelsWait;
-    backend.zoSettings.smart = previous;
-    await pageA.evaluate(() => { judgmentProviderController.draft = null; return refreshApiRouters(); });
-  }
-  return "server-scoped credential before discovery · stale catalog discarded";
+  return "candidate Jev key preflight is read-only · stale identity discarded";
 });
 
 // While Jev is on, the card says for each feature whether it acts or still
@@ -17091,7 +16890,7 @@ async function withModelScene(prepare, run) {
     await openSettings(pageA, "judgment-models");
     await pageA.evaluate(() => {
       Object.assign(modelConnectionsController, { setup: null, setupDismissed: false, picking: null, draft: null, adopting: null, receiving: false });
-      for (const held of [modelConnectionsController.checks, modelConnectionsController.judged, modelConnectionsController.said, modelConnectionsController.formats, modelConnectionsController.usedFormats, modelConnectionsController.fallbackFormats]) held.clear();
+      for (const held of [modelConnectionsController.checks, modelConnectionsController.judged, modelConnectionsController.said, modelConnectionsController.usedFormats, modelConnectionsController.fallbackFormats]) held.clear();
       routerPresets = [];
       return refreshApiRouters();
     });
@@ -17108,7 +16907,7 @@ async function withModelScene(prepare, run) {
     await setQualityTheme(pageA, "dark");
     await pageA.evaluate(() => {
       Object.assign(modelConnectionsController, { setup: null, setupDismissed: false, picking: null, draft: null, adopting: null, receiving: false });
-      for (const held of [modelConnectionsController.checks, modelConnectionsController.judged, modelConnectionsController.said, modelConnectionsController.formats, modelConnectionsController.usedFormats, modelConnectionsController.fallbackFormats]) held.clear();
+      for (const held of [modelConnectionsController.checks, modelConnectionsController.judged, modelConnectionsController.said, modelConnectionsController.usedFormats, modelConnectionsController.fallbackFormats]) held.clear();
       routerPresets = [];
       return refreshApiRouters();
     });
@@ -18054,9 +17853,10 @@ await test("판단 모델: 답 토큰 확률을 주지 않는 서버는 확률�
   await pageA.click('[data-model-apply="judgment"]');
   const applied = await backend.waitForCall("A", "select_model_connection", at);
   assertEqual(applied.args.reference.protocol, "openai_json", "the apply used a format the server refused");
-  // A format the person picked in 「고급」 is theirs: its refusal stands.
+  // A protocol explicitly pinned on the connection stands: its refusal stands.
   await pageA.waitForSelector('[data-model-apply="judgment"]', { state: "detached" });
-  await pageA.evaluate(() => { modelConnectionsController.formats.set("judge", "openai_logprobs"); modelConnectionsController.judged.clear(); });
+  backend.zoSettings.smart = { ...(backend.zoSettings.smart ?? {}), judgmentFormats: { judge: "openai_logprobs" } };
+  await pageA.evaluate(() => { modelConnectionsController.judged.clear(); return modelConnectionsController.refresh(); });
   await pageA.click('[data-model-change="judgment"]');
   at = backend.calls.length;
   await pageA.locator(`input[value='${JSON.stringify(["judge", "judge-model"])}']`).check();
@@ -18160,9 +17960,10 @@ await test("판단 고르기: System One을 권하고, 일반 LLM을 고르면 �
     { name: "Judge", base_url: "https://judge.example.test/v1", models: ["judge-model"], requires_auth: false, connection: { id: "judge", generation: 2 } },
   ];
 }, async () => {
-  // Asked to write its probabilities: the format picked in 「고급」 (2026-11-08:
-  // a connection is first asked for its answer token's probability).
-  await pageA.evaluate(() => modelConnectionsController.formats.set("judge", "openai_json"));
+  // Asked to write its probabilities: the format set on the connection
+  // (2026-11-08: a connection is first asked for its answer token's probability).
+  backend.zoSettings.smart = { ...(backend.zoSettings.smart ?? {}), judgmentFormats: { judge: "openai_json" } };
+  await pageA.evaluate(() => modelConnectionsController.refresh());
   await pageA.click('[data-model-change="judgment"]');
   assert(await pageA.locator("[data-judgment-advice]").isVisible(), "the chooser does not recommend System One");
   const general = JSON.stringify(["judge", "judge-model"]);
@@ -18409,9 +18210,10 @@ await test("검수 F2: 빈 zo 목록을 먼저 읽은 뒤 새 연결을 저장�
 }));
 
 await test("검수 F3: 판단 형식은 연결이 쓰던 그대로 — System One과 OpenAI JSON 각각 확인·적용이 같은 형식이고, 바꾸는 것은 「고급」에서만 (t-76028)", async () => withModelScene(() => {
+  backend.keychain.set("dev.zerocode.router.ZEROCODE_ROUTER_JUDGE_KEY", "fixture-judge-key");
   backend.zoSettings.providers = [
     { name: "Bench", base_url: "http://127.0.0.1:8091/v1", models: ["bench-a", "bench-b"], requires_auth: false, connection: { id: "bench", generation: 4 } },
-    { name: "Judge", base_url: "https://judge.example.test/v1", models: ["judge-model"], requires_auth: false, connection: { id: "judge", generation: 2 } },
+    { name: "Judge", base_url: "https://judge.example.test/v1", models: ["judge-model"], requires_auth: true, auth_env: "ZEROCODE_ROUTER_JUDGE_KEY", connection: { id: "judge", generation: 2 } },
   ];
   const reference = { id: "bench", generation: 4, model: "bench-a", protocol: "system_one" };
   backend.zoSettings.smart = {
@@ -18443,20 +18245,28 @@ await test("검수 F3: 판단 형식은 연결이 쓰던 그대로 — System On
   const [openCheck, openApply] = await pickAndApply("judge", "judge-model");
   assertEqual(openCheck, { id: "judge", generation: 2, model: "judge-model", protocol: "openai_logprobs" });
   assertEqual(openApply, openCheck, "the apply wrote another reference than the one checked");
-  // The everyday list names no format; 「고급」 changes one, and the same
-  // model can then be applied in it.
+  // The everyday list names no protocol; the connection editor changes one, and
+  // the same model can then be applied in it.
   const everyday = await pageA.locator('[data-model-role="judgment"]').innerText();
   assert(!everyday.match(/OpenAI JSON|System One/), "the everyday list speaks a format", everyday);
-  await pageA.evaluate(() => { document.getElementById("model-advanced").open = true; document.getElementById("model-advanced-format-fold").open = true; });
-  const format = pageA.locator('#model-advanced [data-judgment-format="judge"]');
-  assertEqual(await format.inputValue(), "openai_logprobs", "「고급」 does not show the connection's format");
-  await format.selectOption("system_one");
+  await pageA.locator('[data-connection-id="judge"] button', { hasText: "설정" }).click();
+  await pageA.selectOption("#router-judgment-protocol", "system_one");
+  const saveAt = backend.calls.length;
+  await pageA.click("#router-save-btn");
+  await backend.waitForCall("A", "save_api_router", saveAt);
+  await pageA.waitForFunction(() => !routerSaving);
+  assertEqual(backend.typesafeSettings().provider.protocol, "system_one", "editing active connection must sync active provider protocol");
+  assertEqual(backend.zoSettings.smart.judgmentConnection.protocol, "system_one", "editing active connection must sync judgmentConnection protocol");
+  await pageA.click('#router-card [data-connection-nav="catalog"]');
   await renderSettled(pageA);
   await modelScenePictures("judgment-format");
+  await pickAndApply("bench", "bench-b");
   const [againCheck, againApply] = await pickAndApply("judge", "judge-model");
-  assertEqual(againCheck.protocol, "system_one", "the format picked in 「고급」 was not asked");
+  assertEqual(againCheck.id, "judge");
+  assertEqual(againCheck.model, "judge-model");
+  assertEqual(againCheck.protocol, "system_one", "the protocol picked in the connection editor was not asked");
   assertEqual(againApply, againCheck, "the apply wrote another reference than the one checked");
-  return "System One kept for check+apply · OpenAI token probabilities kept for check+apply · 「고급」 switches judge to System One and re-applies";
+  return "System One kept for check+apply · OpenAI token probabilities kept for check+apply · connection editor switches judge to System One and re-applies";
 }));
 
 await test("재검수 R3: System One 연결 → 다른 연결 → 원래 연결로 돌아와도, 화면을 다시 열어도 그 연결의 판단 형식은 그대로다 (t-76028)", async () => withModelScene(() => {
@@ -18489,18 +18299,16 @@ await test("재검수 R3: System One 연결 → 다른 연결 → 원래 연결�
   await openSettings(pageA, "api-routers");
   await openSettings(pageA, "judgment-models");
   await renderSettled(pageA);
-  await pageA.evaluate(() => { document.getElementById("model-advanced").open = true; document.getElementById("model-advanced-format-fold").open = true; });
-  assertEqual(await pageA.locator('#model-advanced [data-judgment-format="bench"]').inputValue(), "system_one", "「고급」 shows Bench in another format once judgment moved on");
+  await pageA.evaluate(() => { document.getElementById("model-advanced").open = true; });
   const [benchCheck, benchApply] = await pickAndApply("bench", "bench-a");
   assertEqual(benchCheck, { id: "bench", generation: 4, model: "bench-a", protocol: "system_one" }, "coming back to Bench asked it in another format");
   assertEqual(benchApply, benchCheck, "the apply wrote another reference than the one checked");
-  assertEqual(await pageA.locator('#model-advanced [data-judgment-format="judge"]').inputValue(), "openai_logprobs", "Judge's format changed with nobody touching 「고급」");
 
   // t-76211: judgment on Judge again, then the window starts over — its
   // memory of formats gone, the connections read afresh from the settings.
   await pickAndApply("judge", "judge-model");
   await pageA.evaluate(() => {
-    for (const held of [modelConnectionsController.checks, modelConnectionsController.judged, modelConnectionsController.formats, modelConnectionsController.usedFormats, modelConnectionsController.fallbackFormats]) held.clear();
+    for (const held of [modelConnectionsController.checks, modelConnectionsController.judged, modelConnectionsController.usedFormats, modelConnectionsController.fallbackFormats]) held.clear();
     return refreshApiRouters();
   });
   await renderSettled(pageA);
@@ -18532,9 +18340,8 @@ await test("검수 F4: 멈춘 이 컴퓨터 모델을 고르면 요청 없이 �
   return `stopped model picked: ${asked.length} requests · says 「${later}」 · no pass words`;
 }));
 
-await test("⑥ 창이 못 읽는 키 변수의 연결은 미리 그렇다고 말하고, 이전 판단 키는 어디서 어디로 옮기는지 보인 뒤 사람이 누를 때만 옮긴다", async () => withModelScene(() => {
+await test("⑥ 창이 못 읽는 키 변수의 연결은 미리 그렇다고 말한다", async () => withModelScene(() => {
   backend.zoSettings.providers = [{ name: "Private gateway", base_url: "https://private.example.test/v1", models: ["reason-model"], requires_auth: true, auth_env: "FIXTURE_FOREIGN_LLM_KEY", connection: { id: "private", generation: 3 } }];
-  backend.legacyKeys.set("private", "[합성-이전-판단-키]");
 }, async () => {
   await openSettings(pageA, "api-routers");
   await renderSettled(pageA);
@@ -18542,19 +18349,7 @@ await test("⑥ 창이 못 읽는 키 변수의 연결은 미리 그렇다고 �
   assertEqual(await row.locator(".model-state").getAttribute("data-model-state"), "unreadable");
   assert((await row.textContent()).includes("FIXTURE_FOREIGN_LLM_KEY"), "the row does not name the variable the window cannot read");
   await modelScenePictures("key-unreadable");
-  const at = backend.calls.length;
-  await row.locator("[data-legacy-move]").click();
-  const confirm = row.locator('[data-legacy-confirm="private"]');
-  assert(await confirm.isVisible(), "the move does not say from where to where first");
-  assert((await confirm.textContent()).includes("https://private.example.test/v1"), "the move does not name the address the old key served");
-  assertEqual(backend.calls.slice(at).filter((call) => call.command === "adopt_legacy_judgment_key").length, 0, "the key moved before the person confirmed");
-  await confirm.locator("[data-legacy-confirm-move]").click();
-  await backend.waitForCall("A", "adopt_legacy_judgment_key", at);
-  await pageA.waitForFunction(() => !document.querySelector('[data-connection-id="private"] [data-legacy-move]'));
-  const moved = backend.zoSettings.providers[0];
-  assert(moved.auth_env.startsWith("ZEROCODE_ROUTER_"), "the row still names a variable the window cannot read");
-  assertEqual(backend.keychain.get(`dev.zerocode.router.${moved.auth_env}`), "[합성-이전-판단-키]");
-  return "unreadable variable said before any request · from→to line · moved on the person's press";
+  return "unreadable variable said before any request";
 }));
 
 await test("이 컴퓨터 판단 서버: 실행 중 · 다시 띄우는 중 · 멈춤 · 다른 작업 중 · 설정이 방금 바뀜을 실제 상태로 말하고 단추가 실제로 동작한다 (t-59744 ④⑥)", async () => withModelScene(() => {
@@ -18788,7 +18583,7 @@ await test("설정 문법: 칸은 제 값만큼 · 남는 폭은 설명이 · �
     // ---- 6. one thing to finish, and it is the only filled button --------
     // The judgment editor is one item of the model pane's 고급 fold now
     // (t-75762 v2); the rule holds for it as it held for the old card.
-    for (const [card, finish] of [["router-card", "router-save-btn"], ["judgment-connection-settings", "judgment-save-provider"]]) {
+    for (const [card, finish] of [["router-card", "router-save-btn"], ["judgment-connection-settings", "typesafe-save-btn"]]) {
       const bottom = await pageA.evaluate((id) => {
         const box = document.getElementById(id);
         const last = id === "judgment-connection-settings" ? box.querySelector(".settings-judgment-actions") : box.lastElementChild;
@@ -18798,7 +18593,7 @@ await test("설정 문법: 칸은 제 값만큼 · 남는 폭은 설명이 · �
           // A notice's own action (the switch's 「모든 폴더에서 사용」) is the
           // notice's, not a button loose above the card's footer.
           buttonsOutside: [...box.querySelectorAll(".btn")]
-            .filter((one) => one.closest(".settings-action-row") !== last && !one.closest(".settings-notice") && !one.closest("#judgment-local-mode, #managed-judgment-panel, .judgment-model-source, .judgment-connect-actions"))
+            .filter((one) => one.closest(".settings-action-row") !== last && !one.closest(".settings-notice") && !one.closest("#managed-judgment-panel, .judgment-model-source"))
             .map((one) => one.id),
           filled,
         };

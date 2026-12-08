@@ -421,7 +421,7 @@ struct Armed {
     /// Whether the mode acts — `on`, or an `auto` its own ledger raised.
     acting: bool,
     door: Arc<JevDoor>,
-    client: Option<SystemOneClient>,
+    gate: jev_gate::GateClient,
 }
 
 /// How an answer reaches the surface: a closure the host hands in once,
@@ -541,10 +541,10 @@ impl MentionRerank {
     /// not armed, the query is empty, or there is only one row to order.
     /// The question before this one is abandoned.
     pub fn ask(&self, ask: MentionAsk) -> Option<u64> {
-        let (mode, acting, door, client) = {
+        let (mode, acting, door, gate) = {
             let held = self.armed.lock().ok()?;
             let armed = held.as_ref()?;
-            (armed.mode, armed.acting, Arc::clone(&armed.door), armed.client.clone())
+            (armed.mode, armed.acting, Arc::clone(&armed.door), armed.gate.clone())
         };
         if ask.query.trim().is_empty() || ask.candidates.len() < 2 {
             return None;
@@ -555,7 +555,7 @@ impl MentionRerank {
             cwd: self.cwd.clone(),
             ledger: mention_rerank_path(&self.cwd),
             door,
-            client,
+            gate,
             ask: cut_to_caps(ask),
             mode,
             acting,
@@ -615,7 +615,7 @@ fn arm_at(cwd: &Path) -> Option<Armed> {
         mode,
         acting: mode.applies_with(raised),
         door: Arc::new(JevDoor::open(cwd)),
-        client: SystemOneConfig::from_env().ok().map(SystemOneConfig::into_client),
+        gate: jev_gate::GateClient::from_config(SystemOneConfig::from_env()),
     })
 }
 
@@ -637,7 +637,7 @@ struct Shot {
     cwd: PathBuf,
     ledger: PathBuf,
     door: Arc<JevDoor>,
-    client: Option<SystemOneClient>,
+    gate: jev_gate::GateClient,
     ask: MentionAsk,
     mode: JevMode,
     acting: bool,
@@ -648,8 +648,9 @@ struct Shot {
 
 /// Judge the page, hand the surface what it may act on, and write the row.
 async fn run(shot: Shot) {
-    let Shot { cwd, ledger, door, client, ask, mode, acting, ticket, settled, deliver } = shot;
-    let (mut row, order) = judge(&door, client.as_ref(), &ask).await;
+    let Shot { cwd, ledger, door, gate, ask, mode, acting, ticket, settled, deliver } = shot;
+    let (mut row, order) = judge(&door, gate.as_option(), &ask).await;
+    gate.override_refusal(&mut row.outcome);
     let answered = row.outcome == MENTION_OUTCOME_ANSWERED;
     row.applied = answered && acting && door.permits_application_for(&cwd, &MENTION_RERANK);
     row.route_use = if row.applied {

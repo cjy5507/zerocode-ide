@@ -2098,3 +2098,22 @@ fn the_dashboard_counts_the_current_edited_question_without_borrowing_default_ev
     let restored = one(&PLACEMENT, &[home.path().to_path_buf()], None, None, 30, 0);
     assert_eq!(restored.week.rows, 0);
 }
+
+#[test]
+fn custom_decisions_merges_rows_across_all_roots() {
+    let provider_root = tempfile::tempdir().expect("provider root");
+    let workspace_root = tempfile::tempdir().expect("workspace root");
+    write(
+        provider_root.path(),
+        CUSTOM_DECISIONS.ledger,
+        &[json!({"at": 100, "outcome": "answered", "requests": 1, "rubricVersion": CUSTOM_DECISIONS.rubric_version})],
+    );
+    write(
+        workspace_root.path(),
+        CUSTOM_DECISIONS.ledger,
+        &[json!({"at": 200, "outcome": "answered", "requests": 1, "rubricVersion": CUSTOM_DECISIONS.rubric_version})],
+    );
+    let roots = [provider_root.path().to_path_buf(), workspace_root.path().to_path_buf()];
+    let report = one(&CUSTOM_DECISIONS, &roots, None, None, 500, 0);
+    assert_eq!(report.week.rows, 2, "must merge custom-decisions rows across all roots");
+}

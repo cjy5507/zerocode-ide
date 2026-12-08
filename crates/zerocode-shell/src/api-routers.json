@@ -61,6 +61,31 @@
     }
   },
   {
+    "id": "gemini-decisions",
+    "name": "Google Gemini Decisions",
+    "base_url": "https://generativelanguage.googleapis.com/v1beta",
+    "auth": {
+      "header": "x-goog-api-key",
+      "scheme": null
+    },
+    "judgment_protocol": "gemini_decisions",
+    "roles": ["judgment"],
+    "default_models": ["gemini-decision-1"],
+    "models": {
+      "path": "/models",
+      "array_field": "models",
+      "id_field": "name",
+      "id_prefix_strip": "models/",
+      "context_field": "inputTokenLimit",
+      "pricing_field": null
+    },
+    "usage": {
+      "path": null,
+      "limit_field": null,
+      "used_field": null
+    }
+  },
+  {
     "id": "lmstudio",
     "name": "LM Studio",
     "base_url": "http://localhost:1234/v1",

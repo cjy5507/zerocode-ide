@@ -263,12 +263,16 @@ async fn judge_at(cwd: &Path, ask: &CompactionAsk) -> CompactionJudgment {
     // It is checked again before the answer changes live context.
     let acting = mode.applies_with(runtime::jev_seat_applies(cwd, &COMPACTION));
     let opened_at = cwd.to_path_buf();
-    let Ok(door) = tokio::task::spawn_blocking(move || JevDoor::open(&opened_at)).await else {
+    let Ok((door, gate)) = tokio::task::spawn_blocking(move || {
+        (JevDoor::open(&opened_at), jev_gate::GateClient::from_config(SystemOneConfig::from_env()))
+    })
+    .await
+    else {
         telemetry::attest_failed(telemetry::HarnessFeature::DecisionShadow, FAIL_SETTINGS_UNAVAILABLE);
         return CompactionJudgment::default();
     };
-    let client = SystemOneConfig::from_env().ok().map(SystemOneConfig::into_client);
-    let (mut row, dropped) = judge(&door, client.as_ref(), ask, acting).await;
+    let (mut row, dropped) = judge(&door, gate.as_option(), ask, acting).await;
+    gate.override_refusal(&mut row.outcome);
     let still_acts = acting && door.permits_application_now()
         && asking_mode(cwd).is_some_and(|current| current.applies_with(runtime::jev_seat_applies(cwd, &COMPACTION)));
     if acting && !still_acts { row.rejected = Some("settings_changed".to_string()); }

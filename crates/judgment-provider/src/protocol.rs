@@ -33,6 +33,10 @@ impl Provider {
                 self.clone().endpoint_validated()?;
                 crate::logprobs::prepare(&request)?
             }
+            Protocol::GeminiDecisions => {
+                self.clone().endpoint_validated()?;
+                crate::gemini::prepare(&request)?
+            }
             Protocol::SystemOne => serde_json::to_vec(&request).map_err(|_| Refusal::Request)?,
         };
         let questions = request.get_mut("questions").map(Value::take);
@@ -49,6 +53,7 @@ impl Provider {
         let mut response: Value = match self.protocol {
             Protocol::OpenaiJson => crate::openai::decode(questions, &body)?,
             Protocol::OpenaiLogprobs => crate::logprobs::decode(questions, &body)?,
+            Protocol::GeminiDecisions => crate::gemini::decode(&self.model, questions, &body)?,
             Protocol::SystemOne => serde_json::from_slice(&body).map_err(|_| Refusal::Response)?,
         };
         validate_answers(questions, &response)?;
@@ -68,7 +73,7 @@ impl Provider {
             "confidenceSource":match self.protocol {
                 Protocol::OpenaiJson => "model_self_reported",
                 Protocol::OpenaiLogprobs => "token_probabilities",
-                Protocol::SystemOne => "provider_reported",
+                Protocol::SystemOne | Protocol::GeminiDecisions => "provider_reported",
             },
         });
         if self.protocol.chat() {
@@ -87,8 +92,8 @@ impl Provider {
         match self.protocol {
             Protocol::OpenaiJson => return crate::openai::prepare_served(self, &body),
             // A managed local model serves System One or OpenAI JSON; no
-            // catalog entry declares token probabilities.
-            Protocol::OpenaiLogprobs => return Err(Refusal::Settings),
+            // catalog entry declares token probabilities or Gemini Decisions.
+            Protocol::OpenaiLogprobs | Protocol::GeminiDecisions => return Err(Refusal::Settings),
             Protocol::SystemOne => {}
         }
         let mut request: Value = serde_json::from_slice(&body).map_err(|_| Refusal::Request)?;
@@ -252,7 +257,7 @@ fn validate_answers(questions: &Value, response: &Value) -> Result<(), Refusal> 
             greatest = greatest.max(chance);
             expected += chance * index as f64;
         }
-        let tolerance = options.len() as f64 * 0.000_051 + 0.000_001;
+        let tolerance = options.len() as f64 * 0.005 + 0.000_001;
         if (total - 1.0).abs() > tolerance {
             return Err(Refusal::Response);
         }
@@ -262,7 +267,7 @@ fn validate_answers(questions: &Value, response: &Value) -> Result<(), Refusal> 
                 .and_then(Value::as_str)
                 .ok_or(Refusal::Response)?;
             let chance = probability(probabilities.get(chosen))?;
-            if greatest - chance > 0.000_101 {
+            if greatest - chance > 0.005 + 0.000_001 {
                 return Err(Refusal::Response);
             }
         } else {

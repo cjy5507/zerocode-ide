@@ -295,13 +295,14 @@ impl Hours {
 async fn ask_one(
     cwd: &Path,
     door: &JevDoor,
-    client: Option<&SystemOneClient>,
+    gate: &jev_gate::GateClient,
     (asked, lent): (&Asked, &Lent),
     (at, quiet): (Moment, &Quiet),
 ) -> (String, Option<Handed>) {
     let mut row = DecisionRow::of(asked, door::ANSWERED_OUTCOME, at);
     let hours = Hours::of(asked, at);
-    let handed = judged(cwd, door, client, (asked, lent), &hours, &mut row).await;
+    let handed = judged(cwd, door, gate.as_option(), (asked, lent), &hours, &mut row).await;
+    gate.override_refusal(&mut row.row.outcome);
     row.row.applied = handed.is_some();
     let outcome = row.row.outcome.clone();
     if outcome != door::ANSWERED_OUTCOME
@@ -401,11 +402,14 @@ async fn ask_each(
     (at, quiet): (Moment, Arc<Quiet>),
 ) -> Vec<(String, Option<Handed>)> {
     let opened = cwd.clone();
-    let Ok(door) = tokio::task::spawn_blocking(move || JevDoor::open(&opened)).await else {
+    let Ok((door, gate)) = tokio::task::spawn_blocking(move || {
+        (JevDoor::open(&opened), jev_gate::GateClient::from_config(SystemOneConfig::from_env()))
+    })
+    .await
+    else {
         return Vec::new();
     };
-    let client = SystemOneConfig::from_env().ok().map(SystemOneConfig::into_client);
-    let asks = asking.iter().map(|asked| ask_one(&cwd, &door, client.as_ref(), (asked, &lent), (at, &quiet)));
+    let asks = asking.iter().map(|asked| ask_one(&cwd, &door, &gate, (asked, &lent), (at, &quiet)));
     futures_util::future::join_all(asks).await
 }
 
@@ -731,9 +735,9 @@ pub fn decide(cwd: &Path, name: &str, context: Option<&str>, items: &[String]) -
         lent.insert(Input::Items.key().to_string(), Value::from(items.to_vec()));
     }
     let door = JevDoor::open(cwd);
-    let client = SystemOneConfig::from_env().ok().map(SystemOneConfig::into_client);
+    let gate = jev_gate::GateClient::from_config(SystemOneConfig::from_env());
     let (outcome, handed) =
-        api::sync_bridge::run_blocking(ask_one(cwd, &door, client.as_ref(), (&asked, &lent), (at, &quiet)));
+        api::sync_bridge::run_blocking(ask_one(cwd, &door, &gate, (&asked, &lent), (at, &quiet)));
     let mut verdict = CustomVerdict::nothing(name, mode, &outcome, String::new());
     match handed {
         Some(handed) => {

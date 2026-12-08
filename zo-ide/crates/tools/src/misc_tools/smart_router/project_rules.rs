@@ -140,14 +140,18 @@ async fn check(workspace: PathBuf, recipient: String, turn_id: String, book: Boo
         return;
     }
     if let Some(body) = rules::request(&book, &look.edited, &look.task, &look.evidence, &look.final_text) {
-        let client = SystemOneConfig::from_env().ok().map(SystemOneConfig::into_client);
         let opened = workspace.clone();
-        let Ok(door) = tokio::task::spawn_blocking(move || JevDoor::open(&opened)).await else { return; };
+        let Ok((door, gate)) = tokio::task::spawn_blocking(move || {
+            (JevDoor::open(&opened), jev_gate::GateClient::from_config(SystemOneConfig::from_env()))
+        })
+        .await
+        else { return; };
+        let client = gate.as_option();
         match (door.pass(&PROJECT_RULES, client.is_some(), body), client) {
             (Ok(cleared), Some(client)) => {
                 let cleared = cleared.with_review_origin("zo/session", &recipient);
                 row["redactedLines"] = json!(cleared.withheld_lines());
-                let call = jev_gate::send(&client, cleared,
+                let call = jev_gate::send(client, cleared,
                     Duration::from_millis(rules::REQUEST_DEADLINE_MS), None).await;
                 row["requests"] = json!(call.requests);
                 row["retries"] = json!(call.retries);
@@ -170,7 +174,7 @@ async fn check(workspace: PathBuf, recipient: String, turn_id: String, book: Boo
                 }
                 if !door.permits_application_now() { row["withheld"] = json!("settings_changed"); }
             }
-            (passed, _) => row["outcome"] = json!(passed.err().unwrap_or(jev::door::Refused::NoKey).token()),
+            (passed, _) => row["outcome"] = json!(gate.pass_error(passed.err().unwrap_or(jev::door::Refused::NoKey))),
         }
     }
     let still_on = initial == JevMode::On && mode(&workspace) == JevMode::On

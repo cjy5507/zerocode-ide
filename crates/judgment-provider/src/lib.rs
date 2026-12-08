@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
 pub mod connections;
+mod gemini;
 pub mod logprobs;
 mod openai;
 mod protocol;
@@ -40,6 +41,9 @@ pub enum ProviderKind {
 pub enum Protocol {
     #[default]
     SystemOne,
+    /// Google Gemini Decisions API (`POST /v1beta/decisions`, `gemini-decision-1`),
+    /// returning calibrated probabilities with zero output tokens.
+    GeminiDecisions,
     /// A chat model asked for JSON: its probabilities are numbers it writes.
     OpenaiJson,
     /// A chat model asked for one answer mark per question, its
@@ -50,11 +54,15 @@ pub enum Protocol {
 
 impl Protocol {
     /// Whether this protocol's probabilities can carry an act line: System
-    /// One's are the provider's, token probabilities are the server's own
-    /// distribution, and numbers a chat model writes are neither.
+    /// One's and Gemini Decisions' are the provider's calibrated outputs, token
+    /// probabilities are the server's own distribution, and numbers a chat
+    /// model writes are neither.
     #[must_use]
     pub const fn calibrated(self) -> bool {
-        !matches!(self, Self::OpenaiJson)
+        matches!(
+            self,
+            Self::SystemOne | Self::GeminiDecisions | Self::OpenaiLogprobs
+        )
     }
 
     /// Whether requests in this protocol go to `chat/completions`.
@@ -98,6 +106,23 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    /// All refusal variants as a single canonical list shared by wire clients.
+    pub const ALL: [Self; 13] = [
+        Self::Settings,
+        Self::Address,
+        Self::LocalAddress,
+        Self::RemoteAddress,
+        Self::Model,
+        Self::Request,
+        Self::Response,
+        Self::TooLarge,
+        Self::SettingsChanged,
+        Self::Truncated,
+        Self::DeadlineBudget,
+        Self::NoTokenProbabilities,
+        Self::TooManyOptions,
+    ];
+
     #[must_use]
     pub const fn token(self) -> &'static str {
         match self {
@@ -190,7 +215,12 @@ impl Provider {
             serde_json::from_value(config.clone()).map_err(|_| Refusal::Settings)?;
         let mut provider = provider.validated()?;
         if provider.kind == ProviderKind::Jev {
-            return Ok(Self::jev(legacy_model));
+            let model = if valid_model(&provider.model) {
+                provider.model
+            } else {
+                legacy_model.to_string()
+            };
+            return Ok(Self::jev(&model));
         }
         connections::bind_selected(root, &mut provider)?;
         Ok(provider)
@@ -261,11 +291,35 @@ impl Provider {
         !self.requires_auth || key.is_some_and(|key| !key.trim().is_empty())
     }
 
+    /// Header name and formatted credential value for an unlinked (non-connection)
+    /// or linked judgment request.
+    #[must_use]
+    pub fn auth_header_for(&self, key: &str) -> (&str, String) {
+        if let Some(connection) = &self.connection {
+            let value = connection
+                .auth
+                .scheme
+                .as_ref()
+                .map_or_else(|| key.to_string(), |scheme| format!("{scheme} {key}"));
+            return (connection.auth.header.as_str(), value);
+        }
+        if self.protocol == Protocol::GeminiDecisions {
+            return ("x-goog-api-key", key.to_string());
+        }
+        ("Authorization", format!("Bearer {key}"))
+    }
+
     #[must_use]
     pub fn api_url(&self, resource: &str) -> String {
         let base = self.base_url.trim_end_matches('/');
-        let version = if self.connection.is_some() || base.ends_with("/v1") {
+        let suffix = format!("/{resource}");
+        if base.ends_with(&suffix) {
+            return base.to_string();
+        }
+        let version = if self.connection.is_some() || has_api_version_segment(base) {
             ""
+        } else if self.protocol == Protocol::GeminiDecisions {
+            "/v1beta"
         } else {
             "/v1"
         };
@@ -276,6 +330,7 @@ impl Provider {
     pub fn request_url(&self) -> String {
         self.api_url(match self.protocol {
             Protocol::SystemOne => "systemone",
+            Protocol::GeminiDecisions => "decisions",
             Protocol::OpenaiJson | Protocol::OpenaiLogprobs => "chat/completions",
         })
     }
@@ -335,6 +390,25 @@ fn loopback(address: &Url) -> bool {
         Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
         None => false,
     }
+}
+
+fn has_api_version_segment(base: &str) -> bool {
+    let Ok(url) = Url::parse(base) else {
+        return false;
+    };
+    let Some(segments) = url.path_segments() else {
+        return false;
+    };
+    segments.filter(|seg| !seg.is_empty()).any(|seg| {
+        let Some(rest) = seg.strip_prefix('v') else {
+            return false;
+        };
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0
+            && rest[digits..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    })
 }
 
 fn valid_model(model: &str) -> bool {

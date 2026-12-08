@@ -254,8 +254,11 @@ fn inspect_cache_anchor() -> Finding {
 fn inspect_decision_shadow(cwd: &Path) -> Vec<Finding> {
     let mode = tools::decision_shadow_mode_from(&runtime::ConfigLoader::default_for(cwd)).unwrap_or_default();
     let rows: Vec<tools::DecisionShadowRow> = tools::read_shadow_rows(&tools::decision_shadow_path(cwd));
-    decision_shadow_findings(
+    let settings_path = runtime::default_config_home().join("settings.json");
+    let provider = judgment_provider::Provider::read(&settings_path).ok();
+    decision_shadow_findings_with(
         mode,
+        provider.as_ref(),
         api::SystemOneConfig::from_env().is_ok(),
         &tools::summarize_decision_shadow(&rows),
     )
@@ -264,8 +267,18 @@ fn inspect_decision_shadow(cwd: &Path) -> Vec<Finding> {
 /// The decision shadow's rows from what was read: the setting and what it
 /// sends, the answers and failures, the calls' latency, how often the judgment
 /// named the probe's token, and what it billed.
+#[cfg_attr(not(test), allow(dead_code))]
 fn decision_shadow_findings(
     mode: tools::DecisionShadowMode,
+    key_present: bool,
+    summary: &tools::DecisionShadowSummary,
+) -> Vec<Finding> {
+    decision_shadow_findings_with(mode, None, key_present, summary)
+}
+
+fn decision_shadow_findings_with(
+    mode: tools::DecisionShadowMode,
+    provider: Option<&judgment_provider::Provider>,
     key_present: bool,
     summary: &tools::DecisionShadowSummary,
 ) -> Vec<Finding> {
@@ -273,9 +286,22 @@ fn decision_shadow_findings(
     if !enabled && summary.rows == 0 {
         return Vec::new();
     }
-    let host = api::SYSTEMONE_BASE_URL
+    let default_host = api::SYSTEMONE_BASE_URL
         .split_once("://")
         .map_or(api::SYSTEMONE_BASE_URL, |(_, host)| host);
+    let host = provider.map_or_else(
+        || default_host.to_string(),
+        |p| {
+            let url = p.request_url();
+            url.split_once("://")
+                .map_or(url.as_str(), |(_, rest)| rest)
+                .to_string()
+        },
+    );
+    let key_name = provider.map_or(
+        std::borrow::Cow::Borrowed(api::SYSTEMONE_API_KEY_ENV),
+        judgment_provider::Provider::key_env,
+    );
     let setting = format!("smart.{} = {}", tools::DECISION_SHADOW_SETTING, mode.key());
     // `auto` records until something promotes it, so it reads as record only.
     let applied = mode.applies();
@@ -288,7 +314,7 @@ fn decision_shadow_findings(
             format!(
                 "{} ({setting}), but {} is not set: nothing is sent and routing falls back to the chat probe",
                 if applied { "applied" } else { "record only" },
-                api::SYSTEMONE_API_KEY_ENV,
+                key_name,
             )
         } else if applied {
             format!(
@@ -936,5 +962,31 @@ mod tests {
         let missing = super::inspect_hook_env_with(|_| false);
         assert_eq!(missing.status, Status::Warn);
         assert!(missing.value.contains(crate::ide::reporter::ENV_HOOK_ENDPOINT));
+    }
+
+    #[test]
+    fn decision_shadow_reports_non_jev_provider_endpoint_and_key_env() {
+        let provider = judgment_provider::Provider {
+            kind: judgment_provider::ProviderKind::Remote,
+            protocol: judgment_provider::Protocol::GeminiDecisions,
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            model: "gemini-decision-1".to_string(),
+            requires_auth: true,
+            connection: None,
+        };
+        let summary = tools::summarize_decision_shadow(&[]);
+        let findings = super::decision_shadow_findings_with(
+            tools::DecisionShadowMode::Shadow,
+            Some(&provider),
+            true,
+            &summary,
+        );
+        let mode_row = findings.iter().find(|f| f.label == "Jev mode").expect("Jev mode finding");
+        assert!(
+            mode_row.value.contains("generativelanguage.googleapis.com/v1beta/decisions"),
+            "{}",
+            mode_row.value
+        );
+        assert!(!mode_row.value.contains("api.typesafe.ai"), "{}", mode_row.value);
     }
 }

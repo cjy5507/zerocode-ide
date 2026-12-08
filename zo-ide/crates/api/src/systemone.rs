@@ -102,6 +102,10 @@ pub enum SystemOneFailure {
     Configuration,
     ResponseTooLarge,
     ContextTruncated,
+    NoTokenProbabilities,
+    TooManyOptions,
+    DeadlineBudget,
+    SettingsChanged,
 }
 
 impl SystemOneFailure {
@@ -124,6 +128,10 @@ impl SystemOneFailure {
             Self::Configuration => "provider_settings",
             Self::ResponseTooLarge => "provider_response_too_large",
             Self::ContextTruncated => "provider_context_truncated",
+            Self::NoTokenProbabilities => judgment_provider::Refusal::NoTokenProbabilities.token(),
+            Self::TooManyOptions => judgment_provider::Refusal::TooManyOptions.token(),
+            Self::DeadlineBudget => judgment_provider::Refusal::DeadlineBudget.token(),
+            Self::SettingsChanged => judgment_provider::Refusal::SettingsChanged.token(),
         }
     }
 
@@ -227,11 +235,7 @@ fn refusal_code(body: &[u8]) -> Option<&'static str> {
 const DECODE_REFUSAL_CODE: &str = "native_protocol_failed";
 
 /// Every refusal a provider names, in `judgment_provider`'s own words.
-const PROVIDER_REFUSALS: [judgment_provider::Refusal; 10] = {
-    use judgment_provider::Refusal as R;
-    [R::Settings, R::Address, R::LocalAddress, R::RemoteAddress, R::Model, R::Request,
-        R::Response, R::TooLarge, R::SettingsChanged, R::Truncated]
-};
+const PROVIDER_REFUSALS: &[judgment_provider::Refusal] = &judgment_provider::Refusal::ALL;
 
 /// The provider's refusal of a request longer than its model reads, as
 /// [`SystemOneCall::server_refusal`] names it (t-58193): the one refusal a
@@ -247,7 +251,7 @@ fn decode_refusal(body: &[u8]) -> (Option<&'static str>, Option<&'static str>) {
         return (None, None);
     }
     let word = said.get("refusal").and_then(serde_json::Value::as_str);
-    let mut refusals = PROVIDER_REFUSALS.into_iter().map(judgment_provider::Refusal::token);
+    let mut refusals = PROVIDER_REFUSALS.iter().copied().map(judgment_provider::Refusal::token);
     (Some(DECODE_REFUSAL_CODE), refusals.find(|token| Some(*token) == word))
 }
 
@@ -737,6 +741,18 @@ impl SystemOneClient {
         }
     }
 
+    /// The route fingerprint of the provider this client calls.
+    #[must_use]
+    pub fn route_fingerprint(&self) -> String {
+        self.provider.route_fingerprint()
+    }
+
+    /// Whether this client talks to a local provider.
+    #[must_use]
+    pub fn is_local(&self) -> bool {
+        self.provider.kind == ProviderKind::Local
+    }
+
     /// This client, riding `socket` rather than the process's: how a test
     /// watches which connection its own requests ride without another test's
     /// requests moving the socket under it.
@@ -826,8 +842,21 @@ impl SystemOneClient {
                 return refused(SystemOneFailure::Configuration);
             }
         }
-        let Ok(prepared) = self.provider.prepare(body) else {
-            return refused(SystemOneFailure::Configuration);
+        let prepared = match self.provider.prepare(body) {
+            Ok(prepared) => prepared,
+            Err(judgment_provider::Refusal::TooManyOptions) => {
+                return refused(SystemOneFailure::TooManyOptions);
+            }
+            Err(judgment_provider::Refusal::TooLarge) => {
+                return refused(SystemOneFailure::ResponseTooLarge);
+            }
+            Err(judgment_provider::Refusal::SettingsChanged) => {
+                return refused(SystemOneFailure::SettingsChanged);
+            }
+            Err(judgment_provider::Refusal::DeadlineBudget) => {
+                return refused(SystemOneFailure::DeadlineBudget);
+            }
+            Err(_) => return refused(SystemOneFailure::Configuration),
         };
         // Shared, because a loser is dropped without being read: a copy that
         // is thrown away has still spent what it sent, and the count of what
@@ -916,7 +945,7 @@ impl SystemOneClient {
             requests.fetch_add(1, Ordering::Relaxed);
             let mut refused = None;
             let mut wait = None;
-            let asked = self.send_once(&lent.client, prepared, &mut refused, &mut wait);
+            let asked = self.send_once(&lent.client, prepared, opened + deadline, &mut refused, &mut wait);
             let sent = tokio::time::timeout(remaining, asked).await;
             let failure = match sent {
                 Ok(Ok(response)) => return finish(Ok(response), retries, RefusalRead::default()),
@@ -953,15 +982,19 @@ impl SystemOneClient {
         &self,
         http: &reqwest::Client,
         prepared: &Prepared,
+        deadline: Instant,
         refused: &mut Option<reqwest::Response>,
         wait: &mut Option<Duration>,
     ) -> Result<SystemOneResponse, SystemOneFailure> {
-        let request = http
+        let mut request = http
             .post(&self.endpoint)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(prepared.body.clone());
+        if self.provider.kind == ProviderKind::Local {
+            let remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis().max(1);
+            request = request.header(judgment_provider::DEADLINE_HEADER, remaining_ms.to_string());
+        }
         let request = if let Some(connection) = &self.provider.connection {
-            let mut request = request;
             if !connection.headers.keys().any(|name| name.eq_ignore_ascii_case("User-Agent")) {
                 if let Some(agent) = connection.user_agent.as_deref().or_else(|| connection.client_fingerprint.as_deref()
                     .and_then(crate::providers::openai_compat::client_fingerprint_user_agent)) {
@@ -972,13 +1005,13 @@ impl SystemOneClient {
                 request = request.header(name, value);
             }
             if self.provider.requires_auth {
-                let value = connection.auth.scheme.as_ref()
-                    .map_or_else(|| self.api_key.clone(), |scheme| format!("{scheme} {}", self.api_key));
-                request = request.header(&connection.auth.header, value);
+                let (header, value) = self.provider.auth_header_for(&self.api_key);
+                request = request.header(header, value);
             }
             request
         } else if self.provider.requires_auth {
-            request.bearer_auth(&self.api_key)
+            let (header, value) = self.provider.auth_header_for(&self.api_key);
+            request.header(header, value)
         } else {
             request
         };
@@ -1010,6 +1043,8 @@ impl SystemOneClient {
         let decoded = self.provider.decode(prepared, bytes).map_err(|reason| match reason {
             judgment_provider::Refusal::TooLarge => SystemOneFailure::ResponseTooLarge,
             judgment_provider::Refusal::Truncated => SystemOneFailure::ContextTruncated,
+            judgment_provider::Refusal::NoTokenProbabilities => SystemOneFailure::NoTokenProbabilities,
+            judgment_provider::Refusal::DeadlineBudget => SystemOneFailure::DeadlineBudget,
             _ => SystemOneFailure::Schema,
         })?;
         serde_json::from_str(&decoded).map_err(|_| SystemOneFailure::Schema)
@@ -2266,5 +2301,95 @@ mod tests {
                                    "p50Us": at(&builds, 50), "p95Us": at(&builds, 95), "maxUs": builds.last()})
             );
         }
+    }
+
+    #[tokio::test]
+    async fn gemini_decisions_uses_x_goog_api_key_and_usage_metadata() {
+        let body = serde_json::json!({
+            "model": "gemini-decision-1",
+            "answers": {
+                "ready": {"type": "noul", "noul": 0.91}
+            },
+            "usageMetadata": {"promptTokenCount": 19, "candidatesTokenCount": 0}
+        })
+        .to_string();
+        let mock = MockSystemOne::serving(vec![Reply::now(200, body)]).await;
+        let provider = Provider {
+            kind: ProviderKind::Remote,
+            protocol: judgment_provider::Protocol::GeminiDecisions,
+            base_url: format!("{}/v1beta", mock.base_url),
+            model: "gemini-decision-1".to_string(),
+            requires_auth: true,
+            connection: None,
+        };
+        let model_id = provider.identity();
+        let client = SystemOneConfig {
+            base_url: provider.base_url.clone(),
+            api_key: "gemini-zo-key".to_string(),
+            key_source: None,
+            provider,
+        }
+        .into_client();
+        let req = serde_json::json!({
+            "model": model_id,
+            "state": "Is the build ready?",
+            "questions": {"ready": {"type": "noul", "instructions": "Is the build ready?"}}
+        });
+        let call = client
+            .decide_body(serde_json::to_vec(&req).expect("req"), UNHURRIED, None)
+            .await;
+        let response = call.outcome.expect("gemini response ok");
+        assert_eq!(response.usage.input_tokens, 19);
+        let seen = mock.seen();
+        assert_eq!(seen.len(), 1);
+        let head = seen[0].head.to_ascii_lowercase();
+        assert!(head.starts_with("post /v1beta/decisions "), "{}", seen[0].head);
+        assert!(head.contains("x-goog-api-key: gemini-zo-key"), "{}", seen[0].head);
+        assert!(!head.contains("authorization:"), "{}", seen[0].head);
+        let sent_body: serde_json::Value = serde_json::from_str(&seen[0].body).expect("sent body");
+        assert_eq!(sent_body["input"], "Is the build ready?");
+    }
+
+    #[tokio::test]
+    async fn local_provider_sends_deadline_header() {
+        let answer = serde_json::json!({
+            "model": "local-decision",
+            "answers": {
+                "ready": {"type": "noul", "noul": 0.99}
+            },
+            "usage": {"input_tokens": 10, "output_tokens": 0}
+        })
+        .to_string();
+        let mock = MockSystemOne::serving(vec![Reply::now(200, answer)]).await;
+        let provider = Provider {
+            kind: ProviderKind::Local,
+            protocol: judgment_provider::Protocol::SystemOne,
+            base_url: mock.base_url.clone(),
+            model: "local-decision".to_string(),
+            requires_auth: false,
+            connection: None,
+        };
+        let model_id = provider.identity();
+        let client = SystemOneConfig {
+            base_url: provider.base_url.clone(),
+            api_key: String::new(),
+            key_source: None,
+            provider,
+        }
+        .into_client();
+        assert!(client.is_local());
+        let req = serde_json::json!({
+            "model": model_id,
+            "state": "Ready?",
+            "questions": {"ready": {"type": "noul", "instructions": "Ready?"}}
+        });
+        let call = client
+            .decide_body(serde_json::to_vec(&req).expect("req"), Duration::from_secs(4), None)
+            .await;
+        assert!(call.outcome.is_ok(), "{:?}", call.outcome);
+        let seen = mock.seen();
+        assert_eq!(seen.len(), 1);
+        let head = seen[0].head.to_ascii_lowercase();
+        assert!(head.contains(judgment_provider::DEADLINE_HEADER), "{}", seen[0].head);
     }
 }
