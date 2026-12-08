@@ -661,18 +661,24 @@ where
     /// estimated at 993k (2026-11-08), so this gate refused, against a 992k
     /// budget, a request the compaction gates had passed as fitting, and said
     /// "after compaction" with nothing compacted.
+    ///
+    /// The message an isolated VERIFY leg's request carries beside its
+    /// transcript (`request_view`) is in the provider's count of the leg's
+    /// last request, and added to the estimate (t-167155).
     fn request_context_with_reminders(&self, wire_reminders: &[String]) -> u64 {
         self.provider_anchored_context_tokens()
             .unwrap_or_else(|| {
                 estimate_session_tokens(&self.session) as u64
                     + estimate_system_prompt_tokens(&self.system_prompt)
+                    + self.request_view_tokens()
             })
             .saturating_add(estimate_system_prompt_tokens(wire_reminders))
     }
 
     /// Assemble the request snapshot from current state. Pure and cheap — no
-    /// compaction, no LLM call, no deep clone — so it is safe to call on the TUI
-    /// `select!` thread every streaming iteration. `wire_reminders` is passed in
+    /// compaction, no LLM call, no deep clone but an isolated VERIFY leg's in
+    /// a turn whose hook gave context (`request_view`) — so it is safe to call
+    /// on the TUI `select!` thread every streaming iteration. `wire_reminders` is passed in
     /// (already query-recalled by the caller) so a streaming caller computes it
     /// once and reuses it for both the overflow estimate and the request.
     pub(super) fn assemble_request(
@@ -694,7 +700,7 @@ where
         ApiRequest {
             system_prompt: Arc::clone(&self.system_prompt),
             wire_reminders,
-            messages: self.session.tool_consistent_messages(),
+            messages: self.request_view(self.session.tool_consistent_messages()),
             tool_choice,
             // Effort floor for this turn (deep-gate escalation); `None` on an
             // ordinary turn leaves the client's configured effort unchanged.

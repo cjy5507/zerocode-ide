@@ -528,15 +528,61 @@ where
         }
     }
 
-    /// `task` with the context this turn's `UserPromptSubmit` hook gave
-    /// beside it, in its notice's words: part of what the person asked,
-    /// which an isolated VERIFY leg, told no turn notice, reads here instead
-    /// (t-167155). `task` as it is when the hook gave none.
-    pub(super) fn with_prompt_hook_context(&self, task: &str) -> String {
-        self.turn_notices
+    /// The message an isolated VERIFY leg's requests carry beside its
+    /// transcript: the context this turn's `UserPromptSubmit` hook gave, in
+    /// its notice's words, as the reminder message 1.1.200 wrote there. It is
+    /// part of what the person asked, so the verifier reads it apart from the
+    /// task it judges against, low-trust words and all; the leg's transcript,
+    /// which the turn takes in after the leg, holds no copy (t-167155).
+    /// `None` outside such a leg, and when the hook gave none.
+    fn isolated_leg_hook_message(&self) -> Option<crate::ConversationMessage> {
+        if !self.turn_notices_withheld {
+            return None;
+        }
+        let notice = self
+            .turn_notices
             .iter()
-            .find(|notice| notice.text.starts_with(USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX))
-            .map_or_else(|| task.to_string(), |notice| format!("{task}\n\n{}", notice.text))
+            .find(|notice| notice.text.starts_with(USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX))?;
+        Some(crate::ConversationMessage {
+            role: crate::session::MessageRole::System,
+            blocks: vec![crate::ContentBlock::Text {
+                text: crate::convert_messages::wrap_reminder(&notice.text),
+            }],
+            usage: None,
+            thought_signature: None,
+            reasoning_replay: None,
+            model: None,
+            updated_at_ms: None,
+            decline: None,
+            origin: None,
+        })
+    }
+
+    /// `messages` as a request carries them: with
+    /// [`Self::isolated_leg_hook_message`] right after the leg's opening
+    /// task, or at the head when the first message is not a prompt (a cleaned
+    /// retry or a compaction took the task), so it never stands between a
+    /// tool call and its result, and every request of the leg holds it where
+    /// the one before did. The same `Arc` when there is no such message.
+    pub(super) fn request_view(
+        &self,
+        messages: std::sync::Arc<Vec<crate::ConversationMessage>>,
+    ) -> std::sync::Arc<Vec<crate::ConversationMessage>> {
+        let Some(hook) = self.isolated_leg_hook_message() else {
+            return messages;
+        };
+        let at = usize::from(messages.first().is_some_and(crate::ConversationMessage::is_user_prompt));
+        let mut view = Vec::with_capacity(messages.len() + 1);
+        view.extend_from_slice(&messages[..at]);
+        view.push(hook);
+        view.extend_from_slice(&messages[at..]);
+        std::sync::Arc::new(view)
+    }
+
+    /// The estimate of what [`Self::request_view`] adds to the transcript.
+    pub(super) fn request_view_tokens(&self) -> u64 {
+        self.isolated_leg_hook_message()
+            .map_or(0, |message| crate::compact::estimate_messages_tokens(std::slice::from_ref(&message)))
     }
 
     /// Re-anchor the live plan mid-turn: refresh a transient todo-progress

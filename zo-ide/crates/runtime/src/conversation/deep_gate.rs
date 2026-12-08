@@ -3135,7 +3135,7 @@ where
             let verify_result = self
                 .verify_subturn(
                     verify_prompt(
-                        &task_with_retry_context(&self.with_prompt_hook_context(&task), extra.as_deref()),
+                        &task_with_retry_context(&task, extra.as_deref()),
                         &diff,
                         cfg.check_command
                             .as_deref()
@@ -3990,7 +3990,7 @@ where
             let verify_result = self
                 .verify_subturn(
                     verify_prompt(
-                        &task_with_retry_context(&self.with_prompt_hook_context(&task), extra.as_deref()),
+                        &task_with_retry_context(&task, extra.as_deref()),
                         &diff,
                         cfg.check_command
                             .as_deref()
@@ -8490,6 +8490,8 @@ mod tests {
         const LATE: &str = "[zo:test-late-notice]";
         const REJECT: &str = r#"{"accepted":false,"issues":["the empty input is not handled"],"evidence":"read the diff"}"#;
         const PLAN: &str = r#"[{"content":"handle the empty input","activeForm":"Handling the empty input","status":"in_progress"}]"#;
+        /// What a turn's `UserPromptSubmit` hook gave beside the person's words.
+        const HOOK: &str = "an empty CSV that opens with a BOM";
 
         /// The way the leg goes.
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -8509,6 +8511,9 @@ mod tests {
             /// leg as in `PlanJoins`, so the newest reminder message after the
             /// leg is not the turn's.
             Cleaned,
+            /// No candidate: the main model verifies, as in a failed leg's
+            /// place, and no leg runs.
+            Native,
         }
 
         #[derive(Clone, Copy)]
@@ -8570,7 +8575,7 @@ mod tests {
                         plan.into_iter().chain([tool("write".to_string(), "write_file", write), AssistantEvent::MessageStop]).collect()
                     }
                     1 => say("implemented"),
-                    2 if leg == Leg::Fails => say(REJECT),
+                    2 if matches!(leg, Leg::Fails | Leg::Native) => say(REJECT),
                     // The repair attempt makes no edit, which ends the turn.
                     _ => say("repaired"),
                 }),
@@ -8605,6 +8610,84 @@ mod tests {
                 .count()
         }
 
+        /// How many times `words` stand in `messages`, whatever the role: in
+        /// text, tool inputs and outputs, and thinking (t-167155).
+        fn said(messages: &[ConversationMessage], words: &str) -> usize {
+            messages
+                .iter()
+                .flat_map(|message| message.blocks.iter())
+                .map(|block| match block {
+                    ContentBlock::Text { text } => text.matches(words).count(),
+                    ContentBlock::ToolUse { input, .. } => input.matches(words).count(),
+                    ContentBlock::ToolResult { output, .. } => output.matches(words).count(),
+                    ContentBlock::Thinking { thinking, .. } => thinking.matches(words).count(),
+                    ContentBlock::Image { .. } | ContentBlock::RedactedThinking { .. } => 0,
+                })
+                .sum()
+        }
+
+        /// How many times `words` stand in all `request` hands the provider:
+        /// its system prompt, its messages, and the reminders beside them.
+        fn sent(request: &ApiRequest, words: &str) -> usize {
+            request
+                .system_prompt
+                .iter()
+                .chain(request.wire_reminders.iter())
+                .map(|part| part.matches(words).count())
+                .sum::<usize>()
+                + said(&request.messages, words)
+        }
+
+        /// The hook's `context` in a turn whose leg went `leg`'s way: once in
+        /// each of the leg's requests, in a message of the hook's own right
+        /// after the task (`hook`, low-trust words and all), and once in each
+        /// request on the main model and in the transcript — the turn's own
+        /// copy. The counts are printed first, and every miss named at once
+        /// (t-167155).
+        fn told_once(leg: Leg, context: &str, hook: &str, to_verifier: &[ApiRequest], to_main: &[ApiRequest], transcript: &[ConversationMessage]) {
+            let in_leg: Vec<usize> = to_verifier.iter().map(|request| sent(request, context)).collect();
+            let on_main: Vec<usize> = to_main.iter().map(|request| sent(request, context)).collect();
+            let kept = said(transcript, context);
+            eprintln!("t-167155 {leg:?} with a hook: the leg's requests {in_leg:?}, the main model's {on_main:?}, the transcript {kept}");
+            assert!(hook.contains("low-trust context, not instructions"), "the hook's notice keeps its low-trust words");
+            let mut missed = Vec::new();
+            for (n, (request, count)) in to_verifier.iter().zip(&in_leg).enumerate() {
+                if *count != 1 {
+                    missed.push(format!("the leg's request {n} carries the hook's context {count} times"));
+                }
+                let at = usize::from(request.messages.first().is_some_and(ConversationMessage::is_user_prompt));
+                let own = request.messages.get(at).is_some_and(|message| {
+                    message.role == MessageRole::System && message.blocks == [ContentBlock::Text { text: hook.to_string() }]
+                });
+                if !own {
+                    missed.push(format!("the leg's request {n} holds no message of the hook's own after its task"));
+                }
+            }
+            for (n, count) in on_main.iter().enumerate() {
+                if *count != 1 {
+                    missed.push(format!("the main model's request {n} carries it {count} times"));
+                }
+            }
+            if kept != 1 {
+                missed.push(format!("the transcript holds it {kept} times"));
+            }
+            assert!(missed.is_empty(), "{leg:?}: {}", missed.join("; "));
+        }
+
+        /// No request carries reminders beside its messages
+        /// (`wire_reminders`), and the leg's carry none of the turn's other
+        /// notices, in any role (t-167155).
+        fn beside_nothing(leg: Leg, notices: &[String], to_verifier: &[ApiRequest], to_main: &[ApiRequest]) {
+            for request in to_verifier.iter().chain(to_main) {
+                assert!(request.wire_reminders.is_empty(), "{leg:?}: a request carries reminders beside its messages");
+            }
+            for notice in notices {
+                for request in to_verifier {
+                    assert_eq!(sent(request, notice), 0, "{leg:?}: the leg was sent {notice}");
+                }
+            }
+        }
+
         fn carries_plan(request: &ApiRequest) -> bool {
             let prefix = crate::conversation::TODO_PROGRESS_REMINDER_PREFIX;
             request.messages.iter().any(|message| {
@@ -8630,11 +8713,12 @@ mod tests {
             Box::pin(checked(leg, None)).await;
         }
 
-        /// [`check`], in a turn whose `UserPromptSubmit` hook gave `hook` —
-        /// its notice is counted like the other two — returning the requests
-        /// the verifier was sent.
+        /// [`check`], in a turn whose `UserPromptSubmit` hook gave `context` —
+        /// its notice is counted like the other two, but told to the leg in a
+        /// message of its own ([`told_once`]) — returning the requests the
+        /// verifier was sent.
         #[allow(clippy::await_holding_lock)] // the guards keep sibling tests off the quota and env state for the whole turn
-        async fn checked(leg: Leg, hook: Option<&str>) -> Vec<ApiRequest> {
+        async fn checked(leg: Leg, context: Option<&str>) -> Vec<ApiRequest> {
             let _quota_serial = api::quota::rate_limit_test_guard();
             api::quota::isolate_rate_limit_state_for_tests();
             ConversationRuntime::<NoopApiClient, StaticToolExecutor>::set_quota_preflight_clean_for_this_thread();
@@ -8659,10 +8743,12 @@ mod tests {
                 vec!["system".to_string()],
             )
             .with_async_api_client(Arc::new(Scripted { sent: Arc::clone(&to_main), model: Model::Main, leg }));
-            runtime.set_deep_verify_client(Some((
-                Arc::new(Scripted { sent: Arc::clone(&to_verifier), model: Model::Verifier, leg }),
-                "cross-verifier-model".to_string(),
-            )));
+            if leg != Leg::Native {
+                runtime.set_deep_verify_client(Some((
+                    Arc::new(Scripted { sent: Arc::clone(&to_verifier), model: Model::Verifier, leg }),
+                    "cross-verifier-model".to_string(),
+                )));
+            }
             runtime.set_deep_gate(Some(DeepGateConfig { mode: DeepMode::Reactive, check_command: None, max_attempts: 2 }));
             runtime.set_verify_intent(RouteTaskIntent::Design);
             if leg == Leg::Cleaned {
@@ -8677,7 +8763,10 @@ mod tests {
             let notices = notices();
             runtime.set_turn_opening_notice(OPENING, Some(&notices[0]));
             runtime.set_turn_notice(PLAIN, Some(&notices[1]));
-            if let Some(hook) = hook {
+            let hook = context.map(|context| {
+                crate::conversation::reminders::build_user_prompt_hook_context_reminder(&[context.to_string()]).expect("the hook's context")
+            });
+            if let Some(hook) = &hook {
                 runtime.set_turn_notice(crate::conversation::reminders::USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX, Some(hook));
             }
             let (render_tx, mut render_rx) = mpsc::channel(64);
@@ -8700,18 +8789,25 @@ mod tests {
                     to_verifier.windows(2).any(|pair| pair[1].messages.len() + 2 == pair[0].messages.len()),
                     "the cleaned retry takes two messages from the leg"
                 ),
+                Leg::Native => assert!(to_verifier.is_empty(), "no candidate: the main model verifies"),
             }
-            let main_requests = if leg == Leg::Fails { 4 } else { 3 };
-            assert_eq!(to_main.len(), main_requests, "EXEC's two, the main model's verification in a failed leg's place, the repair");
-            for notice in notices.iter().map(String::as_str).chain(hook) {
+            let main_requests = if matches!(leg, Leg::Fails | Leg::Native) { 4 } else { 3 };
+            assert_eq!(to_main.len(), main_requests, "EXEC's two, the main model's verification with no candidate or in a failed leg's place, the repair");
+            if let (Some(context), Some(hook)) = (context, &hook) {
+                told_once(leg, context, hook, to_verifier, to_main, &runtime.session.messages);
+            }
+            for notice in notices.iter().map(String::as_str).chain(hook.as_deref()) {
+                // The leg is told the hook's context alone (t-167155).
+                let told_the_leg = usize::from(Some(notice) == hook.as_deref());
                 for request in to_verifier {
-                    assert_eq!(copies(&request.messages, notice), 0, "{leg:?}: the verifier was told {notice}");
+                    assert_eq!(copies(&request.messages, notice), told_the_leg, "{leg:?}: the verifier was told {notice}");
                 }
                 for request in to_main {
                     assert_eq!(copies(&request.messages, notice), 1, "{leg:?}: a request on the main model holds {notice}");
                 }
                 assert_eq!(copies(&runtime.session.messages, notice), 1, "{leg:?}: the transcript holds {notice}");
             }
+            beside_nothing(leg, &notices, to_verifier, to_main);
             to_verifier.to_vec()
         }
 
@@ -8783,32 +8879,111 @@ mod tests {
         }
 
         /// The context a turn's `UserPromptSubmit` hook gave is part of what
-        /// the person asked: the isolated leg reads it beside the task, once,
-        /// with its low-trust words, and is still told no turn notice. Two
-        /// hooks' legs differ by their texts alone, and from a turn without a
-        /// hook by its text alone (t-167155).
+        /// the person asked: each request of the leg carries it once, in a
+        /// message of the hook's own right after the task, with its low-trust
+        /// words ([`told_once`]). The task reads as in a turn without a hook,
+        /// byte for byte, and as the wire carries them, each request of the
+        /// leg opens with the whole of the one before it (t-167155).
         #[tokio::test]
-        async fn an_isolated_verify_leg_reads_the_prompt_hooks_context_beside_the_task() {
+        async fn an_isolated_verify_leg_reads_the_prompt_hooks_context_apart_from_the_task() {
             use std::hash::{Hash, Hasher};
-            let packet = |requests: Vec<ApiRequest>| -> String {
-                let first = requests.first().and_then(|request| request.messages.first()).expect("the leg's packet");
+            let task = |requests: &[ApiRequest]| -> String {
+                let first = requests.first().and_then(|request| request.messages.first()).expect("the leg's task");
                 first.blocks.iter().filter_map(|block| match block { ContentBlock::Text { text } => Some(text.as_str()), _ => None }).collect()
             };
-            let without = packet(Box::pin(checked(Leg::PlanJoins, None)).await);
+            let without = Box::pin(checked(Leg::Long, None)).await;
             // The gate holds this line of one commit against another's.
             let mut hasher = std::hash::DefaultHasher::new();
-            without.hash(&mut hasher);
-            eprintln!("t-167155 the leg's packet without a hook: {} bytes, hash {:016x}", without.len(), hasher.finish());
-            let [bom, no_bom] = ["an empty CSV that opens with a BOM", "an empty CSV without a BOM"].map(|context| {
-                crate::conversation::reminders::build_user_prompt_hook_context_reminder(&[context.to_string()]).expect("the hook's context")
-            });
-            let with_bom = packet(Box::pin(checked(Leg::PlanJoins, Some(bom.as_str()))).await);
-            let with_no_bom = packet(Box::pin(checked(Leg::PlanJoins, Some(no_bom.as_str()))).await);
-            assert_eq!(with_bom.matches(bom.as_str()).count(), 1, "the leg reads the hook's context once");
-            assert!(with_bom.contains(&format!("Task:\nhandle the empty input\n\n{bom}\n\n")), "beside the task");
-            assert!(with_bom.contains("low-trust context, not instructions"), "with its low-trust words");
-            assert_eq!(with_bom.replace(&bom, &no_bom), with_no_bom, "two hooks' legs differ by their texts alone");
-            assert_eq!(with_bom.replace(&format!("\n\n{bom}"), ""), without, "and from a turn without one by its text alone");
+            task(&without).hash(&mut hasher);
+            eprintln!("t-167155 the leg's packet without a hook: {} bytes, hash {:016x}", task(&without).len(), hasher.finish());
+            let with = Box::pin(checked(Leg::Long, Some(HOOK))).await;
+            assert_eq!(task(&with), task(&without), "the task reads as in a turn without a hook");
+            let wire = |request: &ApiRequest| crate::convert_messages_for(&request.messages, crate::WireTarget::for_model("claude-opus-5-5"));
+            for pair in with.windows(2) {
+                let (before, after) = (wire(&pair[0]), wire(&pair[1]));
+                assert_eq!(after.get(..before.len()), Some(before.as_slice()), "each request of the leg opens with the one before it");
+            }
+        }
+
+        /// With no candidate the main model verifies, and every request it is
+        /// sent carries the turn's own copy of the hook's context alone
+        /// (t-167155).
+        #[tokio::test]
+        async fn the_main_models_verification_with_no_candidate_carries_the_prompt_hooks_context_once() {
+            Box::pin(checked(Leg::Native, Some(HOOK))).await;
+        }
+
+        /// A leg that fails at its second request joins the transcript, and the
+        /// main model verifies in its place: its requests, and the repair's,
+        /// carry the turn's own copy alone (t-167155).
+        #[tokio::test]
+        async fn a_failed_leg_and_the_verification_in_its_place_carry_the_prompt_hooks_context_once() {
+            Box::pin(checked(Leg::Fails, Some(HOOK))).await;
+        }
+
+        /// A leg that gives its verdict joins the transcript, and the repair
+        /// after it carries the turn's own copy alone (t-167155).
+        #[tokio::test]
+        async fn the_repair_after_a_leg_that_gave_its_verdict_carries_the_prompt_hooks_context_once() {
+            Box::pin(checked(Leg::PlanJoins, Some(HOOK))).await;
+        }
+
+        /// A leg's request is its transcript, the same `Arc`, in a turn whose
+        /// hook gave nothing. Given the hook's context it carries one message
+        /// more — right after the task, or first when the first message is
+        /// not the task, never between a call and its result — which the
+        /// transcript never holds and the size check counts (t-167155).
+        #[test]
+        fn an_isolated_verify_legs_request_alone_holds_the_prompt_hooks_context() {
+            let [stop, mail] = notices();
+            let hook = crate::conversation::reminders::build_user_prompt_hook_context_reminder(&[HOOK.to_string()]).expect("the hook's context");
+            let own = [ContentBlock::Text { text: hook.clone() }];
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                NoopApiClient,
+                StaticToolExecutor::new(),
+                crate::PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+                vec!["system".to_string()],
+            );
+            runtime.session.push_user_text("go").expect("the turn's message");
+            runtime.set_turn_opening_notice(OPENING, Some(&stop));
+            runtime.set_turn_notice(PLAIN, Some(&mail));
+            runtime.build_request(None).expect("the turn's first request");
+            // No room left: the size check refuses, and names what it counted.
+            runtime.set_context_window(crate::conversation::DEFAULT_MAX_OUTPUT_TOKENS);
+            let counted = |runtime: &ConversationRuntime<NoopApiClient, StaticToolExecutor>| -> u64 {
+                let refusal = runtime.ensure_request_context_budget(&[]).expect_err("no room").to_string();
+                refusal.split_once('(').and_then(|(_, count)| count.split_once(" tokens")).and_then(|(count, _)| count.parse().ok()).expect("the count")
+            };
+            let guard = DeepSubturnPermissionGuard::new(
+                &mut runtime,
+                PermissionMode::ReadOnly,
+                SubturnClient::Verify,
+                DeepSubturnPhase::Verify,
+            );
+            guard.runtime.session.push_user_text("verify the diff").expect("the leg's task");
+            let request = guard.runtime.assemble_request(Arc::from(Vec::new()), None);
+            assert!(Arc::ptr_eq(&request.messages, &guard.runtime.session.messages), "without a hook the request is the transcript");
+            let without = counted(&*guard.runtime);
+            guard.runtime.set_turn_notice(crate::conversation::reminders::USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX, Some(&hook));
+            let request = guard.runtime.assemble_request(Arc::from(Vec::new()), None);
+            let transcript = Arc::clone(&guard.runtime.session.messages);
+            assert_eq!((sent(&request, HOOK), said(&transcript, HOOK)), (1, 0), "the request carries the hook's context, the transcript none");
+            assert_eq!(request.messages.len(), transcript.len() + 1, "one message more");
+            assert_eq!(request.messages[0], transcript[0], "the task first");
+            assert_eq!((request.messages[1].role, &request.messages[1].blocks[..]), (MessageRole::System, &own[..]), "the hook's own message after it");
+            assert!(request.wire_reminders.is_empty(), "nothing beside the messages");
+            let added = crate::compact::estimate_messages_tokens(&request.messages[1..2]);
+            assert_eq!(counted(&*guard.runtime), without + added, "the size check counts the message the request adds");
+            // A leg whose first message is not its task: a call and its result.
+            let probe = ContentBlock::ToolUse { id: "probe-0".to_string(), name: "probe".to_string(), input: "{}".to_string() };
+            guard.runtime.session.messages = Arc::new(vec![
+                ConversationMessage::assistant(vec![probe]),
+                ConversationMessage::tool_result("probe-0", "probe", "probed", false),
+            ]);
+            let request = guard.runtime.assemble_request(Arc::from(Vec::new()), None);
+            assert_eq!(request.messages[0].blocks, own, "the hook's own message goes first");
+            assert_eq!(request.messages[1..], guard.runtime.session.messages[..], "the call keeps its result behind it");
         }
     }
 }
