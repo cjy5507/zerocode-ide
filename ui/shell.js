@@ -12578,8 +12578,9 @@ function makeAgentRow(row, gutter = false) {
       event.stopPropagation();
       event.preventDefault();
       // The press does what the line says it will. A line standing unopened under its folded lead (a refused reclaim,
-      // t-166146) opens with that lead: what it folds stands under it.
-      if (row.historyShown) agentHistoryShown.delete(row.term);
+      // t-166146) opens with that lead: what it folds stands under it. What the line says is read at the press, from
+      // the window's memory and its lead's fold, as 1.1.200 read it: the row is only what the last paint knew.
+      if (agentHistoryShown.has(row.term) && !agentFolded.has(row.term)) agentHistoryShown.delete(row.term);
       else {
         agentHistoryShown.add(row.term);
         agentFolded.delete(row.term);
