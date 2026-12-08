@@ -2097,7 +2097,11 @@ impl Ui {
                 self.segment_drawn = 0;
             }
         } else if let Some((id, written)) = self.transcript_reasoning.take() {
+            // The block goes on: its row says how long it took from when it
+            // began, not from when the view turned (t-167039).
+            let began = self.reasoning_started;
             self.open_reasoning(id);
+            self.reasoning_started = began;
             if let Segment::Reasoning(_, stream) = &mut self.segment {
                 stream.push(&written);
             }
@@ -5906,6 +5910,11 @@ impl Ui {
                     {
                         self.flush_transcript_reasoning();
                     }
+                    if self.transcript_reasoning.is_none() {
+                        // Timed from here, for a view turned to the full one
+                        // while it is written (t-167039).
+                        self.reasoning_started = Some(super::reveal::now());
+                    }
                     let buf = &mut self
                         .transcript_reasoning
                         .get_or_insert_with(|| (id.0, String::new()))
@@ -6350,7 +6359,7 @@ impl Ui {
         self.flush_tool_cell();
         self.segment = Segment::Reasoning(id, MarkdownStream::reasoning(self.width()));
         self.segment_drawn = 0;
-        self.reasoning_started = Some(Instant::now());
+        self.reasoning_started = Some(super::reveal::now());
     }
 
     fn close_segment(&mut self) {
@@ -6370,7 +6379,10 @@ impl Ui {
                 let transcript = stream.take_reasoning_transcript();
                 let tail = if self.thinking_line {
                     // One row says the block happened; Ctrl+T keeps it whole.
-                    let took = self.reasoning_started.take().map(|began| began.elapsed());
+                    let took = self
+                        .reasoning_started
+                        .take()
+                        .map(|began| super::reveal::now().saturating_duration_since(began));
                     let about = self.reasoning_about.take();
                     thinking::one_line(about.as_deref(), transcript.as_deref(), took, self.painter.cols() as usize)
                 } else if headerless {
@@ -14770,6 +14782,50 @@ mod tests {
                     .collect();
                 assert_eq!(thought, [PARTS.concat().trim()], "from the {start:?} view, turned {turned} times");
             }
+        }
+    }
+
+    /// A thinking block's one row says how long it took from when it began,
+    /// however the view turned while it was written (t-167039): turning back
+    /// to the full view opened its row afresh and timed it from then, and a
+    /// block begun in the turns view was timed from the turn of the view. The
+    /// next block is timed from its own beginning. The test hands the
+    /// instants over.
+    #[test]
+    fn a_thought_says_how_long_it_took_from_its_beginning_however_the_view_turned() {
+        use super::super::reveal::set_test_now;
+        use super::super::style::ConversationView;
+        let began = std::time::Instant::now();
+        let at = |seconds: u64| began + Duration::from_secs(seconds);
+        let thought = |id, text: &str, done| RenderBlock::Reasoning { id, text: text.to_string(), done, signature: None };
+        // The view a block begins in, and the seconds the view turns at.
+        for (start, turned_at) in [(ConversationView::Full, &[3_u64, 6][..]), (ConversationView::Turns, &[6][..])] {
+            let mut ui = test_ui();
+            ui.thinking_line = true;
+            ui.view = start;
+            let ids = BlockIdGen::default();
+            let id = ids.next();
+            set_test_now(at(0));
+            ui.block(thought(id, "First part. ", false));
+            for second in turned_at {
+                set_test_now(at(*second));
+                ui.turn_view_during_turn();
+                ui.block(thought(id, "Another part. ", false));
+            }
+            set_test_now(at(10));
+            ui.block(thought(id, "", true));
+            let next = ids.next();
+            set_test_now(at(20));
+            ui.block(thought(next, "The next one.", false));
+            set_test_now(at(25));
+            ui.block(thought(next, "", true));
+            let rows: Vec<String> = history(&ui)
+                .into_iter()
+                .filter(|row| row.contains(crate::tui::strings::THOUGHT))
+                .collect();
+            assert_eq!(rows.len(), 2, "from the {start:?} view: {rows:#?}");
+            assert!(rows[0].contains("Thought for 10s"), "from the {start:?} view, timed from its beginning: {rows:#?}");
+            assert!(rows[1].contains("Thought for 5s"), "the next block, from its own: {rows:#?}");
         }
     }
 

@@ -28,10 +28,11 @@ const LONGEST_WAIT: Duration = Duration::from_secs(1);
 /// Once the answer has ended, what is still held is out within this.
 pub(super) const END_WAIT: Duration = Duration::from_millis(250);
 
-/// Now, for letting an answer's words out: the real clock, or the instant a
-/// test set ([`set_test_now`]) — so a test of the pacing goes by the instants
-/// it hands over, not by how much real time a machine lets pass between two
-/// calls (t-166830).
+/// Now, for letting an answer's words out and for how long a thinking block
+/// took: the real clock, or the instant a test set ([`set_test_now`]) — so a
+/// test of the pacing or of a block's time goes by the instants it hands
+/// over, not by how much real time a machine lets pass between two calls
+/// (t-166830, t-167039).
 pub(super) fn now() -> Instant {
     #[cfg(test)]
     if let Some(now) = TEST_NOW.with(std::cell::Cell::get) {
