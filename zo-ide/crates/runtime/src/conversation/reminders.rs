@@ -528,6 +528,17 @@ where
         }
     }
 
+    /// `task` with the context this turn's `UserPromptSubmit` hook gave
+    /// beside it, in its notice's words: part of what the person asked,
+    /// which an isolated VERIFY leg, told no turn notice, reads here instead
+    /// (t-167155). `task` as it is when the hook gave none.
+    pub(super) fn with_prompt_hook_context(&self, task: &str) -> String {
+        self.turn_notices
+            .iter()
+            .find(|notice| notice.text.starts_with(USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX))
+            .map_or_else(|| task.to_string(), |notice| format!("{task}\n\n{}", notice.text))
+    }
+
     /// Re-anchor the live plan mid-turn: refresh a transient todo-progress
     /// reminder from the persisted plan so the model keeps the in-progress item
     /// in view across a long multi-tool turn (without it, models emit

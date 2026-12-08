@@ -3135,7 +3135,7 @@ where
             let verify_result = self
                 .verify_subturn(
                     verify_prompt(
-                        &task_with_retry_context(&task, extra.as_deref()),
+                        &task_with_retry_context(&self.with_prompt_hook_context(&task), extra.as_deref()),
                         &diff,
                         cfg.check_command
                             .as_deref()
@@ -3990,7 +3990,7 @@ where
             let verify_result = self
                 .verify_subturn(
                     verify_prompt(
-                        &task_with_retry_context(&task, extra.as_deref()),
+                        &task_with_retry_context(&self.with_prompt_hook_context(&task), extra.as_deref()),
                         &diff,
                         cfg.check_command
                             .as_deref()
@@ -8626,8 +8626,15 @@ mod tests {
         /// neither notice; every request on the main model, the repair
         /// attempt's among them, carries the one copy the turn wrote; and the
         /// transcript holds that copy alone.
-        #[allow(clippy::await_holding_lock)] // the guards keep sibling tests off the quota and env state for the whole turn
         async fn check(leg: Leg) {
+            Box::pin(checked(leg, None)).await;
+        }
+
+        /// [`check`], in a turn whose `UserPromptSubmit` hook gave `hook` —
+        /// its notice is counted like the other two — returning the requests
+        /// the verifier was sent.
+        #[allow(clippy::await_holding_lock)] // the guards keep sibling tests off the quota and env state for the whole turn
+        async fn checked(leg: Leg, hook: Option<&str>) -> Vec<ApiRequest> {
             let _quota_serial = api::quota::rate_limit_test_guard();
             api::quota::isolate_rate_limit_state_for_tests();
             ConversationRuntime::<NoopApiClient, StaticToolExecutor>::set_quota_preflight_clean_for_this_thread();
@@ -8670,6 +8677,9 @@ mod tests {
             let notices = notices();
             runtime.set_turn_opening_notice(OPENING, Some(&notices[0]));
             runtime.set_turn_notice(PLAIN, Some(&notices[1]));
+            if let Some(hook) = hook {
+                runtime.set_turn_notice(crate::conversation::reminders::USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX, Some(hook));
+            }
             let (render_tx, mut render_rx) = mpsc::channel(64);
             let _drain = tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
             runtime
@@ -8693,7 +8703,7 @@ mod tests {
             }
             let main_requests = if leg == Leg::Fails { 4 } else { 3 };
             assert_eq!(to_main.len(), main_requests, "EXEC's two, the main model's verification in a failed leg's place, the repair");
-            for notice in &notices {
+            for notice in notices.iter().map(String::as_str).chain(hook) {
                 for request in to_verifier {
                     assert_eq!(copies(&request.messages, notice), 0, "{leg:?}: the verifier was told {notice}");
                 }
@@ -8702,6 +8712,7 @@ mod tests {
                 }
                 assert_eq!(copies(&runtime.session.messages, notice), 1, "{leg:?}: the transcript holds {notice}");
             }
+            to_verifier.to_vec()
         }
 
         #[tokio::test]
@@ -8769,6 +8780,35 @@ mod tests {
         #[tokio::test]
         async fn a_declined_exchange_cleaned_out_of_an_isolated_verify_leg_moves_no_told_place() {
             Box::pin(check(Leg::Cleaned)).await;
+        }
+
+        /// The context a turn's `UserPromptSubmit` hook gave is part of what
+        /// the person asked: the isolated leg reads it beside the task, once,
+        /// with its low-trust words, and is still told no turn notice. Two
+        /// hooks' legs differ by their texts alone, and from a turn without a
+        /// hook by its text alone (t-167155).
+        #[tokio::test]
+        async fn an_isolated_verify_leg_reads_the_prompt_hooks_context_beside_the_task() {
+            use std::hash::{Hash, Hasher};
+            let packet = |requests: Vec<ApiRequest>| -> String {
+                let first = requests.first().and_then(|request| request.messages.first()).expect("the leg's packet");
+                first.blocks.iter().filter_map(|block| match block { ContentBlock::Text { text } => Some(text.as_str()), _ => None }).collect()
+            };
+            let without = packet(Box::pin(checked(Leg::PlanJoins, None)).await);
+            // The gate holds this line of one commit against another's.
+            let mut hasher = std::hash::DefaultHasher::new();
+            without.hash(&mut hasher);
+            eprintln!("t-167155 the leg's packet without a hook: {} bytes, hash {:016x}", without.len(), hasher.finish());
+            let [bom, no_bom] = ["an empty CSV that opens with a BOM", "an empty CSV without a BOM"].map(|context| {
+                crate::conversation::reminders::build_user_prompt_hook_context_reminder(&[context.to_string()]).expect("the hook's context")
+            });
+            let with_bom = packet(Box::pin(checked(Leg::PlanJoins, Some(bom.as_str()))).await);
+            let with_no_bom = packet(Box::pin(checked(Leg::PlanJoins, Some(no_bom.as_str()))).await);
+            assert_eq!(with_bom.matches(bom.as_str()).count(), 1, "the leg reads the hook's context once");
+            assert!(with_bom.contains(&format!("Task:\nhandle the empty input\n\n{bom}\n\n")), "beside the task");
+            assert!(with_bom.contains("low-trust context, not instructions"), "with its low-trust words");
+            assert_eq!(with_bom.replace(&bom, &no_bom), with_no_bom, "two hooks' legs differ by their texts alone");
+            assert_eq!(with_bom.replace(&format!("\n\n{bom}"), ""), without, "and from a turn without one by its text alone");
         }
     }
 }
