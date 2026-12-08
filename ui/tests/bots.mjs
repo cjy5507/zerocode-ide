@@ -162,6 +162,9 @@ async function checkStageB2MentionsAndRelay(page, baseUrl) {
     await room("ch-design").click();
     assert((await card.textContent()).includes("@디자이너"), "a waiting relay must hydrate from bootstrap");
     const stop = card.getByRole("button", { name: "멈추기" });
+    await page.evaluate(() => { window.__ALLOW_SYNTHETIC_TESTS__ = false; });
+    await stop.dispatchEvent("click");
+    assert(!await page.evaluate(() => window.__TEST_STATE__.lastStopArgs), "a synthetic click must not stop the relay");
     await stop.click();
     await card.waitFor({ state: "hidden" });
     assert(await page.evaluate(() => window.__TEST_STATE__.lastStopArgs.channel_id) === "ch-design", "stop must use channel_id");
@@ -173,6 +176,8 @@ async function checkStageB2MentionsAndRelay(page, baseUrl) {
     assert((await card.textContent()).includes("@디자이너, @Studio Bot"), "a send response alone must populate the relay card");
     assert((await card.textContent()).includes("눌러서 이어가면 최대 2턴의 모델 사용량이 추가됩니다"), "the card must disclose the extra model usage");
     const extend = card.getByRole("button", { name: "+2턴 이어가기", exact: true });
+    await extend.dispatchEvent("click");
+    assert(!await page.evaluate(() => window.__TEST_STATE__.lastContinueArgs), "a synthetic click must not continue the relay");
     await extend.click();
     assert(await card.getByRole("button", { name: "이어가는 중…" }).isDisabled() && await stop.isDisabled(), "relay controls must lock while continuing");
     await page.getByText("디자이너의 릴레이 답변", { exact: true }).waitFor();
@@ -297,7 +302,7 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
     assert(await page.locator('html[lang="ko"][data-theme="dark"]').count() === 1, "the relay and queue screenshot must be dark Korean");
     await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-stage-b-relay-and-queue.png"), animations: "disabled" });
 
-    await resume.click();
+    await resume.press("Enter");
     await restarted.waitFor({ state: "hidden" });
     await waitForCount(2);
     assert((await queueCommands()).some(({ cmd, args }) => cmd === "bots_queue_resume" && args.bot_id === "bot-research"), "resume must send bot_id for the selected bot");
@@ -617,8 +622,9 @@ async function main() {
         state.counts[cmd] = (state.counts[cmd] || 0) + 1;
         const hand = opts?.headers?.["zerocode-hand"];
         if (hand) state.personHeadersSeen.push({ cmd, hand });
-        if (cmd.startsWith("bots_queue_")) {
-          state.queueCalls.push({ cmd, args, hand });
+        const queueAction = cmd.startsWith("bots_queue_");
+        if (queueAction) state.queueCalls.push({ cmd, args, hand });
+        if (queueAction || cmd === "bots_continue_relay" || cmd === "bots_stop_relay") {
           if (hand !== "person") throw { code: "human_hand_required" };
         }
         switch (cmd) {

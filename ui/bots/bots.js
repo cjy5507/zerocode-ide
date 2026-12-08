@@ -1140,7 +1140,9 @@
     state.relayActions.set(channel_id, cmd);
     syncSendButtonState();
     try {
-      const out = await invokePerson(cmd, { channel_id }, ev);
+      const out = continuing
+        ? await invokePerson("bots_continue_relay", { channel_id }, ev)
+        : await invokePerson("bots_stop_relay", { channel_id }, ev);
       if (relayDeltaVersion(channel_id) === deltaVersion) setPendingRelay(channel_id, out?.pending_relay);
       if (state.activeChannelId === channel_id) {
         for (const msg of out?.peer_replies ?? []) appendMessageIfNew(msg);
@@ -1208,13 +1210,14 @@
       cancel.textContent = t("bots.cancel", "취소");
       cancel.setAttribute("aria-describedby", preview.id);
       cancel.disabled = busy;
-      cancel.addEventListener("click", (ev) => void actOnQueue("bots_queue_cancel", { queue_id: item.id }, bot.id, ev));
+      cancel.addEventListener("click", (ev) => void actOnQueue(bot.id, ev,
+        (triggerEvent) => invokePerson("bots_queue_cancel", { queue_id: item.id }, triggerEvent)));
       row.append(preview, cancel);
       return row;
     }));
   }
 
-  async function actOnQueue(cmd, args, botId, ev) {
+  async function actOnQueue(botId, ev, press) {
     if (state.queueActions.has(botId) || (ev.isTrusted === false && window.__ALLOW_SYNTHETIC_TESTS__ !== true)) return false;
     const channelId = state.activeChannelId;
     const isActiveTarget = () => state.activeChannelId === channelId && state.activeBotId === botId;
@@ -1225,7 +1228,7 @@
     try {
       // queue_updated is a full snapshot. The enqueue receipt might already
       // have left the queue by the time it arrives.
-      await invokePerson(cmd, args, ev);
+      await press(ev);
       return true;
     } catch (err) {
       if (isActiveTarget()) {
@@ -1249,7 +1252,9 @@
     const channel_id = state.activeChannelId;
     const force_reanchor = dom.reanchorCheck.checked;
     if (bot.id !== state.activeBotId) void selectBot(bot.id);
-    if (!await actOnQueue("bots_queue_enqueue", { channel_id, bot_id: bot.id, text, force_reanchor }, bot.id, ev)) return;
+    if (!await actOnQueue(bot.id, ev, (triggerEvent) => invokePerson("bots_queue_enqueue", {
+      channel_id, bot_id: bot.id, text, force_reanchor,
+    }, triggerEvent))) return;
     state.failedDrafts.delete(failedDraftKey(channel_id, bot.id));
     if (state.activeChannelId === channel_id && state.activeBotId === bot.id && dom.composerInput.value === draft) {
       dom.composerInput.value = "";
@@ -1997,11 +2002,14 @@
     dom.btnContinueRelay.addEventListener("click", (ev) => void actOnRelay("bots_continue_relay", ev));
     dom.btnStopRelay.addEventListener("click", (ev) => void actOnRelay("bots_stop_relay", ev));
     dom.btnEnqueue.addEventListener("click", (ev) => void enqueueComposerMessage(ev));
-    for (const [button, cmd] of [[dom.btnQueueResume, "bots_queue_resume"], [dom.btnQueueClear, "bots_queue_clear"]]) {
+    for (const [button, press] of [
+      [dom.btnQueueResume, (args, ev) => invokePerson("bots_queue_resume", args, ev)],
+      [dom.btnQueueClear, (args, ev) => invokePerson("bots_queue_clear", args, ev)],
+    ]) {
       button.addEventListener("click", (ev) => {
         const bot = activeBot();
         if (bot && !dom.queueTray.hidden && !dom.queueActions.hidden) {
-          void actOnQueue(cmd, { bot_id: bot.id }, bot.id, ev);
+          void actOnQueue(bot.id, ev, (triggerEvent) => press({ bot_id: bot.id }, triggerEvent));
         }
       });
     }

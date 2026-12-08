@@ -461,19 +461,6 @@ impl BotsRuntime {
         response
     }
 
-    /// Starts a system-driven turn (peer relay or scheduled routine) under worker budget
-    /// and exclusive `workspace_path` lease protection without resetting the human relay chain.
-    #[cfg(test)]
-    pub(crate) fn begin_system_turn(
-        &self,
-        channel_id: &str,
-        bot: &BotSpec,
-        now_ms: i64,
-    ) -> Result<(), String> {
-        begin_system_turn_locked(&mut self.lock_state(), channel_id, bot, now_ms)
-            .map_err(|busy| busy.0)
-    }
-
     /// Frees the turn's resources and pauses its queue on failure before anything else can start.
     pub(crate) fn finish_turn(&self, bot_id: &str, final_mood: BotMood) -> bool {
         let mut state = self.lock_state();
@@ -637,22 +624,6 @@ impl BotsRuntime {
         record_active_turn_locked(&mut state, &item.channel_id, bot, mux_key, now_ms);
         let relay = reserve_human_relay(&mut state, &item.channel_id, &bot.id);
         Ok(Some(QueuedHumanTurn { item, relay }))
-    }
-
-    /// Checks whether a peer-to-peer reply turn is allowed without consuming relay budget.
-    #[cfg(test)]
-    pub(crate) fn peek_peer_reply(
-        &self,
-        channel_id: &str,
-        speaker_bot_id: &str,
-        text: &str,
-        now_ms: i64,
-    ) -> RelayDecision {
-        let state = self.lock_state();
-        state.relays.get(channel_id).map_or(
-            RelayDecision::Deny(RelayDenyReason::ChainNotStarted),
-            |relay| relay.peek_peer_reply(speaker_bot_id, TurnHand::Bot, text, now_ms),
-        )
     }
 
     /// Evaluates a peer-to-peer reply turn inside `channel_id`.
@@ -2262,5 +2233,35 @@ mod tests {
 
         let after_remove = rt.remove_routine("r-daily").expect("remove");
         assert!(after_remove.is_empty());
+    }
+}
+
+#[cfg(test)]
+impl BotsRuntime {
+    /// Starts a system-driven turn (peer relay or scheduled routine) under worker budget
+    /// and exclusive `workspace_path` lease protection without resetting the human relay chain.
+    pub(crate) fn begin_system_turn(
+        &self,
+        channel_id: &str,
+        bot: &BotSpec,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        begin_system_turn_locked(&mut self.lock_state(), channel_id, bot, now_ms)
+            .map_err(|busy| busy.0)
+    }
+
+    /// Checks whether a peer-to-peer reply turn is allowed without consuming relay budget.
+    pub(crate) fn peek_peer_reply(
+        &self,
+        channel_id: &str,
+        speaker_bot_id: &str,
+        text: &str,
+        now_ms: i64,
+    ) -> RelayDecision {
+        let state = self.lock_state();
+        state.relays.get(channel_id).map_or(
+            RelayDecision::Deny(RelayDenyReason::ChainNotStarted),
+            |relay| relay.peek_peer_reply(speaker_bot_id, TurnHand::Bot, text, now_ms),
+        )
     }
 }
