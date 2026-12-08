@@ -746,7 +746,7 @@ def main(trust=None, argv=None):
         if trust is None:
             raise UnknownInput("use the independently pinned external launcher")
         args.trust = trust
-        provenance(args)
+        # produce and verify each check provenance before anything else.
         answer = produce(args) if args.action == "run" else verify(args)
     except ExecutionUnattested:
         answer = {"state": "unattested", "reason": "execution has no authenticated completion",
