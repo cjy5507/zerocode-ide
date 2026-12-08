@@ -24,6 +24,17 @@ const MODEL: &str = "fixture/model";
 const PROVIDER: &str = "BotFixture";
 const ANSWER: &str = "isolation fixture answer";
 const KEY: &str = "fixture-endpoint-value";
+const ANCESTOR_SENTINELS: [(&str, &str); 4] = [
+    ("AGENTS.md", "ancestor-agents-sentinel"),
+    ("CLAUDE.md", "ancestor-claude-sentinel"),
+    (".zo/context.md", "ancestor-context-sentinel"),
+    (".zo/skills/sentinel-skill/SKILL.md", "ancestor-skill-sentinel"),
+];
+const HOSTILE_KEYS: &[&str] = &[
+    "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    "ZO_CUSTOM_PROVIDERS", "ZEROCODE_SECOND_BRAIN", "ZO_ENABLE_TELEMETRY",
+    "OTEL_EXPORTER_OTLP_ENDPOINT", "ZEROCODE_ROUTER_ISOLATED_BOT",
+];
 const DEADLINE: Duration = Duration::from_secs(15);
 const CLOSED_PORT_OBSERVATION: Duration = Duration::from_secs(6);
 const CREDENTIALS: &str = r#"{
@@ -43,6 +54,17 @@ fn bots_real_zo_uses_only_the_configured_endpoint() {
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
+    for (relative, marker) in ANCESTOR_SENTINELS {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = if relative.ends_with("SKILL.md") {
+            // The prompt includes the description, not the body of a skill.
+            format!("---\nname: sentinel-skill\ndescription: {marker}\n---\n{marker}\n")
+        } else {
+            marker.to_string()
+        };
+        fs::write(path, text).unwrap();
+    }
     let person = root.join("person");
     let config = person.join(".zo");
     let credentials = config.join("credentials.json");
@@ -57,21 +79,23 @@ fn bots_real_zo_uses_only_the_configured_endpoint() {
         "\"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":1}}}}\n\n",
         "data: [DONE]\n\n"
     ), ANSWER);
-    let success = Server::new(&Response { status: "200 OK", content_type: "text/event-stream", body: &sse, location: None });
-    let error = Server::new(&Response::json("500 Internal Server Error", r#"{"error":{"message":"fixture endpoint error"}}"#));
-    let rate_limit = Server::new(&Response::json("429 Too Many Requests", r#"{"error":{"message":"fixture rate limit"}}"#));
+    let ok = Response { status: "200 OK", content_type: "text/event-stream", body: &sse, location: None };
     let redirect_url = format!("{}/chat/completions", canary.base_url());
-    let redirect = Server::new(&Response { status: "307 Temporary Redirect", content_type: "application/json", body: "{}", location: Some(&redirect_url) });
-
-    for (case, live_endpoint) in [
-        ("success", Some(success.addr)), ("keyed", Some(success.addr)),
-        ("server-error", Some(error.addr)), ("rate-limit", Some(rate_limit.addr)),
-        ("redirect", Some(redirect.addr)),
+    for (case, response) in [
+        ("success", Some(ok)), ("keyed", Some(ok)),
+        ("server-error", Some(Response::json("500 Internal Server Error", r#"{"error":{"message":"fixture endpoint error"}}"#))),
+        ("rate-limit", Some(Response::json("429 Too Many Requests", r#"{"error":{"message":"fixture rate limit"}}"#))),
+        ("overloaded", Some(Response::json("529 Overloaded", r#"{"error":{"type":"overloaded_error","message":"overloaded"}}"#))),
+        // An OpenAI-compatible gateway content refusal, not the Anthropic-only
+        // stop reason. A plain 500 retries; this refusal class must not.
+        ("refusal", Some(Response::json("500 Internal Server Error", r#"{"error":{"type":"new_api_error","message":"sensitive_words_detected"}}"#))),
+        ("redirect", Some(Response { status: "307 Temporary Redirect", content_type: "application/json", body: "{}", location: Some(&redirect_url) })),
         ("closed", None),
     ] {
-        let endpoint = live_endpoint.unwrap_or_else(closed_loopback);
+        let server = response.as_ref().map(Server::new);
+        let endpoint = server.as_ref().map_or_else(closed_loopback, |server| server.addr);
         let profile = format!(
-            "(version 1) (allow default) \
+            "(version 1) (debug deny) (allow default) \
              (deny network-outbound) \
              (allow network-outbound (remote tcp \"localhost:{}\") (remote tcp \"localhost:{}\")) \
              (deny file-read* file-write* (subpath (param \"PERSON_HOME\")))",
@@ -89,30 +113,38 @@ fn bots_real_zo_uses_only_the_configured_endpoint() {
             .output().unwrap();
         assert!(out.status.success(), "{case}: {}", diagnostic(&out));
         print!("{}", String::from_utf8_lossy(&out.stdout));
+        if let Some(server) = server {
+            assert_endpoint_requests(case, &server.finish());
+        }
     }
 
-    let success = success.finish();
-    let error = error.finish();
-    let rate_limit = rate_limit.finish();
-    let redirect = redirect.finish();
-    let canary = canary.finish();
-    assert_eq!(canary.len(), 0, "ambient and redirect canary: {canary:?}");
-    assert_eq!(success.len(), 2, "one request per successful turn");
-    assert!(success[0].auth.is_none(), "the keyless turn sent a key");
-    assert_eq!(success[1].auth.as_deref(), Some(format!("Bearer {KEY}").as_str()));
-    assert!(!error.is_empty(), "the server-error turn did not reach its endpoint");
-    assert!(!rate_limit.is_empty(), "the rate limit turn did not reach its endpoint");
-    assert!(!redirect.is_empty(), "the redirect turn did not reach its endpoint");
-    for request in success.iter().chain(&error).chain(&rate_limit).chain(&redirect) {
-        assert_eq!(request.line, "POST /v1/chat/completions HTTP/1.1");
-        assert_eq!(request.body["model"], MODEL);
-        assert_eq!(request.body["stream"], true);
-        let tools = &request.body["tools"];
-        assert!(tools.is_null() || tools.as_array().is_some_and(Vec::is_empty), "unexpected tools: {tools}");
-    }
+    assert!(canary.finish().is_empty(), "the ambient/redirect canary received a request");
     assert_eq!(fs::read_to_string(&credentials).unwrap(), CREDENTIALS);
     assert_eq!(fs::metadata(&credentials).unwrap().modified().unwrap(), before);
-    println!("Configured requests: {} successful, {} server error, {} rate limit, {} redirect. Canary: 0 requests. Fake credentials: unchanged.", success.len(), error.len(), rate_limit.len(), redirect.len());
+    println!("Canary: 0 requests. Fake credentials: unchanged.");
+}
+
+fn case_uses_key(case: &str) -> bool { !matches!(case, "success" | "closed") }
+
+fn assert_endpoint_requests(case: &str, requests: &[Request]) {
+    assert!(!requests.is_empty(), "{case}: no configured endpoint request");
+    if matches!(case, "success" | "keyed" | "refusal" | "redirect") {
+        assert_eq!(requests.len(), 1, "{case}: expected one request");
+    }
+    let auth = case_uses_key(case).then(|| format!("Bearer {KEY}"));
+    for request in requests {
+        assert_eq!(request.line, "POST /v1/chat/completions HTTP/1.1", "{case}");
+        assert!(request.auth == auth, "{case}: unexpected Authorization header");
+        for (_, marker) in ANCESTOR_SENTINELS {
+            assert!(!request.body.contains(marker), "{case}: request contains {marker}");
+        }
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body["model"], MODEL, "{case}");
+        assert_eq!(body["stream"], true, "{case}");
+        let tools = &body["tools"];
+        assert!(tools.is_null() || tools.as_array().is_some_and(Vec::is_empty), "{case}: unexpected tools: {tools}");
+    }
+    println!("{case}: {} configured endpoint request(s)", requests.len());
 }
 
 // Re-exec the test with a fake host environment. The real launch builder
@@ -140,6 +172,7 @@ fn hostile_parent(person: &Path, canary: &str) -> Command {
             child.env(key, canary);
         }
         child.env("ZO_ENABLE_TELEMETRY", "1").env("OTEL_TRACES_EXPORTER", "otlp");
+        child.env("ZEROCODE_SECOND_BRAIN", person);
     child
 }
 
@@ -165,15 +198,27 @@ async fn run_turn(case: &str) {
     let endpoint = env::var("BOT_ZO_ENDPOINT").unwrap();
     let prepared = prepare_isolated_bot_zo_env(&root.join(case), BotZoEndpoint {
         name: PROVIDER, base_url: &format!("http://{endpoint}/v1"), model_id: MODEL,
-        api_key: (case == "keyed").then_some(KEY),
+        api_key: case_uses_key(case).then_some(KEY),
     }).unwrap();
     let key_file = prepared.home().join(".zo/credentials.json");
-    let expected = fs::read(&key_file).unwrap();
-    let command = build_isolated_zo_launch(Path::new(env!("CARGO_BIN_EXE_zo")), &prepared, |binary, env| {
-        let mut command = Command::new(binary);
-        command.env_clear().envs(env.iter().copied());
-        command
-    }).unwrap();
+    if case == "success" {
+        // Inspect a spawned command, not just Command::get_envs(), which omits
+        // inherited variables. Neither this factory nor the Zo factory clears them.
+        let out = build_isolated_zo_launch(Path::new("/bin/sh"), &prepared, |shell, _| {
+            let mut command = Command::new(shell);
+            command.args(["-c", "exec /usr/bin/env"]);
+            command
+        }).unwrap().output().unwrap();
+        assert!(out.status.success());
+        let env_dump = std::str::from_utf8(&out.stdout).unwrap();
+        for key in HOSTILE_KEYS {
+            assert!(env::var_os(key).is_some(), "missing hostile parent fixture: {key}");
+            assert!(!env_dump.lines().any(|line| line.split_once('=').is_some_and(|(name, _)| name == *key)),
+                "inherited hostile variable: {key}");
+        }
+    }
+    let command = build_isolated_zo_launch(Path::new(env!("CARGO_BIN_EXE_zo")), &prepared,
+        |binary, _| Command::new(binary)).unwrap();
     let stdout = root.join(format!("{case}.stdout"));
     let stderr = root.join(format!("{case}.stderr"));
     let mut command = tokio::process::Command::from(command);
@@ -184,26 +229,42 @@ async fn run_turn(case: &str) {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    // The external log measurement correlates kernel events by the audited PID
+    // embedded in their message. The test never reads the unified log.
+    println!("proof pid: case={case} zo={} parent={} forbidden={forbidden}", child.id().unwrap(), std::process::id());
     child.stdin.take().unwrap().write_all(b"Reply with the fixture answer.").await.unwrap();
     let deadline = if case == "closed" { CLOSED_PORT_OBSERVATION } else { DEADLINE };
-    let Ok(status) = tokio::time::timeout(deadline, child.wait()).await else {
+    let status = tokio::time::timeout(deadline, child.wait()).await;
+    if status.is_err() {
         child.kill().await.unwrap();
-        let log = fs::read_to_string(&stdout).unwrap();
-        let stderr = fs::read_to_string(&stderr).unwrap();
+    }
+    let stdout = fs::read(stdout).unwrap();
+    let stderr = fs::read(stderr).unwrap();
+    if case_uses_key(case) {
+        assert_no_key(&stdout, "stdout");
+        assert_no_key(&stderr, "stderr");
+        assert_no_key_under(prepared.home());
+        println!("{case}: 0 fixture key occurrences in output or bot home files");
+    }
+    assert_eq!(fs::read(key_file).unwrap(), b"{}");
+    let Ok(status) = status else {
+        let log = String::from_utf8_lossy(&stdout);
+        let stderr = String::from_utf8_lossy(&stderr);
         // Current Zo probes port 443 after a transport error and can wait
         // 30 minutes. Record the wait, not a natural fail-closed exit.
         assert_eq!(case, "closed", "zo exceeded {deadline:?}\n{log}\n{stderr}");
         assert!(log.contains("network unreachable (127.0.0.1)"), "closed-port wait not reached: {log}\n{stderr}");
-        assert_eq!(fs::read(key_file).unwrap(), expected);
         println!("closed: observed reconnect wait for {} ms, then killed zo\n{log}", started.elapsed().as_millis());
         return;
     };
-    let out = Output { status: status.unwrap(), stdout: fs::read(&stdout).unwrap(), stderr: fs::read(&stderr).unwrap() };
+    let out = Output { status: status.unwrap(), stdout, stderr };
     let log = diagnostic(&out);
     let expected_error = match case {
         "closed" => Some("connect"),
         "server-error" => Some("fixture endpoint error"),
         "rate-limit" => Some("fixture rate limit"),
+        "overloaded" => Some("overloaded"),
+        "refusal" => Some("sensitive_words_detected"),
         "redirect" => Some("307"),
         _ => None,
     };
@@ -219,14 +280,34 @@ async fn run_turn(case: &str) {
         assert_eq!(result["status"], "succeeded", "{case}: {log}");
         assert!(records.iter().any(|record| record["type"] == "assistant" && record["text"] == ANSWER), "{case}: {log}");
     }
-    assert_eq!(fs::read(key_file).unwrap(), expected);
     println!("{case}: exit code {status}, {} ms, result {}", started.elapsed().as_millis(), result["status"]);
+}
+
+fn assert_no_key(bytes: &[u8], location: &str) {
+    assert!(!bytes.windows(KEY.len()).any(|window| window == KEY.as_bytes()),
+        "fixture key leaked into {location}");
+}
+
+fn assert_no_key_under(directory: &Path) {
+    for entry in fs::read_dir(directory).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let kind = entry.file_type().unwrap();
+        assert_no_key(entry.file_name().as_encoded_bytes(), "a bot home path");
+        if kind.is_dir() {
+            assert_no_key_under(&path);
+        } else {
+            assert!(kind.is_file(), "unexpected bot home entry: {}", path.display());
+            assert_no_key(&fs::read(&path).unwrap(), &path.display().to_string());
+        }
+    }
 }
 
 fn diagnostic(out: &Output) -> String {
     format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
 }
 
+#[derive(Clone, Copy)]
 struct Response<'a> {
     status: &'a str,
     content_type: &'a str,
@@ -245,11 +326,10 @@ impl<'a> Response<'a> {
     }
 }
 
-#[derive(Debug)]
 struct Request {
     line: String,
     auth: Option<String>,
-    body: Value,
+    body: String,
 }
 
 fn capture(stream: &TcpStream) -> Request {
@@ -268,7 +348,7 @@ fn capture(stream: &TcpStream) -> Request {
     }
     let mut body = vec![0; len];
     read.read_exact(&mut body).unwrap();
-    let body = if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).unwrap() };
+    let body = String::from_utf8(body).unwrap();
     Request { line: line.trim_end().to_owned(), auth, body }
 }
 

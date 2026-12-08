@@ -9,7 +9,8 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 use zerocode_core::bots::zo_isolation::{
-    BotZoEndpoint, build_isolated_zo_launch, prepare_isolated_bot_zo_env,
+    BotZoEndpoint, build_isolated_zo_launch, build_replacement_env_for_platform,
+    prepare_isolated_bot_zo_env,
 };
 
 fn endpoint() -> BotZoEndpoint<'static> {
@@ -45,6 +46,7 @@ fn bots_home_has_only_private_runtime_paths_and_no_saved_credentials() {
         assert_eq!(env[variable], home.join(dir).as_os_str(), "{variable}");
     }
     if cfg!(windows) {
+        assert!(!env["SystemRoot"].is_empty());
         assert_eq!(env["USERPROFILE"], home.as_os_str());
         assert_eq!(env["APPDATA"], home.join(".config").as_os_str());
         assert_eq!(env["LOCALAPPDATA"], home.join(".config").as_os_str());
@@ -53,13 +55,50 @@ fn bots_home_has_only_private_runtime_paths_and_no_saved_credentials() {
         "ZO_DISABLE_KEYCHAIN",
         "ZO_DISABLE_EXTERNAL_CREDENTIALS",
         "ZO_DISABLE_MODEL_DISCOVERY",
+        "ZO_DISABLE_ANCESTOR_DISCOVERY",
     ] {
         assert_eq!(env[key], "1");
     }
-    assert_eq!(env.len(), if cfg!(windows) { 14 } else { 11 });
+    assert_eq!(env["NO_PROXY"], "*");
+    assert_eq!(env.len(), if cfg!(windows) { 17 } else { 13 });
     assert_eq!(fs::read(zo.join("credentials.json")).unwrap(), b"{}");
     assert_eq!(bot.cwd(), home.join("work"));
     assert!(bot.cwd().read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn bots_windows_environment_keeps_only_system_root_from_the_host() {
+    let home = Path::new("fixture-bot-home");
+    for (system_root, windir, expected) in [
+        (Some(r"D:\Windows"), Some(r"E:\Windows"), r"D:\Windows"),
+        (Some(""), Some(r"E:\Windows"), r"E:\Windows"),
+        (None, None, r"C:\Windows"),
+    ] {
+        let env = build_replacement_env_for_platform(home, None, true, |key| {
+            match key {
+                "SystemRoot" => system_root,
+                "WINDIR" => windir,
+                _ => panic!("unexpected host lookup: {key}"),
+            }
+            .map(Into::into)
+        });
+        assert_eq!(env["SystemRoot"], expected);
+        assert_eq!(env["USERPROFILE"], home.as_os_str());
+        assert_eq!(env["APPDATA"], home.join(".config").as_os_str());
+        assert_eq!(env["LOCALAPPDATA"], home.join(".config").as_os_str());
+        for hostile in [
+            "USERNAME",
+            "WINDIR",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "HTTPS_PROXY",
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "ZO_CUSTOM_PROVIDERS",
+            "ZEROCODE_SECOND_BRAIN",
+        ] {
+            assert!(!env.contains_key(hostile), "unexpected env key: {hostile}");
+        }
+    }
 }
 
 #[test]
@@ -81,8 +120,12 @@ fn bots_settings_pin_one_provider_and_disable_auxiliary_work() {
             "model": "BotFixture/fixture/model",
             "helperModel": null,
             "advisorModel": null,
-            "modelRouter": { "enabled": false },
             "smart": {
+                "enabled": false,
+                "verifyCrossProvider": false,
+                "allowCrossProviderDiversity": false,
+                "feedbackInformedAuto": false,
+                "plan": { "shadow": false },
                 "autoClassifier": "off",
                 "orchestration": "model",
                 "classifierFallback": "off",
@@ -92,15 +135,13 @@ fn bots_settings_pin_one_provider_and_disable_auxiliary_work() {
             "mcpServers": {},
             "disableAllHooks": true,
             "autoMemoryEnabled": false,
-            "telemetry": { "enabled": false },
-            "autoUpdate": false,
             "modelUpdatePolicy": "pinned",
         })
     );
 }
 
 #[test]
-fn bots_store_only_the_explicit_endpoint_key() {
+fn bots_pass_the_endpoint_key_only_in_the_bound_environment_variable() {
     let root = tempfile::tempdir().unwrap();
     let bot = prepare_isolated_bot_zo_env(
         &root.path().join("bot"),
@@ -115,14 +156,18 @@ fn bots_store_only_the_explicit_endpoint_key() {
     let auth = provider["auth_env"].as_str().unwrap();
     assert_eq!(provider["requires_auth"], true);
     assert_eq!(
-        read_json(&bot.home().join(".zo/credentials.json")),
-        json!({ "openai_compat_api_keys": { auth: "fixture-value" } })
+        fs::read(bot.home().join(".zo/credentials.json")).unwrap(),
+        b"{}"
     );
     assert_eq!(
-        bot.environment().find(|(key, _)| *key == auth).unwrap().1,
-        OsStr::new("fixture-value")
+        bot.environment()
+            .filter(|(_, value)| *value == OsStr::new("fixture-value"))
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>(),
+        [auth]
     );
     assert!(!settings.to_string().contains("fixture-value"));
+    assert!(!bot.argv().contains(&OsStr::new("fixture-value")));
 }
 
 #[test]
@@ -132,7 +177,8 @@ fn bots_argv_uses_only_the_prepared_paths_and_stdin_prompt() {
     let binary = bot.home().join("bin").join("zo");
     let cmd = build_isolated_zo_launch(&binary, &bot, |program, env| {
         let mut cmd = Command::new(program);
-        cmd.env_clear().envs(env.iter().copied());
+        cmd.envs(env.iter().copied())
+            .env("ZO_ENABLE_TELEMETRY", "1");
         cmd
     })
     .unwrap();
@@ -233,6 +279,57 @@ fn bots_reject_invalid_endpoints_before_creating_any_files() {
             .expect("invalid provider input");
         assert_eq!(e.kind(), ErrorKind::InvalidInput);
         assert!(!home.exists());
+    }
+}
+
+#[test]
+fn bots_reject_keyed_http_to_a_public_host() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("bot");
+    let error = prepare_isolated_bot_zo_env(
+        &home,
+        BotZoEndpoint {
+            base_url: "http://203.0.113.5/v1",
+            api_key: Some("fixture-value"),
+            ..endpoint()
+        },
+    )
+    .err()
+    .expect("public HTTP with a key must be rejected");
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(
+        error
+            .to_string()
+            .contains("require HTTPS or a local/private HTTP host")
+    );
+    assert!(!home.exists());
+}
+
+#[test]
+fn bots_accept_https_and_local_http_keys_and_keyless_public_http() {
+    let root = tempfile::tempdir().unwrap();
+    for (index, (base_url, api_key)) in [
+        ("https://api.example.invalid/v1", Some("fixture-value")),
+        ("http://127.0.0.1:11434/v1", Some("fixture-value")),
+        ("http://[::1]:11434/v1", Some("fixture-value")),
+        ("http://model-fixture.local/v1", Some("fixture-value")),
+        ("http://203.0.113.5/v1", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bot = prepare_isolated_bot_zo_env(
+            &root.path().join(format!("bot-{index}")),
+            BotZoEndpoint {
+                base_url,
+                api_key,
+                ..endpoint()
+            },
+        )
+        .unwrap_or_else(|error| panic!("{base_url}: {error}"));
+        let settings = read_json(&bot.home().join(".zo/settings.json"));
+        assert_eq!(settings["providers"][0]["base_url"], base_url);
+        assert_eq!(settings["providers"][0]["requires_auth"], api_key.is_some());
     }
 }
 
