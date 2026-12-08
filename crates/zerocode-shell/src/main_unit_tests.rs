@@ -37557,6 +37557,17 @@ mod bots_shared_context {
     }
 
     #[test]
+    fn only_codex_reports_system_login_for_bots() {
+        let providers = collect_providers(None, &[], &std::collections::HashMap::new(), |_| None);
+        let [codex, claude, antigravity] = providers.as_slice() else {
+            panic!("expected the three runnable providers")
+        };
+        assert!(codex.reports_system_login);
+        assert!(!claude.reports_system_login);
+        assert!(!antigravity.reports_system_login);
+    }
+
+    #[test]
     fn zo_oauth_summary_reports_only_recognized_top_level_keys() {
         let entries = collect_zo_oauth_entries(
             br#"{"oauth":{"label":"sample"},"openai_oauth":null,"google_code_assist_oauth":{},"other":{"oauth":{}}}"#

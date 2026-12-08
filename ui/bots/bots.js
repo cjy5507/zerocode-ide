@@ -914,13 +914,14 @@
   }
 
   function renderModalAccountStatus() {
-    const accounts = state.accounts.filter((account) => account.provider === dom.formProvider.value);
+    const provider = dom.formProvider.value;
+    const accounts = state.accounts.filter((account) => account.provider === provider);
     const followsIde = dom.formAccount.value === "";
     const option = followsIde
       ? activeIdeAccount(accounts)
       : accounts.find((account) => !account.is_system && account.id === dom.formAccount.value);
-    const followsPanel = followsIde && !option;
-    const tone = followsPanel ? "ready" : accountState(option);
+    const followsPanel = followsIde && !option && !providerMeta(provider)?.reports_system_login;
+    const tone = followsPanel ? null : accountState(option);
     dom.modalAccountStatus.classList.toggle("is-ok", tone === "ready");
     dom.modalAccountStatus.classList.toggle("is-warn", tone === "warn");
     dom.modalAccountStatus.classList.toggle("is-halt", tone === "halt");
@@ -955,7 +956,9 @@
     const active = activeIdeAccount(matchingAccounts);
     const followLabel = active
       ? t("bots.followIdeAccountFmt", "IDE 선택을 따름 · 지금 {{account}}", { account: accountLabel(active) })
-      : t("bots.followIdePanelLogin", "IDE 선택을 따름 · 패널과 같은 로그인");
+      : meta?.reports_system_login
+        ? t("bots.followIdeAccount", "IDE 선택을 따름")
+        : t("bots.followIdePanelLogin", "IDE 선택을 따름 · 패널과 같은 로그인");
     const accountOptions = [new Option(followLabel, "")];
     for (const account of matchingAccounts) {
       if (account.id !== "" && !account.is_system) accountOptions.push(new Option(accountOptionLabel(account), account.id));

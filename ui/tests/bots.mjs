@@ -150,9 +150,9 @@ async function main() {
           { provider: "antigravity", id: "profile-g1", short_id: "p…g1", label: "Agy Slot", signed_in: true, active: true },
         ],
         providers: [
-          { provider: "codex", wire_kind: "app_server", supports_effort: false, supports_multiplexing: true, requires_slot_serialization: false, runnable: true, autogen_provider: "codex" },
-          { provider: "claude", wire_kind: "claude_stream", supports_effort: true, supports_multiplexing: false, requires_slot_serialization: false, runnable: true, autogen_provider: "claude" },
-          { provider: "antigravity", wire_kind: "pending", supports_effort: true, supports_multiplexing: false, requires_slot_serialization: true, runnable: true, autogen_provider: "claude" },
+          { provider: "codex", wire_kind: "app_server", supports_effort: false, supports_multiplexing: true, requires_slot_serialization: false, runnable: true, reports_system_login: true, autogen_provider: "codex" },
+          { provider: "claude", wire_kind: "claude_stream", supports_effort: true, supports_multiplexing: false, requires_slot_serialization: false, runnable: true, reports_system_login: false, autogen_provider: "claude" },
+          { provider: "antigravity", wire_kind: "pending", supports_effort: true, supports_multiplexing: false, requires_slot_serialization: true, runnable: true, reports_system_login: false, autogen_provider: "claude" },
         ],
         oauth_connections: [
           { id: "google", label: "Google", source: "google", signed_in: true, account_hint: "dev@example.com", runnable_in_bots: true },
@@ -687,11 +687,17 @@ async function main() {
   assert((await modalAccountStatus.textContent()).includes("만료"), "following an expired active login must say it expired");
   await page.evaluate(() => {
     const mock = window.__TEST_STATE__;
-    mock.context.accounts.find((account) => account.is_system).active = false;
+    mock.context.accounts = mock.context.accounts.filter((account) => account.provider !== "codex");
     mock.accountsListener({ payload: null });
   });
-  await page.locator("#modal-account-status.is-ok").waitFor();
-  assert(!(await quotaHint.textContent()).includes("dev@example.com"), "the quota hint must not name an inactive account");
+  await page.locator('#form-account option[value="profile-a1"]').waitFor({ state: "detached" });
+  assert(await accountOptions.count() === 1 && await page.inputValue("#form-account") === "", "Codex without accounts must offer only Follow IDE");
+  assert(await accountOptions.first().textContent() === "IDE 선택을 따름", "Codex without a login must not promise a panel login");
+  assert(await page.locator("#modal-account-status.is-halt").isVisible() && await page.locator("#modal-account-status.is-ok").count() === 0, "Codex without a login must halt, not report ready");
+  assert(await modalAccountStatus.textContent() === "로그인이 확인되지 않았습니다. IDE 계정 설정을 확인하세요.", "the status must say no Codex login was confirmed");
+  assert(!(await quotaHint.textContent()).includes("dev@example.com"), "the quota hint must not name a missing account");
+  assert(await wears("dark", "ko"), "the Codex missing login screenshot must be dark Korean");
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-delta2-codex-no-login-dark-ko.png"), animations: "disabled" });
 
   // Claude can use the panel's login even when no managed accounts exist.
   await page.selectOption("#form-provider", "claude");
@@ -705,10 +711,10 @@ async function main() {
   assert(await page.inputValue("#form-account") === "", "Claude must follow the panel without a managed account");
   assert(await accountOptions.first().textContent() === "IDE 선택을 따름 · 패널과 같은 로그인", "Follow IDE must name the panel login");
   assert(await modalAccountStatus.textContent() === "IDE 패널과 같은 로그인을 따릅니다.", "the status must say Claude follows the panel login");
-  assert(await page.locator("#modal-account-status.is-ok").isVisible() && await page.locator("#modal-account-status.is-halt").count() === 0, "the panel login must not show a red warning");
+  assert(await page.locator("#modal-account-status:is(.is-ok, .is-warn, .is-halt)").count() === 0, "the panel login must have a neutral status");
   assert((await quotaHint.textContent()).includes("IDE 패널에서 쓰는 계정의 구독 사용량"), "the quota hint must name the panel subscription");
   assert(await wears("dark", "ko"), "the Claude panel login screenshot must be dark Korean");
-  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-delta-claude-panel-login-dark-ko.png") });
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-delta2-claude-panel-login-dark-ko.png"), animations: "disabled" });
   await page.click("#btn-cancel-modal");
 
   // A missing pinned account must remain selected when the person edits and saves the bot.

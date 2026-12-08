@@ -83,6 +83,8 @@ pub(crate) struct BotProviderMeta {
     pub(crate) supports_multiplexing: bool,
     pub(crate) requires_slot_serialization: bool,
     pub(crate) runnable: bool,
+    /// Absence of an active account row also rules out a system login.
+    pub(crate) reports_system_login: bool,
     /// Which provider drafts a bot when this provider is the form's preference.
     pub(crate) autogen_provider: Option<BotProvider>,
 }
@@ -336,6 +338,7 @@ pub(crate) fn collect_providers(
         supports_multiplexing: provider.supports_multiplexing(),
         requires_slot_serialization: provider.requires_slot_serialization(),
         runnable: true,
+        reports_system_login: matches!(provider, BotProvider::Codex),
         autogen_provider: resolve_autogen_main_route(
             default_agent,
             Some(provider),

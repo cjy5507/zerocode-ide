@@ -1015,6 +1015,7 @@ body {
   margin: 0;
   padding: var(--space-2) var(--space-3);
   background: var(--surface-well);
+  color: var(--ink-mist);
   border-radius: var(--radius-edge);
   box-shadow: var(--shadow-border);
   font: var(--type-copy-13);
