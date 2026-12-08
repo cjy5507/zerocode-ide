@@ -161,6 +161,11 @@ async function standScene(page, { parented }) {
             const room = one.getBoundingClientRect().right - parseFloat(getComputedStyle(one).paddingRight);
             return Math.max(0, Math.round(last.getBoundingClientRect().right - room));
           })(),
+          // How far it runs past the row's own box, its padding and all, in whole pixels (0: it stands inside the row).
+          past: (() => {
+            const last = one.lastElementChild;
+            return last === null ? 0 : Math.max(0, Math.round(last.getBoundingClientRect().right - one.getBoundingClientRect().right));
+          })(),
           seat: Math.round(one.querySelector(":scope > .wt-agent-fold.is-quiet")?.getBoundingClientRect().width ?? -1),
         })) : [];
     };
@@ -326,17 +331,21 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
       /* ④ and the seat is the first thing to go where there is no room: at the narrowest sidebar the row under the
        * coordinator still shows its state and its clock inside the column — its seat has given the room back. Two
        * steps in there is less room than the row's words need whatever the seat does: that seat is gone altogether,
-       * and it leaves no gap behind — the mark stands at the very start of the row's room. */
+       * and it leaves no gap behind — the mark stands at the very start of the row's room.
+       * Inside the row is the row's own box. Its words reach into its padding only once the seat is gone, and how far
+       * depends on the platform's Hangul face: 3px of the 4 on the Windows runner, none on macOS (run 47953471440, the
+       * same Chromium on both). A word past the row's box, or in its padding beside a seat with room left, is red. */
       const wide = rowOf(deep, NEXT);
       await page.evaluate(async () => {
         setPanelWidth("sidebar", PANEL_BOUNDS.sidebar.min);
         await window.__SETTLE__();
       });
       const narrow = await rows(page);
+      const tight = rowOf(narrow, NEXT);
       ok(
         "④ at the narrowest sidebar a row under another keeps its last word inside the row: its quiet seat gives way first",
-        wide?.seat > 0 && wide?.spill === 0 && rowOf(narrow, NEXT)?.spill === 0 && rowOf(narrow, NEXT)?.seat < wide.seat
-          && rowOf(narrow, NEXT)?.seat >= 0,
+        wide?.seat > 0 && wide?.spill === 0 && tight?.past === 0 && tight?.seat >= 0 && tight?.seat < wide.seat
+          && (tight?.spill === 0 || tight?.seat === 0),
         JSON.stringify({ wide, narrow }),
       );
       ok(

@@ -93,6 +93,22 @@ export function frameBudgetHolds(ms, limitMs = FRAME_BUDGET_MS, opts = {}) {
   return ms < limitMs || machineIsLoudNow(opts);
 }
 
+/** A budget whose judging was chosen for it is judged on every machine, a loud one and one that cannot read its load
+ * too, and only a GitHub-hosted runner records it: the skills paint, whose median of five is the person's answer to a
+ * busy machine (2026-11-28), and the Jev table's design line. Since 1.1.200 a hosted runner runs three or four browsers
+ * on as many cores. */
+export function judgedBudgetHolds(ms, limitMs, opts = {}) {
+  return onHostedRunner(opts.env) || ms < limitMs;
+}
+
+/** The line for a `judgedBudgetHolds` budget, true to how it was judged: unjudged is said on a hosted runner only —
+ * `load 6.0/3 (hosted runner — budget unjudged)`, `load 41.0/12`, `load unreadable on win32`. */
+export function judgedBudgetNote(opts = {}) {
+  const { platform = process.platform, load = loadNow() } = opts;
+  const reading = loadReadable(platform) ? `load ${load.toFixed(1)}/${CORES}` : `load unreadable on ${platform}`;
+  return onHostedRunner(opts.env) ? `${reading} (hosted runner — budget unjudged)` : reading;
+}
+
 /** The load reading, for a METRIC line: `load 3.2/12`, `load 41.0/12 (loud — budget unjudged)`, `load 3.2/3 (hosted runner
  * — budget unjudged)`, or on a platform that cannot read it, `load unreadable on win32 — budget unjudged`. A budget judged
  * on the fast cores names them: `load 8.4/12, 8 fast (loud — budget unjudged)`. The numbers stay on the line on every

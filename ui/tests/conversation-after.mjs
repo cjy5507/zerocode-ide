@@ -215,7 +215,11 @@ export async function testConversationRecovery(browser, origin, ok) {
     await dialog.waitFor();
     ok("Recovery presents the three approved scopes and the real target preview", await dialog.locator('input[type="radio"]').count() === 3 && (await dialog.textContent()).includes("src/session.rs"));
     await page.keyboard.press("Escape");
-    ok("Closing a preview never restores or interrupts work", await page.evaluate(() => window.__CONTROLS__.length === 1 && window.__CONTROLS__[0].action.kind === "preview"));
+    // Previews only, not exactly one: the answer's result card asks a preview of its own, read only, the
+    // first time a pointer or focus reaches it (`conversationReviewUndoButton`). A count of one failed on
+    // both legs of run 47683483728, whose later checks — the restore asked only on apply — all passed.
+    const asked = await page.evaluate(() => window.__CONTROLS__.map((one) => one.action.kind));
+    ok("Closing a preview never restores or interrupts work", asked.length > 0 && asked.every((kind) => kind === "preview"), JSON.stringify(asked));
     await rewind.click();
     await dialog.locator('input[value="conversation"]').check();
     const apply = dialog.getByRole("button", { name: "선택한 상태로 복원" });

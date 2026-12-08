@@ -113,12 +113,51 @@ export async function testAgentConversation(browser, origin, ok) {
     const draftBefore = await page.evaluate(() => window.__COUNTS__.term_paste ?? 0);
     // The window's own /artifact, reached through the `/` button's palette,
     // puts its draft under the words already written.
+    // A pressed button takes the focus in Chromium, and the box's blur shut the palette 120 ms after the
+    // click had opened it (both legs of run 47953471440). Read without waiting the 120 ms out: the press
+    // leaves the keyboard in the box, so that blur never comes.
+    await page.evaluate(() => {
+      const box = document.querySelector(".pane-chat .worker-composer-box");
+      box.focus();
+      window.__SLASH_BLURRED__ = false;
+      box.addEventListener("blur", () => { window.__SLASH_BLURRED__ = true; }, { once: true });
+    });
     await page.click(".worker-composer-slash");
+    await page.waitForSelector(".pane-chat .composer-slash:not([hidden])");
+    const pressed = await page.evaluate(() => ({
+      focused: document.activeElement === document.querySelector(".pane-chat .worker-composer-box"),
+      blurred: window.__SLASH_BLURRED__,
+    }));
+    ok("the / button opens its palette without taking the keyboard from the box, whose blur would shut it",
+      pressed.focused && !pressed.blurred, JSON.stringify(pressed));
     await page.click('.composer-slash-row[data-kind="window"]');
     const draft = await page.locator(".worker-composer-box").inputValue();
     ok("new artifact creates a reviewable draft in this conversation without sending or erasing text",
       draft.startsWith("기존 초안") && draft.includes("HTML") &&
       await page.evaluate(() => window.__COUNTS__.term_paste ?? 0) === draftBefore);
+    // The same button from the keyboard (review 201, issues 1 and 2): Shift+Tab from the send stands on `/`, whose
+    // Enter and Space reach it rather than the terminal's key sink, and the palette it opens outlives the 120 ms blur
+    // the box started when the keyboard left it. The 200 ms are that timer's, run out on the real clock: the one fake
+    // clock in these suites is installed before a suite's page loads (`board-now`), and this page runs on the real one.
+    for (const key of ["Enter", "Space"]) {
+      await page.evaluate(() => {
+        document.querySelector(".pane-chat .worker-composer-box").focus();
+        document.querySelector(".pane-chat .worker-composer-send").focus();
+      });
+      await page.keyboard.press("Shift+Tab");
+      const on = await page.evaluate(() =>
+        (document.activeElement?.matches(".worker-composer-slash") ? "/" : document.activeElement?.className ?? null));
+      await page.keyboard.press(key);
+      const opened = await page.waitForSelector(".pane-chat .composer-slash:not([hidden])").then(() => true, () => false);
+      const kept = opened && await page.evaluate(() => new Promise((done) =>
+        setTimeout(() => done(!document.querySelector(".pane-chat .composer-slash").hidden), 200)));
+      ok(`the / button reached and pressed from the keyboard (${key}) opens its palette, still open 200 ms later`,
+        on === "/" && opened && kept, JSON.stringify({ key, on, opened, kept }));
+      if (await page.evaluate(() => !document.querySelector(".pane-chat .composer-slash").hidden)) {
+        await page.click(".worker-composer-slash");
+      }
+      await page.waitForSelector(".pane-chat .composer-slash", { state: "hidden" });
+    }
 
     // The parent is between turns for the sends below: words typed while it
     // works wait in the window's queue (`composer-queue`); these pins ride the
@@ -184,6 +223,61 @@ export async function testAgentConversation(browser, origin, ok) {
     const delivered = await page.locator(".worker-composer-box").inputValue();
     ok("a composer rebuilt during delivery remains locked and clears only after submission succeeds",
       rebuilt.rebuilt && rebuilt.readOnly && rebuilt.disabled && delivered === "", JSON.stringify({ ...rebuilt, delivered }));
+
+    // The keyboard left on a pressed button (m-166434): Chromium gives a pressed button the focus, and `/` and the send
+    // own their keys — their Enter and Space press them, and a letter typed next goes on into the box, as it did before
+    // they owned any. The stop between turns is pressed with the pointer; a send pressed from the keyboard keeps it too.
+    const hook = (state) => page.evaluate((said) => {
+      const term = window.__CHAT_TAB__.worker.term;
+      for (const handler of window.__LISTENERS__["hook:agent"] ?? []) {
+        handler({ payload: { term, state: said, agent: paneAgents.get(term) } });
+      }
+    }, state);
+    const boxValue = () => page.locator(".pane-chat .worker-composer-box").inputValue();
+    const clearBox = () => page.evaluate(() => {
+      const box = document.querySelector(".pane-chat .worker-composer-box");
+      box.value = "";
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const focusedClass = () => page.evaluate(() => document.activeElement?.className ?? null);
+    await page.evaluate(() => {
+      window.__KEY_SENDS__ = 0;
+      window.__ANSWER__.term_paste = () => { window.__KEY_SENDS__++; return null; };
+    });
+    await hook("working");
+    await page.waitForSelector(".pane-chat .worker-composer-send.is-stop");
+    await page.click(".pane-chat .worker-composer-send");
+    const afterStop = { focus: await focusedClass() };
+    await page.keyboard.type("x");
+    afterStop.box = await boxValue();
+    ok("a letter typed after the stop is pressed with the pointer goes into the box, not to the button",
+      afterStop.box === "x", JSON.stringify(afterStop));
+    await clearBox();
+    await hook("idle");
+    for (const key of ["Enter", "Space"]) {
+      await page.fill(".pane-chat .worker-composer-box", `sent with ${key}`);
+      await page.evaluate(() => document.querySelector(".pane-chat .worker-composer-slash").focus());
+      await page.keyboard.press("Tab");
+      const sent = { key, on: await focusedClass(), before: await page.evaluate(() => window.__KEY_SENDS__) };
+      await page.keyboard.press(key);
+      sent.delivered = await page.waitForFunction(() => window.__CHAT_TAB__.worker.sending === false
+        && document.querySelector(".pane-chat .worker-composer-box").value === "").then(() => true, () => false);
+      sent.sends = await page.evaluate(() => window.__KEY_SENDS__) - sent.before;
+      sent.focus = await focusedClass();
+      await page.keyboard.type("y");
+      sent.box = await boxValue();
+      ok(`the send pressed from the keyboard (${key}) sends, and a letter typed next goes into the box`,
+        sent.on.includes("worker-composer-send") && sent.delivered && sent.sends === 1 && sent.box === "y",
+        JSON.stringify(sent));
+      await clearBox();
+    }
+    await page.evaluate(() => document.querySelector(".pane-chat .worker-composer-slash").focus());
+    const onSlash = { focus: await focusedClass() };
+    await page.keyboard.type("z");
+    onSlash.box = await boxValue();
+    ok("a letter typed while the / button holds the keyboard goes into the box",
+      onSlash.focus.includes("worker-composer-slash") && onSlash.box === "z", JSON.stringify(onSlash));
+    await clearBox();
 
     await mkdir("output/playwright/agent-conversation", { recursive: true });
     await page.evaluate(() => {

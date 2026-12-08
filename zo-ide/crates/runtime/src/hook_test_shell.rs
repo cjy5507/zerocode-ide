@@ -11,7 +11,7 @@
 //! brackets or length (past `cmd`'s 8191-character line) the text has.
 //!
 //! Only the forms the tests use are translated — `printf`, `exit`, `touch`,
-//! `;`, `>`/`>>` and `if [ -e 'f' ]; then …; else …; fi`. A command with
+//! `;`, `>`/`>>`, a `printf`'s `>&2` and `if [ -e 'f' ]; then …; else …; fi`. A command with
 //! anything else is left as it was before this module, with single quotes
 //! turned into double ones.
 
@@ -163,7 +163,7 @@ fn branch(
 }
 
 /// One simple statement: `exit N`, `touch 'f'`, or `printf` with an optional
-/// `>`/`>>` redirect.
+/// `>`/`>>` redirect or `>&2`.
 fn statement(words: &[String], payload: &mut dyn FnMut(&str) -> String) -> Option<String> {
     match strs(words).as_slice() {
         ["exit", status] if status.parse::<i32>().is_ok() => Some(format!("exit {status}")),
@@ -171,6 +171,7 @@ fn statement(words: &[String], payload: &mut dyn FnMut(&str) -> String) -> Optio
         ["printf", format, rest @ ..] => {
             let (args, redirect) = match rest {
                 [args @ .., op @ (">" | ">>"), file] => (args, Some(format!(" {op} \"{file}\""))),
+                [args @ .., ">&2"] => (args, Some(" 1>&2".to_string())),
                 args => (args, None),
             };
             let text = printf(format, args)?;
@@ -248,7 +249,7 @@ fn split_statements(script: &str) -> Option<Vec<String>> {
 }
 
 /// The words of one statement as `sh` reads them: single-quoted text kept
-/// whole, `\x` outside quotes read as `x`, `>`/`>>` their own words. `None` for
+/// whole, `\x` outside quotes read as `x`, `>`/`>>`/`>&2` their own words. `None` for
 /// anything `sh` would expand or a `cmd` command would read differently.
 fn sh_words(statement: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
@@ -268,11 +269,20 @@ fn sh_words(statement: &str) -> Option<Vec<String>> {
             '\\' => current.get_or_insert_with(String::new).push(chars.next()?),
             '>' => {
                 words.extend(current.take());
-                if chars.peek() == Some(&'>') {
-                    chars.next();
-                    words.push(">>".to_string());
-                } else {
-                    words.push(">".to_string());
+                match chars.peek() {
+                    Some('>') => {
+                        chars.next();
+                        words.push(">>".to_string());
+                    }
+                    // `>&2` alone: what the statement prints goes to stderr.
+                    Some('&') => {
+                        chars.next();
+                        if chars.next()? != '2' || chars.peek().is_some_and(|c| !c.is_whitespace()) {
+                            return None;
+                        }
+                        words.push(">&2".to_string());
+                    }
+                    _ => words.push(">".to_string()),
                 }
             }
             c if c.is_whitespace() => words.extend(current.take()),
@@ -315,6 +325,13 @@ mod tests {
             )
         );
         assert_eq!(
+            translated("printf 'denied from stderr' >&2; exit 2"),
+            (
+                Some(r#"type "P1" 1>&2 & exit 2"#.to_string()),
+                vec!["denied from stderr".to_string()]
+            )
+        );
+        assert_eq!(
             translated(r#"printf '%s' '{"a":"b"}'"#),
             (Some(r#"type "P1""#.to_string()), vec![r#"{"a":"b"}"#.to_string()])
         );
@@ -346,7 +363,7 @@ mod tests {
 
     #[test]
     fn a_form_it_does_not_know_is_left_alone() {
-        for script in ["sleep 0.5", "cat > 'm'", "printf '%d' 1", "printf \"$X\"", "if [ -e 'm' ]; then exit 0"] {
+        for script in ["sleep 0.5", "cat > 'm'", "printf '%d' 1", "printf \"$X\"", "if [ -e 'm' ]; then exit 0", "printf 'x' >&1"] {
             assert_eq!(translated(script).0, None, "{script}");
         }
     }

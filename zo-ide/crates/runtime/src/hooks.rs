@@ -2458,8 +2458,12 @@ mod tests {
         let _ = std::fs::create_dir_all(&marker_dir);
         let marker = marker_dir.join("done.flag");
         let marker_str = marker.to_string_lossy().replace('\'', "'\\''");
+        // cmd and ping, not PowerShell: on the Windows CI runner the marker missed the
+        // 3 s below in 5 of 9 runs (12-05 … 12-08) while the 120 ms check held, and
+        // those 3 s had to cover a PowerShell start. `ping -n 2` is a 1 s sleep (`"sleep 5"`
+        // in hook_test_shell.rs is `ping -n 6`), `type nul >>` its `touch`.
         let cmd = if cfg!(windows) {
-            format!(r#"powershell -NoProfile -Command "Start-Sleep -Milliseconds 150; New-Item -ItemType File -Path '{}' | Out-Null""#, marker.display())
+            format!(r#"ping -n 2 127.0.0.1 >nul & type nul >> "{}""#, marker.display())
         } else {
             format!("sleep 0.2; touch '{marker_str}'")
         };
