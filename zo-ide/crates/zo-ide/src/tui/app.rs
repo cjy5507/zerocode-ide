@@ -5699,7 +5699,12 @@ impl Ui {
                 if cmd == Slash::Harness {
                     if let Some(status) = &mut self.status { status.note_housekeeping(&pending); }
                 } else {
+                    // Not said again under a conversation drawn again as the
+                    // turn ends: the breakdown stands there by then
+                    // (t-167273).
+                    let waits = self.theme_redraw.take();
                     self.note(SystemLevel::Info, &pending);
+                    self.theme_redraw = waits;
                 }
             }
             Some(Slash::Goal) if arg.is_empty() || matches!(arg, "status" | "show") => {
@@ -9083,10 +9088,12 @@ impl App {
             session.finish_autonomous_turn(saved);
         }
         if !lost_session {
-            self.drain_deferred();
             // A theme or a view chosen during the turn is drawn now that it
-            // has ended, whatever started it — not at the next key (t-166830).
+            // has ended, whatever started it — not at the next key (t-166830)
+            // — and before what the turn put off: drawn after it, the redraw
+            // wiped what that wrote, `/context`'s breakdown (t-167273).
             self.redraw_in_chosen_theme();
+            self.drain_deferred();
         }
         let completion = TurnOutcome {
             summary: outcome.as_ref().ok().cloned(),
@@ -9227,8 +9234,9 @@ impl App {
             ui.exit = Some(ExitReason::UserExit);
         }
         if !lost_session {
-            self.drain_deferred();
+            // As a turn ends: the redraw first (t-167273).
             self.redraw_in_chosen_theme();
+            self.drain_deferred();
         }
         self.ui.draw_with_queue(|| block_rx.len());
         TurnOutcome {

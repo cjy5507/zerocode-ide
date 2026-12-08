@@ -5720,6 +5720,115 @@ async fn e2e_compact_after_ctrl_o_says_what_it_did_under_the_conversation_drawn_
     assert_said_once_under_the_redraw(&capture, ROWS, toggled_at, " removed · ", "/compact");
 }
 
+/// The line `/context` typed during a turn says until the turn ends.
+const CONTEXT_WAITS: &str = "runs when this turn ends";
+
+/// Rows of the `/context` breakdown, first to last
+/// (`ConversationRuntime::context_breakdown_report`).
+const CONTEXT_BREAKDOWN: [&str; 4] = ["In use", "Ladder", "Auto compact", "Headroom"];
+
+/// `/context` typed while a held command keeps the turn going — after ctrl+o
+/// turned the view, when `turn_the_view` says so — and the capture once the
+/// turn has ended and the screen rests, with its length when the keys began.
+async fn context_typed_mid_turn(rows: u16, turn_the_view: bool) -> (Vec<u8>, usize) {
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    let hold = layout.root.path().join("hold");
+    fs::create_dir(&hold).expect("make the held command's folder");
+    let service = ScriptedAnthropicService::held_tool(&hold, "### Done\n\n- the held command settled\n")
+        .await
+        .expect("start held-tool script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        rows,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Run the held command\r").expect("send prompt");
+    wait_for_path(&hold.join("started"), TEST_TIMEOUT);
+    let keys_at = run.output_len();
+    if turn_the_view {
+        run.send(b"\x0f").expect("turn the view mid-turn");
+        run.wait_for_screen(TURNS_VIEW_SAID, usize::from(rows), TEST_TIMEOUT);
+    }
+    run.send(b"/context\r").expect("ask for the breakdown mid-turn");
+    run.wait_for_screen(CONTEXT_WAITS, usize::from(rows), TEST_TIMEOUT);
+    fs::write(hold.join("release"), "").expect("let the held command end");
+    run.wait_until(keys_at, TEST_TIMEOUT, |after| {
+        find_bytes(after, CONTEXT_BREAKDOWN[3].as_bytes()).is_some() && (!turn_the_view || times_cleared(after) > 0)
+    });
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    // Read before `finish` types `/exit`: that key would draw it again.
+    let capture = run.snapshot_output();
+    let _ = run.finish();
+    (capture, keys_at)
+}
+
+/// Where each of `needles` stands among `rows`, one list a needle.
+fn rows_holding(rows: &[String], needles: &[&str]) -> Vec<Vec<usize>> {
+    needles
+        .iter()
+        .map(|needle| rows.iter().enumerate().filter(|(_, row)| row.contains(needle)).map(|(at, _)| at).collect())
+        .collect()
+}
+
+/// The `/context` breakdown stands once on `rows`, whole and in order, under
+/// row `under`.
+fn breakdown_stands_once_under(rows: &[String], under: usize) -> bool {
+    let breakdown = rows_holding(rows, &CONTEXT_BREAKDOWN);
+    breakdown.iter().all(|at| at.len() == 1)
+        && under < breakdown[0][0]
+        && breakdown.windows(2).all(|pair| pair[0][0] < pair[1][0])
+}
+
+/// `/context` typed in a turn the view was turned in is answered under the
+/// conversation drawn again as the turn ends: the breakdown stands there,
+/// whole and once, and the line that said it would run then is not said
+/// again (t-167273). The turn's end ran it and then drew the conversation
+/// again: the breakdown, written straight to the screen, went with the
+/// redraw, and the line saying it waited stood alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_context_typed_after_ctrl_o_is_answered_under_the_conversation_drawn_again() {
+    const ROWS: u16 = 40;
+    let (capture, toggled_at) = context_typed_mid_turn(ROWS, true).await;
+    dump_capture(&capture, "ctrl-o-context");
+    let transcript = settled_screen(&capture, ROWS).transcript();
+    let rows = rows_holding(&transcript, &[TURNS_VIEW_SAID, "the held command settled", CONTEXT_WAITS]);
+    let (view, answered, waits) = (&rows[0], &rows[1], &rows[2]);
+    assert!(
+        view.len() == 1
+            && answered.last().is_some_and(|answered| *answered < view[0])
+            && breakdown_stands_once_under(&transcript, view[0]),
+        "the breakdown stands whole and once under the conversation drawn again: {transcript:#?}"
+    );
+    assert!(waits.is_empty(), "the line that said `/context` waited is not said again once it has run: {transcript:#?}");
+    assert_eq!(times_cleared(&capture[toggled_at..]), 1, "one request draws the conversation again once");
+}
+
+/// `/context` typed in a turn nobody asked to draw again is answered as that
+/// turn ends, under the line that said it would be, as before t-167273.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_context_typed_mid_turn_is_answered_under_the_line_that_said_it_waited() {
+    const ROWS: u16 = 40;
+    let (capture, typed_at) = context_typed_mid_turn(ROWS, false).await;
+    dump_capture(&capture, "context-mid-turn");
+    let transcript = settled_screen(&capture, ROWS).transcript();
+    let waits = &rows_holding(&transcript, &[CONTEXT_WAITS])[0];
+    assert!(
+        waits.len() == 1 && breakdown_stands_once_under(&transcript, waits[0]),
+        "the breakdown stands whole and once under the line that said it waited: {transcript:#?}"
+    );
+    assert_eq!(times_cleared(&capture[typed_at..]), 0, "nothing asked to draw the conversation again");
+}
+
 /// The prompt of the turns that think aloud in [`THINKING_SENTENCES`].
 const THINKING_PROMPT: &str = "Summarise the fixture";
 
