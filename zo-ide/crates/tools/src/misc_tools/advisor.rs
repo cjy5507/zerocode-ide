@@ -640,6 +640,46 @@ mod tests {
         );
     }
 
+    /// A caller the list has put down — a folded twin, a deprecated model —
+    /// with no list price of its own asks the strongest priced model of its
+    /// class that stands, not itself: decided, not `None` sorting below
+    /// `Some` (t-166598).
+    #[test]
+    fn auto_from_an_unpriced_caller_the_list_put_down_asks_the_strongest_of_its_class() {
+        use runtime::{ModelBand, ModelDescriptor, ModelInventory, ModelStatus, ModelTier};
+        let model = |id: &str| {
+            ModelDescriptor::new(id, "acme", "family").tiers([ModelTier::Balanced, ModelTier::Strong]).release_rank(40)
+        };
+        let lineup = |caller: &str, put_down: ModelDescriptor| {
+            ModelInventory::new(
+                caller,
+                vec![
+                    model("acme-house[blue]").list_price_micro_usd(1_500_000, 7_500_000),
+                    put_down,
+                    model("acme-north").list_price_micro_usd(4_000_000, 20_000_000),
+                    model("acme-south").list_price_micro_usd(3_000_000, 15_000_000),
+                ],
+            )
+        };
+        let folded = lineup("acme-house[green]", model("acme-house[green]"));
+        assert_eq!(
+            folded.find("acme-house[green]").map(ModelDescriptor::band),
+            Some(ModelBand::Superseded),
+            "the unpriced twin folds"
+        );
+        assert_eq!(
+            advisor_for(AUTO, "acme-house[green]", &folded, &|_| true).ok().as_deref(),
+            Some("acme-north"),
+            "a folded twin"
+        );
+        let deprecated = lineup("acme-older", model("acme-older").status(ModelStatus::Deprecated));
+        assert_eq!(
+            advisor_for(AUTO, "acme-older", &deprecated, &|_| true).ok().as_deref(),
+            Some("acme-north"),
+            "a deprecated model"
+        );
+    }
+
     #[test]
     fn auto_picks_callers_provider_inferred_top_even_when_other_provider_has_declared_top() {
         use runtime::model_router::TiersProvenance;

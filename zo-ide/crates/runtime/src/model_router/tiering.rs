@@ -202,6 +202,11 @@ impl FactRule {
 /// over — deprecated, or retired once its provider's list stopped naming it
 /// — stands above nobody and takes no fact from the others (Google's
 /// withdrawn `gemini-3.1-pro-preview`, deep by its name, stood above Carbon).
+/// A caller the list has put down — a folded twin, a deprecated or retired
+/// model — with no list price of its own stands below the priced models of
+/// its class that stand. That is decided, not `None` sorting below `Some`:
+/// it asks the strongest model of its class the list keeps, not itself
+/// (t-166598).
 #[must_use]
 pub fn stronger_by_class_or_price(lineup: &[&ModelDescriptor], model: &ModelDescriptor, than: &ModelDescriptor) -> bool {
     let usable_lineup: Vec<&ModelDescriptor> = lineup.iter().copied().filter(|listed| usable(listed)).collect();
