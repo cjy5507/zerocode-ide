@@ -7,16 +7,21 @@
 //! - Per-channel `RelayGuardState`, auto-freeing `ResourceLockTable`, pending approval queue
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
 
 use serde::Serialize;
+use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::relay::DEFAULT_RESOURCE_LEASE_MS;
 use zerocode_core::bots::{
     BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotsError, ChannelMessage,
-    ChannelMessageKind, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS, RelayDecision, RelayDenyReason,
-    RelayGuardState, ResourceKey, ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec,
+    ChannelMessageKind, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS, MAX_QUEUED_HUMAN_MESSAGES_PER_BOT,
+    QueuedHumanMessage, QueuedMessageStatus, RelayDecision, RelayDenyReason, RelayGuardState,
+    ResourceKey, ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec,
     RoutineTickAction, TurnFailure, TurnHand,
 };
+
+use crate::bots_store::{load_pending_human_queue, save_pending_human_queue};
 
 pub(crate) const MAX_PENDING_APPROVALS: usize = 64;
 pub(crate) const LIVE_NOTIFY_GAP_MS: i64 = 33;
@@ -104,18 +109,111 @@ pub(crate) struct RuntimeBudgetSnapshot {
     pub(crate) active_turns: usize,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub(crate) enum HumanQueueError {
+    HumanHandRequired,
+    QueueFull { max: usize },
+    InvalidMessage,
+    BotNotFound,
+    QueueUnavailable,
+}
+
+impl HumanQueueError {
+    fn require_person(hand: TurnHand) -> Result<(), Self> {
+        if hand == TurnHand::Person {
+            Ok(())
+        } else {
+            Err(Self::HumanHandRequired)
+        }
+    }
+}
+
+struct HumanMessageQueue {
+    config_root: PathBuf,
+    entries: Vec<QueuedHumanMessage>,
+}
+
+impl HumanMessageQueue {
+    fn edit<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Vec<QueuedHumanMessage>) -> T,
+    ) -> Result<T, HumanQueueError> {
+        let mut entries = self.entries.clone();
+        let result = edit(&mut entries);
+        if entries != self.entries {
+            save_pending_human_queue(&self.config_root, &entries)
+                .map_err(|_| HumanQueueError::QueueUnavailable)?;
+            self.entries = entries;
+        }
+        Ok(result)
+    }
+
+    fn head_index(&self, bot_id: &str) -> Option<usize> {
+        self.entries.iter().position(|item| item.bot_id == bot_id)
+    }
+}
+
+pub(crate) struct QueuedHumanTurn {
+    pub(crate) item: QueuedHumanMessage,
+    pub(crate) relay: HumanRelayAdmission,
+}
+
 #[derive(Default)]
 struct BotsRuntimeState {
     moods: HashMap<String, BotMood>,
     active_turns: HashMap<String, ActiveBotTurn>,
     relays: HashMap<String, RelayGuardState>,
     pending_relays: HashMap<String, PendingRelayState>,
+    human_queue: Option<HumanMessageQueue>,
+    queue_takeovers: HashSet<String>,
     locks: ResourceLockTable,
     routines: RoutineScheduler,
     deferred_routines: VecDeque<RoutineTickAction>,
     approvals: Vec<BotApproval>,
     approval_waiters: HashMap<String, mpsc::Sender<String>>,
     last_emit_ms: i64,
+}
+
+impl BotsRuntimeState {
+    fn has_queued_human_messages(&self, bot_id: &str) -> bool {
+        self.human_queue
+            .as_ref()
+            .is_some_and(|queue| queue.head_index(bot_id).is_some())
+    }
+
+    fn queued_human_message_index_if_ready(&self, bot_id: &str) -> Option<usize> {
+        if self.active_turns.contains_key(bot_id)
+            || self.queue_takeovers.contains(bot_id)
+            || self
+                .approvals
+                .iter()
+                .any(|card| card.bot_id == bot_id && card.status == "pending")
+        {
+            return None;
+        }
+        let queue = self.human_queue.as_ref()?;
+        let index = queue.head_index(bot_id)?;
+        (queue.entries[index].status == QueuedMessageStatus::Pending).then_some(index)
+    }
+
+    fn pause_queue_for_bot(&mut self, bot_id: &str, reason: QueuedMessageStatus) -> bool {
+        let Some(queue) = self.human_queue.as_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        for item in &mut queue.entries {
+            if item.bot_id == bot_id && item.status == QueuedMessageStatus::Pending {
+                item.status = reason;
+                changed = true;
+            }
+        }
+        if changed {
+            // Do not undo a pause if the disk is unavailable. Restart stops stale pending entries too.
+            let _ = save_pending_human_queue(&queue.config_root, &queue.entries);
+        }
+        changed
+    }
 }
 
 /// Turn admission only refuses while a bot, process slot, or workspace is busy.
@@ -212,20 +310,7 @@ impl BotsRuntime {
         }
         let mut state = self.lock_state();
         begin_system_turn_locked(&mut state, channel_id, bot, now_ms).map_err(|busy| busy.0)?;
-        let discarded_relay_peers = state
-            .pending_relays
-            .remove(channel_id)
-            .map_or_else(Vec::new, |pending| pending.peer_ids());
-        let relay = state.relays.entry(channel_id.to_string()).or_default();
-        *relay = RelayGuardState {
-            generation: relay.generation.saturating_add(1),
-            last_speaker_bot_id: Some(bot.id.clone()),
-            ..RelayGuardState::default()
-        };
-        Ok(HumanRelayAdmission {
-            generation: relay.generation,
-            discarded_relay_peers,
-        })
+        Ok(reserve_human_relay(&mut state, channel_id, &bot.id))
     }
 
     pub(crate) fn start_relay_after_turn(
@@ -389,12 +474,169 @@ impl BotsRuntime {
             .map_err(|busy| busy.0)
     }
 
-    /// Marks a turn complete/failed and immediately frees all held resource locks for `bot_id`.
-    pub(crate) fn finish_turn(&self, bot_id: &str, final_mood: BotMood) {
+    /// Frees the turn's resources and pauses its queue on failure before anything else can start.
+    pub(crate) fn finish_turn(&self, bot_id: &str, final_mood: BotMood) -> bool {
         let mut state = self.lock_state();
         state.active_turns.remove(bot_id);
         state.locks.release_all_for_bot(bot_id);
         state.moods.insert(bot_id.to_string(), final_mood);
+        final_mood == BotMood::Failed
+            && state.pause_queue_for_bot(bot_id, QueuedMessageStatus::PausedTurnFailed)
+    }
+
+    pub(crate) fn hydrate_human_queue(&self, config_root: &Path) -> Result<(), String> {
+        let mut state = self.lock_state();
+        if state.human_queue.is_none() {
+            state.human_queue = Some(HumanMessageQueue {
+                config_root: config_root.to_path_buf(),
+                entries: load_pending_human_queue(config_root)?,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn queued_human_messages_snapshot(&self) -> Vec<QueuedHumanMessage> {
+        self.lock_state()
+            .human_queue
+            .as_ref()
+            .map_or_else(Vec::new, |queue| queue.entries.clone())
+    }
+
+    pub(crate) fn enqueue_human_message(
+        &self,
+        hand: TurnHand,
+        mut item: QueuedHumanMessage,
+    ) -> Result<QueuedHumanMessage, HumanQueueError> {
+        HumanQueueError::require_person(hand)?;
+        if item.text.trim().is_empty()
+            || validate_bot_id(&item.channel_id).is_err()
+            || validate_bot_id(&item.bot_id).is_err()
+        {
+            return Err(HumanQueueError::InvalidMessage);
+        }
+        let mut state = self.lock_state();
+        let takeover = state.queue_takeovers.contains(&item.bot_id);
+        let queue = state
+            .human_queue
+            .as_mut()
+            .ok_or(HumanQueueError::QueueUnavailable)?;
+        let mut existing = queue
+            .entries
+            .iter()
+            .filter(|entry| entry.bot_id == item.bot_id)
+            .peekable();
+        let status = existing
+            .peek()
+            .map_or(QueuedMessageStatus::Pending, |head| head.status);
+        if existing.count() >= MAX_QUEUED_HUMAN_MESSAGES_PER_BOT {
+            return Err(HumanQueueError::QueueFull {
+                max: MAX_QUEUED_HUMAN_MESSAGES_PER_BOT,
+            });
+        }
+        item.status = if takeover {
+            QueuedMessageStatus::PausedTakeover
+        } else {
+            status
+        };
+        queue.edit(|entries| entries.push(item.clone()))?;
+        Ok(item)
+    }
+
+    pub(crate) fn cancel_queued_human_message(
+        &self,
+        hand: TurnHand,
+        queue_id: &str,
+    ) -> Result<bool, HumanQueueError> {
+        HumanQueueError::require_person(hand)?;
+        let mut state = self.lock_state();
+        let queue = state
+            .human_queue
+            .as_mut()
+            .ok_or(HumanQueueError::QueueUnavailable)?;
+        queue.edit(|entries| {
+            let Some(index) = entries.iter().position(|item| item.id == queue_id) else {
+                return false;
+            };
+            entries.remove(index);
+            true
+        })
+    }
+
+    pub(crate) fn clear_queued_human_messages(
+        &self,
+        hand: TurnHand,
+        bot_id: &str,
+    ) -> Result<bool, HumanQueueError> {
+        HumanQueueError::require_person(hand)?;
+        let mut state = self.lock_state();
+        let queue = state
+            .human_queue
+            .as_mut()
+            .ok_or(HumanQueueError::QueueUnavailable)?;
+        queue.edit(|entries| {
+            let len = entries.len();
+            entries.retain(|item| item.bot_id != bot_id);
+            entries.len() != len
+        })
+    }
+
+    pub(crate) fn resume_queued_human_messages(
+        &self,
+        hand: TurnHand,
+        bot_id: &str,
+    ) -> Result<bool, HumanQueueError> {
+        HumanQueueError::require_person(hand)?;
+        let mut state = self.lock_state();
+        let queue = state
+            .human_queue
+            .as_mut()
+            .ok_or(HumanQueueError::QueueUnavailable)?;
+        queue.edit(|entries| {
+            let mut changed = false;
+            for item in entries.iter_mut().filter(|item| item.bot_id == bot_id) {
+                if item.status != QueuedMessageStatus::Pending {
+                    item.status = QueuedMessageStatus::Pending;
+                    changed = true;
+                }
+            }
+            changed
+        })
+    }
+
+    pub(crate) fn queued_human_message_is_ready(&self, bot_id: &str) -> bool {
+        self.lock_state()
+            .queued_human_message_index_if_ready(bot_id)
+            .is_some()
+    }
+
+    pub(crate) fn take_next_pending_human_message(
+        &self,
+        bot: &BotSpec,
+        now_ms: i64,
+    ) -> Result<Option<QueuedHumanTurn>, HumanQueueError> {
+        let mut state = self.lock_state();
+        let Some(index) = state.queued_human_message_index_if_ready(&bot.id) else {
+            return Ok(None);
+        };
+        let Ok(mux_key) = acquire_turn_slot_locked(&mut state, bot, now_ms) else {
+            return Ok(None);
+        };
+        let item = state
+            .human_queue
+            .as_mut()
+            .ok_or(HumanQueueError::QueueUnavailable)
+            .and_then(|queue| queue.edit(|entries| entries.remove(index)));
+        let item = match item {
+            Ok(item) => item,
+            Err(err) => {
+                state.locks.release_all_for_bot(&bot.id);
+                return Err(err);
+            }
+        };
+        // Save the removal before starting the CLI. A restart cannot repeat this message.
+        record_active_turn_locked(&mut state, &item.channel_id, bot, mux_key, now_ms);
+        let relay = reserve_human_relay(&mut state, &item.channel_id, &bot.id);
+        Ok(Some(QueuedHumanTurn { item, relay }))
     }
 
     /// Checks whether a peer-to-peer reply turn is allowed without consuming relay budget.
@@ -479,6 +721,8 @@ impl BotsRuntime {
         };
         state.moods.insert(bot_id.to_string(), mood);
         if active {
+            state.queue_takeovers.insert(bot_id.to_string());
+            state.pause_queue_for_bot(bot_id, QueuedMessageStatus::PausedTakeover);
             let matching_ids: Vec<String> = state
                 .approvals
                 .iter()
@@ -493,6 +737,8 @@ impl BotsRuntime {
                     let _ = tx.send("take_control".to_string());
                 }
             }
+        } else {
+            state.queue_takeovers.remove(bot_id);
         }
         Ok(mood)
     }
@@ -507,8 +753,15 @@ impl BotsRuntime {
         rx
     }
 
-    pub(crate) fn clear_approval_waiter(&self, approval_id: &str) {
-        self.lock_state().approval_waiters.remove(approval_id);
+    pub(crate) fn clear_approval_waiter(&self, approval_id: &str) -> Option<BotApproval> {
+        let mut state = self.lock_state();
+        state.approval_waiters.remove(approval_id);
+        let card = state
+            .approvals
+            .iter_mut()
+            .find(|card| card.id == approval_id && card.status == "pending")?;
+        card.status = "expired".to_string();
+        Some(card.clone())
     }
 
     pub(crate) fn approvals_snapshot(&self) -> Vec<BotApproval> {
@@ -529,6 +782,9 @@ impl BotsRuntime {
         let Some(pos) = state.approvals.iter().position(|a| a.id == approval_id) else {
             return Err(format!("approval `{approval_id}` not found"));
         };
+        if state.approvals[pos].status != "pending" {
+            return Err("approval is no longer pending".to_string());
+        }
         let status = match decision {
             "allow" => "allowed",
             "deny" => "denied",
@@ -537,6 +793,9 @@ impl BotsRuntime {
         };
         state.approvals[pos].status = status.to_string();
         let updated = state.approvals[pos].clone();
+        if status == "take_control" {
+            state.pause_queue_for_bot(&updated.bot_id, QueuedMessageStatus::PausedTakeover);
+        }
         let next_mood = match status {
             "allowed" => BotMood::Working,
             "take_control" => BotMood::Waiting,
@@ -595,7 +854,10 @@ impl BotsRuntime {
         let mut state = self.lock_state();
         let (blocked, ready) = std::mem::take(&mut state.deferred_routines)
             .into_iter()
-            .partition(|action| state.active_turns.contains_key(&action.bot_id));
+            .partition(|action| {
+                state.active_turns.contains_key(&action.bot_id)
+                    || state.has_queued_human_messages(&action.bot_id)
+            });
         state.deferred_routines = blocked;
         ready
     }
@@ -615,24 +877,23 @@ impl BotsRuntime {
                 && record.spec.enabled
                 && !record.paused_for_fatigue
         })?;
-        match begin_system_turn_locked(&mut state, &action.channel_id, bot, now_ms) {
-            Ok(()) => {
-                // The bot may have become idle after the sweep selected its ready retries.
-                state
-                    .deferred_routines
-                    .retain(|pending| pending.routine_id != action.routine_id);
-                Some(state.routines.list()[index].spec.prompt.clone())
+        let started = !state.has_queued_human_messages(&bot.id)
+            && begin_system_turn_locked(&mut state, &action.channel_id, bot, now_ms).is_ok();
+        if started {
+            // The bot may have become idle after the sweep selected its ready retries.
+            state
+                .deferred_routines
+                .retain(|pending| pending.routine_id != action.routine_id);
+            Some(state.routines.list()[index].spec.prompt.clone())
+        } else {
+            if !state
+                .deferred_routines
+                .iter()
+                .any(|pending| pending.routine_id == action.routine_id)
+            {
+                state.deferred_routines.push_back(action.clone());
             }
-            Err(TurnSlotBusy(_)) => {
-                if !state
-                    .deferred_routines
-                    .iter()
-                    .any(|pending| pending.routine_id == action.routine_id)
-                {
-                    state.deferred_routines.push_back(action.clone());
-                }
-                None
-            }
+            None
         }
     }
 
@@ -669,6 +930,27 @@ impl BotsRuntime {
             .deferred_routines
             .retain(|action| action.routine_id != id);
         Ok(state.routines.list().to_vec())
+    }
+}
+
+fn reserve_human_relay(
+    state: &mut BotsRuntimeState,
+    channel_id: &str,
+    bot_id: &str,
+) -> HumanRelayAdmission {
+    let discarded_relay_peers = state
+        .pending_relays
+        .remove(channel_id)
+        .map_or_else(Vec::new, |pending| pending.peer_ids());
+    let relay = state.relays.entry(channel_id.to_string()).or_default();
+    *relay = RelayGuardState {
+        generation: relay.generation.saturating_add(1),
+        last_speaker_bot_id: Some(bot_id.to_string()),
+        ..RelayGuardState::default()
+    };
+    HumanRelayAdmission {
+        generation: relay.generation,
+        discarded_relay_peers,
     }
 }
 
@@ -1536,6 +1818,302 @@ mod tests {
             0,
         )
         .expect("register routine");
+    }
+
+    fn queued_message(bot_id: &str, id: &str) -> QueuedHumanMessage {
+        QueuedHumanMessage {
+            id: id.to_string(),
+            channel_id: RELAY_CHANNEL.to_string(),
+            bot_id: bot_id.to_string(),
+            text: "Review the patch.".to_string(),
+            force_reanchor: true,
+            created_ms: 1_000,
+            status: QueuedMessageStatus::Pending,
+        }
+    }
+
+    fn human_queue_runtime() -> (tempfile::TempDir, BotsRuntime) {
+        let root = tempfile::tempdir().unwrap();
+        let rt = BotsRuntime::default();
+        rt.hydrate_human_queue(root.path()).unwrap();
+        (root, rt)
+    }
+
+    fn enqueue(rt: &BotsRuntime, bot_id: &str, id: &str) {
+        rt.enqueue_human_message(TurnHand::Person, queued_message(bot_id, id))
+            .unwrap();
+    }
+
+    #[test]
+    fn bots_human_queue_rejects_every_non_person_mutation() {
+        let (_root, rt) = human_queue_runtime();
+        enqueue(&rt, "bot-a", "first");
+        for hand in [TurnHand::Bot, TurnHand::Routine] {
+            assert_eq!(
+                rt.enqueue_human_message(hand, queued_message("bot-a", "second")),
+                Err(HumanQueueError::HumanHandRequired)
+            );
+            assert_eq!(
+                rt.cancel_queued_human_message(hand, "first"),
+                Err(HumanQueueError::HumanHandRequired)
+            );
+            assert_eq!(
+                rt.clear_queued_human_messages(hand, "bot-a"),
+                Err(HumanQueueError::HumanHandRequired)
+            );
+            assert_eq!(
+                rt.resume_queued_human_messages(hand, "bot-a"),
+                Err(HumanQueueError::HumanHandRequired)
+            );
+        }
+        assert_eq!(
+            rt.queued_human_messages_snapshot(),
+            [queued_message("bot-a", "first")]
+        );
+    }
+
+    #[test]
+    fn bots_human_queue_caps_each_bot_at_five_messages_and_dispatches_in_fifo_order() {
+        let (_root, rt) = human_queue_runtime();
+        let bot = make_bot("bot-a", BotProvider::Codex, "profile-a");
+        for id in ["first", "second", "third", "fourth", "fifth"] {
+            enqueue(&rt, &bot.id, id);
+        }
+        let error = rt
+            .enqueue_human_message(TurnHand::Person, queued_message(&bot.id, "sixth"))
+            .unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error).unwrap(),
+            serde_json::json!({"code": "queue_full", "max": 5})
+        );
+        enqueue(&rt, "bot-b", "other");
+        assert!(
+            rt.cancel_queued_human_message(TurnHand::Person, "second")
+                .unwrap()
+        );
+        for id in ["first", "third", "fourth", "fifth"] {
+            let turn = rt
+                .take_next_pending_human_message(&bot, 2_000)
+                .unwrap()
+                .unwrap();
+            assert_eq!(turn.item, queued_message(&bot.id, id));
+            assert!(
+                rt.take_next_pending_human_message(&bot, 2_001)
+                    .unwrap()
+                    .is_none()
+            );
+            rt.finish_turn(&bot.id, BotMood::Responded);
+        }
+        assert_eq!(
+            rt.queued_human_messages_snapshot(),
+            [queued_message("bot-b", "other")]
+        );
+        assert!(
+            rt.clear_queued_human_messages(TurnHand::Person, "bot-b")
+                .unwrap()
+        );
+        assert!(rt.queued_human_messages_snapshot().is_empty());
+    }
+
+    #[test]
+    fn bots_human_queue_stops_every_saved_pending_message_on_restart() {
+        let (root, first_run) = human_queue_runtime();
+        enqueue(&first_run, "bot-a", "first");
+        enqueue(&first_run, "bot-a", "second");
+        enqueue(&first_run, "bot-b", "third");
+        drop(first_run);
+        let path = root.path().join("bots").join("pending_queue.json");
+        let first_saved: Vec<QueuedHumanMessage> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            first_saved
+                .iter()
+                .all(|item| item.status == QueuedMessageStatus::Pending)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let restarted = BotsRuntime::default();
+        restarted.hydrate_human_queue(root.path()).unwrap();
+        let stopped = restarted.queued_human_messages_snapshot();
+        assert_eq!(stopped.len(), 3);
+        assert!(
+            stopped
+                .iter()
+                .all(|item| item.status == QueuedMessageStatus::StoppedOnRestart)
+        );
+        for id in ["bot-a", "bot-b"] {
+            let bot = make_bot(id, BotProvider::Codex, "profile-a");
+            assert!(
+                restarted
+                    .take_next_pending_human_message(&bot, 2_000)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let saved: Vec<QueuedHumanMessage> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, stopped);
+        assert!(
+            restarted
+                .resume_queued_human_messages(TurnHand::Person, "bot-a")
+                .unwrap()
+        );
+        restarted.hydrate_human_queue(root.path()).unwrap();
+        let bot = make_bot("bot-a", BotProvider::Codex, "profile-a");
+        let turn = restarted
+            .take_next_pending_human_message(&bot, 3_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.item.id, "first");
+        assert_eq!(
+            restarted.queued_human_messages_snapshot()[1].status,
+            QueuedMessageStatus::StoppedOnRestart
+        );
+    }
+
+    #[test]
+    fn bots_human_queue_takeover_pauses_and_release_does_not_resume_it() {
+        let (_root, rt) = human_queue_runtime();
+        let bot = make_bot("bot-a", BotProvider::Codex, "profile-a");
+        rt.begin_human_turn(TurnHand::Person, RELAY_CHANNEL, &bot, 1_000)
+            .unwrap();
+        enqueue(&rt, &bot.id, "first");
+        rt.set_human_takeover(TurnHand::Person, &bot.id, true)
+            .unwrap();
+        enqueue(&rt, &bot.id, "second");
+        assert_eq!(
+            rt.queued_human_messages_snapshot()
+                .into_iter()
+                .map(|item| item.status)
+                .collect::<Vec<_>>(),
+            [QueuedMessageStatus::PausedTakeover; 2]
+        );
+        rt.finish_turn(&bot.id, BotMood::Responded);
+        rt.set_human_takeover(TurnHand::Person, &bot.id, false)
+            .unwrap();
+        assert!(
+            rt.take_next_pending_human_message(&bot, 2_000)
+                .unwrap()
+                .is_none()
+        );
+        rt.resume_queued_human_messages(TurnHand::Person, &bot.id)
+            .unwrap();
+        assert!(
+            rt.take_next_pending_human_message(&bot, 3_000)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn bots_human_queue_turn_failure_pauses_waiting_messages_in_memory_and_on_disk() {
+        let (root, rt) = human_queue_runtime();
+        let bot = make_bot("bot-a", BotProvider::Codex, "profile-a");
+        rt.begin_human_turn(TurnHand::Person, RELAY_CHANNEL, &bot, 1_000)
+            .unwrap();
+        enqueue(&rt, &bot.id, "first");
+        enqueue(&rt, &bot.id, "second");
+        assert!(rt.finish_turn(&bot.id, BotMood::Failed));
+        let paused = rt.queued_human_messages_snapshot();
+        assert_eq!(paused.len(), 2);
+        assert!(
+            paused
+                .iter()
+                .all(|item| item.status == QueuedMessageStatus::PausedTurnFailed)
+        );
+        assert_eq!(load_pending_human_queue(root.path()).unwrap(), paused);
+        assert!(
+            rt.take_next_pending_human_message(&bot, 2_000)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn bots_human_queue_waits_for_approvals_but_not_for_expired_cards() {
+        let (_root, rt) = human_queue_runtime();
+        let bot = make_bot("bot-a", BotProvider::Codex, "profile-a");
+        let _waiter = rt.register_approval_waiter(BotApproval {
+            id: "ticket-a".to_string(),
+            bot_id: bot.id.clone(),
+            channel_id: RELAY_CHANNEL.to_string(),
+            tool: "review".to_string(),
+            summary: "Review the patch.".to_string(),
+            created_at_ms: 1_000,
+            status: "pending".to_string(),
+        });
+        enqueue(&rt, &bot.id, "first");
+        assert!(
+            rt.take_next_pending_human_message(&bot, 2_000)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            rt.clear_approval_waiter("ticket-a").unwrap().status,
+            "expired"
+        );
+        assert!(
+            rt.take_next_pending_human_message(&bot, 3_000)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn bots_human_queue_blocks_due_and_deferred_routines_until_empty() {
+        let (_root, rt) = human_queue_runtime();
+        let bot = make_bot("bot-a", BotProvider::Codex, "profile-a");
+        register_scheduled_check(&rt, &bot);
+        enqueue(&rt, &bot.id, "first");
+        let now_ms = zerocode_core::bots::MIN_INTERVAL_MS;
+        let due = rt.sweep_routines(now_ms).pop().unwrap();
+        assert!(rt.try_begin_routine_turn(&due, &bot, now_ms).is_none());
+        assert!(rt.take_ready_deferred_routines().is_empty());
+        rt.take_next_pending_human_message(&bot, now_ms + 1)
+            .unwrap()
+            .unwrap();
+        assert!(rt.take_ready_deferred_routines().is_empty());
+        rt.finish_turn(&bot.id, BotMood::Responded);
+        let deferred = rt.take_ready_deferred_routines().pop_front().unwrap();
+        assert_eq!(deferred.routine_id, due.routine_id);
+        assert_eq!(
+            rt.try_begin_routine_turn(&deferred, &bot, now_ms + 2)
+                .as_deref(),
+            Some("Check the build")
+        );
+    }
+
+    #[test]
+    fn bots_human_queue_discards_a_waiting_relay_when_the_message_is_dispatched() {
+        let (_root, rt) = human_queue_runtime();
+        let registry = relay_registry();
+        let window = first_relay_window(&rt, &registry, "@bot-b compare");
+        let response = run_fake_relay(
+            &rt,
+            &registry,
+            window,
+            152_000,
+            &[
+                ("bot-b", "bot-a", "@bot-c look next"),
+                ("bot-c", "bot-b", "@bot-a your turn"),
+            ],
+        );
+        assert_eq!(response.pending_relay.unwrap().waiting_peer_ids, ["bot-a"]);
+        enqueue(&rt, "bot-a", "first");
+        assert_eq!(rt.pending_relays_snapshot().len(), 1);
+        let queued = rt
+            .take_next_pending_human_message(registry.get("bot-a").unwrap(), 153_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(queued.relay.discarded_relay_peers, ["bot-a"]);
+        assert!(rt.pending_relays_snapshot().is_empty());
     }
 
     #[test]

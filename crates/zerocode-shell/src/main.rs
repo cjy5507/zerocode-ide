@@ -471,7 +471,10 @@ use cmd::{
     set_vault_session_limit,
 };
 use cmd::{artifact_export_formats, artifact_export_reveal};
-use cmd::{bots_auto_generate_draft, bots_continue_relay, bots_stop_relay};
+use cmd::{
+    bots_auto_generate_draft, bots_continue_relay, bots_queue_cancel, bots_queue_clear,
+    bots_queue_enqueue, bots_queue_resume, bots_stop_relay,
+};
 use cmd::{
     check_custom_decision, delete_custom_decision, list_custom_decisions, save_custom_decision,
     set_custom_decision_mode, set_custom_hourly_all,
@@ -3385,6 +3388,10 @@ fn main() -> ExitCode {
             bots_peer_reply,
             bots_continue_relay,
             bots_stop_relay,
+            bots_queue_enqueue,
+            bots_queue_cancel,
+            bots_queue_resume,
+            bots_queue_clear,
             bots_resolve_approval,
             bots_take_control,
             bots_routine_save,

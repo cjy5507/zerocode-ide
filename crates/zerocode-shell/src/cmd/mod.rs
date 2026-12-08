@@ -11,7 +11,8 @@ pub(crate) mod board;
 pub(crate) mod bots;
 pub(crate) use bots::{
     bots_auto_generate_draft, bots_bootstrap, bots_channel_page, bots_continue_relay, bots_create,
-    bots_delete, bots_peer_reply, bots_read_docs, bots_refresh_context, bots_resolve_approval,
+    bots_delete, bots_peer_reply, bots_queue_cancel, bots_queue_clear, bots_queue_enqueue,
+    bots_queue_resume, bots_read_docs, bots_refresh_context, bots_resolve_approval,
     bots_routine_delete, bots_routine_resume, bots_routine_save, bots_routine_toggle,
     bots_save_docs, bots_send_message, bots_stop_relay, bots_take_control, bots_update,
     focus_ide_window, open_bots_window, open_ide_accounts_settings,

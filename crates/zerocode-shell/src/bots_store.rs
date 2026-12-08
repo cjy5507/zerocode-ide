@@ -2,6 +2,7 @@
 //! - `<config_root>/bots/registry.json` via `atomic_file::write_atomically`
 //! - `<config_root>/bots/bots/<bot_id>/ROLE.md` sealed `0600` (`write_atomically_sealed`)
 //! - `<config_root>/bots/bots/<bot_id>/MEMORY.md` & `cursor.json`
+//! - `<config_root>/bots/pending_queue.json` sealed `0600`
 //! - `<config_root>/bots/channels/<channel_id>.jsonl` append-only log with 8 KiB
 //!   byte-boundary reverse chunk pagination (no `.idx` sidecar required)
 
@@ -13,13 +14,14 @@ use serde::Serialize;
 use zerocode_core::atomic_file::{write_atomically, write_atomically_sealed};
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::{
-    BotRegistry, BotSpec, ChannelMessage, MAX_MEMORY_BYTES, MemoryDocument, RoleDocument,
-    RoutineScheduler, TurnContextCursor,
+    BotRegistry, BotSpec, ChannelMessage, MAX_MEMORY_BYTES, MemoryDocument, QueuedHumanMessage,
+    QueuedMessageStatus, RoleDocument, RoutineScheduler, TurnContextCursor,
 };
 
 const BOTS_DIR: &str = "bots";
 const REGISTRY_FILE: &str = "registry.json";
 const ROUTINES_FILE: &str = "routines.json";
+const PENDING_QUEUE_FILE: &str = "pending_queue.json";
 const BOTS_SUBDIR: &str = "bots";
 const CHANNELS_SUBDIR: &str = "channels";
 const ROLE_FILE: &str = "ROLE.md";
@@ -100,7 +102,7 @@ fn ensure_dir(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|err| format!("failed creating {}: {err}", dir.display()))
 }
 
-fn write_sealed_role(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -165,6 +167,42 @@ pub(crate) fn save_routines(
         .map_err(|err| format!("failed writing routines: {err}"))
 }
 
+/// Loads the queue once per process and saves the stopped status before it can be used.
+pub(crate) fn load_pending_human_queue(
+    config_root: &Path,
+) -> Result<Vec<QueuedHumanMessage>, String> {
+    let path = bots_root(config_root).join(PENDING_QUEUE_FILE);
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("failed reading pending bot messages: {err}")),
+    };
+    let mut entries: Vec<QueuedHumanMessage> = serde_json::from_slice(&raw)
+        .map_err(|_| "invalid pending bot messages JSON".to_string())?;
+    let mut changed = false;
+    for entry in &mut entries {
+        if entry.status == QueuedMessageStatus::Pending {
+            entry.status = QueuedMessageStatus::StoppedOnRestart;
+            changed = true;
+        }
+    }
+    if changed {
+        save_pending_human_queue(config_root, &entries)?;
+    }
+    Ok(entries)
+}
+
+pub(crate) fn save_pending_human_queue(
+    config_root: &Path,
+    entries: &[QueuedHumanMessage],
+) -> Result<(), String> {
+    let dir = bots_root(config_root);
+    ensure_dir(&dir)?;
+    let bytes = serde_json::to_vec(entries)
+        .map_err(|err| format!("failed encoding pending bot messages: {err}"))?;
+    write_private_file(&dir.join(PENDING_QUEUE_FILE), &bytes)
+}
+
 /// Ensures default `ROLE.md` and `MEMORY.md` exist when creating a Bot.
 pub(crate) fn ensure_bot_docs(
     config_root: &Path,
@@ -181,7 +219,7 @@ pub(crate) fn ensure_bot_docs(
             _ => format!("# {}\n{}\n", bot.name, bot.summary),
         };
         let validated = RoleDocument::parse(&default_role).map_err(|err| err.to_string())?;
-        write_sealed_role(&role_path, validated.as_str().as_bytes())?;
+        write_private_file(&role_path, validated.as_str().as_bytes())?;
     }
 
     let mem_path = dir.join(MEMORY_FILE);
@@ -256,7 +294,7 @@ pub(crate) fn save_bot_docs(
     mem_doc.compact_to_budget(MAX_MEMORY_BYTES);
     let rendered_mem = mem_doc.render();
 
-    write_sealed_role(&dir.join(ROLE_FILE), validated_role.as_str().as_bytes())?;
+    write_private_file(&dir.join(ROLE_FILE), validated_role.as_str().as_bytes())?;
     write_atomically(&dir.join(MEMORY_FILE), rendered_mem.as_bytes())
         .map_err(|err| format!("failed writing MEMORY.md: {err}"))?;
 

@@ -13,6 +13,8 @@ pub const MAX_BOTS: usize = 64;
 pub const MAX_BOT_ID_LEN: usize = 48;
 /// Maximum byte length for a bot's display name.
 pub const MAX_BOT_NAME_LEN: usize = 64;
+/// Maximum pending human messages retained for one bot, including paused messages.
+pub const MAX_QUEUED_HUMAN_MESSAGES_PER_BOT: usize = 5;
 
 /// Backing agent provider bound to a Bot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +288,28 @@ impl TurnFailure {
             Self::Run
         }
     }
+}
+
+/// Whether a saved human message may be sent without another person action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedMessageStatus {
+    Pending,
+    PausedTakeover,
+    PausedTurnFailed,
+    StoppedOnRestart,
+}
+
+/// One message the person queued for a specific bot and room.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedHumanMessage {
+    pub id: String,
+    pub channel_id: String,
+    pub bot_id: String,
+    pub text: String,
+    pub force_reanchor: bool,
+    pub created_ms: i64,
+    pub status: QueuedMessageStatus,
 }
 
 /// Single persisted event inside a channel transcript (`channels/<id>.jsonl`).

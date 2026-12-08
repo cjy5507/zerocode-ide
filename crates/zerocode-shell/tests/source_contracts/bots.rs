@@ -33,6 +33,10 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_peer_reply",
     "bots_continue_relay",
     "bots_stop_relay",
+    "bots_queue_enqueue",
+    "bots_queue_cancel",
+    "bots_queue_resume",
+    "bots_queue_clear",
     "bots_resolve_approval",
     "bots_take_control",
     "bots_routine_save",
@@ -93,7 +97,15 @@ fn person_only_bots_commands_carry_hand_and_check_person() {
             "`{command}` is missing from PERSON_ONLY_COMMANDS (computer_use/self_surface.rs)"
         );
         // These commands are backend-only until the next stage adds their controls.
-        let awaits_window = ["bots_continue_relay", "bots_stop_relay"].contains(&command);
+        let awaits_window = [
+            "bots_continue_relay",
+            "bots_stop_relay",
+            "bots_queue_enqueue",
+            "bots_queue_cancel",
+            "bots_queue_resume",
+            "bots_queue_clear",
+        ]
+        .contains(&command);
         assert!(
             !pressed.contains(&format!("invokeCmd(\"{command}\""))
                 && (pressed.contains(&format!("invokePerson(\"{command}\""))
@@ -122,6 +134,37 @@ fn bots_relay_exposes_waiting_peers_and_person_only_controls() {
     }
 }
 
+#[test]
+fn bots_human_queue_exposes_controls_and_snapshots() {
+    let code = shipped_bots_cmd();
+    for expected in [
+        "pub(crate) async fn bots_queue_enqueue(",
+        "pub(crate) async fn bots_queue_cancel(",
+        "pub(crate) async fn bots_queue_resume(",
+        "pub(crate) async fn bots_queue_clear(",
+        "queued_messages:",
+        "\"queue_updated\"",
+    ] {
+        assert!(
+            code.contains(expected),
+            "missing queue interface: {expected}"
+        );
+    }
+}
+
+#[test]
+fn bots_human_queue_precedes_due_and_deferred_routines() {
+    for scheduler in [
+        "fn try_begin_routine_turn(",
+        "fn take_ready_deferred_routines(",
+    ] {
+        assert!(
+            block_after(BOTS_RUNTIME, scheduler).contains("has_queued_human_messages("),
+            "{scheduler} can dispatch a routine ahead of a human message"
+        );
+    }
+}
+
 /// A bot's turn or a one-shot draft can hold a thread for seconds to minutes.
 /// Send it to the blocking pool instead of Tauri's async workers.
 #[test]
@@ -132,6 +175,10 @@ fn bots_turns_run_on_the_blocking_pool_not_the_async_runtime() {
         "bots_peer_reply",
         "bots_continue_relay",
         "bots_stop_relay",
+        "bots_queue_enqueue",
+        "bots_queue_cancel",
+        "bots_queue_resume",
+        "bots_queue_clear",
         "bots_auto_generate_draft",
     ] {
         let opens = format!("pub(crate) async fn {command}(");

@@ -250,6 +250,10 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_peer_reply",
     "bots_continue_relay",
     "bots_stop_relay",
+    "bots_queue_enqueue",
+    "bots_queue_cancel",
+    "bots_queue_resume",
+    "bots_queue_clear",
     "bots_routine_save",
     "bots_routine_toggle",
 ];
