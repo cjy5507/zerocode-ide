@@ -8661,6 +8661,7 @@ registerI18nCatalog("ja", {
     "bots.oauthStored": "保存済み",
     "bots.oauthConnected": "ログイン済み",
     "bots.oauthUnconfirmed": "ログイン未確認",
+    "bots.sharedPanelLogin": "パネルと同じログイン",
     "bots.sharedModelCount": "IDE のモデル：{{count}} 件",
     "bots.sharedNoProviders": "ボットで利用できるプロバイダーがありません。",
     "bots.pauseRoutine": "一時停止",

@@ -408,18 +408,50 @@
       : account.label;
   }
 
-  function accountState(account) {
-    if (!account?.signed_in) return "halt";
-    return account.active ? "ready" : "warn";
+  function followIdeAccountState(provider, matchingAccounts) {
+    const active = activeIdeAccount(matchingAccounts);
+    if (active) {
+      const account = accountLabel(active);
+      const optionText = t("bots.followIdeAccountFmt", "IDE 선택을 따름 · 지금 {{account}}", { account });
+      return active.signed_in ? {
+        tone: "ok",
+        optionText,
+        modalText: t("bots.accountFollowsIdeFmt", "IDE에서 선택한 계정을 따릅니다 (지금: {{account}}).", { account }),
+        badgeText: account,
+        pillClass: "bots-pill-ready",
+      } : {
+        tone: "halt",
+        optionText,
+        modalText: t("bots.accountLoginExpired", "로그인이 만료되었거나 로그아웃되었습니다. IDE에서 다시 로그인하세요."),
+        badgeText: t("bots.accountExpired", "만료됨"),
+        pillClass: "bots-pill-halt",
+        accountHint: account,
+      };
+    }
+    if (provider?.reports_system_login) {
+      return {
+        tone: "halt",
+        optionText: t("bots.followIdeAccount", "IDE 선택을 따름"),
+        modalText: t("bots.accountLoginMissing", "로그인이 확인되지 않았습니다. IDE 계정 설정을 확인하세요."),
+        badgeText: t("bots.oauthUnconfirmed", "로그인 미확인"),
+        pillClass: "bots-pill-halt",
+      };
+    }
+    return {
+      tone: "neutral",
+      optionText: t("bots.followIdePanelLogin", "IDE 선택을 따름 · 패널과 같은 로그인"),
+      modalText: t("bots.accountFollowsPanelLogin", "IDE 패널과 같은 로그인을 따릅니다."),
+      badgeText: t("bots.sharedPanelLogin", "패널과 같은 로그인"),
+      pillClass: "",
+    };
   }
 
   function accountStateLabel(account) {
-    if (!account) return t("bots.oauthUnconfirmed", "로그인 미확인");
     if (!account.signed_in) return t("bots.accountExpired", "만료됨");
     return account.active ? t("bots.accountActive", "IDE 활성") : t("bots.accountInactive", "비활성");
   }
 
-  function sharedRow(label, details, status, tone) {
+  function sharedRow(label, details, status, pillClass = "") {
     const row = document.createElement("li");
     row.className = "bots-shared-row";
     const body = document.createElement("div");
@@ -435,7 +467,8 @@
     row.appendChild(body);
     if (status) {
       const pill = document.createElement("span");
-      pill.className = `bots-pill bots-pill-${tone}`;
+      pill.className = "bots-pill";
+      if (pillClass) pill.classList.add(pillClass);
       pill.textContent = status;
       row.appendChild(pill);
     }
@@ -443,10 +476,10 @@
   }
 
   function renderSharedLists() {
-    const providers = (state.providers ?? []).filter((meta) => meta.runnable !== false).map(({ provider }) => ({
-      provider,
-      account: activeIdeAccount(state.accounts.filter((entry) => entry.provider === provider)),
-      modelCount: state.lineup[provider]?.length ?? 0,
+    const providers = (state.providers ?? []).filter((meta) => meta.runnable !== false).map((meta) => ({
+      provider: meta.provider,
+      status: followIdeAccountState(meta, state.accounts.filter((entry) => entry.provider === meta.provider)),
+      modelCount: state.lineup[meta.provider]?.length ?? 0,
     }));
     const sig = JSON.stringify([activeLocaleCode(), state.oauthConnections, providers]);
     if (sig === lastSharedSig) return;
@@ -467,20 +500,20 @@
       const scope = entry.source === "zo" ? t("bots.oauthZo", "zo에 저장") : t("bots.oauthShared", "봇과 공유");
       const details = [scope, entry.account_hint].filter(Boolean).join(" · ");
       if (entry.source === "zo") {
-        return sharedRow(entry.label, details, t("bots.oauthStored", "저장됨"), "warn");
+        return sharedRow(entry.label, details, t("bots.oauthStored", "저장됨"), "bots-pill-warn");
       }
       return entry.signed_in
-        ? sharedRow(entry.label, details, t("bots.oauthConnected", "로그인됨"), "ready")
-        : sharedRow(entry.label, details, t("bots.oauthUnconfirmed", "로그인 미확인"), "halt");
+        ? sharedRow(entry.label, details, t("bots.oauthConnected", "로그인됨"), "bots-pill-ready")
+        : sharedRow(entry.label, details, t("bots.oauthUnconfirmed", "로그인 미확인"), "bots-pill-halt");
     });
     dom.sharedOAuthList.replaceChildren(...(oauthRows.length ? oauthRows : [sharedRow(summary)]));
 
-    const providerRows = providers.map(({ provider, account, modelCount }) => {
+    const providerRows = providers.map(({ provider, status, modelCount }) => {
       const details = [
-        account && accountLabel(account),
+        status.accountHint,
         t("bots.sharedModelCount", "IDE 모델 {{count}}개", { count: modelCount }),
       ].filter(Boolean).join(" · ");
-      return sharedRow(providerLabel(provider), details, accountStateLabel(account), accountState(account));
+      return sharedRow(providerLabel(provider), details, status.badgeText, status.pillClass);
     });
     dom.sharedSettingsList.replaceChildren(...(providerRows.length
       ? providerRows
@@ -918,29 +951,27 @@
     return [accountLabel(account), auth, accountStateLabel(account)].filter(Boolean).join(" · ");
   }
 
-  function renderModalAccountStatus() {
+  function renderModalAccountStatus(matchingAccounts, followIde) {
     const provider = dom.formProvider.value;
-    const accounts = state.accounts.filter((account) => account.provider === provider);
-    const followsIde = dom.formAccount.value === "";
-    const option = followsIde
-      ? activeIdeAccount(accounts)
-      : accounts.find((account) => !account.is_system && account.id === dom.formAccount.value);
-    const followsPanel = followsIde && !option && !providerMeta(provider)?.reports_system_login;
-    const tone = followsPanel ? null : accountState(option);
-    dom.modalAccountStatus.classList.toggle("is-ok", tone === "ready");
+    const accounts = matchingAccounts ?? state.accounts.filter((account) => account.provider === provider);
+    const accountId = dom.formAccount.value;
+    const option = accounts.find((account) => !account.is_system && account.id === accountId);
+    const { tone, modalText } = accountId === ""
+      ? (followIde ?? followIdeAccountState(providerMeta(provider), accounts))
+      : {
+        tone: !option?.signed_in ? "halt" : option.active ? "ok" : "warn",
+        modalText: !option
+          ? t("bots.accountLoginMissing", "로그인이 확인되지 않았습니다. IDE 계정 설정을 확인하세요.")
+          : !option.signed_in
+            ? t("bots.accountLoginExpired", "로그인이 만료되었거나 로그아웃되었습니다. IDE에서 다시 로그인하세요.")
+            : option.active
+              ? t("bots.accountPinnedActive", "이 계정에 고정됩니다. IDE 계정이 바뀌면 이 봇은 멈춥니다.")
+              : t("bots.accountNotSelected", "IDE에서 사용 중인 계정이 아닙니다. 봇은 IDE 계정을 바꾸지 않습니다."),
+      };
+    dom.modalAccountStatus.classList.toggle("is-ok", tone === "ok");
     dom.modalAccountStatus.classList.toggle("is-warn", tone === "warn");
     dom.modalAccountStatus.classList.toggle("is-halt", tone === "halt");
-    dom.modalAccountStatus.textContent = !option
-      ? followsPanel
-        ? t("bots.accountFollowsPanelLogin", "IDE 패널과 같은 로그인을 따릅니다.")
-        : t("bots.accountLoginMissing", "로그인이 확인되지 않았습니다. IDE 계정 설정을 확인하세요.")
-      : !option.signed_in
-        ? t("bots.accountLoginExpired", "로그인이 만료되었거나 로그아웃되었습니다. IDE에서 다시 로그인하세요.")
-        : followsIde
-          ? t("bots.accountFollowsIdeFmt", "IDE에서 선택한 계정을 따릅니다 (지금: {{account}}).", { account: accountLabel(option) })
-          : option.active
-            ? t("bots.accountPinnedActive", "이 계정에 고정됩니다. IDE 계정이 바뀌면 이 봇은 멈춥니다.")
-            : t("bots.accountNotSelected", "IDE에서 사용 중인 계정이 아닙니다. 봇은 IDE 계정을 바꾸지 않습니다.");
+    dom.modalAccountStatus.textContent = modalText;
   }
 
   function refreshModalCascade({ model = dom.formModel.value, effort = dom.formEffort.value } = {}) {
@@ -958,13 +989,8 @@
             : "";
 
     const matchingAccounts = state.accounts.filter((a) => a.provider === provider);
-    const active = activeIdeAccount(matchingAccounts);
-    const followLabel = active
-      ? t("bots.followIdeAccountFmt", "IDE 선택을 따름 · 지금 {{account}}", { account: accountLabel(active) })
-      : meta?.reports_system_login
-        ? t("bots.followIdeAccount", "IDE 선택을 따름")
-        : t("bots.followIdePanelLogin", "IDE 선택을 따름 · 패널과 같은 로그인");
-    const accountOptions = [new Option(followLabel, "")];
+    const followIde = followIdeAccountState(meta, matchingAccounts);
+    const accountOptions = [new Option(followIde.optionText, "")];
     for (const account of matchingAccounts) {
       if (account.id !== "" && !account.is_system) accountOptions.push(new Option(accountOptionLabel(account), account.id));
     }
@@ -973,7 +999,7 @@
     }
     dom.formAccount.replaceChildren(...accountOptions);
     dom.formAccount.value = modalAccountId;
-    renderModalAccountStatus();
+    renderModalAccountStatus(matchingAccounts, followIde);
     renderAutogenHint();
 
     const modelOptions = modelsForProvider(provider).map(({ id }) => new Option(id, id));

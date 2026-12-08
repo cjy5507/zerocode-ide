@@ -725,6 +725,19 @@ async function main() {
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-delta2-claude-panel-login-dark-ko.png"), animations: "disabled" });
   await page.click("#btn-cancel-modal");
 
+  // The shared inspector must agree with the modal when both providers have no account rows.
+  await page.click("#inspector-tab-shared");
+  const sharedProviderRows = page.locator("#shared-settings-list li");
+  const claudePill = sharedProviderRows.filter({ has: page.getByText("Claude", { exact: true }) }).locator(".bots-pill");
+  const codexPill = sharedProviderRows.filter({ has: page.getByText("Codex", { exact: true }) }).locator(".bots-pill");
+  assert(await claudePill.isVisible() && await claudePill.textContent() === "패널과 같은 로그인", "the inspector must say Claude follows the panel login");
+  assert(await claudePill.getAttribute("class") === "bots-pill", "the inspector must not show Claude's panel login as missing or ready");
+  assert(await codexPill.isVisible() && await codexPill.textContent() === "로그인 미확인", "the inspector must say no Codex login was confirmed");
+  assert(await codexPill.evaluate((pill) => pill.classList.contains("bots-pill-halt") && !pill.classList.contains("bots-pill-ready")), "the inspector must show Codex's missing login as a halt, not ready");
+  assert(await wears("dark", "ko"), "the shared inspector screenshot must be dark Korean");
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-delta3-shared-inspector-dark-ko.png"), animations: "disabled" });
+  await page.press("#inspector-tab-shared", "ArrowLeft");
+
   // A missing pinned account must remain selected when the person edits and saves the bot.
   await page.getByRole("option", { name: /Research Bot/ }).click();
   await page.click("#btn-edit-bot");

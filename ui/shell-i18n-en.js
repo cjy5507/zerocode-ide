@@ -8661,6 +8661,7 @@ registerI18nCatalog("en", {
     "bots.oauthStored": "Stored",
     "bots.oauthConnected": "Signed in",
     "bots.oauthUnconfirmed": "Sign-in not confirmed",
+    "bots.sharedPanelLogin": "Same sign-in as the panel",
     "bots.sharedModelCount": "IDE models: {{count}}",
     "bots.sharedNoProviders": "No providers are available for Bots.",
     "bots.pauseRoutine": "Pause",

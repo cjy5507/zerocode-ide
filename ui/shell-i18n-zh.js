@@ -8660,6 +8660,7 @@ registerI18nCatalog("zh", {
     "bots.oauthStored": "已保存",
     "bots.oauthConnected": "已登录",
     "bots.oauthUnconfirmed": "登录状态未确认",
+    "bots.sharedPanelLogin": "与面板使用相同的登录",
     "bots.sharedModelCount": "IDE 中的模型：{{count}} 个",
     "bots.sharedNoProviders": "没有可供机器人使用的服务提供商。",
     "bots.pauseRoutine": "暂停",
