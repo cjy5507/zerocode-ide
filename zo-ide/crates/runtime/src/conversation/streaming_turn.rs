@@ -3293,6 +3293,11 @@ where
             // the result invisible to the user.
             let notifications = self.drain_agent_notifications();
             if !notifications.is_empty() {
+                // An isolated VERIFY leg keeps what it folds until it ends: a
+                // leg that joins nothing puts it back in the inbox (t-167947).
+                if self.turn_notices_withheld {
+                    self.leg_notifications.extend_from_slice(&notifications);
+                }
                 let messages = Arc::make_mut(&mut self.session.messages);
                 if let Some(last) = messages.last_mut() {
                     for notification in notifications {

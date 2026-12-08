@@ -197,9 +197,11 @@ where
     /// turn is in flight; the turn drains them at each tool-result boundary
     /// (same seam as steering) so the main model keeps working through agent
     /// completions instead of ending its turn to receive them. Whatever the
-    /// turn never reached a boundary to fold stays in the inbox — the host
-    /// drains the leftovers after the turn and re-queues them as follow-up
-    /// turns, keeping delivery exactly-once.
+    /// turn never reached a boundary to fold stays in the inbox — an
+    /// interactive host drains the leftovers after the turn and re-queues them
+    /// as follow-up turns, keeping delivery exactly-once. A headless run
+    /// (`--plain`) has no such consumer: what is left when it exits is not
+    /// told.
     #[must_use]
     pub fn agent_notification_inbox(&self) -> AgentNotificationInbox {
         Arc::clone(&self.agent_notifications)
@@ -208,6 +210,12 @@ where
     /// Take all pending mid-turn agent notifications, leaving the inbox empty
     /// (FIFO). A poisoned lock degrades to "no notifications this step" rather
     /// than panicking the turn.
+    ///
+    /// An isolated VERIFY leg takes them like any turn and folds them into its
+    /// tool result, and it keeps what it folded ([`Self::leg_notifications`]):
+    /// a leg that joins carries them into the transcript, and one that joins
+    /// nothing puts them back at the head of the inbox, for the main turn's
+    /// next boundary or the host as above (t-167947).
     pub(super) fn drain_agent_notifications(&self) -> Vec<AgentNotification> {
         self.agent_notifications
             .lock()

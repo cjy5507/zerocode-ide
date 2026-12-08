@@ -1903,6 +1903,21 @@ impl<C, T> Drop for DeepSubturnPermissionGuard<'_, C, T> {
                 Arc::make_mut(&mut prior).extend(leg_messages.iter().cloned());
             }
             self.runtime.session.messages = prior;
+            // The agent notifications the leg folded are the main turn's, and
+            // they went with its messages. A leg that joins carries them into
+            // the transcript; for one that joins nothing they go back to the
+            // head of the inbox, before any that came after, for the main
+            // turn's next boundary or the host (t-167947).
+            let mut folded = std::mem::take(&mut self.runtime.leg_notifications);
+            if self.runtime.refusal_context_clean_used && !folded.is_empty() {
+                let mut inbox = self
+                    .runtime
+                    .agent_notifications
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                folded.append(&mut inbox);
+                *inbox = folded;
+            }
         }
         if let Some(prior) = self.saved_async_client.take() {
             self.runtime.async_api_client = prior;
@@ -9247,11 +9262,12 @@ mod tests {
         /// one — `with_persistence_path`, then the snapshot an opened session
         /// publishes. The main model refuses a request that holds a tool's
         /// result without its call; the verifier answers every request and
-        /// keeps what the file held at each ([`ReadsTheFile`]). The turn ends
-        /// well, and the host's turn-end persist (`PlainSession::persist`)
-        /// runs after it (t-167947).
+        /// keeps what the file held at each ([`ReadsTheFile`]). When `told`, a
+        /// background agent finishes while the leg's first tool runs
+        /// ([`finish_in_the_first_probe`]). The turn ends well, and the host's
+        /// turn-end persist (`PlainSession::persist`) runs after it (t-167947).
         #[allow(clippy::await_holding_lock)] // the guards keep sibling tests off the quota and env state for the whole turn
-        async fn on_file(leg: Leg) -> OnFile {
+        async fn on_file(leg: Leg, told: bool) -> OnFile {
             let _quota_serial = api::quota::rate_limit_test_guard();
             api::quota::isolate_rate_limit_state_for_tests();
             ConversationRuntime::<NoopApiClient, StaticToolExecutor>::set_quota_preflight_clean_for_this_thread();
@@ -9264,6 +9280,9 @@ mod tests {
             let verifier = Scripted { sent: Arc::clone(&to_verifier), model: Model::Verifier, leg, pairs: false };
             let verifier = ReadsTheFile { model: verifier, path: path.clone(), files: Arc::clone(&files) };
             let mut runtime = runtime_for(leg, main, Some(verifier));
+            if told {
+                finish_in_the_first_probe(&mut runtime);
+            }
             runtime.session = std::mem::take(&mut runtime.session).with_persistence_path(path.clone());
             runtime.session.persist_appended_state_to_path(&path).expect("the session file");
             let before = runtime.session.messages.to_vec();
@@ -9289,7 +9308,7 @@ mod tests {
         /// (t-167947).
         #[tokio::test]
         async fn a_fold_in_an_isolated_verify_leg_leaves_the_main_conversation_in_the_session_file() {
-            let run = Box::pin(on_file(Leg::Reads)).await;
+            let run = Box::pin(on_file(Leg::Reads, false)).await;
             let nudge = crate::conversation::repetition::SERIAL_READS_NUDGE;
             let last = run.to_verifier.last().expect("the leg's last request");
             assert_eq!((run.to_verifier.len(), sent(last, nudge)), (4, 1), "the leg's request after its three reads carries the fold");
@@ -9311,7 +9330,7 @@ mod tests {
         /// leg's outputs, and holds what memory holds (t-167947).
         #[tokio::test]
         async fn a_fold_after_the_cleaned_retry_of_a_verify_leg_leaves_nothing_of_the_leg_in_the_session_file() {
-            let run = Box::pin(on_file(Leg::CleanedReads)).await;
+            let run = Box::pin(on_file(Leg::CleanedReads, false)).await;
             let nudge = crate::conversation::repetition::SERIAL_READS_NUDGE;
             let last = run.to_verifier.last().expect("the leg's last request");
             assert_eq!(
@@ -9325,6 +9344,181 @@ mod tests {
                 "the session file opened again: the conversation before the turn, a tool's result without its call, the leg's outputs"
             );
             assert_eq!(run.reopened, run.transcript, "the session file holds what memory holds");
+        }
+
+        /// What a background agent that finishes while the leg's first tool
+        /// runs tells the turn (t-167947).
+        const FINISHED: &str = "t167947 notice: agent `csv-scout` finished";
+        /// What a second one that finishes then tells it, after [`FINISHED`].
+        const ALSO: &str = "t167947 notice: agent `csv-tally` finished";
+        /// What one that finishes while a later request of the leg is out
+        /// tells it ([`FinishesAt`]).
+        const LATER: &str = "t167947 notice: agent `csv-sweep` finished";
+
+        /// The completion of the background agent `label`, which tells the
+        /// turn `text`.
+        fn completion(label: &str, text: &str) -> crate::conversation::AgentNotification {
+            crate::conversation::AgentNotification {
+                label: label.to_string(),
+                status: crate::message_stream::AgentResultStatus::Completed,
+                text: text.to_string(),
+                kind: crate::conversation::AgentNotificationKind::Completion,
+                summary: None,
+            }
+        }
+
+        /// Make `runtime`'s `probe` put [`FINISHED`], then [`ALSO`], in the
+        /// inbox the first time it runs: the leg's first tool, since the main
+        /// model calls none (t-167947).
+        fn finish_in_the_first_probe(runtime: &mut ConversationRuntime<NoopApiClient, StaticToolExecutor>) {
+            let finishes = runtime.agent_notification_inbox();
+            let mut first = true;
+            runtime.tool_executor = std::mem::take(&mut runtime.tool_executor).register("probe", move |_| {
+                if std::mem::take(&mut first) {
+                    let mut inbox = finishes.lock().expect("the inbox");
+                    inbox.push(completion("csv-scout", FINISHED));
+                    inbox.push(completion("csv-tally", ALSO));
+                }
+                Ok("probed".to_string())
+            });
+        }
+
+        /// [`Scripted`], putting [`LATER`] in the inbox when its `at`th request
+        /// comes: an agent that finishes while that request is out (t-167947).
+        struct FinishesAt {
+            model: Scripted,
+            inbox: crate::conversation::AgentNotificationInbox,
+            at: Option<usize>,
+        }
+        impl AsyncApiClient for FinishesAt {
+            fn stream_async<'a>(
+                &'a self,
+                request: ApiRequest,
+                render_tx: mpsc::Sender<RenderBlock>,
+                text_block_id: BlockId,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>> {
+                let n = self.model.sent.lock().expect("requests").len();
+                if self.at == Some(n) {
+                    self.inbox.lock().expect("the inbox").push(completion("csv-sweep", LATER));
+                }
+                self.model.stream_async(request, render_tx, text_block_id)
+            }
+        }
+
+        /// What a turn whose leg a background agent's completion came in left
+        /// ([`told_in_a_leg`]).
+        struct Told {
+            /// [`FINISHED`] in each of the leg's requests.
+            in_leg: Vec<usize>,
+            /// [`FINISHED`] in the transcript after the turn.
+            kept: usize,
+            /// The inbox after the turn, in order.
+            waiting: Vec<String>,
+        }
+
+        /// One auto turn whose leg goes `leg`'s way, after the earlier exchange
+        /// ([`runtime_for`]), on a main model that refuses a request holding a
+        /// tool's result without its call, and a verifier that refuses it too
+        /// when `refused`. [`FINISHED`] and [`ALSO`] come while the leg's
+        /// first tool runs, and [`LATER`] while the verifier's `later_at`th
+        /// request is out. No request on the main model carries [`FINISHED`]
+        /// twice. The counts are printed first (t-167947).
+        #[allow(clippy::await_holding_lock)] // the guards keep sibling tests off the quota and env state for the whole turn
+        async fn told_in_a_leg(leg: Leg, refused: bool, later_at: Option<usize>) -> Told {
+            let _quota_serial = api::quota::rate_limit_test_guard();
+            api::quota::isolate_rate_limit_state_for_tests();
+            ConversationRuntime::<NoopApiClient, StaticToolExecutor>::set_quota_preflight_clean_for_this_thread();
+            let _store = crate::conversation::tests::HermeticTodoStore::pin();
+            let store = std::env::var_os("ZO_TODO_STORE").map(std::path::PathBuf::from).expect("a pinned store");
+            std::fs::write(&store, PLAN).expect("the plan");
+            let to_main = Arc::new(Mutex::new(Vec::new()));
+            let to_verifier = Arc::new(Mutex::new(Vec::new()));
+            let main = Scripted { sent: Arc::clone(&to_main), model: Model::Main, leg, pairs: true };
+            let mut runtime = runtime_for(leg, main, None::<Scripted>);
+            finish_in_the_first_probe(&mut runtime);
+            let inbox = runtime.agent_notification_inbox();
+            // The verifier is handed the runtime's inbox, so it comes after.
+            let verifier = Scripted { sent: Arc::clone(&to_verifier), model: Model::Verifier, leg, pairs: refused };
+            let verifier = FinishesAt { model: verifier, inbox: Arc::clone(&inbox), at: later_at };
+            runtime.set_deep_verify_client(Some((Arc::new(verifier), "cross-verifier-model".to_string())));
+            let (render_tx, mut render_rx) = mpsc::channel(64);
+            let _drain = tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
+            runtime
+                .run_auto_turn_streaming("handle the empty input", Vec::new(), render_tx, Arc::new(DenyAsyncPrompter))
+                .await
+                .expect("the auto turn");
+            let _ = std::fs::remove_file(&store);
+            let count = |requests: &[ApiRequest]| -> Vec<usize> { requests.iter().map(|request| sent(request, FINISHED)).collect() };
+            let in_leg = count(&to_verifier.lock().expect("requests"));
+            let on_main = count(&to_main.lock().expect("requests"));
+            let kept = said(&runtime.session.messages, FINISHED);
+            let waiting: Vec<String> = inbox.lock().expect("the inbox").iter().map(|notification| notification.text.clone()).collect();
+            eprintln!("t-167947 {leg:?} refused={refused}: the leg's requests {in_leg:?}, the main model's {on_main:?}, the transcript {kept}, the inbox {waiting:?}");
+            assert!(on_main.iter().all(|n| *n <= 1), "{leg:?}: a request on the main model carries the notice twice");
+            Told { in_leg, kept, waiting }
+        }
+
+        /// The leg gives its verdict and joins, as in 1.1.200: it takes the
+        /// notices at its first tool's end and folds them into that tool's
+        /// result, its next request carries them, and they join with the leg
+        /// — once in the transcript, nothing left in the inbox (t-167947).
+        #[tokio::test]
+        async fn a_notice_that_comes_in_a_verify_leg_that_joins_goes_into_the_transcript_with_it() {
+            let told = Box::pin(told_in_a_leg(Leg::PlanJoins, false, None)).await;
+            assert_eq!(
+                (told.in_leg, told.kept, told.waiting),
+                (vec![0, 1], 1, Vec::<String>::new()),
+                "the leg's requests, the transcript, the inbox"
+            );
+        }
+
+        /// The cleaned retry takes the leg's task, and the verifier answers
+        /// the request after it, which gives no verdict: none of the leg
+        /// joins. The two notices the leg took at its first tool's end go back
+        /// to the head of the inbox in the order it took them, before the one
+        /// that came while that request was out, and the transcript holds none
+        /// (t-167947).
+        #[tokio::test]
+        async fn a_notice_a_verify_leg_took_is_put_back_when_it_is_answered_after_its_cleaned_retry() {
+            let told = Box::pin(told_in_a_leg(Leg::Cleaned, false, Some(3))).await;
+            assert_eq!(
+                (told.kept, told.waiting),
+                (0, vec![FINISHED.to_string(), ALSO.to_string(), LATER.to_string()]),
+                "the transcript, the inbox"
+            );
+        }
+
+        /// [`a_notice_a_verify_leg_took_is_put_back_when_it_is_answered_after_its_cleaned_retry`],
+        /// with a verifier that refuses the request after the cleaned retry
+        /// (t-167947).
+        #[tokio::test]
+        async fn a_notice_a_verify_leg_took_is_put_back_when_it_is_refused_after_its_cleaned_retry() {
+            let told = Box::pin(told_in_a_leg(Leg::Cleaned, true, Some(3))).await;
+            assert_eq!(
+                (told.kept, told.waiting),
+                (0, vec![FINISHED.to_string(), ALSO.to_string(), LATER.to_string()]),
+                "the transcript, the inbox"
+            );
+        }
+
+        /// The verifier's first tool runs while a background agent finishes:
+        /// the leg folds the notice into that tool's result, a fold in the
+        /// isolated leg like the batching nudge. It writes no file of the
+        /// leg's transcript alone — at each request of the leg the session
+        /// file opens with the main conversation — and after the turn-end
+        /// persist the file holds what memory holds, the notice in it once
+        /// (t-167947).
+        #[tokio::test]
+        async fn a_notice_folded_in_an_isolated_verify_leg_leaves_the_main_conversation_in_the_session_file() {
+            let run = Box::pin(on_file(Leg::PlanJoins, true)).await;
+            let last = run.to_verifier.last().expect("the leg's last request");
+            assert_eq!((run.to_verifier.len(), sent(last, FINISHED)), (2, 1), "the leg's request after its first tool carries the notice");
+            let task = &run.to_verifier[0].messages[0];
+            let began = run.transcript.iter().position(|message| message == task).expect("the leg joins");
+            let main: Vec<bool> = run.at_the_leg.iter().map(|file| file.messages.starts_with(&run.transcript[..began])).collect();
+            assert_eq!(main, [true; 2], "at each request of the leg the session file opens with the main conversation");
+            assert_eq!(said(&run.transcript, FINISHED), 1, "the notice joins with the leg");
+            assert_eq!(run.reopened, run.transcript, "after the turn-end persist the session file holds what memory holds");
         }
     }
 }

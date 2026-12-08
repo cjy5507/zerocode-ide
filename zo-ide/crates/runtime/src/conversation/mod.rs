@@ -753,9 +753,17 @@ pub struct ConversationRuntime<C, T> {
     turn_notices: Vec<reminders::TurnNotice>,
     /// Set while an isolated VERIFY leg runs: its requests carry none of the
     /// turn notices and mark none of them told (t-166893), a message taken
-    /// from its transcript moves none of their told places (t-167155), and a
-    /// fold in it does not write its transcript as the session file (t-167947).
+    /// from its transcript moves none of their told places (t-167155), a fold
+    /// in it does not write its transcript as the session file, and the agent
+    /// notifications it folds are kept in [`Self::leg_notifications`]
+    /// (t-167947).
     turn_notices_withheld: bool,
+    /// The agent notifications an isolated VERIFY leg folded into its tool
+    /// results, in the order it took them from the inbox. They are the main
+    /// turn's: a leg that joins carries them into the transcript, and the
+    /// guard puts them back at the head of the inbox when the leg joins
+    /// nothing (t-167947).
+    leg_notifications: Vec<AgentNotification>,
     /// Slugs of memory entries whose full body is already persisted in this
     /// session's transcript. A re-appearing entry collapses to a pointer line
     /// at the absorb seam, since its body is still in context. Derived from
@@ -2009,6 +2017,7 @@ where
             transient_reminders,
             turn_notices: Vec::new(),
             turn_notices_withheld: false,
+            leg_notifications: Vec::new(),
             recalled_memory_slugs,
             recall_withheld_gateways: HashSet::new(),
             verified_state: crate::verified_state::VerifiedStateLedger::new(),
