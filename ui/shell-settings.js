@@ -9205,7 +9205,11 @@ function populateRouterPresets() {
   customOpt.textContent = t("settings.apiRouters.customPreset", "직접 입력 (커스텀)");
   select.appendChild(customOpt);
 
-  if (routerPresets.length > 0) {
+  // A list that answers while a connection is in the editor only fills the
+  // list: the first preset would replace the connection `edit()` put there.
+  if (modelConnectionsController.editing) {
+    select.value = "custom";
+  } else if (routerPresets.length > 0) {
     select.value = routerPresets[0].id;
     onRouterPresetChange(routerPresets[0].id);
   }

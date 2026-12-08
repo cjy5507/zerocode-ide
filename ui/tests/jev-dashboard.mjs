@@ -2056,7 +2056,12 @@ export async function testJevConnection(browser, origin, ok) {
       await window.__PAINTED__();
 
       // 2. When the active connection exists, it opens #router-card and focuses #router-judgment-protocol.
+      //    The presets are not loaded yet, so the pane asks for them and they answer after `edit()`.
       settingsPane = "general";
+      const prevPresets = routerPresets;
+      const prevPresetAnswer = window.__ANSWER__.api_router_presets;
+      routerPresets = [];
+      window.__ANSWER__.api_router_presets = () => [{ id: "fixture-router", name: "Fixture Router", base_url: "https://fixture-router.example.test/v1", auth: { header: "Authorization", scheme: "Bearer" } }];
       modelConnectionsController.state = {
         connections: [{
           id: "c-acme",
@@ -2081,10 +2086,24 @@ export async function testJevConnection(browser, origin, ok) {
         fallbackPane,
         editorOpen: !el("router-card").hidden,
         focusedId: document.activeElement?.id ?? null,
+        presets: routerPresets.length,
+        editing: modelConnectionsController.editing?.id ?? null,
+        preset: el("router-preset-select").value,
+        name: el("router-name-input").value,
+        address: el("router-base-url-input").value,
+        protocol: el("router-judgment-protocol").value,
       };
+      // 3. With no connection in the editor, presets that answer late still open it on the first one.
+      modelConnectionsController.editing = null;
+      routerPresets = [];
+      await prepareRouterEditor();
+      seen.idle = { preset: el("router-preset-select").value, name: el("router-name-input").value };
       modelConnectionsController.show("catalog");
       modelConnectionsController.state = prevState;
       window.__ANSWER__.typesafe_settings = prevSafeAnswer;
+      routerPresets = prevPresets;
+      if (prevPresetAnswer === undefined) delete window.__ANSWER__.api_router_presets;
+      else window.__ANSWER__.api_router_presets = prevPresetAnswer;
       setSettingsOpen(false);
       await window.__PAINTED__();
       return seen;
@@ -2092,6 +2111,13 @@ export async function testJevConnection(browser, origin, ok) {
     ok("the format door opens settings on the judgment-models pane with connection editor focused on protocol",
       opened.settings && opened.pane === "judgment-models" && opened.fallbackPane === "judgment-models" && opened.editorOpen && opened.focusedId === "router-judgment-protocol",
       JSON.stringify(opened));
+    ok("presets that answer after the format door opened the editor leave the connection in it",
+      opened.presets > 0 && opened.editing === "c-acme" && opened.preset === "custom"
+        && opened.name === "Acme" && opened.address === "http://10.0.0.8:4000/v1" && opened.protocol === "openai_json",
+      JSON.stringify(opened));
+    ok("presets that answer while no connection is in the editor still open it on the first preset",
+      opened.idle.preset === "fixture-router" && opened.idle.name === "Fixture Router",
+      JSON.stringify(opened.idle));
 
     // The same server read off its answer token: fast, and nothing marked.
     const tokens = await connect(server("openai_logprobs"),
