@@ -81,8 +81,10 @@ mod artifact_webkit;
 mod automation_runtime;
 mod awake;
 mod boot_timeline;
+mod bot_endpoint_keychain;
 mod bots_runtime;
 mod bots_store;
+mod bots_zo_endpoint;
 mod browser_cookie_import;
 mod browser_cookies;
 mod browser_country_names;
@@ -287,7 +289,6 @@ use browser_guest_runtime::*;
 use browser_nav_state::*;
 use browser_runtime::*;
 use cmd::approve_automation_flow;
-use cmd::bots_auto_generate_draft;
 use cmd::judgment_latest_request;
 use cmd::note_term_detached;
 use cmd::{
@@ -472,6 +473,10 @@ use cmd::{
     set_vault_session_limit,
 };
 use cmd::{artifact_export_formats, artifact_export_reveal};
+use cmd::{
+    bots_auto_generate_draft, bots_continue_relay, bots_queue_cancel, bots_queue_clear,
+    bots_queue_enqueue, bots_queue_resume, bots_stop_relay,
+};
 use cmd::{
     check_custom_decision, delete_custom_decision, list_custom_decisions, save_custom_decision,
     set_custom_decision_mode, set_custom_hourly_all,
@@ -3379,11 +3384,19 @@ fn main() -> ExitCode {
             bots_create,
             bots_update,
             bots_delete,
+            cmd::bots::bots_set_endpoint_api_key,
+            cmd::bots::bots_clear_endpoint_api_key,
             bots_read_docs,
             bots_save_docs,
             bots_channel_page,
             bots_send_message,
             bots_peer_reply,
+            bots_continue_relay,
+            bots_stop_relay,
+            bots_queue_enqueue,
+            bots_queue_cancel,
+            bots_queue_resume,
+            bots_queue_clear,
             bots_resolve_approval,
             bots_take_control,
             bots_routine_save,
@@ -3918,6 +3931,11 @@ fn main() -> ExitCode {
             artifact_runtime::note_retention_days(retention_days);
             automation_runtime::adopt_stored_evidence(&local_data_root);
             cmd::bots::spawn_bots_routine_loop(handle.clone());
+            // A killed window leaves its endpoint-bot turn homes behind; only the
+            // window that holds the single-instance lock clears them.
+            bots_zo_endpoint::sweep_at_boot(!single_instance_lock_bypassed(
+                std::env::var(SINGLE_INSTANCE_BYPASS_ENV).ok().as_deref(),
+            ));
             // 판의 첫 1초 (t-5645): the device somebody opened last is woken
             // now, before a pane asks for it, and the watch that shuts an
             // unwatched device down starts. Both spawn their own threads —

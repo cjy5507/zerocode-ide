@@ -199,6 +199,11 @@ pub fn provider_skills_enabled(raw: Option<&str>) -> bool {
 pub const COMMON_SKILLS_ENV: &str = "ZO_COMMON_SKILLS";
 
 fn scan_roots(cwd: &Path) -> Vec<(SkillSource, PathBuf)> {
+    if crate::prompt::ancestor_discovery_disabled() {
+        return crate::prompt::skill_search_roots(cwd).into_iter()
+            .map(|root| (SkillSource::ProjectZo, root))
+            .collect();
+    }
     // Env is read here, at the edge, so the composition below stays a pure
     // function the tests can ask directly.
     let common = provider_skills_enabled(std::env::var(COMMON_SKILLS_ENV).ok().as_deref())
@@ -483,7 +488,7 @@ fn push_candidates_in_root(
     let mut dirs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     dirs.sort();
 
-    let containment_base = if source.is_provider() {
+    let containment_base = if source.is_provider() || crate::prompt::ancestor_discovery_disabled() {
         match std::fs::canonicalize(root) {
             Ok(base) => Some(base),
             // A root we cannot canonicalize cannot be containment-checked, so we

@@ -261,13 +261,7 @@ pub struct CompiledTurnContext {
     pub memory_hash: u64,
 }
 
-/// Compiles the 2-layer Bot turn prompt context:
-/// 1. `static_role_prefix` is emitted identically on every turn so upstream prompt
-///    caches remain warm.
-/// 2. `dynamic_memory_delta` is `None` on warm turns when neither `ROLE.md` nor
-///    `MEMORY.md` changed and `force_reanchor` is `false`.
-/// 3. When `force_reanchor` is `true` (e.g., after upstream compaction), `MEMORY.md`
-///    is re-injected cleanly and `cursor.compaction_epoch` advances.
+/// Compiles the prompt for a bot session that has already seen the cursor's context.
 #[must_use]
 pub fn compile_turn_context(
     role: &RoleDocument,
@@ -275,13 +269,32 @@ pub fn compile_turn_context(
     cursor: &mut TurnContextCursor,
     force_reanchor: bool,
 ) -> CompiledTurnContext {
+    compile_turn_context_for_session(role, memory, cursor, force_reanchor, false)
+}
+
+/// Compiles the 2-layer Bot turn prompt context:
+/// 1. `static_role_prefix` is emitted identically on every turn so upstream prompt
+///    caches remain warm.
+/// 2. `dynamic_memory_delta` is `None` on warm turns when neither `ROLE.md` nor
+///    `MEMORY.md` changed and `force_reanchor` is `false`. A fresh session
+///    always receives the full memory, even when a prior session saw it.
+/// 3. When `force_reanchor` is `true` (e.g., after upstream compaction), `MEMORY.md`
+///    is re-injected cleanly and `cursor.compaction_epoch` advances.
+#[must_use]
+pub fn compile_turn_context_for_session(
+    role: &RoleDocument,
+    memory: &MemoryDocument,
+    cursor: &mut TurnContextCursor,
+    force_reanchor: bool,
+    fresh_session: bool,
+) -> CompiledTurnContext {
     let role_hash = role.content_hash();
     let rendered_memory = memory.render();
     let memory_hash = fnv1a_bytes(rendered_memory.as_bytes());
 
     let role_changed = cursor.last_role_hash != Some(role_hash);
     let memory_changed = cursor.last_memory_hash != Some(memory_hash);
-    let needs_memory = force_reanchor || role_changed || memory_changed;
+    let needs_memory = force_reanchor || fresh_session || role_changed || memory_changed;
 
     if force_reanchor {
         cursor.compaction_epoch = cursor.compaction_epoch.saturating_add(1);
@@ -305,6 +318,34 @@ pub fn compile_turn_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_bot_sessions_receive_full_memory_without_changing_the_role_prefix() {
+        let role = RoleDocument::parse("# Reviewer\r\nRead the patch.  \n").unwrap();
+        let memory_md = "## Confirmed Facts\n- The suite runs offline.\n\n\
+                         ## Active Decisions\n- Keep the tests small.\n\n\
+                         ## Open Threads\n- Review the patch.\n";
+        let memory = MemoryDocument::parse(memory_md);
+        let mut cursor = TurnContextCursor::default();
+
+        let first = compile_turn_context_for_session(&role, &memory, &mut cursor, false, true);
+        let second = compile_turn_context_for_session(&role, &memory, &mut cursor, false, true);
+
+        assert_eq!(first.dynamic_memory_delta.as_deref(), Some(memory_md));
+        assert_eq!(
+            second.static_role_prefix.as_bytes(),
+            role.as_str().as_bytes()
+        );
+        assert_eq!(
+            second.static_role_prefix.as_bytes(),
+            first.static_role_prefix.as_bytes()
+        );
+        assert_eq!(second.dynamic_memory_delta.as_deref(), Some(memory_md));
+        assert!(!second.reanchored);
+
+        let resumed = compile_turn_context_for_session(&role, &memory, &mut cursor, false, false);
+        assert_eq!(resumed.dynamic_memory_delta, None);
+    }
 
     #[test]
     fn role_document_rejects_empty_and_oversized() {

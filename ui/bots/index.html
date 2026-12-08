@@ -149,6 +149,7 @@
                 </button>
               </div>
               <div class="bots-field-hint" data-i18n="bots.routineFloorHint">최소 15분 · 최대 20개</div>
+              <p class="bots-field-hint bots-routine-subscription" id="routine-subscription-note" hidden></p>
               <div class="bots-field-hint bots-error-text" id="routine-feedback" role="alert" hidden></div>
             </form>
           </div>
@@ -227,26 +228,70 @@
             <span class="bots-live-text" id="live-stream-text"></span>
           </div>
 
+          <p class="bots-relay-discarded" id="relay-discarded-note" role="status" hidden></p>
+          <p class="bots-queue-warning" id="queue-load-warning" role="status" hidden></p>
+          <section class="bots-relay-card" id="relay-card" aria-labelledby="relay-peer-summary" hidden>
+            <div class="bots-relay-copy">
+              <strong id="relay-peer-summary"></strong>
+              <span class="bots-field-hint" id="relay-usage"></span>
+            </div>
+            <div class="bots-inline-actions">
+              <button type="button" class="bots-btn bots-btn-primary" id="btn-continue-relay"></button>
+              <button type="button" class="bots-btn bots-btn-secondary" id="btn-stop-relay"></button>
+            </div>
+          </section>
+
+          <section class="bots-queue-tray" id="queue-tray" aria-labelledby="queue-count" hidden>
+            <div class="bots-queue-head">
+              <div class="bots-queue-summary" role="status">
+                <strong class="bots-count-badge" id="queue-count"></strong>
+                <div class="bots-queue-statuses" id="queue-statuses"></div>
+              </div>
+              <div class="bots-inline-actions" id="queue-actions" hidden>
+                <button type="button" class="bots-btn bots-btn-secondary" id="btn-queue-resume"></button>
+                <button type="button" class="bots-btn bots-btn-ghost" id="btn-queue-clear"></button>
+              </div>
+              <p class="bots-field-hint bots-queue-usage" data-i18n="bots.queueUsage">대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.</p>
+            </div>
+            <ol class="bots-queue-items" id="queue-items" role="list"></ol>
+          </section>
+
           <form class="bots-composer" id="composer-form">
             <div class="bots-mention-bar" id="mention-chips" aria-label="@봇 빠른 멘션"></div>
-            <textarea
-              id="composer-input"
-              class="bots-textarea"
-              rows="2"
-              placeholder="지시를 입력하거나 @봇 이름으로 협업을 시작하세요..."
-              data-i18n-placeholder="bots.composerPlaceholder"
-            ></textarea>
+            <div
+              class="bots-composer-field"
+              role="combobox"
+              aria-expanded="false"
+              aria-controls="mention-popup"
+              aria-label="지시를 입력하거나 @봇 이름으로 협업을 시작하세요..."
+              data-i18n-aria="bots.composerPlaceholder"
+            >
+              <textarea
+                id="composer-input"
+                class="bots-textarea"
+                rows="2"
+                placeholder="지시를 입력하거나 @봇 이름으로 협업을 시작하세요..."
+                data-i18n-placeholder="bots.composerPlaceholder"
+                aria-autocomplete="list"
+                aria-controls="mention-popup"
+              ></textarea>
+              <div class="bots-mention-popup" id="mention-popup" role="listbox" hidden></div>
+            </div>
             <div class="bots-composer-bar">
               <div class="bots-composer-meta">
                 <label class="bots-check-label">
                   <input type="checkbox" id="chk-force-reanchor" />
                   <span data-i18n="bots.reanchorNext">압축 후 역할 재고정</span>
                 </label>
-                <span class="bots-field-hint" id="last-compile-info"></span>
+                <span class="bots-field-hint" id="last-compile-info" role="status"></span>
               </div>
-              <button type="submit" class="bots-btn bots-btn-primary" id="btn-send" data-i18n="bots.sendBtn">
-                전송
-              </button>
+              <div class="bots-inline-actions">
+                <button type="button" class="bots-btn bots-btn-primary" id="btn-enqueue" aria-describedby="enqueue-usage" hidden></button>
+                <button type="submit" class="bots-btn bots-btn-primary" id="btn-send" data-i18n="bots.sendBtn">
+                  전송
+                </button>
+              </div>
+              <p class="bots-field-hint bots-queue-usage" id="enqueue-usage" data-i18n="bots.queueUsage" hidden>대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.</p>
             </div>
           </form>
         </main>
@@ -309,6 +354,10 @@
             <section class="bots-shared-card" aria-labelledby="shared-settings-title">
               <h2 id="shared-settings-title" data-i18n="bots.sharedProvidersTitle">봇 제공자와 모델</h2>
               <ul id="shared-settings-list"></ul>
+            </section>
+            <section class="bots-shared-card" id="shared-endpoint-card" aria-labelledby="shared-endpoint-title" hidden>
+              <h2 id="shared-endpoint-title"></h2>
+              <ul id="shared-endpoint-list"></ul>
             </section>
             <button type="button" class="bots-btn bots-btn-secondary" id="btn-open-ide-accounts" data-i18n="bots.openIdeAccounts">
               IDE 계정·OAuth 설정 열기
@@ -378,12 +427,12 @@
             <input id="form-bot-summary" class="bots-input" required placeholder="코드 구조와 성능 병목을 점검합니다." />
           </div>
 
-          <div class="bots-grid-2">
+          <div class="bots-grid-2" id="provider-account-row">
             <div class="bots-field">
               <label class="bots-label" for="form-provider" data-i18n="bots.providerLabel">프로바이더 / Wire</label>
               <select id="form-provider" class="bots-select"></select>
             </div>
-            <div class="bots-field">
+            <div class="bots-field" id="form-account-field">
               <div class="bots-label-row">
                 <label class="bots-label" for="form-account" data-i18n="bots.accountLabel">연결 계정</label>
                 <button type="button" class="bots-btn bots-btn-ghost" id="btn-refresh-context" data-i18n="bots.refreshContext">
@@ -395,7 +444,61 @@
           </div>
           <p class="bots-account-status" id="modal-account-status" role="status"></p>
 
-          <div class="bots-grid-2">
+          <div class="bots-endpoint-fields" id="endpoint-fields" hidden>
+            <p class="bots-field-hint" id="endpoint-notice" data-i18n="bots.endpointNotice">
+              구독 로그인을 쓰지 않고 지정한 끝점 하나에만 연결합니다 · 실패해도 다른 모델로 넘기지 않습니다
+            </p>
+            <div class="bots-field">
+              <label class="bots-label" for="form-endpoint-url" data-i18n="bots.endpointUrlLabel">끝점 주소</label>
+              <input
+                id="form-endpoint-url"
+                class="bots-input"
+                type="text"
+                inputmode="url"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                placeholder="http://127.0.0.1:11434/v1"
+              />
+            </div>
+            <div class="bots-field">
+              <label class="bots-label" for="form-endpoint-model" data-i18n="bots.endpointModelLabel">모델 이름</label>
+              <input
+                id="form-endpoint-model"
+                class="bots-input"
+                type="text"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                placeholder="qwen2.5-coder:14b"
+              />
+            </div>
+            <div class="bots-field">
+              <div class="bots-label-row">
+                <label class="bots-label" for="form-endpoint-key" data-i18n="bots.endpointKeyLabel">API 키 (선택)</label>
+                <span class="bots-pill bots-pill-ready" id="endpoint-key-saved" role="status" hidden data-i18n="bots.endpointKeySaved">저장됨</span>
+              </div>
+              <div class="bots-endpoint-key-row">
+                <input
+                  id="form-endpoint-key"
+                  class="bots-input"
+                  type="password"
+                  autocomplete="new-password"
+                  autocapitalize="off"
+                  spellcheck="false"
+                  aria-describedby="endpoint-key-hint"
+                />
+                <button type="button" class="bots-btn bots-btn-ghost" id="btn-clear-endpoint-key" hidden data-i18n="bots.endpointKeyClear">
+                  지우기
+                </button>
+              </div>
+              <p class="bots-field-hint" id="endpoint-key-hint" data-i18n="bots.endpointKeyHint">
+                로컬 서버는 비워도 됩니다 · 키는 이 컴퓨터의 키체인에만 저장되고, 주소의 호스트를 바꾸면 지워집니다
+              </p>
+            </div>
+          </div>
+
+          <div class="bots-grid-2" id="model-effort-row">
             <div class="bots-field">
               <label class="bots-label" for="form-model" data-i18n="bots.modelLabel">실행 모델</label>
               <select id="form-model" class="bots-select"></select>
@@ -406,7 +509,7 @@
             </div>
           </div>
 
-          <div class="bots-field">
+          <div class="bots-field" id="form-workspace-field">
             <label class="bots-label" for="btn-pick-workspace" data-i18n="bots.workspacePathLabel">
               작업 폴더 / Git 워크트리 (선택)
             </label>

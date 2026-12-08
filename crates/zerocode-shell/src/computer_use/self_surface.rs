@@ -243,6 +243,7 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     // ZeroCode Bots human-only mutations & approvals (ZeroCode Bots Phase 2).
     "bots_auto_generate_draft",
     "bots_delete",
+    "bots_save_docs",
     "bots_send_message",
     "bots_resolve_approval",
     "bots_take_control",
@@ -251,8 +252,20 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     // A turn a relay starts, and a routine stood up or switched on to run with
     // nobody watching (review 1.1.200, item 5).
     "bots_peer_reply",
+    "bots_continue_relay",
+    "bots_stop_relay",
+    "bots_queue_enqueue",
+    "bots_queue_cancel",
+    "bots_queue_resume",
+    "bots_queue_clear",
     "bots_routine_save",
     "bots_routine_toggle",
+    // A bot made or changed carries its endpoint, and a key follows that endpoint;
+    // the key put into the keychain and taken out of it is the person's press too.
+    "bots_create",
+    "bots_update",
+    "bots_set_endpoint_api_key",
+    "bots_clear_endpoint_api_key",
 ];
 
 /// Commands whose names touch a key, a secret, a token, a password, a

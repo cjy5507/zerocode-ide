@@ -1,9 +1,8 @@
 //! Pure domain model, persistent memory compiler, bounded peer-relay FSM, and
 //! routine scheduler for ZeroCode Bots.
 //!
-//! Nothing in `zerocode_core::bots` touches the filesystem, clocks, environment
-//! variables, or OS processes: every rule operates on plain values and explicit
-//! timestamps so every invariant is unit-tested deterministically.
+//! The domain rules operate on explicit values and timestamps. `zo_isolation`
+//! is a separate process-launch boundary that prepares files and a child environment.
 //!
 //! Wire & disk naming follows the crate-wide rule: **`snake_case` everywhere**.
 
@@ -11,15 +10,18 @@ pub mod memory;
 pub mod model;
 pub mod relay;
 pub mod routine;
+pub mod zo_isolation;
 
 pub use memory::{
     CompiledTurnContext, MAX_MEMORY_BYTES, MAX_ROLE_BYTES, MemoryDocument, RoleDocument,
     SECTION_DECISIONS, SECTION_FACTS, SECTION_OPEN_THREADS, TurnContextCursor,
-    compile_turn_context,
+    compile_turn_context, compile_turn_context_for_session,
 };
 pub use model::{
-    BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotWireKind,
-    ChannelMessage, ChannelMessageKind, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN, MAX_BOTS, TurnFailure,
+    BotAppearance, BotCustomEndpoint, BotMood, BotProvider, BotRegistry, BotRuntimeBinding,
+    BotSpec, BotWireKind, ChannelMessage, ChannelMessageKind, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN,
+    MAX_BOTS, MAX_ENDPOINT_MODEL_ID_LEN, MAX_ENDPOINT_URL_LEN, MAX_QUEUED_HUMAN_MESSAGES_PER_BOT,
+    QueuedHumanMessage, QueuedMessageStatus, TurnFailure, ZO_BOT_TURN_TIMEOUT_SECS,
 };
 pub use relay::{
     DEFAULT_RESOURCE_LEASE_MS, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS, MAX_RESOURCE_LOCKS,
@@ -43,6 +45,7 @@ pub enum BotsError {
     InvalidBotId(String),
     InvalidBotName(String),
     InvalidBindingModel(String),
+    InvalidCustomEndpoint(String),
     DuplicateBotId(String),
     BotNotFound(String),
     RegistryCapExceeded { max: usize },
@@ -67,6 +70,7 @@ impl std::fmt::Display for BotsError {
             Self::InvalidBotId(id) => write!(f, "invalid bot id `{id}`"),
             Self::InvalidBotName(name) => write!(f, "invalid bot name `{name}`"),
             Self::InvalidBindingModel(model) => write!(f, "invalid binding model `{model}`"),
+            Self::InvalidCustomEndpoint(reason) => write!(f, "invalid bot endpoint: {reason}"),
             Self::DuplicateBotId(id) => write!(f, "duplicate bot id `{id}`"),
             Self::BotNotFound(id) => write!(f, "bot not found `{id}`"),
             Self::RegistryCapExceeded { max } => {

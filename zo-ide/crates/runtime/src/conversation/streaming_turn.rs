@@ -413,6 +413,7 @@ where
 /// the length of a coffee break, a tunnel, a router reboot. Not a retry
 /// budget: nothing is re-sent while waiting, only a TCP probe.
 const NETWORK_WAIT_CEILING: Duration = Duration::from_secs(30 * 60);
+const DISABLE_NETWORK_WAIT_ENV: &str = "ZO_DISABLE_NETWORK_WAIT";
 const NETWORK_WAIT_INITIAL_BACKOFF: Duration = Duration::from_secs(2);
 const NETWORK_WAIT_MAX_BACKOFF: Duration = Duration::from_secs(15);
 const NETWORK_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -448,6 +449,59 @@ async fn network_reaches_port(host: &str, port: u16) -> bool {
         Ok(Ok(_)) => true,
         Ok(Err(error)) => error.kind() == std::io::ErrorKind::ConnectionRefused,
         Err(_) => false,
+    }
+}
+
+/// Wait for the network to carry a connection to `host` again, telling the
+/// transcript what is being waited for, and answer whether it came back
+/// before [`NETWORK_WAIT_CEILING`] or the turn was aborted.
+///
+/// The probe is a TCP connect to the provider's port: a link that is up
+/// completes it, or is refused, within the probe timeout; a link that is
+/// down fails DNS or times out. A refusal counts as "back" — the network
+/// carried the packet — and the re-run then sees whatever the provider
+/// has to say. Backoff starts short and stays short: a link that returns
+/// should be used within seconds, not minutes.
+async fn await_network_return<F: std::future::Future<Output = bool>>(
+    abort_signal: &super::HookAbortSignal,
+    render_tx: &mpsc::Sender<RenderBlock>,
+    id_gen: &BlockIdGen,
+    host: &str,
+    mut probe: impl FnMut() -> F,
+) -> bool {
+    if std::env::var_os(DISABLE_NETWORK_WAIT_ENV).is_some_and(|value| value == "1") {
+        return false;
+    }
+    let started = std::time::Instant::now();
+    let mut delay = NETWORK_WAIT_INITIAL_BACKOFF;
+    let mut attempt: u32 = 0;
+    loop {
+        if abort_signal.is_aborted() {
+            return false;
+        }
+        attempt += 1;
+        let _ = render_tx
+            .send(RenderBlock::System {
+                id: id_gen.next(),
+                level: SystemLevel::Warn,
+                text: network_wait_warn(host, delay, started.elapsed(), attempt),
+            })
+            .await;
+        tokio::time::sleep(delay).await;
+        if probe().await {
+            let _ = render_tx
+                .send(RenderBlock::System {
+                    id: id_gen.next(),
+                    level: SystemLevel::Info,
+                    text: NETWORK_RESTORED_INFO.to_string(),
+                })
+                .await;
+            return true;
+        }
+        if started.elapsed() >= NETWORK_WAIT_CEILING {
+            return false;
+        }
+        delay = (delay * 2).min(NETWORK_WAIT_MAX_BACKOFF);
     }
 }
 
@@ -832,55 +886,6 @@ where
             })
             .await;
         ask_again
-    }
-
-    /// Wait for the network to carry a connection to `host` again, telling the
-    /// transcript what is being waited for, and answer whether it came back
-    /// before [`NETWORK_WAIT_CEILING`] or the turn was aborted.
-    ///
-    /// The probe is a TCP connect to the provider's port: a link that is up
-    /// completes it, or is refused, within the probe timeout; a link that is
-    /// down fails DNS or times out. A refusal counts as "back" — the network
-    /// carried the packet — and the re-run then sees whatever the provider
-    /// has to say. Backoff starts short and stays short: a link that returns
-    /// should be used within seconds, not minutes.
-    async fn await_network_return(
-        &mut self,
-        render_tx: &mpsc::Sender<RenderBlock>,
-        id_gen: &BlockIdGen,
-        host: &str,
-    ) -> bool {
-        let started = std::time::Instant::now();
-        let mut delay = NETWORK_WAIT_INITIAL_BACKOFF;
-        let mut attempt: u32 = 0;
-        loop {
-            if self.hook_abort_signal.is_aborted() {
-                return false;
-            }
-            attempt += 1;
-            let _ = render_tx
-                .send(RenderBlock::System {
-                    id: id_gen.next(),
-                    level: SystemLevel::Warn,
-                    text: network_wait_warn(host, delay, started.elapsed(), attempt),
-                })
-                .await;
-            tokio::time::sleep(delay).await;
-            if network_reaches(host).await {
-                let _ = render_tx
-                    .send(RenderBlock::System {
-                        id: id_gen.next(),
-                        level: SystemLevel::Info,
-                        text: NETWORK_RESTORED_INFO.to_string(),
-                    })
-                    .await;
-                return true;
-            }
-            if started.elapsed() >= NETWORK_WAIT_CEILING {
-                return false;
-            }
-            delay = (delay * 2).min(NETWORK_WAIT_MAX_BACKOFF);
-        }
     }
 
     fn cancel_streaming_turn_if_aborted(
@@ -1839,7 +1844,10 @@ where
                             if let Some(host) =
                                 core_types::retry_signal::network_outage_host(&error.to_string())
                             {
-                                if self.await_network_return(&render_tx, &id_gen, &host).await {
+                                if await_network_return(
+                                    &self.hook_abort_signal, &render_tx, &id_gen, &host,
+                                    || network_reaches(&host),
+                                ).await {
                                     continue 'outer;
                                 }
                             }
@@ -1979,7 +1987,10 @@ where
                             if let Some(host) =
                                 core_types::retry_signal::network_outage_host(&error.to_string())
                             {
-                                if self.await_network_return(&render_tx, &id_gen, &host).await {
+                                if await_network_return(
+                                    &self.hook_abort_signal, &render_tx, &id_gen, &host,
+                                    || network_reaches(&host),
+                                ).await {
                                     continue 'outer;
                                 }
                             }
@@ -3734,6 +3745,76 @@ where
 
 #[cfg(test)]
 mod network_wait_tests {
+    use super::{await_network_return, BlockIdGen, RenderBlock, SystemLevel, DISABLE_NETWORK_WAIT_ENV, NETWORK_RESTORED_INFO};
+    use crate::hooks::HookAbortSignal;
+    use futures_util::FutureExt as _;
+    use std::{cell::Cell, env, future, process::Command};
+    use tokio::sync::mpsc;
+
+    fn with_network_wait_env(test: &str, disabled: bool, check: impl FnOnce()) {
+        const CHILD_ENV: &str = "ZO_NETWORK_WAIT_UNIT_TEST_CHILD";
+        if env::var_os(CHILD_ENV).is_some() {
+            check();
+            return;
+        }
+
+        // Re-exec so concurrent tests do not see a modified environment.
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut child = Command::new(env::current_exe().unwrap());
+        child.args(["--exact", &format!("{module}::{test}")]).env(CHILD_ENV, "1");
+        if disabled {
+            child.env(DISABLE_NETWORK_WAIT_ENV, "1");
+        } else {
+            child.env_remove(DISABLE_NETWORK_WAIT_ENV);
+        }
+        let output = {
+            let _guard = crate::test_env_lock();
+            child.output().unwrap()
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains(" 1 passed;"),
+            "{test}:\n{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn unset_keeps_wait_warning_and_reconnect() {
+        with_network_wait_env("unset_keeps_wait_warning_and_reconnect", false, || {
+            tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true)
+                .build().unwrap().block_on(async {
+                    let (tx, mut rx) = mpsc::channel(2);
+                    let probes = Cell::new(0);
+                    assert!(await_network_return(&HookAbortSignal::new(), &tx, &BlockIdGen::default(),
+                        "127.0.0.1", || {
+                            probes.set(probes.get() + 1);
+                            future::ready(true)
+                        }).await);
+                    assert_eq!(probes.get(), 1);
+                    assert!(matches!(rx.try_recv().unwrap(), RenderBlock::System { level: SystemLevel::Warn, text, .. }
+                        if text == "network unreachable (127.0.0.1); waiting for the connection — next check in 2s, waited 0s (attempt 1)"));
+                    assert!(matches!(rx.try_recv().unwrap(), RenderBlock::System { level: SystemLevel::Info, text, .. }
+                        if text == NETWORK_RESTORED_INFO));
+                });
+        });
+    }
+
+    #[test]
+    fn opt_out_returns_immediately_without_probing_or_emitting_wait_lines() {
+        with_network_wait_env("opt_out_returns_immediately_without_probing_or_emitting_wait_lines", true, || {
+            tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+                let (tx, mut rx) = mpsc::channel(2);
+                let probes = Cell::new(0);
+                let result = await_network_return(&HookAbortSignal::new(), &tx, &BlockIdGen::default(),
+                    "127.0.0.1", || {
+                        probes.set(probes.get() + 1);
+                        future::ready(true)
+                    }).now_or_never();
+                assert_eq!(result, Some(false));
+                assert_eq!(probes.get(), 0);
+                assert_eq!(rx.try_recv().unwrap_err(), mpsc::error::TryRecvError::Empty);
+            });
+        });
+    }
+
     /// The probe reads the link, not the provider: a port that refuses is a
     /// network that carried the packet, and a black hole is not.
     #[tokio::test]

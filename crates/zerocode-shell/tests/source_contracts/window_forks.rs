@@ -25,13 +25,29 @@ use crate::support::strip_rust_comments;
 
 /// Whole-env changes outside the door, with how many each file has and why
 /// its program cannot be a bare name under a changed `PATH`.
-const ENV_CHANGES_ALLOWED: &[(&str, &str, usize, &str)] = &[(
-    "zerocode-shell/src/accounts.rs",
-    ".envs(",
-    2,
-    "both blank OVERRIDING_AUTH_VARS, which name no PATH, on a command \
-     `quiet_command_on_path` built",
-)];
+const ENV_CHANGES_ALLOWED: &[(&str, &str, usize, &str)] = &[
+    (
+        "zerocode-shell/src/accounts.rs",
+        ".envs(",
+        2,
+        "both blank OVERRIDING_AUTH_VARS, which name no PATH, on a command \
+         `quiet_command_on_path` built",
+    ),
+    (
+        "zerocode-core/src/bots/zo_isolation.rs",
+        ".env_clear(",
+        1,
+        "the isolated bot launch: its program is an absolute path — the builder \
+         refuses any other — so std resolves no name under the cleared `PATH`",
+    ),
+    (
+        "zerocode-core/src/bots/zo_isolation.rs",
+        ".envs(",
+        1,
+        "the isolated bot launch installs its prepared environment on the same \
+         command, whose program is an absolute path",
+    ),
+];
 
 /// Lock sites that hold their file lock through
 /// `zerocode_core::held_file_lock::HeldFileLock`, which ends the lock on drop:

@@ -477,6 +477,11 @@ fn deleting_and_registering_a_flow_answer_only_the_persons_hand() {
     answer_only_the_persons_hand(&["flow_delete", "flow_register", "flow_set"]);
 }
 
+#[test]
+fn bots_save_docs_rejects_every_non_person_hand() {
+    answer_only_the_persons_hand(&["bots_save_docs"]);
+}
+
 /// A job that runs with nobody watching is the person's to stand up, to switch
 /// on or off and to run now (2026-11-11). The automation page is no settings
 /// pane and its form holds no secret, so an agent pressing in the window could

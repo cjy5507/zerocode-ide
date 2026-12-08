@@ -3345,14 +3345,15 @@ fn the_review_door_asks_a_ladder_before_it_opens() {
     // The door is dressed beside the primary action, which an upstream-only
     // repaint also reaches, and every panel repaint still reaches it.
     assert!(
-        block_after(window, "function paintScmPrimary() {").contains(
-            "  // PR 문의 낯은 자격 사다리가 정한다 — 문을 누르기 전에."
-        ) && block_after(window, "function paintScmPrimary() {")
-            .contains("const face = scmPrDoorFace();"),
+        block_after(window, "function paintScmPrimary() {")
+            .contains("  // PR 문의 낯은 자격 사다리가 정한다 — 문을 누르기 전에.")
+            && block_after(window, "function paintScmPrimary() {")
+                .contains("const face = scmPrDoorFace();"),
         "the panel stopped dressing its review door from the ladder"
     );
     assert!(
-        block_after(window, "function paintScm() {").contains("paintCommitHands(staged, conflicted);")
+        block_after(window, "function paintScm() {")
+            .contains("paintCommitHands(staged, conflicted);")
             && block_after(window, "function paintCommitHands(staged, conflicted) {")
                 .contains("function paintCommitHands(staged, conflicted) {\n  paintScmPrimary();"),
         "a panel repaint no longer reaches the review door's face"
@@ -3663,13 +3664,29 @@ fn the_conversation_size_is_a_normalized_setting_on_one_root_pin() {
     assert_eq!(defaults.chat_font_size, "screen");
     let restored: SettingsDocument =
         serde_json::from_value(serde_json::json!({})).expect("old settings document");
-    assert_eq!(restored.chat_font_size, "screen", "an older document reads the default");
+    assert_eq!(
+        restored.chat_font_size, "screen",
+        "an older document reads the default"
+    );
     let (low, high) = TERM_FONT_SIZE_BOUNDS;
     assert_eq!(normalized_chat_font_size(" terminal "), "terminal");
     assert_eq!(normalized_chat_font_size(&low.to_string()), low.to_string());
-    assert_eq!(normalized_chat_font_size(&high.to_string()), high.to_string());
-    for refused in [(high + 1).to_string(), (low - 1).to_string(), "15.5".into(), "big".into(), String::new()] {
-        assert_eq!(normalized_chat_font_size(&refused), "screen", "{refused:?} is not a size the window draws");
+    assert_eq!(
+        normalized_chat_font_size(&high.to_string()),
+        high.to_string()
+    );
+    for refused in [
+        (high + 1).to_string(),
+        (low - 1).to_string(),
+        "15.5".into(),
+        "big".into(),
+        String::new(),
+    ] {
+        assert_eq!(
+            normalized_chat_font_size(&refused),
+            "screen",
+            "{refused:?} is not a size the window draws"
+        );
     }
 
     let window = window_source();
@@ -3704,7 +3721,10 @@ fn wide_tables_and_code_are_one_setting_on_one_root_mark() {
     assert!(!SettingsDocument::default().chat_wide_blocks);
     let restored: SettingsDocument =
         serde_json::from_value(serde_json::json!({})).expect("old settings document");
-    assert!(!restored.chat_wide_blocks, "an older document keeps every block on the column");
+    assert!(
+        !restored.chat_wide_blocks,
+        "an older document keeps every block on the column"
+    );
 
     let window = window_source();
     assert_canonical_setting_round_trip(
@@ -3739,7 +3759,10 @@ fn the_conversation_list_is_one_setting_on_by_default_on_one_root_mark() {
     assert!(SettingsDocument::default().chat_list_sidebar);
     let restored: SettingsDocument =
         serde_json::from_value(serde_json::json!({})).expect("old settings document");
-    assert!(restored.chat_list_sidebar, "an older document opens with the conversation list");
+    assert!(
+        restored.chat_list_sidebar,
+        "an older document opens with the conversation list"
+    );
 
     let window = window_source();
     assert_canonical_setting_round_trip(
@@ -3771,15 +3794,24 @@ fn the_conversation_list_is_one_setting_on_by_default_on_one_root_mark() {
 /// typed word on the one canonical settings wire.
 #[test]
 fn a_new_conversation_runs_in_a_pane_unless_the_person_chose_the_wire() {
-    assert_eq!(SettingsDocument::default().new_chat_engine, NewChatEngine::Terminal);
+    assert_eq!(
+        SettingsDocument::default().new_chat_engine,
+        NewChatEngine::Terminal
+    );
     let restored: SettingsDocument =
         serde_json::from_value(serde_json::json!({})).expect("old settings document");
-    assert_eq!(restored.new_chat_engine, NewChatEngine::Terminal, "an older document opens new conversations in panes");
+    assert_eq!(
+        restored.new_chat_engine,
+        NewChatEngine::Terminal,
+        "an older document opens new conversations in panes"
+    );
     let chose: SettingsDocument =
-        serde_json::from_value(serde_json::json!({ "new_chat_engine": "wire" })).expect("a document that chose the wire");
+        serde_json::from_value(serde_json::json!({ "new_chat_engine": "wire" }))
+            .expect("a document that chose the wire");
     assert_eq!(chose.new_chat_engine, NewChatEngine::Wire);
     assert!(
-        serde_json::from_value::<SettingsDocument>(serde_json::json!({ "new_chat_engine": "gui" })).is_err(),
+        serde_json::from_value::<SettingsDocument>(serde_json::json!({ "new_chat_engine": "gui" }))
+            .is_err(),
         "a word the core does not name is refused, not defaulted"
     );
     assert_canonical_setting_round_trip(
@@ -3792,7 +3824,10 @@ fn a_new_conversation_runs_in_a_pane_unless_the_person_chose_the_wire() {
         "new_chat_engine",
         "paintNewChatEngine();",
     );
-    assert!(shipped_backend().contains("set_new_chat_engine,"), "the engine's patch is not registered");
+    assert!(
+        shipped_backend().contains("set_new_chat_engine,"),
+        "the engine's patch is not registered"
+    );
 }
 
 /// The 「새 대화」 start screen's model and effort reach the CLI in the measured
@@ -3811,8 +3846,15 @@ fn the_start_screen_dials_are_the_launch_tables_words() {
         tuning_words("codex", Some("gpt-6"), Some("high")).expect("codex takes both"),
         ["--model", "gpt-6", "-c", "model_reasoning_effort=high"]
     );
-    assert!(tuning_words("claude", None, None).expect("nothing picked").is_empty());
-    assert!(tuning_words("claude", Some(""), None).is_err(), "an empty model is no request");
+    assert!(
+        tuning_words("claude", None, None)
+            .expect("nothing picked")
+            .is_empty()
+    );
+    assert!(
+        tuning_words("claude", Some(""), None).is_err(),
+        "an empty model is no request"
+    );
     let backend = shipped_backend();
     let launch = block_after(backend, "fn launch_agent_tab(");
     assert!(
@@ -3823,7 +3865,8 @@ fn the_start_screen_dials_are_the_launch_tables_words() {
     );
     let wire = block_after(backend, "fn wire_tuning(");
     assert!(
-        wire.contains("road.protocol == \"claude-stream\"") && wire.contains("tuning_words(agent, model, effort)"),
+        wire.contains("road.protocol == \"claude-stream\"")
+            && wire.contains("tuning_words(agent, model, effort)"),
         "a fresh wire no longer takes its dials on Claude's road alone:\n{wire}"
     );
 }
@@ -4786,7 +4829,10 @@ fn a_running_terminal_is_measured_and_its_answer_survives_restart() {
             && pane.contains("askAboutRunning(tab, [going], started)"),
         "the pane close no longer measures the pane selected at click time:\n{pane}"
     );
-    let asking = block_after(window, "async function askAboutRunning(tab, terms, started) {");
+    let asking = block_after(
+        window,
+        "async function askAboutRunning(tab, terms, started) {",
+    );
     assert!(
         asking.contains("terminal.stopProcessTitle")
             && asking.contains("terminal.stopAgentTitle")
@@ -5738,7 +5784,10 @@ mod cef_failed_navigation_tests {
         ("ERR_EMPTY_RESPONSE", Errorcode::EMPTY_RESPONSE),
         ("ERR_CONNECTION_RESET", Errorcode::CONNECTION_RESET),
         ("ERR_CONNECTION_CLOSED", Errorcode::CONNECTION_CLOSED),
-        ("ERR_HTTP_RESPONSE_CODE_FAILURE", Errorcode::HTTP_RESPONSE_CODE_FAILURE),
+        (
+            "ERR_HTTP_RESPONSE_CODE_FAILURE",
+            Errorcode::HTTP_RESPONSE_CODE_FAILURE,
+        ),
     ];
 
     fn code(name: &str) -> Errorcode {
@@ -5847,8 +5896,16 @@ mod cef_failed_navigation_tests {
         for case in cases {
             let name = case["case"].as_str().unwrap();
             let replayed = replay(cases, name).2;
-            assert_eq!(replayed.told, words(&case["before"]), "{name}: the tab's words");
-            assert_eq!(replayed.state.word(), case["tabs"], "{name}: what tabs says");
+            assert_eq!(
+                replayed.told,
+                words(&case["before"]),
+                "{name}: the tab's words"
+            );
+            assert_eq!(
+                replayed.state.word(),
+                case["tabs"],
+                "{name}: what tabs says"
+            );
             assert_eq!(
                 replayed.failure,
                 case["failure"].as_str(),
@@ -5901,7 +5958,10 @@ mod cef_failed_navigation_tests {
         let mut nav = NavRecord::born(false, now);
         let refused = LoadCall::Failed(Errorcode::CONNECTION_REFUSED);
         assert_eq!(heard(&mut nav, refused, now).0, "dead");
-        assert_eq!(heard(&mut nav, LoadCall::End { blank: false }, now).0, "finished");
+        assert_eq!(
+            heard(&mut nav, LoadCall::End { blank: false }, now).0,
+            "finished"
+        );
         assert_eq!(nav.observed(now), NavState::Dead);
         let facts = PageFacts {
             url: PAGE.into(),
@@ -5912,13 +5972,24 @@ mod cef_failed_navigation_tests {
         };
         let read = diagnosis(&facts);
         assert_eq!(read.verdict, Verdict::Dead);
-        assert!(read.said.starts_with("서버에 닿지 못했습니다"), "{}", read.said);
-        assert!(read.said.contains("ERR_CONNECTION_REFUSED"), "{}", read.said);
+        assert!(
+            read.said.starts_with("서버에 닿지 못했습니다"),
+            "{}",
+            read.said
+        );
+        assert!(
+            read.said.contains("ERR_CONNECTION_REFUSED"),
+            "{}",
+            read.said
+        );
         assert!(!read.said.contains("초 규칙"), "{}", read.said);
         // A new document ends it: the next Start reads loading, its End finished.
         assert_eq!(heard(&mut nav, LoadCall::Start, now).0, "started");
         assert_eq!(nav.engine_failure(), None);
-        assert_eq!(heard(&mut nav, LoadCall::End { blank: false }, now).0, "finished");
+        assert_eq!(
+            heard(&mut nav, LoadCall::End { blank: false }, now).0,
+            "finished"
+        );
         assert_eq!(nav.observed(now), NavState::Finished);
     }
 
@@ -5943,7 +6014,11 @@ mod cef_failed_navigation_tests {
             heard(&mut nav, refused, now);
             heard(&mut nav, end, now);
             assert_eq!(nav.observed(now), NavState::Dead, "{later:?}");
-            assert_eq!(nav.engine_failure(), Some("ERR_CONNECTION_REFUSED"), "{later:?}");
+            assert_eq!(
+                nav.engine_failure(),
+                Some("ERR_CONNECTION_REFUSED"),
+                "{later:?}"
+            );
         }
     }
 }
@@ -6250,8 +6325,9 @@ mod browser_dispatch_outcome_tests {
     /// token — `read` included, whose second word is a selector.
     #[test]
     fn a_paused_tabs_refusal_says_who_lifts_it_in_both_shapes() {
-        let words =
-            |list: &[&str]| -> Vec<String> { list.iter().map(|word| (*word).to_string()).collect() };
+        let words = |list: &[&str]| -> Vec<String> {
+            list.iter().map(|word| (*word).to_string()).collect()
+        };
         let workspaces = owned_tabs();
         let at = workspaces.snapshot("browser-1").unwrap().unwrap().revision;
         workspaces
@@ -6266,7 +6342,9 @@ mod browser_dispatch_outcome_tests {
         // A tab whose session regrant the person turned on, paused again by a
         // click of unknown outcome: a look lifts that pause.
         let lifting = Workspaces::default();
-        lifting.register("browser-1", Some("term-1"), false).unwrap();
+        lifting
+            .register("browser-1", Some("term-1"), false)
+            .unwrap();
         let timed_out = |workspaces: &Workspaces| {
             let at = workspaces.snapshot("browser-1").unwrap().unwrap().revision;
             workspaces
@@ -6295,7 +6373,8 @@ mod browser_dispatch_outcome_tests {
             .expect("a paused tab refuses the agent's input");
         for (error, resume) in [(&person, "person"), (&observe, "observe")] {
             let json = door_refused(&words(&["marks", "browser-1", "--json"]), error);
-            let value: Option<serde_json::Value> = serde_json::from_str(json.stderr.trim_end()).ok();
+            let value: Option<serde_json::Value> =
+                serde_json::from_str(json.stderr.trim_end()).ok();
             assert!(
                 value.as_ref().is_some_and(|value| value["ok"] == false
                     && value["error"]["code"] == "workspace_paused"
@@ -6313,8 +6392,9 @@ mod browser_dispatch_outcome_tests {
             ] {
                 let said = door_refused(&plain, error);
                 assert!(
-                    said.stderr
-                        .starts_with(&format!("zerocode-browser: workspace_paused[resume={resume}]: ")),
+                    said.stderr.starts_with(&format!(
+                        "zerocode-browser: workspace_paused[resume={resume}]: "
+                    )),
                     "{plain:?} hears the line's token: {}",
                     said.stderr
                 );
@@ -6349,7 +6429,12 @@ mod browser_dispatch_outcome_tests {
             loop {
                 looks += 1;
                 let looked = workspaces
-                    .begin_at("browser-1", Some("term-1"), "read", Some(revision(workspaces)))
+                    .begin_at(
+                        "browser-1",
+                        Some("term-1"),
+                        "read",
+                        Some(revision(workspaces)),
+                    )
                     .and_then(|operation| operation.expect("a work browser").finish_observation());
                 if looked.is_ok() || presses > 0 {
                     return (presses, looks);
@@ -6374,10 +6459,9 @@ mod browser_dispatch_outcome_tests {
         go_on(&workspaces);
         let covered = (0..COVERED)
             .map(|_| {
-                let refusal = cmd::browser::input_value(
-                    json!({ "ok": false, "code": "element_obscured" }),
-                )
-                .unwrap_err();
+                let refusal =
+                    cmd::browser::input_value(json!({ "ok": false, "code": "element_obscured" }))
+                        .unwrap_err();
                 settled(&workspaces, "click", "browser-1", |dispatched| {
                     executor_refused(dispatched, refusal)
                 });
@@ -6451,7 +6535,11 @@ mod browser_observation_stamp_tests {
         stamp_browser_change(&mut found, 7);
         let value: serde_json::Value = serde_json::from_str(&found.stdout).unwrap();
         assert_eq!(
-            (&value["count"], &value["index"], &value["workspaceRevision"]),
+            (
+                &value["count"],
+                &value["index"],
+                &value["workspaceRevision"]
+            ),
             (&json!(2), &json!(1), &json!(7))
         );
         let mut bare = browser_said("스크롤 x=0 y=640");
@@ -6464,11 +6552,14 @@ mod browser_observation_stamp_tests {
     #[test]
     fn a_failed_looks_answer_says_what_to_do_next() {
         let next = "workspace_look_unanswered: 페이지가 답하지 않았습니다 — 1초 뒤 zerocode-browser marks browser-1로 다시 보세요";
-        let mut plain = browser_refused("zerocode-browser: 브라우저 판이 시간 안에 답하지 않았습니다\n");
+        let mut plain =
+            browser_refused("zerocode-browser: 브라우저 판이 시간 안에 답하지 않았습니다\n");
         say_next(&mut plain, next);
         assert_eq!(
             plain.stderr,
-            format!("zerocode-browser: 브라우저 판이 시간 안에 답하지 않았습니다\nzerocode-browser: {next}\n")
+            format!(
+                "zerocode-browser: 브라우저 판이 시간 안에 답하지 않았습니다\nzerocode-browser: {next}\n"
+            )
         );
         let mut shot = browser_screenshot_refused(true, "스냅샷 응답 시간이 초과됐습니다");
         say_next(&mut shot, next);
@@ -6484,10 +6575,13 @@ mod browser_observation_stamp_tests {
     /// line.
     #[test]
     fn a_held_tabs_refusal_names_the_person_in_both_shapes() {
-        let words =
-            |list: &[&str]| -> Vec<String> { list.iter().map(|word| (*word).to_string()).collect() };
+        let words = |list: &[&str]| -> Vec<String> {
+            list.iter().map(|word| (*word).to_string()).collect()
+        };
         let workspaces = crate::browser_workspace::Workspaces::default();
-        workspaces.register("browser-1", Some("term-1"), false).unwrap();
+        workspaces
+            .register("browser-1", Some("term-1"), false)
+            .unwrap();
         let at = workspaces.snapshot("browser-1").unwrap().unwrap().revision;
         let mut taken = workspaces
             .transition("browser-1", crate::browser_workspace::Mode::Human, at)
@@ -6512,9 +6606,9 @@ mod browser_observation_stamp_tests {
         );
         let plain = door_refused(&words(&["click", "browser-1", "#login"]), &error);
         assert!(
-            plain
-                .stderr
-                .starts_with("zerocode-browser: workspace_person_controlled: 작업 브라우저 browser-1: "),
+            plain.stderr.starts_with(
+                "zerocode-browser: workspace_person_controlled: 작업 브라우저 browser-1: "
+            ),
             "{}",
             plain.stderr
         );
@@ -7985,7 +8079,15 @@ fn a_gauge_the_person_switched_off_stays_off_with_its_login_on_file() {
     );
 
     let older = status_bar_document_before_the_record(
-        &["claude", "codex", "antigravity", "grok", "opencode-go", "resource-usage", "ports"],
+        &[
+            "claude",
+            "codex",
+            "antigravity",
+            "grok",
+            "opencode-go",
+            "resource-usage",
+            "ports",
+        ],
         STATUS_BAR_ITEMS,
     )
     .loaded(&signed_in);
@@ -8018,8 +8120,12 @@ fn a_gauge_the_person_switched_off_stays_off_with_its_login_on_file() {
     // absence it was.
     for (had, switched_off) in [(settled, true), (back, false)] {
         let mut withdrawn = had;
-        withdrawn.status_bar_items.retain(|held| held != "antigravity");
-        withdrawn.status_bar_items_seen.retain(|held| held != "antigravity");
+        withdrawn
+            .status_bar_items
+            .retain(|held| held != "antigravity");
+        withdrawn
+            .status_bar_items_seen
+            .retain(|held| held != "antigravity");
         let restored = withdrawn.loaded(&signed_in);
         assert_eq!(
             on_the_bar(&restored, "antigravity"),
@@ -8041,8 +8147,9 @@ fn without_the_login_no_gauge_is_switched_on_for_the_person() {
         asked.set(asked.get() + 1);
         false
     };
-    let waiting = status_bar_document_before_the_record(STATUS_BAR_WITHOUT_ANTIGRAVITY, STATUS_BAR_ITEMS)
-        .loaded(&signed_out);
+    let waiting =
+        status_bar_document_before_the_record(STATUS_BAR_WITHOUT_ANTIGRAVITY, STATUS_BAR_ITEMS)
+            .loaded(&signed_out);
     assert!(
         !on_the_bar(&waiting, "antigravity"),
         "the gauge came on with no login on file: {:?}",
@@ -8060,7 +8167,11 @@ fn without_the_login_no_gauge_is_switched_on_for_the_person() {
     );
     let again = waiting.loaded(&signed_out);
     assert!(!on_the_bar(&again, "antigravity"));
-    assert_eq!(asked.get(), 1, "a settled document asked for the login again");
+    assert_eq!(
+        asked.get(),
+        1,
+        "a settled document asked for the login again"
+    );
 
     let fresh = SettingsDocument::default().loaded(&signed_out);
     assert_eq!(
@@ -8096,7 +8207,11 @@ fn an_older_status_bar_file_settles_once_and_stays_settled() {
         .expect("a document is an object")
         .remove("status_bar_items_off");
     repository
-        .mutate_json(SETTINGS_DOCUMENT_FILE, || older, |_: &mut serde_json::Value| {})
+        .mutate_json(
+            SETTINGS_DOCUMENT_FILE,
+            || older,
+            |_: &mut serde_json::Value| {},
+        )
         .expect("write the older document");
 
     let asked = std::cell::Cell::new(0);
@@ -8111,7 +8226,10 @@ fn an_older_status_bar_file_settles_once_and_stays_settled() {
         "the first load did not bring the withdrawn gauge back"
     );
     let asked_by_the_first = asked.get();
-    assert!(asked_by_the_first > 0, "the first load never asked for the login");
+    assert!(
+        asked_by_the_first > 0,
+        "the first load never asked for the login"
+    );
     let second = load_settings_asking(&repository, &signed_in).expect("the second load");
     assert_eq!(
         second.revision, first.revision,
@@ -10096,9 +10214,16 @@ fn an_agent_that_left_its_shell_behind_stops_being_drawn_as_running() {
     );
     let parked_writers = shipped
         .match_indices(concat!("pending_", "done()"))
-        .filter(|(at, call)| shipped[*at + call.len()..].trim_start().starts_with(".insert("))
+        .filter(|(at, call)| {
+            shipped[*at + call.len()..]
+                .trim_start()
+                .starts_with(".insert(")
+        })
         .count();
-    assert_eq!(parked_writers, 1, "the parked all-clear must have one writer");
+    assert_eq!(
+        parked_writers, 1,
+        "the parked all-clear must have one writer"
+    );
     // 인터럽트는 게이트보다 **먼저** 선언된다. 뒤에서 선언하면 그 게이트가
     // 방금 선언된 깃발을 아직 false 로 읽는다 — 원본의 순서도 선언
     // (`:2962`) 다음 해결(`:3126`)이다.
@@ -10421,7 +10546,11 @@ fn a_batch_the_floor_held_back_is_owed_a_deadline_once() {
 
     ring.note(edit_activity("src/a.rs", Phase::Started));
     assert!(ring.due(start).is_some(), "the first leaves at once");
-    assert_eq!(ring.owed(start), None, "nothing is held, so nothing is owed");
+    assert_eq!(
+        ring.owed(start),
+        None,
+        "nothing is held, so nothing is owed"
+    );
 
     // The end comes inside the floor: held, and owed the time the floor has left.
     ring.note(edit_activity("src/a.rs", Phase::Finished));
@@ -10433,7 +10562,11 @@ fn a_batch_the_floor_held_back_is_owed_a_deadline_once() {
         "one promise for a held batch, not one for each time somebody asks"
     );
     ring.note(edit_activity("src/b.rs", Phase::Started));
-    assert_eq!(ring.owed(after(30)), None, "another event joins the batch the promise covers");
+    assert_eq!(
+        ring.owed(after(30)),
+        None,
+        "another event joins the batch the promise covers"
+    );
 
     // The promise keeps: when the floor opens the batch leaves, all of it.
     let batch = ring.due(after(100)).expect("the floor opened");
@@ -10467,15 +10600,29 @@ fn a_promise_that_wakes_early_is_made_again_and_one_that_wakes_on_time_takes_the
     assert_eq!(owed, Some(Duration::from_millis(90)));
 
     let (batch, owed) = ring.flush(after(95));
-    assert!(batch.is_none(), "the clock woke the task before the floor opened");
-    assert_eq!(owed, Some(Duration::from_millis(5)), "promised again for what is left");
+    assert!(
+        batch.is_none(),
+        "the clock woke the task before the floor opened"
+    );
+    assert_eq!(
+        owed,
+        Some(Duration::from_millis(5)),
+        "promised again for what is left"
+    );
 
     let (batch, owed) = ring.flush(after(100));
-    assert_eq!(batch.map(|held| held.len()), Some(1), "the floor opened: the end leaves");
+    assert_eq!(
+        batch.map(|held| held.len()),
+        Some(1),
+        "the floor opened: the end leaves"
+    );
     assert_eq!(owed, None, "nothing is held, so nothing is owed");
 
     let (batch, owed) = ring.flush(after(200));
-    assert!(batch.is_none() && owed.is_none(), "a promise that finds nothing held makes none");
+    assert!(
+        batch.is_none() && owed.is_none(),
+        "a promise that finds nothing held makes none"
+    );
 }
 
 /// A measurement, not a gate (t-31715): what the ring's deadline costs a busy
@@ -10527,8 +10674,14 @@ fn the_rings_deadline_costs_nanoseconds_an_event_and_one_promise_a_floor() {
             "promises": promises,
         })
     );
-    assert_eq!(batches_before, batches_after, "the deadline moved the floor");
-    assert!(promises <= batches_after + 1, "more promises than held batches");
+    assert_eq!(
+        batches_before, batches_after,
+        "the deadline moved the floor"
+    );
+    assert!(
+        promises <= batches_after + 1,
+        "more promises than held batches"
+    );
 }
 
 /// What the file tree asks when an agent's write ends (t-31715), answered
@@ -10547,7 +10700,8 @@ fn a_scoped_scm_answer_covers_only_the_files_asked_about() {
     test_git(repo, &["add", "."]);
     test_git(repo, &["commit", "-q", "-m", "base"]);
     std::fs::write(repo.join("kept.txt"), "one\nTWO\nthree\nfour\n").expect("a change");
-    std::fs::write(repo.join("other.txt"), "alpha\nbeta\ngamma\n").expect("a change nobody asked about");
+    std::fs::write(repo.join("other.txt"), "alpha\nbeta\ngamma\n")
+        .expect("a change nobody asked about");
     std::fs::write(repo.join("fresh.txt"), "new\n").expect("a new file");
     let orchestrator = Orchestrator::open(repo).expect("open repository");
 
@@ -11208,7 +11362,8 @@ fn the_pr_grouping_stands_orcas_lanes_and_the_headers_pin() {
          review no longer counts as a new shape:\n{refreshing}"
     );
     assert!(
-        block_after(window, "function worktreeListShape(held, resting) {").contains("${reviewGeneration}"),
+        block_after(window, "function worktreeListShape(held, resting) {")
+            .contains("${reviewGeneration}"),
         "the shape guard is blind to review movement — a merged PR keeps \
          its old lane until something else rebuilds"
     );
@@ -11516,11 +11671,15 @@ fn the_sidebar_remembers_how_it_was_asked_to_look() {
     // two words are taken, any other is refused, and a document written before
     // the word existed opens on the team.
     assert_eq!(SidebarLayout::parsed("team"), Ok(SidebarLayout::Team));
-    assert_eq!(SidebarLayout::parsed("branches"), Ok(SidebarLayout::Branches));
+    assert_eq!(
+        SidebarLayout::parsed("branches"),
+        Ok(SidebarLayout::Branches)
+    );
     assert!(SidebarLayout::parsed("coordinators").is_err());
-    let before: SidebarView =
-        serde_json::from_str(r#"{"group_by":"repo","sort_by":"default","project_order":"default"}"#)
-            .expect("a view written before the layout word reads");
+    let before: SidebarView = serde_json::from_str(
+        r#"{"group_by":"repo","sort_by":"default","project_order":"default"}"#,
+    )
+    .expect("a view written before the layout word reads");
     assert_eq!(before.layout, SidebarLayout::Team);
 }
 
@@ -14560,7 +14719,10 @@ fn a_helper_stop_for_an_agent_with_no_road_is_refused_before_any_channel_is_touc
             called += 1;
             Ok(serde_json::json!({}))
         });
-        assert!(answer.is_err(), "{agent}: a stop with no road was not refused");
+        assert!(
+            answer.is_err(),
+            "{agent}: a stop with no road was not refused"
+        );
         assert_eq!(called, 0, "{agent}: the channel was called");
     }
 }
@@ -14572,7 +14734,12 @@ fn a_helper_stop_for_an_agent_with_no_road_is_refused_before_any_channel_is_touc
 fn a_helper_stop_carries_the_rows_method_the_session_and_the_helper_and_hands_back_the_answer() {
     let roads: Vec<(&str, &str)> = zerocode_core::AGENT_SPECS
         .iter()
-        .filter_map(|spec| Some((spec.id, zerocode_core::agent::agent_voice(spec.id).helper_stop?)))
+        .filter_map(|spec| {
+            Some((
+                spec.id,
+                zerocode_core::agent::agent_voice(spec.id).helper_stop?,
+            ))
+        })
         .collect();
     assert!(!roads.is_empty(), "no catalog row names a road");
     let reply = serde_json::json!({
@@ -14590,10 +14757,17 @@ fn a_helper_stop_carries_the_rows_method_the_session_and_the_helper_and_hands_ba
         });
         assert_eq!(
             sent,
-            vec![(road.to_string(), serde_json::json!({ "id": "s-9", "agent_id": "h-7" }))],
+            vec![(
+                road.to_string(),
+                serde_json::json!({ "id": "s-9", "agent_id": "h-7" })
+            )],
             "{agent}"
         );
-        assert_eq!(answer, Ok(reply.clone()), "{agent}: the answer was changed on the way");
+        assert_eq!(
+            answer,
+            Ok(reply.clone()),
+            "{agent}: the answer was changed on the way"
+        );
     }
 }
 
@@ -15643,7 +15817,10 @@ fn a_gap_across_a_daylight_saving_change_is_dated_by_each_nights_own_offset() {
             "{scene}"
         );
         let row = &stored_automation_runs(local.path())[0];
-        assert_eq!(row.at_epoch_ms, last_ms, "{scene}: the last night is an hour off");
+        assert_eq!(
+            row.at_epoch_ms, last_ms,
+            "{scene}: the last night is an hour off"
+        );
         assert_eq!(
             row.missed.and_then(|missed| missed.first_at_epoch_ms),
             Some(first_ms),
@@ -15945,7 +16122,13 @@ fn a_stand_in_pane_says_what_it_stands_in_for_and_how_to_go_on() {
         transcript_path: None,
     };
     let spelled = |agent: &str, id: &str, folder: Option<&str>| {
-        cmd::board::spelled_resume(agent, &session(id), folder.map(std::path::Path::new), None, &[])
+        cmd::board::spelled_resume(
+            agent,
+            &session(id),
+            folder.map(std::path::Path::new),
+            None,
+            &[],
+        )
     };
     // Unix only: the line is a POSIX one (`cd … && …`) and its folder must be
     // made of plain shell words, which a Windows path (`C:\…`) is not — it is
@@ -15972,16 +16155,30 @@ fn a_stand_in_pane_says_what_it_stands_in_for_and_how_to_go_on() {
         ..zerocode_core::LaunchOverride::default()
     };
     assert_eq!(
-        cmd::board::spelled_resume("zo", &session("session-1790551803628-0"), None, Some(&manual), &[])
-            .as_deref(),
-        Some("zo --permission-mode workspace-write --name 'my pane' --resume session-1790551803628-0")
+        cmd::board::spelled_resume(
+            "zo",
+            &session("session-1790551803628-0"),
+            None,
+            Some(&manual),
+            &[]
+        )
+        .as_deref(),
+        Some(
+            "zo --permission-mode workspace-write --name 'my pane' --resume session-1790551803628-0"
+        )
     );
     // The tool limits the pane's own resume gives back ride the line too
     // (t-112277), after the launch words and before the selector.
     let limits = ["--allowed-tools", "read_file,grep_search", "--no-spawn"].map(String::from);
     assert_eq!(
-        cmd::board::spelled_resume("zo", &session("session-1790551803628-0"), None, None, &limits)
-            .as_deref(),
+        cmd::board::spelled_resume(
+            "zo",
+            &session("session-1790551803628-0"),
+            None,
+            None,
+            &limits
+        )
+        .as_deref(),
         Some(
             "zo --permission-mode danger-full-access --allowed-tools read_file,grep_search \
              --no-spawn --resume session-1790551803628-0"
@@ -17214,13 +17411,22 @@ fn weekly_review_switched_on_is_a_window_job_due_in_the_vault_on_sunday_morning(
         "{job:?}"
     );
     assert_eq!(job.workspace_mode, zerocode_core::WorkspaceMode::Existing);
-    assert_eq!(job.prompt, zerocode_core::second_brain::weekly_review_prompt(vault.path()));
+    assert_eq!(
+        job.prompt,
+        zerocode_core::second_brain::weekly_review_prompt(vault.path())
+    );
     assert!(job.armed_at.is_some(), "switching on did not arm the job");
 
     let at = |epoch_minutes| LocalMinute { epoch_minutes };
-    assert!(job.is_due(at(WEEKLY_REVIEW_SUNDAY)), "not due at Sunday 06:00");
+    assert!(
+        job.is_due(at(WEEKLY_REVIEW_SUNDAY)),
+        "not due at Sunday 06:00"
+    );
     assert!(!job.is_due(at(WEEKLY_REVIEW_SUNDAY + 1)));
-    assert!(!job.is_due(at(WEEKLY_REVIEW_SUNDAY - 24 * 60)), "due on Saturday");
+    assert!(
+        !job.is_due(at(WEEKLY_REVIEW_SUNDAY - 24 * 60)),
+        "due on Saturday"
+    );
     // Switching on armed the job at the minute this test ran; the make-up is
     // asked of the job armed at fixed minutes instead — the week before, and
     // that Sunday at eight, after the review's hour.
@@ -17275,7 +17481,13 @@ fn weekly_review_switched_off_takes_its_job_and_history_and_leaves_the_rest() {
         config.path(),
         &[
             vault_job("ingest", &vault_path, INGEST_PROMPT, true, None),
-            vault_job(review, &vault_path, "주간 리뷰", true, Some(WEEKLY_REVIEW_SUNDAY)),
+            vault_job(
+                review,
+                &vault_path,
+                "주간 리뷰",
+                true,
+                Some(WEEKLY_REVIEW_SUNDAY),
+            ),
         ],
     )
     .expect("two jobs");
@@ -17306,7 +17518,11 @@ fn weekly_review_switched_off_takes_its_job_and_history_and_leaves_the_rest() {
         .into_iter()
         .map(|job| job.id)
         .collect();
-    assert_eq!(jobs, ["ingest"], "switching off left the review's job, or took another");
+    assert_eq!(
+        jobs,
+        ["ingest"],
+        "switching off left the review's job, or took another"
+    );
     let history: Vec<String> = stored_automation_runs(local.path())
         .into_iter()
         .map(|row| row.automation_id)
@@ -17403,14 +17619,20 @@ fn weekly_review_left_on_by_an_older_build_becomes_a_window_job_once_at_boot() {
     let adopt = |vault: &Path| {
         cmd::second_brain::adopt_weekly_review_in(config.path(), vault).expect("adopt")
     };
-    assert!(adopt(vault.path()), "a switch left on found no job and made none");
+    assert!(
+        adopt(vault.path()),
+        "a switch left on found no job and made none"
+    );
     let made = weekly_review_job_in(config.path(), vault.path()).expect("no job after adoption");
 
     let mut rows = stored_automations(config.path());
     rows[0].last_run_at = Some(WEEKLY_REVIEW_SUNDAY);
     rows[0].schedule.time = "07:30".to_string();
     write_automations(config.path(), &rows).expect("ran, and edited by hand");
-    assert!(!adopt(vault.path()), "a boot with the job standing wrote it again");
+    assert!(
+        !adopt(vault.path()),
+        "a boot with the job standing wrote it again"
+    );
     let kept = weekly_review_job_in(config.path(), vault.path()).expect("job");
     assert_eq!(
         (kept.armed_at, kept.last_run_at, kept.schedule.time.as_str()),
@@ -17418,7 +17640,10 @@ fn weekly_review_left_on_by_an_older_build_becomes_a_window_job_once_at_boot() {
     );
 
     let moved = tempfile::tempdir().expect("the vault saved since");
-    assert!(adopt(moved.path()), "a job left on the old vault was kept there");
+    assert!(
+        adopt(moved.path()),
+        "a job left on the old vault was kept there"
+    );
     let rows = stored_automations(config.path());
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(Path::new(&rows[0].workspace), moved.path());
@@ -17446,7 +17671,10 @@ fn weekly_review_deleted_on_the_automation_screen_stays_deleted_across_boots() {
             .expect("boot")
     };
 
-    assert!(boot(), "the first boot did not move the switch an older build left on");
+    assert!(
+        boot(),
+        "the first boot did not move the switch an older build left on"
+    );
     assert!(weekly_review_job_in(config.path(), vault.path()).is_some());
 
     delete_automation_and_run_history(
@@ -17464,7 +17692,10 @@ fn weekly_review_deleted_on_the_automation_screen_stays_deleted_across_boots() {
     let before = tempfile::tempdir().expect("the vault saved before");
     cmd::second_brain::set_weekly_review_in(config.path(), local.path(), before.path(), true)
         .expect("switched on for the vault saved before");
-    assert!(boot(), "a review left on the vault saved before stayed there");
+    assert!(
+        boot(),
+        "a review left on the vault saved before stayed there"
+    );
     assert!(weekly_review_job_in(config.path(), vault.path()).is_some());
     assert!(weekly_review_job_in(config.path(), before.path()).is_none());
 }
@@ -17780,14 +18011,26 @@ fn the_recall_block_names_the_artifacts_its_pages_cite() {
         modified_ms: 1,
     };
     let mut cited = BTreeMap::new();
-    cited.insert("p-aaaaaaaaaaaaaaaa".to_string(), vec![citing("wiki/gallery.md")]);
+    cited.insert(
+        "p-aaaaaaaaaaaaaaaa".to_string(),
+        vec![citing("wiki/gallery.md")],
+    );
     cited.insert(
         "p-bbbbbbbbbbbbbbbb".to_string(),
         vec![citing("wiki/board.md"), citing("wiki/gallery.md")],
     );
-    cited.insert("p-cccccccccccccccc".to_string(), vec![citing("wiki/gallery.md")]);
-    cited.insert("p-dddddddddddddddd".to_string(), vec![citing("wiki/elsewhere.md")]);
-    cited.insert("p-eeeeeeeeeeeeeeee".to_string(), vec![citing("wiki/gallery.md")]);
+    cited.insert(
+        "p-cccccccccccccccc".to_string(),
+        vec![citing("wiki/gallery.md")],
+    );
+    cited.insert(
+        "p-dddddddddddddddd".to_string(),
+        vec![citing("wiki/elsewhere.md")],
+    );
+    cited.insert(
+        "p-eeeeeeeeeeeeeeee".to_string(),
+        vec![citing("wiki/gallery.md")],
+    );
     let held = |id: &str| match id {
         "p-eeeeeeeeeeeeeeee" => None,
         "p-aaaaaaaaaaaaaaaa" => Some(("갤러리 전후".to_string(), 2)),
@@ -17811,13 +18054,15 @@ fn the_recall_block_names_the_artifacts_its_pages_cite() {
     );
     assert!(lines[3].contains("zerocode-artifact search"), "{text}");
     assert!(text.len() <= 480, "{} bytes", text.len());
-    assert!(!text.contains("p-dddddddddddddddd"), "another page's artifact: {text}");
+    assert!(
+        !text.contains("p-dddddddddddddddd"),
+        "another page's artifact: {text}"
+    );
 
     // What the session was shown is not shown again; the next ones take the seats.
     let shown: HashSet<String> = keys.into_iter().collect();
-    let (_, next) =
-        crate::cmd::second_brain::related_artifacts_block(&slugs, &cited, &shown, held)
-            .expect("the page cites one more the store holds");
+    let (_, next) = crate::cmd::second_brain::related_artifacts_block(&slugs, &cited, &shown, held)
+        .expect("the page cites one more the store holds");
     assert_eq!(next, ["artifact:p-cccccccccccccccc"]);
     // A page that cites nothing, and a store that holds none of what is cited.
     assert!(
@@ -18653,7 +18898,10 @@ fn the_conversation_timeline_view_is_one_remembered_bit() {
     let mut document = serde_json::to_value(SettingsDocument::default()).expect("settings as json");
     let fields = document.as_object_mut().expect("settings are an object");
     fields.remove("conversation_timeline_view");
-    fields.insert("conversation_focus_view".into(), serde_json::Value::Bool(true));
+    fields.insert(
+        "conversation_focus_view".into(),
+        serde_json::Value::Bool(true),
+    );
     repository
         .write_json(SETTINGS_DOCUMENT_FILE, &document)
         .expect("older settings");
@@ -19179,7 +19427,11 @@ fn non_default_settings_are_the_next_boot_snapshot() {
     let stored_workspace = serde_json::to_value(&workspaces).expect("workspace marker writes");
     assert_eq!(stored_workspace["open_tabs"][0]["agentWorkspace"], true);
     let stored_legacy = serde_json::to_value(&migrated).expect("legacy tabs write");
-    assert!(stored_legacy["open_tabs"][0].get("agentWorkspace").is_none());
+    assert!(
+        stored_legacy["open_tabs"][0]
+            .get("agentWorkspace")
+            .is_none()
+    );
     assert_eq!(
         migrated.open_tabs[1].reader, None,
         "the old spelling names no reader string"
@@ -21213,12 +21465,18 @@ fn a_held_end_lands_when_the_last_of_its_work_ends_whatever_the_order() {
     stop(81_401);
     assert!(waits(81_401, false));
     shells_left(81_401, 0);
-    assert!(!waits(81_401, false), "a stopped last shell left the end held");
+    assert!(
+        !waits(81_401, false),
+        "a stopped last shell left the end held"
+    );
 
     // The helper ends before the shell.
     stop(81_402);
     assert!(waits(81_402, true));
-    assert!(waits(81_402, false), "the end landed beside a shell still running");
+    assert!(
+        waits(81_402, false),
+        "the end landed beside a shell still running"
+    );
     shells_left(81_402, 0);
     assert!(!waits(81_402, false));
 
@@ -21227,7 +21485,10 @@ fn a_held_end_lands_when_the_last_of_its_work_ends_whatever_the_order() {
     shells_left(81_403, 1);
     assert!(waits(81_403, true));
     shells_left(81_403, 0);
-    assert!(waits(81_403, true), "the end landed beside a helper still running");
+    assert!(
+        waits(81_403, true),
+        "the end landed beside a helper still running"
+    );
     assert!(!waits(81_403, false));
 
     // The line job ends and no hook follows: the line's records say so.
@@ -21816,17 +22077,35 @@ fn a_folder_panel_settles_once_per_generation_by_whichever_road_ends_it() {
     let opened = Instant::now();
     assert_eq!(desk.ask(opened), FolderPanelAsk::Fresh { generation: 1 });
     let settled = desk
-        .settle(1, FolderPanelHow::Cancelled, opened + Duration::from_secs(9))
+        .settle(
+            1,
+            FolderPanelHow::Cancelled,
+            opened + Duration::from_secs(9),
+        )
         .expect("the standing panel settles");
-    assert_eq!(settled.1, FolderPanelSettled { generation: 1, how: FolderPanelHow::Cancelled });
+    assert_eq!(
+        settled.1,
+        FolderPanelSettled {
+            generation: 1,
+            how: FolderPanelHow::Cancelled
+        }
+    );
     assert_eq!(settled.0.stood_for, Duration::from_secs(9));
     // The same generation never settles twice.
-    assert_eq!(desk.settle(1, FolderPanelHow::Answered, opened + Duration::from_secs(10)), None);
+    assert_eq!(
+        desk.settle(
+            1,
+            FolderPanelHow::Answered,
+            opened + Duration::from_secs(10)
+        ),
+        None
+    );
     assert_eq!(FolderPanelSettled::EVENT, "project:folder-panel-settled");
 }
 
 #[test]
-fn a_panel_presumed_lost_is_settled_lost_when_the_next_ask_replaces_it_and_not_again_when_it_answers() {
+fn a_panel_presumed_lost_is_settled_lost_when_the_next_ask_replaces_it_and_not_again_when_it_answers()
+ {
     let mut desk = FolderPanelDesk::new();
     let opened = Instant::now();
     assert_eq!(desk.ask(opened), FolderPanelAsk::Fresh { generation: 1 });
@@ -21835,7 +22114,10 @@ fn a_panel_presumed_lost_is_settled_lost_when_the_next_ask_replaces_it_and_not_a
     assert_eq!(desk.ask(lost), FolderPanelAsk::Fresh { generation: 2 });
     assert_eq!(
         desk.take_replaced(),
-        Some(FolderPanelSettled { generation: 1, how: FolderPanelHow::Lost })
+        Some(FolderPanelSettled {
+            generation: 1,
+            how: FolderPanelHow::Lost
+        })
     );
     assert_eq!(desk.take_replaced(), None);
     assert_eq!(desk.settle(1, FolderPanelHow::Answered, lost), None);
@@ -21858,11 +22140,18 @@ fn standing_helper_for_raise_gates_stale_cancelled_settled_and_lost_helpers() {
     assert!(!desk.standing_helper_for_raise(1, 4242, opened + FOLDER_PANEL_RAISE_DELAY));
 
     let mut settled_desk = FolderPanelDesk::new();
-    assert_eq!(settled_desk.ask(opened), FolderPanelAsk::Fresh { generation: 1 });
+    assert_eq!(
+        settled_desk.ask(opened),
+        FolderPanelAsk::Fresh { generation: 1 }
+    );
     let (cancel2, _rx2) = tokio::sync::oneshot::channel();
     settled_desk.attach_helper(1, HelperHandle::new(5151, cancel2));
     assert!(settled_desk.standing_helper_for_raise(1, 5151, opened + Duration::from_secs(1)));
-    assert!(settled_desk.settle(1, FolderPanelHow::Answered, opened + Duration::from_secs(2)).is_some());
+    assert!(
+        settled_desk
+            .settle(1, FolderPanelHow::Answered, opened + Duration::from_secs(2))
+            .is_some()
+    );
     assert!(!settled_desk.standing_helper_for_raise(1, 5151, opened + Duration::from_secs(2)));
 }
 
@@ -22708,7 +22997,11 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         // door says where its changes stand, the panel is named and closes.
         (
             "function paintResultAll(card) {",
-            vec!["worker.resultBeside", "worker.showLess", "worker.resultReview"],
+            vec![
+                "worker.resultBeside",
+                "worker.showLess",
+                "worker.resultReview",
+            ],
         ),
         (
             "function chatBesideNode(page) {",
@@ -22739,10 +23032,7 @@ fn the_helper_page_speaks_from_its_catalogs_and_paints_from_its_tokens() {
         ),
         // The copy stands under every answer now (the extension's
         // `assistantActions`), not only the last one's tail.
-        (
-            "function helperActionsNode() {",
-            vec!["worker.copyAnswer"],
-        ),
+        ("function helperActionsNode() {", vec!["worker.copyAnswer"]),
         (
             "function helperPreviewNode(run, target) {",
             vec![
@@ -23320,7 +23610,10 @@ fn the_conversation_wears_the_extensions_own_measures() {
     let mut drifted = Vec::new();
     for (name, want) in &pairs {
         let have = resolved(name);
-        let wanted = match approved.iter().find(|(token_name, _, _)| token_name == name) {
+        let wanted = match approved
+            .iter()
+            .find(|(token_name, _, _)| token_name == name)
+        {
             Some((_, ours, panels)) => {
                 if measure(want) != measure(panels) {
                     drifted.push(format!(
@@ -23779,7 +24072,11 @@ pub(crate) mod computer_desktop_wait {
                     .to_string(),
             )
         });
-        assert_eq!(asked, [look], "the look goes down the lone command's road once");
+        assert_eq!(
+            asked,
+            [look],
+            "the look goes down the lone command's road once"
+        );
         assert_eq!(answer.exit_code, 0);
         let said = envelope(&answer);
         assert_eq!(
@@ -23800,7 +24097,11 @@ pub(crate) mod computer_desktop_wait {
             .map(str::to_owned)
             .to_vec();
         let answer = crate::agent_tools_runtime::look_group(&look, u64::MAX, |_| {
-            crate::agent_tools_runtime::computer_cli_error(true, "app_not_found", "app 'Gone' not found")
+            crate::agent_tools_runtime::computer_cli_error(
+                true,
+                "app_not_found",
+                "app 'Gone' not found",
+            )
         });
         assert_eq!(answer.exit_code, 1);
         let said = envelope(&answer);
@@ -23840,7 +24141,9 @@ pub(crate) mod computer_desktop_wait {
     /// The same for a group of acts: given no time, it starts no step.
     #[test]
     fn a_parallels_batch_with_no_time_left_starts_no_step_and_says_it_is_late() {
-        let _hand = ONE_HAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let command = zerocode_core::computer_use::parse_command(&words(&[
             "batch",
             "--commands",
@@ -23873,24 +24176,41 @@ pub(crate) mod computer_desktop_wait {
     #[cfg(unix)]
     #[test]
     fn an_omitted_background_flag_does_not_allow_a_shared_desktop_process() {
-        let _hand = ONE_HAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(crate::computer_use::guard::stopped_reason(), None);
         let answer = answer_computer_command(&words(&[
-            "run", "--program", "/bin/echo", "--args", "background-policy-probe", "--json",
+            "run",
+            "--program",
+            "/bin/echo",
+            "--args",
+            "background-policy-probe",
+            "--json",
         ]));
-        assert_ne!(answer.exit_code, 0, "an unscoped program was started by default");
+        assert_ne!(
+            answer.exit_code, 0,
+            "an unscoped program was started by default"
+        );
         assert_eq!(envelope(&answer)["error"]["code"], "requires_foreground");
     }
 
     #[cfg(unix)]
     #[test]
     fn explicit_shared_desktop_policy_preserves_the_existing_process_road() {
-        let _hand = ONE_HAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _policy = crate::computer_use::input_policy::enter(
             zerocode_core::computer_use_protocol::execution::InputPolicy::SharedDesktop,
         );
         let answer = answer_computer_command(&words(&[
-            "run", "--program", "/bin/echo", "--args", "background-policy-probe", "--json",
+            "run",
+            "--program",
+            "/bin/echo",
+            "--args",
+            "background-policy-probe",
+            "--json",
         ]));
         assert_eq!(answer.exit_code, 0, "{}", answer.stderr);
         assert_eq!(envelope(&answer)["ok"], true);
@@ -23903,11 +24223,45 @@ pub(crate) mod computer_desktop_wait {
     /// window's (t-78095).
     #[test]
     fn a_screen_point_verb_with_an_app_is_refused_as_the_wrong_verb() {
-        let _hand = ONE_HAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (line, in_the_app) in [
-            (&["mouse-click", "--app", "iPhone Mirroring", "--x", "180", "--y", "165", "--json"][..], "click"),
-            (&["type", "--app", "iPhone Mirroring", "--text", "blue", "--json"], "type-text"),
-            (&["key", "--app", "iPhone Mirroring", "--key", "Return", "--json"], "press-key"),
+            (
+                &[
+                    "mouse-click",
+                    "--app",
+                    "iPhone Mirroring",
+                    "--x",
+                    "180",
+                    "--y",
+                    "165",
+                    "--json",
+                ][..],
+                "click",
+            ),
+            (
+                &[
+                    "type",
+                    "--app",
+                    "iPhone Mirroring",
+                    "--text",
+                    "blue",
+                    "--json",
+                ],
+                "type-text",
+            ),
+            (
+                &[
+                    "key",
+                    "--app",
+                    "iPhone Mirroring",
+                    "--key",
+                    "Return",
+                    "--json",
+                ],
+                "press-key",
+            ),
         ] {
             let answer = answer_computer_command(&words(line));
             assert_ne!(answer.exit_code, 0, "{line:?}");
@@ -23938,7 +24292,9 @@ pub(crate) mod computer_desktop_wait {
     }
 
     fn assert_revoked_confirmation_is_not_sent(declared: bool) {
-        let _hand = ONE_HAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _policy = crate::computer_use::input_policy::enter(
             crate::computer_use::input_policy::InputPolicy::SharedDesktop,
         );
@@ -23993,7 +24349,9 @@ pub(crate) mod computer_desktop_wait {
     #[test]
     fn a_running_program_obeys_a_stop_while_it_is_in_flight() {
         use std::os::unix::fs::PermissionsExt as _;
-        let _hand = ONE_HAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let folder = tempfile::tempdir().unwrap();
         // How long the program runs when nothing stops it. The stop is answered long
         // before that, so the answer's time below tells an obeyed stop from a program
@@ -24008,7 +24366,12 @@ pub(crate) mod computer_desktop_wait {
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let args = words(&[
-            "run", "--program", program.to_str().unwrap(), "--cwd", folder.path().to_str().unwrap(), "--json",
+            "run",
+            "--program",
+            program.to_str().unwrap(),
+            "--cwd",
+            folder.path().to_str().unwrap(),
+            "--json",
         ]);
         let running = std::thread::spawn(move || {
             let _policy = crate::computer_use::input_policy::enter(
@@ -24031,8 +24394,14 @@ pub(crate) mod computer_desktop_wait {
         let stopped_at = std::time::Instant::now();
         let answer = running.join().unwrap();
         crate::computer_use::guard::lift();
-        assert!(was_running, "the child must have started before the stop: {answer:?}");
-        assert_eq!(answer.exit_code, 1, "the in-flight program ignored the stop");
+        assert!(
+            was_running,
+            "the child must have started before the stop: {answer:?}"
+        );
+        assert_eq!(
+            answer.exit_code, 1,
+            "the in-flight program ignored the stop"
+        );
         assert_eq!(envelope(&answer)["error"]["code"], "stopped");
         assert!(
             stopped_at.elapsed() < std::time::Duration::from_secs(PROGRAM_SECS / 2),
@@ -24444,7 +24813,8 @@ pub(crate) mod computer_desktop_wait {
             "--confirming",
             "payment",
             "--json",
-        ])).unwrap();
+        ]))
+        .unwrap();
         let mut calls = 0;
         let result = crate::agent_tools_runtime::call_with_the_persons_last_step(
             &unguarded,
@@ -24454,7 +24824,10 @@ pub(crate) mod computer_desktop_wait {
                 Ok(serde_json::json!({ "fixture": true }))
             },
         );
-        assert!(result.is_ok(), "a disabled confirmation reaches the provider");
+        assert!(
+            result.is_ok(),
+            "a disabled confirmation reaches the provider"
+        );
         assert_eq!(calls, 1);
         crate::computer_use::confirm::set_policy(crate::computer_use::confirm::Policy::default());
     }
@@ -24622,12 +24995,22 @@ pub(crate) mod computer_desktop_wait {
         use crate::computer_use::confirm::{self, Asking};
         use zerocode_core::computer_use_protocol::error_code;
         let background = zerocode_core::computer_use::parse_command(
-            &["click", "--app", "Fixture", "--ocr", "--text", "Continue", "--background"]
-                .map(str::to_owned),
-        ).unwrap();
+            &[
+                "click",
+                "--app",
+                "Fixture",
+                "--ocr",
+                "--text",
+                "Continue",
+                "--background",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
         let refusal = click_by_words(&background, Asking::HandBack, &mut |_, _| {
             panic!("background OCR must not escape into a desktop coordinate click")
-        }).unwrap_err();
+        })
+        .unwrap_err();
         assert_eq!(refusal.code, "requires_foreground");
         let _hand = ONE_HAND
             .lock()
@@ -24645,18 +25028,41 @@ pub(crate) mod computer_desktop_wait {
             { "text": "Pay 30 USD", "x": 880.0, "y": 900.0, "width": 100.0, "height": 20.0 },
         ] });
         let command = zerocode_core::computer_use::parse_command(&words(&[
-            "click", "--app", "iPhone Mirroring", "--ocr", "--text", "No", "--after-text", "farm", "--dy", "2",
+            "click",
+            "--app",
+            "iPhone Mirroring",
+            "--ocr",
+            "--text",
+            "No",
+            "--after-text",
+            "farm",
+            "--dy",
+            "2",
         ]))
         .expect("a click by words");
         let mut asked = Vec::new();
         let answer = click_by_words(&command, Asking::Person, &mut |method, params| {
             asked.push((method.to_string(), params));
-            Ok(if method == "readText" { screen.clone() } else { serde_json::json!({ "path": "synthetic" }) })
+            Ok(if method == "readText" {
+                screen.clone()
+            } else {
+                serde_json::json!({ "path": "synthetic" })
+            })
         })
         .expect("pressed");
         let methods: Vec<&str> = asked.iter().map(|(method, _)| method.as_str()).collect();
-        assert_eq!(methods, ["readText", "mouseClick"], "one reading, one press");
-        assert_eq!((&asked[0].1["app"], &asked[0].1["ocr"]), (&serde_json::json!("iPhone Mirroring"), &serde_json::json!(true)));
+        assert_eq!(
+            methods,
+            ["readText", "mouseClick"],
+            "one reading, one press"
+        );
+        assert_eq!(
+            (&asked[0].1["app"], &asked[0].1["ocr"]),
+            (
+                &serde_json::json!("iPhone Mirroring"),
+                &serde_json::json!(true)
+            )
+        );
         assert_eq!(
             (asked[1].1["x"].as_f64(), asked[1].1["y"].as_f64()),
             (Some(1070.0), Some(430.5)),
@@ -24664,7 +25070,12 @@ pub(crate) mod computer_desktop_wait {
         );
         assert_eq!(answer["pressed"]["words"], "No");
         let pay = zerocode_core::computer_use::parse_command(&words(&[
-            "click", "--app", "iPhone Mirroring", "--ocr", "--text", "Pay",
+            "click",
+            "--app",
+            "iPhone Mirroring",
+            "--ocr",
+            "--text",
+            "Pay",
         ]))
         .expect("a click by words");
         let mut presses = 0;
@@ -24674,8 +25085,14 @@ pub(crate) mod computer_desktop_wait {
             }
             Ok(screen.clone())
         });
-        assert_eq!(handed.expect_err("held for the person").code, error_code::CONFIRMATION_REQUIRED);
-        assert_eq!(presses, 0, "a payment the words name never reaches the helper unasked");
+        assert_eq!(
+            handed.expect_err("held for the person").code,
+            error_code::CONFIRMATION_REQUIRED
+        );
+        assert_eq!(
+            presses, 0,
+            "a payment the words name never reaches the helper unasked"
+        );
     }
 
     /// The answer a window with no tree gives to keys: posted, read back by
@@ -24717,7 +25134,9 @@ pub(crate) mod computer_desktop_wait {
             Asking::Person,
             &mut |method, params| {
                 asked.push((method.to_string(), params));
-                let asked_by_pixels = asked.last().is_some_and(|(_, params)| params["ocr"] == true);
+                let asked_by_pixels = asked
+                    .last()
+                    .is_some_and(|(_, params)| params["ocr"] == true);
                 match method {
                     "readText" if asked_by_pixels => screen
                         .clone()
@@ -24739,12 +25158,18 @@ pub(crate) mod computer_desktop_wait {
         let _hand = ONE_HAND
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (answer, asked) =
-            typed_on("Korea", keys_nobody_read_back(), Ok(read_as("Korea, Republic of")));
+        let (answer, asked) = typed_on(
+            "Korea",
+            keys_nobody_read_back(),
+            Ok(read_as("Korea, Republic of")),
+        );
         let methods: Vec<&str> = asked.iter().map(|(method, _)| method.as_str()).collect();
         assert_eq!(methods, ["typeText", "readText", "readText"]);
         assert_eq!(asked[1].1["app"], "iPhone Mirroring");
-        assert!(asked[1].1.get("ocr").is_none(), "the tree is asked first: {asked:?}");
+        assert!(
+            asked[1].1.get("ocr").is_none(),
+            "the tree is asked first: {asked:?}"
+        );
         assert_eq!(asked[2].1["app"], "iPhone Mirroring");
         assert_eq!(asked[2].1["ocr"], true);
         assert_eq!(answer["inputCheck"]["verdict"], "match");
@@ -24809,7 +25234,14 @@ pub(crate) mod computer_desktop_wait {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let raw = serde_json::json!([
-            ["click", "--app", "iPhone Mirroring", "--ocr", "--text", "Search"],
+            [
+                "click",
+                "--app",
+                "iPhone Mirroring",
+                "--ocr",
+                "--text",
+                "Search"
+            ],
             ["type", "--text", "Xyzzy-typed"],
             ["key", "--key", "return"],
         ]);
@@ -24825,7 +25257,8 @@ pub(crate) mod computer_desktop_wait {
                 |argv| {
                     ran.push(argv[0].clone());
                     let result = if argv[0] == "type-text" {
-                        let text = &argv[argv.iter().position(|word| word == "--text").unwrap() + 1];
+                        let text =
+                            &argv[argv.iter().position(|word| word == "--text").unwrap() + 1];
                         assert_eq!(argv[2], "iPhone Mirroring", "the app the step before named");
                         typed_on(text, keys_nobody_read_back(), screen.clone()).0
                     } else {
@@ -24872,7 +25305,9 @@ pub(crate) mod computer_desktop_wait {
         let asked = Asked::default();
         let heard = std::rc::Rc::clone(&asked);
         let helper = crate::computer_use::test_helper::stand(move |method, params| {
-            heard.borrow_mut().push((method.to_string(), params.clone()));
+            heard
+                .borrow_mut()
+                .push((method.to_string(), params.clone()));
             Ok(match method {
                 "typeText" => keys_nobody_read_back(),
                 "readText" if params["ocr"] == true => read_as(screen),
@@ -24910,7 +25345,11 @@ pub(crate) mod computer_desktop_wait {
         crate::computer_use::guard::lift();
         for (window, key, value) in [
             (&["--window-id", "7"][..], "windowId", serde_json::json!(7)),
-            (&["--window-index", "2"][..], "windowIndex", serde_json::json!(2)),
+            (
+                &["--window-index", "2"][..],
+                "windowIndex",
+                serde_json::json!(2),
+            ),
         ] {
             let (_helper, asked) = stand_for_keys(1, "Korea, Republic of");
             let said = envelope(&answer_computer_command(&keys_at(window, "Korea")));
@@ -24918,7 +25357,10 @@ pub(crate) mod computer_desktop_wait {
             assert_eq!(said["result"]["inputCheck"]["verdict"], "match", "{said}");
             let read = readings(&asked.borrow());
             assert_eq!(read.len(), 2, "{read:?}");
-            assert!(read[0].get("ocr").is_none() && read[1]["ocr"] == true, "{read:?}");
+            assert!(
+                read[0].get("ocr").is_none() && read[1]["ocr"] == true,
+                "{read:?}"
+            );
             for params in &read {
                 assert_eq!(params["app"], "iPhone Mirroring", "{params}");
                 assert_eq!(params[key], value, "{params}");
@@ -24940,7 +25382,10 @@ pub(crate) mod computer_desktop_wait {
         let (_helper, asked) = stand_for_keys(1, "ㅏㅐㄱㄷㅁ");
         let started = std::time::Instant::now();
         let said = envelope(&answer_computer_command(&keys_at(&[], "Korea")));
-        assert_eq!(said["result"]["inputCheck"]["verdict"], "mismatch", "{said}");
+        assert_eq!(
+            said["result"]["inputCheck"]["verdict"], "mismatch",
+            "{said}"
+        );
         assert!(
             started.elapsed().as_millis() >= u128::from(READ_BACK_BUDGET_MS),
             "{:?}",
@@ -24989,14 +25434,24 @@ pub(crate) mod computer_desktop_wait {
         );
         let (_helper, _asked) = stand_for_keys(1, "Korea");
         let press = words(&[
-            "click", "--app", "iPhone Mirroring", "--ocr", "--text", "Korea",
-            "--no-screenshot", "--foreground", "--json",
+            "click",
+            "--app",
+            "iPhone Mirroring",
+            "--ocr",
+            "--text",
+            "Korea",
+            "--no-screenshot",
+            "--foreground",
+            "--json",
         ]);
         let pressed = envelope(&answer_computer_command(&press));
         assert_eq!(pressed["ok"], true, "{pressed}");
 
         // Another window's reading is not this one's.
-        let said = envelope(&answer_computer_command(&keys_at(&["--window-id", "7"], "Korea")));
+        let said = envelope(&answer_computer_command(&keys_at(
+            &["--window-id", "7"],
+            "Korea",
+        )));
         assert_eq!(said["result"]["inputCheck"]["verdict"], "match", "{said}");
 
         let said = envelope(&answer_computer_command(&keys_at(&[], "Korea")));
@@ -25006,7 +25461,10 @@ pub(crate) mod computer_desktop_wait {
             "{said}"
         );
         let said = envelope(&answer_computer_command(&keys_at(&[], "Korea")));
-        assert_eq!(said["result"]["inputCheck"]["verdict"], "match", "used once: {said}");
+        assert_eq!(
+            said["result"]["inputCheck"]["verdict"], "match",
+            "used once: {said}"
+        );
     }
 
     /// t-89036 r2 (P3-4): a window the screen-recording permission keeps from
@@ -25224,7 +25682,9 @@ pub(crate) mod computer_desktop_wait {
     impl BusyHelper {
         fn new(now_takes: std::time::Duration) -> Self {
             Self {
-                reason: std::sync::Mutex::new(Some(zerocode_core::computer_use::STOP_REASON_HOTKEY)),
+                reason: std::sync::Mutex::new(Some(
+                    zerocode_core::computer_use::STOP_REASON_HOTKEY,
+                )),
                 resumed: std::sync::atomic::AtomicUsize::new(0),
                 now_takes,
                 window_stop_when_asked: std::sync::Mutex::new(None),
@@ -25249,7 +25709,8 @@ pub(crate) mod computer_desktop_wait {
             _reset: bool,
             _lifter: crate::computer_use::guard::Lifter,
         ) -> Result<serde_json::Value, crate::computer_use::ComputerUseError> {
-            self.resumed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.resumed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             *self.reason.lock().unwrap() = None;
             Ok(serde_json::Value::from("resumed"))
         }
@@ -25272,7 +25733,7 @@ pub(crate) mod computer_desktop_wait {
     /// have made.
     #[test]
     fn an_agents_stop_over_a_busy_helper_is_not_lifted_by_its_resume_but_by_the_bands() {
-        use crate::agent_tools_runtime::{agents_resume, agents_stop, HelperRoads};
+        use crate::agent_tools_runtime::{HelperRoads, agents_resume, agents_stop};
         use crate::computer_use::guard;
         let _hand = ONE_HAND
             .lock()
@@ -25298,11 +25759,7 @@ pub(crate) mod computer_desktop_wait {
         let person = guard::Lifter::Person {
             revision: Some(revision),
         };
-        let band = guard::resume(
-            person,
-            || helper.resume(false, person),
-            || helper.signal(),
-        );
+        let band = guard::resume(person, || helper.resume(false, person), || helper.signal());
         assert!(band.lifted, "the band's resume lifts it: {band:?}");
         assert_eq!(guard::stopped_reason(), None);
     }
@@ -25317,7 +25774,7 @@ pub(crate) mod computer_desktop_wait {
     /// resume lifted it.
     #[test]
     fn a_second_agents_stop_keeps_a_stop_the_person_may_have_made_from_the_agents_resume() {
-        use crate::agent_tools_runtime::{agents_resume, agents_stop, HelperRoads};
+        use crate::agent_tools_runtime::{HelperRoads, agents_resume, agents_stop};
         use crate::computer_use::guard;
         let _hand = ONE_HAND
             .lock()
@@ -25388,7 +25845,10 @@ pub(crate) mod computer_desktop_wait {
             if guard::stopped_reason().is_some() {
                 break began.elapsed();
             }
-            assert!(began.elapsed() < std::time::Duration::from_secs(5), "the stop never stood");
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(5),
+                "the stop never stood"
+            );
             std::thread::yield_now();
         };
         let click = zerocode_core::computer_use::parse_command(&[
@@ -25408,7 +25868,9 @@ pub(crate) mod computer_desktop_wait {
         println!("measured: the window's stop stood after {stood_after:?}");
         assert_eq!(
             asked_under,
-            Some(Some(zerocode_core::computer_use::STOP_REASON_REQUEST.to_string())),
+            Some(Some(
+                zerocode_core::computer_use::STOP_REASON_REQUEST.to_string()
+            )),
             "the helper is asked only once the window's stop stands"
         );
         assert!(
@@ -25427,7 +25889,7 @@ pub(crate) mod computer_desktop_wait {
     /// that holds the session for 1.5 s.
     #[test]
     fn an_agents_stop_signals_at_once_while_a_request_holds_the_session() {
-        use crate::agent_tools_runtime::{agents_stop, HelperRoads, SessionHelper};
+        use crate::agent_tools_runtime::{HelperRoads, SessionHelper, agents_stop};
         use crate::computer_use::guard;
         use std::time::{Duration, Instant};
         const REQUEST_HOLDS: Duration = Duration::from_millis(1500);
@@ -25569,7 +26031,7 @@ pub(crate) mod computer_desktop_wait {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_stop_watch_that_ends_while_its_session_stands_says_why_and_one_that_ends_with_it_says_nothing()
-    {
+     {
         use crate::computer_use::guard;
         use crate::computer_use::stand_in::{Shape, StandIn, WatchFault};
         use std::time::{Duration, Instant};
@@ -25612,7 +26074,9 @@ pub(crate) mod computer_desktop_wait {
                 panic!("{fault:?}: the watch ended and status said nothing within {SAID_WITHIN:?}")
             });
             assert!(
-                said["reason"].as_str().is_some_and(|words| words.contains(reason)),
+                said["reason"]
+                    .as_str()
+                    .is_some_and(|words| words.contains(reason)),
                 "{fault:?}: the reason names what went wrong ({reason}): {said}"
             );
             assert_eq!(
@@ -25723,8 +26187,15 @@ pub(crate) mod computer_desktop_wait {
             heard_after.is_some_and(|after| after < HEARD_WITHIN),
             "the window's stop stood {heard_after:?} after the person's chord (none within {WAITED_AT_MOST:?}: the window hears the chord only at its next command)"
         );
-        assert_eq!(report["personsStop"], true, "the band hears the person's stop: {report}");
-        assert_eq!(report["stopped"], zerocode_core::computer_use::STOP_REASON_HOTKEY, "{report}");
+        assert_eq!(
+            report["personsStop"], true,
+            "the band hears the person's stop: {report}"
+        );
+        assert_eq!(
+            report["stopped"],
+            zerocode_core::computer_use::STOP_REASON_HOTKEY,
+            "{report}"
+        );
         assert!(
             door.as_ref()
                 .is_err_and(|error| error.starts_with("workspace_person_stopped:")),
@@ -25741,7 +26212,7 @@ pub(crate) mod computer_desktop_wait {
     #[cfg(target_os = "macos")]
     #[test]
     fn an_agents_resume_reaches_the_helper_as_an_agents_whatever_its_words_said() {
-        use crate::agent_tools_runtime::{agents_resume, HelperRoads};
+        use crate::agent_tools_runtime::{HelperRoads, agents_resume};
         use crate::computer_use::guard;
         use crate::computer_use::stand_in::{Connected, Shape, StandIn};
         // The window's helper roads over a stand-in's connection: a resume
@@ -25807,7 +26278,10 @@ pub(crate) mod computer_desktop_wait {
             .collect();
         drop(roads);
         guard::lift();
-        assert_eq!(forged["ok"], false, "an agent's words cannot name who lifts: {forged}");
+        assert_eq!(
+            forged["ok"], false,
+            "an agent's words cannot name who lifts: {forged}"
+        );
         assert!(
             forged["error"]["message"]
                 .as_str()
@@ -25819,7 +26293,10 @@ pub(crate) mod computer_desktop_wait {
             Some(zerocode_core::computer_use::STOP_REASON_REQUEST),
             "the refused words lifted nothing"
         );
-        assert!(resumed.is_ok(), "an agent lifts the stop an agent asked for: {resumed:?}");
+        assert!(
+            resumed.is_ok(),
+            "an agent lifts the stop an agent asked for: {resumed:?}"
+        );
         assert_eq!(asked.len(), 1, "the helper was asked once: {asked:?}");
         assert_eq!(
             asked[0]["lifter"], "agent",
@@ -25843,7 +26320,11 @@ pub(crate) mod computer_desktop_wait {
             "an agent's door never names the person"
         );
         let settings = shipped(SETTINGS);
-        assert_eq!(settings.matches("Lifter::Person").count(), 1, "one place names the person");
+        assert_eq!(
+            settings.matches("Lifter::Person").count(),
+            1,
+            "one place names the person"
+        );
         let resume = &settings[settings
             .find("pub(crate) fn computer_resume(")
             .expect("the band's resume")..];
@@ -25983,7 +26464,15 @@ pub(crate) mod computer_desktop_wait {
 
         let desk = evidence(
             "desk",
-            &["click", "--app", "com.example.notes", "--role", "button", "--text", "Save"],
+            &[
+                "click",
+                "--app",
+                "com.example.notes",
+                "--role",
+                "button",
+                "--text",
+                "Save",
+            ],
         );
         let answer = save("Notes Save", &desk, &["--flow-check", "Saved"]).expect("a Flow");
         assert_eq!(answer["flow"]["already"], false, "{answer}");
@@ -25993,7 +26482,10 @@ pub(crate) mod computer_desktop_wait {
             .expect("reads")
             .expect("is a Flow");
         assert_eq!(flow.policy, zerocode_core::computer_flow::Policy::Dry);
-        assert!(flow.fingerprint.apps.contains("com.example.notes"), "{text}");
+        assert!(
+            flow.fingerprint.apps.contains("com.example.notes"),
+            "{text}"
+        );
         assert_eq!(
             flow.checks[0].argv,
             ["wait-for", "--app", "com.example.notes", "--text", "Saved"]
@@ -26003,7 +26495,9 @@ pub(crate) mod computer_desktop_wait {
         assert!(plain.get("flow").is_none(), "{plain}");
         let text = std::fs::read_to_string(recipes.join("notes-plain.md")).expect("the document");
         assert!(
-            zerocode_core::computer_flow::parse_flow(&text).expect("reads").is_none(),
+            zerocode_core::computer_flow::parse_flow(&text)
+                .expect("reads")
+                .is_none(),
             "without the flag a recipe stays a recipe"
         );
 
@@ -26013,7 +26507,10 @@ pub(crate) mod computer_desktop_wait {
             refused.message.contains("was saved") && refused.message.contains("app or a website"),
             "{refused:?}"
         );
-        assert!(recipes.join("keys-only.md").is_file(), "the recipe stays saved");
+        assert!(
+            recipes.join("keys-only.md").is_file(),
+            "the recipe stays saved"
+        );
     }
 
     /// A recipe walked the way the loop walks it: a stopped operator refuses
@@ -26367,7 +26864,8 @@ pub(crate) mod computer_desktop_wait {
         );
         let bin = tempfile::tempdir().expect("a folder for the stand-in programs");
         let echo = crate::test_host::echo_program(bin.path());
-        let echoed = desktop_run(&serde_json::json!({ "program": echo, "args": "hello there" })).unwrap();
+        let echoed =
+            desktop_run(&serde_json::json!({ "program": echo, "args": "hello there" })).unwrap();
         assert_eq!(echoed["spawned"], true, "{echoed}");
         assert_eq!(echoed["exitCode"], 0);
         assert_eq!(echoed["stdout"], "hello there\n");
@@ -26377,7 +26875,8 @@ pub(crate) mod computer_desktop_wait {
         let failed = desktop_run(&serde_json::json!({
             "program": crate::test_host::shell_program(),
             "args": "-c exit_7_please",
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(failed["spawned"], true);
         assert_ne!(failed["exitCode"], 0);
         assert!(
@@ -26393,7 +26892,8 @@ pub(crate) mod computer_desktop_wait {
             let started = std::time::Instant::now();
             let slow = desktop_run(
                 &serde_json::json!({ "program": "/bin/sleep", "args": "5", "timeoutMs": 120 }),
-            ).unwrap();
+            )
+            .unwrap();
             assert_eq!(slow["timedOut"], true, "{slow}");
             assert!(
                 started.elapsed() < std::time::Duration::from_secs(3),
@@ -26401,7 +26901,8 @@ pub(crate) mod computer_desktop_wait {
             );
         }
 
-        let missing = desktop_run(&serde_json::json!({ "program": "/nonexistent/program" })).unwrap();
+        let missing =
+            desktop_run(&serde_json::json!({ "program": "/nonexistent/program" })).unwrap();
         assert_eq!(missing["spawned"], false);
 
         let answer = answer_computer_command(&[
@@ -26469,7 +26970,14 @@ pub(crate) mod computer_desktop_wait {
             ),
             (
                 "watch",
-                words(&["watch", "--until", "change", "--timeout-ms", "2000", "--json"]),
+                words(&[
+                    "watch",
+                    "--until",
+                    "change",
+                    "--timeout-ms",
+                    "2000",
+                    "--json",
+                ]),
             ),
         ]
     }
@@ -26575,9 +27083,10 @@ pub(crate) mod computer_desktop_wait {
                 let waiting = {
                     let (argv, chord) = (argv.clone(), Arc::clone(&chord));
                     std::thread::spawn(move || {
-                        let _helper = crate::computer_use::test_helper::stand(
-                            unsatisfying_helper(chord, Duration::ZERO),
-                        );
+                        let _helper = crate::computer_use::test_helper::stand(unsatisfying_helper(
+                            chord,
+                            Duration::ZERO,
+                        ));
                         let answer = answer_computer_command(&argv);
                         (answer, Instant::now())
                     })
@@ -26634,7 +27143,10 @@ pub(crate) mod computer_desktop_wait {
             "waits that ran on past a stop (asked for 2 s): {late:?}"
         );
         for (verb, stop, _, _, _, code, named, by) in &measured {
-            assert_eq!(code, "stopped", "{verb}/{stop}: the wait is refused as stopped");
+            assert_eq!(
+                code, "stopped",
+                "{verb}/{stop}: the wait is refused as stopped"
+            );
             assert_eq!(named, by, "{verb}/{stop}: the refusal names who stopped it");
         }
     }
@@ -26657,10 +27169,21 @@ pub(crate) mod computer_desktop_wait {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::computer_use::guard::lift();
         let wait_for = words(&[
-            "wait-for", "--app", "Fixture", "--window-id", "41", "--label", "Never",
-            "--timeout-ms", "600", "--json",
+            "wait-for",
+            "--app",
+            "Fixture",
+            "--window-id",
+            "41",
+            "--label",
+            "Never",
+            "--timeout-ms",
+            "600",
+            "--json",
         ]);
-        for (verb, argv) in [("wait", words(&["wait", "--ms", "600", "--json"])), ("wait-for", wait_for)] {
+        for (verb, argv) in [
+            ("wait", words(&["wait", "--ms", "600", "--json"])),
+            ("wait-for", wait_for),
+        ] {
             let done = Arc::new(AtomicBool::new(false));
             let looks = Arc::new(AtomicUsize::new(0));
             let waiting = {
@@ -26690,7 +27213,11 @@ pub(crate) mod computer_desktop_wait {
                     let asked = Instant::now();
                     let status = answer_computer_command(&words(&["status", "--json"]));
                     status_took = asked.elapsed();
-                    assert_eq!(status.exit_code, 0, "{verb}: status answers: {}", status.stderr);
+                    assert_eq!(
+                        status.exit_code, 0,
+                        "{verb}: status answers: {}",
+                        status.stderr
+                    );
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -26699,7 +27226,11 @@ pub(crate) mod computer_desktop_wait {
             println!(
                 "measured: beside a {verb} the session was held in {held} of {samples} tries, over {looks} looks of {LOOK_HOLDS:?}; status answered in {status_took:?}"
             );
-            assert_ne!(envelope(&answer)["error"]["code"], "stopped", "{verb}: no stop stood");
+            assert_ne!(
+                envelope(&answer)["error"]["code"],
+                "stopped",
+                "{verb}: no stop stood"
+            );
             let looks_held_ms = u128::from(looks) * LOOK_HOLDS.as_millis();
             assert!(
                 u128::from(held) <= looks_held_ms + u128::from(looks) * 10 + 10,
@@ -26734,7 +27265,9 @@ pub(crate) mod computer_desktop_wait {
         let _helper = crate::computer_use::test_helper::stand(move |method, params| {
             Ok(match method {
                 "click" | "mouseClick" => {
-                    presses.borrow_mut().push(serde_json::json!({ "method": method, "params": params }));
+                    presses
+                        .borrow_mut()
+                        .push(serde_json::json!({ "method": method, "params": params }));
                     serde_json::json!({
                         "action": { "path": "window" },
                         "snapshot": {
@@ -26752,8 +27285,17 @@ pub(crate) mod computer_desktop_wait {
             })
         });
         let point = [
-            "click", "--app", "iPhone Mirroring", "--x", "220", "--y", "120",
-            "--no-screenshot", "--window-id", "33265", "--json",
+            "click",
+            "--app",
+            "iPhone Mirroring",
+            "--x",
+            "220",
+            "--y",
+            "120",
+            "--no-screenshot",
+            "--window-id",
+            "33265",
+            "--json",
         ];
         {
             // The default policy: input goes to the app in the background.
@@ -26776,13 +27318,23 @@ pub(crate) mod computer_desktop_wait {
         let mut asked = point.to_vec();
         asked.insert(asked.len() - 1, "--foreground");
         let said = envelope(&answer_computer_command(&words(&asked)));
-        let next = said["result"][CLICK_NEXT_KEY].as_str().unwrap_or_default().to_string();
-        assert!(next.contains("--ocr --text"), "the click says its faster road: {said}");
-        assert!(next.contains("--foreground"), "and the press by words says it uses the desktop: {said}");
+        let next = said["result"][CLICK_NEXT_KEY]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            next.contains("--ocr --text"),
+            "the click says its faster road: {said}"
+        );
+        assert!(
+            next.contains("--foreground"),
+            "and the press by words says it uses the desktop: {said}"
+        );
         let opens = next.find("'[").unwrap_or_default();
         let closes = next.rfind("]'").unwrap_or_default();
         let commands: serde_json::Value =
-            serde_json::from_str(next.get(opens + 1..=closes).unwrap_or("null")).unwrap_or_default();
+            serde_json::from_str(next.get(opens + 1..=closes).unwrap_or("null"))
+                .unwrap_or_default();
         let mut first: Vec<String> = commands[0]
             .as_array()
             .into_iter()
@@ -26798,12 +27350,23 @@ pub(crate) mod computer_desktop_wait {
         first.push("--json".into());
         pressed.borrow_mut().clear();
         let taken = envelope(&answer_computer_command(&first));
-        assert_eq!(taken["ok"], true, "the window takes the click it named: {taken}");
+        assert_eq!(
+            taken["ok"], true,
+            "the window takes the click it named: {taken}"
+        );
         assert_eq!(taken["result"]["pressed"]["words"], "검색", "{taken}");
-        assert_eq!(pressed.borrow().len(), 1, "one press: {:?}", pressed.borrow());
+        assert_eq!(
+            pressed.borrow().len(),
+            1,
+            "one press: {:?}",
+            pressed.borrow()
+        );
         count.set(9);
         let treed = envelope(&answer_computer_command(&words(&point)));
-        assert!(treed["result"].get(CLICK_NEXT_KEY).is_none(), "a tree is told nothing: {treed}");
+        assert!(
+            treed["result"].get(CLICK_NEXT_KEY).is_none(),
+            "a tree is told nothing: {treed}"
+        );
     }
 
     /// A wait-for satisfied names the look it was satisfied on — the
@@ -26828,8 +27391,16 @@ pub(crate) mod computer_desktop_wait {
             })
         });
         let answer = answer_computer_command(&words(&[
-            "wait-for", "--app", "Fixture", "--window-id", "41", "--label", "Continue",
-            "--timeout-ms", "600", "--json",
+            "wait-for",
+            "--app",
+            "Fixture",
+            "--window-id",
+            "41",
+            "--label",
+            "Continue",
+            "--timeout-ms",
+            "600",
+            "--json",
         ]));
         let said = envelope(&answer);
         assert_eq!(said["result"]["satisfied"], true, "{said}");
@@ -26921,24 +27492,40 @@ pub(crate) mod computer_desktop_wait {
             for (argv, at, written) in [
                 (
                     vec![
-                        "find", "--app", "Fixture", "--window-id", window_id.as_str(), "--label",
-                        "Save", "--json",
+                        "find",
+                        "--app",
+                        "Fixture",
+                        "--window-id",
+                        window_id.as_str(),
+                        "--label",
+                        "Save",
+                        "--json",
                     ],
                     "/result/window",
                     named(id),
                 ),
                 (
                     vec![
-                        "get-app-state", "--app", "Fixture", "--window-id", window_id.as_str(),
-                        "--no-screenshot", "--json",
+                        "get-app-state",
+                        "--app",
+                        "Fixture",
+                        "--window-id",
+                        window_id.as_str(),
+                        "--no-screenshot",
+                        "--json",
                     ],
                     "/result/snapshot/window",
                     placed(id),
                 ),
                 (
                     vec![
-                        "observe", "--app", "Fixture", "--window-id", window_id.as_str(),
-                        "--no-screenshot", "--json",
+                        "observe",
+                        "--app",
+                        "Fixture",
+                        "--window-id",
+                        window_id.as_str(),
+                        "--no-screenshot",
+                        "--json",
                     ],
                     "/result/tree/window",
                     placed(id),
@@ -26994,7 +27581,10 @@ pub(crate) mod computer_desktop_wait {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::computer_use::guard::lift();
-        let command = batch_of(&serde_json::json!([["wait", "--ms", "100"], ["wait", "--ms", "5000"]]));
+        let command = batch_of(&serde_json::json!([
+            ["wait", "--ms", "100"],
+            ["wait", "--ms", "5000"]
+        ]));
         let mut asked: Vec<Vec<String>> = Vec::new();
         let answer = crate::agent_tools_runtime::run_batch(
             &command,
@@ -27020,10 +27610,19 @@ pub(crate) mod computer_desktop_wait {
             .find(|pair| pair[0] == "--ms")
             .and_then(|pair| pair[1].parse::<u64>().ok())
             .expect("the clipped wait asks for milliseconds");
-        assert!(given <= ROOM_MS, "the wait was given {given} ms of {ROOM_MS} left");
+        assert!(
+            given <= ROOM_MS,
+            "the wait was given {given} ms of {ROOM_MS} left"
+        );
         assert_eq!(said["ok"], true, "{said}");
-        assert_eq!(said["result"]["steps"][1]["clipped"]["askedMs"], 5000, "{said}");
-        assert_eq!(said["result"]["steps"][1]["clipped"]["givenMs"], given, "{said}");
+        assert_eq!(
+            said["result"]["steps"][1]["clipped"]["askedMs"], 5000,
+            "{said}"
+        );
+        assert_eq!(
+            said["result"]["steps"][1]["clipped"]["givenMs"], given,
+            "{said}"
+        );
     }
 
     /// A wait asked while a stop stands is a look and answers — and says the
@@ -27049,16 +27648,31 @@ pub(crate) mod computer_desktop_wait {
             })
         });
         let wait_for = words(&[
-            "wait-for", "--app", "Fixture", "--window-id", "41", "--label", "Continue",
-            "--timeout-ms", "600", "--json",
+            "wait-for",
+            "--app",
+            "Fixture",
+            "--window-id",
+            "41",
+            "--label",
+            "Continue",
+            "--timeout-ms",
+            "600",
+            "--json",
         ]);
-        for (reason, by) in [(STOP_REASON_WINDOW, "person"), (STOP_REASON_REQUEST, "agent")] {
+        for (reason, by) in [
+            (STOP_REASON_WINDOW, "person"),
+            (STOP_REASON_REQUEST, "agent"),
+        ] {
             for argv in [words(&["wait", "--ms", "1", "--json"]), wait_for.clone()] {
                 crate::computer_use::guard::lift();
                 crate::computer_use::guard::stop_with(reason, || true);
                 let answer = answer_computer_command(&argv);
                 crate::computer_use::guard::lift();
-                assert_eq!(answer.exit_code, 0, "{argv:?} under a stop is a look: {}", answer.stderr);
+                assert_eq!(
+                    answer.exit_code, 0,
+                    "{argv:?} under a stop is a look: {}",
+                    answer.stderr
+                );
                 let said = envelope(&answer);
                 assert_eq!(
                     said["result"]["stopped"]["stoppedBy"], by,
@@ -27111,7 +27725,10 @@ pub(crate) mod computer_desktop_wait {
             said["result"]["refusedAt"], 2,
             "the batch ends at the wait after the stop: {said}"
         );
-        assert_eq!(said["result"]["steps"][1]["error"]["stoppedBy"], "agent", "{said}");
+        assert_eq!(
+            said["result"]["steps"][1]["error"]["stoppedBy"], "agent",
+            "{said}"
+        );
         assert!(
             after < Duration::from_millis(200),
             "the batch answered {after:?} after the stop"
@@ -27143,7 +27760,11 @@ pub(crate) mod computer_desktop_wait {
         let _helper = crate::computer_use::test_helper::stand(move |method, params| {
             Ok(match method {
                 "listWindows" => {
-                    let x = if pressed.borrow().len() >= moving.get() { 160 } else { 100 };
+                    let x = if pressed.borrow().len() >= moving.get() {
+                        160
+                    } else {
+                        100
+                    };
                     serde_json::json!({ "windows": [
                         { "id": 52, "x": 0, "y": 0, "width": 300, "height": 200 },
                         { "id": 41, "x": x, "y": 80, "width": 640, "height": 480 },
@@ -27164,14 +27785,27 @@ pub(crate) mod computer_desktop_wait {
         });
         let step = |x: &str| {
             serde_json::json!([
-                "click", "--app", "Fixture", "--window-id", "41", "--x", x, "--y", "20",
-                "--window-frame", "100,80,640,480", "--no-screenshot",
+                "click",
+                "--app",
+                "Fixture",
+                "--window-id",
+                "41",
+                "--x",
+                x,
+                "--y",
+                "20",
+                "--window-frame",
+                "100,80,640,480",
+                "--no-screenshot",
             ])
         };
         let command = batch_of(&serde_json::json!([step("10"), step("30"), step("50")]));
 
         let stood = envelope(&run_batch(&command, answer_computer_command, || true));
-        assert_eq!(stood["ok"], true, "a window that stood takes every press: {stood}");
+        assert_eq!(
+            stood["ok"], true,
+            "a window that stood takes every press: {stood}"
+        );
         assert_eq!(stood["result"]["ran"], 3, "{stood}");
         assert_eq!(presses.borrow().len(), 3);
         assert!(
@@ -27187,7 +27821,10 @@ pub(crate) mod computer_desktop_wait {
         moves_after.set(1);
         let moved = envelope(&run_batch(&command, answer_computer_command, || true));
         assert_eq!(moved["ok"], false, "{moved}");
-        assert_eq!(moved["result"]["refusedAt"], 2, "the batch stops at the step after the move: {moved}");
+        assert_eq!(
+            moved["result"]["refusedAt"], 2,
+            "the batch stops at the step after the move: {moved}"
+        );
         assert_eq!(moved["result"]["ran"], 1, "{moved}");
         assert_eq!(moved["error"]["code"], error_code::WINDOW_STALE, "{moved}");
         assert_eq!(
@@ -27540,7 +28177,11 @@ fn a_folder_project_is_asked_about_its_sub_folders_by_name_and_never_its_files()
     let all = checkouts_inside(folder.path(), 10, 10, |path| path.join(".git").exists());
     assert_eq!(named(&all), ["d", "f"]);
     let capped = checkouts_inside(folder.path(), 10, 1, |path| path.join(".git").exists());
-    assert_eq!(named(&capped), ["d"], "the kept checkout is not the first by name");
+    assert_eq!(
+        named(&capped),
+        ["d"],
+        "the kept checkout is not the first by name"
+    );
 }
 
 /// Review of v1.1.128 (P3-F, P3-G): every catalog root is held in one
@@ -27582,11 +28223,9 @@ fn a_catalogued_checkout_is_one_root_in_one_spelling_and_opens_by_it() {
     let found = known_project_orchestrator(&config, &dotted)
         .unwrap_or_else(|said| panic!("a catalogued repository was refused: {said}"));
     assert_eq!(catalog_spelling(found.repo_root()), Some(repo.clone()));
-    let homes = known_project_repositories(
-        &config,
-        &[dotted, inner.to_string_lossy().into_owned()],
-    )
-    .expect("both repositories");
+    let homes =
+        known_project_repositories(&config, &[dotted, inner.to_string_lossy().into_owned()])
+            .expect("both repositories");
     assert_eq!(
         homes
             .iter()
@@ -27870,11 +28509,9 @@ fn a_worker_transcript_walks_the_conversation_views_reader_for_every_provider() 
     for (agent, file, lines) in fixtures {
         let path = temp.path().join(file);
         std::fs::write(&path, format!("{}\n", lines.join("\n"))).expect("written");
-        let view = crate::cmd::terminal::transcript_log_at(
-            &path,
-            crate::cmd::terminal::LogRead::Tail,
-        )
-        .expect("the view's read");
+        let view =
+            crate::cmd::terminal::transcript_log_at(&path, crate::cmd::terminal::LogRead::Tail)
+                .expect("the view's read");
         let (walked, scan) =
             crate::cmd::terminal::transcript_turns_back(&path, &ask(Window::LastTurns(20)))
                 .expect("the walk");
@@ -28173,9 +28810,8 @@ fn a_long_transcript_line_cannot_spend_outside_the_commands_read_budget() {
     let (turns, scan) = answer.expect("answered");
     assert_eq!(read, budget);
     assert!(turns.is_empty() && scan.skipped, "{scan:?}");
-    let view =
-        crate::cmd::terminal::transcript_log_at(&path, crate::cmd::terminal::LogRead::Tail)
-            .expect("the view's read");
+    let view = crate::cmd::terminal::transcript_log_at(&path, crate::cmd::terminal::LogRead::Tail)
+        .expect("the view's read");
     // The newest turn is the screenshot line's, read whole, and the prompts
     // above it are read back by turns (t-82901): the page opens on as many
     // said turns as it gathers, the long line among them.
@@ -28707,8 +29343,7 @@ fn a_line_carrying_an_image_is_read_whole_with_its_payload_set_aside() {
     );
     // Not yet ended: nothing yet, and the cursor waits at its start.
     std::fs::write(&path, format!("{said}{}", shot.trim_end())).expect("rewritten");
-    let waiting =
-        transcript_log_at(&path, LogRead::After(said.len() as u64)).expect("read");
+    let waiting = transcript_log_at(&path, LogRead::After(said.len() as u64)).expect("read");
     assert!(waiting.turns.is_empty() && waiting.next == said.len() as u64);
     // The tail of that file: the said line, and the line still being written
     // waited for at its start.
@@ -29013,7 +29648,11 @@ fn a_read_back_of_calls_alone_stops_at_its_row_bound() {
     let body: String = (0..count).map(line).collect();
     std::fs::write(&path, &body).expect("written");
     let tail = transcript_log_at(&path, LogRead::Tail).expect("the tail");
-    assert_eq!(tail.turns.len(), rows, "no said turn, so the row bound stops it");
+    assert_eq!(
+        tail.turns.len(),
+        rows,
+        "no said turn, so the row bound stops it"
+    );
     assert_eq!(tail.start, ((count - rows) * line(0).len()) as u64);
     assert!(tail.turns.iter().all(|one| one.turn.role == "tool"));
 }
@@ -29080,9 +29719,14 @@ fn a_read_back_keeps_its_budget_and_passes_over_a_line_too_long_to_take() {
 
     // The budget: lines of a step's size, no said bound met — it stops at
     // the first step past its budget, and every turn it took is whole.
-    let body: String = (0..64).map(|at| said(&format!("line {at:03} {}", "w".repeat(16)))).collect();
+    let body: String = (0..64)
+        .map(|at| said(&format!("line {at:03} {}", "w".repeat(16))))
+        .collect();
     let (log, read) = back(&body, None, reach);
-    assert!(read >= reach.budget && read < reach.budget + reach.step, "{read} bytes read");
+    assert!(
+        read >= reach.budget && read < reach.budget + reach.step,
+        "{read} bytes read"
+    );
     assert!(!log.turns.is_empty() && log.start > 0 && !log.skipped);
     assert!(
         body.len() as u64 - log.start <= read,
@@ -29094,7 +29738,10 @@ fn a_read_back_keeps_its_budget_and_passes_over_a_line_too_long_to_take() {
     let long = result(3_000);
     let body = format!("{}{long}", said("above"));
     let (log, read) = back(&body, None, reach);
-    assert!(read > reach.budget, "the long line is read whole: {read} bytes");
+    assert!(
+        read > reach.budget,
+        "the long line is read whole: {read} bytes"
+    );
     let roles: Vec<&str> = log.turns.iter().map(|one| one.turn.role.as_str()).collect();
     assert_eq!(roles, ["tool_result"], "the long line, whole");
     assert!(log.start == said("above").len() as u64 && log.folded && !log.skipped);
@@ -29106,16 +29753,30 @@ fn a_read_back_keeps_its_budget_and_passes_over_a_line_too_long_to_take() {
     let longer = result(6_000);
     let ended = format!("{}{longer}", said("above"));
     let (log, read) = back(&ended, None, reach);
-    assert!(log.turns.is_empty() && log.skipped, "the long line is not taken, and said");
+    assert!(
+        log.turns.is_empty() && log.skipped,
+        "the long line is not taken, and said"
+    );
     assert!(
         log.start > said("above").len() as u64 && log.start < ended.len() as u64,
         "it stops inside the long line: {}",
         log.start
     );
-    assert!(read <= reach.long_line + 2 * reach.step, "{read} bytes read");
+    assert!(
+        read <= reach.long_line + 2 * reach.step,
+        "{read} bytes read"
+    );
     let (next, read) = back(&ended, Some(log.start), reach);
-    let words: Vec<&str> = next.turns.iter().map(|one| one.turn.text.as_str()).collect();
-    assert_eq!(words, ["above"], "the next read passes the rest of it, to the line above");
+    let words: Vec<&str> = next
+        .turns
+        .iter()
+        .map(|one| one.turn.text.as_str())
+        .collect();
+    assert_eq!(
+        words,
+        ["above"],
+        "the next read passes the rest of it, to the line above"
+    );
     assert!(next.start == 0 && !next.skipped && read <= reach.long_line + reach.step);
 
     // A line past the cap that is still being written — no line end below the
@@ -29124,20 +29785,40 @@ fn a_read_back_keeps_its_budget_and_passes_over_a_line_too_long_to_take() {
     // read that begins inside a line longer than twice the cap.
     let unended = format!("{}{}", said("above"), result(12_000).trim_end());
     let (log, read) = back(&unended, None, reach);
-    assert!(log.turns.is_empty() && log.skipped, "the unended long line is said");
-    assert!(log.start > said("above").len() as u64, "it stops inside the line: {}", log.start);
-    assert!(read <= reach.long_line + 2 * reach.step, "{read} bytes read of an unended long line");
+    assert!(
+        log.turns.is_empty() && log.skipped,
+        "the unended long line is said"
+    );
+    assert!(
+        log.start > said("above").len() as u64,
+        "it stops inside the line: {}",
+        log.start
+    );
+    assert!(
+        read <= reach.long_line + 2 * reach.step,
+        "{read} bytes read of an unended long line"
+    );
     let inner = format!("{}{}", said("above"), result(12_000));
     let (log, read) = back(&inner, Some(inner.len() as u64 - 1_000), reach);
-    assert!(log.turns.is_empty() && log.skipped, "a read inside a very long line says so");
-    assert!(read <= reach.long_line + 2 * reach.step, "{read} bytes read inside a very long line");
+    assert!(
+        log.turns.is_empty() && log.skipped,
+        "a read inside a very long line says so"
+    );
+    assert!(
+        read <= reach.long_line + 2 * reach.step,
+        "{read} bytes read inside a very long line"
+    );
 
     // With the budget spent, a read stops under that line; the reads after
     // it pass it over — one says so and stops inside it, the next goes on
     // from there — and reach the line above it, once.
     let body = format!("{}{longer}{}", said("above"), said("below"));
     let (first, _) = back(&body, None, reach);
-    let words: Vec<&str> = first.turns.iter().map(|one| one.turn.text.as_str()).collect();
+    let words: Vec<&str> = first
+        .turns
+        .iter()
+        .map(|one| one.turn.text.as_str())
+        .collect();
     assert_eq!(words, ["below"]);
     assert_eq!(first.start, (said("above").len() + longer.len()) as u64);
     let mut from = first.start;
@@ -29204,7 +29885,10 @@ fn thread_cpu_ms<T>(work: impl FnOnce() -> T) -> (T, f64) {
     #[cfg(unix)]
     {
         let now = || {
-            let mut at = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            let mut at = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
             // SAFETY: clock_gettime writes only through the one pointer it is handed.
             unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut at) };
             at.tv_sec as f64 * 1000.0 + at.tv_nsec as f64 / 1_000_000.0
@@ -29237,7 +29921,11 @@ fn median_ms(mut took: Vec<f64>) -> f64 {
 fn a_read_inside_a_long_line_goes_through_it_once() {
     use crate::cmd::terminal::{PAGE_REACH, transcript_log_back};
     let cap = usize::try_from(PAGE_REACH.long_line).expect("the cap fits");
-    let body = format!("{}{}", pasted_line("above", 16), pasted_line("long", cap + 4 * 1024 * 1024));
+    let body = format!(
+        "{}{}",
+        pasted_line("above", 16),
+        pasted_line("long", cap + 4 * 1024 * 1024)
+    );
     let bytes = body.into_bytes();
     let size = bytes.len() as u64;
     let step = usize::try_from(PAGE_REACH.step).expect("a step fits");
@@ -29257,7 +29945,10 @@ fn a_read_inside_a_long_line_goes_through_it_once() {
         )
         .expect("a read back");
         read_ms.push(started.elapsed().as_secs_f64() * 1000.0);
-        assert!(log.skipped && log.turns.is_empty(), "the line past the cap is passed over");
+        assert!(
+            log.skipped && log.turns.is_empty(),
+            "the line past the cap is passed over"
+        );
         assert!(
             file.read <= PAGE_REACH.long_line + 2 * PAGE_REACH.step,
             "{} bytes read",
@@ -29271,7 +29962,8 @@ fn a_read_inside_a_long_line_goes_through_it_once() {
             let take = step.min(cursor);
             cursor -= take;
             let mut piece = vec![0u8; take];
-            std::io::Seek::seek(&mut source, std::io::SeekFrom::Start(cursor as u64)).expect("seek");
+            std::io::Seek::seek(&mut source, std::io::SeekFrom::Start(cursor as u64))
+                .expect("seek");
             std::io::Read::read_exact(&mut source, &mut piece).expect("read");
             std::hint::black_box(piece.contains(&b'\n'));
             kept.push(piece);
@@ -29280,7 +29972,10 @@ fn a_read_inside_a_long_line_goes_through_it_once() {
         once_ms.push(started.elapsed().as_secs_f64() * 1000.0);
     }
     let (read, once) = (median_ms(read_ms), median_ms(once_ms));
-    println!("inside a {:.1} MiB line: the read {read:.1} ms, one pass {once:.1} ms", size as f64 / 1048576.0);
+    println!(
+        "inside a {:.1} MiB line: the read {read:.1} ms, one pass {once:.1} ms",
+        size as f64 / 1048576.0
+    );
     assert!(
         read <= 4.0 * once + 20.0,
         "a read inside a long line took {read:.1} ms, one pass over its bytes {once:.1} ms"
@@ -29337,7 +30032,9 @@ fn a_long_transcript_with_long_lines_is_read_within_its_bounds() {
         (log, file.read, ms)
     };
     let long = |log: &crate::shell_runtime::SubagentLog| {
-        log.turns.iter().any(|one| one.turn.text.starts_with("long-"))
+        log.turns
+            .iter()
+            .any(|one| one.turn.text.starts_with("long-"))
     };
     // Bytes read, and the CPU time it took against them: a read's time follows
     // what it read, however long the file — the lines it took cost their
@@ -29351,16 +30048,39 @@ fn a_long_transcript_with_long_lines_is_read_within_its_bounds() {
     println!("a {:.1} MiB transcript", size as f64 / mib as f64);
 
     let (first, bytes, ms) = read(size, FIRST_REACH);
-    println!("first read: {:.2} MiB, {ms:.1} ms, {} turns", bytes as f64 / mib as f64, first.turns.len());
+    println!(
+        "first read: {:.2} MiB, {ms:.1} ms, {} turns",
+        bytes as f64 / mib as f64,
+        first.turns.len()
+    );
     assert!(!first.turns.is_empty() && !long(&first) && !first.skipped);
-    assert!(bytes <= FIRST_REACH.budget + FIRST_REACH.step, "the first read took {bytes} bytes");
-    assert!(in_time(ms, bytes, true), "the first read took {ms:.1} ms of CPU for {bytes} bytes");
+    assert!(
+        bytes <= FIRST_REACH.budget + FIRST_REACH.step,
+        "the first read took {bytes} bytes"
+    );
+    assert!(
+        in_time(ms, bytes, true),
+        "the first read took {ms:.1} ms of CPU for {bytes} bytes"
+    );
 
     let (earlier, bytes, ms) = read(first.start, PAGE_REACH);
-    println!("one read earlier: {:.2} MiB, {ms:.1} ms, {} said turns", bytes as f64 / mib as f64, said_in(&earlier.turns));
-    assert!(earlier.start < first.start && said_in(&earlier.turns) == crate::shell_runtime::TRANSCRIPT_SAID_TURNS);
-    assert!(bytes <= PAGE_REACH.budget + PAGE_REACH.step, "one read earlier took {bytes} bytes");
-    assert!(in_time(ms, bytes, true), "one read earlier took {ms:.1} ms of CPU for {bytes} bytes");
+    println!(
+        "one read earlier: {:.2} MiB, {ms:.1} ms, {} said turns",
+        bytes as f64 / mib as f64,
+        said_in(&earlier.turns)
+    );
+    assert!(
+        earlier.start < first.start
+            && said_in(&earlier.turns) == crate::shell_runtime::TRANSCRIPT_SAID_TURNS
+    );
+    assert!(
+        bytes <= PAGE_REACH.budget + PAGE_REACH.step,
+        "one read earlier took {bytes} bytes"
+    );
+    assert!(
+        in_time(ms, bytes, true),
+        "one read earlier took {ms:.1} ms of CPU for {bytes} bytes"
+    );
 
     // On up, past the three long lines, to the blocks above the longest.
     let mut from = earlier.start;
@@ -29384,19 +30104,33 @@ fn a_long_transcript_with_long_lines_is_read_within_its_bounds() {
         } else {
             PAGE_REACH.budget + PAGE_REACH.step
         };
-        assert!(bytes <= bound, "a read back from {from} took {bytes} bytes, past {bound}");
+        assert!(
+            bytes <= bound,
+            "a read back from {from} took {bytes} bytes, past {bound}"
+        );
         assert!(
             in_time(ms, bytes, !log.turns.is_empty()),
             "a read back from {from} took {ms:.1} ms of CPU for {bytes} bytes"
         );
-        taken.extend(log.turns.iter().filter(|one| one.turn.text.starts_with("long-")).map(|one| {
-            one.turn.text.split_whitespace().next().unwrap_or_default().to_string()
-        }));
+        taken.extend(
+            log.turns
+                .iter()
+                .filter(|one| one.turn.text.starts_with("long-"))
+                .map(|one| {
+                    one.turn
+                        .text
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string()
+                }),
+        );
         passed += usize::from(log.skipped);
         let mut here: Vec<u64> = log.turns.iter().map(|one| one.line).collect();
         here.dedup();
         assert!(
-            here.last().is_none_or(|last| lines.first().is_none_or(|first| last < first)),
+            here.last()
+                .is_none_or(|last| lines.first().is_none_or(|first| last < first)),
             "a read back from {from} took a line twice"
         );
         here.extend(lines);
@@ -29404,9 +30138,19 @@ fn a_long_transcript_with_long_lines_is_read_within_its_bounds() {
         from = log.start;
         assert!(reads < 64, "the reads made no way up past the long lines");
     }
-    assert_eq!(taken, ["long-3", "long-12"], "the long lines within the cap are read whole, each once");
-    assert_eq!(passed, 1, "the line past the cap is passed over by one read, and said");
-    assert!(from < long40, "the reads reach the blocks above the longest line");
+    assert_eq!(
+        taken,
+        ["long-3", "long-12"],
+        "the long lines within the cap are read whole, each once"
+    );
+    assert_eq!(
+        passed, 1,
+        "the line past the cap is passed over by one read, and said"
+    );
+    assert!(
+        from < long40,
+        "the reads reach the blocks above the longest line"
+    );
 }
 
 /// A page's ask names a cursor or a place, never both; and a place past the
@@ -30592,7 +31336,10 @@ fn a_helpers_sidecar_gives_its_kind_and_its_line_and_nothing_else() {
     // One word is enough to say something; none is nothing.
     assert_eq!(
         helper_about_in(r#"{"description":"Only a line"}"#, "agentType"),
-        Some(HelperAbout { agent_type: None, description: Some("Only a line".into()) })
+        Some(HelperAbout {
+            agent_type: None,
+            description: Some("Only a line".into())
+        })
     );
     for silent in [
         r#"{}"#,
@@ -30603,7 +31350,11 @@ fn a_helpers_sidecar_gives_its_kind_and_its_line_and_nothing_else() {
         r#"not json at all"#,
         "",
     ] {
-        assert_eq!(helper_about_in(silent, "agentType"), None, "`{silent}` said something");
+        assert_eq!(
+            helper_about_in(silent, "agentType"),
+            None,
+            "`{silent}` said something"
+        );
     }
 
     // Folded to one line, control characters dropped, each cut to its length.
@@ -30613,7 +31364,10 @@ fn a_helpers_sidecar_gives_its_kind_and_its_line_and_nothing_else() {
     )
     .expect("an odd value still has words");
     assert_eq!(odd.agent_type.as_deref(), Some("General purpose"));
-    assert_eq!(odd.description.as_deref(), Some("two lines and[31m escapes"));
+    assert_eq!(
+        odd.description.as_deref(),
+        Some("two lines and[31m escapes")
+    );
     let long = helper_about_in(
         &format!(
             r#"{{"agentType":"{}","description":"{}"}}"#,
@@ -30657,7 +31411,10 @@ fn a_helpers_sidecar_is_read_from_beside_its_transcript_only() {
     let bound = usize::try_from(HELPER_ABOUT_BYTES).expect("a small bound");
     let padded = |size: usize| format!("{plan}{}", " ".repeat(size - plan.len()));
     std::fs::write(&beside, padded(bound)).expect("a sidecar at the bound");
-    assert!(helper_about(&transcript).is_some(), "a file at the bound was refused");
+    assert!(
+        helper_about(&transcript).is_some(),
+        "a file at the bound was refused"
+    );
     std::fs::write(&beside, padded(bound + 1)).expect("a sidecar past the bound");
     assert_eq!(helper_about(&transcript), None);
 
@@ -30667,7 +31424,8 @@ fn a_helpers_sidecar_is_read_from_beside_its_transcript_only() {
     std::fs::write(&beside, plan).expect("the sidecar again");
     let zo = dir.path().join("ab12.session.jsonl");
     std::fs::write(&zo, "{}\n").expect("zo's transcript");
-    std::fs::write(dir.path().join("ab12.session.meta.json"), plan).expect("a sidecar nobody looks for");
+    std::fs::write(dir.path().join("ab12.session.meta.json"), plan)
+        .expect("a sidecar nobody looks for");
     assert_eq!(helper_about(&zo), None);
     assert_eq!(helper_about(&dir.path().join("agent-a.b.jsonl")), None);
     assert_eq!(helper_about(&dir.path().join("agent-..%2f.jsonl")), None);
@@ -30682,13 +31440,20 @@ fn a_helpers_sidecar_is_read_from_beside_its_transcript_only() {
     {
         let elsewhere = tempfile::tempdir().expect("somewhere else");
         let target = elsewhere.path().join("secret.json");
-        std::fs::write(&target, r#"{"agentType":"Elsewhere","description":"Not this folder"}"#)
-            .expect("a good file elsewhere");
+        std::fs::write(
+            &target,
+            r#"{"agentType":"Elsewhere","description":"Not this folder"}"#,
+        )
+        .expect("a good file elsewhere");
         std::fs::write(&beside, plan).expect("the sidecar, good");
         assert!(helper_about(&transcript).is_some());
         std::fs::remove_file(&beside).expect("the sidecar goes");
         std::os::unix::fs::symlink(&target, &beside).expect("a link in its place");
-        assert_eq!(helper_about(&transcript), None, "a link out of the folder was followed");
+        assert_eq!(
+            helper_about(&transcript),
+            None,
+            "a link out of the folder was followed"
+        );
         std::fs::remove_file(&beside).expect("the link goes");
         // A pipe in its place must not hold the read: the opener refuses it at once.
         let name = std::ffi::CString::new(beside.to_str().expect("a path")).expect("no NUL");
@@ -30733,7 +31498,10 @@ fn a_zo_helpers_record_gives_its_kind_and_its_line_from_beside_its_transcript() 
     std::fs::write(&record, written.to_string()).expect("zo's record");
     let about = helper_about(&transcript).expect("zo's record beside the transcript");
     assert_eq!(about.agent_type.as_deref(), Some("debugger"));
-    assert_eq!(about.description.as_deref(), Some("Fix the parser bug the lexer hides"));
+    assert_eq!(
+        about.description.as_deref(),
+        Some("Fix the parser bug the lexer hides")
+    );
 
     // A record from before zo named a kind still has its line.
     std::fs::write(
@@ -30743,10 +31511,14 @@ fn a_zo_helpers_record_gives_its_kind_and_its_line_from_beside_its_transcript() 
     .expect("an older record");
     assert_eq!(
         helper_about(&transcript),
-        Some(HelperAbout { agent_type: None, description: Some("Survey the tree".into()) })
+        Some(HelperAbout {
+            agent_type: None,
+            description: Some("Survey the tree".into())
+        })
     );
     // Claude Code's word for the kind is not zo's: a zo record is read by zo's keys.
-    std::fs::write(&record, r#"{"agentType":"Explore"}"#).expect("a record with another vendor's key");
+    std::fs::write(&record, r#"{"agentType":"Explore"}"#)
+        .expect("a record with another vendor's key");
     assert_eq!(helper_about(&transcript), None);
 
     // zo's bound, on the file that is opened.
@@ -30754,7 +31526,10 @@ fn a_zo_helpers_record_gives_its_kind_and_its_line_from_beside_its_transcript() 
     let small = r#"{"description":"Survey the tree"}"#;
     let padded = |size: usize| format!("{small}{}", " ".repeat(size - small.len()));
     std::fs::write(&record, padded(bound)).expect("a record at the bound");
-    assert!(helper_about(&transcript).is_some(), "a record at the bound was refused");
+    assert!(
+        helper_about(&transcript).is_some(),
+        "a record at the bound was refused"
+    );
     std::fs::write(&record, padded(bound + 1)).expect("a record past the bound");
     assert_eq!(helper_about(&transcript), None);
 
@@ -30770,7 +31545,11 @@ fn a_zo_helpers_record_gives_its_kind_and_its_line_from_beside_its_transcript() 
         let target = elsewhere.path().join("other.json");
         std::fs::write(&target, small).expect("a good record elsewhere");
         std::os::unix::fs::symlink(&target, &record).expect("a link in its place");
-        assert_eq!(helper_about(&transcript), None, "a link out of the store was followed");
+        assert_eq!(
+            helper_about(&transcript),
+            None,
+            "a link out of the store was followed"
+        );
         std::fs::remove_file(&record).expect("the link goes");
         let name = std::ffi::CString::new(record.to_str().expect("a path")).expect("no NUL");
         // SAFETY: `name` is a NUL-terminated path that outlives the call.
@@ -31031,7 +31810,9 @@ mod handoff_code_road {
     /// What of a code a reader of `text` could use: the code, a group of it,
     /// or the person's own spelling.
     fn holds_the_code(text: &str) -> bool {
-        [A_CODE, "TEST9", TYPED].iter().any(|part| text.contains(part))
+        [A_CODE, "TEST9", TYPED]
+            .iter()
+            .any(|part| text.contains(part))
     }
 
     /// A code is asked for and nothing says where it goes: the window shows no
@@ -31148,10 +31929,21 @@ mod handoff_code_road {
         // no picture of the field after it.
         {
             let form = form.borrow();
-            assert_eq!(form.field.as_deref(), Some(A_CODE), "the code is in the field");
-            assert_eq!(form.doors, ["computer"], "one input, through the desktop door");
+            assert_eq!(
+                form.field.as_deref(),
+                Some(A_CODE),
+                "the code is in the field"
+            );
+            assert_eq!(
+                form.doors,
+                ["computer"],
+                "one input, through the desktop door"
+            );
             let typed = &form.computer[0];
-            assert_eq!(typed.method, zerocode_core::computer_use::ComputerMethod::SetValue);
+            assert_eq!(
+                typed.method,
+                zerocode_core::computer_use::ComputerMethod::SetValue
+            );
             assert_eq!(typed.params["app"], "Form");
             assert_eq!(typed.params["elementIndex"], 3);
             assert_eq!(typed.params["value"], A_CODE);
@@ -31313,7 +32105,11 @@ mod handoff_code_road {
             assert_eq!(envelope_of(&said)["result"]["entered"], true);
             assert!(!holds_the_code(&told(&said)), "{into}: {}", told(&said));
             let form = form.borrow();
-            assert_eq!(form.doors, [door], "{into}: one input, through its own door");
+            assert_eq!(
+                form.doors,
+                [door],
+                "{into}: one input, through its own door"
+            );
             assert_eq!(form.field.as_deref(), Some(A_CODE), "{into}");
             match door {
                 "browser" => assert_eq!(
@@ -31445,7 +32241,10 @@ mod handoff_code_road {
                 (plain.exit_code, plain.stdout, plain.stderr),
                 "{decision:?}"
             );
-            assert!(form.borrow().doors.is_empty(), "{decision:?}: nothing typed");
+            assert!(
+                form.borrow().doors.is_empty(),
+                "{decision:?}: nothing typed"
+            );
         }
     }
 
@@ -31469,7 +32268,16 @@ mod handoff_code_road {
         for argv in [
             &["key", "--key", "return", "--json"][..],
             &["type-text", "--app", "Form", "--text", A_CODE, "--json"][..],
-            &["set-value", "--app", "Form", "--element-index", "3", "--value", A_CODE, "--json"][..],
+            &[
+                "set-value",
+                "--app",
+                "Form",
+                "--element-index",
+                "3",
+                "--value",
+                A_CODE,
+                "--json",
+            ][..],
             &["click", "--app", "Form", "--text", "보내기", "--json"][..],
         ] {
             let refused = at_the_door(argv, &form);
@@ -31639,7 +32447,11 @@ mod handoff_code_road {
         );
         drop(standing);
         for argv in naming_zerocode {
-            assert_eq!(refusal(argv, &apps), None, "{argv:?} once the card has gone");
+            assert_eq!(
+                refusal(argv, &apps),
+                None,
+                "{argv:?} once the card has gone"
+            );
         }
         let plain = confirm::next_id();
         let _plain_standing = Standing(plain.clone());
@@ -31685,7 +32497,11 @@ mod handoff_code_road {
 
     /// A finished shell call as an agent's hook reports it to the window: its
     /// command, and what came back — as one string, and as the two streams.
-    fn finished_call(command: &[String], answer: &zerocode_hookd::TeamAnswer, streams: bool) -> String {
+    fn finished_call(
+        command: &[String],
+        answer: &zerocode_hookd::TeamAnswer,
+        streams: bool,
+    ) -> String {
         let response = if streams {
             json!({ "stdout": answer.stdout, "stderr": answer.stderr })
         } else {
@@ -31837,7 +32653,11 @@ mod handoff_code_road {
 
         // The checks see a code where one is.
         assert!(
-            holds_the_code(&seen(&finished_call(&words(&["handoff"]), &planted(), true))),
+            holds_the_code(&seen(&finished_call(
+                &words(&["handoff"]),
+                &planted(),
+                true
+            ))),
             "the claim seat's evidence is made of the call's streams"
         );
         assert!(
@@ -31865,13 +32685,27 @@ mod handoff_code_road {
     fn the_terminal_the_log_and_the_evidence_folder_hold_no_code() {
         let _hand = one_hand();
         for (road, argv, answer) in roads() {
-            let screen = format!("$ zerocode-computer {}\n{}{}", argv.join(" "), answer.stdout, answer.stderr);
-            assert!(!holds_the_code(&screen), "{road}: the terminal shows the code\n{screen}");
+            let screen = format!(
+                "$ zerocode-computer {}\n{}{}",
+                argv.join(" "),
+                answer.stdout,
+                answer.stderr
+            );
+            assert!(
+                !holds_the_code(&screen),
+                "{road}: the terminal shows the code\n{screen}"
+            );
             let logged = crate::run_evidence::redacted("computer", &argv).join(" ");
-            assert!(!holds_the_code(&logged), "{road}: the evidence line holds the code: {logged}");
+            assert!(
+                !holds_the_code(&logged),
+                "{road}: the evidence line holds the code: {logged}"
+            );
         }
         let planted = format!("$ zerocode-computer handoff\n{}", planted().stdout);
-        assert!(holds_the_code(&planted), "the check sees a code where one is");
+        assert!(
+            holds_the_code(&planted),
+            "the check sees a code where one is"
+        );
     }
 
     /// The text mode's one line is what the pretty printer says: a handoff that
@@ -31908,7 +32742,9 @@ mod handoff_code_road {
             json!({ "resumed": true, "reason": "x", "entered": false, "codeRefused": "secret_reason" }),
         );
         assert!(
-            refused.stdout.contains("\"codeRefused\": \"secret_reason\""),
+            refused
+                .stdout
+                .contains("\"codeRefused\": \"secret_reason\""),
             "an answer that took no code is the pretty JSON: {}",
             refused.stdout
         );
@@ -31966,7 +32802,9 @@ mod browser_form_fill {
             Duration::from_millis(BROWSER_FILL_PENDING_MS),
             POLL,
             move |asked, _| {
-                log.lock().unwrap().push(asked.iter().map(|e| e.handle.clone()).collect());
+                log.lock()
+                    .unwrap()
+                    .push(asked.iter().map(|e| e.handle.clone()).collect());
                 let loaded = began.elapsed() >= Duration::from_millis(300);
                 async move {
                     Ok(answer(&asked, |handle| {
@@ -31985,7 +32823,10 @@ mod browser_form_fill {
         assert_eq!(report.passes, 4, "0, 100, 200 and 300 ms");
         let asked = asked_log.lock().unwrap().clone();
         assert_eq!(asked[0], ["#date", "#time"]);
-        assert!(asked[1..].iter().all(|pass| pass == &["#time"]), "{asked:?}");
+        assert!(
+            asked[1..].iter().all(|pass| pass == &["#time"]),
+            "{asked:?}"
+        );
         assert!(began.elapsed() < Duration::from_millis(BROWSER_FILL_PENDING_MS));
     }
 
@@ -31998,17 +32839,26 @@ mod browser_form_fill {
         };
         let pending = Duration::from_millis(BROWSER_FILL_PENDING_MS);
         let began = tokio::time::Instant::now();
-        let quick = cmd::browser::form::fill_passes(vec![entry("#ghost")], None, pending, POLL, never)
-            .await
-            .expect("answered");
-        assert_eq!(quick.passes, BROWSER_FILL_PASSES, "the passes ran out first");
+        let quick =
+            cmd::browser::form::fill_passes(vec![entry("#ghost")], None, pending, POLL, never)
+                .await
+                .expect("answered");
+        assert_eq!(
+            quick.passes, BROWSER_FILL_PASSES,
+            "the passes ran out first"
+        );
         assert_eq!(quick.results[0].status, FillStatus::NotFound);
         assert!(began.elapsed() < pending);
         let began = tokio::time::Instant::now();
-        let slow =
-            cmd::browser::form::fill_passes(vec![entry("#ghost")], None, pending, pending / 2, never)
-            .await
-            .expect("answered");
+        let slow = cmd::browser::form::fill_passes(
+            vec![entry("#ghost")],
+            None,
+            pending,
+            pending / 2,
+            never,
+        )
+        .await
+        .expect("answered");
         assert_eq!(slow.passes, 3, "the wait ran out first: 0, 1 and 2 s");
         assert!(began.elapsed() <= pending);
         assert!(!slow.all_took());
@@ -32034,7 +32884,10 @@ mod browser_form_fill {
     fn the_form_scripts_are_handed_the_cores_tables_and_the_bundle_as_data() {
         let mut request = cmd::browser::form::form_request();
         assert_eq!(request["controls"], json!(BROWSER_FORM_CONTROLS));
-        assert_eq!(request["frameSeparator"], json!(BROWSER_FORM_FRAME_SEPARATOR));
+        assert_eq!(
+            request["frameSeparator"],
+            json!(BROWSER_FORM_FRAME_SEPARATOR)
+        );
         // The words of a press that cannot be taken back are the one table the
         // window asks a person with (`guarded`), whole and in its rows' order: a
         // page script never presses, on a guess, a control that says one of them.
@@ -32047,8 +32900,19 @@ mod browser_form_fill {
         .concat();
         assert_eq!(request["holds"], json!(held));
         for key in [
-            "notFields", "actions", "scopes", "options", "days", "dayWords", "on", "off", "lists",
-            "listItems", "pressables", "holds", "live",
+            "notFields",
+            "actions",
+            "scopes",
+            "options",
+            "days",
+            "dayWords",
+            "on",
+            "off",
+            "lists",
+            "listItems",
+            "pressables",
+            "holds",
+            "live",
         ] {
             assert!(
                 request[key].as_array().is_some_and(|list| !list.is_empty()),
@@ -32056,17 +32920,37 @@ mod browser_form_fill {
             );
         }
         for cap in [
-            "fieldCap", "actionCap", "optionCap", "wordCap", "valueCap", "answerCap",
-            "frameDepth", "captionDepth", "monthDays", "monthPages", "scanCap", "freshCap",
-            "pieceCap", "outsideCap",
+            "fieldCap",
+            "actionCap",
+            "optionCap",
+            "wordCap",
+            "valueCap",
+            "answerCap",
+            "frameDepth",
+            "captionDepth",
+            "monthDays",
+            "monthPages",
+            "scanCap",
+            "freshCap",
+            "pieceCap",
+            "outsideCap",
         ] {
             assert!(request[cap].as_u64().is_some_and(|n| n > 0), "{cap}");
         }
         let hostile = "\"); alert(1); (\"";
         request["entries"] = json!([{ "handle": "#a", "value": hostile }]);
-        let script = cmd::browser::form::fill_script(&request, cmd::browser::form::BROWSER_FILL_BODY);
-        assert!(!script.contains(hostile), "the value is JSON data in the request");
-        for piece in ["const zcNameOf", "const zcFormFields", "const zcWrite", "request.entries"] {
+        let script =
+            cmd::browser::form::fill_script(&request, cmd::browser::form::BROWSER_FILL_BODY);
+        assert!(
+            !script.contains(hostile),
+            "the value is JSON data in the request"
+        );
+        for piece in [
+            "const zcNameOf",
+            "const zcFormFields",
+            "const zcWrite",
+            "request.entries",
+        ] {
             assert!(script.contains(piece), "the fill script lacks {piece}");
         }
     }
@@ -32155,11 +33039,13 @@ mod browser_form_fill {
         )
         .await
         .expect("answered");
-        assert!(stale.stale && !stale.all_took() && stale.passes == 1, "{stale:?}");
         assert!(
-            zerocode_core::browser_form::fill_lines(&stale).starts_with(
-                zerocode_core::computer_use_protocol::error_code::FORM_STALE
-            )
+            stale.stale && !stale.all_took() && stale.passes == 1,
+            "{stale:?}"
+        );
+        assert!(
+            zerocode_core::browser_form::fill_lines(&stale)
+                .starts_with(zerocode_core::computer_use_protocol::error_code::FORM_STALE)
         );
     }
 
@@ -32197,7 +33083,10 @@ mod browser_form_fill {
                 async move { Ok(first) }
             },
             move |epoch, at| {
-                on_settle.lock().unwrap().push(format!("settle {epoch} {at:?}"));
+                on_settle
+                    .lock()
+                    .unwrap()
+                    .push(format!("settle {epoch} {at:?}"));
                 async move { settled(ending) }
             },
             move |held, epoch| {
@@ -32273,7 +33162,10 @@ mod browser_form_fill {
         let label = "browser-form-memory-test";
         assert_eq!(cmd::browser::form::known_form(label), None);
         cmd::browser::form::remember_form(label, "9:read");
-        assert_eq!(cmd::browser::form::known_form(label).as_deref(), Some("9:read"));
+        assert_eq!(
+            cmd::browser::form::known_form(label).as_deref(),
+            Some("9:read")
+        );
         cmd::browser::form::remember_form(label, "");
         assert_eq!(cmd::browser::form::known_form(label), None);
     }
@@ -32335,9 +33227,14 @@ mod browser_form_fill {
             "remember_form(label, &report.fingerprint)",
             "remember_buttons(label, &report.actions)",
         ] {
-            assert!(road.contains(piece), "the fill road lacks `{piece}`:\n{road}");
+            assert!(
+                road.contains(piece),
+                "the fill road lacks `{piece}`:\n{road}"
+            );
         }
-        let stale = road.find("if report.stale").expect("a stale fill ends first");
+        let stale = road
+            .find("if report.stale")
+            .expect("a stale fill ends first");
         assert!(
             stale < road.find("report.against(").expect("set against"),
             "a stale fill is not set against anything:\n{road}"
@@ -32376,7 +33273,10 @@ mod browser_form_fill {
     async fn press_through(
         press: Result<cmd::browser::BrowserInputReport, String>,
         ending: zerocode_core::agent_browser::Settle,
-    ) -> (Result<cmd::browser::form::PressedAfter, String>, Vec<String>) {
+    ) -> (
+        Result<cmd::browser::form::PressedAfter, String>,
+        Vec<String>,
+    ) {
         let log: Arc<Mutex<Vec<String>>> = Arc::default();
         let (on_before, on_press, on_settle, on_read) =
             (log.clone(), log.clone(), log.clone(), log.clone());
@@ -32395,7 +33295,10 @@ mod browser_form_fill {
                 async move { press }
             },
             move |epoch, at| {
-                on_settle.lock().unwrap().push(format!("settle {epoch} {at:?}"));
+                on_settle
+                    .lock()
+                    .unwrap()
+                    .push(format!("settle {epoch} {at:?}"));
                 async move { settled(ending) }
             },
             move |before| {
@@ -32433,11 +33336,8 @@ mod browser_form_fill {
     #[tokio::test(start_paused = true)]
     async fn a_press_the_page_refuses_is_neither_settled_nor_read() {
         use zerocode_core::agent_browser::Settle;
-        let (done, log) = press_through(
-            Err(cmd::browser::PAGE_TIMED_OUT.to_string()),
-            Settle::Ready,
-        )
-        .await;
+        let (done, log) =
+            press_through(Err(cmd::browser::PAGE_TIMED_OUT.to_string()), Settle::Ready).await;
         assert_eq!(log, ["before", "press"], "{log:?}");
         assert_eq!(done.err(), Some(cmd::browser::PAGE_TIMED_OUT.to_string()));
     }
@@ -32462,8 +33362,15 @@ mod browser_form_fill {
             .nth(1)
             .and_then(|rest| rest.split("\n}\n").next())
             .expect("the click road");
-        for piece in ["known_form(label)", "form::press_in_form(", "press(&pane, selector, None)"] {
-            assert!(road.contains(piece), "the click road lacks `{piece}`:\n{road}");
+        for piece in [
+            "known_form(label)",
+            "form::press_in_form(",
+            "press(&pane, selector, None)",
+        ] {
+            assert!(
+                road.contains(piece),
+                "the click road lacks `{piece}`:\n{road}"
+            );
         }
         assert!(
             road.find("known_form(label)") < road.find("press(&pane, selector, None)"),
@@ -32489,7 +33396,10 @@ mod browser_form_fill {
             "remember_buttons(label, ",
             "remember_form(label, ",
         ] {
-            assert!(road.contains(piece), "the press road lacks `{piece}`:\n{road}");
+            assert!(
+                road.contains(piece),
+                "the press road lacks `{piece}`:\n{road}"
+            );
         }
         assert!(
             !road.contains("sleep(") && !road.contains("Duration::from_millis"),
@@ -32538,8 +33448,8 @@ mod browser_form_fill {
 mod exit_capture {
     use super::*;
     use crate::system_runtime::{
-        Written, coordinator_filed_line, coordinator_lost_letter, exit_capture_within,
-        exit_screen, exit_write, seated_teammates, unheld_panes,
+        Written, coordinator_filed_line, coordinator_lost_letter, exit_capture_within, exit_screen,
+        exit_write, seated_teammates, unheld_panes,
     };
     use std::sync::mpsc::channel;
     use zerocode_lane::{PtyHandle, PtyTransport, PtyTransportError};
@@ -33095,7 +34005,10 @@ mod exit_capture {
         let stored = pane_layout::read(&file);
         assert_eq!(stored[&b][0].agents[&0].id, ENDED);
         assert!(claude_leaves(&stored, ENDED) >= 1, "r3 ②: C lost");
-        assert!(stored[&a][0].agents.is_empty(), "the conversation named twice");
+        assert!(
+            stored[&a][0].agents.is_empty(),
+            "the conversation named twice"
+        );
         assert_eq!(
             pane_layout::standing_worktrees(&stored),
             vec![b.clone()],
@@ -33942,7 +34855,12 @@ mod exit_capture {
         );
         // One a saved leaf already named is the file's either way.
         assert_eq!(
-            coordinator_filed_line(&pane, "run-4275", pane_layout::Filed::Named, &failed.written),
+            coordinator_filed_line(
+                &pane,
+                "run-4275",
+                pane_layout::Filed::Named,
+                &failed.written
+            ),
             None
         );
     }
@@ -34714,16 +35632,31 @@ fn required_computer_sharing_defaults_off_and_survives_the_settings_repository()
     let enabled = mutate_settings(&repository, |settings| {
         settings.computer_share_required = true;
         Ok(())
-    }).expect("enable");
-    assert_eq!(serde_json::to_value(enabled).unwrap()["computer_share_required"], true);
+    })
+    .expect("enable");
+    assert_eq!(
+        serde_json::to_value(enabled).unwrap()["computer_share_required"],
+        true
+    );
     drop(repository);
     let restarted = settings::SettingsRepository::new(directory.path());
-    assert!(load_settings(&restarted).expect("restart").document.computer_share_required);
+    assert!(
+        load_settings(&restarted)
+            .expect("restart")
+            .document
+            .computer_share_required
+    );
     mutate_settings(&restarted, |settings| {
         settings.computer_share_required = false;
         Ok(())
-    }).expect("disable");
-    assert!(!load_settings(&restarted).expect("disabled").document.computer_share_required);
+    })
+    .expect("disable");
+    assert!(
+        !load_settings(&restarted)
+            .expect("disabled")
+            .document
+            .computer_share_required
+    );
 }
 
 /// A mirror pane closes with no person's hand, and only a mirror does
@@ -34740,9 +35673,16 @@ fn only_a_mirror_the_window_opened_closes_without_a_hand() {
         "a mirror ended by another road stays among the mirrors:\n{closing}"
     );
     let opening = block_after(backend, "fn open_mirror_term(");
-    let noted = opening.find("note_mirror_term(id);").expect("a mirror is noted");
-    let held = opening.find("state.hold_terminal(id, pty);").expect("a mirror is held");
-    assert!(noted < held, "a mirror is held before it is noted:\n{opening}");
+    let noted = opening
+        .find("note_mirror_term(id);")
+        .expect("a mirror is noted");
+    let held = opening
+        .find("state.hold_terminal(id, pty);")
+        .expect("a mirror is held");
+    assert!(
+        noted < held,
+        "a mirror is held before it is noted:\n{opening}"
+    );
     use crate::cmd::terminal::{forget_mirror_term, mirror_close_allowed, note_mirror_term};
     let mirror: TermId = 4_100_001;
     let shell: TermId = 4_100_002;
@@ -34779,8 +35719,7 @@ fn a_hand_over_past_the_windows_deadline_leaves_the_pane_alone() {
 #[test]
 fn only_a_pane_the_ledger_does_not_drive_hands_its_conversation_to_a_wire() {
     use crate::cmd::wire::{
-        COORDINATOR_PANE_STAYS, LEDGER_UNREAD_PANE_STAYS, WORKER_PANE_STAYS,
-        pane_the_ledger_drives,
+        COORDINATOR_PANE_STAYS, LEDGER_UNREAD_PANE_STAYS, WORKER_PANE_STAYS, pane_the_ledger_drives,
     };
     use crate::orchestration::restart_census::KeyedPane;
     let coordinator_at = |term| KeyedPane {
@@ -34794,9 +35733,11 @@ fn only_a_pane_the_ledger_does_not_drive_hands_its_conversation_to_a_wire() {
     );
     // A worker's seat, refused before the coordinators are asked.
     assert_eq!(
-        pane_the_ledger_drives(3, || Some(vec![3]), || {
-            unreachable!("a worker's seat asks for no coordinators")
-        }),
+        pane_the_ledger_drives(
+            3,
+            || Some(vec![3]),
+            || { unreachable!("a worker's seat asks for no coordinators") }
+        ),
         Some(WORKER_PANE_STAYS)
     );
     // A run's coordinator seat.
@@ -34818,9 +35759,11 @@ fn only_a_pane_the_ledger_does_not_drive_hands_its_conversation_to_a_wire() {
         Some(LEDGER_UNREAD_PANE_STAYS)
     );
     assert_eq!(
-        pane_the_ledger_drives(7, || None, || {
-            unreachable!("an unread ledger asks for no coordinators")
-        }),
+        pane_the_ledger_drives(
+            7,
+            || None,
+            || { unreachable!("an unread ledger asks for no coordinators") }
+        ),
         Some(LEDGER_UNREAD_PANE_STAYS)
     );
 }
@@ -34886,7 +35829,10 @@ fn only_a_cli_the_window_spawned_as_the_pane_and_that_reads_its_input_is_told_to
         child_in_front: Some(false),
         ..spawned
     };
-    assert_eq!(pane_cli_cannot_leave("claude", &shell), Some(SHELL_PANE_STAYS));
+    assert_eq!(
+        pane_cli_cannot_leave("claude", &shell),
+        Some(SHELL_PANE_STAYS)
+    );
     // The same shell back at its prompt: the child is in front, but it is no
     // agent this window spawned.
     let at_prompt = PaneCli {
@@ -34902,7 +35848,10 @@ fn only_a_cli_the_window_spawned_as_the_pane_and_that_reads_its_input_is_told_to
         child_in_front: Some(false),
         ..spawned
     };
-    assert_eq!(pane_cli_cannot_leave("claude", &covered), Some(SHELL_PANE_STAYS));
+    assert_eq!(
+        pane_cli_cannot_leave("claude", &covered),
+        Some(SHELL_PANE_STAYS)
+    );
     // A terminal that cannot say who is in front, or which child it has.
     for unknown in [
         PaneCli {
@@ -34914,14 +35863,20 @@ fn only_a_cli_the_window_spawned_as_the_pane_and_that_reads_its_input_is_told_to
             ..spawned
         },
     ] {
-        assert_eq!(pane_cli_cannot_leave("claude", &unknown), Some(SHELL_PANE_STAYS));
+        assert_eq!(
+            pane_cli_cannot_leave("claude", &unknown),
+            Some(SHELL_PANE_STAYS)
+        );
     }
     // What the window spawned there was another process, or another agent.
     let other_pid = PaneCli {
         launched: Some((401, "claude")),
         ..spawned
     };
-    assert_eq!(pane_cli_cannot_leave("claude", &other_pid), Some(SHELL_PANE_STAYS));
+    assert_eq!(
+        pane_cli_cannot_leave("claude", &other_pid),
+        Some(SHELL_PANE_STAYS)
+    );
     let other_agent = PaneCli {
         launched: Some((400, "codex")),
         ..spawned
@@ -34958,7 +35913,10 @@ fn only_a_cli_the_window_spawned_as_the_pane_and_that_reads_its_input_is_told_to
             state: busy,
             ..spawned
         };
-        assert_eq!(pane_cli_cannot_leave("claude", &busy), Some(PANE_NOT_AT_REST));
+        assert_eq!(
+            pane_cli_cannot_leave("claude", &busy),
+            Some(PANE_NOT_AT_REST)
+        );
     }
     // A helper or a background shell its exit would end.
     let helping = PaneCli {
@@ -35194,7 +36152,10 @@ fn the_hand_over_asks_its_gates_before_typing_and_names_a_refusal_after_it() {
     let spawn = stand
         .find("state.shell_runtime().wires.start(")
         .expect("stand_wire starts no wire");
-    assert!(gate < spawn, "the wire starts before the pane is asked:\n{stand}");
+    assert!(
+        gate < spawn,
+        "the wire starts before the pane is asked:\n{stand}"
+    );
     let hand = block_after(backend, "fn hand_over_pane(");
     let again = hand
         .find("pane_cli_refusal(state, term, agent, Probing::Now)?;")
@@ -35202,13 +36163,19 @@ fn the_hand_over_asks_its_gates_before_typing_and_names_a_refusal_after_it() {
     let typed = hand
         .find("crate::answer_door::type_if_up(")
         .expect("the hand-over types no exit command");
-    assert!(again < typed, "the pane is asked after its exit command:\n{hand}");
+    assert!(
+        again < typed,
+        "the pane is asked after its exit command:\n{hand}"
+    );
     // The probe types at the pane, so it is the last thing asked: after the
     // wire and the conversation's record (t-84850 r3 P3-5).
     let record = hand
         .find("wire_cannot_take(")
         .expect("the hand-over does not ask the wire");
-    assert!(record < again, "the probe can be typed before the wire is asked:\n{hand}");
+    assert!(
+        record < again,
+        "the probe can be typed before the wire is asked:\n{hand}"
+    );
     // From the pause after the first key on, the exit command is on the line.
     let after = &hand[typed
         + hand[typed..]
@@ -35218,15 +36185,19 @@ fn the_hand_over_asks_its_gates_before_typing_and_names_a_refusal_after_it() {
         .match_indices("Err(")
         .map(|(at, _)| after[at..].chars().take(120).collect())
         .collect();
-    assert!(!refusals.is_empty(), "no refusal after the exit command:\n{after}");
+    assert!(
+        !refusals.is_empty(),
+        "no refusal after the exit command:\n{after}"
+    );
     for refusal in refusals {
         assert!(
             refusal.contains("EXIT_TYPED_PANE_STANDS"),
             "a refusal after the exit command was typed does not say so:\n{refusal}"
         );
     }
-    let walk: String = after
-        [after.find("walk_key_groups(").expect("the rest of the line is not walked")..]
+    let walk: String = after[after
+        .find("walk_key_groups(")
+        .expect("the rest of the line is not walked")..]
         .chars()
         .filter(|glyph| !glyph.is_whitespace())
         .take(160)
@@ -35306,9 +36277,24 @@ fn transcript_archive_keeps_evicted_messages_without_retained_duplicates() {
         value[index_key] = index.into();
         format!("{value}\n")
     };
-    std::fs::write(&path, format!("{{\"type\":\"session_meta\",\"compaction\":{{\"first_kept_message_index\":10}}}}\n{}", record("message", "turn_index", 10, "current"))).expect("current log");
+    std::fs::write(
+        &path,
+        format!(
+            "{{\"type\":\"session_meta\",\"compaction\":{{\"first_kept_message_index\":10}}}}\n{}",
+            record("message", "turn_index", 10, "current")
+        ),
+    )
+    .expect("current log");
     let archive = path.with_extension("vault.jsonl");
-    std::fs::write(&archive, format!("{}{}", record("vault", "vault_seq", 0, "archived needle"), record("vault", "vault_seq", 10, "current"))).expect("vault");
+    std::fs::write(
+        &archive,
+        format!(
+            "{}{}",
+            record("vault", "vault_seq", 0, "archived needle"),
+            record("vault", "vault_seq", 10, "current")
+        ),
+    )
+    .expect("vault");
     let old = transcript_log_source(&path, LogRead::Tail, true, true).expect("archive page");
     assert_eq!(old.turns.len(), 1);
     assert_eq!(old.turns[0].turn.text, "archived needle");
@@ -35322,7 +36308,9 @@ fn transcript_archive_keeps_evicted_messages_without_retained_duplicates() {
 /// of the person's words and an answer, and `tail` steps after them. No
 /// words of a real session.
 fn atif_document(pairs: usize, tail: &[serde_json::Value]) -> String {
-    let mut steps = vec![serde_json::json!({"step_id": 1, "source": "system", "message": "You are an example agent."})];
+    let mut steps = vec![
+        serde_json::json!({"step_id": 1, "source": "system", "message": "You are an example agent."}),
+    ];
     for at in 0..pairs {
         steps.push(serde_json::json!({"step_id": steps.len() + 1, "source": "user", "message": format!("example question {at}")}));
         steps.push(serde_json::json!({"step_id": steps.len() + 1, "source": "agent", "model_name": "example-model", "message": format!("example answer {at}")}));
@@ -35342,11 +36330,30 @@ fn a_session_document_is_read_by_step() {
     let path = dir.path().join("example-session.json");
     std::fs::write(&path, atif_document(2, &[])).expect("document");
     let first = document_log(&path, LogRead::Tail, false).expect("the tail");
-    let texts = |log: &crate::shell_runtime::SubagentLog| log.turns.iter().map(|one| one.turn.text.clone()).collect::<Vec<_>>();
+    let texts = |log: &crate::shell_runtime::SubagentLog| {
+        log.turns
+            .iter()
+            .map(|one| one.turn.text.clone())
+            .collect::<Vec<_>>()
+    };
     assert!(first.found && !first.skipped);
-    assert_eq!(texts(&first), ["example question 0", "example answer 0", "example question 1", "example answer 1"]);
-    assert_eq!((first.start, first.next, first.folded, first.more), (0, 5, false, false));
-    assert_eq!(first.turns.iter().map(|one| one.line).collect::<Vec<_>>(), [1, 2, 3, 4]);
+    assert_eq!(
+        texts(&first),
+        [
+            "example question 0",
+            "example answer 0",
+            "example question 1",
+            "example answer 1"
+        ]
+    );
+    assert_eq!(
+        (first.start, first.next, first.folded, first.more),
+        (0, 5, false, false)
+    );
+    assert_eq!(
+        first.turns.iter().map(|one| one.line).collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
     assert_eq!(first.model.as_deref(), Some("example-model"));
     let quiet = document_log(&path, LogRead::After(first.next), false).expect("nothing new");
     assert!(quiet.turns.is_empty() && quiet.next == 5);
@@ -35379,7 +36386,10 @@ fn a_long_session_document_folds_and_a_waiting_call_is_held_back() {
     let path = dir.path().join("example-session.json");
     std::fs::write(&path, atif_document(50, &[])).expect("document");
     let tail = document_log(&path, LogRead::Tail, false).expect("the tail");
-    assert_eq!(tail.turns.len(), crate::shell_runtime::TRANSCRIPT_SAID_TURNS);
+    assert_eq!(
+        tail.turns.len(),
+        crate::shell_runtime::TRANSCRIPT_SAID_TURNS
+    );
     assert_eq!((tail.start, tail.next, tail.folded), (61, 101, true));
     let above = document_log(&path, LogRead::Before(tail.start), false).expect("above");
     assert_eq!((above.start, above.folded), (21, true));
@@ -35416,22 +36426,40 @@ fn a_turn_written_after_its_stop_is_told_until_the_page_has_read_it() {
         zerocode_core::vault::turn_write_settle("devin"),
         Some(&zerocode_core::vault::TURN_WRITE_SETTLE[..])
     );
-    assert_eq!(zerocode_core::vault::turn_write_settle("claude"), None, "a store written as the turn goes");
+    assert_eq!(
+        zerocode_core::vault::turn_write_settle("claude"),
+        None,
+        "a store written as the turn goes"
+    );
     // A look: no file, the turn's first write, the same file again, the
     // document written whole again as it grew.
     let dir = tempfile::tempdir().expect("transcript folder");
     let path = dir.path().join("example-session.json");
     let at_stop = file_stamp(&path);
-    assert!(at_stop.is_none() && !moved_since(at_stop, file_stamp(&path)), "no file is no news");
+    assert!(
+        at_stop.is_none() && !moved_since(at_stop, file_stamp(&path)),
+        "no file is no news"
+    );
     std::fs::write(&path, atif_document(1, &[])).expect("the CLI writes the turn");
     let written = file_stamp(&path);
     assert!(moved_since(at_stop, written), "a first write is news");
-    assert!(!moved_since(written, file_stamp(&path)), "the same file is no news again");
+    assert!(
+        !moved_since(written, file_stamp(&path)),
+        "the same file is no news again"
+    );
     std::fs::write(&path, atif_document(2, &[])).expect("the CLI writes it whole again");
-    assert!(moved_since(written, file_stamp(&path)), "a document written whole again is news");
+    assert!(
+        moved_since(written, file_stamp(&path)),
+        "a document written whole again is news"
+    );
 
     // The same looks, short, so the test waits on nothing but the thread.
-    static LOOKS: [Duration; 4] = [Duration::from_millis(5), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(40)];
+    static LOOKS: [Duration; 4] = [
+        Duration::from_millis(5),
+        Duration::from_millis(10),
+        Duration::from_millis(20),
+        Duration::from_millis(40),
+    ];
     /// The looks after a Stop that found no file: the file each look finds
     /// (`None`: none yet), the looks after which the page has read a
     /// document that holds the turn, and whether a newer word came first —
@@ -35439,7 +36467,8 @@ fn a_turn_written_after_its_stop_is_told_until_the_page_has_read_it() {
     fn looks(files: [Option<u64>; 4], read_after: Option<usize>, newer: bool) -> (usize, usize) {
         let looked = Arc::new(AtomicUsize::new(0));
         let told = Arc::new(AtomicUsize::new(0));
-        let (looking, reading, telling) = (Arc::clone(&looked), Arc::clone(&looked), Arc::clone(&told));
+        let (looking, reading, telling) =
+            (Arc::clone(&looked), Arc::clone(&looked), Arc::clone(&told));
         // The thread's end drops this, which is all the test waits for.
         let (alive, ended) = std::sync::mpsc::channel::<()>();
         tell_when_settled(
@@ -35455,24 +36484,45 @@ fn a_turn_written_after_its_stop_is_told_until_the_page_has_read_it() {
                 telling.fetch_add(1, Ordering::SeqCst);
             },
         );
-        assert_eq!(ended.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected), "the looks never ended");
+        assert_eq!(
+            ended.recv_timeout(Duration::from_secs(5)),
+            Err(RecvTimeoutError::Disconnected),
+            "the looks never ended"
+        );
         (told.load(Ordering::SeqCst), looked.load(Ordering::SeqCst))
     }
     // The first change, mid-write, the page could not read; the file moved
     // on at the next look, and the page read that: told twice, looks ended.
-    assert_eq!(looks([Some(1), Some(2), Some(2), Some(2)], Some(2), false), (2, 2), "a change the page could not read was the last word");
+    assert_eq!(
+        looks([Some(1), Some(2), Some(2), Some(2)], Some(2), false),
+        (2, 2),
+        "a change the page could not read was the last word"
+    );
     // Read at once: told once, and no look after the page has it.
-    assert_eq!(looks([Some(1), Some(1), Some(1), Some(1)], Some(1), false), (1, 1));
+    assert_eq!(
+        looks([Some(1), Some(1), Some(1), Some(1)], Some(1), false),
+        (1, 1)
+    );
     // Written only at the last look: told then.
     assert_eq!(looks([None, None, None, Some(1)], None, false), (1, 4));
     // A page that does not read is told once a change, at every look made.
-    assert_eq!(looks([Some(1), Some(1), Some(1), Some(1)], None, false), (1, 4));
+    assert_eq!(
+        looks([Some(1), Some(1), Some(1), Some(1)], None, false),
+        (1, 4)
+    );
     // Nothing written: every look made, nothing told.
     assert_eq!(looks([None, None, None, None], None, false), (0, 4));
     // The page read the turn before the first look: nothing to tell.
-    assert_eq!(looks([Some(1), Some(1), Some(1), Some(1)], Some(0), false), (0, 0));
+    assert_eq!(
+        looks([Some(1), Some(1), Some(1), Some(1)], Some(0), false),
+        (0, 0)
+    );
     // A newer word before the first look: no look, nothing told.
-    assert_eq!(looks([Some(1), Some(1), Some(1), Some(1)], None, true), (0, 0), "a late Done stood over a newer word");
+    assert_eq!(
+        looks([Some(1), Some(1), Some(1), Some(1)], None, true),
+        (0, 0),
+        "a late Done stood over a newer word"
+    );
 }
 
 /// A document read while its CLI wrote it is nothing new, the cursor where it
@@ -35494,7 +36544,11 @@ fn a_session_document_mid_write_or_past_its_cap_reads_nothing_new() {
 
 /// Devin's hook as the hook road reads it: an envelope of the pane `term`,
 /// its payload the hook's own fields with its event's name and session.
-fn settling_hook(term: u32, event: &str, mut body: serde_json::Value) -> zerocode_core::HookEnvelope {
+fn settling_hook(
+    term: u32,
+    event: &str,
+    mut body: serde_json::Value,
+) -> zerocode_core::HookEnvelope {
     body["hook_event_name"] = serde_json::json!(event);
     body["session_id"] = serde_json::json!("example-session");
     zerocode_core::HookEnvelope {
@@ -35526,7 +36580,10 @@ fn a_turn_shown_from_its_hooks_then_its_document_shows_each_step_once() {
     use zerocode_core::transcript::TranscriptTurn;
     const TERM: u32 = 125_261;
     let held = std::sync::Mutex::new(HashMap::new());
-    let lock = || held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lock = || {
+        held.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
     let dir = tempfile::tempdir().expect("transcript folder");
     let path = dir.path().join("example-session.json");
     /// The steps that stand twice among the read rows and the live ones.
@@ -35539,12 +36596,22 @@ fn a_turn_shown_from_its_hooks_then_its_document_shows_each_step_once() {
             };
             *seen.entry(key).or_default() += 1;
         }
-        seen.into_iter().filter(|(_, count)| *count > 1).map(|(key, _)| key).collect()
+        seen.into_iter()
+            .filter(|(_, count)| *count > 1)
+            .map(|(key, _)| key)
+            .collect()
     }
     // One read as the page makes it: on from its cursor.
     let read = |shown: &mut Vec<TranscriptTurn>, next: &mut Option<u64>| -> Vec<TranscriptTurn> {
-        let log = whole_document_log(lock, TERM, Some("example-session"), &path, next.map_or(LogRead::Tail, LogRead::After), false)
-            .expect("a read");
+        let log = whole_document_log(
+            lock,
+            TERM,
+            Some("example-session"),
+            &path,
+            next.map_or(LogRead::Tail, LogRead::After),
+            false,
+        )
+        .expect("a read");
         shown.extend(log.turns.iter().map(|one| one.turn.clone()));
         *next = Some(log.next);
         log.live_turns
@@ -35552,9 +36619,21 @@ fn a_turn_shown_from_its_hooks_then_its_document_shows_each_step_once() {
     let hook = |event: &str, body: &serde_json::Value| -> HookFold {
         let envelope = settling_hook(TERM, event, body.clone());
         let report = crate::hooks::report_of(&envelope, None, false).expect("a report");
-        hear_live_turn(lock, &report, &envelope.payload, || file_stamp(&path), 1_000).expect("Devin's store settles after a turn")
+        hear_live_turn(
+            lock,
+            &report,
+            &envelope.payload,
+            || file_stamp(&path),
+            1_000,
+        )
+        .expect("Devin's store settles after a turn")
     };
-    let roles = |turns: &[TranscriptTurn]| turns.iter().map(|turn| turn.role.clone()).collect::<Vec<_>>();
+    let roles = |turns: &[TranscriptTurn]| {
+        turns
+            .iter()
+            .map(|turn| turn.role.clone())
+            .collect::<Vec<_>>()
+    };
     let call = serde_json::json!({"prompt_id": "p-2", "tool_name": "exec", "tool_input": {"command": "ls"}, "tool_use_id": "call-2"});
     let mut result = call.clone();
     result["tool_response"] = serde_json::json!({"success": true, "output": "a.rs", "error": null});
@@ -35565,20 +36644,42 @@ fn a_turn_shown_from_its_hooks_then_its_document_shows_each_step_once() {
     assert!(now.is_empty() && shown.len() == 2);
 
     // Turn 2 runs on its hooks; the Stop comes before the call's result.
-    hook("UserPromptSubmit", &serde_json::json!({"prompt": "example question 1", "prompt_id": "p-2"}));
+    hook(
+        "UserPromptSubmit",
+        &serde_json::json!({"prompt": "example question 1", "prompt_id": "p-2"}),
+    );
     let mut steps = vec![read(&mut shown, &mut next)];
     hook("PreToolUse", &call);
     steps.push(read(&mut shown, &mut next));
-    hook("Stop", &serde_json::json!({"prompt_id": "p-2", "last_assistant_message": "example answer 1"}));
+    hook(
+        "Stop",
+        &serde_json::json!({"prompt_id": "p-2", "last_assistant_message": "example answer 1"}),
+    );
     steps.push(read(&mut shown, &mut next));
-    assert_eq!(hook("PostToolUse", &result), HookFold { drawn: true, late: true }, "a result after the Stop");
+    assert_eq!(
+        hook("PostToolUse", &result),
+        HookFold {
+            drawn: true,
+            late: true
+        },
+        "a result after the Stop"
+    );
     steps.push(read(&mut shown, &mut next));
     assert_eq!(
         steps.iter().map(|live| roles(live)).collect::<Vec<_>>(),
-        [vec!["user"], vec!["user", "tool"], vec!["user", "tool", "assistant"], vec!["user", "tool", "tool_result", "assistant"]]
+        [
+            vec!["user"],
+            vec!["user", "tool"],
+            vec!["user", "tool", "assistant"],
+            vec!["user", "tool", "tool_result", "assistant"]
+        ]
     );
     for live in &steps {
-        assert_eq!(twice(&shown, live), Vec::<String>::new(), "a step stood twice mid-turn");
+        assert_eq!(
+            twice(&shown, live),
+            Vec::<String>::new(),
+            "a step stood twice mid-turn"
+        );
     }
     assert_eq!(shown.len(), 2, "the document held nothing of turn 2 yet");
 
@@ -35593,21 +36694,50 @@ fn a_turn_shown_from_its_hooks_then_its_document_shows_each_step_once() {
     ];
     std::fs::write(&path, atif_document(1, &turn_2)).expect("turn 2 written");
     let after = read(&mut shown, &mut next);
-    assert!(after.is_empty(), "live turns stood beside the document's: {:?}", roles(&after));
-    assert_eq!(roles(&shown[2..]), ["user", "tool", "tool_result", "assistant"]);
+    assert!(
+        after.is_empty(),
+        "live turns stood beside the document's: {:?}",
+        roles(&after)
+    );
+    assert_eq!(
+        roles(&shown[2..]),
+        ["user", "tool", "tool_result", "assistant"]
+    );
     assert_eq!(twice(&shown, &after), Vec::<String>::new());
 
     // A hook of the written turn that comes late draws nothing, and is late.
-    assert_eq!(hook("PostToolUse", &result), HookFold { drawn: false, late: true });
+    assert_eq!(
+        hook("PostToolUse", &result),
+        HookFold {
+            drawn: false,
+            late: true
+        }
+    );
     let mut bare = result.clone();
     bare.as_object_mut().expect("an object").remove("prompt_id");
-    assert_eq!(hook("PostToolUse", &bare), HookFold { drawn: false, late: true });
     assert_eq!(
-        hook("Stop", &serde_json::json!({"prompt_id": "p-2", "last_assistant_message": "example answer 1"})),
-        HookFold { drawn: false, late: true }
+        hook("PostToolUse", &bare),
+        HookFold {
+            drawn: false,
+            late: true
+        }
+    );
+    assert_eq!(
+        hook(
+            "Stop",
+            &serde_json::json!({"prompt_id": "p-2", "last_assistant_message": "example answer 1"})
+        ),
+        HookFold {
+            drawn: false,
+            late: true
+        }
     );
     let late = read(&mut shown, &mut next);
-    assert!(late.is_empty(), "a late hook stood a written step again: {:?}", roles(&late));
+    assert!(
+        late.is_empty(),
+        "a late hook stood a written step again: {:?}",
+        roles(&late)
+    );
     assert_eq!(shown.len(), 6);
     assert_eq!(twice(&shown, &late), Vec::<String>::new());
 }
@@ -35618,33 +36748,63 @@ fn a_session_document_with_a_pending_tool_result_does_not_end_the_stop_checks() 
     use crate::pane_runtime::{file_stamp, hear_live_turn};
     const TERM: u32 = 125_261;
     let held = std::sync::Mutex::new(HashMap::new());
-    let lock = || held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lock = || {
+        held.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
     let dir = tempfile::tempdir().expect("transcript folder");
     let path = dir.path().join("example-session.json");
     let hook = |event, body| {
         let envelope = settling_hook(TERM, event, body);
         let report = crate::hooks::report_of(&envelope, None, false).expect("a report");
-        hear_live_turn(lock, &report, &envelope.payload, || file_stamp(&path), 1_000);
+        hear_live_turn(
+            lock,
+            &report,
+            &envelope.payload,
+            || file_stamp(&path),
+            1_000,
+        );
     };
-    let read = |read| whole_document_log(lock, TERM, Some("example-session"), &path, read, false)
-        .expect("the page reads the document");
+    let read = |read| {
+        whole_document_log(lock, TERM, Some("example-session"), &path, read, false)
+            .expect("the page reads the document")
+    };
     std::fs::write(&path, atif_document(1, &[])).expect("the earlier turn");
     let first = read(LogRead::Tail);
-    hook("UserPromptSubmit", serde_json::json!({"prompt_id": "p-2", "prompt": "list the files"}));
-    hook("Stop", serde_json::json!({"prompt_id": "p-2", "last_assistant_message": "Found the files."}));
+    hook(
+        "UserPromptSubmit",
+        serde_json::json!({"prompt_id": "p-2", "prompt": "list the files"}),
+    );
+    hook(
+        "Stop",
+        serde_json::json!({"prompt_id": "p-2", "last_assistant_message": "Found the files."}),
+    );
     let landed = || lock()[&TERM].document_holds(Some("example-session"), Some("p-2"));
 
     let question = serde_json::json!({"source": "user", "message": "list the files"});
     let mut call = serde_json::json!({"source": "agent", "message": "",
         "tool_calls": [{"tool_call_id": "doc-call", "function_name": "exec", "arguments": {"command": "ls"}}]});
-    std::fs::write(&path, atif_document(1, &[question.clone(), call.clone()])).expect("an incomplete step");
+    std::fs::write(&path, atif_document(1, &[question.clone(), call.clone()]))
+        .expect("an incomplete step");
     let partial = read(LogRead::After(first.next));
-    assert!(!landed(), "a parsed document with a pending call ended the checks");
-    assert_eq!(partial.live_turns.len(), 2, "the provisional turn went before its answer landed");
-    assert_eq!(partial.next, first.next, "the page should swap the whole turn once");
+    assert!(
+        !landed(),
+        "a parsed document with a pending call ended the checks"
+    );
+    assert_eq!(
+        partial.live_turns.len(),
+        2,
+        "the provisional turn went before its answer landed"
+    );
+    assert_eq!(
+        partial.next, first.next,
+        "the page should swap the whole turn once"
+    );
 
-    call["observation"] = serde_json::json!({"results": [{"source_call_id": "doc-call", "content": "a.rs"}]});
-    std::fs::write(&path, atif_document(1, &[question.clone(), call.clone()])).expect("the tool result");
+    call["observation"] =
+        serde_json::json!({"results": [{"source_call_id": "doc-call", "content": "a.rs"}]});
+    std::fs::write(&path, atif_document(1, &[question.clone(), call.clone()]))
+        .expect("the tool result");
     let interim = read(LogRead::After(partial.next));
     assert!(!landed(), "this Stop's assistant answer is still missing");
     assert_eq!(interim.next, partial.next);
@@ -35652,8 +36812,13 @@ fn a_session_document_with_a_pending_tool_result_does_not_end_the_stop_checks() 
     std::fs::write(&path, atif_document(1, &[question, call, answer])).expect("the completed turn");
     let done = read(LogRead::After(partial.next));
     assert!(landed() && done.live_turns.is_empty());
-    assert_eq!(done.turns.iter().map(|row| row.turn.role.as_str()).collect::<Vec<_>>(),
-        ["user", "tool", "tool_result", "assistant"]);
+    assert_eq!(
+        done.turns
+            .iter()
+            .map(|row| row.turn.role.as_str())
+            .collect::<Vec<_>>(),
+        ["user", "tool", "tool_result", "assistant"]
+    );
 }
 
 /// A result that comes after its turn's Stop (t-125261 F1): the classifier
@@ -35667,20 +36832,29 @@ fn a_result_after_its_turns_stop_reaches_the_page_and_not_the_panes_state() {
     use zerocode_core::hook::HookState;
     const TERM: u32 = 125_262;
     let held = std::sync::Mutex::new(HashMap::new());
-    let lock = || held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lock = || {
+        held.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
     let mut published = Vec::new();
     let mut page_told = Vec::new();
     let mut dispatch = |event, body| {
         let envelope = settling_hook(TERM, event, body);
         let report = crate::hooks::report_of(&envelope, None, false).expect("a report");
         let fold = hear_live_turn(lock, &report, &envelope.payload, || None, 1_000);
-        route_hook_report(report, fold, |term| page_told.push(term), |report| published.push(report.state));
+        route_hook_report(
+            report,
+            fold,
+            |term| page_told.push(term),
+            |report| published.push(report.state),
+        );
     };
     let question = serde_json::json!({"prompt": "build it", "prompt_id": "p-1"});
     let call = serde_json::json!({"prompt_id": "p-1", "tool_name": "exec", "tool_input": {"command": "cargo build"}, "tool_use_id": "c-1"});
     let stop = serde_json::json!({"prompt_id": "p-1", "last_assistant_message": "Built."});
     let mut result = call.clone();
-    result["tool_response"] = serde_json::json!({"success": true, "output": "Finished", "error": null});
+    result["tool_response"] =
+        serde_json::json!({"success": true, "output": "Finished", "error": null});
     dispatch("UserPromptSubmit", question.clone());
     dispatch("PreToolUse", call);
     dispatch("Stop", stop.clone());
@@ -35694,8 +36868,14 @@ fn a_result_after_its_turns_stop_reaches_the_page_and_not_the_panes_state() {
 
     for i in 2..=7 {
         let id = format!("p-{i}");
-        dispatch("UserPromptSubmit", serde_json::json!({"prompt_id": id, "prompt": "next"}));
-        dispatch("Stop", serde_json::json!({"prompt_id": id, "last_assistant_message": "Done."}));
+        dispatch(
+            "UserPromptSubmit",
+            serde_json::json!({"prompt_id": id, "prompt": "next"}),
+        );
+        dispatch(
+            "Stop",
+            serde_json::json!({"prompt_id": id, "last_assistant_message": "Done."}),
+        );
     }
     dispatch("PostToolUse", result);
     dispatch("UserPromptSubmit", question);
@@ -35705,8 +36885,15 @@ fn a_result_after_its_turns_stop_reaches_the_page_and_not_the_panes_state() {
     for _ in 2..=7 {
         expected.extend([HookState::Working, HookState::Done]);
     }
-    assert_eq!(published, expected, "an ended prompt published its state again");
-    assert_eq!(page_told, [TERM], "only the first late result changed provisional rows");
+    assert_eq!(
+        published, expected,
+        "an ended prompt published its state again"
+    );
+    assert_eq!(
+        page_told,
+        [TERM],
+        "only the first late result changed provisional rows"
+    );
 }
 
 /// A pane whose CLI changed (t-125261 F3): the rows its hooks told are of
@@ -35718,12 +36905,22 @@ fn a_pane_whose_cli_changed_shows_no_row_of_the_one_before() {
     use crate::pane_runtime::hear_live_turn;
     const TERM: u32 = 125_263;
     let held = std::sync::Mutex::new(HashMap::new());
-    let lock = || held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let envelope = settling_hook(TERM, "UserPromptSubmit", serde_json::json!({"prompt": "hello", "prompt_id": "p-1"}));
+    let lock = || {
+        held.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let envelope = settling_hook(
+        TERM,
+        "UserPromptSubmit",
+        serde_json::json!({"prompt": "hello", "prompt_id": "p-1"}),
+    );
     let report = crate::hooks::report_of(&envelope, None, false).expect("a report");
     assert!(hear_live_turn(lock, &report, &envelope.payload, || None, 1_000).is_some());
     assert_eq!(live_rows(&lock(), TERM, Some("example-session")).len(), 1);
-    assert!(live_rows(&lock(), TERM, Some("another-session")).is_empty(), "another conversation's rows");
+    assert!(
+        live_rows(&lock(), TERM, Some("another-session")).is_empty(),
+        "another conversation's rows"
+    );
     assert!(live_rows(&lock(), TERM, None).is_empty());
 
     // Another CLI in the same terminal reports: the turns go.
@@ -35733,8 +36930,14 @@ fn a_pane_whose_cli_changed_shows_no_row_of_the_one_before() {
         ..envelope
     };
     let report = crate::hooks::report_of(&other, None, false).expect("a report");
-    assert_eq!(hear_live_turn(lock, &report, &other.payload, || None, 1_000), None);
-    assert!(!lock().contains_key(&TERM), "the turns of the CLI before stayed");
+    assert_eq!(
+        hear_live_turn(lock, &report, &other.payload, || None, 1_000),
+        None
+    );
+    assert!(
+        !lock().contains_key(&TERM),
+        "the turns of the CLI before stayed"
+    );
 }
 
 /// The page of a session document whose file did not move since its last
@@ -35749,29 +36952,70 @@ fn an_unchanged_session_document_is_not_read_again() {
     use std::os::unix::fs::PermissionsExt;
     const TERM: u32 = 125_264;
     let held = std::sync::Mutex::new(HashMap::new());
-    let lock = || held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lock = || {
+        held.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
     let dir = tempfile::tempdir().expect("transcript folder");
     let path = dir.path().join("example-session.json");
     std::fs::write(&path, atif_document(1, &[])).expect("a document");
-    let first = whole_document_log(lock, TERM, Some("example-session"), &path, LogRead::Tail, false).expect("the first read");
+    let first = whole_document_log(
+        lock,
+        TERM,
+        Some("example-session"),
+        &path,
+        LogRead::Tail,
+        false,
+    )
+    .expect("the first read");
     assert_eq!((first.turns.len(), first.next), (2, 3));
     // Shut to every read: a read of its bytes fails from here on.
-    let mode = |bits: u32| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bits)).expect("permissions");
+    let mode = |bits: u32| {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bits)).expect("permissions")
+    };
     mode(0o000);
-    assert!(document_log(&path, LogRead::After(3), false).is_err(), "the file is shut to a read");
-    let again = whole_document_log(lock, TERM, Some("example-session"), &path, LogRead::After(3), false);
+    assert!(
+        document_log(&path, LogRead::After(3), false).is_err(),
+        "the file is shut to a read"
+    );
+    let again = whole_document_log(
+        lock,
+        TERM,
+        Some("example-session"),
+        &path,
+        LogRead::After(3),
+        false,
+    );
     mode(0o644);
     let again = again.expect("an unchanged document was read again");
     assert!(again.found && again.turns.is_empty());
     assert_eq!((again.next, again.start), (3, 3));
     // Another conversation's page reads its own file.
     mode(0o000);
-    let other = whole_document_log(lock, TERM, Some("another-session"), &path, LogRead::After(3), false);
+    let other = whole_document_log(
+        lock,
+        TERM,
+        Some("another-session"),
+        &path,
+        LogRead::After(3),
+        false,
+    );
     mode(0o644);
-    assert!(other.is_err(), "a read of another session's page was answered from this one's");
+    assert!(
+        other.is_err(),
+        "a read of another session's page was answered from this one's"
+    );
     // Written again: read.
     std::fs::write(&path, atif_document(2, &[])).expect("written again");
-    let moved = whole_document_log(lock, TERM, Some("example-session"), &path, LogRead::After(3), false).expect("a read");
+    let moved = whole_document_log(
+        lock,
+        TERM,
+        Some("example-session"),
+        &path,
+        LogRead::After(3),
+        false,
+    )
+    .expect("a read");
     assert_eq!((moved.turns.len(), moved.next), (2, 5));
 }
 
@@ -36072,7 +37316,11 @@ fn the_new_project_preview_reads_the_rule_the_making_does() {
     // A refused segment of the PLACE is the place's to fix, though it is refused
     // in the same words a name is.
     let placed = cmd::plan_project_folder(format!("{parent}/-x"), "app".to_string());
-    assert!(placed.problem.is_some() && !placed.name_problem, "{:?}", placed.problem);
+    assert!(
+        placed.problem.is_some() && !placed.name_problem,
+        "{:?}",
+        placed.problem
+    );
 }
 
 #[test]
@@ -36330,8 +37578,11 @@ fn a_form_save_keeps_the_approval_of_the_job_that_was_allowed() {
     std::fs::create_dir_all(&recipes).expect("the recipes folder");
     let allowed = asked_flow_document("dry");
     let rewritten = allowed.replace("com.example.wallet", "com.example.other");
-    std::fs::write(recipes.join("other-flow.md"), allowed.replace("Wallet QA", "Other"))
-        .expect("another Flow");
+    std::fs::write(
+        recipes.join("other-flow.md"),
+        allowed.replace("Wallet QA", "Other"),
+    )
+    .expect("another Flow");
     let approval = zerocode_core::automation::Asked {
         pane: "term:7".to_string(),
         agent: None,
@@ -36350,7 +37601,10 @@ fn a_form_save_keeps_the_approval_of_the_job_that_was_allowed() {
         approval.clone(),
     );
     job.bind_flow().expect("the job binds to its Flow");
-    assert!(job.validate_for_save().is_ok(), "the fixture is no job the door would save");
+    assert!(
+        job.validate_for_save().is_ok(),
+        "the fixture is no job the door would save"
+    );
     let job = job;
     let stored = || {
         stored_automations(config.path())
@@ -36395,15 +37649,22 @@ fn a_form_save_keeps_the_approval_of_the_job_that_was_allowed() {
     }
     let same_job: Vec<(&str, Edit)> = vec![
         ("a save that changes nothing", edit(|_| {})),
-        ("a save that renames it", edit(|sent| sent.name = "Renamed".to_string())),
+        (
+            "a save that renames it",
+            edit(|sent| sent.name = "Renamed".to_string()),
+        ),
         (
             "a save that changes its schedule",
             edit(|sent| {
-                sent.schedule = zerocode_core::Schedule::from_words(Some("hourly"), None, None, None)
-                    .expect("hourly");
+                sent.schedule =
+                    zerocode_core::Schedule::from_words(Some("hourly"), None, None, None)
+                        .expect("hourly");
             }),
         ),
-        ("a save that switches it off", edit(|sent| sent.enabled = false)),
+        (
+            "a save that switches it off",
+            edit(|sent| sent.enabled = false),
+        ),
     ];
     let another_flow: Vec<(&str, Edit)> = vec![(
         "a save that points it at another Flow",
@@ -36411,9 +37672,15 @@ fn a_form_save_keeps_the_approval_of_the_job_that_was_allowed() {
     )];
     // The first two leave a job the door saves; an agent is asked of the catalog first.
     let another_kind: Vec<(&str, Edit)> = vec![
-        ("a command", edit(|sent| sent.command = "echo hi".to_string())),
+        (
+            "a command",
+            edit(|sent| sent.command = "echo hi".to_string()),
+        ),
         ("no Flow", edit(|sent| sent.flow = None)),
-        ("an agent", edit(|sent| sent.agent = Some("claude".to_string()))),
+        (
+            "an agent",
+            edit(|sent| sent.agent = Some("claude".to_string())),
+        ),
     ];
 
     // ---- A job that does not wait.
@@ -36428,16 +37695,27 @@ fn a_form_save_keeps_the_approval_of_the_job_that_was_allowed() {
         );
         // So a document rewritten afterwards still stops it.
         std::fs::write(recipes.join("wallet-qa.md"), &rewritten).expect("rewritten later");
-        assert!(waits(), "{road}: a document rewritten after the save would be walked unasked");
+        assert!(
+            waits(),
+            "{road}: a document rewritten after the save would be walked unasked"
+        );
     }
     // Pointed at another Flow, or made another kind of job: the person's own.
     stand(&allowed);
     form_saves(another_flow[0].1.as_ref()).expect("saved");
-    assert_eq!(stored().asked, None, "a job the person pointed at another Flow kept the old approval");
+    assert_eq!(
+        stored().asked,
+        None,
+        "a job the person pointed at another Flow kept the old approval"
+    );
     for (kind, edit) in &another_kind[..2] {
         stand(&allowed);
         form_saves(edit.as_ref()).unwrap_or_else(|why| panic!("{kind} was refused: {why}"));
-        assert_eq!(stored().asked, None, "{kind}: the person's own job kept an approval");
+        assert_eq!(
+            stored().asked,
+            None,
+            "{kind}: the person's own job kept an approval"
+        );
     }
 
     // ---- A job that waits: every road but 「다시 승인」 leaves it waiting.
@@ -36445,19 +37723,37 @@ fn a_form_save_keeps_the_approval_of_the_job_that_was_allowed() {
         stand(&rewritten);
         assert!(waits());
         form_saves(edit.as_ref()).unwrap_or_else(|why| panic!("{road} was refused: {why}"));
-        assert_eq!(stored().asked, Some(approval.clone()), "{road} moved or dropped the approval");
-        assert!(waits(), "{road} released a job that waits to be allowed again");
+        assert_eq!(
+            stored().asked,
+            Some(approval.clone()),
+            "{road} moved or dropped the approval"
+        );
+        assert!(
+            waits(),
+            "{road} released a job that waits to be allowed again"
+        );
     }
     stand(&rewritten);
     for enabled in [false, true] {
         set_automation_enabled_in(config.path(), "asked-1", enabled).expect("the switch");
-        assert_eq!(stored().asked, Some(approval.clone()), "the switch moved or dropped the approval");
-        assert!(waits(), "the switch released a job that waits to be allowed again");
+        assert_eq!(
+            stored().asked,
+            Some(approval.clone()),
+            "the switch moved or dropped the approval"
+        );
+        assert!(
+            waits(),
+            "the switch released a job that waits to be allowed again"
+        );
     }
     // Made another kind of job, there would be nothing left to allow: refused, and nothing is written.
     for (kind, edit) in &another_kind {
         stand(&rewritten);
-        assert_eq!(form_saves(edit.as_ref()), Err(WAITING_JOB_STAYS_A_FLOW.to_string()), "{kind}");
+        assert_eq!(
+            form_saves(edit.as_ref()),
+            Err(WAITING_JOB_STAYS_A_FLOW.to_string()),
+            "{kind}"
+        );
         assert_eq!(stored(), job, "{kind}: a refused save wrote something");
     }
 
@@ -36481,8 +37777,16 @@ fn a_form_save_keeps_the_approval_of_the_job_that_was_allowed() {
             .expect("the saved job")
             .asked
     };
-    assert_eq!(claims("asked-1"), None, "the page's word made the person's own job an asked one");
-    assert_eq!(claims("brand-new"), None, "the page's word made a new job an asked one");
+    assert_eq!(
+        claims("asked-1"),
+        None,
+        "the page's word made the person's own job an asked one"
+    );
+    assert_eq!(
+        claims("brand-new"),
+        None,
+        "the page's word made a new job an asked one"
+    );
     // The card's road writes the approval it was given.
     let mut carded = job.clone();
     carded.id = "from-the-card".to_string();
@@ -36498,7 +37802,8 @@ fn a_form_save_keeps_the_approval_of_the_job_that_was_allowed() {
     // under the store's lock — as 「다시 승인」 does.
     let saving = block_after(shipped_backend(), "fn save_automation(");
     assert!(
-        saving.contains("Approval::FromForm(&standing),") && !saving.contains("automation.asked = None;"),
+        saving.contains("Approval::FromForm(&standing),")
+            && !saving.contains("automation.asked = None;"),
         "the form's save drops the approval again, or no longer says it is the form's:\n{saving}"
     );
     let door = block_after(shipped_backend(), "fn save_automation_in(");
@@ -36506,7 +37811,9 @@ fn a_form_save_keeps_the_approval_of_the_job_that_was_allowed() {
     let judged = door
         .find("approval_a_form_save_keeps(stored, &automation, standing)?;")
         .expect("the judgment");
-    let written = door.find("write_automations(config_root, &rows)?;").expect("the write");
+    let written = door
+        .find("write_automations(config_root, &rows)?;")
+        .expect("the write");
     assert!(
         locked < judged && judged < written,
         "what a form's save keeps is judged outside the store's lock, or after the write:\n{door}"
@@ -36561,7 +37868,11 @@ fn asked_flow_document(policy: &str) -> String {
 async fn a_browser_press_nobody_watches_is_told_the_words_that_hold_it() {
     use crate::computer_use::confirm::{held_by_an_unwatched_walk, unwatched};
 
-    assert_eq!(held_by_an_unwatched_walk(), None, "a press somebody asked for");
+    assert_eq!(
+        held_by_an_unwatched_walk(),
+        None,
+        "a press somebody asked for"
+    );
     let held = unwatched(async { held_by_an_unwatched_walk() })
         .await
         .expect("nobody is watching");
@@ -36584,7 +37895,9 @@ async fn a_browser_press_nobody_watches_is_told_the_words_that_hold_it() {
         "ok": false, "code": cmd::browser::HELD_PRESS, "kind": "delete", "said": "계정\u{202E} 삭제",
     }));
     assert!(
-        said.contains("「계정 삭제」") && said.contains("삭제 누름") && said.contains("다음 걸음부터"),
+        said.contains("「계정 삭제」")
+            && said.contains("삭제 누름")
+            && said.contains("다음 걸음부터"),
         "{said}"
     );
     assert!(cmd::browser::UNSENT_PAGE_CODES.contains(&cmd::browser::HELD_PRESS));
@@ -36617,8 +37930,7 @@ fn a_refused_press_on_the_automation_screen_is_said_in_the_persons_language() {
             .find(|line| line.trim_start().starts_with(&opens))
             .unwrap_or_else(|| panic!("the screen has no words for {code}:\n{table}"));
         assert!(
-            row.trim_end()
-                .ends_with(&format!(", \"{sentence}\"),")),
+            row.trim_end().ends_with(&format!(", \"{sentence}\"),")),
             "the screen's Korean for {code} is not the window's sentence:\n{row}"
         );
         let key = row.split('"').nth(1).expect("the catalog key");
@@ -36751,7 +38063,10 @@ fn allowing_a_flow_again_moves_the_approval_only_to_the_document_that_was_seen()
         Err(FLOW_CHANGED_UNDER_QUESTION.to_string()),
         "a document rewritten under the question was allowed as if the person had read it"
     );
-    assert_eq!(stored().flow_sha256, job.asked.as_ref().expect("asked").flow_sha256);
+    assert_eq!(
+        stored().flow_sha256,
+        job.asked.as_ref().expect("asked").flow_sha256
+    );
     assert_eq!(stored().approved_at_ms, 1);
 
     // No longer a Flow, or gone: nothing to allow.
@@ -36799,11 +38114,12 @@ fn allowing_a_flow_again_moves_the_approval_only_to_the_document_that_was_seen()
 /// account it may run on, and the Claude home it launches into. Beside the
 /// window's other unit tests, inside main.rs's one test fence.
 mod bot_turns {
-    use crate::bots_store::{ensure_bot_docs, load_registry, save_registry};
-    use crate::cmd::bots::{bot_cwd, bot_launch_env, refuse_unselected_account};
+    use crate::bots_store::{ensure_bot_docs, load_registry, read_channel_page, save_registry};
+    use crate::cmd::bots::{append_peer_reply, bot_cwd, bot_launch_env, refuse_unselected_account};
     use std::path::{Path, PathBuf};
     use zerocode_core::bots::{
         BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec,
+        ChannelMessageKind,
     };
 
     fn bot(
@@ -36828,9 +38144,147 @@ mod bot_turns {
                 effort: None,
             },
             workspace_path: workspace_path.map(str::to_string),
+            custom_endpoint: None,
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_000,
         }
+    }
+
+    fn assert_full_peer_history(reply_to_seq: Option<u64>) {
+        let root = tempfile::tempdir().unwrap();
+        let reply = "é".repeat(2_600);
+        let message = append_peer_reply(
+            root.path(),
+            "ch-review",
+            "bot-peer",
+            ChannelMessageKind::PeerRelay,
+            reply.clone(),
+            reply_to_seq,
+        )
+        .unwrap();
+        let page = read_channel_page(root.path(), "ch-review", None, 10).unwrap();
+        assert_eq!(page.messages, [message]);
+        let saved = &page.messages[0];
+        assert_eq!(saved.text.chars().count(), 2_600, "history lost reply text");
+        assert_eq!(saved.text, reply);
+        assert_eq!(saved.reply_to_seq, reply_to_seq);
+    }
+
+    #[test]
+    fn bots_multi_hop_saves_full_peer_reply_in_history() {
+        assert_full_peer_history(Some(1));
+    }
+
+    #[test]
+    fn bots_peer_reply_saves_full_peer_reply_in_history() {
+        assert_full_peer_history(None);
+    }
+
+    #[test]
+    fn bots_room_peers_leave_role_and_memory_bytes_untouched() {
+        use crate::bots_runtime::format_channel_history;
+        use crate::bots_store::save_bot_docs;
+        use crate::cmd::bots::compile_prompt_for_bot;
+
+        let mut bots = vec![bot("bot-lead", BotProvider::Codex, None, None)];
+        for i in 1..=10 {
+            bots.push(BotSpec {
+                name: format!("Peer {i}"),
+                summary: "Reviews the build.".to_string(),
+                ..bot(&format!("bot-peer-{i}"), BotProvider::Codex, None, None)
+            });
+        }
+
+        let channel = "ch-review";
+        let input = "Compare notes.";
+        for peer_count in [0, 1, 3, 10] {
+            let root = tempfile::tempdir().expect("temp config");
+            let bots = &bots[..=peer_count];
+            let docs = save_bot_docs(
+                root.path(),
+                &bots[0].id,
+                "# Lead\nKeep answers short.",
+                "## Confirmed Facts\n- The project has tests.\n",
+            )
+            .expect("write role and memory");
+            let compile = || {
+                compile_prompt_for_bot(root.path(), channel, bots, &bots[0].id, input, false, None)
+                    .expect("compile turn prompt")
+            };
+            let (first, reanchored, memory_sent) = compile();
+            assert!(reanchored && memory_sent);
+            let (next, reanchored, memory_sent) = compile();
+            assert!(!reanchored && memory_sent);
+            assert_eq!(first.as_bytes(), next.as_bytes());
+
+            let prefix = format!("{}\n\n[MEMORY]\n{}", docs.role_md, docs.memory_md);
+            let history = format_channel_history(channel, &[], bots, 12_288);
+            let suffix = format!("\n\n{history}\n\n[USER]\n{input}");
+            let roster = first
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(&suffix))
+                .expect("the role, memory, history, and input must keep the same bytes");
+            if peer_count == 0 {
+                assert!(roster.is_empty(), "no peers must add no bytes");
+            } else {
+                let roster = roster
+                    .strip_prefix("\n\n")
+                    .filter(|roster| roster.starts_with("[ROOM PEERS]\n"))
+                    .expect("the peer roster goes after memory and before history");
+                assert!(roster.len() <= 2_048);
+                assert!(!roster.contains("@bot-lead"));
+                for peer in &bots[1..] {
+                    let row = format!("- @{} ({}): {}", peer.id, peer.name, peer.summary);
+                    assert!(roster.lines().any(|line| line == row), "missing {row}");
+                }
+            }
+            println!(
+                "ROOM_PEERS_BYTES peers={peer_count} baseline={} first={} next={} added={} role={}",
+                prefix.len() + suffix.len(),
+                first.len(),
+                next.len(),
+                roster.len(),
+                docs.role_md.len(),
+            );
+        }
+    }
+
+    #[test]
+    fn bots_room_peers_stop_at_the_byte_budget_without_splitting_utf8() {
+        use crate::cmd::bots::compile_prompt_for_bot;
+
+        let root = tempfile::tempdir().expect("temp config");
+        let mut bots = vec![bot("bot-lead", BotProvider::Codex, None, None)];
+        ensure_bot_docs(root.path(), &bots[0], None).expect("write role and memory");
+        for i in 0..24 {
+            bots.push(BotSpec {
+                summary: "검토\n".repeat(400),
+                ..bot(&format!("bot-peer-{i}"), BotProvider::Codex, None, None)
+            });
+        }
+        let (prompt, _, _) = compile_prompt_for_bot(
+            root.path(),
+            "ch-review",
+            &bots,
+            "bot-lead",
+            "Compare notes.",
+            false,
+            None,
+        )
+        .expect("compile turn prompt");
+        let (_, roster_and_history) = prompt.split_once("\n\n[ROOM PEERS]\n").expect("roster");
+        let (roster, _) = roster_and_history
+            .split_once("\n\n[CHANNEL SESSION:")
+            .expect("history");
+        assert!(roster.len() + "[ROOM PEERS]\n".len() <= 2_048);
+        let entries: Vec<_> = roster.lines().skip(1).collect();
+        assert!(entries.len() > 1 && entries.len() < 24);
+        assert!(entries[0].starts_with("- @bot-peer-0 (Bot bot-peer-0): 검토"));
+        assert!(
+            entries
+                .iter()
+                .all(|line| line.starts_with("- @bot-peer-") && !line.contains('\u{fffd}'))
+        );
     }
 
     #[test]
@@ -36851,7 +38305,10 @@ mod bot_turns {
             enabled: true,
         };
         assert_eq!(
-            reserved_bot_ids(&registry, &[routine("bot-removed"), routine("bot-registered")]),
+            reserved_bot_ids(
+                &registry,
+                &[routine("bot-removed"), routine("bot-registered")]
+            ),
             ["bot-registered", "bot-removed"]
         );
     }
@@ -37120,7 +38577,11 @@ mod bot_turns {
             }
             std::fs::write(
                 home.join(crate::codex_accounts::AUTH_FILE),
-                crate::codex_accounts::auth_fixture(id, "2026-12-01T00:00:00Z", &format!("at-{id}")),
+                crate::codex_accounts::auth_fixture(
+                    id,
+                    "2026-12-01T00:00:00Z",
+                    &format!("at-{id}"),
+                ),
             )
             .expect("a login");
             rows.push(serde_json::json!({
@@ -37510,6 +38971,328 @@ mod bot_turns {
             "an error the CLI went on past, through a tool, failed the turn"
         );
     }
+
+    fn endpoint_bot(id: &str, base_url: &str) -> BotSpec {
+        BotSpec {
+            binding: BotRuntimeBinding {
+                provider: BotProvider::ZoEndpoint,
+                account_id: None,
+                model: "qwen2.5-coder:14b".to_string(),
+                effort: None,
+            },
+            custom_endpoint: Some(zerocode_core::bots::BotCustomEndpoint {
+                base_url: base_url.to_string(),
+                model_id: "qwen2.5-coder:14b".to_string(),
+            }),
+            ..bot(id, BotProvider::Codex, None, None)
+        }
+    }
+
+    /// An endpoint that did not answer says which host and, for a late one,
+    /// how many seconds, in the room — fixed words made of a host the person
+    /// typed and a number. Any other failure of an endpoint bot keeps only its
+    /// fixed reason, as an account bot's does, and the window's log and the
+    /// routine's record keep that reason alone for both.
+    #[test]
+    fn an_endpoint_that_did_not_answer_names_its_host_in_the_room_and_only_run_elsewhere() {
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_zo_endpoint::EndpointRunError;
+        use crate::cmd::bots::{TurnError, failed_turn_line, record_routine_failure};
+        use zerocode_core::bots::{MIN_INTERVAL_MS, RoutineSpec, TurnFailure};
+
+        let local = tempfile::tempdir().expect("the window's local folder");
+        let host = "127.0.0.1:11434".to_string();
+        let said = |error: EndpointRunError| {
+            failed_turn_line(local.path(), "bot-local", TurnError::endpoint(error))
+        };
+        assert_eq!(
+            said(EndpointRunError::EndpointUnreachable { host: host.clone() }),
+            (
+                ChannelMessageKind::TurnFailed,
+                "endpoint_unreachable 127.0.0.1:11434".to_string()
+            )
+        );
+        assert_eq!(
+            said(EndpointRunError::EndpointTimedOut {
+                host: host.clone(),
+                timeout_secs: 45
+            }),
+            (
+                ChannelMessageKind::TurnFailed,
+                "endpoint_timed_out 45 127.0.0.1:11434".to_string()
+            )
+        );
+        for other in [
+            EndpointRunError::BundledZoMissing,
+            EndpointRunError::Prepare("no folder".to_string()),
+            EndpointRunError::Spawn("denied".to_string()),
+            EndpointRunError::TurnFailed("api returned 500 for sk-secret".to_string()),
+            EndpointRunError::NoAnswer,
+        ] {
+            assert_eq!(
+                said(other),
+                (ChannelMessageKind::TurnFailed, "run".to_string())
+            );
+        }
+        // Read back from the room, the host's words are a failure of the one kind.
+        assert_eq!(
+            TurnFailure::from_word("endpoint_unreachable 127.0.0.1:11434"),
+            TurnFailure::Run
+        );
+
+        let runtime = BotsRuntime::default();
+        runtime
+            .register_routine(
+                RoutineSpec {
+                    id: "r-local".to_string(),
+                    bot_id: "bot-local".to_string(),
+                    channel_id: "ch-main".to_string(),
+                    prompt: "Check the build".to_string(),
+                    interval_ms: MIN_INTERVAL_MS,
+                    enabled: true,
+                },
+                0,
+            )
+            .expect("a routine");
+        record_routine_failure(
+            &runtime,
+            local.path(),
+            "r-local",
+            "bot-local",
+            TurnError::endpoint(EndpointRunError::EndpointTimedOut {
+                host,
+                timeout_secs: 300,
+            }),
+        );
+        let record = serde_json::to_string(&runtime.routines_snapshot()).expect("the record");
+        let log = std::fs::read_to_string(local.path().join(crate::system_runtime::WINDOW_LOG))
+            .unwrap_or_default();
+        assert!(record.contains("\"run\""), "{record}");
+        assert!(log.contains("did not run (run)"), "{log}");
+        for (place, kept) in [("routine's record", &record), ("window's log", &log)] {
+            assert!(
+                !kept.contains("127.0.0.1") && !kept.contains("endpoint_timed_out"),
+                "the {place} keeps the endpoint's host: {kept}"
+            );
+        }
+    }
+
+    /// A key is saved for an endpoint that may carry it: HTTPS, or HTTP to
+    /// this machine or a private address — not plain HTTP to a public host —
+    /// and what is saved is the key as the launch will read it. A refusal
+    /// saves nothing. The keychain of a test build is memory, never the
+    /// machine's.
+    #[test]
+    fn an_endpoint_key_is_saved_only_for_an_endpoint_that_may_carry_it() {
+        use crate::bot_endpoint_keychain::{
+            delete_bot_endpoint_api_key, has_bot_endpoint_api_key, read_bot_endpoint_api_key,
+        };
+        use crate::cmd::bots::save_endpoint_api_key;
+
+        let root = tempfile::tempdir().expect("temp config");
+        let mut registry = BotRegistry::default();
+        for (id, base_url) in [
+            ("bot-save-local", "http://127.0.0.1:11434/v1"),
+            ("bot-save-lan", "http://192.168.1.20:8000/v1"),
+            ("bot-save-https", "https://models.example.com/v1"),
+            ("bot-save-public-http", "http://models.example.com/v1"),
+        ] {
+            registry.add_bot(endpoint_bot(id, base_url)).expect("added");
+        }
+        registry
+            .add_bot(bot("bot-save-account", BotProvider::Codex, None, None))
+            .expect("added");
+        save_registry(root.path(), &registry).expect("the registry");
+
+        for id in ["bot-save-local", "bot-save-lan", "bot-save-https"] {
+            assert_eq!(read_bot_endpoint_api_key(id), Ok(None));
+            save_endpoint_api_key(root.path(), id, " sk-test-key\n".to_string())
+                .unwrap_or_else(|why| panic!("{id}: {why}"));
+            assert_eq!(has_bot_endpoint_api_key(id), Ok(true), "{id}");
+            assert_eq!(
+                read_bot_endpoint_api_key(id).expect("readable").as_deref(),
+                Some("sk-test-key"),
+                "{id}: the key is kept as the launch reads it"
+            );
+            delete_bot_endpoint_api_key(id).expect("removed");
+            assert_eq!(has_bot_endpoint_api_key(id), Ok(false), "{id}");
+        }
+
+        for (id, key, refusal) in [
+            ("bot-save-public-http", "sk-test-key", "endpoint_key_needs_https"),
+            ("bot-save-local", "", "endpoint_key_invalid"),
+            ("bot-save-local", "  \n", "endpoint_key_invalid"),
+            ("bot-save-local", "sk test", "endpoint_key_invalid"),
+            ("bot-save-local", "sk-\u{e9}", "endpoint_key_invalid"),
+        ] {
+            assert_eq!(
+                save_endpoint_api_key(root.path(), id, key.to_string()),
+                Err(refusal.to_string()),
+                "{id} {key:?}"
+            );
+            assert_eq!(has_bot_endpoint_api_key(id), Ok(false), "{id} kept a key it refused");
+        }
+        for id in ["bot-save-account", "bot-save-nobody"] {
+            assert!(save_endpoint_api_key(root.path(), id, "sk-test-key".to_string()).is_err());
+            assert_eq!(has_bot_endpoint_api_key(id), Ok(false), "{id}");
+        }
+    }
+
+    /// The window learns whether an endpoint bot has a key, and for no other
+    /// bot. A keychain that cannot say reads as no key.
+    #[test]
+    fn the_window_is_told_whether_an_endpoint_bot_has_a_key_and_never_the_key() {
+        use crate::cmd::bots::endpoint_key_presence;
+
+        let mut registry = BotRegistry::default();
+        for id in ["bot-keyed", "bot-keyless", "bot-locked"] {
+            registry
+                .add_bot(endpoint_bot(id, "http://127.0.0.1:11434/v1"))
+                .expect("added");
+        }
+        registry
+            .add_bot(bot("bot-account", BotProvider::Claude, None, None))
+            .expect("added");
+        let present = endpoint_key_presence(&registry, |id| match id {
+            "bot-keyed" => Ok(true),
+            "bot-keyless" => Ok(false),
+            "bot-locked" => Err("the keychain is not available".to_string()),
+            other => panic!("asked a keychain about {other}"),
+        });
+        assert_eq!(
+            present,
+            std::collections::HashMap::from([
+                ("bot-keyed".to_string(), true),
+                ("bot-keyless".to_string(), false),
+                ("bot-locked".to_string(), false),
+            ])
+        );
+    }
+
+    /// A key goes with the endpoint it was saved for: a new endpoint bot, a
+    /// bot that leaves its endpoint and a bot pointed at another host start
+    /// without one, while an edit that keeps the host keeps the key and an
+    /// account bot's edit touches no key.
+    #[test]
+    fn a_key_goes_with_its_endpoint_and_with_nothing_else() {
+        use crate::bot_endpoint_keychain::{
+            has_bot_endpoint_api_key, save_bot_endpoint_api_key,
+        };
+        use crate::cmd::bots::settle_endpoint_key;
+        use zeroize::Zeroizing;
+
+        let local = tempfile::tempdir().expect("the window's local folder");
+        let keep_a_key = |id: &str| {
+            save_bot_endpoint_api_key(id, Zeroizing::new("sk-test-key".to_string()))
+                .expect("saved");
+            assert_eq!(has_bot_endpoint_api_key(id), Ok(true));
+        };
+        let has_key = |id: &str| has_bot_endpoint_api_key(id).expect("readable");
+        let id = "bot-settle";
+
+        // A new endpoint bot starts without what an earlier bot of that ID left.
+        keep_a_key(id);
+        settle_endpoint_key(local.path(), None, &endpoint_bot(id, "http://127.0.0.1:11434/v1"));
+        assert!(!has_key(id));
+
+        // A new account bot touches no key.
+        keep_a_key(id);
+        settle_endpoint_key(local.path(), None, &bot(id, BotProvider::Codex, None, None));
+        assert!(has_key(id));
+
+        // The same host and port, another path: the key stays.
+        let before = endpoint_bot(id, "http://127.0.0.1:11434/v1");
+        for same_host in ["http://127.0.0.1:11434/v1/", "http://127.0.0.1:11434/other"] {
+            settle_endpoint_key(local.path(), Some(&before), &endpoint_bot(id, same_host));
+            assert!(has_key(id), "{same_host}");
+        }
+        // Another host or another port: it goes.
+        for moved in ["http://127.0.0.1:11435/v1", "http://localhost:11434/v1", "https://models.example.com/v1"] {
+            keep_a_key(id);
+            settle_endpoint_key(local.path(), Some(&before), &endpoint_bot(id, moved));
+            assert!(!has_key(id), "{moved}");
+        }
+        // Leaving the endpoint for an account: it goes.
+        keep_a_key(id);
+        settle_endpoint_key(
+            local.path(),
+            Some(&before),
+            &bot(id, BotProvider::Claude, None, None),
+        );
+        assert!(!has_key(id));
+        // An account bot edited: no key is touched.
+        keep_a_key(id);
+        let account = bot(id, BotProvider::Claude, None, None);
+        settle_endpoint_key(local.path(), Some(&account), &account);
+        assert!(has_key(id));
+        crate::bot_endpoint_keychain::delete_bot_endpoint_api_key(id).expect("removed");
+    }
+
+    /// A bot that keeps a key may only be pointed at an address a key may go to:
+    /// the rule asked when the key was saved is asked again of the address an
+    /// edit names, so changing the address cannot send a kept key over plain
+    /// HTTP to a public host. A bot without a key is not held to it, a keychain
+    /// that cannot say counts as keeping one, and the keychain is not even
+    /// asked about a bot that is not an endpoint bot.
+    #[test]
+    fn an_edit_cannot_send_a_kept_key_to_a_public_http_address() {
+        use crate::cmd::bots::refuse_address_for_saved_key;
+
+        let refused = Err("endpoint_saved_key_needs_https".to_string());
+        for (base_url, with_a_key) in [
+            ("http://models.example.com/v1", refused.clone()),
+            ("http://models.example.com:8000/v1", refused.clone()),
+            ("http://203.0.113.7:8000/v1", refused.clone()),
+            ("http://[2001:db8::7]:8000/v1", refused.clone()),
+            ("https://models.example.com/v1", Ok(())),
+            ("https://203.0.113.7/v1", Ok(())),
+            ("http://127.0.0.1:11434/v1", Ok(())),
+            ("http://localhost:11434/v1", Ok(())),
+            ("http://192.168.1.20:8000/v1", Ok(())),
+            ("http://[::1]:11434/v1", Ok(())),
+        ] {
+            let bot = endpoint_bot("bot-edit", base_url);
+            assert_eq!(
+                refuse_address_for_saved_key(|| Ok(true), &bot),
+                with_a_key,
+                "{base_url}, a key is kept"
+            );
+            assert_eq!(
+                refuse_address_for_saved_key(|| Err("the keychain is locked".to_string()), &bot),
+                with_a_key,
+                "{base_url}, the keychain cannot say"
+            );
+            assert_eq!(
+                refuse_address_for_saved_key(|| Ok(false), &bot),
+                Ok(()),
+                "{base_url}, no key is kept"
+            );
+        }
+        let account = bot("bot-acct", BotProvider::Codex, None, None);
+        assert_eq!(
+            refuse_address_for_saved_key(|| panic!("asked the keychain about an account bot"), &account),
+            Ok(())
+        );
+    }
+
+    /// An endpoint bot has no account and no login, so no account environment
+    /// is built for it: the launch refuses it before any account is read.
+    #[test]
+    fn no_account_environment_is_built_for_an_endpoint_bot() {
+        use crate::cmd::bots::bot_launch_env;
+
+        let root = tempfile::tempdir().expect("temp config");
+        let bot = endpoint_bot("bot-local", "http://127.0.0.1:11434/v1");
+        for agent in ["codex", "claude", "zo"] {
+            let refused = bot_launch_env(root.path(), &bot, agent).expect_err("an endpoint bot has no account");
+            assert!(refused.contains("its own endpoint"), "{agent}: {refused}");
+        }
+        assert_eq!(
+            std::fs::read_dir(root.path()).expect("config root").count(),
+            0,
+            "refusing an endpoint bot reads and writes no account state"
+        );
+    }
 }
 
 mod bots_shared_context {
@@ -37581,8 +39364,8 @@ mod bots_shared_context {
             &std::collections::HashMap::new(),
             |agent| Some(agent.to_string()),
         );
-        let [codex, claude, antigravity] = providers.as_slice() else {
-            panic!("expected the three runnable providers")
+        let [codex, claude, antigravity, endpoint] = providers.as_slice() else {
+            panic!("expected the four runnable providers")
         };
         assert_eq!(codex.provider, BotProvider::Codex);
         assert_eq!(codex.wire_kind, BotWireKind::AppServer);
@@ -37592,6 +39375,12 @@ mod bots_shared_context {
         assert!(claude.supports_effort && !claude.supports_multiplexing);
         assert_eq!(antigravity.provider, BotProvider::Antigravity);
         assert!(antigravity.supports_effort && antigravity.requires_slot_serialization);
+        // An endpoint bot has no account, no login to report and no effort to
+        // pick; each of its turns is a process of its own.
+        assert_eq!(endpoint.provider, BotProvider::ZoEndpoint);
+        assert_eq!(endpoint.wire_kind, BotWireKind::ZoEndpoint);
+        assert!(!endpoint.supports_effort && !endpoint.supports_multiplexing);
+        assert!(!endpoint.requires_slot_serialization && !endpoint.reports_system_login);
         assert!(providers.iter().all(|meta| meta.runnable));
         assert!(
             providers
@@ -37645,16 +39434,22 @@ mod bots_shared_context {
         };
         let accounts = collect_account_options(&claude, &codex, &[antigravity]);
         let providers =
-            collect_providers(None, &accounts, &std::collections::HashMap::new(), |_| {
-                None
-            });
+            collect_providers(None, &accounts, &std::collections::HashMap::new(), |_| None);
         for meta in providers {
             let rows: Vec<_> = accounts
                 .iter()
                 .filter(|row| row.provider == meta.provider)
                 .collect();
+            if meta.provider.uses_custom_endpoint() {
+                assert!(rows.is_empty(), "an endpoint bot has no account row");
+                assert!(!meta.reports_system_login);
+                continue;
+            }
             assert!(!rows.is_empty(), "{:?} must have a row", meta.provider);
-            assert_eq!(meta.reports_system_login, meta.provider == BotProvider::Codex);
+            assert_eq!(
+                meta.reports_system_login,
+                meta.provider == BotProvider::Codex
+            );
             assert_eq!(
                 rows.iter().any(|row| row.is_system),
                 meta.reports_system_login,
@@ -37777,7 +39572,10 @@ mod bots_autogen {
             interval_ms: MIN_INTERVAL_MS,
             enabled: true,
         };
-        let ids = reserved_bot_ids(&registry, &[routine("review-first"), routine("review-next")]);
+        let ids = reserved_bot_ids(
+            &registry,
+            &[routine("review-first"), routine("review-next")],
+        );
         assert_eq!(ids, ["bot-change-reviewer"]);
         let raw = FENCED_DRAFT.replace("Bot Reviewer", "bot-change-reviewer");
         let draft = parse_autogen_draft_json(&raw, &ids, &default_route()).unwrap();
