@@ -13287,9 +13287,16 @@ function paintWorktreeAgents() {
   // Which card each pane's row stands in: a worker under its coordinator, once (t-165510).
   const homes = sidebarAgentHomes();
   sidebarAgentHomesDrawn = homes;
+  // The checkouts with a working row that stands in another card, under its coordinator (`markWorkingAway` below).
+  const workingAway = new Set();
   for (const host of hosts) {
     const path = host.dataset.worktreePath;
     const all = worktreeAgentRows(path, homes);
+    for (const row of all) {
+      if (row.worktree !== undefined && row.worktree !== path && !row.ancestry && agentRowState(row) === "working") {
+        workingAway.add(row.worktree);
+      }
+    }
     const open = expandedWorktrees.has(path);
     const full = agentActivityDisplay === "full";
     const owned = held.get(path) ?? [];
@@ -13427,6 +13434,7 @@ function paintWorktreeAgents() {
   // drew one frame at the top (review t-103290 N1). Asking the animations computes style, not layout, so the
   // new-first swap above keeps its one layout. Pinned once, after the last card: asked card by card it was one style
   // pass for each card changed (review t-102958 #1); the first ask settles the style, the asks after it find nothing.
+  markWorkingAway(hosts, workingAway, stirred);
   for (const host of stirred) keepTurnsInStep(host.closest(".wt-node") ?? host);
   // The project heads count the cards that hold nothing — read off the cards themselves, so a card that held (a
   // restore-waiting row, a finished work's row) is not counted as empty (r2 P3-7). Nor is a card whose agents stand
@@ -13437,6 +13445,23 @@ function paintWorktreeAgents() {
   }
   paintProjectUnseated(seatless);
   retainedTicker.sync();
+}
+
+/* A checkout whose working agent stands under its coordinator in another card (`sidebarAgentHomes`) wears no working
+ * edge of its own (t-165510). The edge is the card's only where no working row shows (`.wt-flow`, shell.css): a ring
+ * round a card beside the row that already turns read as a second card (「카드 속 카드」, 2026-11-05), and 1.1.200 drew
+ * none here, the row standing in the card. The row is on the list, in the other card, so the card says so
+ * (`data-working-away`) and the stylesheet leaves the edge off. Written once every card's rows are read — the row's
+ * card may be painted after its checkout's — and a card whose mark moved is pinned with the rest (`keepTurnsInStep`):
+ * the edge it uncovers turns from where the others stand. */
+function markWorkingAway(hosts, workingAway, stirred) {
+  for (const host of hosts) {
+    const node = host.closest(".wt-node");
+    const away = workingAway.has(host.dataset.worktreePath);
+    if (node === null || node.hasAttribute("data-working-away") === away) continue;
+    node.toggleAttribute("data-working-away", away);
+    stirred.push(host);
+  }
 }
 
 function hookStateOfTab(tab) {

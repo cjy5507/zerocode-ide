@@ -4195,8 +4195,12 @@ svg.wt-agent-dot {
 
 /* The workspace takes over only when no working agent row is visible.
  * Its existing state dot also keeps permission requests ahead of motion.
- * Agent and team rows wear no ring of their own (the familiar frame). */
-#worktrees .wt-node:has(> .wt-row > .wt-dot[data-state="working"]):not(:has(> .wt-agents:not([hidden]) .wt-agent.is-working:not(.is-ancestry))) > .wt-flow,
+ * Agent and team rows wear no ring of their own (the familiar frame).
+ * A working row that stands in another card, under its coordinator, is
+ * visible too: its checkout's card says so (`data-working-away`,
+ * `markWorkingAway`) and takes nothing over. With the agent rows switched
+ * off no row is drawn in any card, and the second selector still holds. */
+#worktrees .wt-node:not([data-working-away]):has(> .wt-row > .wt-dot[data-state="working"]):not(:has(> .wt-agents:not([hidden]) .wt-agent.is-working:not(.is-ancestry))) > .wt-flow,
 :root:is([data-worktree-card-layout="compact"], [data-worktree-card-off~="agents"]) #worktrees .wt-node:has(> .wt-row > .wt-dot[data-state="working"]) > .wt-flow {
   display: block;
 }

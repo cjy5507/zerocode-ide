@@ -40,7 +40,11 @@ import { openWindowTestPage } from "./window-boot.mjs";
  *      in it (t-10993);
  *   ⑧ a worker's open question (t-165510). The crew line under the coordinator said 「답 기다림」 first of all; a worker
  *      in a checkout of its own stands under its coordinator now, and its own row says it — in the status word's place,
- *      in the crew line's tone — and still stands when the person folds the coordinator's lineage. */
+ *      in the crew line's tone — and still stands when the person folds the coordinator's lineage;
+ *   ⑨ the working edge (t-165510). A checkout's card turns an edge of its own only where no working row shows
+ *      (`.wt-flow`, 「카드 속 카드」). A worker in a checkout of its own works under its coordinator, in another card: the
+ *      row is on the list, so its checkout's card turns none — as 1.1.200 turned none, the row standing in the card.
+ *      With the agent rows switched off no card shows a row, and the edge is the checkout's again. */
 
 const RUN = "run-hier";
 const LEAD = 9801;
@@ -646,6 +650,75 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         "⑧ with the coordinator's lineage folded, the worker that waits for an answer still stands under it, saying so",
         folded !== null && folded.word === "답 기다림" && !folded.ancestry,
         JSON.stringify(folded),
+      );
+    } finally {
+      await page.close();
+    }
+  }
+
+  /* ⑨ a worker at work in a checkout of its own: the row turns under the coordinator, the checkout's card stays still. */
+  {
+    const { page } = await openWindowTestPage(browser, origin, { faults });
+    try {
+      await standScene(page, { parented: false });
+      await page.evaluate(async ({ away }) => {
+        tabs.push({ kind: "term", worktree: "/r/idle", id: `tab-${away}`, layout: { type: "leaf", term: away } });
+        paneAgents.set(away, "claude");
+        window.__TELL__("hook:agent", { term: away, state: "working", agent: "claude", session: `s-${away}`, model: "claude-opus-5-5" });
+        window.__LEDGER__ = [...window.__LEDGER__, {
+          ...window.__LEDGER__[0], term: away, worker: `w-${away}`, checkout: "/r/idle", task: "제 체크아웃 과업", task_id: `t-${away}`,
+        }];
+        await window.__LEDGER_MOVED__();
+        for (let tries = 0; tries < 80 && !paneLedger.has(away); tries += 1) {
+          await new Promise((done) => setTimeout(done, 25));
+        }
+        await window.__SETTLE__();
+      }, { away: AWAY });
+      // The checkout's card: its dot, whether its own edge is drawn, and the mark that leaves it off; and the worker's
+      // row in the coordinator's card, shown and at work.
+      const read = () => page.evaluate(({ away }) => {
+        const node = document.querySelector('.wt-agents[data-worktree-path="/r/idle"]')?.closest(".wt-node") ?? null;
+        const edge = node?.querySelector(":scope > .wt-flow") ?? null;
+        const row = document.querySelector(
+          `.wt-agents[data-worktree-path="/r/main"] .wt-agent[data-term="${away}"]:not(.is-crew):not(.is-history):not([data-sub])`,
+        );
+        return {
+          dot: node?.querySelector(":scope > .wt-row > .wt-dot")?.dataset.state ?? "",
+          edge: edge ? getComputedStyle(edge).display : "missing",
+          marked: node?.hasAttribute("data-working-away") ?? false,
+          rowWorks: row !== null && row.getClientRects().length > 0 && row.classList.contains("is-working"),
+        };
+      }, { away: AWAY });
+      const working = await read();
+      ok(
+        "⑨ a checkout whose working worker stands under its coordinator in another card turns no working edge of its own",
+        working.dot === "working" && working.rowWorks && working.marked && working.edge === "none",
+        JSON.stringify(working),
+      );
+      // The agent rows switched off (a card setting): no card shows the row, so the checkout's own edge says the work.
+      const set = (off) => page.evaluate(async (off) => {
+        if (off) document.documentElement.dataset.worktreeCardOff = "agents";
+        else delete document.documentElement.dataset.worktreeCardOff;
+        await window.__SETTLE__();
+      }, off);
+      await set(true);
+      const rowless = await read();
+      await set(false);
+      ok(
+        "⑨ with the agent rows switched off, that checkout's card turns its own edge: no row shows the work",
+        rowless.dot === "working" && rowless.edge !== "none" && rowless.edge !== "missing",
+        JSON.stringify(rowless),
+      );
+      // The worker's turn ends: nothing of that checkout works in another card, and the mark goes with it.
+      await page.evaluate(async ({ away }) => {
+        window.__TELL__("hook:agent", { term: away, state: "done", agent: "claude", session: `s-${away}`, model: "claude-opus-5-5" });
+        await window.__SETTLE__();
+      }, { away: AWAY });
+      const rested = await read();
+      ok(
+        "⑨ once that worker's turn ends the checkout's card carries no mark of work standing elsewhere",
+        !rested.marked && rested.edge === "none",
+        JSON.stringify(rested),
       );
     } finally {
       await page.close();
