@@ -18195,14 +18195,18 @@ function holdChatListHeight(host, count) {
   // and starting turns all the time it never ran out, and the room stood empty under the list for good (the person's
   // photo, 12-08).
   const reading = document.querySelector("aside.threads")?.matches(":hover") ?? false;
-  if (room !== "" && moved && (reading || !settleTimers.has("chat-list-held"))) {
+  // No room held is no room to give back, and the clock that would give it back goes too (review F3): left running, it
+  // gave the next room held back early — the list moved a second time within one clock.
+  if (room === "") unsettle("chat-list-held");
+  else if (moved && (reading || !settleTimers.has("chat-list-held"))) {
     settle("chat-list-held", TEAM_CLOCK_MS, releaseChatListHeldAway);
   }
 }
 
-/* Give the room back now: the person's hand, or a hidden list. */
+/* Give the room back now: the person's hand, or a hidden list — and the clock that would have given it back with it. */
 function releaseChatListHeld() {
   chatListHeld = 0;
+  unsettle("chat-list-held");
   const host = document.getElementById("chat-list");
   if (host && host.style.minHeight !== "") holdSidebarRowsOver(() => { host.style.minHeight = ""; });
 }

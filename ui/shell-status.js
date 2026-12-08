@@ -835,6 +835,12 @@ function settle(name, ms, run) {
   );
 }
 
+/* 그리고 돌기 전에 거둔다: 그것이 정착시킬 일이 다른 길로 이미 끝났다. */
+function unsettle(name) {
+  clearTimeout(settleTimers.get(name));
+  settleTimers.delete(name);
+}
+
 /* 에이전트가 조용해진 뒤 사용량을 다시 묻기까지. 3초는 한 턴이 끝났다는 뜻으로
  * 충분히 길고, 사람이 상태 바를 쳐다보기에는 충분히 짧다. */
 const USAGE_SETTLE_MS = 3_000;
