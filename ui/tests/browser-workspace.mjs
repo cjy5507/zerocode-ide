@@ -547,6 +547,128 @@ export async function testBrowserWorkspace(browser, origin, ok) {
   {
     const { page, faults } = await standWorkspace(browser, origin);
     try {
+      const left = await openManaged(page);
+      const right = await openManaged(page, "browser-802");
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await page.evaluate(({ left, right }) => {
+        const split = splitStageBesideFocused("horizontal");
+        tabs.find((tab) => tab.label === right).pane = split;
+        window.__ANSWER__.computer_confirm_answer = (args) => {
+          window.__WORKSPACE__.handoffAnswer = args;
+          return true;
+        };
+        const state = { revision: 1, inFlight: 0, needsObservation: false };
+        window.__workspaceEmit({ ...state, label: left, mode: "agent", liveSupported: true });
+        window.__workspaceEmit({ ...state, label: right, mode: "human" });
+        for (const label of [left, right]) {
+          setActiveTab(`browser:${label}`);
+          window.__workspaceClick(label, "watch");
+        }
+      }, { left, right });
+      const read = () => page.evaluate(async ({ left, right }) => {
+        await new Promise(requestAnimationFrame);
+        await browserPlacing;
+        const scrim = el("ask-scrim");
+        const card = scrim.querySelector(":scope > .permission");
+        const button = el("ask-choices").querySelector("button");
+        const box = button?.getBoundingClientRect();
+        const placements = window.__WORKSPACE__.placed;
+        return {
+          active: activeTabId,
+          pane: focusedPane,
+          owners: [left, right].map((label) => tabs.find((tab) => tab.label === label).workspace?.ownerTerm),
+          shown: [left, right].map((label) => placements.findLast((place) => place.label === label)?.shown),
+          hidLeft: placements.some((place) => place.label === left && !place.shown),
+          docked: scrim.hasAttribute("data-docked"),
+          hidden: scrim.hidden,
+          hiddenChanges: window.__WORKSPACE__.askHiddenChanges,
+          answer: window.__WORKSPACE__.handoffAnswer,
+          clickable: !!box && document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === button,
+          card: card.getBoundingClientRect().toJSON(),
+        };
+      }, { left, right });
+      const before = await read();
+      ok("both split browsers begin visible", before.shown.every((shown) => shown === true), JSON.stringify(before));
+      const fire = (name, payload) => page.evaluate(({ name, payload }) => {
+        for (const hear of window.__LISTENERS__[name] ?? []) hear({ payload });
+      }, { name, payload });
+      const handoff = { id: "docked", reason: "Take over for a moment", timeoutMs: 600000 };
+      await page.evaluate(async () => {
+        await browserPlacing;
+        const mock = window.__WORKSPACE__;
+        mock.placed = mock.placed.filter((place) => place.shown);
+        mock.askHiddenChanges = 0;
+        const watch = new MutationObserver((changes) => { mock.askHiddenChanges += changes.length; });
+        watch.observe(el("ask-scrim"), { attributes: true, attributeFilter: ["hidden"] });
+      });
+      await fire("computer:handoff", handoff);
+      const docked = await read();
+      ok("a docked handoff leaves the non-overlapping AI browser visible without changing tabs or owners",
+        docked.docked && !docked.hidden && docked.shown[0] === true && !docked.hidLeft
+          && docked.active === before.active && docked.pane === before.pane
+          && JSON.stringify(docked.owners) === JSON.stringify(before.owners), JSON.stringify(docked));
+      ok("the docked handoff hides only the overlapping browser and leaves its button reachable",
+        docked.shown[0] === true && docked.shown[1] === false && docked.clickable, JSON.stringify(docked));
+
+      await fire("computer:handoff", { ...handoff, id: "modal", codeAsk: { min: 4, max: 8, typedMax: 8 } });
+      const modal = await read();
+      ok("switching from docked to modal without hiding the scrim hides both browsers",
+        !modal.docked && !modal.hidden && modal.hiddenChanges === docked.hiddenChanges
+          && modal.shown.every((shown) => shown === false), JSON.stringify(modal));
+
+      await fire("computer:handoff-closed", { id: "modal", decision: "refused" });
+      const resumed = await read();
+      ok("dismissing the modal restores the non-overlapping browser beside the docked handoff",
+        resumed.docked && !resumed.hidden && resumed.shown[0] === true && resumed.shown[1] === false,
+        JSON.stringify(resumed));
+      await page.locator("#ask-choices button").last().click();
+      await page.waitForFunction(() => el("ask-scrim").hidden);
+      const dismissed = await read();
+      ok("answering the docked handoff restores both browsers without switching tabs or owners",
+        dismissed.answer?.id === handoff.id && dismissed.answer.allow === true
+          && dismissed.hidden && dismissed.shown.every((shown) => shown === true)
+          && dismissed.active === before.active && dismissed.pane === before.pane
+          && JSON.stringify(dismissed.owners) === JSON.stringify(before.owners), JSON.stringify(dismissed));
+
+      await page.evaluate((right) => {
+        tabs.find((tab) => tab.label === right).viewport = "400x340";
+        syncBrowserPanes();
+      }, right);
+      await fire("computer:handoff", handoff);
+      const low = await read();
+      const raiseCard = (room) => page.evaluate((room) => {
+        el("ask-scrim").style.setProperty("--computer-band-room", room);
+      }, room);
+      const waitForRight = (shown) => page.waitForFunction(({ right, shown }) => window.__WORKSPACE__.placed
+        .findLast((place) => place.label === right)?.shown === shown, { right, shown });
+      await raiseCard("260px");
+      await waitForRight(false);
+      const raised = await read();
+      ok("moving the card up for the Computer Use band hides the browser when their rectangles meet",
+        low.shown[1] === true && raised.shown[1] === false && raised.card.y < low.card.y
+          && raised.card.height === low.card.height, JSON.stringify({ low, raised }));
+      await raiseCard("0px");
+      await waitForRight(true);
+
+      const queued = await page.evaluate(async (right) => {
+        await browserPlacing;
+        const mock = window.__WORKSPACE__;
+        const start = mock.placed.length;
+        browserSaid.delete(right);
+        syncBrowserPanes();
+        el("ask-scrim").style.setProperty("--computer-band-room", "260px");
+        await browserPlacing;
+        return mock.placed.slice(start).filter((place) => place.label === right);
+      }, right);
+      ok("a queued show rechecks the docked card before placing the native browser",
+        queued.length > 0 && queued.every((place) => place.shown === false), JSON.stringify(queued));
+      ok("the handoff and browser placement raise no page errors", faults.length === 0, faults.join("\n"));
+    } finally { await page.close(); }
+  }
+
+  {
+    const { page, faults } = await standWorkspace(browser, origin);
+    try {
       const label = await openManaged(page);
       await page.evaluate((label) => {
         window.__workspaceEmit({ label, mode: "agent", revision: 60, inFlight: 0, needsObservation: false });

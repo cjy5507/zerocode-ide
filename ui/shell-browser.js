@@ -3133,10 +3133,28 @@ async function deliverGrab(button, picked) {
  * views cover the stage without a scrim, so they are named alongside. */
 const browserShades = [...document.querySelectorAll('[id$="-scrim"]')];
 
+function isDockedAskShade(shade) {
+  return shade.id === "ask-scrim" && shade.hasAttribute("data-docked");
+}
+
+function dockedAskCardRect() {
+  const scrim = el("ask-scrim");
+  if (!scrim || scrim.hidden || !isDockedAskShade(scrim)) return null;
+  const card = scrim.querySelector(":scope > .permission");
+  if (!card || card.hidden) return null;
+  const rect = card.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0 ? rect : null;
+}
+
+function rectsIntersect(paneRect, cardRect) {
+  return paneRect.x < cardRect.right && paneRect.x + paneRect.width > cardRect.left
+    && paneRect.y < cardRect.bottom && paneRect.y + paneRect.height > cardRect.top;
+}
+
 function browserCovered({ leavingMenu = true } = {}) {
   if (!termFloat.hidden) return true;
   // 워크스페이스 보드도 탭이 되어(2026-11-08) 제 판만 차지한다 — 옆 판의 브라우저를 가리지 않는다.
-  if (browserShades.some((shade) => !shade.hidden)) return true;
+  if (browserShades.some((shade) => !shade.hidden && !isDockedAskShade(shade))) return true;
   // Floating menus live in the DOM; the native pane floats ABOVE the DOM, so a
   // menu that overlaps the browser body would be swallowed by the page — live
   // report 2026-08-14: the `+` palette and the grab send-picker both vanished
@@ -3980,6 +3998,7 @@ function paintBrowserBookmarks(strip, tab) {
  * them. */
 function syncBrowserPanes() {
   const covered = browserCovered();
+  const dockedCard = covered ? null : dockedAskCardRect();
   // 무대 사각형은 처음 보이는 판에서 한 번만 잰다 — 브라우저 판이 없는 탭 전환은 레이아웃을 강제하지 않는다.
   let yard = null;
   for (const tab of tabs) {
@@ -4020,10 +4039,13 @@ function syncBrowserPanes() {
           height: Math.max(0, Math.min(raw.bottom, yard.bottom) - Math.max(raw.y, yard.y)),
         }
       : null;
-    const rect =
+    const paneRect =
       fenced && fenced.width > 0 && fenced.height > 0
         ? viewportBox(fenced, tab.viewport ?? null)
         : null;
+    const hitDocked = paneRect !== null && dockedCard !== null && rectsIntersect(paneRect, dockedCard);
+    const rect = hitDocked ? null : paneRect;
+    const paneCovered = covered || hitDocked;
     // 아티팩트 페이지의 여는 시계는 판이 보이는 시간만 센다(t-59665 ⑤·⑧).
     if (tab.artifact) artifactOpenTick(tab, rect !== null && !document.hidden);
     // 프리셋도 열쇠의 일부 — 같은 몸에서 프리셋만 바뀐 판은 다시 놓여야 한다.
@@ -4039,14 +4061,18 @@ function syncBrowserPanes() {
     const place = rect
       ? { label, x: rect.x, y: rect.y, width: rect.width, height: rect.height, shown: true, ...(dress ? { watch: dress } : {}) }
       : { label, x: 0, y: 0, width: 1, height: 1, shown: false };
-    const shading = rect === null && artifactShadeWanted(tab, host, covered);
+    const shading = rect === null && artifactShadeWanted(tab, host, paneCovered);
     browserPlacing = browserPlacing.then(async () => {
-      if (shading && host._browserTab === tab && artifactShadeWanted(tab, host, browserCovered())) {
+      const liveCovered = browserCovered();
+      const liveDocked = dockedAskCardRect();
+      const livePaneCovered = liveCovered || (hitDocked && liveDocked !== null && rectsIntersect(paneRect, liveDocked));
+      if (shading && host._browserTab === tab && artifactShadeWanted(tab, host, livePaneCovered)) {
         await layArtifactShade(tab, host);
       }
       const currentHost = groups.get(tab.pane)?.browserView;
       const stillControl = browserWorkspaceCanControl(tab);
-      const canShow = browserWorkspaceLive(tab, label) && !document.hidden && !browserCovered()
+      const blockedByDocked = place.shown && liveDocked !== null && rectsIntersect(place, liveDocked);
+      const canShow = browserWorkspaceLive(tab, label) && !document.hidden && !liveCovered && !blockedByDocked
         && browserSaid.get(label) === said
         && (place.watch ? !stillControl && browserWorkspaceWatchesLive(tab) : stillControl)
         && currentHost && !currentHost.hidden
@@ -4834,7 +4860,21 @@ listen("browser:agent-viewport", (event) => {
  * from owning a hook in every dialog. */
 const browserOverlayWatch = new MutationObserver(() => syncBrowserPanes());
 for (const shade of browserShades) {
-  browserOverlayWatch.observe(shade, { attributes: true, attributeFilter: ["hidden"] });
+  browserOverlayWatch.observe(shade, { attributes: true, attributeFilter: ["hidden", "data-docked"] });
+}
+const browserAskScrim = el("ask-scrim");
+const browserAskCard = browserAskScrim?.querySelector(":scope > .permission");
+if (browserAskCard) {
+  const syncDockedAskPlacement = () => {
+    if (!browserAskScrim.hidden && isDockedAskShade(browserAskScrim)) syncBrowserPanes();
+  };
+  if (typeof ResizeObserver === "function") {
+    const watch = new ResizeObserver(syncDockedAskPlacement);
+    watch.observe(browserAskCard);
+    // The Computer Use band can move the card by changing only the scrim's padding.
+    watch.observe(browserAskScrim);
+  }
+  browserAskCard.addEventListener("animationend", syncDockedAskPlacement);
 }
 for (const page of ["space-view", "settings-view", "auto-view"]) {
   const held = el(page);
