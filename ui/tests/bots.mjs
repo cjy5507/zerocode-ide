@@ -110,7 +110,8 @@ async function checkStageBDelta(page, baseUrl) {
     await stream.waitFor();
     assert(await send.isDisabled(), "Send must wait while the bot streams");
     await page.evaluate(() => window.__TEST_STATE__.pendingSend.reject(new Error("fixture stream failed")));
-    await info.filter({ hasText: "fixture stream failed" }).waitFor();
+    await info.filter({ hasText: GENERIC_FAILURE }).waitFor();
+    expect(!(await info.textContent()).includes("fixture stream failed"), "audit item 2: a failed send must not show the backend's words");
     await page.evaluate(() => new Promise(requestAnimationFrame));
     const ready = await send.isEnabled() && (await send.textContent()).trim() === "전송";
     expect(ready, "Stage B delta: failed streaming Send must be enabled and say 전송");
@@ -150,9 +151,9 @@ async function checkStageBDelta(page, baseUrl) {
       deltaListener({ kind: "turn_streaming", bot_id, channel_id: "ch-main", mood: "working" });
       pendingSend.reject(new Error("earlier send failed"));
     });
-    await info.filter({ hasText: "earlier send failed" }).waitFor();
+    await info.filter({ hasText: GENERIC_FAILURE }).waitFor();
     await page.locator('.bots-item[aria-selected="true"] [data-mood="working"]').waitFor();
-    assert(await send.isDisabled(), "an earlier failure must not reset a newer turn's working mood");
+    assert(await send.getAttribute("data-mode") === "queue" && (await send.textContent()).trim() === "대기 줄에 올리기", "an earlier failure must not reset a newer turn's working mood: the one button must still offer the queue, not Send");
   });
 
   await stageB2Case(page, baseUrl, "turn end delta clears a background stream", async () => {
@@ -238,7 +239,7 @@ async function checkStageB2MentionsAndRelay(page, baseUrl) {
     await composer.fill("먼저 @STUD");
     assert(await options.count() === 1 && (await options.textContent()).includes("Studio Bot"), "ASCII filtering must ignore case");
     await composer.press("Tab");
-    assert(await composer.inputValue() === "먼저 @studio ", "Tab must use the ID for a display name with spaces");
+    assert(await composer.inputValue() === "먼저 @Studio Bot ", "audit item 7: Tab must insert the display name, spaces and all");
     await composer.fill("@REVIEWER");
     assert(await options.count() === 1, "filtering must also match bot IDs");
     await composer.press("Escape");
@@ -250,7 +251,7 @@ async function checkStageB2MentionsAndRelay(page, baseUrl) {
     await composer.press("ArrowUp");
     assert(await options.first().getAttribute("aria-selected") === "true", "ArrowUp must highlight the previous option");
     await options.nth(2).click();
-    assert(await composer.inputValue() === "@studio ", "clicking an option must insert the mention without sending");
+    assert(await composer.inputValue() === "@Studio Bot ", "clicking an option must insert the display name without sending");
 
     await sendText("먼저 @STUDIO 확인, 뒤에 @디자이너");
     assert(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "studio", "the first valid explicit tag must win even mid-message");
@@ -363,6 +364,18 @@ async function checkStageB2MentionsAndRelay(page, baseUrl) {
 }
 
 /* Audit item 1 (12-09): a bot's reply is drawn as markdown, node by node, and what a bot writes cannot run. */
+const GENERIC_FAILURE = "처리하지 못했습니다. 잠시 뒤에 다시 시도하세요.";
+const NEEDS_PERSON = "이 동작은 사람이 직접 눌러야 합니다.";
+const RELAY_DENY = {
+  BudgetExhausted: "봇끼리 이어 답하는 횟수를 다 썼습니다. 직접 말을 걸면 다시 시작합니다.",
+  DeadlineExpired: "릴레이 시간이 지나 봇끼리의 답을 멈췄습니다. 직접 말을 걸면 다시 시작합니다.",
+  SelfReply: "한 봇이 자기 말에 이어 답할 수는 없습니다. 다른 봇을 골라 주세요.",
+  MessageTooLong: "답이 너무 길어 다른 봇에게 넘기지 못했습니다.",
+  NonBotSpeaker: "봇의 답만 다른 봇에게 이어 줄 수 있습니다.",
+  ChainNotStarted: "먼저 직접 말을 걸어 대화를 시작해야 봇끼리 이어 답할 수 있습니다.",
+  SomethingNew: "지금은 봇끼리 이어 답하게 할 수 없습니다.",
+};
+
 const MARKDOWN_REPLY = [
   "## 정리 결과",
   "",
@@ -516,6 +529,272 @@ async function checkBotMarkdown(page, baseUrl) {
   });
 }
 
+/* Audit items 2, 4, 7, 8 and 11 (12-09): what the chat says of relays, accounts, names, its one button and its rooms. */
+async function checkAuditChat(page, baseUrl) {
+  const composer = page.locator("#composer-input");
+  const send = page.locator("#btn-send");
+  const hint = "봇 간 연쇄 응답 최대 2회 제한";
+  const usage = "대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.";
+
+  await stageB2Case(page, baseUrl, "a refused relay is told in words, and its pill clears (audit item 2)", async () => {
+    const pill = page.locator("#relay-status-pill");
+    const relay = page.locator("#btn-peer-relay");
+    const pillNow = () => pill.evaluate((el) => ({ text: el.textContent.trim(), state: el.dataset.state ?? null }));
+    const waitPill = (words) => page.waitForFunction((words) => document.getElementById("relay-status-pill").textContent.trim() === words, words);
+    const refuse = async (reason) => {
+      await page.evaluate((reason) => { window.__TEST_STATE__.peerDeny = reason; }, reason);
+      await relay.click();
+      await waitPill(RELAY_DENY[reason]);
+    };
+    expect((await pillNow()).text === hint, "audit item 2: the pill must start as the rule");
+
+    for (const reason of Object.keys(RELAY_DENY)) {
+      await refuse(reason);
+      const now = await pillNow();
+      expect(now.state === "refused" && !/[A-Z][a-z]+[A-Z][a-z]+/.test(now.text) && !now.text.includes("("), `audit item 2: ${reason} must be told in words, never by its name: ${JSON.stringify(now)}`);
+      expect(now.text.length > 8 && now.text !== hint, `audit item 2: ${reason} must have a sentence of its own`);
+    }
+
+    // A new relay starts: the old refusal must not stand while it runs.
+    await refuse("DeadlineExpired");
+    await page.evaluate(() => {
+      const mock = window.__TEST_STATE__;
+      mock.peerDeny = null;
+      mock.peerReplyGate = new Promise((release) => { mock.releasePeerReply = release; });
+    });
+    await relay.click();
+    const running = await pillNow();
+    expect(running.text === hint && running.state === null, `audit item 2: a refusal must clear when a new relay starts: ${JSON.stringify(running)}`);
+    await page.evaluate(() => window.__TEST_STATE__.releasePeerReply());
+    await waitPill("릴레이 1/2");
+    expect((await pillNow()).state === null, "audit item 2: a relay that went through must not look refused");
+    await page.evaluate(() => { window.__TEST_STATE__.peerReplyGate = null; });
+
+    // A turn of the person's own begins.
+    await refuse("SelfReply");
+    await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
+    await composer.fill("새로 말합니다");
+    await send.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.pendingSend);
+    const turn = await pillNow();
+    expect(turn.text === hint && turn.state === null, `audit item 2: a refusal must clear when the person speaks: ${JSON.stringify(turn)}`);
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
+    await page.locator("#btn-send:not([disabled])").waitFor();
+
+    // Another room.
+    await refuse("NonBotSpeaker");
+    await page.getByRole("option", { name: "#ch-design", exact: true }).click();
+    await waitPill(hint);
+    expect((await pillNow()).state === null, "audit item 2: a refusal must clear in another room");
+
+    // The relay the backend runs by itself goes on.
+    await page.getByRole("option", { name: "#ch-main", exact: true }).click();
+    await refuse("ChainNotStarted");
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({
+      kind: "peer_reply", message: { seq: Date.now(), channel_id: "ch-main", sender_id: "bot-reviewer", kind: "peer_relay", text: "이어 답합니다", created_at_ms: Date.now() },
+    }));
+    await waitPill(hint);
+
+    // A call that fails tells plain words: not the error's.
+    await page.evaluate(() => {
+      const mock = window.__TEST_STATE__;
+      mock.peerDeny = null;
+      mock.peerReplyFailure = new Error("RelayInternal(Panic): boom");
+    });
+    await relay.click();
+    await waitPill(GENERIC_FAILURE);
+    const failed = await pillNow();
+    expect(failed.state === "refused" && !/boom|RelayInternal|Error/.test(failed.text), `audit item 2: a failed relay must not show the backend's words: ${JSON.stringify(failed)}`);
+
+    // The refusal's words follow the language.
+    await page.evaluate(() => { window.__TEST_STATE__.peerReplyFailure = null; window.__TEST_STATE__.peerDeny = "DeadlineExpired"; });
+    await relay.click();
+    await waitPill(RELAY_DENY.DeadlineExpired);
+    await page.evaluate(() => {
+      window.__TEST_STATE__.settings.locale = "en";
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+    });
+    await page.locator('html[lang="en"]').waitFor();
+    const english = await pillNow();
+    expect(english.text === "Up to 2 peer bot replies per prompt" && english.state === null, `audit item 2: a language change must not leave a refusal's look on the rule: ${JSON.stringify(english)}`);
+  }, "&audit");
+
+  await stageB2Case(page, baseUrl, "the header says an account once (audit item 4)", async () => {
+    const badge = page.locator("#active-bot-account");
+    await page.waitForFunction(() => document.getElementById("active-bot-account").textContent.includes("dev@example.com"));
+    const words = (await badge.textContent()).trim();
+    expect(words === "dev@example.com", `audit item 4: the header must say the address once and nothing else, got ${JSON.stringify(words)}`);
+    expect(await badge.getAttribute("title") === "dev@example.com (a…27-0)", `audit item 4: the full words stay on hover, got ${await badge.getAttribute("title")}`);
+    const header = (await page.locator(".bots-stage-header").innerText()).replace(/\s+/g, " ");
+    expect((header.match(/dev@example\.com/g) ?? []).length === 1 && !header.includes("Organization"), `audit item 4: the stage's header must not repeat the address: ${header}`);
+
+    // The shared settings keep the account in full.
+    const shared = await page.locator("#shared-settings-list").textContent();
+    expect(shared.includes("dev@example.com (a…27-0)") && (shared.match(/dev@example\.com/g) ?? []).length === 1 && !shared.includes("Organization"), `audit item 4: the shared settings must keep the account in full, once: ${shared}`);
+
+    // An organization with a name of its own is told apart from the address, so it stays.
+    await page.evaluate(() => {
+      const mock = window.__TEST_STATE__;
+      mock.bootstrap.accounts[1].label = "dev@example.com · Acme";
+      mock.accountsListener({});
+    });
+    await page.waitForFunction(() => document.getElementById("active-bot-account").textContent.trim() === "dev@example.com · Acme");
+  }, "&audit");
+
+  await stageB2Case(page, baseUrl, "a bot is its display name in the chips and the list (audit item 7)", async () => {
+    const chips = page.locator(".bots-mention-chip");
+    const popup = page.locator("#mention-popup");
+    expect((await chips.allTextContents()).join("|") === "@기획봇|@디자이너 (bot-reviewer)|@Studio Bot|@디자이너 (twin)", `audit item 7: the chips must be display names, with an ID only where two names are one: ${JSON.stringify(await chips.allTextContents())}`);
+    expect(await chips.evaluateAll((all) => all.map((chip) => chip.dataset.botId).join()) === "bot-research,bot-reviewer,studio,twin", "audit item 7: a chip keeps its bot's ID on the element, not on screen");
+
+    await chips.nth(0).click();
+    expect(await composer.inputValue() === "@기획봇 ", `audit item 7: a chip must insert the display name, got ${JSON.stringify(await composer.inputValue())}`);
+    await composer.fill("");
+    await chips.nth(2).click();
+    expect(await composer.inputValue() === "@Studio Bot ", "audit item 7: a display name with a space must be inserted as it is");
+    await composer.fill("");
+    await chips.nth(1).click();
+    expect(await composer.inputValue() === "@bot-reviewer ", "audit item 7: a name two bots share must be told apart by the ID");
+
+    // The words typed reach the bot they name.
+    await composer.fill("@기획봇 안녕하세요");
+    await send.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.lastSendArgs?.text === "@기획봇 안녕하세요");
+    expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "bot-research", "audit item 7: a mention by display name must route to that bot");
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await composer.fill("@Studio Bot 확인해 주세요");
+    await send.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.lastSendArgs?.text === "@Studio Bot 확인해 주세요");
+    expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "studio", "audit item 7: a mention by a display name with a space must route to that bot");
+    await page.locator("#btn-send:not([disabled])").waitFor();
+
+    // The list shows the ID only where it tells two bots apart.
+    await composer.fill("@");
+    await popup.waitFor();
+    const rows = await popup.getByRole("option").evaluateAll((all) => all.map((row) => row.querySelector(".bots-mention-identity").textContent));
+    expect(rows.join("|") === "기획봇|디자이너@bot-reviewer|Studio Bot|디자이너@twin", `audit item 7: the list must show the ID only beside a shared name: ${JSON.stringify(rows)}`);
+    await composer.fill("@디자");
+    await popup.getByRole("option").nth(1).click();
+    expect(await composer.inputValue() === "@twin ", "audit item 7: choosing the second of two shared names must insert its own ID");
+  }, "&audit");
+
+  await stageB2Case(page, baseUrl, "the composer has one button, and the queue's cost is said once (audit item 8)", async () => {
+    const bar = page.locator(".bots-composer-bar");
+    const tray = page.locator("#queue-tray");
+    const primary = () => bar.locator(".bots-btn-primary:visible").count();
+    const notices = () => page.locator(".bots-queue-usage:visible").count();
+    const button = () => page.evaluate(() => {
+      const el = document.getElementById("btn-send");
+      return { same: el === window.__firstSendButton, label: el.textContent.trim(), mode: el.dataset.mode, type: el.type, disabled: el.disabled, busy: el.getAttribute("aria-busy"), described: el.getAttribute("aria-describedby") };
+    });
+    await page.evaluate(() => { window.__firstSendButton = document.getElementById("btn-send"); });
+
+    const idle = await button();
+    expect(idle.label === "전송" && idle.mode === "send" && idle.type === "submit" && !idle.disabled && idle.described === null, `audit item 8: an idle composer has Send: ${JSON.stringify(idle)}`);
+    expect(await primary() === 1 && await notices() === 0, "audit item 8: an idle composer with no waiting message has one button and no usage notice");
+
+    // The bot is busy with the person's turn: the same button offers the queue.
+    await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
+    await composer.fill("첫 요청");
+    await send.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.pendingSend);
+    const busy = await button();
+    expect(busy.same && busy.label === "대기 줄에 올리기" && busy.mode === "queue" && busy.type === "button" && busy.described === "queue-usage", `audit item 8: a busy bot must turn the one button into Add to queue: ${JSON.stringify(busy)}`);
+    expect(busy.disabled, "audit item 8: with nothing typed there is nothing to queue");
+    expect(await primary() === 1 && await bar.getByRole("button").count() === 1 && await bar.getByText("전송 중...").count() === 0, "audit item 8: a busy composer must not show a second, disabled Sending button");
+    expect(await notices() === 1 && await page.getByText(usage, { exact: true }).isVisible(), "audit item 8: a busy composer says what the queue costs, once");
+    expect(await page.getByText(usage, { exact: true }).count() === 1, "audit item 8: the usage sentence must stand in the page once");
+
+    // A draft enables it; Enter still never queues.
+    await composer.fill("두 번째 요청");
+    expect(!(await button()).disabled, "audit item 8: a draft must enable Add to queue");
+    await composer.press("Enter");
+    expect(await page.evaluate(() => window.__TEST_STATE__.queueCalls.length) === 0, "audit item 8: Enter must not queue");
+
+    // The button is held only while its own call is out.
+    await page.evaluate(() => {
+      const mock = window.__TEST_STATE__;
+      mock.queueGate = new Promise((release) => { mock.releaseQueue = release; });
+    });
+    await send.click();
+    await page.waitForFunction(() => document.getElementById("btn-send").getAttribute("aria-busy") === "true");
+    const inFlight = await button();
+    expect(inFlight.disabled && inFlight.busy === "true" && inFlight.label === "대기 줄에 올리기", `audit item 8: the button must be held only while its own call is out: ${JSON.stringify(inFlight)}`);
+    await page.evaluate(() => window.__TEST_STATE__.releaseQueue());
+    await tray.waitFor();
+    await page.waitForFunction(() => document.getElementById("btn-send").getAttribute("aria-busy") === "false");
+
+    // A message waits: the notice stands below its tray, still once.
+    expect(await notices() === 1 && await page.evaluate(() => Boolean(document.getElementById("queue-tray").compareDocumentPosition(document.getElementById("queue-usage")) & Node.DOCUMENT_POSITION_FOLLOWING)), "audit item 8: with a message waiting the notice must stand once, below the tray");
+
+    // The bot is free again: Send is back, and the notice stays only for the message that waits.
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
+    await page.waitForFunction(() => document.getElementById("btn-send").dataset.mode === "send");
+    const free = await button();
+    expect(free.same && free.label === "전송" && free.type === "submit" && !free.disabled && free.described === null, `audit item 8: a free bot must give Send back on the same button: ${JSON.stringify(free)}`);
+    expect(await notices() === 1, "audit item 8: a waiting message keeps its cost said");
+    await tray.getByRole("button", { name: "취소", exact: true }).click();
+    await tray.waitFor({ state: "hidden" });
+    expect(await notices() === 0 && await primary() === 1, "audit item 8: with the queue empty and the bot free there is one button and no notice");
+  }, "&audit");
+
+  await stageB2Case(page, baseUrl, "a refused room name says why and stays typed (audit item 11)", async () => {
+    const input = page.locator("#channel-name-input");
+    const note = page.locator("#channel-hint");
+    const add = page.locator("#btn-add-channel");
+    const rooms = () => page.locator(".bots-channel-btn").count();
+    const CHARS = "방 이름은 영문 소문자, 숫자, -, _만 쓸 수 있습니다 (예: design)";
+    const SHAPE = "방 이름은 영문이나 숫자로 시작해 48자까지 쓸 수 있습니다 (예: design)";
+    const before = await rooms();
+
+    await input.fill("디자인");
+    await add.click();
+    await note.waitFor();
+    expect(await note.textContent() === CHARS && await note.getAttribute("role") === "alert", `audit item 11: Korean in a room name must say why, got ${JSON.stringify(await note.textContent())}`);
+    expect(await input.inputValue() === "디자인" && await input.getAttribute("aria-invalid") === "true" && await rooms() === before, "audit item 11: a refused name must stay typed, and no room is made");
+
+    await input.fill("design");
+    await note.waitFor({ state: "hidden" });
+    expect(await input.getAttribute("aria-invalid") === "false", "audit item 11: a valid name must clear the line as it is typed");
+
+    await input.fill("-design");
+    await add.click();
+    expect(await note.textContent() === SHAPE && await input.inputValue() === "-design", "audit item 11: a name of the wrong shape must say its own sentence");
+
+    await input.fill("Design");
+    await add.click();
+    await page.locator('.bots-channel-btn[data-channel-id="design"]').waitFor();
+    expect(await note.isHidden() && await input.inputValue() === "" && await rooms() === before + 1, "audit item 11: an accepted name must clear the line and the field, and open the room");
+
+    await add.click();
+    expect(await note.isHidden(), "audit item 11: an empty field is not a mistake to be told");
+
+    // The line is in the person's language.
+    await input.fill("디자인");
+    await add.click();
+    for (const [locale, words] of [
+      ["en", "A room name can use only lowercase English letters, numbers, - and _ (for example: design)"],
+      ["ko", CHARS],
+    ]) {
+      await page.evaluate((locale) => {
+        window.__TEST_STATE__.settings.locale = locale;
+        window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+      }, locale);
+      await page.locator(`html[lang="${locale}"]`).waitFor();
+      await page.waitForFunction((words) => document.getElementById("channel-hint").textContent === words, words);
+    }
+    for (const locale of ["es", "ja", "zh"]) {
+      await page.evaluate((locale) => {
+        window.__TEST_STATE__.settings.locale = locale;
+        window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+      }, locale);
+      await page.locator(`html[lang="${locale}"]`).waitFor();
+      const words = await note.textContent();
+      expect(words && words !== CHARS && !/[가-힣]/.test(words), `audit item 11: the ${locale} line must be in ${locale}, got ${words}`);
+    }
+  }, "&audit");
+}
+
 async function checkStageB2QueueAndRoutines(page, baseUrl) {
   const composer = page.locator("#composer-input");
   const send = page.locator("#btn-send");
@@ -537,7 +816,8 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
   await stageB2Case(page, baseUrl, "manual queue controls and busy enqueue", async () => {
     assert(await tray.isVisible(), "bootstrap must show the selected bot's stopped queue");
     const usage = "대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.";
-    expect(await tray.getByText(usage, { exact: true }).isVisible(), "Stage B delta: the queue tray must disclose account usage");
+    const notice = page.getByText(usage, { exact: true });
+    expect(await notice.isVisible() && await page.locator(".bots-queue-usage:visible").count() === 1, "Stage B delta: the queue tray must disclose account usage, once");
     await waitForCount(2);
     const restarted = tray.getByText("재시작으로 멈춤 — 자동 실행 안 함", { exact: true });
     await restarted.waitFor();
@@ -577,8 +857,8 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
     await composer.fill("첫 요청을 처리해 주세요.");
     await send.click();
     await page.waitForFunction(() => window.__TEST_STATE__.pendingSend);
-    assert(await send.isDisabled() && await enqueue.isVisible(), "a channel send lock must offer queueing instead of plain Send");
-    expect(await page.locator("#composer-form").getByText(usage, { exact: true }).isVisible(), "Stage B delta: the enqueue action must disclose account usage even with an empty queue");
+    assert(await send.isDisabled() && await enqueue.isVisible() && await send.getAttribute("data-mode") === "queue", "a channel send lock must offer queueing instead of plain Send");
+    expect(await notice.isVisible() && await page.locator(".bots-queue-usage:visible").count() === 1, "Stage B delta: the enqueue action must disclose account usage even with an empty queue, once");
     for (let n = 1; n <= 5; n += 1) {
       await composer.fill(`후속 요청 ${n}`);
       if (n === 1) await page.locator("#chk-force-reanchor").check();
@@ -607,7 +887,7 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
     await enqueue.waitFor({ state: "hidden" });
     await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-design", bot_id: "bot-research", mood: "thinking" }));
     await enqueue.waitFor();
-    assert(await send.isDisabled(), "a busy bot in another room must offer queueing without a local send lock");
+    assert(await send.getAttribute("data-mode") === "queue" && await enqueue.isEnabled(), "a busy bot in another room must offer queueing without a local send lock");
     assert((await queueCommands()).every(({ hand }) => hand === "person"), "every queue command must carry the person header");
   });
 
@@ -791,7 +1071,7 @@ async function checkStageC2Endpoint(page, baseUrl) {
     await page.click("#btn-edit-bot");
     await page.fill("#form-endpoint-key", "sk-typed-by-a-script");
     await page.locator("#bot-form").dispatchEvent("submit");
-    await modal.locator("#modal-error").filter({ hasText: "Synthetic event cannot perform person-only action" }).waitFor();
+    await modal.locator("#modal-error").filter({ hasText: NEEDS_PERSON }).waitFor();
     assert(await count("bots_update") === 0 && (await keyCalls()).length === 0, "a script's save sends neither the bot nor its key");
     await page.locator("#btn-clear-endpoint-key").dispatchEvent("click");
     assert((await keyCalls()).length === 0 && await page.locator("#endpoint-key-saved").isVisible(), "a script's click on the form must not remove the key");
@@ -871,7 +1151,7 @@ async function checkStageC2Endpoint(page, baseUrl) {
 
   await c2Case("a script cannot make or change a bot, an account bot included", async () => {
     await page.evaluate(() => { window.__ALLOW_SYNTHETIC_TESTS__ = false; });
-    const refused = modal.locator("#modal-error").filter({ hasText: "Synthetic event cannot perform person-only action" });
+    const refused = modal.locator("#modal-error").filter({ hasText: NEEDS_PERSON });
     await page.click("#btn-new-bot");
     assert(await page.inputValue("#form-provider") !== "zo_endpoint", "the new form starts on an account provider");
     await page.fill("#form-bot-id", "bot-by-script");
@@ -955,7 +1235,7 @@ async function checkMobileQueue(page, baseUrl) {
       const tray = page.locator("#queue-tray");
       await tray.waitFor();
       await tray.scrollIntoViewIfNeeded();
-      const usage = tray.getByText("대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.", { exact: true });
+      const usage = page.getByText("대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.", { exact: true });
       await tray.getByText("대기 줄 2/5", { exact: true }).waitFor();
       await tray.getByText("재시작으로 멈춤 — 자동 실행 안 함", { exact: true }).first().waitFor();
       assert(await usage.isVisible(), "the usage notice is drawn with the tray");
@@ -966,7 +1246,7 @@ async function checkMobileQueue(page, baseUrl) {
         };
         return {
           tray: inView(document.getElementById("queue-tray").querySelector(".bots-queue-head")),
-          usage: inView(document.querySelector("#queue-tray .bots-queue-usage")),
+          usage: inView(document.getElementById("queue-usage")),
           overflow: document.documentElement.scrollWidth - window.innerWidth,
           stage: document.querySelector(".bots-stage").scrollWidth - document.querySelector(".bots-stage").clientWidth,
         };
@@ -1167,6 +1447,16 @@ async function main() {
       state.queueCalls = [];
       state.nextQueueId = 0;
       state.emitQueueUpdate = (bot_id) => state.deltaListener({ kind: "queue_updated", bot_id, queued_messages: structuredClone(state.bootstrap.queued_messages) });
+    }
+    if (stageB2 && query.has("audit")) {
+      // The audit scene (12-09): an account whose name repeats its address, two bots that share a display name,
+      // and no waiting messages or relays.
+      const [, reviewer] = state.bootstrap.registry.bots;
+      Object.assign(state.bootstrap.accounts[1], { label: "dev@example.com · dev@example.com's Organization", short_id: "a…27-0" });
+      state.bootstrap.registry.bots.push({ ...reviewer, id: "twin", summary: "같은 이름을 가진 다른 봇입니다." });
+      state.bootstrap.moods.twin = "idle";
+      state.bootstrap.queued_messages = [];
+      state.bootstrap.pending_relays = [];
     }
     state.endpointKeys = new Set();
     state.keyCalls = [];
@@ -1442,6 +1732,7 @@ async function main() {
             state.deltaListener({ kind: "relay_stopped", channel_id: args.channel_id });
             return null;
           case "bots_queue_enqueue": {
+            if (state.queueGate) await state.queueGate;
             const items = state.bootstrap.queued_messages.filter((item) => item.bot_id === args.bot_id);
             if (items.length === 5) throw { code: "queue_full", max: 5 };
             const item = { ...args, id: `test-queue-${++state.nextQueueId}`, status: items[0]?.status ?? "pending", created_ms: Date.now() };
@@ -1485,6 +1776,9 @@ async function main() {
           }
           case "bots_peer_reply": {
             state.lastPeerArgs = args;
+            if (state.peerReplyGate) await state.peerReplyGate;
+            if (state.peerReplyFailure) throw state.peerReplyFailure;
+            if (state.peerDeny) return { allowed: false, reply_index: null, is_winding_down: false, message: null, deny_reason: state.peerDeny };
             if (state.relayCount >= 2) {
               return { allowed: false, reply_index: null, is_winding_down: false, message: null, deny_reason: "BudgetExhausted" };
             }
@@ -1960,7 +2254,7 @@ async function main() {
   await page.click("#btn-submit-bot");
   await page.waitForFunction(() => !document.getElementById("modal-error").hidden);
   const modalErrText = await page.textContent("#modal-error");
-  assert(modalErrText.includes("duplicate bot id"), `expected inline modal error, got ${modalErrText}`);
+  assert(modalErrText.includes("같은 ID의 봇이 이미 있습니다") && !modalErrText.includes("duplicate bot id"), `audit item 2: a duplicate ID must be told in plain words, got ${modalErrText}`);
 
   await page.fill("#form-bot-id", "bot-architect");
   await page.fill("#form-bot-name", "Architect Bot");
@@ -2032,12 +2326,16 @@ async function main() {
   const relayText2 = await page.textContent("#relay-status-pill");
   await page.click("#btn-peer-relay");
   const relayText3 = await page.textContent("#relay-status-pill");
-  assert(relayText3.includes("BudgetExhausted"), `expected BudgetExhausted on 3rd relay, got ${relayText3}`);
+  expect(relayText3.includes(RELAY_DENY.BudgetExhausted) && !relayText3.includes("BudgetExhausted") && !relayText3.includes("(") && relayText2 !== relayText3, `audit item 2: a refused relay must say why in words, got ${relayText3}`);
+  expect(await page.locator("#relay-status-pill").getAttribute("data-state") === "refused", "audit item 2: a refused relay's pill must carry its refused state");
 
   // Test Shared Rooms switching + @mention chip insertion
-  await page.click('.bots-mention-chip:has-text("@bot-reviewer")');
+  const chipWords = await page.locator(".bots-mention-chip").allTextContents();
+  expect(chipWords.includes("@Research Bot") && chipWords.includes("@Reviewer Bot"), `audit item 7: a mention chip must be the display name, got ${JSON.stringify(chipWords)}`);
+  expect(chipWords.every((words) => !/@bot-|\(bot-/.test(words)), `audit item 7: a mention chip must not show the ID beside the name, got ${JSON.stringify(chipWords)}`);
+  await page.click('.bots-mention-chip:has-text("@Reviewer Bot")');
   const composerAfterChip = await page.inputValue("#composer-input");
-  assert(composerAfterChip.includes("@bot-reviewer "), `mention chip click should insert @bot-reviewer, got ${composerAfterChip}`);
+  assert(composerAfterChip.includes("@Reviewer Bot "), `mention chip click should insert the display name, got ${composerAfterChip}`);
   await page.fill("#composer-input", "");
 
   await page.click('.bots-channel-btn[data-channel-id="arch-review"]');
@@ -2112,7 +2410,7 @@ async function main() {
   await send.click();
   await waitForPendingSend();
   await reviewer.click();
-  expect(await send.isDisabled() && await send.textContent() === "전송 중...", "A4 #3: switching bots must not unlock a busy room");
+  expect(await send.getAttribute("data-mode") === "queue" && await send.textContent() === "대기 줄에 올리기" && await send.isDisabled(), "A4 #3: switching bots must not unlock a busy room: the one button offers the queue, and waits for a draft");
   await composer.fill("Duplicate keyboard attempt");
   await composer.press("Enter");
   await composer.fill("Duplicate form attempt");
@@ -2133,13 +2431,13 @@ async function main() {
   assert(await page.evaluate(() => Boolean(window.__TEST_STATE__.pendingSend)), "the reviewer must finish before the first bot is released");
 
   await mainRoom.click();
-  expect(await send.isDisabled(), "A4 #3: the room switch alone must restore the busy room's lock");
+  expect(await send.getAttribute("data-mode") === "queue", "A4 #3: the room switch alone must restore the busy room's lock");
   await research.click();
-  assert(await send.isDisabled() && await send.textContent() === "전송 중...", "returning to a busy room must show its sending label");
+  assert(await send.isDisabled() && await send.getAttribute("data-mode") === "queue" && await send.textContent() === "대기 줄에 올리기", "returning to a busy room must show the one button as the queue");
   await send.screenshot({ path: join(SCREENSHOT_DIR, "bots-pending-send.png") });
   await personSets({ theme: "dark", locale: "en", system_locale: "ko" });
   assert(await wears("dark", "en"), "the Bots window must switch to English");
-  assert(await send.isDisabled() && await send.textContent() === "Sending...", "a language change must translate the busy room's sending label");
+  assert(await send.isDisabled() && await send.textContent() === "Add to queue", "a language change must translate the busy room's one button");
   await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
   assert(await wears("dark", "ko"), "the Bots window must switch back to Korean");
   await page.evaluate(() => window.__TEST_STATE__.deltaListener({
@@ -2171,7 +2469,7 @@ async function main() {
     await new Promise(requestAnimationFrame);
   });
   const failure = await page.locator("#last-compile-info").textContent();
-  expect(failure.startsWith("Research Bot — ") && failure.includes("Send failed"), "A4 #2: a failed send must show its bot name and reason in another room");
+  expect(failure.startsWith("Research Bot — ") && failure.includes(GENERIC_FAILURE) && !failure.includes("Send failed"), `A4 #2: a failed send must show its bot name and a plain sentence in another room, got ${failure}`);
   expect(await composer.inputValue() === "", "A4 #2: a failed send must not restore its draft in another room");
   assert(await liveBanner.isVisible(), "a send finishing in the background must not clear the active room's live reply");
   await page.evaluate(async () => {
@@ -2602,6 +2900,7 @@ async function main() {
   page.setDefaultTimeout(3500);
   await checkStageB2MentionsAndRelay(page, baseUrl);
   await checkBotMarkdown(page, baseUrl);
+  await checkAuditChat(page, baseUrl);
   await checkStageB2QueueAndRoutines(page, baseUrl);
   await checkStageBDelta(page, baseUrl);
   await checkStageC2Endpoint(page, baseUrl);

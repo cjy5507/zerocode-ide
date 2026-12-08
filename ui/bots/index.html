@@ -121,6 +121,7 @@
               />
               <button type="submit" class="bots-btn bots-btn-secondary" id="btn-add-channel">+</button>
             </form>
+            <p class="bots-field-hint bots-error-text" id="channel-hint" role="alert" hidden></p>
           </div>
 
           <div class="bots-section-head">
@@ -253,10 +254,11 @@
                 <button type="button" class="bots-btn bots-btn-secondary" id="btn-queue-resume"></button>
                 <button type="button" class="bots-btn bots-btn-ghost" id="btn-queue-clear"></button>
               </div>
-              <p class="bots-field-hint bots-queue-usage" data-i18n="bots.queueUsage">대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.</p>
             </div>
             <ol class="bots-queue-items" id="queue-items" role="list"></ol>
           </section>
+
+          <p class="bots-field-hint bots-queue-usage" id="queue-usage" data-i18n="bots.queueUsage" hidden>대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.</p>
 
           <form class="bots-composer" id="composer-form">
             <div class="bots-mention-bar" id="mention-chips" aria-label="@봇 빠른 멘션"></div>
@@ -288,12 +290,10 @@
                 <span class="bots-field-hint" id="last-compile-info" role="status"></span>
               </div>
               <div class="bots-inline-actions">
-                <button type="button" class="bots-btn bots-btn-primary" id="btn-enqueue" aria-describedby="enqueue-usage" hidden></button>
-                <button type="submit" class="bots-btn bots-btn-primary" id="btn-send" data-i18n="bots.sendBtn">
+                <button type="submit" class="bots-btn bots-btn-primary" id="btn-send" data-mode="send" data-i18n="bots.sendBtn">
                   전송
                 </button>
               </div>
-              <p class="bots-field-hint bots-queue-usage" id="enqueue-usage" data-i18n="bots.queueUsage" hidden>대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.</p>
             </div>
           </form>
         </main>

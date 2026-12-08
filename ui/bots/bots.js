@@ -174,8 +174,8 @@
     composerForm: document.getElementById("composer-form"),
     composerInput: document.getElementById("composer-input"),
     btnSend: document.getElementById("btn-send"),
-    btnEnqueue: document.getElementById("btn-enqueue"),
-    enqueueUsage: document.getElementById("enqueue-usage"),
+    queueUsage: document.getElementById("queue-usage"),
+    channelHint: document.getElementById("channel-hint"),
     reanchorCheck: document.getElementById("chk-force-reanchor"),
     compileInfo: document.getElementById("last-compile-info"),
     roleDoc: document.getElementById("doc-role-md"),
@@ -482,6 +482,50 @@
       : t("bots.turnFailedRun", "이 차례는 돌지 않았습니다. 봇의 CLI가 시작하지 못했거나 답하지 않았습니다.");
   }
 
+  /* The words a failed call came back with, whatever their shape: a string, an Error, or a `{ code }`. */
+  function errorWords(err) {
+    return typeof err === "string" ? err : String(err?.message ?? err?.code ?? "");
+  }
+
+  /* What a failed call says to the person: one sentence in their language, never the words the backend failed with —
+   * a Rust error's text, an enum's name or `Error: …`. A refusal the window knows has its own sentence; any other
+   * failure is told as one that did not go through (audit item 2). */
+  function plainError(err) {
+    const words = errorWords(err);
+    const known = [
+      [/already has a turn in progress/i, () => t("bots.errBusy", "이 봇이 아직 다른 차례에 응답 중입니다. 끝난 뒤에 다시 시도하세요.")],
+      [/person-only action|requires direct human input|human_hand_required/i, () => t("bots.errNeedsPerson", "이 동작은 사람이 직접 눌러야 합니다.")],
+      [/duplicate bot id/i, () => t("bots.errDuplicateBot", "같은 ID의 봇이 이미 있습니다. 다른 ID를 쓰세요.")],
+      [/bot not found/i, () => t("bots.errBotMissing", "이 봇을 찾지 못했습니다. 목록이 바뀌었을 수 있습니다.")],
+      [/bot registry capacity exceeded/i, () => t("bots.errBotLimit", "봇을 더 만들 수 없습니다. 쓰지 않는 봇을 지운 뒤 다시 시도하세요.")],
+      [/ROLE\.md cannot be empty/i, () => t("bots.errRoleEmpty", "역할을 비워 둘 수 없습니다.")],
+      [/ROLE\.md size .* exceeds limit/i, () => t("bots.errRoleLong", "역할이 너무 깁니다. 줄인 뒤 저장하세요.")],
+      [/routine interval .* below minimum/i, () => t("bots.errRoutineShort", "반복 간격은 15분 이상이어야 합니다.")],
+      [/routine capacity exceeded/i, () => t("bots.errRoutineLimit", "루틴을 더 만들 수 없습니다. 쓰지 않는 루틴을 지운 뒤 다시 시도하세요.")],
+    ].find(([pattern]) => pattern.test(words));
+    return known ? known[1]() : t("bots.errGeneric", "처리하지 못했습니다. 잠시 뒤에 다시 시도하세요.");
+  }
+
+  /* A relay the backend refused, in the person's words: one sentence for each reason it names (core
+   * `RelayDenyReason`, sent as the variant's name), never the name itself. */
+  function relayDenyNote(reason) {
+    switch (String(reason ?? "").replaceAll("_", "").toLowerCase()) {
+      case "budgetexhausted": return t("bots.relayDenyBudget", "봇끼리 이어 답하는 횟수를 다 썼습니다. 직접 말을 걸면 다시 시작합니다.");
+      case "deadlineexpired": return t("bots.relayDenyDeadline", "릴레이 시간이 지나 봇끼리의 답을 멈췄습니다. 직접 말을 걸면 다시 시작합니다.");
+      case "selfreply": return t("bots.relayDenySelf", "한 봇이 자기 말에 이어 답할 수는 없습니다. 다른 봇을 골라 주세요.");
+      case "messagetoolong": return t("bots.relayDenyLong", "답이 너무 길어 다른 봇에게 넘기지 못했습니다.");
+      case "nonbotspeaker": return t("bots.relayDenyNotBot", "봇의 답만 다른 봇에게 이어 줄 수 있습니다.");
+      case "chainnotstarted": return t("bots.relayDenyNotStarted", "먼저 직접 말을 걸어 대화를 시작해야 봇끼리 이어 답할 수 있습니다.");
+      default: return t("bots.relayDenyOther", "지금은 봇끼리 이어 답하게 할 수 없습니다.");
+    }
+  }
+
+  /* The pill says the rule until a relay is refused, and says why only until the next relay, send or room. */
+  function resetRelayPill() {
+    dom.relayPill.textContent = t("bots.relayHint", "봇 간 연쇄 응답 최대 2회 제한");
+    delete dom.relayPill.dataset.state;
+  }
+
   function providerMeta(provider) {
     return state.providers?.find((meta) => meta.provider === provider);
   }
@@ -501,15 +545,30 @@
     return accounts.find((account) => account.active && account.signed_in) ?? accounts.find((account) => account.active);
   }
 
-  function accountLabel(account) {
+  /* A row's name is `address · organization` (core `label()`), and a personal organization is named after its owner, so
+   * the address stood twice. A part that only repeats an address already said adds nothing (audit item 4). */
+  function accountWords(account) {
+    const kept = [];
+    for (const part of String(account.label ?? "").split(" · ")) {
+      const words = part.trim();
+      const repeats = kept.some((said) => said.includes("@") && words.toLowerCase().includes(said.toLowerCase()));
+      if (words && !repeats) kept.push(words);
+    }
+    return kept.join(" · ");
+  }
+
+  /* The account in full — with its short ID where one tells two accounts apart — for the lists; the stage's header
+   * asks without the ID. */
+  function accountLabel(account, { withId = true } = {}) {
+    const words = accountWords(account);
     if (account.home_label) {
-      return account.label && account.label !== "system"
-        ? t("bots.systemAccountFmt", "{{home}}: {{account}}", { home: account.home_label, account: account.label })
+      return words && words !== "system"
+        ? t("bots.systemAccountFmt", "{{home}}: {{account}}", { home: account.home_label, account: words })
         : account.home_label;
     }
-    return account.short_id && account.short_id !== account.label
-      ? `${account.label} (${account.short_id})`
-      : account.label;
+    return withId && account.short_id && account.short_id !== account.label
+      ? `${words} (${account.short_id})`
+      : words;
   }
 
   function followIdeAccountState(provider, matchingAccounts) {
@@ -669,9 +728,9 @@
   }
 
   /* What the person is told when a key could not be kept or removed, or when an edit would send a kept key to a
-   * public HTTP address: the fixed refusals in their own words. Any other words are shown as they came. */
+   * public HTTP address: the fixed refusals in their own words. Any other failure is told in plain words. */
   function endpointKeyErrorNote(err) {
-    const words = typeof err === "string" ? err : (err?.message ?? String(err));
+    const words = errorWords(err);
     if (words.includes("endpoint_saved_key_needs_https")) {
       return t("bots.endpointSavedKeyNeedsHttps", "저장된 키가 있어 공개 주소(HTTP)로 바꿀 수 없어요. HTTPS 주소를 쓰거나 먼저 키를 지우세요");
     }
@@ -681,7 +740,7 @@
     if (words.includes("endpoint_key_invalid")) {
       return t("bots.endpointKeyInvalid", "키에 공백이나 읽을 수 없는 글자가 들어 있어요");
     }
-    return words;
+    return plainError(words);
   }
 
   /* The form's saved-key badge and clear button: shown for the bot being edited when its key is kept. */
@@ -813,9 +872,22 @@
     renderMentionChips();
   }
 
+  /* Two bots with one display name cannot be told apart by it, so only then is the ID shown beside the name. */
+  function nameIsShared(bot) {
+    const key = bot.name.trim().toLowerCase();
+    return state.registry.bots.some((other) => other !== bot && other.name.trim().toLowerCase() === key);
+  }
+
+  /* What a mention of this bot says: its display name, which is the name the person knows. The ID stands in only for
+   * a name that would point at another bot — one two bots share, or one that is another bot's ID. */
+  function mentionAlias(bot) {
+    const name = bot.name.trim();
+    return name && !nameIsShared(bot) && mentionedBots(`@${name}`)[0] === bot ? name : bot.id;
+  }
+
   function renderMentionChips() {
     if (!dom.mentionChips) return;
-    const mentionSig = state.registry.bots.map((b) => b.id).join(",");
+    const mentionSig = state.registry.bots.map((b) => `${b.id}:${b.name}`).join(",");
     if (mentionSig === lastMentionSig) return;
     lastMentionSig = mentionSig;
     const frag = document.createDocumentFragment();
@@ -823,10 +895,11 @@
       const chip = document.createElement("button");
       chip.type = "button";
       chip.className = "bots-mention-chip";
-      chip.textContent = `@${bot.id}`;
+      chip.dataset.botId = bot.id;
+      chip.textContent = nameIsShared(bot) ? `@${bot.name} (${bot.id})` : `@${bot.name}`;
       chip.addEventListener("click", () => {
         const prefix = dom.composerInput.value && !dom.composerInput.value.endsWith(" ") ? " " : "";
-        dom.composerInput.value += `${prefix}@${bot.id} `;
+        dom.composerInput.value += `${prefix}@${mentionAlias(bot)} `;
         dom.composerInput.focus();
         closeMentionPopup();
         syncSendButtonState();
@@ -898,10 +971,8 @@
   function insertMention(bot) {
     const range = mentionRange();
     if (!range || !bot) return;
-    const name = bot.name.trim();
-    const alias = name && !/\s/u.test(name) && mentionedBots(`@${name}`)[0] === bot ? name : bot.id;
     const end = range.end + Number(dom.composerInput.value[range.end] === " ");
-    dom.composerInput.setRangeText(`@${alias} `, range.start, end, "end");
+    dom.composerInput.setRangeText(`@${mentionAlias(bot)} `, range.start, end, "end");
     dom.composerInput.focus();
     closeMentionPopup();
     syncSendButtonState();
@@ -948,11 +1019,15 @@
         renderAvatar(avatar, { ...bot.appearance, mood });
         const identity = document.createElement("div");
         identity.className = "bots-mention-identity";
+        option.dataset.botId = bot.id;
         const name = document.createElement("strong");
         name.textContent = bot.name;
-        const id = document.createElement("span");
-        id.textContent = `@${bot.id}`;
-        identity.append(name, id);
+        identity.append(name);
+        if (nameIsShared(bot)) {
+          const id = document.createElement("span");
+          id.textContent = `@${bot.id}`;
+          identity.append(id);
+        }
         const status = document.createElement("span");
         status.className = "bots-mention-mood";
         status.dataset.mood = mood;
@@ -986,6 +1061,21 @@
     dom.channelsList.replaceChildren(frag);
   }
 
+  /* A room's name is what its ID is: lowercase letters and digits first, then also `-` and `_`, 48 at most. */
+  const CHANNEL_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+  /* Says why a typed room name was refused — the characters, or its shape — or, given nothing, clears the line. */
+  function showChannelHint(refused) {
+    dom.channelHint.dataset.refused = refused;
+    dom.channelHint.hidden = !refused;
+    dom.channelHint.textContent = !refused ? "" : /[^a-z0-9_-]/.test(refused)
+      ? t("bots.channelNameChars", "방 이름은 영문 소문자, 숫자, -, _만 쓸 수 있습니다 (예: design)")
+      : t("bots.channelNameShape", "방 이름은 영문이나 숫자로 시작해 48자까지 쓸 수 있습니다 (예: design)");
+    dom.channelNameInput?.setAttribute("aria-invalid", String(Boolean(refused)));
+    if (refused) dom.channelNameInput?.setAttribute("aria-describedby", "channel-hint");
+    else dom.channelNameInput?.removeAttribute("aria-describedby");
+  }
+
   async function switchChannel(channelId) {
     if (!channelId || channelId === state.activeChannelId) return;
     state.activeChannelId = channelId;
@@ -998,7 +1088,7 @@
     }
     state.peerRepliesUsed = 0;
     state.liveStream = null;
-    dom.relayPill.textContent = t("bots.relayHint", "봇 간 연쇄 응답 최대 2회 제한");
+    resetRelayPill();
     syncLiveStreamBanner();
     renderChannels();
     if (!activeBot()) renderStageBanner();
@@ -1013,7 +1103,7 @@
       state.hasMore = Boolean(page?.has_more);
       resetMessages(page?.messages || []);
     } catch (err) {
-      dom.compileInfo.textContent = String(err);
+      dom.compileInfo.textContent = plainError(err);
     }
   }
 
@@ -1056,8 +1146,9 @@
     dom.activeAccount.textContent = isEndpointProvider(bot.binding.provider)
       ? endpointHost(bot)
       : acc
-        ? accountLabel(acc)
+        ? accountLabel(acc, { withId: false })
         : bot.binding.account_id || t("bots.followIdeAccount", "IDE 선택을 따름");
+    dom.activeAccount.title = acc ? accountLabel(acc) : "";
     // The same resolved account drives both displays. Only the backend's
     // subscription OAuth kind counts, not an API key or generic Google OAuth.
     const usesSubscription = acc?.active && acc.signed_in && acc.auth_kind === "oauth";
@@ -1113,7 +1204,7 @@
             renderBotsRail();
             renderStageBanner();
           } catch (err) {
-            dom.compileInfo.textContent = String(err);
+            dom.compileInfo.textContent = plainError(err);
           }
         });
         actions.appendChild(b);
@@ -1169,7 +1260,7 @@
             );
             renderRoutines();
           } catch (err) {
-            setRoutineFeedback(String(err));
+            setRoutineFeedback(plainError(err));
           }
         });
         actions.appendChild(resumeBtn);
@@ -1192,7 +1283,7 @@
           );
           renderRoutines();
         } catch (err) {
-          setRoutineFeedback(String(err));
+          setRoutineFeedback(plainError(err));
         }
       });
 
@@ -1210,7 +1301,7 @@
           );
           renderRoutines();
         } catch (err) {
-          setRoutineFeedback(String(err));
+          setRoutineFeedback(plainError(err));
         } finally {
           void refreshSharedContext();
         }
@@ -1223,20 +1314,31 @@
     dom.routinesList.replaceChildren(frag);
   }
 
+  /* The composer has one button. It sends while the bot is free and adds to the queue while the bot is busy; it says
+   * "Sending" and waits only while a relay holds the room. In the queue state it is held only while its own call is
+   * out (or while there is nothing to queue). Enter never queues: adding to the queue is the person's press. */
   function syncSendButtonState() {
     const text = dom.composerInput.value.trim();
     const bot = mentionedBots(text)[0] || activeBot();
-    const canQueue = canQueueFor(bot);
     const queueAction = state.queueActions.has(bot?.id);
-    const busy = isChannelLocked(state.activeChannelId) || canQueue || queueAction;
-    dom.btnSend.disabled = busy;
+    const mode = canQueueFor(bot) ? "queue" : isChannelLocked(state.activeChannelId) || queueAction ? "locked" : "send";
+    dom.btnSend.dataset.mode = mode;
+    dom.btnSend.type = mode === "queue" ? "button" : "submit";
+    dom.btnSend.disabled = mode === "queue" ? !text || queueAction : mode === "locked";
+    dom.btnSend.setAttribute("aria-busy", String(mode === "queue" && queueAction));
+    if (mode === "queue") dom.btnSend.setAttribute("aria-describedby", "queue-usage");
+    else dom.btnSend.removeAttribute("aria-describedby");
+    dom.btnSend.textContent = mode === "queue" ? t("bots.queueEnqueue", "대기 줄에 올리기")
+      : mode === "locked" ? t("bots.sendingLabel", "전송 중...") : t("bots.sendBtn", "전송");
     dom.btnPeerRelay.disabled = isChannelLocked(state.activeChannelId);
-    dom.btnSend.textContent = busy ? t("bots.sendingLabel", "전송 중...") : t("bots.sendBtn", "전송");
-    dom.btnEnqueue.hidden = !canQueue;
-    dom.enqueueUsage.hidden = !canQueue;
-    dom.btnEnqueue.disabled = !text || queueAction;
-    dom.btnEnqueue.textContent = t("bots.queueEnqueue", "대기 줄에 올리기");
+    paintQueueUsage();
     renderRelayCard();
+  }
+
+  /* What the queue costs is said once: under the tray while messages wait, or under the button that would add one. */
+  function paintQueueUsage() {
+    const waiting = state.queuedMessages.some((item) => item.bot_id === activeBot()?.id);
+    dom.queueUsage.hidden = !waiting && dom.btnSend.dataset.mode !== "queue";
   }
 
   function canQueueFor(bot) {
@@ -1305,6 +1407,7 @@
       pending.waiting_peer_ids.includes(bot.id) && isBotBusy(bot)).map((bot) => bot.id) : [];
     const deltaVersion = relayDeltaVersion(channel_id);
     state.relayActions.set(channel_id, cmd);
+    if (continuing) resetRelayPill();
     syncSendButtonState();
     try {
       const out = continuing
@@ -1351,6 +1454,7 @@
   }
 
   function renderQueueTray() {
+    paintQueueUsage();
     const bot = activeBot();
     const items = state.queuedMessages.filter((item) => item.bot_id === bot?.id);
     dom.queueTray.hidden = items.length === 0;
@@ -1474,7 +1578,7 @@
       dom.inspectorFeedback.textContent = "";
       updateDocByteLabels();
     } catch (err) {
-      if (state.activeBotId === botId) dom.inspectorFeedback.textContent = String(err);
+      if (state.activeBotId === botId) dom.inspectorFeedback.textContent = plainError(err);
     }
   }
 
@@ -1762,7 +1866,7 @@
         setModalWorkspacePath(chosen.trim());
       }
     } catch (err) {
-      setModalError(String(err));
+      setModalError(plainError(err));
     } finally {
       state.isPickingFolder = false;
       dom.btnPickWorkspace?.removeAttribute("aria-busy");
@@ -1927,6 +2031,10 @@
           state.queuedMessages = ev.queued_messages;
           queueChanged = true;
         }
+        if (dom.relayPill.dataset.state && (ev.channel_id ?? ev.message?.channel_id) === state.activeChannelId
+          && ["peer_reply", "relay_paused", "relay_stopped", "relay_discarded"].includes(ev.kind)) {
+          resetRelayPill();
+        }
         if (ev.channel_id && ev.kind === "relay_paused") {
           setPendingRelay(ev.channel_id, ev.pending_relay);
         } else if (ev.channel_id && (ev.kind === "relay_stopped" || ev.kind === "relay_discarded")) {
@@ -2068,6 +2176,7 @@
       dom.composerInput.value = "";
       closeMentionPopup();
       state.peerRepliesUsed = 0;
+      resetRelayPill();
       const forceReanchor = dom.reanchorCheck.checked;
       dom.reanchorCheck.checked = false;
       syncSendButtonState();
@@ -2090,7 +2199,7 @@
           if (out?.bot_message) appendMessageIfNew(out.bot_message);
         }
         if (isActiveTarget()) {
-          dom.relayPill.textContent = t("bots.relayHint", "봇 간 연쇄 응답 최대 2회 제한");
+          resetRelayPill();
           dom.compileInfo.textContent = `${out.binding_mode} · ${
             out.dynamic_memory_sent ? "delta sent" : "cache-warm"
           }`;
@@ -2102,7 +2211,7 @@
         if (state.composerMoodOwners.get(bot.id) === turn) {
           handleDelta({ kind: "bot_mood", channel_id: targetChannelId, bot_id: bot.id, mood: "idle" });
         }
-        dom.compileInfo.textContent = `${bot.name} — ${endpointFailureNote(err) ?? String(err)}`;
+        dom.compileInfo.textContent = `${bot.name} — ${endpointFailureNote(err) ?? plainError(err)}`;
         state.failedDrafts.set(failedDraftKey(targetChannelId, bot.id), text);
         if (isActiveTarget()) restoreFailedDraft();
       } finally {
@@ -2236,7 +2345,7 @@
         closeModal();
         await selectBot(saved.id);
       } catch (err) {
-        setModalError(endpointKeyErrorNote(String(err)));
+        setModalError(endpointKeyErrorNote(err));
       } finally {
         if (creating || endpoint) void refreshSharedContext();
       }
@@ -2253,7 +2362,9 @@
 
     dom.btnContinueRelay.addEventListener("click", (ev) => void actOnRelay("bots_continue_relay", ev));
     dom.btnStopRelay.addEventListener("click", (ev) => void actOnRelay("bots_stop_relay", ev));
-    dom.btnEnqueue.addEventListener("click", (ev) => void enqueueComposerMessage(ev));
+    dom.btnSend.addEventListener("click", (ev) => {
+      if (dom.btnSend.dataset.mode === "queue") void enqueueComposerMessage(ev);
+    });
     for (const [button, press] of [
       [dom.btnQueueResume, (args, ev) => invokePerson("bots_queue_resume", args, ev)],
       [dom.btnQueueClear, (args, ev) => invokePerson("bots_queue_clear", args, ev)],
@@ -2276,6 +2387,7 @@
         showBusyPeers([peer.id]);
         return;
       }
+      resetRelayPill();
       let res;
       try {
         res = await invokePerson(
@@ -2289,8 +2401,11 @@
         );
       } catch (err) {
         if (state.activeChannelId === targetChannelId) {
-          if (String(err).includes("already has a turn in progress")) showBusyPeers([peer.id]);
-          else dom.relayPill.textContent = endpointFailureNote(err) ?? String(err);
+          if (errorWords(err).includes("already has a turn in progress")) showBusyPeers([peer.id]);
+          else {
+            dom.relayPill.textContent = endpointFailureNote(err) ?? plainError(err);
+            dom.relayPill.dataset.state = "refused";
+          }
         }
         return;
       }
@@ -2303,7 +2418,8 @@
           ? t("bots.windingDown", "마무리 2/2")
           : t("bots.relayCountFmt", "릴레이 {{n}}/2", { n: state.peerRepliesUsed });
       } else if (res.deny_reason) {
-        dom.relayPill.textContent = `${t("bots.relayHint", "봇 간 연쇄 응답 최대 2회 제한")} (${res.deny_reason})`;
+        dom.relayPill.textContent = relayDenyNote(res.deny_reason);
+        dom.relayPill.dataset.state = "refused";
       }
     });
 
@@ -2311,9 +2427,18 @@
       dom.channelForm.addEventListener("submit", async (ev) => {
         ev.preventDefault();
         const raw = (dom.channelNameInput?.value || "").trim().toLowerCase();
-        if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(raw)) return;
+        if (!raw) return;
+        if (!CHANNEL_NAME.test(raw)) {
+          showChannelHint(raw);
+          return;
+        }
+        showChannelHint("");
         dom.channelNameInput.value = "";
         await switchChannel(raw);
+      });
+      dom.channelNameInput?.addEventListener("input", () => {
+        const raw = dom.channelNameInput.value.trim().toLowerCase();
+        if (!dom.channelHint.hidden && (!raw || CHANNEL_NAME.test(raw))) showChannelHint("");
       });
     }
 
@@ -2329,7 +2454,7 @@
         renderBotsRail();
         renderStageBanner();
       } catch (err) {
-        dom.compileInfo.textContent = String(err);
+        dom.compileInfo.textContent = plainError(err);
       }
     });
 
@@ -2350,7 +2475,7 @@
         updateDocByteLabels();
         dom.inspectorFeedback.textContent = t("bots.docsSaved", "ROLE.md · MEMORY.md 원자적 저장 완료");
       } catch (err) {
-        dom.inspectorFeedback.textContent = String(err);
+        dom.inspectorFeedback.textContent = plainError(err);
       }
     });
 
@@ -2379,7 +2504,7 @@
           renderStageBanner();
         }
       } catch (err) {
-        dom.inspectorFeedback.textContent = String(err);
+        dom.inspectorFeedback.textContent = plainError(err);
       } finally {
         void refreshSharedContext();
       }
@@ -2405,7 +2530,7 @@
         document.getElementById("routine-prompt").value = "";
         renderRoutines();
       } catch (err) {
-        setRoutineFeedback(String(err));
+        setRoutineFeedback(plainError(err));
       } finally {
         void refreshSharedContext();
       }
@@ -2415,6 +2540,9 @@
   /* The words drawn from data rather than markup, again in the language now in force. */
   function repaintWords() {
     applyDom();
+    // The markup's own words put the rule back on the relay pill, so a refusal's look goes with its words.
+    delete dom.relayPill.dataset.state;
+    if (!dom.channelHint.hidden) showChannelHint(dom.channelHint.dataset.refused);
     renderQueueLoadWarning();
     syncSendButtonState();
     if (!dom.mentionPopup.hidden) renderMentionPopup(true);
