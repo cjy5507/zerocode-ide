@@ -631,28 +631,62 @@ pub(crate) fn format_channel_history(
     out
 }
 
-/// Extracts unique mentioned bot IDs (`@bot-id`) excluding `exclude_bot_id`, preserving first-seen order.
+/// Resolves `@id` and `@display name` in first-mention order, omitting the speaker.
 #[must_use]
 pub(crate) fn parse_mentioned_bot_ids(
     text: &str,
     bots: &[BotSpec],
     exclude_bot_id: &str,
 ) -> Vec<String> {
+    let mut suffixes = text
+        .match_indices('@')
+        .filter_map(|(at, _)| {
+            let inside_word = text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+            (!inside_word).then_some(&text[at + 1..])
+        })
+        .peekable();
+    if suffixes.peek().is_none() {
+        return Vec::new();
+    }
+
+    let eligible = bots
+        .iter()
+        .filter(|bot| !bot.id.eq_ignore_ascii_case(exclude_bot_id));
+    let mut candidates: Vec<_> = eligible
+        .clone()
+        .map(|bot| (bot.id.as_str(), bot.id.as_str(), true))
+        .chain(eligible.map(|bot| (bot.id.as_str(), bot.name.trim(), false)))
+        .filter(|(_, alias, _)| !alias.is_empty())
+        .collect();
+    candidates.sort_by_cached_key(|(_, alias, _)| std::cmp::Reverse(alias.chars().count()));
+
+    let Ok(aliases) = regex::RegexSet::new(candidates.iter().map(|(_, alias, is_id)| {
+        let case = if *is_id { "i-u" } else { "i" };
+        let boundary = if alias.as_bytes().last().is_some_and(u8::is_ascii) {
+            r"(?:\z|[^A-Za-z0-9_-])"
+        } else {
+            // Hangul particles attach directly, without a word break.
+            r"(?:\z|[^\p{L}\p{M}\p{N}]|\p{Hangul})"
+        };
+        format!(r"\A(?{case}:{}){boundary}", regex::escape(alias))
+    })) else {
+        return Vec::new();
+    };
+
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let lower_text = text.to_ascii_lowercase();
-    for raw_token in lower_text.split('@').skip(1) {
-        let candidate: String = raw_token
-            .chars()
-            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
-            .collect();
-        if candidate.is_empty() || candidate == exclude_bot_id.to_ascii_lowercase() {
-            continue;
-        }
-        if let Some(matched) = bots.iter().find(|b| b.id.eq_ignore_ascii_case(&candidate))
-            && seen.insert(matched.id.clone())
+    for suffix in suffixes {
+        if let Some(id) = aliases
+            .matches(suffix)
+            .iter()
+            .next()
+            .map(|i| candidates[i].0)
+            && seen.insert(id)
         {
-            out.push(matched.id.clone());
+            out.push(id.to_owned());
         }
     }
     out
@@ -814,6 +848,68 @@ mod tests {
             "bot-research",
         );
         assert_eq!(hits, vec!["bot-reviewer", "bot-architect"]);
+    }
+
+    #[test]
+    fn parse_mentions_matches_korean_display_names_and_prefers_the_longest() {
+        let named_bot = |id, name: &str| BotSpec {
+            name: name.to_string(),
+            ..make_bot(id, BotProvider::Codex, "profile-a")
+        };
+        let bots = [
+            named_bot("bot-architect", "  아키텍트  "),
+            named_bot("bot-lead", "아키텍트 팀장"),
+            named_bot("bot-reviewer", "성능 리뷰어"),
+        ];
+        for (text, id) in [
+            ("@아키텍트 이거 봐줘", "bot-architect"),
+            ("@아키텍트에게 물어봐", "bot-architect"),
+            ("@성능 리뷰어 확인해 줘", "bot-reviewer"),
+            ("(@아키텍트 팀장님)", "bot-lead"),
+        ] {
+            assert_eq!(parse_mentioned_bot_ids(text, &bots, ""), [id], "{text}");
+        }
+    }
+
+    #[test]
+    fn parse_mentions_accepts_unicode_case_without_repeating_or_tagging_self() {
+        let bots = [
+            BotSpec {
+                name: "  Équipe [QA]  ".to_string(),
+                ..make_bot("bot-2", BotProvider::Codex, "profile-a")
+            },
+            BotSpec {
+                name: "성능 리뷰어".to_string(),
+                ..make_bot("bot-1", BotProvider::Codex, "profile-a")
+            },
+            make_bot("bot-3", BotProvider::Codex, "profile-a"),
+        ];
+        assert_eq!(
+            parse_mentioned_bot_ids(
+                "@성능 리뷰어야, @bot-1 @ÉQUIPE [qa] @bot-3 @BoT-2",
+                &bots,
+                "bot-1",
+            ),
+            ["bot-2", "bot-3"]
+        );
+    }
+
+    #[test]
+    fn parse_mentions_respects_id_boundaries_and_ignores_email_addresses() {
+        let bots = [
+            make_bot("bot-1", BotProvider::Codex, "profile-a"),
+            make_bot("example", BotProvider::Codex, "profile-a"),
+        ];
+        for text in [
+            "@bot-10 @bot-1_extra @bot-1-more",
+            "dev@example.com user@bot-1.test foo_bar@bot-1 가@bot-1",
+        ] {
+            assert!(
+                parse_mentioned_bot_ids(text, &bots, "").is_empty(),
+                "{text}"
+            );
+        }
+        assert_eq!(parse_mentioned_bot_ids("(@BoT-1).", &bots, ""), ["bot-1"]);
     }
 
     #[test]
