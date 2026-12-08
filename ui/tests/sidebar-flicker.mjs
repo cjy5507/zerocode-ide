@@ -653,6 +653,60 @@ export async function testSidebarFlicker({ browser, origin, ok, faults }) {
       held.released && held.stillRoom !== "" && hovered === held.stillRoom && away.room === "" && away.top !== held.stillTop,
       JSON.stringify({ stillRoom: held.stillRoom, hovered, away, stillTop: held.stillTop }),
     );
+    /* ⑦e (t-165510) the person's photo, 12-08: the room stood empty under the list for as long as agents kept ending
+     * and starting turns — each row that came or went started the still clock again, and with many agents it never ran
+     * out. With the pointer off the sidebar, the clock that runs is not started again; on the sidebar it is, as before. */
+    const busy = await page.evaluate(async () => {
+      window.__FLIP__ = async (term, state) => {
+        const next = { ...window.__PANES__.get(term), state };
+        window.__PANES__.set(term, next);
+        window.__TELL__("hook:agent", next);
+        await window.__SETTLED__();
+      };
+      const clock = () => settleTimers.get("chat-list-held") ?? null;
+      const room = () => document.getElementById("chat-list").style.minHeight;
+      // Three at work, and no clock left over from ⑦d's.
+      const turning = [...window.__PANES__.values()].filter((pane) => pane.state === "working" && pane.term < 9100)
+        .slice(0, 3).map((pane) => pane.term);
+      clearTimeout(settleTimers.get("chat-list-held"));
+      settleTimers.delete("chat-list-held");
+      // One turn ends: its row is held and the clock starts. Then two more rows go and come while it runs.
+      await window.__FLIP__(turning[0], "done");
+      const first = { clock: clock(), room: room() };
+      await window.__FLIP__(turning[1], "done");
+      const second = { clock: clock(), room: room() };
+      await window.__FLIP__(turning[0], "working");
+      return { turning, first, second, after: clock(), room: room() };
+    });
+    await page.mouse.move(120, 700);
+    const reading = await page.evaluate(async (term) => {
+      const before = settleTimers.get("chat-list-held") ?? null;
+      await window.__FLIP__(term, "done");
+      return { before, after: settleTimers.get("chat-list-held") ?? null };
+    }, busy.turning[2]);
+    await page.mouse.move(1200, 700);
+    ok(
+      "⑦e with the pointer off the sidebar, rows coming and going do not start the still clock again — the room goes back when it runs out, however busy the agents are; on the sidebar each one holds it longer, as before",
+      busy.turning.length === 3 && busy.first.clock !== null && busy.first.room !== ""
+        && busy.second.clock === busy.first.clock && busy.second.room !== "" && busy.after === busy.first.clock
+        && busy.room !== "" && reading.after !== null && reading.after !== reading.before,
+      JSON.stringify({ busy, reading }),
+    );
+    /* ⑦f and once that clock has given the room back, the next turn that hides a row is held again: the list moves
+     * once a clock. Held from nothing, that hide moved it a second time. */
+    const again = await page.evaluate(async (term) => {
+      const at = () => Math.round(document.getElementById("sidebar-scroll").getBoundingClientRect().top);
+      releaseChatListHeldAway();
+      await window.__SETTLED__();
+      const released = { room: document.getElementById("chat-list").style.minHeight, top: at() };
+      await window.__FLIP__(term, "done");
+      return { released, room: document.getElementById("chat-list").style.minHeight, top: at() };
+    }, busy.turning[0]);
+    ok(
+      "⑦f once the room has gone back on its own, the next turn that hides a row is held again — the branch list does not move a second time",
+      again.released.room === "" && again.room !== "" && again.top === again.released.top,
+      JSON.stringify(again),
+    );
   } finally {
     await page.close();
   }

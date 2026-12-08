@@ -18169,7 +18169,8 @@ function paintChatList() {
  * conversation (the person opened it). The room is given back on the person's
  * hand — a press anywhere in the list, a group folded or opened — or once the list has been still for the team's
  * clock with the pointer off the sidebar: one move when the person is not working the column, not one per turn.
- * The room never outgrows the branch list it keeps still. */
+ * With the pointer off the sidebar, rows coming and going do not start that clock again (t-165510): busy agents
+ * kept it from ever running out. The room never outgrows the branch list it keeps still. */
 let chatListHeld = 0;
 // The list's own height at the last paint: a change is a row that came or went, which starts the still clock again.
 let chatListNatural = 0;
@@ -18189,8 +18190,14 @@ function holdChatListHeight(host, count) {
   if (left || natural >= chatListHeld || chatListHeld - natural > sidebarScroller.clientHeight) chatListHeld = natural;
   const room = chatListHeld > natural ? `${Math.ceil(chatListHeld)}px` : "";
   if (host.style.minHeight !== room) host.style.minHeight = room;
-  // Words moving (a title, an elapsed time) are not the list moving: only a row coming or going holds the room longer.
-  if (room !== "" && moved) settle("chat-list-held", TEAM_CLOCK_MS, releaseChatListHeldAway);
+  // Words moving (a title, an elapsed time) are not the list moving: only a row coming or going holds the room longer —
+  // while the pointer is on the sidebar. Off it, the clock that runs is not started again (t-165510): with agents ending
+  // and starting turns all the time it never ran out, and the room stood empty under the list for good (the person's
+  // photo, 12-08).
+  const reading = document.querySelector("aside.threads")?.matches(":hover") ?? false;
+  if (room !== "" && moved && (reading || !settleTimers.has("chat-list-held"))) {
+    settle("chat-list-held", TEAM_CLOCK_MS, releaseChatListHeldAway);
+  }
 }
 
 /* Give the room back now: the person's hand, or a hidden list. */
@@ -18216,6 +18223,9 @@ function releaseChatListHeldAway() {
   }
   releaseChatListHeld();
   paintChatList();
+  // The list stands at its own height now, and the next turn that hides a row is held from it (t-165510): held from
+  // nothing, that first hide moved the list again, so an idle clock moved it twice where it means to move it once.
+  if (chatListHeld === 0) chatListHeld = chatListNatural;
 }
 
 // The person's hand in the list gives the room back before what it does lays the list out again.
