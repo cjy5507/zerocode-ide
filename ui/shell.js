@@ -10877,9 +10877,12 @@ function worktreeAgentRows(path, homes = null) {
     // 고아 행이 아니라, 누구 밑에서 도는지 읽히게.
     const shown = !agentFolded.has(row.term);
     const live = LIVE_HOOK_STATES.has(row.state) || agentRowAsking(row) || liveBelow(row);
+    // Where the pane stands with the window's reclaim, said in its status word's place: inside an opened 「완료 N개」,
+    // or standing in its coordinator's card in place of the crew line it had (`standingReclaim`).
+    const reclaimOf = inHistory ? finishedPaneReclaim(paneLedger.get(row.term) ?? null) : standingReclaim(row, path);
+    const reclaimed = reclaimOf?.word ? { reclaimOf } : {};
     if (!buried) {
-      const reclaimOf = inHistory ? finishedPaneReclaim(paneLedger.get(row.term) ?? null) : null;
-      ordered.push({ ...row, depth, kids, kidsShown: shown, ...(reclaimOf?.word ? { reclaimOf } : {}) });
+      ordered.push({ ...row, depth, kids, kidsShown: shown, ...reclaimed });
       // A coordinator's workers at panes elsewhere, a line each under it (`coordinatorCrew`). `held` is this card's
       // own panes: a worker already standing here has its row and gets no line.
       for (const crew of coordinatorCrew(row, held)) {
@@ -10889,6 +10892,7 @@ function worktreeAgentRows(path, homes = null) {
       ordered.push({
         ...row, depth, kids, kidsShown: shown,
         ancestry: !LIVE_HOOK_STATES.has(row.state) && !agentRowAsking(row),
+        ...reclaimed,
       });
     }
     const hideBelow = buried || (kids > 0 && !shown);
@@ -11238,6 +11242,23 @@ function finishedPaneReclaim(fact) {
     return { tone: "busy", word: t("agent.reclaim.going", "회수 중"), tip: t("agent.reclaim.goingTip", "창이 곧 이 판을 닫고 남은 프로세스를 끝냅니다") };
   }
   return { tone: "open", word: "", tip: t("agent.reclaim.openTip", "끝났지만 아직 열려 있는 판입니다 — 닫을 때까지 메모리를 씁니다") };
+}
+
+/* What a worker that stands in its coordinator's card, its pane in a checkout of its own (`sidebarAgentHomes`), says
+ * of the window's reclaim where its status word stands (review F2, t-165510): its crew line's words, in the crew line's
+ * order (`crewMood`). The row is that line now, and its own checkout's branch line says where its work stands
+ * (「넘김 끝 · 검토 대기」, 「착지됨」). A question, or the pane asking the person, says itself first; then a refused
+ * reclaim — 「회수 보류」 in the caution's ink, the ledger's reason in its tip — even at work; then a close the window
+ * is making, 「회수 중」, while the row is not at work. A row in its own checkout's card keeps its own word, as in
+ * 1.1.200: no other line says that worker's stage. */
+function standingReclaim(row, path) {
+  if (row.worktree === path || row.sub || typeof row.term !== "number") return null;
+  const fact = paneLedger.get(row.term);
+  const state = agentRowState(row);
+  if (!fact?.worker || state === "needs-attention" || agentRowAsking(row)) return null;
+  const reclaim = finishedPaneReclaim(fact);
+  if (reclaim.tone === "held") return { ...reclaim, word: t("agent.crew.held", "회수 보류") };
+  return reclaim.tone === "busy" && !LIVE_HOOK_STATES.has(state) ? reclaim : null;
 }
 
 /* A released worker's work folded into 「완료 N개」: its pane was closed when it handed in. */

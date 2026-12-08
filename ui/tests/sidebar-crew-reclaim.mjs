@@ -26,7 +26,11 @@ import { ownedChildrenViolations } from "./sidebar-aria.mjs";
  *   ⑨ a helper's reading hand is a button beside its row, not one inside it (r3): axe finds nothing in the card list, at
  *      work or opened in the 「완료 N개」 line; the hand stays the next tab stop after its row, is silent at rest and shows
  *      at the row's right end when the row is pointed at, a press on it opens the helper's page once and goes to no pane,
- *      and the arrows step on from it. */
+ *      and the arrows step on from it;
+ *   ⑩ (review F2) a worker at a pane in another checkout that still stands under its coordinator — its work waiting on
+ *      the coordinator, or the person on its tab — says on its row what its crew line said of the window's reclaim:
+ *      「회수 보류」 in the caution's ink with the reason, 「회수 중」 while the window closes the pane. Its checkout's
+ *      branch line says where the work stands. A worker in the coordinator's own checkout keeps its own word. */
 
 const RUN = { run: "run-crew", name: "크루 런", generation: 1 };
 const LEAD = 9901;
@@ -649,5 +653,108 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
     );
   } finally {
     await page.close();
+  }
+
+  /* ⑩ (review F2) a worker at a pane in another checkout that still stands under its coordinator — its work waiting on
+   * the coordinator, or the person on its tab — says what its crew line said of the window's reclaim. */
+  {
+    const { page: scene } = await openWindowTestPage(browser, origin, { faults });
+    try {
+      await standCrewReclaimScene(scene);
+      // The ledger moves one worker's row on; the window hears it as it does.
+      await scene.evaluate(() => {
+        window.__SAYS__ = async (term, over) => {
+          window.__LEDGER__ = window.__LEDGER__.map((row) => (row.term === term ? { ...row, ...over } : row));
+          await window.__LEDGER_MOVED__(() => {
+            const fact = paneLedger.get(term);
+            return fact !== undefined && ["ledger", "reported", "release_held", "progress"].every((key) =>
+              !(key in over) || JSON.stringify(fact[key] ?? "") === JSON.stringify(over[key] ?? ""));
+          });
+        };
+        // The worker's row under the coordinator, what its own checkout's branch line says of the work's stage, and the
+        // words this scene reads.
+        window.__STANDS__ = (term, own) => {
+          const node = document.querySelector(
+            `.wt-agents[data-worktree-path="/r/main"] .wt-agent[data-term="${term}"]:not(.is-crew):not(.is-history):not([data-sub])`,
+          );
+          const stage = document.querySelector(`.wt-row[data-worktree-path="${own}"] .wt-stage`);
+          return {
+            ...window.__ROW__(term),
+            shown: node !== null && node.getClientRects().length > 0,
+            label: node?.getAttribute("aria-label") ?? "",
+            stage: stage && !stage.hidden ? stage.textContent : "",
+          };
+        };
+      });
+      const words = await scene.evaluate(() => ({
+        going: t("agent.reclaim.going", "회수 중"),
+        goingTip: t("agent.reclaim.goingTip", "창이 곧 이 판을 닫고 남은 프로세스를 끝냅니다"),
+        held: t("agent.crew.held", "회수 보류"),
+        review: t("board.awaitingReview", "검증 대기"),
+        handedIn: t("worktree.stage.handedIn", "넘김 끝 · 검토 대기"),
+        landed: t("worktree.stage.landed", "착지됨"),
+        inks: window.__INKS__(),
+      }));
+      // ㉠ it handed in, nobody verified it yet, and the window could not close its pane: words left in its line.
+      const held = await scene.evaluate(async ({ worker, reason }) => {
+        window.__TELL__("hook:agent", { term: worker, state: "done", agent: "claude", session: `s-${worker}`, model: "claude-opus-5-5" });
+        await window.__SAYS__(worker, { state: "done", ledger: "reclaimable", reported: true, progress: { stage: "report_only" },
+          release_held: reason });
+        return window.__STANDS__(worker, "/r/w-a");
+      }, { worker: WORKER, reason: HELD_REASON });
+      ok(
+        "㉠ a worker in a checkout of its own whose work waits on the coordinator, its pane held open by words in its line, says 「회수 보류」 on its row in the caution's ink, the reason in its tip and its name — and its checkout's line still says it waits for review",
+        held.shown && held.status === words.held && held.statusInk === words.inks.wait && held.classes.includes("is-reclaim-held")
+          && held.tip.includes(HELD_REASON) && held.label.includes(words.held) && held.label.includes(HELD_REASON)
+          && held.classes.includes("is-review") && held.stage === words.handedIn,
+        JSON.stringify(held),
+      );
+      // The person clears the line: the window closes the pane.
+      const going = await scene.evaluate(async ({ worker }) => {
+        await window.__SAYS__(worker, { release_held: "" });
+        return window.__STANDS__(worker, "/r/w-a");
+      }, { worker: WORKER });
+      ok(
+        "and once nothing holds the pane, the row says 「회수 중」 — what the window is about to do in its tip — while its checkout's line still says it waits for review",
+        going.shown && going.status === words.going && going.classes.includes("is-reclaim-busy") && going.tip.includes(words.goingTip)
+          && going.label.includes(words.going) && going.stage === words.handedIn,
+        JSON.stringify(going),
+      );
+      // ㉡ its work is merged, and the person stands on its tab.
+      const here = await scene.evaluate(async ({ worker, reason }) => {
+        await window.__SAYS__(worker, {
+          progress: { stage: "merged" }, review: { verified: true, merged: true, deployed: false, written: true, author: "coordinator" },
+        });
+        setActiveTab(`tab-${worker}`);
+        await window.__PAINTED__();
+        await new Promise((done) => setTimeout(done, 150));
+        await window.__PAINTED__();
+        const closing = window.__STANDS__(worker, "/r/w-a");
+        await window.__SAYS__(worker, { release_held: reason });
+        return { closing, kept: window.__STANDS__(worker, "/r/w-a") };
+      }, { worker: WORKER, reason: HELD_REASON });
+      ok(
+        "㉡ merged, the person on its tab: the row still stands and says 「회수 중」, then 「회수 보류」 in the caution's ink once its line holds words — and its checkout's line says 「착지됨」",
+        here.closing.shown && here.closing.classes.includes("is-here") && here.closing.status === words.going
+          && here.closing.stage === words.landed
+          && here.kept.shown && here.kept.status === words.held && here.kept.statusInk === words.inks.wait && here.kept.tip.includes(HELD_REASON)
+          && here.kept.stage === words.landed,
+        JSON.stringify(here),
+      );
+      // A worker in the coordinator's own checkout says where its work stands on its own row, as in 1.1.200: no other
+      // line says it for that worker.
+      const home = await scene.evaluate(async ({ term }) => {
+        await window.__SAYS__(term, { progress: { stage: "report_only" },
+          review: { verified: false, merged: false, deployed: false, written: false, author: null } });
+        return window.__STANDS__(term, "/r/main");
+      }, { term: FINISHED[0] });
+      ok(
+        "a worker in the coordinator's own checkout, its work waiting on the coordinator and its pane being closed, keeps its own word 「검증 대기」, as in 1.1.200",
+        home.shown && home.status === words.review && !home.classes.includes("is-reclaim-"),
+        JSON.stringify(home),
+      );
+    } finally {
+      await scene.close();
+    }
   }
 }
