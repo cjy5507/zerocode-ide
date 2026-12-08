@@ -557,9 +557,18 @@ pub(crate) struct AutoGenRoute {
     road: OneShotRoad,
     program: String,
     pub(crate) account_id: Option<String>,
-    signed_in: bool,
+    pub(crate) active_signed_in: Option<bool>,
     pub(crate) model: String,
     pub(crate) effort: Option<String>,
+}
+
+impl AutoGenRoute {
+    pub(crate) fn check_active_login(&self) -> Result<(), &'static str> {
+        if self.active_signed_in == Some(false) {
+            return Err("login_unavailable");
+        }
+        Ok(())
+    }
 }
 
 fn autogen_model(
@@ -616,15 +625,14 @@ pub(crate) fn resolve_autogen_main_route(
             }
         })?;
     let (model, effort) = autogen_model(provider, lineup.get(agent).and_then(|rows| rows.first()));
+    let managed = account.filter(|a| !a.is_system && !a.id.is_empty());
     Some(AutoGenRoute {
         provider,
         agent,
         road,
         program,
-        account_id: account
-            .filter(|a| !a.is_system && !a.id.is_empty())
-            .map(|a| a.id.clone()),
-        signed_in: account.is_some_and(|a| a.signed_in),
+        account_id: managed.map(|a| a.id.clone()),
+        active_signed_in: managed.map(|a| a.signed_in),
         model,
         effort,
     })
@@ -785,9 +793,7 @@ fn run_autogen(
     route: &AutoGenRoute,
     prompt: &OneShotPrompt,
 ) -> Result<String, String> {
-    if !route.signed_in {
-        return Err("login_unavailable".to_string());
-    }
+    route.check_active_login()?;
     let (runs_as, env) = match route.road {
         OneShotRoad::ClaudePrint => {
             let env = crate::scm_runtime::claude_reading_env(config_root)

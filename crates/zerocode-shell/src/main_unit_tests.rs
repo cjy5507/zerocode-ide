@@ -37596,11 +37596,32 @@ mod bots_autogen {
     }
 
     #[test]
+    fn claude_draft_precheck_allows_panel_login_without_managed_accounts() {
+        let route =
+            resolve_autogen_main_route(Some("claude"), None, &[], &HashMap::new(), installed)
+                .unwrap();
+        assert_eq!(route.provider, BotProvider::Claude);
+        assert_eq!(route.active_signed_in, None);
+        assert_eq!(route.check_active_login(), Ok(()));
+    }
+
+    #[test]
+    fn claude_draft_precheck_rejects_a_signed_out_active_account() {
+        let accounts = [account(BotProvider::Claude, "current-claude", true, false)];
+        let route =
+            resolve_autogen_main_route(Some("claude"), None, &accounts, &HashMap::new(), installed)
+                .unwrap();
+        assert_eq!(route.active_signed_in, Some(false));
+        assert_eq!(route.check_active_login(), Err("login_unavailable"));
+    }
+
+    #[test]
     fn generated_draft_follows_the_ide_even_when_a_managed_account_generates_it() {
         let accounts = [account(BotProvider::Claude, "current-claude", true, true)];
         let route =
             resolve_autogen_main_route(None, None, &accounts, &HashMap::new(), installed).unwrap();
         assert_eq!(route.account_id.as_deref(), Some("current-claude"));
+        assert_eq!(route.active_signed_in, Some(true));
         let draft = parse_autogen_draft_json(FENCED_DRAFT, &[], &route).unwrap();
         assert_eq!(draft.account_id, None);
         let payload = serde_json::to_value(&draft).unwrap();

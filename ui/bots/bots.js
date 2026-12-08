@@ -920,12 +920,15 @@
     const option = followsIde
       ? activeIdeAccount(accounts)
       : accounts.find((account) => !account.is_system && account.id === dom.formAccount.value);
-    const tone = accountState(option);
+    const followsPanel = followsIde && !option;
+    const tone = followsPanel ? "ready" : accountState(option);
     dom.modalAccountStatus.classList.toggle("is-ok", tone === "ready");
     dom.modalAccountStatus.classList.toggle("is-warn", tone === "warn");
     dom.modalAccountStatus.classList.toggle("is-halt", tone === "halt");
     dom.modalAccountStatus.textContent = !option
-      ? t("bots.accountLoginMissing", "로그인이 확인되지 않았습니다. IDE 계정 설정을 확인하세요.")
+      ? followsPanel
+        ? t("bots.accountFollowsPanelLogin", "IDE 패널과 같은 로그인을 따릅니다.")
+        : t("bots.accountLoginMissing", "로그인이 확인되지 않았습니다. IDE 계정 설정을 확인하세요.")
       : !option.signed_in
         ? t("bots.accountLoginExpired", "로그인이 만료되었거나 로그아웃되었습니다. IDE에서 다시 로그인하세요.")
         : followsIde
@@ -953,7 +956,7 @@
     const active = activeIdeAccount(matchingAccounts);
     const followLabel = active
       ? t("bots.followIdeAccountFmt", "IDE 선택을 따름 · 지금 {{account}}", { account: accountLabel(active) })
-      : t("bots.followIdeAccount", "IDE 선택을 따름");
+      : t("bots.followIdePanelLogin", "IDE 선택을 따름 · 패널과 같은 로그인");
     const accountOptions = [new Option(followLabel, "")];
     for (const account of matchingAccounts) {
       if (account.id !== "" && !account.is_system) accountOptions.push(new Option(accountOptionLabel(account), account.id));
@@ -992,7 +995,9 @@
       ? t("bots.autogenApiKeyHint", "한 줄로 설명하면 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다. IDE에서 설정한 API 키의 사용량을 씁니다.")
       : account
         ? t("bots.autogenQuotaHintFmt", "한 줄로 설명하면 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다. IDE에서 고른 {{account}}의 구독 사용량을 씁니다.", { account })
-        : t("bots.autogenQuotaHint", "한 줄로 설명하면 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다. 활성 구독 계정으로 실행하면 해당 계정의 사용량을 씁니다.");
+        : active
+          ? t("bots.autogenQuotaHint", "한 줄로 설명하면 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다. 활성 구독 계정으로 실행하면 해당 계정의 사용량을 씁니다.")
+          : t("bots.autogenQuotaPanelHint", "한 줄로 설명하면 지금 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다. IDE 패널에서 쓰는 계정의 구독 사용량을 씁니다.");
   }
 
   function autogenErrorMessage(error) {

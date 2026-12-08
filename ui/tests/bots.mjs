@@ -690,18 +690,29 @@ async function main() {
     mock.context.accounts.find((account) => account.is_system).active = false;
     mock.accountsListener({ payload: null });
   });
-  await page.waitForFunction(() => document.querySelector('#form-account option[value=""]')?.textContent === "IDE 선택을 따름");
-  assert((await modalAccountStatus.textContent()).includes("로그인이 확인되지 않았습니다"), "following with no active account must say sign-in is missing");
-  assert((await quotaHint.textContent()).includes("활성 구독 계정") && !(await quotaHint.textContent()).includes("dev@example.com"), "the quota hint must not name an inactive account");
+  await page.locator("#modal-account-status.is-ok").waitFor();
+  assert(!(await quotaHint.textContent()).includes("dev@example.com"), "the quota hint must not name an inactive account");
+
+  // Claude can use the panel's login even when no managed accounts exist.
+  await page.selectOption("#form-provider", "claude");
+  await page.locator('#form-account option[value="profile-c1"]').waitFor({ state: "attached" });
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.context.accounts = mock.context.accounts.filter((account) => account.provider !== "claude");
+    mock.accountsListener({ payload: null });
+  });
+  await page.locator('#form-account option[value="profile-c1"]').waitFor({ state: "detached" });
+  assert(await page.inputValue("#form-account") === "", "Claude must follow the panel without a managed account");
+  assert(await accountOptions.first().textContent() === "IDE 선택을 따름 · 패널과 같은 로그인", "Follow IDE must name the panel login");
+  assert(await modalAccountStatus.textContent() === "IDE 패널과 같은 로그인을 따릅니다.", "the status must say Claude follows the panel login");
+  assert(await page.locator("#modal-account-status.is-ok").isVisible() && await page.locator("#modal-account-status.is-halt").count() === 0, "the panel login must not show a red warning");
+  assert((await quotaHint.textContent()).includes("IDE 패널에서 쓰는 계정의 구독 사용량"), "the quota hint must name the panel subscription");
+  assert(await wears("dark", "ko"), "the Claude panel login screenshot must be dark Korean");
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-delta-claude-panel-login-dark-ko.png") });
   await page.click("#btn-cancel-modal");
 
   // A missing pinned account must remain selected when the person edits and saves the bot.
   await page.getByRole("option", { name: /Research Bot/ }).click();
-  await page.evaluate(() => {
-    const mock = window.__TEST_STATE__;
-    mock.context.accounts = mock.context.accounts.filter((account) => account.id !== "profile-c1");
-    mock.accountsListener({ payload: null });
-  });
   await page.click("#btn-edit-bot");
   const missing = page.locator('#form-account option[value="profile-c1"]');
   await page.waitForFunction(() => document.querySelector('#form-account option[value="profile-c1"]')?.textContent.includes("목록에 없는 계정"));
