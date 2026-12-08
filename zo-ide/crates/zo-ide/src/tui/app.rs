@@ -739,7 +739,6 @@ struct Ui {
     /// Compact tool rows or full detail. The look's choice
     /// when the session opens; `ctrl+o` turns it.
     view: super::style::ConversationView,
-    live_details: bool,
     /// A finished thinking block stands as one row
     /// ([`thinking::one_line`]) — the marks look's first step of `/thinking`.
     thinking_line: bool,
@@ -2013,6 +2012,19 @@ impl Ui {
         self.say_stream(&out);
     }
 
+    /// `ctrl+o` during a turn does what it does between turns, in two steps
+    /// (t-165470): the view turns now, the live area with it, and the line
+    /// that says so is said now; the conversation is drawn again in that view
+    /// once the turn has ended, the way a theme chosen during a turn is
+    /// ([`App::redraw_in_chosen_theme`]). The saved setting stays as it is,
+    /// as it does between turns.
+    fn turn_view_during_turn(&mut self) {
+        self.view = self.view.other();
+        let word = super::strings::conversation_view_note(self.view);
+        self.note(SystemLevel::Info, &word);
+        self.theme_redraw = Some((SystemLevel::Info, word));
+    }
+
     /// The answer's words that are due by `now` go into its stream.
     fn let_out(&mut self, now: Instant) {
         if let Segment::Text(_, stream) = &mut self.segment {
@@ -2419,7 +2431,6 @@ impl Ui {
     fn reset_conversation(&mut self) {
         self.cancel_theme_picker();
         self.overlay = None;
-        self.live_details = false;
         self.transcript_items = Arc::default();
         self.transcript_bytes = 0;
         self.transcript_evict_cursor = 0;
@@ -2494,7 +2505,7 @@ impl Ui {
     /// 두 번째 값은 "꼬리가 칸을 쥐었는가" — 그때 codex 는 Working 줄을
     /// 감춘다(`sync_active_stream_tail` → `hide_status_indicator`).
     fn active_cell(&self, width: usize) -> (Vec<Line>, bool) {
-        if self.compact_turns() && !self.live_details {
+        if self.compact_turns() {
             if let Some(cell) = self.tool_cell.as_ref().filter(|cell| cell.uses_turns_live_rows()) {
                 let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
                 return (cell.turns_live_rows(width, elapsed, self.history_tail == HistoryTail::ToolCell), false);
@@ -3932,7 +3943,7 @@ impl Ui {
         } else if self.quit_reminder_until().is_some() {
             HintMode::QuitReminder
         } else if self.composer.is_empty() {
-            if running { HintMode::Running { live_details: self.live_details } } else { HintMode::Empty }
+            if running { HintMode::Running { live_details: !self.compact_turns() } } else { HintMode::Empty }
         } else if running && self.composer_has_input() {
             HintMode::Queue(self.enter_key_during_turn())
         } else {
@@ -5415,7 +5426,7 @@ impl Ui {
             }
             Some(Action::CyclePermissions) => self.take_permission_mode_mid_turn(self.next_permission_mode()),
             Some(Action::QueueMessage) if self.popup().is_none() => self.queue_composer_input(),
-            Some(Action::ToggleView) => self.live_details = !self.live_details,
+            Some(Action::ToggleView) => self.turn_view_during_turn(),
             Some(Action::RedrawScreen) => self.painter.invalidate(),
             Some(Action::StepEffortDown) => self.step_effort(-1),
             Some(Action::StepEffortUp) => self.step_effort(1),
@@ -6750,7 +6761,6 @@ impl App {
                 helpers_available: session.helpers_available(),
                 start: None,
                 view: super::style::current().view,
-                live_details: false,
                 thinking_line: super::style::current().thinking_line,
                 thinking_said: String::new(),
                 thinking_row: thinking::HeldRow::default(),
@@ -7389,7 +7399,8 @@ impl App {
     /// says the theme under them. An empty conversation has drawn nothing in
     /// the old one. The idle loop asks after every event it handles — and a
     /// turn runs inside that handling, so a theme chosen during the turn is
-    /// drawn once the turn has ended.
+    /// drawn once the turn has ended. A view turned during a turn
+    /// ([`Ui::turn_view_during_turn`]) is drawn again the same way.
     fn redraw_in_chosen_theme(&mut self) {
         let Some((level, text)) = self.ui.theme_redraw.take() else {
             return;
@@ -9395,7 +9406,6 @@ fn test_ui() -> Ui {
         helpers_available: true,
         start: None,
         view: super::style::ConversationView::Full,
-        live_details: false,
         thinking_line: false,
         thinking_said: String::new(),
         thinking_row: thinking::HeldRow::default(),
@@ -9668,7 +9678,7 @@ mod tests {
 │› Ask zo to do anything                                                       │
 ╰──────────────────────────────────────────────────────────────────────────────╯
   test-model · /test
-  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts
+  esc stop · ctrl+o fold · ctrl+t transcript · ? shortcuts
 
 === 80x24: spawns returned, helpers still at work ===
 
@@ -9686,7 +9696,7 @@ mod tests {
 │› Ask zo to do anything                                                       │
 ╰──────────────────────────────────────────────────────────────────────────────╯
   test-model · /test
-  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts
+  esc stop · ctrl+o fold · ctrl+t transcript · ? shortcuts
 
 === 100x36: spawn cell live ===
 
@@ -9702,7 +9712,7 @@ mod tests {
 │› Ask zo to do anything                                                                           │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
   test-model · /test
-  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts
+  esc stop · ctrl+o fold · ctrl+t transcript · ? shortcuts
 
 === 100x36: spawns returned, helpers still at work ===
 
@@ -9720,7 +9730,7 @@ mod tests {
 │› Ask zo to do anything                                                                           │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
   test-model · /test
-  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts
+  esc stop · ctrl+o fold · ctrl+t transcript · ? shortcuts
 
 ";
 
@@ -11526,7 +11536,7 @@ mod tests {
     }
 
     #[test]
-    fn live_details_expand_and_fold_only_the_active_work() {
+    fn ctrl_o_during_a_turn_expands_and_folds_the_active_work() {
         use super::{keymap, Action, KeyCode, KeyEvent, KeyModifiers};
         use crate::tui::{style::ConversationView, test_screen::TestScreen};
         let mut ui = marks_turn();
@@ -11546,16 +11556,17 @@ mod tests {
         assert_eq!(toggle, Some(Action::ToggleView));
         assert!(ui.apply_turn_shortcut(toggle));
         let expanded = painted(&mut ui, &mut screen);
-        for word in ["src/one.rs", "src/two.rs", "ctrl+o fold", "Check both files."] {
+        for word in ["src/one.rs", "src/two.rs", "ctrl+o fold", "Check both files.", "full view"] {
             assert!(expanded.iter().any(|row| row.contains(word)), "{word}: {expanded:#?}");
         }
         assert_eq!(screen.scrollback.len(), scrollback);
+        assert_eq!(ui.view, ConversationView::Full);
+        assert!(ui.apply_turn_shortcut(toggle));
+        let folded = painted(&mut ui, &mut screen);
+        for word in ["Read 2 files", "ctrl+o details", "turns view"] {
+            assert!(folded.iter().any(|row| row.contains(word)), "{word}: {folded:#?}");
+        }
         assert_eq!(ui.view, ConversationView::Turns);
-        assert!(ui.apply_turn_shortcut(toggle));
-        assert_eq!(painted(&mut ui, &mut screen), compact);
-        assert!(ui.apply_turn_shortcut(toggle));
-        ui.reset_conversation();
-        assert!(!ui.live_details);
     }
 
     #[test]
@@ -14454,17 +14465,27 @@ mod tests {
         assert_eq!(tally.retried, 1);
     }
 
+    /// Ctrl+O during a turn turns the view as it does between turns: the
+    /// view flips for this session (the saved setting is not touched), the
+    /// line that says so is said at once, and the conversation is drawn again
+    /// in that view once the turn has ended — the road a theme chosen during
+    /// a turn already takes (t-165470).
     #[test]
-    fn ctrl_o_during_turn_toggles_live_details_without_changing_conversation_view() {
+    fn ctrl_o_during_a_turn_turns_the_view_says_so_and_redraws_after_the_turn() {
+        use super::super::style::ConversationView;
+        use crate::tui::test_screen::TestScreen;
         let mut ui = test_ui();
-        ui.view = super::super::style::ConversationView::Full;
-        ui.live_details = false;
+        ui.view = ConversationView::Turns;
+        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
+        let mut screen = TestScreen::new(80, 24);
         assert!(ui.apply_turn_shortcut(Some(super::Action::ToggleView)));
-        assert_eq!(ui.view, super::super::style::ConversationView::Full);
-        assert!(ui.live_details);
+        assert_eq!(ui.view, ConversationView::Full);
+        let shown = painted(&mut ui, &mut screen);
+        assert!(shown.iter().any(|row| row.contains("full view")), "the line that says the view: {shown:#?}");
+        let word = super::super::strings::conversation_view_note(ConversationView::Full);
+        assert_eq!(ui.theme_redraw, Some((super::SystemLevel::Info, word)), "drawn again once the turn has ended");
         assert!(ui.apply_turn_shortcut(Some(super::Action::ToggleView)));
-        assert_eq!(ui.view, super::super::style::ConversationView::Full);
-        assert!(!ui.live_details);
+        assert_eq!(ui.view, ConversationView::Turns, "and back");
     }
 
     /// Honest marks terminal outcomes end-to-end through `Ui::block`, `turns`
@@ -16197,6 +16218,7 @@ mod footer_key_tests {
         use crate::tui::footer_hints::{hint_row, EnterKey, HintMode};
         let row = |ui: &super::Ui| hint_row(ui.footer_hints(), 80).plain();
         let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
         ui.status = Some(Status::working(std::time::Duration::ZERO));
         assert_eq!(ui.footer_hints().mode, HintMode::Running { live_details: false });
         assert_eq!(row(&ui), "  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts");
