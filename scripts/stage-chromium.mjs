@@ -112,12 +112,19 @@ export async function stageChromium({ cefDir, helper, destination, identity, exp
   return { destination, cefVersion: version };
 }
 
-async function buildHelper() {
-  const profile = process.env.CEF_STAGE_PROFILE ?? "release";
-  const built = spawnSync("cargo", [
+/* The helper is built for the macOS the app is built for. `tauri build` sets MACOSX_DEPLOYMENT_TARGET to the bundle's
+ * minimumSystemVersion over any value already set (tauri-cli 2.11.4 src/build.rs:109-111), and cc's build scripts read
+ * it: a helper build just before it without that value left ring, aws-lc-sys, libsqlite3-sys and every crate above
+ * them to be compiled again in the app build, 54 crates in v1.1.184's macOS smoke. */
+export async function buildHelper({ spawn = spawnSync, env = process.env } = {}) {
+  const profile = env.CEF_STAGE_PROFILE ?? "release";
+  const release = JSON.parse(await readFile(join(ROOT, "crates", "zerocode-shell", "tauri.release.conf.json"), "utf8"));
+  const minimum = release.bundle?.macOS?.minimumSystemVersion;
+  const built = spawn("cargo", [
     "build", "--locked", "--profile", profile, "-p", "zerocode-shell",
     "--bin", "zerocode-cef-helper", "--message-format=json",
-  ], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], maxBuffer: 64 * 1024 * 1024 });
+  ], { cwd: ROOT, env: minimum ? { ...env, MACOSX_DEPLOYMENT_TARGET: minimum } : env,
+    encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], maxBuffer: 64 * 1024 * 1024 });
   if (built.error) throw built.error;
   if (built.status !== 0) throw new Error(`Chromium helper build failed (${built.status})`);
   const messages = built.stdout.split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line));
