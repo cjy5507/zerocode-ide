@@ -705,10 +705,7 @@ impl BotsRuntime {
             if relay.generation != generation {
                 return Ok(RelayDecision::Deny(RelayDenyReason::ChainNotStarted));
             }
-            // A hop that uses the last slot may also run past the deadline.
-            if relay.deadline_ms.is_some_and(|deadline| now_ms >= deadline) {
-                return Ok(RelayDecision::Deny(RelayDenyReason::DeadlineExpired));
-            }
+            // The last allowed turn can finish after the deadline and leave peers waiting.
             if relay.replies_used >= MAX_PEER_REPLIES {
                 return Ok(RelayDecision::Deny(RelayDenyReason::BudgetExhausted));
             }
@@ -1919,28 +1916,70 @@ mod tests {
             |_, bot, hop, _| {
                 ran.push(bot.id.clone());
                 rt.finish_turn(&bot.id, BotMood::Responded);
-                let text = if bot.id == "bot-c" {
-                    now_ms.set(151_000 + DEFAULT_CHAIN_BUDGET_MS);
-                    "@bot-a decide"
-                } else {
-                    "Reviewed"
-                };
+                now_ms.set(151_000 + DEFAULT_CHAIN_BUDGET_MS);
                 Some(ChannelMessage {
                     seq: 2 + ran.len() as u64,
                     channel_id: RELAY_CHANNEL.to_string(),
                     sender_id: bot.id.clone(),
                     kind: ChannelMessageKind::PeerRelay,
-                    text: text.to_string(),
+                    text: "Reviewed".to_string(),
                     reply_to_seq: Some(hop.reply_to_seq),
                     created_at_ms: now_ms.get(),
                 })
             },
         );
-        assert_eq!(ran, ["bot-b", "bot-c"]);
+        assert_eq!(ran, ["bot-b"]);
         assert!(response.pending_relay.is_none());
         assert_eq!(
             serde_json::to_value(response).unwrap()["discarded_relay_peers"],
-            serde_json::json!(["bot-d", "bot-a"])
+            serde_json::json!(["bot-c", "bot-d"])
+        );
+    }
+
+    #[test]
+    fn bots_relay_keeps_continue_card_when_budget_exhausted_after_deadline() {
+        let rt = BotsRuntime::default();
+        let registry = relay_registry();
+        let window = first_relay_window(&rt, &registry, "@bot-b @bot-c @bot-d review");
+        let generation = window.generation;
+        let now_ms = std::cell::Cell::new(152_000);
+        let mut ran = Vec::new();
+        let response = rt.run_relay_window(
+            window,
+            || now_ms.get(),
+            || Ok(registry.clone()),
+            |_, bot, hop, _| {
+                ran.push(bot.id.clone());
+                rt.finish_turn(&bot.id, BotMood::Responded);
+                if bot.id == "bot-c" {
+                    now_ms.set(151_000 + DEFAULT_CHAIN_BUDGET_MS);
+                }
+                Some(ChannelMessage {
+                    seq: 2 + ran.len() as u64,
+                    channel_id: RELAY_CHANNEL.to_string(),
+                    sender_id: bot.id.clone(),
+                    kind: ChannelMessageKind::PeerRelay,
+                    text: "Reviewed".to_string(),
+                    reply_to_seq: Some(hop.reply_to_seq),
+                    created_at_ms: now_ms.get(),
+                })
+            },
+        );
+        rt.finish_relay_window(RELAY_CHANNEL, generation);
+        assert_eq!(ran, ["bot-b", "bot-c"]);
+        assert!(
+            response.discarded_relay_peers.is_empty(),
+            "two turns used and the 120 s gone: the waiting peer must stay for a person to continue"
+        );
+        let pending = response.pending_relay.expect("the continue card is kept");
+        assert_eq!(pending.waiting_peer_ids, ["bot-d"]);
+        assert_eq!((pending.total_replies_used, pending.max_replies), (2, 2));
+        assert_eq!(rt.pending_relays_snapshot(), [pending]);
+        assert!(
+            rt.continue_relay(TurnHand::Person, RELAY_CHANNEL, 300_000)
+                .unwrap()
+                .is_some(),
+            "+2 turns must still continue after the deadline"
         );
     }
 
