@@ -208,16 +208,7 @@ where
     /// Take all pending mid-turn agent notifications, leaving the inbox empty
     /// (FIFO). A poisoned lock degrades to "no notifications this step" rather
     /// than panicking the turn.
-    ///
-    /// An isolated VERIFY leg takes none. They are the main turn's, and they
-    /// were folded into the leg's tool result, where the verifier read them
-    /// and a leg that gives no verdict took them away with it. Left in the
-    /// inbox, they reach the main turn's next boundary or the host's
-    /// follow-up turn, once (t-167947).
     pub(super) fn drain_agent_notifications(&self) -> Vec<AgentNotification> {
-        if self.turn_notices_withheld {
-            return Vec::new();
-        }
         self.agent_notifications
             .lock()
             .map(|mut inbox| std::mem::take(&mut *inbox))
