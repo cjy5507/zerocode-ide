@@ -773,6 +773,12 @@ struct Ui {
     /// keep their colours, so [`App`] draws the conversation again in the new
     /// theme and sets this line under it ([`App::redraw_in_chosen_theme`]).
     theme_redraw: Option<(SystemLevel, String)>,
+    /// What was said while [`Ui::theme_redraw`] waited — why the turn ended,
+    /// that it was interrupted, what `/compact` did — said again under the
+    /// conversation drawn again: the redraw clears the screen and draws only
+    /// the saved turns, so a line said just before it was gone the moment it
+    /// was said (t-167039).
+    said_while_redraw_waits: Vec<(SystemLevel, String)>,
     /// Every distinct warning and error this conversation has shown — the
     /// footer's badge counts it and F2 pages through it.
     warnings: warnings::Retained,
@@ -2073,8 +2079,7 @@ impl Ui {
             self.carry_thinking_over();
         }
         let word = super::strings::conversation_view_note(self.view);
-        self.note(SystemLevel::Info, &word);
-        self.theme_redraw = Some((SystemLevel::Info, word));
+        self.ask_redraw(SystemLevel::Info, word);
     }
 
     /// A thinking block still being written when the view turns goes on
@@ -3231,9 +3236,22 @@ impl Ui {
         }
         self.words_newest = None;
         self.warnings.record(level, text);
+        if self.theme_redraw.is_some() {
+            self.said_while_redraw_waits.push((level, text.to_string()));
+        }
         let width = self.width();
         let cell = cells::system_cell(level, text, width);
         self.history(&cell);
+    }
+
+    /// Says `text` now and asks [`App`] to draw the conversation again with
+    /// it under it ([`App::redraw_in_chosen_theme`]), in place of a redraw
+    /// already asked for. It is the redraw's own line, not one said while the
+    /// redraw waits: said with those again, it stood twice.
+    fn ask_redraw(&mut self, level: SystemLevel, text: String) {
+        self.theme_redraw = None;
+        self.note(level, &text);
+        self.theme_redraw = Some((level, text));
     }
 
     /// A note said before the start page's first frame: recorded as any note
@@ -4709,9 +4727,10 @@ impl Ui {
         let env_theme = std::env::var(super::theme::THEME_ENV).ok();
         let visible = named_theme_visible_here();
         let (level, text) = theme_chosen_note(theme, not_saved.as_deref(), visible, env_theme.as_deref());
-        self.note(level, &text);
         if theme != drawn_in && visible {
-            self.theme_redraw = Some((level, text));
+            self.ask_redraw(level, text);
+        } else {
+            self.note(level, &text);
         }
     }
 
@@ -6877,6 +6896,7 @@ impl App {
             session_scan_cancel: std::sync::Arc::default(),
             session_page: 0,
                 theme_redraw: None,
+                said_while_redraw_waits: Vec::new(),
                 overlay: None,
                 warnings: warnings::Retained::default(),
                 transcript_items: Arc::default(),
@@ -7513,11 +7533,14 @@ impl App {
     /// the command line, a background command's completion, `/loop`, the
     /// window (t-166830) — so a theme chosen during it is drawn once it has
     /// ended. A view turned during a turn ([`Ui::turn_view_during_turn`]) is
-    /// drawn again the same way.
+    /// drawn again the same way. What was said while it waited is said again
+    /// under that line, in the order it was said
+    /// ([`Ui::said_while_redraw_waits`]).
     fn redraw_in_chosen_theme(&mut self) {
         let Some((level, text)) = self.ui.theme_redraw.take() else {
             return;
         };
+        let said = std::mem::take(&mut self.ui.said_while_redraw_waits);
         if self.ui.start.is_some() {
             return;
         }
@@ -7527,6 +7550,9 @@ impl App {
         self.session_card();
         self.replay_history();
         self.ui.note(level, &text);
+        for (level, text) in said {
+            self.ui.note(level, &text);
+        }
     }
 
     /// codex 의 세션 정보 셀 — 부팅 카드다. 새로 열 때도, `/resume` 이 세션을
@@ -9533,6 +9559,7 @@ fn test_ui() -> Ui {
             session_scan_cancel: std::sync::Arc::default(),
             session_page: 0,
         theme_redraw: None,
+        said_while_redraw_waits: Vec::new(),
         warnings: warnings::Retained::default(),
         transcript_items: Arc::default(),
         transcript_answer: String::new(),

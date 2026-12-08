@@ -20,8 +20,10 @@ enum Script {
     #[allow(dead_code)] // Used by the separate quality_baseline binary.
     Baseline { task: String, root: String, patch: String },
     Text(String),
+    /// A failed first request — its failure written `hold` after it came, so
+    /// a test can act in the turn before it fails (t-167039) — then `text`.
     #[allow(dead_code)]
-    ErrorThenText(String),
+    ErrorThenText { hold: Duration, text: String },
     BashRead { final_text: String },
     /// One `Agent` spawn, then a final answer. Drives the delegation cell and
     /// the mid-turn steering path.
@@ -164,8 +166,8 @@ impl Script {
         match self {
             Self::Baseline { task, root, patch } => baseline_response(task, root, patch, request),
             Self::Text(text) => text_sse("msg_text_script", text),
-            Self::ErrorThenText(_) if request_index == 0 => provider_error_sse(),
-            Self::ErrorThenText(text) => text_sse("msg_recovered_script", text),
+            Self::ErrorThenText { .. } if request_index == 0 => provider_error_sse(),
+            Self::ErrorThenText { text, .. } => text_sse("msg_recovered_script", text),
             Self::BashRead { .. } if request_index == 0 => bash_read_sse(),
             Self::BashRead { final_text } => text_sse("msg_bash_read_final", final_text),
             Self::Bash { command, .. } if request_index == 0 => bash_sse(command),
@@ -269,6 +271,7 @@ impl Script {
     /// live on screen, or a helper's request that reaches it late.
     fn delay_before(&self, request_index: usize, request: &str) -> Duration {
         match self {
+            Self::ErrorThenText { hold, .. } if request_index == 0 => *hold,
             Self::WritesThenBash { hold, .. } if request_index == 1 => *hold,
             Self::ManyBash { hold, .. } if request_index >= 1 => *hold,
             Self::BackgroundBash { followup_hold, .. } if request.contains(BACKGROUND_PROCESS_NOTICE) => *followup_hold,
@@ -395,7 +398,14 @@ impl ScriptedAnthropicService {
     /// A failed turn followed by a valid response on the next request.
     #[allow(dead_code)] // cli_automation; this fixture is shared by e2e binaries.
     pub async fn error_then_text(text: impl Into<String>) -> io::Result<Self> {
-        Self::spawn(Script::ErrorThenText(text.into())).await
+        Self::held_error_then_text(Duration::ZERO, text).await
+    }
+
+    /// [`Self::error_then_text`] whose failure is written `hold` after the
+    /// first request came.
+    #[allow(dead_code)] // e2e_hermetic only; the module is shared by every e2e binary.
+    pub async fn held_error_then_text(hold: Duration, text: impl Into<String>) -> io::Result<Self> {
+        Self::spawn(Script::ErrorThenText { hold, text: text.into() }).await
     }
 
     /// Respond first with Bash and Read tool calls, then with `final_text`.
