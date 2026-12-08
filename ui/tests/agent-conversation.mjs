@@ -114,6 +114,12 @@ export async function testAgentConversation(browser, origin, ok) {
     // The window's own /artifact, reached through the `/` button's palette,
     // puts its draft under the words already written.
     await page.click(".worker-composer-slash");
+    // Still open once the box's blur would have shut it (120 ms): a pressed button takes the focus in
+    // Chromium, and the palette closed under a click that came later (both legs of run 47953471440).
+    await page.waitForSelector(".pane-chat .composer-slash:not([hidden])");
+    ok("the palette the / button opens stays open past the box's blur delay",
+      await page.evaluate(() => new Promise((done) =>
+        setTimeout(() => done(!document.querySelector(".pane-chat .composer-slash").hidden), 150))));
     await page.click('.composer-slash-row[data-kind="window"]');
     const draft = await page.locator(".worker-composer-box").inputValue();
     ok("new artifact creates a reviewable draft in this conversation without sending or erasing text",

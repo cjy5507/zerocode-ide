@@ -2708,6 +2708,9 @@ function composerSlash(form, box, run, spec, cwd) {
   slash.textContent = "/";
   slash.dataset.tip = t("composer.slash.button", "슬래시 명령");
   slash.setAttribute("aria-label", slash.dataset.tip);
+  // A press keeps the focus in the box. Where a pressed button takes it (Chromium, WebView2), the box's
+  // blur above shut the palette 120 ms after the click below had opened it.
+  slash.addEventListener("mousedown", (event) => event.preventDefault());
   slash.addEventListener("click", () => {
     if (!pane.hidden) {
       close();
