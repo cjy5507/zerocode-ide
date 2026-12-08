@@ -37539,7 +37539,7 @@ mod bots_shared_context {
     #[test]
     fn zo_oauth_summary_reports_only_recognized_top_level_keys() {
         let entries = collect_zo_oauth_entries(
-            br#"{"oauth":{"label":"sample"},"openai_oauth":null,"other":{"google_code_assist_oauth":{}}}"#
+            br#"{"oauth":{"label":"sample"},"openai_oauth":null,"google_code_assist_oauth":{},"other":{"oauth":{}}}"#
                 .as_slice(),
         );
         let ids: Vec<_> = entries.iter().map(|entry| entry.id.as_str()).collect();

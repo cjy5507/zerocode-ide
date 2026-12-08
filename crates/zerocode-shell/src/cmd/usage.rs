@@ -616,7 +616,6 @@ pub(crate) fn antigravity_account_usage(
 
 #[tauri::command]
 pub(crate) async fn antigravity_read_current_account(
-    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<antigravity_accounts::AntigravityAccountsReport, String> {
     let config = state.config_root().to_path_buf();
@@ -624,7 +623,6 @@ pub(crate) async fn antigravity_read_current_account(
     tauri::async_runtime::spawn_blocking(move || antigravity_accounts::read_current(&config, now))
         .await
         .map_err(|error| error.to_string())??;
-    crate::cmd::bots::emit_bots_accounts_changed(&app);
     Ok(current_antigravity_report(&state))
 }
 
@@ -947,7 +945,7 @@ pub(crate) fn logout_codex_login(
 ///
 /// Once, because the catalog scan walks PATH for every agent it knows: the
 /// card asking it per row made thirty scans of the same PATH.
-pub(super) fn cli_login_programs() -> impl Fn(&cli_login::CliLogin) -> Option<String> {
+fn cli_login_programs() -> impl Fn(&cli_login::CliLogin) -> Option<String> {
     let detected: HashMap<&'static str, String> = detected_agents(false)
         .into_iter()
         .filter(|found| found.installed)

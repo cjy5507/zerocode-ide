@@ -175,6 +175,7 @@
                 type="button"
                 class="bots-btn bots-btn-secondary"
                 id="btn-peer-relay"
+                hidden
                 data-i18n="bots.simulatePeerRelay"
               >
                 @협업 릴레이
@@ -183,6 +184,7 @@
                 type="button"
                 class="bots-btn bots-btn-you"
                 id="btn-take-control"
+                hidden
                 data-i18n="bots.takeControl"
               >
                 직접 제어
@@ -364,12 +366,12 @@
 
           <div class="bots-grid-2">
             <div class="bots-field">
-              <label class="bots-label" for="form-bot-id" data-i18n="bots.botIdLabel">봇 ID</label>
-              <input id="form-bot-id" class="bots-input" required pattern="[a-z0-9][a-z0-9_\-]*" placeholder="bot-architect" />
-            </div>
-            <div class="bots-field">
               <label class="bots-label" for="form-bot-name" data-i18n="bots.botNameLabel">표시 이름</label>
               <input id="form-bot-name" class="bots-input" required placeholder="아키텍트 봇" />
+            </div>
+            <div class="bots-field">
+              <label class="bots-label" for="form-bot-id" data-i18n="bots.botIdLabel">봇 ID</label>
+              <input id="form-bot-id" class="bots-input" required maxlength="48" pattern="[a-z0-9][a-z0-9_\-]*" placeholder="bot-architect" />
             </div>
           </div>
 

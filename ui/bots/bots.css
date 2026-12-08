@@ -101,7 +101,8 @@ body {
   color: var(--signal-halt-ink);
 }
 
-.bots-pill[hidden] {
+.bots-pill[hidden],
+.bots-btn[hidden] {
   display: none;
 }
 

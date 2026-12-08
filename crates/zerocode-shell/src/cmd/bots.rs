@@ -333,25 +333,21 @@ pub(crate) fn collect_zo_oauth_entries(reader: impl Read) -> Vec<BotSharedOAuthE
     else {
         return Vec::new();
     };
-    [
-        ("oauth", "Anthropic"),
-        ("openai_oauth", "OpenAI"),
-        ("google_code_assist_oauth", "Google Code Assist"),
-    ]
-    .into_iter()
-    .filter(|(id, _)| keys.contains_key(*id))
-    .map(|(id, label)| BotSharedOAuthEntry {
-        id: id.to_string(),
-        label: label.to_string(),
-        source: "zo".to_string(),
-        signed_in: true,
-        account_hint: None,
-        runnable_in_bots: false,
-    })
-    .collect()
+    [("oauth", "Anthropic"), ("openai_oauth", "OpenAI")]
+        .into_iter()
+        .filter(|(id, _)| keys.contains_key(*id))
+        .map(|(id, label)| BotSharedOAuthEntry {
+            id: id.to_string(),
+            label: label.to_string(),
+            source: "zo".to_string(),
+            signed_in: true,
+            account_hint: None,
+            runnable_in_bots: false,
+        })
+        .collect()
 }
 
-fn collect_oauth_connections(_state: &AppState) -> Vec<BotSharedOAuthEntry> {
+fn collect_oauth_connections() -> Vec<BotSharedOAuthEntry> {
     let path = google_login::credentials_path();
     let now = epoch_ms_now();
     let standing = google_login::standing(path.as_deref(), None, now);
@@ -366,20 +362,6 @@ fn collect_oauth_connections(_state: &AppState) -> Vec<BotSharedOAuthEntry> {
     if let Some(file) = path.and_then(|path| std::fs::File::open(path).ok()) {
         connections.extend(collect_zo_oauth_entries(BufReader::new(file)));
     }
-    let cli = cli_login::report(&super::usage::cli_login_programs(), now);
-    connections.extend(
-        cli.rows
-            .into_iter()
-            .filter(|row| row.installed || row.signed_in)
-            .map(|row| BotSharedOAuthEntry {
-                id: format!("cli:{}", row.agent),
-                label: row.name.to_string(),
-                source: "cli".to_string(),
-                signed_in: row.signed_in,
-                account_hint: row.account,
-                runnable_in_bots: false,
-            }),
-    );
     connections
 }
 
@@ -491,48 +473,53 @@ fn collect_shared_context(state: &AppState) -> BotsSharedContext {
     BotsSharedContext {
         accounts: collect_accounts(state.config_root(), state.local_data_root(), &settings),
         providers: collect_providers(),
-        oauth_connections: collect_oauth_connections(state),
+        oauth_connections: collect_oauth_connections(),
         lineup: collect_lineup(),
     }
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
-pub(crate) fn bots_refresh_context(
-    state: State<'_, AppState>,
-) -> Result<BotsSharedContext, String> {
-    Ok(collect_shared_context(&state))
+pub(crate) async fn bots_refresh_context(app: AppHandle) -> Result<BotsSharedContext, String> {
+    tauri::async_runtime::spawn_blocking(move || collect_shared_context(&app.state::<AppState>()))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// Single-IPC bootstrap returning registry, accounts, live models, recent transcript,
 /// moods, approvals, routines, and worker process budget without waterfall requests.
 #[tauri::command(async, rename_all = "snake_case")]
-pub(crate) fn bots_bootstrap(state: State<'_, AppState>) -> Result<BotsBootstrapPayload, String> {
-    let registry = load_registry(state.config_root())?;
-    if let Ok(disk_routines) = load_routines(state.config_root()) {
-        state.bots().hydrate_routines_if_empty(disk_routines);
-    }
-    let moods = state.bots().moods_snapshot(&registry.bots);
-    let recent_page = read_channel_page(state.config_root(), DEFAULT_CHANNEL_ID, None, 60)?;
-    let BotsSharedContext {
-        accounts,
-        providers,
-        oauth_connections,
-        lineup,
-    } = collect_shared_context(&state);
-    Ok(BotsBootstrapPayload {
-        registry,
-        accounts,
-        providers,
-        oauth_connections,
-        lineup,
-        active_channel_id: DEFAULT_CHANNEL_ID.to_string(),
-        channels: list_channels(state.config_root()),
-        recent_page,
-        moods,
-        approvals: state.bots().approvals_snapshot(),
-        routines: state.bots().routines_snapshot(),
-        runtime_budget: state.bots().budget_snapshot(),
+pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let registry = load_registry(state.config_root())?;
+        if let Ok(disk_routines) = load_routines(state.config_root()) {
+            state.bots().hydrate_routines_if_empty(disk_routines);
+        }
+        let moods = state.bots().moods_snapshot(&registry.bots);
+        let recent_page = read_channel_page(state.config_root(), DEFAULT_CHANNEL_ID, None, 60)?;
+        let BotsSharedContext {
+            accounts,
+            providers,
+            oauth_connections,
+            lineup,
+        } = collect_shared_context(&state);
+        Ok(BotsBootstrapPayload {
+            registry,
+            accounts,
+            providers,
+            oauth_connections,
+            lineup,
+            active_channel_id: DEFAULT_CHANNEL_ID.to_string(),
+            channels: list_channels(state.config_root()),
+            recent_page,
+            moods,
+            approvals: state.bots().approvals_snapshot(),
+            routines: state.bots().routines_snapshot(),
+            runtime_budget: state.bots().budget_snapshot(),
+        })
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 pub(crate) struct AutoGenRoute {

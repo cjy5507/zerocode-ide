@@ -8645,7 +8645,6 @@ registerI18nCatalog("zh", {
     "bots.oauthNone": "未确认任何 IDE OAuth 登录",
     "bots.oauthShared": "与机器人共享",
     "bots.oauthZo": "已保存到 zo",
-    "bots.oauthCli": "命令行登录（在 IDE 中管理）",
     "bots.oauthStored": "已保存",
     "bots.oauthConnected": "已登录",
     "bots.oauthUnconfirmed": "登录状态未确认",

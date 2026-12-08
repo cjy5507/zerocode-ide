@@ -10,9 +10,8 @@
   const MAX_BOT_ID_LEN = 48;
   const MAX_ROLE_BYTES = 16_384;
 
-  /* The person's ZeroCode theme and language (`settings_snapshot`): read when the window opens and again the
-   * moment the person changes one in another ZeroCode window (`settings:changed`, shown or hidden), so the window
-   * keeps no theme or language of its own (review 1.1.200, item 7). `system` is the machine's, as in the main
+  /* Read the person's theme and language (`settings_snapshot`) on open and on `settings:changed`.
+   * If hidden, wait until the window becomes visible. `system` follows the OS, as in the main
    * window (`applyTheme`, `localeCatalogCode`). */
   const asksForLight = window.matchMedia("(prefers-color-scheme: light)");
   let themeChoice = "system";
@@ -69,17 +68,19 @@
 
   let armedDeleteBotId = null;
   let deleteArmTimer = null;
+  let lastSharedSig = "";
   let lastRailSig = "";
   let lastMentionSig = "";
   const narrowLayout = window.matchMedia("(max-width: 1020px)");
   let desktopInspectorOpen = true;
   let narrowInspectorOpen = false;
-  // null follows the IDE's active account. An explicit "" keeps the system choice.
-  let modalAccountChoice = null;
+  let modalAccount = { custom: false, value: "" };
   let modalRevision = 0;
   let autogenResult = null;
   let sharedContextLoading = false;
   let sharedContextQueued = false;
+  let sharedContextDirtyWhileHidden = false;
+  let personSettingsDirtyWhileHidden = false;
 
   function getInvoker() {
     if (window.__BOTS_BRIDGE__?.invoke) return window.__BOTS_BRIDGE__.invoke;
@@ -441,7 +442,16 @@
     return row;
   }
 
-  function renderSharedContext() {
+  function renderSharedLists() {
+    const providers = (state.providers ?? []).filter((meta) => meta.runnable !== false).map(({ provider }) => ({
+      provider,
+      account: activeIdeAccount(state.accounts.filter((entry) => entry.provider === provider)),
+      modelCount: state.lineup[provider]?.length ?? 0,
+    }));
+    const sig = JSON.stringify([activeLocaleCode(), state.oauthConnections, providers]);
+    if (sig === lastSharedSig) return;
+    lastSharedSig = sig;
+
     // A Zo key shows a stored entry, not proof of a working sign-in.
     const count = state.oauthConnections.filter((entry) => entry.signed_in && entry.source !== "zo").length;
     const summary = count
@@ -454,11 +464,7 @@
     dom.onboardOAuthSummary.textContent = summary;
 
     const oauthRows = state.oauthConnections.map((entry) => {
-      const scope = entry.runnable_in_bots
-        ? t("bots.oauthShared", "봇과 공유")
-        : entry.source === "zo"
-          ? t("bots.oauthZo", "zo에 저장")
-          : t("bots.oauthCli", "CLI 로그인 · IDE에서 관리");
+      const scope = entry.source === "zo" ? t("bots.oauthZo", "zo에 저장") : t("bots.oauthShared", "봇과 공유");
       const details = [scope, entry.account_hint].filter(Boolean).join(" · ");
       if (entry.source === "zo") {
         return sharedRow(entry.label, details, t("bots.oauthStored", "저장됨"), "warn");
@@ -469,20 +475,21 @@
     });
     dom.sharedOAuthList.replaceChildren(...(oauthRows.length ? oauthRows : [sharedRow(summary)]));
 
-    const providerRows = (state.providers ?? []).filter((meta) => meta.runnable !== false).map((meta) => {
-      const account = activeIdeAccount(state.accounts.filter((entry) => entry.provider === meta.provider));
-      const modelCount = state.lineup[meta.provider]?.length ?? 0;
+    const providerRows = providers.map(({ provider, account, modelCount }) => {
       const details = [
         account && accountLabel(account),
         t("bots.sharedModelCount", "IDE 모델 {{count}}개", { count: modelCount }),
       ].filter(Boolean).join(" · ");
-      return sharedRow(providerLabel(meta.provider), details, accountStateLabel(account), accountState(account));
+      return sharedRow(providerLabel(provider), details, accountStateLabel(account), accountState(account));
     });
     dom.sharedSettingsList.replaceChildren(...(providerRows.length
       ? providerRows
       : [sharedRow(t("bots.sharedNoProviders", "봇에서 사용할 수 있는 제공자가 없습니다."))]));
+  }
 
-    renderStageBanner();
+  function renderSharedContext({ paintBanner = true } = {}) {
+    renderSharedLists();
+    if (paintBanner) renderStageBanner();
     if (!dom.modal.hidden) {
       const provider = dom.formProvider.value;
       populateModalProviders(provider);
@@ -501,6 +508,7 @@
   }
 
   async function refreshSharedContext() {
+    if (deferSharedContextWhileHidden()) return;
     if (!state.providers || sharedContextLoading) {
       sharedContextQueued = true;
       return;
@@ -512,6 +520,7 @@
         sharedContextQueued = false;
         // Older bridges may not provide the command. Keep the bootstrap context.
         const snap = await invokeCmd("bots_refresh_context").catch(() => null);
+        if (deferSharedContextWhileHidden()) break;
         if (Array.isArray(snap?.accounts)) {
           applySharedContext(snap);
           renderSharedContext();
@@ -623,6 +632,7 @@
     dom.relayPill.textContent = t("bots.relayHint", "봇 간 연쇄 응답 최대 2회 제한");
     syncLiveStreamBanner();
     renderChannels();
+    if (!activeBot()) renderStageBanner();
     try {
       const page = await invokeCmd("bots_channel_page", {
         channel_id: channelId,
@@ -649,8 +659,10 @@
       idle: state.runtimeBudget.idle_processes,
     });
 
+    dom.btnPeerRelay.hidden = !bot;
+    dom.btnTakeControl.hidden = !bot;
     if (!bot) {
-      dom.activeName.textContent = t("bots.newBot", "+ 새 봇 만들기");
+      dom.activeName.textContent = `#${state.activeChannelId}`;
       dom.activeWire.hidden = true;
       dom.activeAccount.hidden = true;
       dom.activeSummary.textContent = "";
@@ -935,10 +947,12 @@
     if (!matchingAccounts.some((account) => account.is_system)) {
       accountOptions.unshift(new Option(t("bots.systemDefaultAccount", "시스템 / 기본값"), ""));
     }
-    if (!accountOptions.some((opt) => opt.value === modalAccountChoice)) modalAccountChoice = null;
     dom.formAccount.replaceChildren(...accountOptions);
     const active = activeIdeAccount(matchingAccounts);
-    dom.formAccount.value = modalAccountChoice ?? (active && !active.is_system ? active.id : "");
+    const followIde = active && !active.is_system ? active.id : "";
+    dom.formAccount.value = modalAccount.custom && accountOptions.some((opt) => opt.value === modalAccount.value)
+      ? modalAccount.value
+      : followIde;
     renderModalAccountStatus();
 
     const modelOptions = modelsForProvider(provider).map(({ id }) => new Option(id, id));
@@ -1004,7 +1018,7 @@
       dom.formRoleMd.value = draft.role_md;
       updateFormRoleBytes();
       populateModalProviders(draft.provider);
-      modalAccountChoice = draft.account_id ?? "";
+      modalAccount = { custom: true, value: draft.account_id ?? "" };
       refreshModalCascade({ model: draft.model, effort: draft.effort ?? "" });
       updateModalAvatar();
       const source = [providerLabel(draft.generated_by_agent), draft.generated_by_model].filter(Boolean).join(" · ");
@@ -1087,13 +1101,33 @@
     }
   }
 
+  function suggestBotId() {
+    if (state.editingBotId || state.idManuallyEdited) return;
+    const name = dom.formName.value.trim();
+    const slug = /^[\x20-\x7e]+$/.test(name)
+      ? name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-/, "").slice(0, MAX_BOT_ID_LEN - 4).replace(/-$/, "")
+      : "";
+    if (!name) {
+      dom.formId.value = "";
+      return;
+    }
+    const used = new Set(state.registry.bots.map((bot) => bot.id));
+    let id = slug && `bot-${slug}`;
+    if (!id || used.has(id)) {
+      let n = 1;
+      while (used.has(`bot-${n}`)) n += 1;
+      id = `bot-${n}`;
+    }
+    dom.formId.value = id;
+  }
+
   function openBotModal(bot = null) {
     modalRevision += 1;
     state.editingBotId = bot ? bot.id : null;
     state.isAutoGenerating = false;
     state.idManuallyEdited = false;
     autogenResult = null;
-    modalAccountChoice = bot ? bot.binding.account_id ?? "" : null;
+    modalAccount = { custom: Boolean(bot), value: bot?.binding.account_id ?? "" };
     setModalError("");
     populateModalProviders(bot?.binding.provider);
     dom.modalTitle.textContent = bot ? t("bots.editBotTitle", "봇 설정 수정") : t("bots.createBotTitle", "새 봇 만들기");
@@ -1113,7 +1147,7 @@
     setModalWorkspacePath(bot?.workspace_path || "");
     updateModalAvatar();
     dom.modal.hidden = false;
-    (bot ? dom.formName : dom.formId).focus();
+    dom.formName.focus();
     void refreshSharedContext();
   }
 
@@ -1223,7 +1257,16 @@
   function wireEvents() {
     document.addEventListener("visibilitychange", () => {
       document.documentElement.dataset.windowHidden = String(document.hidden);
-      if (!document.hidden && state.dirtyWhileHidden) {
+      if (document.hidden) return;
+      if (sharedContextDirtyWhileHidden) {
+        sharedContextDirtyWhileHidden = false;
+        void refreshSharedContext();
+      }
+      if (personSettingsDirtyWhileHidden) {
+        personSettingsDirtyWhileHidden = false;
+        refreshPersonSettings();
+      }
+      if (state.dirtyWhileHidden) {
         state.dirtyWhileHidden = false;
         renderTranscriptEmpty();
         vlist.setItems(state.messages, { scrollToBottom: false });
@@ -1364,13 +1407,9 @@
     dom.formRoleMd.addEventListener("input", updateFormRoleBytes);
     dom.formId.addEventListener("input", () => { state.idManuallyEdited = true; });
     dom.formName.addEventListener("input", (ev) => {
-      if (state.editingBotId || state.idManuallyEdited || ev.isComposing) return;
-      const name = dom.formName.value.trim();
-      const slug = /^[\x20-\x7e]+$/.test(name)
-        ? name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-/, "").slice(0, MAX_BOT_ID_LEN - 4).replace(/-$/, "")
-        : "";
-      dom.formId.value = slug ? `bot-${slug}` : "";
+      if (!ev.isComposing) suggestBotId();
     });
+    dom.formName.addEventListener("compositionend", suggestBotId);
     dom.btnAutogenBot.addEventListener("click", autoGenerateDraft);
     dom.formAutogenIdea.addEventListener("keydown", (ev) => {
       if (ev.key !== "Enter" || ev.isComposing) return;
@@ -1378,11 +1417,11 @@
       if (!ev.repeat) void autoGenerateDraft(ev);
     });
     dom.formProvider.addEventListener("change", () => {
-      modalAccountChoice = null;
+      modalAccount = { custom: false, value: "" };
       refreshModalCascade({ model: "", effort: "" });
     });
     dom.formAccount.addEventListener("change", () => {
-      modalAccountChoice = dom.formAccount.value;
+      modalAccount = { custom: true, value: dom.formAccount.value };
       renderModalAccountStatus();
     });
     dom.formModel.addEventListener("change", () => refreshEffortOptions());
@@ -1585,6 +1624,27 @@
     vlist.refreshNow();
   }
 
+  function deferSharedContextWhileHidden(settingsChanged = false) {
+    if (!document.hidden) return false;
+    sharedContextDirtyWhileHidden = true;
+    personSettingsDirtyWhileHidden ||= settingsChanged;
+    return true;
+  }
+
+  function refreshPersonSettings() {
+    if (deferSharedContextWhileHidden(true)) return;
+    void followPersonSettings()
+      .then((changed) => {
+        if (changed) repaintWords();
+      })
+      .catch(() => {});
+  }
+
+  function affectsSharedContext(keys) {
+    return !Array.isArray(keys) || !keys.length ||
+      keys.some((key) => /antigravity|provider|account|model|default_agent/i.test(key));
+  }
+
   async function boot() {
     populateModalPickers();
     wireEvents();
@@ -1594,13 +1654,9 @@
       await listener("bots:delta", (event) => handleDelta(event.payload || event));
       await listener("bots:accounts-changed", () => void refreshSharedContext());
       await listener("summon-lineup:read", () => void refreshSharedContext());
-      await listener("settings:changed", () => {
-        void refreshSharedContext();
-        void followPersonSettings()
-          .then((changed) => {
-            if (changed) repaintWords();
-          })
-          .catch(() => {});
+      await listener("settings:changed", (ev) => {
+        if (affectsSharedContext(ev?.payload?.keys)) void refreshSharedContext();
+        refreshPersonSettings();
       });
     }
 
@@ -1623,15 +1679,14 @@
     state.hasMore = Boolean(snap.recent_page?.has_more);
     resetMessages(msgs);
 
-    renderBotsRail();
+    const firstBot = state.registry.bots[0];
     renderChannels();
-    renderSharedContext();
-    if (sharedContextQueued) void refreshSharedContext();
+    renderSharedContext({ paintBanner: !firstBot });
     renderApprovals();
     renderRoutines();
-    if (state.registry.bots[0]) {
-      await selectBot(state.registry.bots[0].id);
-    }
+    if (firstBot) await selectBot(firstBot.id);
+    else renderBotsRail();
+    if (sharedContextQueued) void refreshSharedContext();
 
     window.__BOTS_DEBUG__ = {
       getMountedMessageCount: () => vlist.getMountedCount(),

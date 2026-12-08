@@ -8652,7 +8652,6 @@ registerI18nCatalog("es", {
     "bots.oauthNone": "No se han confirmado sesiones OAuth en el IDE",
     "bots.oauthShared": "Compartida con los bots",
     "bots.oauthZo": "Guardada en zo",
-    "bots.oauthCli": "Inicio de sesión de la CLI (se gestiona en el IDE)",
     "bots.oauthStored": "Guardada",
     "bots.oauthConnected": "Sesión iniciada",
     "bots.oauthUnconfirmed": "Inicio de sesión sin confirmar",

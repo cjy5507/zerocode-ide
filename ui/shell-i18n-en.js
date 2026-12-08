@@ -8646,7 +8646,6 @@ registerI18nCatalog("en", {
     "bots.oauthNone": "No IDE OAuth sign-ins confirmed",
     "bots.oauthShared": "Shared with Bots",
     "bots.oauthZo": "Stored in zo",
-    "bots.oauthCli": "CLI sign-in · Managed in the IDE",
     "bots.oauthStored": "Stored",
     "bots.oauthConnected": "Signed in",
     "bots.oauthUnconfirmed": "Sign-in not confirmed",

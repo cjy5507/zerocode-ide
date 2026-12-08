@@ -470,8 +470,8 @@ async function main() {
   assert(bootCounts.bots_bootstrap === 1, `expected 1 bots_bootstrap IPC, got ${bootCounts.bots_bootstrap}`);
 
   // Review item 7 (12-08): the window wears the person's ZeroCode theme and language (`settings_snapshot`), read
-  // when it opens and again the moment the person changes one in another ZeroCode window (`settings:changed`, which
-  // reaches it hidden or shown) — not a theme or a language of its own. The machine asks for light here
+  // when it opens or receives `settings:changed` while visible — not a theme or a language of its own.
+  // The machine asks for light here
   // (Playwright's default scheme) while the person's setting says dark.
   const worn = () =>
     page.evaluate(() => ({
@@ -480,6 +480,7 @@ async function main() {
       newBot: document.getElementById("btn-new-bot").textContent.trim(),
       themeSwitch: Boolean(document.getElementById("btn-theme")),
       asked: window.__TEST_STATE__.counts.settings_snapshot || 0,
+      contextReads: window.__TEST_STATE__.counts.bots_refresh_context || 0,
     }));
   // The person changes a setting in another ZeroCode window, and the backend says so.
   const personSets = (settings) =>
@@ -519,11 +520,22 @@ async function main() {
     openedIn && atBoot.asked >= 1 && !atBoot.themeSwitch,
     `item 7: the window must open in the person's dark theme and Korean, with no theme switch of its own: ${JSON.stringify(atBoot)}`,
   );
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.oauthRow = document.querySelector("#shared-oauth-list li");
+    mock.providerRow = document.querySelector("#shared-settings-list li");
+  });
   await personSets({ theme: "light", locale: "en", system_locale: "ko" });
   expect(
     await wears("light", "en"),
     `item 7: a change the person makes must be worn at once — light theme and English: ${JSON.stringify(await worn())}`,
   );
+  expect((await worn()).contextReads === atBoot.contextReads, "theme and locale changes must not reload Bots context");
+  expect(await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    return mock.oauthRow !== document.querySelector("#shared-oauth-list li") &&
+      mock.providerRow !== document.querySelector("#shared-settings-list li");
+  }), "a language change must repaint both shared lists");
   // `system` is the machine's, both ways, as in the main window (`applyTheme`, `localeCatalogCode`).
   await page.emulateMedia({ colorScheme: "dark" });
   await personSets({ theme: "system", locale: "system", system_locale: "ja" });
@@ -541,6 +553,44 @@ async function main() {
     await wears("dark", "ko"),
     `item 7: the window must come back to the person's dark theme and Korean: ${JSON.stringify(await worn())}`,
   );
+
+  const beforeHide = await worn();
+  const hiddenDidNoWork = await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.oauthRow = document.querySelector("#shared-oauth-list li");
+    mock.providerRow = document.querySelector("#shared-settings-list li");
+    const before = { ...mock.counts };
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    mock.accountsListener({ payload: null });
+    mock.lineupListener({ payload: 0 });
+    mock.settings = { theme: "light", locale: "ko", system_locale: "ko" };
+    mock.settingsListener({ payload: { keys: ["theme"] } });
+    return mock.counts.bots_refresh_context === before.bots_refresh_context &&
+      mock.counts.settings_snapshot === before.settings_snapshot;
+  });
+  expect(hiddenDidNoWork && (await worn()).theme === "dark", "hidden events must not read context or apply the theme");
+  await page.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(await wears("light", "ko"), "showing Bots must apply deferred settings");
+  await page.waitForFunction(() => !document.getElementById("btn-refresh-context").hasAttribute("aria-busy"));
+  const afterShow = await worn();
+  expect(afterShow.contextReads === beforeHide.contextReads + 1, "showing Bots must read context once for all hidden events");
+  expect(await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    return mock.oauthRow === document.querySelector("#shared-oauth-list li") &&
+      mock.providerRow === document.querySelector("#shared-settings-list li");
+  }), "refreshing unchanged context must keep both lists intact");
+
+  for (const [index, payload] of [{ keys: ["default_agent"] }, {}].entries()) {
+    await page.evaluate((payload) => window.__TEST_STATE__.settingsListener({ payload }), payload);
+    expect((await worn()).contextReads === afterShow.contextReads + index + 1, "routing and generic settings events must reload context");
+    await page.waitForFunction(() => !document.getElementById("btn-refresh-context").hasAttribute("aria-busy"));
+  }
+  await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
+  expect(await wears("dark", "ko"), "the theme must return to dark for the remaining checks");
 
   // The inspector owns no grid width when hidden and remains a toggleable overlay at narrower widths.
   await page.click("#btn-toggle-inspector");
@@ -1080,7 +1130,12 @@ async function main() {
   await page.goto(`${baseUrl}?empty`, { waitUntil: "networkidle" });
   assert(await page.locator("#bots-onboard").isVisible(), "onboarding must show when there are no bots");
   assert(await page.locator("#active-bot-wire").isHidden() && await page.locator("#transcript-empty").isHidden(), "the unconfigured stage must not show placeholders intended for a bot");
+  assert(await page.locator("#active-bot-name").textContent() === "#ch-main", "the empty stage must show the active channel");
+  assert(await page.locator("#btn-peer-relay").isHidden() && await page.locator("#btn-take-control").isHidden(), "the empty stage must hide controls that require a bot");
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-onboarding-dark-1440.png"), fullPage: false });
+  await page.click('[data-channel-id="arch-review"]');
+  assert(await page.locator("#active-bot-name").textContent() === "#arch-review", "the empty stage title must follow channel selection");
+  await page.click('[data-channel-id="ch-main"]');
   await page.click("#btn-view-shared-settings");
   assert(await page.locator("#inspector-shared").isVisible(), "onboarding must link to the shared inspector");
   await page.click("#btn-first-bot");
@@ -1098,6 +1153,8 @@ async function main() {
   assert(autogenFits, "the generation controls must stack without overflow at 390 px");
   await page.setViewportSize({ width: 1440, height: 900 });
 
+  await page.fill("#form-bot-name", "성능 리뷰어");
+  assert(await page.inputValue("#form-bot-id") === "bot-1", "Korean names must suggest a valid fallback ID");
   await page.fill("#form-bot-name", "Sample Bot");
   assert(await page.inputValue("#form-bot-id") === "bot-sample-bot", "ASCII names should suggest a bot ID");
   await page.fill("#form-bot-id", "my-bot");
@@ -1154,6 +1211,18 @@ async function main() {
   await page.click("#inspector-tab-memory");
   await page.click("#btn-edit-bot");
   assert(await page.locator("#autogen-panel").isHidden() && await page.locator("#form-role-field").isHidden(), "editing a saved bot must not show generation or the new-bot Soul editor");
+  await page.keyboard.press("Escape");
+  assert(await page.locator("#btn-peer-relay").isVisible() && await page.locator("#btn-take-control").isVisible(), "the stage must show bot controls after creation");
+
+  await page.click("#btn-new-bot");
+  await page.fill("#form-bot-name", "성능 리뷰어");
+  await page.fill("#form-bot-summary", "Reviews performance.");
+  await page.click("#btn-submit-bot");
+  await page.locator("#bot-modal").waitFor({ state: "hidden" });
+  assert(await page.evaluate(() => window.__TEST_STATE__.createdPayloads.at(-1).id) === "bot-1", "a Korean name must save without a manual ID");
+  await page.click("#btn-new-bot");
+  await page.fill("#form-bot-name", "성능 리뷰어");
+  assert(await page.inputValue("#form-bot-id") === "bot-2", "fallback IDs must skip existing bots");
   await page.keyboard.press("Escape");
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 

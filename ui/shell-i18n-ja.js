@@ -8646,7 +8646,6 @@ registerI18nCatalog("ja", {
     "bots.oauthNone": "IDE の OAuth ログインを確認できません",
     "bots.oauthShared": "ボットと共有",
     "bots.oauthZo": "zo に保存済み",
-    "bots.oauthCli": "CLI ログイン（IDE で管理）",
     "bots.oauthStored": "保存済み",
     "bots.oauthConnected": "ログイン済み",
     "bots.oauthUnconfirmed": "ログイン未確認",
