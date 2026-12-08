@@ -1658,7 +1658,8 @@ struct DeepSubturnPermissionGuard<'a, C, T> {
     saved_mode: PermissionMode,
     /// Prior conversation messages while a cross-model VERIFY or swapped EXEC
     /// runs on an isolated packet. Drop appends the leg's messages back so the
-    /// existing parsing and rendering seams remain unchanged.
+    /// existing parsing and rendering seams remain unchanged — none of a leg a
+    /// cleaned retry took messages from (t-167155).
     saved_isolated_messages: Option<Arc<Vec<ConversationMessage>>>,
     /// `Some(prior)` when this sub-turn swapped a leg client (verify or
     /// implementer) into `async_api_client`; Drop restores `prior`, so a
@@ -1892,7 +1893,15 @@ impl<C, T> Drop for DeepSubturnPermissionGuard<'_, C, T> {
         if let Some(mut prior) = self.saved_isolated_messages.take() {
             let leg_messages =
                 std::mem::replace(&mut self.runtime.session.messages, Arc::new(Vec::new()));
-            Arc::make_mut(&mut prior).extend(leg_messages.iter().cloned());
+            // A cleaned retry in the leg took its task and the answer after
+            // it, and the result of a call that answer made can stay behind:
+            // appended, it is a result without its call in every later request
+            // of the turn and of the turns after it, which a provider that
+            // checks pairs refuses. What is left of such a leg gives no verdict
+            // (`run`), so none of it joins (t-167155).
+            if !self.runtime.refusal_context_clean_used {
+                Arc::make_mut(&mut prior).extend(leg_messages.iter().cloned());
+            }
             self.runtime.session.messages = prior;
         }
         if let Some(prior) = self.saved_async_client.take() {
@@ -8542,11 +8551,14 @@ mod tests {
         }
 
         /// A model that keeps every request it is sent and answers it as
-        /// [`answer`] says.
+        /// [`answer`] says — but one that checks `pairs` refuses a request
+        /// that holds a tool's result without its call, as such a provider
+        /// does (t-167155).
         struct Scripted {
             sent: Arc<Mutex<Vec<ApiRequest>>>,
             model: Model,
             leg: Leg,
+            pairs: bool,
         }
         impl AsyncApiClient for Scripted {
             fn stream_async<'a>(
@@ -8556,10 +8568,30 @@ mod tests {
                 _text_block_id: BlockId,
             ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>> {
                 let mut sent = self.sent.lock().expect("requests");
-                let answer = answer(self.model, self.leg, sent.len());
+                let answer = if let Some(id) = unpaired(&request.messages).filter(|_| self.pairs) {
+                    Err(RuntimeError::new(format!(
+                        "api returned 400 Bad Request (invalid_request_error): unexpected tool_use_id found in tool_result blocks: {id}"
+                    )))
+                } else {
+                    answer(self.model, self.leg, sent.len())
+                };
                 sent.push(request);
                 Box::pin(async move { answer })
             }
+        }
+
+        /// The first tool's result in `messages` whose call no message before
+        /// it made (t-167155).
+        fn unpaired(messages: &[ConversationMessage]) -> Option<String> {
+            let mut calls = Vec::new();
+            for block in messages.iter().flat_map(|message| &message.blocks) {
+                match block {
+                    ContentBlock::ToolUse { id, .. } => calls.push(id),
+                    ContentBlock::ToolResult { tool_use_id, .. } if !calls.contains(&tool_use_id) => return Some(tool_use_id.clone()),
+                    _ => {}
+                }
+            }
+            None
         }
 
         struct DenyAsyncPrompter;
@@ -8715,6 +8747,45 @@ mod tests {
             ]
         }
 
+        /// The runtime a turn whose leg goes `leg`'s way runs on, after an
+        /// earlier exchange: `main` is the main model, `verifier` the one
+        /// candidate, and the turn tells an opening notice and a plain one
+        /// ([`notices`]).
+        fn runtime_for(leg: Leg, main: Scripted, verifier: Option<Scripted>) -> ConversationRuntime<NoopApiClient, StaticToolExecutor> {
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                NoopApiClient,
+                StaticToolExecutor::new()
+                    .register("write_file", |_| Ok(r#"{"filePath":"src/notice.rs"}"#.to_string()))
+                    .register("TodoWrite", |_| Ok("{}".to_string()))
+                    .register("probe", |_| Ok("probed".to_string())),
+                crate::PermissionPolicy::new(PermissionMode::WorkspaceWrite)
+                    .with_tool_requirement("write_file", PermissionMode::WorkspaceWrite)
+                    .with_tool_requirement("TodoWrite", PermissionMode::ReadOnly)
+                    .with_tool_requirement("probe", PermissionMode::ReadOnly),
+                vec!["system".to_string()],
+            )
+            .with_async_api_client(Arc::new(main));
+            if let Some(verifier) = verifier {
+                runtime.set_deep_verify_client(Some((Arc::new(verifier), "cross-verifier-model".to_string())));
+            }
+            runtime.set_deep_gate(Some(DeepGateConfig { mode: DeepMode::Reactive, check_command: None, max_attempts: 2 }));
+            runtime.set_verify_intent(RouteTaskIntent::Design);
+            if leg == Leg::Cleaned {
+                // The leg's declines are judged on the model the turn runs,
+                // and no rung leaves it, so the cleaned retry is the next.
+                runtime.set_context_model("claude-opus-5-5");
+                runtime.set_classifier_fallback(crate::ClassifierFallback::Off);
+            }
+            runtime.session.push_user_text("earlier").expect("an earlier turn");
+            let done = ConversationMessage::assistant(vec![ContentBlock::Text { text: "done".to_string() }]);
+            runtime.session.push_message(done).expect("its answer");
+            let [opening, plain] = notices();
+            runtime.set_turn_opening_notice(OPENING, Some(&opening));
+            runtime.set_turn_notice(PLAIN, Some(&plain));
+            runtime
+        }
+
         /// One auto turn that tells an opening notice and a plain one, whose
         /// isolated VERIFY leg goes `leg`'s way and rejects the change, and
         /// whose repair attempt makes no edit. The leg's requests carry
@@ -8741,40 +8812,11 @@ mod tests {
             }
             let to_main = Arc::new(Mutex::new(Vec::new()));
             let to_verifier = Arc::new(Mutex::new(Vec::new()));
-            let mut runtime = ConversationRuntime::new(
-                Session::new(),
-                NoopApiClient,
-                StaticToolExecutor::new()
-                    .register("write_file", |_| Ok(r#"{"filePath":"src/notice.rs"}"#.to_string()))
-                    .register("TodoWrite", |_| Ok("{}".to_string()))
-                    .register("probe", |_| Ok("probed".to_string())),
-                crate::PermissionPolicy::new(PermissionMode::WorkspaceWrite)
-                    .with_tool_requirement("write_file", PermissionMode::WorkspaceWrite)
-                    .with_tool_requirement("TodoWrite", PermissionMode::ReadOnly)
-                    .with_tool_requirement("probe", PermissionMode::ReadOnly),
-                vec!["system".to_string()],
-            )
-            .with_async_api_client(Arc::new(Scripted { sent: Arc::clone(&to_main), model: Model::Main, leg }));
-            if leg != Leg::Native {
-                runtime.set_deep_verify_client(Some((
-                    Arc::new(Scripted { sent: Arc::clone(&to_verifier), model: Model::Verifier, leg }),
-                    "cross-verifier-model".to_string(),
-                )));
-            }
-            runtime.set_deep_gate(Some(DeepGateConfig { mode: DeepMode::Reactive, check_command: None, max_attempts: 2 }));
-            runtime.set_verify_intent(RouteTaskIntent::Design);
-            if leg == Leg::Cleaned {
-                // The leg's declines are judged on the model the turn runs,
-                // and no rung leaves it, so the cleaned retry is the next.
-                runtime.set_context_model("claude-opus-5-5");
-                runtime.set_classifier_fallback(crate::ClassifierFallback::Off);
-            }
-            runtime.session.push_user_text("earlier").expect("an earlier turn");
-            let done = ConversationMessage::assistant(vec![ContentBlock::Text { text: "done".to_string() }]);
-            runtime.session.push_message(done).expect("its answer");
+            let main = Scripted { sent: Arc::clone(&to_main), model: Model::Main, leg, pairs: false };
+            let verifier = (leg != Leg::Native)
+                .then(|| Scripted { sent: Arc::clone(&to_verifier), model: Model::Verifier, leg, pairs: false });
+            let mut runtime = runtime_for(leg, main, verifier);
             let notices = notices();
-            runtime.set_turn_opening_notice(OPENING, Some(&notices[0]));
-            runtime.set_turn_notice(PLAIN, Some(&notices[1]));
             let hook = context.map(|context| {
                 crate::conversation::reminders::build_user_prompt_hook_context_reminder(&[context.to_string()]).expect("the hook's context")
             });
@@ -8915,6 +8957,81 @@ mod tests {
             let verdict = to_main.iter().position(|request| sent(request, &task) > 0);
             assert_eq!(verdict, Some(2), "the main model verifies after EXEC's two requests");
             assert_eq!((sent(&to_main[2], &task), sent(&to_main[2], HOOK)), (1, 1), "the verdict's request: the task once, the hook's context once");
+        }
+
+        /// One auto turn whose leg goes [`Leg::Cleaned`]'s way, then the next
+        /// plain turn, on a main model that refuses a request holding a tool's
+        /// result without its call — and a verifier that refuses it too when
+        /// `refused`, so the leg ends on that refusal, not on the answer after
+        /// its cleaned retry. Nothing of the cleaned leg joins the transcript:
+        /// no request on the main model, the next turn's first among them,
+        /// holds a result without its call, nor does the transcript; the main
+        /// model verifies in the leg's place, and both turns end well
+        /// (t-167155).
+        #[allow(clippy::await_holding_lock)] // the guards keep sibling tests off the quota and env state for the whole turn
+        async fn cleaned_leg_joins_nothing(refused: bool) {
+            let _quota_serial = api::quota::rate_limit_test_guard();
+            api::quota::isolate_rate_limit_state_for_tests();
+            ConversationRuntime::<NoopApiClient, StaticToolExecutor>::set_quota_preflight_clean_for_this_thread();
+            let _store = crate::conversation::tests::HermeticTodoStore::pin();
+            let store = std::env::var_os("ZO_TODO_STORE").map(std::path::PathBuf::from).expect("a pinned store");
+            std::fs::write(&store, PLAN).expect("the plan");
+            let to_main = Arc::new(Mutex::new(Vec::new()));
+            let to_verifier = Arc::new(Mutex::new(Vec::new()));
+            let main = Scripted { sent: Arc::clone(&to_main), model: Model::Main, leg: Leg::Cleaned, pairs: true };
+            let verifier = Scripted { sent: Arc::clone(&to_verifier), model: Model::Verifier, leg: Leg::Cleaned, pairs: refused };
+            let mut runtime = runtime_for(Leg::Cleaned, main, Some(verifier));
+            let (render_tx, mut render_rx) = mpsc::channel(64);
+            let _drain = tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
+            let turn = runtime
+                .run_auto_turn_streaming("handle the empty input", Vec::new(), render_tx.clone(), Arc::new(DenyAsyncPrompter))
+                .await;
+            let next = runtime.run_turn_streaming("and the empty line", render_tx, Arc::new(DenyAsyncPrompter)).await;
+            let _ = std::fs::remove_file(&store);
+            let to_main: &[ApiRequest] = &to_main.lock().expect("requests");
+            let to_verifier: &[ApiRequest] = &to_verifier.lock().expect("requests");
+            let unpaired_on_main: Vec<(usize, String)> = to_main
+                .iter()
+                .enumerate()
+                .filter_map(|(n, request)| unpaired(&request.messages).map(|id| (n, id)))
+                .collect();
+            assert_eq!(unpaired_on_main, Vec::<(usize, String)>::new(), "the main model's requests that hold a tool's result without its call");
+            let transcript = &runtime.session.messages;
+            assert_eq!(unpaired(transcript), None, "the transcript holds a tool's result without its call");
+            let verdicts = transcript
+                .iter()
+                .filter(|message| message.role == MessageRole::Assistant && said(std::slice::from_ref(*message), REJECT) > 0)
+                .count();
+            assert_eq!(
+                (said(transcript, "probed"), verdicts),
+                (0, 1),
+                "nothing of the cleaned leg joins: neither the result whose call its cleaned retry took nor its answer after it"
+            );
+            let last = to_verifier.last().map(|request| unpaired(&request.messages));
+            assert_eq!(
+                (to_verifier.len(), last),
+                (4, Some(Some("probe-0".to_string()))),
+                "the leg's request after its cleaned retry holds the result whose call it took"
+            );
+            turn.expect("the auto turn");
+            next.expect("the next turn");
+            assert_eq!(to_main.len(), 5, "EXEC's two, the main model's verification in the leg's place, the repair, the next turn's first");
+        }
+
+        /// The verifier answers the leg's request after its cleaned retry, as
+        /// a provider that checks no pairs does, and the answer is no verdict
+        /// (t-167155).
+        #[tokio::test]
+        async fn a_verify_leg_answered_after_its_cleaned_retry_joins_the_transcript_with_nothing() {
+            Box::pin(cleaned_leg_joins_nothing(false)).await;
+        }
+
+        /// The verifier refuses the leg's request after its cleaned retry, as
+        /// a provider that checks pairs does, and the leg ends on the refusal
+        /// (t-167155).
+        #[tokio::test]
+        async fn a_verify_leg_refused_after_its_cleaned_retry_joins_the_transcript_with_nothing() {
+            Box::pin(cleaned_leg_joins_nothing(true)).await;
         }
 
         /// The context a turn's `UserPromptSubmit` hook gave is part of what
