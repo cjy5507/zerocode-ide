@@ -22337,9 +22337,16 @@ const autonomyCard = await page.evaluate(async () => {
     state_started_at: Date.now() - 60_000, resumable: true,
     autonomy: goalFrame.autonomy,
   };
+  // The backend sends each status frame's autonomy on as `pane:autonomy` too (shell_runtime.rs
+  // `note_zo_session_frame`), and the window holds that over the pane row's copy. Given the row alone,
+  // the agent clock's pane snapshot could land between the two frames and hold the goal: the loop never
+  // showed (Windows, run 47601584717).
   const publish = (frame) => {
     for (const handler of window.__LISTENERS__["session:frame"] ?? []) {
       handler({ payload: { session: "s-2454", frame } });
+    }
+    for (const handler of window.__LISTENERS__["pane:autonomy"] ?? []) {
+      handler({ payload: { term: 2454, session: "s-2454", autonomy: frame.autonomy } });
     }
   };
   const grouped = (args) => [{
@@ -22391,6 +22398,7 @@ const autonomyCard = await page.evaluate(async () => {
   window.__ANSWER__.board_columns = heldGrouping;
   window.__PANES__ = heldPanes;
   window.__COLUMNS__ = heldColumns;
+  paneAutonomy.delete(2454);
   agentGraphSelectedKey = heldSelected;
   setAgentGraphInspectorOpen(view, false);
   await paintBoardView(boardTab(), { force: true });
