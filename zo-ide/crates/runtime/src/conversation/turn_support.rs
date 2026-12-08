@@ -394,6 +394,12 @@ where
     /// a pointer aimed at a body that is not in context.
     pub(super) fn withdraw_undispatched_reminders(&mut self, keep: usize) {
         if self.session.messages.len() > keep {
+            // A turn notice whose copy goes back with them was never told.
+            let taken_back = &self.session.messages[keep..];
+            for (notice, told) in &mut self.turn_notices {
+                let copy = crate::ContentBlock::Text { text: crate::convert_messages::wrap_reminder(notice) };
+                *told &= !taken_back.iter().any(|message| message.blocks.contains(&copy));
+            }
             Arc::make_mut(&mut self.session.messages).truncate(keep);
             self.session.mark_transcript_dirty();
             self.recalled_memory_slugs = super::recalled_slugs_from_session(&self.session);

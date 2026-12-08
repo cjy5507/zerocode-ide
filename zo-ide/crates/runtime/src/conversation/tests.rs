@@ -10077,6 +10077,38 @@ fn a_reminder_taught_until_persisted_is_told_once_however_long_the_turn_runs() {
     assert_eq!(copies, 1, "the contract is told once in the turn");
 }
 
+/// A request taken back before it was answered — a gateway's filter refused
+/// the memory recalled into it, and the request goes again without it — takes
+/// its turn notices back with it: the request asked again tells them.
+#[test]
+fn a_notice_taken_back_with_its_request_is_told_by_the_one_asked_again() {
+    const PREFIX: &str = "[zo:test-turn-notice]";
+    let _store = HermeticTodoStore::pin();
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        StopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::ReadOnly),
+        vec!["base prompt".to_string()],
+    );
+    let notice = format!("{PREFIX} <system-reminder>told at the head of the turn</system-reminder>");
+    runtime.set_turn_notice(PREFIX, Some(&notice));
+    runtime.session.push_user_text("go").expect("the turn's message");
+    let keep = runtime.session.messages.len();
+    runtime.build_request(None).expect("the request that is taken back");
+    runtime.withdraw_undispatched_reminders(keep);
+
+    let request = runtime.build_request(None).expect("the request asked again");
+    let told = request
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::System)
+        .flat_map(|message| message.blocks.iter())
+        .filter(|block| matches!(block, ContentBlock::Text { text } if text.contains("told at the head of the turn")))
+        .count();
+    assert_eq!(told, 1, "the request asked again tells the notice");
+}
+
 /// What the model heard last on a subject is the newest persisted reminder
 /// block that opens with one of its notices (review t-147804, 8).
 #[test]
