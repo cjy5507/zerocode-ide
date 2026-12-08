@@ -35,7 +35,7 @@ pub use assignment::{
 pub use inventory::{
     ListPrice, ModelDescriptor, ModelInventory, ModelSource, UsableModelInventory, MICRO_USD_PER_USD, RELEASE_RANKS_PER_MAJOR,
 };
-pub use tiering::{classify_model_tiers, ImplRung, ModelBand, ModelTierAssignment};
+pub use tiering::{classify_model_tiers, stronger_by_class_or_price, ImplRung, ModelBand, ModelTierAssignment};
 pub use plan::{
     choose_plan, plan_candidates, plan_evidence_from_records, score_plan,
     CacheState as PlanCacheState, ChoiceReason,

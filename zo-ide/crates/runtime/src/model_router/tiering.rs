@@ -170,16 +170,48 @@ impl FactRule {
     pub(super) fn key(&self, model: &ModelDescriptor) -> impl Ord {
         let class = class_rank(model);
         (
-            class,
-            model
-                .list_price_value()
-                .filter(|_| self.priced.contains(&class))
-                .map(|price| price.input_micro_usd.saturating_add(price.output_micro_usd)),
+            self.strength(model),
             model.context_window_value().filter(|_| self.windowed.contains(&class)),
             model.release_rank_value(),
             model.effort_ceiling_value(),
         )
     }
+
+    /// The rule's first two terms — the declared class, then the list price
+    /// — the ones that speak to how capable a model is. The terms after them
+    /// only break ties.
+    fn strength(&self, model: &ModelDescriptor) -> (u8, Option<u64>) {
+        let class = class_rank(model);
+        (
+            class,
+            model
+                .list_price_value()
+                .filter(|_| self.priced.contains(&class))
+                .map(|price| price.input_micro_usd.saturating_add(price.output_micro_usd)),
+        )
+    }
+}
+
+/// Whether the facts that speak to strength place `model` above `than`
+/// within `lineup` (one provider's): a stronger declared class, or a higher
+/// list price within one class. The context window, the release order and
+/// the effort ceiling only order the classifier's ladder, and models alike in
+/// every fact stand in the order their provider listed them — neither says
+/// one model is stronger (t-165465: Google's cheapest model stood second, its
+/// default one below it, by the alphabet). A model automatic choice passes
+/// over — deprecated, or retired once its provider's list stopped naming it
+/// — stands above nobody and takes no fact from the others (Google's
+/// withdrawn `gemini-3.1-pro-preview`, deep by its name, stood above Carbon).
+/// A caller the list has put down — a folded twin, a deprecated or retired
+/// model — with no list price of its own stands below the priced models of
+/// its class that stand. That is decided, not `None` sorting below `Some`:
+/// it asks the strongest model of its class the list keeps, not itself
+/// (t-166598).
+#[must_use]
+pub fn stronger_by_class_or_price(lineup: &[&ModelDescriptor], model: &ModelDescriptor, than: &ModelDescriptor) -> bool {
+    let usable_lineup: Vec<&ModelDescriptor> = lineup.iter().copied().filter(|listed| usable(listed)).collect();
+    let rule = FactRule::of(&usable_lineup);
+    usable(model) && rule.strength(model) > rule.strength(than)
 }
 
 fn usable(model: &ModelDescriptor) -> bool {
@@ -217,7 +249,11 @@ pub fn classify_model_tiers(models: &[ModelDescriptor]) -> Vec<ModelTierAssignme
         // One place per lineage: of the releases of one line the newest
         // stands (release recency, then the fact rule) and the older ones are
         // superseded — an old model is filtered out, never a second-band twin
-        // of its own successor.
+        // of its own successor. Of two twins of one release, the priced one
+        // takes the place whichever its provider lists first: the unpriced one
+        // standing would take the price fact from its whole class (t-166598).
+        // That is settled where a line's place is taken, not in the sort: a
+        // price on one line is no fact about another (t-166893).
         let mut candidates: Vec<&ModelDescriptor> = models
             .iter()
             .filter(|model| usable(model) && model.provider() == provider)
@@ -229,12 +265,23 @@ pub fn classify_model_tiers(models: &[ModelDescriptor]) -> Vec<ModelTierAssignme
         let mut ordered: Vec<&ModelDescriptor> = Vec::new();
         let mut superseded: Vec<&ModelDescriptor> = Vec::new();
         for model in candidates {
-            if ordered.iter().any(|kept| lineage(kept) == lineage(model)) {
-                superseded.push(model);
-            } else {
-                ordered.push(model);
+            match ordered.iter().position(|kept| lineage(kept) == lineage(model)) {
+                None => ordered.push(model),
+                Some(at)
+                    if model.release_rank_value() == ordered[at].release_rank_value()
+                        && model.list_price_value().is_some()
+                        && ordered[at].list_price_value().is_none() =>
+                {
+                    superseded.push(std::mem::replace(&mut ordered[at], model));
+                }
+                Some(_) => superseded.push(model),
             }
         }
+        // The models that stand are ordered by the facts all of them carry: a
+        // twin folded into its line's place takes no part in the order, so it
+        // does not take a fact away from it either (t-165465: Google's
+        // unpriced `-tiered` twin of Hydrogen hid every Gemini 4 list price).
+        let rule = FactRule::of(&ordered);
         ordered.sort_by_key(|model| std::cmp::Reverse(rule.key(model)));
         let top_is_deep = ordered.first().is_some_and(|best| best.has_tier(ModelTier::Deep));
         let bands: Vec<ModelBand> = ordered

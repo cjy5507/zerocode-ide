@@ -25,6 +25,8 @@
 //! picture-free session recovers as it always did and no rung re-sends a body
 //! the provider has just refused.
 
+use std::sync::Arc;
+
 use api::ProviderErrorClass;
 
 use super::{ApiClient, ConversationRuntime, RuntimeError, ToolExecutor};
@@ -95,7 +97,7 @@ pub(super) struct OverflowRecovery {
     /// How many pictures the request in flight carries, counted before it was
     /// sent: a 413 can teach the budget a smaller ceiling while the request is
     /// out, and a count taken afterwards would no longer be that request's.
-    in_flight: Option<usize>,
+    pub(super) in_flight: Option<usize>,
 }
 
 impl OverflowRecovery {
@@ -159,13 +161,14 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// ceiling it teaches — the same one the next session will start on; the
     /// count it leaves is the answer, and nothing is capped. Otherwise the same
     /// rule runs on three quarters of the refused body, held as a cap for the
-    /// rest of the turn.
+    /// rest of the turn. Both read the messages the request is made of
+    /// ([`Self::pictures_carried`]).
     fn picture_retry(&self, carried: usize) -> Option<PictureRetry> {
         let planned = self.pictures_carried();
         if planned < carried {
             return Some(PictureRetry::Budget { keep: planned });
         }
-        pictures_after_refusal(&self.session.messages, carried)
+        pictures_after_refusal(&self.request_view(Arc::clone(&self.session.messages)), carried)
             .map(|keep| PictureRetry::Cap { keep })
     }
 
@@ -175,12 +178,17 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         self.overflow_recovery.in_flight = Some(self.pictures_carried());
     }
 
-    /// How many pictures the request that was just refused carried: the stored
-    /// pictures less the ones its wire form left out for this model and this
-    /// turn's cap — the same decision the lowering made, asked of the same
-    /// function. A rung is only worth a round trip if it changes that number.
+    /// How many pictures the request that was just refused carried: the
+    /// pictures of the messages it is made of less the ones its wire form left
+    /// out for this model and this turn's cap — the same decision the lowering
+    /// made, asked of the same function. A rung is only worth a round trip if
+    /// it changes that number. The messages are the transcript as the request
+    /// carries it ([`Self::request_view`]): in an isolated VERIFY leg whose
+    /// turn's hook gave context, with the hook's own message, whose bytes count
+    /// in the plan; otherwise the transcript itself, the same `Arc`
+    /// (t-167155).
     fn pictures_carried(&self) -> usize {
-        let messages = &self.session.messages;
+        let messages = &self.request_view(Arc::clone(&self.session.messages));
         let target = WireTarget::for_model(self.effective_request_model().unwrap_or_default())
             .with_picture_cap(self.overflow_recovery.picture_cap());
         count_pictures(messages).saturating_sub(plan_picture_shed(messages, target).left_out)

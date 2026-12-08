@@ -1878,10 +1878,7 @@ impl PlainSession {
         if let Some(inner) = self.runtime.try_runtime_mut() {
             sync_advisor_notice(inner, advisor_on);
             let line = runtime::delegation_first_line(helper.as_ref().map(crate::conversation_support::helper_spelling).as_deref());
-            let wanted = format!("{HELPER_NOTICE}{line}");
-            let last = inner.last_persisted_notice(&[wanted.as_str(), HELPER_NOTICE]).map(str::to_string);
-            let notice = helper_notice(&line, last.as_deref(), inner.system_prompt());
-            inner.replace_transient_system_reminder_by_prefix(HELPER_NOTICE, notice.as_deref());
+            sync_helper_notice(inner, &line);
         }
     }
 
@@ -3607,17 +3604,14 @@ fn install_agent_registry(runtime: &BuiltRuntime, registry: &Arc<tools::AgentReg
 /// takes the other line back off.
 const ADVISOR_OFF_NOW: &str = "Advisor is off now.";
 
-fn sync_advisor_notice(
-    runtime: &mut ConversationRuntime<crate::AnthropicRuntimeClient, crate::CliToolExecutor>,
-    on: bool,
-) {
+fn sync_advisor_notice<C: runtime::ApiClient, T: runtime::ToolExecutor>(runtime: &mut ConversationRuntime<C, T>, on: bool) {
     let wanted = advisor_notice(
         on,
         runtime.last_persisted_notice(&[tools::ADVISOR_HOOK, ADVISOR_OFF_NOW]),
         tools::prompt_names_advisor(runtime.system_prompt()),
     );
     for notice in [tools::ADVISOR_HOOK, ADVISOR_OFF_NOW] {
-        runtime.replace_transient_system_reminder_by_prefix(notice, wanted.filter(|wanted| *wanted == notice));
+        runtime.set_turn_notice(notice, wanted.filter(|wanted| *wanted == notice));
     }
 }
 
@@ -3626,6 +3620,15 @@ fn sync_advisor_notice(
 /// since a changed prompt would re-bill the whole conversation (review
 /// t-147804, 10).
 const HELPER_NOTICE: &str = "The person changed the helper model; the delegation rubric's first line is now: ";
+
+/// Tell the model the rubric's first line for the helper set now (`line`),
+/// where it last heard another ([`helper_notice`]).
+fn sync_helper_notice<C: runtime::ApiClient, T: runtime::ToolExecutor>(runtime: &mut ConversationRuntime<C, T>, line: &str) {
+    let wanted = format!("{HELPER_NOTICE}{line}");
+    let last = runtime.last_persisted_notice(&[wanted.as_str(), HELPER_NOTICE]).map(str::to_string);
+    let notice = helper_notice(line, last.as_deref(), runtime.system_prompt());
+    runtime.set_turn_notice(HELPER_NOTICE, notice.as_deref());
+}
 
 /// The helper notice to send now, if any: the rubric's first line for the
 /// helper set now (`line`), where the model last heard another — from the
@@ -3824,6 +3827,104 @@ mod tests {
             "taken out of a chat built with one"
         );
         assert_eq!(helper_notice(&with, None, &["no rubric here".to_string()]), None, "no rubric: no delegation to tell of");
+    }
+
+    type Conversation = runtime::ConversationRuntime<super::super::task_continuity::tests::Provider, runtime::StaticToolExecutor>;
+
+    /// Two short turns and a third of eight tool rounds, each begun with `sync`
+    /// for one of `settings`, as `sync_role_notices` begins a turn: the
+    /// requests the third turn sent, and how long the conversation was before
+    /// it.
+    fn third_turn<S>(
+        prompt: String,
+        settings: [S; 3],
+        sync: impl Fn(&mut Conversation, S),
+    ) -> (Vec<std::sync::Arc<Vec<runtime::ConversationMessage>>>, usize) {
+        use super::super::task_continuity::tests::{Provider, PROBE};
+        let provider = Provider::default();
+        let mut conversation = Conversation::new(
+            core_types::Session::new(),
+            provider.clone(),
+            runtime::StaticToolExecutor::new().register(PROBE, |_| Ok("probed".to_string())),
+            runtime::PermissionPolicy::new(PermissionMode::ReadOnly).with_tool_requirement(PROBE, PermissionMode::ReadOnly),
+            vec![prompt],
+        );
+        // The turns' traces go to a folder of the test's own: without a
+        // workspace the product roots them at the working folder, which under
+        // `cargo test` is this crate's (`tests/stray_dot_zo.rs`).
+        let traces = tempfile::tempdir().expect("a test folder");
+        conversation.set_workspace_cwd(traces.path().to_path_buf());
+        let (mut sent, mut began) = (Vec::new(), 0);
+        for (turn, setting) in settings.into_iter().enumerate() {
+            sync(&mut conversation, setting);
+            let third = turn == 2;
+            if third {
+                *provider.rounds.lock().expect("the provider's rounds") = 8;
+                began = conversation.session().messages.len();
+            }
+            let asked = provider.sent.lock().expect("the provider's record").len();
+            conversation.run_turn("go", None).expect("the turn runs");
+            if third {
+                sent = provider.sent.lock().expect("the provider's record")[asked..].to_vec();
+            }
+        }
+        (sent, began)
+    }
+
+    /// Each of a turn's nine requests: `word` is the newest of `words` the
+    /// model was told, the turn wrote one copy of it, and the request before
+    /// is its prefix, byte for byte.
+    fn heard_once_and_last(requests: &[std::sync::Arc<Vec<runtime::ConversationMessage>>], began: usize, word: &str, words: &[&str]) {
+        assert_eq!(requests.len(), 9, "the turn's nine requests");
+        let told = |block: &runtime::ContentBlock, said: &str| {
+            matches!(block, runtime::ContentBlock::Text { text } if *text == runtime::wrap_reminder(said))
+        };
+        let blocks = |messages: &[runtime::ConversationMessage]| -> Vec<runtime::ContentBlock> {
+            messages
+                .iter()
+                .filter(|message| message.role == runtime::MessageRole::System)
+                .flat_map(|message| message.blocks.iter().cloned())
+                .collect()
+        };
+        for (n, request) in requests.iter().enumerate() {
+            let newest = blocks(request.as_slice()).iter().rev().find_map(|block| words.iter().copied().find(|&said| told(block, said)));
+            assert_eq!(newest, Some(word), "request {n}: the newest word");
+            let copies = blocks(&request[began..]).iter().filter(|block| told(block, word)).count();
+            assert_eq!(copies, 1, "request {n}: one copy in the turn");
+            if let Some(before) = n.checked_sub(1).map(|before| &requests[before]) {
+                assert!(request.starts_with(before.as_slice()), "request {n} keeps the one before as its prefix");
+            }
+        }
+    }
+
+    /// Advice turned on, off and on again over three short turns: from the
+    /// third turn's first request the newest word the model has is `on`, and
+    /// eight tool rounds leave that one copy in the turn. The turn notice
+    /// found the first `on` in the window, wrote nothing, and left the model
+    /// on `off` (t-166598).
+    #[test]
+    fn advice_turned_on_off_and_on_again_is_on_from_the_turns_first_request() {
+        use super::ADVISOR_OFF_NOW as OFF;
+        use tools::ADVISOR_HOOK as ON;
+        let _env = crate::test_env_lock();
+        let _stores = super::super::task_continuity::tests::Stores::new();
+        let (requests, began) =
+            third_turn("system".to_string(), [true, false, true], super::sync_advisor_notice);
+        heard_once_and_last(&requests, began, ON, &[ON, OFF]);
+    }
+
+    /// ...and so is a helper set, taken out and set again (t-166598).
+    #[test]
+    fn a_helper_set_taken_out_and_set_again_is_told_from_the_turns_first_request() {
+        let _env = crate::test_env_lock();
+        let _stores = super::super::task_continuity::tests::Stores::new();
+        let solo = runtime::delegation_first_line(None);
+        let with = runtime::delegation_first_line(Some("sample/helper low"));
+        let prompt = format!("{}\n- {solo}", runtime::DELEGATION_HEADING);
+        let (requests, began) =
+            third_turn(prompt, [&with, &solo, &with], |conversation, line| super::sync_helper_notice(conversation, line));
+        let (told_with, told_solo) = (format!("{}{with}", super::HELPER_NOTICE), format!("{}{solo}", super::HELPER_NOTICE));
+        heard_once_and_last(&requests, began, &told_with, &[told_with.as_str(), told_solo.as_str()]);
     }
 
     /// A runtime rebuilt for another model keeps advice as it was, the

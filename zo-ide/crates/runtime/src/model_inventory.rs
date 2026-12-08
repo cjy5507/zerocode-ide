@@ -1102,6 +1102,122 @@ mod effort_ceiling_and_context_window_tests {
     }
 }
 
+/// t-165465: no row of the price table named Google's Gemini 4 models, and
+/// they share every fact but the effort ceiling, so the order Google listed
+/// them in placed them: its cheapest model stood second, on the hard rung.
+#[cfg(test)]
+mod list_price_tests {
+    use super::tier_assignments_of;
+    use api::ProviderKind;
+
+    /// Google's list on 12-08 in its own order, as the person had it: the
+    /// `-tiered` twin of Hydrogen has no price row of its own.
+    const GOOGLE_ON_12_08: [&str; 7] = [
+        "gemini-3.8-flash",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen-tiered",
+        "gemini-4-neon",
+        "gemini-3-flash",
+        "gemini-3.1-flash-lite",
+    ];
+
+    /// Hydrogen costs the least of Google's three at every price Google has
+    /// set, so in the person's list it stands above neither Neon nor Carbon.
+    /// Which of those two stands higher is the price rule's to say (Google
+    /// raised Carbon past Neon on 12-01): this test names no order between
+    /// them (t-165465).
+    #[test]
+    fn hydrogen_stands_above_neither_neon_nor_carbon_in_googles_list() {
+        struct EffortCeilingGuard;
+        impl Drop for EffortCeilingGuard {
+            fn drop(&mut self) { std::env::remove_var(api::MODEL_EFFORT_CEILINGS_ENV); }
+        }
+        let _lock = crate::test_env_lock();
+        // The ceilings Google's own model list gave on 12-08.
+        std::env::set_var(
+            api::MODEL_EFFORT_CEILINGS_ENV,
+            r#"{"gemini-4-carbon": "high", "gemini-4-hydrogen": "xhigh", "gemini-4-hydrogen-tiered": "xhigh", "gemini-4-neon": "xhigh"}"#,
+        );
+        let _ceiling_guard = EffortCeilingGuard;
+        let listed: Vec<(ProviderKind, &str)> = GOOGLE_ON_12_08.iter().map(|id| (ProviderKind::Google, *id)).collect();
+        let tiers = tier_assignments_of(&listed);
+        let rank = |id: &str| tiers.iter().find(|tier| tier.id == id).map_or_else(|| panic!("{id} placed"), |tier| tier.rank);
+        for id in ["gemini-4-neon", "gemini-4-carbon"] {
+            assert!(rank(id) < rank("gemini-4-hydrogen"), "{id} above hydrogen: {tiers:?}");
+        }
+    }
+
+    /// The order Google lists Hydrogen and its unpriced `-tiered` twin in is
+    /// Google's, not a fact: listed the other way round, the twin would
+    /// have stood for Hydrogen's line and taken every Gemini 4 price out of
+    /// the order (t-166598).
+    #[test]
+    fn a_twin_listed_first_leaves_googles_order_as_it_was() {
+        let _lock = crate::test_env_lock();
+        let mut twin_first = GOOGLE_ON_12_08;
+        twin_first.swap(2, 3);
+        assert_eq!(twin_first[2], "gemini-4-hydrogen-tiered", "the twin is listed first");
+        let placed = |ids: &[&str]| {
+            let mut tiers = tier_assignments_of(&ids.iter().map(|id| (ProviderKind::Google, *id)).collect::<Vec<_>>());
+            tiers.sort_by(|left, right| left.id.cmp(&right.id));
+            tiers
+        };
+        assert_eq!(placed(&twin_first), placed(&GOOGLE_ON_12_08));
+    }
+
+    /// One provider's lineup is ordered by its own facts: in the lists the
+    /// person had on 12-08, Google's folded twin moves no other provider's
+    /// model, and their older releases move none of Google's (t-165465).
+    #[test]
+    fn a_folded_twin_of_one_provider_moves_no_other_providers_model() {
+        let _lock = crate::test_env_lock();
+        let lists: [(ProviderKind, &[&str]); 3] = [
+            (ProviderKind::Google, &GOOGLE_ON_12_08),
+            (
+                ProviderKind::Anthropic,
+                &[
+                    "claude-fable-5-2",
+                    "claude-haiku-5-5",
+                    "claude-sonnet-5-5",
+                    "claude-opus-5-5",
+                    "claude-fable-5-1",
+                    "claude-opus-5",
+                    "claude-sonnet-5",
+                    "claude-fable-5",
+                    "claude-opus-4-8",
+                    "claude-opus-4-7",
+                    "claude-sonnet-4-6",
+                    "claude-opus-4-6",
+                    "claude-opus-4-5-20251101",
+                    "claude-haiku-4-5-20251001",
+                ],
+            ),
+            (
+                ProviderKind::OpenAi,
+                &[
+                    "gpt-6.2-sol",
+                    "gpt-6.2-astra",
+                    "gpt-6.1-terra",
+                    "gpt-6.1-sol",
+                    "gpt-6-astra",
+                    "gpt-6-sol",
+                    "gpt-6-luna",
+                    "gpt-5.6-luna",
+                ],
+            ),
+        ];
+        let mixed: Vec<(ProviderKind, &str)> =
+            lists.iter().flat_map(|(kind, ids)| ids.iter().map(move |id| (*kind, *id))).collect();
+        let together = tier_assignments_of(&mixed);
+        for (kind, ids) in lists {
+            let alone = tier_assignments_of(&ids.iter().map(|id| (kind, *id)).collect::<Vec<_>>());
+            let among_others: Vec<_> = together.iter().filter(|tier| ids.contains(&tier.id.as_str())).cloned().collect();
+            assert_eq!(among_others, alone, "{kind:?}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod model_catalog_overlay_tests {
     use super::model_inventory_from_authorized_providers_with_catalog;

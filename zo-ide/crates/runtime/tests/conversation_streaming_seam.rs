@@ -296,6 +296,25 @@ impl AsyncApiClient for ExhaustedEmptyThenTextAsyncApi {
     }
 }
 
+/// An endpoint that answers every request with nothing — a relay that keeps
+/// sending an empty answer (t-165465) — and keeps what it was sent.
+#[derive(Default)]
+struct AlwaysEmptyAsyncApi {
+    requests: std::sync::Mutex<Vec<ApiRequest>>,
+}
+
+impl AsyncApiClient for AlwaysEmptyAsyncApi {
+    fn stream_async<'a>(
+        &'a self,
+        request: ApiRequest,
+        _render_tx: mpsc::Sender<RenderBlock>,
+        _text_block_id: BlockId,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>> {
+        self.requests.lock().expect("requests").push(request);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
 /// Models a text-only turn the user steers mid-stream. On call 0 it pushes a
 /// steering message into the runtime's queue (simulating the TUI command pump
 /// receiving an `AgentCommand::Steer` while the turn streams) and returns a
@@ -573,6 +592,82 @@ async fn async_repeated_empty_stream_ends_gracefully_without_runtime_error() {
                 if text == "recovered after exhausted empty" && *done
         )
     }));
+}
+
+/// A person whose model kept answering with nothing saw 95 seconds of an empty
+/// screen and then a notice that named no next step (t-165465). Each empty
+/// answer that is asked again is now a row on the screen, and the last row
+/// says what to do. The model reads none of it: what it is told — the retry
+/// and continuation reminders, the closing assistant text — is as it was.
+#[tokio::test]
+async fn an_empty_answer_shows_on_screen_and_the_last_row_says_what_to_do() {
+    crate::trace_root::isolate();
+    let _env = hermetic_env();
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        ExplodingSyncApi,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    runtime.set_context_model("gemini-4-neon");
+    let client = Arc::new(AlwaysEmptyAsyncApi::default());
+    runtime.set_async_api_client(Arc::clone(&client) as Arc<dyn AsyncApiClient>);
+
+    let (tx, mut rx) = mpsc::channel(DEFAULT_STREAMING_CHANNEL_CAPACITY);
+    let drain = tokio::spawn(async move {
+        let mut blocks = Vec::new();
+        while let Some(block) = rx.recv().await {
+            blocks.push(block);
+        }
+        blocks
+    });
+    let prompter: Arc<dyn PermissionPrompter> = Arc::new(DenyPrompter);
+    runtime
+        .run_turn_streaming("hi", tx, prompter)
+        .await
+        .expect("a turn of empty answers ends without an error");
+    let blocks = drain.await.expect("drain");
+
+    let retried = |attempt: usize| {
+        format!("empty answer; retrying (attempt {attempt} of 6) — gemini-4-neon sent no text and no tool call")
+    };
+    assert_eq!(
+        warn_texts(&blocks),
+        vec![
+            retried(2),
+            retried(3),
+            retried(4),
+            retried(5),
+            retried(6),
+            "no answer after 6 attempts. Send the message again, or switch models with /model.".to_string(),
+        ]
+    );
+
+    let texts = |messages: &[runtime::ConversationMessage]| -> Vec<String> {
+        messages
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .filter_map(|block| match block {
+                runtime::ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let requests = client.requests.lock().expect("requests");
+    assert_eq!(requests.len(), 6, "one request and five asked again");
+    for text in requests.iter().flat_map(|request| texts(&request.messages)) {
+        assert!(!text.contains("empty answer") && !text.contains("/model"), "the model reads no row: {text}");
+    }
+    let kept = texts(&runtime.session().messages);
+    assert!(kept.iter().all(|text| !text.contains("empty answer") && !text.contains("/model")), "{kept:?}");
+    let told = |marker: &str| kept.iter().filter(|text| text.contains(marker)).count();
+    assert_eq!(told("[zo:empty-response-retry]"), 2, "{kept:?}");
+    assert_eq!(told("[zo:empty-response-continuation]"), 2, "{kept:?}");
+    assert!(
+        kept.last().is_some_and(|text| text.starts_with("The model returned no assistant content after retries.")),
+        "{kept:?}"
+    );
 }
 
 #[tokio::test]

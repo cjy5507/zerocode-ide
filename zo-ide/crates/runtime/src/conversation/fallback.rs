@@ -1318,6 +1318,7 @@ where
         messages.remove(idx);
         messages.remove(idx - 1);
         self.session.mark_transcript_dirty();
+        self.note_messages_removed(idx - 1, 2);
         true
     }
 

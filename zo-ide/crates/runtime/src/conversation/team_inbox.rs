@@ -100,10 +100,7 @@ where
         };
         let update_count = digest.delivery_count();
         self.record_team_inbox_digest_loaded("load", "loaded", &config.consumer_id, update_count);
-        self.replace_transient_system_reminder_by_prefix(
-            TEAM_INBOX_REMINDER_PREFIX,
-            Some(&digest.reminder),
-        );
+        self.set_turn_notice(TEAM_INBOX_REMINDER_PREFIX, Some(&digest.reminder));
         let turn_id = self.team_inbox_turn_id();
         match mark_team_inbox_injected(&config, &turn_id, &digest) {
             Ok(batch) => {

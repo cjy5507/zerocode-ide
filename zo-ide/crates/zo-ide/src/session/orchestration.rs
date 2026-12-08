@@ -242,7 +242,7 @@ async fn seat_outcome(
     };
     // The host fanned out, so the model must not: the route-hint slot the
     // turn entry cleared now carries the consume-not-rederive reminder.
-    inner.replace_transient_system_reminder_by_prefix(
+    inner.set_turn_notice(
         runtime::ROUTE_HINT_REMINDER_PREFIX,
         Some(runtime::PRELUDE_FANNED_OUT_REMINDER),
     );

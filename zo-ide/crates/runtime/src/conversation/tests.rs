@@ -198,13 +198,13 @@ fn read_file_fingerprint_preserves_line_window() {
 /// held for the guard's lifetime: the store is re-read mid-`run_turn` after
 /// every tool batch, so a scoped set/restore around setup would not cover the
 /// reads that matter.
-struct HermeticTodoStore {
+pub(super) struct HermeticTodoStore {
     _lock: std::sync::MutexGuard<'static, ()>,
     prior: Option<std::ffi::OsString>,
 }
 
 impl HermeticTodoStore {
-    fn pin() -> Self {
+    pub(super) fn pin() -> Self {
         let lock = crate::test_env_lock();
         let prior = std::env::var_os("ZO_TODO_STORE");
         let nanos = std::time::SystemTime::now()
@@ -10023,6 +10023,320 @@ fn reminder_until_persisted_teaches_once_and_rearms_after_compaction() {
         .transient_reminders
         .iter()
         .all(|reminder| !reminder.starts_with(PREFIX)));
+}
+
+/// A reminder taught until persisted is told once in a turn however long the
+/// turn runs (t-165465): its copy at the head of the turn is the one the model
+/// keeps, and no later request writes a second when that copy scrolls past
+/// the dedupe window. A person's 1.1.200 session wrote its project-rules
+/// advice five times in one turn.
+#[test]
+fn a_reminder_taught_until_persisted_is_told_once_however_long_the_turn_runs() {
+    const PREFIX: &str = "[zo:test-standing-contract]";
+    const ROUNDS: usize = 8;
+    /// `ROUNDS` tool rounds, then an answer.
+    struct Probes(usize);
+    impl ApiClient for Probes {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            let Some(left) = self.0.checked_sub(1) else {
+                return Ok(vec![AssistantEvent::TextDelta("done".to_string()), AssistantEvent::MessageStop]);
+            };
+            self.0 = left;
+            Ok(vec![
+                AssistantEvent::ToolUse {
+                    id: format!("probe-{left}"),
+                    name: "probe".to_string(),
+                    input: format!("{{\"round\":{left}}}"),
+                },
+                AssistantEvent::MessageStop,
+            ])
+        }
+    }
+    let _store = HermeticTodoStore::pin();
+    let body = format!("{PREFIX} <system-reminder>standing contract body</system-reminder>");
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        Probes(ROUNDS),
+        StaticToolExecutor::new().register("probe", |_| Ok("probed".to_string())),
+        PermissionPolicy::new(PermissionMode::ReadOnly).with_tool_requirement("probe", PermissionMode::ReadOnly),
+        vec!["base prompt".to_string()],
+    );
+
+    runtime.install_reminder_until_persisted(PREFIX, Some(&body));
+    runtime.run_turn("go", None).expect("the turn runs");
+
+    let messages = &runtime.session().messages;
+    let results = messages.iter().filter(|message| message.role == MessageRole::Tool).count();
+    assert_eq!(results, ROUNDS, "the turn ran every tool round");
+    let copies = messages
+        .iter()
+        .filter(|message| message.role == MessageRole::System)
+        .flat_map(|message| message.blocks.iter())
+        .filter(|block| matches!(block, ContentBlock::Text { text } if text.contains("standing contract body")))
+        .count();
+    assert_eq!(copies, 1, "the contract is told once in the turn");
+}
+
+/// A request taken back before it was answered — a gateway's filter refused
+/// the memory recalled into it, and the request goes again without it — takes
+/// its turn notices back with it: the request asked again tells them.
+#[test]
+fn a_notice_taken_back_with_its_request_is_told_by_the_one_asked_again() {
+    const PREFIX: &str = "[zo:test-turn-notice]";
+    let _store = HermeticTodoStore::pin();
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        StopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::ReadOnly),
+        vec!["base prompt".to_string()],
+    );
+    let notice = format!("{PREFIX} <system-reminder>told at the head of the turn</system-reminder>");
+    runtime.set_turn_notice(PREFIX, Some(&notice));
+    runtime.session.push_user_text("go").expect("the turn's message");
+    let keep = runtime.session.messages.len();
+    runtime.build_request(None).expect("the request that is taken back");
+    runtime.withdraw_undispatched_reminders(keep);
+
+    let request = runtime.build_request(None).expect("the request asked again");
+    let told = request
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::System)
+        .flat_map(|message| message.blocks.iter())
+        .filter(|block| matches!(block, ContentBlock::Text { text } if text.contains("told at the head of the turn")))
+        .count();
+    assert_eq!(told, 1, "the request asked again tells the notice");
+}
+
+/// The roads a turn notice's copy leaves the transcript by (t-166598).
+#[derive(Clone, Copy, Debug)]
+enum Road {
+    /// A full compaction summarizes it away.
+    Compacted,
+    /// The request that wrote it is taken back before it is answered.
+    Withdrawn,
+    /// The turn is cut back to where it began, as a failed first request cuts it.
+    Cut,
+    /// Another session takes the conversation's place.
+    Swapped,
+}
+
+const ROADS: [Road; 4] = [Road::Compacted, Road::Withdrawn, Road::Cut, Road::Swapped];
+
+/// A turn whose notices `set` sets, and whose first request writes them, then
+/// `road`: how many copies of `notice` the turn's first request carries, the
+/// first request after the road, and the one after that.
+fn copies_around(
+    road: Road,
+    notice: &str,
+    set: impl FnOnce(&mut ConversationRuntime<StopApiClient, StaticToolExecutor>),
+) -> [usize; 3] {
+    let _store = HermeticTodoStore::pin();
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        StopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::ReadOnly),
+        vec!["base prompt".to_string()],
+    );
+    set(&mut runtime);
+    let copy = crate::convert_messages::wrap_reminder(notice);
+    let copies = |request: &ApiRequest| {
+        request
+            .messages
+            .iter()
+            .filter(|message| message.role == MessageRole::System)
+            .flat_map(|message| message.blocks.iter())
+            .filter(|block| matches!(block, ContentBlock::Text { text } if *text == copy))
+            .count()
+    };
+    let step = |runtime: &mut ConversationRuntime<StopApiClient, StaticToolExecutor>, words: &str| {
+        let answer = ConversationMessage::assistant(vec![ContentBlock::Text { text: format!("on it: {words}") }]);
+        runtime.session.push_message(answer).expect("a step");
+        runtime.session.push_user_text(words).expect("the next words");
+    };
+    runtime.session.push_user_text("go").expect("the turn's message");
+    let keep = runtime.session.messages.len();
+    let head = copies(&runtime.build_request(None).expect("the turn's first request"));
+    match road {
+        Road::Compacted => {
+            step(&mut runtime, "first");
+            step(&mut runtime, "second");
+            let result = crate::compact::compact_session(
+                &runtime.session,
+                CompactionConfig { preserve_recent_messages: 2, max_estimated_tokens: 0, ..CompactionConfig::default() },
+            );
+            assert!(result.removed_message_count > keep, "the summary takes the turn's head: {}", result.removed_message_count);
+            runtime.apply_manual_compaction(result);
+        }
+        Road::Withdrawn => runtime.withdraw_undispatched_reminders(keep),
+        Road::Cut => {
+            Arc::make_mut(&mut runtime.session.messages).truncate(keep - 1);
+            runtime.session.push_user_text("go").expect("the turn's message again");
+        }
+        Road::Swapped => {
+            let mut session = Session::new();
+            session.push_user_text("go").expect("the other session's message");
+            runtime.replace_session(session);
+        }
+    }
+    let next = copies(&runtime.build_request(None).expect("the first request after the road"));
+    step(&mut runtime, "third");
+    let after = copies(&runtime.build_request(None).expect("the request after that"));
+    [head, next, after]
+}
+
+/// Every road a turn notice's copy leaves the transcript by is answered by
+/// one rule, not a mark of each road's own: the next request tells it once
+/// again, and the request after adds no copy — as 1.1.200 told it again
+/// after a compaction (t-166598).
+#[test]
+fn a_turn_notice_the_transcript_lost_is_told_once_more() {
+    const PREFIX: &str = "[zo:test-turn-notice]";
+    let notice = format!("{PREFIX} <system-reminder>told again where its copy is gone</system-reminder>");
+    for road in ROADS {
+        let copies = copies_around(road, &notice, |runtime| runtime.set_turn_notice(PREFIX, Some(&notice)));
+        assert_eq!(copies, [1, 1, 1], "{road:?}");
+    }
+}
+
+/// An opening notice differs in one thing: once its session compacts it
+/// stays told, so the summary that took its copy does not bring it back.
+/// Withdrawn, cut or swapped away, it was never heard there, and is told
+/// again (t-166598).
+#[test]
+fn an_opening_notice_stays_told_once_its_session_compacts() {
+    const PREFIX: &str = "[zo:test-opening-notice]";
+    let notice = format!("{PREFIX} <system-reminder>done at the head of the turn</system-reminder>");
+    for road in ROADS {
+        let copies = copies_around(road, &notice, |runtime| runtime.set_turn_opening_notice(PREFIX, Some(&notice)));
+        let again = usize::from(!matches!(road, Road::Compacted));
+        assert_eq!(copies, [1, again, again], "{road:?}");
+    }
+}
+
+/// The opening notice and the plain one set under one prefix replace each
+/// other, kind and all: the continuity notice is the stop in one turn and a
+/// mail line in the next (t-166598).
+#[test]
+fn an_opening_and_a_plain_notice_under_one_prefix_replace_each_other() {
+    const PREFIX: &str = "[zo:test-continuity]";
+    let stop = format!("{PREFIX} <system-reminder>the person stopped the work</system-reminder>");
+    let mail = format!("{PREFIX} <system-reminder>a mail line</system-reminder>");
+    let stop_then_mail = |runtime: &mut ConversationRuntime<StopApiClient, StaticToolExecutor>| {
+        runtime.set_turn_opening_notice(PREFIX, Some(&stop));
+        runtime.set_turn_notice(PREFIX, Some(&mail));
+    };
+    let mail_then_stop = |runtime: &mut ConversationRuntime<StopApiClient, StaticToolExecutor>| {
+        runtime.set_turn_notice(PREFIX, Some(&mail));
+        runtime.set_turn_opening_notice(PREFIX, Some(&stop));
+    };
+    assert_eq!(copies_around(Road::Compacted, &mail, stop_then_mail), [1, 1, 1], "the mail line, told again");
+    assert_eq!(copies_around(Road::Compacted, &stop, stop_then_mail), [0, 0, 0], "the stop it replaced");
+    assert_eq!(copies_around(Road::Compacted, &stop, mail_then_stop), [1, 0, 0], "the stop, not told again");
+    assert_eq!(copies_around(Road::Compacted, &mail, mail_then_stop), [0, 0, 0], "the mail line it replaced");
+}
+
+/// The goal question is an opening notice: read mid-turn after a compaction
+/// it would stand an `AskUserQuestion` card before a person who may be away
+/// (t-166598).
+#[test]
+fn the_goal_question_is_not_asked_again_after_a_compaction() {
+    const GOAL: &str = "100프로 커버리지 만들어";
+    let mut probe = recall_hint_runtime(Session::new());
+    probe.inject_goal_clarify_reminder(GOAL);
+    let question = probe
+        .transient_reminders
+        .iter()
+        .find(|reminder| reminder.starts_with(GOAL_CLARIFY_REMINDER_PREFIX))
+        .cloned()
+        .expect("an ambiguous goal arms the question");
+    let copies = copies_around(Road::Compacted, &question, |runtime| runtime.inject_goal_clarify_reminder(GOAL));
+    assert_eq!(copies, [1, 0, 0]);
+}
+
+/// The cleaned retry of a declined exchange takes that exchange's two
+/// messages from before the turn: the turn's notices move up with their
+/// copies, and the request asked again writes neither of them again — not
+/// once the plan has joined the set, not when the copies now stand past the
+/// dedupe window (t-166893).
+#[test]
+fn a_declined_exchange_taken_from_before_the_turn_moves_its_notices_with_their_copies() {
+    const OPENING: &str = "[zo:test-opening-notice]";
+    const PLAIN: &str = "[zo:test-turn-notice]";
+    let stop = format!("{OPENING} <system-reminder>the person stopped the work</system-reminder>");
+    let mail = format!("{PLAIN} <system-reminder>a mail line</system-reminder>");
+    // One tool round and then the plan, or six: twelve messages, the window.
+    for (rounds, plan_joins) in [(1, true), (6, false)] {
+        let _store = HermeticTodoStore::pin();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            StopApiClient,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::ReadOnly),
+            vec!["base prompt".to_string()],
+        );
+        runtime.session.push_user_text("asked before").expect("the words declined");
+        runtime.session.push_message(super::fallback::refusal_surfaced_message(false)).expect("the decline");
+        runtime.set_turn_opening_notice(OPENING, Some(&stop));
+        runtime.set_turn_notice(PLAIN, Some(&mail));
+        runtime.session.push_user_text("go").expect("the turn's message");
+        runtime.build_request(None).expect("the turn's first request");
+        for round in 0..rounds {
+            let id = format!("probe-{round}");
+            let call = ContentBlock::ToolUse { id: id.clone(), name: "probe".to_string(), input: "{}".to_string() };
+            runtime.session.push_message(ConversationMessage::assistant(vec![call])).expect("a tool call");
+            runtime.session.push_message(ConversationMessage::tool_result(id, "probe", "probed", false)).expect("its result");
+        }
+        if plan_joins {
+            let plan = format!("{TODO_PROGRESS_REMINDER_PREFIX}\n- [~] the plan");
+            runtime.replace_transient_system_reminder_by_prefix(TODO_PROGRESS_REMINDER_PREFIX, Some(&plan));
+        }
+        assert!(runtime.drop_last_declined_exchange(), "the declined exchange goes");
+
+        let request = runtime.build_request(None).expect("the request asked again");
+        for notice in [&stop, &mail] {
+            let copy = crate::convert_messages::wrap_reminder(notice);
+            let copies = request
+                .messages
+                .iter()
+                .filter(|message| message.role == MessageRole::System)
+                .flat_map(|message| message.blocks.iter())
+                .filter(|block| matches!(block, ContentBlock::Text { text } if *text == copy))
+                .count();
+            assert_eq!(copies, 1, "{rounds} rounds, the plan joins: {plan_joins}: {notice}");
+        }
+    }
+}
+
+/// The same hook text over ten short turns is written no more often, and in
+/// no more bytes, than 1.1.200 wrote it: once a stretch of the dedupe window,
+/// the first turn and the seventh. The same test passes on 825d88236
+/// (t-166598).
+#[test]
+fn the_same_hook_text_over_ten_short_turns_is_written_as_1_1_200_wrote_it() {
+    let mut runtime = user_prompt_hook_runtime(shell_snippet(
+        r#"printf '{"hookSpecificOutput":{"additionalContext":"the same hook text"}}'"#,
+    ));
+    for turn in 1..=10 {
+        runtime.run_turn(format!("short turn {turn}"), None).expect("the turn runs");
+    }
+    let copies: Vec<&str> = runtime
+        .session()
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::System)
+        .flat_map(|message| message.blocks.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } if text.contains("the same hook text") => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let bytes: usize = copies.iter().map(|copy| copy.len()).sum();
+    eprintln!("the same hook text over ten short turns: {} copies, {bytes} bytes", copies.len());
+    assert_eq!(copies.len(), 2, "the first turn and the seventh");
+    assert_eq!(bytes, 2 * copies[0].len(), "the same copy both times");
 }
 
 /// What the model heard last on a subject is the newest persisted reminder

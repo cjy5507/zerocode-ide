@@ -238,6 +238,27 @@ const EMPTY_STREAM_TRUNCATION_RETRY_REMINDER: &str = "[zo:empty-response-retry] 
 const EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX: &str = "[zo:empty-response-continuation]";
 const EMPTY_STREAM_CONTINUATION_REMINDER: &str = "[zo:empty-response-continuation] <system-reminder>The previous turn ended because the upstream model returned no assistant text or tool call after retries. The session state is intact: the latest user request, assistant tool calls, and tool results remain valid context. Provide the missing final answer or the next necessary tool call; do not repeat the fallback notice.</system-reminder>";
 const EMPTY_STREAM_EXHAUSTED_FALLBACK_TEXT: &str = "The model returned no assistant content after retries. The session and any tool work from this turn were preserved for the next turn.";
+/// Requests a turn sends before it stops on empty answers: the first and its
+/// retries, then as many again behind the continuation reminder.
+const EMPTY_STREAM_ATTEMPTS: usize = 2 * (MAX_EMPTY_STREAM_RETRIES + 1);
+
+/// The screen row for an empty answer asked again. The person waited 95 s on
+/// six empty answers with nothing on the screen (t-165465); the row names the
+/// wait the way a provider retry's row does. A row, not a reminder: the model
+/// is told what it was told before, and nothing more.
+fn empty_stream_retry_notice(attempt: usize, model: Option<&str>) -> String {
+    format!(
+        "empty answer; retrying (attempt {attempt} of {EMPTY_STREAM_ATTEMPTS}) — {} sent no text and no tool call",
+        model.unwrap_or("the model")
+    )
+}
+
+/// The screen row when the last attempt came back empty too: what the person
+/// can do next, which the closing assistant text cannot say without putting
+/// the person's next step in the model's own history.
+fn empty_stream_exhausted_notice() -> String {
+    format!("no answer after {EMPTY_STREAM_ATTEMPTS} attempts. Send the message again, or switch models with /model.")
+}
 
 /// How many times a single turn may be auto-continued after the provider cut
 /// the response off at the output-token limit (`stop_reason = "max_tokens"` /
@@ -726,6 +747,24 @@ pub struct ConversationRuntime<C, T> {
     /// re-billed the entire history (`system_changed`) each time a reminder
     /// refreshed.
     transient_reminders: Vec<String>,
+    /// The reminders set for one turn ([`Self::set_turn_notice`]), each with
+    /// the message that told it. One the transcript still holds is not written
+    /// again until it is set anew, however long the turn runs.
+    turn_notices: Vec<reminders::TurnNotice>,
+    /// Set while an isolated VERIFY leg runs: its requests carry none of the
+    /// turn notices and mark none of them told (t-166893), a message taken
+    /// from its transcript moves none of their told places (t-167155), a fold
+    /// in it does not write its transcript as the session file, and the agent
+    /// notifications it folds are kept in [`Self::leg_notifications`]
+    /// (t-167947).
+    turn_notices_withheld: bool,
+    /// The agent notifications an isolated VERIFY leg folded into its tool
+    /// results, in the order it took them from the inbox. They are the main
+    /// turn's: a leg that joins carries them into the transcript, and the
+    /// guard puts them back at the head of the inbox when the leg joins
+    /// nothing — its cleaned retry discarded it, or its transcript was put
+    /// back to empty whole (t-167947).
+    leg_notifications: Vec<AgentNotification>,
     /// Slugs of memory entries whose full body is already persisted in this
     /// session's transcript. A re-appearing entry collapses to a pointer line
     /// at the absorb seam, since its body is still in context. Derived from
@@ -1977,6 +2016,9 @@ where
             permission_policy,
             system_prompt: Arc::from(system_prompt),
             transient_reminders,
+            turn_notices: Vec::new(),
+            turn_notices_withheld: false,
+            leg_notifications: Vec::new(),
             recalled_memory_slugs,
             recall_withheld_gateways: HashSet::new(),
             verified_state: crate::verified_state::VerifiedStateLedger::new(),
@@ -2177,10 +2219,7 @@ where
         if let Some(reminder) =
             build_user_prompt_hook_context_reminder(result.additional_context_messages())
         {
-            self.replace_transient_system_reminder_by_prefix(
-                USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX,
-                Some(&reminder),
-            );
+            self.set_turn_notice(USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX, Some(&reminder));
         }
         PromptSubmitDecision::Proceed
     }
@@ -2340,7 +2379,7 @@ where
             self.note_turn_note_pace(prefix, note.in_time);
             note.text
         });
-        self.replace_transient_system_reminder_by_prefix(prefix, text.as_deref());
+        self.set_turn_notice(prefix, text.as_deref());
     }
 
     fn note_turn_note_pace(&mut self, prefix: &'static str, in_time: bool) {
