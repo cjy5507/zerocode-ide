@@ -9141,5 +9141,53 @@ mod tests {
             assert_eq!(request.messages[0].blocks, own, "the hook's own message goes first");
             assert_eq!(request.messages[1..], guard.runtime.session.messages[..], "the call keeps its result behind it");
         }
+
+        /// A refusal for size is answered with the pictures the refused
+        /// request carried, counted on the messages it is made of: a leg's
+        /// request carries the hook's own message, whose bytes alone leave the
+        /// oldest of three pictures out here, and the count is the request's.
+        /// Without the hook the request is the transcript, and so is the count
+        /// (t-167155).
+        #[test]
+        fn the_pictures_a_leg_request_carries_are_counted_on_the_messages_it_is_made_of() {
+            const MODEL: &str = "claude-opus-5-5";
+            let hook = crate::conversation::reminders::build_user_prompt_hook_context_reminder(&[HOOK.to_string()]).expect("the hook's context");
+            let target = crate::WireTarget::for_model(MODEL);
+            let ceiling = api::max_request_bytes_for_model(MODEL).expect("the catalog declares a body ceiling");
+            let trigger = crate::PictureBudget::for_ceiling(ceiling).trigger;
+            let task = |newest: u64| {
+                let picture = |bytes: u64| ("image/png".to_string(), "A".repeat(usize::try_from(bytes).expect("a picture's size")));
+                ConversationMessage::user_with_images("verify the diff", vec![picture(1 << 20), picture(1 << 20), picture(newest)])
+            };
+            // The transcript comes to the trigger to the byte: nothing is left out of it.
+            let short = crate::plan_picture_shed(&[task(0)], target).body_before;
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                NoopApiClient,
+                StaticToolExecutor::new(),
+                crate::PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+                vec!["system".to_string()],
+            );
+            runtime.set_context_model(MODEL);
+            let guard = DeepSubturnPermissionGuard::new(
+                &mut runtime,
+                PermissionMode::ReadOnly,
+                SubturnClient::Verify,
+                DeepSubturnPhase::Verify,
+            );
+            guard.runtime.session.messages = Arc::new(vec![task(trigger - short)]);
+            let (mut left_out, mut noted, mut carried) = (Vec::new(), Vec::new(), Vec::new());
+            for context in [None, Some(hook.as_str())] {
+                guard.runtime.set_turn_notice(crate::conversation::reminders::USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX, context);
+                guard.runtime.note_request_pictures();
+                let request = guard.runtime.assemble_request(Arc::from(Vec::new()), None);
+                let plan = crate::plan_picture_shed(&request.messages, target);
+                left_out.push(plan.left_out);
+                noted.push(guard.runtime.overflow_recovery.in_flight);
+                carried.push(Some(plan.pictures - plan.left_out));
+            }
+            assert_eq!(left_out, [0, 1], "the hook's own message alone takes the request past the trigger");
+            assert_eq!(noted, carried, "the pictures noted for each request are the ones it carries");
+        }
     }
 }
