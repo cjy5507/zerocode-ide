@@ -1910,6 +1910,19 @@ impl PlainSession {
         Ok(())
     }
 
+    /// The last prompt of the conversation, where the turn
+    /// [`Self::rewind_last_turn`] drops begins: its place among the messages
+    /// and its words as a replay draws them.
+    pub(crate) fn last_prompt(&self) -> Option<(usize, String)> {
+        let messages = &self.runtime.session().messages;
+        let at = messages.iter().rposition(core_types::session::ConversationMessage::is_user_prompt)?;
+        let words = replay_items_from(&messages[at..=at]).into_iter().find_map(|item| match item {
+            ReplayItem::User(words) => Some(words),
+            _ => None,
+        })?;
+        Some((at, words))
+    }
+
     /// `/rewind turn`: drop the last finished turn (the prompt and every
     /// reply, tool round and tool result after it). `Session::rewind_turns`
     /// saves the transcript itself — the session is always bound to its file

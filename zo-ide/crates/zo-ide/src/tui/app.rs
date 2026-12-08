@@ -2507,6 +2507,24 @@ impl Ui {
         self.history_tail = HistoryTail::Other;
     }
 
+    /// `/rewind turn` took the last turn out of the conversation, from its
+    /// prompt on (t-167273): the Ctrl+T record lets go of it too, from where
+    /// it last holds `prompt` to its end, and keeps what came before as it
+    /// was, thoughts too. A redraw keeps the record (t-167039), so the turn
+    /// stood there until the session changed. A record that holds other words
+    /// for the prompt (a `@` mention or a prompt command, as typed) is left
+    /// as it is.
+    fn forget_turn_from(&mut self, prompt: &str) {
+        let Some(at) = self.transcript_items.iter().rposition(|entry| {
+            matches!(entry, transcript::Entry::Replay(ReplayItem::User(words)) if words == prompt)
+        }) else {
+            return;
+        };
+        let gone: usize = Arc::make_mut(&mut self.transcript_items).drain(at..).map(|entry| entry.retained_bytes()).sum();
+        self.transcript_bytes -= gone;
+        self.transcript_evict_cursor = self.transcript_evict_cursor.min(at);
+    }
+
     /// 대화가 갈렸다 — 열려 있던 스트림·도구 셀·상태를 놓는다.
     ///
     /// `/resume` 과 `/new` 가 세션을 갈아 끼우는 자리에서 부른다. 스크롤백은
@@ -8080,8 +8098,17 @@ impl App {
         if arg.is_empty() { self.open_recovery(); return; }
         if arg == "turn" {
             use crate::session::plain_session::RewindTurn;
+            let opened = self.session().last_prompt();
             match self.session_mut().rewind_last_turn() {
                 Ok(RewindTurn::Removed(removed)) => {
+                    // The prompt went too only if the last one now stands
+                    // before it: a turn whose walk back stopped at a record
+                    // that is no part of it keeps its prompt.
+                    if let Some((at, words)) = opened {
+                        if self.session().last_prompt().is_none_or(|(left, _)| left < at) {
+                            self.ui.forget_turn_from(&words);
+                        }
+                    }
                     self.ui.note(SystemLevel::Info, &strings::rewound_turn(removed));
                 }
                 Ok(RewindTurn::Empty) => self.ui.note(SystemLevel::Info, strings::REWIND_NOTHING),
@@ -13426,6 +13453,38 @@ mod tests {
         ui.reset_conversation();
         assert_eq!(ui.transcript_evict_cursor, 0);
         assert_eq!(ui.transcript_bytes, 0);
+    }
+
+    /// `/rewind turn` lets the Ctrl+T record go from the rewound turn's
+    /// prompt on (t-167273). The turn before keeps its entries, its thought
+    /// too, and the bytes and the eviction place count what is left.
+    #[test]
+    fn a_rewound_turn_leaves_the_record_from_its_prompt_and_its_bytes_go_with_it() {
+        const BUDGET: usize = 8 * 1024;
+        const BODY_BYTES: usize = BUDGET / 2 + 1;
+        let mut ui = test_ui();
+        let items = std::sync::Arc::make_mut(&mut ui.transcript_items);
+        for entry in [
+            transcript::Entry::Replay(ReplayItem::User("first".to_string())),
+            transcript::Entry::Reasoning("a".repeat(BODY_BYTES)),
+            transcript::Entry::Replay(ReplayItem::Assistant("one".to_string())),
+            transcript::Entry::Replay(ReplayItem::User("second".to_string())),
+            transcript::Entry::Reasoning("b".repeat(BODY_BYTES)),
+            transcript::Entry::Reasoning("c".repeat(BODY_BYTES)),
+            transcript::Entry::Replay(ReplayItem::Assistant("two".to_string())),
+            transcript::Entry::Replay(ReplayItem::User("/rewind turn".to_string())),
+        ] {
+            super::record_transcript_entry(items, &mut ui.transcript_bytes, &mut ui.transcript_evict_cursor, entry, BUDGET);
+        }
+        assert_eq!(ui.transcript_evict_cursor, 5, "the budget let the second turn's first thought go");
+        let first_turn = format!("{:?}", &ui.transcript_items[..3]);
+        ui.forget_turn_from("second");
+        assert_eq!(format!("{:?}", &ui.transcript_items[..]), first_turn, "the turn before stays as it was");
+        let live: usize = ui.transcript_items.iter().map(transcript::Entry::retained_bytes).sum();
+        assert_eq!(ui.transcript_bytes, live, "the bytes are what is left");
+        assert_eq!(ui.transcript_evict_cursor, 3, "the eviction place stands within what is left");
+        ui.forget_turn_from("words the record does not hold");
+        assert_eq!(ui.transcript_items.len(), 3, "words the record does not hold let nothing go");
     }
 
     /// A changed or unexpected tool output must fall back to the ordinary tool

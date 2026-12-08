@@ -6026,6 +6026,61 @@ async fn e2e_ctrl_t_after_resume_holds_the_resumed_sessions_record() {
     );
 }
 
+/// `/rewind turn` takes the last turn out of the Ctrl+T record too, at once
+/// and after ctrl+o draws the conversation again, and the turn before it
+/// stays whole, its thought too (t-167273). The record kept the turn the
+/// conversation no longer held, and a redraw keeps the record (t-167039):
+/// it stood there until the session changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ctrl_t_lets_go_of_the_turn_rewind_took_out() {
+    const ROWS: u16 = 40;
+    const SECOND: &str = "PROMPT-OF-THE-TURN-REWOUND";
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    let service = ScriptedAnthropicService::thinking(&THINKING_SENTENCES, Duration::from_millis(50), THINKING_ANSWER)
+        .await
+        .expect("start thinking script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(format!("{THINKING_PROMPT}\r").as_bytes()).expect("send the first prompt");
+    run.wait_for_history_row(strings::TURN_DONE_IN, Duration::from_secs(20));
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    run.send(format!("{SECOND}\r").as_bytes()).expect("send the second prompt");
+    run.wait_until(0, Duration::from_secs(20), |bytes| {
+        settled_screen(bytes, ROWS).transcript().iter().filter(|row| row.contains(strings::TURN_DONE_IN)).count() >= 2
+    });
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    run.send(b"/rewind turn\r").expect("rewind the last turn");
+    run.wait_for_screen("Rewound 1 turn", usize::from(ROWS), TEST_TIMEOUT);
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    let rewound = ctrl_t_record(&mut run, ROWS);
+    let toggled_at = run.output_len();
+    run.send(b"\x0f").expect("turn the view");
+    run.wait_until(toggled_at, TEST_TIMEOUT, |after| times_cleared(after) > 0);
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    let redrawn = ctrl_t_record(&mut run, ROWS);
+    let _ = run.finish();
+    for (record, moment) in [(&rewound, "right after /rewind turn"), (&redrawn, "after ctrl+o")] {
+        assert!(
+            !record.contains(SECOND),
+            "{moment}: Ctrl+T holds nothing of the turn /rewind turn took out\nright after /rewind turn: {rewound}\nafter ctrl+o: {redrawn}"
+        );
+        assert_the_record_holds_the_turn(record, moment);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_grow_after_context_trim_with_a_live_spinner_pins_the_footer() {
     let layout = Layout::new();
