@@ -149,6 +149,7 @@
                 </button>
               </div>
               <div class="bots-field-hint" data-i18n="bots.routineFloorHint">최소 15분 · 최대 20개</div>
+              <p class="bots-field-hint bots-routine-subscription" id="routine-subscription-note" hidden></p>
               <div class="bots-field-hint bots-error-text" id="routine-feedback" role="alert" hidden></div>
             </form>
           </div>
@@ -239,6 +240,20 @@
             </div>
           </section>
 
+          <section class="bots-queue-tray" id="queue-tray" aria-labelledby="queue-count" hidden>
+            <div class="bots-queue-head">
+              <div class="bots-queue-summary" role="status">
+                <strong class="bots-count-badge" id="queue-count"></strong>
+                <div class="bots-queue-statuses" id="queue-statuses"></div>
+              </div>
+              <div class="bots-inline-actions" id="queue-actions" hidden>
+                <button type="button" class="bots-btn bots-btn-secondary" id="btn-queue-resume"></button>
+                <button type="button" class="bots-btn bots-btn-ghost" id="btn-queue-clear"></button>
+              </div>
+            </div>
+            <ol class="bots-queue-items" id="queue-items" role="list"></ol>
+          </section>
+
           <form class="bots-composer" id="composer-form">
             <div class="bots-mention-bar" id="mention-chips" aria-label="@봇 빠른 멘션"></div>
             <div
@@ -268,9 +283,12 @@
                 </label>
                 <span class="bots-field-hint" id="last-compile-info" role="status"></span>
               </div>
-              <button type="submit" class="bots-btn bots-btn-primary" id="btn-send" data-i18n="bots.sendBtn">
-                전송
-              </button>
+              <div class="bots-inline-actions">
+                <button type="button" class="bots-btn bots-btn-primary" id="btn-enqueue" hidden></button>
+                <button type="submit" class="bots-btn bots-btn-primary" id="btn-send" data-i18n="bots.sendBtn">
+                  전송
+                </button>
+              </div>
             </div>
           </form>
         </main>

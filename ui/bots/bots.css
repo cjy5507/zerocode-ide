@@ -608,6 +608,10 @@ body {
   gap: 6px;
 }
 
+.bots-routine-subscription {
+  margin: 0;
+}
+
 .bots-stage {
   display: flex;
   flex-direction: column;
@@ -814,12 +818,8 @@ body {
   margin-top: var(--space-2);
 }
 
-.bots-relay-card {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: var(--space-2) var(--space-4);
+.bots-relay-card,
+.bots-queue-tray {
   margin: 0 var(--space-4) var(--space-2);
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-edge);
@@ -827,7 +827,17 @@ body {
   box-shadow: var(--shadow-border);
 }
 
-.bots-relay-card[hidden] {
+.bots-relay-card,
+.bots-queue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+}
+
+.bots-relay-card[hidden],
+.bots-inline-actions[hidden] {
   display: none;
 }
 
@@ -843,6 +853,59 @@ body {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
+}
+
+.bots-queue-summary,
+.bots-queue-statuses {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.bots-queue-statuses .bots-pill {
+  white-space: normal;
+}
+
+.bots-queue-items {
+  max-block-size: 144px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bots-queue-items li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-block: var(--space-1);
+  border-block-start: var(--rule-width) solid var(--edge-rule);
+}
+
+.bots-queue-preview,
+.bots-queue-room {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bots-queue-preview {
+  flex: 1;
+  font: var(--type-copy-13);
+}
+
+.bots-queue-room {
+  max-inline-size: 30%;
+  color: var(--ink-mist);
+  font: var(--type-label-12-mono);
+}
+
+.bots-queue-items .bots-btn {
+  flex: none;
 }
 
 .bots-relay-discarded {
@@ -1391,5 +1454,14 @@ body {
   }
   .bots-autogen-row {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-height: 560px) {
+  .bots-stage {
+    overflow-y: auto;
+  }
+  .bots-transcript-wrap {
+    min-block-size: var(--space-6);
   }
 }
