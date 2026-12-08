@@ -1043,4 +1043,37 @@ pub(super) mod tests {
         );
         assert_eq!(written, 2, "the first turn and the seventh");
     }
+
+    /// (l) A mail line the turn's head did not write — the newest reminder
+    /// message already said it — is not written later in the turn either,
+    /// not when the open plan joins the turn's reminders (t-166598).
+    #[test]
+    fn a_mail_line_the_newest_reminder_said_is_not_written_when_the_plan_joins() {
+        let _env = crate::test_env_lock();
+        let stores = Stores::new();
+        let mut session = Synthetic::open(&stores.project("work"), "session-m");
+        session.plan(&[("Run the full verification", "in_progress")]);
+        let line = session
+            .turn(&pointer(1), |_| None, false)
+            .reminder
+            .expect("the first turn is told the mail line");
+        *session.provider.rounds.lock().expect("the provider's rounds") = 2;
+        let asked = session.provider.sent.lock().expect("the provider's record").len();
+
+        let again = session.turn(&pointer(1), |_| None, false).reminder;
+
+        assert_eq!(again.as_deref(), Some(line.as_str()), "the second turn is told the same line");
+        let sent = session.provider.sent.lock().expect("the provider's record");
+        let last = sent.last().expect("the turn asked the provider");
+        assert!(
+            last.iter()
+                .filter(|message| message.role == MessageRole::System)
+                .flat_map(|message| message.blocks.iter())
+                .any(|block| matches!(block, ContentBlock::Text { text } if text.contains("Run the full verification"))),
+            "the plan joined the turn's reminders"
+        );
+        let carried: Vec<usize> = sent[asked..].iter().map(|request| copies(request, &line)).collect();
+        assert_eq!(carried, vec![1; 3], "each of the turn's three requests carries the first turn's copy");
+        assert_eq!(copies(&session.runtime.session().messages, &line), 1, "the second turn wrote no copy");
+    }
 }
