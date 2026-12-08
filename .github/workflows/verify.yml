@@ -105,6 +105,11 @@ jobs:
         env:
           SETTINGS_QUALITY_REPORT: ${{ runner.temp }}/settings-quality.json
           WINDOW_SHARDS: ${{ matrix.shard == 'browser' && (matrix.os == 'macos-latest' && '3' || '4') || '' }}
+          # Each window suite's wall time on this runner (window-shards.mjs
+          # merges its shares'), uploaded below: what the shares are planned
+          # from (ui/tests/window-suite-weights.json), measured where they run.
+          # The browser legs' only: the cargo legs run no window harness.
+          WINDOW_SUITE_TIMES: ${{ matrix.shard == 'browser' && format('{0}/window-suite-times.json', runner.temp) || '' }}
 
       # A red recipe's failed tests judged as the release lane judges a red
       # gate, by the lane's own judgment (lane.sh --judge-flakes, through
@@ -160,6 +165,15 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
           path: ${{ runner.temp }}/settings-quality.json
+
+      - name: Upload the window suites' times
+        if: always() && matrix.shard == 'browser'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: window-suite-times-${{ matrix.os }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/window-suite-times.json
 
       # The Windows Computer Use provider, proved against its own disposable
       # fixture window and measured (N=20, p50/p95 per axis). The report
