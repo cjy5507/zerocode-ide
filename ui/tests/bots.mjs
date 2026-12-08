@@ -762,7 +762,7 @@ async function main() {
     `item 13: the long shared account pill must fit inside the row and card (px): ${rectMeasurements}`,
   );
   console.log(`BOTS_SHARED_LONG_ACCOUNT_RECT_PX ${rectMeasurements}`);
-  await page.locator("#bots-inspector").screenshot({ path: "/tmp/bots-delta4-long-email-inspector-dark-ko.png", animations: "disabled" });
+  await page.locator("#bots-inspector").screenshot({ path: join(SCREENSHOT_DIR, "bots-shared-long-email-dark-1440.png"), animations: "disabled" });
   await page.evaluate(() => {
     const mock = window.__TEST_STATE__;
     mock.context.accounts.pop();
