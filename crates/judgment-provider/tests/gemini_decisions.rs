@@ -52,7 +52,10 @@ fn gemini_request_url_handles_versioned_and_bare_bases() {
         gemini_provider("https://proxy.example.com/v1beta/decisions", false).request_url(),
         "https://proxy.example.com/v1beta/decisions"
     );
-    let mut openai_non_v1 = gemini_provider("https://generativelanguage.googleapis.com/v1beta/openai", false);
+    let mut openai_non_v1 = gemini_provider(
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        false,
+    );
     openai_non_v1.protocol = Protocol::OpenaiJson;
     assert_eq!(
         openai_non_v1.request_url(),
@@ -118,8 +121,14 @@ fn gemini_prepare_translates_state_noul_contrastive_choice_and_score() {
         "Foreground tab | Not for: Background jobs | Examples: review; debug"
     );
     assert_eq!(sent["questions"]["place"]["criteria"]["background"], "");
-    assert_eq!(sent["questions"]["place"]["instructions"], "[\"Pick\",\"room\"]");
-    assert_eq!(sent["questions"]["urgency"]["criteria"], json!(["low", "medium", "high"]));
+    assert_eq!(
+        sent["questions"]["place"]["instructions"],
+        "[\"Pick\",\"room\"]"
+    );
+    assert_eq!(
+        sent["questions"]["urgency"]["criteria"],
+        json!(["low", "medium", "high"])
+    );
 }
 
 #[test]
@@ -171,9 +180,15 @@ fn gemini_decode_normalizes_usage_metadata_missing_legend_and_two_decimal_roundi
 
     let decoded = provider.decode(&prepared, raw_response).expect("decode");
     let parsed: Value = serde_json::from_str(&decoded).expect("decoded json");
-    assert_eq!(parsed["usage"], json!({"input_tokens": 42, "output_tokens": 0}));
+    assert_eq!(
+        parsed["usage"],
+        json!({"input_tokens": 42, "output_tokens": 0})
+    );
     assert_eq!(parsed["judgmentProvider"]["protocol"], "gemini_decisions");
-    assert_eq!(parsed["judgmentProvider"]["confidenceSource"], "provider_reported");
+    assert_eq!(
+        parsed["judgmentProvider"]["confidenceSource"],
+        "provider_reported"
+    );
     assert!(parsed["judgmentProvider"].get("verification").is_none());
     assert_eq!(
         parsed["answers"]["urgency"]["legend"],
@@ -192,7 +207,10 @@ fn gemini_decode_normalizes_usage_metadata_missing_legend_and_two_decimal_roundi
     })
     .to_string()
     .into_bytes();
-    assert_eq!(provider.decode(&prepared, bad_response), Err(Refusal::Response));
+    assert_eq!(
+        provider.decode(&prepared, bad_response),
+        Err(Refusal::Response)
+    );
 }
 
 #[test]

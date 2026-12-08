@@ -633,11 +633,17 @@ fn gemini_decisions_sends_x_goog_api_key_and_decodes_usage_metadata() {
     let (head, body) = seen[0].split_once("\r\n\r\n").expect("http request");
     let lower_head = head.to_ascii_lowercase();
     assert!(lower_head.starts_with("post /v1beta/decisions "), "{head}");
-    assert!(lower_head.contains("x-goog-api-key: gemini-test-key"), "{head}");
+    assert!(
+        lower_head.contains("x-goog-api-key: gemini-test-key"),
+        "{head}"
+    );
     assert!(!lower_head.contains("authorization:"), "{head}");
     let payload: Value = serde_json::from_str(body).expect("gemini body");
     assert_eq!(payload["model"], "gemini-decision-1");
     assert_eq!(payload["input"], "Open help; routine and ready.");
     assert!(payload["state"].is_null());
-    assert_eq!(payload["questions"]["urgency"]["criteria"], json!(["Routine", "Urgent"]));
+    assert_eq!(
+        payload["questions"]["urgency"]["criteria"],
+        json!(["Routine", "Urgent"])
+    );
 }

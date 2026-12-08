@@ -3174,7 +3174,7 @@ mod tests {
 
     #[test]
     fn in_use_judgment_connection_refuses_semantic_edits_and_keeps_active_provider_on_protocol_preference_edit()
-    {
+     {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.json");
         let mut save = router_save("Judge", None, Some("judge-key-1"));

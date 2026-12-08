@@ -3404,7 +3404,12 @@ fn a_provider_that_writes_its_own_probabilities_records_instead_of_acting() {
         }
         root
     };
-    for calibrated in [None, Some("system_one"), Some("gemini_decisions"), Some("openai_logprobs")] {
+    for calibrated in [
+        None,
+        Some("system_one"),
+        Some("gemini_decisions"),
+        Some("openai_logprobs"),
+    ] {
         let root = with(calibrated);
         assert!(calibrated_in(&root), "{calibrated:?}");
         assert_eq!(COMMAND_GUARD.mode_in(&root), JevMode::On, "{calibrated:?}");

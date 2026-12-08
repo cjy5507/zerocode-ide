@@ -103,7 +103,10 @@ fn translate_question(question: &Value) -> Result<Value, Refusal> {
                 .ok_or(Refusal::Request)?;
             let mut translated = Map::new();
             for (label, value) in criteria {
-                translated.insert(label.clone(), Value::String(flatten_choice_criterion(value)?));
+                translated.insert(
+                    label.clone(),
+                    Value::String(flatten_choice_criterion(value)?),
+                );
             }
             out.insert("criteria".to_string(), Value::Object(translated));
         }
@@ -264,7 +267,8 @@ pub(super) fn decode(model: &str, questions: &Value, bytes: &[u8]) -> Result<Val
                             .reduce(f64::max)
                     })
                     .ok_or(Refusal::Response)?;
-                let legend = if let Some(legend) = raw_answer.get("legend").and_then(Value::as_object)
+                let legend = if let Some(legend) =
+                    raw_answer.get("legend").and_then(Value::as_object)
                 {
                     Value::Object(legend.clone())
                 } else {
