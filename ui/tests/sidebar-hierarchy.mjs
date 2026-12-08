@@ -808,7 +808,7 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         await window.__SETTLE__();
       }, { away: AWAY, over, hook });
       // The checkout's branch line, as it is shown — its task id, its stage, what holds its work back, who works there —
-      // and whether the worker's row still stands under the coordinator.
+      // whether the worker's row still stands under the coordinator, and whether the checkout's card draws a row itself.
       const line = () => page.evaluate(({ away }) => {
         const row = document.querySelector('.wt-row[data-worktree-path="/r/idle"]');
         const shown = (name) => {
@@ -821,6 +821,8 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         return {
           id: shown(".wt-task-id"), stage: shown(".wt-stage"), blocker: shown(".wt-blocker"), worker: shown(".wt-worker"),
           under: under !== null && under.getClientRects().length > 0,
+          own: [...document.querySelectorAll('.wt-agents[data-worktree-path="/r/idle"] .wt-agent')]
+            .some((node) => node.getClientRects().length > 0),
         };
       }, { away: AWAY });
       const seated = await line();
@@ -840,10 +842,11 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         progress: { stage: "merged" }, review: { verified: true, merged: true, deployed: false, written: true, author: null },
       });
       const landed = await line();
+      // Landed, its row folds into the coordinator's 「완료 N개」: the checkout's card still draws no row of its own.
       ok(
         "⑩ it hands in and its work lands: its checkout's line says 「넘김 끝 · 검토 대기」, no longer names it at work, and then says 「착지됨」",
         handed.under && handed.stage === "넘김 끝 · 검토 대기" && handed.worker === "" && handed.id === `t-${AWAY}`
-          && landed.under && landed.stage === "착지됨",
+          && !landed.own && landed.stage === "착지됨",
         JSON.stringify({ handed, landed }),
       );
     } finally {

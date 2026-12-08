@@ -766,7 +766,7 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
         // ㉠ its work waits on the coordinator, its pane held open by words in its line.
         await window.__SAYS__(worker, { progress: { stage: "report_only" }, release_held: reason,
           review: { verified: false, merged: false, deployed: false, written: false, author: null } });
-        const waiting = window.__STANDS__(worker, "/r/w-a");
+        const waiting = { ...window.__STANDS__(worker, "/r/w-a"), folded: agentFolded.has(lead) };
         await window.__SAYS__(worker, { release_held: "" });
         const waitingGone = window.__STANDS__(worker, "/r/w-a");
         // ㉡ its work landed, so its pane is counted in the 「완료 N개」 line — and held open again.
@@ -787,11 +787,11 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
             .filter((node) => !node.classList.contains("is-history") && node.getClientRects().length > 0)
             .map((node) => node.querySelector(":scope > .wt-agent-state")?.textContent ?? ""),
         };
-        return { stillFolded: agentFolded.has(lead), waiting, waitingGone, line, row, lineGone, opened };
+        return { waiting, waitingGone, line, row, lineGone, opened };
       }, { lead: LEAD, worker: WORKER, reason: HELD_REASON });
       ok(
         "⑪㉠ with the coordinator's row folded, a worker whose work waits on it and whose pane the window cannot close still stands under it, 「회수 보류」 in the caution's ink with the reason — and folds away once nothing holds the pane (「회수 중」 folds, the window ends it by itself)",
-        folded.stillFolded && folded.waiting.shown && folded.waiting.status === words.held && folded.waiting.statusInk === words.inks.wait
+        folded.waiting.folded && folded.waiting.shown && folded.waiting.status === words.held && folded.waiting.statusInk === words.inks.wait
           && folded.waiting.tip.includes(HELD_REASON) && !folded.waiting.classes.includes("is-ancestry")
           && !folded.waitingGone.shown,
         JSON.stringify({ waiting: folded.waiting, waitingGone: folded.waitingGone }),
