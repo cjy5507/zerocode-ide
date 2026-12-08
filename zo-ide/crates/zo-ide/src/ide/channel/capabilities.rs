@@ -227,6 +227,12 @@ impl Snapshot {
                 .map(runtime::subagent_panes::ResolvedHarness::digest),
         });
         self.mode = mode;
+        // A row of the run list opens from a click in the window where a TUI
+        // draws the list (t-167212); a plain run draws none.
+        if self.mode.frontend == Some("tui") {
+            self.support[zerocode_core::run_link::SUPPORT_KEY] =
+                json!({"supported": true, "method": zerocode_core::run_link::OPEN_METHOD});
+        }
     }
 
     pub fn refresh(&mut self, status: &StatusSnapshot, mode: Mode) {
@@ -385,6 +391,12 @@ mod tests {
         assert_eq!(root.support["steer"]["scope"], STEER_SCOPE_ROOT);
         let notice = json!({"supported": true, "method": "session.steer", "kind": "notice", "scope": "idle-next-turn"});
         assert_eq!(root.support["notice"], notice, "a root says it takes the window's notice");
+        let open_run = json!({"supported": true, "method": "session.open_run"});
+        assert_eq!(root.support["open_run"], open_run, "a TUI says a click on its run list opens the row");
+        let mut plain = Snapshot::pending("plain-endpoint");
+        let plain_mode = Mode::observe(ModeChoice::Auto, &TeamEvidence::default(), PaneBackend::HERE, false, true);
+        plain.install(&Requested::default(), &status, ("launch", "default"), plain_mode, None, None);
+        assert!(plain.support["open_run"].is_null(), "a plain run draws no run list to click");
 
         let harness = ResolvedHarness {
             system_prompt: vec!["You review.".to_string()],

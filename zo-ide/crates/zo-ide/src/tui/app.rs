@@ -1437,6 +1437,20 @@ fn still_running((shells, agents): (usize, usize)) -> Option<String> {
     (!said.is_empty()).then(|| format!("{} {}", said.join(", "), super::strings::STILL_RUNNING))
 }
 
+/// Whether the run list's rows carry their links (t-167212): only where a
+/// click on one can open it — in the ZeroCode window, while a window reads
+/// this zo's channel. Another terminal would hand the address to the system,
+/// which has nothing to open it with. A worker's pane has none either: the
+/// ledger types its mail there, and an open page would take those keys.
+fn run_links_drawn() -> bool {
+    static WORKER_PANE: OnceLock<bool> = OnceLock::new();
+    super::palette::in_window()
+        && crate::ide::events::channel().is_some_and(crate::ide::events::EventsChannel::has_subscribers)
+        && !*WORKER_PANE.get_or_init(|| {
+            std::env::var(crate::line_cli::WORKER_VAR).is_ok_and(|worker| !worker.trim().is_empty())
+        })
+}
+
 /// `HH:MM` at `unix_secs`, `utc_offset` seconds ahead of UTC; with no offset
 /// known, the UTC clock and `UTC` after it.
 fn clock_at(unix_secs: u64, utc_offset: Option<i64>) -> String {
@@ -2836,6 +2850,11 @@ impl Ui {
                 .zip(agent.tool_call_id.as_deref())
                 .is_some_and(|(cell, id)| cell.contains_call(id) && !cell.has_result(id))
         };
+        // A row links to itself by its helper's or shell's id where a click
+        // on it can open it: the window asks this zo over its channel
+        // (t-167212, [`run_links_drawn`]).
+        let links = run_links_drawn();
+        let link = |id: &str| if links { super::ansi::Hyperlink::run_row(id) } else { None };
         let mut tasks: Vec<view::LiveTaskRow> = self
             .subagent_progress
             .iter()
@@ -2847,6 +2866,7 @@ impl Ui {
                 elapsed: agent.elapsed,
                 tool_calls: Some(agent.tool_calls),
                 quiet: agent.may_be_stuck(),
+                link: link(&agent.agent_id),
             })
             .collect();
         if shell_count > 0 {
@@ -2857,6 +2877,7 @@ impl Ui {
                 tasks.push(view::LiveTaskRow {
                     kind: view::LiveTaskKind::Shell,
                     label: "shell".to_string(),
+                    link: link(&shell.task_id),
                     detail: shell.label,
                     elapsed: Duration::from_secs(now_unix.saturating_sub(shell.started_epoch)),
                     tool_calls: None,
@@ -4020,6 +4041,20 @@ impl Ui {
             std::sync::Arc::clone(&self.registry),
             shells,
         ))));
+    }
+
+    /// Alt+A's list opened straight on row `id`'s page, as Enter opens it
+    /// (t-167212: the window's click on that row of the run list). Nothing
+    /// moves when a box or another page is in front, or when the list no
+    /// longer holds `id` — a row that ended, or one another session drew.
+    fn open_run(&mut self, progress: Vec<SubagentProgress>, id: &str) {
+        if self.parked.is_some() || self.overlay.is_some() {
+            return;
+        }
+        self.open_agents(progress);
+        if !self.agents_mut().is_some_and(|overview| overview.open(id)) {
+            self.overlay = None;
+        }
     }
 
     fn agents_key(&mut self, key: KeyEvent) -> KeyOutcome {
@@ -7014,12 +7049,21 @@ impl App {
     /// paint or frame ticks, and the filesystem work stays off the async core
     /// that drives terminal input.
     fn open_agents(&mut self) {
+        let progress = self.scanned_agents();
+        self.ui.open_agents(progress);
+    }
+
+    /// The window's click on a run list row while idle (t-167212), read
+    /// against the same on-demand scan as Alt+A.
+    fn open_run(&mut self, id: &str) {
+        let progress = self.scanned_agents();
+        self.ui.open_run(progress, id);
+    }
+
+    fn scanned_agents(&self) -> Vec<SubagentProgress> {
         let session_id = self.ui.session_id.clone();
         let registry = std::sync::Arc::clone(&self.ui.registry);
-        let progress = tokio::task::block_in_place(|| {
-            crate::session::subagent_progress::snapshot_for_session(&registry, &session_id)
-        });
-        self.ui.open_agents(progress);
+        tokio::task::block_in_place(|| crate::session::subagent_progress::snapshot_for_session(&registry, &session_id))
     }
 
     async fn run_initial_prompt(&mut self, events: &mut TerminalEvents) {
@@ -7175,6 +7219,10 @@ impl App {
                         };
                         Box::pin(self.run_turn_chain(Work::Turn(prompt), &mut events, None)).await;
                         self.drive_autonomy(&mut events).await;
+                        self.ui.draw();
+                    }
+                    Command::OpenRun { id } => {
+                        self.open_run(&id);
                         self.ui.draw();
                     }
                     _ => {}
@@ -7440,6 +7488,10 @@ impl App {
                     }
                     // Nothing is running; a Stop that arrives now is late.
                     Command::CancelTurn { .. } => {}
+                    Command::OpenRun { id } => {
+                        self.open_run(&id);
+                        self.ui.draw();
+                    }
                     Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
                     Command::AccountSwitch { label } => {
                         self.ui.note(
@@ -8838,6 +8890,13 @@ impl App {
                     Command::Notice { text } => {
                         turn_scaffold.steer_notice(text);
                     }
+                    // The turn runs on; its own list opens over it (t-167212).
+                    Command::OpenRun { id } => {
+                        let progress = ui.subagent_progress.clone();
+                        ui.open_run(progress, &id);
+                        ui.draw_with_queue(|| block_rx.len());
+                        last_draw = Instant::now();
+                    }
                     Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
                     Command::AccountSwitch { label } => {
                         ui.note(
@@ -9204,6 +9263,12 @@ impl App {
                         last_draw = Instant::now();
                     }
                     Command::Notice { text } => scaffold.hold_notice(text),
+                    Command::OpenRun { id } => {
+                        let progress = ui.subagent_progress.clone();
+                        ui.open_run(progress, &id);
+                        ui.draw_with_queue(|| block_rx.len());
+                        last_draw = Instant::now();
+                    }
                     Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
                     Command::AccountSwitch { label } => {
                         ui.note(

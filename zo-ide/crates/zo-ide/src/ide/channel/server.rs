@@ -259,6 +259,7 @@ fn dispatch(
         method::STEER => steer(state, params, id),
         zerocode_core::conversation_control::REQUEST_METHOD => conversation_action(state, params, id),
         zerocode_core::conversation_control::RESULT_METHOD => conversation_result(state, params, id),
+        zerocode_core::run_link::OPEN_METHOD => open_run(state, params, id),
         // 세션과 무관한 하나 — 자격은 프로세스의 것이지 이 세션의 것이 아니라
         // `session_matches` 를 거치지 않는다.
         method::AUTH_RELOAD => auth_reload(state, params, id),
@@ -297,6 +298,28 @@ fn conversation_action(state: &ChannelState, params: &Value, id: u64) -> RpcResp
         Ok(ticket) => RpcResponse::ok(id, json!({"ticket":ticket})),
         Err(error) => RpcResponse::err(id, CODE_INVALID_PARAMS, error),
     }
+}
+
+/// A click on a run list row in the window (t-167212). The session must be
+/// named and be this channel's: a click is on a row one session drew. The
+/// row is only queued; the frontend that owns the screen opens it if its
+/// list still holds the id, and leaves everything as it was otherwise.
+fn open_run(state: &ChannelState, params: &Value, id: u64) -> RpcResponse {
+    if params.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
+        return RpcResponse::err(id, CODE_INVALID_PARAMS, "session.open_run needs the session id");
+    }
+    if let Err(response) = session_matches(state, params, id) {
+        return response;
+    }
+    let Some(run) = params
+        .get("run")
+        .and_then(Value::as_str)
+        .filter(|run| zerocode_core::run_link::is_run_id(run))
+    else {
+        return RpcResponse::err(id, CODE_INVALID_PARAMS, "session.open_run needs a helper's or a shell's id");
+    };
+    state.push_command(Command::OpenRun { id: run.to_string() });
+    RpcResponse::ok(id, json!({ "queued": true }))
 }
 
 fn conversation_result(state: &ChannelState, params: &Value, id: u64) -> RpcResponse {

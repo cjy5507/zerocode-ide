@@ -521,7 +521,8 @@ const HYPERLINK_START: &str = "\u{1b}]8;;";
 const HYPERLINK_END: &str = "\u{1b}\\";
 
 /// 검사를 마친 링크 주소. 터미널로 나가는 이스케이프 안에 그대로 들어가므로
-/// [`Hyperlink::checked`] 말고는 만들 길이 없다.
+/// [`Hyperlink::checked`] 와 정해진 주소만 만드는 [`Hyperlink::run_row`] 말고는
+/// 만들 길이 없다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hyperlink(Arc<str>);
 
@@ -545,6 +546,17 @@ impl Hyperlink {
             }
         }
         Some(Self(Arc::from(address)))
+    }
+
+    /// The link a row of the run list under the prompt carries, `id` the
+    /// row's helper or shell (t-167212). The window answers a click on it by
+    /// asking this zo, over its channel, to open that row, and types nothing
+    /// into the pane (`zerocode_core::run_link`). An id of any other shape
+    /// has none, and [`Self::checked`] never makes one.
+    #[must_use]
+    pub fn run_row(id: &str) -> Option<Self> {
+        zerocode_core::run_link::is_run_id(id)
+            .then(|| Self(Arc::from(format!("{}{id}", zerocode_core::run_link::SCHEME))))
     }
 
     #[must_use]

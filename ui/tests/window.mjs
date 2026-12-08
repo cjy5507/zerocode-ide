@@ -34,6 +34,7 @@ import { testArtifactBand, testArtifactBeside, testArtifactFollowed, testArtifac
 import { testLedgerPoll } from "./ledger-poll.mjs";
 import { testUsageGoogleLogin, testUsageRefresh, testUsageWords } from "./usage-refresh.mjs";
 import { testTerminalDoor } from "./terminal-door.mjs";
+import { testTerminalRunLinks } from "./terminal-run-links.mjs";
 import { testInbox } from "./inbox.mjs";
 import { testPaletteRecent } from "./palette-recent.mjs";
 import { testPaletteFolder } from "./palette-folder.mjs";
@@ -60379,6 +60380,8 @@ suite("term-withheld", async ({ browser, origin, ok }) => {
     await page.close();
   }
 });
+
+suite("term-run-links", ({ browser, origin, ok }) => testTerminalRunLinks(browser, origin, ok));
 
 /* OSC 8 링크 — 프로그램은 주소를 이름표 뒤에 숨겨 쓴다(zo 의 `[!489](…)`,
  * `ls --hyperlink`, cargo, gh). 격자는 그 주소를 읽어 번호→주소 표로 프레임에 실어

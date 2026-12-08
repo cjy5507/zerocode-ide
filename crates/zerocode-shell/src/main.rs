@@ -3081,6 +3081,7 @@ fn main() -> ExitCode {
             pane_log,
             cmd::terminal::pane_rewind,
             cmd::session::pane_conversation_action,
+            cmd::session::pane_open_run,
             cmd::terminal::pane_steer,
             cmd::terminal::pane_interrupt,
             cmd::terminal::pane_send_now,

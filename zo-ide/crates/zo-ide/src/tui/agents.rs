@@ -467,6 +467,18 @@ impl Overview {
         }
     }
 
+    /// Row `id` opened as Enter opens it — a helper's detail, a shell's page
+    /// (t-167212: the window's click on that row of the run list). `false`,
+    /// and the list as it was, when the list does not hold `id`.
+    pub(crate) fn open(&mut self, id: &str) -> bool {
+        let Some(at) = self.index_of(id) else {
+            return false;
+        };
+        self.view.selected = at;
+        self.enter();
+        true
+    }
+
     fn enter(&mut self) -> Action {
         match self.stage.clone() {
             Stage::List => {

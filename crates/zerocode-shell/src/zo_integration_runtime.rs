@@ -307,6 +307,7 @@ fn parse_receipt(value: Value) -> Result<Receipt, Reason> {
         "subagent_resume",
         "exact_launch",
         "providers_reload",
+        zerocode_core::run_link::SUPPORT_KEY,
     ] {
         support[field] = public_object(
             &value["support"][field],
@@ -731,6 +732,30 @@ pub(crate) fn current_channel_session(state: &AppState, term: TermId) -> Option<
         .and_then(|record| record.session.clone())
 }
 
+/// The session a click on `term`'s run list may name (t-167212): that of the
+/// pane's zo channel, verified and current, whose receipt says it takes
+/// [`zerocode_core::run_link::OPEN_METHOD`]. `None` for any other pane.
+pub(crate) fn open_run_session(state: &AppState, term: TermId) -> Option<String> {
+    records(state)
+        .records
+        .get(&owner_key(ZoChannelOwner::Term(term)))
+        .filter(|record| {
+            record.reason == Reason::Verified
+                && !record.stale
+                && record
+                    .receipt
+                    .as_ref()
+                    .is_some_and(|receipt| open_run_supported(&receipt.support))
+        })
+        .and_then(|record| record.session.clone())
+}
+
+/// Whether a receipt's support says a click on a run list row reaches zo.
+fn open_run_supported(support: &Value) -> bool {
+    let open_run = &support[zerocode_core::run_link::SUPPORT_KEY];
+    open_run["supported"] == true && open_run["method"] == zerocode_core::run_link::OPEN_METHOD
+}
+
 pub(crate) fn supports_notice(state: &AppState, owner: ZoChannelOwner, epoch: u64) -> bool {
     records(state)
         .records
@@ -929,6 +954,35 @@ mod tests {
         assert_eq!(record.reason, Reason::ProcessReplaced);
         assert_eq!(record.receipt, Some(first));
         assert!(record.stale);
+    }
+
+    /// A zo says a click on its run list reaches it (t-167212); the window
+    /// keeps that and nothing more, and asks no zo that does not say it.
+    #[test]
+    fn a_run_list_click_is_sent_only_to_a_zo_that_says_it_takes_one() {
+        let mut value = fixture();
+        assert!(
+            !open_run_supported(&parse_receipt(value.clone()).unwrap().support),
+            "an older zo says nothing"
+        );
+        value["support"]["open_run"] =
+            json!({"supported":true,"method":"session.open_run","private":"CANARY"});
+        let receipt = parse_receipt(value.clone()).unwrap();
+        assert_eq!(
+            receipt.support["open_run"],
+            json!({"supported":true,"method":"session.open_run"})
+        );
+        assert!(open_run_supported(&receipt.support));
+        value["support"]["open_run"] = json!({"supported":true,"method":"session.steer"});
+        assert!(
+            !open_run_supported(&parse_receipt(value.clone()).unwrap().support),
+            "another method"
+        );
+        value["support"]["open_run"] = json!({"supported":false,"method":"session.open_run"});
+        assert!(
+            !open_run_supported(&parse_receipt(value).unwrap().support),
+            "said unsupported"
+        );
     }
 
     #[test]
