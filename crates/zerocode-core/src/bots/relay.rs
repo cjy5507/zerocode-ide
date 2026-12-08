@@ -59,6 +59,11 @@ pub struct RelayGuardState {
     pub replies_used: u8,
     pub deadline_ms: Option<i64>,
     pub last_speaker_bot_id: Option<String>,
+    /// The speaker whose slot [`Self::reserve_peer_reply_slot`] took before its
+    /// model was called, until [`Self::finish_reserved_peer_reply`] closes the
+    /// turn. A call in flight means nothing after a restart, so it is never saved.
+    #[serde(skip)]
+    pub reserved_speaker_bot_id: Option<String>,
 }
 
 impl RelayGuardState {
@@ -80,7 +85,21 @@ impl RelayGuardState {
         self.replies_used = 0;
         self.deadline_ms = Some(now_ms.saturating_add(chain_budget_ms.max(0)));
         self.last_speaker_bot_id = None;
+        self.reserved_speaker_bot_id = None;
         Ok(self.generation)
+    }
+
+    /// The decision that lets the next reply run: its index, whether it is the
+    /// last one, and the winding-down directive that goes with the last.
+    fn allow_next(&self, deadline_ms: i64) -> RelayDecision {
+        let next = self.replies_used.saturating_add(1);
+        let is_winding_down = next == MAX_PEER_REPLIES;
+        RelayDecision::Allow {
+            reply_index: next,
+            is_winding_down,
+            deadline_ms,
+            system_hint: is_winding_down.then_some(WINDING_DOWN_DIRECTIVE),
+        }
     }
 
     /// Evaluates whether `speaker_bot_id` may reply next without consuming relay budget.
@@ -114,16 +133,7 @@ impl RelayGuardState {
         if self.replies_used >= MAX_PEER_REPLIES {
             return RelayDecision::Deny(RelayDenyReason::BudgetExhausted);
         }
-
-        let next = self.replies_used.saturating_add(1);
-        let is_winding_down = next == MAX_PEER_REPLIES;
-
-        RelayDecision::Allow {
-            reply_index: next,
-            is_winding_down,
-            deadline_ms,
-            system_hint: is_winding_down.then_some(WINDING_DOWN_DIRECTIVE),
-        }
+        self.allow_next(deadline_ms)
     }
 
     /// Evaluates and records a bot peer-reply turn if all safety guards hold.
@@ -140,6 +150,56 @@ impl RelayGuardState {
             self.last_speaker_bot_id = Some(speaker_bot_id.to_string());
         }
         decision
+    }
+
+    /// Takes the next relay slot for a turn that is about to call a model, and
+    /// takes it **before** the call: a call that fails or runs out of time has
+    /// already used its slot, so what a chain can spend without a person is two
+    /// model calls, however each one ends.
+    ///
+    /// There is no reply text yet, so unlike [`Self::request_peer_reply`] this
+    /// does not measure it. The budget is checked before the deadline, so with
+    /// both turns spent the waiting peers stay for a person to continue however
+    /// late it is. [`Self::finish_reserved_peer_reply`] closes the turn without
+    /// taking a second slot.
+    pub fn reserve_peer_reply_slot(
+        &mut self,
+        speaker_bot_id: &str,
+        hand: TurnHand,
+        now_ms: i64,
+    ) -> RelayDecision {
+        if hand != TurnHand::Bot {
+            return RelayDecision::Deny(RelayDenyReason::NonBotSpeaker);
+        }
+        let Some(deadline_ms) = self.deadline_ms else {
+            return RelayDecision::Deny(RelayDenyReason::ChainNotStarted);
+        };
+        if self.last_speaker_bot_id.as_deref() == Some(speaker_bot_id) {
+            return RelayDecision::Deny(RelayDenyReason::SelfReply);
+        }
+        if self.replies_used >= MAX_PEER_REPLIES {
+            return RelayDecision::Deny(RelayDenyReason::BudgetExhausted);
+        }
+        if now_ms >= deadline_ms {
+            return RelayDecision::Deny(RelayDenyReason::DeadlineExpired);
+        }
+        let decision = self.allow_next(deadline_ms);
+        self.replies_used = self.replies_used.saturating_add(1);
+        self.last_speaker_bot_id = Some(speaker_bot_id.to_string());
+        self.reserved_speaker_bot_id = Some(speaker_bot_id.to_string());
+        decision
+    }
+
+    /// Closes the turn of a speaker that reserved its slot, whatever became of
+    /// its call. The slot stays spent — an answer, a failure and a timeout cost
+    /// the same one — and nothing here takes another, so one turn can never cost
+    /// two. Returns whether `speaker_bot_id` had a reservation open.
+    pub fn finish_reserved_peer_reply(&mut self, speaker_bot_id: &str) -> bool {
+        let open = self.reserved_speaker_bot_id.as_deref() == Some(speaker_bot_id);
+        if open {
+            self.reserved_speaker_bot_id = None;
+        }
+        open
     }
 }
 
@@ -399,6 +459,226 @@ mod tests {
             guard.request_peer_reply("bot-a", TurnHand::Bot, "Late reply", 15_000),
             RelayDecision::Deny(RelayDenyReason::DeadlineExpired)
         );
+    }
+
+    fn started_chain() -> RelayGuardState {
+        let mut guard = RelayGuardState::default();
+        guard
+            .renew_by_person(TurnHand::Person, 0, 120_000)
+            .expect("a person starts the chain");
+        guard
+    }
+
+    #[test]
+    fn a_reserved_slot_is_taken_before_the_model_runs_and_denied_in_a_fixed_order() {
+        let mut guard = RelayGuardState::default();
+        assert_eq!(
+            guard.reserve_peer_reply_slot("bot-a", TurnHand::Bot, 1_000),
+            RelayDecision::Deny(RelayDenyReason::ChainNotStarted),
+            "nothing runs unless a person started the chain"
+        );
+        let mut guard = started_chain();
+        for hand in [TurnHand::Person, TurnHand::Routine] {
+            assert_eq!(
+                guard.reserve_peer_reply_slot("bot-a", hand, 1_000),
+                RelayDecision::Deny(RelayDenyReason::NonBotSpeaker)
+            );
+        }
+        assert_eq!(guard.replies_used, 0, "a refusal takes no slot");
+
+        // The slot is gone the moment it is reserved: no reply exists yet.
+        assert_eq!(
+            guard.reserve_peer_reply_slot("bot-a", TurnHand::Bot, 2_000),
+            RelayDecision::Allow {
+                reply_index: 1,
+                is_winding_down: false,
+                deadline_ms: 120_000,
+                system_hint: None,
+            }
+        );
+        assert_eq!(guard.replies_used, 1);
+        assert_eq!(guard.last_speaker_bot_id.as_deref(), Some("bot-a"));
+        assert_eq!(guard.reserved_speaker_bot_id.as_deref(), Some("bot-a"));
+
+        assert_eq!(
+            guard.reserve_peer_reply_slot("bot-a", TurnHand::Bot, 2_500),
+            RelayDecision::Deny(RelayDenyReason::SelfReply)
+        );
+        assert_eq!(guard.replies_used, 1);
+
+        assert_eq!(
+            guard.reserve_peer_reply_slot("bot-b", TurnHand::Bot, 3_000),
+            RelayDecision::Allow {
+                reply_index: 2,
+                is_winding_down: true,
+                deadline_ms: 120_000,
+                system_hint: Some(WINDING_DOWN_DIRECTIVE),
+            }
+        );
+        assert_eq!(
+            guard.reserve_peer_reply_slot("bot-a", TurnHand::Bot, 4_000),
+            RelayDecision::Deny(RelayDenyReason::BudgetExhausted)
+        );
+        // Both turns spent and the 120 s gone: still the budget that answers, so
+        // the waiting peers stay for a person to continue.
+        assert_eq!(
+            guard.reserve_peer_reply_slot("bot-a", TurnHand::Bot, 500_000),
+            RelayDecision::Deny(RelayDenyReason::BudgetExhausted)
+        );
+
+        // With a slot left, the deadline is what refuses.
+        guard
+            .renew_by_person(TurnHand::Person, 10_000, 5_000)
+            .expect("renew");
+        assert_eq!(
+            guard.reserve_peer_reply_slot("bot-a", TurnHand::Bot, 15_000),
+            RelayDecision::Deny(RelayDenyReason::DeadlineExpired)
+        );
+        assert_eq!(guard.replies_used, 0);
+    }
+
+    #[test]
+    fn finishing_a_reserved_turn_never_takes_a_second_slot() {
+        let mut guard = started_chain();
+        guard.reserve_peer_reply_slot("bot-a", TurnHand::Bot, 2_000);
+        assert_eq!(guard.replies_used, 1);
+
+        // Answer, failure or timeout: the turn closes and the count stays put.
+        assert!(guard.finish_reserved_peer_reply("bot-a"));
+        assert_eq!(guard.replies_used, 1, "the reply was counted when it began");
+        assert_eq!(guard.reserved_speaker_bot_id, None);
+
+        // Nothing is open any more, and a bot that reserved nothing is not closed.
+        assert!(!guard.finish_reserved_peer_reply("bot-a"));
+        assert!(!guard.finish_reserved_peer_reply("bot-b"));
+        assert_eq!(guard.replies_used, 1);
+
+        // The same bot cannot reserve right behind itself; the other one can.
+        assert_eq!(
+            guard.reserve_peer_reply_slot("bot-a", TurnHand::Bot, 3_500),
+            RelayDecision::Deny(RelayDenyReason::SelfReply)
+        );
+        assert!(matches!(
+            guard.reserve_peer_reply_slot("bot-b", TurnHand::Bot, 4_000),
+            RelayDecision::Allow {
+                reply_index: 2,
+                is_winding_down: true,
+                ..
+            }
+        ));
+        assert!(
+            !guard.finish_reserved_peer_reply("bot-a"),
+            "only bot-b is open"
+        );
+        assert!(guard.finish_reserved_peer_reply("bot-b"));
+        assert_eq!(guard.replies_used, 2);
+
+        // A reservation left open does not survive a person's renewal.
+        let mut renewed = started_chain();
+        renewed.reserve_peer_reply_slot("bot-a", TurnHand::Bot, 1_000);
+        renewed
+            .renew_by_person(TurnHand::Person, 5_000, 120_000)
+            .expect("renew");
+        assert_eq!(renewed.reserved_speaker_bot_id, None);
+        assert_eq!(renewed.replies_used, 0);
+    }
+
+    #[test]
+    fn a_call_in_flight_is_not_saved_with_the_guard() {
+        let old =
+            r#"{"generation":3,"replies_used":1,"deadline_ms":9,"last_speaker_bot_id":"bot-a"}"#;
+        let guard: RelayGuardState = serde_json::from_str(old).expect("an older guard reads");
+        assert_eq!(guard.reserved_speaker_bot_id, None);
+
+        let mut open = started_chain();
+        open.reserve_peer_reply_slot("bot-a", TurnHand::Bot, 1_000);
+        let written = serde_json::to_value(&open).expect("serialize");
+        assert!(written.get("reserved_speaker_bot_id").is_none());
+        assert_eq!(written["replies_used"], 1, "the spent slot is saved");
+        let back: RelayGuardState = serde_json::from_value(written).expect("deserialize");
+        assert_eq!(back.reserved_speaker_bot_id, None);
+        assert_eq!(back.replies_used, 1);
+    }
+
+    /// How a model call that the chain started ended.
+    #[derive(Clone, Copy)]
+    enum CallEnd {
+        Answered,
+        Failed,
+        TimedOut,
+    }
+
+    /// Two endpoint bots that ask each other again the moment the guard lets
+    /// them, whatever became of the last call. Returns the model calls made,
+    /// the slots used and why the chain stopped. The model is called only after
+    /// its slot is taken, as a turn does; `close_turn` is whether anything
+    /// closes the turn afterwards.
+    fn two_endpoint_bots_call_each_other(
+        end: CallEnd,
+        close_turn: bool,
+    ) -> (u32, u8, RelayDenyReason) {
+        let mut guard = started_chain();
+        let (mut now_ms, mut calls, mut speaker) = (0_i64, 0_u32, "bot-a");
+        loop {
+            match guard.reserve_peer_reply_slot(speaker, TurnHand::Bot, now_ms) {
+                RelayDecision::Deny(reason) => return (calls, guard.replies_used, reason),
+                RelayDecision::Allow { .. } => {
+                    calls += 1;
+                    now_ms += match end {
+                        CallEnd::Answered => 4_000,
+                        CallEnd::Failed => 100,
+                        // Shorter than the chain's 120 s, as a turn's own limit is.
+                        CallEnd::TimedOut => 45_000,
+                    };
+                    if close_turn {
+                        assert!(guard.finish_reserved_peer_reply(speaker));
+                    }
+                    speaker = if speaker == "bot-a" { "bot-b" } else { "bot-a" };
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_endpoint_bots_calling_each_other_make_exactly_two_model_calls_however_each_ends() {
+        for end in [CallEnd::Answered, CallEnd::Failed, CallEnd::TimedOut] {
+            for close_turn in [true, false] {
+                let (calls, slots, stopped_by) = two_endpoint_bots_call_each_other(end, close_turn);
+                // Not one (a turn that counted twice) and not three (a call
+                // that failed or timed out and so cost nothing).
+                assert_eq!(calls, 2, "model calls (closed turn: {close_turn})");
+                assert_eq!(slots, u8::try_from(calls).expect("two"));
+                assert_eq!(stopped_by, RelayDenyReason::BudgetExhausted);
+            }
+        }
+    }
+
+    #[test]
+    fn an_account_bot_and_an_endpoint_bot_in_one_chain_make_exactly_two_model_calls() {
+        for endpoint_first in [false, true] {
+            let mut guard = started_chain();
+            let mut calls = 0;
+            // Four attempts, alternating, each at a later time than the last.
+            for attempt in 0..4_i64 {
+                let endpoint_turn = (attempt % 2 == 0) == endpoint_first;
+                let now_ms = attempt * 5_000;
+                // An account bot takes its slot as its hop is admitted; an
+                // endpoint bot reserves its slot ahead of the call.
+                let decision = if endpoint_turn {
+                    guard.reserve_peer_reply_slot("bot-endpoint", TurnHand::Bot, now_ms)
+                } else {
+                    guard.request_peer_reply("bot-account", TurnHand::Bot, "hop", now_ms)
+                };
+                if matches!(decision, RelayDecision::Allow { .. }) {
+                    calls += 1;
+                    if endpoint_turn {
+                        assert!(guard.finish_reserved_peer_reply("bot-endpoint"));
+                    }
+                }
+            }
+            assert_eq!(calls, 2, "endpoint first: {endpoint_first}");
+            assert_eq!(guard.replies_used, 2);
+        }
     }
 
     #[test]

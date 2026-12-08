@@ -1298,6 +1298,7 @@ mod tests {
                 effort: Some("high".to_string()),
             },
             workspace_path: Some("/Users/dev/acme".to_string()),
+            custom_endpoint: None,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         }

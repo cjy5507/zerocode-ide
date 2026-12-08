@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::{BotsError, SCHEMA_VERSION};
+use super::{BotsError, SCHEMA_VERSION, zo_isolation};
 
 /// Maximum bots permitted in a single workspace/user `BotRegistry`.
 pub const MAX_BOTS: usize = 64;
@@ -15,6 +15,14 @@ pub const MAX_BOT_ID_LEN: usize = 48;
 pub const MAX_BOT_NAME_LEN: usize = 64;
 /// Maximum pending human messages retained for one bot, including paused messages.
 pub const MAX_QUEUED_HUMAN_MESSAGES_PER_BOT: usize = 5;
+/// How long one endpoint bot turn may run before its process group is stopped
+/// (5 minutes). A fixed bound, not a setting; a relay hop is held to what is
+/// left of the chain's own deadline.
+pub const ZO_BOT_TURN_TIMEOUT_SECS: u64 = 300;
+/// Longest endpoint base URL a bot may keep.
+pub const MAX_ENDPOINT_URL_LEN: usize = 512;
+/// Longest endpoint model name a bot may keep.
+pub const MAX_ENDPOINT_MODEL_ID_LEN: usize = 128;
 
 /// Backing agent provider bound to a Bot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +32,10 @@ pub enum BotProvider {
     Codex,
     Antigravity,
     Acp,
+    /// One OpenAI-compatible endpoint the person names, reached by an isolated
+    /// `zo` with no account login ([`BotSpec::custom_endpoint`]).
+    #[serde(rename = "zo_endpoint")]
+    ZoEndpoint,
 }
 
 /// Wire transport protocol selected for a provider.
@@ -34,6 +46,7 @@ pub enum BotWireKind {
     AppServer,
     Acp,
     Pending,
+    ZoEndpoint,
 }
 
 impl BotProvider {
@@ -45,7 +58,14 @@ impl BotProvider {
             Self::Codex => BotWireKind::AppServer,
             Self::Acp => BotWireKind::Acp,
             Self::Antigravity => BotWireKind::Pending,
+            Self::ZoEndpoint => BotWireKind::ZoEndpoint,
         }
+    }
+
+    /// Whether the bot names its own endpoint instead of using a signed-in account.
+    #[must_use]
+    pub const fn uses_custom_endpoint(self) -> bool {
+        matches!(self, Self::ZoEndpoint)
     }
 
     /// Whether multiple bot conversations share one OS child process on this provider.
@@ -100,6 +120,32 @@ pub struct BotRuntimeBinding {
     pub effort: Option<String>,
 }
 
+/// The one endpoint a [`BotProvider::ZoEndpoint`] bot talks to. It holds no API
+/// key: a key lives only in the keychain item the window keeps for the bot, so
+/// the registry file never carries one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotCustomEndpoint {
+    pub base_url: String,
+    pub model_id: String,
+}
+
+impl BotCustomEndpoint {
+    /// # Errors
+    /// Returns [`BotsError::InvalidCustomEndpoint`] for a URL or model name the
+    /// isolated launch would refuse, or one past its length bound.
+    pub fn validate(&self) -> Result<(), BotsError> {
+        let refused = |reason: &str| Err(BotsError::InvalidCustomEndpoint(reason.to_string()));
+        if self.base_url.len() > MAX_ENDPOINT_URL_LEN {
+            return refused("the endpoint address is too long");
+        }
+        if self.model_id.len() > MAX_ENDPOINT_MODEL_ID_LEN {
+            return refused("the endpoint model name is too long");
+        }
+        zo_isolation::validate_bot_endpoint(&self.base_url, &self.model_id)
+            .map_err(|error| BotsError::InvalidCustomEndpoint(error.to_string()))
+    }
+}
+
 /// Full persisted metadata for a single Bot (`< 4 KB` in RAM when idle).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotSpec {
@@ -110,6 +156,9 @@ pub struct BotSpec {
     pub binding: BotRuntimeBinding,
     #[serde(default)]
     pub workspace_path: Option<String>,
+    /// `Some` exactly when the provider is [`BotProvider::ZoEndpoint`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_endpoint: Option<BotCustomEndpoint>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -147,7 +196,36 @@ impl BotSpec {
         if self.binding.model.trim().is_empty() {
             return Err(BotsError::InvalidBindingModel(self.binding.model.clone()));
         }
-        Ok(())
+        self.validate_endpoint_binding()
+    }
+
+    /// An endpoint bot is exactly its endpoint: no account and no effort, and
+    /// the model shown is the model called. Any other bot has no endpoint.
+    fn validate_endpoint_binding(&self) -> Result<(), BotsError> {
+        let refused = |reason: &str| Err(BotsError::InvalidCustomEndpoint(reason.to_string()));
+        match (
+            self.binding.provider.uses_custom_endpoint(),
+            &self.custom_endpoint,
+        ) {
+            (false, None) => Ok(()),
+            (false, Some(_)) => refused("only an endpoint bot has an endpoint"),
+            (true, None) => refused("an endpoint bot needs an endpoint"),
+            (true, Some(endpoint)) => {
+                endpoint.validate()?;
+                if self.binding.model.trim() != endpoint.model_id.trim() {
+                    return Err(BotsError::InvalidBindingModel(self.binding.model.clone()));
+                }
+                let named = |value: &Option<String>| {
+                    value
+                        .as_deref()
+                        .is_some_and(|value| !value.trim().is_empty())
+                };
+                if named(&self.binding.account_id) || named(&self.binding.effort) {
+                    return refused("an endpoint bot has no account and no effort");
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -346,8 +424,25 @@ mod tests {
                 effort: Some("high".to_string()),
             },
             workspace_path: Some("/Users/dev/acme".to_string()),
+            custom_endpoint: None,
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    fn endpoint_bot(id: &str, base_url: &str, model_id: &str) -> BotSpec {
+        BotSpec {
+            binding: BotRuntimeBinding {
+                provider: BotProvider::ZoEndpoint,
+                account_id: None,
+                model: model_id.to_string(),
+                effort: None,
+            },
+            custom_endpoint: Some(BotCustomEndpoint {
+                base_url: base_url.to_string(),
+                model_id: model_id.to_string(),
+            }),
+            ..sample_bot(id)
         }
     }
 
@@ -440,6 +535,22 @@ mod tests {
 
         assert_eq!(BotProvider::Antigravity.wire_kind(), BotWireKind::Pending);
         assert!(BotProvider::Antigravity.requires_slot_serialization());
+
+        // An endpoint bot is one on-demand process: no multiplexing, no steering, no slot.
+        let endpoint = BotProvider::ZoEndpoint;
+        assert_eq!(endpoint.wire_kind(), BotWireKind::ZoEndpoint);
+        assert!(endpoint.uses_custom_endpoint());
+        assert!(!endpoint.supports_multiplexing());
+        assert!(!endpoint.supports_mid_turn_steer());
+        assert!(!endpoint.requires_slot_serialization());
+        for account_provider in [
+            BotProvider::Claude,
+            BotProvider::Codex,
+            BotProvider::Antigravity,
+            BotProvider::Acp,
+        ] {
+            assert!(!account_provider.uses_custom_endpoint());
+        }
     }
 
     #[test]
@@ -452,5 +563,147 @@ mod tests {
         assert!(json.contains("\"provider\":\"codex\""));
         let round_trip: BotSpec = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(round_trip, bot);
+    }
+
+    /// A registry written before endpoint bots existed has no `custom_endpoint`
+    /// and no `zo_endpoint` provider, and must read back unchanged; a bot that
+    /// has no endpoint writes none, so older files stay byte-compatible.
+    #[test]
+    fn a_registry_from_before_endpoint_bots_still_reads_and_writes_the_same() {
+        let old = r#"{"id":"bot-old","name":"Old","summary":"s",
+            "appearance":{"shape":"bloub","palette":"emerald"},
+            "binding":{"provider":"claude","model":"auto"},
+            "created_at_ms":1,"updated_at_ms":2}"#;
+        let spec: BotSpec = serde_json::from_str(old).expect("an older registry entry reads");
+        assert_eq!(spec.custom_endpoint, None);
+        assert_eq!(spec.binding.provider, BotProvider::Claude);
+        assert!(spec.validate().is_ok());
+        let written = serde_json::to_value(&spec).expect("serialize");
+        assert!(
+            written.get("custom_endpoint").is_none(),
+            "a bot without an endpoint writes no endpoint key"
+        );
+    }
+
+    #[test]
+    fn an_endpoint_bot_serializes_as_zo_endpoint_and_keeps_no_key() {
+        let bot = endpoint_bot(
+            "bot-local",
+            "http://127.0.0.1:11434/v1",
+            "qwen2.5-coder:14b",
+        );
+        let json = serde_json::to_value(&bot).expect("serialize");
+        assert_eq!(json["binding"]["provider"], "zo_endpoint");
+        assert_eq!(
+            json["custom_endpoint"],
+            serde_json::json!({
+                "base_url": "http://127.0.0.1:11434/v1",
+                "model_id": "qwen2.5-coder:14b",
+            }),
+            "the endpoint is its address and model name and nothing else: no key field exists"
+        );
+        let round_trip: BotSpec = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(round_trip, bot);
+        assert_eq!(
+            serde_json::to_string(&BotWireKind::ZoEndpoint).expect("serialize"),
+            "\"zo_endpoint\""
+        );
+    }
+
+    #[test]
+    fn an_endpoint_bot_needs_a_valid_endpoint_and_no_other_bot_has_one() {
+        let mut registry = BotRegistry::default();
+        registry
+            .add_bot(endpoint_bot(
+                "bot-local",
+                "http://127.0.0.1:11434/v1",
+                "qwen2.5-coder:14b",
+            ))
+            .expect("a local endpoint bot is valid");
+        // Plaintext to a public name is fine while no key rides on it.
+        registry
+            .add_bot(endpoint_bot(
+                "bot-public",
+                "http://models.example.com/v1",
+                "m",
+            ))
+            .expect("a keyless public endpoint is valid");
+
+        let mut missing = endpoint_bot("bot-missing", "http://127.0.0.1/v1", "m");
+        missing.custom_endpoint = None;
+        assert!(matches!(
+            missing.validate(),
+            Err(BotsError::InvalidCustomEndpoint(_))
+        ));
+
+        let mut stray = sample_bot("bot-stray");
+        stray.custom_endpoint = Some(BotCustomEndpoint {
+            base_url: "http://127.0.0.1/v1".to_string(),
+            model_id: "m".to_string(),
+        });
+        assert!(matches!(
+            stray.validate(),
+            Err(BotsError::InvalidCustomEndpoint(_))
+        ));
+
+        for bad_url in [
+            "",
+            "ftp://models.example.com/v1",
+            "http://user:secret@127.0.0.1/v1",
+            "http://127.0.0.1/v1?token=x",
+        ] {
+            assert!(
+                matches!(
+                    endpoint_bot("bot-bad", bad_url, "m").validate(),
+                    Err(BotsError::InvalidCustomEndpoint(_))
+                ),
+                "{bad_url:?}"
+            );
+        }
+        for bad_model in ["a b", "https://x/y"] {
+            assert!(
+                matches!(
+                    endpoint_bot("bot-bad", "http://127.0.0.1/v1", bad_model).validate(),
+                    Err(BotsError::InvalidCustomEndpoint(_))
+                ),
+                "{bad_model:?}"
+            );
+        }
+        let too_long_url = format!("http://127.0.0.1/{}", "a".repeat(MAX_ENDPOINT_URL_LEN));
+        assert!(
+            endpoint_bot("bot-long", &too_long_url, "m")
+                .validate()
+                .is_err()
+        );
+        let too_long_model = "m".repeat(MAX_ENDPOINT_MODEL_ID_LEN + 1);
+        assert!(
+            endpoint_bot("bot-long", "http://127.0.0.1/v1", &too_long_model)
+                .validate()
+                .is_err()
+        );
+
+        // What the form shows is what is called, and an endpoint bot has no account.
+        let mut shown_differs = endpoint_bot("bot-shown", "http://127.0.0.1/v1", "real-model");
+        shown_differs.binding.model = "other-model".to_string();
+        assert!(matches!(
+            shown_differs.validate(),
+            Err(BotsError::InvalidBindingModel(_))
+        ));
+        let mut with_account = endpoint_bot("bot-acct", "http://127.0.0.1/v1", "m");
+        with_account.binding.account_id = Some("profile-a1".to_string());
+        assert!(with_account.validate().is_err());
+        let mut with_effort = endpoint_bot("bot-eff", "http://127.0.0.1/v1", "m");
+        with_effort.binding.effort = Some("high".to_string());
+        assert!(with_effort.validate().is_err());
+        // An empty account or effort is the same as none.
+        let mut blank = endpoint_bot("bot-blank", "http://127.0.0.1/v1", "m");
+        blank.binding.account_id = Some("  ".to_string());
+        blank.binding.effort = Some(String::new());
+        assert!(blank.validate().is_ok());
+    }
+
+    #[test]
+    fn the_endpoint_turn_timeout_is_a_five_minute_constant() {
+        assert_eq!(ZO_BOT_TURN_TIMEOUT_SECS, 300);
     }
 }

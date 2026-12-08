@@ -119,6 +119,18 @@ impl RoutineScheduler {
     /// Evaluates due routines at `now_ms`, collapsing any missed sleep windows into a
     /// single fire and advancing `next_run_ms` strictly past `now_ms`.
     pub fn sweep(&mut self, now_ms: i64) -> Vec<RoutineTickAction> {
+        self.sweep_skipping(now_ms, |_| false)
+    }
+
+    /// [`Self::sweep`], except that a due routine whose bot `skip` names is moved
+    /// to its next window with no action and no `last_run_ms`: nothing ran. The
+    /// window uses it for its first look after a start, so a routine that came
+    /// due while it was closed is not run on the strength of that wait.
+    pub fn sweep_skipping(
+        &mut self,
+        now_ms: i64,
+        skip: impl Fn(&str) -> bool,
+    ) -> Vec<RoutineTickAction> {
         let mut actions = Vec::new();
         for record in &mut self.routines {
             if !record.spec.enabled
@@ -139,6 +151,10 @@ impl RoutineScheduler {
                 next_run_ms
             };
 
+            if skip(&record.spec.bot_id) {
+                record.next_run_ms = guaranteed_future;
+                continue;
+            }
             record.last_run_ms = Some(now_ms);
             record.next_run_ms = guaranteed_future;
             actions.push(RoutineTickAction {
@@ -285,6 +301,40 @@ mod tests {
         sched
             .register(sample_routine("r-disabled", false, MIN_INTERVAL_MS), 1_000)
             .expect("disabled routine permitted");
+    }
+
+    /// The first look after a start must not run a bot on the strength of a
+    /// window that came due while the app was closed: it moves on, unrun and
+    /// unstamped, and runs as any routine from its next window.
+    #[test]
+    fn a_skipped_bot_moves_to_its_next_window_without_running_or_stamping_a_run() {
+        let mut sched = RoutineScheduler::default();
+        for (id, bot_id) in [("r-endpoint", "bot-endpoint"), ("r-account", "bot-account")] {
+            let mut spec = sample_routine(id, true, MIN_INTERVAL_MS);
+            spec.bot_id = bot_id.to_string();
+            sched.register(spec, 0).expect("register ok");
+        }
+
+        // The window was closed for 3 hours and 5 minutes.
+        let wake_ms = (185 * 60) * 1_000;
+        let fired = sched.sweep_skipping(wake_ms, |bot_id| bot_id == "bot-endpoint");
+        let fired_ids: Vec<_> = fired.iter().map(|a| a.routine_id.as_str()).collect();
+        assert_eq!(fired_ids, ["r-account"]);
+
+        let skipped = sched
+            .list()
+            .iter()
+            .find(|record| record.spec.id == "r-endpoint")
+            .expect("the skipped routine stays registered");
+        assert_eq!(skipped.last_run_ms, None, "nothing ran");
+        assert!(skipped.next_run_ms > wake_ms, "it waits for a later window");
+        let next_window = skipped.next_run_ms;
+
+        // Still due only at its next window, and then it runs.
+        assert!(sched.sweep(wake_ms + 1_000).is_empty());
+        let fired = sched.sweep(next_window);
+        assert_eq!(fired.len(), 2);
+        assert!(fired.iter().any(|a| a.routine_id == "r-endpoint"));
     }
 
     #[test]

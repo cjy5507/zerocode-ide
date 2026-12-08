@@ -75,6 +75,31 @@ impl PreparedBotZo {
     }
 }
 
+/// Check a bot's endpoint exactly as [`prepare_isolated_bot_zo_env`] will, so a
+/// registry never keeps one the launch would refuse. A plaintext HTTP host is
+/// fine here: only an API key is held to HTTPS or a local host
+/// ([`validate_bot_endpoint_key`]).
+///
+/// # Errors
+///
+/// Returns an error for a model ID or base URL the isolated launch refuses.
+pub fn validate_bot_endpoint(base_url: &str, model_id: &str) -> io::Result<()> {
+    validate_model_id(model_id)?;
+    validate_base_url(base_url).map(|_| ())
+}
+
+/// Check that `api_key` may be sent to `base_url`: HTTPS, or HTTP to localhost
+/// or a local IP literal. The same rule [`prepare_isolated_bot_zo_env`]
+/// enforces at launch, asked before a key is stored.
+///
+/// # Errors
+///
+/// Returns an error for an unusable key or a base URL that must not carry one.
+pub fn validate_bot_endpoint_key(base_url: &str, api_key: &str) -> io::Result<()> {
+    let (url, authority) = validate_base_url(base_url)?;
+    validate_key_for_endpoint(Some(api_key.trim()), &url, authority)
+}
+
 /// Build a launch for an absolute path to a trusted Zo executable.
 /// The factory can set platform-specific launch flags. The builder clears
 /// inherited and factory-set variables, then installs only the prepared
@@ -128,27 +153,10 @@ pub fn prepare_isolated_bot_zo_env(
     {
         return Err(invalid("invalid bot provider name"));
     }
-    let model_id = endpoint.model_id.trim();
-    if model_id.is_empty()
-        || model_id.contains("://")
-        || model_id.chars().any(char::is_whitespace)
-        || model_id.chars().any(char::is_control)
-    {
-        return Err(invalid("invalid bot model ID"));
-    }
+    let model_id = validate_model_id(endpoint.model_id)?;
     let (base_url, authority) = validate_base_url(endpoint.base_url)?;
     let key = endpoint.api_key.map(str::trim);
-    if key.is_some_and(|key| key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic())) {
-        return Err(invalid("invalid bot endpoint API key"));
-    }
-    if key.is_some()
-        && base_url.scheme() == "http"
-        && !keyed_http_host_is_local(&base_url, authority)
-    {
-        return Err(invalid(
-            "bot endpoint API keys require HTTPS or HTTP with localhost or a local IP literal",
-        ));
-    }
+    validate_key_for_endpoint(key, &base_url, authority)?;
     let model = format!("{name}/{model_id}");
     let settings = json!({
         "providers": [{
@@ -260,6 +268,33 @@ pub fn build_replacement_env_for_platform(
     env
 }
 
+fn validate_model_id(model_id: &str) -> io::Result<&str> {
+    let model_id = model_id.trim();
+    if model_id.is_empty()
+        || model_id.contains("://")
+        || model_id.chars().any(char::is_whitespace)
+        || model_id.chars().any(char::is_control)
+    {
+        return Err(invalid("invalid bot model ID"));
+    }
+    Ok(model_id)
+}
+
+fn validate_key_for_endpoint(key: Option<&str>, base_url: &Url, authority: &str) -> io::Result<()> {
+    if key.is_some_and(|key| key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic())) {
+        return Err(invalid("invalid bot endpoint API key"));
+    }
+    if key.is_some()
+        && base_url.scheme() == "http"
+        && !keyed_http_host_is_local(base_url, authority)
+    {
+        return Err(invalid(
+            "bot endpoint API keys require HTTPS or HTTP with localhost or a local IP literal",
+        ));
+    }
+    Ok(())
+}
+
 fn keyed_http_host_is_local(url: &Url, authority: &str) -> bool {
     fn local_ipv4(ip: Ipv4Addr) -> bool {
         // This excludes shared carrier space (100.64.0.0/10).
@@ -341,4 +376,74 @@ fn write_private_json(path: &Path, value: &Value) -> io::Result<()> {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_endpoint_is_checked_the_way_the_launch_will_check_it() {
+        for ok in [
+            "http://127.0.0.1:11434/v1",
+            "https://models.example.com/v1",
+            // Plaintext to a public name is allowed while no key rides on it.
+            "http://models.example.com/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(
+                validate_bot_endpoint(ok, "qwen2.5-coder:14b").is_ok(),
+                "{ok}"
+            );
+        }
+        for bad in [
+            "",
+            "127.0.0.1:11434/v1",
+            "ftp://models.example.com/v1",
+            "http://user:secret@127.0.0.1/v1",
+            "http://127.0.0.1/v1?key=secret",
+            "http://127.0.0.1/v1#frag",
+            "http://127.0.0.1/v 1",
+            "http:///v1",
+        ] {
+            assert!(validate_bot_endpoint(bad, "qwen").is_err(), "{bad:?}");
+        }
+        for bad_model in ["", "  ", "a b", "a\tb", "https://x/y", "line\nbreak"] {
+            assert!(
+                validate_bot_endpoint("http://127.0.0.1/v1", bad_model).is_err(),
+                "{bad_model:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_goes_only_to_https_or_a_local_http_host() {
+        for ok in [
+            "https://models.example.com/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:11434/v1",
+            "http://10.1.2.3/v1",
+            "http://[::1]/v1",
+        ] {
+            assert!(validate_bot_endpoint_key(ok, "sk-fixture").is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://models.example.com/v1",
+            // Documentation space and shared carrier space are not local.
+            "http://192.0.2.7/v1",
+            "http://100.64.0.1/v1",
+            "http://localhost.example.com/v1",
+        ] {
+            assert!(
+                validate_bot_endpoint_key(bad, "sk-fixture").is_err(),
+                "{bad}"
+            );
+        }
+        for bad_key in ["", "   ", "two words", "tab\tkey", "kéy"] {
+            assert!(
+                validate_bot_endpoint_key("https://models.example.com/v1", bad_key).is_err(),
+                "{bad_key:?}"
+            );
+        }
+    }
 }

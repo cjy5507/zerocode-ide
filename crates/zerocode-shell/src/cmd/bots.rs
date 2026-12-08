@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::{
-    BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, ChannelMessage,
-    ChannelMessageKind, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN, MAX_MEMORY_BYTES, MAX_ROLE_BYTES,
-    MemoryDocument, QueuedHumanMessage, QueuedMessageStatus, RelayDecision, RoleDocument,
-    RoutineRecord, RoutineSpec, TurnFailure, TurnHand, compile_turn_context_for_session,
+    BotAppearance, BotCustomEndpoint, BotMood, BotProvider, BotRegistry, BotRuntimeBinding,
+    BotSpec, ChannelMessage, ChannelMessageKind, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN,
+    MAX_MEMORY_BYTES, MAX_ROLE_BYTES, MemoryDocument, QueuedHumanMessage, QueuedMessageStatus,
+    RelayDecision, RoleDocument, RoutineRecord, RoutineSpec, TurnFailure, TurnHand,
+    compile_turn_context_for_session,
 };
 use zerocode_core::capabilities::OneShotRoad;
 use zerocode_core::explain::{self, OneShotPrompt};
@@ -166,6 +167,8 @@ pub(crate) struct BotDraftInput {
     pub(crate) binding: BotRuntimeBinding,
     #[serde(default)]
     pub(crate) workspace_path: Option<String>,
+    #[serde(default)]
+    pub(crate) custom_endpoint: Option<BotCustomEndpoint>,
     #[serde(default)]
     pub(crate) role_md: Option<String>,
 }
@@ -1027,6 +1030,7 @@ pub(crate) fn bots_create(
         appearance: draft.appearance,
         binding: draft.binding,
         workspace_path: draft.workspace_path,
+        custom_endpoint: draft.custom_endpoint,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
     };
@@ -1070,6 +1074,7 @@ pub(crate) fn bots_update(
         appearance: draft.appearance,
         binding: draft.binding,
         workspace_path: draft.workspace_path,
+        custom_endpoint: draft.custom_endpoint,
         created_at_ms,
         updated_at_ms: now_ms,
     };
@@ -1280,7 +1285,7 @@ pub(crate) fn refuse_unselected_account(config_root: &Path, bot: &BotSpec) -> Re
             let store = crate::antigravity_accounts::read_store(config_root);
             crate::antigravity_accounts::active_account(&store).map(|account| account.id.clone())
         }
-        BotProvider::Acp => None,
+        BotProvider::Acp | BotProvider::ZoEndpoint => None,
     };
     if selected.as_deref() == Some(bound) {
         return Ok(());
