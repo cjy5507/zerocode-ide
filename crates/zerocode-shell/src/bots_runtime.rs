@@ -2234,34 +2234,33 @@ mod tests {
         let after_remove = rt.remove_routine("r-daily").expect("remove");
         assert!(after_remove.is_empty());
     }
-}
 
-#[cfg(test)]
-impl BotsRuntime {
-    /// Starts a system-driven turn (peer relay or scheduled routine) under worker budget
-    /// and exclusive `workspace_path` lease protection without resetting the human relay chain.
-    pub(crate) fn begin_system_turn(
-        &self,
-        channel_id: &str,
-        bot: &BotSpec,
-        now_ms: i64,
-    ) -> Result<(), String> {
-        begin_system_turn_locked(&mut self.lock_state(), channel_id, bot, now_ms)
-            .map_err(|busy| busy.0)
-    }
+    impl BotsRuntime {
+        /// Starts a system-driven turn (peer relay or scheduled routine) under worker budget
+        /// and exclusive `workspace_path` lease protection without resetting the human relay chain.
+        pub(crate) fn begin_system_turn(
+            &self,
+            channel_id: &str,
+            bot: &BotSpec,
+            now_ms: i64,
+        ) -> Result<(), String> {
+            begin_system_turn_locked(&mut self.lock_state(), channel_id, bot, now_ms)
+                .map_err(|busy| busy.0)
+        }
 
-    /// Checks whether a peer-to-peer reply turn is allowed without consuming relay budget.
-    pub(crate) fn peek_peer_reply(
-        &self,
-        channel_id: &str,
-        speaker_bot_id: &str,
-        text: &str,
-        now_ms: i64,
-    ) -> RelayDecision {
-        let state = self.lock_state();
-        state.relays.get(channel_id).map_or(
-            RelayDecision::Deny(RelayDenyReason::ChainNotStarted),
-            |relay| relay.peek_peer_reply(speaker_bot_id, TurnHand::Bot, text, now_ms),
-        )
+        /// Checks whether a peer-to-peer reply turn is allowed without consuming relay budget.
+        pub(crate) fn peek_peer_reply(
+            &self,
+            channel_id: &str,
+            speaker_bot_id: &str,
+            text: &str,
+            now_ms: i64,
+        ) -> RelayDecision {
+            let state = self.lock_state();
+            state.relays.get(channel_id).map_or(
+                RelayDecision::Deny(RelayDenyReason::ChainNotStarted),
+                |relay| relay.peek_peer_reply(speaker_bot_id, TurnHand::Bot, text, now_ms),
+            )
+        }
     }
 }
