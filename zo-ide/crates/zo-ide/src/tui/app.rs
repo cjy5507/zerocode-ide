@@ -647,6 +647,10 @@ struct Ui {
     segment: Segment,
     /// `MarkdownStream::drawn()` count observed at the last `commit_stream()`.
     segment_drawn: usize,
+    /// Answer text that came and is not drawn yet ([`super::reveal`]).
+    reveal: super::reveal::Reveal,
+    /// The open answer has ended, and closes once what it held is out.
+    text_closing: bool,
     /// announce 된 채 결과를 기다리는 호출들.
     tools: HashMap<String, PendingTool>,
     /// Calls already represented by an append-only history cell this turn.
@@ -1977,12 +1981,16 @@ impl Ui {
         }
         match &self.segment {
             Segment::None => false,
-            Segment::Text(_, stream) | Segment::Reasoning(_, stream) => stream.is_draining(),
+            Segment::Text(_, stream) | Segment::Reasoning(_, stream) => stream.is_draining() || self.reveal.holds(),
         }
     }
 
     /// 확정된 행을 스크롤백으로 흘려보내고, 미확정 줄은 프레임당 1회만 렌더한다.
     fn commit_stream(&mut self) {
+        self.let_out(Instant::now());
+        if self.text_closing && !self.reveal.holds() {
+            self.close_segment();
+        }
         let is_text = matches!(self.segment, Segment::Text(..));
         let (now_drawn, out) = match &mut self.segment {
             Segment::Text(_, stream) | Segment::Reasoning(_, stream) => {
@@ -2003,6 +2011,16 @@ impl Ui {
         }
         self.segment_drawn = now_drawn;
         self.say_stream(&out);
+    }
+
+    /// The answer's words that are due by `now` go into its stream.
+    fn let_out(&mut self, now: Instant) {
+        if let Segment::Text(_, stream) = &mut self.segment {
+            let out = self.reveal.take(now);
+            if !out.is_empty() {
+                stream.push(&out);
+            }
+        }
     }
 
     /// The same Markdown rows enter history whether the next block is a call
@@ -2381,6 +2399,8 @@ impl Ui {
         self.transcript_reasoning = None;
         self.segment = Segment::None;
         self.segment_drawn = 0;
+        self.reveal.flush();
+        self.text_closing = false;
         self.tools.clear();
         self.unseated.clear();
         self.committed_tool_calls.clear();
@@ -2411,6 +2431,8 @@ impl Ui {
         self.usage_known = false;
         self.segment = Segment::None;
         self.segment_drawn = 0;
+        self.reveal.flush();
+        self.text_closing = false;
         self.pending_input.clear();
         self.tools.clear();
         self.unseated.clear();
@@ -3099,6 +3121,14 @@ impl Ui {
     }
 
     fn note(&mut self, level: SystemLevel, text: &str) {
+        if self.text_closing {
+            self.close_segment();
+        } else if self.reveal.holds() {
+            let held = self.reveal.flush();
+            if let Segment::Text(_, stream) = &mut self.segment {
+                stream.push(&held);
+            }
+        }
         self.words_newest = None;
         self.warnings.record(level, text);
         let width = self.width();
@@ -5694,9 +5724,13 @@ impl Ui {
                 self.open_text(id.0);
                 let text = self.absorb_passport_label(&text, done);
                 self.transcript_answer.push_str(&text);
-                if let Segment::Text(_, stream) = &mut self.segment {
-                    stream.push(&text);
-                    if done && stream.written() > self.segment_drawn {
+                // A big piece comes out over the gap its model leaves between
+                // pieces, a few words a frame ([`super::reveal`], t-165470).
+                let now = Instant::now();
+                self.reveal.push(&text, now);
+                self.let_out(now);
+                if let Segment::Text(_, stream) = &self.segment {
+                    if done && (self.reveal.holds() || stream.written() > self.segment_drawn) {
                         let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
                         self.words_newest = Some(elapsed);
                     }
@@ -5710,7 +5744,13 @@ impl Ui {
                         self.last_answer.clone_from(&answer);
                         self.record_transcript(ReplayItem::Assistant(answer));
                     }
-                    self.close_segment();
+                    // The answer closes once the words it holds are out,
+                    // within [`super::reveal::END_WAIT`].
+                    self.reveal.hurry(now);
+                    self.text_closing = true;
+                    if !self.reveal.holds() {
+                        self.close_segment();
+                    }
                 }
             }
             RenderBlock::Reasoning { id, text, done, .. } => {
@@ -6179,9 +6219,16 @@ impl Ui {
     }
 
     fn close_segment(&mut self) {
+        self.text_closing = false;
+        let held = self.reveal.flush();
         let (tail, reasoning) = match &mut self.segment {
             Segment::None => (Vec::new(), None),
-            Segment::Text(_, stream) => (stream.finish(), None),
+            Segment::Text(_, stream) => {
+                if !held.is_empty() {
+                    stream.push(&held);
+                }
+                (stream.finish(), None)
+            }
             Segment::Reasoning(_, stream) => {
                 let tail = stream.finish();
                 let headerless = stream.finished_headerless_thinking();
@@ -6669,6 +6716,8 @@ impl App {
                 pending_input: PendingInputs::default(),
                 segment: Segment::None,
                 segment_drawn: 0,
+                reveal: super::reveal::Reveal::new(Instant::now()),
+                text_closing: false,
                 tools: HashMap::new(),
                 unseated: VecDeque::new(),
                 committed_tool_calls: HashSet::new(),
@@ -8743,6 +8792,15 @@ impl App {
             ui.observe(&block, &session_id, &mut last_assistant);
             ui.block(block);
         });
+        // The answer's last words come out on frames of their own before the
+        // turn's end row, within [`super::reveal::END_WAIT`] (t-165470).
+        if !turn_scaffold.cancelled() {
+            let until = Instant::now() + super::reveal::END_WAIT;
+            while ui.reveal.holds() && Instant::now() < until {
+                tokio::time::sleep(FRAME_TICK).await;
+                ui.draw();
+            }
+        }
         ui.close_segment();
         ui.flush_transcript_reasoning();
         // 아직 열린 도구 셀은 여기서 접힌다 — 도는 것이 남아 있으면 codex 의
@@ -9302,6 +9360,8 @@ fn test_ui() -> Ui {
         pending_input: PendingInputs::default(),
         segment: Segment::None,
         segment_drawn: 0,
+        reveal: super::reveal::Reveal::whole(Instant::now()),
+        text_closing: false,
         tools: HashMap::new(),
         unseated: VecDeque::new(),
         committed_tool_calls: HashSet::new(),
@@ -11349,6 +11409,36 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    /// A big piece that comes after the gap a Gemini-like model leaves
+    /// between pieces is drawn a few words a frame, not whole on the frame it
+    /// came; and the words it held are said before whatever is said after the
+    /// text ends (t-165470).
+    #[test]
+    fn a_big_piece_is_drawn_a_few_words_a_frame_and_its_words_come_before_what_follows() {
+        use crate::tui::test_screen::TestScreen;
+        use std::fmt::Write as _;
+        let drawn = |rows: &[String], word: &str| rows.iter().position(|row| row.contains(word));
+        let mut ui = test_ui();
+        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
+        ui.reveal = super::super::reveal::Reveal::after_gap(Duration::from_millis(900), std::time::Instant::now());
+        let mut screen = TestScreen::new(80, 24);
+        let id = BlockIdGen::default().next();
+        let piece = (1..=60).fold(String::new(), |mut piece, n| {
+            let _ = write!(piece, "w{n:03} ");
+            piece
+        });
+        ui.block(RenderBlock::TextDelta { id, text: piece, done: false });
+        let shown = painted(&mut ui, &mut screen);
+        assert!(drawn(&shown, "w001").is_some(), "the first words come at once: {shown:#?}");
+        assert!(drawn(&shown, "w060").is_none(), "the piece is not drawn whole on the frame it came: {shown:#?}");
+
+        ui.block(RenderBlock::TextDelta { id, text: String::new(), done: true });
+        ui.note(super::SystemLevel::Info, "said after the answer");
+        let shown = painted(&mut ui, &mut screen);
+        let (last_word, note) = (drawn(&shown, "w060"), drawn(&shown, "said after the answer"));
+        assert!(last_word.is_some() && last_word < note, "every word stands above the line said after them: {shown:#?}");
     }
 
     /// Where an answer's lines show unfinished (the marks look), the working
