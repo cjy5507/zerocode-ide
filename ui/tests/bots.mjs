@@ -736,6 +736,39 @@ async function main() {
   assert(await codexPill.evaluate((pill) => pill.classList.contains("bots-pill-halt") && !pill.classList.contains("bots-pill-ready")), "the inspector must show Codex's missing login as a halt, not ready");
   assert(await wears("dark", "ko"), "the shared inspector screenshot must be dark Korean");
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-delta3-shared-inspector-dark-ko.png"), animations: "disabled" });
+
+  const longAccountLabel = "verylongunbrokensharedaccountidentifier0123456789@example.com";
+  await page.evaluate((label) => {
+    const mock = window.__TEST_STATE__;
+    mock.context.accounts.push({ provider: "codex", id: "", short_id: "oauth", label, signed_in: true, active: true, is_system: true, home_label: "~/.codex", auth_kind: "oauth" });
+    mock.accountsListener({ payload: null });
+  }, longAccountLabel);
+  const longCodexPill = codexPill.filter({ hasText: longAccountLabel });
+  await longCodexPill.waitFor();
+  const sharedAccountBounds = await longCodexPill.evaluate((pill) => {
+    const row = pill.closest(".bots-shared-row");
+    const card = pill.closest(".bots-shared-card");
+    const bounds = (element) => {
+      const { left, right, width } = element.getBoundingClientRect();
+      return { left, right, width };
+    };
+    return { pill: bounds(pill), row: bounds(row), card: bounds(card), cardScrollWidth: card.scrollWidth, cardClientWidth: card.clientWidth };
+  });
+  const { pill: pillRect, row: rowRect, card: cardRect, cardScrollWidth, cardClientWidth } = sharedAccountBounds;
+  const rectMeasurements = JSON.stringify(sharedAccountBounds);
+  expect(
+    [rowRect, cardRect].every((rect) => pillRect.left >= rect.left && pillRect.right <= rect.right && pillRect.width <= rect.width) &&
+      cardScrollWidth <= cardClientWidth,
+    `item 13: the long shared account pill must fit inside the row and card (px): ${rectMeasurements}`,
+  );
+  console.log(`BOTS_SHARED_LONG_ACCOUNT_RECT_PX ${rectMeasurements}`);
+  await page.locator("#bots-inspector").screenshot({ path: "/tmp/bots-delta4-long-email-inspector-dark-ko.png", animations: "disabled" });
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.context.accounts.pop();
+    mock.accountsListener({ payload: null });
+  });
+  await codexPill.filter({ hasText: "로그인 미확인" }).waitFor();
   await page.press("#inspector-tab-shared", "ArrowLeft");
 
   // A missing pinned account must remain selected when the person edits and saves the bot.

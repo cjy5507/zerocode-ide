@@ -322,6 +322,9 @@ body {
 
 .bots-shared-row .bots-pill {
   white-space: normal;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
   font: var(--type-label-12);
 }
 
