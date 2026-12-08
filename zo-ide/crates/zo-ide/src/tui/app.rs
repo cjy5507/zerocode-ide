@@ -2750,6 +2750,18 @@ impl Ui {
     /// [`Self::paint`] up to the frame's end: the rows are in the painter's
     /// frame, not yet written out, and the cursor's place is handed back. A
     /// test reads the frame's bytes here.
+    /// How long the idle loop rests with nothing to wake it: to the next
+    /// second's turn while a background shell runs — the session's pulse
+    /// counts helpers and the marks of what has ended, not a shell that runs —
+    /// else [`IDLE_TEND`] (t-165470).
+    fn idle_tend(&self) -> Duration {
+        if self.background_shells.load() > 0 {
+            runtime::helper_activity::until_next_beat()
+        } else {
+            IDLE_TEND
+        }
+    }
+
     fn live_footer_tasks(&self) -> Vec<view::LiveTaskRow> {
         let shell_count = self.background_shells.load();
         if self.subagent_progress.is_empty() && shell_count == 0 {
@@ -6961,6 +6973,12 @@ impl App {
                 channel.shells_left(self.ui.background_shells.load());
             }
             let next_wakeup = self.session().next_autonomy_wakeup();
+            // A background shell's row says how long it has run and goes once
+            // it ends: while one runs the loop wakes at each second's turn,
+            // and draws once more on the wake after the last has ended
+            // (t-165470).
+            let shells_ran = self.ui.background_shells.load() > 0;
+            let rest = self.ui.idle_tend();
             tokio::select! {
                 biased;
                 event = events.next() => match event {
@@ -7074,8 +7092,8 @@ impl App {
                 // 돌고 있는 것이 있으면 초당 한 번, 없으면 [`IDLE_TEND`] 마다 pty 에
                 // 직접 묻는다([`Ui::reconcile_size`]). 이 팔의 몸은 비어 있다: 깨어난
                 // 반복의 머리가 [`Ui::tend_terminal`] 을 부른다.
-                () = pulse.next(Some(IDLE_TEND)) => {
-                    if self.ui.background_shells.load() > 0 || !self.ui.subagent_progress.is_empty() {
+                () = pulse.next(Some(rest)) => {
+                    if shells_ran || self.ui.background_shells.load() > 0 || !self.ui.subagent_progress.is_empty() {
                         self.ui.draw();
                     }
                 }
@@ -11502,6 +11520,23 @@ mod tests {
         let shown = painted(&mut ui, &mut screen);
         let (last_word, note) = (drawn(&shown, "w060"), drawn(&shown, "said after the answer"));
         assert!(last_word.is_some() && last_word < note, "every word stands above the line said after them: {shown:#?}");
+    }
+
+    /// A background shell's row says how long it has run, and goes once it
+    /// has ended: the idle pane wakes each second while one runs, and rests
+    /// when none does (t-165470).
+    #[test]
+    fn the_idle_pane_wakes_each_second_while_a_background_shell_runs() {
+        let registry = runtime::task_registry::TaskRegistry::default();
+        let mut ui = test_ui();
+        ui.background_shells = registry.live_background_process_count(Some("session-under-test"));
+        assert_eq!(ui.idle_tend(), super::IDLE_TEND);
+        let task = registry.create_background_process("sleep 3", Some("Wait three seconds"), Some("session-under-test"));
+        assert!(ui.idle_tend() <= Duration::from_secs(1));
+        assert_eq!(ui.live_footer_tasks().len(), 1);
+        registry.confirm_background_exit(&task.task_id);
+        assert!(ui.live_footer_tasks().is_empty(), "the row goes on the next frame");
+        assert_eq!(ui.idle_tend(), super::IDLE_TEND);
     }
 
     /// Where an answer's lines show unfinished (the marks look), the working
