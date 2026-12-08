@@ -56,11 +56,12 @@ fn bots_home_has_only_private_runtime_paths_and_no_saved_credentials() {
         "ZO_DISABLE_EXTERNAL_CREDENTIALS",
         "ZO_DISABLE_MODEL_DISCOVERY",
         "ZO_DISABLE_ANCESTOR_DISCOVERY",
+        "ZO_DISABLE_NETWORK_WAIT",
     ] {
         assert_eq!(env[key], "1");
     }
     assert_eq!(env["NO_PROXY"], "*");
-    assert_eq!(env.len(), if cfg!(windows) { 17 } else { 13 });
+    assert_eq!(env.len(), if cfg!(windows) { 18 } else { 14 });
     assert_eq!(fs::read(zo.join("credentials.json")).unwrap(), b"{}");
     assert_eq!(bot.cwd(), home.join("work"));
     assert!(bot.cwd().read_dir().unwrap().next().is_none());
@@ -283,26 +284,39 @@ fn bots_reject_invalid_endpoints_before_creating_any_files() {
 }
 
 #[test]
-fn bots_reject_keyed_http_to_a_public_host() {
+fn bots_reject_keyed_http_outside_localhost_and_local_ip_ranges() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("bot");
-    let error = prepare_isolated_bot_zo_env(
-        &home,
-        BotZoEndpoint {
-            base_url: "http://203.0.113.5/v1",
-            api_key: Some("fixture-value"),
-            ..endpoint()
-        },
-    )
-    .err()
-    .expect("public HTTP with a key must be rejected");
-    assert_eq!(error.kind(), ErrorKind::InvalidInput);
-    assert!(
-        error
-            .to_string()
-            .contains("require HTTPS or a local/private HTTP host")
-    );
-    assert!(!home.exists());
+    for base_url in [
+        "http://model-box/v1",
+        "http://gpu.lan/v1",
+        "http://host.local/v1",
+        "http://svc.internal/v1",
+        "http://host.home.arpa/v1",
+        "http://foo.localhost/v1",
+        "http://localhost../v1",
+        "http://%6cocalhost/v1",
+        "http://100.64.0.1/v1",
+        "http://203.0.113.5/v1",
+        "http://0.0.0.0/v1",
+        "http://[::]/v1",
+        "http://[2001:db8::1]/v1",
+        "http://[::ffff:6440:1]/v1",
+        "http://[::ffff:cb00:7105]/v1",
+    ] {
+        let error = prepare_isolated_bot_zo_env(
+            &home,
+            BotZoEndpoint {
+                base_url,
+                api_key: Some("fixture-value"),
+                ..endpoint()
+            },
+        )
+        .err()
+        .expect(base_url);
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{base_url}");
+        assert!(!home.exists(), "{base_url}");
+    }
 }
 
 #[test]
@@ -310,9 +324,17 @@ fn bots_accept_https_and_local_http_keys_and_keyless_public_http() {
     let root = tempfile::tempdir().unwrap();
     for (index, (base_url, api_key)) in [
         ("https://api.example.invalid/v1", Some("fixture-value")),
+        ("http://localhost:11434/v1", Some("fixture-value")),
+        ("http://localhost.:11434/v1", Some("fixture-value")),
         ("http://127.0.0.1:11434/v1", Some("fixture-value")),
+        ("http://10.0.0.5:8080/v1", Some("fixture-value")),
+        ("http://172.16.0.1/v1", Some("fixture-value")),
+        ("http://192.168.1.10/v1", Some("fixture-value")),
+        ("http://169.254.0.1/v1", Some("fixture-value")),
         ("http://[::1]:11434/v1", Some("fixture-value")),
-        ("http://model-fixture.local/v1", Some("fixture-value")),
+        ("http://[fd00::1]:8080/v1", Some("fixture-value")),
+        ("http://[fe80::1]/v1", Some("fixture-value")),
+        ("http://[::ffff:7f00:1]/v1", Some("fixture-value")),
         ("http://203.0.113.5/v1", None),
     ]
     .into_iter()

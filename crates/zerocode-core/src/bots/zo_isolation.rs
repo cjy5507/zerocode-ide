@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::{self, Write as _};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use judgment_provider::connections::router_base_is_local;
 use serde_json::{Value, json};
-use url::Url;
+use url::{Host, Url};
 
 const ENDPOINT_AUTH_ENV: &str = "ZEROCODE_ROUTER_ISOLATED_BOT";
 
@@ -136,14 +136,17 @@ pub fn prepare_isolated_bot_zo_env(
     {
         return Err(invalid("invalid bot model ID"));
     }
-    let base_url = validate_base_url(endpoint.base_url)?;
+    let (base_url, authority) = validate_base_url(endpoint.base_url)?;
     let key = endpoint.api_key.map(str::trim);
     if key.is_some_and(|key| key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic())) {
         return Err(invalid("invalid bot endpoint API key"));
     }
-    if key.is_some() && base_url.scheme() == "http" && !router_base_is_local(base_url.as_str()) {
+    if key.is_some()
+        && base_url.scheme() == "http"
+        && !keyed_http_host_is_local(&base_url, authority)
+    {
         return Err(invalid(
-            "bot endpoint API keys require HTTPS or a local/private HTTP host",
+            "bot endpoint API keys require HTTPS or HTTP with localhost or a local IP literal",
         ));
     }
     let model = format!("{name}/{model_id}");
@@ -238,6 +241,7 @@ pub fn build_replacement_env_for_platform(
         ("ZO_DISABLE_EXTERNAL_CREDENTIALS", "1".into()),
         ("ZO_DISABLE_MODEL_DISCOVERY", "1".into()),
         ("ZO_DISABLE_ANCESTOR_DISCOVERY", "1".into()),
+        ("ZO_DISABLE_NETWORK_WAIT", "1".into()),
     ]);
     if windows {
         let system_root = host_var("SystemRoot")
@@ -256,7 +260,32 @@ pub fn build_replacement_env_for_platform(
     env
 }
 
-fn validate_base_url(input: &str) -> io::Result<Url> {
+fn keyed_http_host_is_local(url: &Url, authority: &str) -> bool {
+    fn local_ipv4(ip: Ipv4Addr) -> bool {
+        // This excludes shared carrier space (100.64.0.0/10).
+        ip.is_loopback() || ip.is_private() || ip.is_link_local()
+    }
+
+    match url.host() {
+        Some(Host::Domain(_)) => {
+            // Require the literal name, not a spelling rewritten by URL normalization.
+            let name = authority.split(':').next().unwrap_or_default();
+            name.strip_suffix('.')
+                .unwrap_or(name)
+                .eq_ignore_ascii_case("localhost")
+        }
+        Some(Host::Ipv4(ip)) => local_ipv4(ip),
+        Some(Host::Ipv6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unicast_link_local()
+                || ip.is_unique_local()
+                || ip.to_ipv4_mapped().is_some_and(local_ipv4)
+        }
+        None => false,
+    }
+}
+
+fn validate_base_url(input: &str) -> io::Result<(Url, &str)> {
     let error = || {
         invalid(
             "bot base URL must be HTTP(S) with an explicit host and no credentials, query, or fragment",
@@ -284,7 +313,7 @@ fn validate_base_url(input: &str) -> io::Result<Url> {
     {
         return Err(error());
     }
-    Ok(parsed)
+    Ok((parsed, authority))
 }
 
 fn create_private_dir(path: &Path) -> io::Result<()> {
