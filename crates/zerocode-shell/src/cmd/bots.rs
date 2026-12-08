@@ -69,6 +69,8 @@ pub(crate) struct BotAccountOption {
     pub(crate) active: bool,
     #[serde(default)]
     pub(crate) is_system: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) home_label: Option<String>,
     #[serde(default)]
     pub(crate) auth_kind: Option<String>,
 }
@@ -223,6 +225,7 @@ pub(crate) fn collect_codex_options(codex: &CodexAccountsReport) -> Vec<BotAccou
             signed_in: true,
             active: codex.active.is_none(),
             is_system: true,
+            home_label: Some(format!("~/{}", crate::codex_accounts::SYSTEM_HOME_DIR)),
             auth_kind: codex.system_kind.map(str::to_string),
         });
     }
@@ -242,6 +245,7 @@ pub(crate) fn collect_codex_options(codex: &CodexAccountsReport) -> Vec<BotAccou
             signed_in: acc.signed_in && !acc.login_expired,
             active: codex.active.as_deref() == Some(acc.id.as_str()),
             is_system: false,
+            home_label: None,
             auth_kind: Some("oauth".to_string()),
         }
     }));
@@ -271,6 +275,7 @@ fn collect_accounts(
             signed_in: acc.signed_in && !acc.login_expired,
             active: claude.active.as_deref() == Some(acc.id.as_str()),
             is_system: false,
+            home_label: None,
             auth_kind: Some("oauth".to_string()),
         });
     }
@@ -300,6 +305,7 @@ fn collect_accounts(
             signed_in: acc.signed_in,
             active: acc.active,
             is_system: false,
+            home_label: None,
             auth_kind: Some("google-oauth".to_string()),
         });
     }

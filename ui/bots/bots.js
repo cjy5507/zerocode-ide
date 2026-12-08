@@ -9,7 +9,6 @@
   const { SHAPES, PALETTES, renderAvatar } = window.BOT_CHARACTERS;
   const MAX_BOT_ID_LEN = 48;
   const MAX_ROLE_BYTES = 16_384;
-  const CODEX_SYSTEM_HOME = "~/.codex";
 
   /* Read the person's theme and language on open and on `settings:changed`, even while hidden.
    * `system` follows the OS, as in the main window (`applyTheme`, `localeCatalogCode`). */
@@ -398,10 +397,10 @@
   }
 
   function accountLabel(account) {
-    if (account.is_system) {
+    if (account.home_label) {
       return account.label && account.label !== "system"
-        ? t("bots.systemAccountFmt", "{{home}}: {{account}}", { home: CODEX_SYSTEM_HOME, account: account.label })
-        : CODEX_SYSTEM_HOME;
+        ? t("bots.systemAccountFmt", "{{home}}: {{account}}", { home: account.home_label, account: account.label })
+        : account.home_label;
     }
     return account.short_id && account.short_id !== account.label
       ? `${account.label} (${account.short_id})`

@@ -635,7 +635,7 @@ async function main() {
     const mock = window.__TEST_STATE__;
     mock.context = structuredClone(mock.bootstrap);
     mock.context.accounts.find((account) => account.provider === "codex").active = false;
-    mock.context.accounts.unshift({ provider: "codex", id: "", short_id: "oauth", label: "dev@example.com", signed_in: true, active: true, is_system: true, auth_kind: "oauth" });
+    mock.context.accounts.unshift({ provider: "codex", id: "", short_id: "oauth", label: "dev@example.com", signed_in: true, active: true, is_system: true, home_label: "~/.codex", auth_kind: "oauth" });
     return mock.counts.bots_refresh_context;
   });
   await page.click("#btn-new-bot");

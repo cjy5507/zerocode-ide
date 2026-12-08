@@ -37501,6 +37501,16 @@ mod bots_shared_context {
         assert_eq!(system.auth_kind.as_deref(), Some("oauth"));
         assert!(system.is_system && system.signed_in && system.active);
         assert!(!managed.is_system && !managed.active);
+        assert_eq!(
+            serde_json::to_value(system).unwrap()["home_label"],
+            format!("~/{}", crate::codex_accounts::SYSTEM_HOME_DIR)
+        );
+        assert!(
+            serde_json::to_value(managed)
+                .unwrap()
+                .get("home_label")
+                .is_none()
+        );
 
         report.active = Some(report.accounts[0].id.clone());
         let options = collect_codex_options(&report);
@@ -37590,6 +37600,7 @@ mod bots_autogen {
             signed_in,
             active,
             is_system: id.is_empty(),
+            home_label: None,
             auth_kind: None,
         }
     }

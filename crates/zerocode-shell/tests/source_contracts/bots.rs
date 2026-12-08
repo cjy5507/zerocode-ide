@@ -185,6 +185,18 @@ fn bots_draft_shapes_palettes_and_limits_match_the_ui() {
 }
 
 #[test]
+fn bots_codex_system_home_label_comes_from_the_backend() {
+    assert!(!BOTS_JS.contains("~/.codex"));
+    let code = shipped_bots_cmd();
+    let options = block_after(&code, "pub(crate) fn collect_codex_options(");
+    assert!(
+        options.contains(
+            r#"home_label: Some(format!("~/{}", crate::codex_accounts::SYSTEM_HOME_DIR))"#
+        )
+    );
+}
+
+#[test]
 fn bots_draft_uses_the_named_wall_timeout() {
     let code = shipped_bots_cmd();
     let command = block_after(&code, "pub(crate) async fn bots_auto_generate_draft(");
