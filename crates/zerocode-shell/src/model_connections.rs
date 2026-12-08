@@ -68,6 +68,17 @@ fn root(path: &Path) -> Result<Value, String> {
     api_routers::read_zo_settings_root(path).map(Value::Object)
 }
 
+fn coding_model(root: &Value) -> Option<&str> {
+    root.get("model").and_then(Value::as_str)
+}
+
+/// Read the selected coding model without opening the connections' key stores.
+pub(crate) fn saved_coding_model(path: &Path) -> Option<String> {
+    root(path)
+        .ok()
+        .and_then(|root| coding_model(&root).map(str::to_string))
+}
+
 fn reference(root: &Value, key: &str) -> Result<Option<Reference>, String> {
     root.get("smart")
         .and_then(|smart| smart.get(key))
@@ -242,10 +253,7 @@ pub fn catalog(path: &Path, keys: &dyn RouterKeys) -> Result<Catalog, String> {
         connections,
         coding,
         judgment,
-        coding_model: root
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        coding_model: coding_model(&root).map(str::to_string),
         active_provider_identity: active.identity(),
         legacy_key_present,
     })

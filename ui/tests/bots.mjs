@@ -97,6 +97,7 @@ async function main() {
     const state = {
       counts: {},
       createdPayloads: [],
+      autogenRequests: [],
       personHeadersSeen: [],
       relayCount: 0,
       docs: {
@@ -136,7 +137,7 @@ async function main() {
               name: "Reviewer Bot",
               summary: "Audits diff quality and leaks.",
               appearance: { shape: "catbot", palette: "violet", mood: "idle" },
-              binding: { provider: "codex", account_id: "profile-a1", model: "gpt-6.2-astra", effort: "high" },
+              binding: { provider: "codex", account_id: null, model: "gpt-6.2-astra", effort: "high" },
               workspace_path: "/Users/dev/acme",
               created_at_ms: 1700000001000,
               updated_at_ms: 1700000001000,
@@ -147,6 +148,15 @@ async function main() {
           { provider: "codex", id: "profile-a1", short_id: "p…a1", label: "Work Codex", signed_in: true, active: true },
           { provider: "claude", id: "profile-c1", short_id: "p…c1", label: "Team Claude", signed_in: true, active: true },
           { provider: "antigravity", id: "profile-g1", short_id: "p…g1", label: "Agy Slot", signed_in: true, active: true },
+        ],
+        providers: [
+          { provider: "codex", wire_kind: "app_server", supports_effort: false, supports_multiplexing: true, requires_slot_serialization: false, runnable: true, reports_system_login: true, autogen_provider: "codex" },
+          { provider: "claude", wire_kind: "claude_stream", supports_effort: true, supports_multiplexing: false, requires_slot_serialization: false, runnable: true, reports_system_login: false, autogen_provider: "claude" },
+          { provider: "antigravity", wire_kind: "pending", supports_effort: true, supports_multiplexing: false, requires_slot_serialization: true, runnable: true, reports_system_login: false, autogen_provider: "claude" },
+        ],
+        oauth_connections: [
+          { id: "google", label: "Google", source: "google", signed_in: true, account_hint: "dev@example.com", runnable_in_bots: true },
+          { id: "openai_oauth", label: "OpenAI", source: "zo", signed_in: true, runnable_in_bots: false },
         ],
         lineup: {
           codex: [
@@ -210,11 +220,25 @@ async function main() {
       settings: { theme: "dark", locale: "ko", system_locale: "ko" },
     };
 
+    if (new URLSearchParams(window.location.search).has("empty")) {
+      state.bootstrap.registry.bots = [];
+      state.bootstrap.recent_page.messages = [];
+      state.bootstrap.approvals = [];
+      state.bootstrap.routines = [];
+      state.bootstrap.providers.forEach((provider) => { provider.autogen_provider = "claude"; });
+    }
     window.__TEST_STATE__ = state;
+    const reservedBotIds = () => [...new Set([
+      ...state.bootstrap.registry.bots.map((bot) => bot.id),
+      ...state.bootstrap.routines.map((routine) => routine.spec.bot_id),
+      ...(state.extraReservedBotIds ?? []),
+    ])].sort();
     window.__BOTS_BRIDGE__ = {
       async listen(eventName, cb) {
         if (eventName === "bots:delta") state.deltaListener = cb;
         if (eventName === "settings:changed") state.settingsListener = cb;
+        if (eventName === "bots:accounts-changed") state.accountsListener = cb;
+        if (eventName === "summon-lineup:read") state.lineupListener = cb;
         return () => {};
       },
       async invoke(cmd, args = {}, opts = {}) {
@@ -224,7 +248,12 @@ async function main() {
         }
         switch (cmd) {
           case "bots_bootstrap":
-            return structuredClone(state.bootstrap);
+            return structuredClone({ ...state.bootstrap, reserved_bot_ids: reservedBotIds() });
+          case "bots_refresh_context": {
+            if (state.contextRefreshGate) await state.contextRefreshGate;
+            const { accounts, providers, oauth_connections, lineup } = state.context ?? state.bootstrap;
+            return structuredClone({ accounts, providers, oauth_connections, lineup, reserved_bot_ids: reservedBotIds() });
+          }
           case "settings_snapshot":
             return structuredClone(state.settings);
           case "bots_read_docs":
@@ -248,12 +277,33 @@ async function main() {
             state.docs[args.bot_id] = payload;
             return payload;
           }
+          case "bots_auto_generate_draft": {
+            state.autogenRequests.push(args);
+            if (state.failAutogen) throw new Error("CLI diagnostic must not appear in the window");
+            if (state.autogenRefusal) throw state.autogenRefusal;
+            await new Promise((resolve) => { state.finishAutogen = resolve; });
+            return {
+              id: "bot-change-reviewer",
+              name: "Change Reviewer",
+              summary: "Looks for regressions before merge.",
+              shape: "star",
+              palette: "violet",
+              role_md: "# Change Reviewer\n\n## Working Style\nCheck the diff and explain each finding.",
+              provider: "claude",
+              account_id: null,
+              model: "claude-opus-4",
+              effort: "medium",
+              generated_by_agent: "claude",
+              generated_by_model: "claude-opus-4",
+            };
+          }
           case "bots_create": {
             if (args.draft.id === "dup-bot") {
               throw new Error("duplicate bot id `dup-bot`");
             }
             state.createdPayloads.push(args.draft);
             const created = { ...args.draft, created_at_ms: Date.now(), updated_at_ms: Date.now() };
+            state.bootstrap.registry.bots.push(created);
             state.docs[created.id] = {
               bot_id: created.id,
               role_md: args.draft.role_md,
@@ -263,6 +313,11 @@ async function main() {
               cursor: { last_role_hash: null, last_memory_hash: null, compaction_epoch: 0 },
             };
             return created;
+          }
+          case "bots_update": {
+            state.updatedDraft = args.draft;
+            const registered = state.bootstrap.registry.bots.find((bot) => bot.id === args.draft.id);
+            return { ...registered, ...args.draft, updated_at_ms: Date.now() };
           }
           case "bots_send_message": {
             if (state.sendDelayMs > 0) {
@@ -315,6 +370,7 @@ async function main() {
             };
           }
           case "bots_delete":
+            state.bootstrap.registry.bots = state.bootstrap.registry.bots.filter((bot) => bot.id !== args.bot_id);
             return null;
           case "bots_channel_page": {
             const messages =
@@ -412,6 +468,7 @@ async function main() {
               r(null);
             }
             return true;
+          case "open_ide_accounts_settings":
           case "focus_ide_window":
             return null;
           default:
@@ -428,8 +485,8 @@ async function main() {
   assert(bootCounts.bots_bootstrap === 1, `expected 1 bots_bootstrap IPC, got ${bootCounts.bots_bootstrap}`);
 
   // Review item 7 (12-08): the window wears the person's ZeroCode theme and language (`settings_snapshot`), read
-  // when it opens and again the moment the person changes one in another ZeroCode window (`settings:changed`, which
-  // reaches it hidden or shown) — not a theme or a language of its own. The machine asks for light here
+  // when it opens or receives `settings:changed`, even while hidden.
+  // The machine asks for light here
   // (Playwright's default scheme) while the person's setting says dark.
   const worn = () =>
     page.evaluate(() => ({
@@ -438,6 +495,7 @@ async function main() {
       newBot: document.getElementById("btn-new-bot").textContent.trim(),
       themeSwitch: Boolean(document.getElementById("btn-theme")),
       asked: window.__TEST_STATE__.counts.settings_snapshot || 0,
+      contextReads: window.__TEST_STATE__.counts.bots_refresh_context || 0,
     }));
   // The person changes a setting in another ZeroCode window, and the backend says so.
   const personSets = (settings) =>
@@ -477,11 +535,22 @@ async function main() {
     openedIn && atBoot.asked >= 1 && !atBoot.themeSwitch,
     `item 7: the window must open in the person's dark theme and Korean, with no theme switch of its own: ${JSON.stringify(atBoot)}`,
   );
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.oauthRow = document.querySelector("#shared-oauth-list li");
+    mock.providerRow = document.querySelector("#shared-settings-list li");
+  });
   await personSets({ theme: "light", locale: "en", system_locale: "ko" });
   expect(
     await wears("light", "en"),
     `item 7: a change the person makes must be worn at once — light theme and English: ${JSON.stringify(await worn())}`,
   );
+  expect((await worn()).contextReads === atBoot.contextReads, "theme and locale changes must not reload Bots context");
+  expect(await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    return mock.oauthRow !== document.querySelector("#shared-oauth-list li") &&
+      mock.providerRow !== document.querySelector("#shared-settings-list li");
+  }), "a language change must repaint both shared lists");
   // `system` is the machine's, both ways, as in the main window (`applyTheme`, `localeCatalogCode`).
   await page.emulateMedia({ colorScheme: "dark" });
   await personSets({ theme: "system", locale: "system", system_locale: "ja" });
@@ -500,6 +569,220 @@ async function main() {
     `item 7: the window must come back to the person's dark theme and Korean: ${JSON.stringify(await worn())}`,
   );
 
+  const beforeHide = await worn();
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    mock.settings = { theme: "light", locale: "en", system_locale: "ko" };
+    mock.settingsListener({ payload: { keys: ["theme", "locale", "default_agent"] } });
+  });
+  expect(await wears("light", "en"), "theme and locale must update while Bots is still hidden");
+  const whileHidden = await worn();
+  expect(whileHidden.asked === beforeHide.asked + 1, "the hidden settings change must read the new theme and locale immediately");
+  expect(whileHidden.contextReads === beforeHide.contextReads, "only the settings event's shared context read must wait");
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.oauthRow = document.querySelector("#shared-oauth-list li");
+    mock.providerRow = document.querySelector("#shared-settings-list li");
+    mock.accountsListener({ payload: null });
+    mock.lineupListener({ payload: 0 });
+  });
+  expect((await worn()).contextReads === beforeHide.contextReads, "account and model refreshes must wait while hidden, too");
+  await page.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.waitForFunction(() => !document.getElementById("btn-refresh-context").hasAttribute("aria-busy"));
+  const afterShow = await worn();
+  expect(afterShow.asked === whileHidden.asked, "showing Bots must not reread theme or locale");
+  expect(afterShow.contextReads === beforeHide.contextReads + 1, "showing Bots must read context once for all hidden events");
+  expect(await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    return mock.oauthRow === document.querySelector("#shared-oauth-list li") &&
+      mock.providerRow === document.querySelector("#shared-settings-list li");
+  }), "refreshing unchanged context must keep both lists intact");
+
+  for (const [index, payload] of [{ keys: ["default_agent"] }, {}].entries()) {
+    await page.evaluate((payload) => window.__TEST_STATE__.settingsListener({ payload }), payload);
+    expect((await worn()).contextReads === afterShow.contextReads + index + 1, "routing and generic settings events must reload context");
+    await page.waitForFunction(() => !document.getElementById("btn-refresh-context").hasAttribute("aria-busy"));
+  }
+  await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
+  expect(await wears("dark", "ko"), "the theme must return to dark for the remaining checks");
+
+  // The inspector owns no grid width when hidden and remains a toggleable overlay at narrower widths.
+  await page.click("#btn-toggle-inspector");
+  assert(await page.locator("#btn-toggle-inspector").getAttribute("aria-expanded") === "false", "closed desktop inspector must report collapsed");
+  const rightGap = await page.locator(".bots-stage").evaluate((stage) => window.innerWidth - stage.getBoundingClientRect().right);
+  assert(rightGap === 0, `closing the inspector left a ${rightGap}px gap at the stage's right edge`);
+  const railGap = await page.locator(".bots-stage").evaluate((stage) => stage.getBoundingClientRect().left - document.getElementById("bots-rail").getBoundingClientRect().right);
+  assert(railGap === 0, `the Bots rail and stage must meet without a gap or overlap: ${railGap}px`);
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-collapsed-inspector-dark-1440.png"), fullPage: false });
+  await page.click("#btn-toggle-inspector");
+  await page.setViewportSize({ width: 1000, height: 900 });
+  await page.locator("#bots-inspector").waitFor({ state: "hidden" });
+  await page.click("#btn-toggle-inspector");
+  assert(await page.locator("#bots-inspector").isVisible(), "narrow layout must open the inspector overlay");
+  assert(await page.locator("#btn-toggle-inspector").getAttribute("aria-expanded") === "true", "open narrow inspector must report expanded");
+  await page.click("#btn-toggle-inspector");
+  assert(await page.locator("#bots-inspector").isHidden(), "narrow layout must also close the inspector overlay");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.click("#inspector-tab-shared");
+  assert(await page.locator("#inspector-shared").isVisible() && await page.locator("#inspector-memory").isHidden(), "Shared settings must replace role and memory");
+  assert((await page.locator("#shared-oauth-list").textContent()).includes("dev@example.com"), "shared Google sign-in must show the account hint");
+  await page.click("#btn-open-ide-accounts");
+  assert(await page.evaluate(() => window.__TEST_STATE__.counts.open_ide_accounts_settings) === 1, "shared settings must open the IDE account pane");
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-shared-ide-dark-1440.png"), fullPage: false });
+  await page.press("#inspector-tab-shared", "ArrowLeft");
+  assert(await page.locator("#inspector-memory").isVisible() && await page.locator("#inspector-shared").isHidden(), "arrow keys must return to role and memory");
+
+  // Opening the modal reads fresh context, then follows the IDE until the person chooses an account.
+  await page.getByRole("option", { name: /Reviewer Bot/ }).click();
+  const initialContextReads = await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.context = structuredClone(mock.bootstrap);
+    mock.context.accounts.find((account) => account.provider === "codex").active = false;
+    mock.context.accounts.unshift({ provider: "codex", id: "", short_id: "oauth", label: "dev@example.com", signed_in: true, active: true, is_system: true, home_label: "~/.codex", auth_kind: "oauth" });
+    return mock.counts.bots_refresh_context;
+  });
+  await page.click("#btn-new-bot");
+  const modalAccountStatus = page.locator("#modal-account-status");
+  const accountOptions = page.locator("#form-account option");
+  const quotaHint = page.locator("#autogen-hint");
+  await page.waitForFunction(() => document.querySelector('#form-account option[value=""]')?.textContent.includes("dev@example.com"));
+  assert(await page.evaluate(() => window.__TEST_STATE__.counts.bots_refresh_context) > initialContextReads, "opening a new bot must read IDE context again");
+  const optionValues = await accountOptions.evaluateAll((options) => options.map((option) => option.value));
+  assert(JSON.stringify(optionValues) === JSON.stringify(["", "profile-a1"]), "Codex must list Follow IDE once and first, followed only by managed accounts");
+  assert((await accountOptions.first().textContent()).includes("IDE 선택을 따름 · 지금 ~/.codex: dev@example.com"), "Follow IDE must name the active Codex system login");
+  assert(await page.inputValue("#form-account") === "", "a new bot must follow the IDE when the system login is active");
+  assert(await modalAccountStatus.evaluate((element) => element.classList.contains("is-ok")) && (await modalAccountStatus.textContent()).includes("IDE에서 선택한 계정을 따릅니다"), "an active system login must show the Follow IDE status");
+  assert((await quotaHint.textContent()).includes("~/.codex: dev@example.com의 구독 사용량"), "generation must name the active system subscription");
+  for (const label of ["#active-bot-account", "#shared-settings-list"]) {
+    assert((await page.locator(label).textContent()).includes("~/.codex: dev@example.com"), `${label} must show the active Codex system login`);
+  }
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-review-fixed-modal-dark-ko.png") });
+
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    for (const account of mock.context.accounts.filter((account) => account.provider === "codex")) account.active = !account.is_system;
+    mock.accountsListener({ payload: null });
+  });
+  await page.waitForFunction(() => document.querySelector('#form-account option[value=""]')?.textContent.includes("Work Codex"));
+  assert(await page.inputValue("#form-account") === "", "switching the active IDE account must not pin a new bot");
+  assert(await page.locator("#modal-account-status.is-ok").isVisible(), "the new active account must be usable without pinning");
+  assert((await quotaHint.textContent()).includes("Work Codex (p…a1)의 구독 사용량"), "the quota hint must follow the IDE account switch");
+  for (const label of ["#active-bot-account", "#shared-settings-list"]) {
+    assert((await page.locator(label).textContent()).includes("Work Codex"), `${label} must follow the IDE switch to the managed account`);
+  }
+  await page.selectOption("#form-account", "profile-a1");
+  await page.selectOption("#form-model", "gpt-6-astra");
+  assert((await modalAccountStatus.textContent()).includes("IDE 계정이 바뀌면 이 봇은 멈춥니다"), "choosing the active account explicitly must explain the pin");
+
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.context.lineup.codex.push({ provider: "openai", id: "acme-model", efforts: [] });
+    for (const account of mock.context.accounts.filter((account) => account.provider === "codex")) account.active = account.is_system;
+    mock.lineupListener({ payload: 0 });
+  });
+  await page.waitForFunction(() => [...document.getElementById("form-model").options].some((option) => option.value === "acme-model"));
+  assert(await page.inputValue("#form-account") === "profile-a1" && await page.inputValue("#form-model") === "gpt-6-astra", "live refresh must preserve explicit account and model choices");
+  assert(await page.locator("#modal-account-status.is-warn").isVisible(), "an inactive pinned account must warn without switching it");
+  await page.selectOption("#form-account", "");
+  await page.evaluate(() => { window.__TEST_STATE__.context.accounts.find((account) => account.is_system).signed_in = false; });
+  await page.click("#btn-refresh-context");
+  await page.locator("#modal-account-status.is-halt").waitFor();
+  assert((await modalAccountStatus.textContent()).includes("만료"), "following an expired active login must say it expired");
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.context.accounts = mock.context.accounts.filter((account) => account.provider !== "codex");
+    mock.accountsListener({ payload: null });
+  });
+  await page.locator('#form-account option[value="profile-a1"]').waitFor({ state: "detached" });
+  assert(await accountOptions.count() === 1 && await page.inputValue("#form-account") === "", "Codex without accounts must offer only Follow IDE");
+  assert(await accountOptions.first().textContent() === "IDE 선택을 따름", "Codex without a login must not promise a panel login");
+  assert(await page.locator("#modal-account-status.is-halt").isVisible() && await page.locator("#modal-account-status.is-ok").count() === 0, "Codex without a login must halt, not report ready");
+  assert(await modalAccountStatus.textContent() === "로그인이 확인되지 않았습니다. IDE 계정 설정을 확인하세요.", "the status must say no Codex login was confirmed");
+  assert(!(await quotaHint.textContent()).includes("dev@example.com"), "the quota hint must not name a missing account");
+  assert(await wears("dark", "ko"), "the Codex missing login screenshot must be dark Korean");
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-delta2-codex-no-login-dark-ko.png"), animations: "disabled" });
+
+  // Claude can use the panel's login even when no managed accounts exist.
+  await page.selectOption("#form-provider", "claude");
+  await page.locator('#form-account option[value="profile-c1"]').waitFor({ state: "attached" });
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.context.accounts = mock.context.accounts.filter((account) => account.provider !== "claude");
+    mock.accountsListener({ payload: null });
+  });
+  await page.locator('#form-account option[value="profile-c1"]').waitFor({ state: "detached" });
+  assert(await page.inputValue("#form-account") === "", "Claude must follow the panel without a managed account");
+  assert(await accountOptions.first().textContent() === "IDE 선택을 따름 · 패널과 같은 로그인", "Follow IDE must name the panel login");
+  assert(await modalAccountStatus.textContent() === "IDE 패널과 같은 로그인을 따릅니다.", "the status must say Claude follows the panel login");
+  assert(await page.locator("#modal-account-status:is(.is-ok, .is-warn, .is-halt)").count() === 0, "the panel login must have a neutral status");
+  assert((await quotaHint.textContent()).includes("IDE 패널에서 쓰는 계정의 구독 사용량"), "the quota hint must name the panel subscription");
+  assert(await wears("dark", "ko"), "the Claude panel login screenshot must be dark Korean");
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-delta2-claude-panel-login-dark-ko.png"), animations: "disabled" });
+  await page.click("#btn-cancel-modal");
+
+  // The shared inspector must agree with the modal when both providers have no account rows.
+  await page.click("#inspector-tab-shared");
+  const sharedProviderRows = page.locator("#shared-settings-list li");
+  const claudePill = sharedProviderRows.filter({ has: page.getByText("Claude", { exact: true }) }).locator(".bots-pill");
+  const codexPill = sharedProviderRows.filter({ has: page.getByText("Codex", { exact: true }) }).locator(".bots-pill");
+  assert(await claudePill.isVisible() && await claudePill.textContent() === "패널과 같은 로그인", "the inspector must say Claude follows the panel login");
+  assert(await claudePill.getAttribute("class") === "bots-pill", "the inspector must not show Claude's panel login as missing or ready");
+  assert(await codexPill.isVisible() && await codexPill.textContent() === "로그인 미확인", "the inspector must say no Codex login was confirmed");
+  assert(await codexPill.evaluate((pill) => pill.classList.contains("bots-pill-halt") && !pill.classList.contains("bots-pill-ready")), "the inspector must show Codex's missing login as a halt, not ready");
+  assert(await wears("dark", "ko"), "the shared inspector screenshot must be dark Korean");
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-delta3-shared-inspector-dark-ko.png"), animations: "disabled" });
+
+  const longAccountLabel = "verylongunbrokensharedaccountidentifier0123456789@example.com";
+  await page.evaluate((label) => {
+    const mock = window.__TEST_STATE__;
+    mock.context.accounts.push({ provider: "codex", id: "", short_id: "oauth", label, signed_in: true, active: true, is_system: true, home_label: "~/.codex", auth_kind: "oauth" });
+    mock.accountsListener({ payload: null });
+  }, longAccountLabel);
+  const longCodexPill = codexPill.filter({ hasText: longAccountLabel });
+  await longCodexPill.waitFor();
+  const sharedAccountBounds = await longCodexPill.evaluate((pill) => {
+    const row = pill.closest(".bots-shared-row");
+    const card = pill.closest(".bots-shared-card");
+    const bounds = (element) => {
+      const { left, right, width } = element.getBoundingClientRect();
+      return { left, right, width };
+    };
+    return { pill: bounds(pill), row: bounds(row), card: bounds(card), cardScrollWidth: card.scrollWidth, cardClientWidth: card.clientWidth };
+  });
+  const { pill: pillRect, row: rowRect, card: cardRect, cardScrollWidth, cardClientWidth } = sharedAccountBounds;
+  const rectMeasurements = JSON.stringify(sharedAccountBounds);
+  expect(
+    [rowRect, cardRect].every((rect) => pillRect.left >= rect.left && pillRect.right <= rect.right && pillRect.width <= rect.width) &&
+      cardScrollWidth <= cardClientWidth,
+    `item 13: the long shared account pill must fit inside the row and card (px): ${rectMeasurements}`,
+  );
+  console.log(`BOTS_SHARED_LONG_ACCOUNT_RECT_PX ${rectMeasurements}`);
+  await page.locator("#bots-inspector").screenshot({ path: join(SCREENSHOT_DIR, "bots-shared-long-email-dark-1440.png"), animations: "disabled" });
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.context.accounts.pop();
+    mock.accountsListener({ payload: null });
+  });
+  await codexPill.filter({ hasText: "로그인 미확인" }).waitFor();
+  await page.press("#inspector-tab-shared", "ArrowLeft");
+
+  // A missing pinned account must remain selected when the person edits and saves the bot.
+  await page.getByRole("option", { name: /Research Bot/ }).click();
+  await page.click("#btn-edit-bot");
+  const missing = page.locator('#form-account option[value="profile-c1"]');
+  await page.waitForFunction(() => document.querySelector('#form-account option[value="profile-c1"]')?.textContent.includes("목록에 없는 계정"));
+  assert((await missing.textContent()).includes("profile-c1") && await page.inputValue("#form-account") === "profile-c1", "a missing account must remain selected and keep its ID");
+  assert(await page.locator("#modal-account-status.is-halt").isVisible(), "a missing pin must halt, not silently follow the IDE");
+  await page.click("#btn-submit-bot");
+  await page.locator("#bot-modal").waitFor({ state: "hidden" });
+  assert(await page.evaluate(() => window.__TEST_STATE__.updatedDraft.binding.account_id) === "profile-c1", "saving the form must not rebind a missing account");
+  await page.evaluate(() => { window.__TEST_STATE__.context = null; });
+
   // Test 2: Create Bot Modal with Account + Model->Effort Cascade + Cute Avatar + Escape close
   await page.click("#btn-new-bot");
   const providerOpts = await page.evaluate(() =>
@@ -507,6 +790,7 @@ async function main() {
   );
   assert(!providerOpts.includes("acp"), `create modal should not offer unbacked acp provider: ${JSON.stringify(providerOpts)}`);
   await page.selectOption("#form-provider", "antigravity");
+  assert(await page.inputValue("#form-account") === "" && await page.locator("#modal-account-status.is-ok").isVisible(), "new Antigravity bots must follow the active IDE account");
   const agyModels = await page.evaluate(() =>
     Array.from(document.querySelectorAll("#form-model option")).map((o) => o.value),
   );
@@ -524,6 +808,8 @@ async function main() {
     `item 6: the create modal offers Codex an effort it never applies: ${JSON.stringify(codexEffort)}`,
   );
   await page.selectOption("#form-provider", "claude");
+  await page.waitForFunction(() => document.querySelector('#form-account option[value=""]')?.textContent.includes("Team Claude"));
+  assert(await page.inputValue("#form-account") === "" && await page.locator("#modal-account-status.is-ok").isVisible(), "new Claude bots must follow the active IDE account");
   const claudeEffortDrawn = await page.evaluate(() => document.getElementById("form-effort").getClientRects().length > 0);
   expect(claudeEffortDrawn, "item 6: the create modal must offer Claude its efforts");
   await page.selectOption("#form-model", "claude-sonnet-4");
@@ -959,9 +1245,157 @@ async function main() {
       () => false,
     );
   expect(reasonShown, "issue k: the Bots button's failure must show its reason");
+  await idePage.evaluate(() => {
+    for (const listener of window.__LISTENERS__["settings:open"] ?? []) {
+      listener({ event: "settings:open", payload: "provider-accounts" });
+    }
+  });
+  await idePage.locator('.settings-pane[data-pane="provider-accounts"]').waitFor({ state: "visible" });
   await idePage.close();
   ideFiles.close();
   expect(ideErrors.length === 0, `the IDE page raised errors:\n${ideErrors.join("\n")}`);
+
+  await page.goto(`${baseUrl}?empty`, { waitUntil: "networkidle" });
+  assert(await page.locator("#bots-onboard").isVisible(), "onboarding must show when there are no bots");
+  assert(await page.locator("#active-bot-wire").isHidden() && await page.locator("#transcript-empty").isHidden(), "the unconfigured stage must not show placeholders intended for a bot");
+  assert(await page.locator("#active-bot-name").textContent() === "#ch-main", "the empty stage must show the active channel");
+  assert(await page.locator("#btn-peer-relay").isHidden() && await page.locator("#btn-take-control").isHidden(), "the empty stage must hide controls that require a bot");
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-onboarding-dark-1440.png"), fullPage: false });
+  await page.click('[data-channel-id="arch-review"]');
+  assert(await page.locator("#active-bot-name").textContent() === "#arch-review", "the empty stage title must follow channel selection");
+  await page.click('[data-channel-id="ch-main"]');
+  await page.click("#btn-view-shared-settings");
+  assert(await page.locator("#inspector-shared").isVisible(), "onboarding must link to the shared inspector");
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.extraReservedBotIds = ["bot-1"];
+    mock.contextRefreshGate = new Promise((release) => { mock.releaseContextRefresh = release; });
+  });
+  await page.click("#btn-first-bot");
+  assert(await page.locator("#bot-modal").isVisible(), "the onboarding button must open the new bot form");
+  await page.fill("#form-bot-name", "성능 리뷰어");
+  assert(await page.inputValue("#form-bot-id") === "bot-1", "before refresh, the first fallback ID should be available");
+  await page.evaluate(() => window.__TEST_STATE__.releaseContextRefresh());
+  await page.waitForFunction(() => document.getElementById("form-bot-id").value === "bot-2");
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.extraReservedBotIds = [];
+    mock.contextRefreshGate = null;
+  });
+  await page.keyboard.press("Escape");
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.click("#btn-onboard-autogen");
+  const idea = page.locator("#form-autogen-idea");
+  assert(await idea.evaluate((input) => document.activeElement === input), "quick generation must focus the bot idea");
+  const autogenFits = await page.locator(".bots-autogen-row").evaluate((row) => {
+    const [input, button] = row.children;
+    return row.scrollWidth === row.clientWidth && button.offsetTop > input.offsetTop;
+  });
+  assert(autogenFits, "the generation controls must stack without overflow at 390 px");
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  assert((await quotaHint.textContent()).includes("Team Claude (p…c1)의 구독 사용량"), "the quota hint must name the drafting account when it differs from the form provider");
+  await page.waitForFunction(() => !document.getElementById("btn-refresh-context").hasAttribute("aria-busy"));
+  await page.fill("#form-bot-name", "성능 리뷰어");
+  assert(await page.inputValue("#form-bot-id") === "bot-1", "Korean names must suggest a valid fallback ID");
+  await page.fill("#form-bot-name", "Sample Bot");
+  assert(await page.inputValue("#form-bot-id") === "bot-sample-bot", "ASCII names should suggest a bot ID");
+  await page.fill("#form-bot-id", "my-bot");
+  await page.fill("#form-bot-name", "Another Name");
+  assert(await page.inputValue("#form-bot-id") === "my-bot", "name edits must not replace a manually entered ID");
+  await page.fill("#form-bot-summary", "A workspace teammate.");
+
+  await page.evaluate(() => { window.__TEST_STATE__.failAutogen = true; });
+  await idea.fill("  Review pull requests  ");
+  await idea.press("Enter");
+  const failedStatus = page.locator('#autogen-status[data-state="error"]');
+  await failedStatus.waitFor();
+  assert((await failedStatus.textContent()).includes("초안을 만들지 못했습니다"), "generation errors must show a safe, localized message");
+  assert(await idea.inputValue() === "  Review pull requests  ", "generation errors must not erase the idea");
+  assert(await page.evaluate(() => !window.__TEST_STATE__.counts.bots_create), "Enter in the idea field must not save the form");
+
+  await page.evaluate(() => { window.__TEST_STATE__.failAutogen = false; });
+  for (const [reason, words] of [
+    ["quota_wall", "구독 사용 한도에 도달했습니다"],
+    ["login_wall", "로그인이 필요합니다"],
+    ["in_flight", "이미 만들고 있습니다"],
+    ["budget", "모델 실행을 더 시작할 수 없습니다"],
+    ["cli_refused", "CLI가 초안 생성에 실패했습니다"],
+  ]) {
+    await page.evaluate((reason) => { window.__TEST_STATE__.autogenRefusal = reason; }, reason);
+    await page.click("#btn-autogen-bot");
+    assert((await failedStatus.textContent()).includes(words), `${reason} must have its own localized explanation`);
+  }
+  await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = null; });
+  await page.click("#btn-autogen-bot");
+  await page.waitForFunction(() => Boolean(window.__TEST_STATE__.finishAutogen));
+  assert(await page.locator("#btn-autogen-bot").isDisabled(), "generation must disable the button while the model is running");
+  assert(await page.locator("#btn-submit-bot").isDisabled(), "save must wait for the draft");
+  const gen = await page.evaluate(() => ({
+    args: window.__TEST_STATE__.autogenRequests.at(-1),
+    press: window.__TEST_STATE__.personHeadersSeen.at(-1),
+  }));
+  assert(gen.press.cmd === "bots_auto_generate_draft" && gen.press.hand === "person", "generating must send the person header");
+  assert(gen.args.idea === "Review pull requests" && gen.args.locale === "ko" && gen.args.preferred_provider === "codex", "generating must send the trimmed idea, locale, and provider preference");
+  await page.evaluate(() => { window.__TEST_STATE__.finishAutogen(); });
+  const readyStatus = page.locator('#autogen-status[data-state="ready"]');
+  await readyStatus.waitFor();
+  assert((await readyStatus.textContent()).includes("Claude · claude-opus-4"), "the draft must name the model that generated it");
+  const fields = {
+    "bot-id": "bot-change-reviewer",
+    "bot-name": "Change Reviewer",
+    "bot-summary": "Looks for regressions before merge.",
+    shape: "star",
+    palette: "violet",
+    provider: "claude",
+    account: "",
+    model: "claude-opus-4",
+    effort: "medium",
+    "role-md": "# Change Reviewer\n\n## Working Style\nCheck the diff and explain each finding.",
+  };
+  for (const [field, value] of Object.entries(fields)) {
+    assert(await page.inputValue(`#form-${field}`) === value, `draft must populate ${field}`);
+  }
+  assert(await page.locator("#form-role-bytes").textContent() === `${new TextEncoder().encode(fields["role-md"]).length} / 16,384 B`, "the editor must count the generated Soul bytes");
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-autogen-draft.png"), fullPage: false });
+  await page.click("#btn-submit-bot");
+  await page.locator("#bot-modal").waitFor({ state: "hidden" });
+  const draft = await page.evaluate(() => window.__TEST_STATE__.createdPayloads.at(-1));
+  assert(draft.id === fields["bot-id"] && draft.role_md === fields["role-md"], "saving must persist the generated Soul as ROLE.md");
+  assert(draft.binding.account_id === null, "a generated draft must save as Follow IDE, not as an account pin");
+
+  await page.click("#inspector-tab-memory");
+  await page.click("#btn-edit-bot");
+  assert(await page.locator("#autogen-panel").isHidden() && await page.locator("#form-role-field").isHidden(), "editing a saved bot must not show generation or the new-bot Soul editor");
+  await page.keyboard.press("Escape");
+  assert(await page.locator("#btn-peer-relay").isVisible() && await page.locator("#btn-take-control").isVisible(), "the stage must show bot controls after creation");
+
+  await page.click("#btn-new-bot");
+  await page.fill("#form-bot-name", "성능 리뷰어");
+  await page.fill("#form-bot-summary", "Reviews performance.");
+  await page.click("#btn-submit-bot");
+  await page.locator("#bot-modal").waitFor({ state: "hidden" });
+  const koreanBot = await page.evaluate(() => window.__TEST_STATE__.createdPayloads.at(-1));
+  assert(koreanBot.id === "bot-1", "a Korean name must save without a manual ID");
+  assert(koreanBot.binding.account_id === null, "a manual draft must also save as Follow IDE by default");
+  await page.click("#btn-new-bot");
+  await page.fill("#form-bot-name", "성능 리뷰어");
+  assert(await page.inputValue("#form-bot-id") === "bot-2", "fallback IDs must skip existing bots");
+  await page.keyboard.press("Escape");
+
+  await page.fill("#routine-prompt", "Check the nightly build");
+  await page.press("#routine-prompt", "Enter");
+  await page.waitForFunction(() => document.querySelectorAll("#routines-list > li").length === 1);
+  await page.click("#btn-delete-bot");
+  await page.click("#btn-delete-bot");
+  await page.getByRole("option", { name: /성능 리뷰어/ }).waitFor({ state: "hidden" });
+  assert(await page.evaluate(() => window.__TEST_STATE__.bootstrap.routines.some(({ spec }) => spec.bot_id === "bot-1")), "the deleted bot's routine must still reference bot-1 in this fixture");
+  await page.click("#btn-new-bot");
+  await page.fill("#form-bot-name", "테스트 리뷰어");
+  assert(await page.inputValue("#form-bot-id") === "bot-2", "fallback IDs must skip bot-1 while a routine still references it");
+  await page.keyboard.press("Escape");
+  assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
   await browser.close();
   server.close();

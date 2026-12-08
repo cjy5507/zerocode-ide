@@ -40,7 +40,7 @@ use zerocode_core::codex_account::{
 pub(crate) use zerocode_core::codex_account::STORE_FILE as ACCOUNT_STORE_FILE;
 pub(crate) const MANAGED_ACCOUNTS_DIR: &str = "codex-accounts";
 pub(crate) const MANAGED_HOME_DIR: &str = "home";
-const SYSTEM_HOME_DIR: &str = ".codex";
+pub(crate) const SYSTEM_HOME_DIR: &str = ".codex";
 const RUNTIME_RECORD_FILE: &str = "codex-runtime-auth.json";
 const MODEL_CACHE_FILE: &str = "models_cache.json";
 const RUNTIME_MODEL_CACHE_VERSION: u8 = 1;

@@ -1,5 +1,7 @@
 //! Source-level architecture and security contracts for ZeroCode Bots.
 
+use zerocode_core::bots::{MAX_BOT_ID_LEN, MAX_ROLE_BYTES};
+
 use super::quiet_children::code_only;
 use super::support::{block_after, catalog_block, strip_comments, strip_rust_comments};
 
@@ -10,6 +12,9 @@ const RELAY_CORE: &str = include_str!("../../../zerocode-core/src/bots/relay.rs"
 const BOTS_I18N: &str = include_str!("../../../../ui/bots/bots-i18n.js");
 const BOTS_JS: &str = include_str!("../../../../ui/bots/bots.js");
 const BOTS_HTML: &str = include_str!("../../../../ui/bots/index.html");
+const BOTS_CSS: &str = include_str!("../../../../ui/bots/bots.css");
+const TOKENS_CSS: &str = include_str!("../../../../ui/tokens.css");
+const USAGE_CMD: &str = include_str!("../../src/cmd/usage.rs");
 const BOT_CHARACTERS: &str = include_str!("../../../../ui/bots/characters.js");
 const SELF_SURFACE: &str = include_str!("../../src/computer_use/self_surface.rs");
 const SETTINGS_RUNTIME: &str = include_str!("../../src/settings_runtime.rs");
@@ -21,7 +26,8 @@ const SHELL_I18N_CATALOGS: &str = super::support::I18N_CATALOGS;
 /// What the Bots window runs only by the person's own hand: a turn that
 /// starts a CLI on the person's accounts, a job stood up or switched on to
 /// run with nobody watching, an answer, a takeover and a removal.
-const PERSON_ONLY_BOTS_COMMANDS: [&str; 9] = [
+const PERSON_ONLY_BOTS_COMMANDS: [&str; 10] = [
+    "bots_auto_generate_draft",
     "bots_delete",
     "bots_send_message",
     "bots_peer_reply",
@@ -92,14 +98,16 @@ fn person_only_bots_commands_carry_hand_and_check_person() {
     }
 }
 
-/// A bot's turn runs for minutes — a 120 s wire turn, up to 300 s more for
-/// each approval, two collaboration turns after it. Run on Tauri's async
-/// runtime it holds one of that runtime's few worker threads the whole time;
-/// it goes to the blocking pool instead, as the usage reads do.
+/// A bot's turn or a one-shot draft can hold a thread for seconds to minutes.
+/// Send it to the blocking pool instead of Tauri's async workers.
 #[test]
 fn bots_turns_run_on_the_blocking_pool_not_the_async_runtime() {
     let code = shipped_bots_cmd();
-    for command in ["bots_send_message", "bots_peer_reply"] {
+    for command in [
+        "bots_send_message",
+        "bots_peer_reply",
+        "bots_auto_generate_draft",
+    ] {
         let opens = format!("pub(crate) async fn {command}(");
         assert!(
             code.contains(&opens),
@@ -110,6 +118,116 @@ fn bots_turns_run_on_the_blocking_pool_not_the_async_runtime() {
             "`{command}` runs its turn on the async runtime instead of the blocking pool"
         );
     }
+    let draft = block_after(&code, "pub(crate) async fn bots_auto_generate_draft(");
+    let (before_spawn, _) = draft
+        .split_once("tauri::async_runtime::spawn_blocking(")
+        .unwrap();
+    assert!(before_spawn.contains("if turn_hand_of(hand) != TurnHand::Person"));
+}
+
+#[test]
+fn bots_draft_shapes_palettes_and_limits_match_the_ui() {
+    let code = shipped_bots_cmd();
+    let characters = strip_comments(BOT_CHARACTERS);
+    let js = strip_comments(BOTS_JS);
+    let character_id = regex::Regex::new(r#"\bid\s*:\s*"([^"]+)""#).unwrap();
+    for (backend, frontend) in [
+        ("AUTOGEN_SHAPES", "SHAPES"),
+        ("AUTOGEN_PALETTES", "PALETTES"),
+    ] {
+        let (_, declaration) = code.split_once(&format!("const {backend}:")).unwrap();
+        let (_, array) = declaration.split_once("= [").unwrap();
+        let (array, _) = array.split_once("];").unwrap();
+        let rust_ids: Vec<_> = array.split('"').skip(1).step_by(2).collect();
+        let (_, array) = characters
+            .split_once(&format!("const {frontend} = ["))
+            .unwrap();
+        let (array, _) = array.split_once("];").unwrap();
+        let js_ids: Vec<_> = character_id
+            .captures_iter(array)
+            .map(|id| id.extract::<1>().1[0])
+            .collect();
+        assert!(!js_ids.is_empty(), "no IDs found in {frontend}");
+        assert_eq!(rust_ids, js_ids, "{backend} must match {frontend}");
+    }
+
+    for (name, core_limit) in [
+        ("MAX_BOT_ID_LEN", MAX_BOT_ID_LEN),
+        ("MAX_ROLE_BYTES", MAX_ROLE_BYTES),
+    ] {
+        let (_, declaration) = js.split_once(&format!("const {name} =")).unwrap();
+        let (literal, _) = declaration.split_once(';').unwrap();
+        let js_limit: usize = literal.trim().replace('_', "").parse().unwrap();
+        assert_eq!(
+            js_limit, core_limit,
+            "ui/bots/bots.js {name} must match core"
+        );
+    }
+    let (input, _) = BOTS_HTML
+        .split_once("id=\"form-bot-id\"")
+        .unwrap()
+        .1
+        .split_once('>')
+        .unwrap();
+    let limit: usize = input
+        .split_once("maxlength=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0
+        .parse()
+        .unwrap();
+    assert_eq!(
+        limit, MAX_BOT_ID_LEN,
+        "#form-bot-id maxlength must match core"
+    );
+}
+
+#[test]
+fn bots_codex_system_home_label_comes_from_the_backend() {
+    assert!(!BOTS_JS.contains("~/.codex"));
+    let code = shipped_bots_cmd();
+    let options = block_after(&code, "pub(crate) fn collect_codex_options(");
+    assert!(
+        options.contains(
+            r#"home_label: Some(format!("~/{}", crate::codex_accounts::SYSTEM_HOME_DIR))"#
+        )
+    );
+}
+
+#[test]
+fn bots_manual_id_suggestions_use_only_backend_reserved_ids() {
+    let js = strip_comments(BOTS_JS);
+    let suggest = block_after(&js, "function suggestBotId() {");
+    assert!(suggest.contains("new Set(state.reservedBotIds)"));
+    assert!(
+        !suggest.contains("state.routines") && !suggest.contains("state.registry"),
+        "suggestBotId must not rebuild the reserved ID list from local bots or routines"
+    );
+}
+
+#[test]
+fn bots_draft_uses_the_named_wall_timeout() {
+    let code = shipped_bots_cmd();
+    let command = block_after(&code, "pub(crate) async fn bots_auto_generate_draft(");
+    assert!(command.contains("run_autogen(") && !command.contains("Duration::"));
+    let run = block_after(&code, "fn run_autogen(");
+    let (_, budgeted) = run.split_once("match run_budgeted(").unwrap();
+    let (arguments, _) = budgeted.split_once(") {").unwrap();
+    assert_eq!(
+        arguments
+            .trim_end()
+            .trim_end_matches(',')
+            .lines()
+            .last()
+            .map(str::trim),
+        Some("AUTOGEN_WALL_TIMEOUT")
+    );
+    assert!(
+        !run.contains("Duration::"),
+        "use AUTOGEN_WALL_TIMEOUT, not an inline duration"
+    );
 }
 
 /// A bot never chooses the person's account: it neither writes Antigravity's
@@ -328,6 +446,91 @@ fn a_settings_change_reaches_the_bots_window() {
         broadcast.contains("BOTS_WINDOW_LABEL"),
         "a settings change never reaches the Bots window, so it keeps the theme and language it opened in"
     );
+}
+
+#[test]
+fn bots_css_collapses_hidden_inspector_and_uses_defined_tokens() {
+    let css = strip_comments(BOTS_CSS);
+    let tokens = strip_comments(TOKENS_CSS);
+    assert!(block_after(&css, ".bots-workspace {").contains("260px minmax(0, 1fr) auto;"));
+    assert!(css.contains("\n\n.bots-inspector {\n  width: 320px;"));
+    assert!(block_after(&css, ".bots-inspector[hidden]").contains("display: none;"));
+    let compact = &css[css
+        .find("@media (max-width: 1020px)")
+        .expect("narrow layout")..];
+    assert!(block_after(compact, ".bots-inspector {").contains("width: min(340px, 100%);"));
+    for (at, _) in css.match_indices("var(--") {
+        let name = css[at + "var(".len()..]
+            .split([',', ')'])
+            .next()
+            .expect("token name")
+            .trim();
+        assert!(
+            tokens.contains(&format!("{name}:")),
+            "undefined Bots CSS token {name}"
+        );
+    }
+    assert!(
+        hex_colours(&css).is_empty(),
+        "Bots CSS must use colour tokens"
+    );
+    let reduced = block_after(&css, "@media (prefers-reduced-motion: reduce) {");
+    for selector in [
+        ".bots-btn",
+        ".bots-insp-tab",
+        ".bots-pill",
+        ".bots-account-status",
+        "#autogen-status",
+    ] {
+        let body = block_after(&css, &format!("{selector} {{"));
+        assert!(
+            body.contains("transition:")
+                && body.contains("var(--motion-fast) var(--ease-standard)")
+        );
+        assert!(
+            reduced.contains(selector),
+            "missing reduced-motion coverage for {selector}"
+        );
+    }
+}
+
+#[test]
+fn bots_window_refreshes_shared_ide_context_live() {
+    let js = strip_comments(BOTS_JS);
+    let boot = block_after(&js, "async function boot() {");
+    for event in ["bots:accounts-changed", "summon-lineup:read"] {
+        let (_, listener) = boot
+            .split_once(&format!("listener(\"{event}\""))
+            .expect("context refresh listener");
+        assert!(
+            listener
+                .lines()
+                .take(2)
+                .any(|line| line.contains("refreshSharedContext()")),
+            "{event} must refresh the Bots context"
+        );
+    }
+    let settings = block_after(boot, "listener(\"settings:changed\"");
+    assert!(settings.contains("refreshSharedContext()"));
+    assert!(
+        settings.contains("followPersonSettings()")
+            && settings.contains("if (changed) repaintWords()")
+    );
+    let refresh = block_after(&js, "async function refreshSharedContext() {");
+    assert!(refresh.contains("invokeCmd(\"bots_refresh_context\")"));
+    assert!(
+        refresh.contains("applySharedContext(snap)") && refresh.contains("renderSharedContext()")
+    );
+    assert!(
+        block_after(&js, "function openBotModal(bot = null) {").contains("refreshSharedContext()")
+    );
+
+    let code = shipped_bots_cmd();
+    let emit = block_after(&code, "pub(crate) fn emit_bots_accounts_changed(");
+    assert!(emit.contains("emit_to(BOTS_WINDOW_LABEL, BOTS_ACCOUNTS_CHANGED_EVENT, ())"));
+    assert!(USAGE_CMD.contains("crate::cmd::bots::emit_bots_accounts_changed(&app)"));
+    let open = block_after(&code, "pub(crate) fn open_ide_accounts_settings(");
+    assert!(open.contains("emit_to(MAIN_WINDOW_LABEL, \"settings:open\", \"provider-accounts\")"));
 }
 
 /// The Bots window is given what it uses and nothing more: its code reads no

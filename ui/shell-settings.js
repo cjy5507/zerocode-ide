@@ -1055,10 +1055,6 @@ listen("settings:changed", (event) => {
   void refreshSettingsSnapshot();
 }).catch(() => {});
 
-listen("settings:open", () => {
-  if (!isPopout) setSettingsOpen(true);
-}).catch(() => {});
-
 /* What each rail item can be found by. The words a person types are the ones
  * they READ, so a section's own name and the labels of the controls on it are
  * what the query is matched against — Orca's `searchEntries` per section, with
@@ -1260,6 +1256,15 @@ function paintSettingsSearch(preferred = settingsPane) {
   }
   showSettingsPane(standing.includes(preferred) ? preferred : (standing[0] ?? preferred));
 }
+
+listen("settings:open", (ev) => {
+  if (isPopout) return;
+  setSettingsOpen(true);
+  const pane = ev?.payload;
+  if (typeof pane === "string" && settingsPaneById.has(pane) && settingsPaneAvailable(pane)) {
+    showSettingsPane(pane);
+  }
+}).catch(() => {});
 
 el("settings-search").addEventListener("input", () => paintSettingsSearch());
 el("settings-back").addEventListener("click", () => setSettingsOpen(false));

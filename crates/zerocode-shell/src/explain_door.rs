@@ -36,7 +36,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter as _, Manager as _};
 use zerocode_core::artifact::{Artifact, ArtifactKind};
 use zerocode_core::capabilities::OneShotRoad;
-use zerocode_core::explain::{self, Ask, Kind, OneShotPrompt, why};
+pub(crate) use zerocode_core::explain::why;
+use zerocode_core::explain::{self, Ask, Kind, OneShotPrompt};
 use zerocode_core::explain_desk::{
     Decision, Desk, Heard, Held, PaneFacts, State, Term, decide, heard,
 };
@@ -589,7 +590,7 @@ fn run_once_for(
 }
 
 /// Why the launch ledger would not start a run.
-fn budget_token(refusal: &BudgetRefusal) -> &'static str {
+pub(crate) fn budget_token(refusal: &BudgetRefusal) -> &'static str {
     match refusal {
         BudgetRefusal::Resting { .. } => why::QUOTA_WALL,
         BudgetRefusal::Running => why::IN_FLIGHT,
@@ -600,7 +601,7 @@ fn budget_token(refusal: &BudgetRefusal) -> &'static str {
 /// Why a CLI that ran did not answer: the quota wall and the login wall are
 /// read by the same words the window reads a pane's by; anything else is the
 /// CLI's own refusal.
-fn refused_token(agent: &str, words: &str, once: &Once) -> &'static str {
+pub(crate) fn refused_token(agent: &str, words: &str, once: &Once) -> &'static str {
     let said = format!("{}\n{words}", once.stderr_tail);
     match one_shot_cause(agent, &said) {
         Some(StallCause::QuotaWall) => why::QUOTA_WALL,

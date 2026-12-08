@@ -1359,6 +1359,7 @@ fn observe_login_line(flow_id: &str, line: &str) {
 pub(crate) fn start_login(
     config_root: PathBuf,
     agy_program: &Path,
+    on_saved: impl FnOnce() + Send + 'static,
 ) -> Result<AntigravityLoginStatus, String> {
     {
         let guard = login_slot()
@@ -1491,6 +1492,7 @@ pub(crate) fn start_login(
             } else {
                 None
             };
+            let saved = matches!(&final_save, Some(Ok(_)));
 
             let mut guard = login_slot()
                 .lock()
@@ -1511,6 +1513,10 @@ pub(crate) fn start_login(
                     flow.error = Some("agy 로그인이 완료되지 않았습니다.".to_string());
                 }
                 flow.stdin_tx = None;
+            }
+            drop(guard);
+            if saved {
+                on_saved();
             }
         })
         .map_err(|error| error.to_string())?;

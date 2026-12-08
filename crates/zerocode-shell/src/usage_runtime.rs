@@ -2776,6 +2776,7 @@ fn compute_antigravity_plan(
 pub(super) fn antigravity_account_usage_report(
     state: &State<'_, AppState>,
     force: bool,
+    on_switched: impl FnOnce(),
 ) -> AntigravityAccountUsageReport {
     let settings = load_settings_resilient(state.settings()).document;
     let usage_enabled = settings.antigravity_usage_enabled;
@@ -2802,6 +2803,7 @@ pub(super) fn antigravity_account_usage_report(
         let refreshed = compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
         plan = refreshed.0;
         accounts = refreshed.1;
+        on_switched();
     }
 
     let fetching = accounts.iter().any(|row| row.fetching);
@@ -2816,6 +2818,7 @@ pub(super) fn antigravity_account_usage_report(
 pub(super) fn apply_antigravity_account_switch(
     state: &State<'_, AppState>,
     token: &str,
+    on_switched: impl FnOnce(),
 ) -> Result<AntigravityAccountUsageReport, String> {
     let settings = load_settings_resilient(state.settings()).document;
     let mode = settings.antigravity_autoswitch_mode;
@@ -2835,10 +2838,9 @@ pub(super) fn apply_antigravity_account_switch(
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((now_ms, to));
     remember_antigravity_pick(local_data_root, None);
     clear_antigravity_usage_cache(local_data_root);
-    Ok(antigravity_account_usage_report(
-        state,
-        settings.antigravity_usage_enabled,
-    ))
+    let report = antigravity_account_usage_report(state, settings.antigravity_usage_enabled, || {});
+    on_switched();
+    Ok(report)
 }
 
 /* ---- CI checks --------------------------------------------------------------
