@@ -44024,7 +44024,12 @@ const homecoming = await page.evaluate(async () => {
   // 몸 크기가 그대로여도 무대가 줄면 판은 다시 놓인다 — 무대 관찰자의 몫.
   placed.length = 0;
   stage.style.width = "480px";
-  await new Promise((done) => setTimeout(done, 300));
+  // The stage's observer places the pane again after its settle, on the placing chain: the frame that
+  // reports the new size, a timer queued behind the observer's (`TERM_RESIZE_SETTLE_MS`), then that
+  // chain — not a fixed 300 ms, which a busy runner outran (macOS, run 47953471440).
+  for (let frame = 0; frame < 2; frame += 1) await new Promise(requestAnimationFrame);
+  await new Promise((done) => setTimeout(done, TERM_RESIZE_SETTLE_MS));
+  await browserPlacing;
   const shrunkYard = stage.getBoundingClientRect();
   const shrunk = placed.at(-1);
   seen.followsTheStage =
