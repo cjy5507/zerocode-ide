@@ -5720,6 +5720,203 @@ async fn e2e_compact_after_ctrl_o_says_what_it_did_under_the_conversation_drawn_
     assert_said_once_under_the_redraw(&capture, ROWS, toggled_at, " removed · ", "/compact");
 }
 
+/// The prompt of the turns that think aloud in [`THINKING_SENTENCES`].
+const THINKING_PROMPT: &str = "Summarise the fixture";
+
+/// What Ctrl+T shows: the overlay opened on the screen as it stands, its rows
+/// between the line under its title and the line that closes it, joined with
+/// their blanks made one, so a sentence the overlay wraps reads whole. Read
+/// once the line under the title no longer says the saved history is being
+/// read: opened with no search, the overlay goes on showing this
+/// conversation's record after that read. The overlay is closed again before
+/// this returns.
+fn ctrl_t_record(run: &mut PtyRun, rows: u16) -> String {
+    const TITLE: &str = "Transcript";
+    const READING: &str = "reading saved history";
+    const CLOSES: &str = "ctrl+t/esc close";
+    let shown = |bytes: &[u8], read: bool| {
+        let visible = settled_screen(bytes, rows).visible();
+        visible.iter().any(|row| row.contains(CLOSES)) && !(read && visible.iter().any(|row| row.contains(READING)))
+    };
+    run.send(&[0x14]).expect("open Ctrl+T");
+    run.wait_until(0, TEST_TIMEOUT, |bytes| shown(bytes, true));
+    wait_until_quiet(run, Duration::from_millis(300), TEST_TIMEOUT);
+    let visible = settled_screen(&run.snapshot_output(), rows).visible();
+    run.send(&[0x14]).expect("close Ctrl+T");
+    run.wait_until(0, TEST_TIMEOUT, |bytes| !shown(bytes, false));
+    let title = visible.iter().position(|row| row.trim() == TITLE).expect("the overlay's title");
+    let closes = visible.iter().rposition(|row| row.contains(CLOSES)).expect("the overlay's closing line");
+    visible[title + 2..closes].join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The Ctrl+T record of one turn that thought aloud holds its prompt, its
+/// thought word for word and its answer, each once and in that order.
+fn assert_the_record_holds_the_turn(record: &str, scenario: &str) {
+    let words = THINKING_SENTENCES.concat();
+    let once = |needle: &str| {
+        assert_eq!(record.matches(needle).count(), 1, "{scenario}: `{needle}` stands once in Ctrl+T: {record}");
+        record.find(needle).unwrap_or_default()
+    };
+    let (prompt, thought, answer) = (once(THINKING_PROMPT), once(words.as_str()), once("Summary"));
+    assert!(prompt < thought && thought < answer, "{scenario}: in the order it came: {record}");
+}
+
+/// A thought the view turned under during the turn stays in the Ctrl+T
+/// record, word for word and once, after the turn's end draws the
+/// conversation again (t-167039). The redraw emptied the record and built it
+/// again from the saved turns, which hold no thinking: the thought that row
+/// said Ctrl+T keeps whole was gone the moment the turn ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ctrl_t_keeps_a_thought_the_view_turned_under_once_the_turn_has_ended() {
+    const ROWS: u16 = 40;
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    let service = ScriptedAnthropicService::thinking(&THINKING_SENTENCES, Duration::from_millis(500), THINKING_ANSWER)
+        .await
+        .expect("start thinking script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(format!("{THINKING_PROMPT}\r").as_bytes()).expect("send prompt");
+    // The second sentence is out (event 3), so the first has come: the view
+    // turns inside the block.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !service.event_marks().iter().any(|mark| mark.request_index == 0 && mark.event_index == 3) {
+        assert!(Instant::now() < deadline, "the second sentence was never sent");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let toggled_at = run.output_len();
+    run.send(b"\x0f").expect("turn the view inside the thought");
+    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), TEST_TIMEOUT);
+    run.wait_until(toggled_at, Duration::from_secs(30), |after| times_cleared(after) > 0);
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    let record = ctrl_t_record(&mut run, ROWS);
+    let _ = run.finish();
+    assert_the_record_holds_the_turn(&record, "after the turn's redraw");
+}
+
+/// Ctrl+T before and after a redraw the person asks for while zo rests: one
+/// turn that thought aloud, then `redraw` typed and the screen cleared.
+async fn ctrl_t_around_a_redraw(redraw: &[u8], env: &[(&str, &str)]) -> (String, String) {
+    const ROWS: u16 = 40;
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    let service = ScriptedAnthropicService::thinking(&THINKING_SENTENCES, Duration::from_millis(50), THINKING_ANSWER)
+        .await
+        .expect("start thinking script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        env,
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(format!("{THINKING_PROMPT}\r").as_bytes()).expect("send prompt");
+    run.wait_for_history_row(strings::TURN_DONE_IN, Duration::from_secs(20));
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    let before = ctrl_t_record(&mut run, ROWS);
+    let asked_at = run.output_len();
+    run.send(redraw).expect("ask for the redraw");
+    run.wait_until(asked_at, TEST_TIMEOUT, |after| times_cleared(after) > 0);
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    let after = ctrl_t_record(&mut run, ROWS);
+    let _ = run.finish();
+    (before, after)
+}
+
+/// Ctrl+O while zo rests draws the conversation again in the other view, and
+/// the Ctrl+T record is what it was, its thought too (t-167039). The redraw
+/// built the record again from the saved turns, which hold no thinking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ctrl_t_holds_what_it_held_after_ctrl_o_draws_the_conversation_again() {
+    let (before, after) = ctrl_t_around_a_redraw(b"\x0f", &[]).await;
+    assert_the_record_holds_the_turn(&before, "before ctrl+o");
+    assert_eq!(after, before, "Ctrl+T holds what it held before ctrl+o");
+}
+
+/// A theme chosen while zo rests draws the conversation again in it, and the
+/// Ctrl+T record is what it was, its thought too, with the command under it
+/// as any command is (t-167039).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ctrl_t_holds_what_it_held_after_a_theme_draws_the_conversation_again() {
+    let (before, after) = ctrl_t_around_a_redraw(b"/theme dracula\r", &[("COLORTERM", "truecolor")]).await;
+    assert_the_record_holds_the_turn(&before, "before /theme");
+    assert!(
+        after.strip_prefix(&before).is_some_and(|added| added.matches("/theme dracula").count() == 1),
+        "Ctrl+T holds what it held before /theme, and the command under it:\nbefore: {before}\nafter: {after}"
+    );
+}
+
+/// A session resumed after ctrl+o drew the one before it again has its own
+/// Ctrl+T record, built from its saved turns, as before t-167039: the record
+/// ctrl+o keeps is the session's own and goes with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ctrl_t_after_resume_holds_the_resumed_sessions_record() {
+    const ROWS: u16 = 40;
+    const FIRST: &str = "PROMPT-OF-THE-FIRST-CHAT";
+    const SECOND: &str = "PROMPT-OF-THE-SECOND-CHAT";
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("answered\n").await.expect("start text script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(format!("{FIRST}\r").as_bytes()).expect("send the first prompt");
+    run.wait_for_history_row(strings::TURN_DONE_IN, Duration::from_secs(20));
+    let first = session_id_of(&wait_for_transcript(&layout, FIRST, TEST_TIMEOUT));
+    let new_at = run.output_len();
+    run.send(b"/new\r").expect("start a new chat");
+    run.wait_for_after(strings::START_HEADING, new_at, TEST_TIMEOUT);
+    run.send(format!("{SECOND}\r").as_bytes()).expect("send the second prompt");
+    // `/new` leaves the first chat's rows on the screen: its turn ended too.
+    run.wait_until(0, Duration::from_secs(20), |bytes| {
+        settled_screen(bytes, ROWS).transcript().iter().filter(|row| row.contains(strings::TURN_DONE_IN)).count() >= 2
+    });
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    let toggled_at = run.output_len();
+    run.send(b"\x0f").expect("turn the view");
+    run.wait_until(toggled_at, TEST_TIMEOUT, |after| times_cleared(after) > 0);
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    run.send(format!("/resume {first}\r").as_bytes()).expect("resume the first chat");
+    // ctrl+o cleared the first chat's rows; the resume draws them again.
+    run.wait_until(0, TEST_TIMEOUT, |bytes| settled_screen(bytes, ROWS).visible().iter().any(|row| row.contains(FIRST)));
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    let record = ctrl_t_record(&mut run, ROWS);
+    let _ = run.finish();
+    assert!(
+        record.matches(FIRST).count() == 1 && !record.contains(SECOND),
+        "Ctrl+T after /resume is the resumed chat's, once: {record}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_grow_after_context_trim_with_a_live_spinner_pins_the_footer() {
     let layout = Layout::new();

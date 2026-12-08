@@ -7528,9 +7528,7 @@ impl App {
         }
         self.ui.flush_history();
         self.ui.painter.clear_terminal();
-        self.ui.forget_drawn();
-        self.session_card();
-        self.replay_history();
+        self.draw_saved_turns_again();
         self.ui.note(SystemLevel::Info, &word);
     }
 
@@ -7558,13 +7556,27 @@ impl App {
         }
         self.ui.flush_history();
         self.ui.painter.clear_terminal();
-        self.ui.forget_drawn();
-        self.session_card();
-        self.replay_history();
+        self.draw_saved_turns_again();
         self.ui.note(level, &text);
         for (level, text) in said {
             self.ui.note(level, &text);
         }
+    }
+
+    /// The session card and the saved turns drawn again on a cleared screen,
+    /// for [`Self::turn_view`] and [`Self::redraw_in_chosen_theme`]. The
+    /// Ctrl+T record stays as it was (t-167039): the saved turns hold no
+    /// thinking, so the record a replay rebuilds had lost every thought, and
+    /// the session is the same one.
+    fn draw_saved_turns_again(&mut self) {
+        let record = std::mem::take(&mut self.ui.transcript_items);
+        let (bytes, evict_cursor) = (self.ui.transcript_bytes, self.ui.transcript_evict_cursor);
+        self.ui.forget_drawn();
+        self.session_card();
+        self.replay_history();
+        self.ui.transcript_items = record;
+        self.ui.transcript_bytes = bytes;
+        self.ui.transcript_evict_cursor = evict_cursor;
     }
 
     /// codex 의 세션 정보 셀 — 부팅 카드다. 새로 열 때도, `/resume` 이 세션을
