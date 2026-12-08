@@ -96,6 +96,14 @@ pub enum Command {
     AccountSwitch {
         label: String,
     },
+    /// The window's click on a row of the run list (t-167212,
+    /// `zerocode_core::run_link`): open that helper's or shell's page as the
+    /// list's Enter does, if the list still holds the id and nothing else is
+    /// in front. Otherwise nothing moves.
+    OpenRun {
+        /// The row's helper id or shell task id.
+        id: String,
+    },
     /// The parent asked this teammate to leave (`teammate.close`, t-2513
     /// §2.2). An idle teammate writes its closing document and exits; one
     /// mid-turn cancels the turn first. A root session never receives it —

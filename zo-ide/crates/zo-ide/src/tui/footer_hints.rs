@@ -267,9 +267,11 @@ pub fn agent_badge(running: usize, width: usize) -> Option<Line> {
 }
 
 /// The idle shells' chip (t-158340): how many `run_in_background` shells of
-/// this session still run after the turn that started them ended.
+/// this session still run after the turn that started them ended. `keyed`
+/// adds the key that lists them (t-167212) — the first words to go when the
+/// row is short.
 #[must_use]
-pub fn shell_badge(running: usize, width: usize) -> Option<Line> {
+pub fn shell_badge(running: usize, width: usize, keyed: bool) -> Option<Line> {
     if running == 0 {
         return None;
     }
@@ -281,13 +283,25 @@ pub fn shell_badge(running: usize, width: usize) -> Option<Line> {
         Span::new("$ ", cyan),
         Span::new(format!("{running} {noun} running"), cyan),
     ]);
+    let with_key = keyed.then(|| {
+        let mut spans = full.spans.clone();
+        spans.extend([Span::dim(SEPARATOR), Span::bold(KEY_AGENTS), Span::dim(TO_VIEW)]);
+        Line::new(spans)
+    });
     let bare = Line::new(vec![Span::new("$ ", cyan), Span::new(running.to_string(), cyan)]);
-    [full, bare].into_iter().find(|line| line.width() <= budget)
+    with_key
+        .into_iter()
+        .chain([full, bare])
+        .find(|line| line.width() <= budget)
 }
 
 /// The chips at the right of the row, in order — helpers, shells, warnings —
 /// joined while they fit half the row; past that the later one stands alone,
 /// so a warning is never the one dropped.
+///
+/// The shells' chip names the key that lists them where the helpers' chip
+/// does not name it already (t-167212), and only while every chip that
+/// stands without those words still stands with them.
 fn right_badges(
     warnings: usize,
     running_agents: usize,
@@ -296,19 +310,31 @@ fn right_badges(
 ) -> Option<Line> {
     let available = width.saturating_sub(BADGE_RIGHT_MARGIN);
     let budget = (available / 2).max(BADGE_MIN_BUDGET).min(available);
+    let beside = |left: Line, right: Line| {
+        let mut spans = left.spans;
+        spans.push(Span::dim(SEPARATOR));
+        spans.extend(right.spans);
+        Line::new(spans)
+    };
+    if running_agents == 0 {
+        match (shell_badge(running_shells, width, true), warning_badge(warnings, width)) {
+            (Some(shells), None) => return Some(shells),
+            (Some(shells), Some(warning)) if shells.width() + SEPARATOR.len() + warning.width() <= budget => {
+                return Some(beside(shells, warning));
+            }
+            _ => {}
+        }
+    }
     [
         agent_badge(running_agents, width),
-        shell_badge(running_shells, width),
+        shell_badge(running_shells, width, false),
         warning_badge(warnings, width),
     ]
     .into_iter()
     .flatten()
     .reduce(|left, right| {
         if left.width() + SEPARATOR.len() + right.width() <= budget {
-            let mut spans = left.spans;
-            spans.push(Span::dim(SEPARATOR));
-            spans.extend(right.spans);
-            Line::new(spans)
+            beside(left, right)
         } else {
             right
         }
@@ -462,13 +488,43 @@ mod tests {
             .plain()
         };
         let one = with(0, 1, 0, 80);
-        assert!(one.ends_with("$ 1 shell running"), "{one:?}");
+        assert!(one.ends_with("$ 1 shell running · alt+a to view"), "{one:?}");
         let two = with(0, 2, 0, 80);
-        assert!(two.ends_with("$ 2 shells running"), "{two:?}");
+        assert!(two.ends_with("$ 2 shells running · alt+a to view"), "{two:?}");
         let both = with(1, 2, 0, 120);
         assert!(both.ends_with("◇ 1 running · alt+a agents · $ 2 shells running"), "{both:?}");
         let warned = with(0, 1, 2, 40);
         assert!(warned.ends_with("⚠ 2 · f2"), "{warned:?}");
         assert_eq!(with(0, 0, 0, 80), "  ← for agents · ? for shortcuts");
+    }
+
+    /// The shells' chip names the key that lists them (t-167212, Claude
+    /// Code's `↓ to manage`). Short of room the key goes first, then the
+    /// words; it never costs another chip its place, and where the helpers'
+    /// chip names the same key it is not said twice.
+    #[test]
+    fn the_shell_chip_names_its_key_and_gives_it_up_first() {
+        let with = |running_agents, running_shells, warnings, width| {
+            hint_row(
+                FooterHints {
+                    mode: HintMode::Empty,
+                    warnings,
+                    running_agents,
+                    running_shells,
+                },
+                width,
+            )
+            .plain()
+        };
+        // `$ 1 shell running · alt+a to view` is 33 columns: a chip may take
+        // half the row less its clear cell, 33 of 67 columns, 32 of 66.
+        assert!(with(0, 1, 0, 67).ends_with("  $ 1 shell running · alt+a to view"));
+        assert!(with(0, 1, 0, 66).ends_with("  $ 1 shell running"));
+        assert!(with(0, 1, 0, 30).ends_with("  $ 1"));
+        // Beside a warning: both chips with the key where they fit together,
+        // both without it where only that fits — never the warning alone.
+        assert!(with(0, 2, 3, 160).ends_with("$ 2 shells running · alt+a to view · ⚠ 3 warnings · f2 to view"));
+        assert!(with(0, 2, 3, 120).ends_with("  $ 2 shells running · ⚠ 3 warnings · f2 to view"));
+        assert!(!with(1, 1, 0, 160).contains("to view"), "{:?}", with(1, 1, 0, 160));
     }
 }

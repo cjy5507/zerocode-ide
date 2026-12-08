@@ -237,6 +237,9 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     // A program the settings name, started on a terminal as a window of its
     // own (t-124579): the person's open, never an agent's press.
     "open_native_term",
+    // A click on a row of zo's run list asks that zo to open the row
+    // (t-167212): the person's click, never an agent's press.
+    "pane_open_run",
     // ZeroCode Bots human-only mutations & approvals (ZeroCode Bots Phase 2).
     "bots_auto_generate_draft",
     "bots_delete",

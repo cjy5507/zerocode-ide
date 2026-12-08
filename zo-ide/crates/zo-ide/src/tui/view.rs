@@ -13,7 +13,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::ansi::{Color, Line, Role, Span, Style};
+use super::ansi::{Color, Hyperlink, Line, Role, Span, Style};
 use super::composer::Composer;
 use super::composer::EffortTier;
 use super::ground::Ground;
@@ -2024,6 +2024,9 @@ pub struct LiveTaskRow {
     pub elapsed: Duration,
     pub tool_calls: Option<u64>,
     pub quiet: bool,
+    /// The link to this row by its helper's or shell's id, where a click on
+    /// it can open it ([`Hyperlink::run_row`], t-167212); `None` elsewhere.
+    pub link: Option<Hyperlink>,
 }
 
 /// 뷰포트 한 프레임의 재료.
@@ -2445,6 +2448,13 @@ fn footer_live_task_row(
     if width > used_w + right_w {
         spans.push(Span::raw(" ".repeat(width - used_w - right_w)));
         spans.push(Span::new(right_text, right_style));
+    }
+    // The whole row but its indent is the link, so a click anywhere on it
+    // opens it (t-167212).
+    if let Some(link) = &task.link {
+        for span in spans.iter_mut().skip(1) {
+            span.link = Some(link.clone());
+        }
     }
     Line::new(spans).truncated(width)
 }
@@ -2992,6 +3002,7 @@ mod tests {
                 elapsed: Duration::from_secs(309),
                 tool_calls: Some(14),
                 quiet: false,
+                link: None,
             },
             super::LiveTaskRow {
                 kind: super::LiveTaskKind::Shell,
@@ -3000,6 +3011,7 @@ mod tests {
                 elapsed: Duration::from_secs(72),
                 tool_calls: None,
                 quiet: false,
+                link: None,
             },
         ];
 
@@ -3036,6 +3048,7 @@ mod tests {
             elapsed: Duration::from_secs(5),
             tool_calls: Some(1),
             quiet: false,
+            link: None,
         }];
         let mut messy_pane = frame(&composer, None);
         messy_pane.width = 60;
@@ -3088,6 +3101,7 @@ mod tests {
                 elapsed: Duration::from_secs(309),
                 tool_calls: Some(14),
                 quiet: false,
+                link: None,
             },
             LiveTaskRow {
                 kind: LiveTaskKind::Agent,
@@ -3096,6 +3110,7 @@ mod tests {
                 elapsed: Duration::from_secs(92),
                 tool_calls: Some(4),
                 quiet: true,
+                link: None,
             },
             LiveTaskRow {
                 kind: LiveTaskKind::Shell,
@@ -3104,6 +3119,7 @@ mod tests {
                 elapsed: Duration::from_secs(72),
                 tool_calls: None,
                 quiet: false,
+                link: None,
             },
         ];
         let mut s4 = frame(&empty, Some(&status));
@@ -3143,6 +3159,49 @@ mod tests {
         }
     }
 
+    /// t-167212: a run list row carries the link to itself, by its helper's
+    /// or shell's id, over the whole row but its indent. An id of any other
+    /// shape has none, no address the model writes becomes one, and the row
+    /// says the same words without it.
+    #[test]
+    fn a_run_list_row_links_to_itself_by_its_id() {
+        use super::{footer_live_task_row, LiveTaskKind, LiveTaskRow};
+        use crate::tui::ansi::{write_spans, Hyperlink};
+
+        let link = |id: &str| Hyperlink::run_row(id).map(|link| link.as_str().to_string());
+        assert_eq!(link("task_6757a1b2_2").as_deref(), Some("zo-task://task_6757a1b2_2"));
+        assert_eq!(link("agent-1796736272339").as_deref(), Some("zo-task://agent-1796736272339"));
+        assert!(link("").is_none() && link("2/1").is_none() && link("a b").is_none() && link("a\u{1b}b").is_none());
+        assert!(Hyperlink::checked("zo-task://task_6757a1b2_2").is_none(), "a markdown link never makes one");
+
+        let task = LiveTaskRow {
+            kind: LiveTaskKind::Shell,
+            label: "shell".into(),
+            detail: "background bash".into(),
+            elapsed: Duration::from_secs(3),
+            tool_calls: None,
+            quiet: false,
+            link: Hyperlink::run_row("task_6757a1b2_2"),
+        };
+        let row = footer_live_task_row(&task, "shell", 5, 60);
+        assert!(row.spans[0].link.is_none(), "the indent is not the link");
+        assert!(
+            row.spans[1..]
+                .iter()
+                .all(|span| span.link.as_ref().map(Hyperlink::as_str) == Some("zo-task://task_6757a1b2_2")),
+            "{row:?}"
+        );
+        let mut bytes = String::new();
+        write_spans(&row, &mut bytes);
+        assert_eq!(
+            bytes.matches("\u{1b}]8;;zo-task://task_6757a1b2_2\u{1b}\\").count(),
+            1,
+            "one link over the row: {bytes:?}"
+        );
+        let plain = LiveTaskRow { link: None, ..task };
+        assert_eq!(footer_live_task_row(&plain, "shell", 5, 60).plain(), row.plain(), "the same words without it");
+    }
+
     /// One running helper is said in one place (t-164368). While its own row
     /// stands under `Working` the run list under the footer names only the
     /// shells, in a tall pane as in a short one; with no such row on the
@@ -3160,6 +3219,7 @@ mod tests {
             elapsed: Duration::from_secs(9),
             tool_calls: (kind == LiveTaskKind::Agent).then_some(3),
             quiet: false,
+            link: None,
         };
         let live = [
             task(LiveTaskKind::Agent, "scout", "Read · src/lib.rs"),

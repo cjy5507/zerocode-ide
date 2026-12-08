@@ -6508,6 +6508,495 @@ async fn e2e_a_background_bash_completes_as_the_foreground_ran_cell() {
     );
 }
 
+/// The visible rows of a `rows`-row pane once `ready` holds for them — what a
+/// person sees, asked again until it does.
+fn wait_for_rows(run: &mut PtyRun, rows: u16, mut ready: impl FnMut(&[String]) -> bool) -> Vec<String> {
+    let mut seen = Vec::new();
+    run.wait_until(0, TEST_TIMEOUT, |bytes| {
+        let mut screen = Screen::new(usize::from(rows));
+        screen.feed(bytes);
+        let visible = screen.visible();
+        let held = ready(&visible);
+        if held {
+            seen = visible;
+        }
+        held
+    });
+    seen
+}
+
+fn shows(rows: &[String], words: &str) -> bool {
+    rows.iter().any(|row| row.contains(words))
+}
+
+/// Every file under `dir`, read as text.
+fn texts_under(dir: &std::path::Path) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(texts_under(&path));
+        } else if let Ok(bytes) = fs::read(&path) {
+            found.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    }
+    found
+}
+
+/// A shell the model left running opens from the helpers' list (t-167212).
+/// The run list under the prompt said `$ shell background bash` and nothing
+/// more, and nothing opened it. The bottom row names the key; `←` on the
+/// empty prompt lists the shell by its command; Enter shows how long it has
+/// run and the end of its output; Esc goes back to the list and Esc again
+/// closes it. The output is drawn on the screen only: the session's record
+/// never holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_background_shell_opens_from_the_helpers_list_on_the_end_of_its_output() {
+    const ROWS: u16 = 40;
+    // Prints words its own text does not hold, so only the page can show
+    // them; outlasts every wait below, and ends by itself should zo die unasked.
+    const COMMAND: &str = "printf 'shell-out-%s\\n' 1 2; sleep 40";
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::background_bash(COMMAND, "### Done\n\n- printer started\n")
+        .await
+        .expect("start background bash script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Start the printer\r").expect("send prompt");
+    run.wait_for_history_row("printer started", TEST_TIMEOUT);
+    run.wait_for_screen("1 shell running", usize::from(ROWS), TEST_TIMEOUT);
+
+    run.send(b"\x1b[D").expect("press left on the empty prompt");
+    let list = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Running shells"));
+    assert!(
+        list.iter().any(|row| row.contains(&format!("1. $ {COMMAND}")) && row.trim_end().ends_with("running")),
+        "the list holds the shell by its command: {list:#?}"
+    );
+
+    run.send(b"\r").expect("open the shell");
+    let page = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "shell-out-2"));
+    assert!(page.iter().any(|row| row.trim() == COMMAND), "the page is titled by the command: {page:#?}");
+    assert!(
+        page.iter().any(|row| row.trim_start().starts_with("shell · ") && row.trim_end().ends_with(" · running")),
+        "the page says how long the shell has run, and that it runs: {page:#?}"
+    );
+    assert!(shows(&page, "shell-out-1"), "the output's earlier line stands above: {page:#?}");
+    assert!(shows(&page, "esc back"), "the page says how to leave it: {page:#?}");
+
+    run.send(b"\x1b").expect("back to the list");
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Running shells") && !shows(rows, "shell-out-2"));
+    run.send(b"\x1b").expect("close the list");
+    let closed = wait_for_rows(&mut run, ROWS, |rows| !shows(rows, "Running shells") && shows(rows, "1 shell running"));
+    assert!(
+        closed.iter().any(|row| row.trim_end().ends_with("$ 1 shell running · alt+a to view")),
+        "the bottom row names the key that opens the shell: {closed:#?}"
+    );
+    // Read while zo still runs: what opening the page left behind, not
+    // what its exit does with a shell still running.
+    for (path, text) in texts_under(&layout.sessions) {
+        assert!(!text.contains("shell-out-2"), "the shell's output reached the session's record: {}", path.display());
+    }
+    let capture = run.snapshot_output();
+    dump_capture(&capture, "background-shell-opens");
+    let _ = run.finish();
+}
+
+/// A shell that ends while its page is open says how it ended, and the page
+/// stays on what it said until the person closes it (t-167212); the list it
+/// goes back to no longer holds it, as the run list under the prompt does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_background_shell_that_ends_while_its_page_is_open_says_its_exit_and_the_page_stays() {
+    const ROWS: u16 = 40;
+    // Prints a word its own text does not hold; ends with 3 once the test
+    // makes `release`, by itself after 40 s.
+    const COMMAND: &str = "printf 'last-%s\\n' words; for i in $(seq 1 400); do [ -e release ] && exit 3; sleep 0.1; done";
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::background_bash(COMMAND, "### Done\n\n- waiter started\n")
+        .await
+        .expect("start background bash script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Start the waiter\r").expect("send prompt");
+    run.wait_for_history_row("waiter started", TEST_TIMEOUT);
+    run.wait_for_screen("1 shell running", usize::from(ROWS), TEST_TIMEOUT);
+    run.send(b"\x1b[D").expect("press left on the empty prompt");
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Running shells"));
+    run.send(b"\r").expect("open the shell");
+    // The page's own row: the shell's end also says its last line in the
+    // conversation (`— last: last-words`).
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "output  last-words"));
+
+    fs::write(layout.cwd.join("release"), "").expect("let the shell end");
+    let ended = wait_for_rows(&mut run, ROWS, |rows| shows(rows, " · ended · exit 3"));
+    assert!(shows(&ended, "output  last-words"), "the page stays on what the shell said: {ended:#?}");
+    // The shell's end opens a turn of its own; the page outlives it.
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    let settled = settled_screen(&run.snapshot_output(), ROWS).visible();
+    assert!(
+        shows(&settled, " · ended · exit 3") && shows(&settled, "output  last-words"),
+        "the page is still up once the shell's turn has ended: {settled:#?}"
+    );
+
+    run.send(b"\x1b").expect("back to the list");
+    let list = wait_for_rows(&mut run, ROWS, |rows| !shows(rows, "esc back") && shows(rows, "No running agents in this session."));
+    assert!(!shows(&list, "Running shells"), "the ended shell left the list: {list:#?}");
+    let capture = run.snapshot_output();
+    dump_capture(&capture, "background-shell-ends-while-open");
+    let _ = run.finish();
+}
+
+// ---------------------------------------------------------------------------
+// t-167212: a click in the window on a row of the run list opens that row,
+// through zo's own channel. The window types nothing into the pane: it calls
+// `session.open_run` on the channel of the zo that drew the row, and zo opens
+// the row only while its own list holds it and nothing else is in front.
+// The method and the link's head are written out here as the window sends
+// and reads them (`zerocode_core::run_link`).
+// ---------------------------------------------------------------------------
+
+const OPEN_RUN: &str = "session.open_run";
+const RUN_LINK_HEAD: &str = "\u{1b}]8;;zo-task://";
+/// What the window's pane gives `TERM_PROGRAM`.
+const WINDOW_TERMINAL: (&str, &str) = ("TERM_PROGRAM", "ZeroCode");
+
+/// Every id a run list row linked to in `capture`, first seen first.
+fn run_link_ids(capture: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(capture);
+    let mut ids: Vec<String> = Vec::new();
+    for piece in text.split(RUN_LINK_HEAD).skip(1) {
+        let id = piece.split('\u{1b}').next().unwrap_or_default().to_string();
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// A shell's task id (`task_<8 hex>_<n>`) in `text`, as a background bash's
+/// result names it to the model.
+fn shell_task_id(text: &str) -> Option<String> {
+    text.match_indices("task_").find_map(|(at, _)| {
+        let id: String = text[at..]
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+            .collect();
+        let mut parts = id.split('_').skip(1);
+        let hex = parts.next()?;
+        let count = parts.next()?;
+        (hex.len() == 8
+            && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && !count.is_empty()
+            && count.bytes().all(|byte| byte.is_ascii_digit())
+            && parts.next().is_none())
+        .then_some(id)
+    })
+}
+
+/// A screen as a person compares it: every elapsed time (`5s`, `1m 05s`) one
+/// mark and every run of spaces one space, so a run list row whose clock runs
+/// reads the same while nothing else moves.
+fn still(rows: &[String]) -> Vec<String> {
+    rows.iter()
+        .map(|row| {
+            let mut words: Vec<&str> = Vec::new();
+            for word in row.split_whitespace() {
+                let clock = word
+                    .strip_suffix(|ch: char| matches!(ch, 's' | 'm' | 'h'))
+                    .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()));
+                let word = if clock { "<clock>" } else { word };
+                if !(clock && words.last() == Some(&"<clock>")) {
+                    words.push(word);
+                }
+            }
+            words.join(" ")
+        })
+        .collect()
+}
+
+/// The screen once zo has drawn nothing for a while: what a click must leave.
+fn still_screen(run: &PtyRun, rows: u16) -> Vec<String> {
+    wait_until_quiet(run, Duration::from_millis(700), TEST_TIMEOUT);
+    still(&settled_screen(&run.snapshot_output(), rows).visible())
+}
+
+/// zo in a pane of the window with its channel open on `address`: the
+/// channel's session, a client to call it with, and a watcher reading its
+/// frames as the window does.
+async fn window_pane(
+    layout: &Layout,
+    base_url: &str,
+    rows: u16,
+    address: &std::path::Path,
+    env: &[(&str, &str)],
+) -> (PtyRun, Client, String) {
+    let address_text = address.to_string_lossy().into_owned();
+    let mut pane_env = vec![("ZO_EVENTS_ADDR_FILE", address_text.as_str()), ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN)];
+    pane_env.extend_from_slice(env);
+    let mut run = PtyRun::spawn_sized(
+        rows,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        base_url,
+        &interactive_args(),
+        &pane_env,
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    let mut client = connect_to_addr_file(address, HELPER_STOP_TOKEN).await;
+    let info = client.call(method::INFO, serde_json::json!({})).await.expect("session.info");
+    let session = info["id"].as_str().expect("the channel names its session").to_string();
+    (run, client, session)
+}
+
+/// The run list's link to its one shell, once a redraw has carried it.
+fn the_shells_link(run: &mut PtyRun) -> String {
+    run.wait_until(0, TEST_TIMEOUT, |bytes| !run_link_ids(bytes).is_empty());
+    let ids = run_link_ids(&run.snapshot_output());
+    assert_eq!(ids.len(), 1, "one row, one link: {ids:?}");
+    assert!(shell_task_id(&ids[0]).as_deref() == Some(ids[0].as_str()), "the row links to its shell's id: {ids:?}");
+    ids[0].clone()
+}
+
+/// The code a call the channel refused came back with.
+fn refusal_code(result: Result<serde_json::Value, zerocode_harness::HarnessError>) -> i64 {
+    match result {
+        Err(zerocode_harness::HarnessError::Rpc { code, .. }) => code,
+        other => panic!("the channel took what it must refuse: {other:?}"),
+    }
+}
+
+/// A click in the window on the run list row of a shell the model left
+/// running opens that shell's page, as Enter on its row in the helpers' list
+/// does (t-167212). A click that names a row the list does not hold, a
+/// session the channel does not carry, no session, or no id, leaves the
+/// screen as it was: zo opens only its own row of its own list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_click_in_the_window_on_a_run_list_row_opens_that_row() {
+    const ROWS: u16 = 40;
+    const COMMAND: &str = "printf 'shell-out-%s\\n' 1 2; sleep 40";
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::background_bash(COMMAND, "### Done\n\n- printer started\n")
+        .await
+        .expect("start background bash script");
+    let address = layout.root.path().join("open-run.addr");
+    let (mut run, mut client, session) =
+        window_pane(&layout, service.base_url(), ROWS, &address, &[WINDOW_TERMINAL]).await;
+    let (_frames, watcher) = watch_frames(&address, &session).await;
+    run.send(b"Start the printer\r").expect("send prompt");
+    run.wait_for_history_row("printer started", TEST_TIMEOUT);
+    run.wait_for_screen("1 shell running", usize::from(ROWS), TEST_TIMEOUT);
+    let shell = the_shells_link(&mut run);
+
+    let before = still_screen(&run, ROWS);
+    let elsewhere = client
+        .call(OPEN_RUN, serde_json::json!({"id": session, "run": "task_00000000_9"}))
+        .await
+        .expect("the channel takes a click on a row");
+    assert_eq!(elsewhere["queued"], true, "{elsewhere}");
+    let refusals = [
+        (serde_json::json!({"id": "another-session", "run": shell}), -32000),
+        (serde_json::json!({"run": shell}), -32602),
+        (serde_json::json!({"id": session}), -32602),
+        (serde_json::json!({"id": session, "run": "../task"}), -32602),
+    ];
+    for (params, code) in refusals {
+        let refused = refusal_code(client.call(OPEN_RUN, params.clone()).await);
+        assert_eq!(refused, code, "{params}");
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    let after = still_screen(&run, ROWS);
+    assert_eq!(before, after, "a click on a row zo does not hold moved the screen");
+
+    let opened = client
+        .call(OPEN_RUN, serde_json::json!({"id": session, "run": shell}))
+        .await
+        .expect("the channel takes a click on a row");
+    assert_eq!(opened["queued"], true, "{opened}");
+    let page = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "shell-out-2"));
+    assert!(page.iter().any(|row| row.trim() == COMMAND), "the shell's page is open: {page:#?}");
+    assert!(shows(&page, "esc back"), "the page says how to leave it: {page:#?}");
+    run.send(b"\x1b").expect("back to the list");
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Running shells") && !shows(rows, "shell-out-2"));
+    let capture = run.snapshot_output();
+    dump_capture(&capture, "run-row-click-opens");
+    watcher.abort();
+    let _ = run.finish();
+}
+
+/// A click on the row of a shell that has ended opens nothing (t-167212):
+/// the row left the run list with its link, and zo no longer holds the id.
+/// The same click opened the shell's page while it ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_click_on_the_row_of_a_shell_that_ended_opens_nothing() {
+    const ROWS: u16 = 40;
+    const COMMAND: &str = "printf 'last-%s\\n' words; for i in $(seq 1 400); do [ -e release ] && exit 3; sleep 0.1; done";
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::background_bash(COMMAND, "### Done\n\n- waiter started\n")
+        .await
+        .expect("start background bash script");
+    let address = layout.root.path().join("ended-run.addr");
+    let (mut run, mut client, session) =
+        window_pane(&layout, service.base_url(), ROWS, &address, &[WINDOW_TERMINAL]).await;
+    let (frames, watcher) = watch_frames(&address, &session).await;
+    run.send(b"Start the waiter\r").expect("send prompt");
+    run.wait_for_history_row("waiter started", TEST_TIMEOUT);
+    run.wait_for_screen("1 shell running", usize::from(ROWS), TEST_TIMEOUT);
+    let shell = the_shells_link(&mut run);
+
+    let click = serde_json::json!({"id": session, "run": shell});
+    let opened = client.call(OPEN_RUN, click.clone()).await.expect("the channel takes a click on a row");
+    assert_eq!(opened["queued"], true, "{opened}");
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "output  last-words"));
+    run.send(b"\x1b").expect("back to the list");
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Running shells") && !shows(rows, "esc back"));
+    run.send(b"\x1b").expect("close the list");
+    wait_for_rows(&mut run, ROWS, |rows| !shows(rows, "Running shells") && shows(rows, "1 shell running"));
+
+    fs::write(layout.cwd.join("release"), "").expect("let the shell end");
+    // The shell's end opens a turn of its own; the click comes after it.
+    wait_for_turn_ends(&frames, 2).await;
+    wait_for_rows(&mut run, ROWS, |rows| !shows(rows, "1 shell running"));
+    let before = still_screen(&run, ROWS);
+    let late = client.call(OPEN_RUN, click).await.expect("the channel takes a click on a row");
+    assert_eq!(late["queued"], true, "{late}");
+    std::thread::sleep(Duration::from_millis(1500));
+    let after = still_screen(&run, ROWS);
+    assert_eq!(before, after, "a click on an ended shell's row moved the screen");
+    let capture = run.snapshot_output();
+    dump_capture(&capture, "run-row-click-ended");
+    watcher.abort();
+    let _ = run.finish();
+}
+
+/// A click on a run list row while a box waits for the person opens nothing
+/// (t-167212): the box stays as it was, and the click is not kept for later.
+/// The same click opens the row once the box has gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_click_on_a_run_list_row_while_a_box_is_up_opens_nothing() {
+    const ROWS: u16 = 40;
+    const COMMAND: &str = "printf 'shell-out-%s\\n' 1 2; sleep 40";
+    let question = serde_json::json!({ "questions": [
+        { "question": "Which store keeps the session cache?", "header": "Cache", "options": [
+            { "label": "Redis", "description": "Shared by every worker." },
+            { "label": "In memory", "description": "Each worker keeps its own copy." }
+        ]}
+    ]});
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::tool_calls(
+        &[
+            ("bash", serde_json::json!({"command": COMMAND, "run_in_background": true})),
+            ("AskUserQuestion", question),
+        ],
+        "### Done\n\n- asked\n",
+    )
+    .await
+    .expect("start the script");
+    let address = layout.root.path().join("box-run.addr");
+    let (mut run, mut client, session) =
+        window_pane(&layout, service.base_url(), ROWS, &address, &[WINDOW_TERMINAL]).await;
+    let (frames, watcher) = watch_frames(&address, &session).await;
+    run.send(b"Start the printer, then ask\r").expect("send prompt");
+    run.wait_for_screen("Which store keeps the session cache?", usize::from(ROWS), TEST_TIMEOUT);
+    let shell = service
+        .request_bodies()
+        .await
+        .iter()
+        .find_map(|body| shell_task_id(body))
+        .expect("the background bash's result names its shell");
+
+    let before = still_screen(&run, ROWS);
+    let click = serde_json::json!({"id": session, "run": shell});
+    let queued = client.call(OPEN_RUN, click.clone()).await.expect("the channel takes a click on a row");
+    assert_eq!(queued["queued"], true, "{queued}");
+    std::thread::sleep(Duration::from_millis(1500));
+    let after = still_screen(&run, ROWS);
+    assert_eq!(before, after, "a click while the box was up moved the screen");
+
+    run.send(b"\x1b").expect("leave the box");
+    wait_for_turn_ends(&frames, 1).await;
+    let left = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "1 shell running"));
+    assert!(!shows(&left, "shell-out-2") && !shows(&left, "Running shells"), "the click waited for the box to go: {left:#?}");
+    let opened = client.call(OPEN_RUN, click).await.expect("the channel takes a click on a row");
+    assert_eq!(opened["queued"], true, "{opened}");
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "shell-out-2") && shows(rows, "esc back"));
+    let capture = run.snapshot_output();
+    dump_capture(&capture, "run-row-click-box-up");
+    watcher.abort();
+    let _ = run.finish();
+}
+
+/// A run list row carries its link only where a click can reach zo
+/// (t-167212): in the window's pane, while a window reads zo's channel, and
+/// not in a worker's pane. In another terminal, or with no window on the
+/// channel, a click would hand the operating system an address nothing
+/// answers, so the row is drawn without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_run_list_row_carries_its_link_only_where_a_window_reads_the_channel() {
+    const ROWS: u16 = 40;
+    const COMMAND: &str = "printf 'shell-out-%s\\n' 1 2; sleep 40";
+    // A pane: its name, what it adds to zo's environment, whether a window
+    // reads its channel, and whether its row carries the link.
+    type Pane<'a> = (&'a str, &'a [(&'a str, &'a str)], bool, bool);
+    let panes: [Pane<'_>; 4] = [
+        ("window", &[WINDOW_TERMINAL], true, true),
+        ("another terminal", &[("TERM_PROGRAM", "Apple_Terminal")], true, false),
+        ("no window on the channel", &[WINDOW_TERMINAL], false, false),
+        ("worker pane", &[WINDOW_TERMINAL, ("ZEROCODE_WORKER", "w-1")], true, false),
+    ];
+    for (pane, env, watched, linked) in panes {
+        let layout = Layout::new();
+        let service = ScriptedAnthropicService::background_bash(COMMAND, "### Done\n\n- printer started\n")
+            .await
+            .expect("start background bash script");
+        let address = layout.root.path().join("link-gate.addr");
+        let (mut run, _client, session) = window_pane(&layout, service.base_url(), ROWS, &address, env).await;
+        let watcher = if watched { Some(watch_frames(&address, &session).await.1) } else { None };
+        run.send(b"Start the printer\r").expect("send prompt");
+        run.wait_for_history_row("printer started", TEST_TIMEOUT);
+        run.wait_for_screen("1 shell running", usize::from(ROWS), TEST_TIMEOUT);
+        if linked {
+            the_shells_link(&mut run);
+        } else {
+            // The row's clock redraws it each second: three of them.
+            std::thread::sleep(Duration::from_millis(3000));
+            let capture = run.snapshot_output();
+            assert!(still(&settled_screen(&capture, ROWS).visible()).iter().any(|row| row.contains("$ shell")), "{pane}: the row is drawn");
+            assert!(run_link_ids(&capture).is_empty(), "{pane}: the row carries a link: {:?}", run_link_ids(&capture));
+        }
+        if let Some(watcher) = watcher {
+            watcher.abort();
+        }
+        let _ = run.finish();
+    }
+}
+
 /// The rows of one command cell: the first row at or after the start of
 /// `rows` that begins with `head`, then every row until the next blank one.
 /// A tool row whose verb and target start with `head`, after its status glyph,

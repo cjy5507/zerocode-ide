@@ -75,6 +75,48 @@ pub(crate) async fn pane_conversation_action(
     .map_err(|error| error.to_string())?
 }
 
+/// A click on a row of zo's run list (t-167212). Nothing is typed into the
+/// pane: the zo that drew the row is asked, on its own channel, to open it,
+/// and opens it only while its own list holds that row and nothing else is in
+/// front. Only the person's click runs this (`PERSON_ONLY_COMMANDS`).
+#[tauri::command]
+pub(crate) async fn pane_open_run(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    term: TermId,
+    run: String,
+) -> Result<(), String> {
+    crate::only_the_main_webview(&webview, "실행 목록의 줄은 메인 창에서만 엽니다")?;
+    let agent = state.agent_terms().get(&term).copied();
+    let session = crate::zo_integration_runtime::open_run_route(
+        agent,
+        crate::cmd::wire::ledger_pane_refusal(term),
+        crate::zo_integration_runtime::open_run_session(&state, term),
+        &run,
+    )?;
+    let channel = zo_channel(&state, &session)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::shell_runtime::with_client_deadline(
+            channel.addr,
+            channel.token,
+            |error| error.to_string(),
+            Some(std::time::Duration::from_secs(2)),
+            async move |client| {
+                client
+                    .call(
+                        zerocode_core::run_link::OPEN_METHOD,
+                        json!({"id":session,"run":run}),
+                    )
+                    .await
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            },
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[tauri::command(async)]
 pub(crate) fn boot_report(state: State<'_, AppState>) -> BootReport {
     let registry = state.registry();

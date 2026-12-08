@@ -684,17 +684,11 @@ struct Ansi16InkCacheEntry {
     resolved: Option<(u8, u8, u8)>,
 }
 
-/// Whether this process draws in the ZeroCode window. Its renderer lifts an
-/// indexed colour that falls under its contrast bar and lifts it again when
-/// the person changes the terminal's theme (`ui/shell-term.js`, Orca's
-/// `minimumContrastRatio`), so there a slot zo would lift stays a slot:
-/// lifted to RGB it would keep the palette zo measured at start, and a change
-/// of the window's theme would leave it behind. The `terminal` theme's fixed
-/// roles follow the window there too, as its own ink or a slot
-/// ([`super::ansi::Role::terminal_ink_in`]). Read once; a unit-test build
+/// Whether this process draws in the ZeroCode window: the window gives
+/// `TERM_PROGRAM` its own name in every pane. Read once; a unit-test build
 /// answers `false` wherever it runs.
 #[cfg(not(test))]
-pub(crate) fn window_lifts_slot_colours() -> bool {
+pub(crate) fn in_window() -> bool {
     /// The value the window gives `TERM_PROGRAM` in every pane
     /// (`TERMINAL_NAME`, `crates/zerocode-pty/src/grid.rs`).
     const WINDOW_TERM_PROGRAM: &str = "ZeroCode";
@@ -705,8 +699,20 @@ pub(crate) fn window_lifts_slot_colours() -> bool {
 }
 
 #[cfg(test)]
-pub(crate) const fn window_lifts_slot_colours() -> bool {
+pub(crate) const fn in_window() -> bool {
     false
+}
+
+/// Whether this process draws in the ZeroCode window ([`in_window`]). Its
+/// renderer lifts an indexed colour that falls under its contrast bar and
+/// lifts it again when the person changes the terminal's theme
+/// (`ui/shell-term.js`, Orca's `minimumContrastRatio`), so there a slot zo
+/// would lift stays a slot: lifted to RGB it would keep the palette zo
+/// measured at start, and a change of the window's theme would leave it
+/// behind. The `terminal` theme's fixed roles follow the window there too, as
+/// its own ink or a slot ([`super::ansi::Role::terminal_ink_in`]).
+pub(crate) fn window_lifts_slot_colours() -> bool {
+    in_window()
 }
 
 /// An ANSI-16 slot's ink on `background`: `None` keeps the slot's own index

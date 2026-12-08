@@ -1876,9 +1876,34 @@ function termLinkStands(href) {
 const TERM_OSC8_SCHEMES = Object.freeze(["http://", "https://", "file://"]);
 const TERM_OSC8_PRINTABLE = /^[\x20-\x7e]+$/;
 
+/* A row of zo's run list (t-167212). zo draws each row of the list under its
+ * prompt as an OSC 8 link to `zo-task://` and the row's id, a helper's or a
+ * shell's (zerocode-core `run_link`), in this window only and while the window
+ * reads its channel. The window opens nothing for it and types nothing into
+ * the pane: a click asks the zo that drew the link, over zo's own channel, to
+ * open that row (`openTermRunRow`). No other address under that head is a
+ * link. */
+const TERM_RUN_LINK = /^zo-task:\/\/([A-Za-z0-9._-]{1,80})$/;
+
+/* The row id a run-list link names, or null for any other address. */
+function termRunLinkRow(address) {
+  const match = typeof address === "string" ? TERM_RUN_LINK.exec(address) : null;
+  return match ? match[1] : null;
+}
+
+/* Ask the zo in `address`, the terminal pane whose screen drew the link, to
+ * open row `run`; the window checks the pane and its zo (`pane_open_run`).
+ * Called in the click itself, so the call names that click's hand — the one
+ * the window's second wall reads — as every person-only call names its flow's. */
+function openTermRunRow(address, run) {
+  if (address?.kind !== "term") return;
+  invoke("pane_open_run", { term: address.term, run }, { hand: handNow() }).catch(() => {});
+}
+
 /* Whether an OSC 8 address may stand as a link — and a `file://` one only while
  * its path is there, the rule a printed path already lives by. */
 function termOsc8Stands(address) {
+  if (termRunLinkRow(address) !== null) return true;
   return typeof address === "string" && TERM_OSC8_PRINTABLE.test(address) &&
     TERM_OSC8_SCHEMES.some((scheme) => address.startsWith(scheme)) && termLinkStands(address);
 }
@@ -2704,8 +2729,10 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
         // The tooltip says what the modifier is, because a link that only
         // reveals itself when you happen to be holding a key is a link nobody
         // finds. Orca writes the same sentence into its own hover
-        // (`defaultLinkTooltipText`, OnboardingInline…:12997).
-        span.dataset.tip = t("term.linkOpen", "{{href}} — {{modifier}}+클릭으로 열기", {
+        // (`defaultLinkTooltipText`, OnboardingInline…:12997). A run-list row
+        // says what it is itself; its address is nothing to read.
+        if (termRunLinkRow(run.href) !== null) delete span.dataset.tip;
+        else span.dataset.tip = t("term.linkOpen", "{{href}} — {{modifier}}+클릭으로 열기", {
           href: run.href,
           modifier: primaryModifierLabel(),
         });
@@ -4549,6 +4576,18 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
     // 것이 아니다. preventDefault 없이 통째로 시스템에 양보한다
     // (terminal-web-link-click.ts:30-32).
     if (!terminalOwnsLinkGesture(event)) return;
+    // A row of zo's run list: the zo in this pane, the one that drew it, is
+    // asked to open the row; nothing is typed and nothing opens here
+    // (`TERM_RUN_LINK`). A bare click asks the same gatekeeper as a URL's, so
+    // ending a selection on the row asks nothing.
+    const runRow = termRunLinkRow(href);
+    if (runRow !== null) {
+      if (!terminalLinkDirectActivation(event) && !canRequestTermLinkAction(host)) return;
+      event.preventDefault();
+      linkPressClaimed = true;
+      openTermRunRow(owner.address(), runRow);
+      return;
+    }
     // 이 링크가 말해진 기계 — SSH 판의 링크는 목적지 표가 시스템 문
     // 하나로 준다(발주서 link-source-owner.md).
     const sshSource = termLinkSpokenOverSsh(owner.address()?.term);

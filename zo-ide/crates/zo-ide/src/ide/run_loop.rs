@@ -1041,6 +1041,8 @@ async fn run_one_turn<W: Write>(
                 Command::Notice { text } => {
                     turn_scaffold.steer_notice(text);
                 }
+                // This front-end draws no run list to open (t-167212).
+                Command::OpenRun { .. } => {}
                 Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
                     Command::AccountSwitch { label } => {
                     note(
@@ -1406,6 +1408,7 @@ async fn run_compaction<W: Write>(
                     Command::Steer { text } | Command::Notice { text } => {
                         turn_scaffold.hold_notice(text);
                     }
+                    Command::OpenRun { .. } => {}
                     Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
                     Command::AccountSwitch { label } => {
                         note(renderer, &crate::status_format::account_switch_notice(&label));
