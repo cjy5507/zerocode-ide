@@ -1856,6 +1856,16 @@ where
             .runtime
             .run_internal_subturn_streaming_with_images(prompt, images, render_tx, prompter)
             .await?;
+        // A cleaned retry in an isolated VERIFY leg takes the declined answer
+        // with the prompt before it, and the leg's one prompt is its task: what
+        // the verifier said after it judged nothing it was asked. The leg
+        // fails, and the next candidate or the main model verifies, as after
+        // any failed leg (t-167155).
+        if self.saved_isolated_messages.is_some() && self.runtime.refusal_context_clean_used {
+            return Err(StreamingTurnError::runtime(
+                "the verify leg's cleaned retry took its task: its answer is no verdict",
+            ));
+        }
         let leg_messages = self
             .runtime
             .session
@@ -8509,7 +8519,9 @@ mod tests {
             /// is declined, and declined again on the same model: the cleaned
             /// retry takes the leg's first two messages. The plan joins in the
             /// leg as in `PlanJoins`, so the newest reminder message after the
-            /// leg is not the turn's.
+            /// leg is not the turn's. The task went with them, so what the
+            /// verifier says after is no verdict, and the main model verifies
+            /// in the leg's place (t-167155).
             Cleaned,
             /// No candidate: the main model verifies, as in a failed leg's
             /// place, and no leg runs.
@@ -8575,7 +8587,7 @@ mod tests {
                         plan.into_iter().chain([tool("write".to_string(), "write_file", write), AssistantEvent::MessageStop]).collect()
                     }
                     1 => say("implemented"),
-                    2 if matches!(leg, Leg::Fails | Leg::Native) => say(REJECT),
+                    2 if matches!(leg, Leg::Fails | Leg::Native | Leg::Cleaned) => say(REJECT),
                     // The repair attempt makes no edit, which ends the turn.
                     _ => say("repaired"),
                 }),
@@ -8716,9 +8728,9 @@ mod tests {
         /// [`check`], in a turn whose `UserPromptSubmit` hook gave `context` —
         /// its notice is counted like the other two, but told to the leg in a
         /// message of its own ([`told_once`]) — returning the requests the
-        /// verifier was sent.
+        /// verifier was sent, and those the main model was.
         #[allow(clippy::await_holding_lock)] // the guards keep sibling tests off the quota and env state for the whole turn
-        async fn checked(leg: Leg, context: Option<&str>) -> Vec<ApiRequest> {
+        async fn checked(leg: Leg, context: Option<&str>) -> (Vec<ApiRequest>, Vec<ApiRequest>) {
             let _quota_serial = api::quota::rate_limit_test_guard();
             api::quota::isolate_rate_limit_state_for_tests();
             ConversationRuntime::<NoopApiClient, StaticToolExecutor>::set_quota_preflight_clean_for_this_thread();
@@ -8791,8 +8803,12 @@ mod tests {
                 ),
                 Leg::Native => assert!(to_verifier.is_empty(), "no candidate: the main model verifies"),
             }
-            let main_requests = if matches!(leg, Leg::Fails | Leg::Native) { 4 } else { 3 };
-            assert_eq!(to_main.len(), main_requests, "EXEC's two, the main model's verification with no candidate or in a failed leg's place, the repair");
+            let main_requests = if matches!(leg, Leg::Fails | Leg::Native | Leg::Cleaned) { 4 } else { 3 };
+            assert_eq!(
+                to_main.len(),
+                main_requests,
+                "EXEC's two, the main model's verification with no candidate or in the place of a leg that failed or gave no verdict, the repair"
+            );
             if let (Some(context), Some(hook)) = (context, &hook) {
                 told_once(leg, context, hook, to_verifier, to_main, &runtime.session.messages);
             }
@@ -8808,7 +8824,7 @@ mod tests {
                 assert_eq!(copies(&runtime.session.messages, notice), 1, "{leg:?}: the transcript holds {notice}");
             }
             beside_nothing(leg, &notices, to_verifier, to_main);
-            to_verifier.to_vec()
+            (to_verifier.to_vec(), to_main.to_vec())
         }
 
         #[tokio::test]
@@ -8871,11 +8887,34 @@ mod tests {
 
         /// The cleaned retry of a decline in the leg takes two of the leg's
         /// messages, none of the turn's: the turn's notices keep the places
-        /// that told them, and the repair attempt writes neither again
-        /// (t-167155).
+        /// that told them, and neither the main model's verification in the
+        /// leg's place nor the repair attempt writes them again (t-167155).
         #[tokio::test]
         async fn a_declined_exchange_cleaned_out_of_an_isolated_verify_leg_moves_no_told_place() {
             Box::pin(check(Leg::Cleaned)).await;
+        }
+
+        /// The cleaned retry of a decline in the leg takes the leg's task with
+        /// it, so what the verifier says after judged nothing it was asked: the
+        /// main model verifies in the leg's place, as after a failed leg, and
+        /// the request that gives the verdict carries the task once and the
+        /// hook's context once. Every request of the leg carries the context
+        /// once ([`told_once`]); the one after the cleanup, which opens with a
+        /// tool's result, carries it first (t-167155).
+        #[tokio::test]
+        async fn a_verify_legs_answer_after_its_cleaned_retry_is_no_verdict() {
+            let (to_verifier, to_main) = Box::pin(checked(Leg::Cleaned, Some(HOOK))).await;
+            let hook = crate::conversation::reminders::build_user_prompt_hook_context_reminder(&[HOOK.to_string()]).expect("the hook's context");
+            let own = [ContentBlock::Text { text: hook }];
+            let first = to_verifier.first().and_then(|request| request.messages.first()).expect("the leg's task");
+            let task: String = first.blocks.iter().filter_map(|block| match block { ContentBlock::Text { text } => Some(text.as_str()), _ => None }).collect();
+            let cleaned = to_verifier.last().expect("the leg's request after the cleaned retry");
+            assert_eq!(sent(cleaned, &task), 0, "the cleaned retry took the task");
+            assert_eq!((cleaned.messages[0].role, &cleaned.messages[0].blocks[..]), (MessageRole::System, &own[..]), "the hook's own message first");
+            assert_eq!(cleaned.messages[1].role, MessageRole::Tool, "before the result whose call the cleaned retry took");
+            let verdict = to_main.iter().position(|request| sent(request, &task) > 0);
+            assert_eq!(verdict, Some(2), "the main model verifies after EXEC's two requests");
+            assert_eq!((sent(&to_main[2], &task), sent(&to_main[2], HOOK)), (1, 1), "the verdict's request: the task once, the hook's context once");
         }
 
         /// The context a turn's `UserPromptSubmit` hook gave is part of what
@@ -8891,12 +8930,12 @@ mod tests {
                 let first = requests.first().and_then(|request| request.messages.first()).expect("the leg's task");
                 first.blocks.iter().filter_map(|block| match block { ContentBlock::Text { text } => Some(text.as_str()), _ => None }).collect()
             };
-            let without = Box::pin(checked(Leg::Long, None)).await;
+            let (without, _) = Box::pin(checked(Leg::Long, None)).await;
             // The gate holds this line of one commit against another's.
             let mut hasher = std::hash::DefaultHasher::new();
             task(&without).hash(&mut hasher);
             eprintln!("t-167155 the leg's packet without a hook: {} bytes, hash {:016x}", task(&without).len(), hasher.finish());
-            let with = Box::pin(checked(Leg::Long, Some(HOOK))).await;
+            let (with, _) = Box::pin(checked(Leg::Long, Some(HOOK))).await;
             assert_eq!(task(&with), task(&without), "the task reads as in a turn without a hook");
             let wire = |request: &ApiRequest| crate::convert_messages_for(&request.messages, crate::WireTarget::for_model("claude-opus-5-5"));
             for pair in with.windows(2) {
