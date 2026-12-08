@@ -53,6 +53,17 @@ test("a self-hosted runner, or one with no CI environment, still judges an absol
     env: { GITHUB_ACTIONS: "true", RUNNER_ENVIRONMENT: "self-hosted" } }), false);
 });
 
+test("a budget judged on every machine passes over its limit on a hosted runner, and fails over it anywhere else, however loud", () => {
+  assert.equal(machineLoad.judgedBudgetHolds(206, 120, { platform: "darwin", load: 1e3, env: HOSTED }), true);
+  assert.equal(machineLoad.judgedBudgetHolds(206, 120, { platform: "darwin", load: 1e3, env: {} }), false);
+  assert.equal(machineLoad.judgedBudgetHolds(206, 120, { platform: "win32", env: {} }), false);
+  assert.equal(machineLoad.judgedBudgetHolds(60, 120, { platform: "darwin", load: 1e3, env: {} }), true);
+  assert.match(machineLoad.judgedBudgetNote({ platform: "darwin", load: 6, env: HOSTED }),
+    /^load 6\.0\/\d+ \(hosted runner — budget unjudged\)$/);
+  assert.match(machineLoad.judgedBudgetNote({ platform: "darwin", load: 1e3, env: {} }), /^load 1000\.0\/\d+$/);
+  assert.equal(machineLoad.judgedBudgetNote({ platform: "win32", env: {} }), "load unreadable on win32");
+});
+
 test("the hosted rule is for absolute budgets only: the ratio rule still judges on a hosted runner", () => {
   assert.equal(machineLoad.machineIsLoudNow({ platform: "darwin", load: 0, env: HOSTED }), false);
 });
