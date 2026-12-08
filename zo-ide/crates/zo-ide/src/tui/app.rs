@@ -2058,9 +2058,34 @@ impl Ui {
     /// as it does between turns.
     fn turn_view_during_turn(&mut self) {
         self.view = self.view.other();
+        if self.flags.show_thinking {
+            self.carry_thinking_over();
+        }
         let word = super::strings::conversation_view_note(self.view);
         self.note(SystemLevel::Info, &word);
         self.theme_redraw = Some((SystemLevel::Info, word));
+    }
+
+    /// A thinking block still being written when the view turns goes on
+    /// where the new view keeps one, with what it wrote so far: the full view
+    /// in its open cell, the turns view in a buffer of its own, which draws
+    /// none. Left where it was, its two parts went to the Ctrl+T record the
+    /// second one first (t-166830).
+    fn carry_thinking_over(&mut self) {
+        if self.compact_turns() {
+            if let Segment::Reasoning(id, stream) = &self.segment {
+                let carried = (*id, stream.source());
+                self.flush_transcript_reasoning();
+                self.transcript_reasoning = Some(carried);
+                self.segment = Segment::None;
+                self.segment_drawn = 0;
+            }
+        } else if let Some((id, written)) = self.transcript_reasoning.take() {
+            self.open_reasoning(id);
+            if let Segment::Reasoning(_, stream) = &mut self.segment {
+                stream.push(&written);
+            }
+        }
     }
 
     /// The answer's words that are due by `now` go into its stream.
@@ -14654,6 +14679,44 @@ mod tests {
         assert_eq!(ui.theme_redraw, Some((super::SystemLevel::Info, word)), "drawn again once the turn has ended");
         assert!(ui.apply_turn_shortcut(Some(super::Action::ToggleView)));
         assert_eq!(ui.view, ConversationView::Turns, "and back");
+    }
+
+    /// A thinking block still being written when the view turns is one entry
+    /// in the Ctrl+T record, whole and in the order it was written, however
+    /// many times and whichever way the view turns while it comes. The full
+    /// view keeps it in its open cell and the turns view in a buffer of its
+    /// own; a turn in the middle recorded the second half first (t-166830).
+    #[test]
+    fn a_thinking_block_the_view_turns_under_is_recorded_once_whole_and_in_order() {
+        use super::super::style::ConversationView;
+        const PARTS: [&str; 4] = ["First part of the thought. ", "Second part. ", "Third part. ", "Fourth part."];
+        for start in [ConversationView::Full, ConversationView::Turns] {
+            for turned in 1..PARTS.len() {
+                let mut ui = test_ui();
+                ui.view = start;
+                let ids = BlockIdGen::default();
+                let id = ids.next();
+                for (index, part) in PARTS.iter().enumerate() {
+                    if (1..=turned).contains(&index) {
+                        ui.turn_view_during_turn();
+                    }
+                    ui.block(RenderBlock::Reasoning { id, text: (*part).to_string(), done: false, signature: None });
+                }
+                ui.block(RenderBlock::Reasoning { id, text: String::new(), done: true, signature: None });
+                ui.block(RenderBlock::TextDelta { id: ids.next(), text: "The answer.\n".to_string(), done: true });
+                ui.close_segment();
+                ui.flush_transcript_reasoning();
+                let thought: Vec<&str> = ui
+                    .transcript_items
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        super::transcript::Entry::Reasoning(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(thought, [PARTS.concat().trim()], "from the {start:?} view, turned {turned} times");
+            }
+        }
     }
 
     /// The line a turn ends on says what Claude Code's says (t-165470): how

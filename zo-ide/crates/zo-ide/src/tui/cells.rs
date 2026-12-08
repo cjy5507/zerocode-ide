@@ -1177,6 +1177,13 @@ impl MarkdownStream {
         self.opened(out)
     }
 
+    /// All that was pushed, as it came: a thinking block the view turns
+    /// under goes on with it where the new view keeps one (t-166830).
+    #[must_use]
+    pub fn source(&self) -> String {
+        format!("{}{}", self.committed, self.pending)
+    }
+
     /// Take the cleaned reasoning body destined for Ctrl+T transcript history.
     pub fn take_reasoning_transcript(&mut self) -> Option<String> {
         self.reasoning_transcript.take()
