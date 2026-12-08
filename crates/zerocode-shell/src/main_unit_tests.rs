@@ -37601,14 +37601,67 @@ mod bots_shared_context {
     }
 
     #[test]
-    fn only_codex_reports_system_login_for_bots() {
-        let providers = collect_providers(None, &[], &std::collections::HashMap::new(), |_| None);
-        let [codex, claude, antigravity] = providers.as_slice() else {
-            panic!("expected the three runnable providers")
+    fn bots_provider_metadata_matches_system_login_rows() {
+        use crate::cmd::bots::collect_account_options;
+        use crate::usage_runtime::{AccountRow, AccountsReport};
+        use zerocode_core::provider_profile::ProfileSummary;
+
+        let claude = AccountsReport {
+            accounts: vec![AccountRow {
+                id: "profile-claude".to_string(),
+                email: String::new(),
+                label: "Managed Claude".to_string(),
+                organization_name: None,
+                organization_uuid: None,
+                account_uuid: None,
+                organization_type: None,
+                plan_display_name: None,
+                pending: None,
+                added_at: 0,
+                signed_in: true,
+                login_expired: false,
+            }],
+            active: None,
+            can_add: true,
+            switch_unrecorded: None,
+            switched: None,
         };
-        assert!(codex.reports_system_login);
-        assert!(!claude.reports_system_login);
-        assert!(!antigravity.reports_system_login);
+        let codex = CodexAccountsReport {
+            accounts: vec![],
+            active: None,
+            system_label: None,
+            system_kind: Some("oauth"),
+            can_add: true,
+        };
+        let antigravity = ProfileSummary {
+            id: "profile-antigravity".to_string(),
+            email: None,
+            label: None,
+            provider_account_id: None,
+            signed_in: true,
+            active: true,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let accounts = collect_account_options(&claude, &codex, &[antigravity]);
+        let providers =
+            collect_providers(None, &accounts, &std::collections::HashMap::new(), |_| {
+                None
+            });
+        for meta in providers {
+            let rows: Vec<_> = accounts
+                .iter()
+                .filter(|row| row.provider == meta.provider)
+                .collect();
+            assert!(!rows.is_empty(), "{:?} must have a row", meta.provider);
+            assert_eq!(meta.reports_system_login, meta.provider == BotProvider::Codex);
+            assert_eq!(
+                rows.iter().any(|row| row.is_system),
+                meta.reports_system_login,
+                "{:?} system login rows must match its metadata",
+                meta.provider
+            );
+        }
     }
 
     #[test]

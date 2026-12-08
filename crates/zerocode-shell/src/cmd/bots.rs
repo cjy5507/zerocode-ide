@@ -17,7 +17,7 @@ use zerocode_core::bots::{
 };
 use zerocode_core::capabilities::OneShotRoad;
 use zerocode_core::explain::{self, OneShotPrompt};
-use zerocode_core::provider_profile::short_profile_id;
+use zerocode_core::provider_profile::{ProfileSummary, short_profile_id};
 
 use crate::bots_runtime::{
     BotApproval, BotsRuntime, RuntimeBudgetSnapshot, binding_mode_summary,
@@ -217,7 +217,9 @@ pub(crate) fn emit_bots_accounts_changed(app: &AppHandle) {
 
 pub(crate) fn collect_codex_options(codex: &CodexAccountsReport) -> Vec<BotAccountOption> {
     let mut options = Vec::new();
-    if codex.system_label.is_some() || matches!(codex.system_kind, Some("oauth" | "api-key")) {
+    if provider_reports_system_login(BotProvider::Codex)
+        && (codex.system_label.is_some() || matches!(codex.system_kind, Some("oauth" | "api-key")))
+    {
         options.push(BotAccountOption {
             provider: BotProvider::Codex,
             id: String::new(),
@@ -261,9 +263,23 @@ fn collect_accounts(
     local: &Path,
     settings: &SettingsDocument,
 ) -> Vec<BotAccountOption> {
-    let mut out = Vec::new();
-
     let claude = crate::usage_runtime::accounts_report(config, local);
+    let codex = crate::usage_runtime::codex_accounts_report(config);
+    let antigravity = crate::antigravity_accounts::report(
+        config,
+        agent_program("antigravity").is_some(),
+        settings.antigravity_usage_enabled,
+        settings.antigravity_autoswitch_mode.word(),
+    );
+    collect_account_options(&claude, &codex, &antigravity.accounts)
+}
+
+pub(crate) fn collect_account_options(
+    claude: &crate::usage_runtime::AccountsReport,
+    codex: &CodexAccountsReport,
+    antigravity: &[ProfileSummary],
+) -> Vec<BotAccountOption> {
+    let mut out = Vec::new();
     let claude_ids: Vec<&str> = claude.accounts.iter().map(|a| a.id.as_str()).collect();
     for acc in &claude.accounts {
         let label = if acc.label.trim().is_empty() {
@@ -284,18 +300,11 @@ fn collect_accounts(
         });
     }
 
-    let codex = crate::usage_runtime::codex_accounts_report(config);
-    out.extend(collect_codex_options(&codex));
+    out.extend(collect_codex_options(codex));
 
-    let agy = crate::antigravity_accounts::report(
-        config,
-        agent_program("antigravity").is_some(),
-        settings.antigravity_usage_enabled,
-        settings.antigravity_autoswitch_mode.word(),
-    );
-    let agy_ids: Vec<&str> = agy.accounts.iter().map(|a| a.id.as_str()).collect();
-    for acc in &agy.accounts {
-        let short = short_profile_id(&acc.id, &agy_ids);
+    let antigravity_ids: Vec<&str> = antigravity.iter().map(|a| a.id.as_str()).collect();
+    for acc in antigravity {
+        let short = short_profile_id(&acc.id, &antigravity_ids);
         let label = acc
             .label
             .as_deref()
@@ -321,6 +330,10 @@ fn provider_supports_effort(provider: BotProvider) -> bool {
     !matches!(provider, BotProvider::Codex)
 }
 
+fn provider_reports_system_login(provider: BotProvider) -> bool {
+    matches!(provider, BotProvider::Codex)
+}
+
 pub(crate) fn collect_providers(
     default_agent: Option<&str>,
     accounts: &[BotAccountOption],
@@ -340,7 +353,7 @@ pub(crate) fn collect_providers(
         supports_multiplexing: provider.supports_multiplexing(),
         requires_slot_serialization: provider.requires_slot_serialization(),
         runnable: true,
-        reports_system_login: matches!(provider, BotProvider::Codex),
+        reports_system_login: provider_reports_system_login(provider),
         autogen_provider: resolve_autogen_main_route(
             default_agent,
             Some(provider),
