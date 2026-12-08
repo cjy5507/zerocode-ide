@@ -169,7 +169,7 @@ async function main() {
           ],
         },
         active_channel_id: "ch-main",
-        channels: ["ch-main", "arch-review"],
+        channels: ["ch-main", "arch-review", "ch-design"],
         recent_page: {
           messages: [
             {
@@ -321,14 +321,17 @@ async function main() {
             return { ...registered, ...args.draft, updated_at_ms: Date.now() };
           }
           case "bots_send_message": {
-            if (state.holdSendForBot === args.bot_id) {
-              state.holdSendForBot = null;
+            const relayToReviewer = args.text.includes("@bot-reviewer");
+            const holdSend = state.holdSendForBot === args.bot_id;
+            if (holdSend) state.holdSendForBot = null;
+            const waitForRelease = async () => {
               try {
                 await new Promise((resolve, reject) => { state.pendingSend = { resolve, reject }; });
               } finally {
                 state.pendingSend = null;
               }
-            }
+            };
+            if (holdSend && !relayToReviewer) await waitForRelease();
             state.relayCount = 0;
             const now = Date.now();
             const botMsg = {
@@ -358,7 +361,29 @@ async function main() {
                 message: botMsg,
                 runtime_budget: state.bootstrap.runtime_budget,
               });
+              if (relayToReviewer) {
+                state.deltaListener({
+                  kind: "turn_streaming",
+                  channel_id: args.channel_id,
+                  bot_id: "bot-reviewer",
+                  live_text: "Checking the first reply...",
+                });
+                await new Promise(requestAnimationFrame);
+                state.deltaListener({
+                  kind: "peer_reply",
+                  message: {
+                    ...botMsg,
+                    seq: now + 2,
+                    sender_id: "bot-reviewer",
+                    kind: "peer_relay",
+                    text: "Reviewer follow-up",
+                    reply_to_seq: botMsg.seq,
+                  },
+                });
+              }
             }
+            // Keep the relay result pending so the test can check the event before IPC resolves.
+            if (holdSend && relayToReviewer) await waitForRelease();
             return {
               human_message: {
                 seq: now,
@@ -380,14 +405,14 @@ async function main() {
             return null;
           case "bots_channel_page": {
             const messages =
-              args.channel_id === "arch-review"
+              args.channel_id === "arch-review" || args.channel_id === "ch-design"
                 ? [
                     {
                       seq: 901,
-                      channel_id: "arch-review",
+                      channel_id: args.channel_id,
                       sender_id: "bot-reviewer",
                       kind: "bot",
-                      text: "Shared session room #arch-review ready for all bots.",
+                      text: `Shared session room #${args.channel_id} ready for all bots.`,
                       reply_to_seq: null,
                       created_at_ms: 1700000090000,
                     },
@@ -985,32 +1010,51 @@ async function main() {
     `cross-channel delta leaked into active room: ${JSON.stringify({ countBeforeOtherDelta, leakCheck })}`,
   );
 
-  // A pending send locks only its own bot, including keyboard and form submits.
   const research = page.getByRole("option", { name: /Research Bot/ });
   const reviewer = page.getByRole("option", { name: /Reviewer Bot/ });
+  const mainRoom = page.getByRole("option", { name: "#ch-main" });
+  const designRoom = page.getByRole("option", { name: "#ch-design" });
   const send = page.locator("#btn-send");
   const composer = page.locator("#composer-input");
+  const liveBanner = page.locator("#live-stream-banner");
+  const streamIsCleared = () => liveBanner.evaluate((banner) =>
+    banner.hidden && banner.querySelector("#live-stream-text").textContent === "" &&
+      banner.querySelector("#live-stream-sender").textContent === "",
+  );
   const holdResearch = () => page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
   const waitForPendingSend = () => page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingSend));
   const waitForSendEnabled = () => page.locator("#btn-send:not([disabled])").waitFor();
   await research.click();
   await holdResearch();
+  await composer.fill("@bot-reviewer check the response");
+  await send.click();
+  await page.getByText("Reviewer follow-up", { exact: true }).waitFor();
+  await waitForPendingSend();
+  expect(await streamIsCleared(), "A4 #1: peer_reply must hide and empty the live stream before the send resolves");
+  await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
+  await waitForSendEnabled();
+  expect(await streamIsCleared(), "A4 #1: the live stream must stay hidden and empty after the relay finishes");
+
+  // Keyboard and form submits must respect the room lock after a bot switch.
+  await holdResearch();
   const sendsBeforeLock = await page.evaluate(() => window.__TEST_STATE__.counts.bots_send_message || 0);
   await composer.fill("Locked turn once");
   await send.click();
   await waitForPendingSend();
-  const whileSending = await page.evaluate(() => {
-    document.getElementById("composer-input").value = "Duplicate attempt";
-    document.getElementById("composer-form").dispatchEvent(new Event("submit", { cancelable: true }));
-    return {
-      btnDisabled: document.getElementById("btn-send").disabled,
-      callsNow: window.__TEST_STATE__.counts.bots_send_message || 0,
-    };
-  });
-  assert(whileSending.btnDisabled === true && whileSending.callsNow === sendsBeforeLock + 1, `double-submit lock failed: ${JSON.stringify(whileSending)}`);
-
   await reviewer.click();
-  assert(await send.isEnabled(), "selecting a different bot must enable Send while the first bot is pending");
+  expect(await send.isDisabled() && await send.textContent() === "전송 중...", "A4 #3: switching bots must not unlock a busy room");
+  await composer.fill("Duplicate keyboard attempt");
+  await composer.press("Enter");
+  await composer.fill("Duplicate form attempt");
+  const sendsWhileLocked = await page.evaluate(() => {
+    document.getElementById("composer-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    return window.__TEST_STATE__.counts.bots_send_message;
+  });
+  expect(sendsWhileLocked === sendsBeforeLock + 1, "A4 #3: keyboard and form submits must not start another send in a busy room");
+
+  await designRoom.click();
+  await page.getByText("Shared session room #ch-design ready for all bots.", { exact: true }).waitFor();
+  assert(await send.isEnabled() && await send.textContent() === "전송", "A4 #3: switching to an idle room must enable Send");
   await composer.fill("Concurrent review");
   await send.click();
   const reviewReply = page.getByText("[bot-reviewer] live wire reply to: Concurrent review", { exact: true });
@@ -1018,38 +1062,71 @@ async function main() {
   await waitForSendEnabled();
   assert(await page.evaluate(() => Boolean(window.__TEST_STATE__.pendingSend)), "the reviewer must finish before the first bot is released");
 
+  await mainRoom.click();
+  expect(await send.isDisabled(), "A4 #3: the room switch alone must restore the busy room's lock");
   await research.click();
-  assert(await send.isDisabled() && await send.textContent() === "전송 중...", "returning to the pending bot must show its sending label");
+  assert(await send.isDisabled() && await send.textContent() === "전송 중...", "returning to a busy room must show its sending label");
   await send.screenshot({ path: join(SCREENSHOT_DIR, "bots-pending-send.png") });
   await personSets({ theme: "dark", locale: "en", system_locale: "ko" });
   assert(await wears("dark", "en"), "the Bots window must switch to English");
-  assert(await send.isDisabled() && await send.textContent() === "Sending...", "a language change must translate the pending bot's sending label");
+  assert(await send.isDisabled() && await send.textContent() === "Sending...", "a language change must translate the busy room's sending label");
   await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
   assert(await wears("dark", "ko"), "the Bots window must switch back to Korean");
+  await page.evaluate(() => window.__TEST_STATE__.deltaListener({
+    kind: "turn_streaming",
+    channel_id: "ch-main",
+    bot_id: "bot-reviewer",
+    live_text: "Reviewer partial without a completion event",
+  }));
+  await liveBanner.waitFor({ timeout: 3000 });
   await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
   await waitForSendEnabled();
-  assert(await reviewReply.isVisible(), "finishing the first send must keep the other bot's reply");
+  expect(await streamIsCleared(), "A4 #1: finishing a send must clear a remaining peer stream in that room");
 
-  // A rejection in the same room must not restore the old text into another bot's composer.
+  // A rejection in another room must show the failure without replacing the visible draft or stream.
   await holdResearch();
   await composer.fill("Unsent research message");
   await send.click();
   await waitForPendingSend();
+  await designRoom.click();
   await reviewer.click();
   await page.evaluate(() => {
     const { deltaListener } = window.__TEST_STATE__;
-    deltaListener({ kind: "turn_streaming", channel_id: "ch-main", bot_id: "bot-reviewer", live_text: "Reviewer is still working" });
+    deltaListener({ kind: "turn_streaming", channel_id: "ch-design", bot_id: "bot-reviewer", live_text: "Reviewer is still working" });
     deltaListener({ kind: "take_control", bot_id: "bot-research", mood: "waiting" });
   });
-  const liveBanner = page.locator("#live-stream-banner");
   await liveBanner.waitFor({ timeout: 3000 });
-  await page.evaluate(() => window.__TEST_STATE__.pendingSend.reject(new Error("Send failed")));
-  assert(await liveBanner.isVisible(), "a background bot must not clear another bot's live reply");
+  await page.evaluate(async () => {
+    window.__TEST_STATE__.pendingSend.reject(new Error("Send failed"));
+    await new Promise(requestAnimationFrame);
+  });
+  const failure = await page.locator("#last-compile-info").textContent();
+  expect(failure.startsWith("Research Bot — ") && failure.includes("Send failed"), "A4 #2: a failed send must show its bot name and reason in another room");
+  expect(await composer.inputValue() === "", "A4 #2: a failed send must not restore its draft in another room");
+  assert(await liveBanner.isVisible(), "a send finishing in the background must not clear the active room's live reply");
+  await page.evaluate(async () => {
+    window.__TEST_STATE__.deltaListener({
+      kind: "routine_completed",
+      message: {
+        seq: Date.now(),
+        channel_id: "ch-design",
+        sender_id: "bot-reviewer",
+        kind: "bot",
+        text: "Routine check finished",
+        created_at_ms: Date.now(),
+      },
+    });
+    await new Promise(requestAnimationFrame);
+  });
+  expect(await streamIsCleared(), "A4 #1: routine_completed must clear its sender's live stream");
   await research.click();
-  await waitForSendEnabled();
-  assert(await composer.inputValue() === "", "a background send failure must not restore text into another bot's composer");
-  await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "turn_completed", channel_id: "ch-main", bot_id: "bot-reviewer" }));
-  await liveBanner.waitFor({ state: "hidden", timeout: 3000 });
+  expect(await composer.inputValue() === "", "A4 #2: the failed draft must stay in its original room even for the same bot");
+  await mainRoom.click();
+  expect(await composer.inputValue() === "Unsent research message", "A4 #2: returning to the original room and bot must restore its failed draft");
+  await composer.fill("");
+  await reviewer.click();
+  await research.click();
+  expect(await composer.inputValue() === "", "A4 #2: a failed draft must only be restored once");
   await page.getByRole("option", { name: /Architect Bot/ }).click();
 
   // Test routine fatigue badge, pause/enable toggle, resume, and delete (person-only)
