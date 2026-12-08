@@ -115,6 +115,20 @@ at most) under the call's own deadline. Name the screen by the id a look
 gave you. Give `--until` whenever success shows as text: it is the only check
 that proves the walk got there.
 
+- **Batch predictable steps, observe at boundaries.** Whenever the next two or
+  more actions are known from one observation (form inputs, menu walks, repeated
+  clicks), pack them into one `batch` call instead of one action per model turn
+  (batch intermediate app acts already pass `--no-state`). End the batch and
+  re-observe before any new dialog, navigation, or uncertain target.
+- **Prefer file, shell, or browser APIs over GUI clicks.** For long documents,
+  tables, bulk edits, or programmatic graphics, write the file directly or use
+  `sheet-write` / `zerocode-browser` `fields`·`fill` rather than clicking
+  element by element.
+- **Parallelize independent background apps, never one foreground cursor.** Use
+  `parallel` to run independent background accessibility batches across separate
+  apps at once; keep `--foreground` pointer actions serialized so the person's
+  focus and take-control boundaries hold.
+
 Use a form's `fields`/`fill` or a script to handle its known values together,
 and a batch for known hand steps, including on a first encounter. When the
 next navigation step depends on what appears, give `walk` a bounded goal
