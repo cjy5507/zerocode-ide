@@ -36834,6 +36834,117 @@ mod bot_turns {
     }
 
     #[test]
+    fn bots_room_peers_leave_role_and_memory_bytes_untouched() {
+        use crate::bots_runtime::format_channel_history;
+        use crate::bots_store::save_bot_docs;
+        use crate::cmd::bots::compile_prompt_for_bot;
+
+        let mut bots = vec![bot("bot-lead", BotProvider::Codex, None, None)];
+        for i in 1..=10 {
+            bots.push(BotSpec {
+                name: format!("Peer {i}"),
+                summary: "Reviews the build.".to_string(),
+                ..bot(&format!("bot-peer-{i}"), BotProvider::Codex, None, None)
+            });
+        }
+
+        let channel = "ch-review";
+        let input = "Compare notes.";
+        for peer_count in [0, 1, 3, 10] {
+            let root = tempfile::tempdir().expect("temp config");
+            let bots = &bots[..=peer_count];
+            let docs = save_bot_docs(
+                root.path(),
+                &bots[0].id,
+                "# Lead\nKeep answers short.",
+                "## Confirmed Facts\n- The project has tests.\n",
+            )
+            .expect("write role and memory");
+            let compile = || {
+                compile_prompt_for_bot(root.path(), channel, bots, &bots[0].id, input, false, None)
+                    .expect("compile turn prompt")
+            };
+            let (cold, reanchored, memory_sent) = compile();
+            assert!(reanchored && memory_sent);
+            let (warm, reanchored, memory_sent) = compile();
+            assert!(!reanchored && !memory_sent);
+
+            let cold_prefix = format!("{}\n\n[MEMORY]\n{}", docs.role_md, docs.memory_md);
+            let history = format_channel_history(channel, &[], bots, 12_288);
+            let suffix = format!("\n\n{history}\n\n[USER]\n{input}");
+            let cold_roster = cold
+                .strip_prefix(&cold_prefix)
+                .and_then(|rest| rest.strip_suffix(&suffix))
+                .expect("the role, memory, history, and input must keep the same bytes");
+            let warm_roster = warm
+                .strip_prefix(&docs.role_md)
+                .and_then(|rest| rest.strip_suffix(&suffix))
+                .expect("the warm turn starts with the same role bytes");
+            assert_eq!(warm_roster, cold_roster);
+            if peer_count == 0 {
+                assert!(cold_roster.is_empty(), "no peers must add no bytes");
+            } else {
+                let roster = cold_roster
+                    .strip_prefix("\n\n")
+                    .filter(|roster| roster.starts_with("[ROOM PEERS]\n"))
+                    .expect("the peer roster goes after memory and before history");
+                assert!(roster.len() <= 2_048);
+                assert!(!roster.contains("@bot-lead"));
+                for peer in &bots[1..] {
+                    let row = format!("- @{} ({}): {}", peer.id, peer.name, peer.summary);
+                    assert!(roster.lines().any(|line| line == row), "missing {row}");
+                }
+            }
+            println!(
+                "ROOM_PEERS_BYTES peers={peer_count} baseline_cold={} cold={} warm={} added={} role={}",
+                cold_prefix.len() + suffix.len(),
+                cold.len(),
+                warm.len(),
+                cold_roster.len(),
+                docs.role_md.len(),
+            );
+        }
+    }
+
+    #[test]
+    fn bots_room_peers_stop_at_the_byte_budget_without_splitting_utf8() {
+        use crate::cmd::bots::compile_prompt_for_bot;
+
+        let root = tempfile::tempdir().expect("temp config");
+        let mut bots = vec![bot("bot-lead", BotProvider::Codex, None, None)];
+        ensure_bot_docs(root.path(), &bots[0], None).expect("write role and memory");
+        for i in 0..24 {
+            bots.push(BotSpec {
+                summary: "검토\n".repeat(400),
+                ..bot(&format!("bot-peer-{i}"), BotProvider::Codex, None, None)
+            });
+        }
+        let (prompt, _, _) = compile_prompt_for_bot(
+            root.path(),
+            "ch-review",
+            &bots,
+            "bot-lead",
+            "Compare notes.",
+            false,
+            None,
+        )
+        .expect("compile turn prompt");
+        let (_, roster_and_history) = prompt.split_once("\n\n[ROOM PEERS]\n").expect("roster");
+        let (roster, _) = roster_and_history
+            .split_once("\n\n[CHANNEL SESSION:")
+            .expect("history");
+        assert!(roster.len() + "[ROOM PEERS]\n".len() <= 2_048);
+        let entries: Vec<_> = roster.lines().skip(1).collect();
+        assert!(entries.len() > 1 && entries.len() < 24);
+        assert!(entries[0].starts_with("- @bot-peer-0 (Bot bot-peer-0): 검토"));
+        assert!(
+            entries
+                .iter()
+                .all(|line| line.starts_with("- @bot-peer-") && !line.contains('\u{fffd}'))
+        );
+    }
+
+    #[test]
     fn bots_reserve_registered_ids_and_ids_kept_only_by_routines() {
         use crate::cmd::bots::reserved_bot_ids;
         use zerocode_core::bots::{MIN_INTERVAL_MS, RoutineSpec};

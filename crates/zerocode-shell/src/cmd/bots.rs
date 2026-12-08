@@ -41,6 +41,7 @@ pub(crate) const BOTS_MIN_SIZE: (f64, f64) = (360.0, 480.0);
 const BOTS_BOUNDS_FILE: &str = "bots-window-bounds.json";
 const DEFAULT_CHANNEL_ID: &str = "ch-main";
 const BOTS_DELTA_EVENT: &str = "bots:delta";
+const MAX_ROOM_PEERS_BYTES: usize = 2_048;
 pub(crate) const BOTS_ACCOUNTS_CHANGED_EVENT: &str = "bots:accounts-changed";
 
 static NEXT_MSG_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -489,7 +490,7 @@ pub(crate) fn open_bots_window(
     Ok(())
 }
 
-/// Brings the primary IDE `"main"` window to the foreground in `< 16ms`.
+/// Brings the primary IDE window to the foreground in `< 16ms`.
 #[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn focus_ide_window(app: AppHandle) -> Result<(), String> {
     let Some(main) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
@@ -1321,15 +1322,52 @@ fn pick_wire_option(ask: &wire_runtime::WireAsk, allow: bool) -> Option<String> 
     }
 }
 
+fn format_room_peers(bots: &[BotSpec], self_bot_id: &str, max_bytes: usize) -> String {
+    const HEADER: &str = "[ROOM PEERS]\nOther bots in this workspace share this room. \
+                          Invite them with @<id> or @<name>.";
+    const MAX_SUMMARY_BYTES: usize = 160;
+
+    let mut roster = String::new();
+    for peer in bots.iter().filter(|bot| bot.id != self_bot_id) {
+        let name = peer.name.trim().replace(['\r', '\n'], " ");
+        let label = format!("\n- @{} ({name}):", peer.id);
+        let used = if roster.is_empty() {
+            HEADER.len()
+        } else {
+            roster.len()
+        };
+        if used + label.len() > max_bytes {
+            break;
+        }
+        if roster.is_empty() {
+            roster.push_str(HEADER);
+        }
+        roster.push_str(&label);
+
+        let limit = max_bytes
+            .saturating_sub(roster.len() + 1)
+            .min(MAX_SUMMARY_BYTES);
+        let summary = peer.summary.trim();
+        let summary = summary[..summary.floor_char_boundary(limit)].trim_end();
+        if !summary.is_empty() {
+            roster.push(' ');
+            roster.push_str(&summary.replace(['\r', '\n'], " "));
+        }
+    }
+    roster
+}
+
 fn build_turn_prompt(
     static_role_prefix: &str,
     dynamic_memory_delta: Option<&str>,
+    room_peers: &str,
     channel_history: &str,
     user_text: &str,
 ) -> String {
     let mut prompt = String::with_capacity(
         static_role_prefix.len()
             + dynamic_memory_delta.map_or(0, str::len)
+            + room_peers.len()
             + channel_history.len()
             + user_text.len()
             + 96,
@@ -1340,6 +1378,10 @@ fn build_turn_prompt(
     {
         prompt.push_str("\n\n[MEMORY]\n");
         prompt.push_str(delta);
+    }
+    if !room_peers.is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(room_peers);
     }
     if !channel_history.trim().is_empty() {
         prompt.push_str("\n\n");
@@ -1647,7 +1689,7 @@ fn execute_bot_turn_for_spec(
     }
 }
 
-fn compile_prompt_for_bot(
+pub(crate) fn compile_prompt_for_bot(
     config_root: &Path,
     channel_id: &str,
     bots: &[BotSpec],
@@ -1671,10 +1713,12 @@ fn compile_prompt_for_bot(
         .filter(|m| exclude_seq != Some(m.seq))
         .collect();
     let history = format_channel_history(channel_id, &filtered, bots, 12_288);
+    let room_peers = format_room_peers(bots, bot_id, MAX_ROOM_PEERS_BYTES);
 
     let prompt_text = build_turn_prompt(
         &compiled.static_role_prefix,
         compiled.dynamic_memory_delta.as_deref(),
+        &room_peers,
         &history,
         input_text,
     );
