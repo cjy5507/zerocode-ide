@@ -4274,11 +4274,13 @@ mod tests {
         /* And the whole group is asked, not the root alone: a settled,
          * detached coordinator over a child that is still working or asking
          * is a live group (navigator design, Fable audit B1) — folding it
-         * away hid the very question nobody then answered. */
+         * away hid the very question nobody then answered. A worker whose
+         * question the ledger holds asks too (review I6, t-165510). */
         assert!(
             latest.contains("LIVE_HOOK_STATES.has(state) ||")
-                && latest
-                    .contains("members.some((row) => LIVE_HOOK_STATES.has(agentRowState(row)))")
+                && latest.contains(
+                    "members.some((row) => LIVE_HOOK_STATES.has(agentRowState(row)) || agentRowAsking(row))"
+                )
                 && latest.contains("!rows[seat].detached,")
                 && latest.contains("staged: members.some((row) => agentRowHere(row))"),
             "a working agent or an agent with a LIVE PANE between turns reads \
@@ -5856,7 +5858,7 @@ mod tests {
         );
         // The gate: the ledger qualifies a pane, and an unspoken launched
         // pane is working, not resting.
-        let rows = block_after(window, "function worktreeAgentRows(path) {");
+        let rows = block_after(window, "function worktreeAgentRows(path, homes = null) {");
         assert!(
             rows.contains("paneAgents.has(term)"),
             "the sidebar's rows again admit only panes a hook spoke for:\n{rows}"
@@ -17857,7 +17859,7 @@ mod tests {
             ),
             "a row whose parent moved keeps the indent and elbow of its old depth:\n{fitted}"
         );
-        let rows = block_after(window, "function worktreeAgentRows(path) {");
+        let rows = block_after(window, "function worktreeAgentRows(path, homes = null) {");
         assert!(
             rows.contains(
                 "const parentOf = new Map(here.map((row) => [row.term, agentParentOf(row.term)]));"
@@ -17882,7 +17884,7 @@ mod tests {
     #[test]
     fn a_coordinators_workers_elsewhere_stand_a_line_each_under_its_row() {
         let window = window_source();
-        let rows = block_after(window, "function worktreeAgentRows(path) {");
+        let rows = block_after(window, "function worktreeAgentRows(path, homes = null) {");
         assert!(
             rows.contains("for (const crew of coordinatorCrew(row, held)) {"),
             "a coordinator's workers are counted on one line again:\n{rows}"
@@ -17923,7 +17925,7 @@ mod tests {
         let styles = strip_comments(include_str!("../../../../ui/shell.css"));
 
         // Built from state that is already here for other reasons.
-        let rows = block_after(window, "function worktreeAgentRows(path) {");
+        let rows = block_after(window, "function worktreeAgentRows(path, homes = null) {");
         assert!(
             rows.contains("hookStates.get(term)") && rows.contains("paneSessions.get(term)"),
             "the card's rows stopped reusing what the strip already draws:\n{rows}"
@@ -18104,7 +18106,7 @@ mod tests {
         );
         // Both surfaces. The card's rows carry the parent's term because a
         // helper has no pane of its own.
-        let rows = block_after(window, "function worktreeAgentRows(path) {");
+        let rows = block_after(window, "function worktreeAgentRows(path, homes = null) {");
         assert!(
             rows.contains("paneSubagents.get(row.term)") && rows.contains("depth: depth + 1, sub"),
             "the card draws panes but not the helpers inside them:\n{rows}"
@@ -20698,7 +20700,7 @@ mod tests {
             ) && splitting.contains("paneHelpers.set(term, helper);"),
             "the window no longer hears which helper a split is:\n{splitting}"
         );
-        let rows = block_after(window, "function worktreeAgentRows(path) {");
+        let rows = block_after(window, "function worktreeAgentRows(path, homes = null) {");
         assert!(
             rows.contains("paneHelpers.get(child.term)")
                 && rows.contains("filter((sub) => !folded.has(sub.id))")
@@ -38931,7 +38933,7 @@ mod tests {
 
         // Clause two: the workspace card counts them.
         assert!(
-            block_after(window, "function worktreeAgentRows(path) {")
+            block_after(window, "function worktreeAgentRows(path, homes = null) {")
                 .contains("for (const [term, worktree] of detachedAgents) {"),
             "the workspace card stopped listing the agents with no pane"
         );
