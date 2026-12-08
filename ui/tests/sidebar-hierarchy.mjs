@@ -37,7 +37,10 @@ import { openWindowTestPage } from "./window-boot.mjs";
  *      review worker that had finished there. The card reads its roots only, as its title's own rule says
  *      (`worktreeWorkFacts`), and a checkout a coordinator sits in is not named after the work a released worker
  *      finished in it: it keeps its own name. A checkout no coordinator sits in is still named after the work finished
- *      in it (t-10993). */
+ *      in it (t-10993);
+ *   ⑧ a worker's open question (t-165510). The crew line under the coordinator said 「답 기다림」 first of all; a worker
+ *      in a checkout of its own stands under its coordinator now, and its own row says it — in the status word's place,
+ *      in the crew line's tone — and still stands when the person folds the coordinator's lineage. */
 
 const RUN = "run-hier";
 const LEAD = 9801;
@@ -574,6 +577,75 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         settled.kept === 2 && settled.main?.title === settled.main?.label && settled.main?.id === ""
           && settled.idle?.title === "끝난 제 과업" && settled.idle?.id === "t-9891",
         JSON.stringify(settled),
+      );
+    } finally {
+      await page.close();
+    }
+  }
+
+  /* ⑧ a worker in a checkout of its own that opened a question, its turn over while it waits for the answer. */
+  {
+    const { page } = await openWindowTestPage(browser, origin, { faults });
+    try {
+      await standScene(page, { parented: false });
+      await page.evaluate(async ({ away }) => {
+        tabs.push({ kind: "term", worktree: "/r/idle", id: `tab-${away}`, layout: { type: "leaf", term: away } });
+        paneAgents.set(away, "claude");
+        for (const state of ["working", "done"]) {
+          window.__TELL__("hook:agent", { term: away, state, agent: "claude", session: `s-${away}`, model: "claude-opus-5-5" });
+        }
+        window.__LEDGER__ = [...window.__LEDGER__, {
+          ...window.__LEDGER__[0], term: away, worker: `w-${away}`, checkout: "/r/idle", task: "물음 연 과업", task_id: `t-${away}`,
+          asking: true,
+        }];
+        await window.__LEDGER_MOVED__();
+        for (let tries = 0; tries < 80 && paneLedger.get(away)?.asking !== true; tries += 1) {
+          await new Promise((done) => setTimeout(done, 25));
+        }
+        await window.__SETTLE__();
+      }, { away: AWAY });
+      // The worker's row under the coordinator: its status word, that word's ink against the asking tone the crew line
+      // wore (`--signal-you`, read in the row's own place), what the row says to a reader that hears it, and its depth.
+      const read = () => page.evaluate(({ away }) => {
+        const node = document.querySelector(
+          `.wt-agents[data-worktree-path="/r/main"] .wt-agent[data-term="${away}"]:not(.is-crew):not(.is-history):not([data-sub])`,
+        );
+        if (node === null || node.getClientRects().length === 0) return null;
+        const state = node.querySelector(":scope > .wt-agent-state");
+        const probe = document.createElement("span");
+        probe.style.color = "var(--signal-you)";
+        node.appendChild(probe);
+        const you = getComputedStyle(probe).color;
+        probe.remove();
+        return {
+          word: state?.textContent ?? "",
+          ink: state ? getComputedStyle(state).color : "",
+          you,
+          label: node.getAttribute("aria-label") ?? "",
+          depth: Number(node.dataset.depth ?? -1),
+          ancestry: node.classList.contains("is-ancestry"),
+        };
+      }, { away: AWAY });
+      const open = await read();
+      ok(
+        "⑧ a worker in a checkout of its own that opened a question says 「답 기다림」 on its row under the coordinator, in the tone its crew line said it in",
+        open !== null && open.word === "답 기다림" && open.ink === open.you && open.label.includes("답 기다림") && open.depth === 1,
+        JSON.stringify(open),
+      );
+      // The person folds the coordinator's lineage: a question waiting under it still stands, as its crew line did.
+      await page.evaluate(async ({ lead }) => {
+        flipAgentFold(lead);
+        await window.__SETTLE__();
+      }, { lead: LEAD });
+      const folded = await read();
+      await page.evaluate(async ({ lead }) => {
+        flipAgentFold(lead);
+        await window.__SETTLE__();
+      }, { lead: LEAD });
+      ok(
+        "⑧ with the coordinator's lineage folded, the worker that waits for an answer still stands under it, saying so",
+        folded !== null && folded.word === "답 기다림" && !folded.ancestry,
+        JSON.stringify(folded),
       );
     } finally {
       await page.close();

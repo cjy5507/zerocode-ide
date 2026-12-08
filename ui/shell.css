@@ -3431,6 +3431,11 @@ svg.wt-agent-dot {
   color: var(--signal-wait-ink);
 }
 
+/* A worker's open question (`agentRowAsking`) in the tone its crew line said it in. */
+.wt-agent.is-asking > .wt-agent-state {
+  color: var(--signal-you);
+}
+
 /* Inside an opened 「완료 N개」 a finished pane says its reclaim where its
  * status word stands (t-95957, draft v4) — in the label's grey whatever the
  * ledger said of the work, and 보류 alone in the caution's ink. 「보류 · <the

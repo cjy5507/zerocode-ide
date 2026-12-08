@@ -10836,7 +10836,7 @@ function worktreeAgentRows(path, homes = null) {
     return here.some(
       (child) =>
         parentOf.get(child.term) === row.term &&
-        (LIVE_HOOK_STATES.has(child.state) || liveBelow(child, visiting)),
+        (LIVE_HOOK_STATES.has(child.state) || agentRowAsking(child) || liveBelow(child, visiting)),
     );
   };
   // The whole subtree under one root, carrying the generation depth as it is
@@ -10876,7 +10876,7 @@ function worktreeAgentRows(path, homes = null) {
     // 사이의 정착한 조상은 맥락으로 함께 선다(`ancestry`): 들여쓰기만 남은
     // 고아 행이 아니라, 누구 밑에서 도는지 읽히게.
     const shown = !agentFolded.has(row.term);
-    const live = LIVE_HOOK_STATES.has(row.state) || liveBelow(row);
+    const live = LIVE_HOOK_STATES.has(row.state) || agentRowAsking(row) || liveBelow(row);
     if (!buried) {
       const reclaimOf = inHistory ? finishedPaneReclaim(paneLedger.get(row.term) ?? null) : null;
       ordered.push({ ...row, depth, kids, kidsShown: shown, ...(reclaimOf?.word ? { reclaimOf } : {}) });
@@ -10888,7 +10888,7 @@ function worktreeAgentRows(path, homes = null) {
     } else if (live) {
       ordered.push({
         ...row, depth, kids, kidsShown: shown,
-        ancestry: !LIVE_HOOK_STATES.has(row.state),
+        ancestry: !LIVE_HOOK_STATES.has(row.state) && !agentRowAsking(row),
       });
     }
     const hideBelow = buried || (kids > 0 && !shown);
@@ -10919,6 +10919,7 @@ function worktreeAgentRows(path, homes = null) {
     });
     const settled = (child) =>
       !LIVE_HOOK_STATES.has(agentRowState(child)) &&
+      !agentRowAsking(child) &&
       !liveBelow(child) &&
       !agentRowHere(child) &&
       !ledgerAwaitsCoordinator(paneLedger.get(child.term));
@@ -11694,12 +11695,23 @@ function agentRowStatusWord(row, state) {
   // A finished pane inside an opened 「완료 N개」 says where its reclaim stands (t-95957, draft v4): 회수됨, 회수 중 or
   // 「보류 · <the reason>」 — the fold already said it is done.
   if (row.reclaimOf) return row.reclaimOf.word;
+  // A question the worker opened comes before what its turn or its work says, as on the crew line (`crewMood`) — unless
+  // the pane asks the person itself, which its state's own word says.
+  if (state !== "needs-attention" && agentRowAsking(row)) return t("agent.crew.asking", "답 기다림");
   const ledgerWord = row.sub ? "" : row.work ? ledgerReviewWord(row.work) : paneLedgerWord(row.term);
   if (ledgerWord && !LIVE_HOOK_STATES.has(state)) return ledgerWord;
   // A turn that ended before the ledger's task was handed in is at rest, not
   // done — the same reading the workspace's dot takes of it (`agentRowPhase`).
   if (agentRowPhase(row, state) === "unsettled") return bucketWord("idle");
   return bucketWord(state === "needs-attention" ? "attention" : state);
+}
+
+/* Whether a worker's row stands for a question it opened (t-165510): the ledger says it is asking. The crew line under
+ * its coordinator said so first of all (`crewMood`); a worker that stands under its coordinator now says it on its own
+ * row, in the same word and tone, and is not folded away while it waits. */
+function agentRowAsking(row) {
+  return !row.sub && !row.work && !row.history && !row.crew && typeof row.term === "number"
+    && paneLedger.get(row.term)?.asking === true;
 }
 
 /* Whether the coordinator has stood behind this seat's work — verified,
@@ -12113,7 +12125,7 @@ function agentRowClasses(state, here, foldedSummary, row = null) {
   }${row?.reclaimOf ? ` is-reclaim-${row.reclaimOf.tone}` : ""}${
     !row?.history && !row?.crew && LIVE_HOOK_STATES.has(state) ? " is-live" : ""}${
     row && agentRowVerified(row) ? " is-verified" : ""
-  }${phase ? ` is-${phase}` : ""}`;
+  }${row && agentRowAsking(row) ? " is-asking" : ""}${phase ? ` is-${phase}` : ""}`;
 }
 
 function agentHistoryLabel(row) {
