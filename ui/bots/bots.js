@@ -58,7 +58,7 @@
     editingBotId: null,
     takeoverByBot: new Set(),
     peerRepliesUsed: 0,
-    isSending: false,
+    sendingBotIds: new Set(),
     isPickingFolder: false,
     isAutoGenerating: false,
     idManuallyEdited: false,
@@ -879,9 +879,17 @@
     dom.routinesList.replaceChildren(frag);
   }
 
+  function syncSendButtonState() {
+    const bot = activeBot();
+    const busy = Boolean(bot && state.sendingBotIds.has(bot.id));
+    dom.btnSend.disabled = busy;
+    dom.btnSend.textContent = busy ? t("bots.sendingLabel", "전송 중...") : t("bots.sendBtn", "전송");
+  }
+
   async function selectBot(botId) {
     disarmDeleteButton();
     state.activeBotId = botId;
+    syncSendButtonState();
     renderBotsRail();
     renderStageBanner();
     try {
@@ -1297,9 +1305,9 @@
         if (ev.kind === "turn_streaming" && ev.live_text && ev.channel_id === state.activeChannelId) {
           const senderName =
             state.registry.bots.find((b) => b.id === ev.bot_id)?.name || ev.bot_id || "Bot";
-          state.liveStream = { sender: senderName, text: ev.live_text };
+          state.liveStream = { botId: ev.bot_id, sender: senderName, text: ev.live_text };
         }
-        if ((ev.kind === "turn_completed" || ev.kind === "take_control") && sameChannel) {
+        if ((ev.kind === "turn_completed" || ev.kind === "take_control") && sameChannel && state.liveStream?.botId === ev.bot_id) {
           state.liveStream = null;
         }
         if (ev.message && ev.message.channel_id === state.activeChannelId) {
@@ -1403,22 +1411,23 @@
       }
     });
     async function sendComposerMessage(triggerEvent) {
-      if (state.isSending) return;
       const bot = activeBot();
       const text = dom.composerInput.value.trim();
-      if (!bot || !text) return;
+      if (!bot || !text || state.sendingBotIds.has(bot.id)) return;
       const targetChannelId = state.activeChannelId;
-      state.isSending = true;
-      if (dom.btnSend) {
-        dom.btnSend.disabled = true;
-        dom.btnSend.textContent = t("bots.sendingLabel", "전송 중...");
-      }
+      const isActiveTarget = () => state.activeBotId === bot.id && state.activeChannelId === targetChannelId;
+      const clearOwnStream = () => {
+        if (state.liveStream?.botId !== bot.id) return;
+        state.liveStream = null;
+        syncLiveStreamBanner();
+      };
+      state.sendingBotIds.add(bot.id);
+      syncSendButtonState();
       dom.composerInput.value = "";
       state.peerRepliesUsed = 0;
       const forceReanchor = dom.reanchorCheck.checked;
-      let out;
       try {
-        out = await invokePerson(
+        const out = await invokePerson(
           "bots_send_message",
           {
             channel_id: targetChannelId,
@@ -1428,31 +1437,29 @@
           },
           triggerEvent,
         );
-        dom.reanchorCheck.checked = false;
+        // Both bots' messages belong to the room, even if the person switched bots.
         if (state.activeChannelId === targetChannelId) {
-          state.liveStream = null;
-          syncLiveStreamBanner();
           if (out?.human_message) appendMessageIfNew(out.human_message);
           if (out?.bot_message) appendMessageIfNew(out.bot_message);
-          dom.relayPill.textContent = t("bots.relayHint", "봇 간 연쇄 응답 최대 2회 제한");
         }
-        dom.compileInfo.textContent = `${out.binding_mode} · ${
-          out.dynamic_memory_sent ? "delta sent" : "cache-warm"
-        }`;
+        if (isActiveTarget()) {
+          dom.reanchorCheck.checked = false;
+          clearOwnStream();
+          dom.relayPill.textContent = t("bots.relayHint", "봇 간 연쇄 응답 최대 2회 제한");
+          dom.compileInfo.textContent = `${out.binding_mode} · ${
+            out.dynamic_memory_sent ? "delta sent" : "cache-warm"
+          }`;
+        }
         renderStageBanner();
       } catch (err) {
-        if (state.activeChannelId === targetChannelId) {
-          state.liveStream = null;
-          syncLiveStreamBanner();
+        if (isActiveTarget()) {
+          clearOwnStream();
           if (!dom.composerInput.value) dom.composerInput.value = text;
+          dom.compileInfo.textContent = String(err);
         }
-        dom.compileInfo.textContent = String(err);
       } finally {
-        state.isSending = false;
-        if (dom.btnSend) {
-          dom.btnSend.disabled = false;
-          dom.btnSend.textContent = t("bots.sendBtn", "전송");
-        }
+        state.sendingBotIds.delete(bot.id);
+        syncSendButtonState();
       }
     }
 
@@ -1637,7 +1644,10 @@
         state.activeBotId = state.registry.bots[0]?.id || null;
         renderBotsRail();
         if (state.activeBotId) await selectBot(state.activeBotId);
-        else renderStageBanner();
+        else {
+          syncSendButtonState();
+          renderStageBanner();
+        }
       } catch (err) {
         dom.inspectorFeedback.textContent = String(err);
       } finally {
@@ -1675,6 +1685,7 @@
   /* The words drawn from data rather than markup, again in the language now in force. */
   function repaintWords() {
     applyDom();
+    syncSendButtonState();
     if (state.providers) renderSharedContext();
     renderApprovals();
     renderRoutines();

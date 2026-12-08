@@ -215,7 +215,8 @@ async function main() {
         ],
         runtime_budget: { active_processes: 0, max_processes: 3, idle_processes: 0, active_turns: 0 },
       },
-      sendDelayMs: 0,
+      holdSendForBot: null,
+      pendingSend: null,
       // The person's ZeroCode settings as `settings_snapshot` answers them: the window's theme and language.
       settings: { theme: "dark", locale: "ko", system_locale: "ko" },
     };
@@ -320,8 +321,13 @@ async function main() {
             return { ...registered, ...args.draft, updated_at_ms: Date.now() };
           }
           case "bots_send_message": {
-            if (state.sendDelayMs > 0) {
-              await new Promise((r) => setTimeout(r, state.sendDelayMs));
+            if (state.holdSendForBot === args.bot_id) {
+              state.holdSendForBot = null;
+              try {
+                await new Promise((resolve, reject) => { state.pendingSend = { resolve, reject }; });
+              } finally {
+                state.pendingSend = null;
+              }
             }
             state.relayCount = 0;
             const now = Date.now();
@@ -979,11 +985,20 @@ async function main() {
     `cross-channel delta leaked into active room: ${JSON.stringify({ countBeforeOtherDelta, leakCheck })}`,
   );
 
-  // Test composer in-flight double-submit lock
-  await page.evaluate(() => { window.__TEST_STATE__.sendDelayMs = 140; });
+  // A pending send locks only its own bot, including keyboard and form submits.
+  const research = page.getByRole("option", { name: /Research Bot/ });
+  const reviewer = page.getByRole("option", { name: /Reviewer Bot/ });
+  const send = page.locator("#btn-send");
+  const composer = page.locator("#composer-input");
+  const holdResearch = () => page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
+  const waitForPendingSend = () => page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingSend));
+  const waitForSendEnabled = () => page.locator("#btn-send:not([disabled])").waitFor();
+  await research.click();
+  await holdResearch();
   const sendsBeforeLock = await page.evaluate(() => window.__TEST_STATE__.counts.bots_send_message || 0);
-  await page.fill("#composer-input", "Locked turn once");
-  await page.click("#btn-send");
+  await composer.fill("Locked turn once");
+  await send.click();
+  await waitForPendingSend();
   const whileSending = await page.evaluate(() => {
     document.getElementById("composer-input").value = "Duplicate attempt";
     document.getElementById("composer-form").dispatchEvent(new Event("submit", { cancelable: true }));
@@ -993,8 +1008,49 @@ async function main() {
     };
   });
   assert(whileSending.btnDisabled === true && whileSending.callsNow === sendsBeforeLock + 1, `double-submit lock failed: ${JSON.stringify(whileSending)}`);
-  await page.waitForFunction(() => document.getElementById("btn-send").disabled === false);
-  await page.evaluate(() => { window.__TEST_STATE__.sendDelayMs = 0; });
+
+  await reviewer.click();
+  assert(await send.isEnabled(), "selecting a different bot must enable Send while the first bot is pending");
+  await composer.fill("Concurrent review");
+  await send.click();
+  const reviewReply = page.getByText("[bot-reviewer] live wire reply to: Concurrent review", { exact: true });
+  await reviewReply.waitFor();
+  await waitForSendEnabled();
+  assert(await page.evaluate(() => Boolean(window.__TEST_STATE__.pendingSend)), "the reviewer must finish before the first bot is released");
+
+  await research.click();
+  assert(await send.isDisabled() && await send.textContent() === "전송 중...", "returning to the pending bot must show its sending label");
+  await send.screenshot({ path: join(SCREENSHOT_DIR, "bots-pending-send.png") });
+  await personSets({ theme: "dark", locale: "en", system_locale: "ko" });
+  assert(await wears("dark", "en"), "the Bots window must switch to English");
+  assert(await send.isDisabled() && await send.textContent() === "Sending...", "a language change must translate the pending bot's sending label");
+  await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
+  assert(await wears("dark", "ko"), "the Bots window must switch back to Korean");
+  await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
+  await waitForSendEnabled();
+  assert(await reviewReply.isVisible(), "finishing the first send must keep the other bot's reply");
+
+  // A rejection in the same room must not restore the old text into another bot's composer.
+  await holdResearch();
+  await composer.fill("Unsent research message");
+  await send.click();
+  await waitForPendingSend();
+  await reviewer.click();
+  await page.evaluate(() => {
+    const { deltaListener } = window.__TEST_STATE__;
+    deltaListener({ kind: "turn_streaming", channel_id: "ch-main", bot_id: "bot-reviewer", live_text: "Reviewer is still working" });
+    deltaListener({ kind: "take_control", bot_id: "bot-research", mood: "waiting" });
+  });
+  const liveBanner = page.locator("#live-stream-banner");
+  await liveBanner.waitFor({ timeout: 3000 });
+  await page.evaluate(() => window.__TEST_STATE__.pendingSend.reject(new Error("Send failed")));
+  assert(await liveBanner.isVisible(), "a background bot must not clear another bot's live reply");
+  await research.click();
+  await waitForSendEnabled();
+  assert(await composer.inputValue() === "", "a background send failure must not restore text into another bot's composer");
+  await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "turn_completed", channel_id: "ch-main", bot_id: "bot-reviewer" }));
+  await liveBanner.waitFor({ state: "hidden", timeout: 3000 });
+  await page.getByRole("option", { name: /Architect Bot/ }).click();
 
   // Test routine fatigue badge, pause/enable toggle, resume, and delete (person-only)
   const fatigueVisible = await page.evaluate(() => Boolean(document.querySelector(".bots-routine-badge")));
