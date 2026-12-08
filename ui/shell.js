@@ -11797,14 +11797,19 @@ function worktreeTaskTitle(path) {
 
 /* The ledger's facts for the work standing in one checkout (t-44016): the first seat here that carries a
  * task, else the work a released worker finished in it (t-10993). The title, the task id and the agent
- * words of the row and the summary card all read this one answer. */
+ * words of the row and the summary card all read this one answer. Roots only (t-165510): a worker under its
+ * coordinator here is its run's work, not what the checkout is for — the person's default checkout, two
+ * coordinators in it, was titled with one of their workers' tasks. Nor is a checkout a coordinator sits in
+ * named after the work a released worker finished in it: it keeps its own name. */
 function worktreeWorkFacts(path) {
+  let coordinated = false;
   for (const row of worktreeAgentRows(path)) {
-    if (row.sub) continue;
+    if (row.sub || row.depth > 0) continue;
+    if (typeof row.term === "number" && paneRole(row.term)?.kind === "coordinator") coordinated = true;
     const facts = paneLedger.get(row.term);
     if (facts?.task?.trim()) return facts;
   }
-  const settled = checkoutLedger.get(checkoutKey(path)) ?? null;
+  const settled = coordinated ? null : checkoutLedger.get(checkoutKey(path)) ?? null;
   return settled?.task?.trim() ? settled : null;
 }
 

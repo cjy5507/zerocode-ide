@@ -31,7 +31,13 @@ import { openWindowTestPage } from "./window-boot.mjs";
  *      (`coordinatorCrew`, 12-01) and its row in its own checkout's card. It stands under its coordinator now, in the
  *      shape a worker in the coordinator's checkout has, with its helper; its checkout keeps its place on the list and
  *      its branch's words, and is not counted as one with no agent window. Where the coordinator's card is not on the
- *      list, the worker stands in its own card — once either way. */
+ *      list, the worker stands in its own card — once either way;
+ *   ⑦ the title of a checkout a coordinator sits in (t-165510). In the same photos the default checkout's card, two
+ *      coordinators in it, was titled with the task of one of their workers — half an hour before, with the task of a
+ *      review worker that had finished there. The card reads its roots only, as its title's own rule says
+ *      (`worktreeWorkFacts`), and a checkout a coordinator sits in is not named after the work a released worker
+ *      finished in it: it keeps its own name. A checkout no coordinator sits in is still named after the work finished
+ *      in it (t-10993). */
 
 const RUN = "run-hier";
 const LEAD = 9801;
@@ -39,6 +45,7 @@ const WORKER = 9802;
 const NEXT = 9803;
 const HELPER = 9804;
 const AWAY = 9805;
+const SECOND = 9806;
 
 /* One scene on a fresh page: the coordinator's pane and the worker's in /r/main, the worker's ledger row and its run's
  * seat, and the catalog (main and an idle checkout). `parented` is the window before a restart: `paneParents` holds
@@ -508,6 +515,66 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         await refreshWorktrees();
         await window.__SETTLE__();
       });
+    } finally {
+      await page.close();
+    }
+  }
+
+  /* ⑦ the photo's default checkout: two runs' coordinators, the second's worker beside them, then that worker gone. */
+  {
+    const { page } = await openWindowTestPage(browser, origin, { faults });
+    try {
+      await standScene(page, { parented: false });
+      await page.evaluate(async ({ second }) => {
+        window.__PANE__(second, "/r/main");
+        const first = window.__ANSWER__.coordinator_seats;
+        window.__ANSWER__.coordinator_seats = () => [...first(),
+          { run: "run-hier-b", name: "둘째 런", seat: true, term: second, held: true, generation: 1, vacated_ms: null }];
+        await window.__LEDGER_MOVED__();
+        for (let tries = 0; tries < 80 && !coordinatorSeats.some((seat) => seat.term === second); tries += 1) {
+          await new Promise((done) => setTimeout(done, 25));
+        }
+        await window.__SETTLE__();
+      }, { second: SECOND });
+      // A card's title, its own name and the task id beside the title.
+      const card = (path) => page.evaluate((path) => {
+        const row = document.querySelector(`.wt-row[data-worktree-path="${path}"]`);
+        return row ? {
+          title: row.querySelector(".wt-title")?.textContent ?? "",
+          label: row.dataset.label ?? "",
+          id: row.querySelector(".wt-task-id:not([hidden])")?.textContent ?? "",
+        } : null;
+      }, path);
+      const live = { main: await card("/r/main"), depth: (await rows(page)).find((one) => one.term === WORKER)?.depth ?? -1 };
+      ok(
+        "⑦ a checkout two coordinators sit in, a worker under one of them, is called by its own name — not by that worker's task",
+        live.depth === 1 && live.main !== null && live.main.label !== "" && live.main.title === live.main.label && live.main.id === "",
+        JSON.stringify(live),
+      );
+      // The worker hands in and is released: its pane ends, and the ledger keeps its finished work for the checkout.
+      // Another worker finished its own checkout, where no coordinator sits.
+      await page.evaluate(async ({ worker }) => {
+        const released = (row, over) => ({ ...row, term: null, state: "waiting", ledger: "released", hearing: "gone",
+          reported: true, settled: true, progress: { stage: "report_only" }, ...over });
+        window.__LEDGER__ = [
+          released(window.__LEDGER__[0], { task: "검수 r7", task_id: "t-9890" }),
+          released(window.__LEDGER__[0], { worker: "w-9891", checkout: "/r/idle", task: "끝난 제 과업", task_id: "t-9891" }),
+        ];
+        const at = tabs.findIndex((tab) => tab.id === `tab-${worker}`);
+        if (at >= 0) tabs.splice(at, 1);
+        window.__TELL__("term:exited", { term: worker });
+        for (const listener of window.__LISTENERS__["ledger:changed"] ?? []) listener({ payload: Date.now() });
+        for (let tries = 0; tries < 80 && checkoutLedger.size < 2; tries += 1) await new Promise((done) => setTimeout(done, 25));
+        await refreshWorktrees();
+        await window.__SETTLE__();
+      }, { worker: WORKER });
+      const settled = { main: await card("/r/main"), idle: await card("/r/idle"), kept: await page.evaluate(() => checkoutLedger.size) };
+      ok(
+        "⑦ nor, once that worker is released, by the task it finished there — while a checkout no coordinator sits in still is",
+        settled.kept === 2 && settled.main?.title === settled.main?.label && settled.main?.id === ""
+          && settled.idle?.title === "끝난 제 과업" && settled.idle?.id === "t-9891",
+        JSON.stringify(settled),
+      );
     } finally {
       await page.close();
     }
