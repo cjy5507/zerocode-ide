@@ -211,13 +211,13 @@ pub struct JevSettings {
 }
 
 impl JevSettings {
-    /// The door's settings in a settings document (`smart.jev`, and the
-    /// model pinned beside it, `smart.jevModel`). Absent, Jev is on, nothing
-    /// is consented, nothing is capped and the alias is asked. A value of the
-    /// wrong shape never widens what is sent: a switch that is not `true` or
-    /// `false` is off, a workspace that is not a non-empty string is skipped,
-    /// a budget that is not a whole number sends nothing, and a pin that is
-    /// not one word is no pin.
+    /// The door's settings in a settings document (`smart.jev`, resolved
+    /// provider from `smart.judgmentProvider`, and the legacy pin `smart.jevModel`
+    /// when `kind == "jev"`). Absent, Jev is on, nothing is consented, nothing
+    /// is capped and the alias is asked. A value of the wrong shape never widens
+    /// what is sent: a switch that is not `true` or `false` is off, a workspace
+    /// that is not a non-empty string is skipped, a budget that is not a whole
+    /// number sends nothing, and a pin that is not one word is no pin.
     #[must_use]
     pub fn from_root(root: &Value) -> Self {
         let decisions = super::builtin::read(root);

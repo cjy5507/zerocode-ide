@@ -5211,6 +5211,33 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn read_settings_and_jev_door_agree_on_legacy_jev_model_pin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let root = serde_json::json!({
+            "smart": {
+                "judgmentProvider": {
+                    "kind": "jev",
+                    "protocol": "system_one",
+                    "baseUrl": "https://api.typesafe.ai",
+                    "model": "jev-latest",
+                    "requiresAuth": true
+                },
+                "jevModel": "jev-1.13.0"
+            }
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+        let door = zerocode_core::jev::door::JevSettings::from_root(&root);
+        let ui = read_settings(&path, &HeldKeys::default(), false).expect("read_settings");
+        assert_eq!(door.model, "jev-1.13.0");
+        assert_eq!(ui.provider.model, "jev-1.13.0");
+        assert_eq!(ui.jev_provider.model, "jev-1.13.0");
+        assert_eq!(ui.model.model, "jev-1.13.0");
+        assert!(ui.model.pinned);
+        assert_eq!(ui.provider.model, door.model);
+    }
 }
 
 /// One seat's numbers, as `zo jev summary --json` reports them and the card

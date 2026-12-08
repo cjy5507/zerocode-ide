@@ -215,12 +215,7 @@ impl Provider {
             serde_json::from_value(config.clone()).map_err(|_| Refusal::Settings)?;
         let mut provider = provider.validated()?;
         if provider.kind == ProviderKind::Jev {
-            let model = if valid_model(&provider.model) {
-                provider.model
-            } else {
-                legacy_model.to_string()
-            };
-            return Ok(Self::jev(&model));
+            return Ok(Self::jev(legacy_model));
         }
         connections::bind_selected(root, &mut provider)?;
         Ok(provider)
