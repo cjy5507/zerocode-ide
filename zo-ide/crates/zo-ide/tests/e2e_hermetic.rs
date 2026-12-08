@@ -58,6 +58,7 @@ const CONTINUE_ARGS: [&str; 2] = ["--continue", "--permission-mode"];
 const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 const VERSION_TOKEN: &[u8] = b"v{VERSION}";
 const ELAPSED_TOKEN: &str = "{ELAPSED}";
+const CLOCK_TOKEN: &str = "{CLOCK}";
 
 struct Layout {
     root: TempDir,
@@ -287,7 +288,8 @@ fn mask_run_elapsed(text: &str, mode: Seconds) -> Option<Vec<u8>> {
 }
 
 /// Normalize the turn timer and its contribution to the padding before the
-/// right-aligned shortcuts. A change to the padding itself still fails.
+/// right-aligned shortcuts, and the wall clock the turn was done at (always
+/// `HH:MM`, so it moves no padding). A change to the padding itself still fails.
 fn mask_turn_elapsed(text: &str) -> Vec<u8> {
     let first = &text[sgr_prefix_len(text)..];
     let end_marks = [strings::TOOL_DONE, strings::TOOL_FAILED, style::glyphs().tool_failed];
@@ -304,16 +306,30 @@ fn mask_turn_elapsed(text: &str) -> Vec<u8> {
         return text.as_bytes().to_vec();
     }
     let before = &text[..text.len() - clock.len()];
-    let tail = &clock[time..];
+    let tail = mask_done_clock(&clock[time..]);
     let mut masked = format!("{before}{ELAPSED_TOKEN}");
     if let Some((label, actions)) = tail.split_once("  ") {
         masked.push_str(label);
         masked.push_str(&" ".repeat(time));
         masked.push_str(actions);
     } else {
-        masked.push_str(tail);
+        masked.push_str(&tail);
     }
     masked.into_bytes()
+}
+
+/// `tail` with the `HH:MM` after its leading ` · done ` as [`CLOCK_TOKEN`].
+fn mask_done_clock(tail: &str) -> String {
+    let done = format!(" · {} ", strings::TURN_DONE_AT);
+    let is_clock = |at: &str| {
+        at.as_bytes().get(..5).is_some_and(|hhmm| {
+            hhmm.iter().enumerate().all(|(index, byte)| if index == 2 { *byte == b':' } else { byte.is_ascii_digit() })
+        })
+    };
+    match tail.strip_prefix(done.as_str()) {
+        Some(at) if is_clock(at) => format!("{done}{CLOCK_TOKEN}{}", &at[5..]),
+        _ => tail.to_string(),
+    }
 }
 
 /// The bytes of the SGR sequences `text` opens with.
@@ -354,14 +370,15 @@ fn elapsed_len(text: &str) -> usize {
 fn the_turn_clock_mask_keeps_the_tally_and_alignment() {
     let mark = strings::TOOL_DONE;
     let lead = strings::TURN_DONE_IN;
-    let row = |time: &str, steps: usize, gap: usize| {
-        format!("\x1b[1m{mark} \x1b[22m\x1b[2m{lead} {time} · {steps} steps\x1b[22m{}\x1b[1m/find", " ".repeat(gap))
+    let done = strings::TURN_DONE_AT;
+    let row = |time: &str, at: &str, steps: usize, gap: usize| {
+        format!("\x1b[1m{mark} \x1b[22m\x1b[2m{lead} {time} · {done} {at} · {steps} steps\x1b[22m{}\x1b[1m/find", " ".repeat(gap))
     };
-    let expected = mask_turn_elapsed(&row("3s", 2, 7));
-    assert_eq!(mask_turn_elapsed(&row("12s", 2, 6)), expected);
-    assert_eq!(mask_turn_elapsed(&row("1m 05s", 2, 3)), expected);
-    assert_ne!(mask_turn_elapsed(&row("3s", 3, 7)), expected);
-    assert_ne!(mask_turn_elapsed(&row("3s", 2, 6)), expected);
+    let expected = mask_turn_elapsed(&row("3s", "09:41", 2, 7));
+    assert_eq!(mask_turn_elapsed(&row("12s", "23:05", 2, 6)), expected);
+    assert_eq!(mask_turn_elapsed(&row("1m 05s", "00:00", 2, 3)), expected);
+    assert_ne!(mask_turn_elapsed(&row("3s", "09:41", 3, 7)), expected);
+    assert_ne!(mask_turn_elapsed(&row("3s", "09:41", 2, 6)), expected);
     for text in [format!(" {mark} {lead} 3s"), format!("{mark} {lead} 3x"), "3s in the answer".into()] {
         assert_eq!(mask_turn_elapsed(&text), text.as_bytes());
     }
@@ -8515,7 +8532,7 @@ async fn e2e_marks_counted_reads_keep_their_row_through_turn_end() {
 
     fs::write(hold.join("release"), b"").expect("let the held command go");
     run.wait_for_screen("the stack landed", ROWS, TEST_TIMEOUT);
-    run.wait_for_screen("Done in", ROWS, TEST_TIMEOUT);
+    run.wait_for_screen("Worked for", ROWS, TEST_TIMEOUT);
     let visible = screen_of(&run.snapshot_output());
     assert_eq!(row_of(&visible, &count), Some(read), "{visible:#?}");
     let words = row_of(&visible, "Read the six files").expect("the person's words");
@@ -8613,7 +8630,7 @@ async fn e2e_marks_work_in_progress_stands_under_the_words_and_the_composer_on_t
     // The turn's end frame: nobody is working, and the composer is empty.
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
         let visible = screen_of(bytes);
-        row_of(&visible, "esc to interrupt").is_none() && row_of(&visible, "Done in").is_some()
+        row_of(&visible, "esc to interrupt").is_none() && row_of(&visible, "Worked for").is_some()
     });
     let visible = screen_of(&run.snapshot_output());
     let words = row_of(&visible, "Run the held command").expect("the person's words");
@@ -8633,9 +8650,9 @@ async fn e2e_marks_work_in_progress_stands_under_the_words_and_the_composer_on_t
 }
 
 /// A turn that only answers ends as a turn at work does, in the marks look:
-/// on its one row, `✓ Done in`, one blank row under the answer. Before, such
+/// on its one row, `✓ Worked for`, one blank row under the answer. Before, such
 /// a turn ended on a row of conversation actions set flush under the answer's
-/// last line, and a turn with one tool call on `✓ Done in`. The answer's
+/// last line, and a turn with one tool call on `✓ Worked for`. The answer's
 /// emphasis closes against a Korean particle, so the row keeps no asterisk
 /// ("출력이 이상해", 2026-11-11).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8668,11 +8685,11 @@ async fn e2e_marks_a_turn_that_only_answers_ends_on_its_done_row_and_korean_emph
     run.send(b"What is TOML good at\r").expect("send the prompt");
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
         let visible = screen_of(bytes);
-        row_of(&visible, "Done in").is_some() && row_of(&visible, "esc to interrupt").is_none()
+        row_of(&visible, "Worked for").is_some() && row_of(&visible, "esc to interrupt").is_none()
     });
     let visible = screen_of(&run.snapshot_output());
     let answer = row_of(&visible, "readable").expect("the answer");
-    let done = row_of(&visible, "Done in").expect("the turn's end row");
+    let done = row_of(&visible, "Worked for").expect("the turn's end row");
     assert!(
         visible[answer].contains("TOML is \"readable\"") && !visible[answer].contains('*'),
         "the emphasis closed and left no asterisk: {:?}",

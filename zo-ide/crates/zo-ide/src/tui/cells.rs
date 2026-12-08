@@ -172,6 +172,7 @@ fn prefixed_marking(
             let origin = origin.get_or_insert_with(|| {
                 let mut origin = origin_line(line, &marker, &prefix.subsequent, &hanging);
                 origin.fill = line.fill;
+                origin.keeps_lead = line.keeps_lead;
                 if !wraps_at_the_pane {
                     origin.measure = measure.and_then(|measure| u16::try_from(measure).ok());
                 }

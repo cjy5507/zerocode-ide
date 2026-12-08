@@ -1170,6 +1170,17 @@ enum TurnEndKind {
     Error,
 }
 
+/// When and how a turn ended, as the line it ends on says it (t-165470).
+#[derive(Debug, Clone, Copy)]
+struct TurnEnded {
+    kind: TurnEndKind,
+    elapsed_seconds: u64,
+    /// The wall clock it ended at, in seconds since the epoch.
+    done_at: u64,
+    /// What it left running, as the running list counts it: shells, helpers.
+    running: (usize, usize),
+}
+
 /// The row a finished turn ended on, kept so a redraw of the conversation
 /// (`ctrl+o`) says it again where it stood. The replay rebuilds a turn's cells
 /// from the saved messages, and those do not say how long the turn took or
@@ -1177,9 +1188,8 @@ enum TurnEndKind {
 struct EndRow {
     /// Where in the saved conversation the turn ended.
     cut: ReplayCut,
-    elapsed_seconds: u64,
+    ended: TurnEnded,
     agent_count: usize,
-    end_kind: TurnEndKind,
     tally: TurnTally,
     checks: Vec<String>,
     /// Whether the conversation actions rode in the row.
@@ -1374,17 +1384,23 @@ impl TurnTally {
     }
 }
 
-/// The turn's elapsed time, step and change counts, outcome and available actions.
+/// The line a turn ends on: Claude Code's shape first (t-165470) — how long
+/// the turn worked, when it was done, and what it leaves running as the
+/// running list under the composer counts it — then its step and change
+/// counts, its outcome and the available actions.
 fn turn_separator(
     width: usize,
-    elapsed_seconds: u64,
+    ended: TurnEnded,
     agent_count: usize,
-    end_kind: TurnEndKind,
     tally: &TurnTally,
     actions: &[&str],
     full_view_checks: Option<&[String]>,
 ) -> Line {
-    let mut parts = vec![super::shimmer::fmt_elapsed_compact(elapsed_seconds)];
+    let mut parts = vec![
+        super::shimmer::fmt_elapsed_compact(ended.elapsed_seconds),
+        format!("{} {}", super::strings::TURN_DONE_AT, local_clock(ended.done_at)),
+    ];
+    parts.extend(still_running(ended.running));
     if tally.calls > 0 {
         parts.push(super::turns::steps_word(tally.calls));
     }
@@ -1393,7 +1409,27 @@ fn turn_separator(
         parts.push(format!("agents {agent_count}"));
     }
     let width = super::style::current().reading_width(width);
-    turn_outcome_line(width, end_kind, tally, parts, actions, full_view_checks)
+    turn_outcome_line(width, ended.kind, tally, parts, actions, full_view_checks)
+}
+
+/// What a turn leaves running, as the running list counts it: `3 shells
+/// still running`, `1 shell, 2 agents still running`.
+fn still_running((shells, agents): (usize, usize)) -> Option<String> {
+    let said: Vec<String> = [(shells, "shell", "shells"), (agents, "agent", "agents")]
+        .into_iter()
+        .filter(|(count, ..)| *count > 0)
+        .map(|(count, one, many)| super::turns::counted(count, one, many))
+        .collect();
+    (!said.is_empty()).then(|| format!("{} {}", said.join(", "), super::strings::STILL_RUNNING))
+}
+
+/// The wall clock at `unix_secs` where this machine is, as `10:33`.
+fn local_clock(unix_secs: u64) -> String {
+    let local = i64::try_from(unix_secs)
+        .unwrap_or(i64::MAX)
+        .saturating_add(core_types::date::local_utc_offset_secs());
+    let minutes = local.rem_euclid(86_400) / 60;
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 fn turn_outcome_line(
@@ -1499,8 +1535,10 @@ fn turn_outcome_line(
     // turn has no work to find, diff or rewind.
     let actions = if not_run > 0 && not_run == tally.calls { &[] } else { actions };
     let mut row = fit_end_actions(spans, width, actions, full_view_checks.is_none(), tally.calls);
-    // Laid out for `width`: a narrower screen takes its padding, not a row.
+    // Laid out for `width`: a narrower screen takes its padding, not a row,
+    // and then the actions' columns: the verdict stays (t-165470).
     row.fill = true;
+    row.keeps_lead = true;
     row
 }
 
@@ -5198,9 +5236,8 @@ impl Ui {
         };
         let separator = turn_separator(
             self.width(),
-            row.elapsed_seconds,
+            row.ended,
             row.agent_count,
-            row.end_kind,
             &row.tally,
             &riding_actions(row.actions),
             (!self.compact_turns()).then_some(row.checks.as_slice()),
@@ -5208,18 +5245,35 @@ impl Ui {
         self.history(&[Line::empty(), separator]);
     }
 
-    /// The line this turn ends on, after `elapsed_seconds`, carrying
-    /// `actions` when the conversation actions ride in it.
-    fn turn_summary(&self, elapsed_seconds: u64, end_kind: TurnEndKind, actions: &[&str]) -> Line {
+    /// How this turn ended, now. What it leaves running is what the running
+    /// list under the composer shows (t-165470).
+    fn turn_ended(&self, elapsed_seconds: u64, kind: TurnEndKind) -> TurnEnded {
+        let rows = self.live_footer_tasks();
+        let shells = rows.iter().filter(|row| matches!(row.kind, view::LiveTaskKind::Shell)).count();
+        let done_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        TurnEnded { kind, elapsed_seconds, done_at, running: (shells, rows.len() - shells) }
+    }
+
+    /// The line this turn ends on, carrying `actions` when the conversation
+    /// actions ride in it.
+    fn end_line(&self, ended: TurnEnded, actions: &[&str]) -> Line {
         turn_separator(
             self.width(),
-            elapsed_seconds,
+            ended,
             self.turn_agent_count,
-            end_kind,
             &self.turn_tally,
             actions,
             (!self.compact_turns()).then_some(self.turn_checks.as_slice()),
         )
+    }
+
+    /// The line a turn that ends now, after `elapsed_seconds`, ends on — with
+    /// the clock at the epoch, so a test can say it ([`local_clock`]`(0)`).
+    #[cfg(test)]
+    fn turn_summary(&self, elapsed_seconds: u64, end_kind: TurnEndKind, actions: &[&str]) -> Line {
+        self.end_line(TurnEnded { done_at: 0, ..self.turn_ended(elapsed_seconds, end_kind) }, actions)
     }
 
     fn park(&mut self, prompt: PendingPrompt) {
@@ -8870,12 +8924,12 @@ impl App {
         // a turn that only answered included: left to the row of actions,
         // such a turn ended on `/find search · /diff changes · /rewind
         // restore` set flush under its last line — under a code block it read
-        // as more code — while a turn with one tool call ended on `✓ Done in`.
+        // as more code — while a turn with one tool call ended on `✓ Worked for`.
         let ends_on_a_row = ui.had_work_activity || answered;
         let actions_ride = answered;
         if ends_on_a_row {
-            let elapsed_seconds = started.elapsed().as_secs();
-            let separator = ui.turn_summary(elapsed_seconds, end_kind, &riding_actions(actions_ride));
+            let ended = ui.turn_ended(started.elapsed().as_secs(), end_kind);
+            let separator = ui.end_line(ended, &riding_actions(actions_ride));
             ui.refresh_status_line();
             // A cell of its own, so it carries the gap every cell carries:
             // drawn flush under the answer's last line it read as part of
@@ -8885,9 +8939,8 @@ impl App {
             if let Some(cut) = self.session.as_ref().and_then(PlainSession::replay_cut) {
                 let row = EndRow {
                     cut,
-                    elapsed_seconds,
+                    ended,
                     agent_count: ui.turn_agent_count,
-                    end_kind,
                     tally: std::mem::take(&mut ui.turn_tally),
                     checks: std::mem::take(&mut ui.turn_checks),
                     actions: actions_ride,
@@ -12395,9 +12448,8 @@ mod tests {
         let second = ReplayCut::at_end(&messages).expect("a turn ended");
         let row = |cut, elapsed_seconds| EndRow {
             cut,
-            elapsed_seconds,
+            ended: ended_at_epoch(TurnEndKind::Completed, elapsed_seconds),
             agent_count: 0,
-            end_kind: TurnEndKind::Completed,
             tally: TurnTally { calls: 7, added: 1, removed: 1, ..TurnTally::default() },
             checks: vec!["cargo test parser".to_string()],
             actions: true,
@@ -12412,9 +12464,9 @@ mod tests {
         // A turn ending where a kept one did has taken its place, and a turn
         // ending before it means the later one was rewound.
         ui.keep_end_row(row(second, 3));
-        assert_eq!(ui.end_rows.iter().map(|kept| kept.elapsed_seconds).collect::<Vec<_>>(), [8, 3]);
+        assert_eq!(ui.end_rows.iter().map(|kept| kept.ended.elapsed_seconds).collect::<Vec<_>>(), [8, 3]);
         ui.keep_end_row(row(first, 1));
-        assert_eq!(ui.end_rows.iter().map(|kept| kept.elapsed_seconds).collect::<Vec<_>>(), [1]);
+        assert_eq!(ui.end_rows.iter().map(|kept| kept.ended.elapsed_seconds).collect::<Vec<_>>(), [1]);
         // A place nothing is kept for says nothing.
         let rows = history(&ui).len();
         ui.redraw_end_row(4);
@@ -14037,6 +14089,12 @@ mod tests {
         );
     }
 
+    /// How a turn ended `elapsed_seconds` in, done at the epoch and leaving
+    /// nothing running: its end line says `done` and `local_clock(0)`.
+    fn ended_at_epoch(kind: super::TurnEndKind, elapsed_seconds: u64) -> super::TurnEnded {
+        super::TurnEnded { kind, elapsed_seconds, done_at: 0, running: (0, 0) }
+    }
+
     /// A turn that ran agents says how many on the row it ends on; one that
     /// ran none says nothing of them.
     #[test]
@@ -14044,9 +14102,10 @@ mod tests {
         use super::{turn_separator, TurnEndKind, TurnTally};
 
         let quiet = TurnTally::default();
-        assert!(!turn_separator(50, 30, 0, TurnEndKind::Completed, &quiet, &[], Some(&[])).plain().contains("agents"));
-        let agent_turn = turn_separator(50, 30, 2, TurnEndKind::Completed, &quiet, &[], Some(&[]));
-        assert_eq!(agent_turn.plain(), "✓ Done in 30s · agents 2");
+        let ended = ended_at_epoch(TurnEndKind::Completed, 30);
+        assert!(!turn_separator(50, ended, 0, &quiet, &[], Some(&[])).plain().contains("agents"));
+        let agent_turn = turn_separator(50, ended, 2, &quiet, &[], Some(&[]));
+        assert_eq!(agent_turn.plain(), format!("✓ Worked for 30s · done {} · agents 2", super::local_clock(0)));
     }
 
     /// A turn that ran to its end is not drawn as a failed turn when one of
@@ -14059,7 +14118,7 @@ mod tests {
         use crate::tui::palette;
 
         let tally = TurnTally { calls: 34, added: 94, removed: 10, overflow_failed: 1, ..TurnTally::default() };
-        let row = |end_kind| turn_separator(120, 255, 0, end_kind, &tally, &[], Some(&[]));
+        let row = |end_kind| turn_separator(120, ended_at_epoch(end_kind, 255), 0, &tally, &[], Some(&[]));
         let shape = |line: &Line| {
             line.spans.iter().map(|span| (span.text.clone(), span.style.fg, span.style.bold)).collect::<Vec<_>>()
         };
@@ -14068,7 +14127,7 @@ mod tests {
             shape(&ended),
             [
                 ("⏺ ".to_string(), Some(palette::NOTICE_WARN), true),
-                ("Ended in 4m 15s · 34 steps · ".to_string(), None, false),
+                (format!("Ended in 4m 15s · done {} · 34 steps · ", super::local_clock(0)), None, false),
                 ("+94".to_string(), Some(palette::CHANGE_ADDED), false),
                 (" ".to_string(), None, false),
                 ("-10".to_string(), Some(palette::CHANGE_REMOVED), false),
@@ -14090,8 +14149,9 @@ mod tests {
         use super::{turn_separator, TurnEndKind, TurnTally};
 
         let tally = TurnTally { roles: vec!["sidekick sample/helper".to_string()], ..TurnTally::default() };
-        let row = turn_separator(80, 18, 1, TurnEndKind::Completed, &tally, &[], Some(&[]));
-        assert_eq!(row.plain(), "✓ Done in 18s · agents 1 · sidekick sample/helper");
+        let clock = super::local_clock(0);
+        let row = turn_separator(80, ended_at_epoch(TurnEndKind::Completed, 18), 1, &tally, &[], Some(&[]));
+        assert_eq!(row.plain(), format!("✓ Worked for 18s · done {clock} · agents 1 · sidekick sample/helper"));
 
         let failed_with_advisor = TurnTally {
             calls: 47,
@@ -14104,17 +14164,17 @@ mod tests {
             ],
             ..TurnTally::default()
         };
-        let row = turn_separator(140, 845, 5, TurnEndKind::Completed, &failed_with_advisor, &[], Some(&[]));
+        let row = turn_separator(140, ended_at_epoch(TurnEndKind::Completed, 845), 5, &failed_with_advisor, &[], Some(&[]));
         let plain = row.plain();
         assert_eq!(
             plain,
-            "⏺ Ended in 14m 05s · 47 steps · +14 -5 · agents 5 · 1 failed · sidekick sample-fast · advisor sample-top"
+            format!("⏺ Ended in 14m 05s · done {clock} · 47 steps · +14 -5 · agents 5 · 1 failed · sidekick sample-fast · advisor sample-top")
         );
         assert!(
             plain.find("1 failed").expect("failed") < plain.find("advisor sample-top").expect("advisor"),
             "failure count must precede advisor role: {plain}"
         );
-        let narrow = turn_separator(60, 845, 5, TurnEndKind::Completed, &failed_with_advisor, &[], None).plain();
+        let narrow = turn_separator(60, ended_at_epoch(TurnEndKind::Completed, 845), 5, &failed_with_advisor, &[], None).plain();
         assert!(narrow.contains("1 failed"), "narrow pane keeps outcome before roles: {narrow}");
     }
 
@@ -14128,20 +14188,22 @@ mod tests {
         }
         super::super::style::init(&crate::preferences::Preferences::default());
         let tally = TurnTally { calls: 3, added: 1, removed: 1, ..TurnTally::default() };
+        let ended = ended_at_epoch(TurnEndKind::Completed, 5);
+        let clock = super::local_clock(0);
         assert_eq!(
-            turn_separator(80, 5, 0, TurnEndKind::Completed, &tally, &[], Some(&[])).plain(),
-            "✓ Done in 5s · 3 steps · +1 -1"
+            turn_separator(80, ended, 0, &tally, &[], Some(&[])).plain(),
+            format!("✓ Worked for 5s · done {clock} · 3 steps · +1 -1")
         );
         // The lines changed take the green and red of the rows above (안 2
         // 「길잡이」); the words are the ones above, and they are all a
         // `NO_COLOR` screen writes.
-        let row = turn_separator(80, 5, 0, TurnEndKind::Completed, &tally, &[], Some(&[]));
+        let row = turn_separator(80, ended, 0, &tally, &[], Some(&[]));
         let fg = |text: &str| row.spans.iter().find(|span| span.text == text).map(|span| span.style.fg);
         assert_eq!(fg("+1"), Some(Some(crate::tui::ansi::Color::GREEN)), "{row:?}");
         assert_eq!(fg("-1"), Some(Some(crate::tui::ansi::Color::RED)), "{row:?}");
         let mut no_color = String::new();
         crate::tui::ansi::write_plain(&row, &mut no_color);
-        assert_eq!(no_color, "✓ Done in 5s · 3 steps · +1 -1");
+        assert_eq!(no_color, format!("✓ Worked for 5s · done {clock} · 3 steps · +1 -1"));
         // On the screen: the green and red slots, `32` and `31`.
         let mut written = String::new();
         crate::tui::ansi::write_spans(&row, &mut written);
@@ -14159,23 +14221,23 @@ mod tests {
         // width unless `maxProseWidth` names one.
         let actions = ["/find", "/diff", "/rewind"];
         let checks = ["cargo test parser".to_string()];
-        let compact = |width| turn_separator(width, 5, 0, TurnEndKind::Completed, &tally, &actions, None).plain();
+        let compact = |width| turn_separator(width, ended, 0, &tally, &actions, None).plain();
         assert!(compact(201).trim_end().ends_with("ctrl+o to expand · /find · /diff · /rewind"));
         assert!(!compact(201).contains("verified by"));
-        let short = compact(44);
-        assert!(short.starts_with("✓ Done in 5s · 3 steps · +1 -1") && short.ends_with("ctrl+o"), "{short}");
-        let row = turn_separator(201, 5, 0, TurnEndKind::Completed, &tally, &actions, Some(&checks));
+        let short = compact(60);
+        assert!(short.starts_with(&format!("✓ Worked for 5s · done {clock} · 3 steps · +1 -1")) && short.ends_with("ctrl+o"), "{short}");
+        let row = turn_separator(201, ended, 0, &tally, &actions, Some(&checks));
         assert_eq!(row.width(), 201);
         let plain = row.plain();
         assert!(
-            plain.starts_with("✓ Done in 5s · 3 steps · +1 -1 · verified by cargo test parser  "),
+            plain.starts_with(&format!("✓ Worked for 5s · done {clock} · 3 steps · +1 -1 · verified by cargo test parser  ")),
             "{plain}"
         );
         assert!(plain.ends_with("  /find · /diff · /rewind"), "{plain}");
         // A row too short for both keeps how the turn went.
         assert_eq!(
-            turn_separator(44, 5, 0, TurnEndKind::Completed, &tally, &actions, Some(&[])).plain(),
-            "✓ Done in 5s · 3 steps · +1 -1"
+            turn_separator(60, ended, 0, &tally, &actions, Some(&[])).plain(),
+            format!("✓ Worked for 5s · done {clock} · 3 steps · +1 -1")
         );
     }
 
@@ -14211,7 +14273,7 @@ mod tests {
         rows.extend(read.lines(214, Duration::ZERO));
         let tally = TurnTally { calls: 3, added: 1, removed: 1, ..TurnTally::default() };
         rows.push(Line::empty());
-        rows.push(turn_separator(214, 5, 0, TurnEndKind::Completed, &tally, &["/find", "/diff", "/rewind"], None));
+        rows.push(turn_separator(214, ended_at_epoch(TurnEndKind::Completed, 5), 0, &tally, &["/find", "/diff", "/rewind"], None));
 
         let shown = shrunk(&rows, 214, 120);
         let rules: Vec<&String> = shown.iter().filter(|row| !row.trim().is_empty() && row.trim().chars().all(|ch| ch == '─')).collect();
@@ -14219,7 +14281,7 @@ mod tests {
         assert_eq!(rules[0].chars().count(), 120, "{shown:#?}");
         let read_row = shown.iter().find(|row| row.contains("Read(src/app.py)")).expect("the tool row");
         assert!(read_row.ends_with("12 lines") && read_row.chars().count() == 120, "its result at the new edge: {shown:#?}");
-        let end = shown.iter().find(|row| row.contains("Done in 5s")).expect("the end row");
+        let end = shown.iter().find(|row| row.contains("Worked for 5s")).expect("the end row");
         assert!(end.ends_with("/rewind") && end.chars().count() == 120, "the actions on the row: {shown:#?}");
         assert_eq!(shown.iter().filter(|row| row.contains("word")).count(), 2, "prose wraps again at 120: {shown:#?}");
     }
@@ -14278,12 +14340,15 @@ mod tests {
         }
         super::super::style::init(&crate::preferences::Preferences::default());
         let tally = TurnTally { calls: 3, added: 1, removed: 1, ..TurnTally::default() };
-        let end = turn_separator(214, 5, 0, TurnEndKind::Completed, &tally, &["/find", "/diff", "/rewind"], None);
-        for narrow in [44_u16, 40] {
+        let end = turn_separator(214, ended_at_epoch(TurnEndKind::Completed, 5), 0, &tally, &["/find", "/diff", "/rewind"], None);
+        let clock = super::local_clock(0);
+        // 60 and 56 squeeze the row as 44 and 40 did before the verdict grew
+        // by 16 columns (`Worked for`, `· done 10:33`, t-165470).
+        for narrow in [60_u16, 56] {
             let shown = shrunk(std::slice::from_ref(&end), 214, narrow);
             let rows: Vec<&String> = shown.iter().filter(|row| !row.trim().is_empty()).collect();
             assert_eq!(rows.len(), 1, "{narrow} columns: {shown:#?}");
-            assert!(rows[0].starts_with("✓ Done in 5s · 3 steps · +1 -1 ctrl+o"), "{narrow} columns: {shown:#?}");
+            assert!(rows[0].starts_with(&format!("✓ Worked for 5s · done {clock} · 3 steps · +1 -1 ctrl+o")), "{narrow} columns: {shown:#?}");
             assert!(rows[0].chars().count() <= usize::from(narrow), "{narrow} columns: {shown:#?}");
         }
     }
@@ -14297,14 +14362,15 @@ mod tests {
         }
         super::super::style::init(&crate::preferences::Preferences::default());
         let tally = TurnTally { calls: 5, added: 0, removed: 0, ..TurnTally::default() };
+        let clock = super::local_clock(0);
         assert_eq!(
-            turn_separator(80, 74, 0, TurnEndKind::Completed, &tally, &[], Some(&[])).plain(),
-            "✓ Done in 1m 14s · 5 steps"
+            turn_separator(80, ended_at_epoch(TurnEndKind::Completed, 74), 0, &tally, &[], Some(&[])).plain(),
+            format!("✓ Worked for 1m 14s · done {clock} · 5 steps")
         );
         let one = TurnTally { calls: 1, added: 0, removed: 0, ..TurnTally::default() };
         assert_eq!(
-            turn_separator(80, 3, 0, TurnEndKind::Completed, &one, &[], Some(&[])).plain(),
-            "✓ Done in 3s · 1 step"
+            turn_separator(80, ended_at_epoch(TurnEndKind::Completed, 3), 0, &one, &[], Some(&[])).plain(),
+            format!("✓ Worked for 3s · done {clock} · 1 step")
         );
     }
 
@@ -14488,6 +14554,23 @@ mod tests {
         assert_eq!(ui.view, ConversationView::Turns, "and back");
     }
 
+    /// The line a turn ends on says what Claude Code's says (t-165470): how
+    /// long the turn worked, when it was done, and what it leaves running, as
+    /// the running list under the composer counts it.
+    #[test]
+    fn the_end_line_says_how_long_the_turn_worked_when_it_was_done_and_what_still_runs() {
+        let registry = runtime::task_registry::TaskRegistry::default();
+        let mut ui = test_ui();
+        ui.background_shells = registry.live_background_process_count(Some("session-under-test"));
+        let _shell = registry.create_background_process("sleep 30", Some("Wait"), Some("session-under-test"));
+        let line = ui.turn_summary(57, super::TurnEndKind::Completed, &[]).plain();
+        let lead = format!("{} Worked for 57s · done ", crate::tui::strings::TOOL_DONE);
+        assert!(line.starts_with(&lead), "{line}");
+        let clock: Vec<char> = line[lead.len()..].chars().take(5).collect();
+        assert!(clock.iter().enumerate().all(|(at, ch)| if at == 2 { *ch == ':' } else { ch.is_ascii_digit() }), "{line}");
+        assert!(line.contains(" · 1 shell still running"), "{line}");
+    }
+
     /// Honest marks terminal outcomes end-to-end through `Ui::block`, `turns`
     /// folding, `EndRow` redraw (`ctrl+o`), and `Ctrl+T` raw transcript.
     #[test]
@@ -14561,10 +14644,11 @@ mod tests {
             text: "Done! All checks succeeded.".into(),
             done: true,
         });
+        let clock = super::local_clock(0);
         let row = ui.turn_summary(5, TurnEndKind::Completed, &["/find", "/diff", "/rewind"]);
         let plain = row.plain();
-        assert!(!plain.contains('✓') && !plain.contains("Done in"), "tool failure must not draw green check: {plain}");
-        assert!(plain.starts_with("⏺ Ended in 5s · 1 step · 1 failed"), "{plain}");
+        assert!(!plain.contains('✓') && !plain.contains("Worked for"), "tool failure must not draw green check: {plain}");
+        assert!(plain.starts_with(&format!("⏺ Ended in 5s · done {clock} · 1 step · 1 failed")), "{plain}");
         assert_eq!(row.spans[0].style.fg, Some(palette::NOTICE_WARN));
         let messages = vec![
             ConversationMessage::user_text("run tests"),
@@ -14574,9 +14658,8 @@ mod tests {
         let saved_tally = std::mem::take(&mut ui.turn_tally);
         ui.keep_end_row(EndRow {
             cut,
-            elapsed_seconds: 5,
+            ended: ended_at_epoch(TurnEndKind::Completed, 5),
             agent_count: 0,
-            end_kind: TurnEndKind::Completed,
             tally: saved_tally,
             checks: Vec::new(),
             actions: true,
@@ -14584,7 +14667,7 @@ mod tests {
         ui.pending_history.clear();
         ui.redraw_end_row(0);
         let redrawn = ui.pending_history.last().expect("redrawn row").plain();
-        assert!(redrawn.starts_with("⏺ Ended in 5s · 1 step · 1 failed"), "{redrawn}");
+        assert!(redrawn.starts_with(&format!("⏺ Ended in 5s · done {clock} · 1 step · 1 failed")), "{redrawn}");
         let mut tx = super::super::transcript::Transcript::from_entries(&ui.transcript_items, 100);
         let tx_text = tx.lines(100, 30).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
         let result_prefix = crate::tui::style::glyphs().result_first;
@@ -14612,7 +14695,7 @@ mod tests {
         assert!(rows.iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("failed")));
         assert!(rows.iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("+1 -1")));
         let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
-        assert!(end.plain().starts_with("✓ Done in 4s · 2 steps · +1 -1 · 1 retried"));
+        assert!(end.plain().starts_with(&format!("✓ Worked for 4s · done {clock} · 2 steps · +1 -1 · 1 retried")));
         assert_eq!(end.spans[0].style.fg, Some(palette::TOOL_OK));
 
         // Another change to the same file is not a retry of the failed one:
@@ -14636,7 +14719,7 @@ mod tests {
         ui.retire_tool_cell();
         assert!(history(&ui).iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("failed")));
         let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
-        assert!(end.plain().starts_with("⏺ Ended in 4s · 2 steps") && end.plain().contains("1 failed"), "{}", end.plain());
+        assert!(end.plain().starts_with(&format!("⏺ Ended in 4s · done {clock} · 2 steps")) && end.plain().contains("1 failed"), "{}", end.plain());
 
         // Context-adjusted Edit retry (adding surrounding lines after `not unique`/`not found`)
         // and wrapper-prefixed multi-command test pipeline retry both clear earlier failures.
@@ -14683,7 +14766,7 @@ mod tests {
         ui.retire_tool_cell();
         let end = ui.turn_summary(9, TurnEndKind::Completed, &[]);
         assert!(
-            end.plain().starts_with("✓ Done in 9s · 4 steps · +1 -1 · 2 retried"),
+            end.plain().starts_with(&format!("✓ Worked for 9s · done {clock} · 4 steps · +1 -1 · 2 retried")),
             "recovered edit + wrapped test retries should clear unresolved failures: {}",
             end.plain()
         );
@@ -14721,8 +14804,9 @@ mod tests {
         });
         ui.retire_tool_cell();
         assert!(history(&ui).iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("failed")));
+        let clock = super::local_clock(0);
         let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
-        assert!(end.plain().starts_with("⏺ Ended in 4s · 2 steps · 1 failed"));
+        assert!(end.plain().starts_with(&format!("⏺ Ended in 4s · done {clock} · 2 steps · 1 failed")));
 
         // Not executed (permission denied) -> `not run` (amber, NOT green check, NOT red fail).
         let mut ui = test_ui();
@@ -14742,7 +14826,7 @@ mod tests {
             "denied write row should say not run: {full_lines:#?}"
         );
         let end = ui.turn_summary(2, TurnEndKind::Completed, &[]);
-        assert_eq!(end.plain(), "⏺ Ended in 2s · 1 step · 1 not run");
+        assert_eq!(end.plain(), format!("⏺ Ended in 2s · done {clock} · 1 step · 1 not run"));
         assert_eq!(end.spans[0].style.fg, Some(palette::NOTICE_WARN));
         ui.view = super::super::style::ConversationView::Turns;
         let end = ui.turn_summary(2, TurnEndKind::Completed, &["/find", "/diff", "/rewind"]).plain();
@@ -14766,9 +14850,9 @@ mod tests {
             "interrupted command row should say interrupted: {full_lines:#?}"
         );
         let stopped = ui.turn_summary(3, TurnEndKind::Cancelled, &[]);
-        assert_eq!(stopped.plain(), "⏺ Stopped in 3s · 2 steps · 2 interrupted");
+        assert_eq!(stopped.plain(), format!("⏺ Stopped in 3s · done {clock} · 2 steps · 2 interrupted"));
         let errored = ui.turn_summary(3, TurnEndKind::Error, &[]);
-        assert_eq!(errored.plain(), "✗ Ended with error in 3s · 2 steps · 2 interrupted");
+        assert_eq!(errored.plain(), format!("✗ Ended with error in 3s · done {clock} · 2 steps · 2 interrupted"));
         assert_eq!(errored.spans[0].style.fg, Some(palette::TOOL_FAIL));
         let mut tx = super::super::transcript::Transcript::from_entries(&ui.transcript_items, 120);
         let tx_text = tx.lines(120, 30).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
@@ -14784,7 +14868,7 @@ mod tests {
             body: "$ cargo test\n[pid 99]\n[stderr] failed\n[exit 1]".into(),
         });
         let bg_end = ui.turn_summary(6, TurnEndKind::Completed, &[]);
-        assert_eq!(bg_end.plain(), "⏺ Ended in 6s · 1 step · 1 failed");
+        assert_eq!(bg_end.plain(), format!("⏺ Ended in 6s · done {clock} · 1 step · 1 failed"));
     }
 
     #[test]
@@ -15589,7 +15673,8 @@ mod tests {
             is_error: false,
             body: format_tool_result_from_raw("bash", r#"{"stdout": "ok", "stderr": "", "exit_code": 0}"#, false),
         });
-        let expected = format!("{} {} 57s · 3 steps · +2 -2", crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN);
+        let expected = format!("{} {} 57s · {} {} · 3 steps · +2 -2", crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN,
+            crate::tui::strings::TURN_DONE_AT, super::local_clock(0));
         assert_eq!(ui.turn_summary(57, super::TurnEndKind::Completed, &[]).plain(), expected);
     }
 
@@ -15597,7 +15682,8 @@ mod tests {
     fn a_turn_without_calls_ends_on_its_time_alone() {
         let ui = test_ui();
         let line = ui.turn_summary(65, super::TurnEndKind::Completed, &[]).plain();
-        assert_eq!(line, format!("{} {} 1m 05s", crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN));
+        assert_eq!(line, format!("{} {} 1m 05s · {} {}", crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN,
+            crate::tui::strings::TURN_DONE_AT, super::local_clock(0)));
     }
 
     /// A check the harness saw pass after the last edit is a row like the
@@ -15614,8 +15700,9 @@ mod tests {
         });
         assert!(ui.pending_history.is_empty(), "the receipt is held for the turn's end");
         let row = ui.turn_summary(5, super::TurnEndKind::Completed, &[]).plain();
-        assert_eq!(row, format!("{} {} 5s · {} python3 -m py_compile src/app.py",
-            crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN, crate::tui::strings::VERIFIED_BY));
+        assert_eq!(row, format!("{} {} 5s · {} {} · {} python3 -m py_compile src/app.py",
+            crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN, crate::tui::strings::TURN_DONE_AT, super::local_clock(0),
+            crate::tui::strings::VERIFIED_BY));
     }
 
     /// The card asks about the whole command, not its first sixty characters
