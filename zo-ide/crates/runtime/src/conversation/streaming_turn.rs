@@ -40,6 +40,7 @@ use super::{
     DEFAULT_STREAMING_CHANNEL_CAPACITY,
     EMPTY_STREAM_CONTINUATION_REMINDER, EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX,
     EMPTY_STREAM_EXHAUSTED_FALLBACK_TEXT, EMPTY_STREAM_RETRY_REMINDER,
+    empty_stream_exhausted_notice, empty_stream_retry_notice,
     EMPTY_STREAM_RETRY_REMINDER_PREFIX, EMPTY_STREAM_TRUNCATION_RETRY_REMINDER,
     MAX_EMPTY_STREAM_RETRIES, MAX_PARALLEL_SAFE_TOOL_DISPATCHES,
     REFUSAL_CONTEXT_CLEANED_WARN, STEERING_ECHO_PREFIX,
@@ -2353,6 +2354,24 @@ where
                             &mut empty_recovery_attempted,
                         ) {
                             EmptyAssistantAction::Retry | EmptyAssistantAction::ContinueOnce => {
+                                // The attempt about to go out, counting on
+                                // through the cycle behind the continuation
+                                // reminder.
+                                let attempt = usize::from(empty_recovery_attempted)
+                                    * (MAX_EMPTY_STREAM_RETRIES + 1)
+                                    + empty_retries
+                                    + 1;
+                                let notice = empty_stream_retry_notice(
+                                    attempt,
+                                    self.wire_model().map(|(model, _)| model),
+                                );
+                                let _ = render_tx
+                                    .send(RenderBlock::System {
+                                        id: id_gen.next(),
+                                        level: SystemLevel::Warn,
+                                        text: notice,
+                                    })
+                                    .await;
                                 continue 'outer;
                             }
                             EmptyAssistantAction::Exhausted => {}
@@ -2388,6 +2407,13 @@ where
                                 message_count_before,
                             ));
                         }
+                        let _ = render_tx
+                            .send(RenderBlock::System {
+                                id: id_gen.next(),
+                                level: SystemLevel::Warn,
+                                text: empty_stream_exhausted_notice(),
+                            })
+                            .await;
                         self.record_assistant_iteration(iterations, &assistant_message, 0);
                         self.session
                             .push_message(assistant_message)

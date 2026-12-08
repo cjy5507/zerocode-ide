@@ -238,6 +238,27 @@ const EMPTY_STREAM_TRUNCATION_RETRY_REMINDER: &str = "[zo:empty-response-retry] 
 const EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX: &str = "[zo:empty-response-continuation]";
 const EMPTY_STREAM_CONTINUATION_REMINDER: &str = "[zo:empty-response-continuation] <system-reminder>The previous turn ended because the upstream model returned no assistant text or tool call after retries. The session state is intact: the latest user request, assistant tool calls, and tool results remain valid context. Provide the missing final answer or the next necessary tool call; do not repeat the fallback notice.</system-reminder>";
 const EMPTY_STREAM_EXHAUSTED_FALLBACK_TEXT: &str = "The model returned no assistant content after retries. The session and any tool work from this turn were preserved for the next turn.";
+/// Requests a turn sends before it stops on empty answers: the first and its
+/// retries, then as many again behind the continuation reminder.
+const EMPTY_STREAM_ATTEMPTS: usize = 2 * (MAX_EMPTY_STREAM_RETRIES + 1);
+
+/// The screen row for an empty answer asked again. The person waited 95 s on
+/// six empty answers with nothing on the screen (t-165465); the row names the
+/// wait the way a provider retry's row does. A row, not a reminder: the model
+/// is told what it was told before, and nothing more.
+fn empty_stream_retry_notice(attempt: usize, model: Option<&str>) -> String {
+    format!(
+        "empty answer; retrying (attempt {attempt} of {EMPTY_STREAM_ATTEMPTS}) — {} sent no text and no tool call",
+        model.unwrap_or("the model")
+    )
+}
+
+/// The screen row when the last attempt came back empty too: what the person
+/// can do next, which the closing assistant text cannot say without putting
+/// the person's next step in the model's own history.
+fn empty_stream_exhausted_notice() -> String {
+    format!("no answer after {EMPTY_STREAM_ATTEMPTS} attempts. Send the message again, or switch models with /model.")
+}
 
 /// How many times a single turn may be auto-continued after the provider cut
 /// the response off at the output-token limit (`stop_reason = "max_tokens"` /
