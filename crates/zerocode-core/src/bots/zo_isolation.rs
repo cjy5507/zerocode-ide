@@ -1,0 +1,285 @@
+//! Prepare a fresh home and a single-endpoint, non-interactive Zo turn.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::{DirBuilder, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::{Value, json};
+use url::Url;
+
+/// The one custom provider a bot may use. An API key is never taken from the host.
+pub struct BotZoEndpoint<'a> {
+    pub name: &'a str,
+    pub base_url: &'a str,
+    pub model_id: &'a str,
+    pub api_key: Option<&'a str>,
+}
+
+/// Paths and launch data produced together so the CLI uses the files we wrote.
+/// The environment may contain a bot key, so this type does not implement `Debug`.
+pub struct PreparedBotZo {
+    home: PathBuf,
+    cwd: PathBuf,
+    settings: PathBuf,
+    model: String,
+    env: BTreeMap<&'static str, OsString>,
+}
+
+impl PreparedBotZo {
+    /// The private home for this launch. The caller owns its lifetime.
+    #[must_use]
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// The fresh directory Zo uses as its project, not the person's checkout.
+    #[must_use]
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// The full replacement environment, not an overlay on the parent.
+    pub fn environment(&self) -> impl Iterator<Item = (&'static str, &OsStr)> + '_ {
+        self.env
+            .iter()
+            .map(|(&key, value)| (key, value.as_os_str()))
+    }
+
+    /// The exact arguments. Supply the turn prompt on stdin, never as arguments.
+    #[must_use]
+    pub fn argv(&self) -> Vec<&OsStr> {
+        vec![
+            OsStr::new("--plain"),
+            OsStr::new("--json"),
+            OsStr::new("--no-spawn"),
+            OsStr::new("--settings"),
+            self.settings.as_os_str(),
+            OsStr::new("--cwd"),
+            self.cwd.as_os_str(),
+            OsStr::new("--model"),
+            OsStr::new(&self.model),
+            OsStr::new("--permission-mode"),
+            OsStr::new("read-only"),
+            OsStr::new("--allowed-tools"),
+            // The CLI requires at least one name. This name is not registered.
+            OsStr::new("mcp__bot_isolation__disabled"),
+            OsStr::new("--prompt-file"),
+            OsStr::new("-"),
+        ]
+    }
+}
+
+/// Build a launch for an absolute path to a trusted Zo executable.
+/// `command_in_env` must replace the entire child environment, not extend it.
+/// The window must use its `proc::quiet_command_in_env` factory so it does not
+/// fork when replacing `PATH`. Supply the prompt on the command's piped stdin.
+///
+/// This isolates configuration and provider selection. It is not an OS sandbox
+/// for arbitrary executables or other processes running as the same user.
+///
+/// # Errors
+///
+/// Returns an error for a relative executable path.
+pub fn build_isolated_zo_launch(
+    zo_binary: &Path,
+    prepared: &PreparedBotZo,
+    command_in_env: impl FnOnce(&Path, &[(&str, &OsStr)]) -> Command,
+) -> io::Result<Command> {
+    if !zo_binary.is_absolute() {
+        return Err(invalid("the Zo executable path must be absolute"));
+    }
+    let env: Vec<_> = prepared.environment().collect();
+    let mut command = command_in_env(zo_binary, &env);
+    command
+        .args(prepared.argv())
+        .current_dir(prepared.cwd())
+        .stdin(Stdio::piped());
+    Ok(command)
+}
+
+/// Create `bot_zo_home` as a **new** directory under an existing, trusted
+/// parent. Never reuse an existing home, even an empty one. The caller must
+/// keep this directory private and remove it when no longer needed. On Windows,
+/// the new directories inherit the parent's access control.
+///
+/// # Errors
+///
+/// Returns an error for invalid endpoint input or if any private file or
+/// directory cannot be created. On an I/O error after creation starts, a
+/// partial directory may remain; do not launch from it.
+pub fn prepare_isolated_bot_zo_env(
+    bot_zo_home: &Path,
+    endpoint: BotZoEndpoint<'_>,
+) -> io::Result<PreparedBotZo> {
+    let name = endpoint.name.trim();
+    if name.is_empty()
+        || !name.as_bytes()[0].is_ascii_alphanumeric()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(invalid("invalid bot provider name"));
+    }
+    let model_id = endpoint.model_id.trim();
+    if model_id.is_empty()
+        || model_id.contains("://")
+        || model_id.chars().any(char::is_whitespace)
+        || model_id.chars().any(char::is_control)
+    {
+        return Err(invalid("invalid bot model ID"));
+    }
+    let base_url = validate_base_url(endpoint.base_url)?;
+    let key = endpoint.api_key.map(str::trim);
+    if key.is_some_and(|key| key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic())) {
+        return Err(invalid("invalid bot endpoint API key"));
+    }
+    let model = format!("{name}/{model_id}");
+    // Keyless endpoints must not use the window's router prefix: it requires
+    // keys even for explicitly keyless endpoints when the host isn't local.
+    let auth_env = "ZEROCODE_ROUTER_ISOLATED_BOT";
+    let credentials = match key {
+        Some(key) => json!({ "openai_compat_api_keys": { auth_env: key } }),
+        None => json!({}),
+    };
+    let settings = json!({
+        "providers": [{
+            "name": name,
+            "base_url": base_url.as_str(),
+            "models": [model_id],
+            "requires_auth": key.is_some(),
+            "auth_env": key.map(|_| auth_env),
+            // The bound OpenAI-compatible transport refuses HTTP redirects.
+            "connection": { "id": "isolated-bot", "generation": 1 },
+        }],
+        "model": model,
+        "helperModel": null,
+        "advisorModel": null,
+        "modelRouter": { "enabled": false },
+        "smart": {
+            "autoClassifier": "off",
+            "orchestration": "model",
+            "classifierFallback": "off",
+            "quotaFallback": false,
+            "quotaWaitBandMinutes": 0,
+        },
+        "mcpServers": {},
+        "disableAllHooks": true,
+        "autoMemoryEnabled": false,
+        "telemetry": { "enabled": false },
+        "autoUpdate": false,
+        "modelUpdatePolicy": "pinned",
+    });
+
+    let leaf = bot_zo_home
+        .file_name()
+        .filter(|_| bot_zo_home.is_absolute())
+        .ok_or_else(|| invalid("bot home must name a new absolute directory"))?;
+    let parent = bot_zo_home
+        .parent()
+        .ok_or_else(|| invalid("bot home needs a parent"))?;
+    let home = parent.canonicalize()?.join(leaf);
+    let zo = home.join(".zo");
+    let cwd = home.join("work");
+    let config = home.join(".config");
+    let temp = home.join("tmp");
+    let bin = home.join("bin");
+    for dir in [&home, &zo, &cwd, &config, &temp, &bin] {
+        create_private_dir(dir)?;
+    }
+    let settings_path = zo.join("settings.json");
+    write_private_json(&settings_path, &settings)?;
+    write_private_json(&zo.join("credentials.json"), &credentials)?;
+
+    let mut env = BTreeMap::from([
+        ("HOME", home.clone().into_os_string()),
+        ("XDG_CONFIG_HOME", config.into_os_string()),
+        ("ZO_CONFIG_HOME", zo.clone().into_os_string()),
+        ("ZO_HOME", zo.into_os_string()),
+        ("PATH", bin.into_os_string()),
+        ("TMPDIR", temp.clone().into_os_string()),
+        ("TEMP", temp.clone().into_os_string()),
+        ("TMP", temp.into_os_string()),
+        ("ZO_DISABLE_KEYCHAIN", "1".into()),
+        ("ZO_DISABLE_EXTERNAL_CREDENTIALS", "1".into()),
+        ("ZO_DISABLE_MODEL_DISCOVERY", "1".into()),
+    ]);
+    #[cfg(windows)]
+    {
+        env.insert("USERPROFILE", home.clone().into_os_string());
+        env.insert("APPDATA", home.join(".config").into_os_string());
+        env.insert("LOCALAPPDATA", home.join(".config").into_os_string());
+    }
+    if let Some(key) = key {
+        // Zo adopts this prefix at startup and binds it to this route. The
+        // bound transport cannot load an adopted key from credentials.json.
+        env.insert(auth_env, key.into());
+    }
+    Ok(PreparedBotZo {
+        home,
+        cwd,
+        settings: settings_path,
+        model,
+        env,
+    })
+}
+
+fn validate_base_url(input: &str) -> io::Result<Url> {
+    let error = || {
+        invalid(
+            "bot base URL must be HTTP(S) with an explicit host and no credentials, query, or fragment",
+        )
+    };
+    let input = input.trim();
+    let (scheme, tail) = input.split_once("://").ok_or_else(error)?;
+    let authority = tail.split(['/', '?', '#']).next().unwrap_or_default();
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || authority.is_empty()
+        || authority.contains('@')
+        || input.contains('\\')
+        || input
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(error());
+    }
+    let parsed = Url::parse(input).map_err(|_| error())?;
+    if !parsed.has_host()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(error());
+    }
+    Ok(parsed)
+}
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    let builder = DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
+    builder.create(path)
+}
+
+fn write_private_json(path: &Path, value: &Value) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(value.to_string().as_bytes())
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}

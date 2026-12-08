@@ -1,9 +1,8 @@
 //! Pure domain model, persistent memory compiler, bounded peer-relay FSM, and
 //! routine scheduler for ZeroCode Bots.
 //!
-//! Nothing in `zerocode_core::bots` touches the filesystem, clocks, environment
-//! variables, or OS processes: every rule operates on plain values and explicit
-//! timestamps so every invariant is unit-tested deterministically.
+//! The domain rules operate on explicit values and timestamps. `zo_isolation`
+//! is a separate process-launch boundary that prepares files and a child environment.
 //!
 //! Wire & disk naming follows the crate-wide rule: **`snake_case` everywhere**.
 
@@ -11,6 +10,7 @@ pub mod memory;
 pub mod model;
 pub mod relay;
 pub mod routine;
+pub mod zo_isolation;
 
 pub use memory::{
     CompiledTurnContext, MAX_MEMORY_BYTES, MAX_ROLE_BYTES, MemoryDocument, RoleDocument,
