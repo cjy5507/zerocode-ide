@@ -185,6 +185,28 @@ fn reminder_block_declares_prefix(text: &str, prefix: &str) -> bool {
     body.starts_with(prefix)
 }
 
+/// A reminder set for one turn ([`ConversationRuntime::set_turn_notice`]).
+#[derive(Debug, Clone)]
+pub(super) struct TurnNotice {
+    text: String,
+    /// The message that told it, once a request of the turn has. Whether the
+    /// transcript still holds it is [`ConversationRuntime::transcript_tells`]'s
+    /// to say.
+    told: Option<ToldAt>,
+    /// Its work is done at the turn's first request
+    /// ([`ConversationRuntime::set_turn_opening_notice`]).
+    opening: bool,
+}
+
+/// Where a turn notice was told: the index of the message that holds its
+/// copy, in which session, after how many of its compactions.
+#[derive(Debug, Clone)]
+struct ToldAt {
+    at: usize,
+    session: String,
+    compactions: u32,
+}
+
 impl<C, T> ConversationRuntime<C, T>
 where
     C: ApiClient,
@@ -194,9 +216,10 @@ where
     /// in the transcript, then stop re-sending it: the persisted copy already
     /// rides every request at a stable position, so re-installing the same
     /// transient each turn only re-billed a constant text block. A full
-    /// compaction summarizes the persisted copy away — the persistence scan
-    /// failing right then is the re-teach signal, so no extra state is
-    /// needed. `None` still clears any standing transient copy.
+    /// compaction that summarizes the copy away re-teaches it: in the turn
+    /// the copy was written, as a turn notice the transcript no longer holds
+    /// ([`Self::set_turn_notice`]); in a later turn, because this scan finds
+    /// no copy. `None` still clears any standing transient copy.
     pub fn install_reminder_until_persisted(&mut self, prefix: &str, body: Option<&str>) {
         let persisted = self.session.messages.iter().any(|message| {
             message.role == crate::session::MessageRole::System
@@ -248,13 +271,15 @@ where
     /// is fixed once persisted, so even a provider that merges consecutive
     /// same-role messages before hashing sees stable bytes.)
     ///
-    /// Deduped: when an identical `System` message already sits within the
-    /// trailing [`PERSISTED_REMINDER_DEDUPE_WINDOW`] messages, nothing is
+    /// Deduped: when the newest `System` message is identical and sits within
+    /// the trailing [`PERSISTED_REMINDER_DEDUPE_WINDOW`] messages, nothing is
     /// appended — the mid-turn cadence (todo progress is refreshed after every
     /// tool batch) would otherwise re-persist an unchanged set each iteration.
-    /// Beyond the window an unchanged set is re-appended so the nag stays near
-    /// the tail where the model attends to it — all but its turn notices
-    /// ([`Self::set_turn_notice`]), which a turn writes once.
+    /// Only the newest: an identical set behind a later one is not what the
+    /// model heard last (t-166598). Beyond the window an unchanged set is
+    /// re-appended so the nag stays near the tail where the model attends to
+    /// it — all but its turn notices ([`Self::set_turn_notice`]), which a turn
+    /// writes once.
     ///
     /// A persistence failure is logged and swallowed: the message is already
     /// in the in-memory session (it rides this request either way), and a
@@ -276,15 +301,16 @@ where
         if raw_blocks.is_empty() {
             return;
         }
-        // A turn notice a request of this turn already told is left out: told
-        // again mid-turn it reads as news, and a model told a second time that
-        // the person interrupted stopped its work (t-165465).
-        let told: Vec<String> = self
+        // A turn notice the transcript holds the turn's copy of is left out:
+        // told again mid-turn it reads as news, and a model told a second time
+        // that the person interrupted stopped its work (t-165465).
+        let (told, untold): (Vec<&TurnNotice>, Vec<&TurnNotice>) = self
             .turn_notices
             .iter()
-            .filter(|(_, told)| *told)
-            .map(|(notice, _)| notice.clone())
-            .collect();
+            .filter(|notice| reminders.contains(&notice.text))
+            .partition(|notice| self.transcript_tells(notice));
+        let told: Vec<String> = told.into_iter().map(|notice| notice.text.clone()).collect();
+        let untold: Vec<String> = untold.into_iter().map(|notice| notice.text.clone()).collect();
         // Session-scope recall dedup at the one choke point both the sync and
         // streaming paths share: a re-appearing memory entry collapses to a
         // pointer line, its full body already being in the transcript.
@@ -311,33 +337,33 @@ where
         if blocks.is_empty() {
             return;
         }
-        // An unchanged set within the window persists nothing at all (the
-        // mid-turn cadence guarantee). BOTH forms have to be recognized: the
+        // An unchanged set persists nothing at all when the newest reminder
+        // message, within the window, already says it (the mid-turn cadence
+        // guarantee). Only the newest: an identical set behind a later one is
+        // not the model's last word — advice turned on, off and on again was
+        // left on off (t-166598). BOTH forms have to be recognized: the
         // uncollapsed one so a first appearance stays free, and the post-dedup
         // one so a pointer-only recall clause omitted above — or a told turn
         // notice — does not make the surviving blocks look new on every
         // iteration.
-        let duplicate = self
+        let said = self
             .session
             .messages
             .iter()
+            .enumerate()
             .rev()
             .take(PERSISTED_REMINDER_DEDUPE_WINDOW)
-            .any(|message| {
-                message.role == crate::session::MessageRole::System
-                    && (message.blocks == raw_blocks || message.blocks == blocks)
-            });
-        // From here the set is in the transcript — written below, or held by a
-        // recent message — so its turn notices are told.
-        for (notice, told) in &mut self.turn_notices {
-            *told |= reminders.contains(notice);
-        }
-        if duplicate {
+            .find(|(_, message)| message.role == crate::session::MessageRole::System)
+            .filter(|(_, message)| message.blocks == raw_blocks || message.blocks == blocks)
+            .map(|(at, _)| at);
+        if let Some(at) = said {
             // Nothing is persisted, so nothing was delivered: undo exactly the
             // marks this call made, leaving marks from earlier calls alone.
             for slug in newly_seen {
                 self.recalled_memory_slugs.remove(&slug);
             }
+            // The turn notices it holds are told by it.
+            self.note_told(&untold, at);
             return;
         }
         let message = crate::ConversationMessage {
@@ -351,11 +377,55 @@ where
             decline: None,
             origin: None,
         };
+        let at = self.session.messages.len();
         if let Err(error) = self.session.push_message(message) {
             eprintln!(
                 "zo: failed to persist reminder message ({error}); it rides this request in memory only"
             );
+            return;
         }
+        self.note_told(&untold, at);
+    }
+
+    /// The turn notices named in `notices` are told by the message at `at`.
+    fn note_told(&mut self, notices: &[String], at: usize) {
+        let told = ToldAt {
+            at,
+            session: self.session.session_id.clone(),
+            compactions: self.compactions(),
+        };
+        for notice in &mut self.turn_notices {
+            if notices.contains(&notice.text) {
+                notice.told = Some(told.clone());
+            }
+        }
+    }
+
+    /// Whether the transcript still tells `notice`: the message that told it
+    /// holds its copy where it stood. The one rule for every road a copy
+    /// leaves by — a compaction summarizing it away, a request withdrawn or
+    /// rolled back, the session swapped — so none of them keeps a mark of its
+    /// own (t-166598). The two kinds differ in one thing: an opening notice
+    /// ([`Self::set_turn_opening_notice`]) stays told once its session has
+    /// compacted since.
+    fn transcript_tells(&self, notice: &TurnNotice) -> bool {
+        let Some(told) = &notice.told else {
+            return false;
+        };
+        let copy = crate::ContentBlock::Text {
+            text: crate::convert_messages::wrap_reminder(&notice.text),
+        };
+        let held = self.session.messages.get(told.at).is_some_and(|message| {
+            message.role == crate::session::MessageRole::System && message.blocks.contains(&copy)
+        });
+        held || (notice.opening
+            && told.session == self.session.session_id
+            && self.compactions() > told.compactions)
+    }
+
+    /// How many compactions the session has had.
+    fn compactions(&self) -> u32 {
+        self.session.compaction.as_ref().map_or(0, |compaction| compaction.count)
     }
 
     /// Add or remove a transient reminder, idempotently.
@@ -392,22 +462,40 @@ where
             return;
         }
         self.transient_reminders.retain(|s| !s.starts_with(prefix));
-        self.turn_notices.retain(|(notice, _)| !notice.starts_with(prefix));
+        self.turn_notices.retain(|notice| !notice.text.starts_with(prefix));
         if let Some(reminder) = reminder.filter(|s| !s.is_empty()) {
             self.transient_reminders.push(reminder.to_string());
         }
     }
 
     /// Set (or, with `None`, take off) a reminder for this turn only: the
-    /// first request that carries it writes it at the head of the turn, and no
-    /// later request of the turn writes it again — not when that copy scrolls
-    /// past the dedupe window, not when another reminder joins the set
-    /// (t-165465). Set again, it is told again.
+    /// first request that carries it writes it at the head of the turn — or
+    /// finds it in the newest reminder message — and no later request of the
+    /// turn writes it again while the transcript holds that copy: not when the
+    /// copy scrolls past the dedupe window, not when another reminder joins
+    /// the set (t-165465). A copy the transcript lost — summarized away by a
+    /// full compaction, withdrawn or rolled back with its request, gone with a
+    /// swapped session — is told by the next request, once (t-166598). Set
+    /// again, it is told again.
     pub fn set_turn_notice(&mut self, prefix: &str, notice: Option<&str>) {
+        self.hold_turn_notice(prefix, notice, false);
+    }
+
+    /// [`Self::set_turn_notice`] for a notice that, read mid-turn as news,
+    /// would stop the work or stand a question before the person: once its
+    /// session compacts, the notice stays told, so a summary that took its
+    /// copy does not bring it back (t-166598). A copy withdrawn or rolled
+    /// back with its request, or gone with a swapped session, was never heard
+    /// there and is told again.
+    pub fn set_turn_opening_notice(&mut self, prefix: &str, notice: Option<&str>) {
+        self.hold_turn_notice(prefix, notice, true);
+    }
+
+    fn hold_turn_notice(&mut self, prefix: &str, notice: Option<&str>, opening: bool) {
         self.replace_transient_system_reminder_by_prefix(prefix, notice);
         if let Some(notice) = notice.filter(|notice| !prefix.is_empty() && !notice.is_empty()) {
-            self.turn_notices.retain(|(held, _)| held != notice);
-            self.turn_notices.push((notice.to_string(), false));
+            self.turn_notices.retain(|held| held.text != notice);
+            self.turn_notices.push(TurnNotice { text: notice.to_string(), told: None, opening });
         }
     }
 
@@ -546,7 +634,9 @@ where
             terms.join(", "),
             readings.join(" vs ")
         );
-        self.set_turn_notice(GOAL_CLARIFY_REMINDER_PREFIX, Some(&reminder));
+        // Read again mid-turn, it would stand a question before a person who
+        // may be away: a compaction does not bring it back (t-166598).
+        self.set_turn_opening_notice(GOAL_CLARIFY_REMINDER_PREFIX, Some(&reminder));
     }
 }
 

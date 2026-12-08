@@ -193,10 +193,15 @@ impl TaskContinuity {
         } else {
             WorkFacts::default()
         };
-        runtime.set_turn_notice(
-            TASK_CONTINUITY_REMINDER_PREFIX,
-            self.reminder(origin, &facts).as_deref(),
-        );
+        let reminder = self.reminder(origin, &facts);
+        if origin == TurnOrigin::Person && self.stopped {
+            // The stop opens the turn and is done there: told again after a
+            // compaction, it reads as news and stops the work (t-166598). The
+            // other lines are told again then, as 1.1.200 told them.
+            runtime.set_turn_opening_notice(TASK_CONTINUITY_REMINDER_PREFIX, reminder.as_deref());
+        } else {
+            runtime.set_turn_notice(TASK_CONTINUITY_REMINDER_PREFIX, reminder.as_deref());
+        }
         (origin, held_line(origin, &facts))
     }
 
@@ -427,7 +432,7 @@ fn named(items: &[String]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
@@ -451,15 +456,15 @@ mod tests {
     }
 
     /// The read-only tool a provider with tool rounds left calls.
-    const PROBE: &str = "probe";
+    pub(crate) const PROBE: &str = "probe";
 
     /// A provider that answers every request with one sentence and keeps the
     /// messages it was sent — or, while it has tool rounds left, calls
     /// [`PROBE`] instead.
     #[derive(Clone, Default)]
-    struct Provider {
-        sent: Arc<Mutex<Vec<Arc<Vec<ConversationMessage>>>>>,
-        rounds: Arc<Mutex<usize>>,
+    pub(crate) struct Provider {
+        pub(crate) sent: Arc<Mutex<Vec<Arc<Vec<ConversationMessage>>>>>,
+        pub(crate) rounds: Arc<Mutex<usize>>,
     }
 
     impl ApiClient for Provider {
@@ -490,14 +495,14 @@ mod tests {
     /// A project folder of the test's own, with every plan store under it:
     /// the session state root is moved there and no shared plan file is
     /// named, so nothing reaches a store a person's sessions use.
-    struct Stores {
+    pub(crate) struct Stores {
         root: tempfile::TempDir,
         state: Option<std::ffi::OsString>,
         shared: Option<std::ffi::OsString>,
     }
 
     impl Stores {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let root = tempfile::tempdir().expect("a test folder");
             let state = std::env::var_os(core_types::paths::ZO_STATE_DIR_ENV);
             let shared = std::env::var_os("ZO_TODO_STORE");
@@ -971,5 +976,71 @@ mod tests {
             "the plan joined the turn's reminders"
         );
         assert_eq!(carried, vec![1; 3], "each of the turn's three requests carries the stop once");
+    }
+
+    /// Compact the conversation by hand, as a long turn compacts it, and run
+    /// on under the notices the turn began with: how many copies of `notice`
+    /// the first request after the compaction carries.
+    fn after_a_compaction(session: &mut Synthetic, notice: &str) -> usize {
+        let result = runtime::compact_session(
+            session.runtime.session(),
+            runtime::CompactionConfig {
+                preserve_recent_messages: 1,
+                max_estimated_tokens: 0,
+                ..runtime::CompactionConfig::default()
+            },
+        );
+        assert_eq!(copies(&result.compacted_session.messages, notice), 0, "the summary took the turn's copy");
+        session.runtime.apply_manual_compaction(result);
+        let asked = session.provider.sent.lock().expect("the provider's record").len();
+        session.runtime.run_turn("go on", None).expect("the turn runs on");
+        let sent = session.provider.sent.lock().expect("the provider's record");
+        copies(&sent[asked], notice)
+    }
+
+    /// (j) A compaction later in the turn does not tell the stop again — told
+    /// mid-work it stopped the work — but tells a mail line again, once, as
+    /// 1.1.200 did: its "Do not restart it" holds past the summary (t-166598).
+    #[test]
+    fn a_compaction_tells_a_mail_line_again_but_not_the_stop() {
+        const WORDS: &str = "Run the full verification and write the report.";
+        let _env = crate::test_env_lock();
+        let stores = Stores::new();
+
+        let mut session = Synthetic::open(&stores.project("stop"), "session-j");
+        session.turn(WORDS, |_| None, true);
+        let stop = session.person(WORDS).reminder.expect("the turn after a stop is told of it");
+        assert_eq!(after_a_compaction(&mut session, &stop), 0, "the stop is not told again");
+
+        let mut session = Synthetic::open(&stores.project("mail"), "session-k");
+        session.turn(WORDS, |_| None, true);
+        let line = session
+            .turn(&pointer(1), |_| None, false)
+            .reminder
+            .expect("a mail line is told");
+        assert!(line.contains("Do not restart it"), "{line}");
+        assert_eq!(after_a_compaction(&mut session, &line), 1, "the mail line is told again, once");
+    }
+
+    /// (k) The same mail line over ten turns is written no more often, and in
+    /// no more bytes, than 1.1.200 wrote it: once a stretch of the dedupe
+    /// window, the first turn and the seventh. The same test passes on
+    /// 825d88236 (t-166598).
+    #[test]
+    fn the_same_mail_line_over_ten_turns_is_written_as_1_1_200_wrote_it() {
+        let _env = crate::test_env_lock();
+        let stores = Stores::new();
+        let mut session = Synthetic::open(&stores.project("work"), "session-l");
+        let lines: Vec<String> = (0..10)
+            .filter_map(|_| session.turn(&pointer(1), |_| None, false).reminder)
+            .collect();
+        assert_eq!(lines.len(), 10, "each turn is told the mail line");
+        assert!(lines.iter().all(|line| *line == lines[0]), "the same line each time");
+        let written = copies(&session.runtime.session().messages, &lines[0]);
+        eprintln!(
+            "the same mail line over ten turns: {written} copies, {} bytes",
+            written * lines[0].len()
+        );
+        assert_eq!(written, 2, "the first turn and the seventh");
     }
 }

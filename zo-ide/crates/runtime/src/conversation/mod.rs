@@ -748,9 +748,9 @@ pub struct ConversationRuntime<C, T> {
     /// refreshed.
     transient_reminders: Vec<String>,
     /// The reminders set for one turn ([`Self::set_turn_notice`]), each with
-    /// whether a request has told it yet. A told one is not written again
-    /// until it is set anew, however long the turn runs.
-    turn_notices: Vec<(String, bool)>,
+    /// the message that told it. One the transcript still holds is not written
+    /// again until it is set anew, however long the turn runs.
+    turn_notices: Vec<reminders::TurnNotice>,
     /// Slugs of memory entries whose full body is already persisted in this
     /// session's transcript. A re-appearing entry collapses to a pointer line
     /// at the absorb seam, since its body is still in context. Derived from
